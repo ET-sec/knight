@@ -1708,7 +1708,7 @@ def route(tmp_path, monkeypatch):
     log = tmp_path / "route.log"
     log.write_text("")
     wrapper = tmp_path / "knight-net.sh"
-    wrapper.write_text('#!/bin/sh\necho "wrapper $*" >>"$ROUTE_LOG"\ncase "$1" in\n  turn) exit "${TURN_EXIT:-0}" ;;\n  unturn) exit "${UNTURN_EXIT:-0}" ;;\nesac\nexit 9\n')
+    wrapper.write_text('#!/bin/sh\necho "wrapper $*" >>"$ROUTE_LOG"\ncase "$1" in\n  turn) [ "$RELAY_MODE" = dies ] && sleep 0.5; exit "${TURN_EXIT:-0}" ;;\n  unturn) exit "${UNTURN_EXIT:-0}" ;;\nesac\nexit 9\n')
     wrapper.chmod(0o755)
     monkeypatch.setenv("ROUTE_LOG", str(log))
     monkeypatch.setattr(daemons, "relay_command", lambda address, port, deadline=None: [sys.executable, "-B", str(stub), address, str(port)])
@@ -2008,7 +2008,8 @@ def test_a_stop_landing_while_the_real_route_opens_keeps_its_own_words(route, wo
     # come back as the call's outcome, never "the engagement was halted".
     from knight import run
 
-    answers = iter([None, words])
+    # Asked before the marks, twice in the route lock's wait, once before the route opens (2053, 2061), then at the ready line.
+    answers = iter([None, None, None, None, words])
     out = run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: pytest.fail("no tool"), stopped=lambda guard_up: next(answers), daemon_id="net-1")
     assert out.stopped == words and route() == ["relay 203.0.113.7 443", "relay closed"]
 
@@ -2077,3 +2078,268 @@ def test_a_route_past_its_hard_deadline_ends_its_relay_at_once_before_the_turn(r
     assert time.monotonic() - started < 10 and net.proc.poll() is not None
     assert counts == {} and problems == []
     assert route()[-1] == "wrapper unturn"
+
+
+# Two knight runs on the one VM, where A's late unturn
+# removed C's turn, since nothing on the Mac held one route at a time. knight-net's route lock is taken before the
+# relay starts and given up once the unturn returns (run.through_route does both); here A is a second
+# process, as a second knight run is, holding the lock around its route as the run loop does.
+ROUTE_HOLDER = r"""
+import os, sys, time
+from pathlib import Path
+from knight import daemons, paths
+shared = Path(os.environ["SHARED"])
+paths.net_shared_dir = lambda: shared
+stub, wrapper = os.environ["RELAY_STUB_PATH"], os.environ["HOLDER_WRAPPER"]
+daemons.relay_command = lambda address, port, deadline=None: [sys.executable, "-B", stub, address, str(port)]
+daemons.turn_command = lambda address, port: [wrapper, "turn", address, str(port)]
+daemons.unturn_command = lambda: [wrapper, "unturn"]
+daemons.relay_port_refusal = lambda pid: None
+daemons.ROUTE_ENV_KEPT = (*daemons.ROUTE_ENV_KEPT, "ROUTE_LOG")
+lock = daemons.route_lock()
+net = daemons.open_route("203.0.113.7", 443)
+go = Path(os.environ["GO"])
+while not go.exists():
+    time.sleep(0.05)
+daemons.close_route(net)
+daemons.release_route_lock(lock)
+"""
+HOLDER_WRAPPER = '#!/bin/sh\necho "holder $*" >>"$ROUTE_LOG"\ncase "$1" in\n  unturn) sleep 1; echo "holder unturn returned" >>"$ROUTE_LOG" ;;\nesac\nexit 0\n'
+
+
+def _held_elsewhere():
+    """knight-net's route lock held on a descriptor of its own, as another knight run holds it: closed by the caller."""
+    import fcntl
+
+    fd = os.open(daemons.net_shared_private() / daemons.ROUTE_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def test_a_second_process_route_waits_for_the_first_ones_unturn_before_its_relay_starts(route, tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    from knight import paths
+
+    wrapper = tmp_path / "holder.sh"
+    wrapper.write_text(HOLDER_WRAPPER)
+    wrapper.chmod(0o755)
+    (tmp_path / "holder.py").write_text(ROUTE_HOLDER)
+    go = tmp_path / "go"
+    env = childenv.child_env(os.environ["KNIGHT_HOME"], ROUTE_LOG=os.environ["ROUTE_LOG"], SHARED=str(paths.net_shared_dir()),
+                             RELAY_STUB_PATH=str(tmp_path / "relay.py"), HOLDER_WRAPPER=str(wrapper), GO=str(go))
+    holder = subprocess.Popen([sys.executable, "-B", str(tmp_path / "holder.py")], env=env)
+    opened: list = []
+
+    def second():
+        lock = daemons.route_lock(datetime.now(UTC) + timedelta(seconds=30))
+        opened.append((lock, daemons.open_route("203.0.113.7", 443)))
+
+    try:
+        until = time.monotonic() + 20
+        while "holder turn 203.0.113.7 443" not in route():
+            assert holder.poll() is None and time.monotonic() < until, route()
+            time.sleep(0.05)
+        waiting = threading.Thread(target=second)
+        waiting.start()
+        time.sleep(1.0)
+        # The second route waits on the lock: no relay of its own has started while the first route stands.
+        assert route().count("relay 203.0.113.7 443") == 1, route()
+        go.write_text("")
+        waiting.join(30)
+        assert holder.wait(timeout=30) == 0 and opened, route()
+    finally:
+        go.write_text("")
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait()
+    try:
+        lines = route()
+        returned = lines.index("holder unturn returned")
+        relays = [i for i, line in enumerate(lines) if line == "relay 203.0.113.7 443"]
+        assert len(relays) == 2 and relays[1] > returned and lines.index("wrapper turn 203.0.113.7 443") > returned, lines
+    finally:
+        if opened:
+            daemons.close_route(opened[0][1])
+            daemons.release_route_lock(opened[0][0])
+
+
+def test_a_wait_for_the_route_lock_that_runs_out_is_refused_infra_transient():
+    from datetime import UTC, datetime, timedelta
+
+    fd = _held_elsewhere()
+    try:
+        started = time.monotonic()
+        with pytest.raises(daemons.RouteError) as caught:
+            daemons.route_lock(datetime.now(UTC) + timedelta(seconds=1))
+        assert caught.value.failure_class == failure.INFRA_TRANSIENT and str(caught.value) == daemons.ROUTE_LOCK_WAITED
+        assert time.monotonic() - started < 10
+    finally:
+        os.close(fd)
+
+
+# A call waiting for the route lock was deaf
+# to a halt until its relay was up. The stop question is asked on every poll and once more with the lock held.
+def test_a_stop_that_lands_while_a_call_waits_for_the_route_lock_ends_the_wait_in_its_own_words():
+    from datetime import UTC, datetime, timedelta
+
+    asks: list = []
+
+    def halted():
+        asks.append(1)
+        return "lane L-x stopped" if len(asks) >= 3 else None
+
+    fd = _held_elsewhere()
+    try:
+        started = time.monotonic()
+        with pytest.raises(daemons.RouteStopped) as caught:
+            daemons.route_lock(datetime.now(UTC) + timedelta(seconds=30), halted=halted)
+        assert caught.value.words == "lane L-x stopped" and time.monotonic() - started < 10 and len(asks) == 3
+    finally:
+        os.close(fd)
+
+
+def test_the_stop_is_asked_once_more_with_the_lock_held_and_a_stop_then_gives_it_up():
+    from datetime import UTC, datetime
+
+    asks: list = []
+
+    def halted():
+        asks.append(1)
+        return True if len(asks) == 2 else None
+
+    with pytest.raises(daemons.RouteStopped, match="halted while this call waited"):
+        daemons.route_lock(halted=halted)
+    assert len(asks) == 2
+    daemons.release_route_lock(daemons.route_lock(datetime.now(UTC)))  # given up: free at once
+
+
+def test_a_stop_question_that_fails_while_waiting_for_the_route_lock_starts_nothing():
+    def broken():
+        raise OSError(5, "Input/output error")
+
+    with pytest.raises(daemons.RouteError, match="halt could not be read") as caught:
+        daemons.route_lock(halted=broken)
+    assert caught.value.failure_class == failure.INFRA_TRANSIENT and not isinstance(caught.value, daemons.RouteStopped)
+
+
+# The lock was given up by closing its descriptor alone, so a child forked
+# while it was held (an osint parse) held it on. It is unlocked first.
+def test_the_route_lock_is_unlocked_not_only_closed():
+    from datetime import UTC, datetime
+
+    fd = daemons.route_lock()
+    inherited = os.dup(fd)  # as a forked child's copy of it is
+    try:
+        daemons.release_route_lock(fd)
+        daemons.release_route_lock(daemons.route_lock(datetime.now(UTC)))
+    finally:
+        os.close(inherited)
+
+
+# The shared folder the wrapper made may be open to others.
+def test_the_shared_folder_is_held_owner_only_and_a_link_there_is_refused(tmp_path, monkeypatch):
+    from knight import paths
+
+    shared = tmp_path / "shared"
+    shared.mkdir(mode=0o755)
+    shared.chmod(0o755)
+    monkeypatch.setattr(paths, "net_shared_dir", lambda: shared)
+    assert daemons.net_shared_private() == shared and shared.stat().st_mode & 0o777 == 0o700
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    linked = tmp_path / "linked"
+    linked.symlink_to(elsewhere)
+    monkeypatch.setattr(paths, "net_shared_dir", lambda: linked)
+    with pytest.raises(OSError, match="not a folder of user"):
+        daemons.net_shared_private()
+
+
+# A relay whose command cannot be built is a RouteError, infra_fatal,
+# never a RelayError out of open_route.
+def test_a_relay_whose_command_cannot_be_built_is_a_route_error(route, monkeypatch):
+    from knight import netrelay
+
+    def missing(address, port, deadline=None):
+        raise netrelay.RelayError("the relay's sandbox profile /x/vm/sandbox-netrelay.sb is not there, and the relay never runs without it")
+
+    monkeypatch.setattr(daemons, "relay_command", missing)
+    with pytest.raises(daemons.RouteError, match="sandbox profile") as caught:
+        daemons.open_route("203.0.113.7", 443)
+    assert caught.value.failure_class == failure.INFRA_FATAL and route() == []
+
+
+# A fault once the relay started (its start time's read, its timer)
+# was outside any try and left the relay up; and a relay not seen to exit on a failure path was not said left.
+def test_a_fault_once_the_relay_started_ends_it_and_refuses(route, monkeypatch):
+    from knight import knightd
+
+    monkeypatch.setattr(knightd, "process_started", lambda pid: (_ for _ in ()).throw(OSError(5, "Input/output error")))
+    with pytest.raises(daemons.RouteError, match="could not be opened") as caught:
+        daemons.open_route("203.0.113.7", 443)
+    assert caught.value.failure_class == failure.INFRA_FATAL and caught.value.left is False
+    assert route() == ["relay 203.0.113.7 443", "relay closed"]
+
+
+def test_a_relay_not_seen_to_exit_on_a_failure_path_is_left(route, monkeypatch):
+    real = daemons._end_relay
+
+    def stuck(proc, seconds):
+        real(proc, seconds)
+        return False
+
+    monkeypatch.setattr(daemons, "_end_relay", stuck)
+    with pytest.raises(daemons.RouteError, match="could not be seen to exit") as caught:
+        daemons.open_route("203.0.113.7", 443, halted=lambda: (_ for _ in ()).throw(OSError(5, "Input/output error")))
+    assert caught.value.left is True
+    with pytest.raises(daemons.RouteStopped) as stopped:
+        daemons.open_route("203.0.113.7", 443, halted=lambda: "held")
+    assert stopped.value.left is True and stopped.value.words == "held"
+
+
+# A turn whose wrapper raised an ordinary error dropped what the unturn
+# answered, and said no turn was made, `left` false.
+def test_a_turn_that_raises_keeps_what_the_unturn_answered(route, monkeypatch):
+    real = daemons._wrapped
+
+    def wrapped(argv):
+        if argv[1] == "turn":
+            raise RuntimeError("the wrapper's pipe broke")
+        real(argv)
+        return "unturn exited 1"
+
+    monkeypatch.setattr(daemons, "_wrapped", wrapped)
+    with pytest.raises(daemons.RouteError, match="could not be confirmed removed") as caught:
+        daemons.open_route("203.0.113.7", 443)
+    assert caught.value.failure_class == failure.INFRA_FATAL and caught.value.left is True
+    assert "RuntimeError" in str(caught.value) and route()[-1] == "wrapper unturn"
+
+
+# Past its deadline a relay was given a second to close, carrying all the while. It is killed first, never told to
+# close, and only then read.
+def test_a_route_closed_past_its_deadline_kills_its_relay_before_reading_it(route):
+    from datetime import UTC, datetime, timedelta
+
+    net = daemons.open_route("203.0.113.7", 443)
+    counts, problems = daemons.close_route(net, deadline=datetime.now(UTC) - timedelta(seconds=1))
+    assert "relay closed" not in route() and counts == {} and problems == [] and net.expired is True
+    assert route()[-1] == "wrapper unturn" and net.proc.poll() is not None
+
+
+# A security review's DL-C: a call that ended less than the read floor before its deadline had its
+# relay told to close and read for what was left, and failed as counts never read. It is an expiry, the relay killed.
+def test_a_route_closed_less_than_the_read_floor_before_its_deadline_is_expired(route):
+    from datetime import UTC, datetime, timedelta
+
+    net = daemons.open_route("203.0.113.7", 443)
+    counts, problems = daemons.close_route(net, deadline=datetime.now(UTC) + timedelta(seconds=daemons.RELAY_CLOSED_READ_FLOOR / 2))
+    assert net.expired is True and counts == {} and problems == [] and "relay closed" not in route()
+
+
+# A security review's DL-B: the halt is asked before the port's read, which may take lsof's limit.
+def test_the_halt_is_asked_before_the_relay_port_is_read(route, monkeypatch):
+    order: list = []
+    monkeypatch.setattr(daemons, "relay_port_refusal", lambda pid: order.append("port"))
+    with pytest.raises(daemons.RouteStopped):
+        daemons.open_route("203.0.113.7", 443, halted=lambda: order.append("halt") or "held")
+    assert order == ["halt"]

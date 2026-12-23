@@ -13,7 +13,7 @@
 (allow file-read*)
 (deny file-write*)
 (allow sysctl-read)
-; The relay's own SIGTERM from the run loop or halt.
+; Signals the relay sends to itself alone. The SIGTERM from the run loop or a halt is sent from outside this profile, which governs only what the relay sends.
 (allow signal (target self))
 ; The one listener: Lima's host agent dials it on the guest's behalf (knight-net's run profile opens this port alone).
 (allow network-bind (local tcp "localhost:60023"))

@@ -58,6 +58,12 @@ MAX_OPEN = 64  # connections carried at once; one more is closed at once and cou
 CONNECT_SECONDS = 10.0
 BUFFER = 65536
 POLL_SECONDS = 0.2  # how often the accept loop looks for a close
+# How long the relay keeps its last judgment of the approved address against this machine's own addresses and
+# gateways before it asks again at a dial.
+RECHECK_SECONDS = 2.0
+# A dial that fails with one of these failed for a cause on this machine (no route, no network, no source address),
+# never the target's answer; a refusal (ECONNREFUSED) or a timeout is the target's.
+LOCAL_DIAL_ERRNOS = frozenset({errno.ENETUNREACH, errno.ENETDOWN, errno.EADDRNOTAVAIL})
 EXIT_REFUSED = 2
 EXIT_TAKEN = 3
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
@@ -113,11 +119,19 @@ def approved(address: object, port: object) -> tuple[str, int]:
     refused = run.literal_refusal(canonical, canonical)
     if refused:
         raise RelayError(refused)
+    not_this_machine(canonical)
+    return canonical, port
+
+
+def not_this_machine(canonical: str) -> None:
+    """A RelayError when `canonical` is one of this machine's own addresses or a default gateway, read now. approved()
+    asks it at the start, and the relay asks it again before its dials (Relay's
+    `recheck`): the Mac may join another network while a call runs."""
+    ip = ipaddress.ip_address(canonical)
     if ip in own_addresses():
         raise RelayError(f"{canonical!r} is this machine's own address; the relay dials from the Mac, so it would reach this machine's own services, and Knight does not connect to it")
     if ip in default_gateways():
         raise RelayError(f"{canonical!r} is this machine's default gateway, its router, which no target off the lab can be")
-    return canonical, port
 
 
 class _IfAddrs(ctypes.Structure):
@@ -388,8 +402,12 @@ class Relay:
     """
 
     def __init__(self, address: str, port: int, *, listen_port: int = RELAY_PORT,
-                 dial: Callable[[str, int], socket.socket] = dial, deadline: float | None = None) -> None:
+                 dial: Callable[[str, int], socket.socket] = dial, deadline: float | None = None,
+                 recheck: Callable[[], object] | None = None) -> None:
         self.address = address
+        # Asked again before a dial, its answer kept RECHECK_SECONDS: a RelayError it raises ends the relay.
+        self._recheck = recheck
+        self._checked: tuple[float, str | None] | None = None
         # The call's hard deadline, seconds since the epoch on the wall clock, which serve() reads on every poll, so a
         # sleep of the Mac that stops the run loop's monotonic timer does not keep the relay carrying.
         self.deadline = deadline
@@ -402,7 +420,7 @@ class Relay:
         self._live: set[socket.socket] = set()
         self._carrying = 0
         self._threads: list[threading.Thread] = []
-        self._counts = {"connections": 0, "refused": 0, "failed": 0, "to_target": 0, "from_target": 0}
+        self._counts = {"connections": 0, "refused": 0, "failed": 0, "local": 0, "to_target": 0, "from_target": 0}
         # Why the relay ended before it was told to (its listener failed), or None.
         self.ended: str | None = None
         # Set by the signal handler alone (on_signal): a plain attribute, so the handler takes no lock.
@@ -417,7 +435,8 @@ class Relay:
 
     def counts(self) -> dict[str, int]:
         """Connections carried, connections refused for MAX_OPEN, dials that failed (never in `connections`),
-        and bytes each way, so far."""
+        of those the dials that failed for a cause on this machine (`local`:
+        LOCAL_DIAL_ERRNOS), and bytes each way, so far."""
         with self._lock:
             return dict(self._counts)
 
@@ -492,17 +511,48 @@ class Relay:
             self._threads.append(t)
             t.start()
 
+    def _asked_again(self) -> str | None:
+        """Why the approved address may no longer be dialled (`recheck`), its answer kept RECHECK_SECONDS; None when it
+        may, or when the relay was given no recheck. A recheck that cannot be answered refuses."""
+        if self._recheck is None:
+            return None
+        now = time.monotonic()
+        with self._lock:
+            if self._checked is not None and now - self._checked[0] < RECHECK_SECONDS:
+                return self._checked[1]
+        why: str | None = None
+        try:
+            self._recheck()
+        except RelayError as exc:
+            why = f"the approved address may no longer be dialled: {exc}"
+        except Exception as exc:  # noqa: BLE001 - an address the relay cannot judge again is one it does not dial
+            why = f"the approved address could not be judged again before a dial ({type(exc).__name__}: {exc})"
+        with self._lock:
+            self._checked = (now, why)
+        return why
+
     def _carry(self, client: socket.socket) -> None:
         upstream: socket.socket | None = None
         try:
             client.settimeout(None)
             no_delay(client)
-            try:
-                upstream = self._dial(self.address, self.to)
-            except OSError:
+            refused = self._asked_again()
+            if refused is not None:
                 with self._lock:
                     self._counts["connections"] -= 1
                     self._counts["failed"] += 1
+                    self.ended = self.ended or refused
+                self._stop.set()
+                return
+            try:
+                upstream = self._dial(self.address, self.to)
+            except OSError as exc:
+                with self._lock:
+                    self._counts["connections"] -= 1
+                    self._counts["failed"] += 1
+                    # No route or no network here: the Mac's own cause, never the target's answer.
+                    if exc.errno in LOCAL_DIAL_ERRNOS:
+                        self._counts["local"] += 1
                 return
             with self._lock:
                 if self._stop.is_set():
@@ -614,7 +664,7 @@ def main(argv: list[str] | None = None) -> int:
     except RelayError as exc:
         _say({"event": "refused", "reason": str(exc)})
         return EXIT_REFUSED
-    box = Relay(address, to, listen_port=args.listen_port, deadline=args.deadline)
+    box = Relay(address, to, listen_port=args.listen_port, deadline=args.deadline, recheck=lambda: not_this_machine(address))
     try:
         box.open()
     except RelayError as exc:

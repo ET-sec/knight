@@ -97,6 +97,13 @@ def home_env(home: Path) -> dict[str, str]:
     return {"KNIGHT_HOME": str(Path(home).absolute())}
 
 
+def net_shared_dir() -> Path:
+    """The folder knight-net's shared files live in, $HOME/.knight/knight-net, whatever KNIGHT_HOME names: the
+    generation vm/knight-net.sh create writes, its spent, touched and engagement marks, and the route lock. One VM
+    serves every Knight home on the Mac, so what is true of it is kept where every home reads it."""
+    return Path(os.path.expanduser("~")) / ".knight" / "knight-net"
+
+
 def home(strict: bool = True) -> Path:
     """The Knight home: the folder KNIGHT_HOME names, or `.knight` in the user's home folder when it names none, held to the state folder the root-owned anchor pins when one is installed.
 

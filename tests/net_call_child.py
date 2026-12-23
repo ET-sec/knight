@@ -14,6 +14,7 @@ Before the call, this module does in the child what tests/conftest.py and test_r
   drops nothing, as `home` has it. The container backend is tests/fakebackend.py's: the lanes daemon, and knight-net's
   as daemon DAEMON_ID (`net-1` when none is given, a new id for a recreated daemon) at its socket under LIMA_HOME.
   So the child reaches no resolver, model, daemon or guard.
+- knight-net's shared folder is under the test's Knight home, never the operator's ~/.knight/knight-net.
 - knight-net's rows pass and the platform reads as macOS, every parse runs in this process
   (tests/inprocess_sandbox.py), and `opa.path` names OPA, the parent's checked copy.
 
@@ -37,7 +38,7 @@ import pytest
 import fakebackend
 import inprocess_sandbox
 import knight
-from knight import anchor, audit, cli, confine, daemons, doh, guard, keystore, opa, providers, queuestore, run, sandbox
+from knight import anchor, audit, cli, confine, daemons, doh, guard, keystore, opa, paths, providers, queuestore, run, sandbox
 
 ROOT = Path(__file__).resolve().parent.parent
 ZAP_JUICE_SHOP = ROOT / "tests" / "fixtures" / "zap" / "juice-shop-baseline.json"
@@ -71,6 +72,9 @@ def main(argv: list[str]) -> int:
     guard.drop_all = lambda engagement, **_: []
     daemons.knight_re = lambda: None
     run.on_macos = lambda: True
+    # knight-net's shared folder is under $HOME whatever KNIGHT_HOME says, and this child's
+    # environment names no HOME, so it is stood in under the test's Knight home, as tests/conftest.py does in a test.
+    paths.net_shared_dir = lambda: Path(os.environ["KNIGHT_HOME"]) / "knight-net-shared"
     confine.net_problems = lambda: []
     opa.path = lambda: Path(opa_copy)
     sandbox.backend = inprocess_sandbox.backend

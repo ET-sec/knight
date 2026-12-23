@@ -1628,6 +1628,33 @@ def _still_a_relay(pid: int) -> bool | None:
         return None
 
 
+def _beside(read: Callable[[Collection[object]], list[dict[str, Any]]], done: Collection[object]) -> Callable[[], list[dict[str, Any]]]:
+    """Start close_port_relays (`read`) in a thread of its own and give the function that waits for its rows, so a halt
+    sweeps while the port is read. A thread that cannot start reads it here;
+    a read that raises is one pid-less row; neither raises."""
+    got: list[list[dict[str, Any]]] = []
+
+    def work() -> None:
+        try:
+            got.append(read(done))
+        except BaseException as exc:  # noqa: BLE001 - inside a kill switch: said, never raised
+            got.append([{"start_entry": None, "pid": None, "closed": False, "proven_by": "the relay port's holders",
+                         "reason": f"the relay port's holders could not be read ({type(exc).__name__}: {exc})"}])
+
+    thread = threading.Thread(target=work, name="halt-relay-port", daemon=True)
+    try:
+        thread.start()
+    except RuntimeError:
+        work()
+        return lambda: got[0]
+
+    def rows() -> list[dict[str, Any]]:
+        thread.join()
+        return got[0] if got else []
+
+    return rows
+
+
 def close_port_relays(done: Collection[object]) -> list[dict[str, Any]]:
     """Signal each relay the port's holders prove that `done` (the pids close_relays already read) does not name:
     a relay opens before its call's guard starts and only the call's commit names it, so a halt in
@@ -1765,13 +1792,18 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     # Read only now: a call that writes its start after this finds the halt file before its tool starts.
     entries, broken = _sweep_entries(engagement)
     # An off-lab knight-net call's route is cut first, before any daemon is reached: its relay, proved by pid and start
-    # time (close_relays). A turn it leaves in the guest points at a closed port, so it fails closed.
+    # time (close_relays). A turn it leaves in the guest points at a closed port, so it fails closed. The port's holders
+    # are read beside the sweep, never before it: lsof may take its whole
+    # limit, and no kill waits on it.
     relays = close_relays(entries)
-    relays += close_port_relays(_handled(relays))
+    port_read = _beside(close_port_relays, _handled(relays))
     # Guards drop every packet first, then the containers die, on each daemon. A call the gate allowed just before
     # the halt file landed may start its container a moment later, so each daemon's thread sweeps it a second time,
     # SECOND_SWEEP_SECONDS after its first pass, whatever the other daemons are doing.
-    rows = sweep(engagement, entries=entries, twice=True)
+    try:
+        rows = sweep(engagement, entries=entries, twice=True)
+    finally:
+        relays += port_read()
     # Such a call may also have written its start on a daemon no earlier read named: the chain as it stands now
     # names it, and that daemon is swept too.
     entries, broken_again = _sweep_entries(engagement)

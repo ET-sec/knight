@@ -837,11 +837,10 @@ ROWS: tuple[Row, ...] = (
         id='knight-net-stamps',
         cls='D',
         where=('H/knight-net/daemon-<daemon id>.json, one per knight-net daemon a call has used, and '
-               'H/knight-net/generation-<generation>.spent, one per knight-net generation an exploit class call spent off the lab, and '
-               'H/knight-net/lab-subnets-<generation>.json, the lab subnets knight lab up --net pinned, and '
-               'H/knight-net/generation-<generation>.touched, one line per off-lab route opened on that generation'),
+               'H/knight-net/lab-subnets-<generation>.json, the lab subnets knight lab up --net pinned; an older Knight '
+               'also wrote H/knight-net/generation-<generation>.spent and .touched here, which are still read and no longer written'),
         holds=("the engagement knight-net's daemon serves, and whether it is spent and the first reason it was spent for; "
-               "for a generation, the reason alone; for a lab pin, the subnets as a sorted JSON list; for a touched mark, one line per route naming its call"),
+               "for a lab pin, the subnets as a sorted JSON list"),
         cap='run.NET_STAMP_MAX',
         lifetime=('kept: a recreate of knight-net gives a new daemon id, a new generation and a new stamp, and nothing '
                   'removes the old one'),
@@ -849,9 +848,30 @@ ROWS: tuple[Row, ...] = (
         sites=(
             ('src/knight/run.py', 'bind_net_stamp'),
             ('src/knight/run.py', 'mark_net_spent'),
-            ('src/knight/run.py', 'mark_generation_spent'),
             ('src/knight/run.py', 'pin_net_lab_subnets'),
+        ),
+    ),
+    Row(
+        id='knight-net-shared',
+        cls='D',
+        where=('~/.knight/knight-net/ whatever KNIGHT_HOME names (paths.net_shared_dir), beside the generation vm/knight-net.sh create writes: '
+               'generation-<generation>.spent, written once, when an exploit class call is about to open a route off the lab, when a call '
+               'may still run, and when confinement rows failed; generation-<generation>.touched, one line appended per off-lab route about '
+               'to open on that generation; generation-<generation>.engagement, the engagement the generation first served; and route.lock, '
+               'the one route lock; the folder itself is held owner-only (daemons.net_shared_private)'),
+        holds=("for a spent mark, the first reason; for a touched mark, one line per route naming its call; for the engagement mark, "
+               "one engagement id; the route lock holds nothing"),
+        cap=('run.NET_STAMP_MAX for what is read; the touched mark has no bound on what is appended, one line per off-lab route, '
+             'and a mark too long to read whole is never a call\'s own'),
+        lifetime=('kept: a recreate of knight-net gives a new generation, and nothing removes the old generation\'s marks; the '
+                  'route lock is kept and held only while a route is open'),
+        gap='method 1',
+        sites=(
+            ('src/knight/run.py', 'mark_generation_spent'),
             ('src/knight/run.py', 'mark_generation_touched'),
+            ('src/knight/run.py', 'bind_net_generation'),
+            ('src/knight/daemons.py', 'route_lock'),
+            ('src/knight/daemons.py', 'net_shared_private'),
         ),
     ),
     Row(

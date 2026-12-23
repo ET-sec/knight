@@ -321,7 +321,16 @@ def test_decision_0020_records_knight_nets_route_off_the_lab_through_the_net_rel
                    "marks the call `unstopped`", "refuses the call before its claim", "never signals a pid",
                    "An exploit class call off the lab marks the daemon spent",
                    "also signals every relay the port's holders prove", "the Mac-side generation `vm/knight-net.sh create` writes",
-                   "whatever id the guest's daemon reports", "a knight-net with no generation runs no call off the lab", "a knight-net created before its generation was written (M3b pull request 13's fix for an earlier decision) must be deleted and created again before its next call off the lab"):
+                   "whatever id the guest's daemon reports", "a knight-net with no generation runs no call off the lab",
+                   # The marks beside the generation, the binding, the route lock, the
+                   # relay's command first, the address asked again, a road that failed, and the halt's port read.
+                   "The generation's spent, touched and engagement marks are kept beside it in `~/.knight/knight-net/`, whatever `KNIGHT_HOME` names",
+                   "a mark an older Knight wrote under one home still refuses there",
+                   "The first engagement a generation serves is bound to it, asked before the daemon's stamp",
+                   "`knight lab up --net` refuses to pin a generation an off-lab route already touched or spent",
+                   "A route takes knight-net's one route lock", "so a relay that could never start spends nothing",
+                   "The relay asks again, before its dials", "A finished call whose relay carried no connection at all fails",
+                   "the port is read beside the halt's first sweep, never before it", "a relay it ends may be another engagement's", "a knight-net created before its generation was written (M3b pull request 13's fix for an earlier decision) must be deleted and created again before its next call off the lab"):
         assert phrase in checks, f"runtime.md's knight-net checks do not say {phrase!r}"
     r3 = next(line for line in (ROOT / "docs" / "runtime.md").read_text().splitlines() if line.startswith("| R3 |"))
     assert "before it, no route off the lab" not in r3 and "plans" not in r3
@@ -333,8 +342,9 @@ def test_decision_0020_records_knight_nets_route_off_the_lab_through_the_net_rel
 
     recreate = point.split("The recreate rule for `knight-net`", 1)[1].split("The daemon in `knight-net`", 1)[0]
     assert "which no call can reach before M3b pull request 13" not in recreate
-    for phrase in ("which a call reaches only through the net relay of M3b pull request 13", "marks the daemon spent after an exploit class call",
-                   "`run.SPENT_OFF_LAB`"):
+    # Marked before the route opens, never at the relay's end.
+    for phrase in ("which a call reaches only through the net relay of M3b pull request 13",
+                   "marks the daemon and its generation spent before an exploit class call's route opens", "`run.SPENT_OFF_LAB`"):
         assert phrase in recreate, phrase
     assert "{engagement}" in run.SPENT_OFF_LAB
 
@@ -1069,9 +1079,10 @@ def test_decision_0023_notes_how_a_knight_net_call_leaves_the_lab_and_how_it_was
     # The note of 2026-11-07 it builds on is still there, word for word where it starts.
     assert "- Note, 2026-11-07: M3b pull request 1a adds knight-net" in adr
     assert "knight-net has no route off the lab before M3b pull request 13." in adr
-    # Commit 5 builds it, and a note of 2026-12-21, the last, says how, a note and never a rewrite of the one above
-    # it.
-    built = notes[-1]
+    # Commit 5 builds it, and a note of 2026-12-21 says how, a note and never a rewrite of the one above it;
+    # the note of 2026-12-22, the last, follows it.
+    assert notes[-1].startswith("- Note, 2026-12-22:")
+    built = notes[-2]
     assert built.startswith("- Note, 2026-12-21: M3b pull request 13 commit 5 builds the note of 2026-12-20 in the run loop, and this note holds where they differ.")
     for phrase in ("`run.NET_OFF_LAB` and the refusal that stopped the run are gone", "one IPv4 address and port",
                    "Still refused for the one call, as `policy`", "`run.NET_OFF_LAB_STAND_IN`", "an IPv6 target", "an OAST scan",
@@ -3675,3 +3686,25 @@ def test_web_md_describes_the_smuggling_and_cache_profiles_and_the_staging_rule(
     assert [row["target"] for row in rows if row["environment"] == "staging"] == ["staging.shop.example.com"]
     assert all(set(row) == {"target", "environment"} and row["environment"] in ("staging", "production") for row in rows)
     assert all(t.endswith(".example.com") or t.endswith(".test") or t.startswith("198.51.100.") for t in example["targets"])
+
+
+def test_the_knight_net_docs_say_the_order_the_marks_and_what_the_operator_meets():
+    # Decision 0023 said the turn went first and the mark followed the route, and LIMITATIONS.md named neither the
+    # touched rule, the spend before the route, the unturn's confirmation, the road that failed, the shared marks nor
+    # the halt's reach.
+    note = next(line for line in (ROOT / "docs" / "decisions" / "0023-network-modes.md").read_text().splitlines()
+                if line.startswith("- Note, 2026-12-22:"))
+    for phrase in ("The order is the relay first and the turn after it", "The marks come before the route, not after it",
+                   "beside the generation in `~/.knight/knight-net/`", "Two waiting rules hold", "One route lock"):
+        assert phrase in note, phrase
+    limits = (ROOT / "LIMITATIONS.md").read_text()
+    for row in ("| After any off-lab route, a call with a password or a tool key needs a new knight-net |",
+                "| knight-net's marks are kept beside its generation, for every Knight home |",
+                "| An off-lab call waits only for the calls its own engagement's chain names |",
+                "| Off-lab routes on knight-net open one at a time, across every Knight home |",
+                "| A road that failed is caught by the relay's counts, not by the target's answer |",
+                "| The turn's removal is confirmed by the wrapper's exit code alone |",
+                "| A halt ends every net relay the port proves, whatever engagement's |"):
+        assert row in limits, row
+    assert "Two such calls off the lab therefore need two VMs" in limits  # Looked for as written
+    assert ". off the lab a knight-net call" not in limits

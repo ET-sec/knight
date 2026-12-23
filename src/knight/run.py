@@ -2322,7 +2322,15 @@ def pin_net_lab_subnets(box: container.Backend) -> None:
     generation = net_generation()
     if generation is None:
         return
+    # A generation an off-lab route touched or spent is never pinned,
+    # since its guest may have answered a hostile party; a pin made before then still holds.
     path = net_lab_pin_path(generation)
+    if not path.exists():
+        for mark in (net_generation_touched_path(generation), net_generation_spent_path(generation),
+                     _legacy_mark_path(generation, "touched"), _legacy_mark_path(generation, "spent")):
+            if _read_mark(mark) is not None:
+                raise NetStampError(f"knight-net's generation {generation} was reached off the lab or marked spent ({mark}), so its "
+                                    f"lab subnets are not pinned now; {NET_RECREATE}")
     paths.private_dir(path.parent)
     now = sorted(str(net) for net in box.lab_subnets())
     # Written once per generation and never rewritten to follow the guest. The
@@ -2519,7 +2527,7 @@ def routes_off_lab(ident: dict[str, Any], network: str) -> bool:
 def through_route(routed: bool, engagement: str, address: str, port: object, extra: dict[str, Any], run_tool: Callable[[], container.Outcome], *,
                   daemon_id: str = "", spend: bool = False, deadline: datetime | None = None,
                   stopped: Callable[[bool], str | None] | None = None, call_id: str = "", keep_output: int = 0,
-                  credential: bool = False, filed: Callable[[], bool] | None = None) -> container.Outcome:
+                  credential: bool = False, filed: Callable[[], bool] | None = None, wait: Callable[[], float] | None = None) -> container.Outcome:
     """box.run for an off-lab call on knight-net, `routed`, inside its route; for any other call, box.run alone.
 
     After every refusal before it and just before box.run, so before the claim:
@@ -2530,11 +2538,13 @@ def through_route(routed: bool, engagement: str, address: str, port: object, ext
     records anything; the relay's counts join `extra["net_relay"]`. A
     turn or relay whose end is not confirmed, here or when the route failed to open, marks the call unstopped, which
     spends the daemon through the chain (net_chain_refusal). A route that cannot open raises daemons.RouteError, whose
-    class the caller refuses the call with. An exploit class call (`spend`) whose route opened marks knight-net's daemon
-    `daemon_id` spent once it ends (decision 0020 point 6's recreate rule: an address off the lab was reachable); a mark
-    that cannot be written marks the call unstopped, so the chain refuses the daemon's next call all the same. A relay
-    that ended before the call did fails the call, container.RunError, as Knight's own fault:
-    the tool met a closed port where the target stood, so what it saw is not the target's.
+    class the caller refuses the call with. An exploit class call (`spend`) marks knight-net's daemon `daemon_id` and its
+    generation spent before its route opens (decision 0020 point 6's recreate rule); a mark that
+    cannot be written opens nothing. A relay that ended before the call did fails the call,
+    container.RunError, as Knight's own fault: the tool met a closed port where the target stood, so what it saw is not
+    the target's. So does a relay that carried no connection beside a tool that finished as if it had,
+    and one whose every dial failed for a cause on this Mac (M1 (b)): a turn gone from the guest, another
+    call's unturn, or the Mac's network down, never a silent target.
 
     Before any relay starts: the call's own stop question (`stopped`, box.run's,
     so a halt, a run stop, a lane stop or a hold) is asked, and a stop is the call's outcome with no route opened; the
@@ -2575,41 +2585,21 @@ def through_route(routed: bool, engagement: str, address: str, port: object, ext
     marked = net_stamp_refusal(daemon_id, engagement, credential=credential)
     if marked:
         raise daemons.RouteError(marked, failure.POLICY)
+    # A relay that could never start (no profile, no interpreter) is
+    # refused before any mark is written, so it spends nothing.
+    daemons.route_argv(address, port if type(port) is int else 0, deadline)
     # An exploit class call reaches off the lab only on a knight-net no other
     # call uses, and no off-lab route opens beside a call that carries a password or a tool key.
     route_waits(engagement, spend, locked=False)
-    own = f"; {OWN_MARK.format(call_id=call_id)}" if call_id else ""
-    spent: dict[str, Any] = {}
-    # A call that carries a password or a tool key counts its touched mark as used, so a
-    # hold refuses and records it with the true reason, never hands back a call whose retry the mark would refuse.
-    touched: dict[str, Any] = {"touched": True} if credential else {}
-    if spend:
-        # Marked before the route opens, so no relay ever stands on
-        # an unspent knight-net for an exploit class call; a mark that fails opens nothing.
-        unmarked = mark_knight_net_spent(daemon_id, engagement, SPENT_OFF_LAB.format(engagement=engagement) + own)
-        spent = {"spent": unmarked is None, **({"unmarked": unmarked} if unmarked else {})}
-        # Said in the record even when the route then fails to open: knight-net is spent from here.
-        extra["net_relay"] = dict(spent)
-        if unmarked:
-            raise daemons.RouteError(f"knight-net could not be marked spent before this exploit class call off the lab ({unmarked}), so it does not run",
-                                     failure.INFRA_FATAL)
-    untouched = mark_generation_touched(TOUCHED_OFF_LAB.format(engagement=engagement) + own)
-    if untouched:
-        raise daemons.RouteError(untouched, failure.INFRA_FATAL)
-    if touched:
-        extra["net_relay"] = {**(extra.get("net_relay") or {}), **touched}
-    # Asked again now both marks stand, under the chain's write lock. A commit that asked the
-    # marks before they were written and wrote its start after is found here; one that has not yet committed meets the
-    # marks at its commit. The marks stay: the safe side.
-    route_waits(engagement, spend, locked=True)
     try:
-        # The route arms the relay's timer at its ready line, with the call's hard deadline.
-        route = daemons.open_route(address, port if type(port) is int else 0, halted=stop_now, deadline=deadline)
+        route, spent, touched = _open_marked(engagement, address, port, extra, stop_now, daemon_id=daemon_id, spend=spend, credential=credential,
+                                             call_id=call_id, deadline=deadline, wait=wait)
     except daemons.RouteStopped as exc:
-        # A hold, a run stop or a lane stop that landed while the route opened keeps its own
-        # words, and _execute files it as the stop it is: a hold hands the call back unless route_used, a lane stop
-        # is the decoy's.
-        return container.Outcome(stopped=exc.words)
+        # A hold, a run stop or a lane stop that landed while the route opened, or while the
+        # call waited for the route lock (2053, DM1), keeps its own words, and _execute files it as the stop it is: a
+        # hold hands the call back unless route_used, a lane stop is the decoy's. A relay it could not see exit is
+        # unstopped.
+        return container.Outcome(stopped=exc.words, unstopped=exc.left)
     except daemons.RouteError as exc:
         if exc.left:
             extra["unstopped"] = True
@@ -2622,7 +2612,7 @@ def through_route(routed: bool, engagement: str, address: str, port: object, ext
         outcome = run_tool()
     finally:
         route.disarm()
-        counts, unconfirmed = daemons.close_route(route, deadline=deadline)
+        counts, unconfirmed = _close_locked(route, deadline)
         extra["net_relay"] = {**route.record(), **counts, "closed": not unconfirmed, **({"unconfirmed": unconfirmed} if unconfirmed else {}),
                               **({"ended": route.ended} if route.ended else {}), **({"expired": True} if route.expired else {}), **spent, **touched}
         dropped = [f"{n} {what}" for n, what in ((counts.get("refused", 0), "connections over the relay's cap were refused"),
@@ -2655,7 +2645,119 @@ def through_route(routed: bool, engagement: str, address: str, port: object, ext
         # Here no container was killed at the window's end; the tool had finished.
         late.window_words = ROUTE_EXPIRED_WINDOW  # type: ignore[attr-defined]
         raise late
+    _fail_not_carried(engagement, route, counts, outcome, extra, keep_output, address, port)
     return outcome
+
+
+def _lock_until(deadline: datetime | None, wait: Callable[[], float] | None) -> datetime | None:
+    """How long a call may wait for knight-net's route lock: until its hard deadline or until what it may still wait
+    before its commit (`wait`, the budget's left), whichever is sooner."""
+    bounds = [b for b in (deadline, datetime.now(UTC) + timedelta(seconds=max(0.0, wait())) if wait is not None else None) if b is not None]
+    return min(bounds) if bounds else None
+
+
+def _open_marked(engagement: str, address: str, port: object, extra: dict[str, Any], stop_now: Callable[[], str | None], *, daemon_id: str,
+                 spend: bool, credential: bool, call_id: str, deadline: datetime | None,
+                 wait: Callable[[], float] | None) -> tuple[daemons.NetRoute, dict[str, Any], dict[str, Any]]:
+    """Take knight-net's route lock, write the call's marks, ask the waits again under the chain's lock, and open the
+    route: the route, holding the lock (close it with _close_locked), and the spend and touched words for the record.
+
+    The lock comes first: its wait asks the call's stop question on every poll
+    and once with the lock held, and a wait that runs out refuses before any mark or relay. Anything that fails after
+    gives the lock up. A passing refusal once the spend is marked says knight-net is spent now (SPENT_NOW, DL6)."""
+    lock = daemons.route_lock(_lock_until(deadline, wait), halted=stop_now)
+    spent: dict[str, Any] = {}
+    try:
+        own = f"; {OWN_MARK.format(call_id=call_id)}" if call_id else ""
+        # A call that carries a password or a tool key counts its touched mark as used, so a
+        # hold refuses and records it with the true reason, never hands back a call whose retry the mark would refuse.
+        touched: dict[str, Any] = {"touched": True} if credential else {}
+        if spend:
+            # Marked before the route opens, so no relay ever stands
+            # on an unspent knight-net for an exploit class call; a mark that fails opens nothing.
+            unmarked = mark_knight_net_spent(daemon_id, engagement, SPENT_OFF_LAB.format(engagement=engagement) + own)
+            spent = {"spent": unmarked is None, **({"unmarked": unmarked} if unmarked else {})}
+            # Said in the record even when the route then fails to open: knight-net is spent from here.
+            extra["net_relay"] = dict(spent)
+            if unmarked:
+                raise daemons.RouteError(f"knight-net could not be marked spent before this exploit class call off the lab ({unmarked}), so it does not run",
+                                         failure.INFRA_FATAL)
+        untouched = mark_generation_touched(TOUCHED_OFF_LAB.format(engagement=engagement) + own)
+        if untouched:
+            raise daemons.RouteError(untouched, failure.INFRA_FATAL)
+        if touched:
+            extra["net_relay"] = {**(extra.get("net_relay") or {}), **touched}
+        # Asked again now both marks stand, under the chain's write lock. A commit that asked
+        # the marks before they were written and wrote its start after is found here; one that has not yet committed
+        # meets the marks at its commit. The marks stay: the safe side.
+        route_waits(engagement, spend, locked=True)
+        why = stop_now()  # asked once more after the lock, the marks and the waits (a security review's DL-B, 2061)
+        if why:
+            raise daemons.RouteStopped(why)
+        # The route arms the relay's timer at its ready line, with the call's hard deadline.
+        route = daemons.open_route(address, port if type(port) is int else 0, halted=stop_now, deadline=deadline)
+    except daemons.RouteError as exc:
+        daemons.release_route_lock(lock)
+        if spent.get("spent") and exc.failure_class == failure.INFRA_TRANSIENT and not isinstance(exc, daemons.RouteStopped):
+            raise daemons.RouteError(f"{exc}; {SPENT_NOW}", exc.failure_class, left=exc.left) from None
+        raise
+    except BaseException:
+        daemons.release_route_lock(lock)
+        raise
+    route.lock = lock
+    return route, spent, touched
+
+
+def _close_locked(route: daemons.NetRoute, deadline: datetime | None) -> tuple[dict[str, int], list[str]]:
+    """Close the route (daemons.close_route), then give up the route lock _open_marked took, whatever the close did."""
+    try:
+        return daemons.close_route(route, deadline=deadline)
+    finally:
+        daemons.release_route_lock(route.lock)
+        route.lock = None
+
+
+# What a finished call's relay counts say when no connection of the call reached the target, said as known and no
+# more. Each fails the call as Knight's own.
+ROUTE_CARRIED_NOTHING = "no connection of this call reached its relay"
+ROUTE_ALL_REFUSED = "every connection of this call that reached its relay was refused at the relay's cap"
+ROUTE_COUNTS_UNREAD = "its relay's counts were never read, so whether any connection of this call reached it is not known"
+ROUTE_DIALS_LOCAL = "every dial this call's relay made to {address}:{port} failed on this Mac ({local}: no route, no network or no source address)"
+
+
+def _fail_not_carried(engagement: str, route: daemons.NetRoute, counts: dict[str, int], outcome: Any, extra: dict[str, Any], keep_output: int,
+                      address: str, port: object) -> None:
+    """Raise container.RunError when the relay's counts say no connection of the call reached the target
+    (_route_not_carried), the tool's output kept unparsed as an early end's is (keep_unparsed). A tool that itself
+    exited with a failure keeps its own reason, the counts' words beside it in the record's `net_relay` (`uncarried`);
+    a call whose every dial failed on the Mac fails whatever its exit. A stop, and a relay that ended or expired, which
+    the run loop has already judged, are left as they are."""
+    if getattr(outcome, "stopped", None) or route.ended or route.expired:
+        return
+    why = _route_not_carried(counts, address, port)
+    if why is None:
+        return
+    code = getattr(getattr(outcome, "proc", None), "returncode", 0)
+    if code and not why.startswith("every dial"):
+        extra.setdefault("net_relay", {})["uncarried"] = why
+        return
+    keep_unparsed(engagement, outcome, extra, keep_output)
+    raise container.RunError(why)
+
+
+def _route_not_carried(counts: dict[str, int], address: str, port: object) -> str | None:
+    """Why the relay's counts say no connection of the call reached the target, or None:
+    counts never read; nothing reached the relay at all; every connection that reached it refused at its
+    cap; or every dial failed for a cause on this Mac (the relay's `local` count). A target that refused or was silent
+    is its own answer."""
+    if type(counts.get("connections")) is not int:
+        return ROUTE_COUNTS_UNREAD
+    carried, refused, failed, local = counts["connections"], counts.get("refused", 0), counts.get("failed", 0), counts.get("local", 0)
+    if carried or (failed and failed != local):
+        return None
+    if failed:
+        return ROUTE_DIALS_LOCAL.format(address=address, port=port, local=local)
+    return ROUTE_ALL_REFUSED if refused else ROUTE_CARRIED_NOTHING
 
 
 def unparsed_cap(output_cap: int, *, token: object, password: object, piped: bool, framed: bool) -> int:
@@ -2714,8 +2816,10 @@ def net_route_blockers(entries: list[dict[str, Any]], spend: bool, generation: s
 
     A start no outcome answers blocks too, but only on the knight-net it ran on:
     a start that names another generation ran on a knight-net since deleted, and blocks
-    nothing; one that names this `generation`, or names none (written before starts named it), blocks. The daemon id
-    alone never decides it, since the guest reports it."""
+    nothing; one that names this `generation`, or names no generation at all (written before starts named it), blocks;
+    a start that says its knight-net had no generation file (NO_GENERATION_WORD) names that word, and blocks nothing,
+    since no off-lab route opens on a knight-net with none. The daemon id alone never decides it, since the guest reports it. Only this
+    engagement's committed starts are read (`entries`): a row of LIMITATIONS.md."""
     running = {e["seq"]: e["data"] for e in audit.open_starts(entries) if isinstance(e.get("data"), dict) and _ran_on_knight_net(e["data"].get("daemon"))}
     running |= _unanswered_net_starts(entries)
     running = {seq: data for seq, data in running.items() if "generation" not in data or data["generation"] == generation}
@@ -2764,7 +2868,7 @@ def route_waits(engagement: str, spend: bool, *, locked: bool) -> None:
         raise daemons.RouteError(NET_EXPLOIT_WAITS.format(starts=", ".join(str(s) for s in others)), failure.INFRA_TRANSIENT)
 
 
-TOUCHED_OFF_LAB = "an off-lab route was opened through the net relay for a call of engagement {engagement}"
+TOUCHED_OFF_LAB = "an off-lab route was about to open through the net relay for a call of engagement {engagement}"
 
 
 def route_used(extra: dict[str, Any]) -> bool:
@@ -2779,7 +2883,7 @@ def route_used(extra: dict[str, Any]) -> bool:
         # A relay that opened and whose counts are not known whole (it ended early,
         # expired, or gave no closed line) counts as used, never as a route that carried nothing.
         return True
-    return any(type(relay.get(k)) is int and relay[k] > 0 for k in ("connections", "refused", "failed", "to_target", "from_target"))
+    return any(type(relay.get(k)) is int and relay[k] > 0 for k in ("connections", "refused", "failed", "local", "to_target", "from_target"))
 
 
 def _asked_or_not(filed: Callable[[], object]) -> bool:
@@ -2856,7 +2960,11 @@ NET_STAMP_OPEN = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.
 NET_RECREATE = "recreate it with vm/knight-net.sh delete, create, build and start"
 SPENT_UNSTOPPED = "a call of engagement {engagement} may still run on it"
 SPENT_ROWS = "its confinement rows failed inside a call of engagement {engagement}"
-SPENT_OFF_LAB = "an off-lab route was opened through the net relay for an exploit class call of engagement {engagement}"
+SPENT_OFF_LAB = "an off-lab route was about to open through the net relay for an exploit class call of engagement {engagement}"
+# Said after a passing refusal of an exploit class call's route, whose spend already stands: a call that would wait and
+# try again meets its spend first.
+SPENT_NOW = ("knight-net is spent now all the same, since this exploit class call marked it before its route opened: "
+             "recreate it with vm/knight-net.sh delete, create, build and start before its next call")
 GENERATION = re.compile(r"[0-9a-f]{32}")
 
 
@@ -2865,7 +2973,7 @@ def net_generation_path() -> Path:
     beside the wrapper's run stamp, keyed on the resolved instance path as the stamp is. The guest cannot reach it."""
     lima = os.path.realpath(str(confine.lima_home()))
     key = hashlib.sha256(f"{lima}/{confine.NET}".encode()).hexdigest()[:16]
-    return Path(os.path.expanduser("~")) / ".knight" / "knight-net" / f"generation.{key}"
+    return paths.net_shared_dir() / f"generation.{key}"
 
 
 def net_generation() -> str | None:
@@ -2888,7 +2996,19 @@ def net_generation() -> str | None:
 
 
 def net_generation_spent_path(generation: str) -> Path:
-    return paths.home() / NET_STAMPS / f"generation-{generation}.spent"
+    """Beside the generation, in the folder every Knight home reads."""
+    return paths.net_shared_dir() / f"generation-{generation}.spent"
+
+
+def net_generation_engagement_path(generation: str) -> Path:
+    """The engagement the generation first served, beside it."""
+    return paths.net_shared_dir() / f"generation-{generation}.engagement"
+
+
+def _legacy_mark_path(generation: str, kind: str) -> Path:
+    """Where an older Knight wrote a generation's mark, in one Knight home: still read, so a mark it
+    left still refuses there."""
+    return paths.home() / NET_STAMPS / f"generation-{generation}.{kind}"
 
 
 def mark_generation_spent(generation: str, why: str) -> str | None:
@@ -2896,7 +3016,7 @@ def mark_generation_spent(generation: str, why: str) -> str | None:
     recreated, whatever id its daemon reports; None, or why the mark could not be written."""
     try:
         path = net_generation_spent_path(generation)
-        paths.private_dir(path.parent)
+        daemons.net_shared_private()
         paths.write_private(path, why.encode("utf-8"))
     except FileExistsError:
         return None
@@ -2905,18 +3025,30 @@ def mark_generation_spent(generation: str, why: str) -> str | None:
     return None
 
 
-def net_generation_refusal(*, own: str = "", credential: bool = False) -> str | None:
+def net_generation_refusal(*, own: str = "", credential: bool = False, engagement: str | None = None) -> str | None:
     """Why no call may run on this knight-net by its generation's spent mark, or None; for a
-    `credential` call, by its touched mark too. A mark naming `own` (OWN_MARK) is the call's own."""
+    `credential` call, by its touched mark too. A mark naming `own` (OWN_MARK) is the call's own.
+
+    The marks are read beside the generation, where every Knight home finds them, and in this
+    home, where a Knight before 2045 wrote them, so a mark it left still refuses here. Given an `engagement`, a
+    generation bound to another engagement (net_generation_engagement_path) refuses it too, whatever id the guest's
+    daemon reports (2045, M2)."""
     try:
         generation = net_generation()
     except NetStampError as exc:
         return str(exc)
     if generation is None:
         return None
-    marks = [(net_generation_spent_path(generation), "is marked for recreate")]
+    if engagement is not None:
+        bound = _read_mark(net_generation_engagement_path(generation))
+        if bound is not None and bound != engagement:
+            if bound.startswith(MARK_UNREAD):
+                return bound
+            return f"knight-net's generation {generation} served engagement {bound}; {NET_RECREATE} before engagement {engagement}"
+    marks = [(net_generation_spent_path(generation), "is marked for recreate"),
+             (_legacy_mark_path(generation, "spent"), "is marked for recreate")]
     if credential:
-        marks.append((net_generation_touched_path(generation), TOUCHED_REFUSAL))
+        marks += [(net_generation_touched_path(generation), TOUCHED_REFUSAL), (_legacy_mark_path(generation, "touched"), TOUCHED_REFUSAL)]
     for path, said in marks:
         why = _read_mark(path)
         if why is None or _own_mark(why, own, every_line=path.name.endswith(".touched")):
@@ -2969,7 +3101,8 @@ def _read_mark(path: Path) -> str | None:
 
 
 def net_generation_touched_path(generation: str) -> Path:
-    return paths.home() / NET_STAMPS / f"generation-{generation}.touched"
+    """Beside the generation, in the folder every Knight home reads."""
+    return paths.net_shared_dir() / f"generation-{generation}.touched"
 
 
 def mark_generation_touched(why: str) -> str | None:
@@ -2983,7 +3116,7 @@ def mark_generation_touched(why: str) -> str | None:
         return None
     try:
         path = net_generation_touched_path(generation)
-        paths.private_dir(path.parent)
+        daemons.net_shared_private()
         # One line per route, appended, so a call's own line never hides another route's.
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
@@ -3056,7 +3189,7 @@ def net_stamp_refusal(daemon_id: str, engagement: str, *, own: str = "", credent
     class call marks before its route opens and is asked again at its commit. A `credential`
     call, one that carries a password or a tool key, also refuses on a generation any off-lab route touched.
     """
-    spent = net_generation_refusal(own=own, credential=credential)
+    spent = net_generation_refusal(own=own, credential=credential, engagement=engagement)
     if spent:
         return spent
     try:
@@ -3083,7 +3216,13 @@ def bind_net_stamp(daemon_id: str, engagement: str) -> tuple[str, str] | None:
     The stamp is created new and never overwritten (paths.write_private), so of two engagements racing to a fresh
     daemon one binds it and the other is refused, policy, by the stamp it then reads. A stamp that cannot be written
     refuses as Knight's own state, infra_fatal.
+
+    First the generation is bound to `engagement` the same way, beside it (bind_net_generation),
+    so another engagement is refused on it whatever id the guest's daemon then reports.
     """
+    generation_bound = bind_net_generation(engagement)
+    if generation_bound:
+        return generation_bound
     try:
         path = net_stamp_path(daemon_id)
         paths.private_dir(path.parent)
@@ -3094,6 +3233,46 @@ def bind_net_stamp(daemon_id: str, engagement: str) -> tuple[str, str] | None:
     except (OSError, anchor.AnchorError) as exc:
         return (f"knight-net's stamp for daemon {daemon_id} cannot be written, so the daemon cannot be bound to engagement "
                 f"{engagement}: {exc}; {NET_RECREATE}"), failure.INFRA_FATAL
+    return None
+
+
+# A link refused because the filesystem makes none (a security review's DL-E): a recreate would
+# not help, so the advice is the folder's.
+NO_HARD_LINKS = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV})
+NET_NO_HARD_LINKS = ("knight-net's shared folder {folder} is on a filesystem that cannot make hard links ({exc}), which knight-net's marks "
+                     "need: put that folder on one that can (the Mac's own disk), then run the call again")
+
+
+def bind_net_generation(engagement: str) -> tuple[str, str] | None:
+    """Bind knight-net's generation to `engagement` when it names none yet, in a file beside it that is never
+    overwritten; None, or why the call is refused with its class. Nothing to bind off macOS or on
+    a knight-net with no generation.
+
+    Written whole to a file of this call's own and linked into place, as the lab pin is:
+    no reader ever meets it empty, and a crash leaves no empty mark behind."""
+    try:
+        generation = net_generation()
+    except NetStampError as exc:
+        return str(exc), failure.INFRA_FATAL
+    if generation is None:
+        return None
+    path = net_generation_engagement_path(generation)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}")
+    try:
+        daemons.net_shared_private()
+        paths.write_private(tmp, engagement.encode("utf-8"))
+        os.link(tmp, path)
+        paths.fsync_dir(path.parent)
+    except FileExistsError:
+        refused = net_generation_refusal(engagement=engagement)
+        return (refused, failure.INFRA_FATAL if refused.startswith(MARK_UNREAD) else failure.POLICY) if refused else None
+    except (OSError, anchor.AnchorError) as exc:
+        if getattr(exc, "errno", None) in NO_HARD_LINKS:
+            return NET_NO_HARD_LINKS.format(folder=path.parent, exc=exc), failure.INFRA_FATAL
+        return (f"knight-net's generation {generation} cannot be bound to engagement {engagement} ({exc}); {NET_RECREATE}",
+                failure.INFRA_FATAL)
+    finally:
+        tmp.unlink(missing_ok=True)
     return None
 
 
@@ -6059,8 +6238,8 @@ def _execute(
             # One daemon serves one engagement, and a spent one none: asked before the rows, so a daemon this
             # engagement may not use is never read. A stamp that cannot be read refuses.
             stamped = net_stamp_refusal(ident["id"], call["engagement"], credential=bool(account or token_row))
-            if stamped:
-                return refuse([stamped], failure.POLICY, run_wide=True)
+            if stamped:  # a touched generation refuses this credential call alone
+                return refuse([stamped], failure.POLICY, run_wide=TOUCHED_REFUSAL not in stamped)
             # The chain holds what the stamp's mark may not: an earlier call of this engagement on this daemon that ended
             # unstopped, or was refused for a failed row, each of which marks it spent. That mark may not have been
             # written, so it is tried again here. Written or not, this call is refused: the chain refuses it, and a mark
@@ -6347,7 +6526,7 @@ def _execute(
                     if verdict.claim_refused:
                         # A plan's bookkeeping refused this call, not the policy, so a run credential does not count it.
                         extra["claim_refused"] = True
-                    return verdict.reason
+                    return verdict.reason + (f"; {SPENT_NOW}" if verdict.failure_class == failure.INFRA_TRANSIENT and (extra.get("net_relay") or {}).get("spent") else "")  # DL6, 2053
                 # knight-net's chain check once more, on this verified chain under its lock: an entry written since the
                 # check before the claim, as knight reconcile's abandon of a start whose lease it held, still refuses.
                 if daemons.Daemon(ident["name"], ident["host"]).on_knight_net:
@@ -6568,7 +6747,7 @@ def _execute(
                 **({} if token is None and password is None else {"credential": token if token is not None else (owner_password, password) if owner_password is not None else password}),
                 **({} if launch is None else {"egress": launch}), **_lab_bundle(prof, network, extra, inputs.get("scheme") if account else _signed_scheme(call.get("lane"), mcp, ai)),
                 **({} if model_pipe is None else {"consume": model_pipe.consume, "pipe": model_pipe.feed}), **({} if relay_tag is None else {"relay": relay_for(relay_tag, address, egress_port, target)}),
-            ), daemon_id=ident["id"], spend=call_class(call, prof, catalog_raw) == "exploit", deadline=hard, stopped=stopped, call_id=call_id, credential=bool(account or token_row), filed=lambda: bool(audit.halted(call["engagement"]) or (lane_stopped and lane_stopped()) or (run_killed and run_killed())), keep_output=unparsed_cap(output_cap, token=token, password=password, piped=model_pipe is not None, framed=prof.output_manifest is not None or capture is not None)))
+            ), daemon_id=ident["id"], spend=call_class(call, prof, catalog_raw) == "exploit", deadline=hard, stopped=stopped, call_id=call_id, credential=bool(account or token_row), filed=lambda: bool(audit.halted(call["engagement"]) or (lane_stopped and lane_stopped()) or (run_killed and run_killed())), keep_output=unparsed_cap(output_cap, token=token, password=password, piped=model_pipe is not None, framed=prof.output_manifest is not None or capture is not None), wait=budget.left))
         except (guard.GuardError, daemons.DaemonError, commit.BudgetSpent) as exc:
             return refuse([str(exc)], getattr(exc, "failure_class", failure.INFRA_TRANSIENT))
         except (egress.ProxyError, relaycall.RelayError) as exc:

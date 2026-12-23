@@ -189,7 +189,7 @@ def knight_import_guard() -> tuple[Path, Path, int, bool]:
     """What the import guard read when this process imported this file: in an xdist worker, the worker's own."""
     return IMPORT_GUARD
 
-from knight import anchor, audit, confine, container, daemons, doh, guard, images, keystore, mode, opa, passkey, providers, records  # noqa: E402,I001
+from knight import anchor, audit, confine, container, daemons, doh, guard, images, keystore, mode, opa, passkey, paths, providers, records  # noqa: E402,I001
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import inprocess_sandbox  # noqa: E402
@@ -213,6 +213,8 @@ REAL_KNIGHT_NET = daemons.knight_net
 REAL_NET_PROBLEMS = confine.net_problems
 REAL_RELAY_PORT_ANSWERS = confine.relay_port_answers if hasattr(confine, "relay_port_answers") else None
 REAL_NET_GENERATION = run.net_generation
+# getattr: this file must load on a tree that does not have the folder yet.
+REAL_NET_SHARED_DIR = getattr(paths, "net_shared_dir", None)
 REAL_RUN_BUILD = images._run_build
 REAL_IDENTITY = container.Docker.identity
 REAL_HTTPS = doh.https
@@ -292,6 +294,20 @@ def threads_end_with_their_test():
 @pytest.fixture(autouse=True)
 def _private_knight_home(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path_factory.mktemp("knight-home")))
+
+
+@pytest.fixture(autouse=True)
+def _private_net_shared_dir(tmp_path_factory, monkeypatch):
+    """knight-net's shared folder (paths.net_shared_dir: its generation, marks and route lock) is under $HOME whatever
+    KNIGHT_HOME says, so every test stands in a folder of its own: none reaches the real one."""
+    shared = tmp_path_factory.mktemp("knight-net-shared")
+    monkeypatch.setattr(paths, "net_shared_dir", lambda: shared, raising=False)
+
+
+@pytest.fixture
+def real_net_shared_dir(monkeypatch):
+    """The real paths.net_shared_dir, for a test of where it is, under a HOME of its own."""
+    monkeypatch.setattr(paths, "net_shared_dir", REAL_NET_SHARED_DIR)
 
 
 def real_anchor_test(node) -> bool:

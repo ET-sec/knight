@@ -4338,3 +4338,40 @@ def test_every_reason_key_at_any_depth_is_written_with_fixed_words_and_a_signed_
     with pytest.raises(audit.AuditError, match="nested too deep"):
         audit.append("lab-001", "call", deep)
     assert len(audit.entries("lab-001")) == before
+
+
+def test_a_halt_sweeps_while_the_relay_port_is_read_never_after_it(home, idle_daemons, monkeypatch):
+    # Every halt on a Mac waited for lsof before it killed anything, up to
+    # 20 s a read. The relays the chain names are ended first, and the port's first read runs beside the sweep.
+    events: list[str] = []
+    real_sweep = audit.sweep
+
+    def sweep(*args, **kwargs):
+        events.append("sweep")
+        return real_sweep(*args, **kwargs)
+
+    def port_relays():
+        if "port read" not in events:
+            time.sleep(1.0)
+        events.append("port read")
+        return [], None
+
+    monkeypatch.setattr(audit, "sweep", sweep)
+    monkeypatch.setattr(audit, "port_relays", port_relays)
+    doc = audit.halt("lab-001", "drill", "tester")
+    assert events.index("sweep") < events.index("port read"), events
+    assert events.count("port read") == 2 and audit.halted("lab-001") and not doc["incomplete"], (events, doc["incomplete"])
+
+
+def test_a_port_read_that_raises_beside_the_sweep_is_said_never_raised(home, idle_daemons, monkeypatch):
+    calls: list[int] = []
+
+    def first_raises(done):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("lsof vanished")
+        return []
+
+    monkeypatch.setattr(audit, "close_port_relays", first_raises)
+    doc = audit.halt("lab-001", "drill", "tester")
+    assert any("lsof vanished" in (r["reason"] or "") for r in doc["relays"]) and audit.halted("lab-001")

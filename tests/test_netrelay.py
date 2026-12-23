@@ -505,7 +505,7 @@ def test_a_client_reaches_the_approved_address_through_the_relay_and_the_bytes_a
     deadline = time.monotonic() + 5
     while (box.counts()["from_target"] < 6 or box.counts()["to_target"] < 6) and time.monotonic() < deadline:
         time.sleep(0.02)
-    assert box.counts() == {"connections": 1, "refused": 0, "failed": 0, "to_target": 6, "from_target": 6}
+    assert box.counts() == {"connections": 1, "refused": 0, "failed": 0, "local": 0, "to_target": 6, "from_target": 6}
 
 
 def test_the_relay_dials_only_the_approved_address_whatever_a_client_sends(running: tuple[netrelay.Relay, list[tuple[str, int]], list[bytes]]) -> None:
@@ -682,7 +682,7 @@ def test_a_dial_that_fails_is_counted_apart_from_the_connections_carried() -> No
         deadline = time.monotonic() + 5
         while box.counts()["failed"] < 1 and time.monotonic() < deadline:
             time.sleep(0.02)
-        assert box.counts() == {"connections": 0, "refused": 0, "failed": 1, "to_target": 0, "from_target": 0}
+        assert box.counts() == {"connections": 0, "refused": 0, "failed": 1, "local": 0, "to_target": 0, "from_target": 0}
         client.close()
     finally:
         box.close()
@@ -704,7 +704,7 @@ def test_the_command_line_closes_on_its_close_line_and_frees_its_port(home: Path
     out, _ = proc.communicate("close\n", timeout=60)
     assert proc.returncode == 0
     closed = json.loads(out.splitlines()[-1])
-    assert closed == {"event": "closed", "connections": 0, "refused": 0, "failed": 0, "to_target": 0, "from_target": 0}
+    assert closed == {"event": "closed", "connections": 0, "refused": 0, "failed": 0, "local": 0, "to_target": 0, "from_target": 0}
     assert _free(port)
 
 
@@ -1041,3 +1041,79 @@ def test_the_relays_own_sandbox_profile_denies_by_default_and_opens_only_its_lis
     allowed = {r.split(" ", 2)[1].rstrip(")") for r in rules if r.startswith("(allow ")}
     assert allowed <= {"network-outbound", "network-bind", "network-inbound", "file-read*", "sysctl-read",
                        "process-exec", "signal"}
+
+
+def _one_dial(box: netrelay.Relay) -> dict[str, int]:
+    """Open one connection to `box`, read its close, and give the counts once its dial is counted."""
+    t = threading.Thread(target=box.serve, daemon=True)
+    t.start()
+    try:
+        client = socket.create_connection(("127.0.0.1", box.port), timeout=5)
+        client.settimeout(5)
+        assert client.recv(1) == b""
+        client.close()
+        deadline = time.monotonic() + 5
+        while box.counts()["failed"] < 1 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return box.counts()
+    finally:
+        box.close()
+        t.join(timeout=5)
+
+
+# A dial that failed for a cause on the Mac (no route, network down) is counted apart from
+# the target's own refusal, so the run loop can fail a call whose every dial failed here.
+@pytest.mark.parametrize(("error", "local"), [(errno.ENETUNREACH, 1), (errno.ENETDOWN, 1), (errno.EADDRNOTAVAIL, 1),
+                                              (errno.ECONNREFUSED, 0), (errno.ETIMEDOUT, 0), (errno.EHOSTUNREACH, 0)])
+def test_a_dial_that_failed_on_this_machine_is_counted_local(error: int, local: int) -> None:
+    def failing(address: str, port: int) -> socket.socket:
+        raise OSError(error, os.strerror(error))
+
+    box = netrelay.Relay("127.0.0.1", 9, listen_port=0, dial=failing)
+    box.open()
+    assert _one_dial(box) == {"connections": 0, "refused": 0, "failed": 1, "local": local, "to_target": 0, "from_target": 0}
+
+
+# The Mac's own addresses and gateways were judged at the start alone;
+# a Mac that joined another network while the call ran could carry the guest to its own services or its router. The
+# relay asks again before its dials, its answer kept RECHECK_SECONDS, and ends with the reason on a hit.
+def test_a_relay_whose_approved_address_became_this_machines_ends_with_the_reason_before_any_dial() -> None:
+    dialled: list = []
+
+    def dial(address: str, port: int) -> socket.socket:
+        dialled.append(address)
+        raise ConnectionRefusedError(61, "Connection refused")
+
+    def now_ours() -> None:
+        raise netrelay.RelayError("'198.51.100.20' is this machine's own address")
+
+    box = netrelay.Relay("198.51.100.20", 443, listen_port=0, dial=dial, recheck=now_ours)
+    box.open()
+    counts = _one_dial(box)
+    assert dialled == [] and counts["failed"] == 1 and counts["local"] == 0
+    assert box.ended is not None and "this machine's own address" in box.ended
+    assert netrelay.closed_line(box)["ended"] == box.ended
+
+
+def test_the_relay_asks_again_at_most_once_per_recheck_window() -> None:
+    asked: list = []
+    box = netrelay.Relay("198.51.100.20", 443, listen_port=0, recheck=lambda: asked.append(1))
+    assert box._asked_again() is None and box._asked_again() is None and asked == [1]
+
+
+def test_a_recheck_that_cannot_be_answered_refuses() -> None:
+    def broken() -> None:
+        raise OSError(5, "Input/output error")
+
+    box = netrelay.Relay("198.51.100.20", 443, listen_port=0, recheck=broken)
+    said = box._asked_again()
+    assert said is not None and "could not be judged again" in said
+
+
+def test_approved_and_the_recheck_judge_this_machine_by_the_same_rule(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(netrelay, "own_addresses", lambda: frozenset({ipaddress.IPv4Address("198.51.100.20")}))
+    monkeypatch.setattr(netrelay, "default_gateways", lambda: frozenset({ipaddress.IPv4Address("198.51.100.1")}))
+    for address in ("198.51.100.20", "198.51.100.1"):
+        with pytest.raises(netrelay.RelayError):
+            netrelay.not_this_machine(address)
+    netrelay.not_this_machine("198.51.100.30")

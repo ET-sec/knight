@@ -65,6 +65,7 @@ naming what it still lists.
 
 from __future__ import annotations
 
+import fcntl
 import io
 import json
 import os
@@ -72,6 +73,7 @@ import re
 import select
 import shutil
 import signal
+import stat
 import subprocess
 import threading
 import time
@@ -999,6 +1001,7 @@ def for_call(lane: str, scope: dict[str, Any]) -> Daemon:
 RELAY_READY_SECONDS = 15
 RELAY_CLOSE_SECONDS = 15
 RELAY_EXITED_READ_SECONDS = 1  # an exited relay's last line is already in its pipe
+RELAY_CLOSED_READ_FLOOR = 1.0  # how long close_route reads an exited or killed relay's line for
 TURN_SECONDS = 120
 MAX_RELAY_LINE = 4096
 WRAPPER = ("vm", "knight-net.sh")
@@ -1068,6 +1071,8 @@ class NetRoute:
     # Whether the timer `arm` set killed the relay at the call's hard deadline.
     expired: bool = False
     timer: threading.Timer | None = field(default=None, repr=False, compare=False)
+    # knight-net's route lock (route_lock), which run.through_route takes before the relay and gives up after the unturn.
+    lock: int | None = field(default=None, repr=False, compare=False)
 
     def arm(self, deadline: datetime | None) -> None:
         """Kill the relay at `deadline`, whatever the run loop is doing then; disarm stops it."""
@@ -1128,7 +1133,7 @@ def _end_relay(proc: subprocess.Popen[bytes], seconds: float) -> bool:
         if proc.stdin is not None:
             proc.stdin.write(b"close\n")
             proc.stdin.close()
-    except OSError:
+    except (OSError, ValueError):  # ValueError: its input was closed by an earlier end
         pass
     try:
         proc.wait(timeout=seconds)
@@ -1195,86 +1200,222 @@ def relay_port_refusal(pid: int) -> str | None:
     return None
 
 
+def route_argv(address: str, port: int, deadline: datetime | None = None) -> list[str]:
+    """The relay's command (relay_command), or a RouteError, infra_fatal, when it cannot be built: its sandbox profile
+    or its interpreter is not there (netrelay.RelayError). The run loop
+    asks it before it writes knight-net's marks, so a relay that could never start spends nothing."""
+    from knight import netrelay
+
+    try:
+        return relay_command(address, port, deadline)
+    except netrelay.RelayError as exc:
+        raise RouteError(f"the net relay cannot be started: {exc}", failures.INFRA_FATAL) from None
+
+
+ROUTE_LOCK = "route.lock"
+# The longest wait for the route lock of a call given no hard deadline; a call given one waits until it alone.
+ROUTE_LOCK_SECONDS = 300.0
+ROUTE_LOCK_POLL = 0.1
+ROUTE_LOCK_WAITED = ("another call's route on knight-net was still open or closing when this call's time to wait for it ran out, "
+                     "so no relay was started and no turn was made")
+
+
+def net_shared_private() -> Path:
+    """paths.net_shared_dir, made if missing and held owner-only: a folder the
+    wrapper made open to others is closed to them here, and one that is a link or not this user's is refused. Kept
+    out of paths.py, whose functions are primitives the data map does not list."""
+    folder = paths.private_dir(paths.net_shared_dir())
+    found = os.lstat(folder)
+    if stat.S_ISLNK(found.st_mode) or not stat.S_ISDIR(found.st_mode) or found.st_uid != os.geteuid():
+        raise OSError(f"knight-net's shared folder {folder} is not a folder of user {os.geteuid()}")
+    if stat.S_IMODE(found.st_mode) & 0o077:
+        os.chmod(folder, 0o700)
+    return folder
+
+
+def route_lock(until: datetime | None = None, halted: Callable[[], object] | None = None) -> int:
+    """Take knight-net's route lock and give its descriptor, which holds it until release_route_lock:
+    one route at a time on the one VM, from before its relay starts until its unturn returns, so one call's
+    late unturn never removes another's turn. The lock is beside the generation, in the folder every Knight home reads
+    (paths.net_shared_dir, 2045), and it is the process's own: it goes with the process however it ends. The run loop
+    takes it (run.through_route), never open_route, so it waits only as long as the call may still wait.
+
+    Waited for until `until`, what the call may still wait before its commit (ROUTE_LOCK_SECONDS when none is given);
+    a wait that runs out is a RouteError, infra_transient, before any relay starts. `halted`, the call's own stop
+    question, is asked on every poll and once more with the lock held: a stop
+    is a RouteStopped in its own words, a question that cannot be answered a RouteError, and either gives the
+    lock up first. A lock that cannot be opened or taken is infra_fatal."""
+    try:
+        folder = net_shared_private()
+        fd = os.open(folder / ROUTE_LOCK, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    except Exception as exc:  # noqa: BLE001 - a lock that cannot be opened opens nothing
+        raise RouteError(f"knight-net's route lock could not be opened ({type(exc).__name__}: {exc}), so no relay was started",
+                         failures.INFRA_FATAL) from None
+    seconds = ROUTE_LOCK_SECONDS if until is None else (until - datetime.now(UTC)).total_seconds()
+    ends = time.monotonic() + seconds
+    held = False
+    try:
+        while True:
+            _asked(halted)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held = True
+            except BlockingIOError:
+                pass
+            except OSError as exc:
+                raise RouteError(f"knight-net's route lock could not be taken ({exc.strerror or exc}), so no relay was started",
+                                 failures.INFRA_FATAL) from None
+            if held:
+                _asked(halted)  # once more with the lock held, before anything starts
+                return fd
+            left = ends - time.monotonic()
+            if left <= 0:
+                raise RouteError(ROUTE_LOCK_WAITED, failures.INFRA_TRANSIENT)
+            time.sleep(min(ROUTE_LOCK_POLL, left))
+    except BaseException:
+        release_route_lock(fd)
+        raise
+
+
+def _asked(halted: Callable[[], object] | None) -> None:
+    """Ask the call's stop question while it waits for the route lock: a RouteStopped in the stop's own words, or a
+    RouteError when it cannot be answered, as open_route says them."""
+    try:
+        stop = halted is not None and halted()
+    except Exception as exc:  # noqa: BLE001 - a stop question that cannot be answered starts nothing
+        raise RouteError(f"the engagement's halt could not be read while this call waited for knight-net's route lock ({type(exc).__name__}: {exc}), "
+                         "so no relay was started", failures.INFRA_TRANSIENT) from None
+    if stop:
+        raise RouteStopped(stop if isinstance(stop, str) else "the engagement was halted while this call waited for knight-net's route lock, so no relay was started")
+
+
+def release_route_lock(fd: int | None) -> None:
+    """Give up the route lock route_lock took: unlocked first, so a child forked while it was held (an osint parse) does
+    not hold it on, then closed."""
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 def open_route(address: str, port: int, halted: Callable[[], object] | None = None, deadline: datetime | None = None) -> NetRoute:
     """Start the net relay for `address` and `port`, wait for its ready line, then put the turn in the guest.
 
-    `halted`, the call's engagement's halt question, is asked once the relay is ready and before the turn:
-    halted, the relay ends and no turn is made (policy); a question that fails ends it too. The
-    call's hard deadline arms the relay's timer right at its ready line, so a deadline that falls while
-    guest root stalls the turn ends the relay, and a route whose deadline passed while it opened is refused.
+    The caller holds knight-net's route lock first (route_lock; run.through_route takes it and gives it up once
+    close_route has removed the turn). `halted`, the call's engagement's halt question, is asked once the relay is ready
+    and before the turn: halted, the relay ends and no turn is made (policy); a question that fails ends it too.
+    The call's hard deadline arms the relay's timer right at its ready line, so
+    a deadline that falls while guest root stalls the turn ends the relay, and a route whose deadline passed while it
+    opened is refused.
 
-    A RouteError otherwise, with nothing left of the route but what it names: a relay that refused (its own approval,
-    exit 2, policy) or whose port is held (exit 3, infra_transient, so the call waits as a busy address does), one that
-    never said it was ready (killed, infra_fatal), and a turn that failed (the relay closed, the turn removed as far as
-    unturn can, infra_fatal, `left` when unturn could not confirm it).
+    A RouteError otherwise, with nothing left of the route but what it names: a relay that cannot be built, that
+    refused (its own approval, exit 2, policy) or whose port is held (exit 3, infra_transient, so the call waits as a
+    busy address does), one that never said it was ready (killed, infra_fatal), a turn that failed (the relay closed,
+    the turn removed as far as unturn can, infra_fatal, `left` when unturn could not confirm it), and any other fault
+    once the relay started: the relay ended, infra_fatal. A relay that could not be seen to
+    exit is `left` too.
     """
+    return _open_route(route_argv(address, port, deadline), address, port, halted, deadline)
+
+
+def _ended_or_left(proc: subprocess.Popen[bytes], route: NetRoute | None, seconds: float = RELAY_CLOSE_SECONDS) -> str:
+    """End the relay at once on a failure path, its timer disarmed: "" once it exited, else words said beside the
+    refusal, which marks it `left`."""
+    if route is not None:
+        route.disarm()
+    if _end_relay(proc, seconds):
+        return ""
+    return f"; the net relay (pid {proc.pid}) could not be seen to exit"
+
+
+def _open_route(argv: list[str], address: str, port: int, halted: Callable[[], object] | None, deadline: datetime | None) -> NetRoute:
     from knight import knightd, netrelay
 
-    argv = relay_command(address, port, deadline)
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 env=route_env(), cwd="/")
     except OSError as exc:
         raise RouteError(f"the net relay could not start: {exc.strerror or exc}", failures.INFRA_FATAL) from None
-    event = _relay_line(proc, RELAY_READY_SECONDS)
-    if event is None or event.get("event") != "ready":
-        _end_relay(proc, 1)
-        code = proc.returncode
-        said = parse.clean(str(event.get("reason"))) if event is not None and event.get("event") == "refused" else None
-        if code == netrelay.EXIT_REFUSED and said:
-            raise RouteError(f"the net relay refused {address}:{port}: {said}", failures.POLICY)
-        if code == netrelay.EXIT_TAKEN:
-            raise RouteError(f"the net relay's port is held, so this off-lab call waits for it: {said or 'taken'}", failures.INFRA_TRANSIENT)
-        raise RouteError(f"the net relay did not say it was ready within {RELAY_READY_SECONDS} s, so no turn was made", failures.INFRA_FATAL)
-    route = NetRoute(proc, knightd.process_started(proc.pid))
-    route.arm(deadline)
+    route: NetRoute | None = None
     try:
-        shared = relay_port_refusal(proc.pid)
-    except Exception as exc:  # noqa: BLE001 - any fault of the port's read ends the relay
-        shared = f"the net relay's port could not be read ({type(exc).__name__}: {exc}), so no turn was made"
-    if shared is not None:
-        route.disarm()
-        _end_relay(proc, RELAY_CLOSE_SECONDS)
-        raise RouteError(shared, failures.INFRA_FATAL)
-    try:
-        stop = halted is not None and halted()
-    except Exception as exc:  # noqa: BLE001 - a halt question that cannot be answered ends the relay, never leaves it up
-        route.disarm()
-        _end_relay(proc, RELAY_CLOSE_SECONDS)
-        raise RouteError(f"the engagement's halt could not be read while the route to {address}:{port} opened ({type(exc).__name__}: {exc}), "
-                         "so its relay was ended and no turn was made", failures.INFRA_TRANSIENT) from None
-    if stop:
-        route.disarm()
-        _end_relay(proc, RELAY_CLOSE_SECONDS)
-        # The stop's own words when it gave them (a hold, a run or lane stop), so it is filed as itself.
-        raise RouteStopped(stop if isinstance(stop, str) else
-                           f"the engagement was halted while the route to {address}:{port} opened, so its relay was ended and no turn was made")
-    try:
-        turned = _wrapped(turn_command(address, port))
-    except BaseException:
-        # An interrupt while the turn goes in ends the relay, removes what of the turn it can,
-        # and is raised again.
-        route.disarm()
-        _end_relay(proc, RELAY_CLOSE_SECONDS)
-        _wrapped(unturn_command())
+        event = _relay_line(proc, RELAY_READY_SECONDS)
+        if event is None or event.get("event") != "ready":
+            left = _ended_or_left(proc, None, 1)  # one second: it never carried
+            code = proc.returncode
+            said = parse.clean(str(event.get("reason"))) if event is not None and event.get("event") == "refused" else None
+            if code == netrelay.EXIT_REFUSED and said:
+                raise RouteError(f"the net relay refused {address}:{port}: {said}", failures.POLICY)
+            if code == netrelay.EXIT_TAKEN:
+                raise RouteError(f"the net relay's port is held, so this off-lab call waits for it: {said or 'taken'}", failures.INFRA_TRANSIENT)
+            raise RouteError(f"the net relay did not say it was ready within {RELAY_READY_SECONDS} s, so no turn was made{left}",
+                             failures.INFRA_FATAL, left=bool(left))
+        route = NetRoute(proc, knightd.process_started(proc.pid))
+        route.arm(deadline)
+        # The halt is asked before the port's read, which may take lsof's whole limit (the
+        # A security review's DL-B).
+        try:
+            stop = halted is not None and halted()
+        except Exception as exc:  # noqa: BLE001 - a halt question that cannot be answered ends the relay, never leaves it up
+            left = _ended_or_left(proc, route)
+            raise RouteError(f"the engagement's halt could not be read while the route to {address}:{port} opened ({type(exc).__name__}: {exc}), "
+                             f"so its relay was ended and no turn was made{left}", failures.INFRA_TRANSIENT, left=bool(left)) from None
+        if stop:
+            left = _ended_or_left(proc, route)
+            # The stop's own words when it gave them (a hold, a run or lane stop), so it is filed as itself.
+            stopped = RouteStopped(stop if isinstance(stop, str) else
+                                   f"the engagement was halted while the route to {address}:{port} opened, so its relay was ended and no turn was made")
+            stopped.left = bool(left)
+            raise stopped
+        try:
+            shared = relay_port_refusal(proc.pid)
+        except Exception as exc:  # noqa: BLE001 - any fault of the port's read ends the relay
+            shared = f"the net relay's port could not be read ({type(exc).__name__}: {exc}), so no turn was made"
+        if shared is not None:
+            left = _ended_or_left(proc, route)
+            raise RouteError(shared + left, failures.INFRA_FATAL, left=bool(left))
+        try:
+            turned = _wrapped(turn_command(address, port))
+        except BaseException as exc:
+            # An interrupt while the turn goes in ends the relay, removes what of the turn it can,
+            # and is raised again. Any other error keeps what the unturn answered.
+            gone = _ended_or_left(proc, route)
+            unturned = _wrapped(unturn_command())
+            if not isinstance(exc, Exception):
+                raise
+            left = f"; the turn could not be confirmed removed ({unturned})" if unturned else ""
+            raise RouteError(f"the turn for {address}:{port} could not be put in ({type(exc).__name__}: {exc}), so the call does not start{left}{gone}",
+                             failures.INFRA_FATAL, left=unturned is not None or bool(gone)) from None
+        if turned is None and route.expired:
+            turned = "the call's hard deadline passed while the turn went in, and the relay was ended there"
+        elif turned is None and proc.poll() is not None:
+            # A relay that exited while the turn went in leaves a turn to a closed port.
+            turned = f"the net relay exited ({proc.returncode}) while the turn went in"
+        if turned is not None:
+            # The relay first, then the turn, as close_route does.
+            gone = _ended_or_left(proc, route)
+            unturned = _wrapped(unturn_command())
+            # A turn that timed out may still land after the unturn passed: said left all the same.
+            late = TIMED_OUT in turned
+            left = f"; the turn could not be confirmed removed ({unturned})" if unturned else "; it may still land in the guest" if late else ""
+            raise RouteError(f"the turn for {address}:{port} did not go in ({turned}), so the call does not start{left}{gone}", failures.INFRA_FATAL,
+                             left=unturned is not None or late or bool(gone))
+        route.turned = True
+        return route
+    except RouteError:
         raise
-    if turned is None and route.expired:
-        turned = "the call's hard deadline passed while the turn went in, and the relay was ended there"
-    elif turned is None and proc.poll() is not None:
-        # A relay that exited while the turn went in leaves a turn to a closed port.
-        turned = f"the net relay exited ({proc.returncode}) while the turn went in"
-    if turned is not None:
-        route.disarm()
-        # The relay first, then the turn, as close_route does.
-        _end_relay(proc, RELAY_CLOSE_SECONDS)
-        unturned = _wrapped(unturn_command())
-        # A turn that timed out may still land after the unturn passed: said left all the same.
-        late = TIMED_OUT in turned
-        left = f"; the turn could not be confirmed removed ({unturned})" if unturned else "; it may still land in the guest" if late else ""
-        raise RouteError(f"the turn for {address}:{port} did not go in ({turned}), so the call does not start{left}", failures.INFRA_FATAL,
-                         left=unturned is not None or late)
-    route.turned = True
-    return route
+    except Exception as exc:  # noqa: BLE001 - no fault once the relay started leaves it up
+        left = _ended_or_left(proc, route)
+        raise RouteError(f"the route to {address}:{port} could not be opened ({type(exc).__name__}: {exc}), so its relay was ended and no turn "
+                         f"was made{left}", failures.INFRA_FATAL, left=bool(left)) from None
+    except BaseException:
+        _ended_or_left(proc, route)
+        raise
 
 
 def _close_seconds(deadline: datetime | None) -> float:
@@ -1298,13 +1439,27 @@ def close_route(route: NetRoute, deadline: datetime | None = None) -> tuple[dict
     line gives, or, when it had exited with no closed line, by its exit. A relay a halt signalled says
     `ended: signalled`, which is an early end too (run.through_route fails the call unless its own engagement is halted).
     A relay that ended at its own wall-clock deadline says `ended: deadline`, read as `route.expired`.
+
+    Past the deadline the relay is killed first, never given time to carry, and what it wrote before is read after;
+    the route is then expired. The route lock is not given up here: the
+    run loop that took it gives it up once this returns (run.through_route).
     """
     from knight import netrelay
 
     problems: list[str] = []
     counts: dict[str, int] = {}
     early = route.proc.poll()
-    if early is None:
+    # Less than the floor left counts as passed (a security review's DL-C): an expiry, never counts
+    # that could not be read in time.
+    passed = early is None and _close_seconds(deadline) < RELAY_CLOSED_READ_FLOOR
+    if passed:
+        try:
+            route.proc.kill()
+            route.proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        route.expired = True
+    elif early is None:
         try:
             if route.proc.stdin is not None:
                 route.proc.stdin.write(b"close\n")
@@ -1312,15 +1467,17 @@ def close_route(route: NetRoute, deadline: datetime | None = None) -> tuple[dict
         except OSError:
             pass
     # An exited relay's last line is already in its pipe, read at once.
-    event = _relay_line(route.proc, _close_seconds(deadline) if early is None else RELAY_EXITED_READ_SECONDS)
+    # An exited relay's line, and a relay killed past the deadline, is read for RELAY_CLOSED_READ_FLOOR: what is in the
+    # pipe is there at once.
+    event = _relay_line(route.proc, _close_seconds(deadline) if early is None and not passed else RELAY_CLOSED_READ_FLOOR)
     closed = event is not None and event.get("event") == "closed"
     if closed and event is not None:
-        counts = {k: event[k] for k in ("connections", "refused", "failed", "to_target", "from_target") if type(event.get(k)) is int}
+        counts = {k: event[k] for k in ("connections", "refused", "failed", "local", "to_target", "from_target") if type(event.get(k)) is int}
         if event.get("ended") == netrelay.DEADLINE:
             route.expired = True  # the relay held the call's deadline itself
         elif isinstance(event.get("ended"), str) and event["ended"]:
             route.ended = event["ended"][:MAX_RELAY_LINE]
-    elif early is not None and not route.expired:
+    elif early is not None and not route.expired and not passed:
         route.ended = f"the net relay (pid {route.proc.pid}) exited with {early} before it was told to close, and said nothing"
     if not _end_relay(route.proc, _close_seconds(deadline)):
         problems.append(f"the net relay (pid {route.proc.pid}) did not exit")
