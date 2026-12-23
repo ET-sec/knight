@@ -776,6 +776,40 @@ HEADER_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$")  # an HTTP toke
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
+# A run of the characters a token, a hash or a base64 value is written in; a joined word in it; and a part of either that
+# is a plain word, which an address or an error's name holds and a token seldom does.
+PAGE_RUN = re.compile(rb"[A-Za-z0-9+/=_-]{8,}")
+PAGE_WORD = re.compile(rb"[A-Za-z0-9_-]{8,}")
+PAGE_PLAIN = re.compile(rb"(?<![^/_-])[A-Za-z]{4,}(?![^/_-])")
+
+
+def _page_word(m: re.Match[bytes]) -> bytes:
+    """A joined word less each part of it that holds a digit."""
+    return re.sub(rb"[A-Za-z0-9]+", lambda part: b"" if re.search(rb"[0-9]", part.group(0)) else part.group(0), m.group(0))
+
+
+def _page_run(m: re.Match[bytes]) -> bytes:
+    """A run of a page as page_sha256 reads it: nothing when it is a token, else the run less each part in it that is one."""
+    run = m.group(0)
+    if len(run) >= 20 and re.search(rb"[0-9]", run) and re.search(rb"[A-Z]", run) and re.search(rb"[a-z]", run) and not PAGE_PLAIN.search(run):
+        return b""
+    return PAGE_WORD.sub(_page_word, run)
+
+
+def page_sha256(body: bytes) -> str | None:
+    """A second SHA-256 of a page, of its body with numbers and long tokens left out, so a time, a count, a build's file
+    name or a form token in it does not make it another page. A token is a run of 20 or more letters,
+    digits, `+`, `/`, `=`, `_` and `-` that holds a capital, a small letter and a digit, and no plain word of four letters
+    or more between its `/`, `_` and `-`; or, in a run of 8 or more, each part between them that holds a digit. So two
+    addresses or two joined words that differ in a word stay two pages. None when no letter is left, since such a page
+    has no words to tell it by, and for a body that starts with `{` or `[`, whose numbers may be what it says, such as
+    `{"code":403}`: either is held to its hash alone."""
+    if body.removeprefix(b"\xef\xbb\xbf").lstrip()[:1] in (b"{", b"["):
+        return None
+    left = re.sub(rb"[0-9]+", b"", PAGE_RUN.sub(_page_run, body))
+    return hashlib.sha256(left).hexdigest() if re.search(rb"[A-Za-z\x80-\xff]", left) else None
+
+
 def _kept_value(value: str) -> str | None:
     """A listed header's value with control characters stripped, or None when it is longer than MAX_FIELD.
 
@@ -861,7 +895,9 @@ def replay_v1(data: bytes) -> list[dict[str, Any]]:
     every other header, keeps its name and no value. The body itself is never
     kept: the record holds its
     SHA-256, its length and which of the table's fixed markers it holds, and
-    the raw output stays in the evidence store.
+    the raw output stays in the evidence store. In a replay with a control line
+    each record also holds page_sha256, the second digest a page is told by
+    (page_sha256), unless the page has none; no other replay's record does.
     """
     if len(data) > MAX_INPUT:
         raise ParseError(f"replay output is larger than {MAX_INPUT} bytes")
@@ -873,16 +909,21 @@ def replay_v1(data: bytes) -> list[dict[str, Any]]:
     except VerifyError as exc:
         # The run loop fails the call as a parser failure, so a broken table moves no finding and stops nothing else.
         raise ParseError(f"replay output cannot be read without its criteria table: {exc}") from exc
-    records = []
+    records, docs = [], []
     for n, raw in enumerate(lines, 1):
-        doc = loads(raw, f"replay line {n}")
-        records.append(_replay_line(doc, n, criteria))
+        docs.append(loads(raw, f"replay line {n}"))
+        records.append(_replay_line(docs[-1], n, criteria))
     # The control line comes last, after at least one payload line, and only once.
     controls = [r["send"] for r in records if r.get("control")]
     if controls and (len(controls) > REPLAY_CONTROLS or controls[-1] != len(records) or len(records) == 1):
         raise ParseError("replay output holds a control line that is not the one last line after the sends")
     if len(records) - len(controls) > REPLAY_SENDS:
         raise ParseError(f"replay output holds more than {REPLAY_SENDS} payload lines")
+    if controls:
+        for record, doc in zip(records, docs, strict=True):
+            digest = page_sha256(base64.b64decode(doc["body_b64"]))
+            if digest is not None:
+                record["page_sha256"] = digest
     return records
 
 

@@ -3,7 +3,8 @@
 # src/knight/verify/web.py reads this file and judges each replay against it:
 # a finding is `reproduced` when all three replies arrived and each meets every
 # criterion of its row, `not_reproduced` when all three arrived and none meets
-# them, and `inconclusive` otherwise. Each verdict carries the SHA-256 of the
+# them, and `inconclusive` otherwise, as when a reply that misses is no 2xx, 404
+# or 410 and the row does not ask for its status. Each verdict carries the SHA-256 of the
 # canonical JSON of the part or row that judged it, so a verdict names the rules
 # it was judged by.
 # parse.py keeps a replay reply's header values only for the header names the
@@ -56,7 +57,8 @@
 #               answer the row's control send must get to count, written
 #               {status_is: <a 2xx status, such as 2xx or 200>, body:
 #               not_empty}. A control reply with another status or an empty
-#               body leaves the finding inconclusive; the payload replies'
+#               body leaves the finding inconclusive, a drop included, and a
+#               retest also holds it to the page the proof got; the payload replies'
 #               status is never compared with the control's.
 #
 # A replay of a finding from ZAP's active scan repeats exploit class work, so

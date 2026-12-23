@@ -572,6 +572,48 @@ def test_replay_v1_keeps_listed_header_values_only():
 
 # A replay of a row verified on a body marker ends with one control send, the same request with
 # the attacked parameter left empty, which the tool prints last and marks. This test failed before the fix.
+def test_a_replay_with_a_control_line_keeps_a_second_digest_that_numbers_and_tokens_do_not_move():
+    # A page is told from another by its words, so a time, a count, a build's file name or a form token
+    # in it does not make it another page. Failed before: no record held the digest.
+    def digest(body):
+        return [r.get("page_sha256") for r in parse.parse("replay_v1", replay_lines({}, {"control": True}, body=body))]
+
+    base = b'<p>Apple Juice, 12 left at 03:25:11</p><script src=/main.3f9a1c7e.js></script><input value="aB3+dE5/fG7hJ9kL1mN3pQ5r==">'
+    same = b'<p>Apple Juice, 9 left at 14:02:59</p><script src=/main.77b0e4d2a1.js></script><input value="Zz9yX8wV7/uT6sR5qP4oN3m+k==">'
+    assert digest(base) == digest(same) and len(set(digest(base))) == 1 and re.fullmatch(r"[0-9a-f]{64}", digest(base)[0])
+    for other in (base.replace(b"Apple", b"Pear"), base.replace(b"<p>", b"<h1>"), b"<title>Sign in</title>"):
+        assert digest(other) != digest(base), other
+    # A page of numbers and tokens alone has no words to tell it by, so it has no second digest, and its hash alone counts.
+    assert digest(b"12345 678") == digest(b"aB3dE5fG7hJ9kL1mN3pQ5r") == digest(b"") == [None, None]
+    # A body that starts as JSON does has none either, since a number may be all it says.
+    for body in (b'{"code":200,"data":[]}', b'[{"left":12}]', b' \r\n{"code":200}', b'\xef\xbb\xbf{"code":200}'):
+        assert digest(body) == [None, None], body
+    # A replay with no control line records what it did before.
+    assert "page_sha256" not in parse.parse("replay_v1", replay_lines({}, {}, body=base))[0]
+
+
+@pytest.mark.parametrize(("one", "other"), [
+    (b"<script>location='/Portal/Home2/MainPage/Index'</script>", b"<script>location='/Portal/Login2FA/SignInPage'</script>"),
+    (b"<p>error-403-forbidden</p>", b"<p>error-200-welcome</p>"),
+    (b"<p>Sign-In-Required-Step2</p>", b"<p>Your-Basket-Ready-Step2</p>"),
+    (b"<a href=/shop/v2/basket_items_12>", b"<a href=/shop/v2/account_login_12>"),
+], ids=["two addresses", "two joined words", "two joined words with capitals", "two addresses with a number at the end"])
+def test_two_pages_that_differ_in_a_word_beside_a_number_keep_two_second_digests(one, other):
+    # A whole address or joined word with a digit in it was left out, its words too.
+    assert None not in (parse.page_sha256(one), parse.page_sha256(other)) and parse.page_sha256(one) != parse.page_sha256(other)
+
+
+def test_a_joined_word_whose_number_grows_is_the_same_page():
+    assert parse.page_sha256(b"<li id=item-99>") == parse.page_sha256(b"<li id=item-100>") is not None
+
+
+def test_the_second_digest_reads_the_longest_body_in_linear_time():
+    started = time.monotonic()
+    for unit in (b"a", b"a1", b"=", b"A1b/", b"1", b"-_", b"aB1-", b"aB1/abc_", b"{"):
+        parse.page_sha256((unit * parse.REPLAY_BODY)[:parse.REPLAY_BODY])
+    assert time.monotonic() - started < 10
+
+
 def test_replay_v1_keeps_one_control_line_and_only_as_the_last():
     records = parse.parse("replay_v1", replay_lines({}, {}, {}, {"control": True}, body=b"SQLITE_ERROR"))
     assert [r["send"] for r in records] == [1, 2, 3, 4] and [r.get("control") for r in records] == [None, None, None, True]

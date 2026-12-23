@@ -66,7 +66,7 @@ def test_each_row_reproduces_on_its_positive_fixture_and_never_on_its_negative()
 
 
 def test_a_judge_that_always_confirms_is_caught(monkeypatch):
-    def confirms(f, responses):
+    def confirms(f, responses, **_kw):
         source = (f["found_by"]["tool"], f["found_by"]["profile"])
         return web.Verdict("reproduced", web.table().rows[source][f["standards"]["zap_plugin_id"]]["criteria"], [True] * len(responses), "always")
 
@@ -467,8 +467,8 @@ def test_rule_40018_is_verified_only_when_a_neutral_control_send_lacks_the_marke
         verdict = web.judge(f, responses)
         assert (verdict.result, verdict.met) == ("inconclusive", [True, True, True]), (why, verdict)
         assert "control" in verdict.reason, (why, verdict)
-    # A drop needs no control: the attack itself showed no marker.
-    assert web.judge(f, replies("40018-negative.jsonl")[:3]).result == "not_reproduced"
+    # A drop needs the control too (below); with it, the attack that showed no marker drops the finding.
+    assert web.judge(f, replies("40018-negative.jsonl")).result == "not_reproduced"
     # A row that reads no body marker takes no control send, so a reply marked as one makes the replay inconclusive.
     csp = row_finding(10038)
     extra = [*replies("10038-positive.jsonl"), {**control, "send": 4}]
@@ -673,11 +673,12 @@ def test_a_row_whose_drop_reason_could_outgrow_the_schema_is_refused():
 
 def test_a_status_outside_the_rows_range_misses_and_a_mixed_one_is_inconclusive():
     # Row 10038 asks for a 2xx reply with no Content-Security-Policy header. An error page or a redirect with no such
-    # header misses on its status, so three of them drop the finding and none confirms it.
+    # header misses on its status, so three of them drop the finding and none confirms it. A 302 and a 5xx did too in
+    # an older Knight (test_a_reply_that_settles_nothing_never_drops_a_finding).
     f = row_finding(10038)
     base = replies("10038-positive.jsonl")
     assert all(not any(h[0] == "content-security-policy" for h in r["headers"]) for r in base)
-    for status in (404, 302, 500):
+    for status in (404, 410):
         got = web.judge(f, [dict(r, status=status) for r in base])
         assert (got.result, got.met) == ("not_reproduced", [False, False, False]), (status, got)
         assert f"status {status}, not 2xx" in got.reason
@@ -710,7 +711,8 @@ def test_a_body_marker_is_found_missed_or_left_unjudged_when_the_body_was_cut(mo
     found = sent(f"<p>{marker}</p>".encode(), False)
     assert [r["markers"] for r in found] == [[marker]] * 3 + [[]]
     assert (web.judge(f, found).result, web.judge(f, found).met) == ("reproduced", [True, True, True])
-    missed = web.judge(f, sent(b"<p>nothing here</p>", False))
+    # The attack's page is another page than the control's: four like pages say nothing and drop nothing.
+    missed = web.judge(f, sent(b"<p>no such word</p>", False))
     assert (missed.result, missed.met) == ("not_reproduced", [False, False, False])
     assert f"a body without the marker {marker}" in missed.reason
     cut = web.judge(f, sent(b"<p>nothing here</p>", True))
@@ -860,7 +862,7 @@ def test_every_row_drops_its_negative_fixture_through_three_calls_and_confirms_i
 
 
 def test_a_judge_that_confirms_everything_fails_the_fixture_check(monkeypatch):
-    def confirms(f, responses):
+    def confirms(f, responses, **_kw):
         return web.Verdict("reproduced", [], [True] * len(responses), "always")
 
     monkeypatch.setattr(web, "judge", confirms)
@@ -1097,13 +1099,15 @@ def test_three_500_replies_without_the_marker_leave_a_status_evidence_finding_a_
         assert got.criteria == web.table().rows[web.ACTIVE][40018]["criteria"]
 
 
-def test_a_500_control_never_keeps_a_finding_whose_payload_replies_missed():
-    # Only the payload replies count. Three 200 replies without the marker and a control that got 500 drop it.
+def test_a_500_control_keeps_a_finding_whose_payload_replies_missed():
+    # Turned: a target that does not answer the request without the attack value shows nothing by a
+    # marker its other replies lack. An older Knight dropped the finding here, and a verdict written then still reads.
     lines = payload_replies(200)
     lines = lines[:3] + [{**lines[3], "status": 500}]
     assert lines[3]["control"] is True
     for got in (web.judge(active_finding(), lines), web.judge_replays(active_finding(), three_calls(lines))):
-        assert (got.result, got.met) == ("not_reproduced", [False, False, False]), got
+        assert (got.result, got.met) == ("inconclusive", [False, False, False]) and "did not get a normal answer" in got.reason, got
+    assert web.judge(active_finding(), lines, settled_only=False).result == "not_reproduced"
 
 
 def test_an_inconclusive_payload_verdict_keeps_its_own_reason_beside_a_500_reply():
@@ -1121,7 +1125,7 @@ def test_one_500_reply_among_the_three_is_enough_to_keep_the_finding(statuses):
     assert web.judge(active_finding(), lines).result == "inconclusive"
 
 
-@pytest.mark.parametrize("status", [200, 404, 502, 302])
+@pytest.mark.parametrize("status", [200, 404, 410, 204])
 def test_replies_without_the_marker_and_without_the_rows_status_still_drop_it(status):
     got = web.judge(active_finding(), payload_replies(status))
     assert got.result == "not_reproduced" and got.met == [False, False, False], got
@@ -1131,15 +1135,367 @@ def test_the_row_status_that_keeps_a_finding_is_the_tables(monkeypatch):
     real = web.table()
     row = {**real.rows[web.ACTIVE][40018], "only_with_status_evidence": "5x2"}
     monkeypatch.setattr(web, "table", lambda: real._replace(rows={**real.rows, web.ACTIVE: {**real.rows[web.ACTIVE], 40018: row}}))
-    assert web.judge(active_finding(evidence="HTTP/1.1 502 Bad Gateway"), payload_replies(502)).result == "inconclusive"
-    assert web.judge(active_finding(evidence="HTTP/1.1 502 Bad Gateway"), payload_replies(500)).result == "not_reproduced"
+    assert web.judge(active_finding(evidence="HTTP/1.1 502 Bad Gateway"), payload_replies(502)).reason == KEPT.replace("500", "5x2")
+    # Another 5xx is not the row's status, and it is a blocked reply, which drops nothing either.
+    got = web.judge(active_finding(evidence="HTTP/1.1 502 Bad Gateway"), payload_replies(500))
+    assert (got.result, got.reason) == ("inconclusive", blocked(1, 500))
 
 
 def test_a_row_without_the_status_key_still_drops_three_replies_without_the_marker(monkeypatch):
-    # Only a row that judges a status line alert keeps it: the marker row drops three 500 replies without the marker.
+    # Only a row that judges a status line alert keeps it for that status: the marker row drops three 404 replies without
+    # the marker. Three 500 replies did the same in an older Knight.
     with_marker_row(monkeypatch)
-    got = web.judge(active_finding(evidence="SQLITE_ERROR"), payload_replies(500))
+    assert web.judge(active_finding(evidence="SQLITE_ERROR"), payload_replies(500)).reason == blocked(1, 500)
+    got = web.judge(active_finding(evidence="SQLITE_ERROR"), payload_replies(404))
     assert got.result == "not_reproduced", got
+
+
+# --- A target that blocks the replay read as one without the finding ----------------------------
+# Three 403s from a web filter, or three redirects to a sign-in page, lack the header or the marker a row looks for whether
+# or not the weakness is there, and dropped the finding. Each case below was not_reproduced (a retest: fixed) before.
+
+
+def blocked(n, status):
+    return f"send {n} got status {status}, and only a 2xx, a 404 or a 410 can say the finding is gone, so the replies cannot drop it"
+
+
+BLOCKING = (401, 403, 407, 429, 500, 502, 503, 504, 599)
+UNSETTLED = (*BLOCKING, 100, 300, 301, 302, 304, 400, 402, 405, 406, 408, 409, 411, 418, 422, 451, 499)
+
+
+@pytest.mark.parametrize("status", UNSETTLED)
+@pytest.mark.parametrize("plugin", sorted(ROWS))
+def test_a_reply_that_settles_nothing_never_drops_a_finding(plugin, status):
+    # 10038 asks for a 2xx; no other row of the baseline names a status, so there only a header was read.
+    f = row_finding(plugin)
+    missed = [dict(r, status=status) for r in replies(f"{plugin}-negative.jsonl")]
+    for got in (web.judge(f, missed), web.judge_replays(f, three_calls(missed))):
+        assert (got.result, got.met, got.reason) == ("inconclusive", [False, False, False], blocked(1, status)), got
+    # The rule before, which only the chain reader asks for.
+    assert web.judge(f, missed, settled_only=False).result == "not_reproduced"
+    assert web.judge_replays(f, three_calls(missed), settled_only=False).result == "not_reproduced"
+
+
+@pytest.mark.parametrize("status", [200, 204, 299, 404, 410])
+def test_a_reply_that_settles_it_still_drops_a_finding_it_misses(status):
+    f = row_finding(10098)
+    assert web.judge(f, [dict(r, status=status) for r in replies("10098-negative.jsonl")]).result == "not_reproduced"
+
+
+@pytest.mark.parametrize("n", [1, 2, 3])
+def test_one_blocked_reply_among_three_misses_keeps_the_finding_and_the_reason_names_it(n):
+    f = row_finding(10038)
+    missed = [dict(r, status=403 if r["send"] == n else 200) for r in replies("10038-negative.jsonl")]
+    got = web.judge(f, missed)
+    assert (got.result, got.reason) == ("inconclusive", blocked(n, 403)), got
+
+
+def test_a_blocked_status_a_row_asks_for_is_its_answer_and_no_block(monkeypatch):
+    real = web.table()
+    row = {**real.rows[web.BASELINE][10098], "criteria": [{"kind": "status_is", "name": "status", "value": "5xx"},
+                                                         *real.rows[web.BASELINE][10098]["criteria"]]}
+    monkeypatch.setattr(web, "table", lambda: real._replace(rows={**real.rows, web.BASELINE: {**real.rows[web.BASELINE], 10098: row}}))
+    f, missed = row_finding(10098), replies("10098-negative.jsonl")
+    assert web.judge(f, [dict(r, status=503) for r in missed]).result == "not_reproduced"
+    assert web.judge(f, [dict(r, status=403) for r in missed]).reason == blocked(1, 403)
+
+
+@pytest.mark.parametrize("status", [*UNSETTLED, 404, 410])
+@pytest.mark.parametrize("plugin", [10021, 10035])
+def test_only_the_applications_own_page_confirms_a_header_that_is_missing(plugin, status):
+    # Both rows ask only that a header is absent, and a web filter's own page lacks it whether or not the site sends it.
+    # Before the fix three 403s verified the finding. A 2xx alone confirms 10021; a redirect over https is to carry the
+    # Strict-Transport-Security header too, so 10035 takes a 3xx beside it.
+    f = row_finding(plugin)
+    lacking = [dict(r, status=status) for r in replies(f"{plugin}-positive.jsonl")]
+    if plugin == 10035 and 300 <= status <= 399:
+        assert web.judge(f, lacking).result == "reproduced"
+        return
+    shows = "a 2xx or a 3xx shows" if plugin == 10035 else "a 2xx shows"
+    reason = f"send 1 got status {status}, and only {shows} what the application sends, so a header the reply lacks cannot confirm the finding"
+    for got in (web.judge(f, lacking), web.judge_replays(f, three_calls(lacking))):
+        assert (got.result, got.met, got.reason) == ("inconclusive", [True, True, True], reason), got
+    assert (web.judge_retest(f, lacking).result, web.judge_retest(f, lacking).reason) == ("cannot_confirm", reason)
+    assert web.judge(f, lacking, settled_only=False).result == "reproduced"
+    # One such reply of the three is enough, and three pages confirm.
+    one = [dict(r, status=status if r["send"] == 2 else 200) for r in lacking]
+    assert web.judge(f, one).reason.startswith(f"send 2 got status {status}, ")
+    assert {web.judge(f, [dict(r, status=s) for r in lacking]).result for s in (200, 203, 299)} == {"reproduced"}
+
+
+# --- A gateway's page, a sign-in page and a refusal are no answer of the application ---------
+
+
+def test_a_blocked_reply_that_holds_what_its_row_looks_for_still_counts():
+    # A 403 page that carries the header the row looks for shows it: only an absence is nothing seen.
+    f = row_finding(10098)
+    for status in (401, 403, 404, 500, 501):
+        assert web.judge(f, [dict(r, status=status) for r in replies("10098-positive.jsonl")]).result == "reproduced", status
+
+
+@pytest.mark.parametrize("status", [407, 429, 502, 503, 504])
+@pytest.mark.parametrize("plugin", [10098, 10036, 10037])
+def test_a_gateways_own_header_never_confirms_a_finding(plugin, status):
+    # A 502 page with Server: nginx/1.18.0 is the gateway's, and the version it names is not the application's.
+    assert web.GATEWAY == {429, 502, 503, 504} and web.IN_PLACE == {407, *web.GATEWAY}
+    f = row_finding(plugin)
+    held = [dict(r, status=status) for r in replies(f"{plugin}-positive.jsonl")]
+    reason = (f"send 1 got status {status}, which a gateway or a proxy in front of the application sends in its place, so what the reply "
+              "holds may not be the application's and cannot confirm the finding")
+    for got in (web.judge(f, held), web.judge_replays(f, three_calls(held))):
+        assert (got.result, got.met, got.reason) == ("inconclusive", [True, True, True], reason), got
+    assert (web.judge_retest(f, held).result, web.judge_retest(f, held).reason) == ("cannot_confirm", reason)
+    assert web.judge(f, held, settled_only=False).result == "reproduced"
+    one = [dict(r, status=status if r["send"] == 3 else 200) for r in held]
+    assert web.judge(f, one).reason.startswith(f"send 3 got status {status}, ")
+
+
+@pytest.mark.parametrize("status", [502, 503, 504])
+def test_the_marker_on_a_gateways_page_proves_nothing_either(status):
+    lines = [{**r, "status": status} if r["send"] < 4 else r for r in replies("40018-positive.jsonl")]
+    got = web.judge(active_finding(), lines)
+    assert got.result == "inconclusive" and f"send 1 got status {status}, which a gateway" in got.reason, got
+
+
+def test_a_gateway_status_a_row_asks_for_is_its_answer(monkeypatch):
+    real = web.table()
+    row = {**real.rows[web.BASELINE][10098], "criteria": [{"kind": "status_is", "name": "status", "value": "503"},
+                                                         *real.rows[web.BASELINE][10098]["criteria"]]}
+    monkeypatch.setattr(web, "table", lambda: real._replace(rows={**real.rows, web.BASELINE: {**real.rows[web.BASELINE], 10098: row}}))
+    assert web.judge(row_finding(10098), [dict(r, status=503) for r in replies("10098-positive.jsonl")]).result == "reproduced"
+
+
+@pytest.mark.parametrize(("control", "said"), [
+    (None, "no control send without the attack value came back"),
+    ({"status": 302}, "did not get a normal answer"),
+    ({"status": 503}, "did not get a normal answer"),
+    ({"body_b64": ""}, "did not get a normal answer"),
+    ({"status": None, "error": "refused"}, "did not arrive whole"),
+    ({"body_truncated": True}, "did not arrive whole"),
+], ids=["absent", "redirect", "gateway", "empty body", "failed", "cut short"])
+def test_a_rule_that_reads_the_page_drops_nothing_without_a_normal_answer_beside_it(control, said):
+    f = active_finding()
+    lines = replies("40018-negative.jsonl")[:3] if control is None else edited("40018-negative.jsonl", {3: control})
+    got = web.judge(f, lines)
+    assert (got.result, got.met) == ("inconclusive", [False, False, False]) and said in got.reason, got
+    assert web.judge(f, lines, settled_only=False).result == "not_reproduced"
+    # With the normal answer it drops as it did, and a rule that reads no page needs none.
+    assert web.judge(f, replies("40018-negative.jsonl")).result == "not_reproduced"
+    assert web.judge(row_finding(10098), replies("10098-negative.jsonl")).result == "not_reproduced"
+
+
+def page(body: bytes) -> str:
+    return base64.b64encode(body).decode()
+
+
+SIGN_IN = b"<html><title>Sign in</title><form action=/login method=post><input name=user><input name=password></form></html>"
+
+
+def on_all(*bodies):
+    """The negative fixture with each of its four replies' body set, the last the control's; one body is all four's."""
+    bodies = bodies * 4 if len(bodies) == 1 else bodies
+    return edited("40018-negative.jsonl", {n: {"body_b64": page(body)} for n, body in enumerate(bodies)})
+
+
+@pytest.mark.parametrize("lines", [
+    lambda: on_all(SIGN_IN),
+    lambda: on_all(*(SIGN_IN + b"<!-- token=%dabcDEF%d -->" % (n, n * 7919) for n in range(4))),
+], ids=["one page", "a page with a token of its own each time"])
+def test_a_rule_that_reads_the_page_drops_nothing_when_every_request_got_one_page(lines):
+    # The scan saw a 500 on this very request, and now it gets the page everybody gets: a changed target, no cleared finding.
+    f = active_finding()
+    for got in (web.judge(f, lines()), web.judge_replays(f, three_calls(lines()))):
+        assert (got.result, got.met) == ("inconclusive", [False, False, False]), got
+        assert "every request got one page, the one without the attack value too" in got.reason, got.reason
+    assert web.judge(f, lines(), settled_only=False).result == "not_reproduced"
+
+
+def test_one_page_is_told_by_the_first_call_when_the_later_calls_hold_no_second_digest():
+    # Only the call that carries the control holds the second digest, so of three one-send calls the first alone tells.
+    lines = on_all(*(SIGN_IN + b"<!-- %d -->" % n for n in range(4)))
+    split = [lines[0], *({k: v for k, v in r.items() if k != "page_sha256"} for r in lines[1:3]), lines[3]]
+    assert web.judge_replays(active_finding(), three_calls(split)).result == "inconclusive"
+    # One attack reply that is another page is enough to drop on, a JSON one with no second digest of its own included.
+    other = [lines[0], replies("40018-negative.jsonl")[1], *lines[2:]]
+    assert web.judge(active_finding(), other).result == "not_reproduced"
+
+
+@pytest.mark.parametrize("n", [0, 1, 2])
+def test_an_empty_reply_drops_nothing_on_a_rule_that_reads_the_page(n):
+    got = web.judge(active_finding(), edited("40018-negative.jsonl", {n: {"body_b64": ""}}))
+    assert got.result == "inconclusive" and f"send {n + 1} got an empty page" in got.reason, got
+
+
+@pytest.mark.parametrize("status", [404, 410])
+def test_a_drop_on_a_page_that_is_not_there_names_the_status(status):
+    for f, lines, more in ((active_finding(), payload_replies(status), web.HIDES),
+                           (row_finding(10098), [dict(r, status=status) for r in replies("10098-negative.jsonl")], "")):
+        got = web.judge(f, lines)
+        assert got.result == "not_reproduced" and got.reason.endswith(f"; it rests on status {status}{more}"), got
+        assert "rests on status" not in web.judge(f, lines, settled_only=False).reason
+    assert "rests on status" not in web.judge(active_finding(), replies("40018-negative.jsonl")).reason
+
+
+def test_a_drop_on_a_rule_that_reads_the_page_says_what_can_hide_the_finding():
+    # A sign-in page that repeats the address it was asked for still drops a first candidate, since no
+    # first page is there to compare with. The drop is as it was, and its reason now says so.
+    asked = on_all(*(SIGN_IN + b"<a href='?returnUrl=" + url + b"'>" for url in (b"/search?q=%27%28", b"/search?q=%27%28", b"/search?q=%27%28", b"/search?q=")))
+    for lines in (asked, replies("40018-negative.jsonl")):
+        got = web.judge(active_finding(), lines)
+        assert got.result == "not_reproduced" and got.reason.endswith("; a page that repeats the request can hide the finding"), got
+        assert web.HIDES not in web.judge(active_finding(), lines, settled_only=False).reason
+    assert web.HIDES not in web.judge(row_finding(10098), replies("10098-negative.jsonl")).reason
+
+
+OTHER = "did not get the page the first proof got"
+LISTED = b'<html><title>Shop</title><script src=/main.3f9a1c7e.js></script><p>Apple Juice, 12 left</p><!-- 03:25:11 csrf=aB3dE5fG7hJ9kL1mN3pQ5r --></html>'
+
+
+def first(body=None):
+    """The page the first proof got: the positive fixture's control, or one with `body`."""
+    return first_page() if body is None else edited("40018-positive.jsonl", {3: {"body_b64": page(body)}})[3]
+
+
+@pytest.mark.parametrize("wall", [
+    SIGN_IN,
+    # Within a tenth of the first page's length, and even its very length: the length says nothing now.
+    b"<html><title>Sign in</title>" + b"x" * (len(LISTED) - 35) + b"</html>",
+], ids=["a sign-in page", "one of the first page's length"])
+@pytest.mark.parametrize("token", [b"", b"<!-- %d -->"], ids=["the same each time", "with a number of its own each time"])
+def test_a_page_put_in_front_of_the_application_is_no_fix(wall, token):
+    f, lines = active_finding(), on_all(*(wall + (token % n if token else b"") for n in range(4)))
+    for got in (web.judge_retest(f, lines, first=first(LISTED)), web.judge_retest_replays(f, three_calls(lines), first=first(LISTED))):
+        assert (got.result, got.met) == ("cannot_confirm", [False, False, False]) and OTHER in got.reason, got
+    assert web.judge_retest(f, lines, settled_only=False).result == "fixed"
+
+
+@pytest.mark.parametrize(("before", "now"), [
+    (b'{"code":200,"data":[]}', b'{"code":403,"data":[]}'),
+    (b"<script>location='/Portal/Home2/MainPage/Index'</script>", b"<script>location='/Portal/Login2FA/SignInPage'</script>"),
+], ids=["a refusal in a number", "an address with a number in it"])
+def test_a_short_page_that_refuses_with_another_number_or_address_is_no_fix(before, now):
+    # Each pair had one second digest, and the retest said fixed.
+    f, lines = active_finding(), on_all(now)
+    for got in (web.judge_retest(f, lines, first=first(before)), web.judge_retest_replays(f, three_calls(lines), first=first(before))):
+        assert (got.result, got.met) == ("cannot_confirm", [False, False, False]) and OTHER in got.reason, got
+    assert web.judge_retest(f, on_all(before), first=first(before)).result == "fixed"
+
+
+@pytest.mark.parametrize("none", [None, {}, {"send": 4, "control": True, "status": None, "error": "refused"}])
+def test_a_retest_with_no_first_page_to_hold_the_answer_to_is_never_fixed(none):
+    got = web.judge_retest(active_finding(), replies("40018-negative.jsonl"), first=none)
+    assert got.result == "cannot_confirm" and "the page the first proof got without the attack value is not known" in got.reason, got
+
+
+NEXT_DAY = LISTED.replace(b"3f9a1c7e", b"77b0e4d2").replace(b"12 left", b"9 left").replace(b"03:25:11", b"14:02:59").replace(b"aB3dE5fG7hJ9kL1mN3pQ5r", b"Zz9yX8wV7uT6sR5qP4oN3m")
+
+
+@pytest.mark.parametrize(("attack", "harmless", "before"), [
+    (b'{"data":[]}', LISTED, LISTED), (LISTED, LISTED, LISTED), (b'{"data":[]}', NEXT_DAY, LISTED), (NEXT_DAY, NEXT_DAY, LISTED),
+], ids=["no result", "the value is ignored", "a page with new numbers and tokens", "the value ignored on such a page"])
+def test_a_true_fix_reads_fixed(attack, harmless, before):
+    # Every attack reply is a page with a 2xx, and the request without the attack value gets the page the proof got.
+    f, lines = active_finding(), on_all(attack, attack, attack, harmless)
+    for got in (web.judge_retest(f, lines, first=first(before)), web.judge_retest_replays(f, three_calls(lines), first=first(before))):
+        assert (got.result, got.met) == ("fixed", [False, False, False]) and got.reason.endswith(web.FIXED_LIMIT), got
+
+
+def test_an_older_proof_with_no_second_digest_is_held_to_its_hash_alone():
+    f, older = active_finding(), {k: v for k, v in first(LISTED).items() if k != "page_sha256"}
+    assert web.judge_retest(f, on_all(b"[]", b"[]", b"[]", LISTED), first=older).result == "fixed"
+    got = web.judge_retest(f, on_all(b"[]", b"[]", b"[]", NEXT_DAY), first=older)
+    assert got.result == "cannot_confirm" and OTHER in got.reason, got
+
+
+@pytest.mark.parametrize("changes", [
+    {n: {"status": 400} for n in range(3)}, {n: {"status": 404} for n in range(3)}, {n: {"status": 410} for n in range(3)},
+    {n: {"status": 422} for n in range(3)}, {1: {"status": 400}, 2: {"status": 422}}, {2: {"status": 404}},
+    {n: {"status": 204, "body_b64": ""} for n in range(3)}, {0: {"body_b64": ""}},
+], ids=["400", "404", "410", "422", "one 400 and one 422", "one 404", "204", "one empty 200"])
+def test_a_refusal_or_an_empty_reply_is_never_a_fix_and_the_reason_names_it(changes):
+    # An application and a filter in front of it send the same statuses.
+    lines = edited("40018-negative.jsonl", changes)
+    n = min(changes) + 1
+    sent = lines[n - 1]
+    got = web.judge_retest(active_finding(), lines, first=first_page())
+    assert (got.result, got.reason) == ("cannot_confirm", said_no(n, sent["status"], sent["body_bytes"] == 0)), got
+    assert web.judge_retest(active_finding(), lines, settled_only=False).result == "fixed"
+
+
+def test_no_verdicts_reason_is_longer_than_the_entry_holds():
+    # A reason past the schema's cap would stop its own entry. Every row, every status, every page of the control.
+    bodies = [{}, {"body_b64": ""}, {"status": 599}, {"status": None, "error": "refused"}, {"body_truncated": True}, {"body_b64": page(SIGN_IN)}]
+    cases = [(active_finding(), "40018", [edited("40018-negative.jsonl", {3: c}) for c in bodies] + [on_all(SIGN_IN), replies("40018-positive.jsonl")])]
+    cases += [(row_finding(plugin), str(plugin), [replies(f"{plugin}-{kind}.jsonl") for kind in ("negative", "positive")]) for plugin in ROWS]
+    longest = 0
+    for f, _name, sets in cases:
+        for lines in sets:
+            for status in (200, 204, 302, 400, 404, 410, 429, 500, 503, 599):
+                sent = [r if r.get("control") else {**r, "status": status} for r in lines]
+                for got in (web.judge(f, sent), web.judge_retest(f, sent, first=first_page()), web.judge_retest(f, sent)):
+                    longest = max(longest, len(got.reason))
+    assert 0 < longest <= web.REASON_MAX, longest
+
+
+def test_the_first_proofs_page_is_its_one_control_reply():
+    positive = replies("40018-positive.jsonl")
+    assert web.proof_page([positive]) == positive[3] and web.proof_page(three_calls(positive)) == {**positive[3], "send": 2}
+    assert web.proof_page([]) is None and web.proof_page([positive[:3]]) is None
+    assert web.proof_page([positive, positive]) is None
+    assert web.proof_page([[*positive[:3], {**positive[3], "status": None, "error": "refused"}]]) is None
+
+
+def test_only_a_verdict_todays_rule_does_not_give_is_named_older():
+    # A retest is asked again by the retest's judge: one that shows the finding on a page that shows the marker to every
+    # request is reproduced by it and inconclusive by a verify's, and is no older verdict.
+    from knight import findings
+
+    def named(kind, result, lines, f):
+        # The proof's own calls, at entries 1 to 3, hold the page a retest's answer is held to.
+        replays = {n: ({}, {"responses": call}) for start, of in ((1, replies("40018-positive.jsonl")), (5, lines)) for n, call in enumerate(three_calls(of), start)}
+        f = {**f, "reproduce": {"replays": [{"chain_seq": n} for n in (1, 2, 3)]}}
+        return findings._unsettled_before(f, {"kind": kind, "data": {"result": result, "replay_entry": 7, "replay_entries": [5, 6, 7]}}, replays)
+
+    f, static = active_finding(), replies("40018-static.jsonl")
+    assert web.judge_replays(f, three_calls(static)).result == "inconclusive"
+    assert named("finding_retest_reproduced", "reproduced", static, f) is False
+    assert named("finding_retest_fixed", "fixed", replies("40018-negative.jsonl"), f) is False
+    assert named("finding_retest_fixed", "fixed", payload_replies(403), f) is True
+    # A fixed result on four like sign-in pages is one only the rule before gives.
+    signed_out = edited("40018-negative.jsonl", {n: {"body_b64": page(SIGN_IN)} for n in range(4)})
+    assert named("finding_retest_fixed", "fixed", signed_out, f) is True
+    assert named("finding_dropped", "not_reproduced", payload_replies(403), f) is True
+    assert named("finding_dropped", "not_reproduced", payload_replies(404), f) is False
+
+
+def first_page():
+    """The reply the first proof got for the request without the attack value: the control of the row's positive fixture."""
+    return replies("40018-positive.jsonl")[3]
+
+
+def said_no(n, status, empty=False):
+    got = "an empty reply with status" if empty else "status"
+    return (f"send {n} got {got} {status}, which the application or something in front of it may have sent, so this shows no fix; ask the "
+            "client which of the two said no")
+
+
+@pytest.mark.parametrize("status", sorted({*UNSETTLED, 404, 410} - {500}))
+def test_a_retest_the_target_blocks_is_never_fixed(status):
+    # The control send got its normal page, so only the attack was blocked: a filter in front is not a fix. A 500 is the
+    # status the alert rested on, which has words of its own.
+    f = active_finding()
+    lines = payload_replies(status)
+    for got in (web.judge_retest(f, lines, first=first_page()), web.judge_retest_replays(f, three_calls(lines), first=first_page())):
+        assert (got.result, got.reason) == ("cannot_confirm", said_no(1, status)), got
+    assert web.judge_retest(f, lines, settled_only=False).result == "fixed"
+    assert web.judge_retest_replays(f, three_calls(lines), settled_only=False).result == "fixed"
+
+
+def test_a_fixed_result_says_what_a_page_sent_with_200_could_hide_and_an_older_one_still_reads():
+    f, lines = active_finding(), replies("40018-negative.jsonl")
+    today, older = web.judge_retest(f, lines, first=first_page()), web.judge_retest(f, lines, settled_only=False)
+    assert today.result == older.result == "fixed" and today.reason == older.reason + web.FIXED_LIMIT
+    assert today.reason.endswith("status 200 would read the same") and len(today.reason) <= web.REASON_MAX
 
 
 def test_reproduced_is_unchanged_by_the_status_rule():
@@ -1944,9 +2300,9 @@ def test_a_retest_is_fixed_when_no_reply_meets_the_criteria_and_the_control_gets
     f = active_finding()
     negative = replies("40018-negative.jsonl")
     assert [(r["status"], r["markers"], r.get("control")) for r in negative] == [(200, [], None)] * 3 + [(200, [], True)]
-    for got in (web.judge_retest(f, negative), web.judge_retest_replays(f, three_calls(negative))):
+    for got in (web.judge_retest(f, negative, first=first_page()), web.judge_retest_replays(f, three_calls(negative), first=first_page())):
         assert (got.result, got.met) == ("fixed", [False, False, False]), got
-        assert got.reason.endswith(FIXED.split("criteria", 1)[1]), got.reason
+        assert got.reason.endswith(FIXED.split("criteria", 1)[1] + web.FIXED_LIMIT), got.reason
     assert web.RETEST_RESULTS == ("reproduced", "fixed", "cannot_confirm")
 
 
@@ -1961,7 +2317,7 @@ def test_a_retest_is_fixed_when_no_reply_meets_the_criteria_and_the_control_gets
 def test_a_retest_with_no_reply_meeting_the_criteria_is_never_fixed_without_a_whole_normal_control(control, said):
     f = active_finding()
     responses = replies("40018-negative.jsonl")[:3] if control is None else edited("40018-negative.jsonl", {3: control})
-    got = web.judge_retest(f, responses)
+    got = web.judge_retest(f, responses, first=first_page())
     assert (got.result, got.met) == ("cannot_confirm", [False, False, False]), got
     assert said in got.reason, got.reason
 
@@ -2007,7 +2363,7 @@ def test_a_retest_with_two_controls_or_a_control_not_last_cannot_confirm():
     two = [*negative, {**negative[3], "send": 5}]
     early = [negative[0], negative[3], negative[1], negative[2]]
     for responses in (two, early):
-        got = web.judge_retest(f, responses)
+        got = web.judge_retest(f, responses, first=first_page())
         assert got.result == "cannot_confirm" and "control" in got.reason, got
 
 
@@ -2032,7 +2388,7 @@ def test_judge_retest_never_says_fixed_for_a_reply_set_judge_reproduces_or_canno
     f = active_finding()
     for name in ("40018-positive.jsonl", "40018-negative.jsonl", "40018-static.jsonl"):
         responses = replies(name)
-        verify, retest = web.judge(f, responses), web.judge_retest(f, responses)
+        verify, retest = web.judge(f, responses), web.judge_retest(f, responses, first=first_page())
         if verify.result == "reproduced":
             assert retest.result == "reproduced", name
         if retest.result == "fixed":
@@ -2044,11 +2400,11 @@ def test_a_retest_of_one_call_judges_its_replies_as_sent_and_a_bad_shape_cannot_
     negative = replies("40018-negative.jsonl")
     # One call of three whose sends are not 1, 2, 3 is not renumbered into a fix.
     shuffled = [{**negative[0], "send": 2}, {**negative[1], "send": 1}, negative[2], negative[3]]
-    assert web.judge_retest_replays(f, [shuffled]).result == "cannot_confirm"
+    assert web.judge_retest_replays(f, [shuffled], first=first_page()).result == "cannot_confirm"
     # Two calls, or a call with no reply, give no result either.
     calls = three_calls(negative)
     for shape in ([calls[0], calls[1]], [calls[0], [], calls[2]], [calls[0] + calls[1], calls[2]]):
-        got = web.judge_retest_replays(f, shape)
+        got = web.judge_retest_replays(f, shape, first=first_page())
         assert got.result == "cannot_confirm", (shape, got)
 # The race judge (web.judge_race). A race call's copies, as parse.replay_burst_v1 reads them, are
 # judged by the race part of catalog/verification.yaml: the row for the finding's method and path names the status and,

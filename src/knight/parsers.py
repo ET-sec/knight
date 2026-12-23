@@ -280,6 +280,8 @@ FIELDS: dict[str, dict[str, Field]] = {
         "send": INT,
         # Only on the control send's record (parse.replay_v1), and then true.
         "control": Field("bool", optional=True),
+        # Only on the records of a replay with a control send, and only for a page with a second digest (parse.page_sha256).
+        "page_sha256": _hex64(optional=True),
         "request_sha256": _text(nullable=True),
         "status": Field("int", nullable=True),
         "headers": Field("list", REPLAY_HEADERS_MAX),
@@ -437,10 +439,10 @@ TLS_ONE_FIELDS: dict[str, Field] = {
 
 
 # A race call's copies (parse.replay_burst_v1) are read line by line as replay_v1's sends are, so their
-# records hold the same fields but control: no copy is a control send, which the parser refuses. A burst that read the
+# records hold the same fields but control and page_sha256: no copy is a control send, which the parser refuses. A burst that read the
 # action's recorded uses adds the two counts to every copy's record, each a whole
 # number or null.
-FIELDS["replay_burst_v1"] = {**{key: field for key, field in FIELDS["replay_v1"].items() if key != "control"},
+FIELDS["replay_burst_v1"] = {**{key: field for key, field in FIELDS["replay_v1"].items() if key not in ("control", "page_sha256")},
                              "uses_before": Field("int", nullable=True, optional=True), "uses_after": Field("int", nullable=True, optional=True)}
 
 # garak_report_v1's records hold maps and lists of maps, so they are declared after _list and _map. A probe keeps

@@ -8490,7 +8490,7 @@ def retest(kind, finding, reps, **change):
     chain order: one call of three sends, or three calls of one)."""
     reader = records.open(ENGAGEMENT)
     bodies = [reader.read_record(r["data"]).get("responses") or [] for r in reps]
-    got = web.judge_retest_replays(finding, bodies)
+    got = web.judge_retest_replays(finding, bodies, first=findings.proof_page(ENGAGEMENT, finding))
     last = reps[-1]["data"]
     entry = {
         "finding": finding["id"],

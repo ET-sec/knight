@@ -2085,6 +2085,27 @@ def test_limitations_says_a_target_can_tell_the_replay_from_the_active_scan_and_
     assert "from `knight.report/5` on, a fixed line under it says the replay is a separate request a target can tell apart from the scan" in effect
 
 
+def test_limitations_says_which_statuses_let_a_replay_drop_a_finding_and_what_that_costs() -> None:
+    """The row names the statuses and the pages the web judge reads, what the
+    rule cannot tell, what it costs, and what became of a verdict written before it."""
+    from knight.verify import web
+
+    _gap, effect, closed = _row_with(_gap_rows(), "Only a 2xx, a 404 or a 410 lets a replay drop a finding, and a block page sent with one of them still does")
+    assert web.GONE == {404, 410} and web.IN_PLACE == {407, 429, 502, 503, 504} and web.ABSENT_ON == {"strict-transport-security": (2, 3)}
+    for phrase in ("`web._settles`", "is verified on a 2xx alone", "a 407, 429, 502, 503 or 504 confirms nothing by a header it holds",
+                   "drops nothing without a normal answer", "four like pages leave the finding a candidate",
+                   "a sign-in page that repeats the address it was asked for", "a later scan raises the finding again",
+                   "a page that starts with `{` or `[`, is held to its SHA-256 alone", "differ in numbers alone read as one",
+                   "only when each of the three attack replies is a 2xx with a body", "numbers and long tokens left out",
+                   "A site that fixes an injection by answering 400, 404 or 422", "a cache", "header rule has no such request",
+                   "still drops the finding, and in a retest calls it fixed", "the reason of a fixed result says so",
+                   "a 403 or a 500", "A verdict written before it stands as it was recorded",
+                   "`knight findings` and `knight report render` name each finding",
+                   "the next `knight verify` replays each one it dropped", "One it verified stays verified until the tester rejects it"):
+        assert phrase in effect, phrase
+    assert closed.startswith("By design"), closed
+
+
 def test_limitations_says_the_agent_probe_user_agent_is_a_fixed_public_string_a_platform_can_hide_from() -> None:
     """The agent probe sends one fixed public User-Agent on every path of every call, as the replay does,
     so a platform or a proxy in front of it can match the string and answer without its markers. The probe then names

@@ -3373,6 +3373,18 @@ def _retest_line(f: dict[str, Any], life: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+# What to do about a finding whose state an older web verdict gave on such replies, by that state.
+OLDER_NEXT = {"dropped": "run knight verify, which replays it again",
+              "verified": "check it by hand before you report it", "fixed": "retest it"}
+
+
+def _older_lines(rows: list[dict[str, Any]], older: list[str]) -> list[str]:
+    """One line for standard error per finding of `rows` whose state rests on replies that do not settle it today (findings.collect's
+    `older`): the verdict stands as it was written, and the operator is told it shows nothing and what to do."""
+    return [f"finding {f['id']} is {f['status']} on replies that do not settle it today, by a rule Knight no longer uses: {OLDER_NEXT[f['status']]}"
+            for f in rows if f["id"] in older]
+
+
 def _findings(args: argparse.Namespace) -> int:
     goal = args.goal_check is not None
     # The goal check is asked whole or not at all, and prints its own object: refused here, before any record is read.
@@ -3384,8 +3396,9 @@ def _findings(args: argparse.Namespace) -> int:
         raise findings.FindingError("--since is a chain entry number, 0 or more")
     capped: list[str] = []
     unverified: list[int] = []
+    older: list[str] = []
     public_key = Path(args.pub) if args.pub else None
-    rows = findings.collect(args.engagement, args.at, capped=capped, public_key=public_key, unverified=unverified)
+    rows = findings.collect(args.engagement, args.at, capped=capped, public_key=public_key, unverified=unverified, older=older)
     if args.status:
         rows = [f for f in rows if f["status"] == args.status]
     # Every finding's lane row is asked before either mode prints, so a finding no row holds prints nothing in either.
@@ -3407,6 +3420,7 @@ def _findings(args: argparse.Namespace) -> int:
     uncounted = [f"audit chain entry {n} is a finding rejection this listing did not count: give --pub to check its signature" if public_key is None
                  else f"audit chain entry {n} is a finding rejection this listing did not count, whose signature does not hold with the operator's key"
                  for n in unverified]
+    uncounted += _older_lines(rows, older)
     if args.json:
         print(json.dumps(rows, indent=2, sort_keys=True))
         for line in [*unjudged, *uncounted]:
@@ -3501,6 +3515,10 @@ def _report_render(args: argparse.Namespace) -> int:
               f"recorded as audit chain entry {entry['seq']}")
         if tier == "sanitized":
             print(SANITIZED_WARNING, file=sys.stderr)
+    # Said beside the report and never in it, so no byte of a report moves: a client's reader sees such a finding as settled.
+    older: list[str] = []
+    for line in _older_lines(findings.collect(args.engagement, model.head["seq"], public_key=Path(args.pub), older=older), older):
+        print(line, file=sys.stderr)
     if refused is not None:
         print(f"the sanitized tier was not written: {t(str(refused))}", file=sys.stderr)
         return 2

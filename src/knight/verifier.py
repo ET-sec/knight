@@ -127,6 +127,7 @@ not run or was not approved makes it inconclusive.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import ipaddress
 import json
@@ -460,8 +461,10 @@ def plan_retest(engagement: str, finding_ids: list[str], verified_scope: dict[st
     return [group], Retest(fid, at, findings.reproduce_sha256(f), decision.scope_sha256(verified_scope))
 
 
-def _retest_judge(f: dict[str, Any], bodies: list[dict[str, Any]]) -> web.Verdict:
-    return web.judge_retest_replays(f, [body.get("responses") or [] for body in bodies])
+def _retest_judge(engagement: str, f: dict[str, Any], bodies: list[dict[str, Any]]) -> web.Verdict:
+    """A retest's verdict, its answer without the attack value held to the page the finding's proof got (findings.proof_page).
+    A proof that cannot be read raises RecordError, and no entry is written: one judged without it would not hold when read."""
+    return web.judge_retest_replays(f, [body.get("responses") or [] for body in bodies], first=findings.proof_page(engagement, f))
 
 
 def _retest_inconclusive(f: dict[str, Any], why: str) -> web.Verdict:
@@ -489,8 +492,9 @@ def plan(engagement: str, only: list[str] | None = None, *,
     reads through its row first; a finding whose location lacks one of them, or holds one of another type, is refused
     by name (NO_LOCATION) before any group is made. `public_key` is the operator's public key: a finding rejection
     moves a finding only when it verifies with that pair, and the candidates are refused when one does not, or when
-    the chain holds one and no key is given (findings.collect_complete), so no rejected finding is replayed."""
-    candidates = [f for f in findings.collect_complete(engagement, public_key=public_key) if f["status"] == "candidate"]
+    the chain holds one and no key is given (findings.collect_complete), so no rejected finding is replayed. A finding an
+    older verdict dropped on replies that settle nothing is a candidate again (collect's `resume`)."""
+    candidates = [f for f in findings.collect_complete(engagement, public_key=public_key, resume={}) if f["status"] == "candidate"]
     if only:
         ids = {f["id"] for f in candidates}
         for fid in only:
@@ -1340,7 +1344,7 @@ def _judge_group(engagement: str, group: Group, results: list[Any], by_record: d
     row = findings.lane_row(group.findings[0].get("lane"), f"finding {group.findings[0]['id']}")
     part = _shape(row, group.findings[0])
     if retest is not None:
-        part = replace(part, judge=_retest_judge, inconclusive=_retest_inconclusive)
+        part = replace(part, judge=functools.partial(_retest_judge, engagement), inconclusive=_retest_inconclusive)
     entries: list[dict[str, Any] | None] = []
     for n, result in enumerate(results, 1):
         entry: dict[str, Any] | None = None
@@ -1352,7 +1356,8 @@ def _judge_group(engagement: str, group: Group, results: list[Any], by_record: d
         entries.append(entry)
     # The findings collect lists at the head, read once for the group: a finding listed there stays listed, as the
     # chain only grows, so each verdict below is for a finding the reader can name.
-    listed = _listed(engagement, public_key)
+    resumed: dict[str, int] = {}
+    listed = _listed(engagement, public_key, resumed)
     if isinstance(listed, str):
         return [Outcome(f["id"], "unrecorded", listed) for f in group.findings]
     # The calls that reached the chain, in chain order: the verdict names them in that order.
@@ -1372,7 +1377,7 @@ def _judge_group(engagement: str, group: Group, results: list[Any], by_record: d
                 out.append(Outcome(f["id"], "unrecorded", why))
                 continue
             # A rug pull reproduced cites the first fresh run that shows it, every other verdict the last (R5C2).
-            out.append(_append(engagement, f, reached[cite], verdict, {}, reached, listed=listed, retest=retest))
+            out.append(_append(engagement, f, reached[cite], verdict, {}, reached, listed=listed, resumed=resumed, retest=retest))
         return out
     # A call that did not finish leaves nothing to judge, so the finding stays a candidate whatever the cause; the
     # first such call names why, and records from fewer than all of a group's finished calls are never judged.
@@ -1386,15 +1391,17 @@ def _judge_group(engagement: str, group: Group, results: list[Any], by_record: d
         failure_class = _failure_class(cdata, result)
         if failure_class is not None:
             extra["failure_class"] = failure_class
-        out.append(_append(engagement, f, entry, verdict, extra, reached, listed=listed, retest=retest))
+        out.append(_append(engagement, f, entry, verdict, extra, reached, listed=listed, resumed=resumed, retest=retest))
     return out
 
 
-def _listed(engagement: str, public_key: Path | None = None) -> dict[str, dict[str, Any]] | str:
-    """The findings collect lists at the chain's head, by id, read with the operator's public key, or why it lists none."""
+def _listed(engagement: str, public_key: Path | None = None, resumed: dict[str, int] | None = None) -> dict[str, dict[str, Any]] | str:
+    """The findings collect lists at the chain's head, by id, read with the operator's public key, or why it lists none.
+    `resumed` is given the chain entry of each drop that rests on replies that settle nothing (collect's `resume`)."""
     head, _entries = records.counted(engagement)
     try:
-        return {f["id"]: f for f in findings.collect_complete(engagement, upto=head["seq"] if head is not None else None, public_key=public_key)}
+        return {f["id"]: f for f in findings.collect_complete(engagement, upto=head["seq"] if head is not None else None, public_key=public_key,
+                                                                    resume={} if resumed is None else resumed)}
     except findings.FindingError as exc:
         return f"findings.collect lists no finding at the head, so no verdict is written: {exc}"
 
@@ -1443,7 +1450,7 @@ EXTRA_KEYS = ("failure", "failure_class")
 
 def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, verdict: Any, extra: dict[str, Any],
             replays: list[dict[str, Any]] | None = None, *, listed: dict[str, dict[str, Any]] | None = None,
-            retest: Retest | None = None) -> Outcome:
+            resumed: dict[str, int] | None = None, retest: Retest | None = None) -> Outcome:
     """Append one verdict entry for a finding findings.collect lists at the head, under a check that no verdict moved
     the finding first, that each entry it cites is in the chain and is one of this finding's calls (for web, a replay
     of its request), that no later call reported the finding again after the first of its finished calls, and that
@@ -1451,7 +1458,9 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
 
     `call` is the entry `replay_entry` names. `replays` lists every call entry of the group that reached the chain, in
     chain order, and the verdict cites them as `replay_entries`; without it the verdict cites `call` alone, in the shape a
-    verdict on one call of three sends has. `listed` is collect's listing at the head, by id, read here when not given.
+    verdict on one call of three sends has. `listed` is collect's listing at the head, by id, read here when not given, and
+    `resumed` the drops that listing set aside (_listed): a verdict may be written over such a drop at once,
+    named by its entry, so a rejection or a verdict another shell wrote since stands.
     Of `extra` the entry takes only the keys EXTRA_KEYS names. With `retest` the entry is that retest's kind
     (RETEST_KINDS) with its two hashes, and it is appended only when no entry since the retest read the finding moved or
     named it (_unmoved), in place of the check that no verdict moved it first."""
@@ -1462,7 +1471,8 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
     cdata: dict[str, Any] = call["data"] if call is not None else {}
     ref = call["seq"] if call is not None else None
     if listed is None:
-        got = _listed(engagement)
+        resumed = {}
+        got = _listed(engagement, resumed=resumed)
         if isinstance(got, str):
             return Outcome(fid, "unrecorded", got)
         listed = got
@@ -1533,7 +1543,7 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
             # source of this finding newer than the drop, as the reader reopens on, and not any scan of its target.
             last = moved[-1]
             again = [*(s["chain_seq"] for s in f["sources"]), *reopeners]
-            reopened = last.get("kind") == "finding_dropped" and any(n > last["seq"] for n in again)
+            reopened = last.get("kind") == "finding_dropped" and (last["seq"] == (resumed or {}).get(fid) or any(n > last["seq"] for n in again))
             if not reopened:
                 return f"finding {fid} was already moved by audit entry {last['seq']}, so no second verdict is written"
         for cite in cited:

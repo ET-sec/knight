@@ -317,13 +317,19 @@ def test_a_lab_report_lints(tmp_path, monkeypatch):
     # Juice Shop v20.4.0 answers GET /ftp with Content-Length: 11320 and closes after 11308 bytes, as v20.3.0 also did
     # (11341 and 11329). The egress proxy refuses a reply short of its Content-Length, so no replay of the
     # Content-Security-Policy finding on /ftp gets a reply, that one finding is inconclusive, and knight verify ends 1.
-    # The day the target sends a whole reply this test fails, and then it goes back to demanding 0.
+    # The day the target sends a whole reply this test fails, and then the /ftp finding is reproduced or dropped. Juice Shop
+    # also refuses each file under /ftp/ that is no .md or .pdf with a 403, and a finding on such a page is inconclusive
+    # too: an older Knight dropped it on the three 403s.
     assert cli.main(["verify", eng, *keys, "--run-id", "m3-report-verify", "--workers", "1"]) == 1
     chain = audit.entries(eng)
     verdicts = [e for e in chain if e["kind"] in findings.VERDICTS and e["data"].get("run_id") == "m3-report-verify"]
     assert sorted(e["data"]["finding"] for e in verdicts) == to_judge, (to_judge, verdicts)
     by_id = {f["id"]: f for f in found}
-    (short,) = [e["data"] for e in verdicts if e["kind"] == "finding_replay_inconclusive"]
+    held = [e["data"] for e in verdicts if e["kind"] == "finding_replay_inconclusive"]
+    refused = [d for d in held if d["reason"].startswith("send 1 got status 403, and only a 2xx, a 404 or a 410 can say")]
+    # None is needed: whether ZAP files a finding on such a page is its spider's to say.
+    assert all(by_id[d["finding"]]["location"]["path"].startswith("/ftp/") for d in refused), held
+    (short,) = [d for d in held if d not in refused]
     ftp = by_id[short["finding"]]
     assert (ftp["location"]["method"], ftp["location"]["path"], ftp["standards"]["zap_plugin_id"]) == ("GET", "/ftp", CSP), ftp
     # Why, from Knight's own record: each of its three replay calls of the /ftp request ran to done, and the proxy
@@ -338,7 +344,8 @@ def test_a_lab_report_lints(tmp_path, monkeypatch):
         assert (proxy["exchanges"], proxy["refused"], proxy["response_bytes"], proxy["responses"], proxy["statuses"]) == (1, {"upstream": 1}, 0, [None], {}), proxy
         assert proxy["error"] is None and proxy["complete"] is True and proxy["garbled"] is False, proxy
     # Every other judged finding is reproduced or not reproduced, as before; none is inconclusive.
-    assert {e["kind"] for e in verdicts if e["data"]["finding"] != ftp["id"]} <= {"finding_replayed", "finding_dropped"}
+    kept = {d["finding"] for d in held}
+    assert {e["kind"] for e in verdicts if e["data"]["finding"] not in kept} <= {"finding_replayed", "finding_dropped"}
     verified = sorted(f["id"] for f in findings.collect(eng) if f["status"] == "verified")
     assert verified, "knight verify reproduced no finding on Juice Shop"
     monkeypatch.setattr(authenticator, "signer", lambda method: owner.signer())

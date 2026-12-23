@@ -173,6 +173,7 @@ version its verdict judged.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import ipaddress
 import json
@@ -3129,7 +3130,7 @@ def _web_candidates(engagement: str, reader: records.Reader, entry: dict[str, An
 
 def collect(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True,
             capped: list[str] | None = None, ai: bool = True, *, public_key: Path | None = None,
-            unverified: list[int] | None = None) -> list[dict[str, Any]]:
+            unverified: list[int] | None = None, older: list[str] | None = None, resume: dict[str, int] | None = None) -> list[dict[str, Any]]:
     """Every finding from the run records the engagement's audit chain vouches for, in the state its verdicts give, ordered by id.
 
     With `upto`, only chain entries up to and including that sequence number
@@ -3153,28 +3154,34 @@ def collect(engagement: str, upto: int | None = None, reader: records.Reader | N
     moves anything. When a list is given for `unverified`, it is extended, in
     chain order, with the sequence number of each rejection that moved nothing
     so, whatever its shape and whether or not its finding was reported; the
-    entry is still in the life of a finding that was.
+    entry is still in the life of a finding that was. When a list is given for
+    `older`, it is extended, by id, with each web finding whose state rests on
+    replies that settle nothing, which only the older rule
+    lets stand (`_web_judged_again`). When a dict is given for `resume`, a drop among
+    them moves nothing, so the finding is the candidate it was, and the dict
+    is given the drop's chain entry by the finding's id: knight verify and the
+    replay calls it makes read the chain so, and no report does.
     """
-    found, _life, cap = _read(engagement, upto, reader, reopen, ai, public_key=public_key, unverified=unverified)
+    found, _life, cap = _read(engagement, upto, reader, reopen, ai, public_key=public_key, unverified=unverified, older=older, resume=resume)
     if capped is not None:
         capped.extend(cap)
     return [found[k] for k in sorted(found)]
 
 
 def collect_complete(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True,
-                     ai: bool = True, *, public_key: Path | None = None) -> list[dict[str, Any]]:
+                     ai: bool = True, *, public_key: Path | None = None, resume: dict[str, int] | None = None) -> list[dict[str, Any]]:
     """`collect`, but refuses an incomplete scan: a FindingError when any record was left not judged (a reading's build
     returned None at read, as a web record's does when its secrets pass the cap on the scrub). The signed and scored
     readers (report, the results file, ci, metrics, verify) use this, so a
     capped record never silently drops from an attested artifact; `knight findings` uses `collect` with a `capped` list
     and lists the record instead, so the one interactive listing still shows the findings it can and names what it cannot.
-    `ai` and `public_key` are collect's. It refuses too, naming the entries, when any finding rejection did not verify
+    `ai`, `public_key` and `resume` are collect's. It refuses too, naming the entries, when any finding rejection did not verify
     with the operator's pair or was read with no key, so no signed or scored reader shows a finding a rejection names
     as a candidate or verified; read with a key, it adds what gets past such an entry (unverified_past).
     """
     capped: list[str] = []
     unverified: list[int] = []
-    found = collect(engagement, upto=upto, reader=reader, reopen=reopen, capped=capped, ai=ai, public_key=public_key, unverified=unverified)
+    found = collect(engagement, upto=upto, reader=reader, reopen=reopen, capped=capped, ai=ai, public_key=public_key, unverified=unverified, resume=resume)
     if capped:
         raise FindingError(
             f"the scan is incomplete: {len(capped)} record(s) not judged at read; "
@@ -3331,7 +3338,7 @@ def goal_check(rows: list[dict[str, Any]], severity: str, since: int) -> dict[st
 
 def _read(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True,
           ai: bool = True, *, public_key: Path | None = None,
-          unverified: list[int] | None = None) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]], list[str]]:
+          unverified: list[int] | None = None, older: list[str] | None = None, resume: dict[str, int] | None = None) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]], list[str]]:
     """The findings by id, each moved by the verdicts that hold, the entries that named each, and the records left not
     judged (any reading whose build returns None at read, as a web record does when its secrets pass the cap on the
     scrub), from one read of the chain. With `ai` False the ai row's reading builds nothing, and every check before it
@@ -3411,7 +3418,7 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
         entries = _entries(engagement, head, whole)
         retested: dict[str, tuple[dict[str, Any], dict[str, Any], int]] = {}
         life = _verdicts(reader, found, replays, entries, reopen, bool(capped), moved, ai,
-                         signed=_operator_signed(whole, public_key), unverified=unverified, retested=retested)
+                         signed=_operator_signed(whole, public_key), unverified=unverified, retested=retested, older=older, resume=resume)
     except (records.RecordError, loot.LootError) as exc:
         raise FindingError(str(exc)) from exc
     # Checked once every source is merged in, so a finding that grew past what the schema allows is caught too.
@@ -3475,7 +3482,7 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
               entries: list[dict[str, Any]], reopen: bool, incomplete: bool = False,
               moved: dict[str, tuple[tuple[Any, Any], int]] | None = None, ai: bool = True, *,
               signed: Callable[[dict[str, Any]], bool] = lambda entry: False,
-              unverified: list[int] | None = None,
+              unverified: list[int] | None = None, older: list[str] | None = None, resume: dict[str, int] | None = None,
               retested: dict[str, tuple[dict[str, Any], dict[str, Any], int]] | None = None) -> dict[str, list[dict[str, Any]]]:
     """Walk the chain once: list the entries that name each finding, check every verdict, and move each finding by TRANSITIONS.
     A verdict is judged again by its finding's row, on that row's replays alone (`replays[row.name]`). With `reopen`
@@ -3484,8 +3491,10 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
     the finding by the TRANSITIONS row of the verdict kind that states it (AI_VERDICT_KINDS); with `ai` False it is
     not read, as the ai row builds no finding then. A rejection moves its finding only when `signed` holds for it
     (_operator_signed); one that does not moves nothing and its sequence number goes to `unverified`, before its shape
-    or its finding is read. `retested` takes, for each finding a retest moved, its verification block, the
-    reproduce block of the retest's own replays and the entry of the move it reversed (retest_problems)."""
+    or its finding is read. `older` and `resume` are collect's. `retested` takes a retested finding's verification
+    block, its retest's own reproduce block and the entry of the move it reversed (retest_problems). A drop on replies
+    that settle nothing stands until knight verify's next verdict on its finding, which is read as one on a candidate,
+    so a report read up to an entry before that verdict still reads the drop."""
     moved = moved or {}
     life: dict[str, list[dict[str, Any]]] = {fid: [] for fid in found}
     rows = {(row[0], row[1]): row for row in TRANSITIONS}
@@ -3497,6 +3506,8 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
             sourced.setdefault(s["chain_seq"], []).append(f["id"])
     reopenable: set[str] = set()
     quieted: dict[str, set[int]] = {}
+    # The verdict entries that moved a finding on replies that settle nothing, by the older rule.
+    unsettled: set[int] = set()
 
     def quiet(f: dict[str, Any]) -> set[int]:
         if f["id"] not in quieted:
@@ -3591,6 +3602,9 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
             continue
         life[f["id"]].append(entry)
         own = lane_row(f.get("lane"), f"finding {f['id']}")
+        if reopen and kind in VERDICTS and f["status"] == "dropped" and (f["verification"] or {}).get("chain_seq") in unsettled:
+            f["status"], f["reproduce"], f["verification"] = "candidate", {}, None
+            reopenable.discard(f["id"])
         held = own.judged_again(reader, f, entry, replays[own.name], by_seq, moved.get(f["id"]))
         replayed = held[0] if kind in RETESTS and held is not None else None
         if replayed is not None and held is not None:
@@ -3599,6 +3613,11 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
             held = (f["reproduce"], FoundBack(held[1]) if kind == RETEST_REPRODUCED else held[1])
         row = rows.get((f["status"], moves)) if moves is not None else None
         if row is not None and held is not None and data["by"]["kind"] == row[3]:
+            if own.name == REPLAY_CALL[0] and _unsettled_before(f, entry, replays[own.name]):
+                if resume is not None and row[2] == "dropped":
+                    resume[f["id"]] = entry["seq"]
+                    continue
+                unsettled.add(entry["seq"])
             f["status"] = row[2]
             if replayed is not None and retested is not None:
                 retested[f["id"]] = (held[1], replayed, f["verification"]["chain_seq"])
@@ -3606,6 +3625,8 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
             # Only a verifier drop reopens on a later scan; a verified finding keeps its verdict.
             if f["status"] == "dropped" and reopen:
                 reopenable.add(f["id"])
+    if older is not None:
+        older.extend(fid for fid in sorted(found) if (found[fid]["verification"] or {}).get("chain_seq") in unsettled)
     return life
 
 
@@ -3716,6 +3737,63 @@ def reject(
                                    operator, private_key, public_key, unmoved)
     except audit.AuditError as exc:
         raise FindingError(str(exc)) from exc
+
+
+def _proof_entries(f: dict[str, Any]) -> list[Any]:
+    """The replay entries a finding's reproduce block names, in chain order: the calls it was proved on."""
+    held = (f.get("reproduce") or {}).get("replays")
+    return [r.get("chain_seq") for r in held if isinstance(r, dict)] if isinstance(held, list) else []
+
+
+def proof_page(engagement: str, f: dict[str, Any]) -> Mapping[str, Any] | None:
+    """The page the target gave the request without the attack value when the finding was proved (web.proof_page), read
+    from the records its reproduce block names, for knight verify --retest; the chain reader finds the same one in the
+    replays it holds (_judged_again). RecordError when one of those records cannot be read."""
+    named = _proof_entries(f)
+    _head, entries = records.counted(engagement)
+    reader = records.open(engagement)
+    return web.proof_page([reader.read_record(e["data"]).get("responses") or [] for e in entries if e.get("seq") in named and e.get("kind") == "call"])
+
+
+def _proof_page_held(f: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]]) -> Mapping[str, Any] | None:
+    """proof_page from the replays a chain read holds already."""
+    return web.proof_page([replays[n][1].get("responses") or [] for n in _proof_entries(f) if n in replays])
+
+
+def _web_judged_again(f: dict[str, Any], replies: list[list[Any]], stated: list[Any], *, several: bool, retest: bool,
+                      first: Mapping[str, Any] | None = None) -> web.Verdict:
+    """The verdict the replies of a recorded web verdict give, judged again as the verifier judged them; `first` is the
+    page a retest's answer is held to (web.judge_retest).
+
+    A verdict written by an older Knight could drop or verify a finding, or call a retest fixed, on replies that
+    settle nothing (web._inconclusive_if_unsettled). When today's rule does not give what the entry `stated` and the rule before it gives
+    exactly that, the entry is not forged and stands as it was written, so an older chain and a report signed over it
+    still read the same, and collect names each such finding (`older`). Such a drop is open to the next knight verify at
+    once (`resume`), and a later scan reopens it as it does any other."""
+    judge: Callable[..., web.Verdict]
+    if retest:
+        judge = functools.partial(web.judge_retest_replays if several else web.judge_retest, first=first)
+    else:
+        judge = web.judge_replays if several else web.judge
+    given = replies if several else replies[0]
+    got = judge(f, given)
+    if list(got) == stated:
+        return got
+    before = judge(f, given, settled_only=False)
+    return before if list(before) == stated else got
+
+
+def _unsettled_before(f: dict[str, Any], entry: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]]) -> bool:
+    """Whether a web verdict that held and moved its finding rests on replies that settle nothing, as one can only by the
+    older rule (_web_judged_again). A callback's and a record's own verdict cite no replay."""
+    data = entry["data"]
+    if "callback" in data or _verdict_kind(f, data) is not None:
+        return False
+    refs = data["replay_entries"] if "replay_entries" in data else [data["replay_entry"]]
+    replies = [replays[n][1]["responses"] for n in refs]
+    today = (web.judge_retest_replays(f, replies, first=_proof_page_held(f, replays)) if entry["kind"] in RETESTS
+             else web.judge_replays(f, replies))
+    return bool(today.result != data["result"])
 
 
 def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]], by_seq: dict[int, dict[str, Any]],
@@ -3859,11 +3937,9 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
         held.append({"chain_seq": n, "run_id": cdata["run_id"], "evidence_sha256": digest, "sends": sends})
     if retest and kind == RETEST_FIXED and not any(isinstance(r, dict) and r.get("control") is True for got_replies in replies for r in got_replies):
         raise FindingError(f"{where} is a fixed retest, and its replay holds no control send, so nothing shows the target answered normally")
-    if retest:
-        got = web.judge_retest_replays(f, replies) if several else web.judge_retest(f, replies[0])
-    else:
-        got = web.judge_replays(f, replies) if several else web.judge(f, replies[0])
-    if [got.result, got.criteria, got.met, got.reason] != [data.get(k) for k in ("result", "criteria", "met", "reason")]:
+    stated = [data.get(k) for k in ("result", "criteria", "met", "reason")]
+    got = _web_judged_again(f, replies, stated, several=several, retest=retest, first=_proof_page_held(f, replays) if retest else None)
+    if list(got) != stated:
         raise FindingError(f"{where} does not hold when its replay is judged again: by {web.TABLE_PATH} ({web.table().sha256[:12]}) the replies give {got.result}")
     last = held[-1]
     return own.blocks(want, got.criteria, last["run_id"], ref, last["evidence_sha256"], got.result, got.reason, entry["time"], seq, held if several else None, f["found_by"])
@@ -4179,12 +4255,13 @@ def request(engagement: str, finding_id: str, target: str, approved: str | None,
     not replayed. One that does not verify, and every one when no key is
     given, is not counted (fail closed), so none drops a finding on its word
     alone; but a finding such a rejection names is not replayed either.
+    A finding dropped on replies that settle nothing is a candidate here (collect's `resume`).
     """
     only = REPLAY_ONLY.get(statuses)
     if only is None:
         raise FindingError("a replay request is built for a candidate alone, or for knight verify --retest's REPLAYED, and for no other statuses")
     unverified: list[int] = []
-    found, life, _cap = _read(engagement, reader=reader, public_key=public_key, unverified=unverified)
+    found, life, _cap = _read(engagement, reader=reader, public_key=public_key, unverified=unverified, resume={})
     f = found.get(finding_id)
     if f is None:
         raise FindingError(f"finding {finding_id} is not one the audit chain vouches for in engagement {engagement}, so it is not replayed")

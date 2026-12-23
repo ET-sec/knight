@@ -20,17 +20,27 @@ responses)` reads the records parse.replay_v1 made of one replay call's
 three sends and returns a Verdict:
 
 - `reproduced` when all three replies arrived and each meets every
-  criterion of the row;
+  criterion of the row, except for a row that looks for a missing header while
+  a payload reply is no page of the application's (ABSENT_ON), and for any row
+  while a payload reply got a status a gateway or a proxy sends in the
+  application's place (IN_PLACE), which are inconclusive
+  (`_inconclusive_if_unsettled`);
 - `not_reproduced` when all three arrived and none meets them, except for
   a row that judges an alert on its status line alone
   (only_with_status_evidence) while a payload reply still got that status
-  (`_inconclusive_if_status_kept`), which is inconclusive;
+  (`_inconclusive_if_status_kept`), and except while a payload reply got a
+  status that cannot say the finding is gone (`_inconclusive_if_unsettled`),
+  which are inconclusive;
 - `inconclusive` otherwise: fewer than three replies, a send that failed or
   got no status, replies that disagree, a truncated body a criterion needs, a
   header value the record does not keep, or a finding that is not replayable.
 
-So a drop needs three replies that all arrived and all missed, and anything
-the replay could not show leaves the finding a candidate.
+So a drop needs three replies that all arrived, all missed and each have a
+2xx, a 404 or a 410, or the status the row asks for,
+and anything the replay could not show leaves the finding a candidate.
+A missing header is confirmed on a 2xx alone, and
+nothing a 407, 429, 502, 503 or 504 reply holds confirms a finding. A
+block page sent with status 200 still reads as a page without the finding.
 
 A row that reads the reply's body (a body_contains criterion, `needs_control`)
 is verified on a marker word, and a page that shows the word to every request
@@ -44,7 +54,10 @@ without any marker the row reads; a control reply that got another answer
 could be ruled out, did not arrive, or is missing leaves the finding a
 candidate. The payload replies' status is never compared with the control's,
 so an error page that holds the marker against a normal page without it
-verifies. A drop needs no control.
+verifies. A drop needs the same normal answer, and one that is another page than
+the payload replies: a target that does not answer
+the harmless request, or answers every request with one page, shows nothing by a
+marker it lacks.
 A row that reads no body takes no control send, and a replay that holds one
 for it is inconclusive. The three replies a verdict counts are the payload
 replies alone.
@@ -131,6 +144,19 @@ CONTROL_KEYS = {"status_is", "body"}
 CONTROL_STATUS = re.compile(r"^2[0-9x][0-9x]$")
 HEADER_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9a-z-]{1,256}$")  # an HTTP token (RFC 9110), lowercase
 STATUS = re.compile(r"^[1-5][0-9x][0-9x]$")
+# The statuses that can drop a finding: any 2xx, a page that was read, and 404 and 410, a page that is not there.
+# Any other status, a redirect to a sign-in page or a filter's 400 among them, settles nothing (_settles).
+GONE = frozenset({404, 410})
+# The first digits of the statuses that show what the application itself sends, by the header a row finds missing: a 2xx,
+# and for Strict-Transport-Security a redirect too, since a redirect over https is to carry it. A web
+# filter's page, a sign-in redirect or a fault lacks every header, whether or not the application sends it.
+ABSENT_ON = {"strict-transport-security": (2, 3)}
+ABSENT_ON_ANY = (2,)
+# The statuses a gateway in front of the application sends in its place, the four the quiet target's count takes for no
+# answer, and with them a proxy's own 407. What such a reply holds may be the gateway's, so
+# it confirms nothing.
+GATEWAY = frozenset({429, 502, 503, 504})
+IN_PLACE = GATEWAY | {407}
 # An HTTP status line as ZAP writes a reply's in an alert's evidence: a version, a three digit status and an optional reason
 # phrase of letters. Knight's fixed pattern, matched in full against the evidence, which is text a target shaped and is
 # never compiled, copied or printed; the row's only_with_status_evidence names the status (`_status_line_is`).
@@ -238,8 +264,9 @@ def _row_problems(section: str, plugin: Any, row: Any, kinds: Sequence[str]) -> 
     wrong = [p for n, c in enumerate(criteria, 1) for p in _criterion_problems(f"{at} criterion {n}", c, kinds, markers)]
     problems += wrong
     if criteria and not wrong:
-        # The longest drop reason the row can give: every criterion missed on every send, with a three digit status.
-        worst = _dropped([", ".join(MISSES[c["kind"]].format(status="000", **c) for c in criteria)] * SENDS)
+        # The longest drop reason the row can give: every criterion missed on every send, with a three digit status, the
+        # statuses of pages that are not there (_rests_on) and, for a row that reads the page, HIDES.
+        worst = _dropped([", ".join(MISSES[c["kind"]].format(status="000", **c) for c in criteria)] * SENDS) + RESTS_ON.format("404 and 410") + (HIDES if needs_control(row) else "")
         if len(worst) > REASON_MAX:
             problems.append(f"{at}: a reply that misses every criterion on all {SENDS} sends gives a reason of {len(worst)} characters, "
                             f"and a verdict's reason holds at most {REASON_MAX} characters")
@@ -548,20 +575,38 @@ def _dropped(seen: Sequence[str]) -> str:
     return f"all {SENDS} replies arrived and none met the criteria ({'; '.join(f'send {n}: {m}' for n, m in enumerate(seen, 1))})"
 
 
+# What a drop's reason adds when a reply was a page that is not there: the miss alone names no status for most rows.
+RESTS_ON = "; it rests on status {}"
+# What the drop of a row that reads the page says of its own limit: there is no first page to compare
+# with, and a sign-in page that repeats the address it was asked for differs from the one without the attack value.
+HIDES = "; a page that repeats the request can hide the finding"
+
+
+def _rests_on(payload: Sequence[Mapping[str, Any]]) -> str:
+    gone = sorted({r["status"] for r in payload if r["status"] in GONE})
+    return RESTS_ON.format(" and ".join(map(str, gone))) if gone else ""
+
+
 def _misses(criteria: Sequence[Mapping[str, Any]], reply: Mapping[str, Any]) -> str:
     return ", ".join(MISSES[c["kind"]].format(status=reply["status"], **c) for c in criteria if CHECKS[c["kind"]](c, reply) is False)
 
 
-def judge(finding: Mapping[str, Any], responses: Sequence[Any]) -> Verdict:
-    """The verdict three replay replies, and for a row that reads the body one control reply, give on a finding."""
+def judge(finding: Mapping[str, Any], responses: Sequence[Any], *, settled_only: bool = True) -> Verdict:
+    """The verdict three replay replies, and for a row that reads the body one control reply, give on a finding.
+
+    `settled_only` False is the older rule, which judged a finding on replies of any status. Only the
+    chain reader asks for it, to read a verdict written then (findings._web_judged_again); no new verdict is judged so."""
     why = replayable(finding)
     row = _row(finding) if why is None else None
     if row is None:
         return Verdict("inconclusive", [], [], why or "no row")
     controls = [r for r in responses if _is_control(r)]
     payload = [r for r in responses if not _is_control(r)]
-    verdict = _inconclusive_if_status_kept(row, _judge_payload(row, payload), payload)
-    if not controls and not (needs_control(row) and verdict.result == "reproduced"):
+    verdict = _payload_verdict(row, payload, settled_only)
+    turning = ("reproduced", "not_reproduced") if settled_only else ("reproduced",)
+    if verdict.result == "not_reproduced" and settled_only:
+        verdict = verdict._replace(reason=verdict.reason + _rests_on(payload))
+    if not controls and not (needs_control(row) and verdict.result in turning):
         return verdict
     criteria, met = verdict.criteria, verdict.met
     plugin = finding["standards"].get("zap_plugin_id")
@@ -569,6 +614,10 @@ def judge(finding: Mapping[str, Any], responses: Sequence[Any]) -> Verdict:
         return Verdict("inconclusive", criteria, met, f"the replay holds a control send, and ZAP rule {plugin} reads no body and takes none")
     if len(controls) > CONTROLS or (controls and (responses[-1] is not controls[0] or controls[0].get("send") != SENDS + 1)):
         return Verdict("inconclusive", criteria, met, f"the replay holds {len(controls)} control sends, and a verdict takes exactly one, last, as send {SENDS + 1}")
+    if verdict.result == "not_reproduced" and settled_only:
+        # A row that reads no body took its leave above, so this drop rests on a marker no reply held.
+        why = _no_normal_answer(row, controls) or _says_nothing(controls[0], payload)
+        return verdict._replace(reason=verdict.reason + HIDES) if why is None else Verdict("inconclusive", criteria, met, f"{verdict.reason}, and {why}")
     if verdict.result != "reproduced":
         return verdict
     if not controls:
@@ -608,6 +657,89 @@ def _inconclusive_if_status_kept(row: Mapping[str, Any], verdict: Verdict, paylo
                    "showed, so the replay repeated what the alert rested on and cannot drop it")
 
 
+def _asked(criteria: Sequence[Mapping[str, Any]], reply: Mapping[str, Any]) -> bool:
+    """Whether a reply that arrived got a status the row asks for itself."""
+    return any(c["kind"] == "status_is" and _status(c, reply) is True for c in criteria)
+
+
+def _settles(criteria: Sequence[Mapping[str, Any]], reply: Mapping[str, Any]) -> bool:
+    """Whether a reply that misses its row can say the finding is gone: a 2xx, a 404 or a 410, or a status the row asks for."""
+    status = reply["status"]
+    return 200 <= status <= 299 or status in GONE or _asked(criteria, reply)
+
+
+def _no_normal_answer(row: Mapping[str, Any], controls: Sequence[Any]) -> str | None:
+    """Why the control reply of a replay whose payload replies all missed shows no normal answer; None when it does."""
+    if not controls:
+        return "no control send without the attack value came back to show the target answered normally"
+    if not _arrived(controls[0]) or controls[0]["body_truncated"]:
+        return "the control send without the attack value did not arrive whole"
+    status = _control_status(row)
+    if status is None or not _healthy(status, controls[0]):
+        return (f"the control send without the attack value did not get a normal answer (status {status or '2xx'} with a body that "
+                "is not empty), so the missing marker may be an error page or a redirect, not a fix")
+    return None
+
+
+def _alike(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
+    """Whether two replies are one page: the same body, or the same once numbers and long tokens are left out
+    (parse.page_sha256, which the records of a call with a control send hold)."""
+    if one["body_sha256"] == other.get("body_sha256"):
+        return True
+    digest = one.get("page_sha256")
+    return isinstance(digest, str) and digest == other.get("page_sha256")
+
+
+def _says_nothing(control: Mapping[str, Any], payload: Sequence[Mapping[str, Any]]) -> str | None:
+    """Why payload replies without the marker say nothing of the finding, or None: one is empty, or every request got one
+    page, the control's too, as a sign-in page put in front answers. Of three one-send calls only the first holds the
+    second digest, so a later reply that cannot be compared does not make the pages differ. In a call that holds the
+    digest on a later reply, a reply with none is a page that has none, such as JSON, and so another page."""
+    for n, reply in enumerate(payload, 1):
+        if reply["body_bytes"] == 0:
+            return f"send {n} got an empty page, which says nothing of the finding"
+    like = [_alike(r, control) for r in payload]
+    told = any("page_sha256" in r for r in payload[1:])
+    if any(like) and all(same or not (told or "page_sha256" in r) for same, r in zip(like, payload, strict=True)):
+        return ("every request got one page, the one without the attack value too, as a sign-in page or another page in front of the "
+                "application answers, so the missing marker says nothing of the finding")
+    return None
+
+
+def _inconclusive_if_unsettled(verdict: Verdict, payload: Sequence[Any]) -> Verdict:
+    """A verdict turned inconclusive when one of the three payload replies settles nothing; the first such reply is the reason.
+
+    A web filter's page, a sign-in redirect, a rate limit or a fault lacks a header or a marker whether or not the finding
+    is there. So a drop needs three replies that each settle it (_settles), and a header is
+    found missing only on a page of the application's (ABSENT_ON). A reply with a status a gateway or a
+    proxy sends (IN_PLACE) confirms no row at all, since what it holds may be the gateway's own. A
+    header or a marker any other reply holds was seen, whatever its status. A status the row asks for is its answer."""
+    absent = [c["name"] for c in verdict.criteria if c["kind"] == "header_absent"]
+    for n, reply in enumerate(payload, 1):
+        if verdict.result == "not_reproduced" and not _settles(verdict.criteria, reply):
+            return Verdict("inconclusive", verdict.criteria, verdict.met,
+                           f"send {n} got status {reply['status']}, and only a 2xx, a 404 or a 410 can say the finding is gone, so the "
+                           "replies cannot drop it")
+        if verdict.result != "reproduced" or _asked(verdict.criteria, reply):
+            continue
+        shows = next((on for on in (ABSENT_ON.get(name, ABSENT_ON_ANY) for name in absent) if reply["status"] // 100 not in on), None)
+        if shows is not None:
+            return Verdict("inconclusive", verdict.criteria, verdict.met,
+                           f"send {n} got status {reply['status']}, and only {' or '.join(f'a {d}xx' for d in shows)} shows what the application "
+                           "sends, so a header the reply lacks cannot confirm the finding")
+        if reply["status"] in IN_PLACE:
+            return Verdict("inconclusive", verdict.criteria, verdict.met,
+                           f"send {n} got status {reply['status']}, which a gateway or a proxy in front of the application sends in its place, "
+                           "so what the reply holds may not be the application's and cannot confirm the finding")
+    return verdict
+
+
+def _payload_verdict(row: Mapping[str, Any], payload: Sequence[Any], settled_only: bool) -> Verdict:
+    """The verdict the payload replies give, each rule that keeps a finding applied to a drop; judge and judge_retest share it."""
+    verdict = _inconclusive_if_status_kept(row, _judge_payload(row, payload), payload)
+    return _inconclusive_if_unsettled(verdict, payload) if settled_only else verdict
+
+
 def _judge_payload(row: Mapping[str, Any], responses: Sequence[Any]) -> Verdict:
     """The verdict the three payload replies give by the row's criteria, before any control send is read."""
     criteria = [dict(c) for c in row["criteria"]]
@@ -631,7 +763,7 @@ def _calls(n: int) -> str:
     return f"{n} call{'' if n == 1 else 's'}"
 
 
-def judge_replays(finding: Mapping[str, Any], calls: Sequence[Sequence[Any]]) -> Verdict:
+def judge_replays(finding: Mapping[str, Any], calls: Sequence[Sequence[Any]], *, settled_only: bool = True) -> Verdict:
     """The verdict the replies of one replay call of three sends, or of three one-send calls, give on a finding.
 
     `calls` holds each call's replies, in chain order. One call of three is
@@ -642,12 +774,12 @@ def judge_replays(finding: Mapping[str, Any], calls: Sequence[Sequence[Any]]) ->
     the body carries after its payload send, is set after the three, as send
     4. Only payload replies count toward the shape. Any other shape, a call with no reply included, is
     inconclusive: a verdict needs all three replies, and no call counts for
-    another.
+    another. `settled_only` is judge's.
     """
     counts, joined = _joined(calls)
     if counts == [SENDS]:
-        return judge(finding, calls[0])
-    verdict = judge(finding, joined)
+        return judge(finding, calls[0], settled_only=settled_only)
+    verdict = judge(finding, joined, settled_only=settled_only)
     if counts == [1] * SENDS or replayable(finding) is not None:
         return verdict
     return Verdict("inconclusive", verdict.criteria, verdict.met, _shape_reason(counts))
@@ -674,16 +806,44 @@ def _shape_reason(counts: Sequence[int]) -> str:
 # The retest flow: a verified finding replayed after the client says it is fixed, with the sends and the
 # control send a verify takes, gives one of these three results, all by code and none by a model.
 RETEST_RESULTS = ("reproduced", "fixed", "cannot_confirm")
+# What a fixed result says of its own limit: the control carries no attack, so a filter lets it pass.
+FIXED_LIMIT = "; a filter that answers the attack alone with a page of its own and status 200 would read the same"
 
 
-def judge_retest(finding: Mapping[str, Any], responses: Sequence[Any]) -> Verdict:
-    """The result a retest's three replay replies and its one control reply give on a verified finding.
+def proof_page(calls: Sequence[Sequence[Any]]) -> Mapping[str, Any] | None:
+    """The one control reply of the calls a finding was proved on, the page the target gave the request without the attack
+    value while the weakness was there; None when they hold none, more than one, or one that did not arrive."""
+    controls = [r for call in calls for r in call if _is_control(r)]
+    return controls[0] if len(controls) == CONTROLS and _arrived(controls[0]) else None
+
+
+def _other_page(first: Mapping[str, Any] | None, control: Mapping[str, Any]) -> str | None:
+    """Why a retest's control reply is not the page the first proof saw (`first`, proof_page), or None when it is.
+
+    A sign-in page, or any page put in front of the application, answers every request, the one without the attack value
+    too, with a 2xx, and holds no marker: that is no fix. The body is never kept, so the page is told by
+    its SHA-256 and by its second digest (_alike); a proof written before that digest is held to its SHA-256 alone."""
+    if first is None or not _arrived(first):
+        return "the page the first proof got without the attack value is not known, so nothing shows the application answered"
+    if _alike(control, first):
+        return None
+    return ("the control send without the attack value did not get the page the first proof got: a sign-in page, another page in front "
+            "or a changed application may have answered, so look at the page and decide by hand")
+
+
+def judge_retest(finding: Mapping[str, Any], responses: Sequence[Any], *, settled_only: bool = True,
+                 first: Mapping[str, Any] | None = None) -> Verdict:
+    """The result a retest's three replay replies and its one control reply give on a verified finding. A client told
+    `fixed` wrongly is worse than a tester asked to look.
 
     reproduced when all three payload replies meet every criterion of the row, whatever the control says: the attack
-    showed the finding again. fixed when all three arrived, none met the criteria, and the control send, the one
+    showed the finding again. fixed when all three arrived with a 2xx and a body, none met the criteria, and the control send, the one
     control, last, as send 4, arrived whole and got a normal answer (the row's control status and a body that is not
-    empty). cannot_confirm for anything else: the replies disagree, one did not arrive or cannot be judged, the payload
-    still got the status line its alert rested on (_inconclusive_if_status_kept), the control is missing, not last,
+    empty) that is the page `first` holds, the one the first proof got for the same request (proof_page, _other_page).
+    cannot_confirm for anything else: the replies disagree, one did not arrive or cannot be judged, the payload
+    still got the status line its alert rested on (_inconclusive_if_status_kept), or a reply is empty or no 2xx, which the
+    application and a filter in front of it send alike (`settled_only` as judge's; without it neither that nor `first` is
+    read), `first` is not given, the control is missing, not last,
     doubled, failed, cut short, a redirect, an error or an empty page, or the row takes no control send at all (decision
     R2: nothing then shows the target answered normally). One failed request never means fixed. `judge` is not used
     for the control: it reads one only on a reproduced payload, and a fix is a payload that did not reproduce.
@@ -694,8 +854,17 @@ def judge_retest(finding: Mapping[str, Any], responses: Sequence[Any]) -> Verdic
         return Verdict("cannot_confirm", [], [], why or "no row")
     controls = [r for r in responses if _is_control(r)]
     payload = [r for r in responses if not _is_control(r)]
-    verdict = _inconclusive_if_status_kept(row, _judge_payload(row, payload), payload)
+    verdict = _payload_verdict(row, payload, False)
     criteria, met = verdict.criteria, verdict.met
+    if settled_only and verdict.result == "not_reproduced":
+        for n, reply in enumerate(payload, 1):
+            if not 200 <= reply["status"] <= 299 or reply["body_bytes"] == 0:
+                got = f"{'an empty reply with ' if reply['body_bytes'] == 0 else ''}status {reply['status']}"
+                return Verdict("cannot_confirm", criteria, met,
+                               f"send {n} got {got}, which the application or something in front of it may have sent, so this shows no "
+                               "fix; ask the client which of the two said no")
+    elif settled_only:
+        verdict = _inconclusive_if_unsettled(verdict, payload)
     if verdict.result == "reproduced":
         return Verdict("reproduced", criteria, met, verdict.reason)
     if verdict.result != "not_reproduced":
@@ -703,31 +872,26 @@ def judge_retest(finding: Mapping[str, Any], responses: Sequence[Any]) -> Verdic
     if not needs_control(row):
         return Verdict("cannot_confirm", criteria, met, f"{verdict.reason}, and ZAP rule {finding['standards'].get('zap_plugin_id')} reads no body "
                                                         "and takes no control send, so a retest never shows it fixed")
-    if not controls:
-        return Verdict("cannot_confirm", criteria, met, f"{verdict.reason}, and no control send without the attack value came back to show "
-                                                        "the target answered normally")
-    if len(controls) > CONTROLS or responses[-1] is not controls[0] or controls[0].get("send") != SENDS + 1:
+    if controls and (len(controls) > CONTROLS or responses[-1] is not controls[0] or controls[0].get("send") != SENDS + 1):
         return Verdict("cannot_confirm", criteria, met, f"{verdict.reason}, and the replay holds {len(controls)} control sends, and a retest "
                                                         f"takes exactly one, last, as send {SENDS + 1}")
-    control = controls[0]
-    if not _arrived(control) or control["body_truncated"]:
-        return Verdict("cannot_confirm", criteria, met, f"{verdict.reason}, and the control send without the attack value did not arrive whole")
-    status = _control_status(row)
-    if status is None or not _healthy(status, control):
-        return Verdict("cannot_confirm", criteria, met, f"{verdict.reason}, and the control send without the attack value did not get a "
-                                                        f"normal answer (status {status or '2xx'} with a body that is not empty), so the "
-                                                        "missing marker may be an error page or a redirect, not a fix")
+    why = _no_normal_answer(row, controls)
+    if why is None and settled_only:
+        why = _other_page(first, controls[0])
+    if why is not None:
+        return Verdict("cannot_confirm", criteria, met, f"{verdict.reason}, and {why}")
     return Verdict("fixed", criteria, met, f"{verdict.reason}, and the control send without the attack value got a normal answer "
-                                           f"(status {status} with a body that is not empty)")
+                                           f"(status {_control_status(row)} with a body that is not empty)" + (FIXED_LIMIT if settled_only else ""))
 
 
-def judge_retest_replays(finding: Mapping[str, Any], calls: Sequence[Sequence[Any]]) -> Verdict:
+def judge_retest_replays(finding: Mapping[str, Any], calls: Sequence[Sequence[Any]], *, settled_only: bool = True,
+                         first: Mapping[str, Any] | None = None) -> Verdict:
     """The retest result the replies of one replay call of three sends, or of three one-send calls, give on a finding,
-    joined as judge_replays joins them; any other shape cannot confirm."""
+    joined as judge_replays joins them; any other shape cannot confirm. `first` is judge_retest's."""
     counts, joined = _joined(calls)
     if counts == [SENDS]:
-        return judge_retest(finding, calls[0])
-    verdict = judge_retest(finding, joined)
+        return judge_retest(finding, calls[0], settled_only=settled_only, first=first)
+    verdict = judge_retest(finding, joined, settled_only=settled_only, first=first)
     if counts == [1] * SENDS or replayable(finding) is not None:
         return verdict
     return Verdict("cannot_confirm", verdict.criteria, verdict.met, _shape_reason(counts))

@@ -63,10 +63,11 @@ def scanned(verified, docker, monkeypatch):
     return found
 
 
-def answer(docker, monkeypatch, headers, returncode=0, before=None, log=None):
+def answer(docker, monkeypatch, headers, returncode=0, before=None, log=None, status=200):
     """Answer every replay run with one reply per send its argv asks for, carrying `headers`, for the request its argv
     names; the requests sent, one per run. `headers` and `returncode` may be functions of the run's ordinal, so one
-    call of a request's three can answer differently, and `log` gets (method, path, host, sends, ordinal) per run."""
+    call of a request's three can answer differently, and `log` gets (method, path, host, sends, ordinal) per run. Every
+    reply has the status `status`."""
     sent = []
 
     def fake(cmd, **kwargs):
@@ -82,7 +83,7 @@ def answer(docker, monkeypatch, headers, returncode=0, before=None, log=None):
             before()
         _, sha256 = findings.request_bytes(method, path, host)
         said = headers(int(ordinal)) if callable(headers) else headers
-        out = b"".join(json.dumps({"send": n, "request_sha256": sha256, "status": 200, "headers": said, "body_b64": "", "body_truncated": False,
+        out = b"".join(json.dumps({"send": n, "request_sha256": sha256, "status": status, "headers": said, "body_b64": "", "body_truncated": False,
                                    "started": "2026-10-29T10:00:00.000000Z"}).encode() + b"\n" for n in range(1, int(sends) + 1))
         docker.last_replay_output = out  # the fake egress proxy frames the same reply the tool read
         code = returncode(int(ordinal)) if callable(returncode) else returncode
@@ -181,6 +182,163 @@ def test_a_replay_that_misses_the_criteria_drops_its_findings_with_the_reason(ve
     assert all(e["kind"] == "finding_dropped" for e in verdicts())
     # Only the verdict that verifies holds its finding's severity (the campaign loop's goal check reads it there).
     assert verdicts() and all("severity" not in e["data"] for e in verdicts())
+
+
+@needs_opa
+@pytest.mark.parametrize("status", [403, 429, 503, 302, 406])
+def test_a_target_that_blocks_every_replay_drops_no_finding(verified, home, docker, monkeypatch, status):
+    # End to end. Before the fix knight verify dropped every one of these findings: three blocked
+    # replies arrived, and none held what its row looks for.
+    scanned(verified, docker, monkeypatch)
+    answer(docker, monkeypatch, CLOSED, status=status)
+    assert verify(verified) == 1
+    got = verdicts()
+    assert len(got) == 10 and {e["kind"] for e in got} == {"finding_replay_inconclusive"}
+    assert all(e["data"]["reason"].startswith(f"send 1 got status {status}, and only a 2xx, a 404 or a 410 can say") for e in got)
+    assert {f["status"] for f in findings.collect(ENGAGEMENT)} == {"candidate"}
+
+
+def dropped_on_blocks(verified, docker, monkeypatch):
+    """A chain as knight verify left it before ten findings dropped on three 403s each. Their ids."""
+    scanned(verified, docker, monkeypatch)
+    answer(docker, monkeypatch, CLOSED, status=403)
+    with monkeypatch.context() as before:
+        before.setattr(web, "_inconclusive_if_unsettled", lambda verdict, payload: verdict, raising=False)
+        assert verify(verified) == 0
+    dropped = {e["data"]["finding"] for e in verdicts()}
+    assert len(dropped) == 10 and {e["kind"] for e in verdicts()} == {"finding_dropped"}
+    return dropped
+
+
+def states(ids, **kw):
+    return {f["status"] for f in findings.collect(ENGAGEMENT, **kw) if f["id"] in ids}
+
+
+def verify_as(verified, run_id):
+    return cli.main(["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", run_id])
+
+
+@needs_opa
+def test_a_drop_written_before_the_blocked_rule_still_reads_and_the_listing_names_it(verified, home, docker, monkeypatch, capsys):
+    # Judged again by today's rule alone such a drop would not hold, and one would stop every listing, plan and report of
+    # its engagement. It reads as it was written, and the listing says so on standard error; a filter names only its own.
+    dropped = dropped_on_blocks(verified, docker, monkeypatch)
+    assert states(dropped) == {"dropped"}
+    for extra, named in (((), dropped), (("--json",), dropped), (("--status", "candidate"), set())):
+        capsys.readouterr()
+        assert cli.main(["findings", ENGAGEMENT, *extra]) == 0
+        out, err = capsys.readouterr()
+        said = [line for line in err.splitlines() if " on replies that do not settle it today" in line]
+        assert {line.split()[1] for line in said} == named and len(said) == len(named) and "replies that do not settle it today" not in out, (extra, err)
+        assert all(" is dropped on " in line and line.endswith("run knight verify, which replays it again") for line in said)
+
+
+@needs_opa
+@pytest.mark.parametrize("runs", [
+    [(CLOSED, 403, 1, "candidate"), (OPEN, 200, 0, "verified")],
+    [(OPEN, 200, 0, "verified")],
+    [(CLOSED, 200, 0, "dropped")],
+], ids=["still blocked, then shown", "shown", "gone"])
+def test_a_finding_dropped_on_blocks_is_replayed_by_the_next_verify_with_no_new_scan(verified, home, docker, monkeypatch, runs):
+    # A true finding a web filter hid is not left hidden until somebody scans again. The chain is never
+    # rewritten, so what a report signed at the old head reads does not move.
+    dropped = dropped_on_blocks(verified, docker, monkeypatch)
+    head = audit.entries(ENGAGEMENT)[-1]["seq"]
+    for n, (headers, status, code, state) in enumerate(runs, 2):
+        assert {f["id"] for group in verifier.plan(ENGAGEMENT)[0] for f in group.findings} == dropped
+        answer(docker, monkeypatch, headers, status=status)
+        assert verify_as(verified, f"v{n}") == code
+        older: list[str] = []
+        assert states(dropped, older=older) == {state} and older == []
+        assert states(dropped, upto=head) == {"dropped"}
+    # The last verdict stands on replies that arrived: no further verify takes the finding, and a later scan reopens only a drop.
+    assert verifier.plan(ENGAGEMENT)[0] == []
+    docker.stdout = ZAP_JUICE_SHOP.read_bytes()
+    assert run.execute(dict(ZAP_SCAN, run_id="z2"), verified[0], verified[2]).status == "done"
+    assert states(dropped) == {"candidate" if state == "dropped" else "verified"}
+
+
+@needs_opa
+def test_a_finding_the_tester_rejects_after_its_drop_reopened_is_never_replayed_again(verified, home, docker, monkeypatch):
+    # The older drop, a verify the target still blocks, then the tester's own word, which stands over both.
+    dropped = dropped_on_blocks(verified, docker, monkeypatch)
+    answer(docker, monkeypatch, CLOSED, status=403)
+    assert verify_as(verified, "v2") == 1 and states(dropped) == {"candidate"}
+    fid = min(dropped)
+    assert cli.main(["findings", "reject", ENGAGEMENT, fid, "--reason", "a false positive", "--scope", str(verified[3]),
+                     "--key", str(verified[1]), "--pub", str(verified[2]), "--no-passkey"]) == 0
+    resume: dict[str, int] = {}
+    for kw in ({}, {"resume": resume}):
+        (f,) = [f for f in findings.collect(ENGAGEMENT, public_key=verified[2], **kw) if f["id"] == fid]
+        assert (f["status"], f["verification"]["result"]) == ("dropped", "rejected"), kw
+    groups, _skipped = verifier.plan(ENGAGEMENT, public_key=verified[2])
+    assert {f["id"] for group in groups for f in group.findings} == dropped - {fid}
+    # Nor can a verdict judged before the rejection be written over it: the drop set aside is no longer the last move.
+    before = len(audit.entries(ENGAGEMENT))
+    calls = [e for e in replay_calls("v2") if e["data"]["replay_of"]["finding"] == fid] or replay_calls("v2")
+    out = verifier._append(ENGAGEMENT, dict(f, status="candidate"), calls[-1], web.Verdict("not_reproduced", [], [], "late"), {}, calls,
+                           listed={fid: f}, resumed=resume)
+    assert out.result == "unrecorded" and "was already moved by audit entry" in out.reason and len(audit.entries(ENGAGEMENT)) == before
+
+
+@needs_opa
+def test_a_report_of_an_older_drop_names_it_on_standard_error_alone(verified, home, docker, monkeypatch, tmp_path, capsys):
+    dropped = dropped_on_blocks(verified, docker, monkeypatch)
+    (tmp_path / "out").mkdir()
+    notes = Path(__file__).parent / "fixtures" / "report" / "notes-lab.yaml"
+    capsys.readouterr()
+    assert cli.main(["report", "render", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--notes", str(notes),
+                     "--tier", "full", "-o", str(tmp_path / "out")]) == 0
+    out, err = capsys.readouterr()
+    assert {line.split()[1] for line in err.splitlines() if " on replies that do not settle it today" in line} == dropped
+    (kept,) = [path for path in (tmp_path / "out").iterdir() if path.suffix == ".md"]
+    assert "settle it today" not in out + kept.read_text(encoding="utf-8")
+
+
+@needs_opa
+def test_two_verifies_of_one_drop_on_blocks_write_one_verdict_that_moves_it(verified, home, docker, monkeypatch):
+    # The second shell judged its replays before the first one's verdict landed: that verdict stands, as over any drop.
+    dropped = dropped_on_blocks(verified, docker, monkeypatch)
+    answer(docker, monkeypatch, CLOSED)
+    real, raced = verifier._judge_group, []
+
+    def first_shell_wins(engagement, group, *args, **kwargs):
+        if not raced:
+            raced.append(group)
+            real(engagement, group, *args, **kwargs)
+        return real(engagement, group, *args, **kwargs)
+
+    monkeypatch.setattr(verifier, "_judge_group", first_shell_wins)
+    verify_as(verified, "v2")
+    second = [e["data"]["finding"] for e in verdicts() if e["data"]["run_id"] == "v2"]
+    assert sorted(second) == sorted(dropped)
+
+
+@needs_opa
+@pytest.mark.parametrize("part", ["reason", "met"])
+def test_a_drop_on_blocked_replies_that_is_not_word_for_word_the_older_rules_stops_the_listing(verified, home, docker, monkeypatch, part):
+    # The near forgery: a drop on three 403s, as the older rule gave, with one part of the verdict changed.
+    scanned(verified, docker, monkeypatch)
+    answer(docker, monkeypatch, CLOSED, status=403)
+    changed = {"reason": "three replies", "met": [False, False, None]}[part]
+    with monkeypatch.context() as forged:
+        forged.setattr(web, "_inconclusive_if_unsettled", lambda verdict, payload: verdict._replace(**{part: changed}), raising=False)
+        verify(verified)
+    with pytest.raises(findings.FindingError, match="does not hold when its replay is judged again"):
+        findings.collect(ENGAGEMENT)
+
+
+@needs_opa
+def test_a_drop_neither_rule_gives_still_stops_the_listing(verified, home, docker, monkeypatch):
+    # Reading an older verdict opens no way for one the replies never gave: a drop on replies that meet the row is refused.
+    scanned(verified, docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN, status=403)
+    real = web.judge_replays
+    with monkeypatch.context() as forged:
+        forged.setattr(web, "judge_replays", lambda f, calls, **kw: real(f, calls, **kw)._replace(result="not_reproduced"))
+        verify(verified)
+    with pytest.raises(findings.FindingError, match="does not hold when its replay is judged again"):
+        findings.collect(ENGAGEMENT)
 
 
 @needs_opa
@@ -6713,10 +6871,13 @@ def test_knight_verify_ai_takes_obtain_to_the_plan_and_every_attack_call_and_ref
 # knight verify took no --retest.
 
 
+SIGN_IN_PAGE = b"<html><title>Sign in</title><form action=/login method=post><input name=user></form></html>"
+
+
 def sql_replays(verified, monkeypatch, page, tails=None, after=None, refuse=None):
     """Answer each replay call as the replay tool would for the SQL search: while `page` is "attacked" the attack gets the
-    database's 500 error page with its marker, while "fixed" a normal 200 page; the control send always gets a normal
-    page. `refuse`, when set, makes each call refused with that reason, recorded as the run loop records a refusal;
+    database's 500 error page with its marker, while "fixed" a 200 page of its own, while "refused" a 400; the control send
+    gets a normal page, but while `page` is "signin" every request gets one sign-in page with status 200. `refuse`, when set, makes each call refused with that reason, recorded as the run loop records a refusal;
     `after` runs once every call of a pass is recorded."""
 
     def execute_many(calls, *args, **kwargs):
@@ -6737,17 +6898,17 @@ def sql_replays(verified, monkeypatch, page, tails=None, after=None, refuse=None
             if tails is not None:
                 tails.append(tail)
             method, path, host, sends = (tail[tail.index(flag) + 1] for flag in ("--method", "--path", "--host-header", "--sends"))
-            attacked = page == "attacked"
+            attacked, normal = page == "attacked", SIGN_IN_PAGE if page == "signin" else b"[]"
             # A time of its own for each call, as a real replay has, so no call's evidence is another's to the byte.
             minute, second = divmod(len(audit.entries(ENGAGEMENT)), 60)
             started = f"2026-10-29T10:{minute:02d}:{second:02d}.000000Z"
-            lines = [{"send": n, "request_sha256": findings.request_bytes(method, path, host)[1], "status": 500 if attacked else 200, "headers": OPEN,
-                      "body_b64": base64.b64encode(b"SQLITE_ERROR" if attacked else b"[]").decode(), "body_truncated": False,
+            lines = [{"send": n, "request_sha256": findings.request_bytes(method, path, host)[1], "status": 500 if attacked else 400 if page == "refused" else 200, "headers": OPEN,
+                      "body_b64": base64.b64encode(b"SQLITE_ERROR" if attacked else normal if page == "signin" else b'{"none":true}').decode(), "body_truncated": False,
                       "started": started} for n in range(1, int(sends) + 1)]
             if "--controls" in tail:
                 control = tail[tail.index("--control-path") + 1]
                 lines.append({"send": int(sends) + 1, "control": True, "request_sha256": findings.request_bytes(method, control, host)[1], "status": 200,
-                              "headers": OPEN, "body_b64": base64.b64encode(b"[]").decode(), "body_truncated": False,
+                              "headers": OPEN, "body_b64": base64.b64encode(normal).decode(), "body_truncated": False,
                               "started": started})
             out = b"".join(json.dumps(x).encode() + b"\n" for x in lines)
             responses = parse.replay_v1(out)
@@ -6879,6 +7040,64 @@ def test_the_writer_refuses_a_retest_on_replays_older_than_the_move_it_reverses_
     assert got.result == "reproduced" and said.result == "unrecorded" and said.entry is None
     assert f"the retest's replay entry {early['seq']} is not after audit entry {moved['seq']}, the move it reverses" in said.reason, said.reason
     assert [e["seq"] for e in audit.entries(t.ENGAGEMENT)] == before and t.by_id(f["id"]) == fixed
+
+
+# The retest holds the answer to the request without the attack value to the page its proof got,
+# and the chain reader holds a recorded retest to the same page. Before, one sign-in page to all four requests was fixed.
+def retested_on(verified, monkeypatch, tmp_path, fid, page, name="r1"):
+    approvals = signed_calls(verified, tmp_path, name, "--retest", fid)
+    sql_replays(verified, monkeypatch, page)
+    return retest_cli(verified, name, fid, "--workers", "1", "--approvals", str(approvals))
+
+
+@needs_opa
+def test_a_retest_that_meets_a_sign_in_page_cannot_confirm_and_the_finding_stays_verified(verified, home, docker, monkeypatch, tmp_path):
+    f = sql_verified_by_knight(verified, docker, monkeypatch, tmp_path)
+    assert retested_on(verified, monkeypatch, tmp_path, f["id"], "signin") == 1
+    (e,) = retests()
+    assert e["kind"] == "finding_retest_cannot_confirm" and "did not get the page the first proof got" in e["data"]["reason"], e["data"]["reason"]
+    # The chain reads again, and the finding is the verified one it was.
+    assert {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]] == f
+    # The page is the proof's at every later retest: once the application answers itself, a fix reads as one.
+    assert retested_on(verified, monkeypatch, tmp_path, f["id"], "fixed", "r2") == 0
+    assert {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]["status"] == "fixed"
+
+
+@needs_opa
+def test_a_retest_that_is_refused_with_400_cannot_confirm_and_says_what_to_ask(verified, home, docker, monkeypatch, tmp_path):
+    # A client told `fixed` wrongly is worse than a tester asked to look.
+    f = sql_verified_by_knight(verified, docker, monkeypatch, tmp_path)
+    assert retested_on(verified, monkeypatch, tmp_path, f["id"], "refused") == 1
+    (e,) = retests()
+    assert e["kind"] == "finding_retest_cannot_confirm" and "got status 400" in e["data"]["reason"], e["data"]["reason"]
+    assert e["data"]["reason"].endswith("ask the client which of the two said no")
+    assert {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]] == f
+
+
+@needs_opa
+def test_a_fixed_retest_written_on_a_sign_in_page_before_the_rule_still_reads_and_is_named(verified, home, docker, monkeypatch, tmp_path):
+    f = sql_verified_by_knight(verified, docker, monkeypatch, tmp_path)
+    real = web.judge_retest_replays
+    with monkeypatch.context() as m:
+        # The rule before, as the verifier of that day judged.
+        m.setattr(web, "judge_retest_replays", lambda f, calls, *, first=None, settled_only=True: real(f, calls, settled_only=False))
+        assert retested_on(verified, m, tmp_path, f["id"], "signin") == 0
+    (e,) = retests()
+    assert e["kind"] == "finding_retest_fixed"
+    older = []
+    assert {g["id"]: g for g in findings.collect(ENGAGEMENT, older=older)}[f["id"]]["status"] == "fixed" and older == [f["id"]]
+
+
+@needs_opa
+def test_a_retest_whose_proof_cannot_be_read_when_it_is_judged_writes_no_entry(verified, home, docker, monkeypatch, tmp_path, capsys):
+    f = sql_verified_by_knight(verified, docker, monkeypatch, tmp_path)
+
+    def unread(engagement, finding):
+        raise records.RecordError("record gone")
+
+    monkeypatch.setattr(findings, "proof_page", unread)
+    assert retested_on(verified, monkeypatch, tmp_path, f["id"], "fixed") == 1
+    assert retests() == [] and "cannot be read, so no verdict is written: record gone" in capsys.readouterr().out
 
 
 @needs_opa
@@ -7411,7 +7630,7 @@ def test_plan_retest_refuses_each_finding_it_cannot_retest_in_its_own_words(veri
     real = findings.collect_complete
     for changed, words in cases:
         with monkeypatch.context() as m:
-            m.setattr(findings, "collect_complete", lambda engagement, upto=None, changed=changed, public_key=None: [changed if g["id"] == fid else g for g in real(engagement, upto=upto, public_key=public_key)])
+            m.setattr(findings, "collect_complete", lambda engagement, upto=None, changed=changed, **kw: [changed if g["id"] == fid else g for g in real(engagement, upto=upto, **kw)])
             with pytest.raises(verifier.VerifierError) as refused:
                 verifier.plan_retest(ENGAGEMENT, [fid], {})
         assert str(refused.value).startswith(words), (words, str(refused.value))
