@@ -4422,6 +4422,7 @@ INSPECT_FAILED = {
     "egress_proxy": "its egress proxy stopped it at a per-call cap or sent none of its requests on",
     "output_held": "its output pipe stayed open after it exited, so its output was read in part",
     "relay_cap": "its recording relay ended at its request or capture cap",
+    "relay_framing": "its recording relay ended when the browser framed a request two ways",
 }
 INSPECT_FAILED_UNNAMED = "the inspect call failed, and its record names no failure Knight knows"
 
@@ -4651,8 +4652,16 @@ def _map_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
     whose counts are not of that shape still gets a line that says they were not recorded.
     A short map: fewer pages opened, or scripts read, than it was given with no stop,
     with how many of how many. A map of the first paths, or one a stop or a short count left partial, then never reads
-    as a map of the origin. A record with none of the three gets no line."""
+    as a map of the origin. A browser map has two more: crawled page paths the mapper
+    could not be handed for their shape (the note's `dropped`), crawled page paths opened without their query (the
+    note's `queries_cut`), and requests its pages loaded that the relay refused or
+    cut for a cause that thins the map (MAP_THINNING: the target failed or framed a reply two ways, or a request carried
+    a cookie the page set), so a page that opened while its scripts did not never reads as whole. A relay
+    that forwarded more requests than the mapper let through (the note's `past_wall`, run.api_map_past_wall) gets a line
+    of its own, "Sent past the mapper:", since the map is not short but requests the pages are said never to send left.
+    A record with none of these gets no line."""
     groups: dict[tuple[str, ...], list[Ran]] = {}
+    whole = "Not mapped whole: "
     for c in calls:
         d, body = c[1], c[2]
         note, call = body.get("api_map"), body.get("call")
@@ -4670,7 +4679,31 @@ def _map_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
             else:
                 said = ("the record says the cap cut the mapper's list, but the call holds no list of what it was handed, so "
                         "the map is not whole and its count is not recorded.")
-            groups.setdefault((*place, said), []).append(c)
+            groups.setdefault((*place, whole, said), []).append(c)
+        if kind == "page" and type(note.get("dropped")) is int and note["dropped"] > 0:
+            groups.setdefault((*place, whole, f"the crawl records named {note['dropped']} more page paths the mapper "
+                               "could not be handed for their shape, so an endpoint only those pages reach is not in the "
+                               "map."), []).append(c)
+        if kind == "page" and type(note.get("unloaded")) is int and note["unloaded"] > 0:
+            groups.setdefault((*place, whole, f"{note['unloaded']} of the pages it opened never fired their load event "
+                               "in their time, so an endpoint only their later scripts reach is not in the map."), []).append(c)
+        if kind == "page" and type(note.get("queries_cut")) is int and note["queries_cut"] > 0:
+            groups.setdefault((*place, whole, f"{note['queries_cut']} crawled page paths were opened without the query "
+                               "they held, which can carry a one time token, so an endpoint only a page's query reaches is "
+                               "not in the map."), []).append(c)
+        relay = body.get("relay")
+        refused = relay.get("refused") if isinstance(relay, dict) else None
+        counted: list[int] = [n for word, n in refused.items() if word in MAP_THINNING and type(n) is int and n > 0] if isinstance(refused, dict) else []
+        thinned = sum(counted)
+        if kind == "page" and thinned:
+            groups.setdefault((*place, whole, f"the relay refused or cut {thinned} of the requests its pages made, for a "
+                               "target that failed or framed a reply two ways, or a request that carried a cookie, so an "
+                               "endpoint only what those would have loaded names is not in the map."), []).append(c)
+        if kind == "page" and type(note.get("past_wall")) is int and note["past_wall"] > 0:
+            groups.setdefault((*place, "Sent past the mapper: ", f"the relay forwarded at least {note['past_wall']} more "
+                               "requests to the target than the mapper let through, requests the pages sent without "
+                               "passing its wall, such as a keepalive fetch as a page closed or one the browser made on "
+                               "its own; the relay's sealed capture holds each."), []).append(c)
         if note.get("stopped") is False and kind and type(note.get("done")) is int and type(note.get("listed")) is int \
                 and note["done"] < note["listed"]:
             # Fewer done than given with no stop: pages that did not open, or scripts that did
@@ -4678,7 +4711,7 @@ def _map_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
             did = (f"opened {note['done']} of the {note['listed']} pages it was given, so an endpoint only an unopened "
                    "page reaches" if kind == "page" else f"read {note['done']} of the {note['listed']} scripts it was "
                    "given, so an endpoint only an unread script names")
-            groups.setdefault((*place, f"the mapper {did} is not in the map."), []).append(c)
+            groups.setdefault((*place, whole, f"the mapper {did} is not in the map."), []).append(c)
         if note.get("stopped") is True:
             done, given = note.get("done"), note.get("listed")
             if kind and note.get("reason") in parse.API_STOPPED and type(done) is int and type(given) is int:
@@ -4687,10 +4720,17 @@ def _map_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
             else:
                 said = ("the record says the mapper stopped early, but how far it got is not recorded, so the map is not "
                         "whole.")
-            groups.setdefault((*place, said), []).append(c)
-    return [_fact(chain.claim("call", _done(group), _call_hashes(group)), "Not mapped whole: ", *_where(group[0][1]),
-                  f", {_plural(len(group), 'call', 'calls')}: {key[4]}")
+            groups.setdefault((*place, whole, said), []).append(c)
+    return [_fact(chain.claim("call", _done(group), _call_hashes(group)), key[4], *_where(group[0][1]),
+                  f", {_plural(len(group), 'call', 'calls')}: {key[5]}")
             for key, group in groups.items()]
+
+
+# The relay's refusals, by the word its report counts them under (run.relay_facts' `refused`), that thin a browser map
+# when they meet what its pages load: a target that failed, stalled or reset a reply, one
+# that framed a reply two ways, and a request refused for a cookie the page set as it loaded. A marker's refusal, the
+# relay's own wall working, is not among them.
+MAP_THINNING = ("upstream_failed", "target_framing_ambiguous", "read_only_refused:cookie")
 
 
 def _by_place(entries: list[dict[str, Any]], profile: bool = True) -> dict[tuple[str, ...], list[dict[str, Any]]]:

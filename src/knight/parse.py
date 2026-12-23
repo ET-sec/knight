@@ -388,7 +388,7 @@ MAX_HEADER_NAMES = 32
 MAX_HEADER_NAME = 64
 HEADER_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 API_BODY_WORDS = ("none", "json_object", "json_array", "json_other", "form", "multipart", "text", "binary")
-_BROWSER_KEYS = {"page": ("kind", "path", "status", "https_unsent"),
+_BROWSER_KEYS = {"page": ("kind", "path", "status", "https_unsent", "loaded"),
                  "request": ("kind", "page", "method", "path", "header_names", "body"),
                  "summary": ("kind", "pages", "opened", "passed", "answered", "failed", "stopped")}
 _BODY_KEYS = ("kind", "bytes", "keys")
@@ -427,9 +427,13 @@ def api_map_v1(data: bytes) -> list[dict[str, Any]]:
 def api_map_summarized_v1(data: bytes) -> dict[str, Any]:
     """api_map_v1's records and the map's summary, read once: `stopped`, whether
     the mapper stopped early; `reason`, its word of API_STOPPED, or None when it did not stop; `done`, the pages it
-    opened or the scripts that answered; `listed`, the pages or scripts it was given. A map that stopped early keeps
-    every record it made, and its summary says it is not whole. The parser sandbox hands the summary on beside the
-    records (parsers.SUMMARIES), and the parent checks it against its declaration and the records."""
+    opened or the scripts that answered; `listed`, the pages or scripts it was given; and for a browser map alone
+    `passed`, how many requests the mapper let leave for the origin, which the run loop holds to what the relay
+    forwarded (run.note_summary). A map that stopped early keeps every record it made, and
+    its summary says it is not whole; a browser map's also says `unloaded`, how many pages opened whose load event did
+    not fire, when there are any. The parser sandbox hands the summary on beside the
+    records (parsers.SUMMARIES),
+    and the parent checks it against its declaration and the records."""
     if len(data) > MAX_INPUT:
         raise ParseError(f"api map output is larger than {MAX_INPUT} bytes")
     docs = _api_docs(data)
@@ -452,8 +456,10 @@ def _api_read(docs: list[tuple[int, Any]]) -> tuple[list[dict[str, Any]], dict[s
     return _api_static(docs)
 
 
-def _api_summary(stopped: str | None, done: int, listed: int) -> dict[str, Any]:
-    return {"stopped": stopped is not None, "reason": stopped, "done": done, "listed": listed}
+def _api_summary(stopped: str | None, done: int, listed: int, passed: int | None = None,
+                 unloaded: int | None = None) -> dict[str, Any]:
+    return {"stopped": stopped is not None, "reason": stopped, "done": done, "listed": listed,
+            **({} if passed is None else {"passed": passed}), **({"unloaded": unloaded} if unloaded else {})}
 
 
 # A path segment that is a value by its shape, which a browser candidate's path holds as {}: a
@@ -529,7 +535,7 @@ def _api_browser(docs: list[tuple[int, Any]]) -> tuple[list[dict[str, Any]], dic
     (api_folded: a value its shape cannot show, such as a word or a short identifier, is kept, and some fixed names
     are folded), and it is then held to API_TEMPLATE, or dropped."""
     pages: dict[str, bool] = {}
-    lines_seen = 0
+    lines_seen = unloaded = 0
     records: list[dict[str, Any]] = []
     summary = None
     for n, doc in docs:
@@ -541,6 +547,7 @@ def _api_browser(docs: list[tuple[int, Any]]) -> tuple[list[dict[str, Any]], dic
             summary = doc
         elif kind == "page":
             _api_page(doc, n, pages)
+            unloaded += doc["status"] is not None and not doc["loaded"]
         else:
             lines_seen += 1
             if lines_seen > MAX_API_ENDPOINTS:
@@ -553,7 +560,7 @@ def _api_browser(docs: list[tuple[int, Any]]) -> tuple[list[dict[str, Any]], dic
             or summary["pages"] != len(pages) or summary["opened"] != sum(pages.values())
             or summary["answered"] != lines_seen or summary["stopped"] not in (None, *API_STOPPED)):
         raise ParseError("api map output has no summary, or its summary does not count the lines before it")
-    return records, _api_summary(summary["stopped"], summary["opened"], summary["pages"])
+    return records, _api_summary(summary["stopped"], summary["opened"], summary["pages"], summary["passed"], unloaded)
 
 
 def _api_page(doc: dict[str, Any], n: int, pages: dict[str, bool]) -> None:
@@ -567,6 +574,9 @@ def _api_page(doc: dict[str, Any], n: int, pages: dict[str, bool]) -> None:
         raise ParseError(f"api map line {n}: status is not an HTTP status")
     if type(doc["https_unsent"]) is not int or not 0 <= doc["https_unsent"] <= MAX_API_UNSENT:
         raise ParseError(f"api map line {n}: https_unsent is not a count of at most {MAX_API_UNSENT}")
+    # `loaded`: the page's load event fired; a page that did not open never loaded.
+    if type(doc["loaded"]) is not bool or (doc["loaded"] and status is None):
+        raise ParseError(f"api map line {n}: loaded is not true or false, or is true for a page that did not open")
     if len(pages) >= MAX_API_PAGES:
         raise ParseError(f"api map output holds more than {MAX_API_PAGES} pages")
     pages[path] = status is not None

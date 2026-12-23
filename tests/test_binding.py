@@ -1135,6 +1135,30 @@ def test_the_members_of_a_browse_call_hold_no_step_text():
 # 17B's relay binding: a profile that maps pages hashes a `relay_image` member, the recording relay's
 # image named from proxy/ as its install builds it, so an approval of a browser map covers the relay it runs behind and
 # an edit to the relay moves that call's hash alone.
+# The hash bound the relay's image alone, so its mode, the request cap the harness
+# hands it, its capture and event caps and its markers could change under a standing approval. They are bound beside
+# the image now, for a browser map alone, and a change to any of them moves its hash and no other. Failed before: no
+# `relay` member.
+def test_a_browser_map_binds_its_relays_mode_caps_and_markers_beside_its_image(whole_root, monkeypatch):
+    from knight import relaycall
+
+    for call in runnable():
+        members = binding.members(*call, inputs_for(*call), root=whole_root)
+        if golden_key(*call) == "web/api-map/browser":
+            assert members["relay"] == relaycall.map_bound()
+            assert set(members["relay"]) == {"mode", "max_requests", "capture_max", "event_max", "markers_sha256"}
+        else:
+            assert "relay" not in members
+    before = every_hash(whole_root)
+    for name, value in (("MAP_MAX_REQUESTS", relaycall.MAP_MAX_REQUESTS + 1), ("MODE", "pass_credentials"),
+                        ("CAPTURE_MAX", relaycall.CAPTURE_MAX // 2),
+                        ("API_MAP_MARKERS", (*relaycall.API_MAP_MARKERS[:3], "knight-other-marker"))):
+        with monkeypatch.context() as m:
+            m.setattr(relaycall, name, value)
+            after = every_hash(whole_root)
+        assert sorted(k for k in before if before[k] != after[k]) == ["web/api-map/browser"], name
+
+
 def test_a_browser_map_binds_its_relays_image_and_no_other_profile_does(whole_root):
     mapping = set()
     for call in runnable():

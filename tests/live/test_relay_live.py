@@ -74,6 +74,10 @@ PAGES = {
     "/set": b'''<html><body>''' + b"".join(b'<img src="/img/b%d.png">' % i for i in range(8)) + b'''
       <script>navigator.sendBeacon("/beacon", "a body"); fetch("/img/post.png", {method: "POST", body: "x"});</script>
       </body></html>''',
+    # A keepalive fetch sent as the page closes.
+    "/unload": b'''<html><body><script>
+      addEventListener("pagehide", () => { fetch("/img/unload.png", {keepalive: true}); });
+    </script></body></html>''',
 }
 
 
@@ -295,6 +299,23 @@ def test_the_browsers_user_in_a_user_namespace_mapped_to_the_relays_cannot_dial_
     assert "unshare" not in nested, f"the browser image refused the user namespace, so the probe proved nothing: {nested}"
     assert nested["uid"] == int(inside) and nested["dial"] in ("timeout", "refused", "PermissionError"), nested
     assert origin.seen() == [], "a dial from the tool's container reached the origin"
+
+
+def test_a_keepalive_fetch_as_a_page_closes_reaches_the_origin_only_when_the_relay_forwarded_more_than_the_mapper_let_through(
+        where, origin):
+    # Whether a keepalive fetch a page sends as it closes passes
+    # the mapper's handler was settled by reading alone. Either way the record must say it: the fetch reaches the
+    # origin exactly when the relay forwarded more requests than the mapper let through (run.api_map_past_wall), and
+    # the assertion's words say which way this browser build went.
+    outcome = behind_relay(where, origin.address, NAME, mapper_argv(where, origin.address, NAME, ["/unload"]))
+    assert outcome.proc.returncode == 0, outcome.proc.stderr[-1500:]
+    lines = [json.loads(line) for line in outcome.proc.stdout.splitlines() if line.strip()]
+    summary, report = lines[-1], outcome.relay
+    assert summary["kind"] == "summary" and report is not None and report.complete, (summary, report)
+    past = report.counts["requests_forwarded"] - summary["passed"]
+    seen = any(item["path"] == "/img/unload.png" for item in origin.seen())
+    assert seen == (past >= 1), ("the unload fetch reached the origin" if seen else "the unload fetch never left", past,
+                                 summary, report.counts)
 
 
 def test_a_public_looking_name_loads_over_http_through_the_relay_with_no_https_try(where, origin):

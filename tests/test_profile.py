@@ -2382,6 +2382,20 @@ def test_a_profile_that_maps_pages_and_adds_a_capability_is_refused_at_load():
             profile.validate({**data, "capabilities": caps}, "web", "api-map")
 
 
+# A profile that ran browser/apimap.py with no page list slot asked for no relay
+# (profile.maps_pages reads the slot), so the browser could reach the target with no relay before it. Such a profile is
+# refused at load now. Failed before: it loaded.
+def test_a_profile_that_runs_the_browser_mapper_with_no_page_list_is_refused_at_load():
+    data = profile.load("web", "api-map", catalog_profile="browser").data
+    assert data["binary"] == profile.APIMAP_BINARY
+    unlisted = {mode: [w for w in template if w not in ("--pages", "{api_map.pages}")] for mode, template in data["argv_by_profile"].items()}
+    with pytest.raises(profile.ProfileError, match=r"runs the browser API mapper names its page list"):
+        profile.validate({**data, "argv_by_profile": unlisted}, "web", "api-map")
+    # The browser map's own file and the static mapper load as before.
+    profile.validate(dict(data), "web", "api-map")
+    profile.validate(dict(profile.load("web", "api-map", catalog_profile="static").data), "web", "api-map")
+
+
 @pytest.mark.parametrize(
     ("proxy", "extra", "message"),
     [

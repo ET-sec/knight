@@ -93,8 +93,12 @@ edit to a profile's memory, its image or its capabilities leaves it alone.
   `build:proxy@<hash of every file in the folder>`, read through the machine
   lock's row as its install builds it, so an approval of a browser map
   covers the relay it runs behind and an edit to the relay moves the hash of
-  every such call (17B). A profile that maps no pages has
-  no such member, so its hash is the one it had before.
+  every such call, and beside it `relay`
+  (relaycall.map_bound): the relay's mode, the request cap the harness hands
+  it, its capture and event caps and the SHA-256 of its markers, so a change
+  to any of them moves the hash too. A
+  profile that maps no pages has neither member, so its hash is the one it
+  had before.
 
 The mapping carries `format: knight-exec/1`, so a later shape never hashes
 to the same value, and is hashed as sorted-key compact JSON in UTF-8, the
@@ -266,6 +270,7 @@ def members(
         bound["steps_sha256"] = steps
     if relay_image is not None:
         bound["relay_image"] = relay_image
+        bound["relay"] = relaycall.map_bound()
     return bound
 
 

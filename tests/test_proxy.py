@@ -20,6 +20,7 @@ import importlib.util
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -73,6 +74,14 @@ class Staged:
     def __init__(self, first: bytes, rest: bytes) -> None:
         self.first, self.rest = first, rest
         self.go = threading.Event()
+
+
+class Reset(Staged):
+    """A reply marker: send `first`, wait until the test has read it through the relay, then reset the connection
+    (SO_LINGER of zero, so the close sends a reset and no end of stream)."""
+
+    def __init__(self, first: bytes) -> None:
+        super().__init__(first, b"")
 
 
 def read_message(conn: socket.socket, buf: bytearray, log: bytearray) -> tuple[bytes, bytes] | None:
@@ -183,6 +192,11 @@ class Upstream:
                     log.extend(chunk)
                     self.echoed += chunk
                     conn.sendall(chunk)
+            if isinstance(answer, Reset):
+                conn.sendall(answer.first)
+                answer.go.wait(WAIT)
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                return
             if isinstance(answer, Staged):
                 conn.sendall(answer.first)
                 answer.go.wait(WAIT)
@@ -1303,6 +1317,71 @@ def test_w1c_a_reply_cut_by_a_timeout_is_refused_as_timeout_and_never_ended_for_
     assert [(r["refusal"], r["shape"], r["direction"]) for r in refusals(har)] == [("upstream_failed", "timeout", "target")]
 
 
+# Two cut replies were recorded as whole. Each test below failed before the fold.
+
+
+def test_a_reply_with_no_length_the_target_resets_is_refused_as_reset_and_never_ended(relay_mod, tmp_path):
+    # Session.recv read a reset of the target as an end of stream, so a reply framed until close ended as if whole:
+    # h11 took the end of its body, the browser got the end marker, and the entry said 200 with nothing refused. W1c
+    # fixed this for a timeout alone. A reset while the reply is read is upstream_failed with shape reset now.
+    staged = Reset(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nhalf")
+    upstream = Upstream([staged])
+    try:
+        proxy = start(relay_mod, upstream, tmp_path)
+        with connect(proxy.port) as s:
+            s.sendall(get(proxy, upstream, "/reset"))
+            seen = bytearray()
+            while b"half" not in seen:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                seen += chunk
+            staged.go.set()
+            seen += read_all(s)
+        har = proxy.har()
+    finally:
+        upstream.close()
+    assert bytes(seen).startswith(b"HTTP/1.1 200 ") and b"half" in seen
+    assert not bytes(seen).endswith(b"0\r\n\r\n"), bytes(seen)
+    assert [(r["refusal"], r["shape"], r["direction"]) for r in refusals(har)] == [("upstream_failed", "reset", "target")]
+    entry, = har["log"]["entries"]
+    assert (entry["response"]["status"], entry["_refused"]) == (200, "upstream_failed")
+
+
+def test_a_browser_that_hangs_up_in_the_middle_of_a_reply_leaves_its_entry_browser_gone(relay_mod, tmp_path):
+    # The browser hung up in the middle of a reply, after its status was set, so the entry was not marked browser_gone
+    # and read as a reply the browser took whole. An exchange that Gone ends before its reply's end is browser_gone now,
+    # with the status it was sent, and no refusal: the browser left, the target did nothing wrong.
+    size = 4 * 1024 * 1024
+    staged = Staged(b"HTTP/1.1 200 OK\r\nContent-Length: " + str(4 + size).encode() + b"\r\n\r\nhalf", b"x" * size)
+    upstream = Upstream([staged])
+    try:
+        proxy = start(relay_mod, upstream, tmp_path)
+        s = connect(proxy.port)
+        s.sendall(get(proxy, upstream, "/big"))
+        seen = bytearray()
+        while b"half" not in seen:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            seen += chunk
+        # Closed with bytes unread, so the browser's side resets and the relay's next write fails.
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        s.close()
+        staged.go.set()
+        # The relay records the exchange when its session ends; wait for that before it is stopped.
+        deadline = time.monotonic() + WAIT
+        while time.monotonic() < deadline and not proxy.relay.entries:
+            time.sleep(0.01)
+        har = proxy.har()
+    finally:
+        upstream.close()
+    assert b"half" in seen
+    entry, = har["log"]["entries"]
+    assert (entry["response"]["status"], entry["_refused"]) == (200, "browser_gone")
+    assert refusals(har) == []
+
+
 def test_w1c_a_request_refused_on_its_head_while_its_body_still_comes_gets_its_whole_403(relay_mod, upstream, tmp_path):
     # The relay closed at once after a refusal, so a request whose body was still arriving got a reset in place of
     # the 403, and Chromium may send it again. The close is staged now: the answer, the write side shut, what is left
@@ -1900,3 +1979,212 @@ def test_a_head_h11_will_not_build_opens_no_connection_to_the_target(proxy, upst
     assert status(talk(proxy.port, get(proxy, upstream, "/c", b"Connection: host\r\n"))) == 400
     time.sleep(0.3)
     assert upstream.connections == [] and proxy.har()["log"]["_proxy"]["counts"]["upstream_connections"] == 0
+
+
+# More of the relay's edges. The cases named "read_only" run in the mode a browser map really uses.
+
+
+def test_a_url_past_its_cut_keeps_the_digest_and_the_size_of_the_whole(relay_mod, tmp_path):
+    # The URL was cut at URL_MAX and kept with no mark, so a request past the cut read as one whole URL. The entry now
+    # keeps the whole URL's SHA-256 and length beside the cut one, and a URL at the cut keeps neither. Failed before:
+    # no _url_sha256.
+    upstream = Upstream([reply(b"long"), reply(b"exact")])
+    base = f"http://{NAME}:{upstream.port}"
+    past = "/" + "a" * relay_mod.URL_MAX
+    exact = "/" + "b" * (relay_mod.URL_MAX - len(base) - 1)
+    try:
+        proxy = read_only(relay_mod, upstream, tmp_path)
+        try:
+            assert status(talk(proxy.port, get(proxy, upstream, past))) == 200
+            assert status(talk(proxy.port, get(proxy, upstream, exact))) == 200
+        finally:
+            har = proxy.har()
+    finally:
+        upstream.close()
+    long_entry, exact_entry = har["log"]["entries"]
+    whole = base + past
+    assert long_entry["request"]["url"] == whole[:relay_mod.URL_MAX]
+    assert (long_entry["request"]["_url_sha256"], long_entry["request"]["_url_size"]) == (sha(whole.encode()), len(whole))
+    assert exact_entry["request"]["url"] == base + exact and "_url_sha256" not in exact_entry["request"]
+
+
+def test_the_relay_takes_the_request_cap_the_harness_hands_it(relay_mod, upstream):
+    # The relay took MAX_REQUESTS (4,096) requests whatever the call, where the mapper lets 512 through. The harness
+    # hands it a cap of its own (--max-requests), never past MAX_REQUESTS. Failed before: no such argument.
+    args = relay_mod.parse_args(["--address", LOOPBACK, "--port", "80", "--name", NAME, "--scheme", "http",
+                                 "--marker", MARKER, "--max-requests", "576"])
+    assert args.max_requests == 576
+    for bad in ("0", str(relay_mod.MAX_REQUESTS + 1), "-1", "x"):
+        with pytest.raises(SystemExit):
+            relay_mod.parse_args(["--address", LOOPBACK, "--port", "80", "--name", NAME, "--scheme", "http",
+                                  "--max-requests", bad])
+    relay, out = run_frames(relay_mod, upstream, markers=(MARKER,), max_requests=2)
+    try:
+        relay.ready()
+        answers = [status(talk(relay.port, get(Proxy(relay, out), upstream, f"/{n}"))) for n in range(3)]
+    finally:
+        relay.stop()
+    assert answers[:2] == [200, 200] and answers[2] == 502
+    assert events(out.getvalue())[-1] == {"error": "request_cap"}
+
+
+def test_a_targets_101_is_refused_by_a_read_only_relay_itself(relay_mod, upstream, tmp_path, monkeypatch):
+    # Read-only mode sends no upgrade, and a target's 101 was held off by h11 alone. The relay refuses it itself now, in
+    # Session.reply, before any of it is passed on. Failed before: the 101 went to the browser.
+    switched = relay_mod.h11.InformationalResponse(status_code=101, headers=[(b"Upgrade", b"websocket"),
+                                                                             (b"Connection", b"Upgrade")])
+    monkeypatch.setattr(relay_mod.Session, "target_batch",
+                        lambda self, up: [(switched, b"HTTP/1.1 101 Switching Protocols\r\n\r\n")])
+    proxy = read_only(relay_mod, upstream, tmp_path)
+    try:
+        answer = talk(proxy.port, get(proxy, upstream, "/"))
+    finally:
+        har = proxy.har()
+    assert status(answer) == 502 and b"Switching" not in answer
+    refusal, = refusals(har)
+    assert (refusal["refusal"], refusal["who"], refusal["shape"], refusal["direction"]) == (
+        "upgrade_refused", "knight", "target_switch", "target")
+
+
+def test_read_only_an_informational_reply_before_the_final_one_passes_and_the_entry_keeps_the_final(relay_mod, tmp_path):
+    upstream = Upstream([b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n" + reply(b"final")])
+    try:
+        proxy = read_only(relay_mod, upstream, tmp_path)
+        try:
+            answer = talk(proxy.port, get(proxy, upstream, "/hints"))
+        finally:
+            har = proxy.har()
+    finally:
+        upstream.close()
+    assert answer.startswith(b"HTTP/1.1 103 ") and b"HTTP/1.1 200 " in answer and answer.endswith(b"final")
+    entry, = har["log"]["entries"]
+    assert (entry["response"]["status"], entry["_refused"]) == (200, None) and refusals(har) == []
+
+
+def read_only_cases(port: int) -> list[tuple[str, str, bytes]]:
+    host = f"{NAME}:{port}"
+    url = f"http://{host}"
+    return [
+        ("head", "method", f"HEAD {url}/ HTTP/1.1\r\nHost: {host}\r\n\r\n".encode()),
+        ("options", "method", f"OPTIONS {url}/ HTTP/1.1\r\nHost: {host}\r\n\r\n".encode()),
+        ("trace", "method", f"TRACE {url}/ HTTP/1.1\r\nHost: {host}\r\n\r\n".encode()),
+        ("http2_settings_alone", "upgrade", f"GET {url}/ HTTP/1.1\r\nHost: {host}\r\nHTTP2-Settings: AAMAAABk\r\n\r\n".encode()),
+        ("http2_settings_lower", "upgrade", f"GET {url}/ HTTP/1.1\r\nHost: {host}\r\nhttp2-settings: AAMAAABk\r\n\r\n".encode()),
+        ("cookie_upper", "cookie", f"GET {url}/ HTTP/1.1\r\nHost: {host}\r\nCOOKIE: a=b\r\n\r\n".encode()),
+        ("authorization_mixed", "authorization", f"GET {url}/ HTTP/1.1\r\nHost: {host}\r\nAuThOrIzAtIoN: Bearer x\r\n\r\n".encode()),
+        ("upgrade_upper", "upgrade", (f"GET {url}/ws HTTP/1.1\r\nHost: {host}\r\nUPGRADE: websocket\r\n"
+                                      "CONNECTION: Upgrade\r\n\r\n").encode()),
+    ]
+
+
+@pytest.mark.parametrize("case", range(8), ids=[c[0] for c in read_only_cases(1)])
+def test_read_only_a_method_an_upgrade_or_a_credential_in_any_case_is_refused_before_any_dial(relay_mod, upstream,
+                                                                                                tmp_path, case):
+    name, shape, data = read_only_cases(upstream.port)[case]
+    proxy = read_only(relay_mod, upstream, tmp_path)
+    try:
+        answer = talk(proxy.port, data)
+    finally:
+        har = proxy.har()
+    assert status(answer) == 403, name
+    assert len(upstream.connections) == 0, name
+    refusal, = refusals(har)
+    assert (refusal["refusal"], refusal["shape"], refusal["direction"]) == ("read_only_refused", shape, "browser"), name
+
+
+@pytest.mark.parametrize("case", range(13))
+def test_read_only_another_authority_or_host_outside_a_tunnel_is_refused_and_nothing_is_dialled(relay_mod, upstream,
+                                                                                                    tmp_path, case):
+    name, data = k1_outside(upstream.port)[case]
+    proxy = read_only(relay_mod, upstream, tmp_path)
+    try:
+        answer = talk(proxy.port, data)
+    finally:
+        har = proxy.har()
+    assert status(answer) == 403, name
+    assert len(upstream.connections) == 0, name
+    refusal, = refusals(har)
+    assert (refusal["refusal"], refusal["direction"]) == ("authority_refused", "browser"), name
+
+
+@pytest.mark.parametrize("shape", SHAPES, ids=SHAPE_IDS)
+def test_read_only_a_browser_request_framed_two_ways_fails_the_call_and_reaches_no_target(relay_mod, upstream,
+                                                                                              tmp_path, shape):
+    tid, who, name, framing, body = shape
+    proxy = read_only(relay_mod, upstream, tmp_path)
+    host = f"{NAME}:{upstream.port}".encode()
+    head = b"GET " + proxy.url(upstream, "/p") + b" HTTP/1.1\r\nHost: " + host + b"\r\n" + framing + b"\r\n"
+    try:
+        answer = talk(proxy.port, head + body)
+    finally:
+        har = proxy.har()
+    assert status(answer) == 400, tid
+    assert len(upstream.connections) == 0 and upstream.bytes_read == 0, tid
+    refusal, = refusals(har)
+    assert (refusal["refusal"], refusal["who"], refusal["shape"]) == ("browser_framing_ambiguous", who, name), tid
+    assert har["log"]["_proxy"]["failed"] == "browser_framing_ambiguous"
+
+
+@pytest.mark.parametrize("shape", SHAPES, ids=SHAPE_IDS)
+def test_read_only_a_target_reply_framed_two_ways_never_reaches_the_browser(relay_mod, tmp_path, shape):
+    tid, who, name, framing, body = shape
+    head = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n" + framing + b"Connection: close\r\n\r\n"
+    upstream = Upstream([head + body + b"TARGETBODYMARKER"])
+    try:
+        proxy = read_only(relay_mod, upstream, tmp_path)
+        try:
+            answer = talk(proxy.port, get(proxy, upstream, "/r"))
+        finally:
+            har = proxy.har()
+    finally:
+        upstream.close()
+    assert status(answer) == 502 and b"TARGETBODYMARKER" not in answer, tid
+    refusal, = refusals(har)
+    assert (refusal["refusal"], refusal["who"], refusal["shape"], refusal["direction"]) == (
+        "target_framing_ambiguous", who, name, "target"), tid
+
+
+@pytest.mark.parametrize("inside", [False, True], ids=["outside", "tunnel"])
+@pytest.mark.parametrize("case", range(5))
+def test_read_only_every_upgrade_is_refused_by_the_mode_and_the_target_sees_nothing(relay_mod, upstream, tmp_path,
+                                                                                         case, inside):
+    # In read-only mode an upgrade meets the mode's own check first, so it is read_only_refused, the websocket
+    # included; an upgrade on a POST is refused for its method.
+    name, data = upgrade_cases(upstream.port)[case]
+    proxy = read_only(relay_mod, upstream, tmp_path)
+    try:
+        if inside:
+            with tunnel(proxy, upstream) as s:
+                s.sendall(data)
+                answer = read_all(s)
+        else:
+            answer = talk(proxy.port, data)
+    finally:
+        har = proxy.har()
+    assert status(answer) == 403, name
+    assert len(upstream.connections) == 0, name
+    refusal, = refusals(har)
+    assert (refusal["refusal"], refusal["shape"], refusal["tunnel"]) == (
+        "read_only_refused", "method" if name == "websocket_on_post" else "upgrade", inside), name
+
+
+def test_u1_an_error_after_a_request_was_recorded_settles_nothing_a_second_time(relay_mod, upstream, tmp_path,
+                                                                               monkeypatch):
+    # A request recorded had its room freed by record(); its session kept `took`, so an error after that (here the
+    # browser connection's next cycle) settled it again, freeing the room another request held. Failed before: one
+    # settle.
+    settled = []
+    real = relay_mod.Relay.settle
+    monkeypatch.setattr(relay_mod.Relay, "settle", lambda self: [settled.append(1), real(self)][1])
+
+    def boom(self):
+        raise RuntimeError("the next cycle failed")
+
+    monkeypatch.setattr(relay_mod.h11.Connection, "start_next_cycle", boom)
+    proxy = read_only(relay_mod, upstream, tmp_path)
+    try:
+        talk(proxy.port, get(proxy, upstream, "/once"))
+    finally:
+        har = proxy.har()
+    assert len(har["log"]["entries"]) == 1 and settled == []
+    assert har["log"]["_proxy"]["failed"] == "call_failed"

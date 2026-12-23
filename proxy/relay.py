@@ -45,11 +45,14 @@ the relay passes what part B1 built it to pass.
 The capture is an HTTP Archive (HAR) 1.2 document. It keeps no text of any body or frame: each request and reply body is kept as the SHA-256 digest and the
 length of the bytes of the body the proxy passed on, and each head as the digest of its header lines as written,
 with HAR's `headers` list left empty. A websocket's two streams are kept the same way, by digest and length. A request
-whose head went upstream before the browser closed its connection keeps its entry, with browser_gone. The
+whose head went upstream before the browser closed its connection keeps its entry, with browser_gone, and so does one
+whose reply the browser left before its end. The
 `_proxy` block holds the counts, every refusal and whether the call failed.
 
 A timeout reading the target is a refusal of its own, upstream_failed
-with shape timeout, on the cut path, never an end of the reply. After any answer to a refused request the close is
+with shape timeout, on the cut path, never an end of the reply, and so is a reset in the middle of a reply, with
+shape reset. A browser that hangs up in the middle of a reply leaves its entry marked browser_gone,
+with the status it was sent. After any answer to a refused request the close is
 staged: the write side is shut and what the browser still sends is read and dropped within DRAIN_SECONDS and
 DRAIN_BYTES, so it reads the answer and not a reset. Hop-by-hop headers (HOP_BY_HOP, and every name a Connection
 header lists) are removed in both directions. A target's 407 reaches the browser as a 502, upstream_failed with shape
@@ -65,7 +68,8 @@ the refusal's word and its shape; and, once its standard input closes (or on SIG
 frames of at most CHUNK bytes and an E frame with its done event, which names the capture's size and its COUNTS. Every
 event is compact JSON in ASCII of at most EVENT_MAX bytes. A relay that cannot go on ends instead with an error event,
 one of ERRORS, after which it writes nothing: call_failed when it could not start, or after its capture when a
-request was framed two ways (the call failed); request_cap once MAX_REQUESTS requests were taken, forwarded or
+request was framed two ways (the call failed); request_cap once --max-requests (at most and by default
+MAX_REQUESTS) requests were taken, forwarded or
 refused, so the events the harness reads are bounded, after which every request is refused unrecorded; thread_refused
 when a connection's thread could not start or MAX_THREADS were running, since the container's process limit is
 sized for them; capture_cap once the capture has no room for one more request, after the capture it holds, or in
@@ -225,6 +229,7 @@ def entry_max() -> int:
     exchange = Exchange(tunnel=True)
     exchange.method = "\ufffd" * METHOD_MAX
     exchange.url = "\xff" * URL_MAX
+    exchange.url_sha256, exchange.url_size = "0" * 64, 2**62
     exchange.request_mime = exchange.response_mime = "\xff" * MIME_MAX
     exchange.request_headers = exchange.response_headers = "0" * 64
     exchange.has_body = True
@@ -346,6 +351,9 @@ class Exchange:
         self.method = ""
         self.url = ""
         self.request_headers: str | None = None
+        # The whole URL's SHA-256 and length when `url` was cut at URL_MAX, else None.
+        self.url_sha256: str | None = None
+        self.url_size: int | None = None
         self.request_mime = ""
         self.has_body = False
         self.request_body = hashlib.sha256()
@@ -361,6 +369,14 @@ class Exchange:
         self.refused: str | None = None
         self.stream: dict[str, dict[str, Any]] | None = None
 
+    def set_url(self, url: str) -> None:
+        """The URL as the capture keeps it: cut at URL_MAX, and when cut with the SHA-256 and the length of the whole
+        one (its characters as Latin-1 bytes), so a URL past the cut is never kept as if whole."""
+        self.url = url[:URL_MAX]
+        cut = len(url) > URL_MAX
+        self.url_sha256 = hashlib.sha256(url.encode("latin-1", "replace")).hexdigest() if cut else None
+        self.url_size = len(url) if cut else None
+
     def har(self) -> dict[str, Any]:
         end = time.monotonic()
         sent = self.sent if self.sent is not None else end
@@ -369,6 +385,8 @@ class Exchange:
             "method": self.method, "url": self.url, "httpVersion": "HTTP/1.1", "cookies": [], "headers": [],
             "queryString": [], "headersSize": -1, "bodySize": self.request_size,
             "_headers_sha256": self.request_headers}
+        if self.url_sha256 is not None:
+            request["_url_sha256"], request["_url_size"] = self.url_sha256, self.url_size
         if self.has_body:
             request["postData"] = {"mimeType": self.request_mime, "_sha256": self.request_body.hexdigest(),
                                    "_size": self.request_size}
@@ -446,10 +464,12 @@ class Session:
         except Refused as refused:
             self.refuse(refused)
         except Gone:
+            # An exchange still held here never reached its reply's end, which records it and lets it go: the
+            # browser left during the request or during the reply, so it is browser_gone even with its status
+            # set.
             exchange = self.exchange
             if exchange is not None and (self.took or exchange.status or exchange.request_headers is not None):
-                if not exchange.status:
-                    exchange.refused = "browser_gone"
+                exchange.refused = exchange.refused or "browser_gone"
                 self.relay.record(exchange, self.took)
         except Exception:  # noqa: BLE001 - the last guard: an error no check names still leaves its entry and fails the call
             # A session that dies on an error no check names keeps the entry of the request it
@@ -466,15 +486,22 @@ class Session:
 
     # Reading.
 
-    def recv(self, sock: socket.socket) -> bytes:
+    def recv(self, sock: socket.socket, reply: bool = False) -> bytes:
         """The bytes here now; b"" at the end of the stream. A timeout reading the target is a refusal of its own,
         upstream_failed with shape timeout: read as an end, it would end a reply framed until close
-        as if whole, and the browser would get its end marker. Any other error is an end."""
+        as if whole, and the browser would get its end marker. A reset while reading the target's reply (`reply`) is
+        one too, upstream_failed with shape reset, for the same reason: a reply with no
+        length that the target resets is cut, never whole. Any other error is an end, and so is a reset of a websocket's
+        stream, whose end is the reset."""
         try:
             return sock.recv(RECV)
         except TimeoutError:
             if self.up is not None and sock is self.up.sock:
                 raise Refused("upstream_failed", "knight", "timeout", "target", 502) from None
+            return b""
+        except ConnectionResetError:
+            if reply:
+                raise Refused("upstream_failed", "knight", "reset", "target", 502) from None
             return b""
         except OSError:
             return b""
@@ -546,7 +573,7 @@ class Session:
             if event is h11.NEED_DATA:
                 if batch:
                     return batch
-                data = self.recv(up.sock)
+                data = self.recv(up.sock, reply=True)
                 self.relay.count("bytes_from_target", len(data))
                 up.feed(data)
                 continue
@@ -581,7 +608,7 @@ class Session:
         markers = self.relay.markers if self.relay.read_only else ()
         kind = next((value for name, value in request.headers if name == b"content-type"), b"")
         exchange.method = shown(request.method.decode("ascii", "replace"), markers)[:METHOD_MAX]
-        exchange.url = shown(request.target.decode("latin-1"), markers)[:URL_MAX]
+        exchange.set_url(shown(request.target.decode("latin-1"), markers))
         exchange.request_mime = shown(kind.decode("latin-1"), markers)[:MIME_MAX]
         exchange.has_body = any(name in (b"content-length", b"transfer-encoding") for name, _ in request.headers)
         return exchange
@@ -615,7 +642,7 @@ class Session:
         upgrading = self.upgrade(request)
         exchange = self.exchange
         assert exchange is not None
-        exchange.url = (self.relay.origin.url + path.decode("latin-1"))[:URL_MAX]
+        exchange.set_url(self.relay.origin.url + path.decode("latin-1"))
         if not self.relay.take():
             raise Refused("request_refused", "knight", self.relay.failed or "request_cap", "browser", 502)
         self.took = True
@@ -644,10 +671,11 @@ class Session:
         if switched:
             self.splice(up, exchange)
             self.relay.record(exchange, True)
-            self.exchange = None
+            # Recorded, so its room is free again: an error after this settles nothing a second time.
+            self.exchange, self.took = None, False
             return False
         self.relay.record(exchange, True)
-        self.exchange = None
+        self.exchange, self.took = None, False
         if self.relay.read_only:
             self.close_up()
         elif up.conn.our_state is h11.DONE and up.conn.their_state is h11.DONE:
@@ -678,6 +706,11 @@ class Session:
         self.response_raw = None
         while True:
             batch = self.target_batch(up)
+            if self.relay.read_only and any(isinstance(event, h11.InformationalResponse) and event.status_code == 101
+                                            for event, _ in batch):
+                # Read-only mode sends no upgrade, so a target that switches protocols is refused here, whatever h11
+                # would let through, and nothing of its bytes is passed on.
+                raise Refused("upgrade_refused", "knight", "target_switch", "target", 502)
             if any(isinstance(event, h11.Response) and event.status_code == 407 for event, _ in batch):
                 # A target's proxy challenge would be read by Chromium as the relay's.
                 raise Refused("upstream_failed", "knight", "proxy_challenge", "target", 502)
@@ -929,7 +962,7 @@ class Relay:
     """The listener, its sessions and the capture they share."""
 
     def __init__(self, origin: Origin, address: str, listen_port: int = DEFAULT_LISTEN_PORT, read_only: bool = True,
-                 markers: Iterable[str] = (), out: BinaryIO | None = None) -> None:
+                 markers: Iterable[str] = (), out: BinaryIO | None = None, max_requests: int | None = None) -> None:
         self.origin = origin
         self.read_only = read_only
         self.mode = MODES[0] if read_only else MODES[1]
@@ -938,6 +971,11 @@ class Relay:
             raise ValueError(f"a marker is 8 to 512 of letters, digits and . _ ~ -, at most {MAX_MARKERS}, and is taken "
                              "only in read-only mode")
         self.markers = tuple(text.encode("ascii") for text in texts)
+        # The requests it takes before request_cap: the harness's own cap for the call (--max-requests),
+        # never past MAX_REQUESTS, the bound on the events the harness reads.
+        if max_requests is not None and not 1 <= max_requests <= MAX_REQUESTS:
+            raise ValueError(f"a request cap is a whole number from 1 to {MAX_REQUESTS}")
+        self.max_requests = MAX_REQUESTS if max_requests is None else max_requests
         ip = ipaddress.ip_address(address)
         self.address = str(ip)
         self.family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
@@ -1052,7 +1090,7 @@ class Relay:
         and not yet recorded, when it fails with capture_cap. A request not taken is refused
         unrecorded, so the capture and the events stay bounded; one taken is always recorded."""
         with self.lock:
-            if self.taken >= MAX_REQUESTS:
+            if self.taken >= min(self.max_requests, MAX_REQUESTS):
                 if self.failed is None:
                     self.failed = "request_cap"
                 return False
@@ -1218,6 +1256,12 @@ def marker_arg(value: str) -> str:
     return value
 
 
+def cap_arg(value: str) -> int:
+    if not value.isdigit() or not 1 <= int(value) <= MAX_REQUESTS:
+        raise argparse.ArgumentTypeError(f"a whole number from 1 to {MAX_REQUESTS}")
+    return int(value)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """The relay's words: each once. No word names read-only, the default; --pass-credentials names the other mode, and
     a --marker is refused with it. No help is printed: standard output carries frames alone."""
@@ -1230,6 +1274,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--listen-port", type=port_arg(0), default=DEFAULT_LISTEN_PORT)
     parser.add_argument("--pass-credentials", action="store_true")
     parser.add_argument("--marker", action="append", type=marker_arg)
+    parser.add_argument("--max-requests", type=cap_arg, default=None)
     args = parser.parse_args(argv)
     # No list as the default: argparse would append to that one list on every parse.
     args.marker = args.marker or []
@@ -1245,7 +1290,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     out = sys.stdout.buffer
     relay = Relay(Origin(args.scheme, args.name, args.port), args.address, args.listen_port,
-                  read_only=not args.pass_credentials, markers=args.marker, out=out)
+                  read_only=not args.pass_credentials, markers=args.marker, out=out, max_requests=args.max_requests)
     done = threading.Event()
 
     def stop(signum: int, frame: object) -> None:

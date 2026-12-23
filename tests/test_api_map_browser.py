@@ -106,6 +106,9 @@ class Page:
 
     def wait_for_load_state(self, state=None, timeout=None):
         self.world.settled.append((state, timeout))
+        # A page whose load event never fires: its wait for "load" times out.
+        if state == "load" and self.world.opened and self.world.opened[-1] in self.world.unloaded:
+            raise TimeoutError(f"Timeout {timeout}ms exceeded waiting for the load event")
 
 
 class Context:
@@ -164,6 +167,8 @@ class World:
         self.sockets: dict[str, list[str]] = {}
         # Per page path, the response its load gets in place of an ordinary one (reply), such as one of the relay's own.
         self.replies: dict[str, types.SimpleNamespace] = {}
+        # The page paths whose load event never fires (Page.wait_for_load_state).
+        self.unloaded: set[str] = set()
 
     def launch(self, **kw):
         self.launched = kw
@@ -359,6 +364,23 @@ def test_the_output_parses_as_api_map_v1_into_browser_candidates(apimap, world):
         ("GET", "/api/users/{}", "browser", "/"), ("POST", "/api/cart", "browser", "/shop")]
 
 
+# A page whose response came and whose load event did not fire in its time was a page
+# that did not open, so every request it made was dropped and its map lost. It keeps its status and its lines now, and
+# its page line says loaded false. Failed before: status None and no request line.
+def test_a_page_whose_load_event_never_fires_keeps_its_lines_and_says_it_did_not_load_whole(apimap, world):
+    world.during["/slow"] = [paused("GET", "/api/slow", "XHR")]
+    world.unloaded.add("/slow")
+    code, lines, summary, text = run(apimap, world, pages=("/slow", "/fast"))
+    assert code == 0
+    assert [line for line in lines if line["kind"] == "page"] == [
+        {"kind": "page", "path": "/slow", "status": 200, "https_unsent": 0, "loaded": False},
+        {"kind": "page", "path": "/fast", "status": 200, "https_unsent": 0, "loaded": True}]
+    assert [line["path"] for line in lines if line["kind"] == "request"] == ["/api/slow"]
+    assert parse.api_map_summarized_v1(text.encode())["summary"]["unloaded"] == 1
+    # The page is opened at its response (commit) and then waits for its load event, within the step's one budget.
+    assert ("load", world.settled[0][1]) == world.settled[0] and 0 < world.settled[0][1] <= apimap.browse.STEP_SECONDS * 1000
+
+
 def test_a_request_under_a_page_that_did_not_open_is_not_printed_and_the_answered_count_is_the_lines(apimap, world):
     world.during["/a"] = [paused("GET", "/api/a", "XHR")]
     world.during["/b"] = [paused("GET", "/api/b", "XHR")]
@@ -374,7 +396,7 @@ def test_a_run_in_which_no_page_opened_is_refused_as_unreached_and_still_prints_
     world.status["/"] = None
     code, lines, summary, _ = run(apimap, world)
     assert code == apimap.browse.REFUSED and summary["refusal"] == "target_unreached"
-    assert lines == [{"kind": "page", "path": "/", "status": None, "https_unsent": 0},
+    assert lines == [{"kind": "page", "path": "/", "status": None, "https_unsent": 0, "loaded": False},
                      {"kind": "summary", "pages": 1, "opened": 0, "passed": 0, "answered": 0, "failed": 0,
                       "stopped": None}]
 
@@ -506,8 +528,8 @@ def test_each_page_line_counts_the_https_and_wss_its_page_tried_each_unsent_whic
     world.sockets["/"] = ["wss://shop.lab.test/live", "ws://shop.lab.test/plain"]  # D7 sends both to the dead proxy
     code, lines, summary, text = run(apimap, world, pages=("/", "/two"))
     assert [line for line in lines if line["kind"] == "page"] == [
-        {"kind": "page", "path": "/", "status": 200, "https_unsent": 3},
-        {"kind": "page", "path": "/two", "status": 200, "https_unsent": 0}]
+        {"kind": "page", "path": "/", "status": 200, "https_unsent": 3, "loaded": True},
+        {"kind": "page", "path": "/two", "status": 200, "https_unsent": 0, "loaded": True}]
     assert code == 0 and parse.api_map_v1(text.encode()) == []
 
 
@@ -515,7 +537,8 @@ def test_a_page_whose_own_load_went_to_https_says_so_though_it_never_opened(apim
     world.during["/"] = [paused("GET", "", "Document", url="https://shop.lab.test/")]
     world.status["/"] = None
     code, lines, summary, _ = run(apimap, world)
-    assert code == apimap.browse.REFUSED and lines[0] == {"kind": "page", "path": "/", "status": None, "https_unsent": 1}
+    assert code == apimap.browse.REFUSED and lines[0] == {"kind": "page", "path": "/", "status": None, "https_unsent": 1,
+                                                          "loaded": False}
 
 
 def test_an_https_url_playwrights_own_route_fails_is_counted_under_the_page_open(apimap):
@@ -559,7 +582,7 @@ def test_a_targets_own_error_reply_still_opens_its_page(apimap, world):
     # claims less, never more.
     world.replies["/"] = reply(502, "Bad Gateway", {**RELAY_SAID, "server": "nginx"})
     code, lines, summary, _ = run(apimap, world)
-    assert code == 0 and lines[0] == {"kind": "page", "path": "/", "status": 502, "https_unsent": 0}
+    assert code == 0 and lines[0] == {"kind": "page", "path": "/", "status": 502, "https_unsent": 0, "loaded": True}
 
 
 def test_the_relays_own_answer_never_marks_the_run_reached(apimap):

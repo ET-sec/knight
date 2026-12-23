@@ -6146,9 +6146,10 @@ def test_the_token_slot_row_and_the_mcp_doc_state_the_partial_tail_rule() -> Non
     # Held to the code: the words are run.py's own, and no new failure word joined the lists.
     assert "ends in what may be the start of the token" in run.KEY_TAIL_IN_OUTPUT
     assert run.TOKEN_WHOLE != run.TOKEN_TAIL
-    # There is also output_held, a held pipe, which has nothing to do with a token's tail, and relay_cap, a
-    # browser map's relay at its request or capture cap.
-    assert len(run.FAILURES) == 13 and "output_cap" in run.FAILURES and "key_in_output" not in graph.COUNTED_FAILURES
+    # There is also output_held, a held pipe, which has nothing to do with a token's tail, and relay_cap, a browser
+    # map's relay at its request or capture cap, and relay_framing, a browser
+    # map's relay ended by a request the browser framed two ways.
+    assert len(run.FAILURES) == 14 and "output_cap" in run.FAILURES and "key_in_output" not in graph.COUNTED_FAILURES
 
 
 def test_the_token_slot_row_says_the_stdin_token_container_runs_with_swap_and_core_dumps_off() -> None:
@@ -8831,6 +8832,35 @@ def test_limitations_names_every_way_an_http_page_turns_into_https_behind_the_re
     # HttpsUpgrades off, and the count on each page line.
     mapper = APIMAP_TEXT.read_text()
     assert mapper.count('"HttpsFirst') == 3 and '"HttpsUpgrades"' in mapper and '"https_unsent"' in mapper
+
+
+# A: row 237 said every other request the app makes on the origin is never sent,
+# and row 243 that a keepalive fetch and the browser's own requests never pass the mapper's handler, while a same-origin
+# plain GET of one passes the relay and nothing said so. E: no row said that no operator's host can run a browser map
+# until W6. F: no row said that a relay killed by a halt leaves no word of what had already left. Failed before: none
+# of these phrases. The docs page and the catalog note say A and E too.
+def test_limitations_says_what_passes_the_mappers_wall_who_can_run_a_browser_map_and_what_a_killed_relay_leaves():
+    effect, _closed = _api_map_row("The browser API mapper still sends a credential-free GET, a page load of an API path included")
+    for phrase in ("that the mapper's handler sees is answered by the mapper itself", "`keepalive` fetch", "one the browser makes on its own",
+                   "passes its read-only mode and reaches the target", "(`past_wall`, a floor)", "section 7", "has no live test yet"):
+        assert phrase in effect, phrase
+    effect, _closed = _api_map_row("The relay's count of requests for another origin names no cause")
+    assert "may never pass the mapper's handler" in effect and "never pass the mapper's handler" not in effect.replace("may never", "")
+    for phrase in ("never reported one by one as they happen", "a relay a halt kills", "its guard's count goes with the guard",
+                   "nothing says which requests had already left",
+                   # In one sentence.
+                   "A relay whose kill fails before docker has made its container reads as gone"):
+        assert phrase in effect, phrase
+    effect, _closed = _api_map_row("The browser API mapper refuses every call until the relay's image is installed")
+    assert "So no operator's host can run a browser map today" in effect and "(`run.NET_OFF_MACOS`), until W6" in effect
+    # A trailing dot is refused, and every daemon is held on its own word.
+    assert "or one that ends in a dot" in effect and "held on its own word and not known by its name (`run.relay_held`)" in effect
+    web = (ROOT / "docs" / "tools" / "web.md").read_text()
+    assert "So no operator's host can run a browser map today" in web and "(`past_wall`)" in web
+    assert "the comma, which only the script list's joining keeps out" in web and "(`dropped`:" in web
+    assert "cut at its query or fragment, since a crawled link's query can hold a one time token" in web and "(`queries_cut`)" in web
+    note = (ROOT / "catalog" / "tools.yaml").read_text()
+    assert "so the app's attempts become candidates and none of them is sent" not in note and "(past_wall)" in note
 
 
 def test_limitations_says_the_relays_count_of_requests_for_another_origin_names_no_cause():

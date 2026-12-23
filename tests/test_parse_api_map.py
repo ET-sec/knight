@@ -259,8 +259,10 @@ BODY_NONE = {"kind": "none", "bytes": 0, "keys": None}
 BODY_WORDS = ("none", "json_object", "json_array", "json_other", "form", "multipart", "text", "binary")
 
 
-def browser_page(path="/account", status=200, https_unsent=0):
-    return {"kind": "page", "path": path, "status": status, "https_unsent": https_unsent}
+def browser_page(path="/account", status=200, https_unsent=0, loaded=None):
+    # `loaded`: true for a page that opened, unless a case says otherwise.
+    return {"kind": "page", "path": path, "status": status, "https_unsent": https_unsent,
+            "loaded": status is not None if loaded is None else loaded}
 
 
 def browser_request(path="/api/orders", method="POST", page="/account", header_names=None, body=None):
@@ -539,9 +541,29 @@ def test_the_summarized_read_says_whether_a_browser_map_stopped_and_how_far_it_g
     pages = [browser_page("/a"), browser_page("/b", status=None), browser_page("/c", status=None)]
     data = output(*pages, browser_request(page="/a"), browser_summary(pages=3, opened=1, answered=1, stopped="cap"))
     assert parse.api_map_summarized_v1(data) == {
-        "records": parse.api_map_v1(data), "summary": {"stopped": True, "reason": "cap", "done": 1, "listed": 3}}
+        "records": parse.api_map_v1(data), "summary": {"stopped": True, "reason": "cap", "done": 1, "listed": 3, "passed": 0}}
+    whole = output(browser_page("/a"), browser_request(page="/a"), browser_summary(passed=4))
+    assert parse.api_map_summarized_v1(whole)["summary"] == {"stopped": False, "reason": None, "done": 1, "listed": 1, "passed": 4}
+
+
+# A page whose response came and whose load event did not fire lost its whole map. It
+# keeps its lines now, its page line says loaded false, and the summary counts such pages (`unloaded`). A loaded mark
+# that is no boolean, or true for a page that did not open, refuses the output. Failed before: the page line's keys.
+def test_a_page_that_did_not_load_whole_keeps_its_lines_and_the_summary_counts_it():
+    pages = [browser_page("/a", loaded=False), browser_page("/b")]
+    data = output(*pages, browser_request(page="/a"), browser_summary(pages=2, opened=2, answered=1))
+    both = parse.api_map_summarized_v1(data)
+    assert both["records"] and both["summary"]["unloaded"] == 1
     whole = output(browser_page("/a"), browser_request(page="/a"), browser_summary())
-    assert parse.api_map_summarized_v1(whole)["summary"] == {"stopped": False, "reason": None, "done": 1, "listed": 1}
+    assert "unloaded" not in parse.api_map_summarized_v1(whole)["summary"]
+    for bad in ({"loaded": 1}, {"loaded": None}, {"status": None, "loaded": True}):
+        line = {**browser_page("/a"), **bad}
+        with pytest.raises(parse.ParseError):
+            parse.api_map_v1(output(line, browser_summary(pages=1, opened=int(line["status"] is not None), answered=0)))
+    records = parse.api_map_v1(data)
+    parsers.check_summary("api_map_v1", both["summary"], records)
+    with pytest.raises(parse.ParseError):
+        parsers.check_summary("api_map_v1", {**both["summary"], "unloaded": 3}, records)
 
 
 def test_the_summarized_read_says_whether_a_static_map_stopped_and_how_far_it_got():
@@ -554,7 +576,7 @@ def test_the_registry_hands_on_the_summary_and_refuses_one_that_disagrees_with_i
     data = output(browser_page("/a"), browser_page("/b"), browser_request(page="/a"), browser_request(page="/b"),
                   browser_summary(pages=2, opened=2, answered=2, stopped="deadline"))
     records, said = parsers.parse_summarized("api_map_v1", data)
-    assert records == parse.api_map_v1(data) and said == {"stopped": True, "reason": "deadline", "done": 2, "listed": 2}
+    assert records == parse.api_map_v1(data) and said == {"stopped": True, "reason": "deadline", "done": 2, "listed": 2, "passed": 0}
     # A parser that declares no summary hands on none.
     assert parsers.parse_summarized("api_map_v1", data)[1] is not None
     assert parsers.get("nmap_xml_v1").summary == {}
@@ -565,7 +587,12 @@ def test_the_registry_hands_on_the_summary_and_refuses_one_that_disagrees_with_i
     for bad, error in (({**good, "done": 1}, parse.ParseError), ({**good, "stopped": False}, parse.ParseError),
                        ({**good, "reason": None}, parse.ParseError), ({**good, "listed": 1}, parse.ParseError),
                        ({**good, "reason": "bored"}, parsers.FieldError), ({**good, "done": "2"}, parsers.FieldError),
-                       ({**good, "extra": 1}, parsers.FieldError), ([], parsers.FieldError)):
+                       ({**good, "extra": 1}, parsers.FieldError), ([], parsers.FieldError),
+                       ({**good, "passed": -1}, parse.ParseError), ({**good, "passed": "1"}, parsers.FieldError),
+                       ({**good, "passed": None}, parsers.FieldError)):
         with pytest.raises(error):
             parsers.check_summary("api_map_v1", bad, records)
     parsers.check_summary("api_map_v1", good, records)
+    # A browser map's summary hands on what the mapper let through, and a static map's,
+    # which has no such count, leaves it out.
+    parsers.check_summary("api_map_v1", {**good, "passed": 3}, records)

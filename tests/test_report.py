@@ -5997,8 +5997,9 @@ def test_an_inspect_call_failed_at_the_output_cap_is_said_in_section_7_as_a_serv
 def test_every_failure_word_has_its_own_fixed_words_for_a_failed_inspect_call():
     report = importlib.import_module("knight.report")
     assert set(report.INSPECT_FAILED) == set(run.FAILURES)
-    # Thirteen since relay_cap, a browser map's relay ended at its request or capture cap.
-    assert len(set(report.INSPECT_FAILED.values())) == len(run.FAILURES) == 13 and "key_in_output" in report.INSPECT_FAILED and "egress_proxy" in report.INSPECT_FAILED
+    # Thirteen since relay_cap, a browser map's relay ended at its request or capture cap,
+    # and fourteen since relay_framing, one ended by a request the browser framed two ways.
+    assert len(set(report.INSPECT_FAILED.values())) == len(run.FAILURES) == 14 and "key_in_output" in report.INSPECT_FAILED and "egress_proxy" in report.INSPECT_FAILED
 
 
 # An inspect output that holds "tools" twice in one signature, a poisoned list and then the server's honest one, is
@@ -6383,6 +6384,7 @@ INSPECT_FAILED_WORDS = {
     "egress_proxy": "its egress proxy stopped it at a per-call cap or sent none of its requests on",
     "output_held": "its output pipe stayed open after it exited, so its output was read in part",
     "relay_cap": "its recording relay ended at its request or capture cap",
+    "relay_framing": "its recording relay ended when the browser framed a request two ways",
 }
 
 
@@ -10384,6 +10386,53 @@ def test_section_7_names_a_map_that_did_fewer_than_it_was_given(home, signed):
         seven = text_of(section(tier, 7).encode())
         assert f", lane web, tool api-map, profile browser, 1 call: {said}" in seven, seven
         assert seven.count("Not mapped whole: ") == 1, seven
+
+
+# B: a page that opened while the scripts it loaded failed (the target stalled,
+# reset or framed them two ways, or the relay refused them for a cookie the page set) left the map thin with no line,
+# since the mapper opened every page and did not stop. C: crawled page paths the mapper could not be handed for their
+# shape were counted nowhere. A: a relay that forwarded more requests than the mapper let through was said nowhere,
+# while the docs said the pages send no such request. Each gets its line now, in both tiers; a marker's refusal, the
+# relay's wall working, gets none. Failed before: none of the three lines.
+def test_section_7_names_a_thinned_browser_map_its_dropped_pages_and_requests_past_the_mapper(home, signed):
+    sealed.key(ENGAGEMENT)
+    relay = {"read_only": True, "markers": 4, "counts": None, "error": None, "complete": True, "garbled": False,
+             "unstopped": False, "capture_sha256": None, "guard": {"connections": 3}}
+    rows = (("t1", {"upstream_failed": 2, "read_only_refused:cookie": 1, "read_only_refused:marker": 4}, {}),
+            ("t2", {"read_only_refused:marker": 4}, {"dropped": 3}),
+            ("t3", {}, {"past_wall": 2}),
+            ("t4", {"read_only_refused:marker": 1, "authority_refused": 5}, {}),
+            ("t5", {}, {"queries_cut": 4}),
+            ("t6", {}, {"unloaded": 2}))
+    for run_id, refused, more in rows:
+        call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "api-map", "profile": "browser",
+                "target": SCAN["target"], "inputs": {"scheme": "http", "port": 3000}, "resolved_address": APPROVED,
+                "api_map_pages": ["/a", "/b"]}
+        note = {"found": 2, "cut": False, "stopped": False, "reason": None, "done": 2, "listed": 2, "passed": 2, **more}
+        run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, run_id.encode()), api_endpoints=[]),
+                         {"api_map": note, "relay": {**relay, "refused": refused}})
+    full, clean = both_tiers(signed)
+    thinned = ("the relay refused or cut 3 of the requests its pages made, for a target that failed or framed a reply two "
+               "ways, or a request that carried a cookie, so an endpoint only what those would have loaded names is not "
+               "in the map.")
+    dropped = ("the crawl records named 3 more page paths the mapper could not be handed for their shape, so an endpoint "
+               "only those pages reach is not in the map.")
+    past = ("the relay forwarded at least 2 more requests to the target than the mapper let through, requests the pages "
+            "sent without passing its wall, such as a keepalive fetch as a page closed or one the browser made on its own; "
+            "the relay's sealed capture holds each.")
+    queries = ("4 crawled page paths were opened without the query they held, which can carry a one time token, so an "
+               "endpoint only a page's query reaches is not in the map.")
+    unloaded = ("2 of the pages it opened never fired their load event in their time, so an endpoint only their later "
+                "scripts reach is not in the map.")
+    for tier in (full, clean):
+        seven = text_of(section(tier, 7).encode())
+        assert f", lane web, tool api-map, profile browser, 1 call: {unloaded}" in seven, seven
+        assert f", lane web, tool api-map, profile browser, 1 call: {queries}" in seven, seven
+        assert f", lane web, tool api-map, profile browser, 1 call: {thinned}" in seven, seven
+        assert f", lane web, tool api-map, profile browser, 1 call: {dropped}" in seven, seven
+        assert "Sent past the mapper: " in seven and f", lane web, tool api-map, profile browser, 1 call: {past}" in seven, seven
+        assert seven.count("Not mapped whole: ") == 4 and seven.count("Sent past the mapper: ") == 1, seven
+    assert SCAN["target"] not in text_of(section(clean, 7).encode())
 
 
 # --- A fixed finding in the report ----------------------------------------------------

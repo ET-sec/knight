@@ -442,7 +442,8 @@ def test_the_browser_profile_is_a_scan_class_browser_on_one_origin_built_from_br
 def test_the_page_list_is_the_page_paths_of_vouched_crawls_sorted_once_each(home):
     crawl([page("/", "/main.js"), page("/shop/index.html"), page("/admin/")])
     crawl([page("/"), page("/search?q=1")], run_id="c2")
-    assert pages() == ["/", "/admin/", "/search?q=1", "/shop/index.html"]
+    # The path part alone: a crawled link's query is never handed on.
+    assert pages() == ["/", "/admin/", "/search", "/shop/index.html"]
 
 
 @pytest.mark.parametrize("path", [
@@ -459,8 +460,48 @@ def test_a_crawl_of_another_origin_gives_no_page_and_the_list_is_capped_and_coun
     crawl([page("/other-port")], run_id="c2", egress_port=8080)
     assert pages() == []
     crawl([page(f"/p{i:02}") for i in range(20)], run_id="c3")
-    listed, found = run.api_map_pages(BROWSER, "http", 3000)
-    assert listed == [f"/p{i:02}" for i in range(16)] and found == 20
+    listed, found, dropped, queries = run.api_map_pages(BROWSER, "http", 3000)
+    assert listed == [f"/p{i:02}" for i in range(16)] and found == 20 and dropped == 0 and queries == 0
+
+
+# A crawled page whose path held a comma was dropped, since the comma joins the script list,
+# which the page list, one JSON array, has no need of; and a page dropped for its shape was counted nowhere, so found
+# was the kept paths alone, cut false, and the map read as whole. The comma is allowed now, and the pages dropped for
+# their shape are counted, each once, in the note's `dropped`. Failed before: /news/1,2.html was not listed, and
+# api_map_pages gave two values.
+def test_a_page_path_may_hold_a_comma_and_the_pages_dropped_for_their_shape_are_counted(home):
+    crawl([page("/news/1,2.html"), page("/list[1]"), page("/{loot:url_secret}"), page("/ok")])
+    crawl([page("/list[1]")], run_id="c2")
+    listed, found, dropped, queries = run.api_map_pages(BROWSER, "http", 3000)
+    assert listed == ["/news/1,2.html", "/ok"] and found == 2 and queries == 0
+    assert dropped == 2, "the bracketed and the scrubbed path, each once"
+    noted: dict = {}
+    run.api_map_slots(profile.load("web", "api-map", catalog_profile="browser"), dict(BROWSER), {"scheme": "http", "port": 3000},
+                      3000, None, noted)
+    assert noted == {"api_map": {"found": 2, "cut": False, "dropped": 2}}
+    # A script path still refuses the comma, which joins the script list on the command line.
+    assert run.API_MAP_PAGE.fullmatch("/a,b") and not run.API_MAP_SCRIPT.fullmatch("/a,b.js")
+
+
+# A crawled link can hold a one time token in its query (a password reset, an
+# invite, a session link). api_map_pages handed the browser the path whole, so it opened the link a second time with
+# scripts running and the token went into the call, the container's command line and the relay's capture. The path
+# part alone is handed on now, once per path, and the note counts the crawled paths that lost their query. Failed
+# before: the reset link was listed whole, with its token.
+def test_a_crawled_reset_link_is_handed_on_without_its_query_and_the_cut_is_counted(home):
+    token = "-".join(("once", "only", "reset", "value"))  # built, so no file holds a token literal
+    crawl([page(f"/reset-password?token={token}"), page("/reset-password"), page("/invite?code=1,2#top"), page("/map?bbox=1,2"),
+           page("/list?f[]=1"), page("/ok")])
+    crawl([page(f"/reset-password?token={token}")], run_id="c2")
+    listed, found, dropped, queries = run.api_map_pages(BROWSER, "http", 3000)
+    assert listed == ["/invite", "/list", "/map", "/ok", "/reset-password"] and found == 5 and dropped == 0
+    assert queries == 4, "each crawled path that held a query, once"
+    call = dict(BROWSER)
+    noted: dict = {}
+    slots = run.api_map_slots(profile.load("web", "api-map", catalog_profile="browser"), call, {"scheme": "http", "port": 3000},
+                              3000, None, noted)
+    assert token not in json.dumps(slots) and token not in json.dumps(call) and all("?" not in p for p in call["api_map_pages"])
+    assert noted == {"api_map": {"found": 5, "cut": False, "queries_cut": 4}}
 
 
 @pytest.fixture
@@ -589,8 +630,10 @@ RELAY_REPORT = relaycall.Report(refused={"read_only_refused:cookie": 2, "authori
                                 unstopped=False, counts=dict.fromkeys(relaycall.COUNTS, 1), capture=CAPTURE)
 # The mapper's answer as it writes one (browser/apimap.py Mapper.map): a line for each page the harness handed it, /p0
 # and /p1 of the crawl behind_relay seals, then its requests, then its summary.
+# The mapper let both page loads through (passed), as many as or more than its relay forwards in every test but the ones
+# that say otherwise.
 MAPPED = map_output(browser_page("/p0"), browser_page("/p1"), browser_request(page="/p0"),
-                    browser_summary(pages=2, opened=2, answered=1))
+                    browser_summary(pages=2, opened=2, passed=2, answered=1))
 
 
 def behind_relay(verified, monkeypatch, report=RELAY_REPORT, **fake_set):
@@ -620,13 +663,17 @@ def test_a_browser_map_runs_behind_its_relay_and_its_record_keeps_what_the_relay
     assert result.status == "done", result.reasons
     [ran] = [r for r in fake.runs if r.profile_id == "api-map.browser"]
     # The relay dials the call's one address and port for its one name, with the browser's own fixed markers.
-    assert ran.relay_spec == relaycall.Spec("172.18.0.2", 3000, TARGET, run.API_MAP_MARKERS) and ran.relay_image == RELAY_IMAGE
+    # The harness hands it the mapper's request cap and room for refusals.
+    assert ran.relay_spec == relaycall.Spec("172.18.0.2", 3000, TARGET, run.API_MAP_MARKERS,
+                                            max_requests=relaycall.MAP_MAX_REQUESTS) and ran.relay_image == RELAY_IMAGE
     # The page list the harness built rides on the browser's command line as one JSON array.
     assert ran.argv[ran.argv.index("--pages") + 1] == json.dumps(result.call["api_map_pages"], separators=(",", ":"))
     said = call_entry()["relay"]
     assert said == {"read_only": True, "markers": 4, "refused": {"read_only_refused:cookie": 2, "authority_refused": 1},
                     "counts": dict.fromkeys(relaycall.COUNTS, 1), "error": None, "complete": True, "garbled": False,
-                    "unstopped": False, "capture_sha256": hashlib.sha256(CAPTURE).hexdigest(), "guard": {"connections": 5}}
+                    "unstopped": False, "capture_sha256": hashlib.sha256(CAPTURE).hexdigest(), "guard": {"connections": 5},
+                    # The guard let out 5 and the relay dialled 1: said, not judged.
+                    "guard_disagrees": True}
     # The capture is sealed as the call's evidence, never parsed, and the run record keeps the same report.
     assert sealed.evidence_bytes(ENGAGEMENT, said["capture_sha256"]) == CAPTURE
     assert result.record is not None and reader.read_record(call_entry())["relay"] == said
@@ -691,14 +738,19 @@ def test_past_the_gate_a_relay_image_not_installed_is_refused_in_the_relays_word
     assert asked and run.failure.counted(call_entry()) and not [r for r in fake.runs if r.profile_id == "api-map.browser"]
 
 
-def test_relay_held_reads_the_daemons_own_word_and_holds_knight_net_alone():
+def test_relay_held_reads_the_daemons_own_word_on_every_daemon():
     browser = profile.load("web", "api-map", catalog_profile="browser")
     static = profile.load("web", "api-map", catalog_profile="static")
     net = {"name": run.daemons.KNIGHT_NET, "host": "unix:///knight-net.sock", "rootless": False, "userns": False}
     assert run.relay_held(browser, net) is None and run.relay_held(static, {**net, "rootless": True}) is None
     for word in ({"rootless": True}, {"userns": True}, {"rootless": None}, {"userns": None}):
         assert run.relay_held(browser, {**net, **word}) == run.RELAY_KNIGHT_NET_UNMEASURED, word
-    assert run.relay_held(browser, {**net, "name": "lanes", "host": "unix:///var/run/docker.sock", "rootless": True}) is None
+    # knight-net was known by its name alone, so a daemon of another name that is not
+    # plainly rootful with no remap was let through. Every daemon is held on its own word now. Failed before: None.
+    lanes = {**net, "name": "lanes", "host": "unix:///var/run/docker.sock"}
+    assert run.relay_held(browser, {**lanes, "rootless": True}) == run.RELAY_KNIGHT_NET_UNMEASURED
+    assert run.relay_held(browser, {**lanes, "userns": None}) == run.RELAY_KNIGHT_NET_UNMEASURED
+    assert run.relay_held(browser, lanes) is None
 
 
 def test_the_harness_markers_are_the_browser_mappers_own():
@@ -786,6 +838,37 @@ def test_a_relay_that_ended_at_its_cap_fails_the_map_as_the_targets_doing(home, 
     assert reader.read_record(call_entry())["failure"] == ("relay_cap" if cls == "target_caused" else "harness")
 
 
+# A relay that ended on a request the browser framed two ways (call_failed after a
+# browser_framing_ambiguous refusal) was filed as harness and infra_transient, which nothing counts; the pages steer what
+# the browser sends. It is target_caused now, under relay_framing. A call_failed with no such refusal stays the
+# harness's. Failed before: harness.
+def test_a_relay_ended_by_a_request_the_browser_framed_two_ways_counts_as_the_targets_doing(home, verified, monkeypatch):
+    report = replace(RELAY_REPORT, complete=False, error="call_failed", counts={},
+                     refused={"browser_framing_ambiguous": 1})
+    _, reader = behind_relay(verified, monkeypatch, report=report)
+    result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
+    assert result.status == "failed" and result.failure_class == "target_caused", result.reasons
+    assert result.reasons == [f"{run.RELAY_INCOMPLETE}: the browser framed a request two ways"]
+    assert reader.read_record(call_entry())["failure"] == "relay_framing" and "relay_framing" in run.FAILURES
+    assert run.failure.counted({"status": "refused", "failure_class": result.failure_class})
+
+
+# The guard's count of connections let out was compared with nothing. The record says
+# guard_disagrees when it is not the relay's own count of the connections it dialled; equal, or a count not read, says
+# nothing. Failed before: no guard_disagrees.
+def test_the_guards_count_is_held_to_the_connections_the_relay_dialled(home):
+    from knight import guard as kguard
+
+    report = replace(RELAY_REPORT, counts={**dict.fromkeys(relaycall.COUNTS, 1), "upstream_connections": 3})
+    same = kguard.Counts(v4=2, v6=1, dropped4=0, dropped6=0, cb4=0, cb6=0)
+    other = kguard.Counts(v4=4, v6=0, dropped4=0, dropped6=0, cb4=0, cb6=0)
+    sealed.key(ENGAGEMENT)
+    assert "guard_disagrees" not in run.relay_facts(ENGAGEMENT, report, same)
+    assert run.relay_facts(ENGAGEMENT, report, other)["guard_disagrees"] is True
+    assert "guard_disagrees" not in run.relay_facts(ENGAGEMENT, report, "guard counts unread: docker exec exited with 1")
+    assert "guard_disagrees" not in run.relay_facts(ENGAGEMENT, replace(report, garbled=True), other)
+
+
 # A browser map that stopped early is kept, its endpoints with it, and its record's
 # api_map note says it stopped, why, and how many of its pages it opened of those it was given, so the report can say the
 # map is not whole. Failed before: the note held found and cut alone, and the stop was nowhere.
@@ -793,12 +876,38 @@ def test_a_browser_map_that_stopped_early_keeps_its_endpoints_and_notes_the_stop
     fake, reader = behind_relay(verified, monkeypatch)
     fake.answers["api-map.browser"] = lambda r: map_output(
         browser_page("/p0"), browser_page("/p1", status=None), browser_request(page="/p0"),
-        browser_summary(pages=2, opened=1, answered=1, stopped="cap"))
+        browser_summary(pages=2, opened=1, passed=1, answered=1, stopped="cap"))
     result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
     assert result.status == "done", result.reasons
     record = reader.read_record(call_entry())
     assert record.get("api_endpoints")
-    assert record["api_map"] == {"found": 2, "cut": False, "stopped": True, "reason": "cap", "done": 1, "listed": 2}
+    assert record["api_map"] == {"found": 2, "cut": False, "stopped": True, "reason": "cap", "done": 1, "listed": 2, "passed": 1}
+
+
+# A request a page sends as it closes (a keepalive fetch), or one the browser makes on its
+# own, meets no handler of the mapper, and a same-origin plain GET of one passes the relay's read-only mode. The mapper
+# counted what it let through and the relay what it forwarded, both reached the harness, and nothing compared them, so
+# the record said nothing while the docs said no such request is sent. The record's note now says how many more the
+# relay forwarded (`past_wall`), a floor. Failed before: no `passed` in the note and no `past_wall`.
+@pytest.mark.parametrize(("forwarded", "past"), [(5, 3), (2, None), (1, None)])
+def test_a_browser_map_whose_relay_forwarded_more_than_the_mapper_let_through_says_so(home, verified, monkeypatch, forwarded, past):
+    report = relaycall.Report(refused={}, complete=True, unstopped=False,
+                              counts={**dict.fromkeys(relaycall.COUNTS, 1), "requests_forwarded": forwarded}, capture=CAPTURE)
+    fake, reader = behind_relay(verified, monkeypatch, report=report)
+    result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
+    assert result.status == "done", result.reasons
+    note = reader.read_record(call_entry())["api_map"]
+    assert note["passed"] == 2 and note.get("past_wall") == past, note
+
+
+def test_past_wall_is_read_only_from_whole_counts_of_a_browser_map():
+    relay = {"counts": {"requests_forwarded": 4}}
+    assert run.api_map_past_wall({"api_map": {"passed": 1}, "relay": relay}) == 3
+    # A static map's summary has no passed; a garbled relay's counts are None; a count that is no whole number is not read.
+    for extra in ({"api_map": {"listed": 1}, "relay": relay}, {"api_map": {"passed": 1}, "relay": {"counts": None}},
+                  {"api_map": {"passed": True}, "relay": relay}, {"api_map": {"passed": 1}, "relay": {"counts": {"requests_forwarded": "4"}}},
+                  {"api_map": {"passed": 1}}, {"relay": relay}):
+        assert run.api_map_past_wall(extra) == 0, extra
 
 
 # A mapper whose summary counts another number of pages than the harness handed it is refused as
@@ -851,7 +960,8 @@ def test_the_containers_a_browser_map_may_leave_name_its_relay(home, verified, m
 def test_relay_for_names_the_target_in_lower_case_with_no_trailing_dot():
     """The relay serves the name the gate approved as the browser sends it in a Host header."""
     launch = run.relay_for(RELAY_IMAGE, "172.18.0.2", 3000, "Juice-Shop.Lab.Test.")
-    assert launch == relaycall.Launch(relaycall.Spec("172.18.0.2", 3000, "juice-shop.lab.test", run.API_MAP_MARKERS), RELAY_IMAGE)
+    assert launch == relaycall.Launch(relaycall.Spec("172.18.0.2", 3000, "juice-shop.lab.test", run.API_MAP_MARKERS,
+                                                     max_requests=relaycall.MAP_MAX_REQUESTS), RELAY_IMAGE)
 
 
 def test_a_browser_map_of_a_target_the_relay_cannot_name_is_refused_before_the_gate(home, net_scope, docker, monkeypatch):
@@ -862,11 +972,13 @@ def test_a_browser_map_of_a_target_the_relay_cannot_name_is_refused_before_the_g
     # The fake install holds every third-party folder's row, the relay's among them since W1a: this host has none.
     fakebackend.uninstalled("proxy")
     browser = profile.load("web", "api-map", catalog_profile="browser")
-    for target in ("2001:db8::7", "juice_shop.lab.test", "juice shop.lab.test"):
+    # A trailing dot is refused too, since the browser keeps it in each request's
+    # authority while the relay is handed the name without it. Failed before: "juice-shop.lab.test." passed.
+    for target in ("2001:db8::7", "juice_shop.lab.test", "juice shop.lab.test", "juice-shop.lab.test.", "Juice-Shop.Lab.Test."):
         assert run.relay_refusal(browser, {"scheme": "http"}, "web", {}, target) == (run.RELAY_NAME_REFUSED, run.failure.POLICY), target
         # https comes first, since the relay ends no TLS for any name.
         assert run.relay_refusal(browser, {"scheme": "https"}, "web", {}, target)[0] == run.RELAY_HTTPS, target
-    for named in ("Juice-Shop.Lab.Test.", "172.18.0.2"):
+    for named in ("Juice-Shop.Lab.Test", "172.18.0.2"):
         assert run.relay_refusal(browser, {"scheme": "http"}, "web", {}, named) == (run.RELAY_NOT_INSTALLED, run.failure.POLICY), named
     scope, public = net_scope
     result = run.execute(dict(BROWSER, target="juice_shop.lab.test"), scope, public, dry_run=True)

@@ -99,8 +99,11 @@ still alive (guard/guard.sh), and `guard.sh counts` prints one line of those
 counters. counts reads that line with one
 bounded docker exec into a Counts of whole numbers, and raises GuardError on
 a failed exec or a line it cannot read whole, so a count it could not read is
-never taken for 0. Nothing calls it yet: the reconcile that compares the
-counts with what the call recorded is M3b B4 and B5. The counters say only
+never taken for 0. A browser map's relay call reads it before its guard's
+drop (container's relay counts), and the run record holds it to the
+relay's own count of the connections it dialled (run.relay_facts,
+guard_disagrees); the reconcile that compares the counts
+with what every other call recorded is not built. The counters say only
 how many connections the guard let out and how many packets its `DROP` policy
 took; whether a call's target answered is one fact on the call's record,
 which its lane's own check will set, and nothing here sets it.

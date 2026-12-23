@@ -24,6 +24,8 @@ beside the tool and the guard, as it finds the egress proxy's.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import ipaddress
 import json
 import re
@@ -52,6 +54,35 @@ EVENT_MAX = 256  # the most bytes of one event
 READ_CHUNK = 64 * 1024
 MAX_MARKERS = 4  # browser/apimap.py's fixed markers
 MAX_REQUESTS = 4096  # the bound on the refusal events the harness reads, refused connections counted too: proxy/relay.py's cap
+# The request cap the harness hands a browser map's relay (--max-requests): the
+# mapper's own cap, browser/browse.py MAX_REQUESTS, which tests hold equal, and room for the refusals the relay counts
+# beside them (a request the mapper never saw, a connection that was not HTTP), so a page cannot make its relay take
+# eight times what the mapper lets through.
+MAP_REQUESTS = 512
+MAP_REFUSAL_ROOM = 64
+MAP_MAX_REQUESTS = MAP_REQUESTS + MAP_REFUSAL_ROOM
+
+
+def _token_part(value: dict[str, Any] | str) -> str:
+    """One part of browser/apimap.py's fake token, built as it builds one, so no file holds a token literal."""
+    raw = value.encode("utf-8") if isinstance(value, str) else json.dumps(value, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+_TOKEN_PARTS = (_token_part({"alg": "none", "typ": "JWT"}), _token_part({"sub": "knight-api-map", "role": "user", "exp": 4102444800}),
+                _token_part("knight-api-map-unsigned"))
+# What the browser map plants in every page and its relay refuses on sight (browser/apimap.py's markers): the whole fake
+# token and each of its three parts. run.API_MAP_MARKERS is this.
+API_MAP_MARKERS = (".".join(_TOKEN_PARTS), *_TOKEN_PARTS)
+
+
+def map_bound() -> dict[str, Any]:
+    """What the exec hash binds of a browser map's relay beside its image (binding's
+    `relay`): its mode, the request cap the harness hands it, its own caps on the capture and its events, and the SHA-256
+    of the markers it refuses, one per line, so an approval covers the relay as it runs and a change to any of them moves
+    the hash of every browser map."""
+    return {"mode": MODE, "max_requests": MAP_MAX_REQUESTS, "capture_max": CAPTURE_MAX, "event_max": EVENT_MAX,
+            "markers_sha256": hashlib.sha256("\n".join(API_MAP_MARKERS).encode("ascii")).hexdigest()}
 CAPTURE_MAX = 4 * 1024 * 1024  # the most bytes of capture the harness keeps
 # proxy/relay.py NAME_RE and MARKER_RE; tests/test_relaycall.py holds them equal to the relay's own.
 NAME = re.compile(r"(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*")
@@ -110,6 +141,7 @@ class Spec:
     name: str
     markers: tuple[str, ...]
     scheme: str = "http"
+    max_requests: int = MAX_REQUESTS
 
     def __post_init__(self) -> None:
         why = self._refusal()
@@ -125,6 +157,8 @@ class Spec:
             return "its name is not a lower case host name"
         if self.scheme != "http":
             return "its scheme is not http: the relay ends no TLS"
+        if not _whole(self.max_requests, 1, MAX_REQUESTS):
+            return f"its request cap is not a whole number from 1 to {MAX_REQUESTS}"
         markers = self.markers
         if not isinstance(markers, tuple) or not 1 <= len(markers) <= MAX_MARKERS:
             return f"it names no markers, or more than {MAX_MARKERS}"
@@ -163,7 +197,7 @@ def relay_args(spec: Spec) -> list[str]:
     """The words after the image, as proxy/relay.py takes them since W1b: each option once, each value its own word,
     each marker after its own --marker. No word names a mode, so the relay runs read-only, its default."""
     words = ["--listen-port", str(PORT), "--address", spec.address, "--port", str(spec.port), "--name", spec.name,
-             "--scheme", spec.scheme]
+             "--scheme", spec.scheme, "--max-requests", str(spec.max_requests)]
     for marker in spec.markers:
         words += ["--marker", marker]
     return words
@@ -226,15 +260,16 @@ def _kill(daemon: daemons.Daemon, name: str) -> str | None:
     except subprocess.TimeoutExpired:
         why = f"docker kill did not finish in {KILL_SECONDS} seconds"
     except (OSError, daemons.DaemonError) as exc:
-        why = f"docker kill could not run: {exc}"
+        # Fixed words: `left` reaches the audit chain, and a daemon's error can hold a line of its own.
+        why = f"docker kill could not run ({type(exc).__name__})"
     if why is None:
         return None
     named = f"name=^/?{re.escape(name)}$"
     try:
         listed = daemons.running(daemon, "--filter", named)
         made = daemons.created(daemon, "--filter", named)
-    except daemons.DaemonError as exc:
-        return f"{why}, and {exc}"
+    except daemons.DaemonError:
+        return f"{why}, and docker ps could not say whether it still runs"
     if listed or listed.more:
         return f"{why}, and docker ps still lists it"
     return f"{why}, and docker ps lists it created, about to start" if made or made.more else None

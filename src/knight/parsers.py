@@ -1112,10 +1112,13 @@ SENSOR_REFUSAL = "its parser is a sensor parser, which reads a sensor's output, 
 # The tool parsers that hand on a summary beside their records: the function that
 # returns both, and the summary's declared keys. An api map's says whether the mapper stopped early, why (a word of
 # parse.API_STOPPED), and how many of its pages or scripts it did of those it was given, so a partial map is kept and
-# read as partial. check_summary holds a summary to these keys and to the records it came with.
+# read as partial. A browser map's adds `passed`, how many requests the mapper let leave, which the run loop holds to
+# what the relay forwarded; a static map's has none. check_summary holds a summary to
+# these keys and to the records it came with.
 SUMMARIES: dict[str, tuple[Callable[[bytes], dict[str, Any]], dict[str, Field]]] = {
     "api_map_v1": (api_map_summarized_v1,
-                   {"stopped": BOOL, "reason": _words(API_STOPPED), "done": INT, "listed": INT}),
+                   {"stopped": BOOL, "reason": _words(API_STOPPED), "done": INT, "listed": INT,
+                    "passed": Field("int", optional=True), "unloaded": Field("int", optional=True)}),
 }
 
 REGISTRY: dict[str, Parser] = {
@@ -1185,6 +1188,10 @@ def check_summary(name: str, summary: object, records: list[dict[str, Any]]) -> 
         raise ParseError(f"{name} summary names a reason for a stop it does not say, or a stop with no reason")
     if summary["done"] < 0 or summary["done"] > summary["listed"]:
         raise ParseError(f"{name} summary says more done than it was given")
+    if summary.get("passed", 0) < 0:
+        raise ParseError(f"{name} summary says fewer than no requests let through")
+    if not 0 <= summary.get("unloaded", 0) <= summary["done"]:
+        raise ParseError(f"{name} summary says more pages did not load whole than opened")
     sources = {r["source"]["path"] for r in records if isinstance(r.get("source"), dict)}
     if len(sources) > summary["done"]:
         raise ParseError(f"{name} summary says fewer done than its records name as their sources")

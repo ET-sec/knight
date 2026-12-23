@@ -385,3 +385,41 @@ def test_the_relays_labels_name_its_call_so_a_sweep_by_call_finds_it():
     head = cmd[:cmd.index(IMAGE)]
     labels = guard.call_labels("0123456789abcdef", 2, deadline)
     assert labels and all(pair in pairwise(head) for pair in zip(labels[::2], labels[1::2], strict=True))
+
+
+# Two more edges of the relay's end. The relay took MAX_REQUESTS whatever the call; the
+# spec now carries the cap the harness hands it, on the relay's command line, held to 1 to MAX_REQUESTS, and a browser
+# map's is the mapper's own cap and room for refusals. Failed before: Spec had no max_requests and the words no
+# --max-requests.
+def test_the_spec_carries_the_request_cap_onto_the_relays_command_line():
+    assert SPEC.max_requests == relaycall.MAX_REQUESTS
+    capped = relaycall.Spec(**{**FIELDS, "max_requests": relaycall.MAP_MAX_REQUESTS})
+    words = relaycall.relay_args(capped)
+    assert ("--max-requests", str(relaycall.MAP_MAX_REQUESTS)) in pairwise(words) and words.count("--max-requests") == 1
+    for bad in (0, relaycall.MAX_REQUESTS + 1, True, "576"):
+        with pytest.raises(relaycall.RelayError, match="request cap"):
+            relaycall.Spec(**{**FIELDS, "max_requests": bad})
+    # The mapper's own cap, browser/browse.py's MAX_REQUESTS, is the one the harness counts on.
+    browse = (Path(__file__).resolve().parents[1] / "browser" / "browse.py").read_text()
+    assert f"MAX_REQUESTS = {relaycall.MAP_REQUESTS}  #" in browse
+    assert relaycall.MAP_MAX_REQUESTS == relaycall.MAP_REQUESTS + relaycall.MAP_REFUSAL_ROOM < relaycall.MAX_REQUESTS
+
+
+# A kill that failed named the daemon's own words in `left`, which reaches the audit chain. It names what failed in
+# fixed words now. Failed before: the daemon's line was in it.
+def test_a_failed_kill_names_what_failed_in_fixed_words_never_the_daemons_own(monkeypatch):
+    from knight import daemons
+
+    said = "THE DAEMON'S OWN LINE"
+
+    def run(*args, **kwargs):
+        raise OSError(said)
+
+    def ps(*args, **kwargs):
+        raise daemons.DaemonError(said)
+
+    monkeypatch.setattr(relaycall.subprocess, "run", run)
+    monkeypatch.setattr(relaycall.daemons, "running", ps)
+    left = relaycall._kill(conftest.TEST_DAEMON, "knight-abc-relay")
+    assert left == "docker kill could not run (OSError), and docker ps could not say whether it still runs"
+    assert said not in left

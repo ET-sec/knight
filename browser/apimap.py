@@ -321,6 +321,7 @@ class Mapper(browse.Job):
         super().__init__(origin, deadline)
         self.current: str | None = None
         self.counts = {"passed": 0, "failed": 0}
+        self.unloaded: set[str] = set()  # pages whose response came and whose load event did not fire in time
         self.capped = False
         self.lines: list[dict[str, Any]] = []
         # The browser contexts target discovery named for page targets: the jars the stub clears.
@@ -407,14 +408,22 @@ class Mapper(browse.Job):
 
     def open(self, path: str) -> int | None:
         """Opens one page; its status, or None when the target never answered its load, the relay's own fixed answer
-        (relay_answered) included."""
-        ms = int(min(browse.STEP_SECONDS, self.deadline - browse.clock()) * 1000)
+        (relay_answered) included. A page whose response came but whose load event did not fire in its time keeps its
+        status and its lines, and is noted in `unloaded`, so its page line says it did not load whole,
+        where it lost its whole map before."""
+        start = browse.clock()
+        ms = int(min(browse.STEP_SECONDS, self.deadline - start) * 1000)
         self.current = path
         self.opening = True
         try:
-            answer = self.page.goto(self.origin.url(path), timeout=ms, wait_until="load")
+            answer = self.page.goto(self.origin.url(path), timeout=ms, wait_until="commit")
             if answer is not None and relay_answered(answer):
                 answer = None
+            if answer is not None:
+                try:
+                    self.page.wait_for_load_state("load", timeout=max(1, ms - int((browse.clock() - start) * 1000)))
+                except Exception:  # the response came and the load event did not: kept, and said
+                    self.unloaded.add(path)
         except Exception:  # a load that fails is a page that did not open; the next page still runs
             answer = None
         finally:
@@ -455,8 +464,8 @@ class Mapper(browse.Job):
             stopped = stopped or "cap"
         opened = {path for path, code in status.items() if code is not None}
         requests = [line for line in self.lines if line["page"] in opened]
-        out = [{"kind": "page", "path": path, "status": status[path], "https_unsent": self.unsent.get(path, 0)}
-               for path in pages]
+        out = [{"kind": "page", "path": path, "status": status[path], "https_unsent": self.unsent.get(path, 0),
+                "loaded": status[path] is not None and path not in self.unloaded} for path in pages]
         out += requests
         out.append({"kind": "summary", "pages": len(pages), "opened": len(opened), "passed": self.counts["passed"],
                     "answered": len(requests), "failed": self.counts["failed"], "stopped": stopped})

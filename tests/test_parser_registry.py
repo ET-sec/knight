@@ -380,7 +380,7 @@ OUTPUTS = {
         # mapper answered, one with a JSON object body and one with none, so the keys only a browser candidate holds,
         # its source with no digest and its body's key count are each seen set and empty.
         b"".join(json.dumps(line).encode() + b"\n" for line in (
-            {"kind": "page", "path": "/account", "status": 200, "https_unsent": 0},
+            {"kind": "page", "path": "/account", "status": 200, "https_unsent": 0, "loaded": True},
             {"kind": "request", "page": "/account", "method": "POST", "path": "/api/orders?page=2",
              "header_names": ["accept", "content-type", "x requested"], "body": {"kind": "json_object", "bytes": 17, "keys": 2}},
             {"kind": "request", "page": "/account", "method": "OPTIONS", "path": "/api/me", "header_names": [],

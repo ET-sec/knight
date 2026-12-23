@@ -126,6 +126,9 @@ KNOWN_SLOTS |= {API_MAP_SLOT}
 # The browser API mapper's slot (run.api_map_slots): the page paths of the call's origin, a JSON
 # array, from the same vouched crawl records. Only the harness fills it, as it fills the script list.
 API_MAP_PAGES_SLOT = "api_map.pages"
+# The browser API mapper's path in the browser image. A profile that runs it names the page list (API_MAP_PAGES_SLOT),
+# so it runs behind the recording relay: one that does not would ask for no relay.
+APIMAP_BINARY = "/opt/knight/apimap.py"
 KNOWN_SLOTS |= {API_MAP_PAGES_SLOT}
 # The out-of-band application security testing (OAST) slots (run.py): Knight's own callback listener's recorded address
 # and port, read from the started listener container on the lab network. Only the harness fills them, never the call,
@@ -1043,6 +1046,9 @@ def validate(data: Any, lane: str, tool: str) -> None:
     if "model_pipe" in data:
         _validate_pipe(data, lane)
     _refuse_capabilities(data)
+    if data.get("binary") == APIMAP_BINARY and not _names_pages(data):
+        raise ProfileError("a profile that runs the browser API mapper names its page list ({" + API_MAP_PAGES_SLOT
+                           + "}), so it runs behind the recording relay")
     slots_ok = (KNOWN_SLOTS | {f"inputs.{k}" for k in specs} | ({BROKER_SLOT} if "broker" in data else set())
                 | (PROXY_SLOTS if "proxy" in data else set())) - _refused_account_slots(data, lane)
     for argv in templates:

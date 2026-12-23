@@ -311,7 +311,7 @@ GATED_CLASSES = {"exploit", "capture"}
 # infra_transient, the exit code kept, what was read kept unparsed and marked incomplete, and never counted.
 OUTPUT_HELD = "output_held"
 FAILURES = ("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "harness", "output_manifest", "sandbox_violation", "secrets_capped", "key_in_output", "egress_proxy", OUTPUT_HELD,
-            "relay_cap")
+            "relay_cap", "relay_framing")
 # docker run's own exit codes: the daemon failed (125), or the command could not be run (126) or found (127).
 DOCKER_EXITS = (125, 126, 127)
 # Why a call fails when the in-image wrapper refused an input member: its tool never started (joust.WRAPPER_REFUSED).
@@ -3875,10 +3875,12 @@ def api_slots(definition_id: Any, target: Any, port: Any, verified_scope: dict[s
 # character, so a scrubbed path (`{loot:kind}`) is never listed. api-map/map.py holds its --scripts to the same shape.
 _API_MAP_CHARS = r"(?:[A-Za-z0-9._~!$&'()*+;=:@-]|%[0-9A-Fa-f]{2})"
 API_MAP_SCRIPT = re.compile(rf"/(?!/)(?:{_API_MAP_CHARS}*/)*{_API_MAP_CHARS}+(?:\?(?:{_API_MAP_CHARS}|[/?])*)?")
-# A page path the browser API mapper may be handed: the script path's characters, with the root and
-# a path that ends in a slash allowed, since a page is often one. browser/apimap.py holds its --pages to printable
-# paths of one leading slash, at most parse.MAX_FIELD characters.
-API_MAP_PAGE = re.compile(rf"/(?!/)(?:{_API_MAP_CHARS}*/)*{_API_MAP_CHARS}*(?:\?(?:{_API_MAP_CHARS}|[/?])*)?")
+# A page path the browser API mapper may be handed: the script path's characters and the comma,
+# which only the script list's joining needs kept out, since the page list is one JSON array,
+# with the root and a path that ends in a slash allowed, since a page is often one. browser/apimap.py holds its
+# --pages to printable paths of one leading slash, at most parse.MAX_FIELD characters.
+_API_MAP_PAGE_CHARS = r"(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})"
+API_MAP_PAGE = re.compile(rf"/(?!/)(?:{_API_MAP_PAGE_CHARS}*/)*{_API_MAP_PAGE_CHARS}*(?:\?(?:{_API_MAP_PAGE_CHARS}|[/?])*)?")
 # The origin a page's script source is resolved against: a name no script can name, so one that leaves it is dropped.
 _API_MAP_BASE = "http://origin.invalid"
 NO_API_MAP_SCRIPTS = ("this profile reads the script paths of the call's origin from crawl records the engagement's audit chain "
@@ -3912,7 +3914,8 @@ NO_API_MAP_PAGES = ("this profile reads the page paths of the call's origin from
 RELAY_HTTPS = ("the browser API mapper runs over http alone: the recording relay it runs behind ends no TLS, so an https "
                "map is refused; nothing of this call was started")
 RELAY_NAME_REFUSED = ("the recording relay serves one origin by a name of letters, digits, hyphens and dots, or by an IPv4 "
-                      "address, and this target is neither (an IPv6 address, or a name with another character), so a browser "
+                      "address, and this target is neither (an IPv6 address, a name with another character, or one that ends "
+                      "in a dot), so a browser "
                       "map of it cannot run behind the relay; nothing of this call was started")
 RELAY_KNIGHT_NET_UNMEASURED = ("knight-net's daemon is not yet measured for the recording relay's owner rule, which is measured on "
                                "a rootful daemon with no user namespace remap alone, and a Mac's knight-net is rootless, so a "
@@ -3981,7 +3984,9 @@ def relay_refusal(prof: profile.Profile, values: dict[str, Any], lane: str, scop
         return None
     if values.get("scheme") == "https":
         return RELAY_HTTPS, failure.POLICY
-    if target is not None and not relaycall.NAME.fullmatch(target.lower().rstrip(".")):
+    # A trailing dot is refused, not cut, since the browser keeps it in each request's
+    # authority while the relay is handed the name without it, so every request would be refused.
+    if target is not None and not relaycall.NAME.fullmatch(target.lower()):
         return RELAY_NAME_REFUSED, failure.POLICY
     if on_macos() and daemons.planned_role(lane, scope) == daemons.KNIGHT_NET:
         return RELAY_KNIGHT_NET_UNMEASURED, failure.POLICY
@@ -3999,8 +4004,10 @@ def relay_held(prof: profile.Profile, ident: dict[str, Any]) -> str | None:
     no browser map runs on another: the gate refuses a browser profile on any daemon but knight-net
     (policy/gate.rego, browser_call), and the call's daemon is the one its signed scope plans (daemons.for_call), the
     one the gate was told of."""
-    if not maps_pages(prof) or not daemons.Daemon(ident["name"], ident["host"]).on_knight_net:
+    if not maps_pages(prof):
         return None
+    # Every daemon is held unless it plainly says rootful with no remap, not knight-net
+    # by its name alone, so a daemon that is knight-net by another name is never let through on its name.
     return None if ident.get("rootless") is False and ident.get("userns") is False else RELAY_KNIGHT_NET_UNMEASURED
 
 
@@ -4030,17 +4037,10 @@ def relay_image(box: container.Backend, engagement: str, bound: str) -> str:
         raise
 
 
-def _token_part(value: dict[str, Any] | str) -> str:
-    """One part of browser/apimap.py's fake token, built as it builds one, so no file holds a token literal."""
-    raw = value.encode("utf-8") if isinstance(value, str) else json.dumps(value, separators=(",", ":")).encode("utf-8")
-    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-
-
-_TOKEN_PARTS = (_token_part({"alg": "none", "typ": "JWT"}), _token_part({"sub": "knight-api-map", "role": "user", "exp": 4102444800}),
-                _token_part("knight-api-map-unsigned"))
 # What the browser map plants in every page and its relay refuses on sight (browser/apimap.py's markers, which
-# tests/test_run_api_map.py holds these to): the whole fake token and each of its three parts.
-API_MAP_MARKERS = (".".join(_TOKEN_PARTS), *_TOKEN_PARTS)
+# tests/test_run_api_map.py holds these to): the whole fake token and each of its three parts, made in relaycall since
+# the exec hash binds them beside the relay's image (binding).
+API_MAP_MARKERS = relaycall.API_MAP_MARKERS
 # A browser map whose relay did not say it was done, said an error, or said something it never writes: its capture
 # cannot say what the browser sent, so nothing the map printed is kept.
 # The relay's ends a target steers: its request and capture caps (relaycall.ERRORS), each filed as target_caused.
@@ -4062,38 +4062,76 @@ def relay_facts(engagement: str, report: relaycall.Report, counted: object) -> d
     engagement's writer card as the tool's output is, by its plaintext hash alone: never a byte the pages chose.
     `guard` is the connections the call's guard let out to the target, as the backend read them before the guard's
     removal, or why they were not read: never 0 for a count that was not read.
-    A garbled report's refusals and counts are not believed, so they are None."""
+    A garbled report's refusals and counts are not believed, so they are None. `guard_disagrees` is set when the guard's
+    count of connections let out is not the relay's own count of the connections it dialled (upstream_connections),
+    which the read-only relay makes one per request, so the two are held to each other:
+    a dial that failed, or a connection the guard let out that the relay did not make, says so in the record."""
     capture = report.capture
     sealed = records.store_stream(engagement, (capture[at:at + evidence.CHUNK] for at in range(0, len(capture), evidence.CHUNK))) if capture else None
     guard_said = {"connections": counted.v4 + counted.v6} if isinstance(counted, guard.Counts) else {"unread": str(counted or "the backend read no count")}
+    dialled = None if report.garbled else report.counts.get("upstream_connections")
+    differs = isinstance(counted, guard.Counts) and type(dialled) is int and counted.v4 + counted.v6 != dialled
     return {"read_only": True, "markers": len(API_MAP_MARKERS), "refused": None if report.garbled else dict(report.refused),
             "counts": None if report.garbled else dict(report.counts), "error": report.error, "complete": report.complete,
-            "garbled": report.garbled, "unstopped": report.unstopped, "capture_sha256": sealed, "guard": guard_said}
+            "garbled": report.garbled, "unstopped": report.unstopped, "capture_sha256": sealed, "guard": guard_said,
+            **({"guard_disagrees": True} if differs else {})}
 
 
 def note_summary(extra: dict[str, Any], records: list[dict[str, Any]], summary: dict[str, Any] | None) -> list[dict[str, Any]]:
     """`records`, after the summary a parser declares beside them (parsers.SUMMARIES), checked by the sandbox's parent,
     joins the record's `api_map` note: whether the mapper stopped early, why, and how many of its pages or scripts it
     did of those it was given. The map stays done and keeps every record; the
-    report names it not mapped whole (report._map_cut). Nothing changes for a parser with no summary."""
+    report names it not mapped whole (report._map_cut). Nothing changes for a parser with no summary.
+
+    A browser map's note also gets `past_wall` when its relay forwarded more requests than the mapper let through
+    (api_map_past_wall), so the record says that requests left that the mapper's wall never saw."""
     if summary is not None:
         noted = extra.get("api_map")
         extra["api_map"] = {**(noted if isinstance(noted, dict) else {}), **summary}
+        past = api_map_past_wall(extra)
+        if past:
+            extra["api_map"]["past_wall"] = past
     return records
+
+
+def api_map_past_wall(extra: dict[str, Any]) -> int:
+    """How many more requests a browser map's relay forwarded to the target than its mapper let leave (the summary's
+    `passed`), or 0. Every request the mapper lets leave goes to the relay, and the relay
+    forwards a request it takes or refuses it, so a relay that forwarded more forwarded requests the mapper never saw:
+    one a page sends as it closes (a keepalive fetch) or one the browser makes on its own, which reach no handler of
+    the mapper. A same-origin plain GET with no credential passes the relay's read-only mode, so it reached the target,
+    and the relay's sealed capture holds it. The count is a floor: a request the mapper let leave and the relay then
+    refused hides one of them. 0 for a static map, for a relay whose counts were not believed (garbled), and for counts
+    that are not whole numbers."""
+    note, relay = extra.get("api_map"), extra.get("relay")
+    passed = note.get("passed") if isinstance(note, dict) else None
+    counts = relay.get("counts") if isinstance(relay, dict) else None
+    forwarded = counts.get("requests_forwarded") if isinstance(counts, dict) else None
+    if type(passed) is not int or type(forwarded) is not int:
+        return 0
+    return max(0, forwarded - passed)
 
 
 def relay_capped(call: dict[str, Any], report: relaycall.Report | None, argv: list[str], exit_code: int,
                  extra: dict[str, Any], may_run: list[str] | None) -> Result | None:
-    """A browser map whose relay ended at its request or capture cap, or with thread_refused (RELAY_TARGET_ERRORS), failed
-    as the target's doing, its record written; None for any other end. The pages chose how many requests they made and
+    """A browser map whose relay ended at its request or capture cap, or with thread_refused (RELAY_TARGET_ERRORS), or
+    with call_failed after a request the browser framed two ways (relay_framing), failed as the target's doing, its
+    record written; None for any other end. The pages chose how many requests they made and
     how much came back, and a stalling target holds the relay's threads, so such an end is counted as target_caused,
     never filed as the harness's. Its capture still cannot say what the
     browser sent, so nothing from the map is used, as for any relay not done whole."""
-    if report is None or report.error not in RELAY_TARGET_ERRORS:
+    if report is None:
         return None
-    result = Result("failed", call, reasons=[f"{RELAY_INCOMPLETE}: the relay ended at its {report.error}"], argv=argv,
-                    exit_code=exit_code, failure_class=failure.TARGET_CAUSED)
-    extra["failure"] = "relay_cap"
+    framed = report.error == "call_failed" and not report.garbled and report.refused.get("browser_framing_ambiguous", 0) > 0
+    if report.error not in RELAY_TARGET_ERRORS and not framed:
+        return None
+    said = "the browser framed a request two ways" if framed else f"the relay ended at its {report.error}"
+    result = Result("failed", call, reasons=[f"{RELAY_INCOMPLETE}: {said}"], argv=argv, exit_code=exit_code,
+                    failure_class=failure.TARGET_CAUSED)
+    # A relay that ended on a request the browser framed two ways was filed as the
+    # harness's passing fault, which nothing counts; the pages steer what the browser sends, so it counts as the
+    # target's doing, in a word of its own.
+    extra["failure"] = "relay_framing" if framed else "relay_cap"
     result.record = write_record(result, extra, may_run)
     return result
 
@@ -4116,7 +4154,8 @@ def relay_for(image: str, address: str, port: int, target: str) -> relaycall.Lau
     """The relay a browser map runs behind: the call's one address and port, for the target's one name as the gate
     approved it, in lower case and with no trailing dot, refusing on sight what the browser plants (API_MAP_MARKERS).
     A spec the relay would refuse raises relaycall.RelayError, so the call is refused with nothing started."""
-    return relaycall.Launch(relaycall.Spec(address, port, target.lower().rstrip("."), API_MAP_MARKERS), image)
+    return relaycall.Launch(relaycall.Spec(address, port, target.lower().rstrip("."), API_MAP_MARKERS,
+                                           max_requests=relaycall.MAP_MAX_REQUESTS), image)
 
 
 def _api_map_page(path: Any) -> str | None:
@@ -4154,13 +4193,32 @@ def _vouched_crawl_pages(call: dict[str, Any], scheme: Any, port: Any, reader: r
         raise profile.ProfileError(f"the crawl records the list is read from cannot be vouched for: {exc}") from exc
 
 
-def api_map_pages(call: dict[str, Any], scheme: Any, port: Any, reader: records.Reader | None = None) -> tuple[list[str], int]:
-    """The page paths the browser API mapper is handed for `call`, and how many were found: the path of every page of
-    every vouched crawl (_vouched_crawl_pages) that the mapper may take (_api_map_page), each once, sorted, at most
-    parse.MAX_API_PAGES (the first of the sorted list). No path comes from the call: the profile has no input for one."""
-    found = {path for path in (_api_map_page(page.get("path")) for page in _vouched_crawl_pages(call, scheme, port, reader))
-             if path is not None}
-    return sorted(found)[:parse.MAX_API_PAGES], len(found)
+def api_map_pages(call: dict[str, Any], scheme: Any, port: Any, reader: records.Reader | None = None) -> tuple[list[str], int, int, int]:
+    """The page paths the browser API mapper is handed for `call`, how many were found, how many it may not take, and
+    how many lost their query: the path part of every page of every vouched crawl (_vouched_crawl_pages), cut at its
+    query or fragment, that the mapper may take (_api_map_page), each once, sorted, at most parse.MAX_API_PAGES (the
+    first of the sorted list); the count of the crawled paths, each once, whose path part it may not take, dropped for
+    their shape (a bracket, a space, a brace, so a path the scrub rewrote, or one too long), so a map that left them off
+    never reads as whole; and the count of the crawled paths, each once, that were listed
+    without the query they held. A crawled link's query can hold a one time token (a password reset, an invite, a
+    session link), which the browser would spend by opening it again with scripts running and which the call, its
+    command line and the relay's capture would copy, so no query is ever handed on.
+    No path comes from the call: the profile has no input for one."""
+    found: set[str] = set()
+    dropped: set[str] = set()
+    cut: set[str] = set()
+    for page in _vouched_crawl_pages(call, scheme, port, reader):
+        path = page.get("path")
+        if not isinstance(path, str):
+            continue
+        part = re.split(r"[?#]", path, maxsplit=1)[0]
+        if _api_map_page(part) is None:
+            dropped.add(path)
+            continue
+        found.add(part)
+        if part != path:
+            cut.add(path)
+    return sorted(found)[:parse.MAX_API_PAGES], len(found), len(dropped), len(cut)
 
 
 def api_map_scripts(call: dict[str, Any], scheme: Any, port: Any, reader: records.Reader | None = None) -> tuple[list[str], int]:
@@ -4199,15 +4257,18 @@ def api_map_slots(prof: profile.Profile, call: dict[str, Any], values: dict[str,
 
     A profile whose command line names {api_map.pages} (maps_pages), the browser API mapper, gets its page list the
     same way (api_map_pages, the harness-only field api_map_pages, NO_API_MAP_PAGES when empty), as its slot's one JSON
-    array; such a call runs only behind its relay (relay_refusal, relay_held, and the launch _execute hands the
+    array, its note also holding `dropped`, the count of crawled page paths it may not take, and `queries_cut`, the
+    count of those handed on without their query, when there are any; such
+    a call runs only behind its relay (relay_refusal, relay_held, and the launch _execute hands the
     backend)."""
     if maps_pages(prof):
         # The browser mapper's page list, built and noted as the script list is.
-        pages, found = api_map_pages(call, values.get("scheme"), port, reader)
+        pages, found, dropped, queries = api_map_pages(call, values.get("scheme"), port, reader)
         if not pages:
             raise profile.ProfileError(NO_API_MAP_PAGES)
         call["api_map_pages"] = pages
-        noted["api_map"] = {"found": found, "cut": found > len(pages)}
+        noted["api_map"] = {"found": found, "cut": found > len(pages), **({"dropped": dropped} if dropped else {}),
+                            **({"queries_cut": queries} if queries else {})}
         return {profile.API_MAP_PAGES_SLOT: json.dumps(pages, separators=(",", ":"))}
     if not maps_scripts(prof):
         return {}
