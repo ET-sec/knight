@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tarfile
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -584,7 +585,7 @@ PYTHON_IMAGES = test_check_python_cleanup.PYTHON_IMAGES
 LAB_5_IMAGES = ("browser",)
 # The images whose cleanup compiles the standard library first (the lab's ten do not).
 COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "oast", "osint",
-            "pyrit", "replay", "signin", "smugglex", "wcvs"}
+            "proxy", "pyrit", "replay", "signin", "smugglex", "wcvs"}
 
 
 def probed(tag: str) -> dict:
@@ -600,8 +601,9 @@ def python_image(name: str) -> str:
     """The tag of one of the Python images other than the browser's (LAB_5_IMAGES), built as it is built for real: the
     crawler, garak, PyRIT and Snyk Agent Scan as the debut install's images and smugglex and wcvs as installed third-party
     ones (images.ensure), Knight's own by images.ready, and the lab's by the lab's compose file, as the lab job builds
-    them (Q-B), under compose's own tags."""
-    if name in ("agent-scan", "crawler", "garak", "pyrit", "smugglex", "wcvs"):
+    them (Q-B), under compose's own tags. The recording relay's image (proxy) is the install's too, as
+    run.relay_image readies it (17B; kept-in-step.md's new image row)."""
+    if name in ("agent-scan", "crawler", "garak", "proxy", "pyrit", "smugglex", "wcvs"):
         return images.ensure(name, daemon=daemons.lanes())
     if name in ("agent-probe", "api-map", "broker", "canary", "confirm", "egress", "mcp-call", "mcpfuzz", "oast", "osint", "replay", "signin"):
         return images.ready(name, daemon=daemons.lanes())
@@ -618,6 +620,21 @@ def python_image(name: str) -> str:
     built = lab._compose("build", service, profiles=("injection", "crash", "ai", "mcp", "agents", "oast", "api", "accounts", "staging"))
     assert built.returncode == 0, built.stderr[-1500:]
     return tag
+
+
+# 17B's image proxy had no road in python_image and no place in
+# COMPILED, so CI's lab-2 job would stop on a KeyError, and every run here skips the live test that would show it. This
+# test runs here: every Python image the cleanup check covers has a road, built by stand-ins, and COMPILED is the
+# cleanup test's own. Failed before: KeyError 'proxy', and proxy missing from COMPILED.
+def test_every_python_image_the_live_probe_builds_has_a_road_and_its_compiled_set_is_the_cleanup_checks(monkeypatch):
+    from knight import lab
+
+    monkeypatch.setattr(images, "ensure", lambda name, **_: f"knight-{name}:installed")
+    monkeypatch.setattr(images, "ready", lambda name, **_: f"knight-{name}:ready")
+    monkeypatch.setattr(lab, "_compose", lambda *a, **k: types.SimpleNamespace(returncode=0, stderr=""))
+    roads = {name: python_image(name) for name in PYTHON_IMAGES if name not in LAB_5_IMAGES}
+    assert roads["proxy"] == "knight-proxy:installed" and all(roads.values())
+    assert COMPILED == test_check_python_cleanup.COMPILED
 
 
 @live
