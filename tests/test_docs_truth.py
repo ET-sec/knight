@@ -314,7 +314,7 @@ def test_decision_0020_records_knight_nets_route_off_the_lab_through_the_net_rel
                    "A hold that lands while the route opens or once it is open hands the call back only when its route was confirmed closed, nothing was spent and the relay counted nothing",
                    "A stop that lands while the route opens keeps its own words and class",
                    "A relay a signal ended says `ended: signalled`, and the call fails unless a stop the run loop files ended it: the engagement's halt, this lane's stop, or the run's kill",
-                   "pinned once per knight-net and never again", "127.0.0.1 is tested with a bind, never a connect",
+                   "pinned once per generation in each Knight home and never again", "127.0.0.1 is tested with a bind, never a connect",
                    "An IPv4 call to a lab name does not read the pin: it is lab by its name and goes only onto the internal knight-lab network",
                    "a generation file that is there and cannot be read refuses",
                    "A turn past its time is killed with every process it started and counted as possibly left",
@@ -534,7 +534,7 @@ def test_runtime_md_names_the_net_doctor_role_and_every_wrapper_command():
                    "while no call's relay is open", "a turn left in the guest",
                    "denied `net-run.marker`", "a knight-net booted under knight-re's plain run profile fails it",
                    "held on 127.0.0.1 alone and by Knight's net relay alone",
-                   "a connect to port 60023 on each of the Mac's addresses finds a listener lsof cannot see",
+                   "port 60023 is also probed on each of the Mac's IPv4 addresses for a listener lsof cannot see", "The Mac's IPv6 addresses are not probed",
                    "an orphan relay, whose run loop is gone, warns", "decided on knight-net's status alone"):
         assert phrase in flat, f"the knight-net section does not say {phrase!r}"
     assert "`knight doctor --role net`" in section
@@ -3700,7 +3700,7 @@ def test_the_knight_net_docs_say_the_order_the_marks_and_what_the_operator_meets
     limits = (ROOT / "LIMITATIONS.md").read_text()
     for row in ("| After any off-lab route, a call with a password or a tool key needs a new knight-net |",
                 "| knight-net's marks are kept beside its generation, for every Knight home |",
-                "| An off-lab call waits only for the calls its own engagement's chain names |",
+                "| An off-lab call's waiting rules read only its own engagement's chain |",
                 "| Off-lab routes on knight-net open one at a time, across every Knight home |",
                 "| A road that failed is caught by the relay's counts, not by the target's answer |",
                 "| The turn's removal is confirmed by the wrapper's exit code alone |",
