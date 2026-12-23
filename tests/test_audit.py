@@ -618,6 +618,7 @@ def test_a_halt_also_signals_a_relay_the_port_proves_that_no_start_names_yet(hom
     proc, started = _sleeper()
     try:
         monkeypatch.setattr(audit, "port_relays", lambda: ([proc.pid], None))
+        monkeypatch.setattr(audit, "_still_a_relay", lambda pid: True)
         doc = audit.halt("lab-001", "drill", "tester")
         assert proc.wait(timeout=10) == -signal.SIGTERM
         (row,) = doc["relays"]
@@ -632,6 +633,7 @@ def test_a_relay_both_a_start_and_the_port_name_is_signalled_once(home, idle_dae
     try:
         start = _relay_start(proc.pid, started)
         monkeypatch.setattr(audit, "port_relays", lambda: ([proc.pid], None))
+        monkeypatch.setattr(audit, "_still_a_relay", lambda pid: True)
         doc = audit.halt("lab-001", "drill", "tester")
         assert [r["start_entry"] for r in doc["relays"]] == [start["seq"]]
     finally:
@@ -657,6 +659,7 @@ def test_a_halt_reads_the_relay_port_again_after_its_second_sweep(home, idle_dae
 
     try:
         monkeypatch.setattr(audit, "port_relays", port_relays)
+        monkeypatch.setattr(audit, "_still_a_relay", lambda pid: True)
         doc = audit.halt("lab-001", "drill", "tester")
         assert len(reads) == 2 and [r["pid"] for r in doc["relays"]] == [proc.pid] and doc["relays"][0]["closed"] is True
         assert proc.wait(timeout=10) == -signal.SIGTERM
@@ -726,6 +729,7 @@ def test_a_relay_a_start_names_without_a_start_time_is_signalled_once_the_port_p
     try:
         _relay_start(proc.pid, None)
         monkeypatch.setattr(audit, "port_relays", lambda: ([proc.pid], None))
+        monkeypatch.setattr(audit, "_still_a_relay", lambda pid: True)
         doc = audit.halt("lab-001", "drill", "tester")
         assert proc.wait(timeout=10) == -signal.SIGTERM
         assert all(r["closed"] for r in doc["relays"]) and not any("may still run" in line for line in doc["incomplete"]), doc
@@ -757,6 +761,66 @@ def test_a_failed_second_read_of_the_port_is_said_beside_a_start_with_no_pid(hom
     monkeypatch.setattr(audit, "port_relays", lambda: next(reads))
     doc = audit.halt("lab-001", "drill", "tester")
     assert any("lsof failed" in line for line in doc["incomplete"]), doc["incomplete"]
+
+
+def test_a_pid_the_port_proved_that_is_no_longer_a_relay_is_never_signalled(home, monkeypatch):
+    # confine._is_relay is asked again just before the signal.
+    proc, started = _sleeper()
+    try:
+        monkeypatch.setattr(audit, "port_relays", lambda: ([proc.pid], None))
+        monkeypatch.setattr(audit, "_still_a_relay", lambda pid: False)
+        (row,) = audit.close_port_relays(set())
+        assert row["closed"] is False and "no longer Knight's net relay" in row["reason"]
+        time.sleep(0.2)
+        assert proc.poll() is None
+    finally:
+        proc.kill()
+
+
+@pytest.mark.parametrize(("lane", "signalled"), [(None, True), ("web", True), ("other", False)])
+def test_a_lane_stop_and_a_revoked_proof_end_their_calls_relays(home, idle_daemons, lane, signalled):
+    # Only a halt cut relays; a lane stop (its lane's starts) and a proof that stopped
+    # holding (the engagement's) now end them too, and a relay that lives on is one of the stop's errors.
+    proc, started = _sleeper()
+    try:
+        _relay_start(proc.pid, started)
+        killed = audit.stop_containers("lab-001", lane=lane)
+        if signalled:
+            assert proc.wait(timeout=10) == -signal.SIGTERM and killed.errors == []
+        else:
+            time.sleep(0.3)
+            assert proc.poll() is None
+    finally:
+        proc.kill()
+
+
+def test_a_lane_stop_signals_its_relays_before_the_container_sweep(home, idle_daemons, monkeypatch):
+    # As a halt does, so a guest that stalls the docker commands keeps no route open.
+    proc, started = _sleeper()
+    order = []
+    real_kill, real_sweep = audit.os.kill, audit.sweep
+    monkeypatch.setattr(audit.os, "kill", lambda pid, sig: order.append(("kill", pid)) or real_kill(pid, sig))
+    monkeypatch.setattr(audit, "sweep", lambda *a, **k: order.append(("sweep",)) or real_sweep(*a, **k))
+    try:
+        _relay_start(proc.pid, started)
+        audit.stop_containers("lab-001", lane="web")
+        assert proc.wait(timeout=10) == -signal.SIGTERM
+        assert order.index(("kill", proc.pid)) < order.index(("sweep",)), order
+    finally:
+        proc.kill()
+
+
+def test_a_relay_check_that_cannot_be_read_says_the_read_failed(home, monkeypatch):
+    from knight import confine
+
+    proc, started = _sleeper()
+    try:
+        monkeypatch.setattr(audit, "port_relays", lambda: ([proc.pid], None))
+        monkeypatch.setattr(confine, "_is_relay", lambda pid: (_ for _ in ()).throw(OSError(5, "Input/output error")))
+        (row,) = audit.close_port_relays(set())
+        assert row["closed"] is False and "could not be read" in row["reason"] and proc.poll() is None
+    finally:
+        proc.kill()
 
 
 def test_port_relays_reads_nothing_off_macos(monkeypatch):

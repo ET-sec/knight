@@ -477,7 +477,8 @@ class Relay:
                 self.ended = f"its listener failed ({errno.errorcode.get(exc.errno or 0, exc.errno)}: {exc.strerror or exc})"
                 break
             with self._lock:
-                full = self._carrying >= MAX_OPEN or self._stop.is_set() or self._signalled
+                full = (self._carrying >= MAX_OPEN or self._stop.is_set() or self._signalled
+                        or (self.deadline is not None and time.time() >= self.deadline))  # past the deadline no new connection is carried
                 if full:
                     self._counts["refused"] += 1
                 else:

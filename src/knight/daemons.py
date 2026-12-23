@@ -1016,6 +1016,16 @@ class RouteError(DaemonError):
         self.left = left
 
 
+class RouteStopped(RouteError):
+    """The call's own stop question said yes while its route opened: the relay was ended and
+    no turn made, and `words` are the stop's own, which the run loop files as that stop (a hold, a run or lane stop, a
+    halt), never as a halt it did not see."""
+
+    def __init__(self, words: str) -> None:
+        super().__init__(words, failures.POLICY)
+        self.words = words
+
+
 def relay_command(address: str, port: int, deadline: datetime | None = None) -> list[str]:
     """The net relay for one approved IPv4 address and port, under its own sandbox profile (netrelay.sandboxed_argv),
     given the call's hard deadline, which it holds on the wall clock itself."""
@@ -1185,7 +1195,7 @@ def relay_port_refusal(pid: int) -> str | None:
     return None
 
 
-def open_route(address: str, port: int, halted: Callable[[], bool] | None = None, deadline: datetime | None = None) -> NetRoute:
+def open_route(address: str, port: int, halted: Callable[[], object] | None = None, deadline: datetime | None = None) -> NetRoute:
     """Start the net relay for `address` and `port`, wait for its ready line, then put the turn in the guest.
 
     `halted`, the call's engagement's halt question, is asked once the relay is ready and before the turn:
@@ -1218,7 +1228,10 @@ def open_route(address: str, port: int, halted: Callable[[], bool] | None = None
         raise RouteError(f"the net relay did not say it was ready within {RELAY_READY_SECONDS} s, so no turn was made", failures.INFRA_FATAL)
     route = NetRoute(proc, knightd.process_started(proc.pid))
     route.arm(deadline)
-    shared = relay_port_refusal(proc.pid)
+    try:
+        shared = relay_port_refusal(proc.pid)
+    except Exception as exc:  # noqa: BLE001 - any fault of the port's read ends the relay
+        shared = f"the net relay's port could not be read ({type(exc).__name__}: {exc}), so no turn was made"
     if shared is not None:
         route.disarm()
         _end_relay(proc, RELAY_CLOSE_SECONDS)
@@ -1233,11 +1246,23 @@ def open_route(address: str, port: int, halted: Callable[[], bool] | None = None
     if stop:
         route.disarm()
         _end_relay(proc, RELAY_CLOSE_SECONDS)
-        raise RouteError(f"the engagement was halted while the route to {address}:{port} opened, so its relay was ended and no turn was made",
-                         failures.POLICY)
-    turned = _wrapped(turn_command(address, port))
+        # The stop's own words when it gave them (a hold, a run or lane stop), so it is filed as itself.
+        raise RouteStopped(stop if isinstance(stop, str) else
+                           f"the engagement was halted while the route to {address}:{port} opened, so its relay was ended and no turn was made")
+    try:
+        turned = _wrapped(turn_command(address, port))
+    except BaseException:
+        # An interrupt while the turn goes in ends the relay, removes what of the turn it can,
+        # and is raised again.
+        route.disarm()
+        _end_relay(proc, RELAY_CLOSE_SECONDS)
+        _wrapped(unturn_command())
+        raise
     if turned is None and route.expired:
         turned = "the call's hard deadline passed while the turn went in, and the relay was ended there"
+    elif turned is None and proc.poll() is not None:
+        # A relay that exited while the turn went in leaves a turn to a closed port.
+        turned = f"the net relay exited ({proc.returncode}) while the turn went in"
     if turned is not None:
         route.disarm()
         # The relay first, then the turn, as close_route does.

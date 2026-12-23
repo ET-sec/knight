@@ -359,6 +359,15 @@ def test_a_start_names_its_relay_only_when_it_has_one():
     assert not {"relay", "net_relay"} & set(commit.entry_data(dict(SCAN), daemon=dict(DAEMON), plan=None, address=ADDRESS))
 
 
+def test_a_start_says_whether_it_carried_a_credential_when_its_tool_can():
+    # True when it did, false for a tool that can and did not (written by the run
+    # loop's start_credential), and nothing at all otherwise, so every other start keeps its bytes.
+    assert commit.entry_data(dict(SCAN), daemon=dict(DAEMON), plan=None, address=OFF_LAB, credential=True)["credential"] is True
+    assert "credential" not in commit.entry_data(dict(SCAN), daemon=dict(DAEMON), plan=None, address=OFF_LAB)
+    # False is written too, for a tool that can carry one and did not.
+    assert commit.entry_data(dict(SCAN), daemon=dict(DAEMON), plan=None, address=OFF_LAB, credential=False)["credential"] is False
+
+
 def test_a_second_off_lab_knight_net_call_waits_for_the_relay_slot_uncounted(verified, fake, capsys):
     first = _relay_start(secrets.token_hex(16))
     assert commit.relay_holders(_entries()) == [first["seq"]]

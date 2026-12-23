@@ -853,6 +853,54 @@ def test_the_relay_ends_itself_at_its_wall_clock_deadline() -> None:
     assert argv[-2:] == ["--deadline", "1766300000.5"] and "--deadline" not in netrelay.sandboxed_argv("203.0.113.7", 443)
 
 
+def test_the_command_line_hands_its_deadline_to_the_relay(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The wall-clock deadline at its last hop, the relay's own command line.
+    seen: dict[str, object] = {}
+
+    class Relay:
+        def __init__(self, address: str, port: int, **kw: object) -> None:
+            seen.update(kw)
+
+        def open(self) -> None:
+            raise netrelay.RelayError("stood in: nothing binds")
+
+    monkeypatch.setattr(netrelay, "approved", lambda address, port: ("203.0.113.7", 443))
+    monkeypatch.setattr(netrelay, "Relay", Relay)
+    assert netrelay.main(["203.0.113.7", "443", "--listen-port", "0", "--deadline", "1766300000.5"]) == netrelay.EXIT_TAKEN
+    assert seen["deadline"] == 1766300000.5
+
+
+def test_a_connection_accepted_past_the_deadline_is_refused_and_never_dialled() -> None:
+    # `full` includes the deadline, so one connection the listener hands over after it is
+    # refused, not dialled.
+    dialled = []
+
+    def fake_dial(address: str, port: int) -> socket.socket:
+        dialled.append((address, port))
+        raise OSError("no network in this test")
+
+    box = netrelay.Relay("203.0.113.7", 443, dial=fake_dial, deadline=time.time() + 0.2)
+    a, b = socket.socketpair()
+
+    class Late:
+        n = 0
+
+        def accept(self) -> tuple[socket.socket, object]:
+            Late.n += 1
+            if Late.n == 1:
+                time.sleep(0.4)  # the deadline passes while the connection is being accepted
+                return a, None
+            box._stop.set()
+            raise OSError(9, "Bad file descriptor")
+
+    box._listener = Late()  # type: ignore[assignment]
+    t = threading.Thread(target=box.serve, daemon=True)
+    t.start()
+    t.join(5)
+    b.close()
+    assert dialled == [] and box.counts()["refused"] == 1
+
+
 class _Accepts:
     """A listener whose accept() raises each error it is given in turn, then says the relay was closed."""
 

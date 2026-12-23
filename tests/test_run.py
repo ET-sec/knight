@@ -14180,6 +14180,8 @@ def test_a_docker_desktop_daemon_behind_knight_nets_socket_is_refused(net_scope,
 
 
 GENERATION = "0123456789abcdef0123456789abcdef"
+REAL_MARK_GENERATION_SPENT = run.mark_generation_spent
+REAL_MARK_GENERATION_TOUCHED = getattr(run, "mark_generation_touched", None)
 
 
 def _route(monkeypatch, net, *, fail=None, problems=(), off_lab=True):
@@ -14204,6 +14206,7 @@ def _route(monkeypatch, net, *, fail=None, problems=(), off_lab=True):
     monkeypatch.setattr(daemons, "close_route", close_route)
     monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
     monkeypatch.setattr(run, "mark_generation_spent", lambda generation, why: None)
+    monkeypatch.setattr(run, "mark_generation_touched", lambda why: None)
     # knight lab up --net pinned the lab subnets the stand-in daemon reports (tested on its own).
     monkeypatch.setattr(run, "pinned_lab_subnets", lambda box: box.lab_subnets())
     if off_lab:
@@ -14976,10 +14979,10 @@ def test_of_two_engagements_racing_to_a_fresh_knight_net_daemon_the_one_that_bin
     seen = []
     winner = {"daemon_id": "net-1", "engagement": "lab-001", "spent": None}
 
-    def raced(daemon_id, engagement):
+    def raced(daemon_id, engagement, **kw):  # The call site also hands own= and credential=
         seen.append((daemon_id, engagement))
         if len(seen) > 1:
-            return real(daemon_id, engagement)
+            return real(daemon_id, engagement, **kw)
         folder = home / "knight-net"
         folder.mkdir(mode=0o700, parents=True)
         (folder / "daemon-net-1.json").write_text(json.dumps(winner))
@@ -24372,6 +24375,7 @@ def _routed(monkeypatch, problems=()):
     # The Mac-side generation vm/knight-net.sh create writes, and its spent mark written.
     monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
     monkeypatch.setattr(run, "mark_generation_spent", lambda generation, why: None)
+    monkeypatch.setattr(run, "mark_generation_touched", lambda why: None)
 
 
 def test_an_exploit_class_call_off_the_lab_marks_knight_net_spent_so_it_is_recreated(monkeypatch):
@@ -24403,7 +24407,8 @@ def test_an_exploit_class_call_whose_spent_mark_cannot_be_written_never_runs(mon
     extra: dict = {}
     with pytest.raises(daemons.RouteError, match="could not be marked spent") as caught:
         run.through_route(True, "lab-001", "203.0.113.7", 443, extra, lambda: ran.append(1) or "ran", daemon_id="net-1", spend=True)
-    assert caught.value.failure_class == failure.INFRA_FATAL and ran == [] and len(closed) == 1
+    # The mark comes before the route opens, so a mark that fails opens no route at all.
+    assert caught.value.failure_class == failure.INFRA_FATAL and ran == [] and closed == []
     assert extra["net_relay"]["spent"] is False and extra["net_relay"]["unmarked"] == "the stamp folder cannot be written"
 
 
@@ -24586,9 +24591,9 @@ def test_a_halted_engagement_opens_no_route(monkeypatch):
     monkeypatch.setattr(audit, "entries", lambda engagement: [])
     monkeypatch.setattr(audit, "halted", lambda engagement, *a, **k: True)
     monkeypatch.setattr(daemons, "open_route", lambda address, port, halted=None, deadline=None: opened.append(1))
-    with pytest.raises(daemons.RouteError, match="halted") as caught:
-        run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: "ran")
-    assert opened == [] and caught.value.failure_class == failure.POLICY
+    # The halt is the call's stop, its outcome, with no route opened.
+    out = run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: pytest.fail("no tool"), daemon_id="net-1")
+    assert opened == [] and out.stopped == "engagement halted by kill switch before the tool started"
 
 
 def test_the_route_is_handed_the_engagements_halt_question(monkeypatch):
@@ -24600,12 +24605,12 @@ def test_the_route_is_handed_the_engagements_halt_question(monkeypatch):
         pid = 4242
 
     def open_route(address, port, halted=None, deadline=None):
-        assert halted is not None and halted() is False
+        assert halted is not None and halted() is None  # stop_now's answer, no stop (1961 (2), M1)
         return daemons.NetRoute(Proc(), 1.0, turned=True)
 
     monkeypatch.setattr(daemons, "open_route", open_route)
     monkeypatch.setattr(daemons, "close_route", lambda route, deadline=None: ({}, []))
-    run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: "ran")
+    run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: "ran", daemon_id="net-1")
     assert asked[:2] == ["lab-001", "lab-001"]
 
 
@@ -24649,7 +24654,7 @@ def test_the_relay_is_killed_at_the_hard_deadline_while_the_tool_still_returns(h
         # A route that expired fails the call, so a tool that met the closed port and exited 0 is
         # never recorded as the target's answer.
         with pytest.raises(container.RunError, match="hard deadline passed while it ran"):
-            run.through_route(True, "lab-001", "203.0.113.7", 443, extra, tool, deadline=hard)
+            run.through_route(True, "lab-001", "203.0.113.7", 443, extra, tool, deadline=hard, daemon_id="net-1")
     finally:
         route.proc.kill()
     assert seen["alive"] is False and extra["net_relay"]["expired"] is True and "ended" not in extra["net_relay"]
@@ -24674,10 +24679,10 @@ def test_a_relay_signalled_mid_call_fails_the_call_unless_its_own_engagement_is_
     extra: dict = {}
     try:
         if own_halt:
-            assert run.through_route(True, "eng-y", "203.0.113.7", 443, extra, tool) == "ran"
+            assert run.through_route(True, "eng-y", "203.0.113.7", 443, extra, tool, daemon_id="net-1") == "ran"
         else:
             with pytest.raises(container.RunError, match="signalled"):
-                run.through_route(True, "eng-y", "203.0.113.7", 443, extra, tool)
+                run.through_route(True, "eng-y", "203.0.113.7", 443, extra, tool, daemon_id="net-1")
     finally:
         route.proc.kill()
     assert extra["net_relay"]["ended"] == "signalled"
@@ -24734,10 +24739,10 @@ def test_a_relay_that_ended_early_keeps_the_outcomes_unstopped_and_a_stop_stands
     monkeypatch.setattr(audit, "entries", lambda engagement: [])
     extra: dict = {}
     with pytest.raises(container.RunError):
-        run.through_route(True, "lab-001", "203.0.113.7", 443, extra, lambda: container.Outcome(unstopped=True, cleanup="the guard may still stand"))
+        run.through_route(True, "lab-001", "203.0.113.7", 443, extra, lambda: container.Outcome(unstopped=True, cleanup="the guard may still stand"), daemon_id="net-1")
     assert extra["unstopped"] is True
     stopped = container.Outcome(stopped="engagement halted by kill switch")
-    assert run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: stopped) is stopped
+    assert run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: stopped, daemon_id="net-1") is stopped
 
 
 # The 5.6 read's surviving mutants: each fail-closed read and each count it named, held by a test.
@@ -24798,8 +24803,619 @@ def test_an_expired_route_fails_the_call_unless_its_outcome_is_already_a_stop(mo
     monkeypatch.setattr(daemons, "close_route", close_route)
     monkeypatch.setattr(audit, "entries", lambda engagement: [])
     extra: dict = {}
-    with pytest.raises(container.RunError, match="the call's hard deadline passed while it ran"):
-        run.through_route(True, "lab-001", "203.0.113.7", 443, extra, lambda: container.Outcome(unstopped=True))
+    with pytest.raises(container.RunError, match="the call's hard deadline passed while it ran") as caught:
+        run.through_route(True, "lab-001", "203.0.113.7", 443, extra, lambda: container.Outcome(unstopped=True), daemon_id="net-1")
     assert extra["net_relay"]["expired"] is True and extra["unstopped"] is True
+    # The run loop files it as the window's stop when the deadline is the window's end.
+    assert caught.value.window_cut is True
+    # And its words say the tool had finished, never that a container was killed.
+    assert caught.value.window_words == run.ROUTE_EXPIRED_WINDOW and "killed" not in run.ROUTE_EXPIRED_WINDOW
     stopped = container.Outcome(stopped="the hard deadline passed")
-    assert run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: stopped) is stopped
+    assert run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: stopped, daemon_id="net-1") is stopped
+
+
+# From the proven read's M1 and the chain hunt's A1: the spend is asked again at the commit and
+# before the relay starts, an exploit class call waits for knight-net to be free, and any off-lab route touches the
+# generation, which a call carrying a password or a tool key refuses on. A call is never refused by its own mark.
+def _spent_by_another(monkeypatch):
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    assert run.mark_generation_spent(GENERATION, run.SPENT_OFF_LAB.format(engagement="lab-001") + "; " + run.OWN_MARK.format(call_id="a" * 32)) is None
+
+
+def test_a_call_past_its_stamp_check_is_refused_at_its_commit_once_knight_net_is_spent(home, monkeypatch):
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    assert run.net_commit_refusal([], "net-1", "lab-001", own="b" * 32) is None
+    _spent_by_another(monkeypatch)
+    refused = run.net_commit_refusal([], "net-1", "lab-001", own="b" * 32)
+    assert refused is not None and refused[1] == failure.POLICY and "recreate" in refused[0], refused
+
+
+def test_no_route_opens_on_a_knight_net_spent_since_the_calls_check(home, monkeypatch):
+    _spent_by_another(monkeypatch)
+    opened = []
+    monkeypatch.setattr(audit, "entries", lambda engagement: [])
+    monkeypatch.setattr(audit, "halted", lambda engagement, *a, **k: False)
+    monkeypatch.setattr(daemons, "open_route", lambda *a, **k: opened.append(1))
+    with pytest.raises(daemons.RouteError, match="recreate") as caught:
+        run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: "ran", daemon_id="net-1", call_id="b" * 32)
+    assert opened == [] and caught.value.failure_class == failure.POLICY
+
+
+def test_an_exploit_class_call_is_not_refused_by_its_own_spent_mark(home, monkeypatch):
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    _routed(monkeypatch)
+    monkeypatch.setattr(run, "mark_generation_spent", REAL_MARK_GENERATION_SPENT)
+    monkeypatch.setattr(run, "mark_generation_touched", REAL_MARK_GENERATION_TOUCHED)
+    seen = {}
+
+    def tool():
+        # What commit_call asks at the commit, under the chain's lock: this call's own mark refuses nothing.
+        seen["commit"] = run.net_commit_refusal([], "net-1", "lab-001", own="c" * 32, credential=True)
+        seen["another"] = run.net_commit_refusal([], "net-1", "lab-001", own="d" * 32)
+        return "ran"
+
+    assert run.through_route(True, "lab-001", "203.0.113.7", 443, {}, tool, daemon_id="net-1", spend=True, call_id="c" * 32) == "ran"
+    assert seen["commit"] is None and seen["another"] is not None
+
+
+def test_an_exploit_class_call_waits_while_another_call_of_the_engagement_runs_on_knight_net(home, monkeypatch):
+    running = [{"seq": 3, "kind": audit.CALL_STARTED, "data": {"call_id": "e" * 32, "daemon": {"name": "knight-net", "host": "unix:///x/knight-net/sock/docker.sock", "id": "net-1"}}}]
+    monkeypatch.setattr(audit, "entries", lambda engagement: running)
+    monkeypatch.setattr(audit, "halted", lambda engagement, *a, **k: False)
+    opened = []
+    monkeypatch.setattr(daemons, "open_route", lambda *a, **k: opened.append(1))
+    with pytest.raises(daemons.RouteError, match="waits while another call") as caught:
+        run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: "ran", daemon_id="net-1", spend=True, call_id="f" * 32)
+    assert opened == [] and caught.value.failure_class == failure.INFRA_TRANSIENT
+    assert run.net_route_blockers(running, True) == ([3], [])
+
+
+def test_any_off_lab_route_touches_the_generation_and_a_credential_call_then_refuses(home, monkeypatch):
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    _routed(monkeypatch)
+    monkeypatch.setattr(run, "mark_generation_touched", REAL_MARK_GENERATION_TOUCHED)
+    run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: "ran", daemon_id="net-1", spend=False, call_id="g" * 32)
+    assert run.net_generation_touched_path(GENERATION).exists()
+    refused = run.net_stamp_refusal("net-1", "lab-001", credential=True)
+    assert refused is not None and "password or a tool key" in refused and "vm/knight-net.sh delete" in refused
+    assert run.net_stamp_refusal("net-1", "lab-001") is None  # a scan carries nothing to lose
+    assert run.net_stamp_refusal("net-1", "lab-001", credential=True, own="g" * 32) is None  # its own touch
+
+
+# The call's own stop question, not the halt alone, before any relay or turn.
+def test_a_run_or_lane_stop_opens_no_route_and_is_the_calls_outcome(monkeypatch):
+    monkeypatch.setattr(audit, "entries", lambda engagement: [])
+    opened = []
+    monkeypatch.setattr(daemons, "open_route", lambda *a, **k: opened.append(1))
+    out = run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: pytest.fail("no tool"), stopped=lambda guard_up: "the run was stopped", daemon_id="net-1")
+    assert opened == [] and out.stopped == "the run was stopped"
+
+
+def test_the_route_asks_the_calls_own_stop_once_its_relay_is_ready(monkeypatch):
+    monkeypatch.setattr(audit, "entries", lambda engagement: [])
+    answers = iter([None, "the lane was stopped"])
+    asked = []
+
+    def open_route(address, port, halted=None, deadline=None):
+        asked.append(halted())
+        raise daemons.RouteError("halted", failure.POLICY)
+
+    monkeypatch.setattr(daemons, "open_route", open_route)
+    with pytest.raises(daemons.RouteError):
+        run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: "ran", stopped=lambda guard_up: next(answers), daemon_id="net-1")
+    # The route is handed the stop's own words, never a bare yes.
+    assert asked == ["the lane was stopped"]
+
+
+# A hold landing with the route open hands the call back only when nothing was spent and the
+# relay counted nothing.
+def test_route_used_is_a_spend_or_any_count():
+    assert run.route_used({}) is False and run.route_used({"net_relay": {"pid": 1, "connections": 0, "refused": 0}}) is False
+    assert run.route_used({"net_relay": {"spent": True}}) is True
+    for key in ("connections", "refused", "failed", "to_target", "from_target"):
+        assert run.route_used({"net_relay": {key: 1}}) is True
+
+
+@needs_opa
+def test_a_held_call_whose_route_carried_anything_is_refused_and_recorded(home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    _route(monkeypatch, net)  # its close counts one connection
+    hold = Hold()
+    opened = daemons.open_route
+    monkeypatch.setattr(daemons, "open_route", lambda address, port, halted=None, deadline=None: [opened(address, port), hold.arm()][0])
+    result = run.execute(dict(OFF_LAB_ZAP), _net_off_lab_scope(), Path("unused.pub"), prover=World().prover(), held=hold)
+    assert not result.held_back and result.record is not None, result.reasons
+    record = json.loads(sealed.text(result.record))
+    assert record["net_relay"]["connections"] == 1
+
+
+# The spend is marked before the route opens.
+def test_the_spend_is_marked_before_the_route_opens(monkeypatch):
+    order = []
+    _routed(monkeypatch)
+    opened = daemons.open_route
+    monkeypatch.setattr(daemons, "open_route", lambda *a, **k: order.append("open") or opened(*a, **k))
+    monkeypatch.setattr(run, "mark_net_spent", lambda daemon_id, engagement, why: order.append("stamp") or None)
+    monkeypatch.setattr(run, "mark_generation_spent", lambda generation, why: order.append("generation") or None)
+    run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: order.append("tool") or "ran", daemon_id="net-1", spend=True)
+    assert order == ["stamp", "generation", "open", "tool"]
+
+
+# Only the call that made a pin removes one; the pin is linked whole into place.
+def test_a_pin_another_call_made_is_never_removed_by_a_write_that_fails(home, monkeypatch):
+    import errno
+
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    box = _NetBox(["172.18.0.0/16"])
+    run.pin_net_lab_subnets(box)
+    path = run.net_lab_pin_path(GENERATION)
+    before = path.read_bytes()
+    monkeypatch.setattr(paths, "_write_all", lambda fd, data: (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left on device")))
+    with pytest.raises(OSError):
+        run.pin_net_lab_subnets(box)
+    assert path.read_bytes() == before and not [p for p in path.parent.iterdir() if p.name.startswith(".")]
+
+
+def test_a_damaged_pin_is_a_refusal_never_a_traceback(home, monkeypatch):
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    path = run.net_lab_pin_path(GENERATION)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('["172.18')
+    with pytest.raises(run.NetStampError, match="cannot be read"):
+        run.pin_net_lab_subnets(_NetBox(["172.18.0.0/16"]))
+
+
+# os.lstat, and only a missing file means no mark; a link to nowhere refuses.
+def test_a_mark_that_is_a_link_to_nowhere_refuses(home, monkeypatch):
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    path = run.net_generation_spent_path(GENERATION)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(path.parent / "nowhere")
+    refused = run.net_stamp_refusal("net-1", "lab-001")
+    assert refused is not None and run.MARK_UNREAD in refused
+
+
+# The blockers are asked again once both marks are written, under the chain's write lock, so
+# a call whose commit asked the marks before they stood and wrote its start after is found; the marks stay.
+def test_a_start_written_while_the_marks_went_in_refuses_the_route_and_the_marks_stay(home, monkeypatch):
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    _routed(monkeypatch)
+    monkeypatch.setattr(run, "mark_generation_spent", REAL_MARK_GENERATION_SPENT)
+    monkeypatch.setattr(run, "mark_generation_touched", REAL_MARK_GENERATION_TOUCHED)
+    late = [{"seq": 4, "kind": audit.CALL_STARTED, "data": {"call_id": "h" * 32, "lane": "web", "tool": "zap", "credential": False,
+                                                            "daemon": {"name": "knight-net", "host": "unix:///x/knight-net/sock/docker.sock", "id": "net-1"}}}]
+    asked = []
+    monkeypatch.setattr(audit, "ask_locked", lambda engagement, ask: asked.append(engagement) or ask(late))
+    opened = []
+    monkeypatch.setattr(daemons, "open_route", lambda *a, **k: opened.append(1))
+    with pytest.raises(daemons.RouteError, match="waits while another call") as caught:
+        run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: "ran", daemon_id="net-1", spend=True, call_id="i" * 32)
+    assert caught.value.failure_class == failure.INFRA_TRANSIENT and opened == [] and asked == ["lab-001"]
+    assert run.net_generation_spent_path(GENERATION).exists() and run.net_generation_touched_path(GENERATION).exists()
+
+
+def test_ask_locked_reads_the_chain_under_its_exclusive_lock_and_writes_nothing(home, monkeypatch):
+    import fcntl
+
+    start = audit.append("lab-001", audit.CALL_STARTED, {"call_id": "j" * 32, "run_id": "r1", "lane": "web", "tool": "zap"})
+    locks = []
+    real = audit._wait_chain
+    monkeypatch.setattr(audit, "_wait_chain", lambda fd, op, engagement, named=True: locks.append(op) or real(fd, op, engagement, named))
+    before = audit.chain_path("lab-001").read_bytes()
+    assert audit.ask_locked("lab-001", lambda entries: [e["seq"] for e in entries]) == [start["seq"]]
+    assert locks == [fcntl.LOCK_EX] and audit.chain_path("lab-001").read_bytes() == before
+    assert audit.ask_locked("lab-002", lambda entries: entries) == []
+    # Proven by holding the lock, as a commit does, and seeing the question wait for it.
+    monkeypatch.setattr(audit, "_wait_chain", real)
+    asked: list[float] = []
+    with open(audit.chain_path("lab-001"), "rb") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+        waiting = threading.Thread(target=lambda: audit.ask_locked("lab-001", lambda entries: asked.append(time.monotonic())))
+        waiting.start()
+        time.sleep(0.5)
+        assert asked == [], "the question was asked while a writer held the chain's lock"
+        let_go = time.monotonic()
+        fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+    waiting.join(10)
+    assert len(asked) == 1 and asked[0] >= let_go
+
+
+# D: an off-lab route of any class opens only while no call of the engagement that carries a
+# password or a tool key runs on knight-net, asked before the marks and again after them.
+def test_no_off_lab_route_opens_beside_a_running_credential_call(home, monkeypatch):
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    _routed(monkeypatch)
+    monkeypatch.setattr(run, "mark_generation_touched", REAL_MARK_GENERATION_TOUCHED)
+    signing_in = [{"seq": 5, "kind": audit.CALL_STARTED, "data": {"call_id": "k" * 32, "lane": "web", "tool": "signin", "credential": True,
+                                                                  "daemon": {"name": "knight-net", "host": "unix:///x/knight-net/sock/docker.sock", "id": "net-1"}}}]
+    monkeypatch.setattr(audit, "entries", lambda engagement: signing_in)
+    with pytest.raises(daemons.RouteError, match="password or a tool key") as caught:
+        run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: "ran", daemon_id="net-1", spend=False, call_id="l" * 32)
+    assert caught.value.failure_class == failure.INFRA_TRANSIENT and not run.net_generation_touched_path(GENERATION).exists()
+    monkeypatch.setattr(audit, "entries", lambda engagement: [])
+    monkeypatch.setattr(audit, "ask_locked", lambda engagement, ask: ask(signing_in))
+    with pytest.raises(daemons.RouteError, match="password or a tool key"):
+        run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: "ran", daemon_id="net-1", spend=False, call_id="l" * 32)
+
+
+def test_a_start_of_a_tool_that_can_carry_a_credential_always_says_whether_it_did():
+    # mcp-fuzz and mcp-call have profiles that carry no key, so their starts say false.
+    assert run.start_credential({"lane": "mcp", "tool": "mcp-fuzz"}, False) is False
+    assert run.start_credential({"lane": "web", "tool": "signin"}, True) is True
+    assert run.start_credential({"lane": "web", "tool": "zap"}, False) is None
+    assert run.start_carries_credential({"lane": "mcp", "tool": "mcp-fuzz", "credential": False}) is False
+
+
+def test_a_start_says_it_carried_a_credential_and_an_older_one_that_cannot_say_counts():
+    assert run.start_carries_credential({"lane": "web", "tool": "zap", "credential": True}) is True
+    assert run.start_carries_credential({"lane": "web", "tool": "zap"}) is False
+    assert run.start_carries_credential({"lane": "web", "tool": "signin"}) is True  # older, cannot say
+    assert run.start_carries_credential({"lane": "web", "tool": "signin", "credential": False}) is False
+
+
+# A finished tool's output, on a route that ended early or expired, is kept sealed and unparsed.
+def test_an_expired_routes_tool_output_is_kept_sealed_and_never_parsed(monkeypatch):
+    import subprocess as sp
+
+    class Proc:
+        pid = 4242
+
+    def close_route(route, deadline=None):
+        route.expired = True
+        return {}, []
+
+    stored = []
+    monkeypatch.setattr(daemons, "open_route", lambda address, port, halted=None, deadline=None: daemons.NetRoute(Proc(), 1.0, turned=True))
+    monkeypatch.setattr(daemons, "close_route", close_route)
+    monkeypatch.setattr(audit, "entries", lambda engagement: [])
+    monkeypatch.setattr(run, "store_evidence", lambda engagement, data: stored.append(data) or "e" * 64)
+    done = container.Outcome(proc=sp.CompletedProcess(["zap"], 0, b"what the tool did", b""))
+    extra: dict = {}
+    with pytest.raises(container.RunError):
+        run.through_route(True, "lab-001", "203.0.113.7", 443, extra, lambda: done, keep_output=8, daemon_id="net-1")
+    assert stored == [b"what the"] and extra["net_relay"]["evidence_sha256"] == "e" * 64 and extra["output"] == "unparsed"
+    stored.clear()
+    with pytest.raises(container.RunError):
+        run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: done, daemon_id="net-1")  # keep_output 0: a token call keeps nothing
+    assert stored == []
+
+
+# keep_unparsed stores raw output only where halt() would; a password call keeps nothing, as a
+# token call, a model pipe and a framed call keep nothing.
+def test_an_unparsed_keep_is_nothing_for_a_password_a_token_a_pipe_or_a_framed_call():
+    assert run.unparsed_cap(64, token=None, password=None, piped=False, framed=False) == 64
+    assert run.unparsed_cap(64, token=None, password="the account's password", piped=False, framed=False) == 0
+    assert run.unparsed_cap(64, token=object(), password=None, piped=False, framed=False) == 0
+    assert run.unparsed_cap(64, token=None, password=None, piped=True, framed=False) == 0
+    assert run.unparsed_cap(64, token=None, password=None, piped=False, framed=True) == 0
+
+
+def _expired_routes(monkeypatch):
+    """Every call's through_route as an off-lab one whose route expires once the tool returns: the real through_route
+    and the real call site, with the relay and the turn stood in."""
+    real = run.through_route
+
+    class Proc:
+        pid = 4242
+
+    def close_route(route, deadline=None):
+        route.expired = True
+        return {}, []
+
+    monkeypatch.setattr(daemons, "open_route", lambda *a, **k: daemons.NetRoute(Proc(), 1.0, turned=True))
+    monkeypatch.setattr(daemons, "close_route", close_route)
+    monkeypatch.setattr(run, "through_route", lambda routed, *a, **k: real(True, *a, **k))
+
+
+# Behaviour, through the real call site. A sign-in call, which carries a password, on a route that
+# expired stores no evidence of what its tool wrote; a plain scan on the same kind of route keeps its output. Red if the
+# call site stops handing the password to unparsed_cap, and red if it stops handing keep_output at all.
+def test_a_password_call_on_an_expired_route_stores_no_evidence(home, tmp_path, monkeypatch):
+    import test_run_signin as signin
+
+    world = signin.make_world(tmp_path, monkeypatch)
+    _expired_routes(monkeypatch)
+    out = signin.signin_line(world.session)
+    world.fake.answers["signin.account"] = lambda r: out
+    result = world.run()
+    assert result.status != "done", result.reasons
+    assert world.fake.runs, "the sign-in tool never ran, so this proves nothing"
+    assert not [data for data in world.stored if out[:16] in data], "a password call's output was kept"
+
+
+def test_a_plain_scan_on_an_expired_route_keeps_its_output_unparsed(verified, home, monkeypatch):
+    _expired_routes(monkeypatch)
+    fake = _unwrapped_nmap(monkeypatch)
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    kept = []
+    monkeypatch.setattr(run, "store_evidence", lambda engagement, data: kept.append(bytes(data)) or "e" * 64)
+    scanned = run.execute(dict(SCAN), verified[0], verified[2])
+    assert scanned.status != "done", scanned.reasons
+    assert any(NMAP_XML[:64] in data for data in kept), "a plain scan's output was not kept"
+
+
+# A hold landing while the route opens is the hold it is: the call is handed back when
+# nothing was spent, through the real run loop, with the route raising its stop's own words.
+@needs_opa
+def test_a_hold_landing_while_the_route_opens_hands_the_call_back(home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    _route(monkeypatch, net)
+    hold = Hold()
+
+    def opening(address, port, halted=None, deadline=None):
+        hold.arm()
+        words = halted()
+        assert words == run.HELD_BEFORE_COMMIT, words
+        raise daemons.RouteStopped(words)
+
+    monkeypatch.setattr(daemons, "open_route", opening)
+    result = run.execute(dict(OFF_LAB_ZAP), _net_off_lab_scope(), Path("unused.pub"), prover=World().prover(), held=hold)
+    assert result.held_back and result.record is None and net.tools == [], result.reasons
+
+
+# A signalled relay is excused only by a stop _execute will file (the halt, this lane's stop,
+# the run's kill); a revoked proof that killed nothing says yes to the stop question and still fails the call.
+@pytest.mark.parametrize("filed", [False, True])
+def test_a_signalled_relay_is_excused_only_by_a_stop_the_run_loop_files(home, monkeypatch, filed):
+    route = _live_relay()
+    _live(monkeypatch, route)
+
+    def tool():
+        os.kill(route.proc.pid, signal.SIGTERM)
+        route.proc.wait(20)
+        return "ran"
+
+    # The call's own stop question answers no before and while the route opens; a run stop then says yes, but only
+    # `filed` decides whether the signalled relay is excused.
+    asked = iter([None, None])
+    stopped = lambda guard_up: next(asked, "the run was stopped")  # noqa: E731
+    try:
+        if filed:
+            assert run.through_route(True, "eng-y", "203.0.113.7", 443, {}, tool, stopped=stopped, filed=lambda: True, daemon_id="net-1") == "ran"
+        else:
+            with pytest.raises(container.RunError, match="signalled"):
+                run.through_route(True, "eng-y", "203.0.113.7", 443, {}, tool, stopped=stopped, filed=lambda: False, daemon_id="net-1")
+    finally:
+        route.proc.kill()
+
+
+# Each route appends its own line to the touched mark; a call's own pass needs every line.
+def test_a_touched_mark_is_the_calls_own_only_when_every_line_is(home, monkeypatch):
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    mine = "m" * 32
+    assert REAL_MARK_GENERATION_TOUCHED("route one; " + run.OWN_MARK.format(call_id=mine)) is None
+    assert run.net_stamp_refusal("net-1", "lab-001", credential=True, own=mine) is None
+    assert REAL_MARK_GENERATION_TOUCHED("route two; " + run.OWN_MARK.format(call_id="n" * 32)) is None
+    # Each line begins with a newline, so only the lines that hold a route count.
+    assert len([line for line in run.net_generation_touched_path(GENERATION).read_text().splitlines() if line.strip()]) == 2
+    refused = run.net_stamp_refusal("net-1", "lab-001", credential=True, own=mine)
+    assert refused is not None and "password or a tool key" in refused
+
+
+# A call that carries a password or a tool key asks the touched mark before the relay too.
+def test_a_credential_call_opens_no_relay_on_a_generation_touched_since_its_check(home, monkeypatch):
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    assert REAL_MARK_GENERATION_TOUCHED("an earlier route; " + run.OWN_MARK.format(call_id="o" * 32)) is None
+    opened = []
+    monkeypatch.setattr(audit, "entries", lambda engagement: [])
+    monkeypatch.setattr(daemons, "open_route", lambda *a, **k: opened.append(1))
+    with pytest.raises(daemons.RouteError, match="password or a tool key"):
+        run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: "ran", daemon_id="net-1", call_id="p" * 32, credential=True)
+    assert opened == []
+
+
+# A relay that opened and whose counts are not known whole counts as used.
+def test_route_used_counts_a_relay_that_ended_expired_or_gave_no_counts():
+    assert run.route_used({"net_relay": {"pid": 1, "connections": 0, "ended": "signalled"}}) is True
+    assert run.route_used({"net_relay": {"pid": 1, "connections": 0, "expired": True}}) is True
+    assert run.route_used({"net_relay": {"pid": 1, "started": 1.0, "closed": True}}) is True
+    assert run.route_used({"net_relay": {"pid": 1, "connections": 0, "refused": 0, "failed": 0, "to_target": 0, "from_target": 0}}) is False
+
+
+# A mark is opened as a stamp is, so a named pipe planted there cannot hang the check.
+def test_a_mark_that_is_a_named_pipe_refuses_and_never_hangs(home, monkeypatch):
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    path = run.net_generation_spent_path(GENERATION)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(path)
+    done: list[str | None] = []
+    checking = threading.Thread(target=lambda: done.append(run.net_stamp_refusal("net-1", "lab-001")), daemon=True)
+    checking.start()
+    checking.join(5)
+    assert done and done[0] is not None, "the check hung on a named pipe or let the call through"
+
+
+# A knight-net start no outcome answers blocks a route, even one a slot_release closed.
+def test_an_unanswered_knight_net_start_blocks_a_route_only_on_the_knight_net_it_ran_on():
+    # An unanswered start of a knight-net since deleted, another
+    # generation, blocks nothing; one of this generation, or one that names none, blocks. Never the daemon id alone.
+    daemon = {"name": "knight-net", "host": "unix:///x/knight-net/sock/docker.sock", "id": "net-1"}
+
+    def chain(**named):
+        return [{"seq": 3, "kind": audit.CALL_STARTED, "data": {"call_id": "q" * 32, "lane": "web", "tool": "signin", "daemon": daemon, **named}},
+                {"seq": 4, "kind": audit.SLOT_RELEASE, "data": {"start_entry": 3}}]
+
+    assert audit.open_starts(chain()) == []
+    assert run.net_route_blockers(chain(), True, GENERATION) == ([3], [3])
+    assert run.net_route_blockers(chain(generation=GENERATION), True, GENERATION) == ([3], [3])
+    assert run.net_route_blockers(chain(generation="f" * 32), True, GENERATION) == ([], [])
+    # The same daemon id on a recreated knight-net does not keep the old start: only its generation is read.
+    assert run.net_route_blockers(chain(generation="f" * 32, daemon=dict(daemon)), True, GENERATION) == ([], [])
+
+
+def test_a_knight_net_start_names_this_generation():
+    # Written only when given, so a lab-daemon start keeps its bytes.
+    from knight import commit
+
+    call = {"run_id": "r1", "lane": "web", "tool": "zap", "target": "juice-shop.lab.test"}
+    assert commit.entry_data(call, daemon={}, plan=None, address="172.18.0.2", generation=GENERATION)["generation"] == GENERATION
+    assert "generation" not in commit.entry_data(call, daemon={}, plan=None, address="172.18.0.2")
+
+
+def _net_signin(tmp_path, monkeypatch):
+    """A sign-in on a stand-in knight-net: test_run_signin's world, its scope naming knight-net
+    as the web daemon, knight-net's rows passing and its stand-in daemon answering the sign-in's line."""
+    import test_run_signin as signin
+
+    world = signin.make_world(tmp_path, monkeypatch)
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    net.answers["signin.account"] = lambda r: signin.signin_line(world.session)
+    _net_rows(monkeypatch)
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    scope_doc = {**world.signed, "web_daemon": "knight-net"}
+    return world, net, lambda **kw: run.execute(world.call(), scope_doc, world.public, **kw)
+
+
+def test_a_sign_in_on_knight_net_refuses_on_a_touched_generation_before_any_tool(home, tmp_path, monkeypatch):
+    world, net, go = _net_signin(tmp_path, monkeypatch)
+    assert REAL_MARK_GENERATION_TOUCHED("an earlier route; " + run.OWN_MARK.format(call_id="r" * 32)) is None
+    result = go()
+    assert result.status == "refused" and "password or a tool key" in " ".join(result.reasons), result.reasons
+    assert net.runs == []
+
+
+def test_a_sign_in_on_knight_net_is_refused_at_its_commit_by_a_touch_that_lands_after_its_check(home, tmp_path, monkeypatch):
+    world, net, go = _net_signin(tmp_path, monkeypatch)
+    real_basis = run.isolation_basis
+
+    def basis():
+        # After the stamp check before the rows, before the commit: another call's route touches the generation.
+        REAL_MARK_GENERATION_TOUCHED("a route meanwhile; " + run.OWN_MARK.format(call_id="s" * 32))
+        return real_basis()
+
+    monkeypatch.setattr(run, "isolation_basis", basis)
+    result = go()
+    assert result.status == "refused" and "password or a tool key" in " ".join(result.reasons), result.reasons
+    # The fake's `runs` holds a refused call too; `tools` holds only a tool container that started.
+    assert [r for r in net.tools if r.profile_id == "signin.account"] == []
+
+
+def test_a_sign_in_on_knight_net_says_in_its_start_that_it_carried_a_password(home, tmp_path, monkeypatch):
+    import test_run_signin as signin
+
+    world, net, go = _net_signin(tmp_path, monkeypatch)
+    result = go()
+    assert result.status == "done", result.reasons
+    (start,) = [e["data"] for e in audit.read(signin.ENGAGEMENT) if e["kind"] == audit.CALL_STARTED]
+    assert start["credential"] is True and start["generation"] == GENERATION
+    # The sign-in's tool did start here, so the refusal test's empty `tools` list means something.
+    assert [r for r in net.tools if r.profile_id == "signin.account"], net.runs
+
+
+# A touched line an earlier write cut short stands alone and is never read as the call's.
+def test_a_touched_line_cut_short_is_never_read_as_the_next_calls_own(home, monkeypatch):
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    path = run.net_generation_touched_path(GENERATION)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("an off-lab route was opened through the net relay for a call of engagem")  # cut, no newline
+    mine = "t" * 32
+    assert REAL_MARK_GENERATION_TOUCHED("route; " + run.OWN_MARK.format(call_id=mine)) is None
+    refused = run.net_stamp_refusal("net-1", "lab-001", credential=True, own=mine)
+    assert refused is not None and "password or a tool key" in refused
+
+
+# A credential call's touched mark counts as used, so a hold refuses and records it.
+def test_a_credential_calls_touched_mark_counts_as_used(home, monkeypatch):
+    assert run.route_used({"net_relay": {"touched": True}}) is True
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    monkeypatch.setattr(audit, "entries", lambda engagement: [])
+    monkeypatch.setattr(daemons, "open_route", lambda *a, **k: (_ for _ in ()).throw(daemons.RouteStopped(run.HELD_BEFORE_COMMIT)))
+    extra: dict = {}
+    out = run.through_route(True, "lab-001", "203.0.113.7", 443, extra, lambda: "ran", daemon_id="net-1", call_id="u" * 32, credential=True)
+    assert out.stopped == run.HELD_BEFORE_COMMIT and run.route_used(extra) is True
+
+
+# Evidence that cannot be stored is said, and the route's own error is what is raised.
+def test_evidence_that_cannot_be_stored_never_hides_why_the_call_failed(monkeypatch):
+    import subprocess as sp
+
+    class Proc:
+        pid = 4242
+
+    def close_route(route, deadline=None):
+        route.expired = True
+        return {}, []
+
+    monkeypatch.setattr(daemons, "open_route", lambda address, port, halted=None, deadline=None: daemons.NetRoute(Proc(), 1.0, turned=True))
+    monkeypatch.setattr(daemons, "close_route", close_route)
+    monkeypatch.setattr(audit, "entries", lambda engagement: [])
+    monkeypatch.setattr(run, "store_evidence", lambda engagement, data: (_ for _ in ()).throw(OSError(28, "No space left on device")))
+    extra: dict = {}
+    with pytest.raises(container.RunError, match="hard deadline passed"):
+        run.through_route(True, "lab-001", "203.0.113.7", 443, extra, lambda: container.Outcome(proc=sp.CompletedProcess(["zap"], 0, b"out", b"")),
+                          daemon_id="net-1", keep_output=8)
+    assert "No space left" in extra["net_relay"]["evidence_unkept"]
+
+
+# The call site's `filed` question, through the real run loop: a lane stop that signalled the
+# relay is filed as the lane stop, and the same signalled relay with no stop fails the call.
+@needs_opa
+@pytest.mark.parametrize("lane_stop", [False, True])
+def test_the_run_loop_excuses_a_signalled_relay_only_for_its_own_lane_stop(home, tmp_path, monkeypatch, quiet_host, listed_documentation_range, lane_stop):
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    _route(monkeypatch, net)
+    ran = []
+    net.answers["zap.baseline"] = lambda r: ran.append(1) or ZAP_JUICE_SHOP.read_bytes().replace(b"juice-shop.lab.test", b"203.0.113.7")
+
+    def close_route(route, deadline=None):
+        route.ended = "signalled"
+        return {"connections": 1, "refused": 0, "to_target": 5, "from_target": 7}, []
+
+    monkeypatch.setattr(daemons, "close_route", close_route)
+    stopped = (lambda: "lane web stopped: a decoy answered" if ran else None) if lane_stop else None
+    result = run.execute(dict(OFF_LAB_ZAP), _net_off_lab_scope(), Path("unused.pub"), prover=World().prover(), lane_stopped=stopped)
+    if lane_stop:
+        assert result.status == "halted" and result.failure_class == failure.DECOY, (result.status, result.reasons)
+    else:
+        assert result.status == "failed" and "signalled" in " ".join(result.reasons), (result.status, result.reasons)
+
+
+# With no generation, no off-lab route opens, so no start is skipped and no touch unmarked.
+def test_no_route_opens_on_a_knight_net_with_no_generation(home, monkeypatch):
+    monkeypatch.setattr(run, "on_macos", lambda: True)
+    monkeypatch.setattr(run, "net_generation", lambda: None)
+    live = [{"seq": 6, "kind": audit.CALL_STARTED, "data": {"call_id": "v" * 32, "lane": "web", "tool": "signin", "credential": True, "generation": GENERATION,
+                                                            "daemon": {"name": "knight-net", "host": "unix:///x/knight-net/sock/docker.sock", "id": "net-1"}}}]
+    monkeypatch.setattr(audit, "entries", lambda engagement: live)
+    opened = []
+    monkeypatch.setattr(daemons, "open_route", lambda *a, **k: opened.append(1))
+    with pytest.raises(daemons.RouteError) as caught:
+        run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: "ran", daemon_id="net-1", call_id="w" * 32)
+    assert str(caught.value) == run.NET_OFF_LAB_NO_GENERATION and opened == []
+
+
+# A start on a knight-net with no generation file says so in its own word and never blocks a
+# recreated knight-net; one whose file could not be read names none and still blocks.
+def test_a_start_of_a_knight_net_with_no_generation_file_names_it_and_blocks_no_recreated_one(home, monkeypatch):
+    monkeypatch.setattr(run, "on_macos", lambda: True)
+    monkeypatch.setattr(run, "net_generation", lambda: None)
+    assert run.net_start_generation(True) == run.NO_GENERATION_WORD and run.net_start_generation(False) is None
+    monkeypatch.setattr(run, "net_generation", lambda: (_ for _ in ()).throw(run.NetStampError("cannot be read")))
+    assert run.net_start_generation(True) is None
+    daemon = {"name": "knight-net", "host": "unix:///x/knight-net/sock/docker.sock", "id": "net-1"}
+    dead = [{"seq": 7, "kind": audit.CALL_STARTED, "data": {"call_id": "x" * 32, "lane": "web", "tool": "zap", "daemon": daemon, "generation": run.NO_GENERATION_WORD}}]
+    assert run.net_route_blockers(dead, True, GENERATION) == ([], [])
+    unread = [{"seq": 7, "kind": audit.CALL_STARTED, "data": {"call_id": "x" * 32, "lane": "web", "tool": "zap", "daemon": daemon}}]
+    assert run.net_route_blockers(unread, True, GENERATION) == ([7], [])
+
+
+# Through run.execute, a password call whose route a hold meets as it opens is refused and
+# recorded, never handed back: the call site hands through_route `credential`, and its touched mark counts as used.
+def test_a_password_call_held_as_its_route_opens_is_refused_and_not_handed_back(home, tmp_path, monkeypatch):
+    world, net, go = _net_signin(tmp_path, monkeypatch)
+    real = run.through_route
+    monkeypatch.setattr(run, "through_route", lambda routed, *a, **k: real(True, *a, **k))  # its route taken, as off the lab
+    hold = Hold()
+
+    def opening(address, port, halted=None, deadline=None):
+        hold.arm()
+        raise daemons.RouteStopped(halted())
+
+    monkeypatch.setattr(daemons, "open_route", opening)
+    monkeypatch.setattr(run, "mark_generation_touched", REAL_MARK_GENERATION_TOUCHED)
+    result = go(held=hold)
+    assert not result.held_back and result.record is not None, result.reasons
+    assert run.net_generation_touched_path(GENERATION).exists() and [r for r in net.runs if r.profile_id == "signin.account"] == []

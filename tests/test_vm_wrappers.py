@@ -1561,7 +1561,8 @@ def _lsof_run(tmp_path, body: str) -> subprocess.CompletedProcess[str]:
 
 def test_the_boot_reads_lsofs_exit_1_as_free_only_when_it_says_nothing(tmp_path):
     assert _lsof_run(tmp_path, "#!/bin/sh\nexit 1\n").returncode == 0
-    said = _lsof_run(tmp_path, "#!/bin/sh\necho 'lsof: WARNING: can't stat() nfs file system' >&2\nexit 1\n")
+    # The stand-in's own quoting, so it exits 1 with its text and this case runs.
+    said = _lsof_run(tmp_path, "#!/bin/sh\necho \"lsof: WARNING: can't stat() nfs file system\" >&2\nexit 1\n")
     assert said.returncode == 1 and "lsof could not read" in said.stderr
     held = _lsof_run(tmp_path, "#!/bin/sh\necho 4242\nexit 0\n")
     assert held.returncode == 1 and "something already uses port" in held.stderr

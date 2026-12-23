@@ -408,6 +408,8 @@ def entry_data(
     source: dict[str, str | None] | None = None,
     change: dict[str, Any] | None = None,
     net_relay: dict[str, Any] | None = None,
+    credential: bool | None = None,
+    generation: str | None = None,
 ) -> dict[str, Any]:
     """The commit's `call_started` data. `claim` and `spend` are present only for a planned and an approved call.
 
@@ -423,7 +425,11 @@ def entry_data(
     `change` is the change log object of a call that can change data on its target (changelog.change), written only
     when given, so every other entry keeps its bytes. `net_relay` is an off-lab knight-net call's net relay, its `pid` and
     the time it `started`, by which a halt tells the relay from a later process given the same pid; written only when
-    given, so a lab call's entry keeps its bytes.
+    given, so a lab call's entry keeps its bytes. `credential` says whether a call carried a password or a tool key: true
+    when it did, false for a tool that can carry one and did not, and None, written not at all, for any other tool,
+    so its entry keeps its bytes. An off-lab route of any class waits while a call
+    that carries one runs. `generation` is knight-net's Mac-side generation for a start on knight-net, written only
+    when given, so an unanswered start blocks only the knight-net it ran on.
     """
     data: dict[str, Any] = {
         "call_id": call_id,
@@ -450,4 +456,8 @@ def entry_data(
         data["change"] = change
     if net_relay is not None:
         data["net_relay"] = {"pid": net_relay.get("pid"), "started": net_relay.get("started")}
+    if credential is not None:
+        data["credential"] = credential
+    if generation is not None:
+        data["generation"] = generation
     return data

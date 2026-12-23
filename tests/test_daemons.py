@@ -1651,6 +1651,7 @@ def test_userns_from_info_reads_the_daemons_own_word_and_a_list_that_says_nothin
 # guest, built and started here and nowhere else (plan r2). The relay and the wrapper are stood in by small programs
 # that speak their protocols: the relay's ready, refused and closed lines on its standard output, its close line on
 # its standard input, and the wrapper's exit code; each writes what it did to one log, in order.
+REAL_RELAY_COMMAND = daemons.relay_command
 RELAY_STUB = r"""
 import json, os, sys, time
 log = open(os.environ["ROUTE_LOG"], "a", buffering=1)
@@ -1663,12 +1664,29 @@ if mode == "taken":
 if mode == "mute":
     time.sleep(60); sys.exit(0)
 print(json.dumps({"event": "ready", "listen": "127.0.0.1:60023", "port": 60023, "to": "203.0.113.7:443"}), flush=True)
+def turned_in():
+    # Wait until the wrapper's turn is in (its line in the log), and a moment more, so open_route has returned.
+    while not any(line.startswith("wrapper turn") for line in open(os.environ["ROUTE_LOG"])):
+        time.sleep(0.05)
+    time.sleep(0.5)
 if mode == "ended":
+    turned_in()
     log.write("relay ended\n")
     print(json.dumps({"event": "closed", "connections": 1, "refused": 0, "to_target": 3, "from_target": 0, "ended": "its listener failed (EINVAL)"}), flush=True)
     sys.exit(0)
 if mode == "dies":
     os._exit(1)
+if mode == "dies-late":
+    turned_in()
+    os._exit(1)
+if mode in ("graceful", "deadline"):
+    # As the real relay does (netrelay.closed_line): a signal, or its own deadline, ends it with its reason said.
+    import signal
+    said = {"graceful": "signalled", "deadline": "deadline"}[mode]
+    def end(signum, frame):
+        print(json.dumps({"event": "closed", "connections": 0, "refused": 0, "to_target": 0, "from_target": 0, "ended": said}), flush=True)
+        os._exit(0)
+    signal.signal(signal.SIGTERM, end)
 if mode == "deaf":
     import signal
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -1821,8 +1839,10 @@ def test_a_relay_that_ignores_its_close_is_killed_and_its_end_is_confirmed(route
 
 
 # A relay that ended before it was told to close, whether it said why or was killed with no word,
-# is said on the route, so the run loop fails the call (run.through_route) rather than record a dead target.
-@pytest.mark.parametrize(("mode", "said"), [("ended", "its listener failed (EINVAL)"), ("dies", "exited with 1 before it was told to close")])
+# is said on the route, so the run loop fails the call (run.through_route) rather than record a dead target. Both
+# cases kept. A relay that dies before its turn is in is refused by open_route in its own words (the
+# 1943 (1) low); one that dies or ends after the turn is in is still said by close_route, which is what this test is for.
+@pytest.mark.parametrize(("mode", "said"), [("ended", "its listener failed (EINVAL)"), ("dies-late", "exited with 1 before it was told to close")])
 def test_a_relay_that_ended_before_its_close_is_said_on_the_route(route, monkeypatch, mode, said):
     monkeypatch.setenv("RELAY_MODE", mode)
     net = daemons.open_route("203.0.113.7", 443)
@@ -1833,17 +1853,27 @@ def test_a_relay_that_ended_before_its_close_is_said_on_the_route(route, monkeyp
     assert counts == ({"connections": 1, "refused": 0, "to_target": 3, "from_target": 0} if mode == "ended" else {})
 
 
-def test_a_relay_told_to_close_or_closed_by_a_halt_has_not_ended_early(route):
+def test_a_relay_that_dies_before_its_turn_is_in_is_refused_in_open_routes_own_words(route, monkeypatch):
+    monkeypatch.setenv("RELAY_MODE", "dies")
+    with pytest.raises(daemons.RouteError, match="the net relay exited") as caught:
+        daemons.open_route("203.0.113.7", 443)
+    assert caught.value.failure_class == failure.INFRA_FATAL and route()[-1] == "wrapper unturn"
+
+
+def test_a_relay_told_to_close_or_closed_by_a_halt_has_not_ended_early(route, monkeypatch):
     net = daemons.open_route("203.0.113.7", 443)
     daemons.close_route(net)
     assert net.ended is None
     # A relay a halt signalled before its call closed it has ended early, said on the
     # route, so the run loop fails the call unless its own engagement was halted (run.through_route).
+    # A stub that dies on the signal sets `ended` by its exit alone, which held nothing of the
+    # closed line's reason; this one says `ended: signalled` as the real relay does, and only that reason passes.
+    monkeypatch.setenv("RELAY_MODE", "graceful")
     halted = daemons.open_route("203.0.113.7", 443)
     halted.proc.send_signal(signal.SIGTERM)
     halted.proc.wait(10)
     daemons.close_route(halted)
-    assert halted.ended is not None
+    assert halted.ended == "signalled" and halted.expired is False
 
 
 # A turn past TURN_SECONDS killed only its wrapper, so the wrapper's child went on and could
@@ -1893,10 +1923,94 @@ def test_an_interrupted_wrapper_is_killed_with_every_process_it_started(tmp_path
     assert not marker.exists(), "the wrapper's child went on after the interrupt"
 
 
-def test_close_routes_doc_says_a_signalled_relay_has_ended_early():
+def test_close_routes_doc_says_a_signalled_relay_has_ended_early(route, monkeypatch):
     # The 5.6 follow-up's G: the docstring said a relay a halt signalled has not ended early.
     doc = " ".join(daemons.close_route.__doc__.split())
     assert "so it has not ended early" not in doc and "`ended: signalled`" in doc
+    # A doc check alone cannot fail on the code, so the deadline's reason is read too: a relay
+    # that ended at its own deadline is expired, never ended early.
+    monkeypatch.setenv("RELAY_MODE", "deadline")
+    net = daemons.open_route("203.0.113.7", 443)
+    net.proc.send_signal(signal.SIGTERM)
+    net.proc.wait(10)
+    daemons.close_route(net)
+    assert net.expired is True and net.ended is None
+
+
+def test_a_relay_that_exits_while_the_turn_goes_in_is_refused(route, monkeypatch):
+    # A turn to a relay that is gone reaches a closed port; the route is refused and unturned.
+    real = daemons._wrapped
+    seen = {}
+    popen = subprocess.Popen
+
+    def recording(*a, **k):
+        proc = popen(*a, **k)
+        seen.setdefault("proc", proc)
+        return proc
+
+    def wrapped(argv):
+        if argv[1] == "turn":
+            seen["proc"].kill()
+            seen["proc"].wait(10)
+            return None
+        return real(argv)
+
+    monkeypatch.setattr(daemons.subprocess, "Popen", recording)
+    monkeypatch.setattr(daemons, "_wrapped", wrapped)
+    with pytest.raises(daemons.RouteError, match="exited") as caught:
+        daemons.open_route("203.0.113.7", 443)
+    assert caught.value.failure_class == failure.INFRA_FATAL and route()[-1] == "wrapper unturn"
+
+
+def test_any_fault_of_the_ports_read_ends_the_relay_before_any_turn(route, monkeypatch):
+    # An exception other than ConfineError from the port's read left the relay up.
+    monkeypatch.setattr(daemons, "relay_port_refusal", lambda pid: (_ for _ in ()).throw(RuntimeError("lsof's output was odd")))
+    with pytest.raises(daemons.RouteError, match="could not be read"):
+        daemons.open_route("203.0.113.7", 443)
+    assert route() == ["relay 203.0.113.7 443", "relay closed"]
+
+
+def test_the_deadline_reaches_the_relays_command_line(route, monkeypatch):
+    # The wall-clock deadline, tested at each hop: open_route hands it to relay_command, which
+    # puts it on the relay's command line (netrelay's main reads it: test_netrelay).
+    from datetime import UTC, datetime, timedelta
+
+    from knight import netrelay
+
+    asked = []
+    stand_in = daemons.relay_command  # the route fixture's, which starts RELAY_STUB
+    monkeypatch.setattr(daemons, "relay_command", lambda address, port, deadline=None: asked.append(deadline) or stand_in(address, port, deadline))
+    hard = datetime.now(UTC) + timedelta(minutes=5)
+    daemons.close_route(daemons.open_route("203.0.113.7", 443, deadline=hard), deadline=hard)
+    assert asked == [hard]
+    argv = REAL_RELAY_COMMAND("203.0.113.7", 443, hard)
+    assert argv[-2:] == ["--deadline", repr(hard.timestamp())] and argv[:-2] == netrelay.sandboxed_argv("203.0.113.7", 443)
+
+
+def test_an_interrupt_while_the_turn_goes_in_ends_the_relay_and_unturns(route, monkeypatch):
+    # Ctrl-C during the turn once left the turn; the relay now ends, unturn runs, and it is raised.
+    real = daemons._wrapped
+
+    def wrapped(argv):
+        if argv[1] == "turn":
+            raise KeyboardInterrupt
+        return real(argv)
+
+    monkeypatch.setattr(daemons, "_wrapped", wrapped)
+    with pytest.raises(KeyboardInterrupt):
+        daemons.open_route("203.0.113.7", 443)
+    assert route() == ["relay 203.0.113.7 443", "relay closed", "wrapper unturn"]
+
+
+@pytest.mark.parametrize("words", ["not run: the caller held the batch before this call's commit", "lane web stopped: a decoy answered"])
+def test_a_stop_landing_while_the_real_route_opens_keeps_its_own_words(route, words):
+    # Inside the real open_route: the relay is ended before any turn, and the stop's own words
+    # come back as the call's outcome, never "the engagement was halted".
+    from knight import run
+
+    answers = iter([None, words])
+    out = run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: pytest.fail("no tool"), stopped=lambda guard_up: next(answers), daemon_id="net-1")
+    assert out.stopped == words and route() == ["relay 203.0.113.7 443", "relay closed"]
 
 
 def test_the_routes_commands_are_the_relays_sandboxed_one_and_the_wrappers_turn(monkeypatch):

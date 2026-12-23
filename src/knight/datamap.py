@@ -838,9 +838,10 @@ ROWS: tuple[Row, ...] = (
         cls='D',
         where=('H/knight-net/daemon-<daemon id>.json, one per knight-net daemon a call has used, and '
                'H/knight-net/generation-<generation>.spent, one per knight-net generation an exploit class call spent off the lab, and '
-               'H/knight-net/lab-subnets-<generation>.json, the lab subnets knight lab up --net pinned'),
+               'H/knight-net/lab-subnets-<generation>.json, the lab subnets knight lab up --net pinned, and '
+               'H/knight-net/generation-<generation>.touched, one line per off-lab route opened on that generation'),
         holds=("the engagement knight-net's daemon serves, and whether it is spent and the first reason it was spent for; "
-               "for a generation, the reason alone; for a lab pin, the subnets as a sorted JSON list"),
+               "for a generation, the reason alone; for a lab pin, the subnets as a sorted JSON list; for a touched mark, one line per route naming its call"),
         cap='run.NET_STAMP_MAX',
         lifetime=('kept: a recreate of knight-net gives a new daemon id, a new generation and a new stamp, and nothing '
                   'removes the old one'),
@@ -850,6 +851,7 @@ ROWS: tuple[Row, ...] = (
             ('src/knight/run.py', 'mark_net_spent'),
             ('src/knight/run.py', 'mark_generation_spent'),
             ('src/knight/run.py', 'pin_net_lab_subnets'),
+            ('src/knight/run.py', 'mark_generation_touched'),
         ),
     ),
     Row(
@@ -880,6 +882,7 @@ ROWS: tuple[Row, ...] = (
             ('src/knight/eventlog.py', 'export_chain'),
             ('src/knight/observe.py', '_read_one'),
             ('src/knight/observe.py', '_read_record'),
+            ('src/knight/run.py', '_read_mark'),
             ('src/knight/run.py', 'read_net_stamp'),
             ('src/knight/schedjournal.py', '_unpacked'),
             ('src/knight/trust.py', '_read'),

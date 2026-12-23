@@ -376,6 +376,22 @@ def _broken_tail(text: str, why: AuditError) -> tuple[str, int]:
     return last["hash"], last["seq"] + 1
 
 
+def ask_locked(engagement: str, ask: Callable[[list[dict[str, Any]]], Any]) -> Any:
+    """Ask `ask` of the verified chain under its exclusive write lock, writing nothing, and return its answer:
+    a call's commit checks and writes its start under the same lock, so nothing can pass between. A chain
+    not there is asked as empty."""
+    path = chain_path(engagement)
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return ask([])
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        _wait_chain(fh.fileno(), fcntl.LOCK_EX, engagement)
+        text = fh.read()
+        _whole(text)
+        return ask(verified_entries(text, engagement))
+
+
 def append(
     engagement: str,
     kind: str,
@@ -1495,10 +1511,20 @@ def stop_containers(engagement: str, lane: str | None = None) -> Killed:
     are listed and reported, never removed (`_sweep_stopped`); a listing that fails on a daemon whose kill answered is
     reported in `stopped_errors` and is no kill error.
     """
+    # A lane stop and a proof that stopped holding end the net relays of their calls too, as
+    # a halt does, and as a halt does before the container sweep, so a guest that
+    # stalls the docker commands keeps no route open meanwhile; their exits are confirmed after it.
+    try:
+        chain, _ = _sweep_entries(engagement)
+        relays: list[dict[str, Any]] | None = close_relays(chain, lane=lane)
+        unread = None
+    except Exception as exc:  # noqa: BLE001 - never raises
+        relays, unread = None, f"the audit chain could not be read, so no net relay was looked for ({type(exc).__name__}: {exc})"
     rows = _sweep_stopped(engagement, lane, sweep(engagement, lane, guards=False), halt=False)
+    relay_lines = [unread] if relays is None else relay_gaps(confirm_relays(relays))
     return Killed(
         [cid for row in rows for cid in row["killed"]],
-        [row["error"] or f"the Docker daemon {row['name']} at {row['host']} was not reached" for row in rows if not answered(row)],
+        [*(row["error"] or f"the Docker daemon {row['name']} at {row['host']} was not reached" for row in rows if not answered(row)), *relay_lines],
         [cid for row in rows for cid in row.get("swept", [])],
         [cid for row in rows for cid in row.get("left", [])],
         [row["stopped_error"] for row in rows if row.get("stopped_error") and answered(row)],
@@ -1521,9 +1547,9 @@ def _pid_there(pid: int) -> bool:
     return True
 
 
-def close_relays(entries: list[dict[str, Any]], skip: Collection[object] = ()) -> list[dict[str, Any]]:
+def close_relays(entries: list[dict[str, Any]], skip: Collection[object] = (), lane: str | None = None) -> list[dict[str, Any]]:
     """Signal the net relay of every open start that names one, and say what became of each;
-    starts whose seq is in `skip` were read already.
+    starts whose seq is in `skip` were read already, and with `lane` only that lane's starts are read (a lane stop).
 
     A start of an off-lab knight-net call names its relay's `pid` and the time the system says that process `started`
     (commit.entry_data). The relay is sent SIGTERM only while a process with that pid still started at that time, read
@@ -1541,7 +1567,7 @@ def close_relays(entries: list[dict[str, Any]], skip: Collection[object] = ()) -
         # The pid only when it is a whole number: any other value never reaches a set or a signal.
         pid = relay.get("pid") if type(relay.get("pid")) is int else None
         started = relay.get("started")
-        if start.get("seq") in skip:
+        if start.get("seq") in skip or (lane is not None and data.get("lane") != lane):
             continue
         row: dict[str, Any] = {"start_entry": start.get("seq"), "pid": pid, "closed": False, "reason": None}
         rows.append(row)
@@ -1591,6 +1617,17 @@ def port_relays() -> tuple[list[int], str | None]:
     return relays, (f"the relay port holds what is not Knight's relay: {'; '.join(problems)}" if problems else None)
 
 
+def _still_a_relay(pid: int) -> bool | None:
+    """confine._is_relay asked again for a pid the port's read proved; None when it cannot say,
+    so the halt's row says the read failed."""
+    try:
+        from knight import confine
+
+        return bool(confine._is_relay(pid))
+    except Exception:  # noqa: BLE001 - asked inside a kill switch
+        return None
+
+
 def close_port_relays(done: Collection[object]) -> list[dict[str, Any]]:
     """Signal each relay the port's holders prove that `done` (the pids close_relays already read) does not name:
     a relay opens before its call's guard starts and only the call's commit names it, so a halt in
@@ -1608,6 +1645,13 @@ def close_port_relays(done: Collection[object]) -> list[dict[str, Any]]:
         row: dict[str, Any] = {"start_entry": None, "pid": pid, "closed": False, "reason": None, "proven_by": "the relay port's holders"}
         rows.append(row)
         try:
+            still = _still_a_relay(pid)
+            if not still:
+                # Asked again just before the signal, so a pid the port's read proved but that
+                # another process holds by now is never signalled.
+                row["reason"] = ("whether the pid is still Knight's net relay could not be read, so it was not signalled" if still is None
+                                 else "the pid is no longer Knight's net relay, so it was not signalled")
+                continue
             started = knightd.process_started(pid)
             if started is None:
                 if _pid_there(pid):
