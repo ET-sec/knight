@@ -1598,6 +1598,8 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
     # the entry, and no bundle carries it. The Result keeps the operator's own words, which the terminal shows.
     places = paths.machine_places()
     recorded = [paths.unplaced(r, places) if isinstance(r, str) else r for r in result.reasons]
+    # What a refusal may not say, kept in the sealed record alone (Refusal).
+    sealed = {k: v for r in result.reasons if isinstance(r, Refusal) for k, v in r.sealed.items()}
     shown_cleanup = extra.get("cleanup") or None
     if isinstance(extra.get("cleanup"), str):
         extra = {**extra, "cleanup": paths.unplaced(extra["cleanup"], places)}
@@ -1608,6 +1610,7 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         "status": result.status,
         "call": call,
         "reasons": recorded,
+        **sealed,
         "argv": result.argv,
         "evidence_sha256": result.evidence_sha256,
         "exit_code": result.exit_code,
@@ -2629,16 +2632,18 @@ def through_route(routed: bool, engagement: str, address: str, port: object, ext
 
     if getattr(outcome, "unstopped", False):
         extra["unstopped"] = True
+        if getattr(outcome, "cleanup", None):
+            extra["cleanup"] = outcome.cleanup  # what may still stand, kept when the route then fails
     excused = filed if filed is not None else (lambda: bool(audit.halted(engagement)))
     if route.ended and not getattr(outcome, "stopped", None) and not (route.ended == netrelay.SIGNALLED and _asked_or_not(excused)):
         keep_unparsed(engagement, outcome, extra, keep_output)
-        raise container.RunError(f"the net relay ended before the call did ({route.ended}), so the tool met a closed port where the target stood")
+        raise _route_error(f"the net relay ended before the call did ({route.ended}), so the tool met a closed port where the target stood", outcome)
     if route.expired and not getattr(outcome, "stopped", None):
         # The relay ended at the deadline (its timer, or its own wall clock after a sleep of the
         # Mac), so whatever the tool met after it was a closed port, never the target's answer.
         keep_unparsed(engagement, outcome, extra, keep_output)
-        late = container.RunError("the call's hard deadline passed while it ran, and the net relay ended there, so the tool met a closed port "
-                                  "where the target stood")
+        late = _route_error("the call's hard deadline passed while it ran, and the net relay ended there, so the tool met a closed port "
+                            "where the target stood", outcome)
         # At the window's end this is the window's stop; the run loop reads window_cut only when
         # the hard deadline is the window's end (window_bound).
         late.window_cut = True
@@ -2699,7 +2704,7 @@ def _open_marked(engagement: str, address: str, port: object, extra: dict[str, A
     except daemons.RouteError as exc:
         daemons.release_route_lock(lock)
         if spent.get("spent") and exc.failure_class == failure.INFRA_TRANSIENT and not isinstance(exc, daemons.RouteStopped):
-            raise daemons.RouteError(f"{exc}; {SPENT_NOW}", exc.failure_class, left=exc.left) from None
+            raise daemons.RouteError(Refusal(f"{exc}; {SPENT_NOW}", **exc.sealed), exc.failure_class, left=exc.left) from None
         raise
     except BaseException:
         daemons.release_route_lock(lock)
@@ -2742,7 +2747,16 @@ def _fail_not_carried(engagement: str, route: daemons.NetRoute, counts: dict[str
         extra.setdefault("net_relay", {})["uncarried"] = why
         return
     keep_unparsed(engagement, outcome, extra, keep_output)
-    raise container.RunError(why)
+    raise _route_error(why, outcome)
+
+
+def _route_error(words: str, outcome: Any) -> container.RunError:
+    """The RunError a route that failed its call raises after the tool returned, carrying the outcome's egress proxy
+    report as container.Docker._run's own raise does, so the call's proxy log and facts are sealed all the same.
+    Joined with 17B, its relay and relay_guard are set here too."""
+    error = container.RunError(words)
+    error.egress = getattr(outcome, "egress", None)
+    return error
 
 
 def _route_not_carried(counts: dict[str, int], address: str, port: object) -> str | None:
@@ -2958,6 +2972,56 @@ NET_STAMP_MAX = 64 * 1024
 # How a stamp is opened: never through a link, never waiting on a first-in, first-out pipe, never taking a terminal.
 NET_STAMP_OPEN = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
 NET_RECREATE = "recreate it with vm/knight-net.sh delete, create, build and start"
+# A refusal never names another engagement: its id may be a client's name, and the report prints a refusal's words in
+# both tiers. The id is kept in the call's sealed record alone (Refusal.sealed).
+ANOTHER_ENGAGEMENT = "another engagement"
+
+
+# "engagement <id>" in a mark's or a refusal's words, the id in paths.SAFE_ID's characters.
+ENGAGEMENT_NAMED = re.compile(r"\bengagement ([A-Za-z0-9_.-]{1,128})")
+
+
+def unsaid(words: str, engagement: str | None) -> str:
+    """`words` with every "engagement <id>" that is not `engagement`'s own said as ANOTHER_ENGAGEMENT, and the ids cut
+    kept in Refusal.sealed (`other_engagements`) for the sealed record alone. Read-time, so a mark
+    an older Knight wrote with another engagement's id is cut the same way. With no `engagement`, every id is cut.
+    `words` back unchanged, as a plain string, when it names no other engagement."""
+    others: list[str] = []
+
+    def cut(found: re.Match[str]) -> str:
+        # The id as found: an id may end in a full stop, and no mark puts one after it.
+        named = found.group(1)
+        if named == engagement:
+            return found.group(0)
+        others.append(named)
+        return ANOTHER_ENGAGEMENT
+
+    said = ENGAGEMENT_NAMED.sub(cut, words)
+    if not others:
+        return words
+    sealed = dict(getattr(words, "sealed", None) or {})
+    sealed["other_engagements"] = sorted({*sealed.get("other_engagements", []), *others})
+    return Refusal(said, **sealed)
+
+
+def refusal_of(error: BaseException) -> str:
+    """An error's words as a refusal's reason, carrying on its `sealed` (daemons.RouteError's, or the Refusal it was
+    raised with, as audit.append raises a commit check's), so a refusal that passed through a raise keeps what goes to
+    the sealed record alone."""
+    sealed = getattr(error, "sealed", None) or getattr(error.args[0] if error.args else None, "sealed", None)
+    return Refusal(str(error), **sealed) if sealed else str(error)
+
+
+class Refusal(str):
+    """A refusal's words, as every reader shows them, with what they may not say kept apart (`sealed`) for the call's
+    sealed run record alone (write_record)."""
+
+    sealed: dict[str, Any]
+
+    def __new__(cls, words: str, **sealed: Any) -> Refusal:
+        made = super().__new__(cls, words)
+        made.sealed = sealed
+        return made
 SPENT_UNSTOPPED = "a call of engagement {engagement} may still run on it"
 SPENT_ROWS = "its confinement rows failed inside a call of engagement {engagement}"
 SPENT_OFF_LAB = "an off-lab route was about to open through the net relay for an exploit class call of engagement {engagement}"
@@ -3042,9 +3106,10 @@ def net_generation_refusal(*, own: str = "", credential: bool = False, engagemen
     if engagement is not None:
         bound = _read_mark(net_generation_engagement_path(generation))
         if bound is not None and bound != engagement:
-            if bound.startswith(MARK_UNREAD):
+            if isinstance(bound, MarkUnread):
                 return bound
-            return f"knight-net's generation {generation} served engagement {bound}; {NET_RECREATE} before engagement {engagement}"
+            return Refusal(f"knight-net's generation {generation} served {ANOTHER_ENGAGEMENT}; {NET_RECREATE} before engagement {engagement}",
+                           served_engagement=bound)
     marks = [(net_generation_spent_path(generation), "is marked for recreate"),
              (_legacy_mark_path(generation, "spent"), "is marked for recreate")]
     if credential:
@@ -3053,15 +3118,21 @@ def net_generation_refusal(*, own: str = "", credential: bool = False, engagemen
         why = _read_mark(path)
         if why is None or _own_mark(why, own, every_line=path.name.endswith(".touched")):
             continue
-        if why.startswith(MARK_UNREAD):
+        if isinstance(why, MarkUnread):
             return why
-        return f"knight-net's generation {generation} {said}: {why}; {NET_RECREATE} before its next call"
+        # A mark's own words name the engagement that wrote it; another one's id is never said.
+        return unsaid(f"knight-net's generation {generation} {said}: {why}; {NET_RECREATE} before its next call", engagement)
     return None
 
 
 # Where a mark names the call that wrote it, so that call's own later checks pass it.
 OWN_MARK = "call {call_id}"
 MARK_UNREAD = "cannot read knight-net's generation mark"
+
+
+class MarkUnread(str):
+    """Knight's own words for a mark that is there and cannot be read (_read_mark), told apart by their type, never by
+    how a mark's text begins, so a mark file whose text begins with MARK_UNREAD is still a mark."""
 TOUCHED_REFUSAL = ("was reached off the lab by an earlier call, so a hostile party may have answered inside it, and no call that carries a "
                    "password or a tool key runs on it")
 
@@ -3087,7 +3158,7 @@ def _read_mark(path: Path) -> str | None:
     except FileNotFoundError:
         return None
     except OSError as exc:
-        return f"{MARK_UNREAD} {path} ({exc.strerror or exc}), so no call runs on it"
+        return MarkUnread(f"{MARK_UNREAD} {path} ({exc.strerror or exc}), so no call runs on it")
     try:
         # Something is there: from here even a missing target (a link to nowhere) refuses. Opened as a stamp is
         # (NET_STAMP_OPEN: no link followed, no blocking on a named pipe).
@@ -3097,7 +3168,7 @@ def _read_mark(path: Path) -> str | None:
         finally:
             os.close(fd)
     except OSError as exc:
-        return f"{MARK_UNREAD} {path} ({exc.strerror or exc}), so no call runs on it"
+        return MarkUnread(f"{MARK_UNREAD} {path} ({exc.strerror or exc}), so no call runs on it")
 
 
 def net_generation_touched_path(generation: str) -> Path:
@@ -3199,9 +3270,10 @@ def net_stamp_refusal(daemon_id: str, engagement: str, *, own: str = "", credent
     if found is None:
         return None
     if found["spent"] and not (own and OWN_MARK.format(call_id=own) in found["spent"]):
-        return f"knight-net's daemon {daemon_id} is marked for recreate: {found['spent']}; {NET_RECREATE} before its next call"
+        return unsaid(f"knight-net's daemon {daemon_id} is marked for recreate: {found['spent']}; {NET_RECREATE} before its next call", engagement)
     if found["engagement"] != engagement:
-        return f"knight-net's daemon {daemon_id} served engagement {found['engagement']}; {NET_RECREATE} before engagement {engagement}"
+        return Refusal(f"knight-net's daemon {daemon_id} served {ANOTHER_ENGAGEMENT}; {NET_RECREATE} before engagement {engagement}",
+                       served_engagement=found["engagement"])
     return None
 
 
@@ -3265,7 +3337,7 @@ def bind_net_generation(engagement: str) -> tuple[str, str] | None:
         paths.fsync_dir(path.parent)
     except FileExistsError:
         refused = net_generation_refusal(engagement=engagement)
-        return (refused, failure.INFRA_FATAL if refused.startswith(MARK_UNREAD) else failure.POLICY) if refused else None
+        return (refused, failure.INFRA_FATAL if isinstance(refused, MarkUnread) else failure.POLICY) if refused else None
     except (OSError, anchor.AnchorError) as exc:
         if getattr(exc, "errno", None) in NO_HARD_LINKS:
             return NET_NO_HARD_LINKS.format(folder=path.parent, exc=exc), failure.INFRA_FATAL
@@ -6593,7 +6665,7 @@ def _execute(
                 # Nothing is written: refused with the chain's or the check's words, and a lock that stayed held, or an
                 # address another commit holds, carries its own class, infra_transient, which no run credential counts.
                 commit_refused.append(classed[0] if classed else failure.of_error(exc, failure.POLICY))
-                return str(exc)
+                return refusal_of(exc)
             extra["start_entry"] = started["seq"]
             if change is not None:
                 extra["change_outcome"] = changelog.pending(change)
@@ -6749,7 +6821,7 @@ def _execute(
                 **({} if model_pipe is None else {"consume": model_pipe.consume, "pipe": model_pipe.feed}), **({} if relay_tag is None else {"relay": relay_for(relay_tag, address, egress_port, target)}),
             ), daemon_id=ident["id"], spend=call_class(call, prof, catalog_raw) == "exploit", deadline=hard, stopped=stopped, call_id=call_id, credential=bool(account or token_row), filed=lambda: bool(audit.halted(call["engagement"]) or (lane_stopped and lane_stopped()) or (run_killed and run_killed())), keep_output=unparsed_cap(output_cap, token=token, password=password, piped=model_pipe is not None, framed=prof.output_manifest is not None or capture is not None), wait=budget.left))
         except (guard.GuardError, daemons.DaemonError, commit.BudgetSpent) as exc:
-            return refuse([str(exc)], getattr(exc, "failure_class", failure.INFRA_TRANSIENT))
+            return refuse([refusal_of(exc)], getattr(exc, "failure_class", failure.INFRA_TRANSIENT))
         except (egress.ProxyError, relaycall.RelayError) as exc:
             # The proxy or the relay did not say it was ready, so no tool started and nothing went out through it; its
             # text holds no key and no byte it carried. One whose kill, or a guard whose removal, the daemon did not

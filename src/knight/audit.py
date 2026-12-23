@@ -1645,8 +1645,8 @@ def _beside(read: Callable[[Collection[object]], list[dict[str, Any]]], done: Co
     try:
         thread.start()
     except RuntimeError:
-        work()
-        return lambda: got[0]
+        # No thread: read when asked, after both sweeps, never before them.
+        return lambda: (work(), got[0])[1]
 
     def rows() -> list[dict[str, Any]]:
         thread.join()
@@ -1793,24 +1793,27 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     entries, broken = _sweep_entries(engagement)
     # An off-lab knight-net call's route is cut first, before any daemon is reached: its relay, proved by pid and start
     # time (close_relays). A turn it leaves in the guest points at a closed port, so it fails closed. The port's holders
-    # are read beside the sweep, never before it: lsof may take its whole
-    # limit, and no kill waits on it.
+    # are read beside the sweeps, never before them, and the read is waited
+    # for only once the catch-up sweep is done too: lsof may take its whole limit twice, and no kill
+    # waits on it.
     relays = close_relays(entries)
     port_read = _beside(close_port_relays, _handled(relays))
-    # Guards drop every packet first, then the containers die, on each daemon. A call the gate allowed just before
-    # the halt file landed may start its container a moment later, so each daemon's thread sweeps it a second time,
-    # SECOND_SWEEP_SECONDS after its first pass, whatever the other daemons are doing.
+    late: list[dict[str, Any]] = []
     try:
+        # Guards drop every packet first, then the containers die, on each daemon. A call the gate allowed just before
+        # the halt file landed may start its container a moment later, so each daemon's thread sweeps it a second
+        # time, SECOND_SWEEP_SECONDS after its first pass, whatever the other daemons are doing.
         rows = sweep(engagement, entries=entries, twice=True)
+        # Such a call may also have written its start on a daemon no earlier read named: the chain as it stands now
+        # names it, and that daemon is swept too.
+        entries, broken_again = _sweep_entries(engagement)
+        rows = _merge(rows, sweep(engagement, entries=entries, guards=False, swept={r["host"] for r in rows if r["host"]}))
+        # A call preparing as the halt landed may have started its relay after the first read;
+        # the chain as it stands now names it, and only a relay not yet read is signalled, here, before the port's
+        # first read is waited for. The port is read again below.
+        late = close_relays(entries, skip={row["start_entry"] for row in relays if row["start_entry"] is not None})
     finally:
         relays += port_read()
-    # Such a call may also have written its start on a daemon no earlier read named: the chain as it stands now
-    # names it, and that daemon is swept too.
-    entries, broken_again = _sweep_entries(engagement)
-    rows = _merge(rows, sweep(engagement, entries=entries, guards=False, swept={r["host"] for r in rows if r["host"]}))
-    # A call preparing as the halt landed may have started its relay after the first read; the
-    # chain as it stands now and the port are read again, and only a relay not yet read is signalled.
-    late = close_relays(entries, skip={row["start_entry"] for row in relays if row["start_entry"] is not None})
     relays += late
     # A pid-less row the second read gives is kept unless one with its reason is there already.
     said = {r["reason"] for r in relays if r["pid"] is None}

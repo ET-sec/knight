@@ -409,8 +409,9 @@ def test_a_call_without_data_change_keeps_its_entries_shape(net_scope, home, tmp
     assert loop.execute(dict(run_lab.ZAP_SCAN), *net_scope).status == "done"
     (start,) = starts()
     assert "change" not in start["data"] and "change_outcome" not in calls()[-1]["data"]
+    # A start on knight-net names its generation; a call without data change adds no other key.
     assert set(start["data"]) <= {"call_id", "run_id", "lane", "tool", "plan", "daemon", "target", "address", "deadline", "claim", "spend",
-                                  "anchor_admin", "anchor_sha256", "source"}
+                                  "anchor_admin", "anchor_sha256", "source", "generation"}
     assert changelog.entries(audit.read("lab-001")) == []
 
 

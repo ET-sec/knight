@@ -330,7 +330,7 @@ def test_decision_0020_records_knight_nets_route_off_the_lab_through_the_net_rel
                    "`knight lab up --net` refuses to pin a generation an off-lab route already touched or spent",
                    "A route takes knight-net's one route lock", "so a relay that could never start spends nothing",
                    "The relay asks again, before its dials", "A finished call whose relay carried no connection at all fails",
-                   "the port is read beside the halt's first sweep, never before it", "a relay it ends may be another engagement's", "a knight-net created before its generation was written (M3b pull request 13's fix for an earlier decision) must be deleted and created again before its next call off the lab"):
+                   "the port's first read runs beside the halt's sweeps, the catch-up sweep included", "a relay it ends may be another engagement's", "a knight-net created before its generation was written (M3b pull request 13's fix for an earlier decision) must be deleted and created again before its next call off the lab"):
         assert phrase in checks, f"runtime.md's knight-net checks do not say {phrase!r}"
     r3 = next(line for line in (ROOT / "docs" / "runtime.md").read_text().splitlines() if line.startswith("| R3 |"))
     assert "before it, no route off the lab" not in r3 and "plans" not in r3

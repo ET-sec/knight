@@ -14958,7 +14958,7 @@ def test_a_second_engagement_on_the_same_knight_net_daemon_is_refused_until_it_i
     ran = len(net.tools)
     for run_id in ("y1", "y2"):
         other = run.execute(dict(ZAP_SCAN, engagement="lab-002", run_id=run_id), *other_scope)
-        _refused_by_stamp(other, f"knight-net's daemon net-1 served engagement lab-001; {RECREATE} before engagement lab-002", net, "lab-002")
+        _refused_by_stamp(other, f"knight-net's daemon net-1 served another engagement; {RECREATE} before engagement lab-002", net, "lab-002")
         assert "call_started" not in [e["kind"] for e in audit.read("lab-002")]
     # Refused before the rows are read and before any container, and the stamp still names the first engagement.
     assert asked == [True, True] and len(net.tools) == ran
@@ -14992,7 +14992,7 @@ def test_of_two_engagements_racing_to_a_fresh_knight_net_daemon_the_one_that_bin
 
     monkeypatch.setattr(run, "net_stamp_refusal", raced)
     result = run.execute(dict(ZAP_SCAN, engagement="lab-002", run_id="y1"), *_net_scope_of(tmp_path, "lab-002"))
-    _refused_by_stamp(result, f"knight-net's daemon net-1 served engagement lab-001; {RECREATE} before engagement lab-002", net, "lab-002")
+    _refused_by_stamp(result, f"knight-net's daemon net-1 served another engagement; {RECREATE} before engagement lab-002", net, "lab-002")
     # The first ask let the call through to its rows and its bind; the bind's own read refused it.
     assert seen == [("net-1", "lab-002"), ("net-1", "lab-002")] and asked == [True]
     assert _stamp(home, "net-1") == winner
@@ -15062,7 +15062,7 @@ def test_a_new_daemon_id_after_a_recreate_serves_the_next_engagement(net_scope, 
     assert _stamp(home, "net-1") == {"daemon_id": "net-1", "engagement": "lab-001", "spent": None}
     # And the first engagement, which the old daemon served, is now refused on the new one.
     back = run.execute(dict(ZAP_SCAN, run_id="z2"), *net_scope)
-    _refused_by_stamp(back, f"knight-net's daemon net-2 served engagement lab-002; {RECREATE} before engagement lab-001", net)
+    _refused_by_stamp(back, f"knight-net's daemon net-2 served another engagement; {RECREATE} before engagement lab-001", net)
 
 
 NOT_A_STAMP ="it does not hold daemon_id, engagement, spent for this daemon, each of its kind"
@@ -15424,7 +15424,7 @@ def test_an_unmarked_knight_net_daemon_takes_no_further_call_until_it_is_recreat
     assert (len(_claims()), len(_spends())) == (claims, spends)
     # Another engagement stays refused by the stamp the first call bound, which names lab-001 (pin).
     other = run.execute(dict(ZAP_SCAN, engagement="lab-002", run_id="y1"), *_net_scope_of(tmp_path, "lab-002"))
-    _refused_by_stamp(other, f"knight-net's daemon net-1 served engagement lab-001; {RECREATE} before engagement lab-002", net, "lab-002")
+    _refused_by_stamp(other, f"knight-net's daemon net-1 served another engagement; {RECREATE} before engagement lab-002", net, "lab-002")
     # vm/knight-net.sh delete, create, build and start: the new daemon reports a new id, and the same target at two per
     # target runs on it, its slot free since no refused call took one.
     net.daemon_id = "net-2"
@@ -16245,7 +16245,7 @@ def test_an_unrecorded_knight_net_lookup_says_whether_anything_refuses_its_daemo
         assert [r.profile_id for r in net.tools] == ["zap.baseline"]
         # Another engagement is still refused: the stamp the call bound before its lookup names the first.
         other = run.execute(dict(ZAP_SCAN, engagement="lab-002", run_id="y1"), *_net_scope_of(tmp_path, "lab-002"))
-        _refused_by_stamp(other, f"knight-net's daemon net-1 served engagement lab-001; {RECREATE} before engagement lab-002", net, "lab-002")
+        _refused_by_stamp(other, f"knight-net's daemon net-1 served another engagement; {RECREATE} before engagement lab-002", net, "lab-002")
         assert len(net.tools) == 1
 
 
@@ -25473,9 +25473,11 @@ def test_a_touched_generation_whose_daemon_reports_another_id_refuses_another_en
     assert run.bind_net_stamp("net-1", "lab-001") is None
     assert REAL_MARK_GENERATION_TOUCHED(run.TOUCHED_OFF_LAB.format(engagement="lab-001")) is None
     refused = run.bind_net_stamp("net-2", "lab-002")
-    assert refused is not None and refused[1] == failure.POLICY and "served engagement lab-001" in refused[0], refused
+    assert refused is not None and refused[1] == failure.POLICY and "served another engagement" in refused[0], refused
+    assert "lab-001" not in refused[0] and refused[0].sealed == {"served_engagement": "lab-001"}
     stamped = run.net_stamp_refusal("net-2", "lab-002")
-    assert stamped is not None and "lab-001" in stamped, stamped
+    assert stamped is not None and "lab-001" not in stamped and run.ANOTHER_ENGAGEMENT in stamped, stamped
+    assert stamped.sealed == {"served_engagement": "lab-001"}
     assert not run.net_stamp_path("net-2").exists()
     # The engagement it serves goes on, whatever id the guest's daemon now gives.
     assert run.bind_net_stamp("net-2", "lab-001") is None and run.net_stamp_refusal("net-2", "lab-001") is None
@@ -25799,3 +25801,188 @@ def test_a_shared_folder_that_cannot_make_hard_links_says_so_not_recreate(home, 
     refused = run.bind_net_generation("lab-001")
     assert refused is not None and refused[1] == failure.INFRA_FATAL
     assert "cannot make hard links" in refused[0] and run.NET_RECREATE not in refused[0]
+
+
+# A refusal named the other engagement's id, which may be a client's name, and
+# section 7 of the report printed it in both tiers. The words say "another engagement"; the id stays in the sealed record.
+@needs_opa
+def test_a_refusal_for_another_engagement_names_it_in_the_sealed_record_alone_never_in_either_tier(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    assert run.execute(dict(ZAP_SCAN), *net_scope).status == "done"
+    other_scope = _net_scope_of(tmp_path, "lab-002")
+    other = run.execute(dict(ZAP_SCAN, engagement="lab-002", run_id="y1"), *other_scope)
+    assert other.status == "refused" and all("lab-001" not in reason for reason in other.reasons), other.reasons
+    record = json.loads(sealed.text(other.record))
+    assert record["served_engagement"] == "lab-001" and all("lab-001" not in reason for reason in record["reasons"])
+    assert all("lab-001" not in json.dumps(e) for e in audit.read("lab-002"))
+    report = importlib.import_module("knight.report")
+    notes = Path(__file__).resolve().parent / "fixtures" / "report" / "notes-lab.yaml"
+    model = report.build("lab-002", other_scope[0], None, report.load_notes(notes))
+    for tier, shown in (("full", model), ("sanitized", report.sanitize(model, "lab-002"))):
+        rendered = report.render(shown, tier).decode("utf-8")
+        assert run.ANOTHER_ENGAGEMENT in rendered and "lab-001" not in rendered, tier
+
+
+def test_a_generation_bound_to_another_engagement_says_so_without_its_id(home, monkeypatch):
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    assert run.bind_net_generation("lab-001") is None
+    refused = run.net_generation_refusal(engagement="lab-002")
+    assert refused is not None and run.ANOTHER_ENGAGEMENT in refused and "lab-001" not in refused
+    assert refused.sealed == {"served_engagement": "lab-001"}
+
+
+# A route that failed its call raised a RunError of its own after the tool had
+# returned, and the outcome's egress proxy report went with it, so the proxy's log and facts were lost for a call that
+# did talk to the target. Each of the three raises carries it, as container.Docker._run's does.
+class _Proxied(_Ran):
+    def __init__(self):
+        super().__init__(0)
+        self.egress = object()
+
+
+@pytest.mark.parametrize("site", ["ended", "expired", "not carried"])
+def test_a_route_that_fails_its_call_keeps_the_egress_proxys_report(monkeypatch, site):
+    counts = {**NOTHING, "connections": 1, "to_target": 5, "from_target": 7} if site != "not carried" else NOTHING
+    _route_counts(monkeypatch, counts, ended="its listener failed (EINVAL)" if site == "ended" else None)
+    if site == "expired":
+        real_close = daemons.close_route
+
+        def close_route(route, deadline=None):
+            out = real_close(route, deadline=deadline)
+            route.expired = True
+            return out
+
+        monkeypatch.setattr(daemons, "close_route", close_route)
+    ran = _Proxied()
+    with pytest.raises(container.RunError) as caught:
+        run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: ran, daemon_id="net-1")
+    assert caught.value.egress is ran.egress, site
+
+
+# The rest of: a spent or touched mark's own words name the engagement that wrote
+# it ("... a call of engagement lab-001"), and a refusal printed them in both tiers. Read by another engagement, every
+# other id is said "another engagement" and kept in the sealed record alone; read by its own, the id stays. A mark an
+# older Knight left on disk is cut the same way, when it is read.
+@pytest.mark.parametrize("road", ["spent", "touched", "old spent file", "old touched file"])
+def test_a_mark_of_another_engagement_is_never_named_in_a_refusal(home, monkeypatch, road):
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    kind = "touched" if "touched" in road else "spent"
+    words = (run.TOUCHED_OFF_LAB if kind == "touched" else run.SPENT_OFF_LAB).format(engagement="lab-001")
+    if road.startswith("old"):
+        old = paths.home() / "knight-net" / f"generation-{GENERATION}.{kind}"
+        old.parent.mkdir(parents=True, exist_ok=True)
+        old.write_text(words.replace("was about to open", "was opened") + "\n")  # an older Knight's words
+    elif kind == "spent":
+        assert run.mark_generation_spent(GENERATION, words) is None
+    else:
+        assert REAL_MARK_GENERATION_TOUCHED(words) is None
+    refused = run.net_stamp_refusal("net-9", "lab-002", credential=True)
+    assert refused is not None and "lab-001" not in refused and run.ANOTHER_ENGAGEMENT in refused, refused
+    assert refused.sealed["other_engagements"] == ["lab-001"]
+    own = run.net_generation_refusal(credential=True, engagement="lab-001")
+    assert own is not None and "engagement lab-001" in own and not getattr(own, "sealed", None)
+
+
+def test_a_daemon_stamp_spent_by_another_engagement_is_never_named_in_a_refusal(home):
+    assert run.mark_net_spent("net-1", "lab-001", run.SPENT_ROWS.format(engagement="lab-001")) is None
+    refused = run.net_stamp_refusal("net-1", "lab-002")
+    assert refused is not None and "lab-001" not in refused and refused.sealed["other_engagements"] == ["lab-001"]
+    own = run.net_stamp_refusal("net-1", "lab-001")
+    assert own is not None and "engagement lab-001" in own
+
+
+# A refusal that passes through a daemons.RouteError keeps what goes to the sealed record alone.
+def test_a_route_error_carries_a_refusals_sealed_words_on(monkeypatch):
+    refusal = run.Refusal("knight-net's daemon net-1 served another engagement", served_engagement="lab-001")
+    error = daemons.RouteError(refusal, failure.POLICY)
+    assert error.sealed == {"served_engagement": "lab-001"}
+    said = run.refusal_of(error)
+    assert said == str(refusal) and said.sealed == {"served_engagement": "lab-001"}
+    assert run.refusal_of(daemons.RouteError("plain", failure.POLICY)) == "plain"
+    # And through the spend's own re-raise (SPENT_NOW), which writes new words around it.
+    _routed(monkeypatch)
+    monkeypatch.setattr(daemons, "open_route", lambda *a, **k: (_ for _ in ()).throw(daemons.RouteError(refusal, failure.INFRA_TRANSIENT)))
+    with pytest.raises(daemons.RouteError) as caught:
+        run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: "ran", daemon_id="net-1", spend=True)
+    assert str(caught.value).endswith(run.SPENT_NOW) and caught.value.sealed == {"served_engagement": "lab-001"}
+
+
+@needs_opa
+@pytest.mark.parametrize("road", ["daemon stamp", "old generation mark"])
+def test_a_spent_mark_of_another_engagement_is_in_neither_tier_of_the_report(net_scope, home, tmp_path, monkeypatch, road):
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    if road == "daemon stamp":
+        assert run.execute(dict(ZAP_SCAN), *net_scope).status == "done"
+        assert run.mark_net_spent("net-1", "lab-001", run.SPENT_ROWS.format(engagement="lab-001")) is None
+    else:
+        monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+        old = paths.home() / "knight-net" / f"generation-{GENERATION}.spent"
+        old.parent.mkdir(parents=True, exist_ok=True)
+        old.write_text("an off-lab route was opened through the net relay for an exploit class call of engagement lab-001\n")
+    other_scope = _net_scope_of(tmp_path, "lab-002")
+    other = run.execute(dict(ZAP_SCAN, engagement="lab-002", run_id="y1"), *other_scope)
+    assert other.status == "refused" and all("lab-001" not in reason for reason in other.reasons), other.reasons
+    record = json.loads(sealed.text(other.record))
+    assert record["other_engagements"] == ["lab-001"] and all("lab-001" not in reason for reason in record["reasons"])
+    assert all("lab-001" not in json.dumps(e) for e in audit.read("lab-002"))
+    report = importlib.import_module("knight.report")
+    notes = Path(__file__).resolve().parent / "fixtures" / "report" / "notes-lab.yaml"
+    model = report.build("lab-002", other_scope[0], None, report.load_notes(notes))
+    for tier, shown in (("full", model), ("sanitized", report.sanitize(model, "lab-002"))):
+        rendered = report.render(shown, tier).decode("utf-8")
+        assert run.ANOTHER_ENGAGEMENT in rendered and "lab-001" not in rendered, (road, tier)
+
+
+# An id may end in a full stop. One rule about full stops cut the reader's own id "acme."
+# and took another's "acme." for the reader "acme". The id is compared as found.
+def test_an_id_that_ends_in_a_full_stop_is_compared_as_found():
+    own = run.unsaid("a call of engagement acme. may still run on it", "acme.")
+    assert own == "a call of engagement acme. may still run on it" and not getattr(own, "sealed", None)
+    other = run.unsaid("a call of engagement acme. may still run on it", "acme")
+    assert "acme." not in other and run.ANOTHER_ENGAGEMENT in other and other.sealed == {"other_engagements": ["acme."]}
+
+
+# A mark whose own text begins with Knight's "cannot read" words was handed on uncut.
+def test_a_mark_whose_text_begins_with_the_unread_words_is_still_cut(home, monkeypatch):
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    path = run.net_generation_spent_path(GENERATION)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"{run.MARK_UNREAD} of engagement lab-001\n")
+    refused = run.net_stamp_refusal("net-9", "lab-002")
+    assert refused is not None and "lab-001" not in refused and refused.sealed["other_engagements"] == ["lab-001"]
+
+
+# A tool that finished while its guard may still stand, on a route that then failed the
+# call, kept `unstopped` and lost the words that say what may stand.
+def test_a_route_that_fails_its_call_keeps_the_cleanup_words(monkeypatch):
+    _route_counts(monkeypatch, NOTHING)
+    ran = _Ran(0)
+    ran.unstopped, ran.cleanup = True, "the guard of call c1 may still stand"
+    extra: dict = {}
+    with pytest.raises(container.RunError):
+        run.through_route(True, "lab-001", "203.0.113.7", 443, extra, lambda: ran, daemon_id="net-1")
+    assert extra["unstopped"] is True and extra["cleanup"] == "the guard of call c1 may still stand"
+
+
+# A call refused at its commit, because another engagement spent knight-net between its
+# check and its commit, lost the id the refusal carried (commit_call's `return str(exc)`). The record keeps it.
+@needs_opa
+def test_a_commit_refused_by_another_engagements_mark_keeps_its_id_in_the_sealed_record(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    real_basis = run.isolation_basis
+
+    def basis():
+        # After the check before the rows and before the commit: another engagement's call spends knight-net.
+        assert run.mark_generation_spent(GENERATION, run.SPENT_ROWS.format(engagement="lab-001")) is None
+        return real_basis()
+
+    monkeypatch.setattr(run, "isolation_basis", basis)
+    other_scope = _net_scope_of(tmp_path, "lab-002")
+    result = run.execute(dict(ZAP_SCAN, engagement="lab-002", run_id="y1"), *other_scope)
+    assert result.status == "refused" and all("lab-001" not in reason for reason in result.reasons), result.reasons
+    record = json.loads(sealed.text(result.record))
+    assert record["other_engagements"] == ["lab-001"] and "call_started" not in [e["kind"] for e in audit.read("lab-002")]

@@ -1011,12 +1011,14 @@ ROUTE_ENV_KEPT = ("HOME", "PATH", "LANG", "LC_ALL", "TMPDIR")
 
 class RouteError(DaemonError):
     """The route could not start, so the call is refused before its claim. `failure_class` is the refusal's class;
-    `left` says a turn may still stand in the guest, which the caller records as unstopped."""
+    `left` says a turn may still stand in the guest, which the caller records as unstopped. `sealed` carries on what a
+    refusal's words may not say (run.Refusal's), for the call's sealed record alone."""
 
     def __init__(self, message: str, failure_class: str, left: bool = False) -> None:
         super().__init__(message)
         self.failure_class = failure_class
         self.left = left
+        self.sealed: dict[str, object] = dict(getattr(message, "sealed", None) or {})
 
 
 class RouteStopped(RouteError):

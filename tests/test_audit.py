@@ -4375,3 +4375,88 @@ def test_a_port_read_that_raises_beside_the_sweep_is_said_never_raised(home, idl
     monkeypatch.setattr(audit, "close_port_relays", first_raises)
     doc = audit.halt("lab-001", "drill", "tester")
     assert any("lsof vanished" in (r["reason"] or "") for r in doc["relays"]) and audit.halted("lab-001")
+
+
+def test_the_catch_up_sweep_never_waits_for_the_relay_ports_first_read(home, idle_daemons, monkeypatch):
+    # The halt waited for the port's first read (lsof, up to its limit
+    # twice over) before its catch-up sweep, so a container that only the catch-up sweep finds was killed that much
+    # later. The read is waited for only after both sweeps.
+    events: list[str] = []
+    real_sweep = audit.sweep
+
+    def sweep(*args, **kwargs):
+        events.append("catch-up sweep" if kwargs.get("guards") is False else "sweep")
+        return real_sweep(*args, **kwargs)
+
+    def port_relays():
+        if "port read" not in events:
+            time.sleep(2.0)
+        events.append("port read")
+        return [], None
+
+    monkeypatch.setattr(audit, "sweep", sweep)
+    monkeypatch.setattr(audit, "port_relays", port_relays)
+    audit.halt("lab-001", "drill", "tester")
+    assert events.index("sweep") < events.index("catch-up sweep") < events.index("port read"), events
+    assert events.count("port read") == 2 and audit.halted("lab-001")
+
+
+def test_with_no_thread_the_relay_port_is_read_after_both_sweeps(home, idle_daemons, monkeypatch):
+    # When no thread could start, _beside read the port at once, before either sweep, so
+    # every kill waited for the whole read. It reads when it is asked, after both sweeps.
+    events: list[str] = []
+    real_sweep = audit.sweep
+
+    def sweep(*args, **kwargs):
+        events.append("catch-up sweep" if kwargs.get("guards") is False else "sweep")
+        return real_sweep(*args, **kwargs)
+
+    def port_relays():
+        events.append("port read")
+        return [], None
+
+    def no_thread(self):
+        if self.name == "halt-relay-port":
+            raise RuntimeError("can't start new thread")
+        return real_start(self)
+
+    real_start = threading.Thread.start
+    monkeypatch.setattr(audit, "sweep", sweep)
+    monkeypatch.setattr(audit, "port_relays", port_relays)
+    monkeypatch.setattr(threading.Thread, "start", no_thread)
+    audit.halt("lab-001", "drill", "tester")
+    assert events.index("sweep") < events.index("catch-up sweep") < events.index("port read"), events
+
+
+def test_a_late_relay_is_signalled_before_the_port_read_is_waited_for(home, idle_daemons, monkeypatch):
+    # A relay whose start appears only in the second chain read is proved by its pid and
+    # start time and needs no port read, yet its signal waited for the port's first read to end.
+    proc, started = _sleeper()
+    events: list[str] = []
+    real_sweep, real_close = audit.sweep, audit.close_relays
+
+    def sweep(*args, **kwargs):
+        if kwargs.get("twice"):
+            _relay_start(proc.pid, started)  # written while the first sweep ran: only the second chain read names it
+        return real_sweep(*args, **kwargs)
+
+    def close_relays(entries, *args, **kwargs):
+        rows = real_close(entries, *args, **kwargs)
+        events.extend("late relay signalled" for row in rows if row["pid"] == proc.pid)
+        return rows
+
+    def port_relays():
+        if "port read" not in events:
+            time.sleep(2.0)
+        events.append("port read")
+        return [], None
+
+    try:
+        monkeypatch.setattr(audit, "sweep", sweep)
+        monkeypatch.setattr(audit, "close_relays", close_relays)
+        monkeypatch.setattr(audit, "port_relays", port_relays)
+        doc = audit.halt("lab-001", "drill", "tester")
+        assert events.index("late relay signalled") < events.index("port read"), events
+        assert [r["pid"] for r in doc["relays"]] == [proc.pid] and proc.wait(timeout=10) == -signal.SIGTERM
+    finally:
+        proc.kill()
