@@ -2691,7 +2691,7 @@ def _open_marked(engagement: str, address: str, port: object, extra: dict[str, A
         # the marks before they were written and wrote its start after is found here; one that has not yet committed
         # meets the marks at its commit. The marks stay: the safe side.
         route_waits(engagement, spend, locked=True)
-        why = stop_now()  # asked once more after the lock, the marks and the waits (a security review's DL-B, 2061)
+        why = stop_now()  # asked once more after the lock, the marks and the waits
         if why:
             raise daemons.RouteStopped(why)
         # The route arms the relay's timer at its ready line, with the call's hard deadline.
@@ -3236,7 +3236,7 @@ def bind_net_stamp(daemon_id: str, engagement: str) -> tuple[str, str] | None:
     return None
 
 
-# A link refused because the filesystem makes none (a security review's DL-E): a recreate would
+# A link refused because the filesystem makes none: a recreate would
 # not help, so the advice is the folder's.
 NO_HARD_LINKS = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV})
 NET_NO_HARD_LINKS = ("knight-net's shared folder {folder} is on a filesystem that cannot make hard links ({exc}), which knight-net's marks "

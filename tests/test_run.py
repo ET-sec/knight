@@ -24611,7 +24611,7 @@ def test_the_route_is_handed_the_engagements_halt_question(monkeypatch):
         return daemons.NetRoute(Proc(), 1.0, turned=True)
 
     monkeypatch.setattr(daemons, "open_route", open_route)
-    # One connection carried: counts never read fail a finished call (a security review's DL-A).
+    # One connection carried: counts never read fail a finished call.
     monkeypatch.setattr(daemons, "close_route", lambda route, deadline=None: ({"connections": 1, "refused": 0, "to_target": 5, "from_target": 7}, []))
     run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: "ran", daemon_id="net-1")
     assert asked[:2] == ["lab-001", "lab-001"]
@@ -24898,7 +24898,7 @@ def test_a_run_or_lane_stop_opens_no_route_and_is_the_calls_outcome(monkeypatch)
 def test_the_route_asks_the_calls_own_stop_once_its_relay_is_ready(monkeypatch):
     monkeypatch.setattr(audit, "entries", lambda engagement: [])
     # Asked before the marks, twice in the route lock's wait (DM1), once just before the route opens
-    # (2061, DL-B), then once the relay is ready.
+    # (2061, Low B), then once the relay is ready.
     answers = iter([None, None, None, None, "the lane was stopped"])
     asked = []
 
@@ -25772,7 +25772,7 @@ def test_an_exploit_class_call_refused_at_its_commit_for_a_passing_cause_says_kn
     assert net.tools == []
 
 
-# A security review's DL-B: between the route lock and the relay no stop was asked, so a stop that
+# Between the route lock and the relay no stop was asked, so a stop that
 # landed while the marks and the waits were written met a relay already up.
 def test_a_stop_that_lands_after_the_lock_and_the_marks_opens_no_route(monkeypatch):
     _routed(monkeypatch)
@@ -25789,7 +25789,7 @@ def test_a_stop_that_lands_after_the_lock_and_the_marks_opens_no_route(monkeypat
     daemons.release_route_lock(daemons.route_lock(run.datetime.now(run.UTC)))  # given up: free at once
 
 
-# A security review's DL-E: a filesystem that makes no hard links refused every call with
+# A filesystem that makes no hard links refused every call with
 # "recreate it", which would not help.
 def test_a_shared_folder_that_cannot_make_hard_links_says_so_not_recreate(home, monkeypatch):
     import errno

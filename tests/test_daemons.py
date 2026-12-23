@@ -2326,7 +2326,7 @@ def test_a_route_closed_past_its_deadline_kills_its_relay_before_reading_it(rout
     assert route()[-1] == "wrapper unturn" and net.proc.poll() is not None
 
 
-# A security review's DL-C: a call that ended less than the read floor before its deadline had its
+# A call that ended less than the read floor before its deadline had its
 # relay told to close and read for what was left, and failed as counts never read. It is an expiry, the relay killed.
 def test_a_route_closed_less_than_the_read_floor_before_its_deadline_is_expired(route):
     from datetime import UTC, datetime, timedelta
@@ -2336,7 +2336,7 @@ def test_a_route_closed_less_than_the_read_floor_before_its_deadline_is_expired(
     assert net.expired is True and counts == {} and problems == [] and "relay closed" not in route()
 
 
-# A security review's DL-B: the halt is asked before the port's read, which may take lsof's limit.
+# The halt is asked before the port's read, which may take lsof's limit.
 def test_the_halt_is_asked_before_the_relay_port_is_read(route, monkeypatch):
     order: list = []
     monkeypatch.setattr(daemons, "relay_port_refusal", lambda pid: order.append("port"))

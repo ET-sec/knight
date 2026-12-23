@@ -1357,8 +1357,7 @@ def _open_route(argv: list[str], address: str, port: int, halted: Callable[[], o
                              failures.INFRA_FATAL, left=bool(left))
         route = NetRoute(proc, knightd.process_started(proc.pid))
         route.arm(deadline)
-        # The halt is asked before the port's read, which may take lsof's whole limit (the
-        # A security review's DL-B).
+        # The halt is asked before the port's read, which may take lsof's whole limit.
         try:
             stop = halted is not None and halted()
         except Exception as exc:  # noqa: BLE001 - a halt question that cannot be answered ends the relay, never leaves it up
@@ -1449,7 +1448,7 @@ def close_route(route: NetRoute, deadline: datetime | None = None) -> tuple[dict
     problems: list[str] = []
     counts: dict[str, int] = {}
     early = route.proc.poll()
-    # Less than the floor left counts as passed (a security review's DL-C): an expiry, never counts
+    # Less than the floor left counts as passed: an expiry, never counts
     # that could not be read in time.
     passed = early is None and _close_seconds(deadline) < RELAY_CLOSED_READ_FLOOR
     if passed:
