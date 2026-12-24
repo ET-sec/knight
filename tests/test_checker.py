@@ -2482,7 +2482,7 @@ def test_the_goldens_cover_six_renderers_and_the_checker_reads_each_as_knight_do
     # The count and the renderers are pinned from the tree, so a golden someone adds is read here before it lands:
     # re-pin both when one is added (22 on main 3da1cc93, where the goldens at /6 joined; the goldens new reports take
     # moved to /7 with the started call line, and the plant pair stays at /6;
-    # 24 since the golden M3b lab pair, at /9, and 26 with main's /8 demo pair; new reports moved to /10, and 28 with the /9 demo
+    # 24 since the golden M3b lab pair, at /9, and 26 with the /8 demo pair; new reports moved to /10, and 28 with the /9 demo
     # pair).
     assert len(GOLDENS) == 28
     seen = {}

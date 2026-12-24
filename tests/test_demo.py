@@ -2010,12 +2010,13 @@ def test_the_demo_refuses_an_output_folder_in_the_knight_home_or_one_others_can_
 
 # No knight.report/8 output was pinned to bytes, so a change to how this tree renders /8 would pass the
 # old-bytes test, which renders /8 and /9 from the same tree. The pair below is the /8 render of this demo
-# chain, copied byte for byte from its goldens; scripts/make_demo.py never writes it. This tree, rendering the installed
-# bundle at knight.report/8, must give those bytes.
+# chain, with each hash changed as the re-record of the newest pair changed it, since a tool set entry moved the chain's
+# hashes and nothing else; scripts/make_demo.py never writes it. This tree, rendering the installed bundle at
+# knight.report/8, must give those bytes.
 GOLDEN_8_TIERS = {"full": "golden-demo-8-full.md", "sanitized": "golden-demo-8-sanitized.md"}
 
 
-def test_the_demo_renders_at_knight_report_8_to_main_99da4d804s_bytes(home, tmp_path):  # noqa: F811 - a fixture
+def test_the_demo_renders_at_knight_report_8_to_mains_words_on_the_relays_chain(home, tmp_path):  # noqa: F811 - a fixture
     from test_report import render_sign_lint
 
     demo_build.install(DEMO, home)
@@ -2026,13 +2027,13 @@ def test_the_demo_renders_at_knight_report_8_to_main_99da4d804s_bytes(home, tmp_
     scope.sign(path, private)
     full, clean = render_sign_lint(demo_build.ENGAGEMENT, path, private, pub, tmp_path / "out", notes=DEMO / "notes.yaml", renderer="knight.report/8")
     for tier, made in (("full", full), ("sanitized", clean)):
-        assert made.read_bytes() == (GOLDENS / GOLDEN_8_TIERS[tier]).read_bytes(), f"the {tier} tier knight.report/8 renders differs from main's"
+        assert made.read_bytes() == (GOLDENS / GOLDEN_8_TIERS[tier]).read_bytes(), f"the {tier} tier knight.report/8 renders differs from the kept pair"
 
 
-# A signed report reads the same for good. Train 18 brought knight.report/9 and row X14 knight.report/10, so /9
-# is pinned as /8 is: the pair is batch 18's own render of this demo chain at 9fe23d5a0, copied byte for byte, and
-# scripts/make_demo.py never writes it.
-def test_the_demo_renders_at_knight_report_9_to_the_bytes_train_18_wrote(home, tmp_path):  # noqa: F811 - a fixture
+# A signed report reads the same for good. New reports moved to knight.report/9 and then to knight.report/10, so /9 is
+# pinned as /8 is: the pair is this demo chain as it was rendered when /9 was the newest, with each hash changed as the /8
+# pair's were. No tree that held row X14's renderer made it, and scripts/make_demo.py never writes it.
+def test_the_demo_renders_at_knight_report_9_to_the_recorded_bytes_on_the_relays_chain(home, tmp_path):  # noqa: F811 - a fixture
     from test_report import render_sign_lint
 
     demo_build.install(DEMO, home)

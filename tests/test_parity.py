@@ -69,9 +69,9 @@ ROOT = Path(__file__).resolve().parent.parent
 # compares, and the inputs the golden tests read.
 READ_ONLY = {f"tests/fixtures/report/{name}" for name in (*MAIN_RENDERS, "hostile-alert.json", "notes-lab.yaml", "notes-m5-lab.yaml", "notes-m3b-lab.yaml",
                                                          "reason-sites.json", "verification-95cd4598.yaml")}
-# Main 99da4d804's knight.report/8 render of the demo chain, which no writer writes.
+# Main 99da4d804's knight.report/8 render of the demo chain on the relay's chain hashes, which no writer writes.
 READ_ONLY |= {f"tests/fixtures/demo/golden-demo-8-{tier}.md" for tier in ("full", "sanitized")}
-# The knight.report/9 render of it, which no writer writes either.
+# The knight.report/9 render of it on the same hashes, which no writer writes either.
 READ_ONLY |= {f"tests/fixtures/demo/golden-demo-9-{tier}.md" for tier in ("full", "sanitized")}
 # Tests that call a writer with the write switch's helper pointed at a temporary folder, so they write no committed file.
 TEMPORARY_ONLY = {
