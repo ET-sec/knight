@@ -1745,8 +1745,9 @@ def broker_unstarted(failed: Exception | None, left: Exception | None) -> None:
 
 def _unless_stopped(stopped: Callable[[bool], str | None] | None, said: list[str], start: Callable[..., Any], *args: Any,
                     **kwargs: Any) -> Any:
-    """`start(*args, **kwargs)`, a broker's or an egress proxy's start; when it raises and the call's stop question then
-    says stop (a halt kills the starting container by its labels), None, with that answer kept in `said`, so the call
+    """`start(*args, **kwargs)`, a broker's, an egress proxy's or the recording relay's start;
+    when it raises and the call's stop question then says stop (a halt kills the starting container by its labels),
+    None, with that answer kept in `said`, so the call
     is filed as that stop and not as the start's fault, as the holder's start is. The answer
     is the one the call keeps: the question is not asked again after it. With no stop, or a start
     whose container may still stand (its error's `left`), which the run loop must record unstopped, the start's error
@@ -2427,7 +2428,7 @@ class Docker:
                     elif relay is not None:
                         # Set before the start, which may leave the relay's container up whatever it raises (_guard_end).
                         relay_tried = True
-                        relay_handle = relaycall.start(relay, daemon=self.daemon, name=name, guard_name=guard_name, **_beside_labels(isolation))
+                        relay_handle = _unless_stopped(stopped, said, relaycall.start, relay, daemon=self.daemon, name=name, guard_name=guard_name, **_beside_labels(isolation))
                 # Its start can take up to its READY_SECONDS, so a halt or a stop in that time, or the window's end,
                 # still keeps the tool from starting, as for the guard's start. A stop a failed start was filed as is kept.
                 why = said[0] if said else (stopped(True) if stopped else None)

@@ -24478,6 +24478,21 @@ def test_an_off_lab_exploit_call_whose_spent_mark_fails_is_refused_before_its_to
 # The off-lab spend was keyed on the daemon id the guest reports, so guest root that changed its
 # id got a fresh stamp and escaped the recreate rule. It is keyed on a Mac-side generation, a random value
 # vm/knight-net.sh create writes under the operator's home and delete removes, which the guest cannot reach.
+# knight-net's shared folder followed $HOME, which the environment can point anywhere, while the
+# anchor pins KNIGHT_HOME alone: a call with HOME set elsewhere read and wrote marks no other call reads. It is now the
+# account's own home, from the password database. The test stands the database in, so no real home is read.
+def test_knight_nets_shared_folder_is_the_accounts_home_whatever_home_says(tmp_path, monkeypatch, real_net_shared_dir):
+    account = tmp_path / "account"
+    monkeypatch.setenv("HOME", str(tmp_path / "elsewhere"))
+    asked = []
+
+    class Entry:
+        pw_dir = str(account)
+
+    monkeypatch.setattr(paths.pwd, "getpwuid", lambda uid: asked.append(uid) or Entry())
+    assert paths.net_shared_dir() == account / ".knight" / "knight-net" and asked == [os.getuid()]
+
+
 def test_knight_nets_generation_is_the_wrappers_file_for_this_lima_home(tmp_path, monkeypatch, real_net_generation, real_net_shared_dir):
     import hashlib
 
@@ -24485,6 +24500,9 @@ def test_knight_nets_generation_is_the_wrappers_file_for_this_lima_home(tmp_path
     lima.mkdir()
     monkeypatch.setenv("LIMA_HOME", str(lima))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    # The account's home is read from the password database, so the test stands one in, and the
+    # real ~/.knight/knight-net is never read here.
+    monkeypatch.setattr(paths, "account_home", lambda: tmp_path / "home")
     monkeypatch.setattr(run, "on_macos", lambda: True)
     key = hashlib.sha256(f"{os.path.realpath(lima)}/knight-net".encode()).hexdigest()[:16]
     path = run.net_generation_path()
@@ -25700,6 +25718,38 @@ def test_a_stop_that_lands_while_a_call_waits_for_the_route_lock_is_the_calls_ou
         os.close(fd)
 
 
+# Call B passed its stamp check, then waited in the route lock while call A spent knight-net
+# (or touched it, for a call with a password or a tool key; or A's route then failed with its relay left standing,
+# its marks already written). B then opened its route on the spent machine without asking again: its commit refused,
+# so no tool ran, but the turn stood meanwhile. B now asks the stamp with the lock held and its own marks written,
+# before open_route, and is refused as policy with no route opened.
+@pytest.mark.parametrize(("b_spends", "b_credential", "a_marks"), [(False, False, "spent"), (True, False, "spent"), (False, True, "touched")])
+def test_a_call_that_waited_in_the_route_lock_while_another_marked_knight_net_asks_again_and_opens_nothing(monkeypatch, b_spends, b_credential,
+                                                                                                         a_marks):
+    from datetime import UTC, datetime
+
+    _routed(monkeypatch)
+    # _routed stands the touched mark in with one that writes nothing; call A's must be written.
+    monkeypatch.setattr(run, "mark_generation_touched", REAL_MARK_GENERATION_TOUCHED)
+    monkeypatch.setattr(daemons, "open_route", lambda *a, **k: pytest.fail("no route opens on a machine another call marked"))
+    real_lock = daemons.route_lock
+    own_a = run.OWN_MARK.format(call_id="a" * 32)
+
+    def lock(*args, **kwargs):
+        # Call A marks while B waits for the lock: after B's check before its rows, before B holds the lock.
+        if a_marks == "spent":
+            assert run.mark_knight_net_spent("net-1", "lab-001", f"{run.SPENT_OFF_LAB.format(engagement='lab-001')}; {own_a}") is None
+        else:
+            assert run.mark_generation_touched(f"{run.TOUCHED_OFF_LAB.format(engagement='lab-001')}; {own_a}") is None
+        return real_lock(*args, **kwargs)
+
+    monkeypatch.setattr(daemons, "route_lock", lock)
+    with pytest.raises(daemons.RouteError) as caught:
+        run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: pytest.fail("no tool runs"), daemon_id="net-1", spend=b_spends,
+                          credential=b_credential, call_id="b" * 32, deadline=datetime.now(UTC) + timedelta(minutes=10))
+    assert caught.value.failure_class == failure.POLICY, caught.value
+
+
 @pytest.mark.parametrize("opens", [True, False])
 def test_the_run_loop_gives_the_route_lock_up_after_its_route_whether_or_not_it_opened(monkeypatch, opens):
     from datetime import UTC, datetime
@@ -25784,8 +25834,9 @@ def test_a_spent_call_whose_route_failed_for_a_passing_cause_says_knight_net_is_
         raise daemons.RouteError(daemons.ROUTE_LOCK_WAITED, failure.INFRA_TRANSIENT)
 
     monkeypatch.setattr(daemons, "open_route", busy)
+    # The run loop always gives a call its id, which its own spend mark names.
     with pytest.raises(daemons.RouteError) as caught:
-        run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: "ran", daemon_id="net-1", spend=True)
+        run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: "ran", daemon_id="net-1", spend=True, call_id="c" * 32)
     assert caught.value.failure_class == failure.INFRA_TRANSIENT and str(caught.value).endswith(run.SPENT_NOW)
     # A call that spent nothing (another daemon, so the first call's stamp is not asked) is refused in the lock's words alone.
     with pytest.raises(daemons.RouteError) as unspent:
@@ -25942,7 +25993,7 @@ def test_a_route_error_carries_a_refusals_sealed_words_on(monkeypatch):
     _routed(monkeypatch)
     monkeypatch.setattr(daemons, "open_route", lambda *a, **k: (_ for _ in ()).throw(daemons.RouteError(refusal, failure.INFRA_TRANSIENT)))
     with pytest.raises(daemons.RouteError) as caught:
-        run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: "ran", daemon_id="net-1", spend=True)
+        run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: "ran", daemon_id="net-1", spend=True, call_id="c" * 32)
     assert str(caught.value).endswith(run.SPENT_NOW) and caught.value.sealed == {"served_engagement": "lab-001"}
 
 

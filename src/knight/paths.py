@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import pwd
 import re
 import sys
 import tempfile
@@ -97,11 +98,18 @@ def home_env(home: Path) -> dict[str, str]:
     return {"KNIGHT_HOME": str(Path(home).absolute())}
 
 
+def account_home() -> Path:
+    """The account's own home folder, read from the password database for the real user id, never from $HOME: the
+    environment can name another folder, and the root-owned anchor pins the Knight home, not $HOME."""
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
 def net_shared_dir() -> Path:
-    """The folder knight-net's shared files live in, $HOME/.knight/knight-net, whatever KNIGHT_HOME names: the
-    generation vm/knight-net.sh create writes, its spent, touched and engagement marks, and the route lock. One VM
-    serves every Knight home on the Mac, so what is true of it is kept where every home reads it."""
-    return Path(os.path.expanduser("~")) / ".knight" / "knight-net"
+    """The folder knight-net's shared files live in, .knight/knight-net in the account's own home (account_home),
+    whatever KNIGHT_HOME or $HOME names: the generation vm/knight-net.sh create writes, its spent, touched and
+    engagement marks, and the route lock. One VM serves every Knight home on the Mac, so what is true of it is kept
+    where every home reads it, and a call with HOME pointed elsewhere still reads the marks every other call reads."""
+    return account_home() / ".knight" / "knight-net"
 
 
 def home(strict: bool = True) -> Path:

@@ -491,6 +491,52 @@ def test_a_holder_of_the_relay_port_is_knights_relay_only_by_its_argv_and_its_sa
     assert relays == [] and len(problems) == 2
 
 
+# A relay that exited between lsof's read and _procargs read as a stranger on port 60023, and a
+# stranger there marks knight-net spent. The port's rows are read once more and the pid counts only if it still holds
+# the port; the halt's read (audit.port_relays) asks the same function, so it says the same.
+@pytest.mark.parametrize("still", [False, True])
+def test_a_relay_that_exits_between_the_port_read_and_its_argv_is_no_stranger(monkeypatch, still):
+    from knight import audit
+
+    reads = []
+
+    def rows():
+        reads.append(1)
+        return ([("Python", 4242, "TCP", "127.0.0.1")] if len(reads) == 1 or still else []), []
+
+    monkeypatch.setattr(confine, "_relay_port_rows", rows)
+    monkeypatch.setattr(confine, "relay_listener_problems", lambda: [])
+    monkeypatch.setattr(confine, "relay_port_answers", lambda skip_loopback, port=confine.RELAY_PORT: [])
+    monkeypatch.setattr(confine, "_procargs", lambda pid: _raises(confine.ConfineError(f"cannot read process {pid}"))())
+    problems, relays = confine.relay_port_problems()
+    stranger = ["Python (pid 4242) holds port 60023 and is not Knight's net relay under its own profile"]
+    assert relays == [] and problems == (stranger if still else []), problems
+    monkeypatch.setattr(audit.sys, "platform", "darwin")
+    reads.clear()
+    pids, unread = audit.port_relays()
+    assert pids == [] and (unread is None) == (not still), unread
+
+
+# The second read is judged as the first. A holder only it names, and a line of it that
+# cannot be read, are problems; before the fold the second read only cleared the first read's pid.
+def test_a_stranger_seen_only_in_the_second_port_read_is_judged(monkeypatch):
+    reads = []
+
+    def rows():
+        reads.append(1)
+        if len(reads) == 1:
+            return [("Python", 4242, "TCP", "127.0.0.1")], []
+        return [("nc", 5151, "TCP", "127.0.0.1")], ["an lsof line about port 60023 cannot be read: 'garbled'"]
+
+    monkeypatch.setattr(confine, "_relay_port_rows", rows)
+    monkeypatch.setattr(confine, "relay_listener_problems", lambda: [])
+    monkeypatch.setattr(confine, "relay_port_answers", lambda skip_loopback, port=confine.RELAY_PORT: [])
+    monkeypatch.setattr(confine, "_procargs", lambda pid: _raises(confine.ConfineError(f"cannot read process {pid}"))())
+    problems, relays = confine.relay_port_problems()
+    assert relays == [] and problems == ["an lsof line about port 60023 cannot be read: 'garbled'",
+                                         "nc (pid 5151) holds port 60023 and is not Knight's net relay under its own profile"], problems
+
+
 def test_the_relay_port_rule_still_refuses_a_listener_on_another_address_whoever_holds_it(monkeypatch):
     out = ("COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n"
            "Python 4242 et 3u IPv4 0x1 0t0 TCP *:60023 (LISTEN)\n")

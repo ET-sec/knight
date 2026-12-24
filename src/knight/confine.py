@@ -341,10 +341,29 @@ def relay_port_problems() -> tuple[list[str], list[int]]:
     problems = relay_listener_problems()
     relays: list[int] = []
     rows, _ = _relay_port_rows()
+    again: set[int] | None = None
     for command, pid, _node, _host in rows:
         if _is_relay(pid):
             relays.append(pid)
-        else:
+            continue
+        # A relay that exits between lsof's read and _procargs reads as a stranger here, and a
+        # stranger on the port marks knight-net spent. The port's rows are read once more, and the pid counts only
+        # while it still holds the port; one gone by then held it as Knight's relay of a call that has ended.
+        if again is None:
+            again_rows, unread = _relay_port_rows()
+            again = {held for _c, held, _n, _h in again_rows}
+            # The second read is judged as the first: its lines it cannot read are problems, and a holder only it names
+            # is a relay or a stranger like any other.
+            problems += unread
+            first = {held for _c, held, _n, _h in rows}
+            for later, held, _n, _h in again_rows:
+                if held in first:
+                    continue
+                if _is_relay(held):
+                    relays.append(held)
+                else:
+                    problems.append(f"{later} (pid {held}) holds port {RELAY_PORT} and is not Knight's net relay under its own profile")
+        if pid in again:
             problems.append(f"{command} (pid {pid}) holds port {RELAY_PORT} and is not Knight's net relay under its own profile")
     problems += relay_port_answers(skip_loopback=bool(rows))
     return problems, sorted(set(relays))

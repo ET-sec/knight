@@ -2706,6 +2706,13 @@ def _open_marked(engagement: str, address: str, port: object, extra: dict[str, A
         # the marks before they were written and wrote its start after is found here; one that has not yet committed
         # meets the marks at its commit. The marks stay: the safe side.
         route_waits(engagement, spend, locked=True)
+        # The stamp and the generation's marks are asked again now the lock is held and this call's
+        # own marks stand. Another call may have spent or touched knight-net while this one waited for the lock, or
+        # after its own lock was gone, or before its relay failed to open and was left; its mark refuses this call here,
+        # as policy, before any route opens.
+        stamped = net_stamp_refusal(daemon_id, engagement, own=call_id, credential=credential)
+        if stamped:
+            raise daemons.RouteError(stamped, failure.POLICY)
         why = stop_now()  # asked once more after the lock, the marks and the waits
         if why:
             raise daemons.RouteStopped(why)

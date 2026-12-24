@@ -173,6 +173,25 @@ def test_a_relay_that_fails_to_start_runs_no_tool_on_either_backend(backend, mon
     assert log == [("start", GUARD_NAME), ("start", RELAY_NAME), ("remove", GUARD_NAME)]
 
 
+# The recording relay's start stood outside the stop question the broker's and the proxy's take,
+# so a halt that killed the starting relay by its labels was filed as the relay's fault, infra_transient. It is that
+# stop now, asked once, and no tool starts; with no stop, the start's error is raised as before.
+@pytest.mark.parametrize("backend", ["docker"], indirect=True)
+@pytest.mark.parametrize("halted", [True, False])
+def test_a_halt_that_lands_while_the_relay_starts_is_filed_as_the_halt(backend, monkeypatch, halted):
+    box, log, _ = backend
+    stub_relay(box, log, monkeypatch, fails=NOT_READY)
+    stopped = asking(log, halt_when=lambda log, guard_up: halted and ("start", RELAY_NAME) in log
+                     and sum(1 for e in log[log.index(("start", RELAY_NAME)):] if e[0] == "asked") == 1)
+    if not halted:
+        with pytest.raises(relaycall.RelayError):
+            box.run(PAGES, ARGV, "knight-nmap:test", RELAYED, name=NAME, stopped=stopped, ran=lambda: log.append(("ran",)), relay=a_relay())
+        return
+    outcome = box.run(PAGES, ARGV, "knight-nmap:test", RELAYED, name=NAME, stopped=stopped, ran=lambda: log.append(("ran",)), relay=a_relay())
+    assert outcome.stopped == "halted" and ("ran",) not in log, (outcome, log)
+    assert [e for e in log[log.index(("start", RELAY_NAME)):] if e[0] == "asked"] == [("asked", True)], log
+
+
 # --- the drop: this call's guard alone, before its removal, when something beside the tool may still run ---------------
 
 
