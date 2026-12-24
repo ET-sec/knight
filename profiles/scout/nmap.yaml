@@ -36,7 +36,13 @@ resolve_argv: [nmap, -sL, -n, -oX, "-", "{target}"]
 # nmap reads an IPv6 address only under -6, and its list scan of a name then
 # asks for the AAAA record. A family 4 call runs them as written.
 family_args: {"6": ["-6"]}
-forbidden_flags: [--script, -sC, -A, --script-args, -iL, -iR, -oN, -oG, -oA, --resume, --datadir, --proxies, --data, --data-string, --stylesheet]
+# What runs scripts, writes a file, reads one by name, or sends to another host,
+# read in nmap.cc of 7.993: -o, -m and -i are old spellings of -oN, -oG and -iL,
+# --proxy is one of --proxies, --script-updatedb writes, --resolve-all scans every
+# address a name has, -b and -sI scan through another host, and --ip-options can
+# name one to go by way of, on a connect scan too. -oX writes a file
+# too, so profile.py takes it with "-", standard output, and nothing else.
+forbidden_flags: [--script, -sC, -A, --script-args, -iL, -iR, -oN, -oG, -oA, --resume, --datadir, --proxies, --data, --data-string, --stylesheet, -o, -oM, -oS, -m, -i, --servicedb, --versiondb, --excludefile, --script-args-file, --script-help, --script-updatedb, --resolve-all, --proxy, -b, -sI, --dns-servers, --ip-options]
 capabilities: []
 timeout_seconds: 1800
 # What `knight plan --estimate` counts (decision 0017). -sT opens one connection

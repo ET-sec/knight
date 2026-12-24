@@ -235,7 +235,7 @@ def test_naabu_keeps_its_rate_flag_beside_the_forbidden_r():
 
 def test_each_long_word_with_one_dash_is_one_a_profile_needs(monkeypatch):
     # An entry nothing needs is a hole with no reason, so each is a word its tool's profiles pass, refused without it.
-    assert {tool: set(words) for tool, words in profile.ONE_DASH_LONG_FLAGS.items()} == {"naabu": {"-rate"}}
+    assert {tool: set(words) for tool, words in profile.ONE_DASH_LONG_FLAGS.items()} == {"naabu": {"-rate"}, "nmap": {"-oX"}}
     monkeypatch.setattr(profile, "ONE_DASH_LONG_FLAGS", {})
     refused = set()
     for path in sorted((ROOT / "profiles").glob("*/*.yaml")):
@@ -244,7 +244,132 @@ def test_each_long_word_with_one_dash_is_one_a_profile_needs(monkeypatch):
             profile.validate(data, data["lane"], data["tool"])
         except profile.ProfileError as exc:
             refused.add((path.name, str(exc)))
-    assert refused == {("naabu.yaml", "argument -rate is a forbidden flag")}
+    assert refused == {("naabu.yaml", "argument -rate is a forbidden flag"), ("nmap.yaml", "argument -oX is a forbidden flag")}
+
+
+# --- flags that write a file, read one by name, or bring in another host ---------------------
+# Read in the source of nmap 7.993 (nmap.cc) and naabu 2.7.0 (pkg/runner/options.go). Each test below failed before the
+# fix but the last, which holds what still has to pass.
+
+
+@pytest.mark.parametrize("arg", [
+    "-o", "-o/tmp/x", "-oM", "-oM/tmp/x", "-oS", "-oS=/tmp/x", "-m", "-m/tmp/x", "-oX/tmp/x",  # write a file
+    "-i", "-i/etc/hosts", "--servicedb", "--versiondb=/x", "--excludefile", "--script-args-file", "--script-help",  # read one
+    "--script-updatedb",  # writes nmap's own list of scripts
+    "--resolve-all", "--proxy", "-b", "-b192.0.2.9", "-sI", "--dns-servers=192.0.2.9", "--ip-options", "--ip-options=L 192.0.2.9",  # send to another host
+])
+def test_an_nmap_flag_that_touches_a_file_or_another_host_is_refused(arg):
+    with pytest.raises(profile.ProfileError, match=f"^argument {re.escape(arg)} is a forbidden flag$"):
+        profile.validate(_with_words("scout", "nmap", [arg]), "scout", "nmap")
+
+
+@pytest.mark.parametrize("words", [["-sVC"], ["-sTC"], ["-sTCV"], ["-s", "C"], ["-s", "VC"]])
+def test_nmap_scripts_are_refused_wherever_their_letter_stands_in_a_scan_flag(words):
+    # nmap reads what is joined to -s as one letter per scan, and C runs its scripts. It takes no value from the next word,
+    # so it refuses -s alone itself, and no profile has a use for it.
+    refusal = f"argument {words[0]} is a forbidden flag$"
+    with pytest.raises(profile.ProfileError, match=f"^{refusal}"):
+        profile.validate(_with_words("scout", "nmap", words), "scout", "nmap")
+    nmap = yaml.safe_load((ROOT / "profiles" / "scout" / "nmap.yaml").read_text(encoding="utf-8"))
+    for other in (dict(nmap, resolve_argv=[*nmap["resolve_argv"], *words]), dict(nmap, family_args={"6": ["-6", *words]})):
+        with pytest.raises(profile.ProfileError, match=refusal):
+            profile.validate(other, "scout", "nmap")
+
+
+def test_a_scan_flag_with_no_forbidden_letter_loads_and_only_nmap_reads_its_letters():
+    profile.validate(_with_words("scout", "nmap", ["-sTV"]), "scout", "nmap")
+    # naabu forbids -sn, and its -s is a flag of its own that takes the next word: c, a connect scan.
+    profile.validate(_with_words("scout", "naabu", ["-s", "c"]), "scout", "naabu")
+
+
+@pytest.mark.parametrize("name", ["replay.active", "replay.race", "replay.send"])
+@pytest.mark.parametrize("arg", ["--trust", "--trust=/etc/hosts", "--proxy", "--proxy=http://192.0.2.9:3128"])
+def test_a_replay_with_no_proxy_map_names_no_proxy_and_no_bundle(name, arg):
+    # Only replay.request has the map; there both flags take a slot the harness fills.
+    with pytest.raises(profile.ProfileError, match=f"^argument {re.escape(arg)} is a forbidden flag$"):
+        profile.validate(_with_words("web", name, [arg]), "web", "replay")
+
+
+@pytest.mark.parametrize("words", [["-oX", "/tmp/x"], ["-oX=/tmp/x"], ["-oX=-"], ["--oX", "-"], ["-oX"]])
+def test_nmaps_xml_goes_to_standard_output_alone(words):
+    # nmap passes -oX, which writes the file named after it, and "-" is its word for standard output.
+    nmap = yaml.safe_load((ROOT / "profiles" / "scout" / "nmap.yaml").read_text(encoding="utf-8"))
+    refusal = "^nmap takes -oX as a word of its own with - right after it, in every list of arguments$"
+    listed = copy.deepcopy(nmap)
+    listed["argv_by_profile"]["listed"].extend(words)
+    with pytest.raises(profile.ProfileError, match=refusal):
+        profile.validate(listed, "scout", "nmap")
+    for other in (dict(nmap, resolve_argv=[*nmap["resolve_argv"], *words]), dict(nmap, family_args={"6": ["-6", *words]})):
+        with pytest.raises(profile.ProfileError, match=refusal):
+            profile.validate(other, "scout", "nmap")
+
+
+@pytest.mark.parametrize("lane, name, words, flag", [
+    ("scout", "naabu", ["-host", "192.0.2.9"], "-host"),
+    ("scout", "naabu", ["-host=192.0.2.9"], "-host"),
+    ("scout", "naabu", ["--host=192.0.2.9"], "-host"),
+    ("web", "scrapling.fetch", ["--address", "192.0.2.9"], "--address"),
+    ("web", "scrapling.fetch", ["--address=192.0.2.9"], "--address"),
+    ("web", "scrapling.fetch", ["--addr=192.0.2.9"], "--address"),  # argparse reads a flag cut short
+    ("web", "smugglex.scan", ["--host-header=www.example.com"], "--host-header"),
+    ("web", "smugglex.scan", ["--address", "{target}"], "--address"),
+    # The name the site is asked under, the address a source or a proxy is asked at, and what a source is asked about.
+    ("web", "replay.send", ["--host-header=www.example.com"], "--host-header"),
+    ("web", "replay.race", ["--host-header", "www.example.com"], "--host-header"),
+    ("web", "replay.request", ["--host-h", "www.example.com"], "--host-header"),
+    ("web", "replay.request", ["--proxy=http://192.0.2.9:3128"], "--proxy"),
+    ("web", "signin.account", ["--host-header=www.example.com"], "--host-header"),
+    ("web", "confirm.bearer", ["--host-header=www.example.com"], "--host-header"),
+    ("web", "zap.active", ["--oast-listener=192.0.2.9"], "--oast-listener"),
+    ("ai", "garak.fixed-probes", ["--host-header=www.example.com"], "--host-header"),
+    ("ai", "pyrit.pair", ["--host-header", "www.example.com"], "--host-header"),
+    ("mcp", "mcp-scan.inspect", ["--server-name=www.example.com"], "--server-name"),
+    ("osint", "crtsh", ["--url=https://www.example.com/"], "--url"),
+    ("osint", "crtsh", ["--subject", "www.example.com"], "--subject"),
+    ("osint", "shodan", ["--broker=http://192.0.2.9:1"], "--broker"),
+])
+def test_the_flag_that_names_the_target_is_given_once(lane, name, words, flag):
+    data = _with_words(lane, name, words)
+    with pytest.raises(profile.ProfileError, match=f"^{flag} names the target, so a command line gives it once, whole, before its slot$"):
+        profile.validate(data, lane, data["tool"])
+
+
+def test_a_second_target_is_refused_in_the_lookup_and_in_what_a_family_or_an_input_adds():
+    refusal = "names the target, so a command line gives it once"
+    for words in (["-host", "192.0.2.9"], ["-host=192.0.2.9"]):
+        naabu = yaml.safe_load((ROOT / "profiles" / "scout" / "naabu.yaml").read_text(encoding="utf-8"))
+        naabu["family_args"]["6"].extend(words)
+        with pytest.raises(profile.ProfileError, match=refusal):
+            profile.validate(naabu, "scout", "naabu")
+        # The command that looks a name up is read too. No shipped one passes its name after a flag, so this one is made up.
+        naabu["family_args"]["6"], naabu["resolve_argv"] = [], ["naabu", "-host", "{target}"]
+        profile.validate(naabu, "scout", "naabu")
+        naabu["resolve_argv"].extend(words)
+        with pytest.raises(profile.ProfileError, match=refusal):
+            profile.validate(naabu, "scout", "naabu")
+    for words in (["--address", "192.0.2.9"], ["--address=192.0.2.9"]):
+        zap = _with_words("web", "zap.active", [])
+        zap["argv_when_set"]["seeds"].extend(words)
+        with pytest.raises(profile.ProfileError, match=refusal):
+            profile.validate(zap, "web", "zap")
+
+
+def test_every_slot_a_shipped_profile_names_a_site_or_a_subject_by_is_a_target_slot():
+    # A slot of a new family is caught here by its last word, so the flag before it is held to once as well.
+    named = {arg for path in (ROOT / "profiles").glob("*/*.yaml") for data in [yaml.safe_load(path.read_text(encoding="utf-8"))]
+             for argv in (*data["argv_by_profile"].values(), *data.get("argv_when_set", {}).values(), data.get("resolve_argv", []))
+             for arg in argv if re.fullmatch(r"\{([a-z_]+\.)?(resolved_[a-z]+|target|host_header|server_name|url|subject|oast_listener)\}", arg)}
+    assert named == set(profile.TARGET_SLOTS)
+
+
+def test_every_shipped_profile_loads_and_nmap_keeps_its_xml_and_its_scan_flags():
+    for path in sorted((ROOT / "profiles").glob("*/*.yaml")):
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        profile.validate(data, data["lane"], data["tool"])
+    nmap = profile.load("scout", "nmap")
+    for argv in (*nmap.data["argv_by_profile"].values(), nmap.data["resolve_argv"]):
+        assert argv[argv.index("-oX") + 1] == "-"
+    profile.validate(_with_words("scout", "nmap", ["--open", "--max-retries", "2", "-T3"]), "scout", "nmap")
 
 
 def test_a_profile_can_pass_its_own_timeout_to_its_tool():

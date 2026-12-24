@@ -298,9 +298,18 @@ FAMILY_MARKER = "knight:address_family=6"
 MAY_BE_EMPTY_TOOLS = frozenset({"scout/naabu"})
 # The words a tool reads as one long flag though they carry one dash and a flag its profile forbids begins them
 # (_ForbiddenFlags). naabu reads its flags with Go's flag package, which joins no value to a flag, so its -rate is never
-# -r with a value. Each entry is a whole word one of that tool's profiles passes; a tool that reads its flags the getopt
-# way gets none, since there the same word is the forbidden flag.
-ONE_DASH_LONG_FLAGS = {"naabu": frozenset({"-rate"})}
+# -r with a value. nmap looks for a long flag of the whole word before it reads a short one (getopt_long_only), and -oX is
+# such a flag, so it is never its -o with X. Each entry is a whole word one of that tool's profiles passes; any other tool
+# that reads its flags the getopt way gets none, since there the same word is the forbidden flag.
+ONE_DASH_LONG_FLAGS = {"naabu": frozenset({"-rate"}), "nmap": frozenset({"-oX"})}
+# A flag a tool's profiles pass that writes the file named after it, and the one word that may follow it (_validate_held_flag).
+HELD_FLAGS = {"nmap": ("-oX", "-")}
+# The flag a tool reads as one letter per scan in what follows it, so nmap's -sVC is its -sV and its -sC (nmap.cc, case 's').
+LETTER_FLAGS = {"nmap": "-s"}
+# The slots that say where a call goes, under which name it asks there, and what it asks a source about. The flag right
+# before one names the target (_validate_one_target).
+TARGET_SLOTS = ("{resolved_ip}", "{target}", "{replay.host_header}", "{account.host_header}", "{confirm.host_header}", "{ai.host_header}",
+                "{mcp.server_name}", "{osint.url}", "{broker.url}", "{proxy.url}", "{oast_listener}", "{subject}")
 # What `knight plan --estimate` may read from a profile (docs/decisions/0017-model-providers-and-advisor.md).
 ESTIMATE_KEYS = {"requests_at_least", "requests_at_most", "more_when", "bytes_out_per_request_max"}
 # The broker map an osint profile may name (GA-297), and the slot only such a profile may use: the address its tool
@@ -1081,6 +1090,8 @@ def validate(data: Any, lane: str, tool: str) -> None:
     if "argv_when_set" in data:
         _validate_argv_when_set(data, forbidden, slots_ok)
         templates += list(data["argv_when_set"].values())
+    _validate_held_flag([*templates, *data.get("family_args", {}).values()], tool)
+    _validate_one_target(data)
     mode_input = data.get("mode_input", "port_profile")
     if specs.get(mode_input, {}).get("type") != "enum" or set(specs[mode_input]["values"]) != set(data["argv_by_profile"]):
         raise ProfileError(f"mode input {mode_input} must be an enum whose values match argv_by_profile")
@@ -1224,12 +1235,44 @@ def _validate_atlas(ids: Any) -> None:
         raise ProfileError(f"atlas must be a list of 1 to {MAX_ATLAS_IDS} MITRE ATLAS technique ids, each such as AML.T0051 or AML.T0051.001, none named twice")
 
 
+def _flag_name(arg: str) -> str:
+    """The name of the flag `arg` spells, with no dashes and no value joined on with "="; "" for a word that is no flag."""
+    return arg.split("=", 1)[0].lstrip("-") if arg.startswith("-") else ""
+
+
+def _validate_held_flag(lists: list[list[str]], tool: str) -> None:
+    """The tool's HELD_FLAGS flag stands, in every list of arguments, as a word of its own with its one value after it."""
+    if tool not in HELD_FLAGS:
+        return
+    flag, value = HELD_FLAGS[tool]
+    for argv in lists:
+        for i, arg in enumerate(argv):
+            if _flag_name(arg) == _flag_name(flag) and argv[i:i + 2] != [flag, value]:
+                raise ProfileError(f"{tool} takes {flag} as a word of its own with {value} right after it, in every list of arguments")
+
+
+def _validate_one_target(data: dict[str, Any]) -> None:
+    """The flag before a target slot is given once in a command line, since a tool may add up every one it is given or keep
+    the last: never again, joined to a value with "=", or cut short as argparse and getopt read it. Each template is read
+    with every argument a family or an input may add. nmap's target follows no flag, so nothing here holds it: a bare word
+    in its templates would be a second target, and a reviewer refuses it (docs/maintenance.md)."""
+    added = [arg for key in ("family_args", "argv_when_set") for extra in data.get(key, {}).values() for arg in extra]
+    for argv in [*data["argv_by_profile"].values(), data.get("resolve_argv", [])]:
+        words = [*argv, *added]
+        names = {i - 1: _flag_name(words[i - 1]) for i, arg in enumerate(words) if i and arg in TARGET_SLOTS and _flag_name(words[i - 1])}
+        others = [name for i, arg in enumerate(words) if i not in names and (name := _flag_name(arg))]
+        for i, name in names.items():
+            if list(names.values()).count(name) > 1 or any(name.startswith(other) for other in others):
+                raise ProfileError(f"{words[i]} names the target, so a command line gives it once, whole, before its slot")
+
+
 @dataclass(frozen=True)
 class _ForbiddenFlags:
     """A profile's forbidden_flags, read once by _forbidden_flags; every list of arguments a profile holds is asked `refuses`."""
     names: frozenset[str]  # every entry, with no dashes
     short: tuple[str, ...]  # the entries that are short flags, with no dashes
     long_words: frozenset[str]  # the tool's own ONE_DASH_LONG_FLAGS
+    letters: str | None  # the tool's own LETTER_FLAGS
 
     def refuses(self, arg: str) -> bool:
         """Whether `arg` is a forbidden flag: by its whole name, or as a short flag with more joined on.
@@ -1237,14 +1280,19 @@ class _ForbiddenFlags:
         Go and GNU style tools read -flag and --flag alike, so a name is forbidden in either spelling, with or without
         "=" and a value. A getopt style tool also reads -o/tmp/x as -o /tmp/x, so a word with one dash that starts with
         a forbidden short flag is refused whatever follows. A word with two dashes is a long flag and holds none: after
-        its first dash comes another, which starts no entry of `short`. A forbidden short flag behind another one (-vo)
-        is not seen: docs/maintenance.md leaves that to the reviewer.
+        its first dash comes another, which starts no entry of `short`. The flag LETTER_FLAGS names is refused when a letter
+        after it makes a forbidden flag, and with no letter after it, which nmap refuses itself. Any other
+        forbidden short flag behind another one (-vo) is not seen: docs/maintenance.md leaves that to the reviewer.
         """
         if not arg.startswith("-"):
             return False
         flag = arg.split("=", 1)[0]
         if flag.lstrip("-") in self.names:
             return True
+        if self.letters and flag.startswith(self.letters):
+            run = flag.removeprefix(self.letters)
+            if not run or any(self.letters[1:] + letter in self.names for letter in run):
+                return True
         return flag not in self.long_words and arg[1:].startswith(self.short)
 
 
@@ -1255,7 +1303,7 @@ def _forbidden_flags(entries: Any, tool: str) -> _ForbiddenFlags:
     if "" in written.values():
         raise ProfileError("a forbidden flag must name a flag, not only dashes")
     short = tuple(sorted({name for f, name in written.items() if not f.startswith("--") or len(name) == 1}))
-    return _ForbiddenFlags(frozenset(written.values()), short, ONE_DASH_LONG_FLAGS.get(tool, frozenset()))
+    return _ForbiddenFlags(frozenset(written.values()), short, ONE_DASH_LONG_FLAGS.get(tool, frozenset()), LETTER_FLAGS.get(tool))
 
 
 def _validate_family_args(family_args: Any, forbidden: _ForbiddenFlags) -> None:

@@ -168,7 +168,7 @@ inputs:
 argv_by_profile:
   top1000: [nmap, -n, -Pn, -sT, -sV, --reason, --top-ports, "1000", --max-rate, "{limits.requests_per_second_per_target}", -oX, "-", "{resolved_ip}"]
   udp_top50: [nmap, -n, -Pn, -sU, --top-ports, "50", --max-rate, "{limits.requests_per_second_per_target}", -oX, "-", "{resolved_ip}"]
-forbidden_flags: [--script, -sC, -A, --script-args, -iL, -iR, -oN, -oG, -oA, --resume, --datadir, --proxies, --data, --data-string, --stylesheet]
+forbidden_flags: [--script, -sC, -A, --script-args, -iL, -iR, -oN, -oG, -oA, --resume, --datadir, --proxies, --data, --data-string, --stylesheet, -o, -oM, -oS, -m, -i, --servicedb, --versiondb, --excludefile, --script-args-file, --script-help, --script-updatedb, --resolve-all, --proxy, -b, -sI, --dns-servers, --ip-options]
 capabilities: []                  # top1000 is a TCP connect scan and needs none
 capabilities_by_profile:
   udp_top50: [NET_RAW]            # raw only: a raw_scan runner and a scope that allows raw scans

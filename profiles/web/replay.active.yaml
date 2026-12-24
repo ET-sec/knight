@@ -86,7 +86,9 @@ argv_by_profile:
 # them as it checks the templates), so a call that asks for no control keeps its argv and argument hash.
 argv_when_set:
   controls: [--controls, "{inputs.controls}", --control-path, "{replay.control_path}"]
-forbidden_flags: []
+# The tool reads both for the request profile alone, whose proxy map fills them:
+# --proxy says where it dials, and --trust names a file it reads.
+forbidden_flags: [--proxy, --trust]
 capabilities: []
 # Three sends and a control of at most 20 seconds each and three one-second gaps fit well inside this.
 timeout_seconds: 120

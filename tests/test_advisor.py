@@ -247,6 +247,7 @@ def test_the_advisor_menu_never_offers_a_grandfathered_tool(tmp_path):
     data.update({"tool": "metasploit", "lane": "infra", "class": "scan", "catalog_profile": "check"})
     data["argv_by_profile"] = {k: ["metasploit", *v[1:]] for k, v in data["argv_by_profile"].items()}
     data.pop("resolve_argv", None)
+    data["forbidden_flags"] = [f for f in data["forbidden_flags"] if not f.startswith("-o")]  # nmap alone reads its own -oX as another flag
     (tmp_path / "profiles" / "infra").mkdir()
     (tmp_path / "profiles" / "infra" / "metasploit.check.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
     path = tmp_path / "catalog" / "tools.yaml"

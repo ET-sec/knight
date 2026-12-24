@@ -68,7 +68,9 @@ inputs:
   limit: {type: int, min: 1, max: 9, default: 1}
 argv_by_profile:
   http: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --target, "{target}", --scheme, http, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "{inputs.sends}", --ordinal, "{inputs.ordinal}", --gap, "0", --state, --burst, --limit, "{inputs.limit}", --uses, "{replay.uses}", --body-b64, "{replay.body_encoded}", --body-sha256, "{inputs.body}", --content-type, "{inputs.content_type}"]
-forbidden_flags: []
+# The tool reads both for the request profile alone, whose proxy map fills them:
+# --proxy says where it dials, and --trust names a file it reads.
+forbidden_flags: [--proxy, --trust]
 capabilities: []
 # The burst's one 20 second cut fits inside this, and with a read so do the two 10 second reads and the second either
 # side of the burst: 42 seconds at most (replay/replay.py DEADLINE_SECONDS, USES_SECONDS and USES_GAP_SECONDS, which

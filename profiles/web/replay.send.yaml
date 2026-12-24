@@ -86,7 +86,9 @@ inputs:
 argv_by_profile:
   http: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --target, "{target}", --scheme, http, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "{inputs.sends}", --ordinal, "{inputs.ordinal}", --gap, "0", --state, --body-b64, "{replay.body_encoded}", --body-sha256, "{inputs.body}", --content-type, "{inputs.content_type}"]
   https: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --target, "{target}", --scheme, https, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "{inputs.sends}", --ordinal, "{inputs.ordinal}", --gap, "0", --state, --body-b64, "{replay.body_encoded}", --body-sha256, "{inputs.body}", --content-type, "{inputs.content_type}"]
-forbidden_flags: []
+# The tool reads both for the request profile alone, whose proxy map fills them:
+# --proxy says where it dials, and --trust names a file it reads.
+forbidden_flags: [--proxy, --trust]
 capabilities: []
 # One send of at most 20 seconds fits well inside this.
 timeout_seconds: 60
