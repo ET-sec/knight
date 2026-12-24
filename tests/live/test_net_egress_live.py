@@ -140,6 +140,52 @@ def test_a_race_burst_and_a_browse_through_the_relay_arrive_whole(net, target, r
     assert fetch(net, f"http://{address}:{port}/", count=BURST) == [banner] * BURST
 
 
+def test_e4b_a_recorded_browser_map_through_the_road_keeps_its_recorders_log(net, target, free_port):
+    """The first call through the guard, the recorder and the road at once.
+    Beside E4, a browser map of the owner's listener runs on knight-net behind its recording relay, through the route:
+    the guard opens the target to the relay's user alone, the relay dials it and records what the browser sent, and the
+    route carries that dial. The relay ends whole with the page's request in its capture, and the route, closed here for its counts, says it
+    carried a connection and an answer, so a map that went round the road fails.
+    Owed to the Mac window, after the hold lift lands: off a Mac, and on a Mac before the lift, it does not run."""
+    import hashlib
+    import json
+    import secrets
+    from datetime import UTC, datetime, timedelta
+
+    from knight import container, guard, images, profile, relaycall, run
+
+    address, port, _ = target
+    eng = livelab.engagement("net-e4b")
+    box = container.Docker(net)
+    prof = profile.load("web", "api-map", catalog_profile="browser")
+    image = images.tag("browser")
+    relay_image = images.tag(relaycall.FOLDER)
+    for tag in (image, relay_image):
+        assert livelab.docker("image", "inspect", tag, daemon=net).returncode == 0, f"knight-net holds no {tag}; knight net images export"
+    call = secrets.token_hex(16)
+    deadline = datetime.now(UTC) + timedelta(minutes=10)
+    seccomp = hashlib.sha256(profile.seccomp_path(prof.seccomp).read_bytes()).hexdigest()
+    isolation = container.Isolation(guard.EGRESS_NETWORK, "e4b", eng, "web", allowed=address, port=port,
+                                    guard_image=box.guard_image(eng), holder_image=box.holder_image(eng), call_id=call, attempt=1,
+                                    deadline=deadline, until=deadline + timedelta(seconds=120), seccomp_sha256=seccomp)
+    argv = prof.argv({"scheme": "http", "port": port}, {"resolved_ip": address, "target": address, "api_map.pages": json.dumps(["/"])})
+    name = f"knight-test-e4b-{secrets.token_hex(6)}"
+    opened = daemons.open_route(address, port)
+    try:
+        outcome = box.run(prof, argv, image, isolation, name=name, timeout=prof.timeout_seconds,
+                          relay=run.relay_for(relay_image, address, port, address))
+    finally:
+        livelab.docker("rm", "-f", name, f"{name}-relay", f"{name}-guard", f"{name}-holder", daemon=net)
+        carried, problems = daemons.close_route(opened)
+    assert problems == [] and carried.get("connections", 0) >= 1 and carried.get("from_target", 0) > 0, (carried, problems)
+    report = outcome.relay
+    assert report is not None and report.complete and not report.garbled, report
+    assert report.counts["requests_forwarded"] >= 1 and report.counts["upstream_connections"] >= 1, report.counts
+    entries = json.loads(report.capture)["log"]["entries"]
+    assert any(e["request"]["url"].endswith("/") and e["response"]["status"] == 200 for e in entries), entries
+    assert isinstance(outcome.relay_guard, guard.Counts) and outcome.relay_guard.v4 >= 1, outcome.relay_guard
+
+
 def test_after_the_route_closes_nothing_is_left(net, target, free_port):
     address, port, banner = target
     opened = daemons.open_route(address, port)

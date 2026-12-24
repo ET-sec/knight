@@ -2752,10 +2752,12 @@ def _fail_not_carried(engagement: str, route: daemons.NetRoute, counts: dict[str
 
 def _route_error(words: str, outcome: Any) -> container.RunError:
     """The RunError a route that failed its call raises after the tool returned, carrying the outcome's egress proxy
-    report as container.Docker._run's own raise does, so the call's proxy log and facts are sealed all the same.
-    Joined with 17B, its relay and relay_guard are set here too."""
+    report, the recorder's report (`relay`) and its guard's counts (`relay_guard`) as container.Docker._run's own raise
+    does, so the call's proxy log and facts and the recorder's log are sealed all the same."""
     error = container.RunError(words)
     error.egress = getattr(outcome, "egress", None)
+    error.relay = getattr(outcome, "relay", None)
+    error.relay_guard = getattr(outcome, "relay_guard", None)
     return error
 
 
