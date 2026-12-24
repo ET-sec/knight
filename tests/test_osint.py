@@ -6482,9 +6482,10 @@ def test_a_broker_whose_kill_was_not_confirmed_keeps_its_start_open(signed, box,
 
 @needs_opa
 @pytest.mark.parametrize("stop", ["halt", "lane"])
-def test_a_broker_killed_by_a_halt_or_a_lane_stop_before_it_was_ready_reads_halted(signed, box, brokers, idle_daemons, stop):
-    # A halt or a lane stop during the broker's ready wait kills the lane's containers, the broker's among them, so
-    # its BrokerError follows the stop: the lookup reads halted, as a fetch killed by one does, with nothing sent.
+def test_a_broker_killed_by_a_halt_or_a_lane_stop_before_it_was_ready_reads_as_that_stop(signed, box, brokers, idle_daemons, stop):
+    # A halt or a lane stop during the broker's ready wait kills the lane's containers, the broker's among them, so its
+    # BrokerError follows the stop: container._unless_stopped asks for the stop and the lookup is filed as that stop and not
+    # as the start's fault, with nothing sent. The kill switch reads halted, a lane stop refused.
     doc = verified(signed, sources=CENSYS_SOURCES)
     key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
     lane = []
@@ -6492,10 +6493,11 @@ def test_a_broker_killed_by_a_halt_or_a_lane_stop_before_it_was_ready_reads_halt
     brokers.on_start = (lambda: audit.halt("lab-001", "drill", "tester")) if stop == "halt" else (lambda: lane.append(True))
     result = censys_lookup(box, doc, lane_stopped=lambda: LANE_STOP if lane else None)
     cls = failure.POLICY if stop == "halt" else failure.DECOY
-    assert (result.status, result.failure_class) == ("halted", cls), result.reasons
+    status, said = ("halted", "engagement halted by kill switch before the fetch started") if stop == "halt" else ("refused", LANE_STOP)
+    assert (result.status, result.failure_class) == (status, cls), result.reasons
     (q,) = entries(osint.QUERY)
-    assert q["sent"] is False and q["status"] == "halted" and q["failure_class"] == cls
-    assert brokers.fails in q["reasons"][0] and (stop == "halt" or LANE_STOP in q["reasons"][0])
+    assert q["sent"] is False and q["status"] == status and q["failure_class"] == cls
+    assert said in q["reasons"][0]
     assert "unstopped" not in q and audit.open_starts(audit.read("lab-001")) == []
     assert box.cmds == [] and len(brokers.handed) == 1
 
