@@ -231,14 +231,14 @@ def test_sarif_reads_the_by_design_table_of_the_models_renderer(home, signed):
     # per row of the table the model's own renderer printed, with that table's hash: /6's seven rows, /5's five, and the
     # table /1 to /4 printed for a model of one of them.
     scan()
-    for renderer in ("knight.report/3", "knight.report/5", "knight.report/6", "knight.report/7", "knight.report/8"):
+    for renderer in ("knight.report/3", "knight.report/5", "knight.report/6", "knight.report/7", "knight.report/8", "knight.report/9"):
         model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=renderer)
         rows, sha = report.by_design(renderer)
         design = [r for r in coverage_results(sarif().document(model, scope.verify(*signed))) if r["kind"] == "notApplicable"]
         assert [r["message"]["text"] for r in design] == [f"Not tested by design: {area}: {reason}" for area, reason in rows], renderer
         assert all(r["properties"] == {"by_design_sha256": sha} for r in design), renderer
     assert len(report.by_design("knight.report/6")[0]) == len(report.BY_DESIGN) + 2
-    assert report.by_design("knight.report/7") == report.by_design("knight.report/8") == report.by_design("knight.report/6")
+    assert report.by_design("knight.report/7") == report.by_design("knight.report/8") == report.by_design("knight.report/9") == report.by_design("knight.report/6")
 
 
 def coverage_prints(signed, rule="knight/coverage/refused"):

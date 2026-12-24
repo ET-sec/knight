@@ -606,7 +606,7 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     path, pub = signed
     notes = report.load_notes(NOTES)
     assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5",
-                                "knight.report/6", "knight.report/7", "knight.report/8") and report.RENDERER == "knight.report/8"
+                                "knight.report/6", "knight.report/7", "knight.report/8", "knight.report/9") and report.RENDERER == "knight.report/9"
     old = report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/1")
     raws = {"full": report.render(old, "full"), "sanitized": report.render(report.sanitize(old, ENGAGEMENT), "sanitized")}
     assert b"Renderer\\: `knight.report/1`" in raws["full"] and b"Replay 1 of" not in raws["full"]
@@ -635,10 +635,10 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     assert json.loads(signature["data"]["statement"])["renderer"] == "knight.report/1"
     for tier in report.TIERS:
         assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES, signed=True) == [], tier
-    # The same chain under knight.report/8, the renderer new reports take, names every replay entry, and lints too.
+    # The same chain under knight.report/9, the renderer new reports take, names every replay entry, and lints too.
     new = report.build(ENGAGEMENT, scope.verify(*signed), None, notes)
     raw = report.render(new, "full")
-    assert b"Renderer\\: `knight.report/8`" in raw
+    assert b"Renderer\\: `knight.report/9`" in raw
     (ver,) = rows_with(raw, 4, "Verified: ")
     assert f", judged on replay entries {entries_said(seqs)}: " in ver[0] and seqs_of(raw, ver[1]) == {v["seq"], *seqs}
     (again,) = rows_with(raw, 4, "Reproduced again: ")
@@ -646,7 +646,7 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     (row,) = rows_with(raw, 6, f": the verifier could not decide at audit chain entry {stuck['seq']}: ")
     assert {r["seq"] for r in c["tried"]} <= seqs_of(raw, row[1])
     kept_new, entry = report.write(new, "full", raw)
-    assert entry["data"]["renderer"] == "knight.report/8"
+    assert entry["data"]["renderer"] == "knight.report/9"
     assert report.lint(kept_new, ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == []
     # A renderer this version does not hold renders nothing.
     with pytest.raises(report.ReportError, match="knight.report/99"):
@@ -722,13 +722,14 @@ def on_knight_net(monkeypatch, basis: str) -> list[int]:
 def test_renderer_4_is_the_default_and_3_still_renders_and_lints(home, signed):
     # New reports took knight.report/5, and /1 to /3 stay renderable, so a report any of them wrote
     # still lints. New reports moved to knight.report/6, and the started call line to /7; /5 and /6 stay
-    # renderable too, and an earlier decision moves new reports to /8. A renderer this version does not hold renders nothing.
+    # renderable too, an earlier decision moves new reports to /8 and M3b part 12 to /9. A renderer this version does not hold
+    # renders nothing.
     report = importlib.import_module("knight.report")
-    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", FIVE, SIX, SEVEN, EIGHT)
-    assert report.RENDERER == EIGHT
+    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", FIVE, SIX, SEVEN, EIGHT, NINE)
+    assert report.RENDERER == NINE
     verified_csp()
     model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
-    assert model.renderer == EIGHT
+    assert model.renderer == NINE
     four, three_ = render_and_lint(signed, FIVE), render_and_lint(signed, "knight.report/3")
     for tier in report.TIERS:
         assert b"Renderer\\: `knight.report/5`" in four[tier] and b"Renderer\\: `knight.report/3`" in three_[tier]
@@ -2023,7 +2024,7 @@ def test_report_rendered_records_its_tier_and_stales_no_plan(home, tmp_path, sig
     (copy,) = [p for p in out.iterdir() if "-full-" in p.name]
     entry = entries[0]
     d = entry["data"]
-    assert d["tier"] == "full" and d["renderer"] == EIGHT
+    assert d["tier"] == "full" and d["renderer"] == NINE
     assert d["at"] == {"seq": plan_entry["seq"], "hash": plan_entry["hash"]}
     assert d["sha256"] == hashlib.sha256(copy.read_bytes()).hexdigest()
     assert d["notes_sha256"] == hashlib.sha256(NOTES.read_bytes()).hexdigest()
@@ -3869,7 +3870,7 @@ def test_sign_records_report_signed_with_both_hashes_and_the_set(home, tmp_path,
     assert set(said) == {"engagement", "at", "renderer", "tiers", "verified", "dropped", "candidates", "not_tested_sha256", "notes_sha256",
                          "tester", "operator", "time"}
     assert data["statement"] == json.dumps(said, sort_keys=True, separators=(",", ":"))
-    assert (said["engagement"], said["at"], said["renderer"], said["tiers"]) == (ENGAGEMENT, rendered_at, EIGHT, sha)
+    assert (said["engagement"], said["at"], said["renderer"], said["tiers"]) == (ENGAGEMENT, rendered_at, NINE, sha)
     # The statement names findings by their keyed ids, so neither signature file carries a raw id.
     keyed = importlib.import_module("knight.report").keyed_id
     assert said["verified"] == [keyed(ENGAGEMENT, f["id"])] and said["dropped"] == [keyed(ENGAGEMENT, others[0]["id"])]
@@ -7858,8 +7859,10 @@ def test_a_run_without_the_proxy_adds_nothing_to_section_9(verified, home, monke
     fake.answers["nmap.service_scan"] = lambda r: test_run.NMAP_XML
     assert run.execute(dict(test_run.SCAN), verified[0], verified[2]).status == "done"
     full, _clean = mcp_both_tiers(verified)
+    # From knight.report/9 on, the section also says the chain holds no change log entry.
     assert [r[0] for r in fact_lines(full, 9)] == [
-        "Risk classes of the profiles run, from the tool catalog: recon.", "Tool nmap, profile (empty): risk class recon, 1 run."]
+        "Risk classes of the profiles run, from the tool catalog: recon.", "Tool nmap, profile (empty): risk class recon, 1 run.",
+        importlib.import_module("knight.report").CHANGES_NONE]
 
 
 # --- A blind probe and its callback in the report ---------------------------
@@ -10191,15 +10194,17 @@ def test_a_chain_written_before_prints_its_places_as_fixed_words_at_report_8_and
             assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], (renderer, tier)
 
 
-# A new report renders at knight.report/8 by default, and its header and its chain entry say so.
-def test_a_new_report_renders_at_report_8_by_default(home, signed):
+# A new report renders at the newest renderer by default, knight.report/9, and its
+# header and its chain entry say so; /8 stays renderable.
+def test_a_new_report_renders_at_report_9_by_default(home, signed):
     report = importlib.import_module("knight.report")
     scan()
-    assert report.RENDERER == "knight.report/8" and report.RENDERERS[-1] == report.RENDERER and "knight.report/7" in report.NO_PLACES
+    assert report.RENDERER == "knight.report/9" and report.RENDERERS[-1] == report.RENDERER and "knight.report/7" in report.NO_PLACES
+    assert "knight.report/8" in report.NO_M3B_EVIDENCE
     model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
-    assert model.renderer == "knight.report/8"
+    assert model.renderer == "knight.report/9"
     _kept, entry = report.write(model, "full", report.render(model, "full"))
-    assert entry["data"]["renderer"] == "knight.report/8"
+    assert entry["data"]["renderer"] == "knight.report/9"
 
 
 # Lint rule 11 searches Knight's own words for a home folder's shape in the sanitized tier, so a
@@ -10425,3 +10430,2114 @@ def test_a_finding_fixed_then_reproduced_is_verified_again_in_section_4_and_the_
     said = json.loads(signature["data"]["statement"])
     # A statement with no fixed finding names no fixed list, so it is the one it was before the retest flow.
     assert report.keyed_id(ENGAGEMENT, f["id"]) in said["verified"] and "fixed" not in said
+
+
+# --- knight.report/9: the Request line of each replay call an exploit class finding --------
+# rests on. The full tier names the request, its hashes and a body by its hash, length, content type and input member;
+# the sanitized tier the path and the hashes as keyed handles. No line prints a body byte.
+
+NINE = "knight.report/9"
+SQL_FIXTURE = "40018-positive.jsonl"
+FORM = "application/x-www-form-urlencoded"
+
+
+def sql_finding():
+    """The SQL injection candidate of ZAP's active scan (rule 40018, read with a control send), exploit class work."""
+    from test_findings import SQL_REPORT, scan_by
+
+    scan_by("active", "za", json.dumps(SQL_REPORT).encode())
+    (f,) = findings.collect(ENGAGEMENT)
+    return f
+
+
+def started_change(f, body: bytes, run_id: str, *, burst: int | None = None, held: bool = True) -> int:
+    """A call_started entry whose change log object names `body`, as a send's (or, with `burst`, a race's) does, and with
+    `held` the input member that holds it; its seq. Written by hand: no verdict rests on a send or a race today, since
+    findings._judged_again holds an active scan finding to replay.active calls, so a chain that names one is built."""
+    from knight import changelog, paths
+
+    sha = hashlib.sha256(body).hexdigest()
+    change = dict.fromkeys(changelog.KEYS)
+    # The change names the verdict's own method: changelog.change writes no change of GET, so this chain is
+    # hand-built, but it holds no two methods for one call.
+    change.update(effect=changelog.EFFECT, kind="replay", lane="web", tool="replay", profile="race" if burst else "send", target=SCAN["target"],
+                  scheme="http", port=3000, finding=f["id"], source={"tool": "zap", "profile": "active"}, method=f["location"]["method"], path=f["location"]["path"],
+                  content_type=FORM, body_sha256=sha, body_bytes=len(body), request_sha256=request_of(f)["request_sha256"], undo="delete_created")
+    if burst:
+        change["burst"] = burst
+    if held:
+        (paths.home() / "inputs").mkdir(parents=True, exist_ok=True)
+        (paths.home() / "inputs" / sha).write_bytes(body)
+    return audit.append(ENGAGEMENT, audit.CALL_STARTED, {"run_id": run_id, "lane": "web", "tool": "replay", "profile": "active",
+                                                          "target": SCAN["target"], "change": change})["seq"]
+
+
+def from_start(monkeypatch, start: int | None):
+    """A context in which run.write_record writes the call entry naming `start` as its start entry, as the run loop does."""
+    real = run.write_record
+    ctx = monkeypatch.context()
+    m = ctx.__enter__()
+    if start is not None:
+        m.setattr(run, "write_record", lambda result, extra, *a, **k: real(result, {**extra, "start_entry": start}, *a, **k))
+    return ctx
+
+
+def sql_one_call(monkeypatch, body: bytes | None = None, **kw):
+    """The SQL finding verified by one replay.active call of three sends and a control send, whose entry names a start
+    entry with a body when `body` is given; the finding, the call entry, the start entry's seq and the verdict."""
+    f = sql_finding()
+    start = started_change(f, body, "v1", **kw) if body is not None else None
+    ctx = from_start(monkeypatch, start)
+    try:
+        rep = replay(f, SQL_FIXTURE, profile="active")
+    finally:
+        ctx.__exit__(None, None, None)
+    v = verdict("finding_replayed", f, rep)
+    return f, rep, start, v
+
+
+def sql_three_calls():
+    """The SQL finding verified by three one-send replay.active calls, the first with the control send after its payload
+    send, as knight verify gives a row that reads the body; the finding, the three call entries and the verdict."""
+    f = sql_finding()
+    loc, sha = f["location"], request_of(f)["request_sha256"]
+    header = findings.host_header(loc["host"], loc["scheme"], loc["port"])
+    control = findings.request_bytes(loc["method"], verify_web.control_for(f), header)[1]
+    rows = [json.loads(line) for line in (REPLIES / SQL_FIXTURE).read_text().splitlines()]
+    reps = []
+    for n, picked in enumerate(([rows[0], rows[3]], [rows[1]], [rows[2]]), 1):
+        lines = [{**r, "send": i, "request_sha256": control if r.get("control") else sha} for i, r in enumerate(picked, 1)]
+        out = b"".join(json.dumps(r).encode() + b"\n" for r in lines)
+        sealed.key(ENGAGEMENT)
+        ev = run.store_evidence(ENGAGEMENT, out)
+        named = {"finding": f["id"], "tool": "zap", "profile": "active", "request_sha256": sha, **({"control_sha256": control} if n == 1 else {})}
+        call = {"engagement": ENGAGEMENT, "run_id": f"a{n}", "lane": "web", "tool": "replay", "profile": "active", "target": SCAN["target"],
+                "inputs": {"finding": f["id"], "scheme": loc["scheme"], "port": loc["port"], "sends": 1, "ordinal": n, **({"controls": 1} if n == 1 else {})},
+                "resolved_address": APPROVED, "replay_of": named}
+        responses = [{"target": SCAN["target"], **r} for r in parse.replay_v1(out)]
+        run.write_record(run.Result("done", call, evidence_sha256=ev, responses=responses), {})
+        reps.append(last_call())
+    v = three_verdict("finding_replayed", f, reps)
+    return f, reps, v
+
+
+def request_rows(raw: bytes) -> list[tuple[str, str]]:
+    return rows_with(raw, 4, "Request of ")
+
+
+def test_renderer_9_follows_the_places_renderer_and_names_no_older_tuple():
+    report = importlib.import_module("knight.report")
+    assert report.RENDERER == NINE and report.RENDERERS == (*report.NO_M3B_EVIDENCE, NINE)
+    assert report.NO_M3B_EVIDENCE == (*report.NO_PLACES, EIGHT)
+    assert report.by_design(NINE) == report.by_design(SIX)
+
+
+def test_a_consistent_chains_request_line_names_the_get_it_replayed_with_no_body(home, signed, monkeypatch):
+    # The reachable case. A verified exploit class finding seen with GET, replayed by replay.active with
+    # no change log object: the Request line names the verdict's GET, its URL and parameter, the request and control
+    # SHA-256 its call's replay_of binds, and no body. The test that put a POST change under this GET verdict is gone.
+    f, rep, _start, v = sql_one_call(monkeypatch)
+    assert findings.collect(ENGAGEMENT)[0]["status"] == "verified" and f["location"]["method"] == "GET"
+    full = rendered(signed)
+    named, req = rep["data"]["replay_of"], request_of(f)
+    (line,) = request_rows(full)
+    assert line[0] == (f"Request of the replay call at audit chain entry {rep['seq']}: GET {req['url']}, parameter q, request SHA-256 "
+                       f"{named['request_sha256']}, control request SHA-256 {named['control_sha256']}, with no body."), line[0]
+    row = index_rows(full)[line[1]]
+    assert row[1] == "`call`" and seqs_of(full, line[1]) == {rep["seq"]}
+    assert rep["data"]["record_sha256"] in row[4] and rep["data"]["evidence_sha256"] in row[4]
+
+
+def test_the_sanitized_tier_prints_keyed_handles_never_the_request_or_body_digest(home, signed, monkeypatch):
+    report = importlib.import_module("knight.report")
+    body = b"q=%27%28&note=plain-form-body"
+    f, rep, _start, _v = sql_one_call(monkeypatch, body)
+    full, clean = both_tiers(signed)
+    named, sha = rep["data"]["replay_of"], hashlib.sha256(body).hexdigest()
+    made = report._Handles(ENGAGEMENT)
+    (line,) = request_rows(clean)
+    assert line[0] == (f"Request of the replay call at audit chain entry {rep['seq']}: path {made.of('path', f['location']['path'])}, "
+                       f"request SHA-256 {made.of('path', named['request_sha256'])}, control request SHA-256 {made.of('path', named['control_sha256'])}, "
+                       f"body SHA-256 {made.of('path', sha)}."), line[0]
+    said = clean.decode()
+    for raw_value in (named["request_sha256"], named["control_sha256"], sha, f["location"]["path"], FORM, f"inputs/{sha}", str(len(body)) + " bytes"):
+        assert raw_value not in said, raw_value
+    # The full tier's line and the sanitized tier's line rest on one claim, with one id in both tiers.
+    (full_line,) = request_rows(full)
+    assert full_line[1] == line[1]
+
+
+def test_a_finding_replayed_by_three_calls_prints_each_calls_request(home, signed):
+    # The verifier writes a verdict on one call of three sends or on three calls of one (verify.web.judge_replays), never
+    # on two, so the several-calls case is three.
+    f, reps, _v = sql_three_calls()
+    assert findings.collect(ENGAGEMENT)[0]["status"] == "verified"
+    full, clean = both_tiers(signed)
+    req = request_of(f)
+    for raw in (full, clean):
+        lines = request_rows(raw)
+        assert [t.split(":")[0] for t, _cid in lines] == [f"Request of replay {k} of 3, the call at audit chain entry {r['seq']}" for k, r in enumerate(reps, 1)]
+        assert [seqs_of(raw, cid) for _t, cid in lines] == [{r["seq"]} for r in reps]
+    full_lines = request_rows(full)
+    assert "control request SHA-256" in full_lines[0][0] and all("control request" not in t for t, _c in full_lines[1:])
+    assert all(t.endswith(", with no body.") and f"GET {req['url']}, parameter q, request SHA-256 {req['request_sha256']}" in t for t, _c in full_lines)
+
+
+def test_a_race_call_prints_one_request_line_naming_its_body_like_a_send(home, signed, monkeypatch):
+    body = b"q=%27%28&note=race-form-body"
+    _f, rep, start, _v = sql_one_call(monkeypatch, body, burst=5)
+    full = rendered(signed)
+    sha = hashlib.sha256(body).hexdigest()
+    (line,) = request_rows(full)
+    assert line[0].endswith(f", control request SHA-256 {rep['data']['replay_of']['control_sha256']}, 5 copies bound to send together, body SHA-256 {sha}, "
+                            f"{len(body)} bytes of {FORM}; "
+                            + importlib.import_module("knight.report").BODY_POINTER.format(member=f"inputs/{sha}") + "."), line[0]
+    # One replay entry gets no Replay k of n line, so the Request line names the copies.
+    assert ", 5 copies bound to send together" in line[0] and seqs_of(full, line[1]) == {rep["seq"], start}
+
+
+def test_a_scan_class_finding_prints_no_request_line(home, signed):
+    # The CSP finding of ZAP's baseline is scan class work: its replay resends a GET a passive scan saw, and it gets none.
+    verified_three()
+    full, clean = both_tiers(signed)
+    assert not request_rows(full) and not request_rows(clean)
+
+
+def test_a_knight_report_8_report_renders_its_old_bytes(home, signed, monkeypatch):
+    # The same chain at knight.report/8 prints no Request line in either tier and lints clean; /9 prints one in each.
+    report = importlib.import_module("knight.report")
+    body = b"q=%27%28&note=plain-form-body"
+    sql_one_call(monkeypatch, body)
+    head = audit.entries(ENGAGEMENT)[-1]["seq"]
+    models = {r: report.build(ENGAGEMENT, scope.verify(*signed), head, report.load_notes(NOTES), renderer=r) for r in (EIGHT, NINE)}
+    eight, nine = ({"full": report.render(m, "full"), "sanitized": report.render(report.sanitize(m, ENGAGEMENT), "sanitized")} for m in models.values())
+    for r, m in models.items():
+        for tier_model, tier in ((m, "full"), (report.sanitize(m, ENGAGEMENT), "sanitized")):
+            kept, _entry = report.write(tier_model, tier, report.render(tier_model, tier))
+            assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], (r, tier)
+    for tier in ("full", "sanitized"):
+        assert not request_rows(eight[tier]) and len(request_rows(nine[tier])) == 1, tier
+        # Apart from the renderer word and the lines knight.report/9 adds (the Request and Differential lines, and section
+        # 9's change log list), the two renders are the same lines.
+        added = ("Renderer", "Request of ", "Differential", "Change started at", "Changes the change log records", "no change log entry")
+        old = [line for line in eight[tier].decode().splitlines() if line and "Renderer" not in line]
+        new = [line for line in nine[tier].decode().splitlines() if line and not any(word in line for word in added)]
+        assert [re.sub(r"<!--claim:c[0-9]+-->", "", line) for line in old if not line.startswith("| c")] == \
+               [re.sub(r"<!--claim:c[0-9]+-->", "", line) for line in new if not line.startswith("| c")], tier
+
+
+# --- knight.report/9: the Differential line of a verdict whose judge compares reads, a ----
+# claim of kind finding_verdict on the verdict and the call whose record it read, and a callback
+# finding's claim of kind callback_read on its read of the listener. Statuses and counts only, in both tiers.
+
+
+def write_and_lint(model, tier: str, signed) -> list[str]:
+    report = importlib.import_module("knight.report")
+    kept, _entry = report.write(model, tier, report.render(model, tier))
+    return report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES)
+
+
+def differential_rows(raw: bytes) -> list[tuple[str, str]]:
+    return rows_with(raw, 4, "Differential: ")
+
+
+def test_a_web_control_line_prints_statuses_and_a_marker_count_never_a_marker(home, signed, monkeypatch):
+    f, rep, _start, v = sql_one_call(monkeypatch)
+    full, clean = both_tiers(signed)
+    (control,) = [r for r in records.open(ENGAGEMENT).read_record(rep["data"])["responses"] if r.get("control")]
+    for raw in (full, clean):
+        (line,) = differential_rows(raw)
+        assert line[0] == (f"Differential: the control send without the attack value got status 200, {control['body_bytes']} bytes, and arrived "
+                           "whole; the payload sends got 500, 500 and 500, and 3 of the 3 held a marker the criteria read."), line[0]
+        assert "SQLITE" not in line[0] and "SQL" not in line[0]
+    # The markers the replies held are words of the criteria table: on neither tier's line, and nowhere in the sanitized
+    # tier (the full tier's criteria line and the scanner's excerpt, full tier only, name them as they always did).
+    body = records.open(ENGAGEMENT).read_record(rep["data"])
+    words = {m for r in body["responses"] for m in r.get("markers") or []}
+    lines = [differential_rows(raw)[0][0] for raw in (full, clean)]
+    assert words and not any(w in said for w in words for said in [*lines, clean.decode()])
+
+
+def test_a_control_send_verdict_prints_its_reads_claiming_its_entry(home, signed, monkeypatch):
+    # D12-3 A: the line prints what the reads got, and the result and reason stay on the Verified line alone; its claim
+    # is of kind finding_verdict and rests on the verdict entry and the replay call whose record it read.
+    f, rep, _start, v = sql_one_call(monkeypatch)
+    full = rendered(signed)
+    (line,) = differential_rows(full)
+    row = index_rows(full)[line[1]]
+    assert row[1] == "`finding_verdict`" and seqs_of(full, line[1]) == {v["seq"], rep["seq"]}
+    assert rep["data"]["record_sha256"] in row[4]
+    assert v["data"]["reason"] not in line[0] and "reproduced" not in line[0]
+
+
+def test_a_returned_findings_differential_line_reads_the_retests_replay_not_the_first_proofs(home, signed, tmp_path):
+    # The two proofs got other statuses, so a line that read the first proof's replays under the retest's verdict shows. The
+    # words and the claim take the list of calls separately, so both are asked.
+    from test_findings import by_id, retest, retested, sql_verified
+
+    f = sql_verified()
+    first = f["reproduce"]["chain_seq"]
+    retest("finding_retest_fixed", f, [retested("40018-negative.jsonl", "r1")])
+    sends = [json.loads(line) for line in (REPLIES / SQL_FIXTURE).read_text().splitlines()]
+    later = tmp_path / "later-positive.jsonl"
+    later.write_text("".join(json.dumps({**s, "started": "2026-12-23T05:59:00.000000Z", **({} if s.get("control") else {"status": 501})}) + "\n" for s in sends))
+    rep = retested(later, "r2")
+    back = retest("finding_retest_reproduced", by_id(f["id"]), [rep])
+    assert by_id(f["id"])["status"] == "verified" and rep["seq"] != first
+    for raw in both_tiers(signed):
+        (line,) = differential_rows(raw)
+        assert "; the payload sends got 501, 501 and 501, and 3 of the 3 held a marker the criteria read." in line[0], line[0]
+        assert seqs_of(raw, line[1]) == {back["seq"], rep["seq"]}
+
+
+def test_a_finding_with_no_control_send_prints_no_differential_line(home, signed):
+    # The CSP finding's row reads no body and takes no control send, so nothing compares reads: no line.
+    verified_three()
+    full, clean = both_tiers(signed)
+    assert not differential_rows(full) and not differential_rows(clean)
+
+
+# Two account names no fixed word of the report holds, so a test can look for each anywhere in a line.
+ACTOR_ACCOUNT, OWNER_ACCOUNT = "acctzqactor", "acctzqowner"
+
+
+def access_verified(verified, *, seeded: bool = False):
+    """An access finding verified by knight verify on its swap call's (or seeded read's) own record."""
+    from test_findings_access import judged_scan, seed_scan, verify_now
+
+    named = {"account": ACTOR_ACCOUNT, "owner_account": OWNER_ACCOUNT}
+    entry = seed_scan(**named) if seeded else judged_scan(**named)
+    verify_now(verified)
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["status"] == "verified"
+    (v,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] in findings.VERDICTS]
+    return f, entry, v
+
+
+def verified_tiers(verified) -> tuple[bytes, bytes]:
+    report = importlib.import_module("knight.report")
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    return report.render(model, "full"), report.render(report.sanitize(model, ENGAGEMENT), "sanitized")
+
+
+def lint_both(verified) -> list[str]:
+    report = importlib.import_module("knight.report")
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    problems = []
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        kept, _entry = report.write(m, tier, report.render(m, tier))
+        problems += report.lint(kept, ENGAGEMENT, pub=verified[2], scope=verified[3], notes=NOTES)
+    return problems
+
+
+def test_an_access_verdict_prints_each_rounds_statuses(home, verified):
+    _f, entry, v = access_verified(verified)
+    full, clean = verified_tiers(verified)
+    one = "owner 200, the other account 200, no session 401"
+    for raw in (full, clean):
+        (line,) = differential_rows(raw)
+        assert line[0] == f"Differential: round 1: {one}; round 2: {one}; round 3: {one}.", line[0]
+        assert seqs_of(raw, line[1]) == {v["seq"], entry["seq"]} and index_rows(raw)[line[1]][1] == "`finding_verdict`"
+    assert lint_both(verified) == []
+
+
+def test_the_sanitized_differential_line_names_no_account(home, verified):
+    from test_findings_access import BODY, MARKER, NONCE
+
+    access_verified(verified)
+    full, clean = verified_tiers(verified)
+    (line,) = differential_rows(clean)
+    for value in (ACTOR_ACCOUNT, OWNER_ACCOUNT, MARKER, NONCE, BODY):
+        assert value not in line[0] and value not in clean.decode(), value
+    # The full tier names the accounts on its own line, never on this one.
+    (full_line,) = differential_rows(full)
+    assert full_line[0] == line[0] and ACTOR_ACCOUNT in full.decode()
+
+
+def test_a_seeded_access_verdict_prints_the_write_status_then_each_rounds_statuses(home, verified):
+    from test_findings_access import CANARY_SHA256
+
+    _f, entry, v = access_verified(verified, seeded=True)
+    full, clean = verified_tiers(verified)
+    one = "owner 200, the other account 200, no session 401"
+    for raw in (full, clean):
+        (line,) = differential_rows(raw)
+        assert line[0] == f"Differential: the seed write got status 204; round 1: {one}; round 2: {one}; round 3: {one}.", line[0]
+        assert CANARY_SHA256 not in raw.decode() and seqs_of(raw, line[1]) == {v["seq"], entry["seq"]}
+    assert lint_both(verified) == []
+
+
+def test_an_upgrade_verdict_prints_each_rounds_four_handshake_statuses_and_no_cookie_word(home, verified):
+    from test_findings_access import verify_now
+    from test_upgrade import HEAD, NONCE, REQUEST, SENT, upgrade_scan
+
+    entry = upgrade_scan()
+    verify_now(verified)
+    (v,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] in findings.VERDICTS]
+    full, clean = verified_tiers(verified)
+    one = "own Origin 101, foreign Origin 101, foreign Origin with Fetch Metadata 101, no session 403"
+    for raw in (full, clean):
+        (line,) = differential_rows(raw)
+        assert line[0] == f"Differential: round 1: {one}; round 2: {one}; round 3: {one}.", line[0]
+        assert seqs_of(raw, line[1]) == {v["seq"], entry["seq"]}
+        for value in (HEAD, NONCE, REQUEST, "samesite", "SameSite", "covers", "accept"):
+            assert value not in line[0], value
+    assert set(SENT) and lint_both(verified) == []
+
+
+def test_an_out_of_form_record_that_hashes_clean_says_its_reads_cannot_be_shown_and_lints(home, verified):
+    # D12-3 condition 2: a record that reads and hashes clean but lacks a field the line wants prints fixed words, never a
+    # blank, keeps its call claim, and lints. Here the sessionless reads hold no status, a shape the parser never writes
+    # and the judge reads as no read of the object, so the verdict still stands.
+    from test_findings_access import judged_scan, swap_line, verify_now
+
+    report = importlib.import_module("knight.report")
+    rows = [{"target": "juice-shop.lab.test", **r} for r in parse.swap_v1(swap_line())]
+    for r in rows[0]["rounds"]:
+        r["none"] = {k: v for k, v in r["none"].items() if k != "status"}
+    entry = judged_scan(swaps=rows)
+    verify_now(verified)
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["status"] == "verified", f["status"]
+    (v,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] in findings.VERDICTS]
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    for m_, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        raw = report.render(m_, tier)
+        (line,) = differential_rows(raw)
+        assert line[0] == report.DIFFERENTIAL_UNREAD and seqs_of(raw, line[1]) == {v["seq"], entry["seq"]}, line
+    assert lint_both(verified) == []
+
+
+def test_a_changed_record_behind_a_differential_line_fails_lint_naming_the_record(home, signed, monkeypatch):
+    # D12-3 condition 2: a record changed after the render is never shown as "cannot be shown": lint hashes it again and
+    # names it, and the build itself refuses to read it.
+    report = importlib.import_module("knight.report")
+    _f, rep, _start, _v = sql_one_call(monkeypatch)
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    kept, _entry = report.write(model, "full", report.render(model, "full"))
+    stored = records.run_dir(ENGAGEMENT, rep["data"]["run_id"]) / rep["data"]["record"]
+    sealed.write(stored, sealed.raw(stored).replace(b'"status": 200', b'"status": 201'))
+    problems = report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES)
+    named = [p for p in problems if re.fullmatch(rf"audit entry {rep['seq']}, which claim c[0-9]+ rests on: record {re.escape(rep['data']['record'])} .+", p)]
+    assert named, problems
+    assert not any(report.DIFFERENTIAL_UNREAD in p for p in problems)
+    with pytest.raises((report.ReportError, findings.FindingError), match=re.escape(rep["data"]["record"])):
+        report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+
+
+def test_a_differential_line_reads_the_call_its_verdict_judged_not_a_newer_one(home, verified):
+    # D12-3 condition 1: a verdict judged on call u1 while a later call u2 reports the same finding: the line reads u1's
+    # record and claims u1's entry, the call the Verified line names, never the finding's newest call.
+    from test_findings_access import verify_now
+    from test_upgrade import handshake, opened, upgrade_scan
+
+    first = upgrade_scan(run_id="u1")
+    verify_now(verified)
+    # U2's record differs from u1's (its sessionless handshake got 401 in the first round of reads, not 403), so the line's
+    # words show which record it read, as its claim shows which entry.
+    later = upgrade_scan(row=opened({"none": handshake(401)}, {}, {}), run_id="u2")
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["status"] == "verified" and len(f["sources"]) == 2 and f["reproduce"]["upgrade"]["source_entry"] == first["seq"]
+    full, _clean = verified_tiers(verified)
+    (line,) = differential_rows(full)
+    assert first["seq"] in seqs_of(full, line[1]) and later["seq"] not in seqs_of(full, line[1])
+    assert line[0].startswith("Differential: round 1: own Origin 101, foreign Origin 101, foreign Origin with Fetch Metadata 101, no session 403;")
+    assert "401" not in line[0], line[0]
+    (ver,) = rows_with(full, 4, "Verified: ")
+    assert f"own record at audit chain entry {first['seq']}" in ver[0]
+
+
+def test_a_finding_verdict_claim_on_a_retest_entry_resolves_and_on_a_call_entry_fails_lint(home, signed, monkeypatch):
+    report = importlib.import_module("knight.report")
+    f, rep, _start, v = sql_one_call(monkeypatch)
+    by_seq = {e["seq"]: e for e in audit.entries(ENGAGEMENT)}
+    head = max(by_seq)
+    # A claim on the verdict and its call resolves; one on the call alone, or on a scan's call, does not.
+    assert report._verdict_resolves("c1", {v["seq"]: by_seq[v["seq"]], rep["seq"]: by_seq[rep["seq"]]}, head) == []
+    assert report._verdict_resolves("c1", {rep["seq"]: by_seq[rep["seq"]]}, head) == [
+        f"claim c1 is a finding verdict claim, and names no verdict or retest entry in the chain at entry {head}"]
+    # A retest entry resolves as a verdict does.
+    from test_findings import retest, retested
+
+    e = retest("finding_retest_fixed", findings.collect(ENGAGEMENT)[0], [retested("40018-negative.jsonl", "r1")])
+    assert e["kind"] in findings.RETESTS
+    assert report._verdict_resolves("c2", {e["seq"]: e}, e["seq"]) == []
+    # An entry of another kind beside a verdict is refused by name.
+    other = report._verdict_resolves("c3", {v["seq"]: by_seq[v["seq"]], 1: {"kind": "plan", "seq": 1}}, head)
+    assert other == ["claim c3 is a finding verdict claim, and rests on audit entry 1, which is neither a verdict, a retest nor a call"]
+    # Through lint: a report whose index names the call entry alone under the verdict kind fails rule 4 in those words.
+    model = report.build(ENGAGEMENT, scope.verify(*signed), v["seq"], report.load_notes(NOTES))
+    raw = report.render(model, "full").decode()
+    (line,) = differential_rows(raw.encode())
+    cid = line[1]
+    row = next(r for r in raw.splitlines() if r.startswith(f"| {cid} |"))
+    cells = row.split(" | ")
+    entries, hashes = cells[2].split("\\, "), cells[3].split("\\, ")
+    keep = [i for i, s in enumerate(entries) if int(s) == rep["seq"]]
+    forged = " | ".join([cells[0], cells[1], "\\, ".join(entries[i] for i in keep), "\\, ".join(hashes[i] for i in keep), *cells[4:]])
+    kept, _entry = report.write(model, "full", raw.replace(row, forged).encode())
+    problems = report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES)
+    assert f"claim {cid} is a finding verdict claim, and names no verdict or retest entry in the chain at entry {v['seq']}" in problems, problems
+
+
+def test_a_callback_line_claims_the_callback_read_entry(home, tmp_path, signed, monkeypatch):
+    import test_verifier
+
+    report = importlib.import_module("knight.report")
+    path, pub = signed
+    test_verifier.oast_scan(sent=(("/zzcbpath", "zzcbparam", CB),))
+    test_verifier.listening(monkeypatch, test_verifier.listener_log(None, CB))
+    test_verifier.verifier.verify(ENGAGEMENT, "v1", scope.verify(path, pub), pub)
+    (f,) = findings.collect(ENGAGEMENT, public_key=pub)
+    read = f["reproduce"]["chain_seq"]
+    assert audit.entries(ENGAGEMENT)[[e["seq"] for e in audit.entries(ENGAGEMENT)].index(read)]["kind"] == findings.CALLBACK_READ
+    model = report.build(ENGAGEMENT, scope.verify(path, pub), None, report.load_notes(NOTES), public_key=pub)
+    full = report.render(model, "full")
+    (line,) = rows_with(full, 4, "Confirmed by a callback: ")
+    assert index_rows(full)[line[1]][1] == "`callback_read`" and seqs_of(full, line[1]) == {read}
+    assert write_and_lint(model, "full", signed) == []
+    # A claim of that kind on any other entry does not resolve.
+    by_seq = {e["seq"]: e for e in audit.entries(ENGAGEMENT)}
+    scan_seq = f["sources"][0]["chain_seq"]
+    assert report._callback_resolves("c1", {scan_seq: by_seq[scan_seq]}, max(by_seq)) == [
+        f"claim c1 is a callback read claim, and rests on audit entry {scan_seq}, which is no read of Knight's callback listener"]
+    assert report._callback_resolves("c1", {}, 7) == ["claim c1 is a callback read claim, and names no read of Knight's callback listener in the chain at entry 7"]
+    # Under knight.report/8 the line keeps the finding kind it had.
+    old = report.render(report.build(ENGAGEMENT, scope.verify(path, pub), None, report.load_notes(NOTES), renderer=EIGHT, public_key=pub), "full")
+    (line,) = rows_with(old, 4, "Confirmed by a callback: ")
+    assert index_rows(old)[line[1]][1] == "`finding`"
+
+
+def test_a_knight_report_8_report_prints_no_differential_line(home, verified):
+    report = importlib.import_module("knight.report")
+    access_verified(verified)
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES), renderer=EIGHT)
+    assert not differential_rows(report.render(model, "full"))
+
+
+# --- knight.report/9: section 9 lists the changes the change log records --------
+# One row per change changelog.entries pairs, in three forms: an outcome recorded, closed with no outcome, never closed.
+# Each row names where to undo it; the sanitized tier prints handles and counts, never a path, a seed or a raw digest.
+
+API_DEFINITION = hashlib.sha256(b"openapi: 3.0.0 published by the vendor").hexdigest()
+
+
+def a_change(kind: str, tool: str, profile: str, **more) -> dict:
+    """A change log object as changelog.change writes one: every key of KEYS, then what `more` sets or adds."""
+    from knight import changelog
+
+    change = dict.fromkeys(changelog.KEYS)
+    change.update(effect=changelog.EFFECT, kind=kind, lane="web", tool=tool, profile=profile, target=SCAN["target"], scheme="http", port=3000,
+                  undo=changelog.SEE_EVIDENCE)
+    change.update(more)
+    return change
+
+
+def changed(change: dict, run_id: str, *, close: bool = True, outcome: dict | None = None) -> tuple[int, dict | None]:
+    """A call_started entry holding `change`, then, with `close`, the call's record and its call entry naming that start, with
+    `outcome` as its change_outcome when given (a settled one is kept as it is); the start's seq and the call entry."""
+    start = audit.append(ENGAGEMENT, audit.CALL_STARTED, {"run_id": run_id, "lane": change["lane"], "tool": change["tool"], "profile": change["profile"],
+                                                           "target": SCAN["target"], "change": change})["seq"]
+    if not close:
+        return start, None
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, run_id.encode())
+    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": change["lane"], "tool": change["tool"], "profile": change["profile"], "target": SCAN["target"],
+            "inputs": {"scheme": "http", "port": 3000}, "resolved_address": APPROVED}
+    from knight import changelog
+
+    # The outcome is written as given, settled or not, so a test can hand one a later Knight might write.
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(changelog, "outcome", lambda state, *_a, **_k: state)
+        run.write_record(run.Result("done", call, evidence_sha256=ev), {"start_entry": start, **({"change_outcome": outcome} if outcome is not None else {})})
+    return start, last_call()
+
+
+def send_change(profile: str = "send", **more) -> dict:
+    """A send's (or a race's) change naming the body `zz=1`, whose input member it writes under the Knight home, as the
+    run loop holds a body it sends (6: lint fails a body it cannot read)."""
+    from knight import paths
+
+    (paths.home() / "inputs").mkdir(parents=True, exist_ok=True)
+    (paths.home() / "inputs" / hashlib.sha256(b"zz=1").hexdigest()).write_bytes(b"zz=1")
+    return a_change("replay", "replay", profile, finding="F-" + "a" * 24, source={"tool": "zap", "profile": "active"}, method="POST",
+                    path="/api/zzorders?zzq=1", content_type=FORM, body_sha256=hashlib.sha256(b"zz=1").hexdigest(), body_bytes=4,
+                    request_sha256="b" * 64, undo="delete_created", **more)
+
+
+def change_rows(raw: bytes) -> list[tuple[str, str]]:
+    return rows_with(raw, 9, "Change started at audit chain entry ")
+
+
+def test_an_empty_change_log_says_what_the_chain_holds(home, signed):
+    report = importlib.import_module("knight.report")
+    scan()
+    full, clean = both_tiers(signed)
+    for raw in (full, clean):
+        (row,) = rows_with(raw, 9, "The audit chain holds no change log entry")
+        assert row[0] == report.CHANGES_NONE
+        assert report.CHANGES_LEAD not in text_of(raw) and not change_rows(raw)
+
+
+def test_each_change_with_an_outcome_is_a_row_claiming_both_entries(home, signed):
+    report = importlib.import_module("knight.report")
+    scan()
+    start, call = changed(send_change(), "c1", outcome={"sent": True, "status": 201, "replied": True})
+    full, clean = both_tiers(signed)
+    assert report.CHANGES_LEAD in text_of(section(full, 9).encode())
+    (row,) = change_rows(full)
+    assert row[0] == (f"Change started at audit chain entry {start}: kind replay, tool replay, profile send, target {SCAN['target']}, scheme http, "
+                      f"port 3000; POST /api/zzorders?zzq=1, body 4 bytes of {FORM}, undo delete_created; sent, status 201."), row[0]
+    assert seqs_of(full, row[1]) == {start, call["seq"]} and call["data"]["record_sha256"] in index_rows(full)[row[1]][4]
+    (clean_row,) = change_rows(clean)
+    assert clean_row[1] == row[1] and clean_row[0].endswith(", undo delete_created; sent, status 201.")
+
+
+def test_a_change_closed_with_no_outcome_says_treat_the_target_as_changed(home, signed):
+    report = importlib.import_module("knight.report")
+    scan()
+    start, call = changed(send_change(), "c1")
+    assert "change_outcome" not in call["data"]
+    for raw in both_tiers(signed):
+        (row,) = change_rows(raw)
+        assert row[0].endswith(f"; {report.CHANGE_NO_OUTCOME}.") and seqs_of(raw, row[1]) == {start, call["seq"]}
+
+
+def test_a_change_never_closed_claims_its_start_alone(home, signed):
+    report = importlib.import_module("knight.report")
+    scan()
+    start, _call = changed(send_change(), "c1", close=False)
+    for raw in both_tiers(signed):
+        (row,) = change_rows(raw)
+        assert row[0].endswith(f"; {report.CHANGE_NEVER_CLOSED}.") and seqs_of(raw, row[1]) == {start}
+
+
+def test_a_never_closed_row_says_what_section_7_says_of_its_start(home, signed):
+    # Section 7 lists the same start with audit.NO_OUTCOME_WORDS; section 9's row says those words and that section 7
+    # lists it, so the two sections say one thing of one start.
+    scan()
+    start, _call = changed(send_change(), "c1", close=False)
+    full, _clean = both_tiers(signed)
+    (seven,) = rows_with(full, 7, "Started, no outcome recorded at this head")
+    (row,) = change_rows(full)
+    assert audit.NO_OUTCOME_WORDS in seven[0] and audit.NO_OUTCOME_WORDS in row[0] and "listed in section 7 too" in row[0]
+    assert start in seqs_of(full, seven[1]) and seqs_of(full, row[1]) == {start}
+
+
+def api_change(methods: str = "write") -> dict:
+    """An API scan's change as changelog.change writes it: its methods one word."""
+    from knight import changelog
+
+    call = {"tool": "zap", "profile": "api", "lane": "web", "target": SCAN["target"], "api_definition": "zzshop-api", "api_methods": methods,
+            "api_values": "fixed"}
+    bound = {"catalog": {"never_auto": [], "profile_never_auto": [changelog.EFFECT]}}
+    slots = {"api.kind": "openapi", "api.format": "yaml", "api.base_path": "/zzapi/v2"}
+    values = {"scheme": "http", "definition": API_DEFINITION, "methods": methods, "values": "fixed"}
+    change, why = changelog.change(call, bound, slots, values, 3000)
+    assert why is None and change is not None and change["api"]["methods"] == methods, (change, why)
+    return change
+
+
+def test_an_api_scan_row_names_its_methods_and_definition_hash(home, signed):
+    scan()
+    start, _call = changed(api_change("destructive"), "c1", outcome={"sent": None, "status": None, "replied": None})
+    (row,) = change_rows(rendered(signed))
+    assert (f"profile api, target {SCAN['target']}, scheme http, port 3000; no seeds, API methods destructive, base path /zzapi/v2, "
+            f"definition SHA-256 {API_DEFINITION}, undo see_evidence; not known whether it was sent: treat the target as changed, "
+            "no status recorded.") in row[0], row[0]
+
+
+def test_every_cleanup_row_names_its_target_scheme_and_port_and_an_api_scans_base_path(home, signed):
+    report = importlib.import_module("knight.report")
+    scan()
+    changed(send_change(), "c1", outcome={"sent": True, "status": 201, "replied": True})
+    changed(api_change(), "c2", close=False)
+    changed(send_change(), "c3")
+    full, clean = both_tiers(signed)
+    made = report._Handles(ENGAGEMENT)
+    host = made.host(SCAN["target"])
+    for raw, target in ((full, SCAN["target"]), (clean, host)):
+        rows = change_rows(raw)
+        assert len(rows) == 3 and all(f", target {target}, scheme http, port 3000" in r[0] for r in rows), rows
+    (api_row,) = [r for r in change_rows(clean) if "API methods" in r[0]]
+    assert f"base path {made.of('path', '/zzapi/v2')}" in api_row[0]
+
+
+def test_the_sanitized_tier_holds_no_raw_api_definition_digest(home, signed):
+    report = importlib.import_module("knight.report")
+    scan()
+    changed(api_change(), "c1", outcome={"sent": None, "status": None, "replied": None})
+    full, clean = both_tiers(signed)
+    assert API_DEFINITION in full.decode() and API_DEFINITION not in clean.decode()
+    (row,) = change_rows(clean)
+    assert f"definition SHA-256 {report._Handles(ENGAGEMENT).of('path', API_DEFINITION)}" in row[0]
+
+
+def test_the_sanitized_cleanup_rows_hold_handles_and_counts_not_paths(home, signed):
+    report = importlib.import_module("knight.report")
+    scan()
+    changed(send_change(), "c1", outcome={"sent": True, "status": 201, "replied": True})
+    changed(a_change("scan", "zap", "active", seeds=["/zzseed/one", "/zzseed/two?x=1"]), "c2", outcome={"sent": None, "status": None, "replied": None})
+    _full, clean = both_tiers(signed)
+    said = text_of(section(clean, 9).encode())
+    for raw in ("/api/zzorders", "zzq", "/zzseed/one", "/zzseed/two", SCAN["target"], "POST ", FORM, "4 bytes"):
+        assert raw not in said, raw
+    rows = change_rows(clean)
+    made = report._Handles(ENGAGEMENT)
+    assert any(f"; {made.of('path', '/api/zzorders?zzq=1')}, undo delete_created" in r[0] for r in rows), rows
+    assert any("; 2 seeds, undo see_evidence" in r[0] for r in rows), rows
+
+
+def test_a_race_row_prints_its_copies_and_each_copys_status(home, signed):
+    scan()
+    outcome = {"sent": True, "status": 200, "replied": True, "copies_sent": 3, "statuses": [200, 409, None]}
+    changed(send_change(profile="race", burst=3), "c1", outcome=outcome)
+    for raw in both_tiers(signed):
+        (row,) = change_rows(raw)
+        assert row[0].endswith(", 3 copies bound to send together, undo delete_created; sent, status 200, 3 copies carried the request, statuses in order: "
+                               "200, 409, none."), row[0]
+
+
+def test_a_seed_row_prints_the_member_and_body_length_in_full_and_neither_in_the_sanitized_tier(home, signed):
+    from knight import changelog
+
+    report = importlib.import_module("knight.report")
+    scan()
+    member = "zzseednote"
+    seed = a_change("seed", "signin", "seed", method="PATCH", path="/api/zznotes/7", content_type="application/json",
+                    body_bytes=changelog.SEED_BODY_FIXED + len(member), undo="restore_prior", member=member)
+    start, _call = changed(seed, "c1", outcome={"sent": True, "status": 204, "replied": True})
+    full, clean = both_tiers(signed)
+    (row,) = change_rows(full)
+    assert row[0] == (f"Change started at audit chain entry {start}: kind seed, tool signin, profile seed, target {SCAN['target']}, scheme http, "
+                      f"port 3000; PATCH /api/zznotes/7, member {member}, body {changelog.SEED_BODY_FIXED + len(member)} bytes, undo restore_prior; "
+                      "sent, status 204."), row[0]
+    (clean_row,) = change_rows(clean)
+    made = report._Handles(ENGAGEMENT)
+    assert (f"; {made.of('path', '/api/zznotes/7')}, member {made.of('path', member)}, {report.SEED_LENGTH_WITHHELD}, undo restore_prior; "
+            "sent, status 204.") in clean_row[0], clean_row[0]
+    # The length is matched as the full row writes it: a bare number could stand inside a keyed handle by chance.
+    assert member not in clean.decode() and f"body {changelog.SEED_BODY_FIXED + len(member)} bytes" not in clean_row[0]
+
+
+def test_a_smugglex_scan_row_is_a_scan_row(home, signed):
+    scan()
+    start, call = changed(a_change("scan", "smugglex", "scan"), "c1", outcome={"sent": None, "status": None, "replied": None})
+    for raw in both_tiers(signed):
+        (row,) = change_rows(raw)
+        assert "kind scan, tool smugglex, profile scan" in row[0] and "; no seeds, undo see_evidence; not known whether it was sent" in row[0], row[0]
+
+
+def test_a_change_holding_a_key_no_kind_writes_is_said_not_dropped(home, signed):
+    report = importlib.import_module("knight.report")
+    scan()
+    changed(send_change(zzfuture="x"), "c1", outcome={"sent": True, "status": 201, "replied": True})
+    changed(send_change(), "c2", outcome={"sent": True, "status": 201, "replied": True, "zzlater": 1})
+    changed(send_change(burst=2, member="m"), "c3", outcome={"sent": True, "status": 201, "replied": True})
+    rows = change_rows(rendered(signed))
+    assert [report.CHANGE_UNKNOWN in r[0] for r in rows] == [True, True, False], rows
+
+
+def test_a_canary_change_points_to_the_plant_lines(home, signed):
+    scan()
+    # A canary change is of the ai lane, with the ai lane's own scheme, as changelog.change writes it.
+    from knight import run as knight_run
+
+    changed(a_change("canary", "canary-plant", "plant", lane="ai", scheme=knight_run.AI_SCHEME, port=8080), "c1", close=False)
+    (row,) = change_rows(rendered(signed))
+    assert f"kind canary, tool canary-plant, profile plant, target {SCAN['target']}, scheme {knight_run.AI_SCHEME}, port 8080" in row[0], row[0]
+    assert "; its plant and remove are in the canary plant lines below, undo see_evidence;" in row[0], row[0]
+
+
+# An MCP call's change row names its tool, profile, target, scheme and port and nothing a call kind does
+# not write, and a Web Cache Vulnerability Scanner scan's row is a scan row.
+def test_an_mcp_call_and_a_wcvs_scan_each_get_their_change_row(home, signed):
+    report = importlib.import_module("knight.report")
+    scan()
+    mcp, _call = changed(a_change("call", "mcp-call", "call", lane="mcp", scheme="https", port=8443), "c1",
+                         outcome={"sent": None, "status": None, "replied": None})
+    wcvs, _call = changed(a_change("scan", "web-cache-vulnerability-scanner", "scan"), "c2", outcome={"sent": None, "status": None, "replied": None})
+    full, clean = both_tiers(signed)
+    host = report._Handles(ENGAGEMENT).host(SCAN["target"])
+    for raw, target in ((full, SCAN["target"]), (clean, host)):
+        first, second = (row[0] for row in change_rows(raw))
+        assert first == (f"Change started at audit chain entry {mcp}: kind call, tool mcp-call, profile call, target {target}, scheme https, port 8443, "
+                         "undo see_evidence; not known whether it was sent: treat the target as changed, no status recorded."), first
+        assert second == (f"Change started at audit chain entry {wcvs}: kind scan, tool web-cache-vulnerability-scanner, profile scan, target {target}, "
+                          "scheme http, port 3000; no seeds, undo see_evidence; not known whether it was sent: treat the target as changed, "
+                          "no status recorded."), second
+
+
+def test_a_knight_report_8_report_has_no_change_list(home, signed):
+    report = importlib.import_module("knight.report")
+    scan()
+    changed(send_change(), "c1", outcome={"sent": True, "status": 201, "replied": True})
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=EIGHT)
+    raw = report.render(model, "full")
+    assert not change_rows(raw) and report.CHANGES_LEAD not in text_of(raw)
+
+
+def test_a_chain_of_changes_lints_in_both_tiers(home, signed):
+    scan()
+    changed(send_change(), "c1", outcome={"sent": True, "status": 201, "replied": True})
+    changed(api_change(), "c2", close=False)
+    report = importlib.import_module("knight.report")
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        assert write_and_lint(m, tier, signed) == [], tier
+
+
+# --- knight.report/9: lint rule 12 keeps test accounts, credential handles, a seeded ------
+# read's member, request and body digests, header values and body runs out of the sanitized tier. It reads code
+# spans and the tester's prose, never Knight's own fixed sentences; the digests, headers and body runs anywhere.
+
+RULE_12_SUMMARY = "The tester read the lab by hand as well."
+
+
+def accounts_scope(tmp_path, *accounts) -> tuple[Path, Path]:
+    """The example lab scope with these test accounts, signed with a throwaway key: its path and the public key."""
+    from test_scope import accounts_doc
+
+    path = tmp_path / "accounts.yaml"
+    path.write_text(yaml.safe_dump(accounts_doc(*accounts)))
+    private, public = tmp_path / "accounts.key", tmp_path / "accounts.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    return path, public
+
+
+def notes_saying(tmp_path, summary: str) -> Path:
+    """The lab notes with the summary, the tester's prose section 1 prints, set to `summary`."""
+    notes = yaml.safe_load(NOTES.read_text())
+    notes["summary"] = summary
+    path = tmp_path / "notes-rule-12.yaml"
+    path.write_text(yaml.safe_dump(notes))
+    return path
+
+
+def sanitized_problems(signed, notes: Path = NOTES, edit=None, renderer: str | None = None) -> list[str]:
+    """The sanitized tier rendered, edited by `edit` when given, written and linted: lint's problems."""
+    report = importlib.import_module("knight.report")
+    named = {} if renderer is None else {"renderer": renderer}
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(notes), **named)
+    clean = report.sanitize(model, ENGAGEMENT)
+    raw = report.render(clean, "sanitized")
+    if edit is not None:
+        raw = edit(raw)
+    kept, _entry = report.write(clean, "sanitized", raw)
+    return report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=notes)
+
+
+def rule_12(problems: list[str], kind: str) -> list[str]:
+    return [p for p in problems if re.fullmatch(rf"line [0-9]+: the sanitized tier holds {re.escape(kind)}", p)]
+
+
+ACCOUNT_KIND = "a test account's id or credential handle"
+MEMBER_KIND = "a seeded read's member"
+DIGEST_KIND = "the raw SHA-256 of a replayed request, a sent body or an API definition"
+RUN_KIND = "a run of 16 or more characters of a sent body"
+HEADER_KIND = "a Cookie, Set-Cookie, Authorization, Proxy-Authorization or X-Api-Key header with a value"
+ACCOUNTS_UNSCRUBBED_WORDS = "rendered by an older Knight that did not scrub test account ids: render it again at /9"
+
+
+def in_section_9(raw: bytes, span: str) -> bytes:
+    """`raw` with one more line in section 9 that holds `span` as a code span, as a forged render would."""
+    head, tail = raw.split(b"\n## 10", 1) if b"\n## 10" in raw else raw.split(b"\n## Evidence index", 1)
+    marker = b"\n## 10" if b"\n## 10" in raw else b"\n## Evidence index"
+    return head + b"\n\n- A line that names `" + span.encode() + b"` <!--claim:c1-->\n" + marker + tail
+
+
+# A word the tester's prose holds, which a forged sanitized tier then holds in place of the value a test plants: the
+# sanitizer replaces a learned value, such as a seeded read's member or a public hash, in the prose it renders, so only a
+# file written by hand holds one there.
+PROSE_STAND_IN = "zqstandinword"
+
+
+def in_prose(value: str):
+    """An edit that puts `value` where the tester's prose holds PROSE_STAND_IN."""
+    return lambda raw: raw.replace(PROSE_STAND_IN.encode(), value.encode())
+
+
+def test_a_sanitized_report_printing_a_scope_account_as_a_kept_name_fails_lint(home, tmp_path):
+    from test_scope import CUSTOMER
+
+    signed = accounts_scope(tmp_path, CUSTOMER)
+    scan()
+    clean = sanitized_problems(signed)
+    assert not rule_12(clean, ACCOUNT_KIND), clean
+    forged = sanitized_problems(signed, edit=lambda raw: in_section_9(raw, CUSTOMER["id"]))
+    assert rule_12(forged, ACCOUNT_KIND), forged
+
+
+def test_a_credential_handle_in_the_sanitized_tier_fails_lint(home, tmp_path):
+    from test_scope import CUSTOMER
+
+    signed = accounts_scope(tmp_path, CUSTOMER)
+    scan()
+    forged = sanitized_problems(signed, edit=lambda raw: in_section_9(raw, CUSTOMER["credential_ref"]))
+    assert rule_12(forged, ACCOUNT_KIND), forged
+
+
+def test_a_scope_account_id_inside_the_testers_prose_fails_lint(home, tmp_path):
+    from test_scope import CUSTOMER
+
+    signed = accounts_scope(tmp_path, dict(CUSTOMER, id="zqbuyer"))
+    scan()
+    # The real writer: the id the tester wrote in the notes is replaced in the sanitized tier, which lints.
+    assert sanitized_problems(signed, notes_saying(tmp_path, "The tester signed in as zqbuyer by hand.")) == []
+    # Hand-forged: the real writer replaces a learned account value (four characters or more) by its
+    # handle in the prose it renders, so only a file edited after the render holds one there; rule 12 is that check.
+    problems = sanitized_problems(signed, notes_saying(tmp_path, f"The tester signed in as {PROSE_STAND_IN} by hand."), edit=in_prose("zqbuyer"))
+    # Rule 7 now finds it too, as a learned parameter the full tier holds.
+    assert rule_12(problems, ACCOUNT_KIND) and len(problems) == 2 and "parameter name the full tier holds" in problems[1], problems
+    assert not sanitized_problems(signed, notes_saying(tmp_path, RULE_12_SUMMARY))
+
+
+def test_a_refusal_naming_a_test_account_prints_no_account_id_or_handle_in_the_sanitized_tier(home, tmp_path):
+    # The gate's refusal names the account it would sign in as, in Knight's own words of section 7. The
+    # scope's account ids and credential handles are learned as parameters (SCOPE_SIDE), so the sanitized tier prints
+    # their handles there; the full tier prints the reason whole.
+    from test_scope import CUSTOMER
+
+    report = importlib.import_module("knight.report")
+    signed = accounts_scope(tmp_path, dict(CUSTOMER, id="zqbuyer", credential_ref="zq-buyer-cred"))
+    scan()
+    refused_call(reasons=('a call that signs in as test account "zqbuyer" with credential zq-buyer-cred needs a signed approval for that '
+                          "call: knight approve --call",), tool="signin", profile="swap", run_id="rs",
+                 inputs={"account": "zqbuyer", "owner_account": "zqowner"})
+    full, clean = both_tiers(signed)
+    assert "zqbuyer" in text_of(full) and "zq-buyer-cred" in text_of(full)
+    assert "zqbuyer" not in text_of(clean) and "zq-buyer-cred" not in text_of(clean)
+    assert sanitized_problems(signed) == []
+    # A report an earlier renderer wrote learns no account, so its bytes do not move.
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer="knight.report/8")
+    assert "zqbuyer" in text_of(report.render(report.sanitize(model, ENGAGEMENT), "sanitized"))
+
+
+def refused_signin(reason: str, **accounts) -> dict:
+    """A refused signin call as run.write_record writes one, its top-level account fields as the gate read them."""
+    call = {"engagement": ENGAGEMENT, "run_id": "rs", "lane": "web", "tool": "signin", "profile": "swap", "target": SCAN["target"],
+            "inputs": {}, **accounts}
+    sealed.key(ENGAGEMENT)
+    run.write_record(run.Result("refused", call, reasons=[reason]), {})
+    return last_call()
+
+
+@pytest.mark.parametrize("reason,accounts,ids", [
+    ('test account "zqghostuser" is not listed in the signed scope for target "juice-shop.lab.test"', {"account": "zqghostuser"}, ["zqghostuser"]),
+    ('test account "zqghostowner" named as the owner is not listed in the signed scope for target "juice-shop.lab.test"',
+     {"account": "customer", "owner_account": "zqghostowner"}, ["zqghostowner"]),
+    ('a call that signs in as test account "bob" uses a credential and needs a signed approval for that call: knight approve --call; '
+     "no standing approval, autonomy level or allow_never_auto entry covers it", {"account": "bob"}, ['"bob"']),
+    # A sign-in refused after the gate names a short id bare, after the word account.
+    ("engagement lab-001 account bob keeps no password; add one with knight account key add", {"account": "bob"}, ["account bob"]),
+    # The run loop's own refusals name an owner's short id, and a long id, bare.
+    ("the audit chain no longer names key k1 live for engagement lab-001 account zo: it was removed or replaced after the call opened it, "
+     "so nothing signs in", {"account": "customer", "owner_account": "zo"}, ["account zo"]),
+    ("engagement lab-001 account zqghostuser keeps no password; add one with knight account key add", {"account": "zqghostuser"}, ["zqghostuser"]),
+])
+def test_a_refused_calls_account_prints_by_its_handle_in_the_sanitized_tier(home, tmp_path, reason, accounts, ids):
+    # The gate quotes the call's own account and owner_account, listed in the scope or not, so the
+    # sanitized tier learns them from the refused call, the quoted id at any length.
+    from test_scope import CUSTOMER
+
+    signed = accounts_scope(tmp_path, dict(CUSTOMER, id="bob", credential_ref="bc1"))
+    scan()
+    refused_signin(reason, **accounts)
+    full, clean = both_tiers(signed)
+    assert all(i in text_of(full) for i in ids) and not [i for i in ids if i in text_of(clean)], text_of(clean)
+    assert sanitized_problems(signed) == []
+
+
+def test_a_refused_calls_account_its_reasons_do_not_quote_is_not_learned(home, tmp_path):
+    # Only an account the reasons name is learned, as the reasons are what the tier prints.
+    from test_scope import CUSTOMER
+
+    signed = accounts_scope(tmp_path, CUSTOMER)
+    scan()
+    refused_signin("refused for the test", account="zqunsaid")
+    notes = notes_saying(tmp_path, "The tester read zqunsaid by hand.")
+    report = importlib.import_module("knight.report")
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(notes))
+    assert "zqunsaid" in text_of(report.render(report.sanitize(model, ENGAGEMENT), "sanitized"))
+
+
+def test_a_knight_report_8_report_holding_a_refused_calls_short_quoted_account_fails_lint(home, tmp_path):
+    # A short id is found in an older report by its quoted form.
+    from test_scope import CUSTOMER
+
+    signed = accounts_scope(tmp_path, CUSTOMER)
+    scan()
+    refused_signin('test account "bob" is not listed in the signed scope for target "juice-shop.lab.test"', account="bob")
+    problems = sanitized_problems(signed, renderer=EIGHT)
+    assert len(problems) == 1 and problems[0].endswith(ACCOUNTS_UNSCRUBBED_WORDS), problems
+
+
+def test_a_knight_report_8_report_holding_a_refused_calls_unlisted_account_fails_lint(home, tmp_path):
+    # Main's knight.report/8 prints it raw, so lint refuses such a report as it does a listed id.
+    from test_scope import CUSTOMER
+
+    signed = accounts_scope(tmp_path, CUSTOMER)
+    scan()
+    refused_signin('test account "zqghostuser" is not listed in the signed scope for target "juice-shop.lab.test"', account="zqghostuser")
+    problems = sanitized_problems(signed, renderer=EIGHT)
+    assert len(problems) == 1 and problems[0].endswith(ACCOUNTS_UNSCRUBBED_WORDS), problems
+
+
+def test_a_knight_report_8_sanitized_report_holding_a_test_account_id_fails_lint(home, tmp_path):
+    # The gate's sign-in refusal on main names the account, and knight.report/8 renders it as written in
+    # the sanitized tier, so lint learns the scope's account values for every renderer and refuses such a report.
+    from test_scope import CUSTOMER
+
+    report = importlib.import_module("knight.report")
+    signed = accounts_scope(tmp_path, dict(CUSTOMER, id="zqbuyer", credential_ref="zq-buyer-cred"))
+    scan()
+    assert sanitized_problems(signed, renderer=EIGHT) == []
+    refused_call(reasons=('a call that signs in as test account "zqbuyer" with credential zq-buyer-cred needs a signed approval for that '
+                          "call: knight approve --call",), tool="signin", profile="swap", run_id="rs",
+                 inputs={"account": "zqbuyer", "owner_account": "zqowner"})
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=EIGHT)
+    raw = report.render(report.sanitize(model, ENGAGEMENT), "sanitized")
+    held = [n for n, line in enumerate(raw.decode().split("\n"), 1) if "zqbuyer" in line]
+    assert held
+    problems = sanitized_problems(signed, renderer=EIGHT)
+    assert problems == [f"line {n}: {report.ACCOUNTS_UNSCRUBBED}" for n in held], problems
+    assert report.ACCOUNTS_UNSCRUBBED == ACCOUNTS_UNSCRUBBED_WORDS
+    # Rendered again at /9 it lints.
+    assert sanitized_problems(signed) == []
+
+
+def test_an_account_named_like_a_common_word_does_not_fail_knights_own_sentences(home, tmp_path, verified):
+    # An account named owner: the Differential line's fixed words say "owner" in every round, and so may a reason; only a
+    # code span or the tester's prose counts, so the tier lints.
+    from test_findings_access import judged_scan, verify_now
+    from test_scope import CUSTOMER
+
+    report = importlib.import_module("knight.report")
+    signed = accounts_scope(tmp_path, dict(CUSTOMER, id="owner", credential_ref="juice-owner"))
+    judged_scan(account="zqreader", owner_account="owner")
+    verify_now(verified)
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    raw = report.render(report.sanitize(model, ENGAGEMENT), "sanitized")
+    assert "round 1: owner 200" in text_of(raw)
+    assert sanitized_problems(signed) == []
+
+
+def test_a_sanitized_report_holding_an_authorization_value_fails_lint(home, signed, tmp_path):
+    scan()
+    for said in ("Authorization: Bearer zz", "the reply set Set-Cookie: sid=zz", "Cookie:zz=1"):
+        problems = sanitized_problems(signed, notes_saying(tmp_path, f"The tester saw {said} by hand."))
+        assert rule_12(problems, HEADER_KIND), (said, problems)
+    assert not rule_12(sanitized_problems(signed, notes_saying(tmp_path, "The reply set no cookie, and none was seen.")), HEADER_KIND)
+
+
+def test_a_sanitized_report_holding_a_raw_request_digest_fails_lint(home, signed, monkeypatch, tmp_path):
+    _f, rep, _start, _v = sql_one_call(monkeypatch)
+    assert sanitized_problems(signed) == []
+    digest = rep["data"]["replay_of"]["request_sha256"]
+    # The sanitizer prints the digest the tester quotes as its keyed handle, so the tier it renders holds none.
+    assert not rule_12(sanitized_problems(signed, notes_saying(tmp_path, f"The tester hashed the request: {digest}.")), DIGEST_KIND)
+    problems = sanitized_problems(signed, notes_saying(tmp_path, f"The tester hashed the request: {PROSE_STAND_IN}."), edit=in_prose(digest))
+    assert rule_12(problems, DIGEST_KIND), problems
+
+
+def seeded_change(member: str) -> int:
+    from knight import changelog
+
+    seed = a_change("seed", "signin", "seed", method="PATCH", path="/api/zznotes/7", content_type="application/json",
+                    body_bytes=changelog.SEED_BODY_FIXED + len(member), undo="restore_prior", member=member)
+    return changed(seed, "c1", outcome={"sent": True, "status": 204, "replied": True})[0]
+
+
+def test_a_seed_member_in_the_sanitized_tier_fails_rule_12(home, signed, tmp_path):
+    scan()
+    seeded_change("zqnotefield")
+    assert sanitized_problems(signed) == []
+    assert rule_12(sanitized_problems(signed, edit=lambda raw: in_section_9(raw, "zqnotefield")), MEMBER_KIND)
+    assert not rule_12(sanitized_problems(signed, notes_saying(tmp_path, "The tester wrote zqnotefield by hand.")), MEMBER_KIND)
+    forged = sanitized_problems(signed, notes_saying(tmp_path, f"The tester wrote {PROSE_STAND_IN} by hand."), edit=in_prose("zqnotefield"))
+    assert rule_12(forged, MEMBER_KIND), forged
+
+
+def test_a_three_letter_seed_member_fails_rule_12_in_a_code_span_and_not_in_the_testers_prose(home, signed, tmp_path):
+    # A member under SHORT_VALUE that reads as no path is an ordinary word as well, which the
+    # sanitizer leaves in free text; rule 12 checks it in code spans alone.
+    scan()
+    seeded_change("bio")
+    assert rule_12(sanitized_problems(signed, edit=lambda raw: in_section_9(raw, "bio")), MEMBER_KIND)
+    assert not rule_12(sanitized_problems(signed, notes_saying(tmp_path, "The tester read the bio by hand.")), MEMBER_KIND)
+
+
+def test_rule_12_does_not_run_on_a_knight_report_8_report(home, tmp_path):
+    from test_scope import CUSTOMER
+
+    signed = accounts_scope(tmp_path, dict(CUSTOMER, id="zqbuyer"))
+    scan()
+    # The real writer at knight.report/8, which learns no account, prints the id: rule 12 does not run, and the id fails
+    # lint as unscrubbed.
+    eight = sanitized_problems(signed, notes_saying(tmp_path, "The tester signed in as zqbuyer, saw Cookie: zz=1 by hand."), renderer=EIGHT)
+    assert not [p for p in eight if "the sanitized tier holds" in p] and [p for p in eight if p.endswith(ACCOUNTS_UNSCRUBBED_WORDS)], eight
+    # Hand-forged: the real writer replaces a learned account value (four characters or more) by its
+    # handle in the prose it renders, so only a file edited after the render holds one there; rule 12 is that check.
+    notes = notes_saying(tmp_path, f"The tester signed in as {PROSE_STAND_IN}, saw Cookie: zz=1 by hand.")
+    problems = sanitized_problems(signed, notes, in_prose("zqbuyer"))
+    assert rule_12(problems, ACCOUNT_KIND) and rule_12(problems, HEADER_KIND)
+
+
+# --- golden reports in both tiers from a hand-built M3b lab chain --------
+# The chain holds every M3b finding kind on main: a ZAP active finding verified by a replay with a control send, and a
+# second one a retest showed fixed; a race replay's burst change; a blind probe a callback confirmed; an access finding by
+# a two-account read and one by a seeded read; a WebSocket Origin finding; and the change log's forms (an outcome, one
+# closed with no outcome, one never closed, a smugglex scan). It is built by hand with the helpers the run loop's and
+# knight verify's tests write entries with (tests/fixtures/m3b-lab/README.md says so), under a held clock, and rendered,
+# signed and linted at knight.report/9. Its records hold only what the parsers write, and with them the values
+# the sanitized tier must hide: account ids on the swap and the seeded read and a seeded
+# read's member of four characters or more. Knight keeps no canary and no accept value, only the canary's SHA-256, each
+# handshake's head SHA-256 and the session cookie's closed words, so those are what the test holds both tiers clear of.
+
+M3B_START = (2027, 12, 31, 10, 0, 0)
+M3B_NOTES = GOLDEN / "notes-m3b-lab.yaml"
+M3B_PAIR = ("golden-m3b-lab-full.md", "golden-m3b-lab-sanitized.md")
+M3B_SIGNATURES = GOLDEN / "m3b-signatures.json"
+# One row per finding of the M3b lab chain: its id, type, verdict and status, so a finding that appears
+# or disappears, or a retest's fixed, fails the golden test by name before its bytes are compared. Written only beside the
+# pair, under KNIGHT_PARITY_WRITE=1 (scripts/regolden.py).
+M3B_FINDINGS = GOLDEN / "m3b-findings.json"
+# The values the chain plants, each of a shape no other value of the chain holds.
+M3B_ACTOR, M3B_OWNER, M3B_SOCKET_ACCOUNT = "zqreader", "zqholder", "zqsocket"
+M3B_MEMBER = "zqnotefield"
+# The chain holds only what the parsers write. Knight keeps no canary and no accept value, only the canary's
+# SHA-256 the seed line prints and, for each handshake, whether its accept value checked and the SHA-256 of its reply's
+# head; the session cookie's attributes are the upgrade line's own closed words. The test holds both tiers to none of those.
+M3B_COOKIE_WORDS = ("samesite", "partitioned")
+# The address the sign-in reads reach the shop at: not the callback listener's (test_verifier.CB_ADDRESS), which a call
+# after the probe's scan must not reach for a callback to confirm it.
+M3B_SHOP = "172.18.0.2"
+# The second SQL injection the active scan reports, the one a retest shows fixed.
+M3B_SQL_REPORT = {"@programName": "ZAP", "@version": "2.17.0", "site": [{"@name": "http://juice-shop.lab.test:3000", "alerts": [
+    {"pluginid": "40018", "alertRef": "40018", "alert": "SQL Injection", "riskcode": "3", "confidence": "2", "cweid": "89", "wascid": "19",
+     "instances": [{"uri": "http://juice-shop.lab.test:3000/rest/products/search?q=%27%28", "method": "GET", "param": "q", "attack": "'(",
+                    "evidence": "HTTP/1.1 500 Internal Server Error"},
+                   {"uri": "http://juice-shop.lab.test:3000/rest/basket/search?q=%27%28", "method": "GET", "param": "q", "attack": "'(",
+                    "evidence": "HTTP/1.1 500 Internal Server Error"}]}]}]}
+
+
+class M3bReplay(M5Replay):
+    """M5Replay for the M3b lab engagement: its signatures are recorded in M3B_SIGNATURES."""
+
+    def __init__(self, write: bool) -> None:
+        self.write, self.real = write, signer.sign
+        self.recorded = json.loads(M3B_SIGNATURES.read_text(encoding="utf-8")) if M3B_SIGNATURES.exists() else {}
+        self.made, self.unknown = {}, []
+
+    def check(self) -> None:
+        assert not self.unknown, ("the M3b lab engagement signed statements m3b-signatures.json does not hold; rerun the golden test with "
+                                  f"KNIGHT_PARITY_WRITE=1 and review the diff: {self.unknown}")
+
+    def save(self) -> None:
+        M3B_SIGNATURES.write_text(json.dumps(self.made, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def m3b_signed(tmp_path: Path) -> tuple[dict, Path, Path, Path]:
+    """The lab scope with the M3b lab's three test accounts, signed with the pair of M5_SEED and M5_MLDSA_SEED; (scope,
+    private, public, path), as the `verified` fixture gives."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
+    from test_scope import accounts_doc
+
+    pair = signer.PrivatePair(Ed25519PrivateKey.from_private_bytes(M5_SEED), MLDSA65PrivateKey.from_seed_bytes(M5_MLDSA_SEED))
+    ed_private, ed_public, ml_private, ml_public = signer.pems(pair)
+    private, public = tmp_path / "m3b.key", tmp_path / "m3b.pub"
+    private.touch(mode=0o600)
+    private.write_bytes(ed_private + ml_private)
+    public.write_bytes(ed_public + ml_public)
+    accounts = [{"id": who, "target": "juice-shop.lab.test", "role": role, "credential_ref": f"juice-{who}"}
+                for who, role in ((M3B_ACTOR, "customer"), (M3B_OWNER, "customer"), (M3B_SOCKET_ACCOUNT, "customer"))]
+    path = tmp_path / "lab-m3b.yaml"
+    path.write_text(yaml.safe_dump(accounts_doc(*accounts)))
+    scope.sign(path, private)
+    return scope.verify(path, public), private, public, path
+
+
+def committed(change: dict, run_id: str, *, raw: bytes | None = None, read=None, settle: bool = True) -> int:
+    """A call committed with `change` as the run loop writes one: its call_started entry, its evidence (`raw`, or the run
+    id's bytes), its replies as `read` parses them from that evidence, and its call entry naming the start, with the
+    change outcome changelog.outcome settles from the record when `settle`; the start's seq."""
+    from knight import changelog
+
+    start = audit.append(ENGAGEMENT, audit.CALL_STARTED, {"run_id": run_id, "lane": "web", "tool": change["tool"], "profile": change["profile"],
+                                                           "target": SCAN["target"], "change": change})["seq"]
+    out = raw if raw is not None else run_id.encode()
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, out)
+    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": change["tool"], "profile": change["profile"], "target": SCAN["target"],
+            "inputs": {"scheme": "http", "port": 3000}, "resolved_address": APPROVED}
+    responses = [{"target": SCAN["target"], **r} for r in read(out)] if read is not None else None
+    run.write_record(run.Result("done", call, evidence_sha256=ev, responses=responses),
+                     {"start_entry": start, **({"change_outcome": changelog.pending(change)} if settle else {})})
+    return start
+
+
+def m3b_lab_engagement(tmp_path: Path, monkeypatch) -> tuple[dict, Path, Path, Path]:
+    """The M3b lab engagement, built by hand under a held clock; the signed scope it was built under."""
+    import test_verifier
+    from knight import changelog, verifier
+    from test_findings import retest
+    from test_findings_access import OBJECT, seed_line, swap_line, swap_scan
+    from test_upgrade import UPGRADE_CALL, data, opened
+
+    held_clock(monkeypatch, start=M3B_START)
+    verified = m3b_signed(tmp_path)
+    s, _private, pub, _path = verified
+    # The active scan's two SQL injections, each verified by a replay with a control send; the second is then retested
+    # and shown fixed.
+    from test_findings import scan_by
+
+    scan_by("active", "za", json.dumps(M3B_SQL_REPORT).encode())
+    kept, fixed = sorted(findings.collect(ENGAGEMENT), key=lambda f: f["location"]["path"], reverse=True)
+    verdict("finding_replayed", kept, replay(kept, SQL_FIXTURE, run_id="v1", profile="active"))
+    verdict("finding_replayed", fixed, replay(fixed, SQL_FIXTURE, run_id="v2", profile="active"))
+    (fixed,) = [f for f in findings.collect(ENGAGEMENT) if f["id"] == fixed["id"]]
+    retest("finding_retest_fixed", fixed, [replay(fixed, "40018-negative.jsonl", run_id="r1", profile="active")])
+    # A blind probe whose token Knight's callback listener records.
+    test_verifier.oast_scan(run_id="o1", sent=(("/zzcbpath", "zzcbparam", CB),))
+    # A two-account read of one object, by two test accounts.
+    swap_scan(run_id="s1", line=swap_line(), target="juice-shop.lab.test", account=M3B_ACTOR, owner_account=M3B_OWNER,
+              resolved_address=M3B_SHOP)
+    # A seeded read of another object, committed with its change log entry; its line names the canary by its SHA-256 alone.
+    seed = {"object": "/api/notes/2", "seed_field": M3B_MEMBER}
+    change = a_change("seed", "signin", "seed", method="PATCH", path=seed["object"], content_type="application/json",
+                      body_bytes=changelog.SEED_BODY_FIXED + len(M3B_MEMBER), undo="restore_prior", member=M3B_MEMBER, port=8080)
+    start = audit.append(ENGAGEMENT, audit.CALL_STARTED, {"run_id": "d1", "lane": "web", "tool": "signin", "profile": "seed",
+                                                           "target": "juice-shop.lab.test", "change": change})["seq"]
+    seeded = seed_line()
+    rows = [{"target": "juice-shop.lab.test", **r} for r in parse.seed_v1(seeded)]
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, seeded)
+    call = {"engagement": ENGAGEMENT, "run_id": "d1", "lane": "web", "tool": "signin", "profile": "seed", "target": "juice-shop.lab.test",
+            "account": M3B_ACTOR, "owner_account": M3B_OWNER, "resolved_address": M3B_SHOP,
+            "inputs": {"scheme": "http", "port": 8080, "object": seed["object"], "seed_field": M3B_MEMBER}}
+    run.write_record(run.Result("done", call, evidence_sha256=ev, swaps=rows),
+                     {"account": M3B_ACTOR, "owner_account": M3B_OWNER, "start_entry": start, "change_outcome": changelog.pending(change)})
+    # A WebSocket Origin check of a third account, its line as the tool prints it: the cookie's closed words, and each
+    # handshake's status, its accept check and its head's SHA-256, never the accept value.
+    shaken = opened()
+    raw = data(shaken)
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw)
+    whole = dict(json.loads(json.dumps(UPGRADE_CALL)), run_id="u1", account=M3B_SOCKET_ACCOUNT)
+    upgrades = [{"target": whole["target"], **r} for r in parse.upgrade_v1(data(shaken))]
+    run.write_record(run.Result("done", whole, evidence_sha256=ev, upgrades=upgrades), {"account": whole["account"]})
+    # knight verify judges the probe on a read of the listener, and the three record-judged candidates on their records.
+    test_verifier.listening(monkeypatch, test_verifier.listener_log(None, CB))
+    verifier.verify(ENGAGEMENT, "v9", s, pub)
+    # The change log's other forms, each written as the run loop writes it: a race's burst, its three
+    # replies read by the race parser and its outcome settled by changelog.outcome; a send closed with no outcome, as
+    # reconcile's abandoned close leaves one; a smugglex scan, its outcome settled the same way; and a send never closed.
+    burst = b"".join(json.dumps({"send": n, "request_sha256": "b" * 64, "status": status, "headers": [], "body_b64": "", "body_truncated": False,
+                                 "started": f"2027-12-31T10:00:0{n}.000000Z"}).encode() + b"\n" for n, status in ((1, 200), (2, 409), (3, 409)))
+    committed(send_change(profile="race", burst=3), "x1", raw=burst, read=parse.replay_burst_v1)
+    committed(send_change(), "x2", settle=False)
+    committed(a_change("scan", "smugglex", "scan"), "x3")
+    changed(send_change(), "x4", close=False)
+    assert OBJECT != seed["object"]
+    return verified
+
+
+def m3b_lab_reports(tmp_path: Path, monkeypatch) -> tuple[dict, Path, Path, Path, Path, Path]:
+    """The M3b lab engagement, then both tiers rendered by knight.report/9 at its head, signed and each linted as signed;
+    the signed scope as m3b_signed gives it, and the full and the sanitized file."""
+    verified = m3b_lab_engagement(tmp_path, monkeypatch)
+    at = audit.entries(ENGAGEMENT)[-1]["seq"]
+    full, clean = render_sign_lint(ENGAGEMENT, verified[3], verified[1], verified[2], tmp_path / "m3b-out", notes=M3B_NOTES, renderer=NINE, at=at)
+    return (*verified, full, clean)
+
+
+def m3b_findings_rows(found: list[dict]) -> list[dict]:
+    """One row per finding: its id, its type (the kind it names in its standards, or its ZAP rule), the result of the
+    verdict that stands on it, and its status; in id order."""
+    def kind(f: dict) -> str:
+        standards = f.get("standards") or {}
+        return str(standards.get("type") or f"zap rule {standards.get('zap_plugin_id')}")
+
+    return sorted(({"id": f["id"], "type": kind(f), "verdict": (f.get("verification") or {}).get("result"), "status": f["status"]} for f in found),
+                  key=lambda row: row["id"])
+
+
+def findings_moved(held: list[dict], rows: list[dict]) -> list[str]:
+    """What moved between the committed finding rows `held` and the chain's `rows`: each finding that appeared, that
+    disappeared, or whose type, verdict or status changed, by id; empty when none did."""
+    was, now = {r["id"]: r for r in held}, {r["id"]: r for r in rows}
+    moved = [f"finding {fid} appeared ({now[fid]['type']}, {now[fid]['status']})" for fid in sorted(now.keys() - was.keys())]
+    moved += [f"finding {fid} disappeared ({was[fid]['type']}, {was[fid]['status']})" for fid in sorted(was.keys() - now.keys())]
+    moved += [f"finding {fid} moved from {was[fid]['type']}, {was[fid]['verdict']}, {was[fid]['status']} to {now[fid]['type']}, "
+              f"{now[fid]['verdict']}, {now[fid]['status']}" for fid in sorted(was.keys() & now.keys()) if was[fid] != now[fid]]
+    return moved
+
+
+def test_the_m3b_findings_check_names_each_finding_that_appeared_disappeared_or_moved():
+    held = [{"id": "F-1", "type": "zap rule 40018", "verdict": "reproduced", "status": "verified"},
+            {"id": "F-2", "type": "web.access_control", "verdict": "reproduced", "status": "verified"}]
+    assert findings_moved(held, held) == []
+    rows = [dict(held[0], verdict="fixed", status="fixed"), {"id": "F-3", "type": "zap rule 40046", "verdict": None, "status": "candidate"}]
+    assert findings_moved(held, rows) == ["finding F-3 appeared (zap rule 40046, candidate)", "finding F-2 disappeared (web.access_control, verified)",
+                                          "finding F-1 moved from zap rule 40018, reproduced, verified to zap rule 40018, fixed, fixed"]
+
+
+def test_the_golden_m3b_lab_reports_match_from_a_hand_built_chain(home, tmp_path, monkeypatch):
+    # The hand-built M3b lab chain, rendered at knight.report/9 under a held clock, is byte equal in both
+    # tiers to the committed pair, signs and lints as signed. Its signatures are replayed from M3B_SIGNATURES,
+    # which KNIGHT_PARITY_WRITE=1 writes again beside the pair.
+    import parity
+
+    replay = M3bReplay(os.environ.get(parity.WRITE) == "1")
+    monkeypatch.setattr(signer, "sign", replay.sign)
+    _scope, _private, pub, _path, full, clean = m3b_lab_reports(tmp_path, monkeypatch)
+    replay.check()
+    found = findings.collect(ENGAGEMENT, public_key=pub)
+    kinds = sorted((findings.judged_kind(f).block if findings.judged_kind(f) else "callback" if "callback" in f["reproduce"] else "replay", f["status"])
+                   for f in found)
+    assert kinds == [("callback", "verified"), ("replay", "fixed"), ("replay", "verified"), ("swap", "verified"), ("swap", "verified"),
+                     ("upgrade", "verified")], kinds
+    # Commit 6: the finding set is held to the committed rows before any byte is compared, so a finding that appears or
+    # disappears with no golden rewritten fails here by name.
+    rows = m3b_findings_rows(found)
+    if not replay.write:
+        moved = findings_moved(json.loads(M3B_FINDINGS.read_text(encoding="utf-8")), rows)
+        assert not moved, "the M3b lab chain's findings moved and m3b-findings.json was not rewritten: " + "; ".join(moved)
+    assert f"Renderer\\: `{NINE}`".encode() in full.read_bytes()
+    golden(M3B_PAIR[0], full.read_bytes())
+    golden(M3B_PAIR[1], clean.read_bytes())
+    if replay.write:
+        replay.save()
+        M3B_FINDINGS.write_text(json.dumps(rows, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    # The D12-8 condition: no planted value is in the sanitized tier; the full tier holds the account ids and the member;
+    # neither tier holds the cookie word, the accept value or the canary.
+    said = {tier: unescaped(path.read_bytes()) for tier, path in (("full", full), ("sanitized", clean))}
+    for value in (M3B_ACTOR, M3B_OWNER, M3B_SOCKET_ACCOUNT, M3B_MEMBER):
+        assert value not in said["sanitized"], value
+    for value in (M3B_ACTOR, M3B_OWNER, M3B_SOCKET_ACCOUNT, M3B_MEMBER):
+        assert value in said["full"], value
+    from test_findings_access import CANARY_SHA256
+    from test_upgrade import HEAD, REQUEST
+
+    for tier, text in said.items():
+        for value in (CANARY_SHA256, HEAD, REQUEST):
+            assert value not in text, (tier, value)
+        assert not any(word in text.lower() for word in M3B_COOKIE_WORDS), tier
+    # Every line knight.report/9 adds is in the pair: a Request and a Differential line, the change log list in its forms.
+    for words in ("Request of the replay call at audit chain entry", "Differential: the control send", "Differential: the seed write", "Differential: round 1: own Origin",
+                  "Changes the change log records", "copies carried the request", "closed with no outcome recorded",
+                  "started, no outcome recorded at this head", "tool smugglex", "Confirmed by a callback"):
+        assert words in said["full"], words
+
+
+# The M3b lab chain holds only fields the real parsers write. Each sign-in record's rows are what its parser
+# reads from the evidence the run loop kept for the call, and that evidence is a line the parser takes whole.
+def test_the_m3b_lab_chain_holds_only_what_the_parsers_write_from_its_evidence(home, tmp_path, monkeypatch):
+    replay = M3bReplay(False)
+    monkeypatch.setattr(signer, "sign", replay.sign)
+    m3b_lab_engagement(tmp_path, monkeypatch)
+    reader = records.open(ENGAGEMENT)
+    from knight import changelog
+
+    # The replay and race calls' replies are their parsers' too, and every committed call's change outcome
+    # is the one changelog.outcome settles from its start's change and its record, as the run loop writes it.
+    parsers_of = {("signin", "swap"): ("swaps", parse.swap_v1), ("signin", "seed"): ("swaps", parse.seed_v1),
+                  ("signin", "upgrade"): ("upgrades", parse.upgrade_v1), ("replay", "active"): ("responses", parse.replay_v1),
+                  ("replay", "race"): ("responses", parse.replay_burst_v1)}
+    by_seq = {e["seq"]: e for e in audit.entries(ENGAGEMENT)}
+    checked, settled = [], 0
+    for e in audit.entries(ENGAGEMENT):
+        d = e.get("data") or {}
+        if e["kind"] != "call":
+            continue
+        body = reader.read_record(d) if d.get("record") else {}
+        if (d.get("tool"), d.get("profile")) in parsers_of:
+            field, read = parsers_of[(d["tool"], d["profile"])]
+            evidence = sealed.evidence_bytes(ENGAGEMENT, body["evidence_sha256"])
+            assert body[field] == [{"target": d["target"], **r} for r in read(evidence)], (d["profile"], body[field])
+            checked.append(d["profile"])
+        if "change_outcome" in d:
+            change = by_seq[d["start_entry"]]["data"]["change"]
+            assert d["change_outcome"] == changelog.outcome(changelog.pending(change), body.get("responses"), body.get("swaps")), (d["profile"], d["change_outcome"])
+            settled += 1
+    assert sorted(checked) == ["active", "active", "active", "race", "seed", "swap", "upgrade"], checked
+    assert settled == 3
+
+
+# --- Lines of report.py no test had held ----------------------
+# Each test below is red with the one mutant its comment names and green on the code.
+
+def unit_chain(bodies: dict | None = None):
+    """A _Chain of one entry, with `bodies` as its vouched records, for the Differential readers alone."""
+    report = importlib.import_module("knight.report")
+    return report._Chain([{"seq": 1, "hash": "a" * 64, "kind": "call", "data": {}}], bodies or {})
+
+
+def control_reply(**change) -> dict:
+    return {"status": 200, "error": None, "body_bytes": 31, "body_truncated": False, "markers": [], "control": True, **change}
+
+
+def payload_reply(**change) -> dict:
+    return {"status": 500, "error": None, "body_bytes": 90, "body_truncated": False, "markers": ["m"], **change}
+
+
+def test_a_read_that_recorded_no_status_is_said_so_not_out_of_form():
+    # Mutant 1530 (deleted): a read with a null status, an error, is "no status", and its round still reads.
+    report = importlib.import_module("knight.report")
+    assert report._status_said({"status": None}) == "no status"
+    rounds = [{"owner": {"status": 200}, "actor": {"status": 200}, "none": {"status": None}}]
+    assert report._rounds_said(rounds, report.SWAP_READERS) == ["round 1: owner 200, the other account 200, no session no status"]
+
+
+def test_web_reads_out_of_form_give_none_and_never_raise():
+    # Mutants 1547, 1550, 1555 (deleted), 1554 and 1558 (or -> and): replies that are not a list, a reply that is not a
+    # mapping, two controls, and a control with no body length each give the out of form words' None.
+    report = importlib.import_module("knight.report")
+    good = [payload_reply(), payload_reply(), payload_reply(), control_reply()]
+    assert report._web_reads(unit_chain({1: {"responses": good}}), [1]) is not None
+    for responses in (None, [*good[:3], "not a reply"], [*good, control_reply()], [*good[:3], {k: v for k, v in control_reply().items() if k != "body_bytes"}]):
+        assert report._web_reads(unit_chain({1: {"responses": responses}}), [1]) is None, responses
+
+
+def test_a_control_cut_short_did_not_arrive_whole():
+    # Mutant 1560 (and -> or): a control with no error whose body was cut did not arrive whole.
+    report = importlib.import_module("knight.report")
+    (said,) = report._web_reads(unit_chain({1: {"responses": [payload_reply(), control_reply(body_truncated=True)]}}), [1])
+    assert "did not arrive whole" in said and "arrived whole;" not in said
+
+
+def test_rounds_and_rows_out_of_form_give_none():
+    # Mutants 1569 (or -> and), 1570 (deleted), 1583 (and -> or) and 1597 (deleted): rounds that are no list, an empty row
+    # list, and a seeded row with no write status each give None, never a raise or "status None".
+    report = importlib.import_module("knight.report")
+    assert report._rounds_said(None, report.SWAP_READERS) is None
+    assert report._rounds_said([], report.SWAP_READERS) is None
+    assert report._one_row(unit_chain({1: {"swaps": []}}), 1, "swaps") is None
+    one = {"owner": {"status": 200}, "actor": {"status": 200}, "none": {"status": 401}}
+    assert report._access_reads(unit_chain({1: {"swaps": [{"rounds": [one]}]}}), 1, True) is None
+    assert report._access_reads(unit_chain({1: {"swaps": [{"rounds": [one], "seed_status": 204}]}}), 1, True) is not None
+
+
+def test_a_burst_outcome_with_one_of_its_keys_still_prints_the_burst():
+    # Mutant 2148 (or -> and): an outcome that holds copies_sent and no statuses still says the copies, and that the
+    # statuses are not recorded.
+    report = importlib.import_module("knight.report")
+    parts = report._outcome_parts({"call_entry": 2, "outcome": {"sent": True, "status": 200, "replied": True, "copies_sent": 2}})
+    assert "".join(p if isinstance(p, str) else p.text for p in parts).endswith(", 2 copies carried the request, statuses in order: not recorded")
+
+
+def test_a_scan_class_findings_request_hash_is_no_public_hash(home, signed, tmp_path):
+    # Mutant 4945 (deleted): only an exploit class finding's request hashes are keyed; a baseline finding's request hash a
+    # tester quotes stays as written in the sanitized tier's prose.
+    report = importlib.import_module("knight.report")
+    f, _reps, _v = verified_three()
+    digest = request_of(f)["request_sha256"]
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(notes_saying(tmp_path, f"The tester hashed {digest} by hand.")))
+    assert digest not in {p.text for p in model.hidden if p.kind == report.PUBLIC_HASH_KIND}
+    assert digest in report.render(report.sanitize(model, ENGAGEMENT), "sanitized").decode()
+
+
+def test_lint_holds_a_callback_read_claim_to_a_read_of_the_listener(home, signed):
+    # Mutant 5932 (deleted): a claim of kind callback_read in the index that names a call entry fails rule 4 in its words.
+    report = importlib.import_module("knight.report")
+    scan()
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    raw = report.render(model, "full").decode()
+    row = next(r for r in raw.splitlines() if re.match(r"\| c[0-9]+ \| `call` \|", r))
+    cid = row.split(" | ")[0][2:]
+    kept, _entry = report.write(model, "full", raw.replace(row, row.replace("`call`", "`callback_read`", 1)).encode())
+    problems = report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES)
+    assert any(p.startswith(f"claim {cid} is a callback read claim, and rests on audit entry ") for p in problems), problems
+
+
+def test_a_sanitized_tier_holding_a_raw_api_definition_digest_fails_rule_12(home, signed, tmp_path):
+    # Mutant 6301 (deleted): the API definition's SHA-256 the change log names is a digest rule 12 refuses anywhere.
+    scan()
+    changed(api_change(), "c1", outcome={"sent": None, "status": None, "replied": None})
+    problems = sanitized_problems(signed, notes_saying(tmp_path, f"The tester read {PROSE_STAND_IN} by hand."), edit=in_prose(API_DEFINITION))
+    assert rule_12(problems, DIGEST_KIND), problems
+
+
+def test_rule_12_reads_no_span_of_the_header_or_the_evidence_index(home, tmp_path):
+    # Mutant 6330 (and -> or): the index's claim kinds are Knight's own spans, so an account named call lints clean.
+    from test_scope import CUSTOMER
+
+    signed = accounts_scope(tmp_path, dict(CUSTOMER, id="call"))
+    scan()
+    assert sanitized_problems(signed) == []
+
+
+# --- Section 9 says only what the chain holds of the change log ------------------------------------------
+# The empty change log line said no data-changing call started, which is false for a chain whose data-changing starts
+# predate the change log (mcp-call's call, ZAP's active scan; the log came later). The
+# line now says only that the chain holds no change log entry, and each call_started of a tool and profile the catalog
+# marks data_change that holds no change is listed as started before the change log, a claim on its entry.
+
+def started_unlogged(tool: str, profile: str, run_id: str, *, close: bool = True) -> int:
+    """A call_started entry for a call written before the change log, as commit.entry_data writes one: no change object
+    and no profile. With `close`, the call's record and its call entry naming the start and the
+    profile, as run.write_record writes them. The start's seq."""
+    from knight import commit
+
+    call = {"run_id": run_id, "lane": "mcp" if tool == "mcp-call" else "web", "tool": tool, "profile": profile, "target": SCAN["target"]}
+    data = commit.entry_data(call, daemon={"name": "d"}, plan=None, address=APPROVED)
+    assert "profile" not in data
+    start = audit.append(ENGAGEMENT, audit.CALL_STARTED, data)["seq"]
+    if close:
+        sealed.key(ENGAGEMENT)
+        ev = run.store_evidence(ENGAGEMENT, run_id.encode())
+        run.write_record(run.Result("done", {"engagement": ENGAGEMENT, **call, "inputs": {}, "resolved_address": APPROVED}, evidence_sha256=ev),
+                         {"start_entry": start})
+    return start
+
+
+def test_a_data_changing_start_with_no_change_is_listed_as_started_before_the_change_log(home, signed):
+    report = importlib.import_module("knight.report")
+    scan()
+    start = started_unlogged("zap", "active", "pa")
+    closed = last_call()["seq"]
+    started_unlogged("zap", "baseline", "pb")
+    full, clean = both_tiers(signed)
+    made = report._Handles(ENGAGEMENT)
+    for raw, target in ((full, SCAN["target"]), (clean, made.host(SCAN["target"]))):
+        said = [shown for shown, _cid in fact_lines(raw, 9)]
+        assert report.CHANGES_NONE in said and "no call the tool catalog marks" not in text_of(raw), said
+        (row,) = rows_with(raw, 9, "started before the change log")
+        assert row[0] == (f"The call started at audit chain entry {start}, tool zap, profile active, target {target}, holds no change log "
+                          f"entry: {report.CHANGE_BEFORE_LOG}."), row[0]
+        assert seqs_of(raw, row[1]) == {start, closed}
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        assert write_and_lint(m, tier, signed) == [], tier
+
+
+def test_a_start_before_the_change_log_is_listed_beside_the_changes_the_log_records(home, signed):
+    report = importlib.import_module("knight.report")
+    scan()
+    changed(send_change(), "c1", outcome={"sent": True, "status": 201, "replied": True})
+    start = started_unlogged("mcp-call", "call", "pm")
+    raw = rendered(signed)
+    assert report.CHANGES_LEAD in text_of(section(raw, 9).encode()) and len(change_rows(raw)) == 1
+    (row,) = rows_with(raw, 9, "started before the change log")
+    assert row[0].startswith(f"The call started at audit chain entry {start}, tool mcp-call, profile call, ")
+
+
+# The render records the SHA-256 of the tool catalog's bytes it read, and lint refuses a report
+# whose catalog changed since, since a dropped data_change mark would drop section 9's warning in silence.
+def test_a_start_no_entry_closes_is_listed_with_its_profile_unknown(home, signed):
+    # A start holds no profile, so one no call entry closes is listed by its tool when
+    # any profile of it can change data (mcp-call's call; ZAP's active scan, not its baseline), and the line says the
+    # profile is unknown and never that the call started before the change log, which is not known either; nmap's
+    # profiles change no data, so its start gets no line.
+    report = importlib.import_module("knight.report")
+    scan()
+    mcp = started_unlogged("mcp-call", "call", "pm", close=False)
+    zap = started_unlogged("zap", "baseline", "pz", close=False)
+    started_unlogged("nmap", "default", "pn", close=False)
+    full, clean = both_tiers(signed)
+    rows = rows_with(full, 9, "The call started at audit chain entry")
+    assert [r[0] for r in rows] == [f"The call started at audit chain entry {seq}, tool {tool}, {report.CHANGE_PROFILE_UNKNOWN}, target "
+                                    f"{SCAN['target']}, holds no change log entry; {report.CHANGE_MAY_HAVE}." for seq, tool in ((mcp, "mcp-call"), (zap, "zap"))]
+    assert [seqs_of(full, r[1]) for r in rows] == [{mcp}, {zap}]
+    assert len(rows_with(clean, 9, "The call started at audit chain entry")) == 2
+    assert "started before the change log" not in text_of(full) and "nmap" not in " ".join(r[0] for r in rows)
+    assert report.BEFORE_LOG_LEAD in text_of(full) and "catalog marks" not in report.BEFORE_LOG_LEAD
+
+
+def test_a_start_reconcile_abandoned_is_listed_with_its_profile_unknown(home, signed):
+    # Reconcile's abandoned close names no profile, so a ZAP start it closed is listed by its tool, on a
+    # claim that rests on the start and that close.
+    from knight import reconcile
+
+    report = importlib.import_module("knight.report")
+    scan()
+    start = started_unlogged("zap", "active", "pa", close=False)
+    opened = {e["seq"]: e for e in audit.entries(ENGAGEMENT)}[start]
+    closed = audit.append(ENGAGEMENT, "call", reconcile._abandoned(opened, "c-pa", "nothing confirmed", [], unstopped=False))["seq"]
+    full, clean = both_tiers(signed)
+    (row,) = rows_with(full, 9, "The call started at audit chain entry")
+    assert row[0] == (f"The call started at audit chain entry {start}, tool zap, {report.CHANGE_PROFILE_UNNAMED}, target {SCAN['target']}, "
+                      f"holds no change log entry; {report.CHANGE_MAY_HAVE}."), row[0]
+    assert seqs_of(full, row[1]) == {start, closed}
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        assert write_and_lint(m, tier, signed) == [], tier
+
+
+def test_a_catalog_edited_after_the_render_fails_lint(home, signed, tmp_path, monkeypatch):
+    from knight import tools
+
+    report = importlib.import_module("knight.report")
+    scan()
+    started_unlogged("zap", "active", "pa")
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    kept, entry = report.write(model, "full", report.render(model, "full"))
+    assert entry["data"]["catalog_bytes_sha256"] == hashlib.sha256(tools.catalog_path().read_bytes()).hexdigest()
+    assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == []
+    edited = tmp_path / "tools.yaml"
+    edited.write_bytes(tools.catalog_path().read_bytes() + b"# an edit after the render\n")
+    monkeypatch.setattr(tools, "catalog_path", lambda root=None: edited)
+    problems = report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES)
+    assert "the tool catalog changed since this report was rendered: render it again" in problems, problems
+    # A report an older renderer wrote records no such hash, and lints as before.
+    old = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=EIGHT)
+    kept, entry = report.write(old, "full", report.render(old, "full"))
+    assert "catalog_bytes_sha256" not in entry["data"]
+    assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == []
+
+
+# --- The Request line prints only what the chain binds, and rule 12 reads the chain alone -------------
+# The line read ~/.knight/inputs at render time, which no entry binds, so a later delete, or a lint under another home,
+# failed a true report. It now prints the body's SHA-256, length and content type from the change log and a fixed pointer
+# to the input member that asserts nothing; neither the render nor lint opens the member.
+
+def test_the_request_line_prints_what_the_chain_binds_and_a_pointer_that_asserts_nothing(home, signed, monkeypatch):
+    from knight import paths
+
+    report = importlib.import_module("knight.report")
+    body = b"q=%27%28&note=plain-form-body"
+    _f, _rep, _start, _v = sql_one_call(monkeypatch, body)
+    sha = hashlib.sha256(body).hexdigest()
+    (held,) = request_rows(rendered(signed))
+    assert held[0].endswith(f", body SHA-256 {sha}, {len(body)} bytes of {FORM}; {report.BODY_POINTER.format(member=f'inputs/{sha}')}."), held[0]
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    kept = {tier: report.write(m, tier, report.render(m, tier))[0] for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized"))}
+    # The member deleted after the render: the line is the same and the full tier still lints; the sanitized tier fails
+    # with rule 12's one problem, since its body leak check cannot run, and with no other.
+    (paths.home() / "inputs" / sha).unlink()
+    (gone,) = request_rows(rendered(signed))
+    assert gone[0] == held[0]
+    assert report.lint(kept["full"], ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == []
+    assert report.lint(kept["sanitized"], ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [
+        report.BODY_UNHELD.format(seq=_rep["seq"], start=_rep["data"]["start_entry"])]
+
+
+def test_the_render_opens_no_input_member(home, signed, monkeypatch):
+    # The Request line reads the chain alone, so building and rendering both tiers opens no input member,
+    # held or not.
+    from knight import paths
+
+    report = importlib.import_module("knight.report")
+    body = b"q=%27%28&note=a-body-long-enough-to-run"
+    sql_one_call(monkeypatch, body)
+    opened: list[Path] = []
+    real_open, real_read = Path.open, Path.read_bytes
+    monkeypatch.setattr(Path, "open", lambda self, *a, **k: (opened.append(self), real_open(self, *a, **k))[1])
+    monkeypatch.setattr(Path, "read_bytes", lambda self: (opened.append(self), real_read(self))[1])
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    report.render(model, "full"), report.render(report.sanitize(model, ENGAGEMENT), "sanitized")
+    assert not [q for q in opened if q.parent == paths.home() / "inputs"], opened
+    assert not hasattr(report, "_body_held") and not hasattr(report, "BODY_NOT_HELD")
+
+
+# --- Rule 12's body leak check stays; a body no member holds is a notice ---------------------------------------
+# When the input member is held and its bytes hash to the SHA-256 the chain binds, a run of 16 characters of the body in
+# the sanitized tier fails lint, as before C3. When it is not held, lint adds a notice that the check could not run for that
+# call, and the report still lints.
+
+def sanitized_notices(signed, notes: Path = NOTES) -> tuple[list[str], list[str]]:
+    report = importlib.import_module("knight.report")
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(notes))
+    clean = report.sanitize(model, ENGAGEMENT)
+    kept, _entry = report.write(clean, "sanitized", report.render(clean, "sanitized"))
+    notices: list[str] = []
+    problems = report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=notes, notices=notices)
+    return problems, notices
+
+
+def test_a_sanitized_report_holding_a_send_body_run_fails_lint(home, signed, monkeypatch, tmp_path):
+    body = b"q=%27%28&note=a-body-long-enough-to-run"
+    sql_one_call(monkeypatch, body)
+    assert sanitized_problems(signed) == []
+    problems = sanitized_problems(signed, notes_saying(tmp_path, "The tester sent note=a-body-long-enough by hand."))
+    assert rule_12(problems, RUN_KIND), problems
+    # Fifteen characters of it are not a run.
+    assert not rule_12(sanitized_problems(signed, notes_saying(tmp_path, "The tester sent a-body-long-eno by hand.")), RUN_KIND)
+
+
+def test_a_send_body_run_shown_with_terminal_escapes_fails_lint(home, signed, monkeypatch, tmp_path):
+    from knight.output import terminal
+
+    body = b"q=%27%28&note=\x1bline-one\x07and-two-and-three"
+    sql_one_call(monkeypatch, body)
+    shown = terminal(body.decode())
+    # The escape and the bell show as text in the tester's prose, so the run is found in the form a reader sees.
+    assert shown != body.decode() and "\x1b" not in shown
+    problems = sanitized_problems(signed, notes_saying(tmp_path, f"The tester sent {shown[9:40]} by hand."))
+    assert rule_12(problems, RUN_KIND), problems
+
+
+def test_a_body_quoted_whole_is_found_after_the_sanitizer_replaced_its_learned_names(home, signed, monkeypatch, tmp_path):
+    # The sanitizer replaces each learned parameter name in the tester's prose by its handle, which cuts
+    # every run of the body as written; rule 12 also searches the body's runs after that same scrub.
+    report = importlib.import_module("knight.report")
+    body = b"q=1&pw=hunter2&q=2&pin=998877&q=3"
+    sql_one_call(monkeypatch, body)
+    assert sanitized_problems(signed) == []
+    notes = notes_saying(tmp_path, "The tester sent q=1&pw=hunter2&q=2&pin=998877&q=3 by hand.")
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(notes))
+    said = [x for x in text_of(report.render(report.sanitize(model, ENGAGEMENT), "sanitized")).split("\n") if "The tester sent" in x]
+    assert said and "pw=hunter2" in said[0] and "q=1&pw" not in said[0], said
+    assert rule_12(sanitized_problems(signed, notes), RUN_KIND)
+
+
+@pytest.mark.parametrize("said", ["Authorization: `Bearer zzsecrettokenvalue`", "Proxy-Authorization: Basic enp6eno6enp6",
+                                  "X-Api-Key: zzkey12345", "Authorization\uff1a Bearer zzsecret"])
+def test_a_header_value_in_each_form_fails_lint(home, signed, tmp_path, said):
+    # A value in backticks, Proxy-Authorization, X-Api-Key and a fullwidth colon.
+    scan()
+    assert rule_12(sanitized_problems(signed, notes_saying(tmp_path, f"The tester saw {said} by hand.")), HEADER_KIND)
+
+
+@pytest.mark.parametrize("said", ["Cookie:\n`sid=zzsession1`", "`Cookie`: sid=zzsession1", "`Cookie`:\nsid=zzsession1", '"Cookie": "sid=zzsession1"',
+                                  "**Cookie**: sid=zzsession1", "``Cookie``: sid=zzsession1"])
+def test_a_header_value_with_backticks_around_the_name_or_on_the_next_line_fails_lint(home, signed, tmp_path, said):
+    scan()
+    assert rule_12(sanitized_problems(signed, notes_saying(tmp_path, f"The tester saw this header, {said}, by hand.")), HEADER_KIND)
+
+
+def test_a_header_value_on_the_next_line_fails_lint(home, signed, tmp_path):
+    # The header name on one line of the tester's prose and its value on the next.
+    scan()
+    assert rule_12(sanitized_problems(signed, notes_saying(tmp_path, "The tester saw this header, Cookie:\nsid=zzsession1, by hand.")), HEADER_KIND)
+    assert not rule_12(sanitized_problems(signed, notes_saying(tmp_path, "The tester saw no Cookie header by hand.")), HEADER_KIND)
+
+
+def test_a_body_shorter_than_a_run_is_searched_for_whole(home, signed, monkeypatch, tmp_path):
+    # A 15 byte body yields no run of 16, so it is searched for whole; under four characters it is not.
+    body = b"pin=4471&otp=19"
+    sql_one_call(monkeypatch, body)
+    assert sanitized_problems(signed) == []
+    assert rule_12(sanitized_problems(signed, notes_saying(tmp_path, "The tester sent pin=4471&otp=19 by hand.")), RUN_KIND)
+    assert not rule_12(sanitized_problems(signed, notes_saying(tmp_path, "The tester sent pin=4471 by hand.")), RUN_KIND)
+
+
+def test_a_body_only_the_change_log_names_and_no_member_holds_fails_the_sanitized_tier(home, signed):
+    # Its check could not run, so the sanitized tier fails with BODY_UNHELD, by the entry that closed its
+    # start; the full tier lints with a notice.
+    report = importlib.import_module("knight.report")
+    scan()
+    body = b"zz=a-body-only-the-change-log-names"
+    held = send_change()
+    held.update(body_sha256=hashlib.sha256(body).hexdigest(), body_bytes=len(body))
+    start, call = changed(held, "c1", outcome={"sent": True, "status": 201, "replied": True})
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    problems = sanitized_problems(signed)
+    assert problems == [report.BODY_UNHELD.format(seq=call["seq"], start=start)], problems
+    full, entry = report.write(model, "full", report.render(model, "full"))
+    notices: list[str] = []
+    assert report.lint(full, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES, notices=notices) == []
+    assert notices == [report.BODY_UNCHECKED.format(seq=call["seq"])], notices
+
+
+def test_a_multi_line_body_quoted_whole_fails_lint(home, signed, monkeypatch, tmp_path):
+    # Every line of this body is under 16 characters, so each line of it is searched for whole.
+    body = b'{"pin": 4471,\n "otp": 190233}'
+    sql_one_call(monkeypatch, body)
+    assert sanitized_problems(signed) == []
+    notes = notes_saying(tmp_path, 'The tester sent this body by hand:\n{"pin": 4471,\n "otp": 190233}')
+    assert rule_12(sanitized_problems(signed, notes), RUN_KIND)
+
+
+@pytest.mark.parametrize("said", ['{ "pin": 4471, "otp": 190233 }', '`"pin": 4471,`'])
+def test_an_indented_body_quoted_without_its_indentation_fails_lint(home, signed, monkeypatch, tmp_path, said):
+    # Each line of the body is searched for with the spaces at its ends removed too.
+    body = b'{\n  "pin": 4471,\n  "otp": 190233\n}'
+    sql_one_call(monkeypatch, body)
+    assert sanitized_problems(signed) == []
+    assert rule_12(sanitized_problems(signed, notes_saying(tmp_path, f"The tester sent {said} by hand.")), RUN_KIND)
+
+
+@pytest.mark.parametrize("body", [b"pin\t4471\notp\t1902", b'{\n\t"pin": 4471,\n\t"otp": 190233\n}'])
+def test_a_body_with_tabs_quoted_whole_fails_lint(home, signed, monkeypatch, tmp_path, body):
+    # The tier shows a tab as its escape, so each line of the body, as written and stripped, is searched
+    # for with its escapes shown too.
+    sql_one_call(monkeypatch, body)
+    assert sanitized_problems(signed) == []
+    problems = sanitized_problems(signed, notes_saying(tmp_path, "The tester sent this body by hand:\n" + body.decode()))
+    assert rule_12(problems, RUN_KIND), problems
+
+
+def test_a_body_whose_lines_end_in_a_lone_carriage_return_is_searched_line_by_line(home, signed, monkeypatch, tmp_path):
+    # A carriage return alone ends a line too.
+    sql_one_call(monkeypatch, b"pin=4471\rotp=1902")
+    assert rule_12(sanitized_problems(signed, notes_saying(tmp_path, "The tester sent pin=4471 by hand.")), RUN_KIND)
+
+
+def test_a_body_of_short_lines_gets_the_notice(home, signed, monkeypatch):
+    # Whether a body gives anything to search for is read from its lines as written, so a body whose
+    # lines are all under 4 characters gets the notice, whatever its escaped form holds.
+    report = importlib.import_module("knight.report")
+    _f, rep, _start, _v = sql_one_call(monkeypatch, b"a=1\nb=2")
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    clean = report.sanitize(model, ENGAGEMENT)
+    kept, _entry = report.write(clean, "sanitized", report.render(clean, "sanitized"))
+    notices: list[str] = []
+    assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES, notices=notices) == []
+    assert notices == [report.BODY_TOO_SHORT.format(seq=rep["seq"])], notices
+
+
+def test_a_body_cut_by_bytes_that_are_not_text_into_short_pieces_gets_the_notice(home, signed, monkeypatch):
+    # The notice is read from the pieces, never from the body's length alone.
+    report = importlib.import_module("knight.report")
+    _f, rep, _start, _v = sql_one_call(monkeypatch, b"ab\xffcd\xfeef")
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    clean = report.sanitize(model, ENGAGEMENT)
+    kept, _entry = report.write(clean, "sanitized", report.render(clean, "sanitized"))
+    notices: list[str] = []
+    assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES, notices=notices) == []
+    assert notices == [report.BODY_TOO_SHORT.format(seq=rep["seq"])], notices
+
+
+def test_a_short_body_that_is_a_word_knight_keeps_in_its_spans_does_not_fail_lint(home, signed, monkeypatch, tmp_path):
+    # Spans are read as rule 7 reads them, kept values left out, so `http` in Knight's own spans does
+    # not refuse the tier; quoted in the tester's prose it is found.
+    sql_one_call(monkeypatch, b"http")
+    assert sanitized_problems(signed) == []
+    assert rule_12(sanitized_problems(signed, notes_saying(tmp_path, "The tester sent http by hand.")), RUN_KIND)
+
+
+def test_a_short_body_in_a_code_span_fails_lint(home, signed, monkeypatch):
+    # A short piece is searched for in code spans too, not in the prose alone.
+    sql_one_call(monkeypatch, b"pin=4471")
+    assert rule_12(sanitized_problems(signed, edit=lambda raw: in_section_9(raw, "pin=4471")), RUN_KIND)
+
+
+def test_a_body_line_the_sanitizer_makes_a_handle_is_not_found_in_the_handle(home, signed, monkeypatch, tmp_path):
+    # A scrubbed piece that holds a whole handle is not searched for, so prose that names
+    # the same path, which the tier prints as that handle, lints.
+    sql_one_call(monkeypatch, b"/rest/products/search")
+    assert not rule_12(sanitized_problems(signed, notes_saying(tmp_path, "The tester read /rest/products/search by hand.")), RUN_KIND)
+
+
+def test_a_short_body_with_a_byte_that_is_not_text_is_searched_by_its_pieces(home, signed, monkeypatch, tmp_path):
+    # The pieces either side of the byte are searched; a body with no piece of 4 characters gets the notice.
+    report = importlib.import_module("knight.report")
+    sql_one_call(monkeypatch, b"pin=4471\xffotp=19")
+    assert rule_12(sanitized_problems(signed, notes_saying(tmp_path, "The tester sent pin=4471 by hand.")), RUN_KIND)
+    assert report._body_runs(b"ab\xffcd\xfe") == set()
+
+
+def test_a_short_body_is_searched_in_prose_and_spans_only(home, signed, monkeypatch, tmp_path):
+    # A body of 4 characters such as `test` is in Knight's own lines and fences, so only the tester's
+    # prose and code spans are searched for it.
+    sql_one_call(monkeypatch, b"test")
+    assert sanitized_problems(signed) == []
+    assert rule_12(sanitized_problems(signed, notes_saying(tmp_path, "The tester sent test by hand.")), RUN_KIND)
+
+
+def test_a_body_under_four_characters_is_not_searched_and_lint_says_so(home, signed, monkeypatch, tmp_path):
+    # A body under SHORT_VALUE characters is in ordinary words, so it is not searched; lint gives a
+    # notice naming the send, never a problem.
+    report = importlib.import_module("knight.report")
+    _f, rep, _start, _v = sql_one_call(monkeypatch, b"a=1")
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    clean = report.sanitize(model, ENGAGEMENT)
+    kept, _entry = report.write(clean, "sanitized", report.render(clean, "sanitized"))
+    notices: list[str] = []
+    assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES, notices=notices) == []
+    assert notices == [report.BODY_TOO_SHORT.format(seq=rep["seq"])], notices
+
+
+def test_a_run_of_a_body_only_the_change_log_names_fails_rule_12(home, signed, tmp_path):
+    # Mutant 6314: a send no Request line names, its body held, is searched too.
+    from knight import paths
+
+    scan()
+    body = b"zz=a-body-only-the-change-log-names"
+    (paths.home() / "inputs").mkdir(parents=True, exist_ok=True)
+    (paths.home() / "inputs" / hashlib.sha256(body).hexdigest()).write_bytes(body)
+    held = send_change()
+    held.update(body_sha256=hashlib.sha256(body).hexdigest(), body_bytes=len(body))
+    changed(held, "c1", outcome={"sent": True, "status": 201, "replied": True})
+    changed(send_change(), "c2", outcome={"sent": True, "status": 201, "replied": True})
+    problems = sanitized_problems(signed, notes_saying(tmp_path, f"The tester sent {PROSE_STAND_IN} by hand."), edit=in_prose("a-body-only-the-change-log"))
+    assert rule_12(problems, RUN_KIND), problems
+
+
+def test_a_body_member_that_is_a_link_cannot_be_read_or_holds_other_bytes_is_not_held(home, tmp_path):
+    # Mutants 1468, 1469 and 1473, now in _held_bytes: a link to the body's bytes, a member the reader may
+    # not open, and one whose bytes hash to another SHA-256 give no bytes.
+    from knight import paths
+
+    report = importlib.import_module("knight.report")
+    body = b"q=%27%28&note=plain-form-body"
+    sha = hashlib.sha256(body).hexdigest()
+    member = paths.home() / "inputs" / sha
+    member.parent.mkdir(parents=True, exist_ok=True)
+    target = tmp_path / "elsewhere"
+    target.write_bytes(body)
+    member.symlink_to(target)
+    assert report._held_bytes(sha) is None
+    member.unlink()
+    member.write_bytes(body + b"x")
+    assert report._held_bytes(sha) is None
+    member.write_bytes(body)
+    assert report._held_bytes(sha) == body
+    member.chmod(0)
+    try:
+        assert report._held_bytes(sha) is None
+    finally:
+        member.chmod(0o600)
+
+
+def test_a_body_no_member_holds_fails_the_sanitized_tier_and_is_a_notice_in_the_full_tier(home, signed, monkeypatch, capsys):
+    # The sanitized tier's body leak check cannot run, so that tier fails, naming the fix; the full tier,
+    # which rule 12 does not search, gets a notice and lints.
+    from knight import paths
+
+    report = importlib.import_module("knight.report")
+    body = b"q=%27%28&note=a-body-long-enough-to-run"
+    _f, rep, _start, _v = sql_one_call(monkeypatch, body, held=False)
+    sha = hashlib.sha256(body).hexdigest()
+    problems, notices = sanitized_notices(signed)
+    start = rep["data"]["start_entry"]
+    assert problems == [report.BODY_UNHELD.format(seq=rep["seq"], start=start)] and notices == [], (problems, notices)
+    # The problem names the start entry whose change binds the member, and prints no hash.
+    assert f"restore the input member the start at audit chain entry {start} names under this Knight home, or lint under the home that " \
+           "rendered the report" in problems[0]
+    assert sha not in problems[0] and not re.search(r"[0-9a-f]{64}", problems[0])
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    kept, _entry = report.write(model, "full", report.render(model, "full"))
+    notices = []
+    assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES, notices=notices) == []
+    assert notices == [report.BODY_UNCHECKED.format(seq=rep["seq"])], notices
+    capsys.readouterr()
+    assert cli.main(["report", "lint", str(kept), "--engagement", ENGAGEMENT, "--scope", str(signed[0]), "--pub", str(signed[1]),
+                     "--notes", str(NOTES)]) == 0
+    out = capsys.readouterr().out
+    assert "the report lints" in out and report.BODY_UNCHECKED.format(seq=rep["seq"]) in out
+    # Held, the check runs in the sanitized tier and the full tier says nothing.
+    (paths.home() / "inputs").mkdir(parents=True, exist_ok=True)
+    (paths.home() / "inputs" / sha).write_bytes(body)
+    assert sanitized_notices(signed) == ([], [])
+    notices = []
+    assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES, notices=notices) == [] and notices == []
+
+
+# --- Section 9's lead line says only what holds for every row ----------------------------------------
+# It said "Knight undid none of these", which a finished canary remove listed below it contradicts: that call removed
+# Knight's own plant. The lead now says only what holds of every row.
+def test_the_change_list_lead_says_only_what_holds_for_every_row(home, signed):
+    report = importlib.import_module("knight.report")
+    scan()
+    changed(send_change(), "c1", outcome={"sent": True, "status": 201, "replied": True})
+    changed(a_change("canary", "canary-plant", "remove", scheme="https", port=443), "c2", outcome={"sent": None, "status": None, "replied": None})
+    for raw in both_tiers(signed):
+        nine = text_of(section(raw, 9).encode())
+        assert report.CHANGES_LEAD in nine and len(change_rows(raw)) == 2
+        assert "undid none" not in nine and "Knight undid" not in report.CHANGES_LEAD
+
+
+# --- A single race call's copies print on its Request line ---------------------------------------------
+# With one replay entry no "Replay k of n" line is printed, so a race call's copy count showed nowhere in section 4 and its
+# Request line named a Replay line that did not exist. With no Replay line, the Request line names the call itself and
+# says how many copies the race was bound to send together, which its change log object binds.
+def test_a_single_race_calls_request_line_names_the_call_and_its_copies(home, signed, monkeypatch):
+    body = b"q=%27%28&note=race-form-body"
+    _f, rep, start, _v = sql_one_call(monkeypatch, body, burst=5)
+    full, clean = both_tiers(signed)
+    assert not rows_with(full, 4, "Replay 1 of")
+    for raw in (full, clean):
+        (line,) = request_rows(raw)
+        assert line[0].startswith(f"Request of the replay call at audit chain entry {rep['seq']}: "), line[0]
+        assert ", 5 copies bound to send together" in line[0] and "of 1" not in line[0], line[0]
+
+
+# --- A race's outcome in the two forms changelog.outcome writes with no reply record ------------------
+# A race that never started settles to 0 copies and an empty status list, and one whose container may have sent with no
+# record to null copies and null statuses. Built through the real changelog.outcome, each row says so in plain words:
+# never "statuses in order: ." and never "copy count not recorded carried the request".
+def test_a_race_that_never_started_and_one_with_no_record_say_so_in_plain_words(home, signed):
+    from knight import changelog
+
+    scan()
+    race = send_change(profile="race", burst=3)
+    never = changelog.outcome({**changelog.pending(race), "started": False}, None)
+    unread = changelog.outcome(changelog.pending(race), None)
+    # A race that started and whose record parsed to no reply settles to 0 copies and no statuses too,
+    # but was not shown unsent, so it says no reply names a copy, never that no copy carried the request.
+    empty = changelog.outcome(changelog.pending(race), [])
+    assert (never["copies_sent"], never["statuses"], unread["copies_sent"], unread["statuses"]) == (0, [], None, None)
+    assert (empty["sent"], empty["copies_sent"], empty["statuses"]) == (None, 0, [])
+    changed(race, "c1", outcome=never)
+    changed(send_change(profile="race", burst=3), "c2", outcome=unread)
+    changed(send_change(profile="race", burst=3), "c3", outcome=empty)
+    first, second, third = (row[0] for row in change_rows(rendered(signed)))
+    assert first.endswith("; not sent, no status recorded, no copy carried the request and no copy got a status."), first
+    assert second.endswith("; not known whether it was sent: treat the target as changed, no status recorded, copies may have carried the "
+                           "request: neither their count nor their statuses are recorded, so treat the target as changed."), second
+    assert third.endswith("; not known whether it was sent: treat the target as changed, no status recorded, no reply record names a copy: "
+                          "treat the target as changed."), third
+
+
+# A web Differential line over three one-send calls reads the control from the call that sent it and the
+# three payload replies in order, and claims the verdict and all three calls.
+def test_a_web_differential_line_over_three_calls_reads_each_call(home, signed):
+    f, reps, v = sql_three_calls()
+    full, clean = both_tiers(signed)
+    (control,) = [r for r in records.open(ENGAGEMENT).read_record(reps[0]["data"])["responses"] if r.get("control")]
+    for raw in (full, clean):
+        (line,) = differential_rows(raw)
+        assert line[0] == (f"Differential: the control send without the attack value got status 200, {control['body_bytes']} bytes, and arrived "
+                           "whole; the payload sends got 500, 500 and 500, and 3 of the 3 held a marker the criteria read."), line[0]
+        assert seqs_of(raw, line[1]) == {v["seq"], *(r["seq"] for r in reps)}
+
+
+# Rule 12 refuses the raw control request SHA-256 and the raw body SHA-256 in the sanitized tier as it
+# refuses the request's, and a credential handle in the tester's prose as it refuses an account id there.
+def test_a_raw_control_or_body_digest_in_the_sanitized_tier_fails_rule_12(home, signed, monkeypatch, tmp_path):
+    body = b"q=%27%28&note=plain-form-body"
+    _f, rep, _start, _v = sql_one_call(monkeypatch, body)
+    for digest in (rep["data"]["replay_of"]["control_sha256"], hashlib.sha256(body).hexdigest()):
+        problems = sanitized_problems(signed, notes_saying(tmp_path, f"The tester hashed {PROSE_STAND_IN} by hand."), edit=in_prose(digest))
+        assert rule_12(problems, DIGEST_KIND), (digest, problems)
+
+
+def test_a_credential_handle_in_the_testers_prose_fails_lint(home, tmp_path):
+    from test_scope import CUSTOMER
+
+    signed = accounts_scope(tmp_path, dict(CUSTOMER, credential_ref="zqcredhandle"))
+    scan()
+    # The real writer: the handle the tester wrote in the notes is replaced in the sanitized tier, which lints.
+    assert sanitized_problems(signed, notes_saying(tmp_path, "The tester read zqcredhandle by hand.")) == []
+    # Hand-forged: the real writer replaces a learned account value (four characters or more) by its
+    # handle in the prose it renders, so only a file edited after the render holds one there; rule 12 is that check.
+    problems = sanitized_problems(signed, notes_saying(tmp_path, f"The tester read {PROSE_STAND_IN} by hand."), edit=in_prose("zqcredhandle"))
+    # Rule 7 now finds it too, as a learned parameter the full tier holds.
+    assert rule_12(problems, ACCOUNT_KIND) and len(problems) == 2 and "parameter name the full tier holds" in problems[1], problems
+
+
+# A record deleted after the render, behind a Differential line, fails lint by name, and the build refuses
+# to read it; it is never shown as "cannot be shown".
+def test_a_deleted_record_behind_a_differential_line_fails_lint_and_the_build(home, signed, monkeypatch):
+    report = importlib.import_module("knight.report")
+    _f, rep, _start, _v = sql_one_call(monkeypatch)
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    assert differential_rows(report.render(model, "full"))
+    kept, _entry = report.write(model, "full", report.render(model, "full"))
+    (records.run_dir(ENGAGEMENT, rep["data"]["run_id"]) / rep["data"]["record"]).unlink()
+    problems = report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES)
+    missing = f"record {rep['data']['record']} named in the audit chain is missing"
+    assert any(p == f"audit entry {rep['seq']}, which claim {cid} rests on: {missing}" for p in problems
+               for cid in re.findall(r"claim (c[0-9]+) rests", p)), problems
+    assert not any(report.DIFFERENTIAL_UNREAD in p for p in problems)
+    with pytest.raises((report.ReportError, findings.FindingError), match=re.escape(missing)):
+        report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+
+
+# The Request line prints the method the call's change log object records, and a chain whose change and
+# verdict name two methods is not rendered: the build refuses it in named words.
+def test_a_change_whose_method_is_not_the_verdicts_stops_the_build(home, signed, monkeypatch):
+    report = importlib.import_module("knight.report")
+    f = sql_finding()
+    body = b"q=%27%28&note=plain-form-body"
+    start = started_change(f, body, "v1")
+    by_seq = {e["seq"]: e for e in audit.entries(ENGAGEMENT)}
+    assert by_seq[start]["data"]["change"]["method"] == "GET"
+    # The same chain with the change's method moved off the verdict's.
+    data = dict(by_seq[start]["data"], change=dict(by_seq[start]["data"]["change"], method="POST"))
+    other = audit.append(ENGAGEMENT, audit.CALL_STARTED, {**data, "run_id": "v1"})["seq"]
+    ctx = from_start(monkeypatch, other)
+    try:
+        rep = replay(f, SQL_FIXTURE, profile="active")
+    finally:
+        ctx.__exit__(None, None, None)
+    verdict("finding_replayed", f, rep)
+    with pytest.raises(report.ReportError, match=re.escape(report.METHOD_DISAGREES.format(seq=rep["seq"], change="POST", verdict="GET"))):
+        report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+
+
+
+# A change that names a body and no method would fall back to the verdict's method, the risk T6 closed, so
+# the build refuses it in its own words; a change with no body and no method still takes the verdict's.
+def test_a_change_that_names_a_body_and_no_method_stops_the_build(home, signed, monkeypatch):
+    report = importlib.import_module("knight.report")
+    f = sql_finding()
+    body = b"q=%27%28&note=plain-form-body"
+    start = started_change(f, body, "v0")
+    data = {e["seq"]: e for e in audit.entries(ENGAGEMENT)}[start]["data"]
+    other = audit.append(ENGAGEMENT, audit.CALL_STARTED, {**data, "run_id": "v1", "change": dict(data["change"], method=None)})["seq"]
+    ctx = from_start(monkeypatch, other)
+    try:
+        rep = replay(f, SQL_FIXTURE, profile="active")
+    finally:
+        ctx.__exit__(None, None, None)
+    verdict("finding_replayed", f, rep)
+    with pytest.raises(report.ReportError, match=re.escape(report.METHOD_MISSING.format(seq=rep["seq"]))):
+        report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+
+
+
+# The starts before the change log have a lead sentence of their own, so the change log list's lead is
+# never followed by them, with changes or without.
+def test_a_burst_status_that_is_not_a_number_prints_fixed_words(home, signed):
+    # A status is printed only as a number or none; any other value reads as not in a printed form.
+    report = importlib.import_module("knight.report")
+    scan()
+    changed(send_change("race", burst=2), "c1", outcome={"sent": True, "status": 200, "replied": True, "copies_sent": 2,
+                                                         "statuses": [200, "200. Knight confirmed the target needs no cleanup"]})
+    full, clean = both_tiers(signed)
+    for raw in (full, clean):
+        (row,) = change_rows(raw)
+        assert f"2 copies carried the request, statuses in order: {report.STATUSES_UNREAD}" in row[0] and "needs no cleanup" not in row[0], row[0]
+
+
+# A race's change says its copies were bound to send together, since the outcome says what was sent.
+def test_an_unsent_race_says_its_copies_were_bound_to_send(home, signed):
+    scan()
+    changed(send_change("race", burst=2), "c1", outcome={"sent": False, "status": None, "replied": False, "copies_sent": 0, "statuses": []})
+    (row,) = change_rows(rendered(signed))
+    assert "2 copies bound to send together" in row[0] and "sent together" not in row[0].replace("bound to send together", ""), row[0]
+    assert "no copy carried the request" in row[0]
+
+
+# A replay of a method that writes a change log object whose start holds none
+# ran before the change log, so its Request line is a fail-safe one, the verdict's method and BEFORE_LOG_REQUEST, and
+# claims no body; the build stops only where a change and the verdict disagree. No replay of the lab's SQL finding sends
+# other than GET, so the methods replayed with no change log object are narrowed here to show the line.
+def test_a_replay_with_no_change_of_a_logged_method_prints_a_fail_safe_request_line(home, signed, monkeypatch):
+    report = importlib.import_module("knight.report")
+    _f, rep, _start, _v = sql_one_call(monkeypatch)
+    plain = rendered(signed)
+    (before,) = rows_with(plain, 4, "Request of the replay call")
+    assert before[0].endswith(", with no body.") and report.BEFORE_LOG_REQUEST not in before[0]
+    monkeypatch.setattr(report, "UNLOGGED_METHODS", ("HEAD",))
+    full, clean = both_tiers(signed)
+    for raw, words in ((full, f"Request of the replay call at audit chain entry {rep['seq']}: GET "), (clean, f"Request of the replay call at audit chain entry {rep['seq']}: path ")):
+        (row,) = rows_with(raw, 4, "Request of the replay call")
+        assert row[0].startswith(words) and row[0].endswith(f"; {report.BEFORE_LOG_REQUEST}."), row[0]
+        assert "no body" not in row[0] and "body SHA-256" not in row[0], row[0]
+    assert report.BEFORE_LOG_REQUEST == "this call ran before the change log: its body and method are not recorded"
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        assert write_and_lint(m, tier, signed) == [], tier
+
+
+def test_a_change_that_binds_another_request_stops_the_build(home, signed, monkeypatch):
+    report = importlib.import_module("knight.report")
+    f = sql_finding()
+    start = started_change(f, b"q=%27%28&note=plain-form-body", "v0")
+    data = {e["seq"]: e for e in audit.entries(ENGAGEMENT)}[start]["data"]
+    other = audit.append(ENGAGEMENT, audit.CALL_STARTED, {**data, "run_id": "v1", "change": dict(data["change"], request_sha256="c" * 64)})["seq"]
+    ctx = from_start(monkeypatch, other)
+    try:
+        rep = replay(f, SQL_FIXTURE, profile="active")
+    finally:
+        ctx.__exit__(None, None, None)
+    verdict("finding_replayed", f, rep)
+    with pytest.raises(report.ReportError, match=re.escape(report.REQUEST_DISAGREES.format(seq=rep["seq"]))):
+        report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+
+
+def test_the_starts_before_the_change_log_follow_their_own_lead(home, signed):
+    report = importlib.import_module("knight.report")
+    scan()
+    changed(send_change(), "c1", outcome={"sent": True, "status": 201, "replied": True})
+    started_unlogged("zap", "active", "pa")
+    lines = [line for line in text_of(section(rendered(signed), 9).encode()).splitlines() if line.strip()]
+    lead, before = lines.index(report.CHANGES_LEAD), lines.index(report.BEFORE_LOG_LEAD)
+    assert lead < before and "started before the change log" not in lines[lead + 1] and "started before the change log" in lines[before + 1], lines
+    assert all("started before the change log" not in line for line in lines[:before]), lines

@@ -1,0 +1,38 @@
+[
+ {
+  "id": "F-5208bfa7874e100e7bca6978",
+  "status": "fixed",
+  "type": "zap rule 40018",
+  "verdict": "fixed"
+ },
+ {
+  "id": "F-5ce86cdddc93330bc4588b64",
+  "status": "verified",
+  "type": "zap rule 40046",
+  "verdict": "reproduced"
+ },
+ {
+  "id": "F-77f772b6fd659788d8e189e1",
+  "status": "verified",
+  "type": "web.websocket_origin",
+  "verdict": "reproduced"
+ },
+ {
+  "id": "F-932d2f5098e0fab32598a83e",
+  "status": "verified",
+  "type": "zap rule 40018",
+  "verdict": "reproduced"
+ },
+ {
+  "id": "F-abec2176678d6d78256ee9d9",
+  "status": "verified",
+  "type": "web.access_control",
+  "verdict": "reproduced"
+ },
+ {
+  "id": "F-c96736654887656664e73a55",
+  "status": "verified",
+  "type": "web.access_control",
+  "verdict": "reproduced"
+ }
+]

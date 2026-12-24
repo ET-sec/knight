@@ -1251,8 +1251,9 @@ def test_report_md_describes_knight_report_4():
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
     # New reports moved to knight.report/6, and the started call line of section 7 to /7; the /5 sentences
-    # below still hold for both, and for knight.report/8, which writes the machine's places as fixed words.
-    assert report.RENDERER == "knight.report/8"
+    # below still hold for both, for knight.report/8, which writes the machine's places as fixed words, and for
+    # knight.report/9, which adds the Request line of an exploit class finding.
+    assert report.RENDERER == "knight.report/9"
     assert "`knight.report/3`, the renderer new reports take" not in flat
     sections = flat.split("## What each section holds", 1)[1].split("## The notes file", 1)[0]
     section4 = sections.split("**Section 4, findings.**", 1)[1].split("**Section 6,", 1)[0]
@@ -1319,7 +1320,7 @@ def test_report_md_describes_knight_report_7():
     from knight import audit, defender, report
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
-    assert report.RENDERER == "knight.report/8" and report.NO_PLACES[-1] == "knight.report/7" and report.NO_OPEN_STARTS[-1] == "knight.report/6"
+    assert report.RENDERER == "knight.report/9" and report.NO_PLACES[-1] == "knight.report/7" and report.NO_OPEN_STARTS[-1] == "knight.report/6"
     section7 = flat.split("**Section 7,", 1)[1].split("**Section 8,", 1)[0]
     assert "from `knight.report/7` on, a \"Started, no outcome recorded at this head\" line" in section7
     assert "may have reached the target" in audit.NO_OUTCOME_WORDS and "`audit.no_outcome_starts`" in section7
@@ -3068,10 +3069,11 @@ def test_report_md_describes_knight_report_8():
     from knight import report
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
-    assert report.RENDERER == "knight.report/8" and report.NO_PLACES == (*report.NO_OPEN_STARTS, "knight.report/7")
+    assert report.NO_PLACES == (*report.NO_OPEN_STARTS, "knight.report/7") and report.NO_M3B_EVIDENCE[-1] == "knight.report/8"
     assert "`knight.report/8` (2026-12-13) writes a place on the machine" in flat
     assert "a report `knight.report/1` to `knight.report/7` wrote renders and lints as before, with no rule 11" in flat
-    assert "A new report renders at `knight.report/8`." in flat
+    assert "A new report renders at `knight.report/8`." not in flat
+    assert "A new report renders at `knight.report/9`." in flat and "`knight.report/9` prints, for a verified web finding" in flat
     assert "11. From `knight.report/8` on, Knight's own words" in flat
 
 

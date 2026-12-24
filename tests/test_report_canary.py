@@ -574,7 +574,12 @@ UNPLANTED = {"report_signed": "build never reads it; lint rule 8 does, and the s
              # Section 6 reads knight verify --ai's verdict entry to cite an inconclusive one, which the
              # canary's own failing output named. The canary runs no ai call; tests/test_report.py's PyRIT cases run
              # knight verify --ai on tests/test_verifier.py's stand-in lab and hold both tiers to no reason the entry holds.
-             "finding_sessions_judged": "planted by tests/test_report.py's PyRIT cases through knight verify --ai on test_verifier's stand-in lab"}
+             "finding_sessions_judged": "planted by tests/test_report.py's PyRIT cases through knight verify --ai on test_verifier's stand-in lab",
+             # A callback-confirmed finding's line claims its read of Knight's callback listener
+             # by this kind, and lint holds the claim to such an entry. The read holds a container id, a start time, a count
+             # and a hash, no target value. The canary runs no out-of-band scan; tests/test_report.py's callback cases write
+             # one through knight verify against test_verifier's stand-in listener.
+             "callback_read": "planted by tests/test_report.py's callback cases through knight verify against test_verifier's stand-in listener"}
 
 
 def appended_kinds():

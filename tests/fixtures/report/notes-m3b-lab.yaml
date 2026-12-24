@@ -1,0 +1,15 @@
+# The tester's notes for the golden M3b lab report (tests/test_report.py, M3b part 12 commit 5). The tester is fictional,
+# and the prose names no host, address, path, account, member or value that no claim in the report holds.
+tester:
+  name: Avery Example
+  organization: Example Testing Ltd
+  qualifications: Ten years of web application testing
+  independence: Independent of the people who run the tested systems
+summary: >
+  The lab shop was tested with Knight's exploit class web work. An injection was replayed with a control send and
+  verified, and a second one was shown fixed by a retest. A blind probe drew a callback. Two lab accounts could read
+  each other's objects, and a signed-in socket opened from a foreign site. The changes the tests made are listed for
+  the shop's people to undo.
+not_tested:
+  - area: Mobile application
+    reason: No mobile application was in the agreed scope.

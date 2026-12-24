@@ -3598,8 +3598,9 @@ def _ci(args: argparse.Namespace) -> int:
 
 def _report_lint(args: argparse.Namespace) -> int:
     history: list[int] = []
+    notices: list[str] = []
     problems = report.lint(Path(args.file), args.engagement, pub=Path(args.pub), scope=Path(args.scope), notes=Path(args.notes), signed=args.signed,
-                           history=history)
+                           history=history, notices=notices)
     for problem in problems:
         print(f"{t(args.file)}: {t(problem)}")
     if not problems:
@@ -3607,6 +3608,9 @@ def _report_lint(args: argparse.Namespace) -> int:
     # What counted as classical history is said on a line of its own, never inside the pass line.
     if history:
         print(f"{t(args.file)}: {report.history_line(history)}")
+    # What lint could not check is said on lines of its own, a notice and no problem, so the exit stays 0.
+    for notice in notices:
+        print(f"{t(args.file)}: notice: {t(notice)}")
     return 1 if problems else 0
 
 

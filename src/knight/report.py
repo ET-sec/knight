@@ -46,6 +46,45 @@ CI's stand-in (`ci_stand_in`) also carries the fixed line `STAND_IN`, which
 says it is test evidence only. The renderers of `BEFORE_THE_BASIS` were
 written before a call entry held the key, and never read it.
 
+From `knight.report/9` on, a verified web finding of exploit
+class work, one whose source tool and profile the tool catalog gives the
+risk class `exploit` (`_exploit_class`), also prints one Request line for
+each replay call its verdict rests on (`_request_lines`), naming the call as
+"Replay k of n" names it and claiming the call entry, its record and
+evidence, and the `call_started` entry whose change log object it reads.
+The full tier prints the method, the URL and the parameter, the request
+SHA-256 the call's `replay_of` binds and its control request's when it
+sent one, and, for a call whose change names a body, the body's SHA-256,
+its length and its content type, which the change log object binds, then
+a fixed pointer to the input member it was handed as, `inputs/<body
+SHA-256>` under the Knight home, which asserts nothing (`BODY_POINTER`):
+neither the render nor lint opens the member. Never a
+body byte.
+The sanitized tier prints the path's `P-` handle and each of those hashes
+as a keyed `P-` handle (`PUBLIC_HASH_KIND`, `_public_hashes`), and no
+method, URL, parameter, body length, content type or member name. A race
+call's copies are on its "Replay k of n" line, or, with one replay entry and
+so no such line, on its Request line, which then names the call itself; a
+retest's send, which
+is not in the reproduce block, gets no Request line. The renderers of
+`NO_M3B_EVIDENCE` were written before it and never print it.
+
+From `knight.report/9` on, a verified finding whose judge compares reads
+also prints a Differential line after its Verified line, in both tiers
+(`_differential`): for a web verdict whose replay call sent a control send,
+the control's status, its body's length and whether it arrived whole, then
+each payload send's status and how many held a marker the criteria read, a
+count and never a marker (`_web_reads`); for an access finding each round's
+statuses for the owner, the other account and the read with no session,
+after a seeded read's write status (`_access_reads`); for a WebSocket Origin
+finding each round's four handshake statuses in the judge's order
+(`_upgrade_reads`). It reads the run record of the call the Verified line
+names, never a newer one, and prints statuses and counts alone; a record
+that hashes clean but is out of form prints `DIFFERENTIAL_UNREAD`. Its claim,
+of kind `finding_verdict`, rests on the verdict or retest entry and that
+call. A callback-confirmed finding's "Confirmed by a callback" line claims
+the read of the listener by kind `callback_read`.
+
 Sections 4, 6 and 10 print each finding through its lane's row of
 `findings.LANES`: section 4 gives the heading and the tester's notes, and the
 row its opening line and the lines between them (`web_section4` for the web
@@ -157,7 +196,7 @@ plan of each rule set skipped, `_newest_plans`), the tester's
 own rows from the notes, and what Knight does not test by design. The
 by-design rows come from the table of the report's renderer (`by_design`):
 `knight.report/1` to `knight.report/4` keep `BY_DESIGN_3`, the table they
-printed, `knight.report/5` prints `BY_DESIGN`, and `knight.report/6` and `/7` print
+printed, `knight.report/5` prints `BY_DESIGN`, and `knight.report/6` to `/9` print
 `BY_DESIGN_6`, the rows of `BY_DESIGN` and two more: MCP servers run as a
 local program (stdio), and hosted AI models. The rows rest on no entry and
 so carry no claim; the table's SHA-256 is printed and recorded in
@@ -180,6 +219,28 @@ Section 8 lists every halt, resume, lane stop, injection pause, pause
 acknowledgement, credential revocation, revoked authorization, failed
 credential renewal, stopped OSINT source and chain repair, one line each,
 and the calls a stop's cause or a lost runner ended.
+From `knight.report/9` on, section 9 also lists the changes the change log
+records (`_changes`): one line for a chain that holds none
+(`CHANGES_NONE`), or a lead line (`CHANGES_LEAD`) and one row for each change
+`changelog.entries` pairs, in chain order, before the canary plant lines.
+A row names the change's start entry, kind, tool, profile, target, scheme
+and port; a replay's method and path, its body's length and content type
+and a race's copies; a scan's count of seeds, never a seed, and an API
+scan's methods, base path and definition SHA-256; a seeded read's write,
+its path, its member and its body's length; a canary's pointer to the plant
+lines; then its undo word and its outcome: sent or not, its status and a
+burst's copies and statuses, or `CHANGE_NO_OUTCOME` for a change closed with
+no outcome and `CHANGE_NEVER_CLOSED`, in section 7's words, for one no entry
+at the head closes. A change or outcome holding a key this renderer does
+not print says so (`CHANGE_UNKNOWN`). The sanitized tier prints the target,
+the paths and the member as handles, the definition SHA-256 as a keyed
+handle, and no method, body length or content type; a seeded read's body
+length is in the full tier alone (`SEED_LENGTH_WITHHELD`), since it gives
+away the member's length. Each row rests on its start and its closing
+entry. After the rows, each `call_started` entry of a tool and profile the
+catalog marks data_change that holds no change, a call started before the
+change log came, gets a line of its own (`CHANGE_BEFORE_LOG`) on a claim
+that rests on that entry (`_before_the_log`).
 Section 9 ends, from `knight.report/6` on, with the values an AI endpoint
 returned to a second tier PyRIT call (`_obtained`): one line for each label,
 endpoint and distinct SHA-256 the done calls' records name, which says the
@@ -273,7 +334,9 @@ the scope cannot be read. The rules:
    and the scope given (its SHA-256 equal to `scope_sha256`), and with the
    same risk classes from the tool catalog and the same criteria table
    (`catalog_sha256`, `criteria_sha256`), every line outside the
-   `tester-prose` blocks is byte equal.
+   `tester-prose` blocks is byte equal. From `knight.report/9` on, the tool
+   catalog's bytes are the ones the render read (`catalog_bytes_sha256`), or
+   lint says the catalog changed since the render.
 4. Every fact line carries a claim marker the evidence index lists; every
    entry a claim names is in the chain at the head with its hash; every
    SHA-256 a claim names is one its entries hold; and every run record, OSINT
@@ -281,7 +344,11 @@ the scope cannot be read. The rules:
    and hashed again. A claim of the Joust's verdict kind names at least one
    verdict entry, and for each one the call entry it judged and the SHA-256
    of the file its pull read, which the verdict entry holds. Lint checks that
-   hash against the chain entry and does not read the pull's file again.
+   hash against the chain entry and does not read the pull's file again. A
+   claim of kind `finding_verdict` names at least one verdict or retest
+   entry and no entry but those and calls (`_verdict_resolves`), and one of
+   kind `callback_read` names at least one read of the callback listener and
+   nothing else (`_callback_resolves`).
 5. Section 4 holds only findings verified at the head that no
    `finding_rejected` entry names, so a candidate there fails; in the
    sanitized tier by their keyed ids (`keyed_id`). Each `finding_rejected`
@@ -353,7 +420,20 @@ the scope cannot be read. The rules:
    words in both tiers (`_knights_words`), so a chain written before renders
    clean on the machine that wrote it.
 
-A problem under rule 6, 7, 10 or 11 names the line and the kind of value it
+12. From `knight.report/9` on, in the sanitized tier only (`_rule_12`): no
+   code span, kept kinds included, and no line of the tester's prose holds a
+   scope account's id or credential handle, nor a seeded read's member (in
+   the prose only one the sanitizer itself learns, `_short` false), and no
+   line holds the raw SHA-256 of a replay's request, control request or sent
+   body or of an API definition the change log names, a Cookie, Set-Cookie or
+   Authorization header with a value, or a run of `BODY_RUN` characters of a
+   sent body whose input member is held with the bytes the chain's SHA-256
+   names; a send a Request line names whose body is not so held fails the
+   sanitized tier, naming the fix, and is a notice in the full tier. Knight's own fixed
+   sentences are never read for an id or a member. A sign-in user name is not
+   checked: the scope holds none and lint opens no sealed credential.
+
+A problem under rule 6, 7, 10, 11 or 12 names the line and the kind of value it
 found, never the value.
 
 `sign` is the tester of record's one signed step over a report (`knight
@@ -392,7 +472,7 @@ from typing import Any
 
 import yaml
 
-from knight import audit, brief, credential, decision, egress, failure, findings, joust, loot, modelpipe, osint, parse, parsers, passkey, paths, profile, records, run, schema, toolkey, tools
+from knight import audit, brief, changelog, credential, decision, egress, failure, findings, joust, loot, modelpipe, osint, parse, parsers, passkey, paths, profile, records, run, schema, toolkey, tools
 from knight.gate import repo_root
 from knight.scope import public_pair
 from knight.scope import verify as verify_scope
@@ -405,7 +485,7 @@ from knight.canary import PATTERN as CANARY_MARKER
 from knight.container import MAX_OUTPUT
 from knight.output import UNSAFE
 
-RENDERER = "knight.report/8"
+RENDERER = "knight.report/9"
 # The renderer that cites only the last replay entry of a verdict, which `build` still renders for the reports it wrote.
 CITES_ONE_REPLAY = "knight.report/1"
 # The renderers written while a verifier's drop was final: they read the chain with findings' reopen off, so a report
@@ -428,6 +508,10 @@ NO_OPEN_STARTS = (*NO_AI, "knight.report/6")
 # user's home folder) in Knight's own words as fixed words, and none has lint rule 11, so a report one of them wrote
 # renders and lints as it did; knight.report/8 is the first.
 NO_PLACES = (*NO_OPEN_STARTS, "knight.report/7")
+# The renderers written before knight.report/9: none prints the Request line of a replay call an exploit
+# class finding rests on, and none hands a replay's request or body SHA-256 a keyed handle, so a report one of them wrote
+# renders and lints as it did; knight.report/9 is the first.
+NO_M3B_EVIDENCE = (*NO_PLACES, "knight.report/8")
 # A MITRE ATLAS technique id, as a call entry's atlas_ids holds it: a second spelling of profile.ATLAS_ID, which the
 # profile loader holds a profile's atlas list to, so the report checks what the chain holds without trusting the writer.
 ATLAS_ID = re.compile(r"AML\.T[0-9]{4}(\.[0-9]{3})?")
@@ -445,7 +529,13 @@ REPLAY_APART = ("The replay is a separate request a target can tell apart from t
 TIERS = ("full", "sanitized")
 RENDERED = "report_rendered"
 SIGNED = "report_signed"
-CLAIM_KINDS = ("call", "osint_facts", "finding", "authorization_check", "scope", "plan", "stop", "report_signed", joust.VERDICT, joust.PULL, egress.AUTHORITY)
+# The claim kinds knight.report/9 adds: a Differential line's claim on a finding's verdict or retest entry and
+# the call whose record its reads came from, and a callback-confirmed finding's claim on its read of Knight's callback
+# listener. Lint holds each to entries of its own kind (_verdict_resolves, _callback_resolves).
+VERDICT_CLAIM = "finding_verdict"
+CALLBACK_CLAIM = findings.CALLBACK_READ
+CLAIM_KINDS = ("call", "osint_facts", "finding", "authorization_check", "scope", "plan", "stop", "report_signed", joust.VERDICT, joust.PULL, egress.AUTHORITY,
+               VERDICT_CLAIM, CALLBACK_CLAIM)
 FINDING_ID = re.compile(r"F-[0-9a-f]{24}")
 # The kinds a proof Knight checked itself carries (authorize.Prover.check): a DNS record or a file the host served.
 CHECKED_METHODS = ("dns", "well_known")
@@ -481,12 +571,15 @@ Part = str | Value
 @dataclass(frozen=True)
 class Line:
     """One line of a section. `fact` lines end with their claim; `text` lines are Knight's fixed sentences;
-    `heading` lines head a finding; `prose` lines are the tester's words, one fenced block each."""
+    `heading` lines head a finding; `prose` lines are the tester's words, one fenced block each. A `full_only` line is in
+    the full tier alone; a `sanitized_only` line is in the sanitized tier alone, the one form of a full tier line that
+    tier prints (knight.report/9's Request line, `_request_lines`), on the same claim, so claim ids line up."""
 
     style: str
     parts: tuple[Part, ...]
     claim: Claim | None = None
     full_only: bool = False
+    sanitized_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -518,6 +611,10 @@ class Model:
     # catalog, and of the verifier's criteria table when section 6 printed it (None when no line did).
     catalog_sha256: str | None = None
     criteria_sha256: str | None = None
+    # From knight.report/9 on, the SHA-256 of the tool catalog's bytes the render read: section 9's lines for a
+    # start before the change log rest on the catalog's data_change marks, so lint refuses a report whose catalog changed
+    # since (`TREE_INPUTS`). None under an older renderer, whose report_rendered entry keeps its keys.
+    catalog_bytes_sha256: str | None = None
     # The target side values the chain holds up to the head and the scope lists, whether or not a line renders them
     # (`_hidden`), and the tool name of every mcp finding the model was built from, whatever its state (`_tool_values`).
     # Only the full model holds them, and only the sanitized tier's token table and lint rule 7 read them.
@@ -567,9 +664,13 @@ def load_notes(path: Path) -> Notes:
 class _Chain:
     """The entries counted at the head, looked up by sequence number."""
 
-    def __init__(self, entries: list[dict[str, Any]]) -> None:
+    def __init__(self, entries: list[dict[str, Any]], bodies: Mapping[int, Mapping[str, Any]] | None = None) -> None:
         self.entries = entries
         self.by_seq = {e["seq"]: e for e in entries}
+        # The run records the chain vouches for at the head, done and failed, by their call entry's seq: what a
+        # Differential line reads (`_differential`). build reads them through records.py, so a record that is missing or
+        # changed stops the build before any line is made.
+        self.bodies: Mapping[int, Mapping[str, Any]] = bodies or {}
         head = entries[-1]
         self.head = {"seq": head["seq"], "hash": head["hash"]}
 
@@ -589,8 +690,8 @@ def _v(value: Any, kind: str) -> Value:
     return Value("" if value is None else str(value), kind)
 
 
-def _fact(claim: Claim, *parts: Part, full_only: bool = False) -> Line:
-    return Line("fact", tuple(parts), claim, full_only)
+def _fact(claim: Claim, *parts: Part, full_only: bool = False, sanitized_only: bool = False) -> Line:
+    return Line("fact", tuple(parts), claim, full_only, sanitized_only)
 
 
 def _text(*parts: Part) -> Line:
@@ -632,13 +733,15 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
         failed = list(unfinished)
         osint = reader.vouched_osint(seq)
         refused_inputs = _refused_inputs(reader, entries, renderer)
+        # From knight.report/9 on the accounts a refused call names are learned as parameters.
+        refused_inputs += [] if renderer in NO_M3B_EVIDENCE else [Value(t, "param") for t in _refused_accounts(reader, entries)]
         confirm_records = {} if renderer in NO_AI else _confirm_records(reader, entries)
     except records.RecordError as exc:
         raise ReportError(str(exc)) from exc
     if read_at != head or failed_at != head:
         raise ReportError(f"the audit chain for {engagement!r} changed under the report at entry {head['seq']}")
     _lanes_held(found)
-    chain = _Chain(entries)
+    chain = _Chain(entries, {entry["seq"]: body for entry, _data, body in [*calls, *failed]})
     scope_sha = decision.scope_sha256(verified_scope)
     scope_claim = Claim("scope", (), (scope_sha,))
     # A blind probe no callback confirmed is a request a scan sent, never a finding: it is left out of every section in
@@ -671,7 +774,8 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
     hidden = (*_hidden(entries, verified_scope, found, renderer), *_record_values([*calls, *failed], osint, found, _kept_in(sections), renderer),
               *refused_inputs)
     return Model(engagement, dict(head), str(entries[-1].get("time", "")), scope_sha, notes.sha256, sections,
-                 catalog_sha256=_canonical_sha256(classes), criteria_sha256=criteria, hidden=tuple(dict.fromkeys((*hidden, *_tool_values(found), *_public_hashes(entries, found, renderer)))), renderer=renderer,
+                 catalog_sha256=_canonical_sha256(classes), criteria_sha256=criteria,
+                 catalog_bytes_sha256=None if renderer in NO_M3B_EVIDENCE else hashlib.sha256(tools.catalog_path().read_bytes()).hexdigest(), hidden=tuple(dict.fromkeys((*hidden, *_tool_values(found), *_public_hashes(entries, found, renderer)))), renderer=renderer,
                  words=frozenset(_record_words(osint, found)),
                  titles=_shown_titles(found), public_key=public_key)
 
@@ -704,7 +808,11 @@ TARGET_SIDE: dict[str, tuple[tuple[str, str], ...]] = {
 SCOPE_SIDE: tuple[tuple[str, str], ...] = (
     ("targets", "host"), ("excluded", "host"), ("flagged_decoys", "host"), ("capture", "host"),
     ("authorization.attested.owner", "param"), ("authorization.attested.cloud_account", "param"),
+    ("accounts.id", "param"), ("accounts.credential_ref", "param"),
 )
+# The rows of SCOPE_SIDE a renderer of NO_M3B_EVIDENCE does not learn, so a report one of those wrote renders the same
+# bytes again: a test account's id and credential handle, which the gate's refusal names in section 7.
+ACCOUNT_SIDE = ("accounts.id", "accounts.credential_ref")
 # The fields of a finding that hold a target side value, with the kind the sanitized tier gives each, read from every
 # finding `findings.collect` lists, whatever its state. A path's query is split into its names and values, each a
 # parameter. A lane whose findings carry another such field adds its row here.
@@ -803,7 +911,8 @@ def _hidden(entries: list[dict[str, Any]], sc: dict[str, Any], found: list[dict[
         if isinstance(d, dict) and not (e.get("kind") == joust.VERDICT and renderer in NO_JOUST):
             out += [Value(text, kind) for at, kind in TARGET_SIDE.get(str(e.get("kind")), ()) for text in _values_at(d, at)
                     if kind == "host" or not _short(text)]
-    out += [Value(text, kind) for at, kind in SCOPE_SIDE for text in _values_at(sc, at) if kind == "host" or not _short(text)]
+    out += [Value(text, kind) for at, kind in SCOPE_SIDE if renderer not in NO_M3B_EVIDENCE or at not in ACCOUNT_SIDE
+            for text in _values_at(sc, at) if kind == "host" or not _short(text)]
     resolved = sc.get("resolved")
     if isinstance(resolved, dict):
         for name, addresses in resolved.items():
@@ -849,6 +958,32 @@ def _refused_inputs(reader: records.Reader, entries: list[dict[str, Any]], rende
             quoted = [q for q in dict.fromkeys((repr(text), paths.unplaced(repr(text)))) if any(q in r for r in said)]
             out += [Value(s, UNCATALOGUED_KIND) for s in dict.fromkeys([*(q[1:-1] for q in quoted), *([text] if quoted else [])])
                     if s and not _short(s)]
+    return list(dict.fromkeys(out))
+
+
+def _refused_accounts(reader: records.Reader, entries: list[dict[str, Any]]) -> list[str]:
+    """The test account ids a refused call names at its top level (`account`, `owner_account`) that its reasons quote, as
+    the gate quotes one (`"id"`), whether the signed scope lists them or not: each quoted, at any length
+    (R4), and bare when the sanitizer would learn it (`_short` false), else as the phrase `account <id>` the sign-in's own
+    refusals use. Read from the call as its run record holds it,
+    as `_refused_inputs` reads one."""
+    out: list[str] = []
+    for e in entries:
+        d = e.get("data")
+        if e.get("kind") != "call" or not isinstance(d, dict) or d.get("status") != "refused":
+            continue
+        said = [r for r in d.get("reasons") or [] if isinstance(r, str)]
+        call = reader.read_record(d).get("call") if said else None
+        for key in ("account", "owner_account"):
+            held = call.get(key) if isinstance(call, dict) else None
+            if isinstance(held, str) and held and any(json.dumps(held) in r for r in said):
+                out.append(json.dumps(held))
+            if isinstance(held, str) and held and not _short(held) and any(re.search(_bounded(held), r) for r in said):
+                out.append(held)
+            # A sign-in refused after the gate names the id bare, after the word account (accounts.py), so a short one is
+            # learned in that phrase, at any length.
+            if isinstance(held, str) and held and _short(held) and any(re.search(_bounded(f"account {held}"), r) for r in said):
+                out.append(f"account {held}")
     return list(dict.fromkeys(out))
 
 
@@ -1301,8 +1436,8 @@ def web_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str
     ran = _replay_entries(rep, renderer)
     cites = [seq for seq, _run, _evidence, _sends in ran]
     # A retest that found a fixed finding back keeps the first proof's block, the replays `cites` names, and was judged on
-    # replays of its own, which its entry cites. No report in an older renderer holds one: until that entry could be
-    # written with evidence of its own, none was.
+    # replays of its own, which its entry cites. No report in a renderer older than knight.report/8 holds one: until that
+    # entry could be written with evidence of its own, none was.
     back = findings.came_back(f)
     stands = chain.by_seq[ver["chain_seq"]]["data"]
     judged = (stands.get("replay_entries") or [stands["replay_entry"]]) if back else cites
@@ -1317,10 +1452,14 @@ def web_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str
         for k, (seq, run_id, evidence, sends) in enumerate(ran, 1):
             lines.append(_fact(chain.claim("call", [seq], [_record_sha(chain, seq), evidence]), f"Replay {k} of {len(ran)}: run ", _v(run_id, "id"),
                                f", entry {seq}, evidence ", _v(evidence, "hash"), f", sends {sends}.", full_only=True))
+    if renderer not in NO_M3B_EVIDENCE and _exploit_class(f, tools.catalog()):
+        lines += _request_lines(chain, f, ran)
     lines.append(_fact(replay, "Criteria the replies were judged by: ", _v(json.dumps(rep.get("criteria"), sort_keys=True), "text"), ".", full_only=True))
     lines.append(_fact(chain.claim("finding", [ver["chain_seq"], *judged], [ver.get("evidence_sha256")]),
                        "Verified: result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}, written ",
                        _v(ver["time"], "time"), f", judged on {_entries_named(judged)}: ", _v(ver["reason"], "text"), "."))
+    if renderer not in NO_M3B_EVIDENCE and any("control_sha256" in (_request_of(chain.by_seq, seq)[0]) for seq in judged):
+        lines.append(_differential(chain, ver["chain_seq"], judged, _web_reads(chain, judged)))
     if back:
         lines.append(_text(CAME_BACK))
     for e in life.get(f["id"], []):
@@ -1337,6 +1476,228 @@ def web_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str
                            f"Reproduced {when}: verdict at audit chain entry {e['seq']}, judged on replay entry {d.get('replay_entry')}, result ",
                            _v(d.get("result"), "name"), "."))
     return lines
+
+
+# The risk class the tool catalog gives exploit class work, whose findings print a Request line from knight.report/9 on.
+EXPLOIT = "exploit"
+# What a Request line says after a sent body's SHA-256, length and content type, which the call's change log object
+# binds: where Knight keeps the body's bytes, a pointer that asserts nothing, since no entry binds the
+# member, which may be deleted and is not in another Knight home. Neither the render nor lint opens it.
+# Why a report is not built when a replay call's change log object records another method than the request its finding's
+# verdict resends: the Request line prints the change's method, and one call holds one method.
+METHOD_DISAGREES = ("the report is not rendered: the replay call at audit chain entry {seq} names a change log object of method {change}, "
+                    "and its finding's verdict resends {verdict}, so the chain holds two methods for one call")
+# The same for a change that names a body and no method: the verdict's method would stand in for one the
+# chain does not record, beside a body it does.
+METHOD_MISSING = ("the report is not rendered: the replay call at audit chain entry {seq} names a change log object with a body and no "
+                  "method, so the chain does not say which method sent that body")
+BODY_POINTER = "its bytes were handed to the call as the input member {member} under the Knight home, which this report does not read"
+
+
+def _exploit_class(f: dict[str, Any], catalog: dict[str, Any]) -> bool:
+    """True for a web finding whose source tool and profile the tool catalog gives the risk class `exploit`: ZAP's active
+    scan and its API scan, whose replays resend an attack request."""
+    by = f.get("found_by")
+    found: dict[str, Any] = by if isinstance(by, dict) else {}
+    return f.get("lane") == "web" and _risk_class(catalog, str(found.get("tool")), _profile(found)) == EXPLOIT
+
+
+# The methods a replay sends with no change log object (changelog.change writes none for them). A replay of any other
+# method whose start holds none ran before the change log, so its Request line says so in fixed words and
+# claims no body; the build stops only where a change log object and the verdict disagree:
+# another method (METHOD_DISAGREES) or another request SHA-256 than the call's `replay_of` binds.
+UNLOGGED_METHODS = ("GET", "HEAD")
+BEFORE_LOG_REQUEST = "this call ran before the change log: its body and method are not recorded"
+REQUEST_DISAGREES = ("the report is not rendered: the replay call at audit chain entry {seq} names a change log object that binds another "
+                     "request SHA-256 than the call's own")
+
+
+def _request_of(by_seq: Mapping[int, dict[str, Any]], seq: Any) -> tuple[dict[str, Any], dict[str, Any], int | None]:
+    """What a replay call's entry at `seq` binds of the request it sent: its `replay_of`, the change log object of the
+    `call_started` entry its `start_entry` names (changelog.change), and that entry's seq; an empty object and None for
+    what the chain does not hold. A call no change log object was written for, as every replay of GET or HEAD, gives
+    an empty change."""
+    data = (by_seq.get(seq) or {}).get("data") if type(seq) is int else None
+    held: dict[str, Any] = data if isinstance(data, dict) else {}
+    named = held.get("replay_of")
+    start = held.get("start_entry")
+    opened = by_seq.get(start) if type(start) is int else None
+    change = (opened.get("data") or {}).get("change") if isinstance(opened, dict) and opened.get("kind") == audit.CALL_STARTED else None
+    if not isinstance(change, dict):
+        return (named if isinstance(named, dict) else {}), {}, None
+    return (named if isinstance(named, dict) else {}), change, start
+
+
+def _sent_body(change: Mapping[str, Any]) -> tuple[str, int] | None:
+    """The SHA-256 and length of the body a change names, or None when it names none: a change of no body, an empty body
+    or one whose hash or length is not of the shape changelog.change writes."""
+    sha, size = change.get("body_sha256"), change.get("body_bytes")
+    if isinstance(sha, str) and records.SHA256.fullmatch(sha) and type(size) is int and size > 0:
+        return sha, size
+    return None
+
+
+def _request_lines(chain: _Chain, f: dict[str, Any], ran: list[tuple[int, Any, Any, Any]]) -> list[Line]:
+    """From knight.report/9 on, the Request line of each replay call an exploit class finding's verdict rests on, in the
+    order of `ran` (`_replay_entries`): a full tier line and the sanitized tier's form of it, on one claim of kind `call`
+    that rests on the call entry, the `call_started` entry whose change it reads when there is one, and the call's
+    record and evidence. The full tier names the method, the URL, the parameter, the request SHA-256 the call's
+    `replay_of` binds and its control request's, and a body by the SHA-256, length and content type its change log
+    object binds, with BODY_POINTER, which asserts nothing; the sanitized tier the path and each hash alone, which sanitize
+    prints as handles. The URL, parameter and path are the verdict's request, the one every replay it rests on resends
+    (findings._web_cited); for a finding that came back they are its first proof's, since a retest's sends get no such line;
+    and the method the one the change log object records, which must be the request's or the
+    build stops (METHOD_DISAGREES). No line prints a body byte. A race's copies are on its "Replay k of n" line, or, for a
+    finding with one replay entry, which gets no such line, on this one."""
+    req, loc = f["reproduce"]["request"], f["location"]
+    out: list[Line] = []
+    for k, (seq, _run, evidence, _sends) in enumerate(ran, 1):
+        named, change, start = _request_of(chain.by_seq, seq)
+        claim = chain.claim("call", [seq, *([start] if start is not None else [])], [_record_sha(chain, seq), evidence])
+        # With one replay entry section 4 prints no "Replay k of n" line: the line names the call itself
+        # and, for a race, the copies its change log object binds, which no other line of the section names.
+        call = f"Request of replay {k} of {len(ran)}, the call at audit chain entry {seq}: " if len(ran) > 1 else \
+            f"Request of the replay call at audit chain entry {seq}: "
+        hashes: list[Part] = [", request SHA-256 ", _v(named.get("request_sha256"), "hash")]
+        if isinstance(named.get("control_sha256"), str):
+            hashes += [", control request SHA-256 ", _v(named["control_sha256"], "hash")]
+        burst = change.get("burst")
+        if len(ran) == 1 and type(burst) is int:
+            hashes.append(f", {_plural(burst, 'copy', 'copies')} bound to send together")
+        body = _sent_body(change)
+        # The method the change log object records, the one the call was bound to send; a change that
+        # records another than the verdict's request stops the build.
+        if body is not None and change.get("method") is None:
+            raise ReportError(METHOD_MISSING.format(seq=seq))
+        method = change.get("method") if change.get("method") is not None else req["method"]
+        if method != req["method"]:
+            raise ReportError(METHOD_DISAGREES.format(seq=seq, change=method, verdict=req["method"]))
+        if change and change.get("request_sha256") != named.get("request_sha256"):
+            raise ReportError(REQUEST_DISAGREES.format(seq=seq))
+        unlogged = not change and req["method"] not in UNLOGGED_METHODS
+        full: list[Part] = [call, _v(method, "name"), " ", _v(req["url"], "url")]
+        if req.get("param"):
+            full += [", parameter ", _v(req["param"], "param")]
+        full += hashes
+        if unlogged:
+            full.append(f"; {BEFORE_LOG_REQUEST}.")
+        elif body is None:
+            full.append(", with no body.")
+        else:
+            sha, size = body
+            pointer = BODY_POINTER.split("{member}")
+            full += [", body SHA-256 ", _v(sha, "hash"), f", {size} bytes of ", _v(change.get("content_type"), "name"), "; ", pointer[0],
+                     _v(f"inputs/{sha}", "name"), pointer[1], "."]
+        bodied: list[Part] = [", body SHA-256 ", _v(body[0], "hash")] if body else []
+        shown: list[Part] = [call, "path ", _v(loc["path"], "path"), *hashes, *bodied, f"; {BEFORE_LOG_REQUEST}." if unlogged else "."]
+        out += [_fact(claim, *full, full_only=True), _fact(claim, *shown, sanitized_only=True)]
+    return out
+
+
+# What a Differential line says, in both tiers, of a verdict whose record reads and hashes clean but is not in a form this
+# renderer reads: an older record's shape, or a field the line wants that is not there. Never a blank.
+DIFFERENTIAL_UNREAD = "Differential: the reads behind this verdict cannot be shown: its record is not in a form this renderer reads."
+# Knight's fixed words for who made each read of a two-account read's round (verify/access.WHO) and of a WebSocket
+# Origin check's round (verify/upgrade.WHO), in the judge's order.
+SWAP_READERS = {"owner": "owner", "actor": "the other account", "none": "no session"}
+UPGRADE_READERS = {"own": "own Origin", "foreign_plain": "foreign Origin", "foreign_fetch": "foreign Origin with Fetch Metadata",
+                   "none": "no session"}
+
+
+def _status_said(read: Any) -> str | None:
+    """A read's status as a Differential line says it: the number, "no status" for a read that recorded none (an error),
+    or None for a read with no status key or one of another type, which is out of form."""
+    if not isinstance(read, Mapping) or "status" not in read:
+        return None
+    status = read["status"]
+    if status is None:
+        return "no status"
+    return str(status) if type(status) is int else None
+
+
+def _said_in_order(words: list[str]) -> str:
+    return words[0] if len(words) == 1 else ", ".join(words[:-1]) + f" and {words[-1]}"
+
+
+def _web_reads(chain: _Chain, cites: list[int]) -> list[str] | None:
+    """What the replies of the replay calls `cites` got, a web verdict whose call sent a control send: the control's
+    status, its body's length and whether it arrived whole, then each payload send's status in order and how many held a
+    marker the criteria read, a count and never a marker. None for replies out of form."""
+    replies: list[Any] = []
+    for seq in cites:
+        held = chain.bodies.get(seq)
+        responses = held.get("responses") if isinstance(held, Mapping) else None
+        if not isinstance(responses, list):
+            return None
+        replies += responses
+    if not all(isinstance(r, Mapping) for r in replies):
+        return None
+    payload = [r for r in replies if not r.get("control")]
+    controls = [r for r in replies if r.get("control")]
+    statuses = [_status_said(r) for r in payload]
+    if len(controls) != 1 or not payload or None in statuses or not all(isinstance(r.get("markers"), list) for r in payload):
+        return None
+    control = controls[0]
+    said, size, cut = _status_said(control), control.get("body_bytes"), control.get("body_truncated")
+    if said is None or type(size) is not int or type(cut) is not bool:
+        return None
+    whole = "arrived whole" if control.get("error") is None and not cut else "did not arrive whole"
+    marked = sum(1 for r in payload if r["markers"])
+    return [f"Differential: the control send without the attack value got {'' if said == 'no status' else 'status '}{said}, "
+            f"{_plural(size, 'byte', 'bytes')}, and {whole}; the payload sends got {_said_in_order([str(s) for s in statuses])}, "
+            f"and {marked} of the {len(payload)} held a marker the criteria read."]
+
+
+def _rounds_said(rounds: Any, readers: Mapping[str, str]) -> list[str] | None:
+    """Each round's statuses in the judge's order of readers, or None for rounds out of form."""
+    if not isinstance(rounds, list) or not rounds or not all(isinstance(r, Mapping) for r in rounds):
+        return None
+    out = []
+    for n, r in enumerate(rounds, 1):
+        said = [_status_said(r.get(who)) for who in readers]
+        if None in said:
+            return None
+        out.append(f"round {n}: " + ", ".join(f"{word} {s}" for word, s in zip(readers.values(), said, strict=True)))
+    return out
+
+
+def _one_row(chain: _Chain, seq: int, field: str) -> Mapping[str, Any] | None:
+    held = chain.bodies.get(seq)
+    rows = held.get(field) if isinstance(held, Mapping) else None
+    return rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], Mapping) else None
+
+
+def _access_reads(chain: _Chain, source: int, seeded: bool) -> list[str] | None:
+    """What the two-account read at `source` got in each round, owner, the other account and no session; a seeded read's
+    write status first. None for a record out of form."""
+    row = _one_row(chain, source, findings.SWAP_KIND.field)
+    rounds = _rounds_said(row.get("rounds"), SWAP_READERS) if row is not None else None
+    if rounds is None or row is None:
+        return None
+    if not seeded:
+        return [f"Differential: {'; '.join(rounds)}."]
+    written = _status_said({"status": row.get("seed_status")}) if "seed_status" in row else None
+    if written is None:
+        return None
+    return [f"Differential: the seed write got {'' if written == 'no status' else 'status '}{written}; {'; '.join(rounds)}."]
+
+
+def _upgrade_reads(chain: _Chain, source: int) -> list[str] | None:
+    """What the WebSocket Origin check at `source` got in each round, its four handshakes' statuses in
+    verify/upgrade.WHO's order; never a head, an accept value or a cookie word. None for a record out of form."""
+    row = _one_row(chain, source, findings.UPGRADE_KIND.field)
+    rounds = _rounds_said(row.get("rounds"), UPGRADE_READERS) if row is not None else None
+    return None if rounds is None else [f"Differential: {'; '.join(rounds)}."]
+
+
+def _differential(chain: _Chain, verdict: int, calls: list[int], said: list[str] | None) -> Line:
+    """From knight.report/9 on, the Differential line of a verified finding whose judge compares reads, in both tiers: what
+    the reads of the record its verdict names got (`said`), or DIFFERENTIAL_UNREAD for a record out of form. Its claim,
+    of kind VERDICT_CLAIM, rests on the verdict entry and on each call whose record it read, which the Verified line's
+    own list names (`calls`), so the two lines name one call and lint hashes that record again whatever the line says.
+    It prints statuses and counts alone: no header, body hash, marker, canary, cookie word, accept value or account."""
+    claim = chain.claim(VERDICT_CLAIM, [verdict, *calls], [_record_sha(chain, seq) for seq in calls])
+    return _fact(claim, *(said if said is not None else [DIFFERENTIAL_UNREAD]))
 
 
 # What every finding a callback confirmed says of its proof, in both tiers (decision 0023): what a callback
@@ -1405,7 +1766,7 @@ def _callback_lines(chain: _Chain, f: dict[str, Any], sources: list[int], render
     lines: list[Line] = []
     if renderer not in BEFORE_THE_BASIS:
         lines += _isolation(chain, sources)
-    lines.append(_fact(chain.claim("finding", [read], [rep.get("evidence_sha256")]),
+    lines.append(_fact(chain.claim("finding" if renderer in NO_M3B_EVIDENCE else CALLBACK_CLAIM, [read], [rep.get("evidence_sha256")]),
                        "Confirmed by a callback: run ", _v(rep["run_id"], "id"), f" read Knight's callback listener at audit chain entry {read}, and interaction "
                        f"{block['interaction_index']} of its log carries a token the scan at audit chain entry {scan} recorded it sent. The listener gives "
                        "SHA-256 ", _v(block["interaction_sha256"], "hash"), " for that request's bytes: its own figure, for bytes Knight does not keep. "
@@ -1458,6 +1819,8 @@ def access_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[
                        "Verified: result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}, written ",
                        _v(ver["time"], "time"), f", judged on the {'seed' if seeded else 'swap'} call's own record at audit chain entry {source}, "
                        "with no request sent again: ", _v(ver["reason"], "text"), "."))
+    if renderer not in NO_M3B_EVIDENCE:
+        lines.append(_differential(chain, ver["chain_seq"], [source], _access_reads(chain, source, seeded)))
     if not seeded:
         lines += _unplanted(chain, f, ver["chain_seq"])
     lines.append(_text(SEED_LIMIT if seeded else SWAP_LIMIT))
@@ -1530,6 +1893,8 @@ def upgrade_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict
                        "Verified: result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}, written ",
                        _v(ver["time"], "time"), f", judged on the upgrade call's own record at audit chain entry {source}, with no request sent again: ",
                        _judged_reason(f, ver["result"], ver["reason"]), "."))
+    if renderer not in NO_M3B_EVIDENCE:
+        lines.append(_differential(chain, ver["chain_seq"], [source], _upgrade_reads(chain, source)))
     lines.append(_text(UPGRADE_LIMIT))
     return lines
 
@@ -1778,6 +2143,8 @@ def _cleanup(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], di
                                    _v(data.get("cleanup"), "text"), "."))
     else:
         lines += _unstopped(chain)
+    if renderer not in NO_M3B_EVIDENCE:
+        lines += _changes(chain)
     lines += _plants(chain, failures, renderer)
     lines += _authorities(chain)
     lines += _proxied(chain)
@@ -1788,6 +2155,208 @@ def _cleanup(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], di
     lines += obtained + unsettled
     read = [[tool, prof, _risk_class(catalog, tool, prof)] for tool, prof in sorted(groups, key=lambda k: (k[0], k[1] or ""))]
     return Section(9, "Cleanup", tuple(lines)), read
+
+
+# Section 9's list of the changes the change log records, from knight.report/9 on: its lead line,
+# said once, and the line for a chain that holds none, which says what the chain holds and no more.
+# It says only what holds of every row: a canary remove the list holds is a call that undid Knight's own
+# plant, so the lead does not say Knight undid none of them.
+CHANGES_LEAD = "Changes the change log records, one line each. Each row's undo word says what would undo that change."
+CHANGES_NONE = "The audit chain holds no change log entry at this head."
+# What section 9 says of a call_started entry of a tool and profile the tool catalog marks data_change that holds no change
+# log object: a call an older Knight started before the change log came, such as mcp-call's call or ZAP's active scan.
+# Nothing records what it changed.
+CHANGE_BEFORE_LOG = "started before the change log: treat the target as changed"
+# What such a line says in place of the profile of a start no entry at the head closes: commit.entry_data writes no
+# profile in a start, and only the call entry closing it names one.
+CHANGE_PROFILE_UNKNOWN = "profile unknown, since no entry at this head closes the start"
+# The same for a start closed by an entry that names no profile, such as reconcile's abandoned close.
+CHANGE_PROFILE_UNNAMED = "profile unknown, since the entry that closed the start names none"
+# What a line of a start whose profile is unknown says in place of CHANGE_BEFORE_LOG: neither when it started nor that
+# the catalog marks its profile is known, only that a profile of its tool can change data.
+CHANGE_MAY_HAVE = "a profile of its tool can change data: treat the target as changed"
+# The lead sentence of those lines, said once before them, so the change log list's own lead is never read as
+# theirs.
+BEFORE_LOG_LEAD = "Calls whose start holds no change log entry and that may have changed data, one line each."
+# A change closed with no outcome (reconcile's abandoned close), and one no entry at the head closes: both are to be
+# treated as changes. The second says what section 7 says of the same start (audit.NO_OUTCOME_WORDS), and that section
+# 7 lists it too, so the two sections say one thing of one start.
+CHANGE_NO_OUTCOME = "closed with no outcome recorded: treat the target as changed"
+CHANGE_NEVER_CLOSED = f"started, no outcome recorded at this head: {audit.NO_OUTCOME_WORDS}; listed in section 7 too: treat the target as changed"
+# What a change's row says when its change or outcome holds a key this renderer does not print.
+CHANGE_UNKNOWN = "it holds fields this renderer does not print"
+# What the sanitized row of a seeded read says in place of its body's length, which is the fixed bytes and the canary
+# plus the member's name, so it would give away the length of the name that tier replaces.
+SEED_LENGTH_WITHHELD = "body length: full tier only"
+# The keys a change and its outcome may hold that this renderer prints: changelog.KEYS and the four a kind adds (a seeded
+# scan's seeds, an API scan's api, a race's burst, a seeded read's member), and the burst's two outcome keys.
+CHANGE_KEYS = frozenset((*changelog.KEYS, "seeds", "api", "burst", "member"))
+CHANGE_OUTCOME_KEYS = frozenset((*changelog.OUTCOME_KEYS, *changelog.BURST_OUTCOME_KEYS))
+SENT_WORDS = {True: "sent", False: "not sent"}
+# What a burst's row says of statuses not each a number or none.
+STATUSES_UNREAD = "not in a form this renderer prints: treat the target as changed"
+
+
+def _count_said(value: Any, one: str, many: str) -> str:
+    return _plural(value, one, many) if type(value) is int else f"{one} count not recorded"
+
+
+def _change_parts(change: Mapping[str, Any], full: bool) -> list[Part]:
+    """What one change says of itself in one tier, after its kind, tool, profile and target: by kind, a replay's method
+    and path (full) or its path (sanitized), its body's length and content type (full) and a race's copies; a scan's
+    count of seeds, never a seed, and an API scan's methods, base path and definition SHA-256; a seeded read's write,
+    its path and member and its body's length in the full tier alone (SEED_LENGTH_WITHHELD); a call's or a canary's
+    nothing more. Then the undo word."""
+    kind = change.get("kind")
+    out: list[Part] = []
+    if kind in ("replay", "seed"):
+        method: list[Part] = [_v(change.get("method"), "name"), " "] if full else []
+        out += ["; ", *method, _v(change.get("path"), "path")]
+    if kind == "replay":
+        size = change.get("body_bytes")
+        if full:
+            out += ([", no body"] if not size else [f", body {_count_said(size, 'byte', 'bytes')} of ", _v(change.get("content_type"), "name")])
+        if "burst" in change:
+            out.append(f", {_count_said(change.get('burst'), 'copy', 'copies')} bound to send together")
+    elif kind == "seed":
+        out += [", member ", _v(change.get("member"), "param"), ", "]
+        out.append(f"body {_count_said(change.get('body_bytes'), 'byte', 'bytes')}" if full else SEED_LENGTH_WITHHELD)
+    elif kind == "scan":
+        seeds = change.get("seeds")
+        out.append(f"; {_count_said(len(seeds), 'seed', 'seeds')}" if isinstance(seeds, list) else "; no seeds")
+        api = change.get("api")
+        if isinstance(api, Mapping):
+            # changelog.change writes one word for the methods the scan may send (read, write or destructive).
+            methods = api.get("methods")
+            out += [", API methods ", _v(methods if isinstance(methods, str) else None, "name"),
+                    ", base path ", _v(api.get("base_path"), "path"), ", definition SHA-256 ", _v(api.get("definition_sha256"), "hash")]
+    elif kind == "canary":
+        out.append("; its plant and remove are in the canary plant lines below")
+    return [*out, ", undo ", _v(change.get("undo"), "name")]
+
+
+def _outcome_parts(item: Mapping[str, Any]) -> list[Part]:
+    """What one change's outcome says: sent or not, its status, and a burst's copies sent and each copy's status; or the
+    fixed words for a change closed with no outcome and for one no entry at the head closes."""
+    if item["call_entry"] is None:
+        return ["; ", CHANGE_NEVER_CLOSED]
+    outcome = item["outcome"]
+    if not isinstance(outcome, Mapping):
+        return ["; ", CHANGE_NO_OUTCOME]
+    held = outcome.get("sent")
+    sent = SENT_WORDS[held] if type(held) is bool else "not known whether it was sent: treat the target as changed"
+    status = outcome.get("status")
+    out: list[Part] = [f"; {sent}, " + (f"status {status}" if type(status) is int else "no status recorded")]
+    if "copies_sent" in outcome or "statuses" in outcome:
+        out.append(_burst_said(outcome.get("copies_sent"), outcome.get("statuses"), outcome.get("sent")))
+    return out
+
+
+def _burst_said(copies: Any, statuses: Any, sent: Any = None) -> str:
+    """What a burst's outcome says of its copies, in plain words for each form changelog.outcome writes:
+    a count and the statuses in order; none for a race that never started (0 and an empty list); and, for one whose
+    container may have sent with no record (null and null), that copies may have carried it, so the target is to be
+    treated as changed."""
+    if copies is None and statuses is None:
+        return ", copies may have carried the request: neither their count nor their statuses are recorded, so treat the target as changed"
+    if copies == 0 and statuses == []:
+        # Only a race shown unsent, its container never started, carried nothing; one that started and whose record
+        # parsed to no reply may have sent all the same.
+        if sent is False:
+            return ", no copy carried the request and no copy got a status"
+        return ", no reply record names a copy: treat the target as changed"
+    if isinstance(statuses, list) and statuses and all(s is None or type(s) is int for s in statuses):
+        said = ", ".join("none" if s is None else str(s) for s in statuses)
+    else:
+        # Only a number or none is printed for a copy: anything else reads as unrecorded.
+        said = STATUSES_UNREAD if isinstance(statuses, list) and statuses else "not recorded"
+    return f", {_count_said(copies, 'copy', 'copies')} carried the request, statuses in order: {said}"
+
+
+def _changes(chain: _Chain) -> list[Line]:
+    """Section 9's change log list from knight.report/9 on: CHANGES_NONE when the chain holds no change
+    log entry at the head, else CHANGES_LEAD and one row for each change changelog.entries pairs, in chain order. A row
+    names the change's start entry, its kind, tool, profile, target, scheme and port (the target a handle in the
+    sanitized tier), what its kind adds (`_change_parts`), its undo word and its outcome (`_outcome_parts`), and says
+    CHANGE_UNKNOWN when its change or outcome holds a key this renderer does not print. Each row is a full tier line and
+    the sanitized tier's form of it, on one claim of kind `call` that rests on the start entry and the closing entry
+    when there is one, with that entry's record. Then each start of a data-changing call that holds no change log
+    object (`_before_the_log`)."""
+    found = changelog.entries(chain.entries)
+    if not found:
+        return [_fact(chain.claim("call", []), CHANGES_NONE), *_before_the_log(chain)]
+    lines = [_text(CHANGES_LEAD)]
+    for item in found:
+        change, start, closed = item["change"], item["start_entry"], item["call_entry"]
+        claim = chain.claim("call", [start, *([closed] if closed is not None else [])], [_record_sha(chain, closed)] if closed is not None else [])
+        head: list[Part] = [f"Change started at audit chain entry {start}: kind ", _v(change.get("kind"), "name"), ", tool ", _v(change.get("tool"), "name"),
+                            ", profile ", _v(change.get("profile"), "name"), ", target ", _v(change.get("target"), "host"), ", scheme ",
+                            _v(change.get("scheme"), "name"), ", port ", _v(change.get("port"), "name")]
+        outcome = item["outcome"] if isinstance(item["outcome"], Mapping) else {}
+        odd = set(change) - CHANGE_KEYS or set(outcome) - CHANGE_OUTCOME_KEYS
+        tail: list[Part] = [*_outcome_parts(item), *(["; ", CHANGE_UNKNOWN] if odd else []), "."]
+        lines += [_fact(claim, *head, *_change_parts(change, True), *tail, full_only=True),
+                  _fact(claim, *head, *_change_parts(change, False), *tail, sanitized_only=True)]
+    return lines + _before_the_log(chain)
+
+
+def _data_changing(catalog: dict[str, Any], tool: Any, prof: Any) -> bool:
+    """True when the tool catalog marks `tool` or its profile `prof` with the never-auto effect data_change, the mark that
+    makes a call write a change log object (changelog.effects)."""
+    entry = catalog.get(tool) if isinstance(tool, str) else None
+    if not isinstance(entry, dict):
+        return False
+    own = entry.get("never_auto") or []
+    named = entry.get("profile_never_auto")
+    by_profile = (named.get(prof) or []) if isinstance(named, dict) and isinstance(prof, str) else []
+    return changelog.EFFECT in [*own, *by_profile]
+
+
+def _may_change_data(catalog: dict[str, Any], tool: Any) -> bool:
+    """True when the tool catalog marks `tool` itself, or any one of its profiles, with the never-auto effect data_change."""
+    entry = catalog.get(tool) if isinstance(tool, str) else None
+    named = entry.get("profile_never_auto") if isinstance(entry, dict) else None
+    profiles = list(named) if isinstance(named, dict) else []
+    return _data_changing(catalog, tool, None) or any(_data_changing(catalog, tool, prof) for prof in profiles)
+
+
+def _before_the_log(chain: _Chain) -> list[Line]:
+    """One line for each call_started entry that holds no change log object of a call that may have changed data, in
+    chain order, after BEFORE_LOG_LEAD. commit.entry_data writes no profile in a start,
+    so the profile is the one the `call` entry closing the start names. When that entry names one, the start is listed
+    only if the tool catalog marks that tool and profile data_change: such a call started before the change log, so the
+    line names the profile and says CHANGE_BEFORE_LOG, on a claim that rests on the start and that entry with its record.
+    When no entry closes the start (CHANGE_PROFILE_UNKNOWN), or the entry names no profile, as reconcile's abandoned
+    close does (CHANGE_PROFILE_UNNAMED), the start is listed if the catalog marks the tool or any profile of it
+    data_change, and the line says only CHANGE_MAY_HAVE, never when the call started, on a claim that rests on the start
+    and the closing entry when there is one. Each line names its start entry, tool and target (a handle in the
+    sanitized tier)."""
+    catalog = tools.catalog()
+    closers = {e["data"]["start_entry"]: e for e in chain.entries
+               if e.get("kind") == "call" and isinstance(e.get("data"), dict) and type(e["data"].get("start_entry")) is int}
+    out = []
+    for e in chain.entries:
+        data = e.get("data")
+        if e.get("kind") != audit.CALL_STARTED or not isinstance(data, dict) or type(e.get("seq")) is not int or isinstance(data.get("change"), dict):
+            continue
+        closer = closers.get(e["seq"])
+        prof = closer["data"].get("profile") if closer is not None else None
+        if closer is not None and prof is not None:
+            if not _data_changing(catalog, data.get("tool"), prof):
+                continue
+            claim = chain.claim("call", [e["seq"], closer["seq"]], [_record_sha(chain, closer["seq"])])
+            named: list[Part] = [", profile ", _v(prof, "name")]
+            said = f": {CHANGE_BEFORE_LOG}."
+        elif _may_change_data(catalog, data.get("tool")):
+            # The profile is not known, so neither when the call started nor what the catalog marks it is.
+            unknown = CHANGE_PROFILE_UNKNOWN if closer is None else CHANGE_PROFILE_UNNAMED
+            claim = chain.claim("call", [e["seq"], *([closer["seq"]] if closer is not None else [])])
+            named, said = [f", {unknown}"], f"; {CHANGE_MAY_HAVE}."
+        else:
+            continue
+        out.append(_fact(claim, f"The call started at audit chain entry {e['seq']}, tool ", _v(data.get("tool"), "name"), *named,
+                         ", target ", _v(data.get("target"), "host"), f", holds no change log entry{said}"))
+    return [_text(BEFORE_LOG_LEAD), *out] if out else []
 
 
 # How section 9 names a call's end in its line on a daemon that did not confirm the call's containers were removed.
@@ -2629,7 +3198,7 @@ UNCLASSIFIED = "unclassified: the entry records no failure class"
 # that rests on no chain entry, so it carries no claim; the table's SHA-256 is in the report and in its
 # `report_rendered` entry. BY_DESIGN_3 is the table knight.report/1 to /4 printed, kept so a report any of them wrote
 # renders and lints as it did; BY_DESIGN is the table knight.report/5 prints, kept for the same reason, and BY_DESIGN_6
-# the table of knight.report/6 and of knight.report/7, RENDERER, which adds no row.
+# the table of knight.report/6 to knight.report/9, RENDERER, none of the later ones adding a row.
 BY_DESIGN_3: tuple[tuple[str, str], ...] = (
     ("Denial of service", "No Knight profile floods or exhausts a target."),
     ("Social engineering, including phishing", "Knight has no lane for phishing or any other social engineering."),
@@ -2665,7 +3234,7 @@ BY_DESIGN_6_SHA256 = hashlib.sha256(json.dumps(BY_DESIGN_6, sort_keys=True, sepa
 
 def by_design(renderer: str) -> tuple[tuple[tuple[str, str], ...], str]:
     """The by-design table `renderer` prints and its SHA-256: BY_DESIGN_3 for the renderers of BEFORE_THE_BASIS,
-    BY_DESIGN for knight.report/5, and BY_DESIGN_6 for any other (knight.report/6, /7 and /8), so lint compares a report
+    BY_DESIGN for knight.report/5, and BY_DESIGN_6 for any other (knight.report/6 to /9), so lint compares a report
     naming a renderer this version does not hold with the newest."""
     if renderer in BEFORE_THE_BASIS:
         return BY_DESIGN_3, BY_DESIGN_3_SHA256
@@ -4508,8 +5077,11 @@ def _tool_sha256(name: str) -> str:
 # keyed handle (`_public_hashes`), and why. tests/test_report.py holds the keys to the lane table, so a new lane names
 # its rule here before a report lists its findings.
 PUBLIC_HASH_LANES: dict[str, str] = {
-    "web": "none: a replay's request hash holds the target's own path and Knight's headers, and the web lane's evidence is the "
-           "target's own page, which the sanitized tier already cuts",
+    "web": "from knight.report/9 on, the request, control request and body SHA-256 of every replay call an exploit class finding's "
+           "reproduce block names, and the definition SHA-256 of every API scan the change log names: a request's bytes are the "
+           "target's own path and Knight's fixed headers, a send's body is the operator's and an API definition is a vendor's "
+           "published text, so a reader who guesses them could hash them; the web lane's evidence is the target's own page, which "
+           "the sanitized tier already cuts",
     "ai": "from knight.report/6 on, the evidence SHA-256 of every call of the lane: garak's, PyRIT's and the canary plant's output "
           "holds a model's or the target's words or Knight's fresh plant text, which a reader could guess and hash",
     "mcp": "the evidence SHA-256 of every call of the lane, every description SHA-256 a finding names, and every hash an "
@@ -4525,8 +5097,10 @@ def _public_hashes(entries: list[dict[str, Any]], found: list[dict[str, Any]], r
     """Each SHA-256 the report may print of guessable public text, as a value of kind PUBLIC_HASH_KIND, by the rules of
     PUBLIC_HASH_LANES: the evidence SHA-256 of every lane mcp call the chain holds, every description SHA-256 an mcp
     finding names, and every hash an mcp-fuzz finding or its verdict names (findings.MCP_FUZZ_HASHES, and the verdict's
-    request and authorization server hashes; R3S1); from knight.report/6 on, then the evidence SHA-256 of every lane ai
-    call, then each evidence SHA-256 a scout finding names. A record's SHA-256 holds Knight's run id and times, and Knight's and the operator's own hashes
+    request and authorization server hashes; R3S1); from knight.report/9 on, then the request, control request and body
+    SHA-256 of each replay call an exploit class finding's reproduce block names (`_request_of`) and the definition SHA-256
+    of each API scan the change log names (`_changes`); from knight.report/6 on,
+    then the evidence SHA-256 of every lane ai call, then each evidence SHA-256 a scout finding names. A record's SHA-256 holds Knight's run id and times, and Knight's and the operator's own hashes
     hold no public text, so neither is one."""
 
     def evidence(lane: str) -> list[Any]:
@@ -4543,6 +5117,22 @@ def _public_hashes(entries: list[dict[str, Any]], found: list[dict[str, Any]], r
             for key in keys:
                 listed = block.get(key) if isinstance(block, dict) else None
                 held += listed if isinstance(listed, list) else [listed]
+    if renderer not in NO_M3B_EVIDENCE:
+        by_seq = {e["seq"]: e for e in entries if type(e.get("seq")) is int}
+        catalog = tools.catalog()
+        for f in found:
+            if not _exploit_class(f, catalog):
+                continue
+            listed = (f.get("reproduce") or {}).get("replays")
+            for e in listed if isinstance(listed, list) else []:
+                bound, change, _start = _request_of(by_seq, e.get("chain_seq") if isinstance(e, dict) else None)
+                body = _sent_body(change)
+                held += [bound.get("request_sha256"), bound.get("control_sha256"), body[0] if body else None]
+        # Section 9's change rows (`_changes`): an API scan's definition SHA-256, a vendor's published definition being
+        # guessable text, so its row's hash prints as a keyed handle.
+        for item in changelog.entries(entries):
+            api = item["change"].get("api")
+            held.append(api.get("definition_sha256") if isinstance(api, dict) else None)
     if renderer not in NO_AI:
         held += evidence("ai")
         for f in found:
@@ -4902,11 +5492,11 @@ def sanitize(model: Model, engagement: str) -> Model:
             elif line.style == "prose":
                 lines.append(Line(line.style, (scrub(str(line.parts[0])),), line.claim))
             else:
-                lines.append(Line(line.style, cleaned(line.parts), line.claim))
+                lines.append(Line(line.style, cleaned(line.parts), line.claim, sanitized_only=line.sanitized_only))
         sections.append(Section(sec.number, sec.title, tuple(lines), sec.full_only))
     return Model(model.engagement, model.head, model.head_time, model.scope_sha256, model.notes_sha256, tuple(sections), sanitized=True,
                  catalog_sha256=model.catalog_sha256, criteria_sha256=model.criteria_sha256, renderer=model.renderer,
-                 hash_handles=tuple(public.items()))
+                 hash_handles=tuple(public.items()), catalog_bytes_sha256=model.catalog_bytes_sha256)
 
 
 # --- rendering --------------------------------------------------------------------
@@ -5024,7 +5614,7 @@ def render(model: Model, tier: str) -> bytes:
         out += ["", "## " + markdown_text(f"{sec.number}. {sec.title}")]
         prev = ""
         for line in sec.lines:
-            if line.full_only and tier != "full":
+            if line.full_only and tier != "full" or line.sanitized_only and tier == "full":
                 continue
             if line.style == "fact":
                 if line.claim is None:
@@ -5088,6 +5678,8 @@ def write(model: Model, tier: str, raw: bytes, out: Path | None = None) -> tuple
         "by_design_sha256": by_design(model.renderer)[1],
         "catalog_sha256": model.catalog_sha256,
         "criteria_sha256": model.criteria_sha256,
+        # Only from knight.report/9 on, so an older renderer's entry keeps its keys.
+        **({"catalog_bytes_sha256": model.catalog_bytes_sha256} if model.catalog_bytes_sha256 is not None else {}),
     })
     return kept, entry
 
@@ -5095,8 +5687,14 @@ def write(model: Model, tier: str, raw: bytes, out: Path | None = None) -> tuple
 # --- the linter -------------------------------------------------------------------
 
 
+# What the render read from the tree besides the chain, each with the problem lint names when the tree it lints under
+# holds another: the risk classes from the tool catalog, the verifier's criteria table, and from knight.report/9 on the
+# catalog's bytes, whose data_change marks section 9's starts before the change log rest on.
+TREE_INPUTS = (("catalog_sha256", "the report was rendered with another tool catalog than this tree holds: the risk classes it read differ"),
+               ("criteria_sha256", "the report was rendered with another criteria table of the verifier than this tree holds"),
+               ("catalog_bytes_sha256", "the tool catalog changed since this report was rendered: render it again"))
 # The renderer versions this version of Knight can render again, so it can lint a report any of them wrote.
-RENDERERS = (*NO_PLACES, RENDERER)
+RENDERERS = (*NO_M3B_EVIDENCE, RENDERER)
 PROSE_OPEN = re.compile(r"(`{3,})tester-prose")
 CLAIM_MARK = re.compile(r" <!--claim:(c[0-9]+)-->$")
 INDEX_HEADING = "## " + markdown_text("Evidence index")
@@ -5270,8 +5868,9 @@ def _prose_problem(kind: str, value: str, sanitized: bool, names: set[str], rout
 
 
 def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, signed: bool = False, read_only: bool = False,
-         history: list[int] | None = None) -> list[str]:
-    """The problems that keep the report at `path` from linting; none when every rule holds.
+         history: list[int] | None = None, notices: list[str] | None = None) -> list[str]:
+    """The problems that keep the report at `path` from linting; none when every rule holds. `notices`, when given, gets
+    what lint could not check and is no problem (rule 12's BODY_UNCHECKED in the full tier), for the caller to print.
 
     With `read_only`, the scope is verified as knightd verifies it (scope.verify's read_only), so the lint writes
     nothing: `knight bundle export` lints the report it carries and appends no chain entry.
@@ -5364,10 +5963,9 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
         problems.append(f"the report cannot be rendered again at audit chain entry {seq}: {exc}")
         model = None
     same_tree = True
-    for key, what in (("catalog_sha256", "tool catalog than this tree holds: the risk classes it read differ"),
-                      ("criteria_sha256", "criteria table of the verifier than this tree holds")):
+    for key, wrong in TREE_INPUTS:
         if model is not None and recorded.get(key) != getattr(model, key):
-            problems.append(f"the report was rendered with another {what}")
+            problems.append(wrong)
             same_tree = False
     if model is not None and same_tree and recorded.get("notes_sha256") == loaded.sha256 and recorded.get("scope_sha256") == scope_sha:
         ours, theirs = _outside_prose(lines), _outside_prose(again.decode("utf-8").split("\n"))
@@ -5384,7 +5982,7 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
     first = next((i for i, line in enumerate(lines) if line.startswith("## ") and marks[i] == BODY), len(lines))
     body_end = index_at if index_at is not None else len(lines)
     problems += _claims(engagement, lines, marks, first, body_end, index_at, by_seq, seq, scope_sha)
-    problems += _rule_11(model, engagement, renderer, tier, lines, marks)
+    problems += _rules_11_and_12(model, engagement, renderer, tier, lines, marks, first, body_end, verified, entries, notices)
 
     # Rule 9: each finding from CI's stand-in the report rendered again holds, in section 4 or section 6, keeps the line
     # saying it is test evidence only. Rule 3 names the first line that differs; this names what is missing, whatever else moved.
@@ -5516,7 +6114,33 @@ def _claims(engagement: str, lines: list[str], marks: list[int], first: int, bod
             problems += _joust_resolves(cid, named, shas, seq)
         elif spans == [joust.PULL]:
             problems += _pulls_resolve(cid, named, shas, seq)
+        elif spans == [VERDICT_CLAIM]:
+            problems += _verdict_resolves(cid, named, seq)
+        elif spans == [CALLBACK_CLAIM]:
+            problems += _callback_resolves(cid, named, seq)
     return problems
+
+
+# The entry kinds a claim of VERDICT_CLAIM rests on as the verdict it names: a verify verdict or a retest.
+VERDICT_ENTRY_KINDS = (*findings.VERDICTS, *findings.RETESTS)
+
+
+def _verdict_resolves(cid: str, named: dict[int, dict[str, Any]], seq: int) -> list[str]:
+    """What keeps a claim of VERDICT_CLAIM from resolving: it must name at least one verdict or retest entry in the chain
+    at the head `seq`, and every other entry it names must be a call entry, the call whose record its line read."""
+    if not any(entry.get("kind") in VERDICT_ENTRY_KINDS for entry in named.values()):
+        return [f"claim {cid} is a finding verdict claim, and names no verdict or retest entry in the chain at entry {seq}"]
+    return [f"claim {cid} is a finding verdict claim, and rests on audit entry {s}, which is neither a verdict, a retest nor a call"
+            for s, entry in sorted(named.items()) if entry.get("kind") not in (*VERDICT_ENTRY_KINDS, "call")]
+
+
+def _callback_resolves(cid: str, named: dict[int, dict[str, Any]], seq: int) -> list[str]:
+    """What keeps a claim of CALLBACK_CLAIM from resolving: it must name at least one read of Knight's callback listener in
+    the chain at the head `seq`, and nothing else."""
+    if not named:
+        return [f"claim {cid} is a callback read claim, and names no read of Knight's callback listener in the chain at entry {seq}"]
+    return [f"claim {cid} is a callback read claim, and rests on audit entry {s}, which is no read of Knight's callback listener"
+            for s, entry in sorted(named.items()) if entry.get("kind") != CALLBACK_CLAIM]
 
 
 def _pull_sha(entry: dict[str, Any]) -> str | None:
@@ -5734,6 +6358,45 @@ def _knights_words(sections: tuple[Section, ...], places: list[tuple[str, str]])
                  for s in sections)
 
 
+def _rules_11_and_12(model: Model | None, engagement: str, renderer: str, tier: str, lines: list[str], marks: list[int], first: int,
+                     body_end: int, verified_scope: dict[str, Any], entries: list[dict[str, Any]], notices: list[str] | None = None) -> list[str]:
+    """Rules 11 and 12 for lint, in that order (`_rule_11`, `_rule_12`); rule 12's notices go to `notices`; then, for a
+    renderer of NO_M3B_EVIDENCE, `_unscrubbed_accounts`."""
+    return [*_rule_11(model, engagement, renderer, tier, lines, marks),
+            *_rule_12(model, renderer, tier, lines, marks, first, body_end, verified_scope, entries, notices),
+            *_unscrubbed_accounts(renderer, tier, lines, marks, first, body_end, verified_scope, engagement, entries)]
+
+
+# What lint says of a sanitized tier an earlier renderer wrote that holds a test account's id or credential handle: the
+# gate's sign-in refusal names the account, and only knight.report/9 learns the scope's accounts (ACCOUNT_SIDE).
+ACCOUNTS_UNSCRUBBED = "rendered by an older Knight that did not scrub test account ids: render it again at /9"
+
+
+def _unscrubbed_accounts(renderer: str, tier: str, lines: list[str], marks: list[int], first: int, body_end: int,
+                         verified_scope: dict[str, Any], engagement: str = "", entries: list[dict[str, Any]] | None = None) -> list[str]:
+    """For a sanitized tier a renderer of NO_M3B_EVIDENCE wrote: one ACCOUNTS_UNSCRUBBED problem for each
+    body line whose code spans or tester's prose hold a scope account's id or credential handle the sanitizer would
+    learn (`_short` false) as a whole word. Knight's fixed sentences outside a span are not read, as rule 12 reads none,
+    so an account named like a common word does not refuse them. The accounts a refused call names count too, listed
+    in the scope or not, quoted as the gate quotes them at any length (`_refused_accounts`). None for
+    any other renderer or tier: from knight.report/9 on the sanitizer replaces these values and rule 12 searches for
+    them."""
+    if tier != "sanitized" or renderer not in NO_M3B_EVIDENCE:
+        return []
+    try:
+        refused = _refused_accounts(records.open(engagement), entries or []) if engagement else []
+    except records.RecordError:
+        refused = []
+    values = {v for at in ACCOUNT_SIDE for v in _values_at(verified_scope, at) if not _short(v)} | {v for v in refused if not v.startswith('"')}
+    patterns = [_whole_word(v) for v in sorted(values)] + [re.compile(re.escape(v)) for v in sorted(refused) if v.startswith('"')]
+    out = []
+    for i in range(first, min(body_end, len(lines))) if patterns else ():
+        texts = [lines[i]] if marks[i] == PROSE else _split(lines[i])[0] if marks[i] == BODY else []
+        if any(p.search(t) for p in patterns for t in texts):
+            out.append(f"line {i + 1}: {ACCOUNTS_UNSCRUBBED}")
+    return out
+
+
 def _rule_11(model: Model | None, engagement: str, renderer: str, tier: str, lines: list[str], marks: list[int]) -> list[str]:
     """Rule 11 for lint: none before knight.report/8 (NO_PLACES) or when the report could not be rendered again;
     otherwise _placed over the tier as rendered again, the sanitized one sanitized again here."""
@@ -5769,6 +6432,215 @@ def _placed(model: Model, lines: list[str], marks: list[int], sanitized: bool) -
         if said:
             out.append(f"line {i + 1}: {said}")
     return out
+
+
+# Rule 12: a header line that carries a value, Cookie, Set-Cookie or Authorization with a colon and a
+# character after it, found anywhere in the sanitized tier; and the shortest run of a sent body's bytes it searches for.
+# The name may be closed by backticks, emphasis stars or a JSON quote.
+HEADER_NAME = r"(?<![A-Za-z0-9-])(?:proxy-authorization|set-cookie|cookie|authorization|x-api-key)(?:`+|\*+|\")?[ \t]*[:\uff1a][ \t]*`?"
+HEADER_VALUE = re.compile(HEADER_NAME + r"[ \t]*[^\s`|]", re.I)
+# The same header with nothing after it on its line, whose value may be on the next line.
+HEADER_OPEN = re.compile(HEADER_NAME + r"[ \t]*$", re.I)
+BODY_RUN = 16
+HEADER_FOUND = "a Cookie, Set-Cookie, Authorization, Proxy-Authorization or X-Api-Key header with a value"
+# What lint says of a send a Request line names whose body no input member holds with the bytes the chain's SHA-256 names:
+# in the sanitized tier a problem naming the fix, since its body leak check could not run (the failure the
+# check always gave, in clearer words); in the full tier, which rule 12 does not search, a notice and no problem (1811).
+BODY_UNHELD = ("the send at audit chain entry {seq} names a body no input member under this Knight home holds with the bytes its change "
+               "log SHA-256 names, so lint could not check that the sanitized tier holds none of them: restore the input member the start "
+               "at audit chain entry {start} names under this Knight home, or lint under the home that rendered the report")
+# What lint says, as a notice and no problem, of a sent body of which rule 12 makes nothing to search for (`_body_runs`):
+# one under SHORT_VALUE characters, which is in ordinary words, or one whose text is cut by line breaks or bytes that are
+# not text into pieces that short.
+BODY_TOO_SHORT = ("the body the send at audit chain entry {seq} names holds no 4 characters of text in a row on one line, so lint does "
+                  "not search the sanitized tier for it: read that tier for it by hand")
+BODY_UNCHECKED = ("the body leak check could not run for the send at audit chain entry {seq}: no input member under the Knight home "
+                  "holds the bytes its change log SHA-256 names, so a run of that body in the sanitized tier would not be found")
+
+
+def _whole_word(token: str) -> re.Pattern[str]:
+    return re.compile(_bounded(token), re.I)
+
+
+def _request_sends(model: Model, entries: list[dict[str, Any]]) -> list[tuple[int, int | None, str]]:
+    """Each call a Request line of `model` names (the sanitized_only lines of section 4, `_request_lines`) whose
+    `call_started` change names a body (`_sent_body`), with that start entry's seq and the body's SHA-256, in chain
+    order."""
+    named = sorted({s for sec in model.sections if sec.number == 4 for line in sec.lines
+                    if line.sanitized_only and line.claim is not None for s, _h in line.claim.entries})
+    by_seq = {e["seq"]: e for e in entries if type(e.get("seq")) is int}
+    out = []
+    for seq in named:
+        if (by_seq.get(seq) or {}).get("kind") != "call":
+            continue
+        _bound, change, start = _request_of(by_seq, seq)
+        body = _sent_body(change)
+        if body is not None:
+            out.append((seq, start, body[0]))
+    return out
+
+
+def _body_runs(body: bytes, scrub: Callable[[str], str] | None = None) -> set[str]:
+    """What rule 12 searches for of a sent body: every run of BODY_RUN characters, and every piece shorter than a run
+    from SHORT_VALUE characters, the sanitizer's own floor (`_short`), since a shorter one is in ordinary words, of each
+    of the body's forms. A byte that is not UTF-8 cuts a run or a piece, since none can stand in the tier's text.
+
+    The forms: the body as written (its UTF-8 text) and, with `scrub`, the sanitizer's own
+    token replacement (`_scrubber`), as that leaves a body quoted in the tester's prose; each split into its lines first,
+    each line as written and with the whitespace at its ends removed, since an indented body is quoted without its
+    indentation; and each of those with the escapes knight.output.terminal shows, which is how the tier prints a tab or
+    a line break. A run or a piece of a scrubbed form that holds a whole handle is left out, since the tier prints
+    handles by design and such a run holds fewer than three of the body's own characters."""
+    text = body.decode("utf-8", "replace")
+    written = [text, *([scrubbed] if scrub is not None and (scrubbed := scrub(text)) != text else [])]
+    runs: set[str] = set()
+    for n, form in enumerate(written):
+        lines = [p for line in re.split(r"[\r\n]", form) for p in dict.fromkeys((line, line.strip()))]
+        for shown in dict.fromkeys(f for f in (form, *lines) for f in (f, terminal(f))):
+            for cut in shown.split("\ufffd"):
+                if len(cut) >= BODY_RUN:
+                    found = (cut[i:i + BODY_RUN] for i in range(len(cut) - BODY_RUN + 1))
+                    runs |= {run for run in found if not (n and HANDLE.search(run))}
+                elif len(cut) >= SHORT_VALUE and not (n and HANDLE.search(cut)):
+                    runs.add(cut)
+    return runs
+
+
+def _searchable(body: bytes) -> bool:
+    """True when a line of the body as written holds, between bytes that are not text, a piece of SHORT_VALUE characters
+    or more once the whitespace at its ends is removed: else rule 12 gives its notice (BODY_TOO_SHORT), whatever the
+    body's escaped form holds."""
+    text = body.decode("utf-8", "replace")
+    return any(len(cut.strip()) >= SHORT_VALUE for line in re.split(r"[\r\n]", text) for cut in line.split("\ufffd"))
+
+
+def _other_bodies(entries: list[dict[str, Any]], sends: list[tuple[int, int | None, str]]) -> list[tuple[int, int, bytes | None]]:
+    """Each body the change log names that no send of `sends` (`_request_sends`) names by its start: the entry that
+    closes its start, or the start itself when none does, its start, and the bytes its input member holds
+    (`_held_bytes`), or None when they are not held."""
+    named = {start for _seq, start, _sha in sends}
+    out = []
+    for item in changelog.entries(entries):
+        body = _sent_body(item["change"])
+        if body is not None and item["start_entry"] not in named:
+            closed = item["call_entry"]
+            out.append((closed if type(closed) is int else item["start_entry"], item["start_entry"], _held_bytes(body[0])))
+    return out
+
+
+def _held_bytes(sha: str) -> bytes | None:
+    """The bytes the input member `inputs/<sha>` under the Knight home holds, when it is a regular file, not a link, of at
+    most findings.REPLAY_BODY_MAX bytes, whose bytes hash to `sha`, as run.check_input_members reads a member; else None:
+    a member that is gone, a link, unreadable, larger, or of other bytes. Only rule 12's body leak check reads it;
+    the render never does."""
+    try:
+        member = paths.home() / "inputs" / sha
+        if member.is_symlink() or not member.is_file():
+            return None
+        with member.open("rb") as held:
+            raw = held.read(findings.REPLAY_BODY_MAX + 1)
+    except OSError:
+        return None
+    return raw if len(raw) <= findings.REPLAY_BODY_MAX and hashlib.sha256(raw).hexdigest() == sha else None
+
+
+def _rule_12(model: Model | None, renderer: str, tier: str, lines: list[str], marks: list[int], first: int, body_end: int,
+             verified_scope: dict[str, Any], entries: list[dict[str, Any]], notices: list[str] | None = None) -> list[str]:
+    """Rule 12 for lint, sanitized tier only, from knight.report/9 on (none for a renderer of
+    NO_M3B_EVIDENCE or when the report could not be rendered again). It reads every code span, kept kinds included, and
+    the tester's prose, never Knight's own fixed sentences, for:
+
+    - a scope account's id or credential handle (`accounts[].id`, `accounts[].credential_ref`): as a whole code span,
+      and as a whole word in the prose;
+    - a seeded read's member (the change log's `member`): as a whole code span always, and as a whole word in the prose
+      only when the sanitizer itself would learn it, four characters or more or a value that reads as a path, URL,
+      address or host (`_short` false), since a member such as `id` is also an ordinary word;
+
+    and, anywhere in the tier's lines, for:
+
+    - the raw SHA-256 of a replay call's request or control request, of a sent body, or of an API definition the change
+      log names, each of which the tier prints as a keyed handle;
+    - a Cookie, Set-Cookie or Authorization header with a value (HEADER_VALUE);
+    - a run of BODY_RUN characters of a sent body the change log names, as written, as the sanitizer's token
+      replacement leaves it, and with terminal escapes shown, when its input member is held and its bytes hash to the SHA-256 the chain binds (`_held_bytes`). A send a
+      Request line names whose body is not so held is a problem, BODY_UNHELD, naming the fix, since the
+      check could not run; in the full tier, which rule 12 does not search, it is a notice in `notices`.
+
+    A sign-in user name is not checked: the scope holds none, and lint opens no sealed credential (LIMITATIONS.md). One
+    problem for each line and kind found, naming the line and the kind, never the value."""
+    if model is None or renderer in NO_M3B_EVIDENCE:
+        return []
+    if tier != "sanitized":
+        # The full tier holds every value by design, so rule 12 searches nothing there; a body lint could not read is a
+        # notice alone.
+        if notices is not None:
+            sends = _request_sends(model, entries)
+            notices += [BODY_UNCHECKED.format(seq=seq) for seq, _start, sha in sends if _held_bytes(sha) is None]
+            notices += [BODY_UNCHECKED.format(seq=seq) for seq, _start, held in _other_bodies(entries, sends) if held is None]
+        return []
+    problems: list[str] = []
+    listed = verified_scope.get("accounts")
+    accounts: list[Any] = listed if isinstance(listed, list) else []
+    handles = sorted({str(a[k]) for a in accounts if isinstance(a, dict) for k in ("id", "credential_ref") if isinstance(a.get(k), str) and a[k]})
+    members = sorted({str(i["change"]["member"]) for i in changelog.entries(entries) if isinstance(i["change"].get("member"), str) and i["change"]["member"]})
+    digests: set[str] = set()
+    by_seq = {e["seq"]: e for e in entries if type(e.get("seq")) is int}
+    for e in entries:
+        bound, change, _start = _request_of(by_seq, e.get("seq")) if e.get("kind") == "call" else ({}, {}, None)
+        body = _sent_body(change)
+        digests |= {h for h in (bound.get("request_sha256"), bound.get("control_sha256"), body[0] if body else None) if isinstance(h, str)}
+    for item in changelog.entries(entries):
+        api = item["change"].get("api")
+        if isinstance(api, dict) and isinstance(api.get("definition_sha256"), str):
+            digests.add(api["definition_sha256"])
+    digest = re.compile("(?<![0-9a-fA-F])(?:" + "|".join(sorted(map(re.escape, digests))) + ")(?![0-9a-fA-F])", re.I) if digests else None
+    runs: set[str] = set()
+    short: list[int] = []
+    sends = _request_sends(model, entries)
+    # The token table is built only when a body is named, since an engagement at its caps takes seconds to build one.
+    named = sends or any(_sent_body(item["change"]) is not None for item in changelog.entries(entries))
+    scrub = _scrubber(model, _Handles(model.engagement)) if named else None
+    for seq, start, sha in sends:
+        held = _held_bytes(sha)
+        if held is None:
+            problems.append(BODY_UNHELD.format(seq=seq, start=start))
+        else:
+            runs |= _body_runs(held, scrub)
+            short += [] if _searchable(held) else [seq]
+    # Every other body the change log names is searched for too; one whose member is not held fails the same way, since
+    # its check could not run either.
+    for seq, start, held in _other_bodies(entries, sends):
+        if held is None:
+            problems.append(BODY_UNHELD.format(seq=seq, start=start))
+        else:
+            runs |= _body_runs(held, scrub)
+            short += [] if _searchable(held) else [seq]
+    if notices is not None:
+        notices += [BODY_TOO_SHORT.format(seq=seq) for seq in short]
+    # Matched whole, never inside a longer word, so a body `test` is not found in "testing".
+    pieces = [re.compile(_bounded(r)) for r in sorted(r for r in runs if len(r) < BODY_RUN)]
+    kept = _kept(model)
+    in_prose = [(_whole_word(t), "a test account's id or credential handle") for t in handles]
+    in_prose += [(_whole_word(m), "a seeded read's member") for m in members if not _short(m)]
+    in_spans = {**{t: "a test account's id or credential handle" for t in handles}, **{m: "a seeded read's member" for m in members}}
+    for i, line in enumerate(lines):
+        found: list[str] = []
+        if digest is not None and digest.search(line):
+            found.append("the raw SHA-256 of a replayed request, a sent body or an API definition")
+        if HEADER_VALUE.search(line) or (HEADER_OPEN.search(line) and i + 1 < len(lines) and re.match(r"[ \t>]*`?[^\s`|<]", lines[i + 1])):
+            found.append(HEADER_FOUND)
+        # A piece shorter than a run is in Knight's own lines and fences too, so only the tester's prose and the code spans
+        # are searched for one. Spans are read as rule 7 reads them: a value sanitize keeps, such as a scheme, and Knight's
+        # own hashes are left out, and what sanitize made in a span is taken out first (`_unkept`).
+        texts = [line] if marks[i] == PROSE else [_unkept(t) for t in _split(line)[0] if t not in kept and not _own(t)] if marks[i] == BODY else []
+        if any(r.search(t) for r in pieces for t in texts) or any(line[j:j + BODY_RUN] in runs for j in range(len(line) - BODY_RUN + 1)):
+            found.append(f"a run of {BODY_RUN} or more characters of a sent body")
+        if first <= i < body_end and marks[i] == PROSE:
+            found += [kind for pattern, kind in in_prose if pattern.search(line)]
+        elif first <= i < body_end and marks[i] == BODY:
+            found += [in_spans[t] for t in _split(line)[0] if t in in_spans]
+        problems += [f"line {i + 1}: the sanitized tier holds {kind}" for kind in dict.fromkeys(found)]
+    return problems
 
 
 def _marked(lines: list[str]) -> list[str]:

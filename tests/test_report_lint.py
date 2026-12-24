@@ -1053,10 +1053,10 @@ def test_a_renderer_or_tier_this_version_does_not_render_fails_rule_1(home, tmp_
     # Rule 1: lint renders again only with a renderer and a tier this version holds, and stops when the entry names
     # another, or names no head.
     lab()
-    path, _entry = forged(signed, tmp_path, None, ("Tier", "knight.report/8", "knight.report/99"), renderer="knight.report/99")
+    path, _entry = forged(signed, tmp_path, None, ("Tier", "knight.report/9", "knight.report/99"), renderer="knight.report/99")
     assert lint(path, signed) == ["the report was rendered by 'knight.report/99', which this version of Knight does not render "
                                   "(knight.report/1, knight.report/2, knight.report/3, knight.report/4, knight.report/5, knight.report/6, "
-                                  "knight.report/7, knight.report/8)"]
+                                  "knight.report/7, knight.report/8, knight.report/9)"]
     path, _entry = forged(signed, tmp_path, None, ("Tier", "full", "summary"), tier="summary")
     assert lint(path, signed) == ["the report names no tier this version renders (full, sanitized)"]
     path, entry = forged(signed, tmp_path, None, at=None)
@@ -1573,17 +1573,19 @@ def test_only_a_line_that_could_hold_a_marker_is_read_as_a_reader_sees_it(monkey
 
 
 def test_the_docs_list_every_lint_rule_the_module_lists():
-    # docs/report.md and report.py's own docstring number the same rules, and both say a rule 10 or 11 problem quotes no value.
+    # docs/report.md and report.py's own docstring number the same rules, and both say a rule 10, 11 or 12 problem quotes no
+    # value; Rule 12 is here too.
     r = report()
     root = Path(__file__).resolve().parents[1]
     page = (root / "docs" / "report.md").read_text(encoding="utf-8").split("## What lint checks", 1)[1].split("## Signing", 1)[0]
     module = r.__doc__.split("The rules:", 1)[1].split("`sign` is the tester of record", 1)[0]
     numbered = [int(n) for n in re.findall(r"^([0-9]+)\. ", page, re.M)]
-    assert numbered == [int(n) for n in re.findall(r"^([0-9]+)\. ", module, re.M)] == list(range(1, 12))
+    assert numbered == [int(n) for n in re.findall(r"^([0-9]+)\. ", module, re.M)] == list(range(1, 13))
     for text in (" ".join(page.split()), " ".join(module.split())):
         assert "10. No line of the report, in either tier and whatever renderer it names, holds a canary marker" in text
         assert "11. From `knight.report/8` on, Knight's own words, the values of the reason and free text kinds in the report rendered again" in text
-        assert "A problem under rule 6, 7, 10 or 11 names the line and the kind of value it found, never the value." in text
+        assert "12. From `knight.report/9` on, in the sanitized tier only" in text
+        assert "A problem under rule 6, 7, 10, 11 or 12 names the line and the kind of value it found, never the value." in text
 
 
 # --- rule 10, second half: no text copied from the evidence of an ai or mcp call -------------------------------------
