@@ -536,6 +536,12 @@ NO_KEYED_REASONS = (*NO_M3B_EVIDENCE, "knight.report/9")
 # it (findings.collect's `resettle`): each reads the chain so, and a report one of them wrote renders and lints as it did;
 # knight.report/10 is the first to read the next verdict over such a drop.
 DROP_STANDS = NO_KEYED_REASONS
+# The renderers written before a fixed finding a later scan reported again was said to be one: each lists it as "Fixed" alone
+# and signs it in the fixed list; knight.report/10 is the first to say it and to sign it in a list of its own.
+NO_SEEN_AGAIN = NO_KEYED_REASONS
+# What section 6 adds to such a finding's line, the newest scan that reported it named by its chain entry.
+SEEN_AGAIN = (" A scan at audit chain entry {seq} reported it again after that retest, so it may be back: only another retest "
+              "can show which.")
 # A MITRE ATLAS technique id, as a call entry's atlas_ids holds it: a second spelling of profile.ATLAS_ID, which the
 # profile loader holds a profile's atlas list to, so the report checks what the chain holds without trusting the writer.
 ATLAS_ID = re.compile(r"AML\.T[0-9]{4}(\.[0-9]{3})?")
@@ -3471,6 +3477,10 @@ def web_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list
             said = ["Fixed:", *head, "shown fixed by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}: ",
                     _judged_reason(f, ver["result"], ver["reason"]), "."]
             seqs.append(ver["chain_seq"])
+            again = None if renderer in NO_SEEN_AGAIN else findings.seen_since_fixed(f, named)
+            if again is not None:
+                said.append(SEEN_AGAIN.format(seq=again))
+                seqs.append(again)
         else:
             said, more = _why_candidate(chain, f, named, table, renderer)
             said = ["Not verified:", *head, *said]
@@ -8060,14 +8070,33 @@ def _signed_lists(found: list[dict[str, Any]], entries: list[dict[str, Any]]) ->
     return verified, dropped, candidates, fixed
 
 
-def _show_ids(show: Callable[[str], None], dropped: list[str], candidates: list[str], fixed: list[str]) -> None:
+def _split_fixed(engagement: str, seq: int, found: list[dict[str, Any]], fixed: list[str], renderer: str) -> tuple[list[str], list[str]]:
+    """The `fixed` ids of _signed_lists in two: the ones no scan reported since their retest, and the ones a later scan
+    reported again (findings.seen_since_fixed), which are not signed as fixed. A renderer of NO_SEEN_AGAIN tells none apart."""
+    if renderer in NO_SEEN_AGAIN or not fixed:
+        return fixed, []
+    life = findings.lifecycle(engagement, seq)
+    again = sorted(str(f["id"]) for f in found if f["id"] in fixed and findings.seen_since_fixed(f, life.get(f["id"], [])) is not None)
+    return [fid for fid in fixed if fid not in again], again
+
+
+def _fixed_lists(engagement: str, fixed: list[str], again: list[str]) -> dict[str, list[str]]:
+    """The statement's lists of _split_fixed's two halves, keyed ids. Each is named only when it holds a finding, so a
+    statement with none is the one it was before the retest flow."""
+    halves = {"fixed": fixed, "fixed_reported_again": again}
+    return {name: [keyed_id(engagement, fid) for fid in ids] for name, ids in halves.items() if ids}
+
+
+def _show_ids(show: Callable[[str], None], dropped: list[str], candidates: list[str], fixed: list[str], again: list[str]) -> None:
     """The printout's lines for the ids `sign` signs beside the verified findings: the dropped ones, the candidates, and
-    the fixed ones when the statement names a fixed list, which it does only when there is one, so the tester sees every
-    id it signs."""
+    the fixed ones and the ones reported again since when the statement names such a list, which it does only when there
+    is one, so the tester sees every id it signs."""
     show(f"dropped, {len(dropped)}: {', '.join(dropped) or 'none'}")
     show(f"still candidates, {len(candidates)}: {', '.join(candidates) or 'none'}")
     if fixed:
         show(f"fixed, {len(fixed)}: {', '.join(fixed)}")
+    if again:
+        show(f"shown fixed, then reported again, {len(again)}: {', '.join(again)}")
 
 
 def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Path, key: Path, pub: Path,
@@ -8135,6 +8164,7 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
     except (findings.FindingError, records.RecordError) as exc:
         raise ReportError(f"the findings at audit chain entry {seq} cannot be read: {exc}") from exc
     verified, dropped, candidates, fixed = _signed_lists(found, entries)
+    fixed, again = _split_fixed(engagement, seq, found, fixed, str(one["renderer"]))
     lines = raws["full"].decode("utf-8").split("\n")
     marks, first, body_end = _body(lines)
     if sorted(_section_ids(lines, marks, first, body_end, 4)) != [str(f["id"]) for f in verified]:
@@ -8155,8 +8185,7 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
         "verified": [keyed_id(engagement, str(f["id"])) for f in verified],
         "dropped": [keyed_id(engagement, fid) for fid in dropped],
         "candidates": [keyed_id(engagement, fid) for fid in candidates],
-        # Only when a finding is fixed, so a statement with none is the one it was before the retest flow.
-        **({"fixed": [keyed_id(engagement, fid) for fid in fixed]} if fixed else {}),
+        **_fixed_lists(engagement, fixed, again),
         **({ALLOWED: allowed} if allowed else {}),
         "not_tested_sha256": not_tested,
         "notes_sha256": loaded.sha256,
@@ -8170,7 +8199,7 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
         show(f"verified, {len(verified)}:")
         for f in verified:
             show(f"  {f['id']}: {f['title']}")
-        _show_ids(show, dropped, candidates, fixed)
+        _show_ids(show, dropped, candidates, fixed, again)
         show("not tested and why:")
         for i in range(span[0] + 1, span[1]):
             if lines[i] and marks[i] != FENCE:

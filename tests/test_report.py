@@ -10532,6 +10532,76 @@ def test_sign_prints_the_fixed_ids_it_signs(home, keys, signed):
     assert shown.index(f"fixed, 1: {f['id']}") == shown.index("still candidates, 0: none") + 1, shown
 
 
+def seen_again(scans=1):
+    """The SQL finding a retest showed fixed, then reported again by `scans` later scans: the finding, the retest's entry and the scans'."""
+    from test_findings import SQL_REPORT, retest, retested, scan_by, sql_verified
+
+    f = sql_verified()
+    fixed = retest("finding_retest_fixed", f, [retested("40018-negative.jsonl", "r1")])
+    return f, fixed, [scan_by("active", f"z{n}", json.dumps(SQL_REPORT).encode()) for n in range(scans)]
+
+
+# A finding a retest showed fixed and a later scan reported again stood as "Fixed" in the signed
+# report, and only `knight findings` said it. Failed before: section 6 ended at the retest's reason, and the statement
+# signed the finding in its fixed list.
+def test_a_fixed_finding_a_later_scan_reported_again_says_so_and_is_not_signed_as_fixed(home, keys, signed):
+    report = importlib.import_module("knight.report")
+    f, fixed, scans = seen_again(2)
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    words = f". A scan at audit chain entry {scans[-1]['seq']} reported it again after that retest, so it may be back: only another retest can show which."
+    kept = {}
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        raw = report.render(m, tier)
+        (row,) = rows_with(raw, 6, "Fixed: ")
+        assert f"shown fixed by knight verify at audit chain entry {fixed['seq']}: " in row[0] and row[0].endswith(words), (tier, row)
+        assert {fixed["seq"], scans[-1]["seq"]} <= seqs_of(raw, row[1]), tier
+        kept[tier], _entry = report.write(m, tier, raw)
+        assert report.lint(kept[tier], ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
+    shown: list[str] = []
+    signature, _files = report.sign(ENGAGEMENT, kept["full"], kept["sanitized"], notes=NOTES, scope=signed[0], key=keys[0], pub=signed[1], show=shown.append)
+    said = json.loads(signature["data"]["statement"])
+    assert said["fixed_reported_again"] == [report.keyed_id(ENGAGEMENT, f["id"])] and "fixed" not in said
+    assert f"shown fixed, then reported again, 1: {f['id']}" in shown and not [line for line in shown if line.startswith("fixed, ")]
+    for tier in report.TIERS:
+        assert report.lint(kept[tier], ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES, signed=True) == [], tier
+
+
+def test_a_report_before_10_of_a_fixed_finding_reported_again_keeps_its_line_and_its_signed_list(home, keys, signed, monkeypatch):
+    report = importlib.import_module("knight.report")
+    f, fixed, _scans = seen_again()
+    at = audit.entries(ENGAGEMENT)[-1]["seq"]
+    for renderer in [r for r in report.RENDERERS if r != "knight.report/10"]:
+        kept = {}
+        model = report.build(ENGAGEMENT, scope.verify(*signed), at, report.load_notes(NOTES), renderer=renderer)
+        for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+            raw = report.render(m, tier)
+            (row,) = rows_with(raw, 6, "Fixed: ")
+            assert f"at audit chain entry {fixed['seq']}: " in row[0] and "reported it again" not in row[0], (renderer, tier)
+            kept[tier], _entry = report.write(m, tier, raw)
+            assert report.lint(kept[tier], ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], (renderer, tier)
+    signature, _files = report.sign(ENGAGEMENT, kept["full"], kept["sanitized"], notes=NOTES, scope=signed[0], key=keys[0], pub=signed[1])
+    said = json.loads(signature["data"]["statement"])
+    assert said["renderer"] == "knight.report/9" and said["fixed"] == [report.keyed_id(ENGAGEMENT, f["id"])] and "fixed_reported_again" not in said
+
+
+def test_a_later_retest_that_shows_it_fixed_once_more_answers_the_scan(home, keys, signed):
+    from test_findings import by_id, retest, retested
+
+    report = importlib.import_module("knight.report")
+    f, _fixed, _scans = seen_again()
+    retest("finding_retest_fixed", by_id(f["id"]), [retested("40018-negative.jsonl", "r2")])
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    kept = {}
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        raw = report.render(m, tier)
+        (row,) = rows_with(raw, 6, "Fixed: ")
+        assert "reported it again" not in row[0], tier
+        kept[tier], _entry = report.write(m, tier, raw)
+    signature, _files = report.sign(ENGAGEMENT, kept["full"], kept["sanitized"], notes=NOTES, scope=signed[0], key=keys[0], pub=signed[1])
+    said = json.loads(signature["data"]["statement"])
+    assert said["fixed"] == [report.keyed_id(ENGAGEMENT, f["id"])] and "fixed_reported_again" not in said
+
+
 def test_a_returned_findings_verdict_names_the_replays_it_was_judged_on(home, tmp_path):
     # Section 4's verdict line, asked of the printer alone. Failed before the fix: it named the first proof's replay.
     from test_findings import by_id, fixed_then_back

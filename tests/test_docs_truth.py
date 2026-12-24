@@ -1898,13 +1898,14 @@ def test_ci_md_and_sarif_say_the_other_source_note_counts_only_what_would_otherw
     """sarif.document counts a finding from other work only when it
     would otherwise be a result, verified in section 4 or a candidate whose latest verdict is inconclusive in section 6.
     docs/ci.md said such a finding is counted verified or not, and the sarif module docstring said every one is counted.
-    Failed before its fix."""
+    Failed before its fix. A fixed finding a later scan reported again would be one too, and both say so."""
     from knight import sarif
 
     ci = (ROOT / "docs" / "ci.md").read_text(encoding="utf-8")
     row = next(line for line in ci.splitlines() if line.startswith("| Findings from other work |"))
     left = next(line for line in ci.splitlines() if line.startswith("Left out: "))
-    when = "verified in section 4, or a candidate in section 6 whose latest verdict is inconclusive"
+    when = ("verified in section 4, or in section 6 a candidate whose latest verdict is inconclusive or a fixed finding a later scan "
+            "reported again")
     assert when in row and when in left and when in sarif.__doc__.replace("\n", " ")
     assert "verified or not" not in left
     assert ("like a baseline finding, a dropped one or a candidate with any other latest verdict is left out with no count"

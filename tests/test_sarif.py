@@ -764,6 +764,24 @@ def test_an_inconclusive_active_candidate_is_left_out_too(home, signed):
     assert [r for r in results(doc) if r["ruleId"].startswith("knight/web/")] == []
 
 
+def test_a_fixed_finding_a_later_scan_reported_again_is_not_left_out_as_fixed(home, signed, monkeypatch):
+    # Failed before: a fixed finding was left out with no count, whatever a scan said since.
+    from test_findings import SQL_REPORT, by_id, retest, retested, scan_by, sql_verified
+
+    f = sql_verified()
+    fixed = retest("finding_retest_fixed", f, [retested("40018-negative.jsonl", "r1")])
+    doc = document(signed)
+    assert finding_results(doc) == [] and [r for r in results(doc) if r["ruleId"] == "knight/coverage/other_source"] == []
+    scan_by("active", "zb", json.dumps(SQL_REPORT).encode())
+    assert_left_out(document(signed), f, 1)
+    # Were it of the source SARIF names rules for, it would be one open result, in words of its own, on the retest's entry.
+    monkeypatch.setattr(sarif(), "exported", lambda finding: True)
+    (r,) = finding_results(document(signed))
+    assert (r["kind"], r["level"], r["properties"]["verdict_result"]) == ("open", "none", "fixed")
+    assert r["message"]["text"].endswith(" fixed, and a later scan reported it again; it needs review.")
+    assert fixed["data"]["record_sha256"] in r["properties"]["record_sha256"] and by_id(f["id"])["status"] == "fixed"
+
+
 def test_a_document_that_leaves_nothing_out_holds_no_note(home, signed):
     verified_csp()
     doc = document(signed)

@@ -2118,6 +2118,16 @@ def test_limitations_says_which_statuses_let_a_replay_drop_a_finding_and_what_th
     assert closed.startswith("By design"), closed
 
 
+def test_limitations_says_what_metrics_and_sarif_do_with_a_fixed_finding() -> None:
+    """SARIF no longer leaves out a fixed finding a later scan reported again, and the
+    row says so. tests/test_sarif.py shows both halves."""
+    _gap, effect, closed = _row_with(_gap_rows(), "`knight metrics` does not know a fixed finding, and SARIF shows only one reported again")
+    for phrase in ("a finding holds a status the scorer does not know", "leaves out a fixed finding no scan reported since",
+                   "is an open result there that needs review", "one more in the count of findings left out"):
+        assert phrase in effect, phrase
+    assert closed == "A status for fixed in the scorer and in the SARIF export"
+
+
 def test_limitations_says_the_agent_probe_user_agent_is_a_fixed_public_string_a_platform_can_hide_from() -> None:
     """The agent probe sends one fixed public User-Agent on every path of every call, as the replay does,
     so a platform or a proxy in front of it can match the string and answer without its markers. The probe then names

@@ -15,6 +15,9 @@ What becomes a result:
   `finding_replay_inconclusive` is one result of kind `open` and level `none`:
   a finding that needs review. Any other candidate, and every dropped web
   finding, is left out.
+- Each finding section 6 lists as fixed that a later scan reported again is one
+  result of kind `open` and level `none` too. A fixed finding no scan reported
+  since is left out.
 - Each fact line of section 7, "Not tested and why", is one coverage result of
   kind `open` (a target or call that did not finish, or a Model Context
   Protocol (MCP) server whose tools were not judged or that lists no tools),
@@ -43,7 +46,8 @@ source alone (`SOURCE`): a finding other work reported, ZAP's active scan
 among them, is left out of the document. One coverage result,
 `knight/coverage/other_source`, says so in fixed text and counts in its
 properties each such finding that would otherwise be a result: verified in
-section 4, or a candidate in section 6 whose latest verdict is inconclusive.
+section 4, or in section 6 a candidate whose latest verdict is inconclusive or a
+fixed finding a later scan reported again.
 Like a baseline finding, a dropped one or a candidate with any other latest
 verdict is left out with no count. So the document and `knight ci` still read
 such an engagement.
@@ -254,11 +258,14 @@ def _finding_rule(finding: dict[str, Any]) -> dict[str, Any]:
 
 
 def _finding_result(sc: dict[str, Any], finding: dict[str, Any], kind: str, verdict: dict[str, Any]) -> dict[str, Any]:
+    """One finding's result: `fail` for a verified one, and `open` for one that needs review, a candidate the verifier could
+    not decide or a finding a retest showed fixed and a later scan reported again."""
     if _named(sc, finding["target"]) is None:
         raise SarifError(f"finding {finding['id']} is on a target the scope does not name")
     plugin, cwe = finding["standards"]["zap_plugin_id"], _cwe(finding)
     std = f"ZAP baseline rule {plugin}" + (f" (CWE-{cwe})" if cwe is not None else "")
     text = (f"Knight verified {std} by replaying it with a second tool." if kind == "fail"
+            else f"A retest showed {std} fixed, and a later scan reported it again; it needs review." if finding["status"] == "fixed"
             else f"{std} is a candidate Knight's verifier could not decide; it needs review.")
     d = verdict.get("data") or {}
     sources = finding["sources"]
@@ -464,6 +471,15 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
             continue
         rules.setdefault(rule_id(f), _finding_rule(f))
         out.append(_finding_result(verified_scope, f, "open", verdicts[-1]))
+    for fid in _ids(_section(model, 6).lines, "fact", "Fixed:") if model.renderer not in report.NO_SEEN_AGAIN else []:
+        f = found.get(fid)
+        if f is None or f["lane"] != WEB_LANE or findings.seen_since_fixed(f, life.get(fid, [])) is None:
+            continue
+        if not exported(f):
+            left += 1
+            continue
+        rules.setdefault(rule_id(f), _finding_rule(f))
+        out.append(_finding_result(verified_scope, f, "open", [e for e in life[fid] if e.get("kind") == findings.RETEST_FIXED][-1]))
     design = report.by_design(model.renderer)
     for line in _section(model, 7).lines:
         result = _coverage(verified_scope, line, chain, design)
