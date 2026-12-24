@@ -16,6 +16,7 @@ from pathlib import Path
 
 import gitrepo
 import pytest
+import textstore
 import yaml
 
 REPO = Path(__file__).resolve().parents[1]
@@ -33,7 +34,7 @@ def _module(root):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     mod.ROOT = root
-    return mod
+    return textstore.keep(mod)
 
 
 def _copy(tmp_path, names):
@@ -108,19 +109,36 @@ def _add_lab_job(doc, name, modules, break_step=None):
     doc["jobs"][name] = job
 
 
+@pytest.fixture(scope="module")
+def tests_template(tmp_path_factory):
+    """The tree `lab_list` and `lab_minutes` copy, built once per worker: the real ci.yml and every test module, staged in
+    a git repository. Its one `git add` hashes every test module, so it runs here, under the 600 s a hang guard gives,
+    and not under each test, as tests/test_audit_workflows.py `root_template` does for the whole tree."""
+    root = tmp_path_factory.mktemp("tests-template") / "root"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(gitrepo, "GIT_SECONDS", 600)
+        _copy(gitrepo.init(root), [CI, *_tests()])
+        gitrepo.stage(root, ".")
+    return root
+
+
+@pytest.fixture(scope="module")
+def formed_ci():
+    """The text of the real ci.yml with its lab jobs put in the one form (`_put_form`), worked out once per worker."""
+    doc = yaml.safe_load((REPO / CI).read_text())
+    _put_form(doc)
+    return yaml.safe_dump(doc, sort_keys=False)
+
+
 @pytest.fixture
-def lab_list(tmp_path):
+def lab_list(tmp_path, tests_template, formed_ci):
     """A tree with the real ci.yml, its lab jobs put in the one form check_lab_list takes (whatever ci.yml holds), and
     the test modules. `edit(doc)` rewrites the loaded ci.yml before the check;
-    `run(line_edit)` is the shorthand that rewrites the single lab job's live step run line."""
+    `run(line_edit)` is the shorthand that rewrites the single lab job's live step run line. The tree is a copy of
+    `tests_template`, its git index with it, so a test that changes and stages its own files changes no other test's."""
     mod = _module(tmp_path)
-    _copy(tmp_path, [CI, *_tests()])
-    path = tmp_path / CI
-    doc = yaml.safe_load(path.read_text())
-    _put_form(doc)
-    path.write_text(yaml.safe_dump(doc, sort_keys=False))
-    gitrepo.init(tmp_path)
-    gitrepo.stage(tmp_path, ".")
+    shutil.copytree(tests_template, tmp_path, dirs_exist_ok=True)
+    (tmp_path / CI).write_text(formed_ci)
 
     def run(line_edit=None):
         if line_edit is not None:
@@ -145,6 +163,19 @@ def lab_list(tmp_path):
     run.root = tmp_path
     run.edit = edit
     return run
+
+
+def test_each_tree_is_a_whole_copy_that_changes_no_other(lab_list, tests_template):
+    # The two fixtures copy one tree, so what a test writes in its copy must never reach the next one's.
+    assert set(tracked.files(lab_list.root)) == {CI, *_tests()} == set(tracked.files(tests_template))
+    (lab_list.root / "tests/test_guard.py").write_text("")
+    (lab_list.root / "tests/test_new.py").write_text("")
+    gitrepo.stage(lab_list.root, "tests/test_guard.py", "tests/test_new.py")
+    assert (tests_template / "tests/test_guard.py").read_bytes() == (REPO / "tests/test_guard.py").read_bytes()
+    assert (tests_template / CI).read_bytes() == (REPO / CI).read_bytes()
+    assert "tests/test_new.py" not in tracked.files(tests_template)
+    # The change is seen in this tree: the emptied module holds no marker any more, and lab's list still names it.
+    assert [e for e in lab_list() if "tests/test_guard.py" in e and "not a tracked test module" in e]
 
 
 def test_the_real_lab_list_passes():
@@ -756,13 +787,13 @@ def test_lab_2_is_a_copy_of_lab_apart_from_its_live_step():
 
 
 @pytest.fixture
-def lab_minutes(tmp_path):
+def lab_minutes(tmp_path, tests_template):
     """A tree with the real ci.yml and lab-minutes.toml. A bare call returns (errors, warnings); `check.toml(fn)`
     rewrites the toml text before the check, and `check.ci(fn)` rewrites the loaded ci.yml."""
     mod = _module(tmp_path)
-    _copy(tmp_path, [CI, LAB_MINUTES, *_tests()])
-    gitrepo.init(tmp_path)
-    gitrepo.stage(tmp_path, ".")
+    shutil.copytree(tests_template, tmp_path, dirs_exist_ok=True)
+    _copy(tmp_path, [LAB_MINUTES])
+    gitrepo.stage(tmp_path, LAB_MINUTES)
 
     def check():
         errors: list[str] = []

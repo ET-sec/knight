@@ -40,7 +40,14 @@ jobs:
   # every shard's limit went to 60. The five lists were balanced largest first by each module's
   # slowest seconds in runs 46990731998, 47052376918 and 47052380391, unit-3's modules at the green run's seconds
   # times 1.15 since the other two runs cut it: about 4114 summed seconds each, about 37 minutes on those slow runners
-  # and 24 to 34 on the green run's. The shard count and limit are one of the shapes scripts/check_repo.py SHARD_SHAPES holds;
+  # and 24 to 34 on the green run's. On 2026-12-23 unit-5 ended its tests after 59 minutes 31 seconds, in run
+  # 51338097250, and was cut at its limit. In that run test_audit_workflows.py, test_workflow_guard.py and
+  # test_check_repo_lab_list.py took 8112 of the 27896 module seconds, since each case parsed the whole test tree again.
+  # tests/textstore.py now keeps what a text says from one case to the next, and seven modules moved: the lists are
+  # balanced by that run's seconds, with those three at the seconds they took with the store on another machine. With a
+  # guess for the tests added since, that puts each shard at 38 to 41 minutes on such a runner. A runner 1.5 times as slow
+  # goes over the 60 minute limit, and the first run's own seconds replace the guesses. The shard count and limit are one
+  # of the shapes scripts/check_repo.py SHARD_SHAPES holds;
   # check_shards took the new shape on main first, since the workflow guard judges each pull request with main's copy
   # of scripts/audit_workflows.py, which runs check_shards. Each shard
   # has the setup the tests need: the pinned OPA checked against its hash for the tests that run the gate, and Semgrep in an
@@ -111,6 +118,7 @@ jobs:
           tests/test_browser.py
           tests/test_campaign_goal.py
           tests/test_check_images_arch.py
+          tests/test_check_repo_authorization.py
           tests/test_check_repo_browser.py
           tests/test_check_repo_catalog.py
           tests/test_check_repo_go.py
@@ -133,7 +141,6 @@ jobs:
           tests/test_parse.py
           tests/test_parse_api_map.py
           tests/test_pins.py
-          tests/test_plan.py
           tests/test_plan_frozen.py
           tests/test_reader.py
           tests/test_report_isolation_basis.py
@@ -154,6 +161,7 @@ jobs:
           tests/test_verify_ai.py
           tests/test_verify_mcp.py
           tests/test_verify_scout.py
+          tests/test_workflow_guard.py
           tests/test_zap.py
 
   unit-2:
@@ -208,7 +216,6 @@ jobs:
           tests/test_campaign_turn.py
           tests/test_campaign_verify.py
           tests/test_canary_plant.py
-          tests/test_check_repo_authorization.py
           tests/test_check_repo_docker.py
           tests/test_confirm.py
           tests/test_container_egress.py
@@ -223,7 +230,6 @@ jobs:
           tests/test_guard.py
           tests/test_home.py
           tests/test_images.py
-          tests/test_joust_match.py
           tests/test_kb.py
           tests/test_knightd.py
           tests/test_loot.py
@@ -254,8 +260,8 @@ jobs:
           tests/test_signer.py
           tests/test_tlsfacts.py
           tests/test_tool_attach_edges.py
+          tests/test_verifier.py
           tests/test_vm_wrappers.py
-          tests/test_workflow_guard.py
 
   unit-3:
     if: github.event_name != 'pull_request'
@@ -318,7 +324,6 @@ jobs:
           tests/test_close.py
           tests/test_confine.py
           tests/test_datastatus.py
-          tests/test_decision.py
           tests/test_doh_live.py
           tests/test_egress_authority.py
           tests/test_estimate.py
@@ -339,6 +344,7 @@ jobs:
           tests/test_parser_registry.py
           tests/test_plan_inputs_inclusion.py
           tests/test_preflight.py
+          tests/test_report.py
           tests/test_report_lint.py
           tests/test_rules_registry.py
           tests/test_runsc.py
@@ -427,6 +433,7 @@ jobs:
           tests/test_mutation_edges.py
           tests/test_observe.py
           tests/test_osint_keys.py
+          tests/test_plan.py
           tests/test_plan_web.py
           tests/test_plan_weights.py
           tests/test_pyrit_image.py
@@ -444,7 +451,6 @@ jobs:
           tests/test_supply_consent.py
           tests/test_tool_freshness.py
           tests/test_trust.py
-          tests/test_verifier.py
 
   unit-5:
     if: github.event_name != 'pull_request'
@@ -501,6 +507,7 @@ jobs:
           tests/test_cli_datastatus.py
           tests/test_crawler.py
           tests/test_daemons.py
+          tests/test_decision.py
           tests/test_defender_log.py
           tests/test_doh.py
           tests/test_facts.py
@@ -510,6 +517,7 @@ jobs:
           tests/test_graph.py
           tests/test_intake.py
           tests/test_joust_blind.py
+          tests/test_joust_match.py
           tests/test_joust_parse.py
           tests/test_knightd_approval.py
           tests/test_lab.py
@@ -522,7 +530,6 @@ jobs:
           tests/test_packaging.py
           tests/test_profile.py
           tests/test_records.py
-          tests/test_report.py
           tests/test_report_joust.py
           tests/test_run.py
           tests/test_run_api_map.py

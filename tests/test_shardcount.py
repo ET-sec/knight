@@ -13,6 +13,8 @@ tests/conftest.py, so the wiring is the one CI runs.
 """
 
 import argparse
+import ast
+import builtins
 import importlib.util
 import os
 import re
@@ -25,6 +27,7 @@ import pytest
 
 import gitrepo
 import shardcount
+import textstore
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -421,6 +424,92 @@ def _hook_tree(root: Path, files: dict[str, str]) -> list[str]:
     errors: list[str] = []
     check_repo.check_test_hooks(errors)
     return sorted(error.split(": ", 1)[0] for error in errors)
+
+
+def _parses(check_repo, monkeypatch):
+    parsed, real = [], check_repo.ast.parse
+    monkeypatch.setattr(check_repo.ast, "parse", lambda text, *a, **kw: (parsed.append(text), real(text, *a, **kw))[1])
+    return parsed
+
+
+def test_one_ask_of_the_hook_check_parses_a_file_once_and_keeps_nothing_for_the_next(tmp_path, monkeypatch):
+    # The guard asks once a run: one ask read every file twice, and nothing may be left over for another.
+    check_repo = _check_repo()
+    check_repo.ROOT = gitrepo.init(tmp_path)
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_r468.py").write_text("r468 = 1\n")
+    gitrepo.stage(tmp_path, "tests")
+    parsed = _parses(check_repo, monkeypatch)
+    for asked in (1, 2):
+        errors: list[str] = []
+        check_repo.check_test_hooks(errors)
+        assert errors == [] and parsed == ["r468 = 1\n"] * asked
+
+
+def test_the_tests_store_asks_again_for_a_changed_file_and_a_changed_rule_alone(tmp_path, monkeypatch):
+    # tests/textstore.py: a hook added to a file already read is reported, and gone again once it is taken out, and a
+    # rule a test swaps never gets the answer the old rule gave.
+    check_repo = textstore.keep(_check_repo())
+    check_repo.ROOT = gitrepo.init(tmp_path)
+    (tmp_path / "tests/sub").mkdir(parents=True)
+    plain, bare = "import helper  # r468\n", "def r468(): pass\n"
+    hook, helper = EXIT_ZERO["sessionfinish"] + "# r468\n", tmp_path / "tests/helper.py"
+    (tmp_path / "tests/sub/conftest.py").write_text(plain)
+    helper.write_text(bare)
+    gitrepo.stage(tmp_path, "tests")
+    parsed = _parses(check_repo, monkeypatch)
+
+    def found(mod=check_repo):
+        parsed.clear()
+        errors: list[str] = []
+        mod.check_test_hooks(errors)
+        return sorted(error.split(": ", 1)[0] for error in errors)
+
+    assert found() == [] and set(parsed) == {plain, bare}
+    assert found() == [] and parsed == []
+    helper.write_text(hook)  # the conftest imports it, so its reach is held too
+    assert found() == ["tests/helper.py:1", "tests/helper.py:2"] and set(parsed) == {hook}
+    helper.write_text(bare)
+    assert found() == [] and parsed == []
+    beside = textstore.keep(_check_repo())  # another copy of the same source shares the store
+    beside.ROOT = tmp_path
+    assert found(beside) == [] and parsed == []
+    monkeypatch.setattr(beside, "REPORT_HOOKS", (*beside.REPORT_HOOKS, "r468"))
+    assert found(beside) == ["tests/helper.py:1"] and found() == []
+
+
+def test_the_tests_store_keeps_no_error_and_names_every_rule_the_asks_read(tmp_path):
+    check_repo = textstore.keep(_check_repo())
+    for name in ("tests/test_one.py", "tests/test_two.py"):
+        with pytest.raises(SyntaxError) as refused:
+            check_repo._holds_lab_marker("def (:  # r468\n", name)
+        assert refused.value.filename == name
+    # Every outside name the asks read, through each function of check_repo.py they call, is a function or class of that file, a
+    # builtin, one of three modules' names, or a rule in the key. So a constant of any kind that is none of these is seen.
+    source = ast.parse((REPO / "scripts/check_repo.py").read_text(encoding="utf-8"))
+    functions = {n.name: n for n in source.body if isinstance(n, ast.FunctionDef)}
+    known = {*functions, *(n.name for n in source.body if isinstance(n, ast.ClassDef)), *dir(builtins), "ast", "livemods", "NamedTuple"}
+
+    def reads(function):  # less the names it binds itself: _reaches holds a local `docs`, and docs() is another function
+        names = [n for n in ast.walk(function) if isinstance(n, ast.Name)]
+        own = {n.id for n in names if isinstance(n.ctx, ast.Store)} | {a.arg for a in ast.walk(function) if isinstance(a, ast.arg)}
+        return {n.id for n in names} - own
+
+    reached, todo = set(), list(textstore.ASKS)
+    while todo:
+        name = todo.pop()
+        if name in functions and name not in reached:
+            reached.add(name)
+            todo += reads(functions[name])
+    read = set().union(*(reads(functions[name]) for name in reached)) - known
+    assert read == set(textstore.RULES), read ^ set(textstore.RULES)
+
+
+def test_a_file_the_hook_check_cannot_parse_is_an_error_that_names_it(tmp_path):
+    for _ in range(2):
+        with pytest.raises(SyntaxError) as refused:
+            _hook_tree(tmp_path, {"tests/test_bad.py": "def (:\n"})
+        assert refused.value.filename == str(tmp_path / "tests/test_bad.py")
 
 
 @pytest.mark.parametrize("hook", sorted(EXIT_ZERO))

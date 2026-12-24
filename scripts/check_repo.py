@@ -137,8 +137,9 @@ import subprocess  # noqa: E402
 import tempfile  # noqa: E402
 import tomllib  # noqa: E402
 import unicodedata  # noqa: E402
-from collections.abc import Iterator  # noqa: E402
+from collections.abc import Callable, Iterable, Iterator  # noqa: E402
 from pathlib import Path, PurePosixPath  # noqa: E402
+from typing import NamedTuple, TypeVar  # noqa: E402
 
 # Run as a program on a Python with no PyYAML, the checker says so in one line on standard output, which the commit
 # hook shows, and ends with exit 1. GuestList has looked for
@@ -3320,7 +3321,7 @@ def check_lab_list(errors: list[str], tree: facts.Tree | None = None) -> None:
         _check_lab_switch_text(errors, source, 0)
         return
     tracked = {n for n in names if n.startswith("tests/") and PurePosixPath(n).name.startswith("test_") and n.endswith(".py")}
-    live = {n for n in tracked if livemods.live_markers(ast.parse(source.read(n), filename=n))}
+    live = {n for n in tracked if _holds_lab_marker(source.read(n), n)}
     before = len(errors)
     listed_by_job: dict[str, set[str]] = {}
     held: dict[str, str] = {}
@@ -3972,10 +3973,73 @@ SETS_BY_NAME = frozenset({"setattr", "__setattr__"})
 MARKS = frozenset({"mark", "MARK_GEN"})
 
 
-def _parsed(source: facts.Tree, name: str, cache: dict[str, ast.Module]) -> ast.Module:
-    if name not in cache:
-        cache[name] = ast.parse(source.read(name), filename=str(source.path(name)))
-    return cache[name]
+T = TypeVar("T")
+
+
+class HookFacts(NamedTuple):
+    """What check_test_hooks reads in the text of every file it scans (`_hook_facts`)."""
+
+    plugins: tuple[str, ...]  # each string given to pytest_plugins
+    bound: tuple[tuple[int, str], ...]  # _bound_hooks
+    specnames: tuple[int, ...]  # the line of each SPECNAME keyword
+    ordered: bool  # whether the file names a HOOK_ORDER keyword, attribute or argument
+    defined: tuple[tuple[int, str, bool], ...]  # each def of a refused or report hook: its line, name and whether it is decorated
+
+
+class ReachFacts(NamedTuple):
+    """What check_test_hooks reads in the text of a file that runs in the counting process (`_reach_facts`)."""
+
+    imports: tuple[tuple[int | None, tuple[str, ...]], ...]  # _imports
+    reaches: tuple[tuple[int, str], ...]  # _reaches, with no line held
+
+
+# What a text says is worked out by the three functions below from the text alone, never from a name, a path or a time, and
+# is given back as tuples with no tree in them. Nothing is kept here from one ask to the next: the guard asks each check
+# once. The tests ask hundreds of times over the whole tree, and tests/textstore.py keeps the three answers for them.
+def _holds_lab_marker(text: str, name: str) -> bool:
+    """Whether the module whose whole source is `text` holds a lab marker (livemods.live_markers); `name` is for the
+    error a text Python cannot parse raises."""
+    return bool(livemods.live_markers(ast.parse(text, filename=name)))
+
+
+def _hook_facts(text: str) -> HookFacts:
+    module = ast.parse(text)
+    names = {*REPORT_HOOKS, LOGREPORT_HOOK}
+    plugins: list[str] = []
+    specnames: list[int] = []
+    defined: list[tuple[int, str, bool]] = []
+    ordered = False
+    for node in ast.walk(module):
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(
+            node, (ast.AnnAssign, ast.AugAssign)) else []
+        value = getattr(node, "value", None) if targets else None
+        if value is not None and any(isinstance(t, ast.Name) and t.id == "pytest_plugins" for t in targets):
+            plugins += [c.value for c in ast.walk(value) if isinstance(c, ast.Constant) and isinstance(c.value, str)]
+        if isinstance(node, ast.keyword) and node.arg == SPECNAME:
+            specnames.append(node.lineno)
+        if (isinstance(node, ast.keyword) and node.arg in HOOK_ORDER
+                or isinstance(node, ast.Attribute) and node.attr in HOOK_ORDER
+                or isinstance(node, ast.Call) and any(isinstance(arg, ast.Constant) and arg.value in HOOK_ORDER
+                                                      for arg in node.args)):
+            ordered = True
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
+            defined.append((node.lineno, node.name, bool(node.decorator_list)))
+    return HookFacts(tuple(plugins), tuple(_bound_hooks(module)), tuple(specnames), ordered, tuple(defined))
+
+
+def _reach_facts(text: str) -> ReachFacts:
+    module = ast.parse(text)
+    return ReachFacts(tuple(_imports(module)), tuple(_reaches(module, set())))
+
+
+def _read_as(source: facts.Tree, name: str, read: Callable[[str], T]) -> T:
+    """`read` of the text of the file `name`. A text Python cannot parse raises the error that names the file."""
+    text = source.read(name)
+    try:
+        return read(text)
+    except SyntaxError:
+        ast.parse(text, filename=str(source.path(name)))
+        raise
 
 
 def _import_roots(tracked: tuple[str, ...]) -> set[str]:
@@ -4003,27 +4067,32 @@ def _module_files(base: list[str], parts: list[str], known: set[str]) -> set[str
     return want & known
 
 
-def _imported_files(module: ast.Module, name: str, tracked: tuple[str, ...], roots: set[str]) -> set[str]:
-    """The tracked files the imports in `module`, the file `name`, may load. An absolute name is found from each of
-    `roots` (_import_roots), a relative one from the file's own package. `from x import y` may load the module x.y as
-    well as x."""
-    known = set(tracked)
-    found: set[str] = set()
+def _imports(module: ast.Module) -> list[tuple[int | None, tuple[str, ...]]]:
+    """Each import in `module`: its level, None for an `import x`, and the dotted names it may load. `from x import y`
+    may load the module x.y as well as x."""
+    found: list[tuple[int | None, tuple[str, ...]]] = []
     for node in ast.walk(module):
         if isinstance(node, ast.Import):
-            wanted = [alias.name for alias in node.names]
-            bases = [root.split("/") if root else [] for root in roots]
+            found.append((None, tuple(alias.name for alias in node.names)))
         elif isinstance(node, ast.ImportFrom):
             subs = [alias.name for alias in node.names if alias.name != "*"]
             head = node.module or ""
-            wanted = [head, *(f"{head}.{sub}".lstrip(".") for sub in subs)]
-            folder = name.split("/")[:-1]
-            if not node.level:
-                bases = [root.split("/") if root else [] for root in roots]
-            elif node.level - 1 <= len(folder):
-                bases = [folder[:len(folder) - node.level + 1]]
-            else:
-                continue
+            found.append((node.level, (head, *(f"{head}.{sub}".lstrip(".") for sub in subs))))
+    return found
+
+
+def _imported_files(imports: Iterable[tuple[int | None, tuple[str, ...]]], name: str, tracked: tuple[str, ...],
+                    roots: set[str]) -> set[str]:
+    """The tracked files the `imports` (_imports) of the file `name` may load. An absolute name is found from each of
+    `roots` (_import_roots), a relative one from the file's own package."""
+    known = set(tracked)
+    found: set[str] = set()
+    folder = name.split("/")[:-1]
+    for level, wanted in imports:
+        if not level:
+            bases = [root.split("/") if root else [] for root in roots]
+        elif level - 1 <= len(folder):
+            bases = [folder[:len(folder) - level + 1]]
         else:
             continue
         for base in bases:
@@ -4136,9 +4205,9 @@ def _bound_hooks(module: ast.Module) -> list[tuple[int, str]]:
     return bound
 
 
-def _plugin_names(source: facts.Tree, scanned: list[str]) -> list[str]:
+def _plugin_names(source: facts.Tree, scanned: list[str], read: dict[str, HookFacts]) -> list[str]:
     """The modules pytest is told to load as plugins: each `-p` in pyproject.toml's pytest options, in either table,
-    and each module a scanned file names in its pytest_plugins."""
+    and each module a scanned file names in its pytest_plugins. The facts of each file it can read go into `read`."""
     wanted: list[str] = []
     try:
         table = tomllib.loads(source.read("pyproject.toml")).get("tool", {}).get("pytest", {})
@@ -4157,16 +4226,10 @@ def _plugin_names(source: facts.Tree, scanned: list[str]) -> list[str]:
                 wanted.append(word[2:])
     for name in scanned:
         try:
-            module = ast.parse(source.read(name))
+            read[name] = _hook_facts(source.read(name))
         except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
             continue
-        for node in ast.walk(module):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(
-                node, (ast.AnnAssign, ast.AugAssign)) else []
-            value = getattr(node, "value", None) if targets else None
-            if value is not None and any(isinstance(t, ast.Name) and t.id == "pytest_plugins" for t in targets):
-                wanted += [c.value for c in ast.walk(value)
-                           if isinstance(c, ast.Constant) and isinstance(c.value, str)]
+        wanted += read[name].plugins
     return [plugin for plugin in wanted if not plugin.startswith("no:")]
 
 
@@ -4216,59 +4279,54 @@ def check_test_hooks(errors: list[str], tree: facts.Tree | None = None) -> None:
                       f" {WIRED_CONFTEST} wires in the shard's count (tests/shardcount.py), so it could reach the"
                       " count or the run's result first; put it in the folder of the tests it serves"
                       " (scripts/check_repo.py ROOT_CONFTEST)")
-    cache: dict[str, ast.Module] = {}
+    read: dict[str, HookFacts] = {}  # each file's facts for this one ask, as _plugin_names read them
+    reach: dict[str, ReachFacts] = {}
     conftests = {n for n in tracked if n.rsplit("/", 1)[-1] == "conftest.py"}
     scanned = {n for n in tracked if n.endswith(".py") and n.startswith(("tests/", "src/"))} | conftests
     reached, roots = set(conftests), _import_roots(tracked)
     plugins_unread, imports_unread = set(scanned), set(reached)
     while True:
-        found = {f for plugin in _plugin_names(source, sorted(plugins_unread)) for f in _plugin_files(tracked, plugin)}
+        found = {f for plugin in _plugin_names(source, sorted(plugins_unread), read) for f in _plugin_files(tracked, plugin)}
         for name in sorted(imports_unread):
-            found |= _imported_files(_parsed(source, name, cache), name, tracked, roots)
+            reach[name] = _read_as(source, name, _reach_facts)
+            found |= _imported_files(reach[name].imports, name, tracked, roots)
         plugins_unread, imports_unread = found - scanned, found - reached
         scanned |= found
         reached |= found
         if not (plugins_unread or imports_unread):
             break
-    held: set[int] = set()
+    wired: list[tuple[int, str]] = []
     if WIRED_CONFTEST in tracked:
-        held = {line for node in _wiring_nodes(_parsed(source, WIRED_CONFTEST, cache))
-                for line in range(node.lineno, (node.end_lineno or node.lineno) + 1)}
+        module = ast.parse(source.read(WIRED_CONFTEST), filename=str(source.path(WIRED_CONFTEST)))
+        wired = _reaches(module, {line for node in _wiring_nodes(module)
+                                  for line in range(node.lineno, (node.end_lineno or node.lineno) + 1)})
     for name in sorted(scanned):
-        module = _parsed(source, name, cache)
+        hooks = read[name] if name in read else _read_as(source, name, _hook_facts)
         if name in reached and name != SHARD_COUNTER:
-            for line, what in _reaches(module, held if name == WIRED_CONFTEST else set()):
+            for line, what in wired if name == WIRED_CONFTEST else reach[name].reaches:
                 errors.append(f"{name}:{line}: {what}. A conftest.py, a module one imports and a plugin run in the"
                               " process the shard's count (tests/shardcount.py) is made in, so only the wiring in"
                               f" {WIRED_CONFTEST} may reach the counter, and none may write the run's result"
                               " (scripts/check_repo.py check_test_hooks)")
-        for line, hook in _bound_hooks(module):
+        for line, hook in hooks.bound:
             if hook == LOGREPORT_HOOK or not (name == SHARD_COUNTER and hook in SHARD_COUNTER_HOOKS):
                 errors.append(f"{name}:{line}: binds {hook} by an assignment or an import, which pluggy registers as"
                               " the hook whatever it holds, so it could rewrite a test's result or the run's exit"
                               " status, or the shard's count (tests/shardcount.py) take a failing test as passed;"
                               " define a plain def, or none (scripts/check_repo.py REPORT_HOOKS)")
-        for node in ast.walk(module):
-            if isinstance(node, ast.keyword) and node.arg == SPECNAME:
-                errors.append(f"{name}:{node.lineno}: gives hookimpl a specname, which registers a function under a"
-                              " hook's name, so a hook the rule refuses could be bound by another and rewrite a"
-                              " test's result or what the shard's count (tests/shardcount.py) takes"
-                              " (scripts/check_repo.py SPECNAME)")
-        ordered = any(isinstance(node, ast.keyword) and node.arg in HOOK_ORDER
-                      or isinstance(node, ast.Attribute) and node.attr in HOOK_ORDER
-                      or isinstance(node, ast.Call) and any(isinstance(arg, ast.Constant) and arg.value in HOOK_ORDER
-                                                            for arg in node.args)
-                      for node in ast.walk(module))
-        for node in ast.walk(module):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            if node.name in names and not (name == SHARD_COUNTER and node.name in SHARD_COUNTER_HOOKS):
-                errors.append(f"{name}:{node.lineno}: defines {node.name}, a pytest hook that can rewrite a test's"
+        for line in hooks.specnames:
+            errors.append(f"{name}:{line}: gives hookimpl a specname, which registers a function under a"
+                          " hook's name, so a hook the rule refuses could be bound by another and rewrite a"
+                          " test's result or what the shard's count (tests/shardcount.py) takes"
+                          " (scripts/check_repo.py SPECNAME)")
+        for line, hook, decorated in hooks.defined:
+            if hook in names and not (name == SHARD_COUNTER and hook in SHARD_COUNTER_HOOKS):
+                errors.append(f"{name}:{line}: defines {hook}, a pytest hook that can rewrite a test's"
                               " result or the run's exit status, so a shard could pass, or its count"
                               " (tests/shardcount.py) take, a failing or skipped test as one that passed"
                               " (scripts/check_repo.py REPORT_HOOKS, GA-314)")
-            elif node.name == LOGREPORT_HOOK and (node.decorator_list or ordered):
-                errors.append(f"{name}:{node.lineno}: defines {node.name} decorated or beside tryfirst, hookwrapper or"
+            elif hook == LOGREPORT_HOOK and (decorated or hooks.ordered):
+                errors.append(f"{name}:{line}: defines {hook} decorated or beside tryfirst, hookwrapper or"
                               " wrapper, so it can run before pytest counts a failure or before the shard's count"
                               " (tests/shardcount.py) takes the report, and pass a failing test (scripts/check_repo.py"
                               " LOGREPORT_HOOK, GA-314); a plugin that only reads the reports defines it plain")

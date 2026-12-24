@@ -17,6 +17,7 @@ from pathlib import Path
 import childenv
 import gitrepo
 import pytest
+import textstore
 import yaml
 
 REPO = Path(__file__).resolve().parents[1]
@@ -32,6 +33,7 @@ def _module():
     spec = importlib.util.spec_from_file_location("audit_workflows_under_test", SCRIPT)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    textstore.keep(mod.check_repo)
     return mod
 
 
@@ -284,7 +286,7 @@ def test_check_repo_reports_the_same_findings_on_the_same_tree(tmp_path):
     finds on it."""
     spec = importlib.util.spec_from_file_location("check_repo_beside_audit", REPO / "scripts" / "check_repo.py")
     check_repo = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(check_repo)
+    spec.loader.exec_module(check_repo)  # with no store (tests/textstore.py), so its answers are its own
     at = _copy_tracked(gitrepo.init(tmp_path / "repo"))
     doc = yaml.safe_load((at / CI).read_text())
     # A lab-list finding (a live module on no lab job) and a shard finding (a deleted shard), both read by the audit
@@ -315,7 +317,7 @@ def _real(check_name):
     check_repo = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(check_repo)
     errors: list[str] = []
-    getattr(check_repo, check_name)(errors)
+    getattr(textstore.keep(check_repo), check_name)(errors)
     return errors
 
 

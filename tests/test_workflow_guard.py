@@ -21,6 +21,7 @@ from pathlib import Path
 import childenv
 import gitrepo
 import pytest
+import textstore
 import yaml
 
 REPO = Path(__file__).resolve().parents[1]
@@ -39,6 +40,7 @@ def _load(name):
     spec = importlib.util.spec_from_file_location(f"{name}_for_guard", REPO / "scripts" / f"{name}.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    textstore.keep(mod if name == "check_repo" else mod.check_repo)
     return mod
 
 
