@@ -5227,7 +5227,7 @@ def _execute(
                 # when the screen asks for them.
                 refused_answer, decoy = authorize.screen(found, verified_scope, lambda: authorize.own_networks(daemons.Daemon(ident["name"], ident["host"])))
             except Exception as exc:  # noqa: BLE001 - fail closed: the answers are the target's zone's, so anything they cause refuses
-                refused_answer, decoy = f"cannot screen the answers for {call['target']!r}: {type(exc).__name__}: {exc}", False
+                refused_answer, decoy = f"cannot screen the answers for {call['target']!r}: the screen raised {authorize.failed(exc)}", False
                 found.family_untested = False
             if found.record is not None:
                 # Every resolver's answers, both families as the screen marked them, and every query sent; the record's

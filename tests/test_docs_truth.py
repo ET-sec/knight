@@ -1252,8 +1252,8 @@ def test_report_md_describes_knight_report_4():
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
     # New reports moved to knight.report/6, and the started call line of section 7 to /7; the /5 sentences
     # below still hold for both, for knight.report/8, which writes the machine's places as fixed words, and for
-    # knight.report/9, which adds the Request line of an exploit class finding.
-    assert report.RENDERER == "knight.report/9"
+    # knight.report/9, which adds the Request line of an exploit class finding, and for knight.report/10 (row X14).
+    assert report.RENDERER == "knight.report/10"
     assert "`knight.report/3`, the renderer new reports take" not in flat
     sections = flat.split("## What each section holds", 1)[1].split("## The notes file", 1)[0]
     section4 = sections.split("**Section 4, findings.**", 1)[1].split("**Section 6,", 1)[0]
@@ -1320,7 +1320,7 @@ def test_report_md_describes_knight_report_7():
     from knight import audit, defender, report
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
-    assert report.RENDERER == "knight.report/9" and report.NO_PLACES[-1] == "knight.report/7" and report.NO_OPEN_STARTS[-1] == "knight.report/6"
+    assert report.RENDERER == "knight.report/10" and report.NO_PLACES[-1] == "knight.report/7" and report.NO_OPEN_STARTS[-1] == "knight.report/6"
     section7 = flat.split("**Section 7,", 1)[1].split("**Section 8,", 1)[0]
     assert "from `knight.report/7` on, a \"Started, no outcome recorded at this head\" line" in section7
     assert "may have reached the target" in audit.NO_OUTCOME_WORDS and "`audit.no_outcome_starts`" in section7
@@ -3073,8 +3073,22 @@ def test_report_md_describes_knight_report_8():
     assert "`knight.report/8` (2026-12-13) writes a place on the machine" in flat
     assert "a report `knight.report/1` to `knight.report/7` wrote renders and lints as before, with no rule 11" in flat
     assert "A new report renders at `knight.report/8`." not in flat
-    assert "A new report renders at `knight.report/9`." in flat and "`knight.report/9` prints, for a verified web finding" in flat
+    assert "A new report renders at `knight.report/9`." not in flat and "`knight.report/9` prints, for a verified web finding" in flat
     assert "11. From `knight.report/8` on, Knight's own words" in flat
+
+
+def test_report_md_describes_knight_report_10():
+    """The keyed handle for a SHA-256 in free text is knight.report/10's, never /9's, which reports are signed with already.
+    docs/report.md says so, where the rule looks, and that it hides Knight's own hash in a reason too. Failed
+    before: the rule stood under /9."""
+    from knight import report
+
+    flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
+    assert report.NO_KEYED_REASONS == (*report.NO_M3B_EVIDENCE, "knight.report/9") and report.RENDERER == "knight.report/10"
+    assert "`knight.report/10` (2026-12-22, row X14) prints a keyed `P-` handle" in flat and "A new report renders at `knight.report/10`." in flat
+    assert "a report `knight.report/1` to `knight.report/9` wrote renders and lints as before" in flat
+    assert "From `knight.report/10` on, no line of the sanitized tier's sections, a heading, a table and plain words included, holds a SHA-256" in flat
+    assert "from `knight.report/10` on, a SHA-256 that stands in free text" in flat and "That takes in a SHA-256 Knight made of a file of its own" in flat
 
 
 def _browser_isolation_adr() -> str:

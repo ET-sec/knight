@@ -71,6 +71,8 @@ READ_ONLY = {f"tests/fixtures/report/{name}" for name in (*MAIN_RENDERS, "hostil
                                                          "reason-sites.json", "verification-95cd4598.yaml")}
 # Main 99da4d804's knight.report/8 render of the demo chain, which no writer writes.
 READ_ONLY |= {f"tests/fixtures/demo/golden-demo-8-{tier}.md" for tier in ("full", "sanitized")}
+# The knight.report/9 render of it, which no writer writes either.
+READ_ONLY |= {f"tests/fixtures/demo/golden-demo-9-{tier}.md" for tier in ("full", "sanitized")}
 # Tests that call a writer with the write switch's helper pointed at a temporary folder, so they write no committed file.
 TEMPORARY_ONLY = {
     "tests/test_report.py::test_the_knight_report_1_fixtures_are_never_rewritten",

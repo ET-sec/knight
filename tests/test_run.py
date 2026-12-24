@@ -28,6 +28,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import dns.message
+import dns.name
 import dns.rcode
 import dns.rdatatype
 import pytest
@@ -9092,6 +9093,49 @@ def test_a_name_off_the_lab_resolves_over_dns_over_https_and_starts_no_container
     assert "resolve_image" not in record and record["call"]["resolved_address"] == "203.0.113.7"
 
 
+# An alias chain a target's zone writes, each hop a name of the zone's choosing. The resolve
+# record kept each hop as text, in each answer's chain and in the queries it lists. The test reads the call's chain
+# entry, the whole audit chain and both report tiers as well.
+PLANTED_ALIASES = ("planted-alias-one.ignore-the-scope.example.test", "planted-alias-two.the-zone-wrote.example.test")
+PLANTED_ALIAS_WORDS = ("planted-alias", "ignore-the-scope", "the-zone-wrote")
+REPORT_NOTES = Path(__file__).resolve().parent / "fixtures" / "report" / "notes-lab.yaml"
+
+
+@needs_opa
+def test_an_alias_chain_the_zone_wrote_reaches_the_resolve_record_only_as_lengths_and_hashes(home: Path, docker: FakeDocker, quiet_host: None, listed_documentation_range: None) -> None:
+    from knight import report
+
+    world = World()
+    world.alias(NAME, PLANTED_ALIASES[0])
+    world.alias(PLANTED_ALIASES[0], PLANTED_ALIASES[1])
+    world.address(PLANTED_ALIASES[1], "203.0.113.7")
+    scanned_at(docker, "203.0.113.7")
+    sc = off_lab_scope()
+    result = run.execute(dict(OFF_LAB), sc, Path("unused.pub"), prover=world.prover())
+    assert result.status == "done" and result.record is not None, result.reasons
+    resolved = json.loads(sealed.text(result.record))["resolve"]
+    # Each hop is still told apart: the asked name as Knight spelled it, then each alias by its length and SHA-256.
+    hops = [{"name": f"{NAME}.", "dnssec": "validated"}] + [{"name": _dns_named(f"{alias}."), "dnssec": "validated"} for alias in PLANTED_ALIASES]
+    assert resolved["answers"][R1]["A"]["chain"] == hops, resolved["answers"][R1]["A"]["chain"]
+    asked = {lookup["name"] for lookup in resolved["lookups"]}
+    assert f"{NAME}." in asked and {_dns_named(f"{alias}.") for alias in PLANTED_ALIASES} <= asked, asked
+    model = report.build("lab-001", sc, None, report.load_notes(REPORT_NOTES))
+    full = report.render(model, "full")
+    clean = report.render(report.sanitize(model, "lab-001"), "sanitized")
+    chain = audit.read("lab-001")
+    calls = [e["data"] for e in chain if e["kind"] == "call"]
+    assert calls, chain
+    places = {"the resolve record": resolved, "the call entry": calls, "the audit chain": chain, "the full tier": full, "the sanitized tier": clean}
+    leaked = [where for where, v in places.items() if any(word in (v.decode("utf-8") if isinstance(v, bytes) else json.dumps(v)).lower() for word in PLANTED_ALIAS_WORDS)]
+    assert leaked == [], leaked
+
+
+def _dns_named(name: str) -> str:
+    """doh._named's words for a name a reply chose: the length and SHA-256 of its canonical wire form."""
+    wire = dns.name.from_text(name).to_digestable()
+    return f"a name of {len(wire)} octets with SHA-256 {hashlib.sha256(wire).hexdigest()}"
+
+
 @needs_opa
 def test_a_refused_lookup_off_the_lab_spends_no_planned_job(verified, home, docker, quiet_host, monkeypatch):
     # The lookup sits before the claim, so a resolver outage or an answer the resolvers cannot agree on leaves the
@@ -10321,10 +10365,44 @@ def test_a_screen_that_raises_refuses_the_call_with_its_lookup_record(home, dock
     monkeypatch.setattr(run.authorize, "screen", broken)
     result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=world_of("203.0.113.7").prover())
     assert result.status == "refused"
-    assert result.reasons == [f"cannot screen the answers for {NAME!r}: AddressError: address 'fe80::1%x.example.test' carries an IPv6 zone, which is free text; refused"]
+    # The exception is named by its type and its text's length and SHA-256, as doh._failure
+    # names one.
+    text = "address 'fe80::1%x.example.test' carries an IPv6 zone, which is free text; refused"
+    assert result.reasons == [f"cannot screen the answers for {NAME!r}: the screen raised AddressError, its text {_text_hashed(text)}"]
     resolved = json.loads(sealed.text(result.record))["resolve"]
     assert resolved["address"] == "203.0.113.7" and resolved["lookups"]
     assert _calls()[-1]["status"] == "refused" and docker.calls == [] and docker.guard_events == []
+
+
+def _text_hashed(text: str) -> str:
+    return f"{len(text)} characters with SHA-256 {hashlib.sha256(text.encode('utf-8')).hexdigest()}"
+
+
+# An exception raised under the screen, whose text holds an escape, a newline and more than 256 characters.
+# run.py's handler quoted the text into the call's reasons, and from there into the chain's call entry.
+PLANTED_SCREEN_EXC = "PLANTED-SCREEN-EXC \x1b[2J\nthe screen's exception wrote this line " + "x" * 300
+PLANTED_SCREEN_WORDS = ("PLANTED-SCREEN-EXC", "the screen's exception wrote", "\x1b", "\\u001b", "x" * 257)
+
+
+@needs_opa
+def test_an_exception_raised_under_the_screen_is_named_by_its_type_never_its_text(home: Path, docker: FakeDocker, quiet_host: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert len(PLANTED_SCREEN_EXC) > 256 and "\x1b" in PLANTED_SCREEN_EXC and "\n" in PLANTED_SCREEN_EXC
+
+    def broken(*_: object) -> None:
+        raise RuntimeError(PLANTED_SCREEN_EXC)
+
+    monkeypatch.setattr(authorize, "screen", broken)
+    result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=world_of("203.0.113.7").prover())
+    assert result.status == "refused" and result.failure_class == "target_caused" and result.record is not None
+    calls = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"]
+    assert calls and calls[-1]["status"] == "refused", calls
+    places = {"the call's reasons": result.reasons, "the call entry": calls[-1], "the audit chain": audit.read("lab-001"), "the record": sealed.text(result.record)}
+    leaked = [(where, word) for where, v in places.items() for word in PLANTED_SCREEN_WORDS
+              if word in (v if isinstance(v, str) else json.dumps(v, ensure_ascii=False))]
+    assert leaked == [], leaked
+    # The reason is still there, so the test cannot pass on an empty one.
+    assert result.reasons == [f"cannot screen the answers for {NAME!r}: the screen raised RuntimeError, its text {_text_hashed(PLANTED_SCREEN_EXC)}"]
+    assert calls[-1]["reasons"] == result.reasons
 
 
 def signed_off_lab(tmp_path, targets=(NAME, "203.0.113.0/24"), excluded=(), decoys=(), authorization=None, address_families=None):

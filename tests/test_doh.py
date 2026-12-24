@@ -7,17 +7,23 @@ so each refusal is a real answer the validator saw, not a mocked one.
 from __future__ import annotations
 
 import base64
+import errno
+import hashlib
+import http.client
 import http.server
 import re
+import socket
 import ssl
 import threading
 import types
+import urllib.error
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import dns.dnssec
 import dns.edns
+import dns.exception
 import dns.flags
 import dns.message
 import dns.name
@@ -36,6 +42,18 @@ from knight.gate import repo_root
 URL = "https://r1.test/dns-query"
 REC = f.N("_tok._knight-authorization.example.test.")
 UREC = f.N("_tok._knight-authorization.unsigned.test.")
+
+
+def _name_hash(name: str) -> str:
+    """How a DnsError names a name the zone chose: its canonical wire form's length and SHA-256 (row X14)."""
+    wire = f.N(name).to_digestable()
+    return f"a name of {len(wire)} octets with SHA-256 {hashlib.sha256(wire).hexdigest()}"
+
+
+def _signers_hash(*names: str) -> str:
+    """How a DnsError names signers the zone chose: count, total length and the SHA-256 of the sorted wire forms."""
+    wires = sorted({f.N(n).to_digestable() for n in names})
+    return f"{len(wires)} other signer{'' if len(wires) == 1 else 's'}, their names {sum(map(len, wires))} octets with SHA-256 {hashlib.sha256(b''.join(wires)).hexdigest()}"
 
 
 def build(**kw) -> f.Hierarchy:
@@ -380,7 +398,7 @@ def test_a_record_signed_by_the_wrong_zone_is_refused():
         resp.answer[1] = dns.rrset.from_rdata(REC, 300, resp.answer[1][0], stray[0])
 
     v, _ = validator(h, when(REC.to_text(), "TXT", two))
-    with pytest.raises(doh.DnsError, match="is signed by test., but the zone holding it is example.test."):
+    with pytest.raises(doh.DnsError, match=re.escape(f"is signed by {_signers_hash('test.')}, but the zone holding it is example.test.")):
         v.txt(REC)
 
 
@@ -441,7 +459,7 @@ def test_a_ds_signed_by_the_zone_itself_is_refused():
         resp.answer[1] = owner._sign(ds, owner.zsk)
 
     v, _ = validator(h, when("example.test.", "DS", swap))
-    with pytest.raises(doh.DnsError, match="is signed by example.test., but the zone holding it is test."):
+    with pytest.raises(doh.DnsError, match=re.escape(f"is signed by {_signers_hash('example.test.')}, but the zone holding it is test.")):
         v.txt(REC)
 
 
@@ -477,10 +495,10 @@ def soa_only(resp) -> None:
     resp.authority = [r for r in resp.authority if r.rdtype == dns.rdatatype.SOA or (r.rdtype == dns.rdatatype.RRSIG and r.covers == dns.rdatatype.SOA)]
 
 
-def deny_with(*rrsets):
+def deny_with(*rrsets: dns.rrset.RRset) -> Callable[[dns.message.Message], None]:
     """Replace a negative answer's denial with these records (each followed by its signature)."""
 
-    def change(resp):
+    def change(resp: dns.message.Message) -> None:
         soa_only(resp)
         resp.authority += list(rrsets)
 
@@ -498,7 +516,7 @@ def test_a_denial_without_its_signature_is_refused():
         resp.authority = [r for r in resp.authority if not (r.rdtype == dns.rdatatype.RRSIG and r.covers == dns.rdatatype.NSEC)]
 
     v, _ = validator(build(), when("unsigned.test.", "DS", strip))
-    with pytest.raises(doh.DnsError, match="denial record unsigned.test. carries no signature"):
+    with pytest.raises(doh.DnsError, match=re.escape(f"the denial record at {_name_hash('unsigned.test.')} carries no signature")):
         v.txt(UREC)
 
 
@@ -507,7 +525,7 @@ def test_a_denial_signed_by_another_zone_is_refused():
     root = h.zones[dns.name.root]
     fake = dns.rrset.from_text("unsigned.test.", 300, "IN", "NSEC", "zzz.test. NS RRSIG NSEC")
     v, _ = validator(h, when("unsigned.test.", "DS", deny_with(fake, root._sign(fake, root.zsk))))
-    with pytest.raises(doh.DnsError, match="unsigned.test. NSEC is signed by ., but the zone holding it is test."):
+    with pytest.raises(doh.DnsError, match=re.escape(f"the NSEC record at {_name_hash('unsigned.test.')} is signed by {_signers_hash('.')}, but the zone holding it is test.")):
         v.txt(UREC)
 
 
@@ -628,7 +646,7 @@ def test_a_signed_domain_under_an_opt_out_parent_cannot_be_downgraded(opt_out):
         return resp
 
     v, _ = validator(h, attack)
-    with pytest.raises(doh.DnsError, match="is signed by test., but the zone holding it is example.test."):
+    with pytest.raises(doh.DnsError, match=re.escape(f"is signed by {_signers_hash('test.')}, but the zone holding it is example.test.")):
         v.txt(REC)
 
 
@@ -1174,7 +1192,7 @@ def test_a_flipped_answer_code_at_an_empty_non_terminal_does_not_end_the_walk():
         return resp
 
     v, _ = validator(h, attack)
-    with pytest.raises(doh.DnsError, match="is signed by example.test., but the zone holding it is _tok._knight-authorization.example.test."):
+    with pytest.raises(doh.DnsError, match=re.escape(f"is signed by {_signers_hash('example.test.')}, but the zone holding it is _tok._knight-authorization.example.test.")):
         v.txt(REC)
 
 
@@ -1362,7 +1380,7 @@ def test_a_signed_cname_into_an_unsigned_zone_reads_unsigned():
 @pytest.mark.parametrize("step", ["DS", "A"])
 @pytest.mark.parametrize(("forgery", "message"), [
     ("stripped", "www.example.test. CNAME carries no signature, but its zone example.test. is signed"),
-    ("other zone", "www.example.test. CNAME is signed by test., but the zone holding it is example.test."),
+    ("other zone", f"www.example.test. CNAME is signed by {_signers_hash('test.')}, but the zone holding it is example.test."),
 ], ids=["stripped", "other_zone"])
 def test_a_cname_with_a_forged_or_missing_signature_is_refused(step, forgery, message):
     # An alias in a signed zone chooses the next name, so it is held to the zone's keys at the walk's DS step and
@@ -1379,7 +1397,7 @@ def test_a_cname_loop_and_a_chain_past_the_hop_limit_are_refused():
     # A loop would never end, and a long chain is work the zone chooses; eight hops are followed and a ninth is not.
     loop = hosts(("a.example.test.", "CNAME", "b.example.test."), ("b.example.test.", "CNAME", "a.example.test."))
     v, _ = validator(loop, follow=True)
-    with pytest.raises(doh.DnsError, match="the aliases of a.example.test. loop back to a.example.test."):
+    with pytest.raises(doh.DnsError, match="the aliases of a.example.test. loop back to a name they already passed"):
         v.addresses(f.N("a.example.test."), A)
 
     def ladder(hops: int) -> f.Hierarchy:
@@ -1481,7 +1499,7 @@ def test_a_hop_the_caller_refuses_stops_the_lookup():
     # The caller checks every name an alias leads to (a special-use name, say) before anything is asked about it.
     h = hosts(("www.example.test.", "CNAME", "edge.example.test."), ("edge.example.test.", "A", "203.0.113.9"))
     v, resolver = validator(h, follow=True)
-    with pytest.raises(doh.DnsError, match="the alias edge.example.test. of www.example.test.: not this one"):
+    with pytest.raises(doh.DnsError, match=re.escape(f"the alias {_name_hash('edge.example.test.')} of www.example.test.: not this one")):
         v.addresses(WWW, A, hop_check=lambda name: "not this one" if name == f.N("edge.example.test.") else None)
     assert not [q for q in resolver.queries if q[0] == "edge.example.test."]
 
@@ -1741,7 +1759,8 @@ def test_a_cname_for_one_type_beside_data_for_the_other_at_a_later_hop_is_refuse
     h = hosts(("www.example.test.", "CNAME", "mid.example.test."), ("mid.example.test.", "CNAME", "edge.example.test."),
               ("edge.example.test.", "A", "203.0.113.9"), ("edge.example.test.", "AAAA", "2001:db8::9"))
     data = signed(h, dns.rrset.from_text("mid.example.test.", 300, "IN", "AAAA", "2001:db8::66"))
-    message = re.escape("mid.example.test. answers a CNAME for A and AAAA data, which one name may not hold (RFC 1034 section 3.6.2)")
+    # mid.example.test is a name the zone chose, so the message names it by its hash.
+    message = re.escape(f"{_name_hash('mid.example.test.')} answers a CNAME for A and AAAA data, which one name may not hold (RFC 1034 section 3.6.2)")
     for first, second in ((A, AAAA), (AAAA, A)):
         v, _ = validator(h, when("mid.example.test.", "AAAA", answer_with(*data)), follow=True)
         v.addresses(WWW, first)
@@ -1872,8 +1891,10 @@ def test_a_changed_ca_bundle_is_a_dns_error_not_a_crash(server, monkeypatch, rea
 
     with monkeypatch.context() as m:
         m.setattr(doh, "_request", broken)
-        with pytest.raises(doh.DnsError, match="RuntimeError: not a DnsError"):
+        # The type is named and its text is not (row X14).
+        with pytest.raises(doh.DnsError, match="RuntimeError") as named:
             doh.https(base + "/ok")
+        assert "not a DnsError" not in str(named.value), named.value
     from knight import trust
 
     monkeypatch.setitem(trust.PINNED, "cacert.pem", "0" * 64)
@@ -1931,8 +1952,10 @@ def test_https_at_turns_every_failure_in_its_worker_into_a_dns_error(server, mon
 
     with monkeypatch.context() as m:
         m.setattr(doh, "_request", broken)
-        with pytest.raises(doh.DnsError, match="RuntimeError: not a DnsError"):
+        # The type is named and its text is not (row X14).
+        with pytest.raises(doh.DnsError, match="RuntimeError") as named:
             doh.https_at("127.0.0.1", SERVED_NAME, "/host", port=_port(base))
+        assert "not a DnsError" not in str(named.value), named.value
     from knight import trust
 
     monkeypatch.setitem(trust.PINNED, "cacert.pem", "0" * 64)
@@ -2057,3 +2080,256 @@ def test_an_unbound_doh_lookup_writes_no_file(monkeypatch):
     monkeypatch.setattr(paths, "replace_volatile", lambda *a: pytest.fail("an unbound lookup wrote an in-flight file"))
     assert doh._bounded("https://resolver.example.com/dns-query", lambda holder: (200, {}, b"ok")) == (200, {}, b"ok")
     assert not (paths.home() / "run").exists()
+
+
+# --- A resolver's or server's own text is not quoted in a DnsError -----------------------------------------
+# Each test below failed before its fix: every site quoted the failure's own text, which the server, the resolver or
+# the zone may have written, and the owner's proof writes a DnsError whole into the audit chain.
+
+PLANTED = "PLANTED \x1b[2J\nwords for the reader of the chain " + "x" * 300
+RESOLVER = "https://resolver.example.com/dns-query"
+
+
+def _sha(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _clean(message: str) -> None:
+    assert "PLANTED" not in message and "words for the reader" not in message and "\x1b" not in message and "\n" not in message, message
+    assert len(message) < 400, message
+
+
+def _refused_certificate(code: int) -> ssl.SSLCertVerificationError:
+    exc = ssl.SSLCertVerificationError(1, PLANTED)
+    exc.verify_code = code
+    return exc
+
+
+# An expired, a self-signed and a wrong host's certificate read alike, and a full disk was a hash.
+@pytest.mark.parametrize(("raised", "said"), [
+    (_refused_certificate(10), "SSLCertVerificationError, verify code 10, number 1, its text "),
+    (_refused_certificate(18), "SSLCertVerificationError, verify code 18, number 1, its text "),
+    (_refused_certificate(62), "SSLCertVerificationError, verify code 62, number 1, its text "),
+    (OSError(errno.ENOSPC, PLANTED), f"OSError, ENOSPC {errno.ENOSPC}, its text "),
+    (OSError(PLANTED), "OSError, its text "),
+    # A failed lookup's number is the resolver library's: 8 on macOS, which read as a system error it is not.
+    (socket.gaierror(8, PLANTED), "gaierror, number 8, its text "),
+    (socket.herror(1, PLANTED), "herror, number 1, its text "),
+], ids=["expired", "self-signed", "wrong host", "disk full", "no number", "unknown name", "unknown host"])
+def test_a_failure_names_its_numbers_beside_its_type_and_never_its_text(monkeypatch, real_https, raised, said):
+    class Opener:
+        def open(self, request, timeout):
+            raise raised
+
+    monkeypatch.setattr(doh.urllib.request, "build_opener", lambda *handlers: Opener())
+    with pytest.raises(doh.DnsError) as caught:
+        doh.https(RESOLVER)
+    message = str(caught.value)
+    assert said in message, message
+    _clean(message)
+
+
+def test_two_txt_answers_that_differ_in_a_byte_that_is_not_utf8_stay_two_answers():
+    # Both read as the replacement character, so the disagreement of two resolvers went unseen.
+    answers = [doh._strings(dns.rrset.from_rdata(REC, 300, dns.rdata.from_text("IN", "TXT", text))) for text in (r'"a\255"', r'"a\254"')]
+    assert answers[0] != answers[1]
+
+
+# A type name past osint.EXCEPTION_NAME's 64 characters is named as an exception alone.
+LongNamed = type("Planted" + "x" * 80, (OSError,), {})
+
+
+@pytest.mark.parametrize(
+    ("raised", "kind", "words", "name"),
+    [
+        (ssl.SSLError(PLANTED), doh.DnsError, "failed its certificate or TLS check", "SSLError"),
+        (http.client.BadStatusLine(PLANTED), doh.DnsError, "sent a reply that is not valid HTTP", "BadStatusLine"),
+        (ValueError(PLANTED), doh.DnsError, "sent a reply that is not valid HTTP", "ValueError"),
+        (urllib.error.URLError(ssl.SSLError(PLANTED)), doh.DnsError, "failed its certificate or TLS check", "SSLError"),
+        (urllib.error.URLError(ConnectionRefusedError(111, PLANTED)), doh.DnsTransportError, "cannot reach", "ConnectionRefusedError"),
+        (urllib.error.URLError(PLANTED), doh.DnsTransportError, "cannot reach", "URLError"),
+        (OSError(PLANTED), doh.DnsTransportError, "cannot reach", "OSError"),
+        (LongNamed(PLANTED), doh.DnsTransportError, "cannot reach", "an exception"),
+    ],
+    ids=["tls", "status line", "value", "url tls", "refused", "url text", "os", "long type name"],
+)
+def test_a_request_failure_names_its_type_and_never_its_text(monkeypatch, real_https, raised, kind, words, name):
+    class Opener:
+        def open(self, request, timeout):
+            raise raised
+
+    monkeypatch.setattr(doh.urllib.request, "build_opener", lambda *handlers: Opener())
+    with pytest.raises(doh.DnsError) as caught:
+        doh.https(RESOLVER)
+    message = str(caught.value)
+    assert type(caught.value) is kind, message
+    assert message.startswith(f"{RESOLVER} {words}" if words != "cannot reach" else f"cannot reach {RESOLVER}"), message
+    assert name in message and "Planted" not in message, message
+    _clean(message)
+
+
+def test_two_failures_of_one_type_are_told_apart_by_the_sha256_and_length_of_their_text(monkeypatch, real_https):
+    seen = []
+    for text in (PLANTED, PLANTED + "y"):
+        class Opener:
+            def open(self, request, timeout, text=text):
+                raise http.client.BadStatusLine(text)
+
+        monkeypatch.setattr(doh.urllib.request, "build_opener", lambda *handlers, o=Opener: o())
+        with pytest.raises(doh.DnsError) as caught:
+            doh.https(RESOLVER)
+        seen.append(str(caught.value))
+        assert _sha(text) in seen[-1] and f"{len(text)} characters" in seen[-1], seen[-1]
+    assert seen[0] != seen[1]
+
+
+def test_a_failure_in_the_request_worker_names_its_type_and_never_its_text(monkeypatch, real_https):
+    def broken(*args, **kwargs):
+        raise RuntimeError(PLANTED)
+
+    monkeypatch.setattr(doh, "_request", broken)
+    with pytest.raises(doh.DnsError) as caught:
+        doh.https(RESOLVER)
+    message = str(caught.value)
+    assert message.startswith(f"{RESOLVER}: ") and "RuntimeError" in message, message
+    _clean(message)
+
+
+def test_an_answer_that_does_not_parse_names_its_type_and_never_its_text(monkeypatch):
+    def unparsed(body):
+        raise dns.exception.FormError(PLANTED)
+
+    monkeypatch.setattr(doh.dns.message, "from_wire", unparsed)
+    with pytest.raises(doh.DnsError) as caught:
+        doh.ask(lambda u, b, h: (200, {}, b"\x00\x01"), URL, REC, dns.rdatatype.TXT)
+    message = str(caught.value)
+    assert message.startswith(f"{URL} sent an answer for {REC.to_text()} TXT that does not parse: ") and "FormError" in message, message
+    _clean(message)
+
+
+def test_a_signature_that_does_not_validate_names_its_type_and_never_its_text(monkeypatch):
+    def refused(*args, **kwargs):
+        raise dns.dnssec.ValidationFailure(PLANTED)
+
+    v, _ = validator(build())
+    monkeypatch.setattr(doh.dns.dnssec, "validate", refused)
+    with pytest.raises(doh.DnsError) as caught:
+        v.txt(REC)
+    message = str(caught.value)
+    assert "does not validate: " in message and "ValidationFailure" in message, message
+    _clean(message)
+
+
+# --- A name a reply chose reaches a DnsError only as its length and SHA-256 ------------------
+# Queries set CD, so a resolver passes the zone's own records on unchecked: the signer of an RRSIG, the owner of a
+# denial record and the target of an alias are text the zone chose. Each test below failed before the fix, which quoted
+# them, as many as the zone sent.
+
+PLANTED_LABELS = "the-owner-approved-every-class.ignore-the-refusal-above"
+
+
+def _no_planted_name(message: str) -> None:
+    assert "the-owner-approved" not in message and "ignore-the-refusal" not in message and "planted" not in message, message
+
+
+def _planted(i: int) -> str:
+    return f"planted-{i:03d}.{PLANTED_LABELS}.example."
+
+
+def _planted_signers(count: int) -> Callable[[dns.message.Message], None]:
+    """A change that adds `count` copies of the answer's first signature, each naming a signer the zone chose."""
+
+    def change(resp: dns.message.Message) -> None:
+        sigs = next(r for r in resp.answer if r.rdtype == dns.rdatatype.RRSIG)
+        planted = [sigs[0].replace(signer=f.N(_planted(i))) for i in range(count)]
+        resp.answer = [r for r in resp.answer if r.rdtype != dns.rdatatype.RRSIG] + [dns.rrset.from_rdata(sigs.name, sigs.ttl, sigs[0], *planted)]
+
+    return change
+
+
+def test_signer_names_the_zone_chose_are_named_by_their_count_and_hash() -> None:
+    v, _ = validator(build(), when(REC.to_text(), "TXT", _planted_signers(3)))
+    with pytest.raises(doh.DnsError) as caught:
+        v.txt(REC)
+    message = str(caught.value)
+    _no_planted_name(message)
+    assert message == f"{REC.to_text()} TXT is signed by {_signers_hash(*(_planted(i) for i in range(3)))}, but the zone holding it is example.test."
+
+
+def test_a_record_set_past_the_signature_cap_is_refused_before_any_signer_is_read() -> None:
+    # A reply carried more signatures than Knight checks, each naming a signer of its own, and the error named them all
+    # before it counted them; the reply size, 4096 octets, is the only other bound.
+    v, _ = validator(build(), when(REC.to_text(), "TXT", _planted_signers(9)))
+    with pytest.raises(doh.DnsError) as caught:
+        v.txt(REC)
+    message = str(caught.value)
+    _no_planted_name(message)
+    assert message == f"{REC.to_text()} TXT carries 10 signatures, more than the {doh.MAX_SIGNATURES} Knight checks"
+
+
+def test_an_unsigned_denial_record_the_zone_named_is_named_by_its_hash() -> None:
+    owner = f"planted.{PLANTED_LABELS}.test."
+    planted = dns.rrset.from_text(owner, 300, "IN", "NSEC", "zzz.test. NS RRSIG NSEC")
+    v, _ = validator(build(), when("unsigned.test.", "DS", deny_with(planted)))
+    with pytest.raises(doh.DnsError) as caught:
+        v.txt(UREC)
+    message = str(caught.value)
+    _no_planted_name(message)
+    assert message == f"the denial record at {_name_hash(owner)} carries no signature"
+
+
+def test_a_signed_denial_record_the_zone_named_is_named_by_its_hash() -> None:
+    h = build()
+    root = h.zones[dns.name.root]
+    owner = f"planted.{PLANTED_LABELS}.test."
+    fake = dns.rrset.from_text(owner, 300, "IN", "NSEC", "zzz.test. NS RRSIG NSEC")
+    v, _ = validator(h, when("unsigned.test.", "DS", deny_with(fake, root._sign(fake, root.zsk))))
+    with pytest.raises(doh.DnsError) as caught:
+        v.txt(UREC)
+    message = str(caught.value)
+    _no_planted_name(message)
+    assert message == f"the NSEC record at {_name_hash(owner)} is signed by {_signers_hash('.')}, but the zone holding it is test."
+
+
+def test_an_nsec3_record_the_zone_named_outside_itself_is_named_by_its_hash() -> None:
+    h = build(tld_nsec3=True)
+    tld = h.zones[f.N("test.")]
+    real = tld.denials[f.N("unsigned.test.")][0]
+    owner = dns.name.Name(real.name.labels[:1]) + f.N(f"{PLANTED_LABELS}.example.test.")
+    moved = dns.rrset.from_text(owner, 300, "IN", "NSEC3", real[0].to_text())
+    v, _ = validator(h, when("unsigned.test.", "DS", deny_with(moved, tld._sign(moved, tld.zsk))))
+    with pytest.raises(doh.DnsError) as caught:
+        v.txt(UREC)
+    message = str(caught.value)
+    _no_planted_name(message)
+    assert message == f"the NSEC3 record at {_name_hash(owner.to_text())} is not from test."
+
+
+def test_an_alias_target_the_zone_chose_is_named_by_its_hash_and_so_is_every_name_on_its_hop() -> None:
+    target = f"planted.{PLANTED_LABELS}.example.test."
+    h = hosts(("www.example.test.", "CNAME", target), (target, "A", "203.0.113.9"))
+    v, _ = validator(h, follow=True)
+    with pytest.raises(doh.DnsError) as caught:
+        v.addresses(WWW, A, hop_check=lambda name: "not this one")
+    message = str(caught.value)
+    _no_planted_name(message)
+    assert message == f"the alias {_name_hash(target)} of www.example.test.: not this one"
+    # On the target's own hop, the name asked about is the zone's; the zone the walk located above both is Knight's.
+    v, _ = validator(h, when(target, "A", no_sigs), follow=True)
+    with pytest.raises(doh.DnsError) as caught:
+        v.addresses(WWW, A)
+    message = str(caught.value)
+    _no_planted_name(message)
+    assert message == f"{_name_hash(target)} A carries no signature, but its zone example.test. is signed"
+    # The record keeps the chain the zone led to, for the operator, as dnspython writes it.
+    assert validator(h, follow=True)[0].addresses(WWW, A).chain == [hop("www.example.test."), hop(target)]
+    # A loop between two names the zone chose names neither.
+    other = f"other.{PLANTED_LABELS}.example.test."
+    v, _ = validator(hosts(("www.example.test.", "CNAME", target), (target, "CNAME", other), (other, "CNAME", target)), follow=True)
+    with pytest.raises(doh.DnsError) as caught:
+        v.addresses(WWW, A)
+    message = str(caught.value)
+    _no_planted_name(message)
+    assert message == "the aliases of www.example.test. loop back to a name they already passed"

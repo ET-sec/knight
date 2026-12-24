@@ -633,7 +633,7 @@ def test_the_metrics_read_the_chain_only_up_to_the_head_they_are_given_for_verdi
 
 
 @pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6",
-                                      "knight.report/7", "knight.report/8", "knight.report/9"])
+                                      "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10"])
 def test_compute_reads_a_drop_a_later_scan_reported_again_as_the_renderer_it_is_given_does(home, renderer):  # noqa: F811 - a fixture
     from test_findings import ENGAGEMENT, csp_at_root, replay, scan, verdict
 

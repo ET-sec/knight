@@ -222,6 +222,17 @@ ATTEST_MIN_PREFIX_V4 = 16
 ATTEST_MIN_PREFIX_V6 = 48
 # The shortest owner name an attestation may give; it must match a whole name or whole words in the registry record.
 OWNER_MIN_LENGTH = 3
+# The registry blocks a reason and the supporting record list; past this many, a registry chose how much the chain
+# held, so the blocks are given by their count and the SHA-256 of their sorted list (_blocks_shown).
+REGISTRY_BLOCKS_SHOWN = 8
+# The security.txt contacts the contact check lists, each by its length and SHA-256; past this many, the host chose how
+# much the chain held, so they are given by their count, their length and one SHA-256 (_contacts_shown).
+CONTACTS_SHOWN = 8
+# The refused client keys and the registry's registrant names a reason and the record list, each by its length and
+# SHA-256. A hash is longer than a short text, so past this many a zone or a registry chose how much the chain held at
+# each check of the proof, and they are given by their count, their length and one SHA-256 (_counted).
+REFUSED_KEYS_SHOWN = 8
+REGISTRANTS_SHOWN = 8
 # Words that say nothing about who owns a range; an attested owner must name more than these.
 OWNER_STOPWORDS = frozenset(
     "inc llc ltd corp co company net network networks technologies services communications cloud hosting limited gmbh sa ag bv plc group holdings".split()
@@ -275,9 +286,11 @@ HOST_SECONDS = 10
 class AuthorizationError(Exception):
     """The owner's proof cannot be checked, or no longer holds.
 
-    `outside` names the values from outside Knight that the message quotes, such as the names and blocks a registry
-    answered, by kind ("names", "blocks"). Prover.check keeps them in the proof's `outside` field beside its reason,
-    and the report's sanitized tier learns them from there (report.OWNER_SIDE), since a reason is free text."""
+    `outside` holds the values from outside Knight that the message gives as they are, by kind: the address blocks a
+    registry answered ("blocks"), each in Knight's canonical form and at most REGISTRY_BLOCKS_SHOWN of them, and never
+    a text the registry, a zone or a host wrote, which a message names by its length and SHA-256 alone.
+    Prover.check keeps them in the proof's `outside` field beside its reason, and the report's sanitized tier learns
+    them from there (report.OWNER_SIDE), since a reason is free text."""
 
     def __init__(self, message: str = "", outside: dict[str, list[str]] | None = None) -> None:
         super().__init__(message)
@@ -552,6 +565,45 @@ def resolvers(path: Path | None = None) -> list[str]:
 
 def _parse_stamp(text: str) -> datetime:
     return datetime.strptime(text, STAMP).replace(tzinfo=UTC)
+
+
+def _as_sent(text: str) -> bytes:
+    """The bytes of a text a target, a zone or a registry wrote. A byte that is not UTF-8 was read as a surrogate escape
+    (doh._strings, security_txt) and comes back as it was sent, so two texts that differ in any byte hash apart; a lone
+    surrogate a registry's JSON spelled is no such byte, and is encoded as it stands."""
+    try:
+        return text.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "surrogatepass")
+
+
+def hashed(text: str) -> str:
+    """Text a target, its zone or a resolver wrote, as a reason may name it: its length and its SHA-256, never the text."""
+    return f"{len(text)} characters with SHA-256 {hashlib.sha256(_as_sent(text)).hexdigest()}"
+
+
+def failed(exc: BaseException) -> str:
+    """An exception a target's zone may have caused, as run.py's screen handler names it in the call's reason, which the
+    chain's call entry holds: its type and its text's length and SHA-256 (doh._failure), never the text."""
+    return doh._failure(exc)
+
+
+def _counted(texts: list[str], what: str) -> str:
+    """More texts than Knight lists: how many, their length and the SHA-256 of them all as a JSON list."""
+    whole = _as_sent(json.dumps(texts, ensure_ascii=False))
+    return f"{len(texts)} {what} of {sum(map(len, texts))} characters with SHA-256 {hashlib.sha256(whole).hexdigest()}"
+
+
+def txt_shown(strings: list[str]) -> str:
+    """One resolver's TXT strings as a reason may name them: how many, their length and the SHA-256 of them all.
+
+    The target's zone writes these strings, and a reason that names them reaches the authorization_check entry, the
+    call's refusal, the run credential's revocation and both report tiers. The hash covers the strings as a JSON list,
+    so two answers that differ in any string differ in it, and two that are the same give the same line.
+    """
+    whole = _as_sent(json.dumps(strings, ensure_ascii=False))
+    count = f"{len(strings)} TXT string{'' if len(strings) == 1 else 's'}"
+    return f"{count} of {sum(map(len, strings))} characters with SHA-256 {hashlib.sha256(whole).hexdigest()}"
 
 
 def match_record(strings: list[str], expect: str, now: datetime) -> tuple[str | None, str | None]:
@@ -1240,7 +1292,8 @@ class Prover:
             # The bundled suffix list cannot be read (suffixes), and no request has left, so there is no record.
             found.reason = f"cannot look up {target!r}: {exc}"
         except Exception as exc:  # noqa: BLE001 - fail closed, as the lookup below does
-            found.reason = f"cannot look up {target!r}: {type(exc).__name__}: {exc}"
+            # Named by its type and hash alone (doh._failure), since Knight did not write its text.
+            found.reason = f"cannot look up {target!r}: its name check raised {doh._failure(exc)}"
         if found.reason:
             return found
         lookups: list[dict[str, Any]] = []
@@ -1261,7 +1314,9 @@ class Prover:
             sent.append(True)
 
         def hop(alias: dns.name.Name) -> str | None:
-            return name_problem(alias.to_text(omit_final_dot=True))
+            # The alias is the zone's name, so the reason holds none of it; doh names it by its hash.
+            kind = _name_kind(alias.to_text(omit_final_dot=True))
+            return f"it {kind}" if kind else None
 
         reason = None
         # Whether the refusal can be Knight's own: the budget ran out, or resolvers failed (not a stop, not a raise).
@@ -1292,7 +1347,8 @@ class Prover:
         except (AuthorizationError, doh.DnsError) as exc:
             reason = f"cannot look up {target!r}: {exc}"
         except Exception as exc:  # noqa: BLE001 - fail closed: the zone belongs to the target, so anything it causes refuses
-            reason = f"cannot look up {target!r}: {type(exc).__name__}: {exc}"
+            # The zone may have chosen the text, so the refusal names the type and hash alone (doh._failure).
+            reason = f"cannot look up {target!r}: the lookup raised {doh._failure(exc)}"
         errors = {u: a for u, a in answers.items() if isinstance(a, str)}
         if reason is None and errors:
             reason = f"cannot look up {target!r}: " + "; ".join(f"{u} gave {a}" for u, a in errors.items())
@@ -1346,7 +1402,9 @@ class Prover:
             outside = getattr(exc, "outside", None)
             result = {"verified": False, "method": method, "reason": str(exc), **({"outside": outside} if outside else {})}
         except Exception as exc:  # noqa: BLE001 - fail closed: any other failure is a failed proof, with its reason
-            result = {"verified": False, "method": method, "reason": f"{type(exc).__name__}: {exc}"}
+            # A target, its zone or a registry may have written the text, and this entry outlives the evidence, so it
+            # names the type and hash alone (doh._failure). Knight's own errors above keep their words.
+            result = {"verified": False, "method": method, "reason": f"the proof check raised {doh._failure(exc)}"}
         result["checked_at"] = now.strftime(STAMP)
         audit.append(str(scope.get("engagement", "")), "authorization_check", {"entry": entry, **result, "lookups": lookups})
         return result
@@ -1404,7 +1462,8 @@ class Prover:
 
         def shown(a: doh.Answer) -> str:
             # A chain signed with SHA-1 is weaker, so resolvers that differ about it disagree as about the DNSSEC result.
-            return f"{a.dnssec}{' with SHA-1' if a.legacy else ''} {a.strings}" if a.found else "no record"
+            # The zone writes the strings, so an answer is named by their count, length and hash (txt_shown).
+            return f"{a.dnssec}{' with SHA-1' if a.legacy else ''}, {txt_shown(a.strings)}" if a.found else "no record"
 
         if len({shown(a) for a in given.values()}) > 1:
             raise AuthorizationError(f"resolvers disagree about {name}: " + "; ".join(f"{u} says {shown(a)}" for u, a in given.items()))
@@ -1439,7 +1498,9 @@ class Prover:
             if before is not None:
                 # A stop or the budget raises here, before the request leaves, so what was sent is all that is recorded.
                 before()
-            entry = {"via": url, "name": name.to_text(), "type": dns.rdatatype.to_text(rdtype)}
+            # In a lookup an alias hop and every name above it that the caller did not ask about is the zone's choice,
+            # so the record names it by its length and SHA-256 (doh._shown); a name Knight asked about stays as text.
+            entry = {"via": url, "name": doh._shown(name), "type": dns.rdatatype.to_text(rdtype)}
             try:
                 fetch = self._fetch if self._fetch is not None else doh.https_resolver if shipped else doh.https
                 msg = doh.ask(fetch, url, name, rdtype)
@@ -1625,22 +1686,31 @@ class Prover:
             # No registry holds private, loopback, link-local or carrier shared addresses, so the attestation is all there is.
             return {**base, "attested": True, "strength": "attested_private", "registry": "none: a private, loopback, link-local or carrier shared range"}
         owner = rdap_owner(self._fetcher(), str(net.network_address), lookups)
+        blocks = _blocks_shown(owner["blocks"])
         if not any(net.version == block.version and net.subnet_of(block) for block in owner["blocks"]):
-            shown = ", ".join(str(b) for b in owner["blocks"]) or "no address range"
-            raise AuthorizationError(f"{entry} reaches outside the registry block RDAP gives for it ({shown})",
-                                     outside={"blocks": [str(b) for b in owner["blocks"]]})
+            raise AuthorizationError(f"{entry} reaches outside the registry block RDAP gives for it ({', '.join(blocks) if isinstance(blocks, list) else blocks})",
+                                     outside={"blocks": blocks} if isinstance(blocks, list) else None)
         # The network's name and its registrant's, never handles or contacts, which are boilerplate or someone else.
         names = [n for n in (owner.get("name"), *owner.get("entities", [])) if n]
+        # The registry wrote these names, so they are compared here and named after this only by their length and
+        # SHA-256, which is enough to show a mismatch; a reason quoting them reached the chain and both report tiers.
+        # Past REGISTRANTS_SHOWN the registrant names are one line, here and in the supporting record.
+        people = [e for e in owner.get("entities", []) if e]
+        listed = _listed(([f"a network name of {_registry_text(owner['name'])}"] if owner.get("name") else [])
+                         + ([f"a registrant name of {_registry_text(e)}" for e in people] if len(people) <= REGISTRANTS_SHOWN
+                            else [_counted(people, "registrant names")]))
         if not owner_matches(str(att.get("owner", "")), names):
             # A site on a hosting platform shows here: the registry names the platform, never its customer.
             platform = "; if that is a platform the client's host runs on, testing it needs that platform's permission. Otherwise give" if names else "; give"
-            raise AuthorizationError(f"the attestation for {entry} names {att.get('owner')!r}, but RDAP lists {', '.join(names) or 'no owner'}{platform} the registered owner's whole name, or whole words of it beyond generic ones such as Inc or Net, at least {OWNER_MIN_LENGTH} characters",
-                                     outside={"names": [str(n) for n in names]})
+            raise AuthorizationError(f"the attestation for {entry} names {att.get('owner')!r}, but RDAP lists {listed or 'no owner'}{platform} the registered owner's whole name, or whole words of it beyond generic ones such as Inc or Net, at least {OWNER_MIN_LENGTH} characters")
         # The registry agrees with the operator, and that still proves nothing about a public range: anyone can name
-        # a provider's block and its owner. It is kept as supporting evidence; the address needs its own proof.
-        supporting = {"name": owner.get("url"), "rdap": {k: v for k, v in owner.items() if k != "blocks"}, "registry_blocks": [str(b) for b in owner["blocks"]]}
+        # a provider's block and its owner. It is kept as supporting evidence, each field the registry wrote as its hash;
+        # the address needs its own proof.
+        rdap = {"url": owner["url"], **{k: None if owner.get(k) is None else _registry_text(owner[k]) for k in ("handle", "name")},
+                "entities": [_registry_text(e) for e in people] if len(people) <= REGISTRANTS_SHOWN else [_counted(people, "registrant names")]}
+        supporting = {"name": owner["url"], "rdap": rdap, "registry_blocks": blocks}
         return {**base, "attested": False, "supporting": supporting,
-                "reason": f"{entry} is a public range: RDAP lists {', '.join(names)} as its owner, which supports the attestation and proves nothing alone; {PUBLIC_PROOF}, a record in its reverse DNS zone or the scope's record served from it"
+                "reason": f"{entry} is a public range: RDAP lists {listed} as its owner, which supports the attestation and proves nothing alone; {PUBLIC_PROOF}, a record in its reverse DNS zone or the scope's record served from it"
                           + (f". {REVERSE_CHECKED}{refused}" if refused else "")}
 
     def _cosignature(self, scope: dict[str, Any], token: str, domain: str, now: datetime, lookups: list[dict[str, Any]], validators: dict[str, doh.Validator]) -> dict[str, Any]:
@@ -1651,7 +1721,7 @@ class Prover:
         try:
             return self._cosign(scope, token, domain, validators)
         except Exception as exc:  # noqa: BLE001 - optional evidence must never turn a verified proof into a failure
-            return {"status": "failed", "reason": f"{type(exc).__name__}: {exc}"}
+            return {"status": "failed", "reason": f"the co-signature check raised {doh._failure(exc)}"}
 
     def _cosign(self, scope: dict[str, Any], token: str, domain: str, validators: dict[str, doh.Validator]) -> dict[str, Any]:
         if self.scope_path is None:
@@ -1680,31 +1750,52 @@ def cosign_keys(keys: list[str]) -> tuple[list[str], list[str]]:
     Each key is parsed first. Ed25519 (plain or security key) and ECDSA P-256 are accepted; RSA only with
     at least 2048 bits and the exponent 65537, the passkey verifier's floor, because OpenSSH itself accepts
     RSA down to 1024 bits. Only the key type and its base64 body go on; a comment after them is dropped.
+    Past REFUSED_KEYS_SHOWN refused keys, one line gives their count, their length and one SHA-256.
     """
     usable, refused = [], []
+    # The strings refused so far: each goes on as it is read and comes off once its key is taken.
+    dropped: list[str] = []
     for text in keys:
+        dropped.append(text.strip())
         m = re.match(r"(\S+) ([A-Za-z0-9+/=]+)(?=\s|$)", text.strip())
         if m is None:
-            refused.append(f"{text.strip()[:40]!r} is not an OpenSSH public key")
+            # The zone writes the record, so what does not parse is named by its hash, never quoted.
+            refused.append(f"a string of {hashed(text.strip())} is not an OpenSSH public key")
             continue
         kind, line = m.group(1), m.group(0)
         if kind not in COSIGN_KEY_TYPES:
-            refused.append(f"key type {kind[:40]} is not accepted; use {', '.join(COSIGN_KEY_TYPES)}")
+            refused.append(f"a key type of {hashed(kind)} is not accepted; use {', '.join(COSIGN_KEY_TYPES)}")
             continue
         try:
             key = serialization.load_ssh_public_key(line.encode("ascii"))
         except (ValueError, UnsupportedAlgorithm) as exc:
-            refused.append(f"the {kind} key does not parse: {exc}")
+            # The parser's error is about the zone's bytes, so it is named by its type and hash (doh._failure).
+            refused.append(f"the {kind} key does not parse: {doh._failure(exc)}")
             continue
         if isinstance(key, rsa.RSAPublicKey):
             if key.key_size < COSIGN_RSA_MIN_BITS:
                 refused.append(f"the ssh-rsa key has {key.key_size} bits; at least {COSIGN_RSA_MIN_BITS} are required")
                 continue
-            if key.public_numbers().e != 65537:
-                refused.append(f"the ssh-rsa key's exponent is {key.public_numbers().e}; only 65537 is accepted")
+            e = key.public_numbers().e
+            if e != 65537:
+                # The zone picks the exponent, and digits can spell a text, so it is named by its length and hash too.
+                digest = hashlib.sha256(e.to_bytes((e.bit_length() + 7) // 8, "big")).hexdigest()
+                refused.append(f"the ssh-rsa key's exponent is {e.bit_length()} bits with SHA-256 {digest}; only 65537 is accepted")
                 continue
         usable.append(line)
-    return usable, refused
+        dropped.pop()
+    return usable, refused if len(refused) <= REFUSED_KEYS_SHOWN else [_counted(dropped, "refused keys")]
+
+
+# What ssh-keygen says of a signature it refuses, in the words of its own source (OpenSSH sshsig.c and ssherr.c). The
+# client wrote the signature file, and ssh-keygen quotes a part of it, line breaks and all, so only its first line is read,
+# which always starts in its own words. A reason gives one of these when that line starts with it, and never the line.
+COSIGN_SAID = (
+    ("Signature verification failed: ", ("incorrect signature", "invalid format", "key type does not match")),
+    ("Couldn't verify signature: ", ("namespace does not match", "hash algorithm mismatch", "invalid format", "unsupported RSA signature algorithm")),
+    ("Couldn't parse signature: ", ("missing header", "missing footer")),
+    ("sshsig_check_hashalg: ", ("unsupported hash algorithm",)),
+)
 
 
 def ssh_verify(keys: list[str], sig: Path, message: bytes) -> str | None:
@@ -1722,7 +1813,12 @@ def ssh_verify(keys: list[str], sig: Path, message: bytes) -> str | None:
             [ssh_keygen, "-Y", "verify", "-f", str(allowed), "-I", "client", "-n", COSIGN_NAMESPACE, "-s", str(sig)],
             input=message, capture_output=True, timeout=30, check=False,
         )
-    return None if proc.returncode == 0 else f"ssh-keygen refused the signature: {proc.stderr.decode('utf-8', 'replace').strip() or proc.returncode}"
+    if proc.returncode == 0:
+        return None
+    first = proc.stderr.split(b"\n", 1)[0]
+    said = next((words for start, known in COSIGN_SAID for words in known if first.startswith((start + words).encode("ascii"))),
+                f"its exit status is {proc.returncode}, and Knight does not know its words")
+    return f"ssh-keygen refused the signature: {said}"
 
 
 # --- target names off the lab (decision 0023) ------------------------------------
@@ -1813,28 +1909,43 @@ class OwnNetwork:
     name: str = ""  # the Docker network's name
 
 
+# What _name_kind says of a name whose top-level domain the bundled list leaves out; name_problem names the domain.
+_UNLISTED_TLD = "ends in a top-level domain the bundled Public Suffix List does not list; update config/authorization/public_suffix_list.dat or test it by its address"
+
+
 def name_problem(name: str) -> str | None:
     """Why `name` is never sent to a resolver, or None: names only this machine, the lab or no public zone answers, and
     text that is no host name. Raises AuthorizationError when the bundled suffix list cannot be read (suffixes)."""
+    kind = _name_kind(name)
+    if kind is None:
+        return None
+    if kind == _UNLISTED_TLD:
+        tld = name.lower().rstrip(".").rsplit(".", 1)[1]
+        return f"{name!r} ends in {tld!r}, a top-level domain the bundled Public Suffix List does not list; update config/authorization/public_suffix_list.dat or test it by its address"
+    return f"{name!r} {kind}"
+
+
+def _name_kind(name: str) -> str | None:
+    """name_problem's reason with no word of `name` in it, for an alias a zone chose: the alias hop check."""
     low = name.lower().rstrip(".")
     if ":" in low or "%" in low:
         # Python reads any text after '%' as an IPv6 zone, so a CNAME target such as fe80::1%x.example.test would be an
         # address to every check that parses one and a name in a listed domain to the rest.
-        return f"{name!r} is not a host name: it holds ':' or '%', which only an IPv6 address or its zone holds"
+        return "is not a host name: it holds ':' or '%', which only an IPv6 address or its zone holds"
     if low == "localhost" or low.endswith(".localhost"):
-        return f"{name!r} names this machine; off the lab the tool's loopback is the guard's own empty namespace, so there is nothing to test"
+        return "names this machine; off the lab the tool's loopback is the guard's own empty namespace, so there is nothing to test"
     for suffix in SPECIAL_USE:
         if low == suffix or low.endswith("." + suffix):
             if suffix == "lab.test":
-                return f"{name!r} is a lab name; lab names resolve only on the lab network"
-            return f"{name!r} is a special-use name ({suffix}) that public DNS does not answer"
+                return "is a lab name; lab names resolve only on the lab network"
+            return f"is a special-use name ({suffix}) that public DNS does not answer"
     if "." not in low:
-        return f"{name!r} is a single-label name, which public DNS does not answer; test it by its address"
+        return "is a single-label name, which public DNS does not answer; test it by its address"
     tld = low.rsplit(".", 1)[1]
     psl = suffixes()
     # The bundled list carries onion and arpa, so SPECIAL_USE comes first and this rule adds only what the list leaves out.
     if tld not in OPEN_TLDS and tld not in psl.rules and tld not in psl.wildcards:
-        return f"{name!r} ends in {tld!r}, a top-level domain the bundled Public Suffix List does not list; update config/authorization/public_suffix_list.dat or test it by its address"
+        return _UNLISTED_TLD
     return None
 
 
@@ -1898,7 +2009,13 @@ def _aliases(answers: dict[str, dict[str, doh.Addresses] | str]) -> list[str]:
 def _answer_shown(answer: dict[str, doh.Addresses] | str) -> dict[str, Any]:
     if isinstance(answer, str):
         return {"error": answer.removeprefix("error: ")}
-    return {kind: {"found": a.found, "addresses": a.addresses, "dnssec": a.dnssec, "chain": a.chain} for kind, a in answer.items()}
+    return {kind: {"found": a.found, "addresses": a.addresses, "dnssec": a.dnssec, "chain": _chain_shown(a.chain)} for kind, a in answer.items()}
+
+
+def _chain_shown(chain: list[dict[str, str]]) -> list[dict[str, str]]:
+    """A lookup's chain as the record keeps it: the asked name as Knight spelled it, then each alias the zone chose by
+    the length and SHA-256 of its canonical wire form (doh._named), never its text. The screen reads the chain itself."""
+    return [hop if i == 0 else {**hop, "name": doh._named(dns.name.from_text(hop["name"]))} for i, hop in enumerate(chain)]
 
 
 def _pick(target: str, found: TargetAddress) -> str | None:
@@ -1996,8 +2113,16 @@ def screen(found: TargetAddress, scope: dict[str, Any], own: Callable[[], list[O
     scoped = _scope_networks(scope)
     try:
         nets = own()
+    except (AuthorizationError, daemons.DaemonError) as exc:
+        # Knight's own errors name what this machine or Docker said.
+        own_error: str | None = str(exc)
     except Exception as exc:  # noqa: BLE001 - fail closed: without them an answer inside the operator's network reads as public
-        why, _ = refused(f"cannot check {name!r} against Knight's own networks: {exc}")
+        # Any other is named by its type and hash.
+        own_error = f"reading them raised {doh._failure(exc)}"
+    else:
+        own_error = None
+    if own_error is not None:
+        why, _ = refused(f"cannot check {name!r} against Knight's own networks: {own_error}")
         # Docker and this machine failed to answer, which no target steers, so the run credential never counts it.
         found.failure_class = failure.INFRA_TRANSIENT
         return why, False
@@ -2082,8 +2207,10 @@ def _tripwire(seen: list[str], sixes: list[str], aliases: list[str], entries: li
     for alias in aliases:
         # An alias is a name, so it matches an entry by spelling alone, as the gate matches a name. Read as an address,
         # one spelled like a zoned IPv6 address raised out of the screen, and against a range only an address can match.
-        if alias.lower().rstrip(".") in spelled:
-            return alias
+        # It is named in the gate's spelling of the entry it equals, so the zone chooses none of its letters' case.
+        spelling = alias.lower().rstrip(".")
+        if spelling in spelled:
+            return spelling
     for aaaa in sixes:
         carried = addresses.embedded_ipv4(aaaa)
         for v4 in carried.exact:
@@ -2354,10 +2481,25 @@ def _blocks(doc: dict[str, Any]) -> list[ipaddress.IPv4Network | ipaddress.IPv6N
     for cidr in doc.get("cidr0_cidrs") or []:
         try:
             prefix = cidr.get("v4prefix") or cidr.get("v6prefix")
-            blocks.append(ipaddress.ip_network(f"{prefix}/{int(cidr['length'])}"))
+            net = ipaddress.ip_network(f"{prefix}/{int(cidr['length'])}")
         except (AttributeError, KeyError, TypeError, ValueError):
             continue
+        # ipaddress keeps an IPv6 zone id, any text after a %, and prints it back as it was written. No registry block
+        # has one, so an entry that holds one is dropped, as one that does not parse is.
+        if getattr(net.network_address, "scope_id", None) is None:
+            blocks.append(net)
     return blocks
+
+
+def _blocks_shown(blocks: list[ipaddress.IPv4Network | ipaddress.IPv6Network]) -> list[str] | str:
+    """The registry's blocks in canonical form, sorted, each once; past REGISTRY_BLOCKS_SHOWN, their count and the
+    SHA-256 of that list joined by ", ", which still tells one registry answer from another."""
+    canonical = [str(b) for b in sorted(set(blocks), key=lambda b: (b.version, b))]
+    if not canonical:
+        return "no address range"
+    if len(canonical) <= REGISTRY_BLOCKS_SHOWN:
+        return canonical
+    return f"{len(canonical)} address blocks with SHA-256 {hashlib.sha256(', '.join(canonical).encode('utf-8')).hexdigest()}"
 
 
 def _rdap_base(address: str) -> str:
@@ -2383,30 +2525,58 @@ def _registries() -> set[str]:
     return bases
 
 
+def _registry_text(value: Any) -> str:
+    """A field a registry wrote, of any JSON shape, as the chain may name it: its length and SHA-256 (hashed), never the
+    value. One that is not text says so, so the number 123 and the text "123" never read alike."""
+    if isinstance(value, str):
+        return hashed(value)
+    return f"JSON that is not text, {hashed(json.dumps(value, ensure_ascii=False, sort_keys=True))}"
+
+
+def _redirect_shown(location: str) -> str:
+    """A registry's redirect as the chain may name it: the bundled registry base it starts with, and the hash of the rest.
+
+    The base is Knight's own, from the pinned bootstrap; the registry wrote the rest, so it is never quoted.
+    """
+    base = max((b for b in _registries() if location.startswith(b)), key=len)
+    return f"{base} with a path of {hashed(location[len(base):])}"
+
+
+def _listed(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}" if items else ""
+
+
 def rdap_owner(fetch: doh.Fetch, address: str, lookups: list[dict[str, Any]]) -> dict[str, Any]:
-    """The registered owner of an address from its regional registry, following one redirect to another registry."""
+    """The registered owner of an address from its regional registry, following one redirect to another registry.
+
+    The `url` it gives, and every lookup and refusal it writes, names a redirect only as `_redirect_shown` does. The
+    handle and names are the registry's own text: the caller compares them and records them only as `_registry_text`.
+    """
     url = f"{_rdap_base(address)}ip/{address}"
+    shown = url
     for _ in range(2):
         try:
             status, headers, body = fetch(url, None, {"accept": "application/rdap+json"})
         except doh.DnsError as exc:
-            lookups.append({"via": "https", "name": url, "result": f"error: {exc}"})
+            # A fetch error names the address it asked, which after a redirect is the registry's.
+            why = str(exc) if shown == url else f"the RDAP lookup at {shown} failed: {doh._failure(exc)}"
+            lookups.append({"via": "https", "name": shown, "result": f"error: {why}"})
             if isinstance(exc, doh.DnsTransportError):
                 # The registry could not be reached; an HTTP answer from it, an error status included, still refuses.
-                raise ProofUnknown(str(exc)) from exc
-            raise AuthorizationError(str(exc)) from exc
-        lookups.append({"via": "https", "name": url, "result": f"HTTP {status}"})
+                raise ProofUnknown(why) from exc
+            raise AuthorizationError(why) from exc
+        lookups.append({"via": "https", "name": shown, "result": f"HTTP {status}"})
         location = headers.get("location", "")
         if status in (301, 302, 303, 307, 308) and any(location.startswith(b) for b in _registries()):
-            url = location
+            url, shown = location, _redirect_shown(location)
             continue
         break
     if status != 200:
-        raise AuthorizationError(f"RDAP lookup {url} answered HTTP {status}")
+        raise AuthorizationError(f"RDAP lookup {shown} answered HTTP {status}")
     try:
         doc = json.loads(body)
     except ValueError as exc:
-        raise AuthorizationError(f"RDAP lookup {url} did not return JSON") from exc
+        raise AuthorizationError(f"RDAP lookup {shown} did not return JSON") from exc
     entities = []
     for ent in doc.get("entities") or []:
         if not isinstance(ent, dict) or "registrant" not in (ent.get("roles") or []):
@@ -2414,11 +2584,24 @@ def rdap_owner(fetch: doh.Fetch, address: str, lookups: list[dict[str, Any]]) ->
         for item in (ent.get("vcardArray") or [None, []])[1]:
             if isinstance(item, list) and len(item) >= 4 and item[0] == "fn" and isinstance(item[3], str):
                 entities.append(item[3])
-    return {"url": url, "handle": doc.get("handle"), "name": doc.get("name"), "entities": entities, "blocks": _blocks(doc)}
+    return {"url": shown, "handle": doc.get("handle"), "name": doc.get("name"), "entities": entities, "blocks": _blocks(doc)}
+
+
+def _contacts_shown(contacts: list[str]) -> list[str]:
+    """The host's contacts as the contact check records them: each by its length and SHA-256, and past CONTACTS_SHOWN
+    one line with their count, their length and the SHA-256 of them all as a JSON list."""
+    if len(contacts) <= CONTACTS_SHOWN:
+        return [hashed(c) for c in contacts]
+    return [_counted(contacts, "contacts")]
 
 
 def security_txt(fetch: doh.Fetch, host: str, now: datetime) -> dict[str, Any]:
-    """The host's /.well-known/security.txt (RFC 9116): its contacts and whether it is current. A missing file is recorded as a result."""
+    """The host's /.well-known/security.txt (RFC 9116): its contacts and whether it is current. A missing file is recorded as a result.
+
+    The host writes the contacts, the Expires value and the content type, and the result goes into the contact_check
+    entry and to the terminal, so each is given by its length and SHA-256, never as text. The operator reads the file
+    itself at the recorded URL, and can tell a value they read there from another by its hash.
+    """
     url = f"https://{_canonical(host)}/.well-known/security.txt"
     try:
         status, headers, body = fetch(url, None, {"accept": "text/plain"})
@@ -2428,9 +2611,10 @@ def security_txt(fetch: doh.Fetch, host: str, now: datetime) -> dict[str, Any]:
         return {"url": url, "found": False, "reason": f"HTTP {status}"}
     kind = headers.get("content-type", "")
     if not kind.split(";")[0].strip().lower() == "text/plain":
-        return {"url": url, "found": False, "reason": f"served as {kind or 'no content type'}; RFC 9116 requires text/plain"}
+        served = f"a content type of {hashed(kind)}" if kind else "no content type"
+        return {"url": url, "found": False, "reason": f"served as {served}; RFC 9116 requires text/plain"}
     contacts, expires = [], None
-    for line in body.decode("utf-8", "replace").splitlines():
+    for line in body.decode("utf-8", "surrogateescape").splitlines():
         field, _, value = line.partition(":")
         if field.strip().lower() == "contact" and value.strip():
             contacts.append(value.strip())
@@ -2444,7 +2628,7 @@ def security_txt(fetch: doh.Fetch, host: str, now: datetime) -> dict[str, Any]:
             current = when.tzinfo is not None and when > now
         except ValueError:
             current = False
-    return {"url": url, "found": True, "contacts": contacts, "expires": expires, "current": current}
+    return {"url": url, "found": True, "contacts": _contacts_shown(contacts), "expires": hashed(expires) if expires else None, "current": current}
 
 
 def confirmation(scope: dict[str, Any]) -> str:

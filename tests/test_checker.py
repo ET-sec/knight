@@ -2482,18 +2482,19 @@ def test_the_goldens_cover_six_renderers_and_the_checker_reads_each_as_knight_do
     # The count and the renderers are pinned from the tree, so a golden someone adds is read here before it lands:
     # re-pin both when one is added (22 on main 3da1cc93, where the goldens at /6 joined; the goldens new reports take
     # moved to /7 with the started call line, and the plant pair stays at /6;
-    # 24 since the golden M3b lab pair, at /9, and 26 with main's /8 demo pair).
-    assert len(GOLDENS) == 26
+    # 24 since the golden M3b lab pair, at /9, and 26 with main's /8 demo pair; new reports moved to /10, and 28 with the /9 demo
+    # pair).
+    assert len(GOLDENS) == 28
     seen = {}
     for path in GOLDENS:
         seen.setdefault(_agrees_with_knight(path.read_bytes()), []).append(path.name)
-    # The repository holds a golden for these seven renderers and none for knight.report/2 or /7; the next test renders
-    # all nine.
-    assert sorted(seen) == ["knight.report/1", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6", "knight.report/8", "knight.report/9"], seen
+    # The repository holds a golden for these eight renderers and none for knight.report/2 or /7; the next test renders
+    # all ten.
+    assert sorted(seen) == ["knight.report/1", "knight.report/10", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6", "knight.report/8", "knight.report/9"], seen
 
 
 @pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6",
-                                      "knight.report/7", "knight.report/8", "knight.report/9"])
+                                      "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10"])
 def test_the_checker_reads_the_header_and_the_index_of_every_renderer_as_knight_does(home, signed, renderer):
     import importlib
 
@@ -2501,7 +2502,7 @@ def test_the_checker_reads_the_header_and_the_index_of_every_renderer_as_knight_
 
     report = importlib.import_module("knight.report")
     assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6",
-                                "knight.report/7", "knight.report/8", "knight.report/9")
+                                "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10")
     # A chain Knight's own run path wrote: a scan, three replays of one finding and the verdict that verifies it.
     scan()
     finding = csp_at_root()

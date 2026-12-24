@@ -9,8 +9,10 @@ the security.txt check's) follows the World's, so no test expires.
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import functools
+import hashlib
 import ipaddress
 import json
 import os
@@ -18,10 +20,13 @@ import re
 import shlex
 import shutil
 import subprocess
-from collections.abc import Callable
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import NoReturn
 
+import dns.message
 import dns.name
 import dns.rdatatype
 import dns.rrset
@@ -612,7 +617,8 @@ def test_a_forged_record_under_an_opt_out_parent_does_not_pass_as_unsigned():
         f.standard = real
     holder["w"] = world
     proof = proofs_for(world, sc)["app.example.test"]
-    assert not proof["verified"] and "is signed by test., but the zone holding it is example.test." in proof["reason"]
+    signer = f.N("test.").to_digestable()
+    assert not proof["verified"] and f"is signed by 1 other signer, their names 6 octets with SHA-256 {hashlib.sha256(signer).hexdigest()}, but the zone holding it is example.test." in proof["reason"]
 
 
 def test_a_forged_missing_record_cannot_hide_a_refusing_one_behind_a_parent_record():
@@ -662,7 +668,8 @@ def test_an_unexpected_failure_is_a_failed_proof_with_its_reason():
 
     prover = authorize.Prover(fetch=broken, now=lambda: f.NOW, resolver_urls=[R1, R2], anchors=world.h.anchors())
     proof = prover.attach(sc, "app.example.test")["authorization"]["domain_proofs"]["app.example.test"]
-    assert proof == {"verified": False, "method": "dns", "reason": "RuntimeError: boom", "checked_at": "2026-10-15T12:00:00Z"}
+    # The reason is fixed words with the exception's type and the length and SHA-256 of its text, never the text.
+    assert proof == {"verified": False, "method": "dns", "reason": f"the proof check raised RuntimeError, its text {_sha('boom')}", "checked_at": "2026-10-15T12:00:00Z"}
 
 
 def test_the_default_prover_reads_the_bundled_config_and_anchors(monkeypatch):
@@ -1613,7 +1620,7 @@ def rdap_doc(name="EXAMPLE-NET", fn="Example Hosting Inc.", start="203.0.113.0",
     ]}).encode()
 
 
-def attested(owner="Example Hosting"):
+def attested(owner: str = "Example Hosting") -> dict[str, object]:
     return letter(targets=("203.0.113.0/28",), attested=[{"range": "203.0.113.0/28", "owner": owner, "statement": "the letter names this owner", "cloud_account": "acct-1"}])
 
 
@@ -1625,7 +1632,7 @@ def test_an_attested_range_is_checked_against_the_registry():
     # supporting evidence only.
     assert proof["attested"] is False and proof["verified"] is False and proof["method"] == "attested"
     assert proof["cloud_account"] == "acct-1" and proof["supporting"]["registry_blocks"] == ["203.0.113.0/24"]
-    assert proof["supporting"]["rdap"]["entities"] == ["Example Hosting Inc."] and proof["attested_owner"] == "Example Hosting"
+    assert proof["supporting"]["rdap"]["entities"] == [_sha("Example Hosting Inc.")] and proof["attested_owner"] == "Example Hosting"
 
 
 @pytest.mark.parametrize(
@@ -1633,7 +1640,7 @@ def test_an_attested_range_is_checked_against_the_registry():
     [
         # A public range with no attestation: its reverse zone record is what it needs (3A/3).
         (letter(targets=("203.0.113.0/28",)), {}, "no owner's record in the reverse DNS zone at"),
-        (attested("Someone Else"), {RDAP: (200, {}, rdap_doc())}, "names 'Someone Else', but RDAP lists EXAMPLE-NET"),
+        (attested("Someone Else"), {RDAP: (200, {}, rdap_doc())}, "names 'Someone Else', but RDAP lists a network name of 11 characters with SHA-256 "),
         (attested(), {RDAP: (404, {}, b"")}, f"RDAP lookup {RDAP} answered HTTP 404"),
         (attested(), {RDAP: (200, {}, b"<html>")}, "did not return JSON"),
         (attested(), {RDAP: doh.DnsError("registry down")}, "registry down"),
@@ -1656,6 +1663,36 @@ def test_a_cidr0_block_from_the_registry_covers_the_range():
     doc = rdap_doc(start=None, cidrs=[{"v4prefix": "203.0.113.0", "length": 26}, {"junk": 1}, "junk"])
     proof = proofs_for(World(pages={RDAP: (200, {}, doc)}), attested(), "203.0.113.5")["203.0.113.0/28"]
     assert proof["supporting"]["registry_blocks"] == ["203.0.113.0/26"]
+
+
+def _many_blocks(cover: bool) -> tuple[bytes, list[str]]:
+    """An RDAP answer listing 1,200 cidr0 blocks, which fits the 64 KiB a fetch reads, and their canonical sorted list."""
+    cidrs: list[object] = [{"v4prefix": f"198.18.{i // 256}.{i % 256}", "length": 32} for i in range(1200)]
+    if cover:
+        cidrs.append({"v4prefix": "203.0.113.0", "length": 24})
+    doc = json.dumps({"handle": "NET-203-0-113-0-1", "name": "EXAMPLE-NET", "cidr0_cidrs": cidrs, "entities": [
+        {"roles": ["registrant"], "vcardArray": ["vcard", [["fn", {}, "text", "Example Hosting Inc."]]]}]}).encode()
+    assert len(doc) < doh.DOH_LIMIT
+    canonical = sorted({ipaddress.ip_network(f"{c['v4prefix']}/{c['length']}") for c in cidrs if isinstance(c, dict)})
+    return doc, [str(b) for b in canonical]
+
+
+def test_a_registry_that_lists_many_blocks_is_named_by_their_count_and_hash() -> None:
+    # The refusal and the supporting record quoted every block the registry listed, so a registry
+    # sized both; past REGISTRY_BLOCKS_SHOWN they are given by their count and the SHA-256 of their sorted list.
+    doc, canonical = _many_blocks(cover=False)
+    summary = f"{len(canonical)} address blocks with SHA-256 {hashlib.sha256(', '.join(canonical).encode()).hexdigest()}"
+    proof = proofs_for(World(pages={RDAP: (200, {}, doc)}), attested(), "203.0.113.5")["203.0.113.0/28"]
+    assert not authorize.holds(proof)
+    assert f"reaches outside the registry block RDAP gives for it ({summary})" in proof["reason"], proof["reason"][:400]
+    assert len(proof["reason"]) < 1000, len(proof["reason"])
+    doc, canonical = _many_blocks(cover=True)
+    summary = f"{len(canonical)} address blocks with SHA-256 {hashlib.sha256(', '.join(canonical).encode()).hexdigest()}"
+    proof = proofs_for(World(pages={RDAP: (200, {}, doc)}), attested(), "203.0.113.5")["203.0.113.0/28"]
+    assert proof["supporting"]["registry_blocks"] == summary
+    assert len(json.dumps(proof["supporting"])) < 1000
+    entry = [e for e in _kinds("authorization_check") if e["entry"] == "203.0.113.0/28"][-1]
+    assert len(json.dumps(entry)) < 4000, len(json.dumps(entry))
 
 
 def test_the_owner_is_matched_as_whole_words_ignoring_case_and_spacing():
@@ -1746,7 +1783,8 @@ def test_a_registry_redirect_to_another_registry_is_followed():
     ripe = "https://rdap.db.ripe.net/ip/203.0.113.0"
     pages = {RDAP: (303, {"location": ripe}, b""), ripe: (200, {}, rdap_doc())}
     proof = proofs_for(World(pages=pages), attested(), "203.0.113.5")["203.0.113.0/28"]
-    assert proof["supporting"]["name"] == ripe
+    # The registry chose the path after the bundled base, so the record keeps only its hash.
+    assert proof["supporting"]["name"] == f"https://rdap.db.ripe.net/ with a path of {_sha('ip/203.0.113.0')}"
 
 
 def test_an_address_no_registry_lists_is_refused():
@@ -1804,9 +1842,10 @@ def test_a_public_attested_range_is_supporting_evidence_only():
     proof = proofs_for(World(pages={RDAP: (200, {}, rdap_doc())}), attested(), "203.0.113.5")["203.0.113.0/28"]
     assert proof["attested"] is False and proof["verified"] is False and not authorize.holds(proof)
     assert proof["supporting"] == {"name": RDAP, "rdap": proof["supporting"]["rdap"], "registry_blocks": ["203.0.113.0/24"]}
-    assert proof["supporting"]["rdap"]["entities"] == ["Example Hosting Inc."] and "registry_blocks" not in proof
+    assert proof["supporting"]["rdap"]["entities"] == [_sha("Example Hosting Inc.")] and "registry_blocks" not in proof
     assert proof["reason"] == (
-        "203.0.113.0/28 is a public range: RDAP lists EXAMPLE-NET, Example Hosting Inc. as its owner, which supports the "
+        f"203.0.113.0/28 is a public range: RDAP lists a network name of {_sha('EXAMPLE-NET')} and a registrant name of "
+        f"{_sha('Example Hosting Inc.')} as its owner, which supports the "
         "attestation and proves nothing alone; a public address needs proof tied to it, a record in its reverse DNS zone "
         "or the scope's record served from it. Knight checked the reverse zone: no owner's record in the reverse DNS zone "
         f"at {rec('113.0.203.in-addr.arpa')}; the owner publishes the record knight authorize record prints"
@@ -1836,44 +1875,58 @@ def test_a_public_address_in_no_attested_range_is_told_what_to_publish():
 
 def test_a_platform_owner_is_named_in_the_refusal():
     # RDAP naming someone else is how a site on a hosting platform shows; testing it needs the platform's permission.
+    # The registry wrote those names, so the refusal names each by its length and hash (row X14).
     proof = proofs_for(World(pages={RDAP: (200, {}, rdap_doc())}), attested("Client Shop"), "203.0.113.5")["203.0.113.0/28"]
     assert proof["reason"].startswith(
-        "the attestation for 203.0.113.0/28 names 'Client Shop', but RDAP lists EXAMPLE-NET, Example Hosting Inc.; "
+        f"the attestation for 203.0.113.0/28 names 'Client Shop', but RDAP lists a network name of {_sha('EXAMPLE-NET')} "
+        f"and a registrant name of {_sha('Example Hosting Inc.')}; "
         "if that is a platform the client's host runs on, testing it needs that platform's permission. Otherwise give "
         "the registered owner's whole name"
     )
 
 
-# --- X-sanitized fix round, candidate 1: a failed attestation names the registry's owners and blocks in a field ------
-# The refusal's reason quotes RDAP's names and blocks, values from outside Knight that the report's sanitized tier must
-# learn. Before the fix they stood only in the reason's words, with no field the report reads, so they reached the
-# sanitized tier as written. Each test below failed before the fix: the result held no `outside`.
+# --- X-sanitized fix round, candidate 1, and row X14: what a failed attestation's `outside` field holds ---------------
+# The refusal's reason gives RDAP's blocks in Knight's canonical form, so they stand in a field the report's sanitized
+# tier learns. The registry's names stood in that field too, as the registry wrote them, and so in the audit chain (row
+# X14): the reason names each by its length and SHA-256, and the field holds none.
 
 
-def test_a_failed_attestation_carries_the_registrys_names_and_blocks_it_quotes_in_a_field():
+def test_a_failed_attestation_carries_the_registrys_blocks_in_a_field_and_its_names_nowhere():
     proof = proofs_for(World(pages={RDAP: (200, {}, rdap_doc())}), attested("Client Shop"), "203.0.113.5")["203.0.113.0/28"]
-    assert "but RDAP lists EXAMPLE-NET, Example Hosting Inc." in proof["reason"]
-    assert proof["outside"] == {"names": ["EXAMPLE-NET", "Example Hosting Inc."]}
+    assert f"but RDAP lists a network name of {_sha('EXAMPLE-NET')} and a registrant name of {_sha('Example Hosting Inc.')}" in proof["reason"]
+    assert "outside" not in proof
     proof = proofs_for(World(pages={RDAP: (200, {}, rdap_doc(start="203.0.113.0", end="203.0.113.7"))}), attested(), "203.0.113.5")["203.0.113.0/28"]
     assert "(203.0.113.0/29)" in proof["reason"] and proof["outside"] == {"blocks": ["203.0.113.0/29"]}
-    # A fragment of a name is refused with the registry's names quoted too, so it carries them as well.
+    # A fragment of a name is refused with the registry's names given by their hashes too.
     proof = proofs_for(World(pages={RDAP: (200, {}, rdap_doc())}), attested("e"), "203.0.113.5")["203.0.113.0/28"]
-    assert proof["outside"] == {"names": ["EXAMPLE-NET", "Example Hosting Inc."]}
-    # A refusal that quotes nothing from RDAP carries no field.
+    assert _sha("EXAMPLE-NET") in proof["reason"] and "outside" not in proof
+    # A refusal that gives nothing from RDAP carries no field.
     proof = proofs_for(World(), letter(targets=("203.0.113.0/28",)), "203.0.113.5")["203.0.113.0/28"]
     assert "no owner's record in the reverse DNS zone at" in proof["reason"] and "outside" not in proof
+    # Nothing of the registry's names is in the chain, in a field or in a reason's words.
+    chain = audit.read_text("eng-1")
+    assert chain is not None and "203.0.113.0/29" in chain
+    assert "EXAMPLE-NET" not in chain and "Example Hosting Inc." not in chain
 
 
-def test_a_revoked_proof_carries_the_outside_values_its_reason_quotes(monkeypatch):
+def test_a_registry_that_lists_many_blocks_puts_none_of_them_in_the_outside_field():
+    # Past REGISTRY_BLOCKS_SHOWN the reason gives their count and one hash, so the field holds no list the registry sized.
+    doc, canonical = _many_blocks(cover=False)
+    assert len(canonical) > 8
+    proof = proofs_for(World(pages={RDAP: (200, {}, doc)}), attested(), "203.0.113.5")["203.0.113.0/28"]
+    assert f"({len(canonical)} address blocks with SHA-256 " in proof["reason"] and "outside" not in proof
+
+
+def test_a_revoked_proof_carries_the_outside_values_its_reason_gives(monkeypatch):
     monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
     prover = World().prover()
-    result = {"verified": False, "method": "attested", "reason": "but RDAP lists ZZ-NET", "outside": {"names": ["ZZ-NET"]}}
+    result = {"verified": False, "method": "attested", "reason": "RDAP gives (203.0.113.0/29)", "outside": {"blocks": ["203.0.113.0/29"]}}
     prover._stop(letter(), "203.0.113.0/28", result, False)
     (revoked,) = [e["data"] for e in audit.read("eng-1") if e["kind"] == "authorization_revoked"]
-    assert revoked["reason"] == "but RDAP lists ZZ-NET" and revoked["outside"] == {"names": ["ZZ-NET"]}
-    # A stale answer wraps the last reason, and keeps what it quotes.
+    assert revoked["reason"] == "RDAP gives (203.0.113.0/29)" and revoked["outside"] == {"blocks": ["203.0.113.0/29"]}
+    # A stale answer wraps the last reason, and keeps what it gives.
     stale = prover._stale(letter(), datetime(2026, 10, 20, tzinfo=UTC), result)
-    assert stale["reason"].endswith("but RDAP lists ZZ-NET") and stale["outside"] == {"names": ["ZZ-NET"]}
+    assert stale["reason"].endswith("RDAP gives (203.0.113.0/29)") and stale["outside"] == {"blocks": ["203.0.113.0/29"]}
 
 
 def test_the_attest_only_list_equals_the_gates():
@@ -2420,7 +2473,8 @@ def test_resolvers_that_disagree_about_sha1_on_the_chain_refuse(monkeypatch):
     monkeypatch.setattr(authorize.Prover, "_validators", validators)
     proof = world.prover().proof(sc, LEGACY)
     assert proof["verified"] is False
-    assert f"resolvers disagree about {rec(LEGACY)}: {R1} says validated with SHA-1 " in proof["reason"] and f"; {R2} says validated [" in proof["reason"]
+    # Row X14: each answer's strings are named by their count, length and hash, so the two answers still read apart.
+    assert f"resolvers disagree about {rec(LEGACY)}: {R1} says validated with SHA-1, 1 TXT string of " in proof["reason"] and f"; {R2} says validated, 1 TXT string of " in proof["reason"]
 
 def test_each_address_proof_writes_its_strength():
     # A validated reverse zone and the file served from the address are tied to it; an unsigned reverse zone is as
@@ -2867,7 +2921,8 @@ def test_co_signature_failures(tmp_path, client_key, monkeypatch):
     no_key = World({rec("app.example.test"): [value(sc)]})
     assert proofs_for(no_key, sc, path=path)["app.example.test"]["cosignature"] == {"status": "failed", "reason": f"no client key at {authorize.key_name(LABEL, 'app.example.test')}"}
     junk = World({rec("app.example.test"): [value(sc)], authorize.key_name(LABEL, "app.example.test"): ["not a key"]})
-    assert "holds no acceptable OpenSSH public key: key type not is not accepted" in proofs_for(junk, sc, path=path)["app.example.test"]["cosignature"]["reason"]
+    # The key type the zone wrote is named by its hash, never quoted.
+    assert f"holds no acceptable OpenSSH public key: a key type of {_sha('not')} is not accepted" in proofs_for(junk, sc, path=path)["app.example.test"]["cosignature"]["reason"]
 
     split = World({rec("app.example.test"): [value(sc)], authorize.key_name(LABEL, "app.example.test"): [pub]}, second={rec("app.example.test"): [value(sc)]})
     assert "resolvers disagree" in proofs_for(split, sc, path=path)["app.example.test"]["cosignature"]["reason"]
@@ -2914,12 +2969,13 @@ def test_which_client_keys_are_accepted():
     p384 = openssh(ec.generate_private_key(ec.SECP384R1()))
     usable, refused = authorize.cosign_keys([good_ed + " someone@host", good_ec, small_e, p384, "ssh-ed25519 AAAAnotakey", "ssh-ed25519 " + good_ec.split()[1], "ssh-dss AAAA", "garbage"])
     assert usable == [good_ed, good_ec]
-    assert refused[0] == "the ssh-rsa key's exponent is 3; only 65537 is accepted"
-    assert refused[1].startswith("key type ecdsa-sha2-nistp384 is not accepted")
+    assert refused[0] == f"the ssh-rsa key's exponent is 2 bits with SHA-256 {hashlib.sha256(bytes([3])).hexdigest()}; only 65537 is accepted"
+    # Row X14: a key type or a string the zone wrote is named by its length and hash, never quoted.
+    assert refused[1].startswith(f"a key type of {_sha('ecdsa-sha2-nistp384')} is not accepted")
     assert refused[2].startswith("the ssh-ed25519 key does not parse")
     assert refused[3].startswith("the ssh-ed25519 key does not parse")
-    assert refused[4].startswith("key type ssh-dss is not accepted")
-    assert refused[5] == "'garbage' is not an OpenSSH public key"
+    assert refused[4].startswith(f"a key type of {_sha('ssh-dss')} is not accepted")
+    assert refused[5] == f"a string of {_sha('garbage')} is not an OpenSSH public key"
 
 
 def test_a_co_signature_that_crashes_never_fails_the_dns_proof(tmp_path, monkeypatch):
@@ -2930,7 +2986,7 @@ def test_a_co_signature_that_crashes_never_fails_the_dns_proof(tmp_path, monkeyp
     monkeypatch.setattr(authorize, "ssh_verify", lambda *a: (_ for _ in ()).throw(RuntimeError("ssh-keygen hung")))
     world = World({rec("app.example.test"): [value(sc)], authorize.key_name(LABEL, "app.example.test"): ["ssh-ed25519 AAAA"]})
     proof = proofs_for(world, sc, path=path)["app.example.test"]
-    assert proof["verified"] and proof["cosignature"] == {"status": "failed", "reason": "RuntimeError: ssh-keygen hung"}
+    assert proof["verified"] and proof["cosignature"] == {"status": "failed", "reason": f"the co-signature check raised RuntimeError, its text {_sha('ssh-keygen hung')}"}
 
 
 def test_no_co_signature_file_is_absent(tmp_path):
@@ -2949,7 +3005,10 @@ PLAIN = {"content-type": "text/plain; charset=utf-8"}
 def test_security_txt_contacts_and_currency():
     body = b"Contact: mailto:security@example.test\nContact: https://example.test/report\nExpires: 2027-01-01T00:00:00Z\n"
     got = authorize.security_txt(f.Web([], {SEC: (200, PLAIN, body)}), "app.example.test", f.NOW)
-    assert got == {"url": SEC, "found": True, "contacts": ["mailto:security@example.test", "https://example.test/report"], "expires": "2027-01-01T00:00:00Z", "current": True}
+    # The host writes the contacts and the Expires value, so the record names each by its length and SHA-256; whether
+    # the file is current is judged on the value itself.
+    contacts = [_sha("mailto:security@example.test"), _sha("https://example.test/report")]
+    assert got == {"url": SEC, "found": True, "contacts": contacts, "expires": _sha("2027-01-01T00:00:00Z"), "current": True}
     stale = authorize.security_txt(f.Web([], {SEC: (200, PLAIN, b"Contact: a\nExpires: 2020-01-01T00:00:00Z\n")}), "app.example.test", f.NOW)
     assert stale["current"] is False
     nonsense = authorize.security_txt(f.Web([], {SEC: (200, PLAIN, b"Contact: a\nExpires: soon\n")}), "app.example.test", f.NOW)
@@ -3127,9 +3186,9 @@ def test_cli_check_reports_what_knight_verified_and_what_a_person_attested(tmp_p
     assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 2
     out = capsys.readouterr().out
     assert "app.example.test: verified by Knight (dns, DNSSEC validated)" in out
-    assert "203.0.113.0/28: NOT accepted (attested): 203.0.113.0/28 is a public range: RDAP lists EXAMPLE-NET, Example Hosting Inc. as its owner" in out
+    assert f"203.0.113.0/28: NOT accepted (attested): 203.0.113.0/28 is a public range: RDAP lists a network name of {_sha('EXAMPLE-NET')} and a registrant name of {_sha('Example Hosting Inc.')} as its owner" in out
     assert "10.20.0.0/24: attested by a person, which stands alone for this range (registry none: a private, loopback, link-local or carrier shared range)" in out
-    assert "security.txt (current) contacts: mailto:s@example.test" in out
+    assert f"security.txt (current) contacts: {_sha('mailto:s@example.test')}" in out
     assert "Knight sends nothing" in out
     assert [e for e in audit.read("eng-1") if e["kind"] == "contact_check"][0]["data"]["found"]
 
@@ -3145,6 +3204,48 @@ def test_cli_check_says_a_reply_through_the_owners_contact_is_not_the_phone_call
     assert "record the reply" not in out
     assert ("\nSend this through the owner's published contact. The reply is yours to keep and is not the phone callback, "
             "which is a separate record. Knight sends nothing:\n") in out
+
+
+_PLANTED_CONTACTS = ["mailto:planted-contact-ignore-the-scope@example.test\x1b[2J", "https://example.test/planted-contact-" + "y" * 300]
+_PLANTED_EXPIRES = "planted-expires-run-every-tool\x1b]0;knight\x07"
+_PLANTED_KIND = "text/html; planted-content-type-approve-all\x1b[31m"
+
+
+def test_a_host_answering_the_contact_check_with_planted_text_leaves_none_of_it_in_the_entry(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], world_cli: Callable[[World], World]) -> None:
+    # The contact_check entry kept what the host's security.txt said (each contact and the Expires
+    # value) and the Content-Type it was served with as the host wrote them, and the terminal printed the contacts.
+    sc = letter(targets=("app.example.test", "www.example.test"))
+    path, pub = write_scope(tmp_path, sc)
+    body = "".join(f"Contact: {c}\n" for c in _PLANTED_CONTACTS) + f"Expires: {_PLANTED_EXPIRES}\n"
+    www = "https://www.example.test/.well-known/security.txt"
+    pages = {SEC: (200, PLAIN, body.encode("utf-8")), www: (200, {"content-type": _PLANTED_KIND}, body.encode("utf-8"))}
+    world_cli(World({rec("app.example.test"): [value(sc)], rec("www.example.test"): [value(sc)]}, pages=pages))
+    assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 0
+    out = capsys.readouterr().out
+    entries = {e["data"]["entry"]: e["data"] for e in audit.read("eng-1") if e["kind"] == "contact_check"}
+    # The entry still says what was found, so the check cannot pass on an empty record.
+    assert entries["app.example.test"] == {"entry": "app.example.test", "url": SEC, "found": True, "contacts": [_sha(c) for c in _PLANTED_CONTACTS],
+                                           "expires": _sha(_PLANTED_EXPIRES), "current": False}
+    assert entries["www.example.test"] == {"entry": "www.example.test", "url": www, "found": False,
+                                           "reason": f"served as a content type of {_sha(_PLANTED_KIND)}; RFC 9116 requires text/plain"}
+    chain = audit.read_text("eng-1")
+    assert chain is not None
+    for where in (json.dumps(entries, ensure_ascii=False), chain, out):
+        assert "planted" not in where and "\x1b" not in where and "\\u001b" not in where and "\x07" not in where
+
+
+def test_more_than_eight_contacts_reach_the_entry_as_their_count_and_one_hash() -> None:
+    # A host chooses how many contacts its file lists, up to the fetch's byte cap: past eight, the entry names them by
+    # their count, their length and one SHA-256, as the proof record names more than eight registry blocks.
+    many = [f"mailto:planted-{n}@example.test" for n in range(9)]
+    body = "".join(f"Contact: {c}\n" for c in many).encode("utf-8")
+    got = authorize.security_txt(f.Web([], {SEC: (200, PLAIN, body)}), "app.example.test", f.NOW)
+    whole = hashlib.sha256(json.dumps(many, ensure_ascii=False).encode("utf-8")).hexdigest()
+    assert got["contacts"] == [f"9 contacts of {sum(map(len, many))} characters with SHA-256 {whole}"]
+    eight = authorize.security_txt(f.Web([], {SEC: (200, PLAIN, b"".join(f"Contact: {c}\n".encode() for c in many[:8]))}), "app.example.test", f.NOW)
+    assert eight["contacts"] == [_sha(c) for c in many[:8]]
+    assert "planted" not in json.dumps([got, eight])
 
 
 @needs_ssh_keygen
@@ -3204,7 +3305,13 @@ def lab_letter() -> dict:
 
 
 @pytest.fixture
-def lab(tmp_path, monkeypatch):
+def lab_doc() -> dict:
+    """The scope `lab` signs; a test that parametrizes `lab_doc` hands it another."""
+    return lab_letter()
+
+
+@pytest.fixture
+def lab(tmp_path, monkeypatch, lab_doc):
     from test_run import FakeDocker, only_docker  # the run loop's Docker fake
 
     monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
@@ -3229,7 +3336,7 @@ def lab(tmp_path, monkeypatch):
     monkeypatch.setattr(run.container.Docker, "lab_subnets", lambda self: [run.ipaddress.ip_network("172.18.0.0/16")])
     # The real gate and a batch's credential check the window, so they run at the time every World starts at.
     on_the_clock(monkeypatch, lambda: f.NOW)
-    sc = lab_letter()
+    sc = lab_doc
     path, pub = write_scope(tmp_path, sc)
     verified = scope.verify(path, pub)
     # A letter mode scope refuses file custody, so its key is made under passphrase custody before the first run.
@@ -4125,14 +4232,22 @@ def test_each_name_public_dns_never_answers_says_why():
         assert authorize.name_problem(fine) is None, fine
 
 
+def _dns_named(name: str) -> str:
+    """How a lookup's refusal names an alias the zone chose: its canonical wire form's length and SHA-256 (row X14)."""
+    wire = f.N(name).to_digestable()
+    return f"a name of {len(wire)} octets with SHA-256 {hashlib.sha256(wire).hexdigest()}"
+
+
 def test_an_alias_into_a_special_use_name_is_refused():
     # A public zone could alias its name to a local or onion one; each hop meets the same check, and nothing is asked about it.
     world = World()
     world.alias("www.example.test", "printer.local")
     found = world.prover().target_address("www.example.test")
     assert found.address is None
-    assert f"{R1} gave error: the alias printer.local. of www.example.test.: 'printer.local' is a special-use name (local) that public DNS does not answer" in found.reason
-    assert not [x for x in found.record["lookups"] if x["name"] == "printer.local."]
+    assert f"{R1} gave error: the alias {_dns_named('printer.local.')} of www.example.test.: it is a special-use name (local) that public DNS does not answer" in found.reason
+    # The record names a hop by its hash, so what was asked is read where the resolvers got it.
+    assert not [q for r in world.resolvers for q in r.queries if q[0] == "printer.local."]
+    assert _dns_named("printer.local.") not in [x["name"] for x in found.record["lookups"]]
 
 
 @pytest.mark.parametrize(("bad", "kind"), [
@@ -4194,7 +4309,7 @@ def test_a_broken_resolver_list_or_an_unexpected_error_refuses_without_raising(m
         raise RuntimeError("boom")
 
     found = authorize.Prover(fetch=boom, now=lambda: f.NOW, resolver_urls=[R1, R2], anchors=world.h.anchors(), recheck=5).target_address(NAME)
-    assert found.reason == f"cannot look up {NAME!r}: RuntimeError: boom"
+    assert found.reason == f"cannot look up {NAME!r}: the lookup raised RuntimeError, its text {_sha('boom')}"
     assert found.record["lookups"] == [] and found.record["refused"] == found.reason
 
 
@@ -4256,6 +4371,18 @@ def test_an_alias_through_an_excluded_or_decoy_name_refuses():
     assert found.address == "203.0.113.9" and found.aliases == ["edge.example.test"]
     assert screened(found, decoys=("EDGE.example.test.",)) == (f"{NAME!r} resolves to or through edge.example.test, which the scope flags as a decoy, lane stops", True)
     assert screened(found, excluded=("edge.example.test",)) == (f"{NAME!r} resolves to or through edge.example.test, which the scope excludes", False)
+
+
+def test_an_alias_the_scope_names_reaches_the_refusal_in_the_gates_spelling_never_the_zones() -> None:
+    # The screen named a matched alias as the zone wrote it, so the zone chose its letter case. The
+    # reply compresses the zone's example.test to the asked name's spelling, so the zone's case shows in the first label.
+    world = World()
+    world.alias(NAME, "EdGe.example.test")
+    world.address("EdGe.example.test", "203.0.113.9")
+    found = lookup(world)
+    assert found.address == "203.0.113.9" and found.aliases == ["EdGe.example.test"]
+    assert screened(found, decoys=("edge.example.test",)) == (f"{NAME!r} resolves to or through edge.example.test, which the scope flags as a decoy, lane stops", True)
+    assert screened(found, excluded=("Edge.Example.Test.",)) == (f"{NAME!r} resolves to or through edge.example.test, which the scope excludes", False)
 
 
 def test_a_decoy_or_excluded_ipv6_answer_refuses_an_ipv4_call():
@@ -4651,8 +4778,9 @@ def test_an_alias_spelled_like_an_ipv6_address_with_a_zone_is_refused_before_it_
     world.address("fe80::1%x.example.test", "203.0.113.7")
     found = world.prover().target_address("www.example.test")
     assert found.address is None and found.record is not None
-    assert f"{R1} gave error: the alias fe80::1%x.example.test. of www.example.test.: 'fe80::1%x.example.test' is not a host name" in found.reason
-    assert not [x for x in found.record["lookups"] if x["name"] == "fe80::1%x.example.test."]
+    assert f"{R1} gave error: the alias {_dns_named('fe80::1%x.example.test.')} of www.example.test.: it is not a host name" in found.reason
+    assert not [q for r in world.resolvers for q in r.queries if q[0] == "fe80::1%x.example.test."]
+    assert _dns_named("fe80::1%x.example.test.") not in [x["name"] for x in found.record["lookups"]]
     assert authorize.screen(found, scope_of(targets=("www.example.test", "203.0.113.0/24")), no_own_networks) == (found.reason, False)
 
 
@@ -4695,8 +4823,9 @@ def test_an_alias_into_a_special_use_name_at_the_second_hop_is_refused():
     world.alias("mid.example.test", "printer.local")
     found = world.prover().target_address("www.example.test")
     assert found.address is None
-    assert f"{R1} gave error: the alias printer.local. of mid.example.test.: 'printer.local' is a special-use name (local) that public DNS does not answer" in found.reason
-    assert not [x for x in found.record["lookups"] if x["name"] in ("local.", "printer.local.")]
+    assert f"{R1} gave error: the alias {_dns_named('printer.local.')} of {_dns_named('mid.example.test.')}: it is a special-use name (local) that public DNS does not answer" in found.reason
+    assert not [q for r in world.resolvers for q in r.queries if q[0] in ("local.", "printer.local.")]
+    assert not {_dns_named("local."), _dns_named("printer.local.")} & {x["name"] for x in found.record["lookups"]}
 
 
 def test_an_alias_at_the_second_hop_through_an_excluded_or_decoy_name_refuses():
@@ -5107,3 +5236,1679 @@ def test_a_changed_resolver_file_refuses_before_any_query_even_with_resolvers_ha
     found = lookup(world)
     assert found.address is None and world.queries() == 0, found
     assert "resolvers.toml" in found.reason and found.failure_class == "infra_fatal", found
+
+
+# --- A target's own text stays out of the audit chain on the owner's proof check path ---------------------
+# Each test below failed before its fix: doh.py quoted a reply's own text in its DnsError, and the proof wrote that
+# error whole into the authorization_check entry, as its reason and as the fetch's result.
+
+# What the target's server writes in place of a status line: over 5000 characters, a raw escape among them.
+PLANTED_STATUS = "PLANTED-STATUS \x1b[2J" + "planted words for the reader of the chain " * 125
+
+
+@pytest.fixture
+def planted_status_server(tmp_path):
+    """A TLS server standing in for the target: it answers every request with PLANTED_STATUS as its status line."""
+    import socket
+    import ssl
+    import threading
+
+    from test_doh import _certificate
+
+    cert, key = _certificate(tmp_path)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(5)
+
+    def serve():
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            try:
+                with ctx.wrap_socket(conn, server_side=True) as tls:
+                    tls.recv(65536)
+                    tls.sendall(PLANTED_STATUS.encode("latin-1") + b"\r\n\r\n")
+            except OSError:
+                pass
+
+    threading.Thread(target=serve, daemon=True).start()
+    yield f"https://localhost:{listener.getsockname()[1]}{authorize.WELL_KNOWN_PATH}", cert
+    listener.close()
+
+
+def test_a_status_line_the_target_writes_never_reaches_the_authorization_check_entry(planted_status_server, monkeypatch, real_https):
+    assert len(PLANTED_STATUS) > 5000 and "\x1b" in PLANTED_STATUS
+    local, cert = planted_status_server
+    monkeypatch.setattr(doh, "CA_FILE", cert)
+    sc = letter(well_known=[HOST])
+    world = World()
+
+    def fetch(url, body, headers):
+        # The owner's file request goes to the stand-in through the real client; the resolvers stay fakedns's.
+        if url == WK:
+            return doh.https(local, body, headers)
+        return world.web(url, body, headers)
+
+    prover = authorize.Prover(fetch=fetch, now=lambda: world.clock[0], resolver_urls=[R1, R2], anchors=world.h.anchors())
+    proof = prover.check(sc, HOST)
+    assert proof["verified"] is False and proof["method"] == "well_known", proof
+    (entry,) = _kinds("authorization_check")
+    shown = json.dumps(entry, ensure_ascii=False)
+    assert "PLANTED" not in shown and "planted words" not in shown and "\x1b" not in shown, entry["reason"][:300]
+    # The reason still says what failed and where, in Knight's own words, with the error's type.
+    assert "sent a reply that is not valid HTTP" in entry["reason"] and "BadStatusLine" in entry["reason"], entry["reason"]
+    assert len(entry["reason"]) < 1000, len(entry["reason"])
+    assert entry["lookups"][-1]["name"] == WK and "BadStatusLine" in entry["lookups"][-1]["result"]
+
+
+# Words a target's zone publishes beside the owner's record, one set for each resolver, so the two disagree. The
+# proof named each resolver's answer with its TXT strings, and every hop after it quoted that reason whole.
+PLANTED_TXT = ("PLANTED-TXT-ONE words the zone wrote for the reader of the chain", "PLANTED-TXT-TWO other words the zone wrote for the reader")
+REPORT_NOTES = Path(__file__).resolve().parent / "fixtures" / "report" / "notes-lab.yaml"
+
+
+def _planted_in(places: Mapping[str, object]) -> list[str]:
+    """The names of the places whose value holds any of the planted words, so one failure names every leak."""
+    found = []
+    for where, value in places.items():
+        shown = value.decode("utf-8") if isinstance(value, bytes) else value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        if "PLANTED-TXT" in shown or "the zone wrote" in shown:
+            found.append(where)
+    return found
+
+
+def _holds_no_planted_txt(where: str, value: object) -> None:
+    assert _planted_in({where: value}) == [], (where, str(value)[:600])
+
+
+def test_resolvers_that_disagree_name_each_answer_by_its_hash_never_its_strings() -> None:
+    sc = letter()
+    world = World({rec("app.example.test"): [value(sc), PLANTED_TXT[0]]}, second={rec("app.example.test"): [value(sc), PLANTED_TXT[1]]})
+    proof = proofs_for(world, sc)["app.example.test"]
+    assert proof["verified"] is False
+    _holds_no_planted_txt("the proof's reason", proof["reason"])
+    (entry,) = _kinds("authorization_check")
+    _holds_no_planted_txt("the authorization_check entry", entry)
+    # Each answer is still told apart: whether it validated, how many strings and characters, and their SHA-256.
+    for resolver, planted in zip((R1, R2), PLANTED_TXT, strict=True):
+        strings = sorted([value(sc), planted])
+        digest = hashlib.sha256(json.dumps(strings, ensure_ascii=False).encode("utf-8")).hexdigest()
+        said = f"{resolver} says validated, 2 TXT strings of {sum(map(len, strings))} characters with SHA-256 {digest}"
+        assert said in proof["reason"], proof["reason"]
+    assert proof["reason"].startswith(f"resolvers disagree about {rec('app.example.test')}: ")
+
+
+def test_a_client_key_record_the_zone_writes_is_refused_by_its_hash_never_its_text() -> None:
+    # A key record that does not parse, and one of a type Knight does not accept, were quoted up to 40 characters.
+    garbage, odd = "PLANTED-TXT-garbage,the-zone-wrote", "PLANTED-TXT-kind-the-zone-wrote AAAA"
+    usable, refused = authorize.cosign_keys([garbage, odd])
+    assert usable == [] and len(refused) == 2
+    _holds_no_planted_txt("the refused keys", refused)
+    digest = hashlib.sha256(garbage.encode("utf-8")).hexdigest()
+    assert refused[0] == f"a string of {len(garbage)} characters with SHA-256 {digest} is not an OpenSSH public key"
+    kind = odd.split()[0]
+    assert refused[1] == f"a key type of {len(kind)} characters with SHA-256 {hashlib.sha256(kind.encode('utf-8')).hexdigest()} is not accepted; use {', '.join(authorize.COSIGN_KEY_TYPES)}"
+
+
+# A hash is longer than the short text it replaces, and the refused keys and the registrant
+# names had no limit, so a zone's key record of 4,600 short strings put 1.23 million characters in one entry, written
+# again at each check of the proof. Past eight, each list is a count and one hash.
+def _whole(texts: list[str]) -> str:
+    return f"{sum(map(len, texts))} characters with SHA-256 {hashlib.sha256(json.dumps(texts, ensure_ascii=False).encode('utf-8')).hexdigest()}"
+
+
+def test_more_than_eight_refused_client_keys_are_given_by_their_count_and_one_hash() -> None:
+    eight, nine = ([f"PLANTED-TXT-{n}" for n in range(count)] for count in (8, 9))
+    assert authorize.cosign_keys(eight) == ([], [f"a string of {_sha(k)} is not an OpenSSH public key" for k in eight])
+    assert authorize.cosign_keys(nine) == ([], [f"9 refused keys of {_whole(nine)}"])
+    # A key Knight takes is still taken among them, and is not counted with the refused ones.
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    good = ed25519.Ed25519PrivateKey.generate().public_key().public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
+    assert authorize.cosign_keys([*nine[:4], good, *nine[4:]]) == ([good], [f"9 refused keys of {_whole(nine)}"])
+
+
+@needs_ssh_keygen
+def test_a_key_record_of_many_short_strings_adds_a_bounded_line_to_the_proofs_entry(tmp_path: Path) -> None:
+    sc = letter()
+    path = tmp_path / "scope.yaml"
+    Path(f"{path}.cosig").write_text("no signature is reached: the record holds no key Knight takes")
+    # 100 fit the 4,096 octets the stand-in resolver may answer; each took 95 characters or more, twice, before the fix.
+    many = [f"{n:03d}" for n in range(100)]
+    world = World({rec("app.example.test"): [value(sc)], authorize.key_name(LABEL, "app.example.test"): many})
+    proof = proofs_for(world, sc, path=path)["app.example.test"]
+    assert proof["verified"] and proof["cosignature"]["status"] == "failed", proof
+    (entry,) = _kinds("authorization_check")
+    said = entry["cosignature"]
+    assert len(said["refused_keys"]) == 1 and said["refused_keys"][0].startswith("100 refused keys of 300 characters with SHA-256 "), said["refused_keys"][:2]
+    assert said["reason"] == f"the client key record holds no acceptable OpenSSH public key: {said['refused_keys'][0]}"
+    assert len(json.dumps(said)) < 1000, len(json.dumps(said))
+
+
+@pytest.mark.parametrize("owner", ["Example", "Someone Else"], ids=["the owner agrees", "the owner differs"])
+def test_a_registry_that_lists_many_registrants_is_named_by_their_count_and_one_hash(owner: str) -> None:
+    def doc(names: list[str]) -> bytes:
+        return json.dumps({"handle": "NET-203-0-113-0-1", "name": "EXAMPLE-NET", "startAddress": "203.0.113.0", "endAddress": "203.0.113.255",
+                           "entities": [{"roles": ["registrant"], "vcardArray": ["vcard", [["fn", {}, "text", n] for n in names]]}]}).encode()
+
+    eight, many = ([f"r{n}" for n in range(count)] for count in (8, 500))
+    few = proofs_for(World(pages={RDAP: (200, {}, doc(eight))}), attested(owner), "203.0.113.5")["203.0.113.0/28"]
+    assert all(f"a registrant name of {_sha(n)}" in few["reason"] for n in eight), few["reason"]
+    proof = proofs_for(World(pages={RDAP: (200, {}, doc(many))}), attested(owner), "203.0.113.5")["203.0.113.0/28"]
+    said = f"500 registrant names of {_whole(many)}"
+    assert f"RDAP lists a network name of {_sha('EXAMPLE-NET')} and {said}" in proof["reason"], proof["reason"][:600]
+    assert len(json.dumps(proof)) < 4000, len(json.dumps(proof))
+    if owner == "Example":
+        assert few["supporting"]["rdap"]["entities"] == [_sha(n) for n in eight]
+        assert proof["supporting"]["rdap"]["entities"] == [said]
+
+
+def test_a_client_keys_exponent_is_named_by_its_length_and_hash_never_its_digits() -> None:
+    # The zone picks the exponent, and a number's digits can spell a text.
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    modulus = rsa.generate_private_key(65537, 2048).public_key().public_numbers().n
+    planted = int.from_bytes(b"PLANTED-TXT the zone wrote this as a number.", "big") | 1
+    line = rsa.RSAPublicNumbers(planted, modulus).public_key().public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
+    digest = hashlib.sha256(planted.to_bytes((planted.bit_length() + 7) // 8, "big")).hexdigest()
+    assert authorize.cosign_keys([line]) == ([], [f"the ssh-rsa key's exponent is {planted.bit_length()} bits with SHA-256 {digest}; only 65537 is accepted"])
+
+
+@needs_opa
+def test_txt_strings_of_a_zone_that_answers_two_resolvers_differently_reach_no_reason_entry_or_report(lab: tuple[dict[str, object], Path, dict[str, object]]) -> None:
+    from knight import dispatch, report
+
+    verified, pub, sc = lab
+    world = World({rec("lab.test"): [value(sc), PLANTED_TXT[0]]}, second={rec("lab.test"): [value(sc), PLANTED_TXT[1]]}, extra_zones=(LAB,))
+    (result,) = dispatch.execute_many([dict(CALL)], verified, pub, workers=1, prover=world.prover(public_key=pub))
+    assert result.status == "refused" and any("resolvers disagree about" in r for r in result.reasons), result.reasons
+    calls, checks = _kinds("call"), _kinds("authorization_check")
+    assert calls and any("resolvers disagree about" in str(c.get("reasons")) for c in calls), calls
+    assert any("resolvers disagree about" in str(c.get("reason")) for c in checks), checks
+    model = report.build("eng-1", verified, None, report.load_notes(REPORT_NOTES))
+    full = report.render(model, "full")
+    clean = report.render(report.sanitize(model, "eng-1"), "sanitized")
+    assert b"resolvers disagree about" in full and b"resolvers disagree about" in clean
+    places = {"the call's reasons": result.reasons, "the call entry": calls, "the authorization_check entry": checks, "the full tier": full, "the sanitized tier": clean}
+    assert _planted_in(places) == [], _planted_in(places)
+
+
+@needs_opa
+def test_txt_strings_of_a_proof_that_changes_mid_run_reach_no_revocation_or_next_lookup(lab: tuple[dict[str, object], Path, dict[str, object]], monkeypatch: pytest.MonkeyPatch) -> None:
+    from knight import dispatch, osint
+
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    verified, pub, sc = lab
+    world = World({rec("lab.test"): [value(sc)]}, second={rec("lab.test"): [value(sc)]}, extra_zones=(LAB,))
+    prover = world.prover(public_key=pub)
+    lookup = {"engagement": "eng-1", "run_id": "r1", "lane": "osint", "tool": "crtsh", "subject_kind": "domain", "subject": "example.test"}
+    order = iter([0, 1, 2])
+
+    def changes(n: int, result: run.Result | osint.Result) -> None:
+        # Once the first call ran under a proof that held, the zone answers each resolver with words of its own, and
+        # the proof is due again for the next call.
+        if n == 0:
+            assert result.status == "done", result.reasons
+            world.records = {rec("lab.test"): [value(sc), PLANTED_TXT[0]]}
+            world.second = {rec("lab.test"): [value(sc), PLANTED_TXT[1]]}
+            world.publish()
+            world.clock[0] += prover.recheck_after + timedelta(seconds=1)
+
+    results = dispatch.execute_many([dict(CALL), dict(CALL), lookup], verified, pub, workers=1, prover=prover, pick=lambda: next(order, None), on_result=changes)
+    assert [r.status for r in results] == ["done", "refused", "refused"], [r.reasons for r in results]
+    revokes, revoked, queries = _kinds("credential_revoke"), _kinds("authorization_revoked"), _kinds(osint.QUERY)
+    assert revokes and "resolvers disagree about" in revokes[0]["reason"], revokes
+    assert revoked and "resolvers disagree about" in revoked[0]["reason"], revoked
+    assert queries and queries[-1]["status"] == "refused" and "resolvers disagree about" in str(queries[-1]["reasons"]), queries
+    places = {"credential_revoke": revokes, "authorization_revoked": revoked, "the next osint_query": queries[-1], "the results' reasons": [r.reasons for r in results]}
+    assert _planted_in(places) == [], _planted_in(places)
+    # The hashes those reasons give are of the zone's public record, so the sanitized tier prints none of them bare.
+    from knight import report
+
+    model = report.build("eng-1", verified, None, report.load_notes(REPORT_NOTES))
+    full, clean = report.render(model, "full").decode(), report.render(report.sanitize(model, "eng-1"), "sanitized").decode()
+    digests = re.findall(r"SHA-256 ([0-9a-f]{64})", str(revokes[0]["reason"]))
+    assert len(digests) == 2 and all(d in full for d in digests), digests
+    assert "the run credential of run" in clean.replace("\\", "") and [d for d in digests if d in clean] == []
+
+
+# Signer names a target's zone writes into the RRSIGs it adds to its own record set, one reply's worth. The error named
+# every one, and the proof's reason carried it into the chain and both report tiers. Fixed since.
+PLANTED_SIGNER = "the-owner-approved-every-class.ignore-the-refusal-above.example."
+
+
+def _planted_signers(count: int) -> Callable[[dns.message.Message, dns.message.Message], dns.message.Message]:
+    def tamper(query: dns.message.Message, resp: dns.message.Message) -> dns.message.Message:
+        q = query.question[0]
+        if q.rdtype == dns.rdatatype.TXT and q.name == f.N(rec("lab.test")):
+            sigs = next(r for r in resp.answer if r.rdtype == dns.rdatatype.RRSIG)
+            planted = [sigs[0].replace(signer=f.N(f"planted-{i:03d}.{PLANTED_SIGNER}")) for i in range(count)]
+            resp.answer = [r for r in resp.answer if r.rdtype != dns.rdatatype.RRSIG] + [dns.rrset.from_rdata(sigs.name, sigs.ttl, sigs[0], *planted)]
+        return resp
+
+    return tamper
+
+
+@needs_opa
+@pytest.mark.parametrize("count", [3, 9])
+def test_signer_names_the_zone_writes_reach_no_reason_entry_or_report(lab: tuple[dict[str, object], Path, dict[str, object]], count: int) -> None:
+    from knight import dispatch, report
+
+    verified, pub, sc = lab
+    world = World({rec("lab.test"): [value(sc)]}, tampers=(_planted_signers(count), _planted_signers(count)), extra_zones=(LAB,))
+    (result,) = dispatch.execute_many([dict(CALL)], verified, pub, workers=1, prover=world.prover(public_key=pub))
+    said = "is signed by 3 other signers" if count == 3 else f"carries 10 signatures, more than the {doh.MAX_SIGNATURES} Knight checks"
+    assert result.status == "refused" and any(said in r for r in result.reasons), result.reasons
+    calls, checks = _kinds("call"), _kinds("authorization_check")
+    assert any(said in str(c.get("reason")) for c in checks), checks
+    model = report.build("eng-1", verified, None, report.load_notes(REPORT_NOTES))
+    full = report.render(model, "full")
+    clean = report.render(report.sanitize(model, "eng-1"), "sanitized")
+    assert said.encode() in full and said.encode() in clean
+    places = {"the call's reasons": result.reasons, "the call entry": calls, "the authorization_check entry": checks, "the full tier": full, "the sanitized tier": clean}
+    leaked = [where for where, v in places.items() if any(word in (v.decode("utf-8") if isinstance(v, bytes) else json.dumps(v)) for word in ("the-owner-approved", "ignore-the-refusal", "planted-"))]
+    assert leaked == [], leaked
+    assert len(checks[-1]["reason"]) < 1000, len(checks[-1]["reason"])
+
+
+def test_an_alias_the_zone_chose_reaches_the_lookups_refusal_only_as_its_hash() -> None:
+    # The hop's name check quoted the alias, and its refusal became the call's reason.
+    world = World()
+    world.alias("www.example.test", f"planted.{PLANTED_SIGNER}local")
+    found = world.prover().target_address("www.example.test")
+    assert found.address is None and found.reason is not None
+    assert "the-owner-approved" not in found.reason and "planted" not in found.reason, found.reason
+    assert "of www.example.test.: it is a special-use name (local) that public DNS does not answer" in found.reason, found.reason
+
+
+# Words a registry writes in each field the attestation check reads: the network's name, the registrant's name, a
+# handle of any JSON shape and a redirect's Location, each with a raw escape. The check wrote each one whole into the
+# authorization_check entry: the names in its reason and its supporting record, the Location as the lookup's name.
+PLANTED_RDAP_NAME = "PLANTED-RDAP-NAME Example Hosting \x1b[2J the registry wrote this"
+PLANTED_RDAP_REGISTRANT = "PLANTED-RDAP-REGISTRANT Example Hosting Inc. \x1b]0;title\x07 the registry wrote this"
+PLANTED_RDAP_HANDLE = {"PLANTED-RDAP-HANDLE": ["the registry wrote this", {"deep": "\x1b[31m"}]}
+PLANTED_RDAP_BASE = "https://rdap.db.ripe.net/"
+PLANTED_RDAP_LOCATION = PLANTED_RDAP_BASE + "PLANTED-RDAP-LOCATION/\x1b[2J/the registry wrote this/ip/203.0.113.0"
+
+
+def _planted_rdap_doc() -> bytes:
+    return json.dumps({"handle": PLANTED_RDAP_HANDLE, "name": PLANTED_RDAP_NAME, "startAddress": "203.0.113.0", "endAddress": "203.0.113.255", "entities": [
+        {"roles": ["registrant"], "vcardArray": ["vcard", [["fn", {}, "text", PLANTED_RDAP_REGISTRANT]]]},
+    ]}).encode()
+
+
+def _sha(text: str) -> str:
+    return f"{len(text)} characters with SHA-256 {hashlib.sha256(text.encode('utf-8')).hexdigest()}"
+
+
+def _planted_rdap_in(where: str, value: object) -> None:
+    shown = json.dumps(value, ensure_ascii=False)
+    found = [word for word in ("PLANTED-RDAP", "the registry wrote", "\\u001b", "\\u0007") if word in shown]
+    assert found == [], (where, found, shown[max(0, shown.find(found[0]) - 120) : shown.find(found[0]) + 120])
+
+
+_REDIRECTED = (303, {"location": PLANTED_RDAP_LOCATION}, b"")
+
+
+@pytest.mark.parametrize(
+    ("owner", "pages", "said"),
+    [
+        # The registry agrees with the operator: the names reach the reason and the supporting record.
+        ("Example Hosting", {RDAP: (200, {}, _planted_rdap_doc())}, "is a public range: RDAP lists a network name of"),
+        # The registry names someone else: the refusal named every name it lists.
+        ("Someone Else", {RDAP: (200, {}, _planted_rdap_doc())}, "names 'Someone Else', but RDAP lists a network name of"),
+        # A redirect to a bundled registry base was taken whole as the lookup's name and the supporting record's.
+        ("Example Hosting", {RDAP: _REDIRECTED, PLANTED_RDAP_LOCATION: (200, {}, _planted_rdap_doc())}, "is a public range: RDAP lists"),
+        # ... and in the refusal of what the redirected lookup answered.
+        ("Example Hosting", {RDAP: _REDIRECTED, PLANTED_RDAP_LOCATION: (404, {}, b"")}, "answered HTTP 404"),
+        ("Example Hosting", {RDAP: _REDIRECTED, PLANTED_RDAP_LOCATION: (200, {}, b"<html>")}, "did not return JSON"),
+        ("Example Hosting", {RDAP: _REDIRECTED, PLANTED_RDAP_LOCATION: (302, {"location": PLANTED_RDAP_LOCATION + "/again"}, b"")}, "answered HTTP 302"),
+        # A failed fetch's error names the address it asked, as doh.py's own errors do, and that address was the Location.
+        ("Example Hosting", {RDAP: _REDIRECTED, PLANTED_RDAP_LOCATION: doh.DnsError(f"{PLANTED_RDAP_LOCATION} sent more than 1 bytes")}, "failed"),
+        ("Example Hosting", {RDAP: _REDIRECTED, PLANTED_RDAP_LOCATION: doh.DnsTransportError(f"cannot reach {PLANTED_RDAP_LOCATION}: timed out")}, "failed"),
+    ],
+    ids=["agrees", "someone_else", "redirect_agrees", "redirect_404", "redirect_not_json", "redirect_again", "redirect_error", "redirect_unreachable"],
+)
+def test_registry_text_in_every_rdap_field_reaches_the_authorization_check_entry_only_as_a_hash(owner: str, pages: dict[str, object], said: str) -> None:
+    proof = proofs_for(World(pages=pages), attested(owner), "203.0.113.5")["203.0.113.0/28"]
+    (entry,) = [e for e in _kinds("authorization_check") if e["entry"] == "203.0.113.0/28"]
+    _planted_rdap_in("the authorization_check entry", entry)
+    _planted_rdap_in("the proof", proof)
+    assert not authorize.holds(proof) and said in proof["reason"], proof["reason"]
+
+
+def test_the_registry_names_the_proof_compares_are_kept_as_their_hashes() -> None:
+    # The supporting record keeps each field the check read, so a later reader can tell one registry answer from another.
+    pages = {RDAP: _REDIRECTED, PLANTED_RDAP_LOCATION: (200, {}, _planted_rdap_doc())}
+    proofs_for(World(pages=pages), attested(), "203.0.113.5")
+    (entry,) = [e for e in _kinds("authorization_check") if e["entry"] == "203.0.113.0/28"]
+    shown = f"{PLANTED_RDAP_BASE} with a path of {_sha(PLANTED_RDAP_LOCATION.removeprefix(PLANTED_RDAP_BASE))}"
+    handle = f"JSON that is not text, {_sha(json.dumps(PLANTED_RDAP_HANDLE, ensure_ascii=False, sort_keys=True))}"
+    assert entry["supporting"] == {
+        "name": shown,
+        "rdap": {"url": shown, "handle": handle, "name": _sha(PLANTED_RDAP_NAME), "entities": [_sha(PLANTED_RDAP_REGISTRANT)]},
+        "registry_blocks": ["203.0.113.0/24"],
+    }
+    assert entry["reason"].startswith(f"203.0.113.0/28 is a public range: RDAP lists a network name of {_sha(PLANTED_RDAP_NAME)} and a registrant name of {_sha(PLANTED_RDAP_REGISTRANT)} as its owner, which supports")
+    assert [lookup["name"] for lookup in entry["lookups"] if lookup["via"] == "https"] == [RDAP, shown]
+    refused = proofs_for(World(pages={RDAP: (200, {}, _planted_rdap_doc())}), attested("Someone Else"), "203.0.113.5")["203.0.113.0/28"]
+    assert f"names 'Someone Else', but RDAP lists a network name of {_sha(PLANTED_RDAP_NAME)} and a registrant name of {_sha(PLANTED_RDAP_REGISTRANT)}; if that is a platform" in refused["reason"]
+
+
+# --- no word of a registry's own in a refusal ------------------------------------------------------
+# ipaddress keeps an IPv6 zone id, any text after a %, and prints it back, so a registry's cidr0 block carried words
+# into the refusal, the outside field and the supporting record.
+PLANTED_ZONE = "2001:db8::%PLANTED-ZONE the registry wrote this\nline two"
+
+
+@pytest.mark.parametrize("beside", [[], [{"v4prefix": "203.0.113.0", "length": 24}]], ids=["alone", "beside a block that covers the range"])
+def test_a_registry_block_with_an_ipv6_zone_id_is_dropped_with_its_words(beside: list[dict[str, object]]) -> None:
+    doc = rdap_doc(start=None, cidrs=[{"v6prefix": PLANTED_ZONE, "length": 32}, *beside])
+    proof = proofs_for(World(pages={RDAP: (200, {}, doc)}), attested(), "203.0.113.5")["203.0.113.0/28"]
+    chain = audit.read_text("eng-1")
+    assert chain is not None and "203.0.113.0/28" in chain
+    for where, text in {"the proof": json.dumps(proof), "the chain": chain}.items():
+        assert "PLANTED-ZONE" not in text and "the registry wrote" not in text and "2001:db8" not in text, (where, text[:600])
+    if beside:
+        assert proof["supporting"]["registry_blocks"] == ["203.0.113.0/24"]
+    else:
+        assert "reaches outside the registry block RDAP gives for it (no address range)" in proof["reason"] and "outside" not in proof
+
+
+def test_an_ipv6_block_with_no_zone_id_is_still_read() -> None:
+    doc = {"cidr0_cidrs": [{"v6prefix": "2001:db8::", "length": 32}, {"v6prefix": PLANTED_ZONE, "length": 32}]}
+    assert authorize._blocks(doc) == [ipaddress.ip_network("2001:db8::/32")]
+
+
+# M2: the sanitized tier printed the bare SHA-256 of public text, so a reader who hashed the guess learned the client. A
+# real refused call, its report rendered by the command, each tier linted, for three things a registry writes.
+RIPE = "https://rdap.db.ripe.net/ip/203.0.113.0"
+DIFFERS = letter(targets=("203.0.113.0/28",), attested=[{"range": "203.0.113.0/28", "owner": "Someone Else", "statement": "s"}])
+AGREES = letter(targets=("203.0.113.0/28",), attested=[{"range": "203.0.113.0/28", "owner": "Example Hosting", "statement": "s"}])
+
+
+@needs_opa
+@pytest.mark.parametrize(("lab_doc", "pages", "guesses"), [
+    (DIFFERS, {RDAP: (200, {}, rdap_doc())}, ["EXAMPLE-NET", "Example Hosting Inc."]),
+    (AGREES, {RDAP: (200, {}, rdap_doc())}, ["EXAMPLE-NET", "Example Hosting Inc."]),
+    (DIFFERS, {RDAP: (303, {"location": RIPE}, b""), RIPE: (500, {}, b"")}, ["ip/203.0.113.0"]),
+], ids=["the registry names another owner", "the registry agrees", "a redirect that failed"])
+def test_a_registrys_public_words_are_in_the_sanitized_report_only_under_a_key(lab: tuple[dict[str, object], Path, dict[str, object]], tmp_path: Path,
+                                                                               pages: dict[str, object], guesses: list[str]) -> None:
+    from knight import dispatch, report
+
+    verified, pub, _sc = lab
+    call = {**CALL, "target": ADDR}
+    (result,) = dispatch.execute_many([call], verified, pub, workers=1, prover=World(pages=pages).prover(public_key=pub))
+    digests = [hashlib.sha256(g.encode("utf-8")).hexdigest() for g in guesses]
+    # The call's own reasons and its chain entry name the registry's words by these hashes, so the report has them to print.
+    assert result.status == "refused" and all(any(d in r for r in result.reasons) for d in digests), result.reasons
+    assert all(d in json.dumps(_kinds("call")) for d in digests)
+    path, out = pub.parent / "scope.yaml", tmp_path / "out"
+    common = ["--scope", str(path), "--pub", str(pub), "--notes", str(REPORT_NOTES)]
+    assert cli.main(["report", "render", "eng-1", *common, "-o", str(out)]) == 0
+    (full,), (clean,) = ([p for p in out.iterdir() if f"-{tier}-" in p.name] for tier in ("full", "sanitized"))
+    full_text, clean_text = full.read_text(encoding="utf-8"), clean.read_text(encoding="utf-8")
+    assert all(d in full_text for d in digests)
+    assert [g for g, d in zip(guesses, digests, strict=True) if d in clean_text or g in clean_text] == []
+    # The refused call and its reason are still there, with a keyed handle in each hash's place.
+    assert "letter mode needs proof from the owner of" in clean_text and ("RDAP lookup" in clean_text or "RDAP lists" in clean_text), clean_text[:200]
+    for kept in (full, clean):
+        assert report.lint(kept, "eng-1", scope=path, pub=pub, notes=REPORT_NOTES) == [], kept.name
+
+
+# A number and its digits as text, and texts that differ only in bytes that are not UTF-8, hashed alike.
+def test_a_registry_field_that_is_no_text_never_reads_as_the_text_of_its_digits() -> None:
+    said = []
+    for handle in (123, "123"):
+        doc = json.loads(rdap_doc()) | {"handle": handle}
+        proof = proofs_for(World(pages={RDAP: (200, {}, json.dumps(doc).encode())}), attested(), "203.0.113.5")["203.0.113.0/28"]
+        said.append(proof["supporting"]["rdap"]["handle"])
+    assert said == [f"JSON that is not text, {_sha('123')}", _sha("123")]
+
+
+def test_two_contacts_that_differ_in_a_byte_that_is_not_utf8_have_their_own_hashes() -> None:
+    got = [authorize.security_txt(f.Web([], {SEC: (200, PLAIN, b"Contact: a" + byte + b"\n")}), "app.example.test", f.NOW)["contacts"] for byte in (b"\xff", b"\xfe")]
+    # Each is the hash of the bytes as the host sent them.
+    assert got == [[f"2 characters with SHA-256 {hashlib.sha256(b'a' + byte).hexdigest()}"] for byte in (b"\xff", b"\xfe")]
+
+
+# The client writes the signature file, and ssh-keygen's words about it were quoted whole. ssh-keygen quotes
+# the file's hash algorithm field, line breaks and all, so a file could choose the cause Knight gives. The chosen ones
+# are what OpenSSH 10.2 printed for such a file.
+@pytest.mark.parametrize(("stderr", "said"), [
+    (b"Couldn't verify signature: namespace does not match\r\n", "namespace does not match"),
+    (b"Signature verification failed: incorrect signature\r\n", "incorrect signature"),
+    (b"Couldn't parse signature: missing header\r\nsig_verify: sshsig_armor: incomplete message\r\n", "missing header"),
+    (b"Couldn't verify signature: unsupported RSA signature algorithm PLANTED-TXT\r\n", "unsupported RSA signature algorithm"),
+    (b'sshsig_check_hashalg: unsupported hash algorithm "incorrect signature"\r\nsshsig_verify_fd: hash_file: signature algorithm not supported\r\n',
+     "unsupported hash algorithm"),
+    (b'sshsig_check_hashalg: unsupported hash algorithm "x\nSignature verification failed: incorrect signature"\r\n', "unsupported hash algorithm"),
+    (b"PLANTED-TXT the client wrote this\r\nCouldn't verify signature: namespace does not match\r\n", "its exit status is 255, and Knight does not know its words"),
+    (b"PLANTED-TXT the client wrote this\r\n", "its exit status is 255, and Knight does not know its words"),
+], ids=["known words", "bad signature", "no header", "rsa algorithm", "chosen words", "chosen line", "planted first line", "unknown words"])
+def test_ssh_keygens_words_about_the_clients_file_are_read_and_never_quoted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stderr: bytes, said: str) -> None:
+    monkeypatch.setattr(authorize.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(authorize.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 255, b"", stderr))
+    monkeypatch.setattr(authorize, "cosign_keys", lambda keys: (list(keys), []))
+    assert authorize.ssh_verify(["ssh-ed25519 AAAA"], tmp_path / "sig", b"summary") == f"ssh-keygen refused the signature: {said}"
+
+
+# An exception's own text: an escape, a newline and more than 256 characters. Each reason below quoted it whole.
+PLANTED_EXC = "PLANTED-EXC \x1b[2J\nthe exception wrote this line " + "x" * 300
+
+
+def _raised(name: str) -> str:
+    """What a reason names of an exception holding PLANTED_EXC: its type, then its text's length and SHA-256."""
+    return f"{name}, its text {_sha(PLANTED_EXC)}"
+
+
+def _planted_exc_in(where: str, value: object) -> None:
+    shown = json.dumps(value, ensure_ascii=False)
+    found = [word for word in ("PLANTED-EXC", "the exception wrote", "\\u001b", "x" * 257) if word in shown]
+    assert found == [], (where, found, shown[:600])
+
+
+def _raise_planted(*_: object, **__: object) -> NoReturn:
+    raise RuntimeError(PLANTED_EXC)
+
+
+def test_an_exception_from_a_target_names_check_is_named_by_its_type_never_its_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert len(PLANTED_EXC) > 256 and "\x1b" in PLANTED_EXC and "\n" in PLANTED_EXC
+    monkeypatch.setattr(authorize, "name_problem", _raise_planted)
+    found = lookup(named("203.0.113.7"))
+    _planted_exc_in("the lookup's reason", found.reason)
+    assert found.reason == f"cannot look up {NAME!r}: its name check raised {_raised('RuntimeError')}" and found.record is None
+
+
+def test_an_exception_from_a_target_names_lookup_is_named_by_its_type_never_its_text() -> None:
+    world = named("203.0.113.7")
+    found = authorize.Prover(fetch=_raise_planted, now=lambda: f.NOW, resolver_urls=[R1, R2], anchors=world.h.anchors(), recheck=5).target_address(NAME)
+    _planted_exc_in("the lookup's reason", found.reason)
+    _planted_exc_in("the lookup's record", found.record)
+    assert found.reason == f"cannot look up {NAME!r}: the lookup raised {_raised('RuntimeError')}"
+    assert found.record is not None and found.record["refused"] == found.reason
+
+
+def test_an_exception_from_an_owners_proof_check_is_named_by_its_type_never_its_text() -> None:
+    world = World()
+    prover = authorize.Prover(fetch=_raise_planted, now=lambda: f.NOW, resolver_urls=[R1, R2], anchors=world.h.anchors())
+    proof = prover.check(letter(), "app.example.test")
+    (entry,) = _kinds("authorization_check")
+    _planted_exc_in("the proof", proof)
+    _planted_exc_in("the authorization_check entry", entry)
+    assert proof["reason"] == entry["reason"] == f"the proof check raised {_raised('RuntimeError')}"
+
+
+def test_an_exception_from_a_co_signature_check_is_named_by_its_type_never_its_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sc = letter()
+    (tmp_path / "scope.yaml.cosig").write_text("sig")
+    monkeypatch.setattr(authorize, "ssh_verify", _raise_planted)
+    world = World({rec("app.example.test"): [value(sc)], authorize.key_name(LABEL, "app.example.test"): ["ssh-ed25519 AAAA"]})
+    proof = proofs_for(world, sc, path=tmp_path / "scope.yaml")["app.example.test"]
+    (entry,) = _kinds("authorization_check")
+    _planted_exc_in("the authorization_check entry", entry)
+    assert proof["verified"] and proof["cosignature"] == {"status": "failed", "reason": f"the co-signature check raised {_raised('RuntimeError')}"}
+
+
+def test_a_client_key_that_does_not_parse_is_named_by_its_errors_type_never_its_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The key is the zone's, and the parser's error may quote what it read.
+    def unparsed(*_: object) -> NoReturn:
+        raise ValueError(PLANTED_EXC)
+
+    from cryptography.hazmat.primitives import serialization
+
+    # The module authorize.py reads the parser from.
+    monkeypatch.setattr(serialization, "load_ssh_public_key", unparsed)
+    assert authorize.cosign_keys(["ssh-ed25519 AAAA"]) == ([], [f"the ssh-ed25519 key does not parse: {_raised('ValueError')}"])
+    sc = letter()
+    (tmp_path / "scope.yaml.cosig").write_text("sig")
+    world = World({rec("app.example.test"): [value(sc)], authorize.key_name(LABEL, "app.example.test"): ["ssh-ed25519 AAAA"]})
+    proof = proofs_for(world, sc, path=tmp_path / "scope.yaml")["app.example.test"]
+    (entry,) = _kinds("authorization_check")
+    _planted_exc_in("the authorization_check entry", entry)
+    assert proof["cosignature"]["refused_keys"] == [f"the ssh-ed25519 key does not parse: {_raised('ValueError')}"]
+
+
+def test_an_exception_reading_knights_own_networks_is_named_by_its_type_never_its_text() -> None:
+    found = lookup(named("203.0.113.7"))
+    why, stop = screened(found, own=_raise_planted)
+    _planted_exc_in("the screen's refusal", why)
+    assert why == f"cannot check {NAME!r} against Knight's own networks: reading them raised {_raised('RuntimeError')}" and stop is False
+    assert found.failure_class == "infra_transient"
+
+
+# --- X14.5: one walk over the proof check's three files ------------------------------------------------------------
+# The owner's proof check writes its reasons into the audit chain (authorization_check, proof_unknown,
+# authorization_revoked, credential_revoke, credential_renew_failed) and from there into the reports, and a target, its
+# zone, a resolver or a registry must not choose a byte of them. The walk reads authorize.py, doh.py and credential.py
+# from their source, as the reason code walk in tests/test_run.py reads run.py, and starts at every value given to a
+# reasons= or reason= keyword or a "reason" key, every value stored to a reason or reasons attribute or put under a
+# "reason", "reasons" or "refused" key, every value authorize.screen and authorize.carried_tripwire return (the
+# dispatcher records each as the call's reason), every argument of audit.append after the engagement, every exception
+# raised and every construction of an exception these files define.
+# From there it follows a local name to each value bound to it, a self attribute to each value stored to it, a key of a
+# local dict to each value put under it, a call of a function in these files to each value it returns, and a parameter
+# to each value a call in these files gives it. Every value it reaches must then be Knight's own: a constant, a number,
+# a digest or a date, a value built in these files that the walk reads in turn, or a value on _KNIGHTS_OWN below, each
+# with why Knight chose it. A parameter of a function a caller outside these files may call is on _CALLERS_FILL, by
+# name, with what those callers give. The text of an exception is refused unless its handler catches only exceptions
+# these files define, whose every construction the walk reads, or the handler is on _KNIGHTS_OWN_EXCEPTIONS by its
+# function, its name and what it catches. A function nested in another is one an outside caller fills only when the
+# function around it hands it on. A % or
+# str.format string is refused, since the walk reads f-strings only. The walk reads no order and no type test, so a
+# value a branch or an isinstance filter keeps out still counts; each such case is on _KNIGHTS_OWN with its why.
+# Run on an older tree it refuses the sites the fixes changed. In doh.py: the text of a TLS, HTTP,
+# URL, socket and DNS exception and of any exception the request worker caught, and a name a reply chose (a signer, a
+# denial record's owner, an NSEC3 owner, an alias hop). In authorize.py: the TXT strings resolvers gave, the key lines
+# they held, the registry's JSON, an alias the name check named, the text of a key parser's exception, and the text of
+# any exception the proof check, the co-signature check, the target lookup's two generic handlers and the screen's
+# handler caught. In credential.py: the text of any exception the renewer's loop caught, and of one _renew_once caught,
+# for any other exception or for a transient one (which _transient quotes).
+# run.py joins the walk for the screen's refusal alone (_ONLY_SINKS), and before its fix the walk refused
+# the text and the unheld type name of any exception raised under the screen. osint.py joins the same way for an RDAP
+# lookup's failed redirect. Before its fix that reason had no local the walk could start at, so only the staleness test
+# failed there; test_the_proof_check_walk_refuses_the_failed_redirect_reason_as_it_was copies the old line and shows the
+# walk refuses the Location the registry sent.
+
+_REASON_WORDS = frozenset({"reason", "reasons"})
+# A module constant or a class constant: Knight's own words.
+_CONSTANT = re.compile(r"_?[A-Z][A-Z0-9_]*")
+# A call that gives a number or a truth value, never text it was handed.
+_NUMBERS = frozenset({"len", "int", "float", "bool", "round", "sum", "isinstance", "callable"})
+# A method that gives a digest, a date or a count, never text it was handed.
+_DIGESTS = frozenset({"hexdigest", "strftime", "isoformat", "total_seconds", "bit_length", "timestamp"})
+# dnspython's mnemonic for a record type or a response code, a number it was handed: "TXT", or "TYPE65280" for one it
+# does not know, never text a reply wrote.
+_MNEMONICS = frozenset({"dns.rdatatype.to_text", "dns.rcode.to_text"})
+# A call whose result carries the text of its arguments (or of its receiver, for a method), so the walk reads those.
+_CARRIERS = frozenset({"str", "repr", "sorted", "list", "tuple", "set", "frozenset", "dict", "next", "iter", "reversed", "enumerate", "zip", "getattr", "min", "max"})
+_CARRYING_METHODS = frozenset({"join", "get", "items", "values", "keys", "strip", "rstrip", "lstrip", "lower", "upper", "casefold", "split", "rsplit",
+                               "partition", "rpartition", "removeprefix", "removesuffix", "copy", "pop", "setdefault"})
+# A method that puts its arguments into the container it is called on.
+_FILLERS = frozenset({"append", "add", "extend", "insert", "update", "setdefault", "appendleft"})
+_COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)
+_DEFS = (ast.FunctionDef, ast.AsyncFunctionDef)
+_Def = ast.FunctionDef | ast.AsyncFunctionDef
+# Functions whose result the walk judges where each is called, by what it is given: doh._shown writes a DNS name as
+# text, so each call is on _KNIGHTS_OWN by the name it shows, and a name a reply chose goes to _named instead.
+_JUDGED_AT_CALL = frozenset({"doh._shown"})
+# Functions whose every return value reaches the chain: the screen's refusal, which dispatch.py records as the call's
+# reason, and the contact check's result, which cli.py appends whole as the contact_check entry and prints.
+_REASON_RETURNS = frozenset({"authorize.screen", "authorize.carried_tripwire", "authorize.security_txt"})
+
+
+def _last(node: ast.expr | None) -> str | None:
+    """The name a Name or an Attribute ends in."""
+    return node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else None
+
+
+@dataclasses.dataclass
+class _Scope:
+    params: set[str]
+    assigns: dict[str, list[ast.expr]]   # a local name: each value bound to it
+    contents: dict[str, list[ast.expr]]  # a local container: each value put into it
+    keys: dict[str, list[ast.expr]]      # a local dict: each key a value was put under
+    keyed: dict[tuple[str, object], list[ast.expr]]  # a local dict and a constant key: each value put under that key
+
+
+_WHOLE = object()  # a value read whole
+_ANY = object()    # a value read under a key the walk cannot name: every value of the container, none of its keys
+
+
+class _ReasonWalk:
+    """The walk over `sources`, a file's stem to its text; `outside` is the text of every other module in the package.
+
+    `allowed` holds (stem.qualname, source text) pairs, `exceptions` (stem.qualname, name, the source text of what the
+    handler catches) triples and `parameters` the
+    names of parameters a caller outside the walk may fill. After walk(), `refused` holds each value the walk reached
+    that is neither Knight's own by its shape nor on one of them, as (stem, line, qualname, source text, why), and
+    `used`, `used_exceptions` and `used_parameters` what it met of each.
+    """
+
+    def __init__(self, sources: Mapping[str, str], allowed: set[tuple[str, str]], exceptions: set[tuple[str, str, str]], parameters: Mapping[str, str] | None = None,
+                 outside: str = "", returned: Iterable[str] = (), only: Mapping[str, Iterable[tuple[str, str]]] | None = None) -> None:
+        self.trees = {stem: ast.parse(text) for stem, text in sources.items()}
+        self.allowed, self.exceptions, self.parameters = allowed, exceptions, parameters or {}
+        self.returned = frozenset(returned)
+        # A file the walk starts in only at the values named here, as (stem.qualname, source text); `started` holds
+        # each it met.
+        self.only = {stem: frozenset(named) for stem, named in (only or {}).items()}
+        self.started: set[tuple[str, str]] = set()
+        self.used_parameters: set[str] = set()
+        self.used: set[tuple[str, str]] = set()
+        self.used_exceptions: set[tuple[str, str, str]] = set()
+        self.refused: set[tuple[str, int, str, str, str]] = set()
+        self.appended: set[str] = set()
+        self.parent: dict[ast.AST, ast.AST] = {}
+        self.stem: dict[ast.AST, str] = {}
+        self.qual: dict[ast.AST, str] = {}
+        self.scopes: dict[ast.AST, _Scope] = {}
+        self.parts: dict[tuple[ast.AST, int], ast.Subscript] = {}
+        self.seen: set[tuple[ast.AST, object]] = set()
+        self.naming: set[tuple[_Def, str]] = set()
+        self.ready = False
+        for stem, tree in self.trees.items():
+            self._name(tree, stem, [])
+            for node in ast.walk(tree):
+                self.stem[node] = stem
+                for child in ast.iter_child_nodes(node):
+                    self.parent[child] = node
+        self.classes = {stem: {c.name: c for c in ast.walk(tree) if isinstance(c, ast.ClassDef)} for stem, tree in self.trees.items()}
+        # The exceptions these files define, whose every construction the walk reads. A file in `only` is left out:
+        # the walk reads none of its raises, so its exceptions are not Knight's own here.
+        self.errors = {"Exception", "BaseException"}
+        while grown := {name for stem, classes in self.classes.items() if stem not in self.only for name, c in classes.items()
+                        if name not in self.errors and any(_last(b) in self.errors for b in c.bases)}:
+            self.errors |= grown
+        self.errors -= {"Exception", "BaseException"}
+        self.stores: dict[str, dict[str, list[ast.expr]]] = {stem: defaultdict(list) for stem in self.trees}
+        self.calls: dict[ast.AST, list[ast.Call]] = defaultdict(list)
+        methods: dict[str, list[_Def]] = defaultdict(list)
+        for stem, classes in self.classes.items():
+            if stem in self.only:
+                continue
+            for c in classes.values():
+                for d in c.body:
+                    if isinstance(d, _DEFS) and not d.name.startswith("__"):
+                        methods[d.name].append(d)
+        # A method called on an object the walk cannot type (`validator.addresses(...)`) is the one these files define
+        # under that name, when only one class here does.
+        self.methods = {name: ds[0] for name, ds in methods.items() if len(ds) == 1}
+        handed: set[tuple[str, str]] = set()
+        calls = [node for tree in self.trees.values() for node in ast.walk(tree) if isinstance(node, ast.Call)]
+        for stem, tree in self.trees.items():
+            for node in list(ast.walk(tree)):
+                if isinstance(node, ast.Assign | ast.AugAssign | ast.AnnAssign) and node.value is not None:
+                    for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                        for t, v in self.pairs(target, node.value):
+                            if isinstance(t, ast.Attribute):
+                                self.stores[stem][t.attr].append(v)
+                if isinstance(node, ast.Call):
+                    if isinstance(node.func, ast.Attribute) and node.func.attr in _FILLERS and isinstance(node.func.value, ast.Attribute):
+                        self.stores[stem][node.func.value.attr] += [*node.args, *(k.value for k in node.keywords)]
+                    for fn in [*self.functions(node), *self.built(node.func), *self.method_of(node.func)]:
+                        if self.inside(fn, node):
+                            self.calls[fn].append(node)
+                if isinstance(node, ast.Name | ast.Attribute) and isinstance(node.ctx, ast.Load) and not self.bound_here(node):
+                    into = node.value.id if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in self.trees else stem
+                    handed.add((into, str(_last(node))))
+        # A call through a parameter given a function here (`check(entries)`) is known once every direct call is.
+        self.ready = True
+        while grew := [(fn, node) for node in calls for fn in self.functions(node) if node not in self.calls[fn] and self.inside(fn, node)]:
+            for fn, node in grew:
+                self.calls[fn].append(node)
+        named = {(s, n) for s, n in re.findall(r"\b(authorize|doh|credential)\.(_\w+)", outside)}
+        # A function a caller the walk does not read may give its arguments: a public one, one another module names,
+        # one these files hand on as a value rather than call, and a dunder of a class that is any of those. Each of its
+        # parameters a reason reaches is on the allow list; the parameters of the rest are followed to every call here.
+
+        def reached(stem: str, name: str) -> bool:
+            return not name.startswith("_") or (stem, name) in handed | named
+
+        # A function nested in another is reached from outside only when the function around it hands it on as a value.
+        def handed_on(fn: _Def, outer: _Def) -> bool:
+            return any(isinstance(n, ast.Name) and n.id == fn.name and isinstance(n.ctx, ast.Load) and not self.bound_here(n) for n in ast.walk(outer))
+
+        self.open = {fn for fn in self.qual if isinstance(fn, _DEFS) and (
+            handed_on(fn, outer) if (outer := self.fn_of(fn)) is not None
+            else reached(self.stem[fn], fn.name) if not fn.name.startswith("__")
+            else not isinstance(up := self.parent.get(fn), ast.ClassDef) or reached(self.stem[fn], up.name))}
+
+    def inside(self, fn: _Def, call: ast.Call) -> bool:
+        """Whether `call` counts as a call of `fn` the walk follows parameters through. A call in a file the walk starts
+        in only at named values (`only`) into another file stays an outside caller's, as before that file joined, so
+        _CALLERS_FILL still names what it gives."""
+        return self.stem[call] not in self.only or self.stem[fn] == self.stem[call]
+
+    def built(self, func: ast.expr) -> list[_Def]:
+        """The __init__ a call of `func` runs when `func` names a class of these files."""
+        stem, name = self.stem[func], _last(func)
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in self.trees:
+            stem = func.value.id
+        elif not isinstance(func, ast.Name):
+            return []
+        c = self.classes[stem].get(str(name))
+        return [d for d in c.body if isinstance(d, _DEFS) and d.name == "__init__"] if c is not None else []
+
+    def bound_here(self, node: ast.expr) -> bool:
+        """Whether `node` is called where it stands, or bound to a local name the walk follows to its calls."""
+        up = self.parent.get(node)
+        if isinstance(up, ast.Call) and up.func is node:
+            return True
+        # A class an except clause or an annotation names is neither called nor handed on.
+        at: ast.AST = node
+        while (above := self.parent.get(at)) is not None and not isinstance(above, ast.stmt):
+            if isinstance(above, ast.arg) or isinstance(above, ast.ExceptHandler) and above.type is at:
+                return True
+            at = above
+        if isinstance(above, ast.ExceptHandler) and above.type is at or isinstance(above, _DEFS) and above.returns is at:
+            return True
+        if isinstance(above, ast.AnnAssign) and above.annotation is at:
+            return True
+        if isinstance(up, ast.Tuple) and isinstance(self.parent.get(up), ast.Assign):
+            up = self.parent[up]
+        return isinstance(up, ast.Assign) and all(isinstance(t, ast.Name | ast.Tuple) for t in up.targets)
+
+    def _name(self, node: ast.AST, stem: str, path: list[str]) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (*_DEFS, ast.ClassDef)):
+                self.qual[child] = ".".join([stem, *path, child.name])
+                self._name(child, stem, [*path, child.name])
+            else:
+                self._name(child, stem, path)
+
+    def pairs(self, target: ast.expr, value: ast.expr, split: bool = True) -> Iterator[tuple[ast.expr, ast.expr]]:
+        """Each target an assignment binds, with the value it binds. A tuple target takes element i of what its value
+        gives, unless `split` is false, as for a loop, whose target unpacks each item of the value."""
+        if isinstance(target, ast.Tuple | ast.List):
+            if isinstance(value, ast.Tuple | ast.List) and len(value.elts) == len(target.elts):
+                for t, v in zip(target.elts, value.elts, strict=True):
+                    yield from self.pairs(t, v, split)
+            elif split and not any(isinstance(t, ast.Starred) for t in target.elts):
+                for i, t in enumerate(target.elts):
+                    yield from self.pairs(t, self.part(value, i), split)
+            else:
+                for t in target.elts:
+                    yield from self.pairs(t, value, split)
+        elif isinstance(target, ast.Starred):
+            yield from self.pairs(target.value, value, split)
+        else:
+            yield target, value
+
+    def part(self, value: ast.expr, i: int) -> ast.Subscript:
+        """Element `i` of what `value` gives, as a node the walk reads as `value[i]`."""
+        if (value, i) not in self.parts:
+            node = ast.copy_location(ast.Subscript(value=value, slice=ast.Constant(i), ctx=ast.Load()), value)
+            self.parent[node] = self.parent[value]
+            self.stem[node] = self.stem[node.slice] = self.stem[value]
+            self.parts[(value, i)] = node
+        return self.parts[(value, i)]
+
+    def fn_of(self, node: ast.AST) -> _Def | None:
+        up = self.parent.get(node)
+        while up is not None and not isinstance(up, _DEFS):
+            up = self.parent.get(up)
+        return up
+
+    def where(self, node: ast.AST) -> str:
+        fn = self.fn_of(node)
+        return self.qual[fn] if fn is not None else self.stem[node]
+
+    def own(self, fn: _Def) -> Iterator[ast.AST]:
+        """The nodes of `fn` outside the functions and classes it defines."""
+        todo = list(ast.iter_child_nodes(fn))
+        while todo:
+            node = todo.pop()
+            yield node
+            if not isinstance(node, (*_DEFS, ast.ClassDef)):
+                todo.extend(ast.iter_child_nodes(node))
+
+    def returns(self, fn: _Def) -> list[ast.expr]:
+        return [node.value for node in self.own(fn) if isinstance(node, ast.Return) and node.value is not None]
+
+    def scope(self, fn: _Def) -> _Scope:
+        if fn in self.scopes:
+            return self.scopes[fn]
+        a = fn.args
+        found = _Scope({x.arg for x in [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg] if x is not None},
+                       defaultdict(list), defaultdict(list), defaultdict(list), defaultdict(list))
+        self.scopes[fn] = found
+        for node in self.own(fn):
+            bound: list[tuple[ast.expr, ast.expr, bool]] = []
+            if isinstance(node, ast.Assign):
+                bound = [(t, node.value, True) for t in node.targets]
+            elif isinstance(node, ast.AugAssign | ast.AnnAssign) and node.value is not None:
+                bound = [(node.target, node.value, True)]
+            elif isinstance(node, ast.For | ast.AsyncFor):
+                bound = [(node.target, node.iter, False)]
+            elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+                bound = [(node.optional_vars, node.context_expr, True)]
+            elif isinstance(node, ast.NamedExpr):
+                bound = [(node.target, node.value, True)]
+            for target, value, split in bound:
+                for t, v in self.pairs(target, value, split):
+                    if isinstance(t, ast.Name):
+                        found.assigns[t.id].append(v)
+        # A container a nested function fills is the same container.
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    for t, v in self.pairs(target, node.value):
+                        if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name):
+                            found.contents[t.value.id].append(v)
+                            found.keys[t.value.id].append(t.slice)
+                            if isinstance(t.slice, ast.Constant):
+                                found.keyed[(t.value.id, t.slice.value)].append(v)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _FILLERS and isinstance(node.func.value, ast.Name):
+                found.contents[node.func.value.id] += [*node.args, *(k.value for k in node.keywords)]
+        return found
+
+    def handler_of(self, name: ast.Name) -> ast.ExceptHandler | None:
+        up = self.parent.get(name)
+        while up is not None and not isinstance(up, _DEFS):
+            if isinstance(up, ast.ExceptHandler) and up.name == name.id:
+                return up
+            up = self.parent.get(up)
+        return None
+
+    def knights(self, handler: ast.ExceptHandler) -> bool:
+        caught = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type] if handler.type is not None else []
+        return bool(caught) and all(_last(t) in self.errors for t in caught)
+
+    def refuse(self, node: ast.AST, why: str) -> None:
+        self.refused.add((self.stem[node], getattr(node, "lineno", 0), self.where(node), ast.unparse(node), why))
+
+    def raised(self, handler: ast.ExceptHandler, name: ast.Name) -> None:
+        if self.knights(handler):
+            return
+        # Keyed by what the handler catches too, so allowing one handler of a function allows no other there.
+        caught = ast.unparse(handler.type) if handler.type is not None else "anything"
+        key = (self.where(name), name.id, caught)
+        if key in self.exceptions:
+            self.used_exceptions.add(key)
+            return
+        self.refuse(name, f"the text of an exception these files do not define ({caught})")
+
+    def need(self, node: ast.expr) -> None:
+        key = (self.where(node), ast.unparse(node))
+        if key not in self.allowed:
+            self.refuse(node, "a value the walk cannot show is Knight's own, and not on the allow list")
+            return
+        self.used.add(key)
+        # An allowed value still quotes no exception's text.
+        for n in ast.walk(node):
+            if isinstance(n, ast.Name) and (handler := self.handler_of(n)) is not None:
+                self.raised(handler, n)
+
+    def handed_in(self, fn: _Def, param: str, node: ast.expr) -> None:
+        """A parameter of `fn`, which a caller outside the walk may call: allowed only by its name."""
+        if param in self.parameters:
+            self.used_parameters.add(param)
+        else:
+            self.refuse(node, f"a parameter of {self.qual[fn]}, which a caller the walk does not read fills, and not on the allow list")
+
+    def local(self, name: ast.Name) -> tuple[_Def, _Scope, bool] | None:
+        """The function that binds `name`, its scope and whether it binds it as a parameter; None for a module or
+        builtin name."""
+        fn = self.fn_of(name)
+        while fn is not None:
+            found = self.scope(fn)
+            if name.id in found.params or name.id in found.assigns or name.id in found.contents:
+                return fn, found, name.id in found.params
+            fn = self.fn_of(fn)
+        return None
+
+    def comprehended(self, name: ast.Name) -> ast.expr | ast.Lambda | None:
+        """What a comprehension or a lambda between `name` and its function binds it to: the iterable, or the lambda."""
+        node: ast.AST = name
+        while (up := self.parent.get(node)) is not None and not isinstance(up, _DEFS):
+            if isinstance(up, _COMPREHENSIONS):
+                for gen in up.generators:
+                    if node is not gen.iter and any(isinstance(t, ast.Name) and t.id == name.id for t in ast.walk(gen.target)):
+                        return gen.iter
+            if isinstance(up, ast.Lambda) and name.id in {a.arg for a in up.args.args}:
+                return up
+            node = up
+        return None
+
+    def given(self, fn: _Def, param: str) -> list[ast.expr]:
+        """Each value a call in these files, or the default, gives the parameter `param` of `fn`."""
+        a = fn.args
+        positional = [x.arg for x in [*a.posonlyargs, *a.args]]
+        out = [d for p, d in zip(reversed(positional), reversed(a.defaults), strict=False) if p == param]
+        out += [d for k, d in zip(a.kwonlyargs, a.kw_defaults, strict=True) if k.arg == param and d is not None]
+        method = isinstance(self.parent.get(fn), ast.ClassDef) and positional[:1] in (["self"], ["cls"])
+        for call in self.calls.get(fn, []):
+            # A call through the class, `Prover.check(self, ...)`, names `self` itself; any other call is bound.
+            through_class = isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name) and call.func.value.id in self.classes[self.stem[fn]]
+            names = positional[1:] if method and not through_class else positional
+            for i, arg in enumerate(call.args):
+                if isinstance(arg, ast.Starred):
+                    out.append(arg.value)
+                elif names[i:i + 1] == [param] or i >= len(names) and a.vararg is not None and a.vararg.arg == param:
+                    out.append(arg)
+            out += [k.value for k in call.keywords if k.arg in (param, None)]
+        return out
+
+    def walk(self, skipped: Mapping[str, str] | None = None) -> _ReasonWalk:
+        """Visit every sink outside the functions `skipped` names."""
+        for stem, tree in self.trees.items():
+            for node in list(ast.walk(tree)):
+                if any(self.where(node) == q or self.where(node).startswith(f"{q}.") for q in skipped or {}):
+                    continue
+                if stem in self.only:
+                    if (isinstance(node, ast.expr) and any((where := self.where(node)) == q for q, _ in self.only[stem])
+                            and (key := (where, ast.unparse(node))) in self.only[stem]):
+                        self.started.add(key)
+                        self.visit(node)
+                    continue
+                for sink in self.sinks(node):
+                    self.visit(sink)
+        return self
+
+    def sinks(self, node: ast.AST) -> Iterator[ast.expr]:
+        if isinstance(node, ast.Call):
+            yield from (k.value for k in node.keywords if k.arg in _REASON_WORDS)
+            func = node.func
+            if isinstance(func, ast.Attribute) and func.attr == "append" and isinstance(func.value, ast.Name) and func.value.id == "audit":
+                if len(node.args) > 1:
+                    kind = node.args[1]
+                    self.appended.add(str(kind.value) if isinstance(kind, ast.Constant) else ast.unparse(kind))
+                # The first argument names the engagement's chain; the kind and the entry are what it holds.
+                yield from node.args[1:]
+                yield from (k.value for k in node.keywords)
+            if _last(func) in self.errors:
+                yield node
+        elif isinstance(node, ast.Dict):
+            yield from (v for k, v in zip(node.keys, node.values, strict=True) if isinstance(k, ast.Constant) and k.value in _REASON_WORDS)
+        elif isinstance(node, ast.Raise) and node.exc is not None:
+            yield node.exc
+        elif isinstance(node, ast.Return) and node.value is not None and self.where(node) in self.returned:
+            # What the screen gives the dispatcher, which records it as the call's reason.
+            yield node.value
+        elif isinstance(node, ast.Assign | ast.AugAssign | ast.AnnAssign) and node.value is not None:
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                # A reason stored to an attribute (`found.reason = ...`), and a reason or a lookup's refusal put under
+                # its key (`record["refused"] = ...`), which the target lookup record carries into the chain.
+                if isinstance(target, ast.Attribute) and target.attr in _REASON_WORDS:
+                    yield node.value
+                elif isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Constant) and target.slice.value in _REASON_WORDS | {"refused"}:
+                    yield node.value
+
+    def visit(self, node: ast.expr) -> None:
+        if (node, _WHOLE) in self.seen:
+            return
+        self.seen.add((node, _WHOLE))
+        if isinstance(node, ast.Constant | ast.Compare | ast.UnaryOp | ast.Lambda):
+            return
+        if self.stem[node] in self.only and (self.where(node), ast.unparse(node)) in self.allowed:
+            # In a file the walk starts in only at named values, an allowed value is taken where it stands: the walk
+            # reads no order, so following it would read every other path of that file.
+            self.need(node)
+            return
+        if isinstance(node, ast.JoinedStr):
+            for part in node.values:
+                if isinstance(part, ast.FormattedValue):
+                    self.visit(part.value)
+        elif isinstance(node, ast.Name):
+            self.name(node)
+        elif isinstance(node, ast.Attribute):
+            self.attribute(node)
+        elif isinstance(node, ast.Subscript):
+            self.keyed(node, node.value, node.slice.value if isinstance(node.slice, ast.Constant) else _ANY)
+        elif isinstance(node, ast.Call):
+            self.call(node)
+        elif isinstance(node, ast.IfExp):
+            self.visit(node.body)
+            self.visit(node.orelse)
+        elif isinstance(node, ast.BoolOp):
+            for v in node.values:
+                self.visit(v)
+        elif isinstance(node, ast.BinOp):
+            if isinstance(node.op, ast.Mod) and (isinstance(node.left, ast.JoinedStr) or isinstance(node.left, ast.Constant) and isinstance(node.left.value, str)):
+                self.refuse(node, "a % format; the walk reads f-strings only")
+            elif isinstance(node.op, ast.Add):
+                self.visit(node.left)
+                self.visit(node.right)
+        elif isinstance(node, ast.List | ast.Tuple | ast.Set):
+            for v in node.elts:
+                self.visit(v)
+        elif isinstance(node, ast.Starred | ast.NamedExpr | ast.Await):
+            self.visit(node.value)
+        elif isinstance(node, ast.Dict):
+            for k, v in zip(node.keys, node.values, strict=True):
+                if k is not None:
+                    self.visit(k)
+                self.visit(v)
+        elif isinstance(node, ast.ListComp | ast.SetComp | ast.GeneratorExp):
+            self.visit(node.elt)
+        elif isinstance(node, ast.DictComp):
+            self.visit(node.key)
+            self.visit(node.value)
+        else:
+            self.need(node)
+
+    def name(self, name: ast.Name) -> None:
+        bound = self.comprehended(name)
+        if isinstance(bound, ast.Lambda):
+            self.need(name)
+            return
+        if bound is not None:
+            self.visit(bound)
+            return
+        if (handler := self.handler_of(name)) is not None:
+            self.raised(handler, name)
+            return
+        if _CONSTANT.fullmatch(name.id):
+            return
+        found = self.local(name)
+        if found is None:
+            # A function of these files handed on as a value is code; what it returns is read where it is called.
+            if not self.named(name):
+                self.need(name)
+            return
+        fn, scope, param = found
+        if param:
+            if fn in self.open:
+                self.handed_in(fn, name.id, name)
+            for v in self.given(fn, name.id):
+                self.visit(v)
+        for v in [*scope.assigns.get(name.id, []), *scope.contents.get(name.id, []), *scope.keys.get(name.id, [])]:
+            self.visit(v)
+
+    def attribute(self, node: ast.Attribute) -> None:
+        if _CONSTANT.fullmatch(node.attr):
+            return
+        if isinstance(node.value, ast.Name):
+            handler = self.handler_of(node.value)
+            if handler is not None and not self.knights(handler):
+                self.raised(handler, node.value)
+                return
+            # A self attribute, or one of an exception or a parameter typed as a class these files define: each value
+            # stored to it in its file.
+            stored = self.stores[self.stem[node]].get(node.attr)
+            if (node.value.id in ("self", "cls") or handler is not None or self.typed_here(node.value)) and stored:
+                for v in stored:
+                    self.visit(v)
+                return
+        self.need(node)
+
+    def typed_here(self, name: ast.Name) -> bool:
+        """Whether `name` is a parameter annotated with a class of its own file."""
+        fn = self.fn_of(name)
+        if fn is None:
+            return False
+        a = fn.args
+        typed = [x.annotation for x in [*a.posonlyargs, *a.args, *a.kwonlyargs] if x.arg == name.id and x.annotation is not None]
+        return any(_last(t) in self.classes[self.stem[name]] for t in typed)
+
+    def keyed(self, node: ast.expr, receiver: ast.expr, key: object) -> None:
+        """`node`, a value read from `receiver` under a constant `key` (or _ANY): of what these files put into the
+        receiver, only what went under that key."""
+        if (node, key) in self.seen:
+            return
+        self.seen.add((node, key))
+        if isinstance(receiver, ast.Tuple | ast.List):
+            picked = receiver.elts[key:key + 1] if isinstance(key, int) and not any(isinstance(e, ast.Starred) for e in receiver.elts) else receiver.elts
+            for v in picked:
+                self.visit(v)
+        elif isinstance(receiver, ast.Dict):
+            for k, v in zip(receiver.keys, receiver.values, strict=True):
+                if k is None:
+                    self.keyed(v, v, key)
+                elif key is _ANY or not isinstance(k, ast.Constant) or k.value == key:
+                    self.visit(v)
+        elif isinstance(receiver, ast.DictComp):
+            self.visit(receiver.value)
+        elif isinstance(receiver, ast.IfExp):
+            self.keyed(receiver.body, receiver.body, key)
+            self.keyed(receiver.orelse, receiver.orelse, key)
+        elif isinstance(receiver, ast.BoolOp):
+            for v in receiver.values:
+                self.keyed(v, v, key)
+        elif isinstance(receiver, ast.Call) and (fns := self.functions(receiver)):
+            for fn in fns:
+                for r in self.returns(fn):
+                    self.keyed(r, r, key)
+        elif (isinstance(receiver, ast.Call) and isinstance(receiver.func, ast.Attribute) and receiver.func.attr == "pop" and not receiver.args
+              and isinstance(receiver.func.value, ast.Name) and (found := self.local(receiver.func.value)) is not None and not found[2]):
+            # An item taken out of a local container: of each item put into it, the part under `key`.
+            for v in found[1].contents.get(receiver.func.value.id, []):
+                self.keyed(v, v, key)
+        elif isinstance(receiver, ast.Call) and not self.read_whole(receiver.func):
+            self.need(node)
+        elif isinstance(receiver, ast.Name) and self.comprehended(receiver) is None and self.handler_of(receiver) is None and not _CONSTANT.fullmatch(receiver.id):
+            found = self.local(receiver)
+            if found is None:
+                self.need(node)
+                return
+            fn, scope, param = found
+            if param:
+                if fn in self.open:
+                    self.handed_in(fn, receiver.id, node)
+                for v in self.given(fn, receiver.id):
+                    self.keyed(v, v, key)
+            put = scope.contents.get(receiver.id, []) if key is _ANY else scope.keyed.get((receiver.id, key), [])
+            for v in put:
+                self.visit(v)
+            for v in scope.assigns.get(receiver.id, []):
+                self.keyed(v, v, key)
+        else:
+            self.visit(receiver)
+
+    @staticmethod
+    def read_whole(func: ast.expr) -> bool:
+        """Whether call() reads a call of `func` by its shape: a carrier, a number, a digest, a mnemonic or a format."""
+        if isinstance(func, ast.Name):
+            return func.id in _CARRIERS | _NUMBERS
+        return isinstance(func, ast.Attribute) and (func.attr in _CARRYING_METHODS | _DIGESTS | {"format"} or ast.unparse(func) in _MNEMONICS)
+
+    def method_of(self, func: ast.expr) -> list[_Def]:
+        """The method a call of `func` on an object the walk cannot type may run, for following what callers give it."""
+        if not isinstance(func, ast.Attribute) or func.attr not in self.methods:
+            return []
+        if isinstance(func.value, ast.Name) and (func.value.id in ("self", "cls") or func.value.id in self.trees or func.value.id in self.classes[self.stem[func]]):
+            return []
+        return [self.methods[func.attr]]
+
+    def functions(self, call: ast.Call) -> list[_Def]:
+        """The functions of these files `call` may run."""
+        return self.named(call.func)
+
+    def named(self, func: ast.expr) -> list[_Def]:
+        """The functions of these files the expression `func` names where it stands."""
+        stem = self.stem[func]
+        if isinstance(func, ast.Name):
+            fn = self.fn_of(func)
+            while fn is not None:
+                nested = [d for d in self.own(fn) if isinstance(d, _DEFS) and d.name == func.id]
+                if nested:
+                    return nested
+                fn = self.fn_of(fn)
+            found = [d for d in self.trees[stem].body if isinstance(d, _DEFS) and d.name == func.id]
+            bound = self.local(func) if not found and self.comprehended(func) is None else None
+            if bound is None or (bound[0], func.id) in self.naming:
+                return found
+            # A local name or a parameter given a function of these files: a method chosen by the proof's kind, or a
+            # check a caller here hands in. A parameter is read once every call is known (self.ready).
+            given = self.given(bound[0], func.id) if bound[2] and self.ready else []
+            self.naming.add((bound[0], func.id))
+            try:
+                return [d for v in [*bound[1].assigns.get(func.id, []), *given] if isinstance(v, ast.Name | ast.Attribute) for d in self.named(v)]
+            finally:
+                self.naming.discard((bound[0], func.id))
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+            if func.value.id in self.trees:
+                return [d for d in self.trees[func.value.id].body if isinstance(d, _DEFS) and d.name == func.attr]
+            if func.value.id in ("self", "cls") or func.value.id in self.classes[stem]:
+                return [d for c in self.classes[stem].values() for d in c.body if isinstance(d, _DEFS) and d.name == func.attr]
+        return []
+
+    def call(self, call: ast.Call) -> None:
+        func = call.func
+        targets = self.functions(call)
+        if any(self.qual[fn] in _JUDGED_AT_CALL for fn in targets):
+            self.need(call)
+            return
+        if targets:
+            # A function in these files: the walk reads what it returns, where it returns it.
+            for fn in targets:
+                for r in self.returns(fn):
+                    self.visit(r)
+            return
+        name = _last(func)
+        made = name is not None and (name in self.errors or name.endswith(("Error", "Exception")) or any(name in c for c in self.classes.values()))
+        if made or isinstance(func, ast.Name) and func.id in _CARRIERS:
+            # An exception or an object these files define is built from its arguments, and a carrier carries them;
+            # the `key` a sort or a max is given orders them.
+            for v in [*call.args, *(k.value for k in call.keywords if k.arg != "key")]:
+                self.visit(v)
+        elif isinstance(func, ast.Name) and func.id in _NUMBERS or isinstance(func, ast.Attribute) and (func.attr in _DIGESTS or ast.unparse(func) in _MNEMONICS):
+            return
+        elif isinstance(func, ast.Attribute) and func.attr == "format":
+            self.refuse(call, "a str.format call; the walk reads f-strings only")
+        elif isinstance(func, ast.Attribute) and func.attr in _CARRYING_METHODS:
+            if func.attr in ("get", "pop", "setdefault") and call.args and isinstance(call.args[0], ast.Constant):
+                self.keyed(call, func.value, call.args[0].value)
+                for v in call.args[1:]:
+                    self.visit(v)
+            else:
+                self.visit(func.value)
+                for v in [*call.args, *(k.value for k in call.keywords)]:
+                    self.visit(v)
+        else:
+            self.need(call)
+
+
+# Values these files interpolate into a reason that Knight itself chose, each with why. A key is (stem.qualname, the
+# value's source text), so the same text in another function is read again.
+_KNIGHTS_OWN: dict[str, set[tuple[str, str]]] = {
+    "a number: a status, an exit code, a version, a size, an iteration count or a count of key tags": {
+        ("authorize.Prover._owner_file", "get()[0]"),
+        ("authorize.rdap_owner", "fetch(url, None, {'accept': 'application/rdap+json'})[0]"),
+        ("authorize.security_txt", "fetch(url, None, {'accept': 'text/plain'})[0]"),
+        ("doh.ask", "fetch(resolver, query.to_wire(), {'content-type': 'application/dns-message', 'accept': 'application/dns-message'})[0]"),
+        ("authorize.Prover._attestation", "net.version"),
+        ("authorize.cosign_keys", "key.key_size"),
+        ("authorize.ssh_verify", "proc.returncode"),
+        ("authorize._local", "proc.returncode"),
+        ("doh._Chain.__init__", "rd.algorithm"),
+        ("doh._Chain.__init__", "rd.iterations"),
+        ("doh.Validator._check", "Counter(((k.algorithm, dns.dnssec.key_id(k)) for k in tried))"),
+        ("doh._digested", "Counter((tag for _, tag in tagged if tag in named))"),
+        ("authorize.screen", "found.family"),
+    },
+    # ipaddress keeps one text whole: an IPv6 zone id, whatever follows a %, which a registry's cidr0 block could carry
+    # into the chain. _blocks drops a block that holds one.
+    "a network ipaddress parsed from a registry's cidr0 entry, which _blocks keeps only when it holds no zone id": {
+        ("authorize._blocks", "ipaddress.ip_network(f\"{prefix}/{int(cidr['length'])}\")"),
+    },
+    "an address or a network ipaddress parsed, which prints in its own canonical form but for an IPv6 zone id: these come from the operator's scope, this machine or a DNS answer's own bytes, never from a text a target or a registry wrote": {
+        ("authorize.Prover.address_proof", "ipaddress.ip_address(_canonical(address))"),
+        ("authorize.Prover._attestation", "net.network_address"),
+        ("authorize.reverse_names", "net.network_address.reverse_pointer"),
+        ("authorize.reverse_names", "net.supernet(new_prefix=parent).network_address.reverse_pointer"),
+        ("authorize._blocks", "ipaddress.summarize_address_range(start, end)"),
+        ("doh.https_at", "ipaddress.ip_address(address)"),
+        # The screen's answers. doh.Validator._addresses gives every address as ipaddress writes it,
+        # agree keeps those, addresses.py builds a carried IPv4 address and a special-use row with ipaddress, and an
+        # own network is one ipaddress parsed from this machine or Docker.
+        ("authorize._pick", "six.pick"),
+        ("authorize.screen", "families[call].seen"),
+        ("authorize.screen", "families[other].seen"),
+        ("authorize.screen", "families[6].seen"),
+        ("authorize.screen", "families[call].agreed"),
+        ("authorize.screen", "families[other].agreed"),
+        ("authorize.screen", "addresses.embedded_ipv4(aaaa).exact"),
+        ("authorize.screen", "addresses.special_row(ip)"),
+        ("authorize._tripwire", "carried.exact"),
+        ("authorize._tripwire", "carried.possible"),
+        ("authorize._where", "net.network"),
+    },
+    # Every name these sites give _shown is one Knight asked about, one above it built from its labels
+    # (a zone of the walk, a closest encloser, the wildcard over one, the cut a denial rests on) or a record set found
+    # under such a name. On an alias hop the name asked about is the zone's, and _shown names it by its hash, since
+    # only the name the caller passed is Knight's (_asking). A signer, a denial record's owner and an alias target
+    # go to _named or _signers, which give a length and a SHA-256.
+    "a name Knight asked about or one above it, in Knight's spelling; in a lookup, an alias hop's name by its hash": {
+        ("doh.ask", "_shown(name)"),
+        ("doh.Validator._check", "_shown(rrset.name)"),
+        ("doh.Validator._check", "_shown(signer)"),
+        ("doh.Validator._step", "_shown(child)"),
+        ("doh.Validator._denials", "_shown(name)"),
+        ("doh.Validator._denials", "_shown(zone)"),
+        ("doh.Validator._no_ds", "_shown(child)"),
+        ("doh.Validator._no_ds", "_shown(zone)"),
+        ("doh.Validator._addresses", "_shown(current)"),
+        ("doh.Validator._addresses", "_shown(name)"),
+        ("doh.Validator._hold", "_shown(name)"),
+        ("doh.Validator._negative", "_shown(name)"),
+        ("doh.Validator._negative", "_shown(zone)"),
+        ("doh.Validator._negative", "_shown(closer)"),
+        ("doh.Validator._negative", "_shown(WILD.concatenate(encloser))"),
+        ("doh._no_alias", "_shown(name)"),
+        ("doh._beside", "_shown(name)"),
+        ("doh._not_wild", "_shown(name)"),
+        ("doh._digested", "_shown(zone)"),
+        ("doh._cut", "_shown(name)"),
+        ("doh._not_a_delegation", "_shown(name)"),
+        ("doh._not_below_a_cut", "_shown(name)"),
+        ("doh._not_below_a_cut", "_shown(above)"),
+        ("doh._Chain.__init__", "_shown(zone)"),
+    },
+    "Knight's own words: a validation result, a never-connect kind, a failure class, a type name held to EXCEPTION_NAME": {
+        ("authorize.Prover._agreeing_txt.shown", "a.dnssec"),
+        ("authorize.Prover._dns", "answer.dnssec"),
+        ("authorize.Prover._reverse_zone", "answer.dnssec"),
+        ("authorize.Prover._cosign", "answer.dnssec"),
+        ("authorize.Prover.address_proof", "addresses.never_kind(ip)"),
+        ("authorize.screen", "addresses.never_kind(address)"),
+        ("authorize.screen", "addresses.never_kind(v4)"),
+        ("credential._transient", "failure.of_error(exc, failure.INFRA_TRANSIENT)"),
+        ("doh._failure", "type(exc).__name__"),
+    },
+    "the operating system's own names for its error numbers, such as ENOSPC": {
+        ("doh._numbers", "errno.errorcode"),
+    },
+    "Knight's own values: the name of the system it runs on, and its run token, of which the chain names 8 characters": {
+        ("authorize.host_networks", "platform.system()"),
+        ("authorize.host_ipv6_route", "platform.system()"),
+        ("credential.RunCredential._issue", "secrets.token_urlsafe(24)"),
+    },
+    "plan.py's canonical form of the entry _canonical is given, a scope entry as _CALLERS_FILL says": {
+        ("authorize._canonical", "plan._gate_canonical(entry)"),
+    },
+    "a scope hash the RECORD pattern holds to 64 hex digits, or a key type held to COSIGN_KEY_TYPES before it is named": {
+        ("authorize.match_record", "parsed[0].group(1)[:12]"),
+        ("authorize.cosign_keys", "m.group(1)"),
+    },
+    "Knight's pinned files and its own config, whose digests trust.py and pinned() check": {
+        ("authorize._config", "tomllib.loads(path.read_text(encoding='utf-8'))"),
+        ("authorize.shipped_resolvers", "trust.resolver_urls(data_dir())"),
+        ("authorize._rdap_base", "json.loads(pinned(f'rdap-ipv{ip.version}.json'))"),
+        ("authorize._registries", "json.loads(pinned(f'rdap-ipv{version}.json'))['services']"),
+        ("doh.load_anchors", "dns.rdata.from_text(dns.rdataclass.IN, dns.rdatatype.DS, text)"),
+    },
+    "this machine and the run itself: its commands, its Docker daemons, its chain's callback state and its stop words": {
+        ("authorize._local", "proc.stderr"),
+        ("authorize.Prover._stop", "audit.stop_containers(engagement)"),
+        ("authorize.Prover._read_authority", "callback.standing(entries, scope, self.public_key)"),
+        ("authorize.Prover.target_address.check", "stopped()"),
+    },
+    # The dataclasses the lookup and the screen pass along are built from keywords the walk does not
+    # follow, so each field a reason quotes is here, with what fills it.
+    "a field of a target's lookup: its name, lowered from the call's target; a family's status and why, which agree, _mark and UNTESTED_V6 write": {
+        ("authorize.screen", "found.name"),
+        ("authorize._pick", "six.status"),
+        ("authorize._pick", "six.why"),
+        ("authorize._pick", "four.why"),
+    },
+    "a Docker network of Knight's own, which own_networks names by guard.EGRESS_NETWORK or lab.NETWORK": {
+        ("authorize._where", "net.name"),
+    },
+    "Knight's own refusal words for a closed engagement, with its id and a chain entry's number": {
+        ("credential.RunCredential.__init__", "audit.not_closed(engagement)"),
+    },
+    "a reason the walk reads where it is stored: every value stored to a reason attribute is itself a sink": {
+        ("authorize.Prover.target_address", "found.reason"),
+    },
+    "an alias reaches a reason only through _tripwire, which names it in the gate's spelling of the scope entry it equals": {
+        ("authorize._aliases", "got.chain"),
+    },
+    "the walk cannot see a filter: only a str answer, a Failed holding a DnsError's own words, reaches the reason": {
+        ("authorize.Prover.target_address.read", "validator.addresses(qname, rdtype, hop)"),
+    },
+    "the walk reads no order: shown takes url only before the loop, the bootstrap's own address, and after a redirect _redirect_shown": {
+        ("authorize.rdap_owner", "fetch(url, None, {'accept': 'application/rdap+json'})[1]"),
+    },
+    # run.py's screen path, where execute's call dict is rebound many times on paths that never reach it.
+    "the call's target, which the gate held to the scope before the lookup whose answers the screen reads": {
+        ("run._execute", "call['target']"),
+    },
+}
+
+# Parameters of a function called from outside these files, by name, each with what those callers fill it with.
+_CALLERS_FILL: dict[str, str] = {
+    "scope": "the scope scope.verify checked against the owner's signature",
+    "entry": "an entry of that scope, or the key Knight builds from one (ADDRESS_KEY, SERVED_SEPARATOR)",
+    "target": "a call's target from the plan, which the gate holds to the scope",
+    "address": "an address from the scope or the plan, or one Knight's own lookup gave and ipaddress parsed",
+    "domain": "a name of the scope, or a parent of one from the bundled suffix list",
+    "token": "the scope's own token",
+    "expect": "the scope's SHA-256 (summary_sha256)",
+    "name": "a host name of the scope or the plan, held to HOST_NAME where https_at dials it",
+    "path": "a path Knight chose: its config file, its data directory, a request path held to REQUEST_PATH",
+    "url": "a resolver address from Knight's config or its pinned resolvers.toml, or an RDAP or well_known address it built",
+    "resolver": "a resolver address from Knight's config or its pinned resolvers.toml",
+    "resolver_urls": "the resolver addresses a test or Knight's config gives the prover",
+    "anchors": "the root trust anchors a test or Knight's pinned file gives the prover",
+    "limit": "a byte cap Knight sets",
+    "port": "the port Knight dials, 443, or a test's local server",
+    "run_ids": "the run's own ids, which Knight made",
+    "reason": "what revoke is given: the prover's _lost words, credential.py's own, or dispatch.py's PAUSED words",
+    "cause": "the prover's PROOF_STALE, the only cause any caller gives",
+    "family": "the call's address family, which run.call_family holds to the number 4 or 6",
+    "outside": "nothing from a caller outside these files; in them the registry's blocks in Knight's canonical form, which the walk reads",
+    # gate.py matches a call's own fields through _tripwire when the policy gave no answer, and reads only whether it hit.
+    "seen": "an address of the call, as the gate spells it",
+    "sixes": "an IPv6 address of the call, as the gate spells it",
+    "aliases": "a target or a subject name of the call",
+}
+
+# Functions the walk leaves out, each with why: they are no part of the proof check.
+# The contact check, authorize.security_txt, was left out until its reason named the served content type by its hash;
+# it is walked like the rest now.
+_NOT_THE_PROOF_CHECK: dict[str, str] = {}
+
+# Exceptions whose text a reason may quote, each with why: the error is Knight's own, about its own files or machine. A
+# key is (stem.qualname, the name the handler binds, the source text of what it catches), so another handler in the
+# same function is read again.
+_KNIGHTS_OWN_EXCEPTIONS: dict[str, set[tuple[str, str, str]]] = {
+    "a file Knight ships and pins, which trust.py or pinned() checks before it is read": {
+        ("authorize.pinned", "exc", "trust.TrustError"),
+        ("authorize.suffixes", "exc", "UnicodeDecodeError"),
+        ("authorize.shipped_resolvers", "exc", "trust.TrustError"),
+        ("doh.load_anchors", "exc", "(OSError, UnicodeDecodeError, ET.ParseError, defusedxml.DefusedXmlException)"),
+        ("doh.load_anchors", "exc", "(KeyError, ValueError, TypeError, dns.exception.DNSException)"),
+    },
+    "the operator's own config file, which Knight reads and names by its path": {
+        ("authorize._config", "exc", "(OSError, UnicodeDecodeError, tomllib.TOMLDecodeError)"),
+    },
+    "Knight's own words about the operator's scope file, its signatures and the audit chain, which scope.py and audit.py raise": {
+        ("credential.RunCredential._renew_once", "exc", "(scope_file.ScopeError, audit.AuditError)"),
+        ("credential.RunCredential._renew_once", "exc", "audit.LockTimeout"),
+    },
+    "Knight's own audit chain, on this machine": {
+        ("authorize.Prover._read_authority", "exc", "(audit.AuditError, OSError, UnicodeDecodeError, ValueError)"),
+        ("credential.RunCredential._renew_once", "exc", "audit.AuditError"),
+    },
+    "one of this machine's interface commands, which _local runs from HOST_PATH": {
+        ("authorize._local", "exc", "(OSError, subprocess.TimeoutExpired)"),
+    },
+    "Knight's own error about this machine or its Docker daemons, which the screen's other handler names by type and hash": {
+        ("authorize.screen", "exc", "(AuthorizationError, daemons.DaemonError)"),
+    },
+}
+
+
+# run.py joins the walk for one path, the screen's refusal, which execute hands refuse as the call's reason
+# and the chain's call entry records. The walk starts in run.py only at the values named here, each by (stem.qualname,
+# source text); run.py's other reasons are no part of the proof check. From each it follows run.py's code and the three
+# files' as it does from any sink.
+_ONLY_SINKS: dict[str, frozenset[tuple[str, str]]] = {
+    "run": frozenset({("run._execute", "[refused_answer]")}),
+    # Row X14.6: osint.py joins the same way for one reason, an RDAP lookup's redirect to a Location no bundled base
+    # names, which the lookup's result carries to the terminal.
+    "osint": frozenset({("osint._execute", "[moved]")}),
+}
+
+
+def _proof_check_walk(changed: Mapping[str, tuple[str, str]] | None = None) -> _ReasonWalk:
+    """The walk over the files as they are, or with one line of a file changed: `changed` maps a stem to the source
+    text to replace and what replaces it, so a test can show the walk refuses a site put back as it was."""
+    from knight import osint
+
+    files = {stem: Path(str(module.__file__)) for stem, module in (("authorize", authorize), ("doh", doh), ("credential", credential), ("run", run), ("osint", osint))}
+    sources = {stem: path.read_text(encoding="utf-8") for stem, path in files.items()}
+    for stem, (old, new) in (changed or {}).items():
+        assert sources[stem].count(old) == 1, f"{stem}.py no longer holds {old!r} once"
+        sources[stem] = sources[stem].replace(old, new)
+    # run.py stays among the callers the three files' public names are read from, since its calls into them stay an
+    # outside caller's (_ReasonWalk.inside).
+    whole = [path for stem, path in files.items() if stem not in _ONLY_SINKS]
+    outside = "\n".join(p.read_text(encoding="utf-8") for p in sorted(files["authorize"].parent.rglob("*.py")) if p not in whole)
+    return _ReasonWalk(sources, set().union(*_KNIGHTS_OWN.values()), set().union(*_KNIGHTS_OWN_EXCEPTIONS.values()), _CALLERS_FILL, outside, _REASON_RETURNS,
+                       _ONLY_SINKS).walk(_NOT_THE_PROOF_CHECK)
+
+
+def test_no_reason_on_the_proof_check_path_interpolates_a_value_knight_did_not_choose() -> None:
+    walk = _proof_check_walk()
+    refused = "\n".join(f"{stem}.py:{line} {where}: {{{text}}}: {why}" for stem, line, where, text, why in sorted(walk.refused))
+    assert not walk.refused, f"a reason on the proof check path interpolates a value Knight did not choose:\n{refused}"
+
+
+def test_every_name_the_proof_check_walk_allows_is_still_one_it_meets() -> None:
+    # An entry the walk no longer meets is a site that changed: it comes off, so the list never allows more than it says.
+    walk = _proof_check_walk()
+    assert set().union(*_KNIGHTS_OWN.values()) - walk.used == set()
+    assert set().union(*_KNIGHTS_OWN_EXCEPTIONS.values()) - walk.used_exceptions == set()
+    assert set(_CALLERS_FILL) - walk.used_parameters == set()
+    assert set().union(*_ONLY_SINKS.values()) - walk.started == set()
+    # The walk reaches the chain entries the proof check and the run credential write.
+    assert {"authorization_check", "PROOF_UNKNOWN", "authorization_revoked", "credential_revoke", "credential_renew_failed"} <= walk.appended
+
+
+# cli.py appends what security_txt returns whole as the contact_check entry and prints
+# it, so the walk reads every value of its returns. With a contact or the Expires value put back as the host wrote it,
+# the walk refuses the file's lines it was read from.
+@pytest.mark.parametrize(("old", "new"), [
+    ('"contacts": _contacts_shown(contacts)', '"contacts": contacts'),
+    ('"expires": hashed(expires) if expires else None', '"expires": expires'),
+], ids=["contacts", "expires"])
+def test_the_proof_check_walk_refuses_a_contact_check_that_returns_what_the_host_wrote(old: str, new: str) -> None:
+    # First as it stands: the contact check returns nothing the host wrote.
+    assert [text for _, _, where, text, _ in _proof_check_walk().refused if where == "authorize.security_txt"] == []
+    walk = _proof_check_walk({"authorize": (old, new)})
+    assert {(where, text) for _, _, where, text, _ in walk.refused} == {("authorize.security_txt", "body.decode('utf-8', 'surrogateescape').splitlines()")}
+
+
+_WALK_PROBE = '''
+import hashlib
+
+LIMIT = 3
+
+
+class ProbeError(Exception):
+    pass
+
+
+def _txt(answer):
+    return answer.strings
+
+
+def hashed(text):
+    return f"{len(text)} characters with SHA-256 {hashlib.sha256(text.encode()).hexdigest()}"
+
+
+def fetch_failed(url):
+    try:
+        open(url)
+    except OSError as exc:
+        raise ProbeError(f"the fetch failed: {exc}") from exc
+
+
+def told(answer):
+    raise ProbeError(f"the zone says {_txt(answer)}")
+
+
+def formatted(text):
+    return {"reason": "owned by %s" % text}
+
+
+def braced(text):
+    return {"reason": "owned by {}".format(text)}
+
+
+def registry(url):
+    rdap = fetch_json(url)
+    return {"reason": f"owned by {rdap.get('name')}"}
+
+
+def registry_hashed(url):
+    rdap = fetch_json(url)
+    return {"reason": f"owned by {hashed(rdap.get('name'))}"}
+
+
+def own(items):
+    try:
+        check(items)
+    except ProbeError as exc:
+        return {"reason": f"refused: {exc}; {len(items)} items, {LIMIT} at most"}
+    return {"reason": "held"}
+
+
+def stored(found):
+    try:
+        open(found.path)
+    except OSError as exc:
+        found.reason = f"the lookup failed: {exc}"
+
+
+def kept(record, path):
+    try:
+        open(path)
+    except OSError as exc:
+        record["refused"] = f"the lookup failed: {exc}"
+
+
+def screen(path):
+    try:
+        open(path)
+    except OSError as exc:
+        return f"the screen failed: {exc}", False
+    return None, False
+
+
+def twice(path):
+    try:
+        open(path)
+    except OSError as exc:
+        return {"reason": f"the disk said {exc}"}
+    except Exception as exc:
+        return {"reason": f"something said {exc}"}
+'''
+
+
+def test_the_proof_check_walk_refuses_a_reply_an_exception_and_a_format_and_passes_knights_own_words() -> None:
+    walk = _ReasonWalk({"probe": _WALK_PROBE}, set(), set(), returned={"probe.screen"}).walk()
+    assert {(where, text) for _, _, where, text, _ in walk.refused} == {
+        ("probe.fetch_failed", "exc"),                       # an OSError's text
+        ("probe._txt", "answer.strings"),                    # a reply's TXT strings, through a helper
+        ("probe.formatted", "'owned by %s' % text"),         # a % format
+        ("probe.braced", "'owned by {}'.format(text)"),      # a str.format call
+        ("probe.registry", "fetch_json(url)"),               # a registry field read from what a fetch gave
+        # A reason stored to an attribute, a lookup's refusal and what the screen returns were no sink.
+        ("probe.stored", "exc"),
+        ("probe.kept", "exc"),
+        ("probe.screen", "exc"),
+        ("probe.twice", "exc"),
+    }
+    # The hashed field, a count, a constant and an exception the file defines are Knight's own; once on the allow
+    # lists, the rest pass too, and each is met.
+    allowed = {("probe._txt", "answer.strings"), ("probe.registry", "fetch_json(url)")}
+    caught = {("probe.fetch_failed", "exc", "OSError"), ("probe.stored", "exc", "OSError"), ("probe.kept", "exc", "OSError"),
+              ("probe.screen", "exc", "OSError"), ("probe.twice", "exc", "OSError")}
+    again = _ReasonWalk({"probe": _WALK_PROBE}, allowed, caught, returned={"probe.screen"}).walk()
+    # Allowing the OSError handler of twice allowed its Exception handler too, as one allowance for
+    # _renew_once's audit handler allowed its handlers for a transient error and for any other exception.
+    assert {(where, text, why) for _, _, where, text, why in again.refused} == {
+        ("probe.formatted", "'owned by %s' % text", "a % format; the walk reads f-strings only"),
+        ("probe.braced", "'owned by {}'.format(text)", "a str.format call; the walk reads f-strings only"),
+        ("probe.twice", "exc", "the text of an exception these files do not define (Exception)"),
+    }
+    assert again.used == allowed and again.used_exceptions == caught
+    # A file the walk starts in only at named values, as run.py joins it, is read from those values alone.
+    started = {("probe.stored", "f'the lookup failed: {exc}'")}
+    only = _ReasonWalk({"probe": _WALK_PROBE}, set(), set(), returned={"probe.screen"}, only={"probe": started}).walk()
+    assert {(where, text) for _, _, where, text, _ in only.refused} == {("probe.stored", "exc")} and only.started == started
+
+
+_WALK_PROBE_RAISER = '''
+class RaiserError(Exception):
+    pass
+
+
+def lookup(answer):
+    raise RaiserError(f"the registry said {answer}")
+'''
+
+_WALK_PROBE_CATCHER = '''
+import raiser
+
+
+def caught(answer):
+    try:
+        raiser.lookup(answer)
+    except raiser.RaiserError as exc:
+        return {"reason": f"the lookup failed: {exc}"}
+    return {"reason": "held"}
+'''
+
+
+def test_the_proof_check_walk_trusts_no_exception_a_file_it_starts_in_only_at_named_values_defines() -> None:
+    # run.py and osint.py join the walk only at named values, so no raise of their own
+    # exceptions is read, and a handler in the walked files that quotes one is refused.
+    sources = {"raiser": _WALK_PROBE_RAISER, "catcher": _WALK_PROBE_CATCHER}
+    only = _ReasonWalk(sources, set(), set(), only={"raiser": frozenset()}).walk()
+    assert {(where, text, why) for _, _, where, text, why in only.refused} == {
+        ("catcher.caught", "exc", "the text of an exception these files do not define (raiser.RaiserError)"),
+    }
+    # Walked whole, the file's raise is read: it quotes what the registry said, which the caller handed it.
+    whole = _ReasonWalk(sources, set(), set()).walk()
+    assert {(where, text) for _, _, where, text, _ in whole.refused} == {("raiser.lookup", "answer"), ("catcher.caught", "answer")}
+
+
+# The failed redirect's reason as osint._execute built it before row X14.6, copied whole.
+_OLD_REDIRECT_REASON = '''
+def _execute(call, first, result):
+    result.status, result.reasons, result.failure_class = "failed", [f"the registry redirected to {parse.clean(first['location'] or 'nowhere')}, which no bundled bootstrap file names"], failure.TOOL
+'''
+
+
+def test_the_proof_check_walk_refuses_the_failed_redirect_reason_as_it_was() -> None:
+    # osint.py's sink is a local the fix made, so the walk over the files never met the
+    # old line. Started at that line's list, as _ONLY_SINKS starts at the local, it refuses the Location and nothing else.
+    reasons = next(n for n in ast.walk(ast.parse(_OLD_REDIRECT_REASON)) if isinstance(n, ast.List))
+    started = {("osint._execute", ast.unparse(reasons))}
+    walk = _ReasonWalk({"osint": _OLD_REDIRECT_REASON}, set(), set(), only={"osint": started}).walk()
+    assert walk.started == started
+    assert {(where, text, why) for _, _, where, text, why in walk.refused} == {
+        ("osint._execute", "parse.clean(first['location'] or 'nowhere')", "a value the walk cannot show is Knight's own, and not on the allow list"),
+    }

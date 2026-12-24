@@ -1558,7 +1558,7 @@ def test_the_golden_demo_reports_hold_the_joust_section_in_both_tiers():
     fidelities = list(dict.fromkeys(e["data"]["fidelity"] for e in recorded))
     claims = {}
     for tier, raw in _golden_tiers().items():
-        assert b"Renderer\\: `knight.report/9`" in raw, tier
+        assert b"Renderer\\: `knight.report/10`" in raw, tier
         text = text_of(section(raw, 5).encode())
         assert "Detection scoring comes in milestone M4" not in text and "Falco alerts Knight read from a file" in text, tier
         rows = index_rows(raw)
@@ -2027,3 +2027,20 @@ def test_the_demo_renders_at_knight_report_8_to_main_99da4d804s_bytes(home, tmp_
     full, clean = render_sign_lint(demo_build.ENGAGEMENT, path, private, pub, tmp_path / "out", notes=DEMO / "notes.yaml", renderer="knight.report/8")
     for tier, made in (("full", full), ("sanitized", clean)):
         assert made.read_bytes() == (GOLDENS / GOLDEN_8_TIERS[tier]).read_bytes(), f"the {tier} tier knight.report/8 renders differs from main's"
+
+
+# A signed report reads the same for good. Train 18 brought knight.report/9 and row X14 knight.report/10, so /9
+# is pinned as /8 is: the pair is batch 18's own render of this demo chain at 9fe23d5a0, copied byte for byte, and
+# scripts/make_demo.py never writes it.
+def test_the_demo_renders_at_knight_report_9_to_the_bytes_train_18_wrote(home, tmp_path):  # noqa: F811 - a fixture
+    from test_report import render_sign_lint
+
+    demo_build.install(DEMO, home)
+    private, pub = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, pub)
+    path = tmp_path / "scope.yaml"
+    shutil.copyfile(DEMO / "scope.yaml", path)
+    scope.sign(path, private)
+    made = render_sign_lint(demo_build.ENGAGEMENT, path, private, pub, tmp_path / "out", notes=DEMO / "notes.yaml", renderer="knight.report/9")
+    for tier, raw in zip(("full", "sanitized"), made, strict=True):
+        assert raw.read_bytes() == (GOLDENS / f"golden-demo-9-{tier}.md").read_bytes(), f"the {tier} tier knight.report/9 renders differs from the recorded one"

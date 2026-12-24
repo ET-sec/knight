@@ -59,7 +59,8 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from knight import audit, failure
+from knight import audit, doh, failure
+from knight import scope as scope_file
 
 LIFETIME = timedelta(minutes=15)
 RENEW_EVERY = timedelta(minutes=1)
@@ -103,7 +104,10 @@ class _Transient(Exception):
 
 
 def _transient(what: str, exc: BaseException) -> _Transient:
-    return _Transient(f"{what}: {exc}", failure.of_error(exc, failure.INFRA_TRANSIENT))
+    # Every reason here reaches the audit chain. A scope check reaches the owner's proof and the libraries under it,
+    # whose exceptions Knight did not write, so each is named by its type, its number and its hash (doh._failure), never
+    # its text. A chain lock that stayed held is Knight's own error and keeps its words (_renew_once).
+    return _Transient(f"{what}: {doh._failure(exc)}", failure.of_error(exc, failure.INFRA_TRANSIENT))
 
 
 def _now() -> datetime:
@@ -264,10 +268,17 @@ class RunCredential:
                 return False
         try:
             scope = self._recheck()
+        except audit.LockTimeout as exc:
+            # The audit chain's own words: which writer held the lock, and for how long.
+            raise _Transient(f"the scope could not be checked again: {exc}", exc.failure_class) from exc
         except TRANSIENT as exc:
             raise _transient("the scope could not be checked again", exc) from exc
-        except Exception as exc:  # noqa: BLE001 - any other failure to re-verify is a failed check
+        except (scope_file.ScopeError, audit.AuditError) as exc:
+            # Knight's own words about the operator's scope file, its signatures and the chain, which no target writes.
             self.revoke(f"scope no longer verifies: {exc}")
+            return False
+        except Exception as exc:  # noqa: BLE001 - any other failure to re-verify is a failed check
+            self.revoke(f"scope no longer verifies: the check raised {doh._failure(exc)}")
             return False
         now = _now()
         reason = None
@@ -299,6 +310,8 @@ class RunCredential:
                     return False
                 self._issue("renew", unrefused)
                 self.scope = scope
+        except audit.LockTimeout as exc:
+            raise _Transient(f"the renewal could not be written to the audit chain: {exc}", exc.failure_class) from exc
         except TRANSIENT as exc:
             raise _transient("the renewal could not be written to the audit chain", exc) from exc
         except audit.AuditError as exc:
@@ -345,7 +358,7 @@ class Renewer:
             try:
                 renewed = self.credential.renew()
             except Exception as exc:  # noqa: BLE001 - renew retries what it can; nothing may end renewal in silence
-                self.credential.revoke(f"the renewal failed: {type(exc).__name__}: {exc}")
+                self.credential.revoke(f"the renewal failed: it raised {doh._failure(exc)}")
                 return
             if not renewed:
                 return

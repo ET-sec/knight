@@ -25,10 +25,7 @@
   "module": "src/knight/authorize.py",
   "values": [
    "entry",
-   "att.get('owner')",
-   "', '.join(names) or 'no owner'",
-   "platform",
-   "OWNER_MIN_LENGTH"
+   "', '.join(blocks) if isinstance(blocks, list) else blocks"
   ]
  },
  {
@@ -37,7 +34,10 @@
   "module": "src/knight/authorize.py",
   "values": [
    "entry",
-   "shown"
+   "att.get('owner')",
+   "listed or 'no owner'",
+   "platform",
+   "OWNER_MIN_LENGTH"
   ]
  },
  {
@@ -222,7 +222,7 @@
   "function": "rdap_owner",
   "module": "src/knight/authorize.py",
   "values": [
-   "url",
+   "shown",
    "status"
   ]
  },
@@ -231,7 +231,7 @@
   "function": "rdap_owner",
   "module": "src/knight/authorize.py",
   "values": [
-   "url"
+   "shown"
   ]
  },
  {
@@ -296,7 +296,7 @@
   "function": "__init__",
   "module": "src/knight/doh.py",
   "values": [
-   "_shown(rrset.name)",
+   "_named(rrset.name)",
    "_shown(zone)"
   ]
  },
@@ -305,7 +305,7 @@
   "function": "__init__",
   "module": "src/knight/doh.py",
   "values": [
-   "_shown(rrset.name)"
+   "_named(rrset.name)"
   ]
  },
  {
@@ -313,7 +313,7 @@
   "function": "__init__",
   "module": "src/knight/doh.py",
   "values": [
-   "_shown(rrset.name)"
+   "_named(rrset.name)"
   ]
  },
  {
@@ -344,13 +344,29 @@
  },
  {
   "exception": "DnsError",
-  "function": "_check",
+  "function": "_addresses",
   "module": "src/knight/doh.py",
   "values": [
-   "n",
-   "_shown(signer)",
-   "tag",
-   "MAX_KEYS_PER_TAG"
+   "_named(target)",
+   "_shown(current)",
+   "why"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_addresses",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(name)",
+   "MAX_ALIASES"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_addresses",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(name)"
   ]
  },
  {
@@ -358,9 +374,10 @@
   "function": "_check",
   "module": "src/knight/doh.py",
   "values": [
-   "shown",
-   "', '.join(sorted(_shown(b) for b in bad))",
-   "_shown(signer)"
+   "n",
+   "_shown(signer)",
+   "tag",
+   "MAX_KEYS_PER_TAG"
   ]
  },
  {
@@ -378,6 +395,15 @@
   "module": "src/knight/doh.py",
   "values": [
    "shown",
+   "_failure(exc)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_check",
+  "module": "src/knight/doh.py",
+  "values": [
+   "shown",
    "_shown(signer)"
   ]
  },
@@ -387,7 +413,8 @@
   "module": "src/knight/doh.py",
   "values": [
    "shown",
-   "exc"
+   "_signers(bad)",
+   "_shown(signer)"
   ]
  },
  {
@@ -429,8 +456,7 @@
   "function": "_denials",
   "module": "src/knight/doh.py",
   "values": [
-   "_shown(name)",
-   "_shown(zone)"
+   "_named(rrset.name)"
   ]
  },
  {
@@ -438,7 +464,8 @@
   "function": "_denials",
   "module": "src/knight/doh.py",
   "values": [
-   "_shown(rrset.name)"
+   "_shown(name)",
+   "_shown(zone)"
   ]
  },
  {
@@ -565,7 +592,7 @@
   "module": "src/knight/doh.py",
   "values": [
    "_shown(name)",
-   "_shown(owner)"
+   "_shown(above)"
   ]
  },
  {
@@ -582,7 +609,7 @@
   "module": "src/knight/doh.py",
   "values": [
    "url",
-   "exc"
+   "_failure(exc)"
   ]
  },
  {
@@ -591,7 +618,16 @@
   "module": "src/knight/doh.py",
   "values": [
    "url",
-   "exc.reason"
+   "_failure(exc)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_request",
+  "module": "src/knight/doh.py",
+  "values": [
+   "url",
+   "_failure(exc.reason)"
   ]
  },
  {
@@ -601,16 +637,6 @@
   "values": [
    "url",
    "limit"
-  ]
- },
- {
-  "exception": "DnsError",
-  "function": "_request",
-  "module": "src/knight/doh.py",
-  "values": [
-   "url",
-   "type(exc).__name__",
-   "exc"
   ]
  },
  {
@@ -641,34 +667,6 @@
  },
  {
   "exception": "DnsError",
-  "function": "addresses",
-  "module": "src/knight/doh.py",
-  "values": [
-   "_shown(name)",
-   "MAX_ALIASES"
-  ]
- },
- {
-  "exception": "DnsError",
-  "function": "addresses",
-  "module": "src/knight/doh.py",
-  "values": [
-   "_shown(name)",
-   "_shown(target)"
-  ]
- },
- {
-  "exception": "DnsError",
-  "function": "addresses",
-  "module": "src/knight/doh.py",
-  "values": [
-   "_shown(target)",
-   "_shown(current)",
-   "why"
-  ]
- },
- {
-  "exception": "DnsError",
   "function": "ask",
   "module": "src/knight/doh.py",
   "values": [
@@ -684,7 +682,7 @@
   "values": [
    "resolver",
    "shown",
-   "exc"
+   "_failure(exc)"
   ]
  },
  {
@@ -777,7 +775,7 @@
   "module": "src/knight/doh.py",
   "values": [
    "url",
-   "exc"
+   "_failure(exc)"
   ]
  },
  {
@@ -786,7 +784,7 @@
   "module": "src/knight/doh.py",
   "values": [
    "url",
-   "exc"
+   "_failure(exc.reason if isinstance(exc.reason, BaseException) else exc)"
   ]
  },
  {

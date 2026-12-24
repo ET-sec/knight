@@ -196,7 +196,7 @@ plan of each rule set skipped, `_newest_plans`), the tester's
 own rows from the notes, and what Knight does not test by design. The
 by-design rows come from the table of the report's renderer (`by_design`):
 `knight.report/1` to `knight.report/4` keep `BY_DESIGN_3`, the table they
-printed, `knight.report/5` prints `BY_DESIGN`, and `knight.report/6` to `/9` print
+printed, `knight.report/5` prints `BY_DESIGN`, and `knight.report/6` to `/10` print
 `BY_DESIGN_6`, the rows of `BY_DESIGN` and two more: MCP servers run as a
 local program (stdio), and hosted AI models. The rows rest on no entry and
 so carry no claim; the table's SHA-256 is printed and recorded in
@@ -432,6 +432,10 @@ the scope cannot be read. The rules:
    sanitized tier, naming the fix, and is a notice in the full tier. Knight's own fixed
    sentences are never read for an id or a member. A sign-in user name is not
    checked: the scope holds none and lint opens no sealed credential.
+   From `knight.report/10` on, no body line holds a SHA-256 either, in a code
+   span, a heading, a table or plain words, that no line of the tier prints as
+   a hash of its own (`_kept_hashes`), which a reader could check a guess
+   against.
 
 A problem under rule 6, 7, 10, 11 or 12 names the line and the kind of value it
 found, never the value.
@@ -485,7 +489,7 @@ from knight.canary import PATTERN as CANARY_MARKER
 from knight.container import MAX_OUTPUT
 from knight.output import UNSAFE
 
-RENDERER = "knight.report/9"
+RENDERER = "knight.report/10"
 # The renderer that cites only the last replay entry of a verdict, which `build` still renders for the reports it wrote.
 CITES_ONE_REPLAY = "knight.report/1"
 # The renderers written while a verifier's drop was final: they read the chain with findings' reopen off, so a report
@@ -512,6 +516,9 @@ NO_PLACES = (*NO_OPEN_STARTS, "knight.report/7")
 # class finding rests on, and none hands a replay's request or body SHA-256 a keyed handle, so a report one of them wrote
 # renders and lints as it did; knight.report/9 is the first.
 NO_M3B_EVIDENCE = (*NO_PLACES, "knight.report/8")
+# The renderers written before knight.report/10 (row X14): none hands a SHA-256 in free text a keyed handle in the sanitized
+# tier, and lint refuses none, so a report one of them wrote renders and lints as it did; knight.report/10 is the first.
+NO_KEYED_REASONS = (*NO_M3B_EVIDENCE, "knight.report/9")
 # A MITRE ATLAS technique id, as a call entry's atlas_ids holds it: a second spelling of profile.ATLAS_ID, which the
 # profile loader holds a profile's atlas list to, so the report checks what the chain holds without trusting the writer.
 ATLAS_ID = re.compile(r"AML\.T[0-9]{4}(\.[0-9]{3})?")
@@ -787,8 +794,9 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
 OWNER_SIDE: tuple[tuple[str, str], ...] = (
     ("attested_owner", "param"), ("cloud_account", "param"), ("supporting.name", "url"), ("supporting.rdap.url", "url"),
     ("supporting.rdap.name", "param"), ("supporting.rdap.handle", "param"), ("supporting.rdap.entities", "param"),
-    # The values from outside Knight a failed proof's reason quotes (authorize.AuthorizationError.outside): the
-    # registry's names when they do not match the attestation, and the blocks it gives when the range reaches past them.
+    # The values from outside Knight a failed proof's reason gives (authorize.AuthorizationError.outside): the blocks a
+    # registry gives when the range reaches past them, and, in a chain written before row X14, the registry's names when
+    # they did not match the attestation. Since that row a registry's names reach the chain only as lengths and hashes.
     ("outside.names", "param"), ("outside.blocks", "host"),
 )
 TARGET_SIDE: dict[str, tuple[tuple[str, str], ...]] = {
@@ -3198,7 +3206,7 @@ UNCLASSIFIED = "unclassified: the entry records no failure class"
 # that rests on no chain entry, so it carries no claim; the table's SHA-256 is in the report and in its
 # `report_rendered` entry. BY_DESIGN_3 is the table knight.report/1 to /4 printed, kept so a report any of them wrote
 # renders and lints as it did; BY_DESIGN is the table knight.report/5 prints, kept for the same reason, and BY_DESIGN_6
-# the table of knight.report/6 to knight.report/9, RENDERER, none of the later ones adding a row.
+# the table of knight.report/6 to knight.report/10, RENDERER, none of the later ones adding a row.
 BY_DESIGN_3: tuple[tuple[str, str], ...] = (
     ("Denial of service", "No Knight profile floods or exhausts a target."),
     ("Social engineering, including phishing", "Knight has no lane for phishing or any other social engineering."),
@@ -3234,7 +3242,7 @@ BY_DESIGN_6_SHA256 = hashlib.sha256(json.dumps(BY_DESIGN_6, sort_keys=True, sepa
 
 def by_design(renderer: str) -> tuple[tuple[tuple[str, str], ...], str]:
     """The by-design table `renderer` prints and its SHA-256: BY_DESIGN_3 for the renderers of BEFORE_THE_BASIS,
-    BY_DESIGN for knight.report/5, and BY_DESIGN_6 for any other (knight.report/6 to /9), so lint compares a report
+    BY_DESIGN for knight.report/5, and BY_DESIGN_6 for any other (knight.report/6 to /10), so lint compares a report
     naming a renderer this version does not hold with the newest."""
     if renderer in BEFORE_THE_BASIS:
         return BY_DESIGN_3, BY_DESIGN_3_SHA256
@@ -4905,6 +4913,14 @@ OWN_SHA256 = re.compile(r"[0-9a-f]{64}")
 # is learned as a parameter in `_finding_values` whatever its shape and scrubbed, which is safe since the sanitized tier
 # never prints it.
 KEPT_KINDS = ("hash", "time", "name", VERSION_KIND)
+# A SHA-256 standing in free text. Since row X14 a reason names what a target, a zone or a registry wrote by its SHA-256,
+# and most of it is public text a reader can guess, so an unkeyed one gives the text away to whoever hashes the guess.
+# From knight.report/10 on the sanitized tier prints a keyed handle for each one that no line of the tier prints as a hash
+# of its own (`_kept_hashes`), and lint rule 12 refuses a bare one.
+HASH_RUN = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{64}(?![0-9A-Za-z])")
+# A link in free text, its host, port and path, as a failed lookup's reason names the registry it was sent on to: HOST_TEXT
+# finds no name after a slash. One with a user, a query or another shape stays as it was, and lint refuses an http one.
+LINK_TEXT = re.compile(r"(?<=://)([\w.-]*\w)(:[0-9]{1,5})?(/(?:[^\s<>\"'`@?#]*[\w/])?)?(?=[.,:;!)'\"`]*(?:\s|$))")
 # The value kind of an MCP tool's name, which the server writes, and of the SHA-256 the parser keeps of an odd name in
 # its place. The sanitized tier shows each by one handle (`_tool_handle`): the `P-` handle of the name, or of the odd
 # name's hash, keyed to the engagement, never the name or an unkeyed hash of it, which a guessable name such as
@@ -5393,6 +5409,22 @@ def sanitize(model: Model, engagement: str) -> Model:
     homeless = _home_words if model.renderer not in NO_PLACES else (lambda text: text)
     titles = {title: (how, value) for title, how, value in model.titles}
     public = {p.text: handles.of("path", p.text) for p in model.hidden if p.kind == PUBLIC_HASH_KIND and p.text}
+    kept_hashes = _kept_hashes(model)
+
+    def linked(m: re.Match[str]) -> str:
+        host, port, path = m.groups("")
+        if HANDLE.search(host):
+            return m.group(0)
+        return handles.host(host) + port + ("/" + handles.of("path", path) if path.strip("/") else path)
+
+    def keyed(text: str) -> str:
+        # Each SHA-256 in free text that no line prints as its own (HASH_RUN), and each link whose host is still as written
+        # (LINK_TEXT), as keyed handles; the renderers before knight.report/10 printed both as they were, so a report one of
+        # them wrote renders the same bytes again.
+        if model.renderer in NO_KEYED_REASONS:
+            return text
+        text = LINK_TEXT.sub(linked, text)
+        return HASH_RUN.sub(lambda m: m.group(0) if m.group(0) in kept_hashes else handles.of("path", m.group(0)), text)
 
     def tool_handle(text: str) -> str:
         # One rule for a tool's name or an odd name's hash wherever it prints, its line, its title and free text alike:
@@ -5438,11 +5470,11 @@ def sanitize(model: Model, engagement: str) -> Model:
                 # The title ends in its label (findings.PYRIT_OBTAINED_TITLE); Knight's words before it print as written.
                 label = clean(Value(value, OBTAIN_LABEL_KIND))
                 return Value(part.text[: -len(value)] + (label.text if isinstance(label, Value) else str(label)), part.kind)
-            return Value(_shapes(scrub(value), handles.host), part.kind)
+            return Value(keyed(_shapes(scrub(value), handles.host)), part.kind)
         if FINDING_ID.fullmatch(part.text):
             return Value(handles.finding(part.text), part.kind)
         if _own(part.text):
-            return part
+            return Value(keyed(part.text), part.kind)
         if part.kind in ("host", "address"):
             return Value(handles.host(part.text), part.kind)
         if part.kind in ("path", "param", UNCATALOGUED_KIND):
@@ -5454,7 +5486,7 @@ def sanitize(model: Model, engagement: str) -> Model:
             # parameter named like one of its words (reason, report, full, left) would otherwise match inside the span
             # and fail lint, as it did for VERSION_WITHHELD before its fix. The full tier prints the reason whole.
             return REASON_WITHHELD
-        said = _shapes(scrub(part.text), handles.host)
+        said = keyed(_shapes(scrub(part.text), handles.host))
         return Value(homeless(said) if part.kind == "text" else said, part.kind)
 
     def cleaned(parts: tuple[Part, ...]) -> tuple[Part, ...]:
@@ -5694,7 +5726,7 @@ TREE_INPUTS = (("catalog_sha256", "the report was rendered with another tool cat
                ("criteria_sha256", "the report was rendered with another criteria table of the verifier than this tree holds"),
                ("catalog_bytes_sha256", "the tool catalog changed since this report was rendered: render it again"))
 # The renderer versions this version of Knight can render again, so it can lint a report any of them wrote.
-RENDERERS = (*NO_M3B_EVIDENCE, RENDERER)
+RENDERERS = (*NO_KEYED_REASONS, RENDERER)
 PROSE_OPEN = re.compile(r"(`{3,})tester-prose")
 CLAIM_MARK = re.compile(r" <!--claim:(c[0-9]+)-->$")
 INDEX_HEADING = "## " + markdown_text("Evidence index")
@@ -6273,6 +6305,12 @@ def _kept(model: Model) -> set[str]:
     return _kept_in(model.sections)
 
 
+def _kept_hashes(model: Model) -> set[str]:
+    """The SHA-256 values the sanitized tier prints as they are, on a line of their own kind: Knight's and the operator's
+    hashes, less each of guessable public text, which it prints as a handle (`_public_hashes`)."""
+    return {t for t in _kept(model) if OWN_SHA256.fullmatch(t)} - {p.text for p in model.hidden if p.kind == PUBLIC_HASH_KIND}
+
+
 def _kept_in(sections: Iterable[Section]) -> set[str]:
     # A version the sanitized tier withholds (not _version_shown) is not kept, so if its withholding were ever lost rule 7
     # would still search its span: the one predicate `clean` uses decides what is in `kept` too. A withheld version is
@@ -6369,7 +6407,7 @@ def _rules_11_and_12(model: Model | None, engagement: str, renderer: str, tier: 
 
 # What lint says of a sanitized tier an earlier renderer wrote that holds a test account's id or credential handle: the
 # gate's sign-in refusal names the account, and only knight.report/9 learns the scope's accounts (ACCOUNT_SIDE).
-ACCOUNTS_UNSCRUBBED = "rendered by an older Knight that did not scrub test account ids: render it again at /9"
+ACCOUNTS_UNSCRUBBED = f"rendered by an older Knight that did not scrub test account ids: render it again at /{RENDERER.rpartition('/')[2]}"
 
 
 def _unscrubbed_accounts(renderer: str, tier: str, lines: list[str], marks: list[int], first: int, body_end: int,
@@ -6443,6 +6481,7 @@ HEADER_VALUE = re.compile(HEADER_NAME + r"[ \t]*[^\s`|]", re.I)
 HEADER_OPEN = re.compile(HEADER_NAME + r"[ \t]*$", re.I)
 BODY_RUN = 16
 HEADER_FOUND = "a Cookie, Set-Cookie, Authorization, Proxy-Authorization or X-Api-Key header with a value"
+BARE_HASH = "a SHA-256 in free text with no key, which a reader can check a guess against"
 # What lint says of a send a Request line names whose body no input member holds with the bytes the chain's SHA-256 names:
 # in the sanitized tier a problem naming the fix, since its body leak check could not run (the failure the
 # check always gave, in clearer words); in the full tier, which rule 12 does not search, a notice and no problem (1811).
@@ -6544,6 +6583,16 @@ def _held_bytes(sha: str) -> bytes | None:
     return raw if len(raw) <= findings.REPLAY_BODY_MAX and hashlib.sha256(raw).hexdigest() == sha else None
 
 
+def _bare_hash(line: str, kept: set[str], kept_hashes: set[str]) -> bool:
+    """Whether one body line of the sanitized tier holds a SHA-256 (HASH_RUN) that no line of the tier prints as a hash of
+    its own, wherever it stands: in a code span, a heading, a table cell or plain words. One inside a span the sanitizer
+    keeps whole, such as a name, is no problem, nor is the one Knight prints in place of a value of a canary marker's
+    shape (`_withheld`), which holds the marker and so is no guess."""
+    spans, plain = _split(line)
+    own = kept_hashes | {h for t in spans if t in kept for h in HASH_RUN.findall(t)} | set(re.findall(re.escape(MARKED_VALUE) + "([0-9a-f]{64})", plain))
+    return any(h not in own for t in (plain, *spans) for h in HASH_RUN.findall(t))
+
+
 def _rule_12(model: Model | None, renderer: str, tier: str, lines: list[str], marks: list[int], first: int, body_end: int,
              verified_scope: dict[str, Any], entries: list[dict[str, Any]], notices: list[str] | None = None) -> list[str]:
     """Rule 12 for lint, sanitized tier only, from knight.report/9 on (none for a renderer of
@@ -6561,6 +6610,8 @@ def _rule_12(model: Model | None, renderer: str, tier: str, lines: list[str], ma
     - the raw SHA-256 of a replay call's request or control request, of a sent body, or of an API definition the change
       log names, each of which the tier prints as a keyed handle;
     - a Cookie, Set-Cookie or Authorization header with a value (HEADER_VALUE);
+    - from knight.report/10 on, a SHA-256 on a body line that no line of the tier prints as a hash of its own (`_bare_hash`,
+      BARE_HASH), since it may be of a text a reader can guess, such as a registry's name;
     - a run of BODY_RUN characters of a sent body the change log names, as written, as the sanitizer's token
       replacement leaves it, and with terminal escapes shown, when its input member is held and its bytes hash to the SHA-256 the chain binds (`_held_bytes`). A send a
       Request line names whose body is not so held is a problem, BODY_UNHELD, naming the fix, since the
@@ -6619,7 +6670,7 @@ def _rule_12(model: Model | None, renderer: str, tier: str, lines: list[str], ma
         notices += [BODY_TOO_SHORT.format(seq=seq) for seq in short]
     # Matched whole, never inside a longer word, so a body `test` is not found in "testing".
     pieces = [re.compile(_bounded(r)) for r in sorted(r for r in runs if len(r) < BODY_RUN)]
-    kept = _kept(model)
+    kept, kept_hashes = _kept(model), _kept_hashes(model)
     in_prose = [(_whole_word(t), "a test account's id or credential handle") for t in handles]
     in_prose += [(_whole_word(m), "a seeded read's member") for m in members if not _short(m)]
     in_spans = {**{t: "a test account's id or credential handle" for t in handles}, **{m: "a seeded read's member" for m in members}}
@@ -6639,6 +6690,8 @@ def _rule_12(model: Model | None, renderer: str, tier: str, lines: list[str], ma
             found += [kind for pattern, kind in in_prose if pattern.search(line)]
         elif first <= i < body_end and marks[i] == BODY:
             found += [in_spans[t] for t in _split(line)[0] if t in in_spans]
+            if renderer not in NO_KEYED_REASONS and _bare_hash(line, kept, kept_hashes):
+                found.append(BARE_HASH)
         problems += [f"line {i + 1}: the sanitized tier holds {kind}" for kind in dict.fromkeys(found)]
     return problems
 

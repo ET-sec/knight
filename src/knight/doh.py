@@ -71,7 +71,10 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import contextvars
+import errno
 import functools
+import hashlib
 import http.client
 import ipaddress
 import re
@@ -82,7 +85,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -150,6 +153,42 @@ class DnsTransportError(DnsError):
     """
 
 
+def _failure(exc: BaseException) -> str:
+    """What a DnsError may say about the failure under it: the type's name and the SHA-256 and length of its text.
+
+    A server, a resolver or a zone may have written that text, and the owner's proof writes a DnsError whole into the
+    audit chain, so the text itself is never quoted. Its hash and length tell two failures of one type apart. The name
+    is held to `osint.EXCEPTION_NAME`, the form a parse fault's name is held to, or named as an exception alone. The
+    numbers a failure carries stand beside it (_numbers), since they say what an operator can act on.
+    """
+    # osint imports authorize, which imports this module, so the pattern is read when a failure is named.
+    from knight import osint
+
+    name = type(exc).__name__
+    named = name if osint.EXCEPTION_NAME.fullmatch(name) else "an exception"
+    try:
+        text = str(exc)
+    except Exception:  # noqa: BLE001 - an exception whose text cannot be read is named by its type alone
+        return f"{named}{_numbers(exc)}"
+    return f"{named}{_numbers(exc)}, its text {len(text)} characters with SHA-256 {hashlib.sha256(text.encode('utf-8', 'surrogatepass')).hexdigest()}"
+
+
+def _numbers(exc: BaseException) -> str:
+    """The numbers of a failure, as words after its type name, or nothing: an OpenSSL verify code tells an expired
+    certificate (10) from a self-signed one (18) and a wrong host name (62), and an operating system error is given by
+    its name, such as ENOSPC. Only whole numbers are read, so nothing a server wrote is among them."""
+    if isinstance(exc, ssl.SSLError):
+        # An SSLError's errno is OpenSSL's own number and no name of the system's.
+        code = f", verify code {int(exc.verify_code)}" if type(getattr(exc, "verify_code", None)) is int else ""
+        return code + (f", number {int(exc.errno)}" if type(exc.errno) is int else "")
+    if isinstance(exc, (socket.gaierror, socket.herror)):
+        # A failed name lookup's number is the resolver library's own: 8 is an unknown name on macOS, and another fault as an errno.
+        return f", number {int(exc.errno)}" if type(exc.errno) is int else ""
+    if isinstance(exc, OSError) and type(exc.errno) is int:
+        return f", {errno.errorcode.get(int(exc.errno), 'error number')} {int(exc.errno)}"
+    return ""
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001 - urllib's signature
         return None
@@ -215,16 +254,17 @@ def _request(url: str, body: bytes | None, headers: dict[str, str], limit: int, 
         return exc.code, {k.lower(): v for k, v in (exc.headers or {}).items()}, b""
     # Only a host that cannot be reached, the request deadline and an HTTP status are transport. The
     # host picks a certificate that fails and a reply that breaks HTTP, so both stay plain DnsError and count.
+    # Each names the failure's type and never its text (_failure); the URL is the one Knight asked for.
     except ssl.SSLError as exc:
-        raise DnsError(f"{url} failed its certificate or TLS check: {exc}") from exc
+        raise DnsError(f"{url} failed its certificate or TLS check: {_failure(exc)}") from exc
     except (http.client.HTTPException, ValueError) as exc:
-        raise DnsError(f"{url} sent a reply that is not valid HTTP: {type(exc).__name__}: {exc}") from exc
+        raise DnsError(f"{url} sent a reply that is not valid HTTP: {_failure(exc)}") from exc
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, ssl.SSLError):
-            raise DnsError(f"{url} failed its certificate or TLS check: {exc.reason}") from exc
-        raise DnsTransportError(f"cannot reach {url}: {exc}") from exc
+            raise DnsError(f"{url} failed its certificate or TLS check: {_failure(exc.reason)}") from exc
+        raise DnsTransportError(f"cannot reach {url}: {_failure(exc.reason if isinstance(exc.reason, BaseException) else exc)}") from exc
     except OSError as exc:
-        raise DnsTransportError(f"cannot reach {url}: {exc}") from exc
+        raise DnsTransportError(f"cannot reach {url}: {_failure(exc)}") from exc
     if len(data) > limit:
         raise DnsError(f"{url} sent more than {limit} bytes")
     return status, got, data
@@ -276,8 +316,10 @@ def _bounded(shown: str, send: Callable[[dict[str, Any]], tuple[int, dict[str, s
             holder["error"] = exc
         # Anything else (a changed CA bundle is a TrustError) once ended the worker with no result and the caller with a
         # KeyError. It is a plain DnsError: Knight's own data failed, which no retry against another host would mend.
+        except trust.TrustError as exc:
+            holder["error"] = DnsError(f"{shown}: the certificate bundle Knight pins, {trust.CA_BUNDLE}, failed its check: {_failure(exc)}")
         except Exception as exc:  # noqa: BLE001 - every failure in the worker reaches the caller as a DnsError
-            holder["error"] = DnsError(f"{shown}: {type(exc).__name__}: {exc}")
+            holder["error"] = DnsError(f"{shown}: {_failure(exc)}")
 
     worker = threading.Thread(target=work, daemon=True)
     # The request runs on its own worker, so the wait is named on the caller's thread: a call bound to it
@@ -306,13 +348,14 @@ def ask(fetch: Fetch, resolver: str, name: dns.name.Name, rdtype: dns.rdatatype.
     # RFC 8484 asks for id 0 so answers cache well; the question is checked instead.
     query.id = 0
     status, _, body = fetch(resolver, query.to_wire(), {"content-type": "application/dns-message", "accept": "application/dns-message"})
-    shown = f"{name.to_text()} {dns.rdatatype.to_text(rdtype)}"
+    # In a lookup, an alias target is the zone's name and is named by its hash (_shown).
+    shown = f"{_shown(name)} {dns.rdatatype.to_text(rdtype)}"
     if status != 200:
         raise DnsTransportError(f"{resolver} answered HTTP {status} for {shown}")
     try:
         answer = dns.message.from_wire(body)
     except dns.exception.DNSException as exc:
-        raise DnsError(f"{resolver} sent an answer for {shown} that does not parse: {exc}") from exc
+        raise DnsError(f"{resolver} sent an answer for {shown} that does not parse: {_failure(exc)}") from exc
     if not answer.flags & dns.flags.QR or answer.question != query.question:
         raise DnsError(f"{resolver} answered a different question than {shown}")
     if answer.rcode() not in (dns.rcode.NOERROR, dns.rcode.NXDOMAIN):
@@ -373,8 +416,50 @@ def _b32hex(data: bytes) -> str:
     return base64.b32hexencode(data).decode("ascii").rstrip("=").lower()
 
 
+# The names a lookup under way was asked about, each mapped to Knight's own spelling, and every name above each. None
+# outside a lookup: the caller named every name it passes. A resolver forwards a zone's records unchecked (queries set
+# CD), so an alias target, a signer or the owner of a denial record is text the zone chose.
+_ASKED: contextvars.ContextVar[dict[dns.name.Name, dns.name.Name] | None] = contextvars.ContextVar("doh_asked", default=None)
+
+
+@contextlib.contextmanager
+def _asking(name: dns.name.Name) -> Iterator[None]:
+    """Mark `name` and every name above it as Knight's own in the messages of the lookup under way."""
+    asked = dict(_ASKED.get() or {})
+    for depth in range(len(name.labels)):
+        above = dns.name.Name(name.labels[depth:])
+        asked.setdefault(above, above)
+    token = _ASKED.set(asked)
+    try:
+        yield
+    finally:
+        _ASKED.reset(token)
+
+
+def _named(name: dns.name.Name) -> str:
+    """A name a reply chose, by the length and SHA-256 of its canonical wire form; never its text."""
+    wire = name.to_digestable()
+    return f"a name of {len(wire)} octets with SHA-256 {hashlib.sha256(wire).hexdigest()}"
+
+
+def _signers(names: Iterable[dns.name.Name]) -> str:
+    """Signer names a reply chose, by count, total length and the SHA-256 of their sorted canonical wire forms."""
+    wires = sorted({n.to_digestable() for n in names})
+    return f"{len(wires)} other signer{'' if len(wires) == 1 else 's'}, their names {sum(map(len, wires))} octets with SHA-256 {hashlib.sha256(b''.join(wires)).hexdigest()}"
+
+
 def _shown(name: dns.name.Name) -> str:
-    return name.to_text()
+    """A name Knight asked about or one above it, in Knight's spelling; in a lookup, any other name by its hash (_named)."""
+    asked = _ASKED.get()
+    if asked is None:
+        return name.to_text()
+    own = asked.get(name)
+    if own is not None:
+        return own.to_text()
+    # The wildcard a denial must rule out sits at "*" over a name above the one asked about (_negative).
+    if name.labels[:1] == WILD.labels and name.parent() in asked:
+        return WILD.concatenate(asked[name.parent()]).to_text()
+    return _named(name)
 
 
 # What one step of the walk found for a name: a signed child zone with its keys, an unsigned
@@ -413,17 +498,19 @@ class Validator:
                 return rrset
         return None
 
-    def _check(self, rrset: dns.rrset.RRset, sigs: dns.rrset.RRset | None, signer: dns.name.Name, keys: dns.rdataset.Rdataset) -> None:
-        shown = f"{_shown(rrset.name)} {dns.rdatatype.to_text(rrset.rdtype)}"
+    def _check(self, rrset: dns.rrset.RRset, sigs: dns.rrset.RRset | None, signer: dns.name.Name, keys: dns.rdataset.Rdataset, shown: str | None = None) -> None:
+        """Validate `rrset` against `signer`'s keys. `shown` names a record set whose owner the reply chose (_denials)."""
+        shown = shown or f"{_shown(rrset.name)} {dns.rdatatype.to_text(rrset.rdtype)}"
         if sigs is None:
             raise DnsError(f"{shown} carries no signature, but its zone {_shown(signer)} is signed")
-        bad = {s.signer for s in sigs} - {signer}
-        if bad:
-            raise DnsError(f"{shown} is signed by {', '.join(sorted(_shown(b) for b in bad))}, but the zone holding it is {_shown(signer)}")
         # dnspython tries every key matching a signature's tag and algorithm, for every signature, with no cap
-        # (KeyTrap), so the work is bounded here before it starts.
+        # (KeyTrap), so the work is bounded here before it starts, and before any signer name is read.
         if len(sigs) > MAX_SIGNATURES:
             raise DnsError(f"{shown} carries {len(sigs)} signatures, more than the {MAX_SIGNATURES} Knight checks")
+        # Each signer name is the zone's own text, so the ones that differ are named by count and hash.
+        bad = {s.signer for s in sigs} - {signer}
+        if bad:
+            raise DnsError(f"{shown} is signed by {_signers(bad)}, but the zone holding it is {_shown(signer)}")
         tried = [k for k in keys if not _too_long(k)]
         shared = Counter((k.algorithm, dns.dnssec.key_id(k)) for k in tried)
         for (_, tag), n in shared.items():
@@ -438,7 +525,7 @@ class Validator:
         try:
             dns.dnssec.validate(rrset, sigs, {signer: candidates}, now=self._now, policy=POLICY)
         except (dns.dnssec.ValidationFailure, dns.dnssec.UnsupportedAlgorithm) as exc:
-            raise DnsError(f"the signature on {shown} does not validate: {exc}") from exc
+            raise DnsError(f"the signature on {shown} does not validate: {_failure(exc)}") from exc
         # A SHA-1 signature that a key of the zone could have made marks the zone, whichever signature validated: a
         # forged one would carry it. One no key of the zone matches was never tried, so a resolver cannot add one.
         if any(s.algorithm in _SHA1 and shared[(s.algorithm, s.key_tag)] for s in sigs):
@@ -522,9 +609,10 @@ class Validator:
             if rrset.rdtype not in (dns.rdatatype.NSEC, dns.rdatatype.NSEC3):
                 continue
             sigs = self._find(msg.authority, rrset.name, dns.rdatatype.RRSIG, rrset.rdtype)
+            # The owner of a denial record is the zone's to choose, so it is named by its hash.
             if sigs is None:
-                raise DnsError(f"the denial record {_shown(rrset.name)} carries no signature")
-            self._check(rrset, sigs, zone, keys)
+                raise DnsError(f"the denial record at {_named(rrset.name)} carries no signature")
+            self._check(rrset, sigs, zone, keys, f"the {dns.rdatatype.to_text(rrset.rdtype)} record at {_named(rrset.name)}")
             (nsec if rrset.rdtype == dns.rdatatype.NSEC else nsec3).append(rrset)
         if not nsec and not nsec3:
             raise DnsError(f"nothing proves the answer for {_shown(name)}: its zone {_shown(zone)} is signed and sent no denial")
@@ -554,6 +642,10 @@ class Validator:
 
     def txt(self, name: dns.name.Name) -> Answer:
         """The TXT strings at `name`, with the DNSSEC result. Raises DnsError on anything that cannot be trusted."""
+        with _asking(name):
+            return self._txt(name)
+
+    def _txt(self, name: dns.name.Name) -> Answer:
         zone, keys = self.locate(name)
         msg = self._ask(name, dns.rdatatype.TXT)
         _no_alias(msg, name)
@@ -581,6 +673,11 @@ class Validator:
         """
         if rdtype not in ADDRESS_TYPES:
             raise ValueError(f"{dns.rdatatype.to_text(rdtype)!r} is not an address type")
+        # Only `name` is Knight's: every alias target is the zone's, and a message names it by its hash (_shown).
+        with _asking(name):
+            return self._addresses(name, rdtype, hop_check)
+
+    def _addresses(self, name: dns.name.Name, rdtype: dns.rdatatype.RdataType, hop_check: Callable[[dns.name.Name], str | None] | None) -> Addresses:
         kind = dns.rdatatype.to_text(rdtype)
         chain: list[dict[str, str]] = []
         current, visited = name, {name}
@@ -599,12 +696,14 @@ class Validator:
             self._hold(current, rdtype, "alias")
             why = hop_check(target) if hop_check is not None else None
             if why:
-                raise DnsError(f"the alias {_shown(target)} of {_shown(current)}: {why}")
+                raise DnsError(f"the alias {_named(target)} of {_shown(current)}: {why}")
             if target in visited:
-                raise DnsError(f"the aliases of {_shown(name)} loop back to {_shown(target)}")
+                raise DnsError(f"the aliases of {_shown(name)} loop back to a name they already passed")
             if len(chain) == MAX_ALIASES:
                 raise DnsError(f"{_shown(name)} takes more than {MAX_ALIASES} CNAME hops, more than Knight follows")
-            chain.append({"name": _shown(current), "dnssec": verdict})
+            # The screen matches each alias here by its spelling, so the chain holds each name as dnspython writes it;
+            # the record a call keeps names each alias by its hash (authorize._chain_shown).
+            chain.append({"name": current.to_text(), "dnssec": verdict})
             current = target
             visited.add(target)
         if not self._follow:
@@ -617,7 +716,7 @@ class Validator:
             sigs = self._find(msg.answer, current, dns.rdatatype.RRSIG, rdtype)
             _not_wild(current, sigs)
             self._check(records, sigs, zone, keys)
-        chain.append({"name": _shown(current), "dnssec": verdict})
+        chain.append({"name": current.to_text(), "dnssec": verdict})
         if records is None:
             return Addresses(False, kind, chain=chain)
         self._hold(current, rdtype, "data")
@@ -733,7 +832,8 @@ def _too_long(key: dns.rdata.Rdata) -> bool:
 
 
 def _strings(txt: dns.rrset.RRset) -> list[str]:
-    return sorted(b"".join(r.strings).decode("utf-8", "replace") for r in txt)
+    # A byte that is not UTF-8 is kept as a surrogate escape, so two answers that differ in it stay two answers.
+    return sorted(b"".join(r.strings).decode("utf-8", "surrogateescape") for r in txt)
 
 
 def _no_alias(msg: dns.message.Message, name: dns.name.Name, cname: bool = True) -> None:
@@ -817,7 +917,9 @@ def _not_below_a_cut(owner: dns.name.Name, types: set[dns.rdatatype.RdataType], 
     """A denial resting on a delegation or a DNAME above `name` speaks for another zone (RFC 6840 section 4.1)."""
     if owner != zone and owner != name and name.is_subdomain(owner):
         if dns.rdatatype.DNAME in types or (dns.rdatatype.NS in types and dns.rdatatype.SOA not in types):
-            raise DnsError(f"the denial for {_shown(name)} rests on {_shown(owner)}, a delegation or alias, which cannot speak for names below it")
+            # The owner sits above `name`, so it is shown as those labels of `name`, never in the reply's own spelling.
+            above = dns.name.Name(name.labels[len(name) - len(owner):])
+            raise DnsError(f"the denial for {_shown(name)} rests on {_shown(above)}, a delegation or alias, which cannot speak for names below it")
 
 
 def _nsec_covers(rrset: dns.rrset.RRset, name: dns.name.Name) -> bool:
@@ -842,13 +944,13 @@ class _Chain:
             # The zone signed these records, but a hostile zone signs what it likes: an owner at the root has no
             # parent to compare, and a label that is not ASCII cannot be a hash.
             if rrset.name == ROOT:
-                raise DnsError(f"the NSEC3 record {_shown(rrset.name)} has no parent zone")
+                raise DnsError(f"the NSEC3 record at {_named(rrset.name)} has no parent zone")
             if rrset.name.parent() != zone:
-                raise DnsError(f"the NSEC3 record {_shown(rrset.name)} is not from {_shown(zone)}")
+                raise DnsError(f"the NSEC3 record at {_named(rrset.name)} is not from {_shown(zone)}")
             try:
                 owner = rrset.name.labels[0].decode("ascii").lower()
             except UnicodeDecodeError as exc:
-                raise DnsError(f"the NSEC3 record {_shown(rrset.name)} does not name a hash") from exc
+                raise DnsError(f"the NSEC3 record at {_named(rrset.name)} does not name a hash") from exc
             rd = rrset[0]
             params.add((rd.algorithm, rd.iterations, rd.salt))
             self.records.append(_Record(owner, _b32hex(rd.next), bool(rd.flags & 1), _types(rd)))

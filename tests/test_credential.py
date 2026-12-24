@@ -1,4 +1,8 @@
+import errno
+import hashlib
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, NoReturn
 
 import pytest
 
@@ -18,7 +22,7 @@ def home(tmp_path, monkeypatch, idle_daemons):
     return tmp_path / "home"
 
 
-def cred(scope=SCOPE):
+def cred(scope: dict[str, Any] = SCOPE) -> Any:
     return credential.RunCredential("lab-001", {"r1"}, lambda: scope)
 
 
@@ -364,11 +368,11 @@ def flaky(failures):
     return recheck
 
 
-def waits_of(c, monkeypatch):
+def waits_of(c: credential.RunCredential, monkeypatch: pytest.MonkeyPatch) -> list[float]:
     """Record every pause between retries instead of sleeping through it."""
-    waits = []
+    waits: list[float] = []
 
-    def wait(seconds):
+    def wait(seconds: float) -> bool:
         waits.append(seconds)
         return False
 
@@ -376,7 +380,7 @@ def waits_of(c, monkeypatch):
     return waits
 
 
-def renew_failures():
+def renew_failures() -> list[dict[str, Any]]:
     return [e["data"] for e in audit.read("lab-001") if e["kind"] == "credential_renew_failed"]
 
 
@@ -388,7 +392,7 @@ def test_a_renewal_that_fails_once_recovers(home, monkeypatch):
     assert c.revoked_reason is None
     [failed] = renew_failures()
     assert failed["run_id"] == "r1" and failed["attempt"] == 1 and failed["failure_class"] == "infra_transient"
-    assert "disk read failed" in failed["reason"]
+    assert failed["reason"] == f"the scope could not be checked again: {_raised('OSError', 'disk read failed')}"
     assert kinds()[-2:] == ["credential_renew_failed", "credential_renew"]
     c.check()
 
@@ -421,13 +425,16 @@ def test_the_renewer_keeps_renewing_after_a_failed_renewal(home, monkeypatch):
     assert c.revoked_reason is None
 
 
+LOCKED = "the audit chain of 'lab-001' was still locked by another writer after 60 seconds"
+
+
 def chain_lock_held(monkeypatch):
     """Every renewal entry finds the chain lock held; every other entry is written."""
     real = audit.append
 
     def append(engagement, kind, data, check=None, **kw):
         if kind == "credential_renew":
-            raise audit.LockTimeout("the audit chain of 'lab-001' was still locked by another writer after 60 seconds")
+            raise audit.LockTimeout(LOCKED)
         return real(engagement, kind, data, check, **kw)
 
     monkeypatch.setattr(audit, "append", append)
@@ -444,7 +451,8 @@ def test_a_renewal_that_fails_three_times_revokes_with_its_reason(home, monkeypa
     failed = renew_failures()
     assert [f["attempt"] for f in failed] == [1, 2, 3, 4]
     assert {f["failure_class"] for f in failed} == {"infra_transient"}
-    shown = "disk read failed" if cause == "scope_read" else "still locked by another writer"
+    # An error Knight did not write is named by its type and the hash of its text; a held lock is Knight's own words.
+    shown = _raised("OSError", "disk read failed") if cause == "scope_read" else LOCKED
     assert shown in failed[-1]["reason"] and shown in c.revoked_reason
     assert kinds()[-1] == "credential_revoke"
     with pytest.raises(credential.CredentialError, match="revoked"):
@@ -461,7 +469,7 @@ def test_a_renewal_failure_the_chain_cannot_record_is_still_retried_and_revoked(
     monkeypatch.setattr(audit, "append", full)
     assert not c.renew()
     assert waits == [1, 5, 15]
-    assert "disk read failed" in c.revoked_reason
+    assert _raised("OSError", "disk read failed") in c.revoked_reason
 
 
 def test_a_renewal_waiting_to_retry_stops_when_the_run_ends(home):
@@ -547,7 +555,7 @@ def test_a_renewal_that_raises_out_of_the_renewer_revokes(home, monkeypatch):
         # tick and revoked in 0.2 s (flakes.md), as the timer row c756d36a fixed.
         r._thread.join(30)
         assert not r._thread.is_alive()
-    assert "unexpected" in c.revoked_reason
+    assert c.revoked_reason == f"the renewal failed: it raised {_raised('RuntimeError', 'unexpected')}"
 
 
 class _Ticks:
@@ -580,3 +588,95 @@ def test_renewals_keep_a_fixed_rate_when_a_renewal_is_slow():
     renewer._stop = ticks  # type: ignore[assignment]
     renewer._loop()
     assert ticks.waits == [60, 30, 30, 30]
+
+
+# An exception's own text: an escape, a newline and more than 256 characters. Each revocation below quoted it whole.
+PLANTED_EXC = "PLANTED-EXC \x1b[2J\nthe exception wrote this line " + "x" * 300
+
+
+def _raised(name: str, text: str = PLANTED_EXC) -> str:
+    """What a reason names of an exception holding `text`: its type, then its text's length and SHA-256."""
+    return f"{name}, its text {len(text)} characters with SHA-256 {hashlib.sha256(text.encode()).hexdigest()}"
+
+
+def _no_planted_text(*shown: str) -> None:
+    chain = audit.chain_path("lab-001").read_text(encoding="utf-8")
+    for where, text in (("the audit chain", chain), *(("a reason", s) for s in shown)):
+        found = [word for word in ("PLANTED-EXC", "the exception wrote", "\x1b", "\\u001b", "x" * 257) if word in text]
+        assert found == [], (where, found, text[:600])
+
+
+@pytest.mark.parametrize("case", ["scope_read", "chain_write", "scope_check"])
+def test_a_failed_renewal_is_named_by_its_errors_type_never_its_text(home: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    assert len(PLANTED_EXC) > 256 and "\x1b" in PLANTED_EXC and "\n" in PLANTED_EXC
+
+    def recheck() -> dict[str, Any]:
+        if case == "scope_read":
+            raise OSError(PLANTED_EXC)
+        if case == "scope_check":
+            raise ValueError(PLANTED_EXC)
+        return SCOPE
+
+    c = credential.RunCredential("lab-001", {"r1"}, recheck, SCOPE)
+    waits_of(c, monkeypatch)
+    if case == "chain_write":
+        real = audit.append
+
+        def append(engagement: str, kind: str, data: dict[str, Any], check: Any = None, **kw: Any) -> dict[str, Any]:
+            if kind == "credential_renew":
+                raise OSError(PLANTED_EXC)
+            return real(engagement, kind, data, check, **kw)
+
+        monkeypatch.setattr(audit, "append", append)
+    assert not c.renew()
+    with pytest.raises(credential.CredentialError) as refused:
+        c.check()
+    _no_planted_text(c.revoked_reason or "", str(refused.value), *(f["reason"] for f in renew_failures()))
+    if case == "scope_check":
+        assert c.revoked_reason == f"scope no longer verifies: the check raised {_raised('ValueError')}"
+        return
+    what = "the scope could not be checked again" if case == "scope_read" else "the renewal could not be written to the audit chain"
+    assert {f["reason"] for f in renew_failures()} == {f"{what}: {_raised('OSError')}"}
+    assert c.revoked_reason == f"the run credential could not be renewed after 4 tries: {what}: {_raised('OSError')}"
+
+
+def test_a_renewal_that_raises_out_of_the_renewer_is_named_by_its_type_never_its_text(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    c = cred()
+
+    def boom() -> NoReturn:
+        raise RuntimeError(PLANTED_EXC)
+
+    monkeypatch.setattr(c, "renew", boom)
+    clock = [1000.0]
+    renewer = credential.Renewer(c, monotonic=lambda: clock[0])
+    renewer._stop = _Ticks(clock, 3)  # type: ignore[assignment]
+    renewer._loop()
+    _no_planted_text(c.revoked_reason or "")
+    assert c.revoked_reason == f"the renewal failed: it raised {_raised('RuntimeError')}"
+
+
+# A full disk, a held lock and a broken chain each read as a hash.
+def test_a_renewal_that_meets_a_full_disk_or_knights_own_chain_error_says_so(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def full() -> NoReturn:
+        raise OSError(errno.ENOSPC, PLANTED_EXC)
+
+    c = credential.RunCredential("lab-001", {"r1"}, full, SCOPE)
+    waits_of(c, monkeypatch)
+    assert not c.renew()
+    assert {f["reason"].split(", its text ")[0] for f in renew_failures()} == {f"the scope could not be checked again: OSError, ENOSPC {errno.ENOSPC}"}
+    _no_planted_text(c.revoked_reason or "")
+
+    def locked() -> NoReturn:
+        raise audit.LockTimeout(LOCKED)
+
+    c = credential.RunCredential("lab-001", {"r2"}, locked, SCOPE)
+    waits_of(c, monkeypatch)
+    assert not c.renew()
+    assert c.revoked_reason == f"the run credential could not be renewed after 4 tries: the scope could not be checked again: {LOCKED}"
+
+    def broken() -> NoReturn:
+        raise audit.AuditError("the audit chain of 'lab-001' does not verify at entry 3")
+
+    c = credential.RunCredential("lab-001", {"r3"}, broken, SCOPE)
+    assert not c.renew()
+    assert c.revoked_reason == "scope no longer verifies: the audit chain of 'lab-001' does not verify at entry 3"
