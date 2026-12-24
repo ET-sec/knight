@@ -8679,6 +8679,28 @@ def _api_map_row(gap: str) -> tuple[str, str]:
     return effect, closed
 
 
+def test_limitations_says_which_tokens_in_a_crawled_page_path_drop_the_page_and_which_are_handed_on():
+    """A page whose path holds a one time value by its shape is dropped and
+    counted, an ordinary slug is mapped, a site of pages named by a UUID is mapped less, and a token that looks like
+    words is still handed on. Failed before: no such row."""
+    from knight import run
+
+    effect, closed = _api_map_row("The browser API mapper still opens a crawled page whose path segment holds a token of a shape it cannot see")
+    for phrase in ("is dropped and counted in the note's `dropped` (`run._token_segment`)",
+                   "a segment of twenty or more characters with any part that is not a word, a number or a short mix",
+                   "a short mix is at most eight small letters and digits that change over once or twice",
+                   "So an ordinary slug, such as `/blog/top-10-security-tips-for-2026`, is mapped",
+                   "The scrub (`src/knight/loot.py`) rewrites none of these shapes in a crawled path",
+                   "A token that looks like words passes and is handed on whole",
+                   "or with more than two short mixes",
+                   "of 1000 made-up keys, 115 in four groups of five and 116 in five groups of four pass",
+                   "a site whose pages are named by a UUID, an at sign such as `/@name`",
+                   "every page the crawl lists may have been left off for its shape"):
+        assert phrase in effect, phrase
+    assert "None planned" in closed
+    assert run.API_MAP_TOKEN_PART.fullmatch("0123456789abcdef") and not run.API_MAP_TOKEN_PART.fullmatch("0123456789abcde")
+
+
 def test_limitations_says_the_browser_api_mapper_is_refused_until_the_relays_image_is_installed():
     from knight import run
 
@@ -8876,8 +8898,11 @@ def test_limitations_says_what_passes_the_mappers_wall_who_can_run_a_browser_map
     assert "So no operator's host can run a browser map today" in web and "(`past_wall`)" in web
     assert "the comma, which only the script list's joining keeps out" in web and "(`dropped`:" in web
     assert "cut at its query or fragment, and at a `;`" in web and "(`queries_cut`)" in web and "(`params_cut`)" in web
-    # A token in a path segment is not cut, and a map at the relay's cap is thrown away whole.
-    assert "A token in a path segment, as in `/reset/<id>/<token>`, is not cut" in web
+    # A map at the relay's cap is thrown away whole. A page whose path holds a
+    # one time value by its shape is dropped, and a token of another shape in a segment is still handed on whole.
+    assert "is dropped and counted in `dropped` (`run._token_segment`)" in web
+    assert "A site whose pages are named by a UUID is mapped less" in web
+    assert "A token that looks like words, or one under twenty characters, such as a short one in `/reset/<id>/<token>`, is still handed on whole" in web
     assert "throw the whole map away" in (ROOT / "LIMITATIONS.md").read_text()
     note = (ROOT / "catalog" / "tools.yaml").read_text()
     assert "so the app's attempts become candidates and none of them is sent" not in note and "(past_wall)" in note

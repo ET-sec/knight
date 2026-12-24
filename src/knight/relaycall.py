@@ -420,7 +420,10 @@ class Handle:
             self._refused[f"{word}:{shape}" if word == "read_only_refused" else word] += 1
             return True
         if keys == ["done", "capture_bytes", *COUNTS] and said["done"] is True:
-            if not _whole(said["capture_bytes"], len(self._capture), len(self._capture)):
+            # The relay hands on its capture, an HTTP Archive (HAR) document and never empty, before it says done, so a done after no
+            # capture is a frame it never writes, even one whose capture_bytes says 0: no capture is never whole, and
+            # the call fails as its relay not done whole.
+            if not self._capture or not _whole(said["capture_bytes"], len(self._capture), len(self._capture)):
                 return False
             if not all(_whole(said[k], 0, 2**62) for k in COUNTS):
                 return False

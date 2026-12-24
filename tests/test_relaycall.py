@@ -78,8 +78,9 @@ while flag("stay"):
 if flag("error"):
     event(error=said("error").decode())
 elif not flag("no_ready"):
-    capture = said("capture.bin") if flag("capture.bin") else b'{"log":{"entries":[]}}'
-    frame(b"C", capture)
+    capture = b"" if flag("no_capture") else said("capture.bin") if flag("capture.bin") else b'{"log":{"entries":[]}}'
+    if capture:
+        frame(b"C", capture)
     event(done=True, capture_bytes=len(capture) + (1 if flag("capture_lies") else 0), upstream_connections=1,
           bytes_to_target=10, bytes_from_target=20, requests_forwarded=1, requests_refused=2, tunnels=0,
           tunnels_refused=0, socket_channels=0)
@@ -263,9 +264,14 @@ def test_a_relay_that_is_not_ready_as_it_was_launched_is_killed_and_refused_befo
     assert ("thread_refused" in str(raised.value)) is (case == "error")
 
 
-@pytest.mark.parametrize("case", ["past its cap", "a count that is not its own", "an error"])
+# A done that says capture_bytes 0 after no C frame matched the
+# empty capture it counted, so the call read as complete with no capture, and could end done. proxy/relay.py hands on an
+# HTTP Archive (HAR) document, never empty, before its done, so a done with no capture is a frame it never writes. Failed before: complete.
+@pytest.mark.parametrize("case", ["past its cap", "a count that is not its own", "an error", "no capture"])
 def test_a_capture_past_its_cap_or_count_and_an_error_in_place_of_done_leave_the_call_not_complete(cli, monkeypatch, case):
-    if case == "past its cap":
+    if case == "no capture":
+        cli.set("no_capture")
+    elif case == "past its cap":
         monkeypatch.setattr(relaycall, "CAPTURE_MAX", 8)
         cli.set("capture.bin", b"x" * 9)
     elif case == "a count that is not its own":

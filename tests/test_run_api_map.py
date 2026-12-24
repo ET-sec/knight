@@ -518,6 +518,53 @@ def test_a_crawled_path_is_handed_on_without_its_semicolon_parameters_and_the_cu
     assert session not in json.dumps(call) and noted == {"api_map": {"found": 3, "cut": False, "queries_cut": 1, "params_cut": 2}}
 
 
+# The query and the ';' parameters were cut, since they can hold
+# a one time token, while a token in a path segment was handed on whole, and the scrub (loot) rewrites a JSON Web Token
+# and the vendor shapes it knows there, none of these. A page whose path holds a segment that is a one time value by its
+# shape is dropped now and counted in `dropped`, the way a path the scrub rewrote is. A segment of
+# 20 or more characters is a name only when every part between - _ . ~ is a word, a number or a short mix, so an
+# ordinary slug is mapped and a long token is not, a dash inside it or none. A number, a word and a short id are no
+# such value and stay. Each value here is made up, and built, so no file holds a token literal. Failed before: every
+# tokened path was listed, and dropped was 0. Failed on 2217's first rule: both slugs were dropped. Failed on 2221's
+# split rule: the dashed base64url token was listed, each of its parts short.
+def test_a_crawled_page_whose_path_holds_a_one_time_value_in_a_segment_is_dropped_and_counted(home):
+    uuid = "-".join(("3f2a9c1e", "7b4d", "4e8a", "9c21", "5d6e7f809a1b"))
+    hexed = "9f86d081" + "884c7d65"
+    mixed = "".join(("Ab3k", "Z9qL", "m2Xp", "7Rt5", "Vw8Y"))
+    address = "alice" + "@" + "example.test"
+    dashed = "-".join(("Xk9aQ3Lm", "7vR2Tz8pWq1", "Yb4"))  # base64url with a dash, every part under 20
+    shouting = "".join(("QK7ZP3MX", "9TR2LW8V", "N4HY"))  # upper case letters and digits
+    grouped = "-".join(("ab3d", "x9k", "m4p", "q8r", "z5w"))  # a key in groups, each a short mix
+    tokened = [f"/reset/{uuid}", f"/invite/{hexed}-accept", f"/reset/{mixed}", f"/u/{address}", "/u/alice%40example.test/",
+               f"/reset/{dashed}", f"/confirm/{hexed.upper()}", f"/verify/{shouting}", f"/activate/{grouped}"]
+    kept = ["/item/42", "/order/2026-12-23", "/users/alice", "/v2/docs", "/x/ab12cd34", "/ok",
+            "/blog/top-10-security-tips-for-2026", "/products/iphone-15-pro-max-256gb", "/blog/how-we-moved-to-k8s-in-2024"]
+    crawl([page(path) for path in (*tokened, *kept)])
+    crawl([page(f"/reset/{uuid}")], run_id="c2")
+    listed, found, dropped, queries, params = run.api_map_pages(BROWSER, "http", 3000)
+    assert listed == sorted(kept) and found == len(kept) and queries == params == 0
+    assert dropped == len(tokened), "each crawled path with a one time value in a segment, once"
+    call, noted = dict(BROWSER), {}
+    run.api_map_slots(profile.load("web", "api-map", catalog_profile="browser"), call, {"scheme": "http", "port": 3000},
+                      3000, None, noted)
+    shown = json.dumps(call)
+    assert not [value for value in (uuid, hexed, mixed, address, "alice%40", dashed, hexed.upper(), shouting, grouped)
+                if value in shown]
+    assert noted == {"api_map": {"found": len(kept), "cut": False, "dropped": len(tokened)}}
+
+
+# A crawl whose every page is left off for its shape lists no page, and the
+# refusal told the operator to run the crawl, which had run. Failed before: the words named no page left off.
+def test_a_crawl_whose_every_page_is_left_off_for_its_shape_is_refused_in_words_that_say_so(home):
+    uuid = "-".join(("3f2a9c1e", "7b4d", "4e8a", "9c21", "5d6e7f809a1b"))
+    crawl([page(f"/reset/{uuid}")])
+    assert run.api_map_pages(BROWSER, "http", 3000)[:3] == ([], 0, 1)
+    with pytest.raises(profile.ProfileError) as refused:
+        run.api_map_slots(profile.load("web", "api-map", catalog_profile="browser"), dict(BROWSER), {"scheme": "http", "port": 3000},
+                          3000, None, {})
+    assert str(refused.value) == run.NO_API_MAP_PAGES and "every page it lists was left off for its shape" in str(refused.value)
+
+
 # A's run-loop reds went red at b393e6e94 on S1's `loaded` key, before A was reached.
 # This one asks A's wiring alone: note_summary writes past_wall beside the summary when the relay forwarded more than
 # the mapper let through. Failed before: no past_wall (KeyError).

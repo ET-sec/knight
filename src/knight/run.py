@@ -4727,8 +4727,11 @@ def _api_map_script(page_path: Any, script: Any) -> str | None:
     return path if len(path) <= parse.MAX_FIELD and API_MAP_SCRIPT.fullmatch(path) else None
 
 
+# A crawl whose every page was left off for its shape lists none either, and
+# crawling again would not help, so the words say so.
 NO_API_MAP_PAGES = ("this profile reads the page paths of the call's origin from crawl records the engagement's audit chain "
-                    "vouches for, and no finished scrapling fetch of this target, port and scheme lists one; run the crawl first")
+                    "vouches for, and no finished scrapling fetch of this target, port and scheme lists one, or every page it "
+                    "lists was left off for its shape; run the crawl first if none has run")
 # A browser map's fixed-words refusals before the gate, in their order: relay_refusal
 # gives the first four, before any sealed
 # record is read and before any docker command, and the page list's (NO_API_MAP_PAGES) comes after them. Past the gate,
@@ -4981,9 +4984,56 @@ def relay_for(image: str, address: str, port: int, target: str) -> relaycall.Lau
                                            max_requests=relaycall.MAP_MAX_REQUESTS), image)
 
 
+# A path segment that is a one time value by its shape: a whole UUID, an
+# address, with an at sign plain or escaped as %40, or a part between its word marks (API_MAP_WORD_MARKS) of sixteen or
+# more hexadecimal digits (API_MAP_TOKEN_PART); and a segment of API_MAP_LONG or more characters unless every part
+# between its word marks is ordinary: a word, a number, or a short mix, at most API_MAP_MIXES of those. The scrub (loot) rewrites a
+# JSON Web Token and the vendor shapes it knows in a crawled path, but none of these, so a reset or invite link's token
+# in a segment reached the page list whole. A slug of words is mapped (/blog/top-10-security-tips-for-2026,
+# /products/iphone-15-pro-max-256gb), and so is a token made of parts that look like words, which nothing here can tell.
+# A page named by a UUID, or by a long name of any other shape, is dropped all the same, and counted.
+API_MAP_TOKEN_SEGMENT = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+API_MAP_TOKEN_PART = re.compile(r"[0-9A-Fa-f]{16,}")
+API_MAP_WORD_MARKS = re.compile(r"[-_.~]")
+API_MAP_LONG = 20
+# An ordinary part of a long segment: a word, letters of one case or one capital first, or a number; or a short mix of
+# at most API_MAP_SHORT_MIX small letters and digits that changes over once or twice (15, 256gb, mp4, k8s), and at most
+# API_MAP_MIXES of those in one segment: a key written in groups of small letters
+# and digits, such as ab3d-x9k-m4p-q8r-z5w, is no name.
+API_MAP_PLAIN_PART = re.compile(r"[a-z]*|[A-Z]+|[A-Z][a-z]+|[0-9]+")
+API_MAP_MIXED_PART = re.compile(r"[0-9]+[a-z]+[0-9]*|[a-z]+[0-9]+[a-z]*")
+API_MAP_SHORT_MIX = 8
+API_MAP_MIXES = 2
+
+
+def _short_mix(part: str) -> bool:
+    """Whether a part of a long page path segment is a short mix of small letters and digits."""
+    return len(part) <= API_MAP_SHORT_MIX and API_MAP_MIXED_PART.fullmatch(part) is not None
+
+
+def _token_segment(segment: str) -> bool:
+    """Whether a page path's segment is a one time value by its shape: a whole UUID (API_MAP_TOKEN_SEGMENT), an address,
+    a part of sixteen or more hexadecimal digits (API_MAP_TOKEN_PART), or a long segment with a part that is no word,
+    number or short mix, or with more than API_MAP_MIXES short mixes."""
+    if API_MAP_TOKEN_SEGMENT.fullmatch(segment) is not None or "@" in segment or "%40" in segment:
+        return True
+    parts = API_MAP_WORD_MARKS.split(segment)
+    if any(API_MAP_TOKEN_PART.fullmatch(part) is not None for part in parts):
+        return True
+    if len(segment) < API_MAP_LONG:
+        return False
+    plain = [API_MAP_PLAIN_PART.fullmatch(part) is not None for part in parts]
+    mixes = [not named and _short_mix(part) for part, named in zip(parts, plain, strict=True)]
+    return not all(named or mixed for named, mixed in zip(plain, mixes, strict=True)) or sum(mixes) > API_MAP_MIXES
+
+
 def _api_map_page(path: Any) -> str | None:
-    """A crawl record's page path as the browser API mapper may be handed it, or None."""
+    """A crawl record's page path as the browser API mapper may be handed it, or None: also None for a path with a
+    segment that is a one time value by its shape (_token_segment), which a second opening could spend and the call,
+    its command line and the relay's capture would copy, as a query can."""
     if not isinstance(path, str) or len(path) > parse.MAX_FIELD or not API_MAP_PAGE.fullmatch(path):
+        return None
+    if any(_token_segment(segment) for segment in path.split("/")):
         return None
     return path
 
@@ -5021,7 +5071,8 @@ def api_map_pages(call: dict[str, Any], scheme: Any, port: Any, reader: records.
     how many lost their query: the path part of every page of every vouched crawl (_vouched_crawl_pages), cut at its
     query or fragment, that the mapper may take (_api_map_page), each once, sorted, at most parse.MAX_API_PAGES (the
     first of the sorted list); the count of the crawled paths, each once, whose path part it may not take, dropped for
-    their shape (a bracket, a space, a brace, so a path the scrub rewrote, or one too long), so a map that left them off
+    their shape (a bracket, a space, a brace, so a path the scrub rewrote, one too long, or one with a segment that is a
+    one time value by its shape, 2), so a map that left them off
     never reads as whole; and the count of the crawled paths, each once, that were listed
     without the query they held. A crawled link's query can hold a one time token (a password reset, an invite, a
     session link), which the browser would spend by opening it again with scripts running and which the call, its

@@ -692,6 +692,7 @@ HARDENED = ("run", "--rm", "--network", "none", "--read-only", "--tmpfs", "/tmp:
 COOKIE_PROBE = r"""
 import importlib.util, io, json, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 spec = importlib.util.spec_from_file_location("apimap", "/opt/knight/apimap.py")
 apimap = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(apimap)
@@ -708,8 +709,19 @@ PAGES = {
     "/set": b'''<html><body>''' + b"".join(b'<img src="/img/b%d.png">' % i for i in range(8)) + b'''</body></html>''',
 }
 
+ORIGIN_PORT = 8080  # the origin's port as the browser names it; every http URL goes to the relay's address (apimap.RELAY)
+
+
+# The origin, standing where the relay would: the mapper sends every http URL to 127.0.0.1:3128 in the absolute form,
+# so the stand-in takes the origin off the request line and serves the path, with no read-only relay in front.
+# A request for any other origin gets nothing.
 class Stand(BaseHTTPRequestHandler):
     def do_GET(self):
+        target = urlsplit(self.path)
+        if (target.scheme, target.netloc) != ("http", f"localhost:{ORIGIN_PORT}"):
+            self.send_error(502)
+            return
+        self.path = target.path + (f"?{target.query}" if target.query else "")
         seen.append({"path": self.path, "cookie": self.headers.get("Cookie")})
         body = PAGES.get(self.path, b"")
         self.send_response(200)
@@ -723,9 +735,10 @@ class Stand(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-server = ThreadingHTTPServer(("127.0.0.1", 0), Stand)
+host, port = apimap.RELAY.rpartition(":")[::2]
+server = ThreadingHTTPServer((host, int(port)), Stand)
 threading.Thread(target=server.serve_forever, daemon=True).start()
-origin = apimap.browse.Origin(scheme="http", host="localhost", address="127.0.0.1", port=server.server_address[1])
+origin = apimap.browse.Origin(scheme="http", host="localhost", address="127.0.0.1", port=ORIGIN_PORT)
 out, err = io.StringIO(), io.StringIO()
 code = apimap.run(origin, 300, ["/", "/set"], out, err)
 server.shutdown()
@@ -741,7 +754,8 @@ def test_in_the_image_a_replys_cookie_never_rides_a_load_and_the_cookie_store_ra
     # mapper's docstring and LIMITATIONS name, which only the read-only relay holds. Page 1 is held here to what the
     # first wall promises (its load reached the origin and its page line is printed), and the count of its requests
     # that carried the token is printed, not asserted: "no request carries a cookie" is asserted behind the relay, in the
-    # commit that wires it.
+    # commit that wires it. The mapper sends every http URL to the relay's address, so the stand-in
+    # listens there and takes the origin off the absolute-form request line; nothing listened there, so this went red.
     from knight import daemons, images
 
     import livelab
