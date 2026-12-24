@@ -505,6 +505,14 @@ Your fingerprint or face stays on your device. A security key PIN, when asked, i
 straight to the key; Knight never stores or logs it."""
 
 
+def _typed_yes(question: str) -> bool:
+    """Whether the person at the terminal typed the whole word yes."""
+    try:
+        return input(f"{t(question)} Type yes to allow it: ").strip().lower() == "yes"
+    except EOFError:
+        return False
+
+
 def _confirm(question: str) -> bool:
     try:
         return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
@@ -3640,7 +3648,8 @@ def _report_sign(args: argparse.Namespace) -> int:
         raise report.ReportError("this scope does not accept the key file alone; drop --no-passkey")
     listed = [] if args.no_passkey else passkey.approvers(verified)
     entry, written = report.sign(args.engagement, Path(args.full), Path(args.sanitized), notes=Path(args.notes), scope=Path(args.scope), key=Path(args.key),
-                                 pub=Path(args.pub), passkey_signer=_signer(args) if listed else None, show=lambda line: print(t(line)))
+                                 pub=Path(args.pub), passkey_signer=_signer(args) if listed else None, show=lambda line: print(t(line)),
+                                 ask=_typed_yes if _at_a_terminal() else None)
     signer = entry["data"]["signer"]
     by = f"passkey {t(str(signer.get('name')))}" if signer["kind"] == passkey.WEBAUTHN else "the key file"
     print(f"both tiers signed with {by}; recorded as audit chain entry {entry['seq']}; wrote {', '.join(t(p) for p in written)}")

@@ -357,7 +357,17 @@ the scope cannot be read. The rules:
    `sign`, which lints both tiers first, refuses a report resting on one
    that does not.
 6. The tester's prose names no host, address, URL or path that no claim
-   holds, and in the sanitized tier none at all except handles.
+   holds, and in the sanitized tier none at all except handles. From
+   `knight.report/10` on, here and in rule 7, an address counts with a full
+   stop, a colon or a port beside it too (`_names`); the renderers before
+   did not look there, and lint gives a notice for each such line of a
+   sanitized tier one of them wrote (`_addresses_left`). From the same
+   version on lint asks a wider question of every line of the sanitized tier
+   than the sanitizer does (`_look_alikes`): four numbers joined by dots or a
+   run that reads as IPv6, in the spellings `_look_alikes` and `_opened` name.
+   What it finds is a problem until the line is reworded or the person who
+   signs allows it by a typed yes, asked at every signing, and the signed
+   statement then names the line.
 7. In the sanitized tier only: no value a target wrote and no tester prose
    holds a host, address, path, parameter name, query value, owner name or
    record value of the full model (the token table `sanitize` replaces from,
@@ -461,9 +471,12 @@ reject`).
 
 from __future__ import annotations
 
+import bisect
 import functools
 import hashlib
+import html
 import ipaddress
+import itertools
 import json
 import re
 import unicodedata
@@ -4918,9 +4931,6 @@ KEPT_KINDS = ("hash", "time", "name", VERSION_KIND)
 # From knight.report/10 on the sanitized tier prints a keyed handle for each one that no line of the tier prints as a hash
 # of its own (`_kept_hashes`), and lint rule 12 refuses a bare one.
 HASH_RUN = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{64}(?![0-9A-Za-z])")
-# A link in free text, its host, port and path, as a failed lookup's reason names the registry it was sent on to: HOST_TEXT
-# finds no name after a slash. One with a user, a query or another shape stays as it was, and lint refuses an http one.
-LINK_TEXT = re.compile(r"(?<=://)([\w.-]*\w)(:[0-9]{1,5})?(/(?:[^\s<>\"'`@?#]*[\w/])?)?(?=[.,:;!)'\"`]*(?:\s|$))")
 # The value kind of an MCP tool's name, which the server writes, and of the SHA-256 the parser keeps of an odd name in
 # its place. The sanitized tier shows each by one handle (`_tool_handle`): the `P-` handle of the name, or of the odd
 # name's hash, keyed to the engagement, never the name or an unkeyed hash of it, which a guessable name such as
@@ -5292,6 +5302,19 @@ class _Tokens:
         return any(self._at(low, at) is not None for at in range(len(low)))
 
 
+def _names_something(form: str, renderer: str) -> bool:
+    """Whether a form of a learned value is one to look for. One with a Latin letter or a digit is, but from knight.report/10 on
+    not when that is an escape's own, as in %2F, the root path as a link writes it: that made a report which quotes any such
+    link one lint refuses. One whose escapes hold bytes that are not UTF-8, as an older encoding's are, or a sign such as an
+    emoji names something all the same. From the same version on a form written out in another script is one too, unless it is
+    short (`_short`): `_whole` knows where a Latin word ends and no other, so a short one would be cut out of common words."""
+    if renderer in NO_KEYED_REASONS:
+        return re.search(r"[A-Za-z0-9]", form) is not None
+    if not any(c.isalnum() or not c.isascii() for c in urllib.parse.unquote(form)):
+        return False
+    return re.search(r"[A-Za-z0-9]", form) is not None or not _short(form)
+
+
 def _token_table(model: Model, handles: _Handles, tools: bool = True) -> tuple[dict[str, str], _Tokens | None]:
     """Every host, address, path and parameter name the model holds, on its lines or among the target side values the chain
     holds (`Model.hidden`), folded (`_fold`), in percent encoded and in percent decoded form, a path also without its
@@ -5318,7 +5341,7 @@ def _token_table(model: Model, handles: _Handles, tools: bool = True) -> tuple[d
         texts += [n for t in list(texts) if not t.isascii() for n in (unicodedata.normalize("NFC", t), unicodedata.normalize("NFD", t)) if n != t]
         for form in (f for t in texts for f in (t, urllib.parse.quote(t, safe=""), urllib.parse.quote(t, safe="/"))):
             # A token with no letter or digit, such as the root path, names nothing and would only break Knight's sentences.
-            if re.search(r"[A-Za-z0-9]", form):
+            if _names_something(form, model.renderer):
                 table.setdefault(_fold(form), made)
                 # A letter whose lower case is longer, such as U+0130, folds to one letter as written and to two in its
                 # lower case, so a form written in lower case is held too.
@@ -5340,7 +5363,8 @@ def _scrubber(model: Model, handles: _Handles, built: tuple[dict[str, str], _Tok
         if found is None:
             return text
         out, last = [], 0
-        for start, end, made in found.spans(text):
+        spans = found.spans(text)
+        for start, end, made in spans if model.renderer in NO_KEYED_REASONS else _whole_names(text, spans, handles):
             out += [text[last:start], made if made is not None else handles.of("path", text[start:end])]
             last = end
         return "".join([*out, text[last:]])
@@ -5354,6 +5378,185 @@ def _scrubber(model: Model, handles: _Handles, built: tuple[dict[str, str], _Tok
         return "".join([*out, tokens(text[last:])])
 
     return scrub
+
+
+def _whole_names(text: str, spans: list[tuple[int, int, str | None]], handles: _Handles) -> list[tuple[int, int, str | None]]:
+    """The token `spans` of `text` with each host name or address that holds one of them, and runs on past it, taken whole, as
+    the handle of the whole name (from knight.report/10 on). A token alone in its place would leave the rest of the name to
+    read: crm.example.com, where the engagement holds example.com, showed `crm.` beside a handle, and lint said nothing. A
+    learned host or address grows over what is stuck to it (`_stuck_before`, `_stuck_after`) up to the next token or address, so
+    a range keeps both its ends, whatever stands before the name, such as a link's slashes, since HOST_TEXT finds none there.
+    A name a token runs on past, such as one inside a learned path, stays with the token."""
+    names = _names(text)
+    held = [span[:2] for span in spans] + [(start, end) for start, end, kind in names if kind == "address"]
+    ends, starts = sorted([0, *(end for _start, end in held)]), sorted([*(start for start, _end in held), len(text)])
+    out: list[tuple[int, int, str | None]] = []
+    for start, end, made in spans:
+        if made is None or made[:2] in ("H-", "A-"):
+            low = _stuck_before(text, max(ends[bisect.bisect_right(ends, start) - 1], out[-1][1] if out else 0), start)
+            high = _stuck_after(text, end, starts[bisect.bisect_left(starts, end)])
+            if (low, high) != (start, end):
+                start, end, made = low, high, made and handles.host(text[low:high])
+        out.append((start, end, made))
+    for start, end, kind in names:
+        inside = [span for span in out if span[0] < end and start < span[1]]
+        if inside and all(start <= a and b <= end for a, b, _made in inside) and (inside[0][0], inside[-1][1], len(inside)) != (start, end, 1):
+            out = [span for span in out if span not in inside]
+            out.append((start, end, handles.host(_written_plain(text[start:end]) if kind == "address" else text[start:end])))
+    return sorted(out, key=lambda span: span[0])
+
+
+def _lettered(c: str) -> bool:
+    """True for a letter or a digit of any script, or a sign that makes one with the letter beside it, as Hindi and Thai write."""
+    return c.isalnum() or not c.isascii() and (unicodedata.category(c)[0] == "M" or c in "\u200c\u200d")
+
+
+def _in_a_name(c: str) -> bool:
+    """True for a character that can stand in a dotted name, in any script, or in the pattern of one, such as `*.example.com`."""
+    return _lettered(c) or c in "_-.*"
+
+
+def _stuck_before(text: str, low: int, start: int) -> int:
+    """Where the name that ends in the one at `start` begins, not before `low`: over labels in any script with their dots, and a
+    piece joined by a dash or an underscore. A word of a script that leaves no space, stuck straight to a name, is a
+    sentence's word and stays; so do a pattern's star, an ellipsis and marks alone."""
+    at = start
+    while at > low and _in_a_name(text[at - 1]):
+        at -= 1
+    head = text[at:start].rpartition("..")[2].lstrip("*.-")
+    return start - len(head) if head[-1:] in ("_", "-", ".") and any(map(_lettered, head)) else start
+
+
+def _stuck_after(text: str, end: int, high: int) -> int:
+    """Where the name that begins with the one ending at `end` ends, not after `high`, as `_stuck_before` reads it: over
+    .other.net, -old and _old, and never over the full stop of a sentence."""
+    at = end
+    while at < high and _in_a_name(text[at]):
+        at += 1
+    tail = text[end:at].partition("..")[0].rstrip("*.-")
+    return end + len(tail) if tail[:1] in ("_", "-", ".") and any(map(_lettered, tail)) else end
+
+
+# A dot between something and a host's or an address's handle; two handles with a dot between them show nothing.
+DOT_AND_HANDLE = re.compile(r"(?<![HAPGEM]-[0-9a-f]{12})(?<=.)\.(?=[HA]-[0-9a-f]{12})")
+
+
+def _part_before(text: str) -> int | None:
+    """Where the first host's or address's handle of `text` with a word and a dot stuck to its left stands, which is the first
+    part of a longer name in the open, or None. The sanitizer writes none (`_one_handle`), so lint refuses one."""
+    return next((m.end() for m in DOT_AND_HANDLE.finditer(text) if _lettered(text[m.start() - 1])), None)
+
+
+def _one_handle(text: str, made: Callable[[str], str]) -> str:
+    """`text` with `made` of each handle `_part_before` finds and the name stuck to its left, together in their place: what a
+    target wrote before a handle, or before words shaped like one, must not make a report Knight renders and then refuses."""
+    while (at := _part_before(text)) is not None:
+        held = [m.end() for m in HANDLE.finditer(text, 0, at)]
+        start, end = _stuck_before(text, held[-1] if held else 0, at), at + len("H-") + 12
+        text = text[:start] + made(text[start:end]) + text[end:]
+    return text
+
+
+# The two slashes of a link: each may have backslashes before it, as JSON writes one, and after http or https a browser reads
+# any run of slashes and backslashes as them.
+SLASHES = re.compile(r"(?:(?<=http:)|(?<=https:))[\\/]{2,}|(?:\\{0,8}/){2}", re.I)
+# What stands between a link's slashes and its path: maybe a user, a host, maybe a port. And what ends a link: a space, a
+# quote, an angle, or an http link stuck to it.
+_NEXT_LINK = r"https?:[\\/]{2}"
+AUTHORITY = re.compile(rf"(?:(?!{_NEXT_LINK})[^\s/?#\"'<>`\\])*", re.I)
+LINK_END = re.compile(rf"[\s\"<>`]|{_NEXT_LINK}|\Z", re.I)
+PRINTED_ESCAPE = re.compile(r"\\(?:x[0-9a-f]{2}|u[0-9a-f]{4}|U[0-9a-f]{8})\Z")
+# The quote that ends a link in single quotes; one before a letter, as in O'Brien, is a part of it.
+QUOTE_END = re.compile(r"'(?!\w)")
+SCHEME_SIGNS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+.-")
+# A host that is a handle, and maybe its port; a word where the port stands is a password's, so that is none.
+HELD_HOST = re.compile(r"[HA]-[0-9a-f]{12}(?![.!*]*[\w-])(?::[0-9]*(?![\w:-]))?(?!:)")
+
+# A link's host as its handle, maybe with its port, and a path's handle right behind it.
+PATH_ON_HOST = re.compile(r"(?:[^\s/?#\"'<>`\\@]*@)*[HA]-[0-9a-f]{12}(?::[0-9]{1,5})?(?=P-[0-9a-f]{12})")
+
+
+def _link_host(text: str, dotted: bool) -> tuple[str, str]:
+    """The host a link writes at the start of `text` and what follows it, or no host, and with `dotted` when it is no
+    dotted name and begins with no handle of one."""
+    host = re.split(r"[,;|(){}]", text, maxsplit=1)[0]
+    if m := re.match(r"\[([^\]]*)\]", host):
+        name, rest = m.group(1), host[m.end():]
+    else:
+        name = host.partition(":")[0].rstrip(".!*")
+        rest = host[len(name):]
+    if rest[:1].isalnum():
+        name, rest = host, ""
+    if not any(map(_lettered, name)) or dotted and not HOST_TEXT.fullmatch(name.lstrip(".")) and not (name[:1] in "HA" and HANDLE.match(name)):
+        return "", text
+    return name, rest + text[len(host):]
+
+
+def _behind(text: str, path: Callable[[str], str]) -> str:
+    """What follows the host of a link as one handle of `path`, and the marks that end a sentence as they stand. Marks alone
+    stay, and so do handles with marks between them, since they show nothing."""
+    said = text.rstrip(".,;:!?)]}'*_|\\")
+    return "/" + path(said.replace("\\/", "/")) + text[len(said):] if any(map(_lettered, HANDLE.sub("", said))) else text
+
+
+def _held_hosts(table: dict[str, str]) -> frozenset[str]:
+    """The handle of each host and address the engagement holds, from the token table of `_token_table`."""
+    return frozenset(handle for made in set(table.values()) for handle in HANDLE.findall(made) if handle[0] in "HA")
+
+
+def _whole_links(text: str, made: Callable[[str], str], path: Callable[[str], str], held: frozenset[str]) -> str:
+    """`text` with `made` of the host of each link in its place, whatever the scheme and the host, and `path` of all that
+    follows it but a port (from knight.report/10 on). HOST_TEXT finds no name after a slash, so a link to a host the
+    engagement never held stood as written: lint refused one whose scheme is http or https, which nobody can reword in a
+    chain entry, and said nothing of any other. What follows such a host, a path, a query or the rest of a password with a
+    slash in it, is as unknown as the host, and nothing else asks about it.
+
+    A link whose host's handle is one of `held` keeps what follows, whose learned values are handles too. Any other handle is
+    a host never held, such as idp.example.com where the engagement holds example.com (`_whole_names`), or a target's own
+    words. A user before a host is taken out. An http link with no host, as in "must be https://", is written so that it is none."""
+    out, last, pos = [], 0, 0
+    while m := SLASHES.search(text, pos):
+        begin = m.start()
+        if text[begin - 1:begin] == ":":
+            begin -= 1
+            while begin > pos and text[begin - 1] in SCHEME_SIGNS:
+                begin -= 1
+        scheme = text[begin:m.start() - 1].lstrip("0123456789+.-") if begin < m.start() else ""
+        pos = m.end()
+        before = text[max(0, m.start() - 10):m.start()]
+        # A letter there makes a path of it, as in src//foo.py, but not one of an escape `terminal` wrote.
+        if not scheme and before and (before[-1] in "_/\\" or before[-1].isalnum()) and not PRINTED_ESCAPE.search(before):
+            continue
+        begin = m.start() - len(scheme) - 1 if scheme else m.start()
+        web = scheme.lower().endswith(("http", "https"))
+        lead = f"{scheme}://" if web else text[begin:pos]
+        # A learned path is learned with its slash, so its handle stands in the slash's place: the slash is put back, as in
+        # `_Handles.url`, or the two handles would read as one other host.
+        if stuck := PATH_ON_HOST.match(text, pos):
+            text = text[:stuck.end()] + "/" + text[stuck.end():]
+        written = AUTHORITY.match(text, pos)
+        assert written is not None
+        host = re.sub(r"\A\[([HA]-[0-9a-f]{12})\]", r"\1", written.group(0).rpartition("@")[2])
+        end = written.end()
+        if HELD_HOST.match(host) and host[:14] in held:
+            shown = lead + host
+        else:
+            name, rest = _link_host(_one_handle(_with_names(host, made), made), dotted=not scheme)
+            if not name and not web:
+                continue
+            found = LINK_END.search(text, end)
+            assert found is not None
+            end = found.start()
+            if text[begin - 1:begin] == "'" and (quote := QUOTE_END.search(text, written.end(), end)):
+                end = quote.start()
+            rest += text[written.end():end]
+            # Digits with a user's sign somewhere after them can be a password's.
+            port = re.match(r":[0-9]{1,5}(?![\w-])", rest) if name and "@" not in rest else None
+            shown = (lead + (name if HELD_HOST.fullmatch(name) else made(name)) if name else f"{scheme} (no host)") + (port.group(0) if port else "") + _behind(rest[port.end() if port else 0:], path)
+        # A space where the next link is stuck to a handle, so the handle ends where a reader and lint see it end.
+        out += [text[last:begin], shown, " " if shown[-1:].isalnum() and text[end:end + 1].isalnum() else ""]
+        last = pos = end
+    return "".join([*out, text[last:]])
 
 
 def _address(text: str) -> bool:
@@ -5376,16 +5579,194 @@ def _version_shown(text: str) -> bool:
     return bool(VERSION_SHOWN.fullmatch(text))
 
 
-def _shapes(text: str, made: Callable[[str], str]) -> str:
+def _written_plain(value: str) -> str:
+    """An address `_first_address` found with each dot and colon of it written as one, so one address has one handle and
+    lint compares it with the claims however it was written."""
+    return re.sub(A_COLON, ":", re.sub(A_DOT, ".", value))
+
+
+def _first_address(text: str, pos: int) -> tuple[int, int] | None:
+    """Where the first address or range of `text` at or after `pos` stands. One whose mask is none, such as /99, is the
+    address before it, and one more colon before or after an address that starts or ends in a colon is not a part of it."""
+    while found := ANY_ADDRESS.search(text, pos):
+        value, start = found.group(found.lastindex or 0), found.start(found.lastindex or 0)
+        colon = re.match(A_COLON, value)
+        for lead in (0, colon.end()) if colon else (0,):
+            rest = value[lead:]
+            for held in (rest, rest.partition("/")[0], re.sub(A_COLON + r"\Z", "", rest.partition("/")[0])):
+                if _address(_written_plain(held)):
+                    return start + lead, start + lead + len(held)
+        pos = start + 1
+    return None
+
+
+def _old_addresses(text: str) -> list[tuple[int, int]]:
+    """Where each address and range of `text` stands as a renderer of NO_KEYED_REASONS finds them, by ADDRESS_TEXT."""
+    return [m.span() for m in ADDRESS_TEXT.finditer(text) if _address(m.group(0))]
+
+
+def _names(text: str) -> list[tuple[int, int, str]]:
+    """Where each dotted host name and each address or range of `text` stands from knight.report/10 on, in order, with its
+    kind; the numbers inside a host name are the name's, and an address that runs on into one is a single name with it.
+
+    The text between two of them, or between two handles, is read again by itself until nothing is found, since that is how
+    lint reads it once each is a handle: a target that writes 198.51.100.9::1 must not make a report Knight renders and
+    then refuses."""
+    out: list[tuple[int, int, str]] = []
+    unread = _between([m.span() for m in HANDLE.finditer(text)], 0, len(text))
+    while unread:
+        low, high = unread.pop()
+        part, pos = text[low:high], 0
+        held = [(m.start(), m.end(), "host") for m in HOST_TEXT.finditer(part)]
+        while (at := _first_address(part, pos)) is not None:
+            held.append((*at, "address"))
+            pos = at[1]
+        whole: list[tuple[int, int, str]] = []
+        for start, end, kind in sorted(held):
+            if whole and start < whole[-1][1]:
+                whole[-1] = (whole[-1][0], max(end, whole[-1][1]), "host")
+            else:
+                whole.append((start, end, kind))
+        out += [(low + start, low + end, kind) for start, end, kind in whole]
+        unread += _between([(low + start, low + end) for start, end, _kind in whole], low, high) if whole else []
+    return sorted(out)
+
+
+def _between(spans: list[tuple[int, int]], low: int, high: int) -> list[tuple[int, int]]:
+    """The stretches from `low` to `high` that none of `spans`, in order, covers."""
+    out = []
+    for start, end in spans:
+        out.append((low, start))
+        low = end
+    return [(a, b) for a, b in [*out, (low, high)] if b > a]
+
+
+def _with_names(text: str, made: Callable[[str], str]) -> str:
+    """`text` with `made` of each host name, address and range `_names` finds in its place."""
+    out, last = [], 0
+    for start, end, kind in _names(text):
+        out += [text[last:start], made(_written_plain(text[start:end]) if kind == "address" else text[start:end])]
+        last = end
+    return "".join([*out, text[last:]])
+
+
+def _shapes(text: str, made: Callable[[str], str], path: Callable[[str], str], held: frozenset[str], renderer: str) -> str:
     """Free text with each address and dotted host name left after the token replacement turned into its handle by its
-    shape, the way rule 6 finds them in prose; a value no chain entry holds, such as a name a target's page linked to."""
+    shape, the way rule 6 finds them in prose; a value no chain entry holds, such as a name a target's page linked to. `path`
+    makes the handle of what follows a host in a link that is not one of `held`."""
+    if renderer not in NO_KEYED_REASONS:
+        # In turn until neither finds more: what is left beside a name taken out can read as an address of its own.
+        while (now := _one_handle(_with_names(_whole_links(text, made, path, held), made), made)) != text:
+            text = now
+        return text
     text = ADDRESS_TEXT.sub(lambda m: made(m.group(0)) if _address(m.group(0)) else m.group(0), text)
     return HOST_TEXT.sub(lambda m: made(m.group(0)), text)
 
 
-def _shaped(text: str) -> bool:
-    """True when `text` holds an address or a dotted host name `_shapes` would turn into a handle."""
-    return any(_address(m.group(0)) for m in ADDRESS_TEXT.finditer(text)) or HOST_TEXT.search(text) is not None
+def _shaped(text: str, renderer: str) -> bool:
+    """True when `text`, a code span of the sanitized tier, holds an address or a dotted host name `_shapes` would turn into
+    a handle. From knight.report/10 on it is read as it stands, by the function that wrote it, so a port `_unkept` takes
+    out with its link leaves nothing that reads as an address to lint alone."""
+    if renderer not in NO_KEYED_REASONS:
+        return bool(_names(text))
+    text = _unkept(text)
+    return bool(_old_addresses(text)) or HOST_TEXT.search(text) is not None
+
+
+# The wider question lint asks of the shareable copy, of the text as written and with the disguises of
+# `_opened` taken off: four numbers from 0 to 255, in decimal, octal or 0x form and with zeros in front or not, joined by dots,
+# whatever stands beside them, and whatever marks stand round each dot or the word dot in its place; or three such numbers and an
+# x, a star or a mask. Spellings have no end, so LIMITATIONS.md names what it reads and `_show_words` has the tester read the rest.
+_MARKS = r"(?:[^\w\s.,;:/=+-]|_){0,3}"
+_DECIMAL = r"0*(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?![0-9])"
+_NUMBER = rf"(?<![0-9])(?:0x[0-9a-f]{{1,2}}(?![0-9a-f])|0+[0-3]?[0-7]{{1,2}}(?![0-9])|{_DECIMAL})"
+_JOINED = rf"(?:{_MARKS}\.{_MARKS}|\s{{0,2}}[\[({{<]\s{{0,2}}\.\s{{0,2}}[\])}}>]\s{{0,2}}|\s{{0,2}}[\[({{<]?\s{{0,2}}dot\s{{0,2}}[\])}}>]?\s{{0,2}})"
+WIDE_IPV4 = re.compile(rf"{_NUMBER}(?:{_JOINED}{_NUMBER}){{3}}", re.I)
+PART_IPV4 = re.compile(rf"(?<![0-9]\.){_NUMBER}(?:{_JOINED}{_NUMBER}){{2}}(?:[\[({{<]?\.[\])}}>]?(?:x{{1,3}}|\*)(?![\w*])|/(?:[89]|[12][0-9]|3[0-2])(?![0-9.]))", re.I)
+# Four numbers with spaces beside the dots are a sentence's or a list's as often as a slip of the pen, so a count is let be.
+SPACED_IPV4 = re.compile(rf"(?=((?<![0-9]){_DECIMAL}(?:\s{{0,3}}\.\s{{0,3}}{_DECIMAL}){{3}}))")
+WIDE_COLON = re.compile(r"\s?[\[({<]\s?:\s?[\])}>]\s?|(?<=[0-9A-Fa-f:])\s{1,3}:|:\s{1,3}(?=[0-9A-Fa-f:])")
+WIDE_GROUPS = re.compile(r"(?<![0-9A-Za-z.])[0-9A-Za-z.]*:[0-9A-Za-z.:]*")
+ESCAPED_CHARACTER = re.compile(r"\\x([0-9A-Fa-f]{2})|\\u\{?([0-9A-Fa-f]{4})\}?|\\U(00[01][0-9A-Fa-f]{5})|%u([0-9A-Fa-f]{4})|=(2[Ee]|3[0-9Aa])|\\([0-7]{3})")
+TAG = re.compile(r"</?[A-Za-z][^<>]{0,64}>")
+# A handle with the port written after it; no port where the number could be an address's own group.
+HANDLE_AND_PORT = re.compile(r"[HAPGEM]-[0-9a-f]{12}(?::[0-9]{1,5}(?![0-9A-Za-z.])(?!::?[0-9A-Fa-f]))?")
+OTHER_MARKS = {0x3002: ".", 0xB7: ".", 0x2022: ".", 0x2219: ".", 0x22C5: ".", 0x30FB: ".", 0x2236: ":", 0x2D0: ":", 0xA789: ":"}
+
+
+def _escaped_character(m: re.Match[str]) -> str:
+    code = int(m.group(m.lastindex or 0), 8 if m.lastindex == 6 else 16)
+    return chr(code) if code <= 0x10FFFF else m.group(0)
+
+
+def _opened(text: str) -> str:
+    """`text` with these disguises taken off, one inside another too: percent, HTML, backslash and quoted-printable escapes, a
+    backslash before a mark, HTML tags, full width and other scripts' digits, the dots and colons of OTHER_MARKS, and characters
+    that do not print."""
+    for _ in range(8):
+        plain = re.sub(r"\\([^\w\s])", r"\1", ESCAPED_CHARACTER.sub(_escaped_character, text))
+        plain = TAG.sub("", html.unescape(urllib.parse.unquote(plain)))
+        plain = unicodedata.normalize("NFKC", plain).translate(OTHER_MARKS)
+        plain = "".join(c if c.isascii() else str(unicodedata.decimal(c, c)) for c in plain if c.isascii() or unicodedata.category(c) != "Cf")
+        if plain == text:
+            break
+        text = plain
+    return text
+
+
+def _counts(numbers: list[int]) -> bool:
+    """True for numbers that count up by one, as the steps of a list do."""
+    return all(b == a + 1 for a, b in itertools.pairwise(numbers))
+
+
+def _wide_ipv6(run: str) -> bool:
+    """True when `run`, words of letters and digits with colons between them, holds an IPv6 address: eight groups in a row,
+    the first and the last maybe with a word stuck to them, or two colons with a group on either side. A run of 16 or more
+    pairs of digits, maybe with one word before it such as SHA256, is a certificate's fingerprint or a hash, which
+    `ipaddress` does not read either."""
+    run = run.strip(".")
+    # One colon at the end is the sentence's; two are the address's own.
+    parts = (run if run.endswith("::") else run.removesuffix(":")).split(":")
+    pairs = sum(re.fullmatch(r"[0-9A-Fa-f]{2}", p) is not None for p in parts)
+    if pairs >= 16 and len(parts) - pairs <= 1:
+        return False
+    whole = [re.fullmatch(r"[0-9A-Fa-f]{1,4}", p) is not None for p in parts]
+    # The group a word ends in stands before a colon, and the group it starts with after one: "ip2001" and "9ms".
+    before = [m.group(0) if (m := re.search(r"[0-9A-Fa-f]{1,4}\Z", p)) else "" for p in parts]
+    after = [m.group(0) if (m := re.match(r"[0-9A-Fa-f]{1,4}", p)) else "" for p in parts]
+    count = 0
+    for i in range(len(parts)):
+        if count >= 7 and after[i]:
+            return True
+        count = count + 1 if whole[i] else 1 if before[i] else 0
+    # Beside two colons a word's own letters are no group (std::array), so a stuck one counts only with a digit in it.
+    return any(parts[i] == "" and (whole[i - 1] or whole[i + 1] or any(c.isdigit() for c in before[i - 1] + after[i + 1]))
+               for i in range(1, len(parts) - 1))
+
+
+def _look_alikes(renderer: str, lines: list[str]) -> dict[int, list[str]]:
+    """The line numbers of the shareable copy that hold what could be an address by the wider question, each with what it
+    found, for the person who signs; none for a renderer of NO_KEYED_REASONS, whose signed reports lint as they did. It
+    reads every line, Knight's own words and the kept values too, since it asks what a reader sees and not who wrote it."""
+    if renderer in NO_KEYED_REASONS:
+        return {}
+    out: dict[int, list[str]] = {}
+    for i, (line, mark) in enumerate(zip(lines, _marks(lines), strict=True), start=1):
+        # A word stands in the place of each handle, so the colons on either side of one never meet ("entry 14: H-...: the
+        # crawl"). For the groups of an IPv6 address it stands for the port after the handle too, whose colon would meet what
+        # follows it ("http://A-...:32008::"); four numbers are looked for with the port there, since it can be the first of them.
+        read = line if mark == PROSE else _plain(line)
+        written, ported = HANDLE.sub(" Z ", read), HANDLE_AND_PORT.sub(" Z ", read)
+        found: list[str] = []
+        for text in dict.fromkeys((written, _opened(written))):
+            found += [m.group(0) for p in (WIDE_IPV4, PART_IPV4) for m in p.finditer(text)]
+            found += [f for m in SPACED_IPV4.finditer(text) if re.search(r"\s", f := m.group(1)) and not _counts([int(n) for n in re.findall("[0-9]+", f)])]
+        for text in dict.fromkeys((ported, _opened(ported))):
+            found += [m.group(0) for m in WIDE_GROUPS.finditer(WIDE_COLON.sub(":", text)) if _wide_ipv6(m.group(0))]
+        if found:
+            # Whole, however long: a yes covers what was shown.
+            out[i] = list(dict.fromkeys(found))
+    return out
 
 
 def sanitize(model: Model, engagement: str) -> Model:
@@ -5411,20 +5792,24 @@ def sanitize(model: Model, engagement: str) -> Model:
     public = {p.text: handles.of("path", p.text) for p in model.hidden if p.kind == PUBLIC_HASH_KIND and p.text}
     kept_hashes = _kept_hashes(model)
 
-    def linked(m: re.Match[str]) -> str:
-        host, port, path = m.groups("")
-        if HANDLE.search(host):
-            return m.group(0)
-        return handles.host(host) + port + ("/" + handles.of("path", path) if path.strip("/") else path)
-
     def keyed(text: str) -> str:
-        # Each SHA-256 in free text that no line prints as its own (HASH_RUN), and each link whose host is still as written
-        # (LINK_TEXT), as keyed handles; the renderers before knight.report/10 printed both as they were, so a report one of
-        # them wrote renders the same bytes again.
+        # Each SHA-256 in free text that no line prints as its own, as its keyed handle (HASH_RUN); the renderers before
+        # knight.report/10 printed it bare, so a report one of them wrote renders the same bytes again.
         if model.renderer in NO_KEYED_REASONS:
             return text
-        text = LINK_TEXT.sub(linked, text)
         return HASH_RUN.sub(lambda m: m.group(0) if m.group(0) in kept_hashes else handles.of("path", m.group(0)), text)
+
+    held = _held_hosts(built[0])
+
+    def hidden(text: str, places: Callable[[str], str] | None = None) -> str:
+        def shapes(said: str) -> str:
+            return _shapes(said, handles.host, lambda behind: handles.of("path", behind), held, model.renderer)
+
+        said = keyed(shapes(scrub(text)))
+        said = places(said) if places is not None else said
+        # Once more as it will print, since lint reads it so: a line end prints as \x0d, and its backslash after "http:/" makes
+        # a link of what was none. What a target writes must not make a report Knight renders and then refuses.
+        return said if model.renderer in NO_KEYED_REASONS else shapes(terminal(said))
 
     def tool_handle(text: str) -> str:
         # One rule for a tool's name or an odd name's hash wherever it prints, its line, its title and free text alike:
@@ -5470,7 +5855,7 @@ def sanitize(model: Model, engagement: str) -> Model:
                 # The title ends in its label (findings.PYRIT_OBTAINED_TITLE); Knight's words before it print as written.
                 label = clean(Value(value, OBTAIN_LABEL_KIND))
                 return Value(part.text[: -len(value)] + (label.text if isinstance(label, Value) else str(label)), part.kind)
-            return Value(keyed(_shapes(scrub(value), handles.host)), part.kind)
+            return Value(hidden(value), part.kind)
         if FINDING_ID.fullmatch(part.text):
             return Value(handles.finding(part.text), part.kind)
         if _own(part.text):
@@ -5486,8 +5871,7 @@ def sanitize(model: Model, engagement: str) -> Model:
             # parameter named like one of its words (reason, report, full, left) would otherwise match inside the span
             # and fail lint, as it did for VERSION_WITHHELD before its fix. The full tier prints the reason whole.
             return REASON_WITHHELD
-        said = keyed(_shapes(scrub(part.text), handles.host))
-        return Value(homeless(said) if part.kind == "text" else said, part.kind)
+        return Value(hidden(part.text, homeless if part.kind == "text" else None), part.kind)
 
     def cleaned(parts: tuple[Part, ...]) -> tuple[Part, ...]:
         # An MCP tool's name is the server's text, and an odd name's hash an unkeyed stand-in for it: each is shown by
@@ -5740,6 +6124,27 @@ REAL_LINK = re.compile(r"https?://(?![HA]-[0-9a-f]{12}(?![A-Za-z0-9]))", re.I)
 # reads as a host whatever its last label, so prose names a file or a product with a dot in it only when a claim does.
 URL_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"'`]+")
 ADDRESS_TEXT = re.compile(r"(?<![\w.:])(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?:/[0-9]{1,2})?|[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:/[0-9]{1,3})?)(?![\w.:])")
+# ADDRESS_TEXT refuses a match beside a full stop or a colon, so it misses an address that ends a sentence or has a port. It
+# stays as it is for the renderers of NO_KEYED_REASONS, whose signed reports must read the same; from knight.report/10 on
+# `_names` reads ANY_ADDRESS, whatever stands beside the address. An IPv4 address is one wherever it is not a piece of a
+# longer dotted number (10.2.3.4.5) or of a word. An IPv6 address may follow a label and its colon ("server:"), and is not a
+# piece of a longer run of groups, such as a certificate's fingerprint. A word stuck to either is left whole, never cut in
+# two: lint refuses it by the wider question (`_look_alikes`).
+# A dot or a colon counts as well when it is written the way a link holds it (%2E, %3A) or in brackets, as people write an
+# address nobody should click (198[.]51[.]100[.]9), and what a link writes before an address (%2F) is no part of a word.
+A_DOT, A_COLON = r"(?:\.|[\[({](?:\.|dot)[\])}]|%(?:25)?2[Ee])", r"(?::|[\[({]:[\])}]|%(?:25)?3[Aa])"
+# Neither starts in the middle of a run, after a dot of its own however written, so a long run is read once.
+_AFTER_ESCAPE = r"(?<=%[0-9A-Fa-f][0-9A-Fa-f])(?<!%2[Ee])"
+_NOT_IN_A_RUN = r"(?<!\.[\])}])(?<!dot[\])}])"
+IPV4_TEXT = (rf"(?:{_AFTER_ESCAPE}|(?<![0-9A-Za-z])(?<![0-9A-Za-z_]\.){_NOT_IN_A_RUN})([0-9]{{1,3}}(?:{A_DOT}[0-9]{{1,3}}){{3}}"
+             rf"(?:/[0-9]{{1,2}}(?![0-9A-Za-z]|:[0-9A-Fa-f:]))?)(?![0-9A-Za-z])(?!{A_DOT}[0-9])")
+# Eight groups are a whole address, so one more number after them is its port.
+IPV6_TEXT = (rf"(?:{_AFTER_ESCAPE}(?<!%3[Aa])|(?<![0-9A-Za-z:])(?<![0-9A-Za-z]\.){_NOT_IN_A_RUN}(?<!:[\])}}])(?!(?<=%)3[Aa]))(?:(?=[A-Za-z]{{0,31}}[G-Zg-z])[A-Za-z]{{1,32}}{A_COLON}|{A_COLON}(?!{A_COLON}))?"
+             rf"((?:[0-9A-Fa-f]{{1,4}}{A_COLON}){{7}}[0-9A-Fa-f]{{1,4}}(?={A_COLON}[0-9]{{1,5}}(?![0-9A-Za-z])(?!{A_COLON}[0-9A-Fa-f]))"
+             rf"|(?:[0-9A-Fa-f]{{0,4}}{A_COLON}){{2,7}}(?:[0-9]{{1,3}}(?:{A_DOT}[0-9]{{1,3}}){{3}}(?![0-9A-Za-z])(?!{A_DOT}[0-9])"
+             rf"|(?:[0-9A-Fa-f]{{1,4}}|)(?![0-9A-Za-z])(?!{A_COLON}[0-9A-Fa-f]{{1,4}}(?![0-9A-Za-z]))(?!{A_COLON}{A_COLON}))"
+             rf"(?:/[0-9]{{1,3}}(?![0-9A-Za-z]|:[0-9A-Fa-f:]))?)")
+ANY_ADDRESS = re.compile(f"{IPV6_TEXT}|{IPV4_TEXT}")
 # A host name in prose, never the last segment of a path such as /styles.css: no letter, dot, dash or slash before it.
 HOST_TEXT = re.compile(r"(?<![\w./-])(?:[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}\.?(?![\w-])")
 PATH_TEXT = re.compile(r"(?<![\w/.:%-])/[A-Za-z0-9._~%!$&'()*+,;=:@/-]*[A-Za-z0-9_~%$&*+=@-]")
@@ -5862,19 +6267,18 @@ def _claimed(model: Model) -> tuple[set[str], set[str]]:
     return names, routes
 
 
-def _named_in_prose(text: str) -> list[tuple[str, str]]:
-    """Each (kind, value) a line of tester prose names: URLs first, then addresses, host names and paths in what is left."""
+def _named_in_prose(text: str, renderer: str) -> list[tuple[str, str]]:
+    """Each (kind, value) a line of tester prose names, as `renderer` finds an address: URLs first, then addresses, host
+    names and paths in what is left."""
     out: list[tuple[str, str]] = []
     for m in URL_TEXT.finditer(text):
         out.append(("URL", m.group(0).rstrip(".,;:!?)]}")))
     rest = URL_TEXT.sub(" ", text)
-    for m in ADDRESS_TEXT.finditer(rest):
-        try:
-            _name(m.group(0)) if "/" in m.group(0) else ipaddress.ip_address(m.group(0))
-            ipaddress.ip_network(m.group(0), strict=False)
-        except ValueError:
-            continue
-        out.append(("address", m.group(0)))
+    if renderer not in NO_KEYED_REASONS:
+        out += sorted(((kind, _written_plain(rest[start:end]) if kind == "address" else rest[start:end]) for start, end, kind in _names(rest)),
+                      key=lambda found: found[0] != "address")
+        return out + [("path", m.group(0)) for m in PATH_TEXT.finditer(_with_names(rest, lambda _name: " "))]
+    out += [("address", rest[start:end]) for start, end in _old_addresses(rest)]
     rest = ADDRESS_TEXT.sub(" ", rest)
     out += [("host", m.group(0)) for m in HOST_TEXT.finditer(rest)]
     out += [("path", m.group(0)) for m in PATH_TEXT.finditer(HOST_TEXT.sub(" ", rest))]
@@ -5900,8 +6304,8 @@ def _prose_problem(kind: str, value: str, sanitized: bool, names: set[str], rout
 
 
 def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, signed: bool = False, read_only: bool = False,
-         history: list[int] | None = None, notices: list[str] | None = None) -> list[str]:
-    """The problems that keep the report at `path` from linting; none when every rule holds. `notices`, when given, gets
+         history: list[int] | None = None, notices: list[str] | None = None, raw: bytes | None = None) -> list[str]:
+    """The problems that keep the report at `path`, or the bytes `raw` read from it, from linting; none when every rule holds. `notices`, when given, gets
     what lint could not check and is no problem (rule 12's BODY_UNCHECKED in the full tier), for the caller to print.
 
     With `read_only`, the scope is verified as knightd verifies it (scope.verify's read_only), so the lint writes
@@ -5915,7 +6319,7 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
     can say the count on a line of its own (`history_line`).
     """
     try:
-        raw = Path(path).read_bytes()
+        raw = Path(path).read_bytes() if raw is None else raw
         text = raw.decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise ReportError(f"report {path} cannot be read: {exc}") from exc
@@ -6065,13 +6469,13 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
     for i in range(first, body_end):
         if marks[i] != PROSE:
             continue
-        kinds = [kind for kind, value in _named_in_prose(lines[i]) if _prose_problem(kind, value, sanitized, names, routes)]
+        kinds = [kind for kind, value in _named_in_prose(lines[i], renderer) if _prose_problem(kind, value, sanitized, names, routes)]
         for kind in dict.fromkeys(kinds):
             a = "an" if kind[0] in "aeiouAEIOU" else "a"
             problems.append(f"line {i + 1}: tester prose names {a} {kind}, and the sanitized tier names none" if sanitized
                             else f"line {i + 1}: tester prose names {a} {kind} that no claim holds")
     if sanitized:
-        problems += _leaks(model, engagement, lines, marks, first, body_end, {f["id"] for f in found})
+        problems += _leaks(model, engagement, lines, marks, first, body_end, {f["id"] for f in found}) + _unanswered(engagement, chain, sha, renderer, lines, Path(pub), verified, notices)
     return problems
 
 
@@ -6263,11 +6667,12 @@ def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], fi
     is a tool's name too is one of Knight's own names, such as a tool a server named mcp-scan."""
     problems: list[str] = []
     try:
-        _table, tokens = _token_table(model, _Handles(engagement), tools=False)
+        table, tokens = _token_table(model, _Handles(engagement), tools=False)
     except TableTooLarge as exc:
         problems.append(str(exc))
-        tokens = None
-    named = [_bounded(t) for t in sorted(_tool_names(model), key=lambda t: (-len(t), t)) if re.search(r"[A-Za-z0-9]", t)]
+        table, tokens = {}, None
+    holds = _held_hosts(table)
+    named = [_bounded(t) for t in sorted(_tool_names(model), key=lambda t: (-len(t), t)) if _names_something(t, model.renderer)]
     tools = re.compile("|".join(named), re.I) if named else None
     # The SHA-256 of each tool name and each odd name's hash: an unkeyed stand-in for a name, which `_own` would excuse as
     # Knight's hash, so this check reads every span whole.
@@ -6276,11 +6681,12 @@ def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], fi
     kept = _kept(model)
     # The excerpts and attacks of every finding, in every state: the same list the token table learns them from.
     shown = [p for sec in model.sections for line in sec.lines for p in line.parts if isinstance(p, Value)]
-    excerpts = list(dict.fromkeys(terminal(p.text) for p in [*shown, *model.hidden] if p.kind == "excerpt" and re.search(r"[A-Za-z0-9]", p.text)))
+    excerpts = list(dict.fromkeys(terminal(p.text) for p in [*shown, *model.hidden] if p.kind == "excerpt" and _names_something(p.text, model.renderer)))
     for i, line in enumerate(lines):
         if loot.HANDLE_TEXT.search(KIND_ONLY.sub(" ", line)):
             problems.append(f"line {i + 1}: the sanitized tier holds a loot handle")
-        if REAL_LINK.search(line):
+        linked = REAL_LINK.search(line) is not None
+        if linked:
             problems.append(f"line {i + 1}: the sanitized tier links to a host that is not a handle")
         if any(m.group(0) in raw_ids for m in ANY_FINDING_ID.finditer(line)):
             problems.append(f"line {i + 1}: the sanitized tier holds a finding id that is not keyed")
@@ -6293,8 +6699,13 @@ def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], fi
             problems.append(f"line {i + 1}: the sanitized tier holds an MCP tool's name the full tier holds")
         if hashed is not None and any(hashed.search(t) for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds the SHA-256 of an MCP tool's name or of guessable public text the full tier holds")
-        if marks[i] != PROSE and any(t not in kept and not _own(t) and _shaped(_unkept(t)) for t in held):
+        if marks[i] != PROSE and any(t not in kept and not _own(t) and _shaped(t, model.renderer) for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds an address or host name that is not a handle")
+        # Any other scheme, and none: what the sanitizer would still replace.
+        if model.renderer not in NO_KEYED_REASONS and not linked and any(t not in kept and not _own(t) and _whole_links(t, lambda _name: "H-" + "0" * 12, lambda _said: "P-" + "0" * 12, holds) != t for t in held):
+            problems.append(f"line {i + 1}: the sanitized tier holds a link with a host that is not a handle, or with words behind one the engagement never held")
+        if model.renderer not in NO_KEYED_REASONS and any(t not in kept and not _own(t) and _part_before(t) is not None for t in held):
+            problems.append(f"line {i + 1}: the sanitized tier shows a part of a host name in front of its handle")
         if any(_holds_excerpt(t, x) for x in excerpts for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds text from a scanner's evidence excerpt or attack")
     return problems
@@ -6398,8 +6809,10 @@ def _knights_words(sections: tuple[Section, ...], places: list[tuple[str, str]])
 
 def _rules_11_and_12(model: Model | None, engagement: str, renderer: str, tier: str, lines: list[str], marks: list[int], first: int,
                      body_end: int, verified_scope: dict[str, Any], entries: list[dict[str, Any]], notices: list[str] | None = None) -> list[str]:
-    """Rules 11 and 12 for lint, in that order (`_rule_11`, `_rule_12`); rule 12's notices go to `notices`; then, for a
-    renderer of NO_M3B_EVIDENCE, `_unscrubbed_accounts`."""
+    """Rules 11 and 12 for lint, in that order (`_rule_11`, `_rule_12`); rule 12's notices go to `notices`, and so do
+    `_addresses_left`'s; then, for a renderer of NO_M3B_EVIDENCE, `_unscrubbed_accounts`."""
+    if notices is not None and tier == "sanitized":
+        notices += _addresses_left(renderer, lines)
     return [*_rule_11(model, engagement, renderer, tier, lines, marks),
             *_rule_12(model, renderer, tier, lines, marks, first, body_end, verified_scope, entries, notices),
             *_unscrubbed_accounts(renderer, tier, lines, marks, first, body_end, verified_scope, engagement, entries)]
@@ -6408,6 +6821,108 @@ def _rules_11_and_12(model: Model | None, engagement: str, renderer: str, tier: 
 # What lint says of a sanitized tier an earlier renderer wrote that holds a test account's id or credential handle: the
 # gate's sign-in refusal names the account, and only knight.report/9 learns the scope's accounts (ACCOUNT_SIDE).
 ACCOUNTS_UNSCRUBBED = f"rendered by an older Knight that did not scrub test account ids: render it again at /{RENDERER.rpartition('/')[2]}"
+
+
+# What lint and sign say of a sanitized tier an earlier renderer wrote that holds an address its own rules did not look for: a
+# notice and no problem, since a report signed at that renderer lints as it did.
+ADDRESS_LEFT = ("this sanitized tier shows an address that {renderer} did not look for, one beside a full stop, a colon or a port: do not "
+                f"share it. Take the address out of the notes if it is there, and render the report again at /{RENDERER.rpartition('/')[2]}")
+
+
+# What lint says of a line of the shareable copy the wider question finds (`_look_alikes`), and of one a signature allows.
+COULD_BE_ADDRESS = ("line {n}: the sanitized tier holds what could be an address, which Knight did not hide: reword it, or, if it is none, "
+                    "such as a version number, allow it with a typed yes when knight report sign asks")
+ALLOWED_LINE = ("line {n} holds what could be an address, and the tester who signed this report allowed it: audit chain entry {seq} names the line")
+
+
+def _unanswered(engagement: str, chain: list[dict[str, Any]], sha: str, renderer: str, lines: list[str], pub: Path, verified_scope: dict[str, Any],
+                notices: list[str] | None) -> list[str]:
+    """One COULD_BE_ADDRESS problem for each line of the shareable copy the wider question finds, but for a line the signed
+    statement of a `report_signed` entry for these same bytes allows, which is an ALLOWED_LINE notice: never silent. The
+    entry counts only when its signature verifies and the scope's signer policy takes its signer, as in rule 8."""
+    from knight import signer as signing
+
+    found = _look_alikes(renderer, lines)
+    if not found:
+        return []
+    allowed: dict[int, int] = {}
+    named = [e for e in chain if e.get("kind") == SIGNED and isinstance(e.get("data"), dict) and isinstance(e["data"].get("tiers"), dict)
+             and e["data"]["tiers"].get("sanitized") == sha]
+    key = public_pair(pub)
+    place, unplaced = _pair_place(chain, key, engagement) if named else (0, None)
+    for e in named if unplaced is None else ():
+        try:
+            said = signing.loads(e["data"]["statement"]) if isinstance(e["data"].get("statement"), str) else None
+        except signing.SignerError:
+            continue
+        if isinstance(said, dict) and isinstance(said.get("tiers"), dict) and said["tiers"].get("sanitized") == sha and isinstance(said.get(ALLOWED), list) \
+                and audit.statement_signed("report", e, key, place) and _signer_holds(e["data"].get("signer"), _signed_value(e, place), verified_scope):
+            allowed.update({n: e["seq"] for n in said[ALLOWED] if type(n) is int})
+    if notices is not None:
+        notices += [ALLOWED_LINE.format(n=n, seq=allowed[n]) for n in found if n in allowed]
+    return [COULD_BE_ADDRESS.format(n=n) for n in found if n not in allowed]
+
+
+# The key of a signed statement that lists the lines of the sanitized tier the tester allowed; there only when there is one.
+ALLOWED = "allowed_lines"
+
+
+def _signable(engagement: str, tier: str, path: Path, pub: Path, scope: Path, notes: Path, ask: Callable[[str], bool] | None, allowed: list[int]) -> bytes:
+    """The bytes of one tier, read once, linted, asked about and then signed; refused with its first problem.
+
+    The one problem a person may answer is COULD_BE_ADDRESS. When it is all that is left, `ask` puts each line of the sanitized
+    tier the wider question finds to the person who signs, with all it found there, and each line they allow joins `allowed`, for
+    the signed statement. Every signing asks anew, whatever an earlier signature of these bytes allowed. Without `ask`, as with
+    no terminal, or on any other answer than yes, the report is not signed."""
+    try:
+        raw = path.read_bytes()
+        lines = raw.decode("utf-8").split("\n")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ReportError(f"report {path} cannot be read: {exc}") from exc
+    problems = lint(path, engagement, pub=pub, scope=scope, notes=notes, raw=raw)
+    shown_tier, renderer = _header(lines).get("tier", ("", ""))
+    found = _look_alikes(renderer, lines) if shown_tier == "sanitized" else {}
+    asked = {COULD_BE_ADDRESS.format(n=n): n for n in found}
+    left = next((p for p in problems if p not in asked), None)
+    if left is None:
+        left = next((p for p, n in asked.items() if ask is None or not ask(
+            f"line {n} of the sanitized tier holds {', '.join(found[n])}, which could be an address and is not hidden. Is it none, "
+            "and may it be shared as it stands?")), None)
+    if left is not None:
+        raise ReportError(f"the {tier} report {path} does not lint, so it is not signed: {left}; knight report lint lists every problem")
+    allowed += found
+    return raw
+
+
+# What sign says above the tester's own words in the sanitized tier, printed whole once more before the signature.
+OWN_WORDS = ("the tester's own words in the sanitized tier, once more. Knight searched them only for values it holds and for addresses, host names, "
+             "links and paths of a shape it knows, so read them for anything else that must not be shared:")
+
+
+def _show_words(show: Callable[[str], None], raw: bytes, allowed: list[int]) -> None:
+    """The last of the printout before a signature: the lines the person who signs allowed, and every line of the tester's prose
+    in the sanitized tier. Nothing is asked here, so a yes keeps its one meaning."""
+    if allowed:
+        show(f"lines of the sanitized tier allowed though each holds what could be an address, {len(allowed)}: {', '.join(map(str, allowed))}")
+    lines = raw.decode("utf-8").split("\n")
+    show(OWN_WORDS)
+    for line, mark in zip(lines, _marks(lines), strict=True):
+        if mark == PROSE and line:
+            show("  " + line)
+
+
+def _addresses_left(renderer: str, lines: list[str]) -> list[str]:
+    """One ADDRESS_LEFT for each body line of a sanitized tier a renderer of NO_KEYED_REASONS wrote whose code spans or
+    tester's prose hold an address the newest renderer finds and that one does not; none for the newest."""
+    if renderer not in NO_KEYED_REASONS:
+        return []
+    out = []
+    marks, first, body_end = _body(lines)
+    for i in range(first, body_end):
+        texts = [lines[i]] if marks[i] == PROSE else [_unkept(t) for t in _split(lines[i])[0] if not _own(t)] if marks[i] == BODY else []
+        if any({start for start, _end, kind in _names(t) if kind == "address"} - {start for start, _end in _old_addresses(t)} for t in texts):
+            out.append(f"line {i + 1}: {ADDRESS_LEFT.format(renderer=renderer)}")
+    return out
 
 
 def _unscrubbed_accounts(renderer: str, tier: str, lines: list[str], marks: list[int], first: int, body_end: int,
@@ -7426,11 +7941,12 @@ def _show_ids(show: Callable[[str], None], dropped: list[str], candidates: list[
 
 def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Path, key: Path, pub: Path,
          passkey_signer: Callable[[bytes, list[dict[str, Any]], str], Any] | None = None,
-         show: Callable[[str], None] | None = None) -> tuple[dict[str, Any], list[Path]]:
+         show: Callable[[str], None] | None = None, ask: Callable[[str], bool] | None = None) -> tuple[dict[str, Any], list[Path]]:
     """The tester of record signs one report, both tiers, in one step: append `report_signed` and write a signature
     file beside each tier; the entry and the two files' paths.
 
-    Both files must lint (rules 1 to 7), be the full and the sanitized tier
+    Both files must lint (rules 1 to 7, `ask` for a line only a person can
+    settle: `_signable`), be the full and the sanitized tier
     of one render, pinned at one head with one notes file and scope. The
     statement, canonical JSON, names the engagement, the head, the renderer,
     both tiers' SHA-256, the keyed ids of the findings verified at the head
@@ -7447,8 +7963,7 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
     signer_pair entry when the chain holds none yet. Under the chain's
     write lock the head the report is pinned at must still be in the chain.
     Nothing is validated automatically: the set is what the chain holds at
-    the head, and the person who signs vouches for it.
-    """
+    the head, and the person who signs vouches for it."""
     verified_scope = verify_scope(Path(scope), Path(pub))
     if verified_scope.get("engagement") != engagement:
         raise ReportError(f"the scope is for engagement {verified_scope.get('engagement')!r}, not {engagement!r}")
@@ -7457,18 +7972,16 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
         raise ReportError("the scope names no operator to sign the report")
     raws: dict[str, bytes] = {}
     rendered: dict[str, dict[str, Any]] = {}
+    allowed: list[int] = []
     for tier, path in (("full", Path(full)), ("sanitized", Path(sanitized))):
         try:
             _owner_only(path.parent, f"the folder of the {tier} report")
         except OSError as exc:
             raise ReportError(f"report {path} cannot be read: {exc}") from exc
-        problems = lint(path, engagement, pub=Path(pub), scope=Path(scope), notes=Path(notes))
-        if problems:
-            raise ReportError(f"the {tier} report {path} does not lint, so it is not signed: {problems[0]}; knight report lint lists every problem")
+        raws[tier] = _signable(engagement, tier, path, Path(pub), Path(scope), Path(notes), ask, allowed)
         try:
-            raws[tier] = path.read_bytes()
             chain_now = records.chain(engagement)
-        except (OSError, records.RecordError) as exc:
+        except records.RecordError as exc:
             raise ReportError(f"report {path} cannot be read: {exc}") from exc
         sha = hashlib.sha256(raws[tier]).hexdigest()
         entry = next(e for e in chain_now if e.get("kind") == RENDERED and isinstance(e.get("data"), dict) and e["data"].get("sha256") == sha)
@@ -7513,6 +8026,7 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
         "candidates": [keyed_id(engagement, fid) for fid in candidates],
         # Only when a finding is fixed, so a statement with none is the one it was before the retest flow.
         **({"fixed": [keyed_id(engagement, fid) for fid in fixed]} if fixed else {}),
+        **({ALLOWED: allowed} if allowed else {}),
         "not_tested_sha256": not_tested,
         "notes_sha256": loaded.sha256,
         "tester": {"name": tester["name"], "organization": tester["organization"]},
@@ -7531,9 +8045,11 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
             if lines[i] and marks[i] != FENCE:
                 show("  " + (lines[i] if marks[i] == PROSE else _plain(lines[i]).removeprefix("- ")))
         show(f"full tier {full}: SHA-256 {tiers['full']}")
-        show(f"sanitized tier {sanitized}: SHA-256 {tiers['sanitized']}")
+        for told in (f"sanitized tier {sanitized}: SHA-256 {tiers['sanitized']}", *_addresses_left(one["renderer"], raws["sanitized"].decode("utf-8").split("\n"))):
+            show(told)
         show(f"not tested list SHA-256 {said['not_tested_sha256']}, notes file SHA-256 {loaded.sha256}")
         show(f"tester of record: {tester['name']}, {tester['organization']}")
+        _show_words(show, raws["sanitized"], allowed)
     try:
         # The pair's format 2 document, both halves checked against the public pair before a passkey is asked.
         document, _ = audit.sign_statement("report", statement, Path(key), Path(pub), chain=chain_now)
@@ -7544,7 +8060,7 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
     try:
         if listed and passkey_signer is not None:
             doc["passkey"] = passkey_signer(statement, listed, f"sign the report for engagement {engagement} pinned at audit chain entry {seq}: "
-                                            f"{len(verified)} verified, {len(dropped)} dropped, {len(candidates)} candidates, as {operator}")
+                                            f"{len(verified)} verified, {len(dropped)} dropped, {len(candidates)} candidates, {f'{len(allowed)} lines allowed that could hold an address, ' if allowed else ''}as {operator}")
         signer = passkey.check_document(doc, statement, verified_scope, what="to sign a report")
         passkey.record_policy(engagement, passkey.settings(), force=signer.get("kind") == passkey.WEBAUTHN)
     except passkey.PasskeyError as exc:

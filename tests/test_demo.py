@@ -1053,8 +1053,8 @@ def test_the_demo_report_signature_verifies_only_under_the_run_key(home, tmp_pat
     real = report.lint
     seen: dict[str, tuple[list[str], list[str], list[str]]] = {}
 
-    def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, signed: bool = False, read_only: bool = False) -> list[str]:  # noqa: A002 - report.lint's names
-        problems = real(path, engagement, pub=pub, scope=scope, notes=notes, signed=signed, read_only=read_only)
+    def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, signed: bool = False, read_only: bool = False, raw: bytes | None = None) -> list[str]:  # noqa: A002 - report.lint's names
+        problems = real(path, engagement, pub=pub, scope=scope, notes=notes, signed=signed, read_only=read_only, raw=raw)
         if read_only:
             # The bundle's own lint, after the demo's two; the test is about those two.
             return problems

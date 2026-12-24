@@ -15,12 +15,16 @@ The last tests are about section 5 under `knight.report/4`. Their steps are writ
 Docker with the chain's clock held, and their verdicts by `joust.write` or `knight joust ingest`, over the example
 scope with a `joust` block (tests/test_joust_cli.py)."""
 
+import dataclasses
 import hashlib
 import importlib
 import json
+import random
 import re
 import subprocess
 import sys
+import time
+import urllib.parse
 from pathlib import Path
 
 import childenv
@@ -35,7 +39,7 @@ from test_findings import APPROVED, ENGAGEMENT, SCAN, ZAP_JUICE_SHOP, replay, sc
 from test_joust_cli import falco, ingest, one_step, scoped, two_steps, verdicts  # noqa: F401 - scoped is a fixture
 from test_joust_match import CANARY, DEST, SOURCE, alerts, pulled, clock, edges, inside  # noqa: F401 - clock is a fixture
 from test_joust_match import line as falco_line
-from test_report import MCP_NAMES, NOTES, keys, plant_osint, proof, refused_call, rows_with, section, signed, verified_csp  # noqa: F401 - keys and signed are fixtures
+from test_report import MCP_NAMES, NOTES, keys, plant_osint, proof, refused_call, rows_with, section, signed, verified_csp, web_finding_in  # noqa: F401 - keys and signed are fixtures
 from test_run import docker, home, verified  # noqa: F401 - fixtures
 
 # The file a pull read, by its SHA-256 (test_joust_match.pulled with its default digest).
@@ -582,6 +586,683 @@ def test_an_address_only_a_refusal_reason_names_never_reaches_the_sanitized_tier
     lines[n] = re.sub(r"`letter mode needs the address [^`]*`", "`letter mode needs the address 192.0.2.44`", lines[n])
     problems = lint(recorded(clean, "sanitized", "\n".join(lines).encode("utf-8")), signed)
     assert f"line {n + 1}: the sanitized tier holds an address or host name that is not a handle" in problems
+
+
+# The pattern the sanitizer and lint's rules 6 and 7 share refused an address beside a full stop, a
+# colon or a port, so one the engagement never held, such as a server the tester names, stood raw in the shareable report
+# and lint said nothing. From knight.report/10 on it is found; an older report reads as it was signed, with a notice.
+RAW_V4, RAW_V6 = "203.0.113.77", "2001:db8:77::9"
+BESIDE = ["It answers on {}.", "It answers on {}. Then it closed.", "at {}: a login page", "The peer:{} answered", "It is _{}_ here", "It answers on {}/24."]
+RAW_FORMS = [*((form, address) for form in BESIDE for address in (RAW_V4, RAW_V6)), ("at {}:8443 it answers", RAW_V4), ("at [{}]:8443.", RAW_V6)]
+# No address by any reading, so nothing asks about them.
+LEFT_ALONE = "It ran at 10:20:30. It speaks version 2.10.3: print aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99. at 2026-12-22T19:34:10Z."
+# How people, links and tools write an address. The finder hides the first ones; what it leaves, a word
+# stuck to the address or a disguise, lint refuses by its wider question, so none is silent.
+HIDDEN_SPELLINGS = (
+    "next=http%3A%2F%2F203.0.113.77%2Fin", "u=%5B2001%3Adb8%3A77%3A%3A9%5D%3A443", "203%2E0%2E113%2E77", "ip%3D203.0.113.77%26x", "203[.]0[.]113[.]77", "203.0.113[.]77",
+    "203(.)0(.)113(.)77:443", "203[dot]0[dot]113[dot]77", "2001[:]db8[:]77[:][:]9", "2001:db8:1:2:3:4:5:6:443", "2001:db8:1:2:3:4:5:6:443.",
+)
+REFUSED_SPELLINGS = (
+    "next=http%253A%252F%252F203.0.113.77%252Fin", "ip203.0.113.77", "203.0.113.77ms", "203.0.113.077", "here.203.0.113.77", "203.0.113.77.443", "203 dot 0 dot 113 dot 77", "203 [.] 0 [.] 113 [.] 77",
+    "[203].[0].[113].[77]", "203\\.0\\.113\\.77", "203&#46;0&#46;113&#46;77", "203\\u002e0\\u002e113\\u002e77", "\uff12\uff10\uff13.0.113.77", "203\u30020\u3002113\u300277", "203.0.\u200b113.77", "203.0.**113**.77",
+    "ip2001:db8::9", "2001:db8::9ms", "ip2001:db8:1:2:3:4:5:6", "2001:db8:1:2:3:4:5:6ms",
+    # The last round: spaces, other scripts' digits, 0x and octal numbers, more dots, colons, escapes and tags, and part of an address.
+    "203 . 0 . 113 . 77", "203. 0. 113. 77", "203.0.113. 77", "203.0.113 .77", "2001 : db8 : : 9", "".join(chr(0x660 + int(c)) if c.isdigit() else c for c in "203.0.113.77"),
+    "".join(chr(0x6F0 + int(c)) if c.isdigit() else c for c in "203.0.113.77"), "0xCB.0x00.0x71.0x4D", "0313.0.0161.0115", "203\u22190\u2219113\u221977", "203\u22c50\u22c5113\u22c577", "203\u30fb0\u30fb113\u30fb77",
+    "2001\ua789db8\ua789\ua7899", "203%u002E0%u002E113%u002E77", "203\\0560\\056113\\05677", "203\\U0000002E0\\U0000002E113\\U0000002E77", "203=2E0=2E113=2E77", "2001\\:db8\\:\\:9",
+    "<b>203</b>.0.113.77", "203.<wbr>0.113.77", "203.0.113.x", "203.0.113.*", "203.0.113/24",
+)
+HONEST_TEXTS = (
+    "Release 2.16.1 of 2026-12-22.", "at 10:20:30, then 11:20:30.", "2026-12-22T19:34:10.123456+00:00", "std::vector and std::array", "Net::HTTP", "steps 1. 2. 3. 4. were run", "steps 7. 8. 9. 10. were run", "x < 3 and y > 4", "version 2.10.x", "**2.10.3.** Then", "1, 2, 3, 4", "1.5 of 2.5 and 3.5 of 4.5",
+    "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99", "SHA256:" + ":".join(["ab", "01"] * 16) + ": the key", "00:11:22:33:44:55", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:L/I:L/A:N", "port 8443 on tcp", "Chrome/120.0.6099.109", "CWE-79", "a ratio of 16:9", "TLS 1.2, TLS 1.3",
+)
+# What the wider question stops though it is none: a person says so.
+VERSION_LIKE = ("build 10.2.3.4.5", "object id 0.4.0.127.0.7.3", "v10.2.3.4")
+
+
+def marked(texts: tuple[str, ...]) -> list[str]:
+    """Each text in a sentence of its own that starts with two letters no other holds, to find its line by."""
+    return [f"({chr(97 + i // 26)}{chr(97 + i % 26)}q) it says {text} here" for i, text in enumerate(texts)]
+
+
+def line_of(kept: Path, sentence: str) -> int:
+    (n,) = prose_lines(kept, sentence[:5])
+    return n
+
+
+def could_be(n: int) -> str:
+    return (f"line {n}: the sanitized tier holds what could be an address, which Knight did not hide: reword it, or, if it is none, "
+            "such as a version number, allow it with a typed yes when knight report sign asks")
+
+
+def prose_notes(tmp_path: Path, summary: str) -> Path:
+    notes = yaml.safe_load(NOTES.read_text())
+    notes["summary"] = summary
+    mine = tmp_path / "notes-address.yaml"
+    mine.write_text(yaml.safe_dump(notes, width=10000))
+    return mine
+
+
+def rendered_at(signed: tuple[Path, Path], renderer: str, notes: Path = NOTES, pub: Path | None = None) -> tuple[Path, Path]:
+    """The full and the sanitized tier as `renderer` writes them, each kept with its report_rendered entry. A chain with a
+    finding rejection needs the operator's public key, `pub`."""
+    r = report()
+    full = r.build(ENGAGEMENT, scope.verify(*signed), None, r.load_notes(notes), public_key=pub, renderer=renderer)
+    clean = r.sanitize(full, ENGAGEMENT)
+    return recorded(full, "full", r.render(full, "full")), recorded(clean, "sanitized", r.render(clean, "sanitized"))
+
+
+@pytest.mark.parametrize(("form", "address"), RAW_FORMS)
+def test_an_address_the_tester_typed_is_named_by_lint_whatever_stands_beside_it(home: Path, tmp_path: Path, signed: tuple[Path, Path], form: str, address: str) -> None:
+    lab()
+    notes = prose_notes(tmp_path, form.format(address))
+    full, clean = rendered_at(signed, report().RENDERER, notes)
+    for kept, words in ((full, "tester prose names an address that no claim holds"), (clean, "tester prose names an address, and the sanitized tier names none")):
+        (n,) = prose_lines(kept, address)
+        # The wider question of the shareable copy finds it too.
+        assert lint(kept, signed, notes) == [f"line {n}: {words}", *([could_be(n)] if kept == clean else [])], kept.name
+
+
+@pytest.mark.parametrize(("form", "address"), RAW_FORMS)
+def test_an_address_in_a_reason_is_a_handle_in_the_sanitized_tier_whatever_stands_beside_it(home: Path, signed: tuple[Path, Path], form: str, address: str) -> None:
+    lab()
+    refused_call(run_id="raw", reasons=(form.format(address),))
+    full, clean = rendered_at(signed, report().RENDERER)
+    handle = report()._Handles(ENGAGEMENT).host(address + "/24" * ("/24" in form))
+    assert address in full.read_text() and address not in clean.read_text() and handle in clean.read_text()
+    assert lint(full, signed) == [] and lint(clean, signed) == []
+    # The address put back where its handle stands fails rule 7.
+    lines = clean.read_text().split("\n")
+    n = next(i for i, line in enumerate(lines) if handle in line)
+    lines[n] = lines[n].replace(handle, address)
+    _full, model = models(signed)
+    problems = lint(recorded(model, "sanitized", "\n".join(lines).encode("utf-8")), signed)
+    assert f"line {n + 1}: the sanitized tier holds an address or host name that is not a handle" in problems
+
+
+def test_none_of_these_spellings_of_an_address_in_a_reason_reaches_a_signature_in_silence(home: Path, signed: tuple[Path, Path]) -> None:
+    lab()
+    sentences = marked(HIDDEN_SPELLINGS + REFUSED_SPELLINGS)
+    for i, sentence in enumerate(sentences):
+        refused_call(run_id=f"s{i}", reasons=(sentence,))
+    _full, clean = rendered_at(signed, report().RENDERER)
+    hidden, refused = sentences[:len(HIDDEN_SPELLINGS)], sentences[len(HIDDEN_SPELLINGS):]
+    lines = clean.read_text().split("\n")
+    for sentence in hidden:
+        assert re.search(r"A-[0-9a-f]{12}", lines[line_of(clean, sentence) - 1]), sentence
+    # Whole or not at all: a line lint refuses still shows the text as it was written, never a handle with a piece beside it.
+    for sentence in refused:
+        assert not re.search(r"A-[0-9a-f]{12}", lines[line_of(clean, sentence) - 1]), sentence
+    assert lint(clean, signed) == [could_be(n) for n in sorted(line_of(clean, sentence) for sentence in refused)]
+    # However it is written, one address has one handle.
+    handles = report()._Handles(ENGAGEMENT)
+    assert handles.host(RAW_V4) in lines[line_of(clean, hidden[0]) - 1] and handles.host(RAW_V4) in lines[line_of(clean, hidden[4]) - 1]
+    assert handles.host(RAW_V6) in lines[line_of(clean, hidden[1]) - 1]
+
+
+def test_none_of_these_spellings_of_an_address_the_tester_typed_passes_lint(home: Path, tmp_path: Path, signed: tuple[Path, Path]) -> None:
+    lab()
+    sentences = marked(HIDDEN_SPELLINGS + REFUSED_SPELLINGS)
+    notes = prose_notes(tmp_path, "\n".join(sentences))
+    _full, clean = rendered_at(signed, report().RENDERER, notes)
+    problems = lint(clean, signed, notes)
+    assert [s for s in sentences if not any(p.startswith(f"line {line_of(clean, s)}:") for p in problems)] == []
+
+
+def test_honest_text_is_neither_hidden_nor_asked_about(home: Path, tmp_path: Path, signed: tuple[Path, Path]) -> None:
+    lab()
+    sentences = marked((*HONEST_TEXTS, LEFT_ALONE))
+    for i, sentence in enumerate(sentences):
+        refused_call(run_id=f"h{i}", reasons=(sentence,))
+    notes = prose_notes(tmp_path, "\n".join(s.replace("q)", "w)") for s in sentences))
+    for kept in rendered_at(signed, report().RENDERER, notes):
+        assert lint(kept, signed, notes) == [], kept.name
+        assert not [s for s in sentences if re.search(r"A-[0-9a-f]{12}", kept.read_text().split("\n")[line_of(kept, s) - 1])]
+
+
+def version_like(signed: tuple[Path, Path]) -> tuple[Path, Path, list[int]]:
+    """A chain whose refusal reasons hold VERSION_LIKE: both tiers, and the lines of the sanitized one lint asks about."""
+    verified_csp()
+    sentences = marked(VERSION_LIKE)
+    for i, sentence in enumerate(sentences):
+        refused_call(run_id=f"v{i}", reasons=(sentence,))
+    full, clean = rendered_at(signed, report().RENDERER)
+    return full, clean, sorted(line_of(clean, s) for s in sentences)
+
+
+def test_a_version_number_is_signed_only_on_a_yes_for_each_line_and_the_signed_statement_names_them(home: Path, keys: tuple[Path, Path], signed: tuple[Path, Path]) -> None:
+    full, clean, asked = version_like(signed)
+    common = {"notes": NOTES, "scope": signed[0], "key": keys[0], "pub": signed[1]}
+    assert lint(full, signed) == [] and lint(clean, signed) == [could_be(n) for n in asked]
+    before = len(records.chain(ENGAGEMENT))
+    # With nobody to ask, and on a no to the last of them, nothing is signed.
+    questions: list[str] = []
+    for ask in (None, lambda question: bool(questions.append(question)) or len(questions) < len(asked)):
+        with pytest.raises(report().ReportError, match="does not lint, so it is not signed: line [0-9]+: the sanitized tier holds what could be an address"):
+            report().sign(ENGAGEMENT, full, clean, ask=ask, **common)
+    assert len(records.chain(ENGAGEMENT)) == before and not list(clean.parent.glob("*.sig.json"))
+    # Each question names its line and shows what it holds.
+    assert [q.partition(" of the")[0] for q in questions] == [f"line {n}" for n in asked]
+    assert all(any(held in q for q in questions) for held in ("10.2.3.4", "0.4.0.127"))
+    entry, _files = report().sign(ENGAGEMENT, full, clean, ask=lambda question: True, **common)
+    assert json.loads(entry["data"]["statement"])["allowed_lines"] == asked
+    # From then on lint passes these bytes, and says each time who allowed what.
+    notices: list[str] = []
+    assert report().lint(clean, ENGAGEMENT, scope=signed[0], pub=signed[1], notes=NOTES, signed=True, notices=notices) == []
+    assert notices == [f"line {n} holds what could be an address, and the tester who signed this report allowed it: audit chain entry {entry['seq']} names the line" for n in asked]
+    # A signature allows its own bytes alone: the same chain rendered again asks again.
+    _full, again = rendered_at(signed, report().RENDERER)
+    assert again.read_bytes() != clean.read_bytes() and lint(again, signed) == [could_be(n) for n in asked]
+
+
+def test_every_signing_asks_again_and_every_statement_names_the_allowed_lines(home: Path, keys: tuple[Path, Path], signed: tuple[Path, Path]) -> None:
+    # Found by both readers: lint passes the lines a first signature allowed, so a second one asked nobody, and its
+    # statement, which replaces the first beside the report, named none.
+    full, clean, asked = version_like(signed)
+    common = {"notes": NOTES, "scope": signed[0], "key": keys[0], "pub": signed[1]}
+    for _ in range(2):
+        questions: list[str] = []
+        told: list[str] = []
+        entry, _files = report().sign(ENGAGEMENT, full, clean, ask=lambda question, seen=questions: not seen.append(question), show=told.append, **common)
+        assert [q.partition(" of the")[0] for q in questions] == [f"line {n}" for n in asked]
+        assert json.loads(entry["data"]["statement"])["allowed_lines"] == asked
+        # The printout before the signature says so as well.
+        assert f"lines of the sanitized tier allowed though each holds what could be an address, {len(asked)}: {', '.join(map(str, asked))}" in told
+    # Nor does an earlier yes serve where nobody can be asked.
+    before = len(records.chain(ENGAGEMENT))
+    with pytest.raises(report().ReportError, match="could be an address"):
+        report().sign(ENGAGEMENT, full, clean, ask=None, **common)
+    assert len(records.chain(ENGAGEMENT)) == before
+
+
+def test_the_passkeys_prompt_counts_the_allowed_lines(home: Path, keys: tuple[Path, Path], signed: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    from knight import passkey
+
+    class Touched(Exception):
+        pass
+
+    def touch(statement: bytes, listed: list[dict[str, object]], prompt: str) -> None:
+        raise Touched(prompt)
+
+    full, clean, asked = version_like(signed)
+    # The scope is verified before the stand-in: one that lists approvers must carry a passkey signature of its own to verify.
+    verified = scope.verify(*signed)
+    monkeypatch.setattr(report(), "verify_scope", lambda *args, **kwargs: verified)
+    monkeypatch.setattr(passkey, "approvers", lambda verified: [{"name": "one"}])
+    with pytest.raises(Touched, match=f"candidates, {len(asked)} lines allowed that could hold an address, as "):
+        report().sign(ENGAGEMENT, full, clean, notes=NOTES, scope=signed[0], key=keys[0], pub=signed[1], ask=lambda question: True, passkey_signer=touch)
+
+
+def test_the_wider_question_stops_no_report_this_repository_records() -> None:
+    # A question an ordinary report meets is one people learn to answer without reading: entry 14: H-...: the crawl read as 14::.
+    r = report()
+    recorded_reports = sorted((Path(__file__).resolve().parent / "fixtures").rglob("*sanitized*.md"))
+    assert len(recorded_reports) >= 10
+    for kept in recorded_reports:
+        assert r._look_alikes(r.RENDERER, kept.read_text(encoding="utf-8").split("\n")) == {}, kept.name
+
+
+@pytest.mark.parametrize("address", ["198 . 51 . 100 . 9", "198 dot 51 dot 100 dot 9", "198&#46;51&#46;100&#46;9", r"198\x2e51\x2e100\x2e9", "198\u300251\u3002100\u30029"])
+def test_the_first_number_of_an_address_after_a_handle_and_a_colon_is_not_taken_for_its_port(address: str) -> None:
+    # An earlier fix took the number out as the handle's port, and lint asks about four numbers.
+    r = report()
+    for mark in ("H", "A"):
+        assert 3 in r._look_alikes(r.RENDERER, ["## 1. x", "", f"- a `{mark}-0123456789ab:{address} closed`"])
+    for text in ("32008::", "8443", "3000/P-0123456789ab", "8443, 9 of 10"):
+        assert r._look_alikes(r.RENDERER, ["## 1. x", "", f"- a `http://H-0123456789ab:{text} closed`"]) == {}, text
+
+
+def test_what_a_yes_covers_is_shown_whole_however_long() -> None:
+    # A find was cut at 64 characters, so a long run hid the address at its end.
+    r = report()
+    run = ":".join([*map(str, range(1, 9)), *["8"] * 22, *RAW_V6.replace("::", ":0:0:0:0:").split(":")])
+    numbers = ".".join(["10"] * 40 + RAW_V4.split("."))
+    found = r._look_alikes(r.RENDERER, ["## 1. x", "", f"- a `{run}` and `{numbers}`"])[3]
+    assert any(f.endswith(":".join(run.split(":")[-8:])) for f in found) and any(RAW_V4 in f for f in found), found
+
+
+def test_the_bytes_linted_asked_about_and_signed_are_one_read(home: Path, keys: tuple[Path, Path], signed: tuple[Path, Path]) -> None:
+    full, clean, _asked = version_like(signed)
+    was = clean.read_bytes()
+
+    def swap(question: str) -> bool:
+        clean.write_bytes(was.replace(b"10.2.3.4.5", b"203.0.113.77"))
+        return True
+
+    entry, _files = report().sign(ENGAGEMENT, full, clean, notes=NOTES, scope=signed[0], key=keys[0], pub=signed[1], ask=swap)
+    assert json.loads(entry["data"]["statement"])["tiers"]["sanitized"] == hashlib.sha256(was).hexdigest()
+
+
+def test_sign_prints_every_line_of_the_testers_words_in_the_shareable_copy_last_before_the_signature(home: Path, tmp_path: Path, keys: tuple[Path, Path], signed: tuple[Path, Path]) -> None:
+    # Spellings have no end, so the person who signs reads their own words once more. Nothing is asked for it.
+    verified_csp()
+    words = ["The box at two oh three was reached by hand.", "Its number, 3405803853, was read aloud."]
+    notes = prose_notes(tmp_path, "\n".join(words))
+    full, clean = rendered_at(signed, report().RENDERER, notes)
+    told: list[str] = []
+    report().sign(ENGAGEMENT, full, clean, notes=notes, scope=signed[0], key=keys[0], pub=signed[1], show=told.append, ask=lambda question: pytest.fail("asked: " + question))
+    at = told.index(report().OWN_WORDS)
+    lines = clean.read_text().split("\n")
+    prose = [line for line, mark in zip(lines, report()._marks(lines), strict=True) if mark == report().PROSE and line]
+    assert told[at + 1:] == ["  " + line for line in prose] and {"  " + w for w in words} <= set(told[at + 1:])
+
+
+def test_a_shareable_copy_with_nothing_to_ask_reads_no_key(tmp_path: Path) -> None:
+    assert report()._unanswered(ENGAGEMENT, [], "0" * 64, report().RENDERER, ["## 1. x", "", "- a `plain line`"], tmp_path / "no-such.pub", {}, None) == []
+
+
+def test_a_yes_covers_no_other_problem_and_no_address_the_finder_knows(home: Path, tmp_path: Path, keys: tuple[Path, Path], signed: tuple[Path, Path]) -> None:
+    verified_csp()
+    refused_call(run_id="v", reasons=("build 10.2.3.4.5 ran",))
+    notes = prose_notes(tmp_path, f"It answers on {RAW_V4}.")
+    r = report()
+    # The full tier's prose names an address no claim holds, so this pair is refused before anyone is asked.
+    full, clean = rendered_at(signed, r.RENDERER, notes)
+    for tier, path in (("full", full), ("sanitized", clean)):
+        with pytest.raises(r.ReportError, match=f"the {tier} report .* tester prose names an address"):
+            r._signable(ENGAGEMENT, tier, path, signed[1], signed[0], notes, lambda question: pytest.fail("asked: " + question), [])
+
+
+def test_an_allowed_line_counts_only_under_a_signature_that_holds(home: Path, keys: tuple[Path, Path], signed: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    full, clean, asked = version_like(signed)
+    report().sign(ENGAGEMENT, full, clean, notes=NOTES, scope=signed[0], key=keys[0], pub=signed[1], ask=lambda question: True)
+    assert lint(clean, signed) == []
+    with monkeypatch.context() as m:
+        m.setattr(audit, "statement_signed", lambda *a: False)
+        assert [p for p in lint(clean, signed) if "could be an address" in p] == [could_be(n) for n in asked]
+    with monkeypatch.context() as m:
+        m.setattr(report(), "_signer_holds", lambda *a: False)
+        assert [p for p in lint(clean, signed) if "could be an address" in p] == [could_be(n) for n in asked]
+
+
+@pytest.mark.parametrize(("typed", "terminal", "code"), [("yes", True, 0), (" YES ", True, 0), ("y", True, 2), ("", True, 2), ("yes", False, 2)])
+def test_knight_report_sign_takes_only_the_whole_word_yes_at_a_terminal(home: Path, keys: tuple[Path, Path], signed: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+                                                                       capsys: pytest.CaptureFixture[str], typed: str, terminal: bool, code: int) -> None:
+    full, clean, asked = version_like(signed)
+    prompts: list[str] = []
+    monkeypatch.setattr(cli, "_at_a_terminal", lambda: terminal)
+    monkeypatch.setattr("builtins.input", lambda prompt="": prompts.append(prompt) or typed)
+    argv = ["report", "sign", ENGAGEMENT, "--full", str(full), "--sanitized", str(clean), "--notes", str(NOTES), "--scope", str(signed[0]), "--key", str(keys[0]), "--pub", str(signed[1])]
+    assert cli.main(argv) == code
+    assert len(prompts) == (len(asked) if code == 0 else 1 if terminal else 0)
+    assert [e for e in records.chain(ENGAGEMENT) if e["kind"] == "report_signed"] != [] if code == 0 else not [e for e in records.chain(ENGAGEMENT) if e["kind"] == "report_signed"]
+
+
+@pytest.mark.parametrize("renderer", ["knight.report/9", "knight.report/8", "knight.report/1"])
+def test_an_older_report_lints_as_it_was_signed_and_the_terminal_names_the_address_it_shows(home: Path, tmp_path: Path, keys: tuple[Path, Path], signed: tuple[Path, Path],
+                                                                                            capsys: pytest.CaptureFixture[str], renderer: str) -> None:
+    verified_csp()
+    refused_call(run_id="raw", reasons=(f"the host answered at {RAW_V4}:8443.",))
+    notes = prose_notes(tmp_path, f"It answers on {RAW_V6}.")
+    full, clean = rendered_at(signed, renderer, notes)
+    # Both stand as the older renderer wrote them, and no rule of that report fails.
+    shown = sorted([*prose_lines(clean, RAW_V4), *prose_lines(clean, RAW_V6)])
+    assert prose_lines(clean, RAW_V4) and prose_lines(clean, RAW_V6) and lint(full, signed, notes) == [] and lint(clean, signed, notes) == []
+    said = [f"line {n}: this sanitized tier shows an address that {renderer} did not look for, one beside a full stop, a colon or a port: do not "
+            "share it. Take the address out of the notes if it is there, and render the report again at /10" for n in shown]
+    common = ["--engagement", ENGAGEMENT, "--scope", str(signed[0]), "--pub", str(signed[1]), "--notes", str(notes)]
+    capsys.readouterr()
+    assert cli.main(["report", "lint", str(clean), *common]) == 0
+    out = capsys.readouterr().out
+    assert [line.partition(": notice: ")[2] for line in out.splitlines() if ": notice: " in line] == said
+    # The value itself is never printed, and the full tier, which may hold it, gets no notice.
+    assert RAW_V4 not in out and RAW_V6 not in out
+    assert cli.main(["report", "lint", str(full), *common]) == 0
+    assert ": notice: " not in capsys.readouterr().out
+    # Signing one says so too, before anything is signed.
+    told: list[str] = []
+    report().sign(ENGAGEMENT, full, clean, notes=notes, scope=signed[0], key=keys[0], pub=signed[1], show=told.append)
+    assert [line for line in told if line in said] == said
+
+
+def test_a_report_with_no_such_address_or_at_the_newest_renderer_gets_no_notice(home: Path, tmp_path: Path, signed: tuple[Path, Path]) -> None:
+    verified_csp()
+    refused_call(run_id="left", reasons=(LEFT_ALONE,))
+    for renderer in ("knight.report/9", report().RENDERER):
+        _full, clean = rendered_at(signed, renderer, prose_notes(tmp_path, LEFT_ALONE))
+        notices: list[str] = []
+        assert report().lint(clean, ENGAGEMENT, scope=signed[0], pub=signed[1], notes=tmp_path / "notes-address.yaml", notices=notices) == []
+        assert notices == [], renderer
+
+
+@pytest.mark.parametrize("words", [f"{RAW_V4}::1", "A-0123456789ab::9", f"{RAW_V4}-raw77.example.com", "2001:db8:1:2:3:4:5:6-raw77.example.com", f"{RAW_V4}.raw77.example.com:{RAW_V6}:", "raw77.testH-0123456789ab", f"http://{RAW_V4}:32008::",
+                                   "raw77.H-0123456789ab", "a.raw77-x.A-0123456789ab.H-0123456789ab", "\u043f.raw77\u043f.H-0123456789ab",
+                                   "ff:ee:::8443.A-0123456789ab%raw77.example.com"])
+def test_no_words_a_target_writes_make_a_report_knight_renders_and_then_refuses(home: Path, signed: tuple[Path, Path], words: str) -> None:
+    # The sanitizer reads the words with each address in place and lint with each one out, so what stands beside a handle
+    # could read as an address or a name to lint alone. The second and the sixth did so before a fix, and the last, a link's port with two colons
+    # after it, before the next one.
+    lab()
+    refused_call(run_id="odd", reasons=(f"{words}, then closed",))
+    _full, clean = rendered_at(signed, report().RENDERER)
+    assert lint(clean, signed) == []
+    assert not any(piece in clean.read_text() for piece in (RAW_V4, RAW_V6, "2001:db8:1:2", "raw77"))
+
+
+# A name that holds example.com, as a sentence, a link, a certificate and people write it, and what must not stand beside its handle.
+LONGER_NAMES = {
+    "crm.example.com": "crm", "https at crm.example.com:8443.": "crm", "crm.www.example.com": "crm", "2001:db8:1:2:3:4:5:6-crm.example.com": "crm",
+    "//crm.example.com": "crm", "*.crm.example.com": "crm", "\u043f\u043e\u0447\u0442\u0430.example.com": "\u043f\u043e\u0447\u0442\u0430",
+    "//\u0939\u093f\u0928\u094d\u0926\u0940.example.com": "\u0939", "crm.example.com_old": "crm", "crm.example.com-old": "old", "//crm-example.com": "crm",
+    "http://crm.example.com/x": "crm", "example.com.other.net": "other", "//example.com.other.net/": "other", "/files/example.com.zip": "zip",
+}
+
+
+@pytest.mark.parametrize("words", LONGER_NAMES)
+def test_a_name_that_holds_a_learned_one_is_hidden_whole_and_a_learned_one_alone_keeps_its_handle(home: Path, signed: tuple[Path, Path], words: str) -> None:
+    # The engagement holds example.com. Its handle in the longer name's place left the first label to read, in every renderer
+    # before knight.report/10, whose signed reports stay as they are. An earlier fix found the longer name only where a
+    # sentence wrote it, and a link to one gave a report nobody could sign.
+    lab()
+    refused_call(run_id="sub", reasons=(f"{words} closed, and example.com stayed",))
+    _full, clean = rendered_at(signed, report().RENDERER)
+    (n,) = prose_lines(clean, "stayed")
+    line = clean.read_text().split("\n")[n - 1]
+    rest = LONGER_NAMES[words]
+    assert rest not in line and "www" not in line and f"and {report()._Handles(ENGAGEMENT).host('example.com')} stayed" in line, line
+    assert lint(clean, signed) == []
+    _full, old = rendered_at(signed, "knight.report/9")
+    assert rest in old.read_text() and ("://" in words or lint(old, signed) == [])
+
+
+def test_one_longer_name_has_one_handle_however_it_is_written_and_what_is_no_part_of_a_name_stays(home: Path) -> None:
+    lab()
+    r = report()
+    handles = r._Handles(ENGAGEMENT)
+    held = {name: handles.host(name) for name in ("example.com", "192.0.2.5", "192.0.2.9")}
+    crm, own = handles.host("crm.example.com"), held["example.com"]
+    said = {
+        "//crm.example.com/x": f"//{crm}/x", "*.crm.example.com": f"*.{crm}", "*.example.com": f"*.{own}", "wait...example.com...": f"wait...{own}...",
+        "_example.com_": f"_{own}_", "\u8bbf\u95eeexample.com\u7684\u9875\u9762": f"\u8bbf\u95ee{own}\u7684\u9875\u9762", "--example.com--": f"--{own}--",
+        "192.0.2.5-192.0.2.9": f"{held['192.0.2.5']}-{held['192.0.2.9']}", "192.0.2.1-192.0.2.5": f"192.0.2.1-{held['192.0.2.5']}", "//192.0.2.5.nip.example/": f"//{handles.host('192.0.2.5.nip.example')}/",
+    }
+    model = r.Model(ENGAGEMENT, {}, "", "", "", ())
+    scrub = r._scrubber(model, handles, (held, r._Tokens(held)))
+    assert {text: scrub(text) for text in said} == said
+
+
+def test_lint_refuses_a_handle_with_a_part_of_its_name_left_in_front(home: Path, signed: tuple[Path, Path]) -> None:
+    # The net under the sanitizer, so the next name it cuts in two is loud. A pattern's star and another handle show nothing.
+    lab()
+    refused_call(run_id="cut", reasons=("example.com closed, and it stayed",))
+    r = report()
+    own = r._Handles(ENGAGEMENT).host("example.com")
+    said = "the sanitized tier shows a part of a host name in front of its handle"
+    for before, refused in (("crm.", True), ("//\u043f\u043e\u0447\u0442\u0430.", True), ("\u0939\u093f\u0928\u094d\u0926\u0940.", True), ("*.", False), (f"{own}.", False), ("wait...", False)):
+        _full, model = models(signed)
+        lines = lines_of(r.render(model, "sanitized"))
+        (n,) = [i for i, line in enumerate(lines) if "and it stayed" in line]
+        assert own in lines[n]
+        lines[n] = lines[n].replace(own, before + own)
+        problems = lint(recorded(model, "sanitized", "\n".join(lines).encode("utf-8")), signed)
+        assert (f"line {n + 1}: {said}" in problems) is refused, before
+
+
+# A link a reason quotes, to a host the engagement never held: the host, what follows it that must go too, and what must stand in
+# their place, {0} the handle of the host and {1} the handle of the rest.
+LINKS = {
+    "http://raw77.example.org/x": ("raw77.example.org", "/x", "http://{0}/{1}"), "HTTPS://raw77.example.org:8443,": ("raw77.example.org", "", "HTTPS://{0}:8443,"),
+    "http://raw77/x": ("raw77", "/x", "http://{0}/{1}"), "ftp://raw77.example.org/x.": ("raw77.example.org", "/x", "ftp://{0}/{1}."), "wss://raw77.example.org": ("raw77.example.org", "", "wss://{0}"),
+    "'//raw77.example.org/x.js'": ("raw77.example.org", "/x.js", "'//{0}/{1}'"), "https://raw77:raw77" + "@www.example.org/": ("www.example.org", "", "https://{0}/"),
+    "http://raw77.example.orghttps://raw77.example.org/": ("raw77.example.org", "", "http://{0} https://{0}/"),
+    "http://[2001:db8:77::9]:8443/": ("2001:db8:77::9", "", "http://{0}:8443/"), "http://\u043f\u043e\u0447\u0442\u0430/": ("\u043f\u043e\u0447\u0442\u0430", "", "http://{0}/"),
+    # A query and a password with a slash in it, which lint refused while the host stood raw.
+    "http://other.example.org/raw77-payroll?owner=raw77&code=s3cret": ("other.example.org", "/raw77-payroll?owner=raw77&code=s3cret", "http://{0}/{1}"),
+    "http://198.51.100.77/raw77?code=s3cret": ("198.51.100.77", "/raw77?code=s3cret", "http://{0}/{1}"),
+    "https://jane:raw77/w" + "@other.example.org/x": ("jane", ":raw77/w" + "@other.example.org/x", "https://{0}/{1}"),
+    "https://jane:77/raw77" + "@other.example.org/x": ("jane", ":77/raw77" + "@other.example.org/x", "https://{0}/{1}"),
+    "https://other.example.org/?name=O'Brien&code=raw77": ("other.example.org", "/?name=O'Brien&code=raw77", "https://{0}/{1}"),
+    # A host under one the engagement holds is not held; and a quote inside a link in quotes.
+    "http://idp.juice-shop.lab.test/raw77-payroll?owner=raw77&code=s3cret": ("idp.juice-shop.lab.test", "/raw77-payroll?owner=raw77&code=s3cret", "http://{0}/{1}"),
+    "http://idp.juice-shop.lab.test:8443/raw77?code=s3cret": ("idp.juice-shop.lab.test", "/raw77?code=s3cret", "http://{0}:8443/{1}"),
+    "'//idp.juice-shop.lab.test/raw77'": ("idp.juice-shop.lab.test", "/raw77", "'//{0}/{1}'"),
+    "'https://other.example.org/?name=O'Brien&code=s3cret'": ("other.example.org", "/?name=O'Brien&code=s3cret", "'https://{0}/{1}'"),
+    "\x07//raw77.example.org/x": ("raw77.example.org", "/x", "\\x07//{0}/{1}"), "//.raw77.example.org/x": (".raw77.example.org", "/x", "//{0}/{1}"),
+    # Slashes as JSON writes them, and as a browser reads them.
+    "https:\\/\\/raw77.example.org\\/x": ("raw77.example.org", "/x", "https://{0}/{1}"), '"next":"\\/\\/raw77.example.org\\/x"': ("raw77.example.org", "/x", '"next":"\\/\\/{0}/{1}"'),
+    "wss:\\/\\/raw77\\/x": ("raw77", "/x", "wss:\\/\\/{0}/{1}"), "https:\\\\raw77.example.org\\x": ("raw77.example.org", "\\x", "https://{0}/{1}"),
+}
+
+
+@pytest.mark.parametrize("words", LINKS)
+def test_a_link_to_a_host_the_engagement_never_held_shows_a_handle_and_the_report_can_be_signed(home: Path, keys: tuple[Path, Path], signed: tuple[Path, Path], words: str) -> None:
+    # The host stood as written. Lint refused an http link, whose reason nobody can reword, and said nothing of any other.
+    verified_csp()
+    refused_call(run_id="link", reasons=(f"it went to {words} and stopped",))
+    host, rest, shown = LINKS[words]
+    handles = report()._Handles(ENGAGEMENT)
+    now = shown.format(handles.host(host), handles.of("path", rest) if rest else "")
+    full, clean = rendered_at(signed, report().RENDERER)
+    (n,) = prose_lines(clean, "and stopped")
+    line = clean.read_text().split("\n")[n - 1]
+    assert report().terminal(words) in full.read_text() and f"it went to {now} and stopped" in line, line
+    assert not any(raw in clean.read_text() for raw in ("raw77", "s3cret", "Brien", "other.example.org", "idp.")) and lint(clean, signed) == []
+    report().sign(ENGAGEMENT, full, clean, notes=NOTES, scope=signed[0], key=keys[0], pub=signed[1], ask=lambda question: pytest.fail("asked: " + question))
+
+
+@pytest.mark.parametrize(("words", "shown"), [("a url must be https:// alone", "a url must be https (no host) alone"), ("no unix:///var/run/x here", "no unix:///var/run/x here"),
+                                              ("see src//foo.py", "see src//foo.py"), ("it wrote C:\\\\x\\\\y", "it wrote C:\\\\x\\\\y")])
+def test_a_link_with_no_host_is_no_reason_to_refuse_a_report(home: Path, signed: tuple[Path, Path], words: str, shown: str) -> None:
+    # Knight's own refusals say "must be https://", which lint read as a link to a raw host.
+    lab()
+    refused_call(run_id="none", reasons=(words,))
+    _full, clean = rendered_at(signed, report().RENDERER)
+    assert shown in clean.read_text() and lint(clean, signed) == []
+
+
+@pytest.mark.parametrize("link", ["http://www.example.org/", "ftp://www.example.org/", "//www.example.org/", "https://me@{}/", "https:\\/\\/www.example.org\\/", '"\\/\\/www.example.org\\/"', "https://{}:pass/w" + "@www.example.org/", "http://{}/some/path", "//{}:8443/?a=b"])
+def test_lint_refuses_a_raw_host_in_a_link_of_any_scheme(home: Path, signed: tuple[Path, Path], link: str) -> None:
+    lab()
+    refused_call(run_id="put", reasons=("it went away and stopped",))
+    _full, model = models(signed)
+    lines = lines_of(report().render(model, "sanitized"))
+    (n,) = [i for i, line in enumerate(lines) if "it went away" in line]
+    lines[n] = lines[n].replace("went away", "went to " + link.format("H-0123456789ab"))
+    problems = lint(recorded(model, "sanitized", "\n".join(lines).encode("utf-8")), signed)
+    said = "links to a host that is not a handle" if link in ("http://www.example.org/", "https://me@{}/") else "holds a link with a host that is not a handle, or with words behind one the engagement never held"
+    assert problems.count(f"line {n + 1}: the sanitized tier {said}") == 1
+
+
+def test_a_link_to_a_host_the_engagement_holds_keeps_what_follows_as_it_stands(home: Path, signed: tuple[Path, Path]) -> None:
+    # Its learned path and query are handles already, and LIMITATIONS says a part of one stands.
+    lab()
+    refused_call(run_id="held", reasons=("it went to http://juice-shop.lab.test:3000/never/seen and ftp://juice-shop.lab.test/not/seen and stopped",))
+    _full, clean = rendered_at(signed, report().RENDERER)
+    (n,) = prose_lines(clean, "and stopped")
+    line = clean.read_text().split("\n")[n - 1]
+    # The address of the site itself is a value the engagement learned, so the slash after it is a handle.
+    held = report()._Handles(ENGAGEMENT).host("juice-shop.lab.test")
+    assert f"http://{held}:3000/" in line and "never/seen and" in line and f"ftp://{held}/not/seen and stopped" in line and lint(clean, signed) == []
+
+
+def test_a_link_to_a_held_host_with_a_learned_path_keeps_that_hosts_handle(home: Path, tmp_path: Path, keys: tuple[Path, Path], signed: tuple[Path, Path]) -> None:
+    # The path's handle took the slash's place, and the two handles together became a host that stands nowhere else.
+    site, sub = "juice-shop.lab.test", "idp.juice-shop.lab.test"
+    quoted = [f"ftp://{site}/login/acme", f"http://{site}:8443/login/acme", f"http://{sub}/login?code=s3cret", f"http://{sub}/acme"]
+    full, clean, problems = web_finding_in("crej", tmp_path, keys, signed, quoted, prose=False, uri=f"http://{site}:3000/login")
+    handles, shown = report()._Handles(ENGAGEMENT), clean.decode("utf-8")
+    assert problems == [] and all(link in full.decode("utf-8") for link in quoted) and "s3cret" not in shown
+    login = handles.of("path", "/login")
+    assert f"ftp://{handles.host(site)}/{login}/acme, http://{handles.host(site)}:8443/{login}/acme, http://{handles.host(sub)}/P-" in shown
+    assert shown.count(f"http://{handles.host(sub)}/P-") == 2 * shown.count("ftp://")
+
+
+# What prints otherwise than it is written: a line end, a zero byte, a bell and a zero width space.
+UNPRINTED = ("\r", "\x00", "\x07", "\u200b")
+
+
+@pytest.mark.parametrize("sign", UNPRINTED)
+def test_a_character_that_does_not_print_makes_no_report_lint_refuses(home: Path, signed: tuple[Path, Path], sign: str) -> None:
+    # "http:/" and a line end print as http:/ and an escape, whose backslash lint alone read as a second slash.
+    lab()
+    refused_call(run_id="odd", reasons=(f"it wrote https:/{sign} and http:/{sign}{sign} and {sign}.raw77.example and stopped",))
+    _full, clean = rendered_at(signed, report().RENDERER)
+    assert prose_lines(clean, "it wrote") and "raw77" not in clean.read_text() and lint(clean, signed) == []
+
+
+def test_a_report_full_of_made_up_words_is_never_refused_for_a_link(home: Path, signed: tuple[Path, Path]) -> None:
+    # A held name stuck to a word shaped like a handle is left out: lint refuses it behind a slash, which LIMITATIONS says.
+    rng = random.Random(490)
+    pieces = ["http:", "https:", "ftp:", "/", "/", "//", "\\", "\\/", *UNPRINTED, ":", ":80", "@", "'", ".", " ", "x", "raw.example", "juice-shop.lab.test", "idp.juice-shop.lab.test", "?a=", "H-0123456789ab", "%2F"]
+    lab()
+    refused_call(run_id="many", reasons=tuple(f"no {n} " + "".join(rng.choice(pieces) for _ in range(rng.randint(2, 9))).replace("lab.testH-", "lab.test H-") for n in range(200)))
+    _full, clean = rendered_at(signed, report().RENDERER)
+    shown = clean.read_text()
+    # A name after one slash reads as a path, which LIMITATIONS says; it stands nowhere else.
+    assert "no 199 " in shown and shown.count("raw.example") == len(re.findall(r"(?<!/)/raw\.example", shown))
+    # An address may be asked about, since "::80" could be one; nothing else may.
+    assert [said for said in lint(clean, signed) if "could be an address, which Knight did not hide" not in said] == []
+
+
+def test_no_made_up_link_leaves_a_host_lint_refuses_or_a_word_of_the_link() -> None:
+    r = report()
+    rng = random.Random(469)
+    held = frozenset({"H-0123456789ab", "A-0123456789ab"})
+
+    def shapes(text: str) -> str:
+        # As sanitize reads it: as written, and once more as it prints.
+        for how in (str, r.terminal):
+            text = r._shapes(how(text), lambda _value: "H-ba9876543210", lambda _value: "P-ba9876543210", held, r.RENDERER)
+        return text
+
+    pieces = ["http://", "https://", "ftp://", "https:\\/\\/", "\\/\\/", "\\", "//", "/", "@", ":", ":8443", ".", ",", "(", ")", "[", "]", "user", "a.example", RAW_V4, RAW_V6, "::", "H-0123456789ab",
+              "A-0123456789ab", " ", "x", "9", "-", "_", "*", "\u043f\u043e", "?", "#", "%2F", "'", '"', "http", *UNPRINTED]
+    for _ in range(4000):
+        text = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 9)))
+        out = shapes(text)
+        assert not r.REAL_LINK.search(out) and not r._shaped(out, r.RENDERER) and r._part_before(out) is None, (text, out)
+        assert shapes(out) == out, (text, out)
+    # A marked host, and a marked word anywhere behind it: neither is left, whatever lint says.
+    behind = ["/", "?", "&", "=", ":", ":80", "@", "#", ".", ",", "-", ";", "(", ")", "[", "]", "'", "\\/", "//", "://", "%2F", "x", "9", "raw77"]
+    for _ in range(4000):
+        # With no scheme, a name with no dot is a path's.
+        scheme = rng.choice(["http:", "https:", "ftp:", "wss:", ""])
+        link = scheme + rng.choice(["//", "\\/\\/", "\\\\/\\\\/"]) + rng.choice(["raw77.example.org", "raw77" if scheme else "raw77.example", "crm.raw77.example", "raw77:raw77" + "@www.example.org", RAW_V4, f"[{RAW_V6}]"])
+        text = link + rng.choice(["", ":8443", ":::"]) + rng.choice(["/", "?", "#", "\\/"]) + "".join(rng.choice(behind) for _ in range(rng.randint(0, 8)))
+        before, after = rng.choice([("", ""), ("see ", " end"), ("(", ")."), ('"', '" end'), ("'", "' end")])
+        # A quote ends a link in quotes when no letter follows it.
+        text = before + (text.replace("'", "'x") if before == "'" else text) + after
+        out = shapes(text)
+        assert "raw77" not in out and RAW_V4 not in out and RAW_V6 not in out, (text, out)
+
+
+def test_a_long_word_of_a_reason_is_read_once_for_links() -> None:
+    # The scheme was tried again from every letter, so twice the letters took four times as long.
+    r = report()
+    read: list[str] = []
+    for word in ("a" * 16000, "a:" * 8000, "//a" * 5000, "ftp://" * 2600):
+        start = time.process_time()
+        r._whole_links(word, lambda value: read.append(value) or "H-0123456789ab", lambda _value: "P-0123456789ab", frozenset())
+        assert time.process_time() - start < 1, word[:8]
+    assert len(read) < 10
+
+
+def test_limitations_names_the_links_the_sanitizer_and_lint_do_not_read() -> None:
+    r = report()
+    row = next(line for line in (Path(__file__).resolve().parents[1] / "LIMITATIONS.md").read_text(encoding="utf-8").splitlines() if line.startswith("| The sanitized tier finds a value only whole |"))
+    known = (lambda _value: "H-0123456789ab", lambda _value: "P-0123456789ab", frozenset({"H-0123456789ab"}), r.RENDERER)
+    for text in ("https:/host/x", "http//host/x", "file:////host/share", "//host/x", "https%3A%2F%2Fhost%2Fx"):
+        assert f"`{text}`" in row and r._shapes(text, *known) == text, text
+    assert "`www.example.com/shop.example.com`" in row and r._shapes("www.example.com/shop.example.com", *known) == "H-0123456789ab/shop.example.com"
+    assert "`mongodb://db1:27017,db2:27017/`" in row and r._shapes("mongodb://H-0123456789ab:27017,db2:27017/", *known) == "mongodb://H-0123456789ab:27017,db2:27017/"
+
+
+def test_the_root_path_as_a_link_writes_it_is_no_name_and_a_learned_path_so_written_still_is(home: Path, signed: tuple[Path, Path]) -> None:
+    lab()
+    r = report()
+    full, _clean = models(signed)
+    handles = r._Handles(ENGAGEMENT)
+    table, _found = r._token_table(full, handles)
+    assert "%2f" not in table and any(form.startswith("%2f") for form in table)
+    assert "%2f" in r._token_table(dataclasses.replace(full, renderer="knight.report/9"), handles)[0]
+
+
+OTHER_SCRIPTS = {"Cyrillic": ("/\u043f\u043e\u0438\u0441\u043a", "\u0437\u0430\u043a\u0430\u0437\u0447\u0438\u043a"), "Chinese": ("/\u641c\u7d22", "\u5ba2\u6237\u8ba2\u5355\u67e5\u8be2\u9875\u9762"), "Arabic": ("/\u0628\u062d\u062b", "\u0627\u0644\u0639\u0645\u0644\u0627\u0621")}
+
+
+@pytest.mark.parametrize("script", OTHER_SCRIPTS)
+def test_a_path_and_a_value_in_another_script_are_hidden_written_out_as_well_as_in_percent_form(home: Path, tmp_path: Path, keys: tuple[Path, Path], signed: tuple[Path, Path], script: str) -> None:
+    # A target sends such a path percent encoded, and only that form was learned, so a halt or a rejection that
+    # quoted it as people read it stood raw in the shareable report, and lint said nothing.
+    path, value = OTHER_SCRIPTS[script]
+    quoted = [path, value, urllib.parse.quote(path, safe="/"), path.upper()]
+    uri = f"http://juice-shop.lab.test:3000{urllib.parse.quote(path)}?item={urllib.parse.quote(value)}"
+    full, clean, problems = web_finding_in("crej", tmp_path, keys, signed, quoted, prose=False, uri=uri)
+    assert problems == []
+    for said in (path, value):
+        assert said in full.decode("utf-8") and said not in clean.decode("utf-8").lower(), said
+    assert urllib.parse.quote(path, safe="/") not in clean.decode("utf-8")
+    # A report of the version before still shows it, as it was signed.
+    _full, old = rendered_at(signed, "knight.report/9", pub=signed[1])
+    assert path in old.read_text(encoding="utf-8")
+
+
+# The Russian word for search in windows-1251, a Chinese one in an older Chinese encoding, letters of Latin-1, and an emoji's own bytes.
+@pytest.mark.parametrize("path", ["/%EF%EE%E8%F1%EA", "/%CB%D1%CB%F7", "/%E9%E0%FC", "/%F0%9F%98%80"])
+def test_a_path_whose_escapes_are_no_letters_in_utf_8_is_hidden_all_the_same(home: Path, tmp_path: Path, keys: tuple[Path, Path], signed: tuple[Path, Path], path: str) -> None:
+    # An earlier fix looked for a letter in the decoded path, found none here and let the path stand, and lint, which reads
+    # the same table, said nothing.
+    full, clean, problems = web_finding_in("crej", tmp_path, keys, signed, [path], uri=f"http://juice-shop.lab.test:3000{path}")
+    assert problems == [] and path in full.decode("utf-8")
+    assert path.lower() not in clean.decode("utf-8").lower() and path[1:].lower() not in clean.decode("utf-8").lower()
+
+
+@pytest.mark.parametrize("script", OTHER_SCRIPTS)
+def test_a_learned_path_in_another_script_is_hidden_in_the_testers_words_too_and_one_left_there_is_refused(home: Path, tmp_path: Path, keys: tuple[Path, Path],
+                                                                                                          signed: tuple[Path, Path], script: str) -> None:
+    path, _value = OTHER_SCRIPTS[script]
+    _full, clean, problems = web_finding_in("ver", tmp_path, keys, signed, [path], uri=f"http://juice-shop.lab.test:3000{urllib.parse.quote(path)}")
+    assert problems == [] and path not in clean.decode("utf-8")
+    lines = lines_of(clean)
+    (n,) = [i for i, line in enumerate(lines) if line.startswith("The tester looked at ")]
+    lines[n] = f"The tester looked at {path} by hand."
+    _model, sanitized = models(signed, tmp_path / "notes.yaml")
+    problems = lint(recorded(sanitized, "sanitized", "\n".join(lines).encode("utf-8")), signed, tmp_path / "notes.yaml")
+    assert f"line {n + 1}: the sanitized tier holds a host, address, path or parameter name the full tier holds" in problems
+
+
+def test_a_short_name_in_another_script_is_no_name_written_out_and_is_said_to_be_none(home: Path, signed: tuple[Path, Path]) -> None:
+    # A letter such as this one stands in half the words of its language, and nothing tells where one ends.
+    r = report()
+    lab()
+    full, _clean = models(signed)
+    table, _found = r._token_table(dataclasses.replace(full, hidden=(*full.hidden, r.Value("\u044f", "param"))), r._Handles(ENGAGEMENT))
+    assert "\u044f" not in table and urllib.parse.quote("\u044f").lower() in table
+    row = next(line for line in (Path(__file__).resolve().parents[1] / "LIMITATIONS.md").read_text(encoding="utf-8").splitlines()
+               if line.startswith("| The sanitized tier leaves a short value alone |"))
+    assert r.SHORT_VALUE == 4 and "a parameter and a query name too only from four characters or as a path" in row and "a short one stands as written" in row
+    assert "In Chinese, Japanese and Korean two or three signs are a whole word, and most people's names" in row
+
+
+def test_limitations_says_which_spellings_of_an_address_lint_does_not_ask_about() -> None:
+    row = next(line for line in (Path(__file__).resolve().parents[1] / "LIMITATIONS.md").read_text(encoding="utf-8").splitlines()
+               if line.startswith("| The sanitized tier can hold an address written in a way lint does not ask about |"))
+    r = report()
+    for text in ("3405803853", "0xCB00714D", "203.0.29005", "203-0-113-77", "203,0,113,77", "203.0.113", "www[.]example[.]com", "www%2Eexample%2Ecom"):
+        assert f"`{text}`" in row and r._names(text) == [] and r._look_alikes(r.RENDERER, ["## 1. x", "", f"- a `{text}`"]) == {}, text
+    assert "before `knight.report/10`" in row and "a notice" in row and "typed yes" in row and "however" not in row
+
+
+def test_the_finder_and_lint_agree_on_made_up_text_and_nothing_the_older_pattern_found_is_lost() -> None:
+    r = report()
+    pieces = [RAW_V4, RAW_V6, "::1", "::", ":", ".", "/", "/24", "/99", "a", "9", ":8443", " ", "-", "_", "example.com", "x", "The", "10.2.3.4.5", "10:20:30",
+              "A-0123456789ab", "%eth0", "...", "ff:ee", "1:2:3:4:5:6:7", ":::", "*", "\u043f\u043e", "\u0940"]
+    rng = random.Random(2058)
+    found_any = 0
+    for _ in range(4000):
+        text = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 9)))
+        out = r._shapes(text, lambda _value: "A-0123456789ab", lambda _value: "P-0123456789ab", frozenset(), r.RENDERER)
+        assert not r._shaped(out, r.RENDERER) and r._part_before(out) is None, (text, out)
+        spans = [(start, end) for start, end, _kind in r._names(text)]
+        found_any += bool(spans)
+        assert all(a < b for a, b in spans) and all(b <= c for (_a, b), (c, _d) in zip(spans, spans[1:], strict=False)), (text, spans)
+        covered = {i for start, end in spans for i in range(start, end)}
+        handles = {i for m in r.HANDLE.finditer(text) for i in range(*m.span())}
+        for start, end in r._old_addresses(text):
+            # Two colons alone are no one's address. What the finder leaves, lint refuses.
+            assert set(range(start, end)) & handles or set(range(start, end)) <= covered or not text[start:end].partition("/")[0].strip(":") \
+                or r._look_alikes(r.RENDERER, ["## 1. x", "", f"- a `{out}`"]), (text, text[start:end])
+    assert found_any > 1000
 
 
 def test_a_catalog_or_criteria_change_after_rendering_is_named(home, signed, monkeypatch):
