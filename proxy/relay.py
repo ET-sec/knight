@@ -1078,7 +1078,7 @@ class Relay:
         if not self.hold(sock):
             raise OSError("stopping")
         sock.settimeout(IO_TIMEOUT)
-        # Each dial ATTEMPT is counted, one that fails included, as the guard counts each connection it lets out, so the
+        # Each dial attempt is counted, one that fails included, as the guard counts each connection it lets out, so the
         # two counts agree on an honest refused dial (run.relay_facts' guard_disagrees).
         self.count("upstream_connections", 1)
         try:
