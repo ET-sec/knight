@@ -1657,18 +1657,31 @@ import json, os, sys, time
 log = open(os.environ["ROUTE_LOG"], "a", buffering=1)
 mode = os.environ.get("RELAY_MODE", "ok")
 log.write(f"relay {' '.join(sys.argv[1:])}\n")
+# Its pid, for the wrapper of "dies" to wait on.
+open(os.environ["ROUTE_LOG"] + ".pid", "w").write(str(os.getpid()))
 if mode == "refused":
     print(json.dumps({"event": "refused", "reason": "203.0.113.7 is this machine's default gateway"}), flush=True); sys.exit(2)
 if mode == "taken":
     print(json.dumps({"event": "refused", "reason": "127.0.0.1:60023 is taken"}), flush=True); sys.exit(3)
 if mode == "mute":
     time.sleep(60); sys.exit(0)
+if mode in ("graceful", "deadline"):
+    # As the real relay does (netrelay.closed_line): a signal, or its own deadline, ends it with its reason said.
+    # Set before the ready line, so a signal sent as soon as the route is open finds it; and written past print's buffer, which
+    # refuses a second write while a signal lands inside the first.
+    import signal
+    said = {"graceful": "signalled", "deadline": "deadline"}[mode]
+    def end(signum, frame):
+        os.write(1, (json.dumps({"event": "closed", "connections": 0, "refused": 0, "to_target": 0, "from_target": 0, "ended": said}) + "\n").encode())
+        os._exit(0)
+    signal.signal(signal.SIGTERM, end)
 print(json.dumps({"event": "ready", "listen": "127.0.0.1:60023", "port": 60023, "to": "203.0.113.7:443"}), flush=True)
 def turned_in():
-    # Wait until the wrapper's turn is in (its line in the log), and a moment more, so open_route has returned.
-    while not any(line.startswith("wrapper turn") for line in open(os.environ["ROUTE_LOG"])):
-        time.sleep(0.05)
-    time.sleep(0.5)
+    # Wait until open_route has returned: the test says so in the log. A wait of half a second
+    # after the turn's line can lose to a loaded machine, where open_route had not yet asked whether the relay still ran.
+    until = time.monotonic() + 30
+    while "test: the route is open" not in open(os.environ["ROUTE_LOG"]).read().splitlines() and time.monotonic() < until:
+        time.sleep(0.02)
 if mode == "ended":
     turned_in()
     log.write("relay ended\n")
@@ -1679,14 +1692,6 @@ if mode == "dies":
 if mode == "dies-late":
     turned_in()
     os._exit(1)
-if mode in ("graceful", "deadline"):
-    # As the real relay does (netrelay.closed_line): a signal, or its own deadline, ends it with its reason said.
-    import signal
-    said = {"graceful": "signalled", "deadline": "deadline"}[mode]
-    def end(signum, frame):
-        print(json.dumps({"event": "closed", "connections": 0, "refused": 0, "to_target": 0, "from_target": 0, "ended": said}), flush=True)
-        os._exit(0)
-    signal.signal(signal.SIGTERM, end)
 if mode == "deaf":
     import signal
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -1708,7 +1713,10 @@ def route(tmp_path, monkeypatch):
     log = tmp_path / "route.log"
     log.write_text("")
     wrapper = tmp_path / "knight-net.sh"
-    wrapper.write_text('#!/bin/sh\necho "wrapper $*" >>"$ROUTE_LOG"\ncase "$1" in\n  turn) [ "$RELAY_MODE" = dies ] && sleep 0.5; exit "${TURN_EXIT:-0}" ;;\n  unturn) exit "${UNTURN_EXIT:-0}" ;;\nesac\nexit 9\n')
+    # In "dies" the turn returns once the relay has exited, a zombie or gone, so open_route finds it ended;
+    # half a second's sleep can lose to a loaded machine. ps reads a process's state on Linux and macOS alike.
+    gone = '_gone() { n=0; while s=$(ps -o stat= -p "$1" 2>/dev/null) && [ "${s#Z}" = "$s" ] && [ $n -lt 1500 ]; do sleep 0.02; n=$((n+1)); done; }\n'
+    wrapper.write_text('#!/bin/sh\n' + gone + 'echo "wrapper $*" >>"$ROUTE_LOG"\ncase "$1" in\n  turn) [ "$RELAY_MODE" = dies ] && _gone "$(cat "$ROUTE_LOG.pid")"; exit "${TURN_EXIT:-0}" ;;\n  unturn) exit "${UNTURN_EXIT:-0}" ;;\nesac\nexit 9\n')
     wrapper.chmod(0o755)
     monkeypatch.setenv("ROUTE_LOG", str(log))
     monkeypatch.setattr(daemons, "relay_command", lambda address, port, deadline=None: [sys.executable, "-B", str(stub), address, str(port)])
@@ -1846,6 +1854,8 @@ def test_a_relay_that_ignores_its_close_is_killed_and_its_end_is_confirmed(route
 def test_a_relay_that_ended_before_its_close_is_said_on_the_route(route, monkeypatch, mode, said):
     monkeypatch.setenv("RELAY_MODE", mode)
     net = daemons.open_route("203.0.113.7", 443)
+    with open(os.environ["ROUTE_LOG"], "a") as log:
+        log.write("test: the route is open\n")
     net.proc.wait(10)
     counts, problems = daemons.close_route(net)
     assert net.ended is not None and said in net.ended, net.ended
