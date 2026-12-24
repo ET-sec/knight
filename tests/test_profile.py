@@ -158,6 +158,95 @@ def test_naabu_never_takes_another_port_list(arg):
         profile.validate(data, "scout", "naabu")
 
 
+# --- a forbidden short flag with its value joined on ----------------------------------------
+# Every test below but the long flag one failed before the fix: a flag list was compared with whole words, so `-o/tmp/x` passed a
+# profile that forbids `-o`, though a tool that reads its flags the getopt way takes it as `-o /tmp/x`.
+
+
+def _with_words(lane, name, words, forbid=()):
+    """The data of profiles/<lane>/<name>.yaml with `words` at the end of its first template and `forbid` on its list."""
+    data = yaml.safe_load((ROOT / "profiles" / lane / f"{name}.yaml").read_text(encoding="utf-8"))
+    first = next(iter(data["argv_by_profile"].values()))
+    first.extend(words)
+    data["forbidden_flags"] = [*data["forbidden_flags"], *forbid]
+    return data
+
+
+@pytest.mark.parametrize("lane, name, arg, forbid", [
+    ("web", "smugglex.scan", "-o/tmp/x", ()),
+    ("web", "smugglex.scan", "-xhttp://192.0.2.1:3128", ()),
+    ("web", "smugglex.scan", "-HX-Test:1", ()),
+    ("web", "smugglex.scan", "-ko", ()),  # -k and -o in one word: it starts with -k
+    ("scout", "nmap", "-oN/tmp/x", ()),
+    ("scout", "nmap", "-iL/etc/hosts", ()),
+    ("scout", "nmap", "-sCV", ()),  # nmap's -sC and -sV in one word
+    ("scout", "naabu", "-r192.0.2.53", ()),
+    ("scout", "nmap", "-Z/tmp/x", ("Z",)),  # an entry with no dash, and one letter behind two, are short flags too
+    ("scout", "nmap", "-Z/tmp/x", ("--Z",)),
+    ("scout", "nmap", "-Zed1", ("Zed",)),
+])
+def test_a_forbidden_short_flag_is_refused_with_its_value_joined_on(lane, name, arg, forbid):
+    data = _with_words(lane, name, [arg], forbid)
+    with pytest.raises(profile.ProfileError, match=f"^argument {re.escape(arg)} is a forbidden flag$"):
+        profile.validate(data, lane, data["tool"])
+
+
+def test_the_joined_form_is_refused_in_the_lookup_and_the_family_arguments():
+    nmap = yaml.safe_load((ROOT / "profiles" / "scout" / "nmap.yaml").read_text(encoding="utf-8"))
+    profile.validate(nmap, "scout", "nmap")
+    lookup = dict(nmap, resolve_argv=[*nmap["resolve_argv"], "-oN/tmp/x"])
+    with pytest.raises(profile.ProfileError, match="^argument -oN/tmp/x is a forbidden flag$"):
+        profile.validate(lookup, "scout", "nmap")
+    family = dict(nmap, family_args={"6": ["-6", "-oN/tmp/x"]})
+    with pytest.raises(profile.ProfileError, match="^family_args 6 argument -oN/tmp/x is a forbidden flag$"):
+        profile.validate(family, "scout", "nmap")
+
+
+def test_the_joined_form_is_refused_in_the_arguments_an_input_adds():
+    data = _with_words("web", "zap.active", [], ["-o"])
+    profile.validate(data, "web", "zap")
+    data["argv_when_set"]["seeds"].append("-o/tmp/x")
+    with pytest.raises(profile.ProfileError, match="^argument -o/tmp/x is a forbidden flag$"):
+        profile.validate(data, "web", "zap")
+
+
+def test_a_long_flag_that_starts_with_a_forbidden_letter_passes():
+    # Two dashes make a word a long flag, which never holds a short flag's value.
+    profile.validate(_with_words("web", "smugglex.scan", ["--offline"]), "web", "smugglex")
+    # A forbidden long flag takes its value after "=" or as the next word, so nothing joined to it is refused: nmap
+    # forbids --data, and --data-length, which it also reads with one dash, is another flag.
+    profile.validate(_with_words("scout", "nmap", ["-data-length"]), "scout", "nmap")
+
+
+def test_naabu_keeps_its_rate_flag_beside_the_forbidden_r():
+    # naabu reads its flags with Go's flag package, which joins no value to a flag, so -rate is never -r.
+    data = yaml.safe_load((ROOT / "profiles" / "scout" / "naabu.yaml").read_text(encoding="utf-8"))
+    assert "-r" in data["forbidden_flags"] and all("-rate" in argv for argv in data["argv_by_profile"].values())
+    profile.validate(data, "scout", "naabu")
+    profile.validate(_with_words("scout", "naabu", ["-rate=5"]), "scout", "naabu")
+    # The word is let through whole, and only while the profile does not forbid it by name.
+    for arg, forbid in (("-rates", ()), ("-rate5", ()), ("-rate", ("-rate",))):
+        with pytest.raises(profile.ProfileError, match="is a forbidden flag$"):
+            profile.validate(_with_words("scout", "naabu", [arg], forbid), "scout", "naabu")
+    # No other tool has it.
+    with pytest.raises(profile.ProfileError, match="^argument -rate is a forbidden flag$"):
+        profile.validate(_with_words("scout", "nmap", ["-rate"], ["-r"]), "scout", "nmap")
+
+
+def test_each_long_word_with_one_dash_is_one_a_profile_needs(monkeypatch):
+    # An entry nothing needs is a hole with no reason, so each is a word its tool's profiles pass, refused without it.
+    assert {tool: set(words) for tool, words in profile.ONE_DASH_LONG_FLAGS.items()} == {"naabu": {"-rate"}}
+    monkeypatch.setattr(profile, "ONE_DASH_LONG_FLAGS", {})
+    refused = set()
+    for path in sorted((ROOT / "profiles").glob("*/*.yaml")):
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        try:
+            profile.validate(data, data["lane"], data["tool"])
+        except profile.ProfileError as exc:
+            refused.add((path.name, str(exc)))
+    assert refused == {("naabu.yaml", "argument -rate is a forbidden flag")}
+
+
 def test_a_profile_can_pass_its_own_timeout_to_its_tool():
     # The crawler stops a margin before this timeout, so Knight never has to kill it (crawler/crawl.py).
     from knight import profile as p

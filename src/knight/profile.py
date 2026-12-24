@@ -296,6 +296,11 @@ FAMILY_MARKER = "knight:address_family=6"
 # The tools whose output member may arrive as an empty member frame (frames.py, version 2), as lane/tool: a run that
 # finds nothing writes nothing. Each other tool's member must carry a body.
 MAY_BE_EMPTY_TOOLS = frozenset({"scout/naabu"})
+# The words a tool reads as one long flag though they carry one dash and a flag its profile forbids begins them
+# (_ForbiddenFlags). naabu reads its flags with Go's flag package, which joins no value to a flag, so its -rate is never
+# -r with a value. Each entry is a whole word one of that tool's profiles passes; a tool that reads its flags the getopt
+# way gets none, since there the same word is the forbidden flag.
+ONE_DASH_LONG_FLAGS = {"naabu": frozenset({"-rate"})}
 # What `knight plan --estimate` may read from a profile (docs/decisions/0017-model-providers-and-advisor.md).
 ESTIMATE_KEYS = {"requests_at_least", "requests_at_most", "more_when", "bytes_out_per_request_max"}
 # The broker map an osint profile may name (GA-297), and the slot only such a profile may use: the address its tool
@@ -1032,10 +1037,7 @@ def validate(data: Any, lane: str, tool: str) -> None:
         if len([name for name, spec in specs.items() if spec["type"] == kind]) > 1:
             raise ProfileError(f"a profile takes at most one {kind} input")
     _validate_operator_refs(data, lane)
-    # Go and GNU style tools read -flag and --flag alike, so a flag is forbidden in either spelling.
-    forbidden = {str(f).lstrip("-") for f in data["forbidden_flags"]}
-    if "" in forbidden:
-        raise ProfileError("a forbidden flag must name a flag, not only dashes")
+    forbidden = _forbidden_flags(data["forbidden_flags"], tool)
     templates = list(data["argv_by_profile"].values()) + ([data["resolve_argv"]] if "resolve_argv" in data else [])
     if "proxy" in data:
         _validate_proxy(data, lane)
@@ -1057,8 +1059,7 @@ def validate(data: Any, lane: str, tool: str) -> None:
         for arg in argv:
             if not isinstance(arg, str):
                 raise ProfileError(f"argument {arg!r} is not a string")
-            name = arg.split("=", 1)[0].lstrip("-")
-            if arg.startswith("-") and name in forbidden:
+            if forbidden.refuses(arg):
                 raise ProfileError(f"argument {arg} is a forbidden flag")
             m = _account_slot(SLOT.match(arg), arg, slots_ok)
             if m and m.group(1) == BROKER_SLOT and BROKER_SLOT not in slots_ok:
@@ -1223,7 +1224,41 @@ def _validate_atlas(ids: Any) -> None:
         raise ProfileError(f"atlas must be a list of 1 to {MAX_ATLAS_IDS} MITRE ATLAS technique ids, each such as AML.T0051 or AML.T0051.001, none named twice")
 
 
-def _validate_family_args(family_args: Any, forbidden: set[str]) -> None:
+@dataclass(frozen=True)
+class _ForbiddenFlags:
+    """A profile's forbidden_flags, read once by _forbidden_flags; every list of arguments a profile holds is asked `refuses`."""
+    names: frozenset[str]  # every entry, with no dashes
+    short: tuple[str, ...]  # the entries that are short flags, with no dashes
+    long_words: frozenset[str]  # the tool's own ONE_DASH_LONG_FLAGS
+
+    def refuses(self, arg: str) -> bool:
+        """Whether `arg` is a forbidden flag: by its whole name, or as a short flag with more joined on.
+
+        Go and GNU style tools read -flag and --flag alike, so a name is forbidden in either spelling, with or without
+        "=" and a value. A getopt style tool also reads -o/tmp/x as -o /tmp/x, so a word with one dash that starts with
+        a forbidden short flag is refused whatever follows. A word with two dashes is a long flag and holds none: after
+        its first dash comes another, which starts no entry of `short`. A forbidden short flag behind another one (-vo)
+        is not seen: docs/maintenance.md leaves that to the reviewer.
+        """
+        if not arg.startswith("-"):
+            return False
+        flag = arg.split("=", 1)[0]
+        if flag.lstrip("-") in self.names:
+            return True
+        return flag not in self.long_words and arg[1:].startswith(self.short)
+
+
+def _forbidden_flags(entries: Any, tool: str) -> _ForbiddenFlags:
+    """`forbidden_flags` as validate asks it. An entry is a long flag when it is written with two dashes and has more
+    than one letter; any other is a short one, nmap's -oN and an entry written with no dash among them."""
+    written = {str(f): str(f).lstrip("-") for f in entries}
+    if "" in written.values():
+        raise ProfileError("a forbidden flag must name a flag, not only dashes")
+    short = tuple(sorted({name for f, name in written.items() if not f.startswith("--") or len(name) == 1}))
+    return _ForbiddenFlags(frozenset(written.values()), short, ONE_DASH_LONG_FLAGS.get(tool, frozenset()))
+
+
+def _validate_family_args(family_args: Any, forbidden: _ForbiddenFlags) -> None:
     """`family_args`: family "6" to the fixed arguments a family 6 call adds right after the binary.
 
     No slot, so nothing the call says reaches them, and no flag the profile forbids, in either spelling. naabu's list is
@@ -1239,7 +1274,7 @@ def _validate_family_args(family_args: Any, forbidden: set[str]) -> None:
         for arg in extra:
             if not isinstance(arg, str) or not arg or "{" in arg or "}" in arg:
                 raise ProfileError(f"family_args {family} argument {arg!r} must be a fixed string, never a slot or empty")
-            if arg.startswith("-") and arg.split("=", 1)[0].lstrip("-") in forbidden:
+            if forbidden.refuses(arg):
                 raise ProfileError(f"family_args {family} argument {arg} is a forbidden flag")
 
 
@@ -1365,7 +1400,7 @@ def _validate_confirm(data: dict[str, Any], lane: str) -> None:
         raise ProfileError("slots {confirm.path} and {confirm.host_header} are filled only for the confirm tool's web profile")
 
 
-def _validate_argv_when_set(data: dict[str, Any], forbidden: set[str], slots_ok: set[str]) -> None:
+def _validate_argv_when_set(data: dict[str, Any], forbidden: _ForbiddenFlags, slots_ok: set[str]) -> None:
     """`argv_when_set`: an int input to the arguments added at the end of the command line when it is above 0, a
     seed_list input to the arguments added when it names a seed, or an operator input, an enum input with no default,
     to the arguments added when the call names it, a brief_ref input (_validate_brief_ref), to {ai.brief} when the
@@ -1400,7 +1435,7 @@ def _validate_argv_when_set(data: dict[str, Any], forbidden: set[str], slots_ok:
         for arg in extra:
             if not isinstance(arg, str):
                 raise ProfileError(f"argument {arg!r} is not a string")
-            if arg.startswith("-") and arg.split("=", 1)[0].lstrip("-") in forbidden:
+            if forbidden.refuses(arg):
                 raise ProfileError(f"argument {arg} is a forbidden flag")
             m = SLOT.match(arg)
             if m and m.group(1) not in slots_ok:
