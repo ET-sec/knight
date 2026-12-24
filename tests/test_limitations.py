@@ -8086,6 +8086,68 @@ def test_the_api_scan_row_says_what_it_leaves_out():
     assert closed
 
 
+def test_the_pages_say_which_web_calls_wait_in_the_lab_and_what_each_could_change() -> None:
+    """ZAP's two attacking scans and a Playwright browse are refused off the lab. One row says so, with
+    why and until when; one says what the SQL injection rule can do to a table; and the browser's
+    row says a page may write as it opens. Each is held to the code. Failed before: no page said any of it."""
+    from knight import credential, failure, run
+
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "ZAP's attacking scans and a Playwright browse do not leave the lab")
+    for phrase in ("`zap.active`, `zap.api` and `playwright.browse`", "`run.NET_OFF_LAB_WAITS`", "after the gate allowed it", "before its approval is claimed",
+                   "a page may write as it opens", "run in the bundled lab as before", "when the road of the row above opens"):
+        assert phrase in effect, phrase
+    # The road itself ships shut, and the row says why, what opens it and what it costs a longer run.
+    shut, said, opens = _row_with(rows, "No call on knight-net leaves the lab in this version")
+    assert rows.index((gap, effect, closed)) == rows.index((shut, said, opens)) + 1
+    for phrase in ("`run.NET_OFF_LAB_SHOWN`", "`run.NET_OFF_LAB_UNSHOWN`", "ships shut", "as policy", "after the gate allowed it", "No setting, variable or flag opens it",
+                   "on 2026-12-22, on an earlier commit", "the relay, its route code and the guard have changed since", "has never run on a Mac", "no whole `knight run` has gone out by it",
+                   "with the road opened by hand", "counts as a refused call", "at its next renewal, within a minute", "leave such calls out of a call file"):
+        assert phrase in said, phrase
+    assert "shown on a Mac" in opens and run.NET_OFF_LAB_SHOWN is False
+    assert "In this version that road ships shut" in _row_with(rows, "knight-net runs only on a Mac")[1]
+    assert failure.POLICY in failure.COUNTED and credential.RENEW_EVERY.total_seconds() == 60
+    assert {f"{tool}.{name}" for tool, name in run.NET_OFF_LAB_WAITING} == {"zap.active", "zap.api", "playwright.browse"}
+    assert "until" not in closed and "the staging mark" in closed
+    gap, effect, closed = _row_with(rows, "ZAP's SQL injection rule can change rows its request never named")
+    for phrase in ("Rule 40018", "`lab-1`", "`OR 1=1`, which fits every row", "`-- `, which has SQL ignore", "a `WHERE` that names one row",
+                   "some of those sums name another row", "can change or delete every row of a table", "a target that hides its database errors",
+                   "`write` or `destructive`", "a target that writes on a `GET` or in a GraphQL query", "a `;` alone", "its own signed approval", "only on knight-net",
+                   "both scans are refused off it", "A `write` scan does not need that mark", "on an SQLite table of five rows",
+                   "shown on 2026-12-24 by a trial in the built image", "found none of them"):
+        assert phrase in effect, phrase
+    assert "the maintainer's open choice" in closed
+    # Each claim, held to the code: the policy's one rule, the strength nobody sets, the add-on release the source was
+    # read at, and the one methods word the gate holds to staging.
+    active = (ROOT / "zap-active" / "active.py").read_text(encoding="utf-8")
+    assert '\nPOLICIES = {"lab-1": ("40018",), ' in active
+    assert "Knight sets no strength for the rule" in effect and not re.search(r"attack_?strength", active, re.IGNORECASE)
+    assert "release the image pins, 84" in effect and '"ascanrules-release-84.zap"' in (ROOT / "zap" / "harden.py").read_text(encoding="utf-8")
+    gate = (ROOT / "policy" / "gate.rego").read_text(encoding="utf-8")
+    assert 'api_staging_ok if input.api_methods != "destructive"\n' in gate
+    gap, effect, closed = _row_with(rows, "A browser click can change the target while the class is scan")
+    assert "Opening a page runs its scripts" in effect and "never by its method" in effect
+    page = (ROOT / "docs" / "tools" / "web.md").read_text(encoding="utf-8")
+    api = page.split("**What runs on knight-net: the `api` profile.**", 1)[1].split("\n### ", 1)[0]
+    change = api.split("\nWhat it can change. ", 1)[1].split("\n\n", 1)[0]
+    for phrase in ("`OR 1=1`", "its `WHERE` included", "every row of a table", "hides its database errors", "the staging mark on `destructive` alone",
+                   "refused off the lab"):
+        assert phrase in change, phrase
+    [bullet] = [line for line in page.splitlines() if line.startswith("- **Active scans change data.**")]
+    assert "every row of its table" in bullet and "LIMITATIONS.md" in bullet
+    assert "after a `write` or `destructive` scan, either of which can change a whole table, treat the target as needing `restore_from_backup`" in page
+    for start in ("**What runs on knight-net: the `active` profile.**", "**What runs today: the `browse` profile.**"):
+        [line] = [x for x in page.splitlines() if x.startswith(start)]
+        assert "Off the lab" in line and "is refused in this version" in line, start
+    runtime = (ROOT / "docs" / "runtime.md").read_text(encoding="utf-8")
+    assert "ZAP's `active` and `api` scans and a Playwright `browse`, until the limits on what each may change are built (`run.NET_OFF_LAB_WAITS`)" in runtime
+    assert "**In this version the road off the lab ships shut:** `run.NET_OFF_LAB_SHOWN` is false" in runtime
+    safety = (ROOT / "docs" / "SAFETY.md").read_text(encoding="utf-8")
+    assert "Off the bundled lab every call on knight-net is refused in this version, whatever its profile" in safety
+    assert "In this version no call on `knight-net` leaves the lab at all" in page
+    assert "Built in M3b pull request 13 and shipped shut" in (ROOT / "docs" / "threat-model.md").read_text(encoding="utf-8")
+
+
 def test_limitations_says_a_signin_crosses_the_wire_in_clear_and_what_its_sealed_record_holds() -> None:
     """One row says the sign-in profile sends the user name, the password and the session in clear to the approved
     address, and that holding a sign-in to the lab is the owner's open choice, and one says what the sealed run

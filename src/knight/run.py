@@ -2494,6 +2494,21 @@ NET_OFF_LAB_OAST = ("an off-lab call on knight-net has no out-of-band callback (
 NET_OFF_LAB_NO_PORT = ("an off-lab call on knight-net reaches its target through the net relay as one address and one port, and this "
                        "profile names no egress_port, so it is refused off the lab")
 NET_OFF_LAB_STAND_IN = "the net relay runs only beside knight-net on macOS, so off macOS a call on knight-net is refused off the lab"
+# Whether the road off the lab was shown on a Mac, on the code that ships: no. While it is False every call
+# on knight-net to a target off the lab is refused, whatever its profile. It is code and no setting: the commit that follows a
+# clean showing turns it, and the tests set it by hand.
+NET_OFF_LAB_SHOWN = False
+NET_OFF_LAB_UNSHOWN = ("no call on knight-net leaves the lab in this version: the road off the lab, the net relay and the turn, ships shut until "
+                       "it was shown on a Mac; in the bundled lab the call runs")
+# The web calls that wait in the lab, by tool and catalog profile, until the limits on what each may change
+# are built, once the road is open too: one request of ZAP's SQL injection rule can change every row of a weak target's
+# table, and a page may write as it opens. With the road open nothing else would hold them there: a browse needs no signature,
+# and the hold on a Mac (relay_refusal, relay_held) is for the browser map alone. The refusal falls with those limits on main
+# and never before.
+NET_OFF_LAB_WAITING = frozenset({("zap", "active"), ("zap", "api"), ("playwright", "browse")})
+NET_OFF_LAB_WAITS = ("ZAP's active and API scans and a Playwright browse are refused off the lab in this version: one request of ZAP's SQL "
+                     "injection test can change every row of a weak target's table, and a page may write as it opens; they run in the bundled "
+                     "lab, and off it not until a limit on what each may change is built")
 NET_OFF_LAB_NO_GENERATION = ("knight-net has no generation, so an off-lab call's spend could not be kept where the guest cannot reach it; "
                              "vm/knight-net.sh delete, then create, build and start, before any call off the lab")
 
@@ -2503,10 +2518,16 @@ def net_off_lab_refusal(call: dict[str, Any], values: dict[str, Any], catalog_ra
 
     Off macOS there is no relay; an IPv6 call, by its family or its literal, cannot be turned to Lima's IPv4 alias; an
     OAST scan (is_oast_call) would need a callback off the lab, which there is none of (D5); and a profile with no
-    `egress_port` is not one address and one port. Each refuses the one call, as policy: the run goes on.
+    `egress_port` is not one address and one port. On a Mac the road ships shut (NET_OFF_LAB_SHOWN), and behind it three
+    profiles wait in the lab (NET_OFF_LAB_WAITING). Both are said before the rest, so nobody makes knight-net new for a
+    call that would still be refused. Each refuses the one call, as policy: the run goes on.
     """
     if not on_macos():
         return NET_OFF_LAB_STAND_IN
+    if not NET_OFF_LAB_SHOWN:
+        return NET_OFF_LAB_UNSHOWN
+    if (call.get("tool"), call.get("profile")) in NET_OFF_LAB_WAITING:
+        return NET_OFF_LAB_WAITS
     try:
         if net_generation() is None:
             return NET_OFF_LAB_NO_GENERATION

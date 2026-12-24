@@ -1081,8 +1081,11 @@ def test_decision_0023_notes_how_a_knight_net_call_leaves_the_lab_and_how_it_was
     assert "knight-net has no route off the lab before M3b pull request 13." in adr
     # Commit 5 builds it, and a note of 2026-12-21 says how, a note and never a rewrite of the one above it;
     # the note of 2026-12-22, the last, follows it.
-    assert notes[-1].startswith("- Note, 2026-12-22:")
-    built = notes[-2]
+    # The note of 2026-12-24 is the last: the road ships shut, and three web calls wait behind it.
+    assert notes[-1].startswith("- Note, 2026-12-24:") and notes[-2].startswith("- Note, 2026-12-22:")
+    for phrase in ("one request of ZAP's SQL injection rule", "`zap.active`, `zap.api` and `playwright.browse`", "`run.NET_OFF_LAB_WAITS`", "as `policy`", "until the road was shown on a Mac", "`run.NET_OFF_LAB_SHOWN` is false", "`run.NET_OFF_LAB_UNSHOWN`", "the road as built"):
+        assert phrase in notes[-1], f"the note of 2026-12-24 does not say {phrase!r}"
+    built = notes[-3]
     assert built.startswith("- Note, 2026-12-21: M3b pull request 13 commit 5 builds the note of 2026-12-20 in the run loop, and this note holds where they differ.")
     for phrase in ("`run.NET_OFF_LAB` and the refusal that stopped the run are gone", "one IPv4 address and port",
                    "Still refused for the one call, as `policy`", "`run.NET_OFF_LAB_STAND_IN`", "an IPv6 target", "an OAST scan",
@@ -1099,7 +1102,7 @@ def test_decision_0023_notes_how_a_knight_net_call_leaves_the_lab_and_how_it_was
     assert not hasattr(run, "NET_OFF_LAB")
     source = (ROOT / "src" / "knight" / "run.py").read_text()
     assert "refuse([NET_OFF_LAB]" not in source and "return refuse([refused_off_lab], failure.POLICY)\n" in source
-    for name in ("NET_OFF_LAB_IPV6", "NET_OFF_LAB_OAST", "NET_OFF_LAB_NO_PORT"):
+    for name in ("NET_OFF_LAB_IPV6", "NET_OFF_LAB_OAST", "NET_OFF_LAB_NO_PORT", "NET_OFF_LAB_WAITS", "NET_OFF_LAB_UNSHOWN"):
         assert isinstance(getattr(run, name), str), name
     assert callable(run.is_oast_call)
 
