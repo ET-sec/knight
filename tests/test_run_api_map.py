@@ -847,6 +847,23 @@ def test_section_9_names_a_relayed_call_its_refusals_its_end_and_its_capture(hom
     assert len(tr.rows_with(clean, 9, "Relayed call")) == 1 and capture in tr.text_of(tr.section(clean, 9).encode())
 
 
+# The mutant "an unknown refusal word is printed": section 9 prints only Knight's own words, so a
+# refusal word the harness does not read, or a read-only refusal by a shape it does not read, is left out of the line.
+def test_section_9_leaves_out_a_refusal_word_or_shape_the_harness_does_not_read(home, verified, monkeypatch):
+    import test_report as tr
+
+    refused = {**RELAY_REPORT.refused, "not_a_knight_word": 3, "read_only_refused:not_a_shape": 4}
+    _, reader = behind_relay(verified, monkeypatch, report=replace(RELAY_REPORT, refused=refused))
+    assert run.execute(dict(BROWSER), verified[0], verified[2], reader=reader).status == "done"
+    assert call_entry()["relay"]["refused"] == refused
+    full, clean = tr.mcp_both_tiers(verified)
+    for tier in (full, clean):
+        (row,) = tr.rows_with(tier, 9, "Relayed call")
+        assert "; refusals: authority_refused 1, read_only_refused:cookie 2; " in row[0], row[0]
+        text = tr.text_of(tr.section(tier, 9).encode())
+        assert "not_a_knight_word" not in text and "not_a_shape" not in text
+
+
 # A relay that ended at its request or capture cap was filed as infra_transient and harness,
 # which nothing counts, even though the pages chose how many requests they made: a target could block its own mapping
 # for ever and it never counted. Such an end is the target's doing; any other end of the relay stays the harness's.

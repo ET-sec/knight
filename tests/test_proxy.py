@@ -1869,6 +1869,35 @@ def test_at_the_capture_cap_the_relay_stops_taking_and_hands_on_what_it_holds(re
     assert har["log"]["_proxy"]["failed"] == "capture_cap"
 
 
+# The mutant "capture room ignores pending": take() keeps room in the capture for every request taken
+# and not yet recorded, so requests in flight together can never record past CAPTURE_MAX. With room for one entry, a
+# second request that comes while the first is still pending is refused unrecorded and never reaches the target.
+def test_a_request_taken_while_another_is_pending_needs_room_for_both(relay_mod, tmp_path, monkeypatch):
+    monkeypatch.setattr(relay_mod, "CAPTURE_MAX", relay_mod.ENVELOPE + relay_mod.entry_max() + 1)
+    staged = Staged(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfi", b"rs")
+    upstream = Upstream([staged])
+    proxy = start(relay_mod, upstream, tmp_path)
+    try:
+        with connect(proxy.port) as first:
+            first.sendall(get(proxy, upstream, "/first"))
+            assert read_head(first).startswith(b"HTTP/1.1 200 "), "the first request's head never came back"
+            second = talk(proxy.port, get(proxy, upstream, "/second"))
+            staged.go.set()
+            first_rest = read_all(first)
+        proxy.relay.stop()
+        out = proxy.out.getvalue()
+    finally:
+        staged.go.set()
+        proxy.relay.stop()
+        upstream.close()
+    assert status(second) == 502 and first_rest.endswith(b"rs"), (second, first_rest)
+    assert [head.split(b" ")[1] for head, _ in upstream.requests] == [b"/first"]
+    assert events(out)[-1] == {"error": "capture_cap"}
+    har = json.loads(b"".join(body for kind, body in frames(out) if kind == b"C"))
+    entry, = har["log"]["entries"]
+    assert entry["request"]["url"].endswith("/first") and har["log"]["_proxy"]["failed"] == "capture_cap"
+
+
 # `Connection: host` names Host as hop-by-hop, so the head sent up had no Host and h11 refused to build it, outside
 # send_up's try: the thread died after the dial with no entry and no refusal while the relay said done.
 def test_a_request_whose_host_its_connection_header_drops_is_refused_and_recorded(proxy, upstream):

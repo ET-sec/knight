@@ -474,7 +474,7 @@ def test_a_call_that_failed_after_its_tool_ran_is_judged(verified, home, docker,
     if after == "parser_refused":
         docker.stdout = b"<notnmap/>"
     elif after == "fields_broken":
-        monkeypatch.setattr(run.sandbox, "parse", lambda entry, output: (_ for _ in ()).throw(parsers.FieldError("a field it does not declare")))
+        monkeypatch.setattr(run.sandbox, "parse", lambda entry, output, **_: (_ for _ in ()).throw(parsers.FieldError("a field it does not declare")))
     elif after == "loot_refused":
         monkeypatch.setattr(loot, "scrub", lambda *a, **k: (_ for _ in ()).throw(loot.LootError("no room")))
         monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
