@@ -1912,6 +1912,24 @@ def three(finding, fixture, run="v"):
     return [replay_one(finding, fixture, n, f"{run}{n + 1}", n + 1) for n in range(3)]
 
 
+def dropped_on_blocks(monkeypatch, finding):
+    """The drop an older knight verify wrote for a finding whose three replays a filter answered with a 403:
+    the replies hold what makes the row miss, and a 403 settles nothing by today's rule. Its verdict entry."""
+    loc, sha256 = finding["location"], request_of(finding)["request_sha256"]
+    reps = []
+    for n, line in enumerate((REPLIES / "10038-negative.jsonl").read_text().splitlines(), 1):
+        out = json.dumps({**json.loads(line), "send": 1, "status": 403, "request_sha256": sha256}).encode() + b"\n"
+        call = {"engagement": ENGAGEMENT, "run_id": f"b{n}", "lane": "web", "tool": "replay", "profile": "request", "target": SCAN["target"],
+                "inputs": {"finding": finding["id"], "scheme": loc["scheme"], "port": loc["port"], "sends": 1, "ordinal": n}, "resolved_address": APPROVED,
+                "replay_of": {"finding": finding["id"], "tool": "zap", "profile": "baseline", "request_sha256": sha256}}
+        responses = [{"target": SCAN["target"], **r} for r in parse.replay_v1(out)]
+        run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, out), responses=responses), {})
+        reps.append(last_call())
+    with monkeypatch.context() as before:
+        before.setattr(web, "_inconclusive_if_unsettled", lambda verdict, payload: verdict)
+        return three_verdict("finding_dropped", finding, reps)
+
+
 def three_verdict(kind, finding, reps, **change):
     """The verdict entry knight verify appends for a finding judged on replay calls: replay_entries in chain order, replay_entry the last."""
     reader = records.open(ENGAGEMENT)

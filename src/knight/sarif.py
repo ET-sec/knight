@@ -425,7 +425,8 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
         # The findings as the model's renderer read them: up to knight.report/5 with no ai finding (report.NO_AI), and
         # with the operator's public key the model was built with, so a rejection moves a finding here as it did there.
         ai = model.renderer not in report.NO_AI
-        found = {f["id"]: f for f in findings.collect_complete(model.engagement, seq, ai=ai, public_key=model.public_key)}
+        found = {f["id"]: f for f in findings.collect_complete(model.engagement, seq, ai=ai, public_key=model.public_key,
+                                                                   resettle=model.renderer not in report.DROP_STANDS)}
         life = findings.lifecycle(model.engagement, seq, ai=ai)
         chain = {e["seq"]: e.get("data") for e in audit.entries(model.engagement) if e["seq"] <= seq}
     except (findings.FindingError, records.RecordError, audit.AuditError) as exc:

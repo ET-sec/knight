@@ -364,7 +364,7 @@ def compute(engagement: str, key: Key, at: int, renderer: str = report.RENDERER,
     try:
         head, entries = records.counted(engagement, at)
         found = findings.collect_complete(engagement, at, reopen=renderer not in report.DROPS_FINAL, ai=renderer not in report.NO_AI,
-                                          public_key=public_key)
+                                          public_key=public_key, resettle=renderer not in report.DROP_STANDS)
         built = graph.build(engagement, upto=at, lanes=None)
     except (records.RecordError, findings.FindingError, GraphError) as exc:
         raise MetricsError(f"the metrics of {engagement} cannot be read at audit chain entry {at}: {exc}") from exc

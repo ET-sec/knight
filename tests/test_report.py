@@ -2786,6 +2786,47 @@ def test_a_drop_a_later_scan_reported_again_is_listed_with_the_drop_and_the_scan
         assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
 
 
+# A drop knight verify wrote on blocked replies stands in the chain, and the next verdict
+# over it is read as one on a candidate. Every report before knight.report/10 was written while such a verdict
+# moved nothing, so one over a chain that holds both keeps the "Dropped" line it was signed with. Failed before: reports 3
+# to 9 rendered the later verdict's state, so a signed one no longer linted. No Knight wrote such a chain by itself: its
+# append refused a second verdict with no scan between.
+@pytest.mark.parametrize("then", ["finding_replayed", "finding_dropped", "finding_replay_inconclusive"])
+def test_a_verdict_over_a_drop_on_blocked_replies_moves_only_the_reports_from_10_on(home, signed, monkeypatch, then):
+    from test_findings import dropped_on_blocks
+
+    report = importlib.import_module("knight.report")
+    scan()
+    f = csp_at_root()
+    drop = dropped_on_blocks(monkeypatch, f)
+    replies = {"finding_replayed": "10038-positive.jsonl", "finding_dropped": "10038-negative.jsonl", "finding_replay_inconclusive": "mixed.jsonl"}[then]
+    later = three_verdict(then, f, three(f, replies, run="w"))
+    at = later["seq"]
+    verified = scope.verify(*signed)
+
+    def tiers(renderer):
+        model = report.build(ENGAGEMENT, verified, at, report.load_notes(NOTES), renderer=renderer)
+        return [(m, tier, report.render(m, tier)) for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized"))]
+
+    for renderer in report.RENDERERS:
+        now = tiers(renderer)
+        with monkeypatch.context() as before:
+            # As every reader was before the older rule's drops were told apart.
+            before.setattr(findings, "_unsettled_before", lambda *args: False)
+            then_said = tiers(renderer)
+        same = [raw for _m, _tier, raw in now] == [raw for _m, _tier, raw in then_said]
+        assert same == (renderer != report.RENDERER), renderer
+        dropped = rows_with(now[0][2], 6, f"Dropped: finding {f['id']}, ")
+        if renderer == report.RENDERER:
+            assert (len(dropped), f"audit chain entry {drop['seq']}: " in str(dropped)) == ((1, False) if then == "finding_dropped" else (0, False)), dropped
+            continue
+        (row,) = dropped
+        assert f"at audit chain entry {drop['seq']}: " in row[0], (renderer, row)
+        for m, tier, raw in then_said:
+            kept, _entry = report.write(m, tier, raw)
+            assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], (renderer, tier)
+
+
 @pytest.mark.parametrize(("renderer", "case"), [*((r, "no_drop") for r in ("knight.report/1", "knight.report/2", "knight.report/3")),
                                                 ("knight.report/3", "after_the_reopen")])
 def test_a_stale_verdict_with_no_drop_or_after_the_reopen_keeps_the_moved_nothing_line(home, signed, renderer, case):

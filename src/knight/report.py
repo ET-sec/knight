@@ -532,6 +532,10 @@ NO_M3B_EVIDENCE = (*NO_PLACES, "knight.report/8")
 # The renderers written before knight.report/10 (row X14): none hands a SHA-256 in free text a keyed handle in the sanitized
 # tier, and lint refuses none, so a report one of them wrote renders and lints as it did; knight.report/10 is the first.
 NO_KEYED_REASONS = (*NO_M3B_EVIDENCE, "knight.report/9")
+# The renderers written while a drop on replies that settle nothing stood until a later scan, whatever verdict came after
+# it (findings.collect's `resettle`): each reads the chain so, and a report one of them wrote renders and lints as it did;
+# knight.report/10 is the first to read the next verdict over such a drop.
+DROP_STANDS = NO_KEYED_REASONS
 # A MITRE ATLAS technique id, as a call entry's atlas_ids holds it: a second spelling of profile.ATLAS_ID, which the
 # profile loader holds a profile's atlas list to, so the report checks what the chain holds without trusting the writer.
 ATLAS_ID = re.compile(r"AML\.T[0-9]{4}(\.[0-9]{3})?")
@@ -744,7 +748,8 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
         if head is None:
             raise ReportError(f"the audit chain for {engagement!r} holds no entry to report from")
         seq = head["seq"]
-        found = findings.collect_complete(engagement, seq, reopen=renderer not in DROPS_FINAL, ai=renderer not in NO_AI, public_key=public_key)
+        found = findings.collect_complete(engagement, seq, reopen=renderer not in DROPS_FINAL, ai=renderer not in NO_AI, public_key=public_key,
+                                          resettle=renderer not in DROP_STANDS)
         life = findings.lifecycle(engagement, seq, ai=renderer not in NO_AI)
         reader = records.open(engagement)
         read_at, vouched = reader.vouched_records(seq)
@@ -6572,7 +6577,7 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
 
     # Rule 5: section 4 holds only findings verified at the head that no rejection names.
     try:
-        found = findings.collect_complete(engagement, seq, ai=renderer not in NO_AI, public_key=Path(pub))
+        found = findings.collect_complete(engagement, seq, ai=renderer not in NO_AI, public_key=Path(pub), resettle=renderer not in DROP_STANDS)
     except (findings.FindingError, records.RecordError) as exc:
         return [*problems, f"the findings at audit chain entry {seq} cannot be read: {exc}"]
     # The entries end at the pinned head, which may stand before the chain's signer_pair entry, so the place is the whole
@@ -8125,7 +8130,7 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
     try:
         # The findings as the pair's renderer read them, so the lists signed are the ones the report shows.
         found = findings.collect_complete(engagement, seq, reopen=one.get("renderer") not in DROPS_FINAL, ai=one.get("renderer") not in NO_AI,
-                                          public_key=Path(pub))
+                                          public_key=Path(pub), resettle=one.get("renderer") not in DROP_STANDS)
         _head, entries = records.counted(engagement, seq)
     except (findings.FindingError, records.RecordError) as exc:
         raise ReportError(f"the findings at audit chain entry {seq} cannot be read: {exc}") from exc
