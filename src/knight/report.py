@@ -6440,10 +6440,24 @@ def _prose_problem(kind: str, value: str, sanitized: bool, names: set[str], rout
     return sanitized or _name(value) not in names
 
 
+def _section_4_problems(engagement: str, tier: str, seq: int, found: list[dict[str, Any]], entries: list[dict[str, Any]], listed: list[str]) -> list[str]:
+    """Rule 5's own problems: each finding section 4 lists (`listed`) that is not verified at entry `seq`, or that a rejection names."""
+    verified_ids = {f["id"] for f in found if f["status"] == "verified" and not _rejected(f["id"], entries)}
+    if tier == "sanitized":
+        verified_ids = {keyed_id(engagement, fid) for fid in verified_ids}
+    return [f"section 4 holds finding {fid}, which is not verified at audit chain entry {seq}" for fid in listed if fid not in verified_ids]
+
+
+def _older_notices(engagement: str, tier: str, found: list[dict[str, Any]], older: list[str]) -> list[str]:
+    """OLDER_RULE for each finding of `older` (findings.collect), by its keyed id in the sanitized tier."""
+    return [OLDER_RULE.format(fid=keyed_id(engagement, f["id"]) if tier == "sanitized" else f["id"], state=f["status"], seq=f["verification"]["chain_seq"])
+            for f in found if f["id"] in older]
+
+
 def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, signed: bool = False, read_only: bool = False,
          history: list[int] | None = None, notices: list[str] | None = None, raw: bytes | None = None) -> list[str]:
     """The problems that keep the report at `path`, or the bytes `raw` read from it, from linting; none when every rule holds. `notices`, when given, gets
-    what lint could not check and is no problem (rule 12's BODY_UNCHECKED in the full tier), for the caller to print.
+    what is no problem, for the caller to print: BODY_UNCHECKED (rule 12 in the full tier) and OLDER_RULE.
 
     With `read_only`, the scope is verified as knightd verifies it (scope.verify's read_only), so the lint writes
     nothing: `knight bundle export` lints the report it carries and appends no chain entry.
@@ -6586,19 +6600,18 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
         return [*problems, *_rejections(entries, Path(pub), verified, history=history, placed=_pair_place(chain, public_pair(Path(pub)), engagement))]
 
     # Rule 5: section 4 holds only findings verified at the head that no rejection names.
+    older: list[str] = []
     try:
-        found = findings.collect_complete(engagement, seq, ai=renderer not in NO_AI, public_key=Path(pub), resettle=renderer not in DROP_STANDS)
+        found = findings.collect_complete(engagement, seq, ai=renderer not in NO_AI, public_key=Path(pub), resettle=renderer not in DROP_STANDS,
+                                          older=older)
     except (findings.FindingError, records.RecordError) as exc:
         return [*problems, f"the findings at audit chain entry {seq} cannot be read: {exc}"]
     # The entries end at the pinned head, which may stand before the chain's signer_pair entry, so the place is the whole
     # chain's.
     problems += _rejections(entries, Path(pub), verified, history=history, placed=_pair_place(chain, public_pair(Path(pub)), engagement))
-    verified_ids = {f["id"] for f in found if f["status"] == "verified" and not _rejected(f["id"], entries)}
-    if tier == "sanitized":
-        verified_ids = {keyed_id(engagement, fid) for fid in verified_ids}
-    for fid in _section_ids(lines, marks, first, body_end, 4):
-        if fid not in verified_ids:
-            problems.append(f"section 4 holds finding {fid}, which is not verified at audit chain entry {seq}")
+    problems += _section_4_problems(engagement, tier, seq, found, entries, _section_ids(lines, marks, first, body_end, 4))
+    if notices is not None:
+        notices += _older_notices(engagement, tier, found, older)
 
     # Rule 6: the tester's prose names no host, address, URL or path no claim holds, and in the sanitized tier none at all.
     sanitized = tier == "sanitized"
@@ -7149,6 +7162,10 @@ BODY_UNHELD = ("the send at audit chain entry {seq} names a body no input member
 # not text into pieces that short.
 BODY_TOO_SHORT = ("the body the send at audit chain entry {seq} names holds no 4 characters of text in a row on one line, so lint does "
                   "not search the sanitized tier for it: read that tier for it by hand")
+# What lint says, as a notice and no problem, of a finding whose verdict only a rule Knight no longer uses lets stand
+# (findings.collect's `older`): the report keeps the bytes it was signed with, so the check says it beside them.
+OLDER_RULE = ("finding {fid} is {state} by the verdict at audit chain entry {seq}, on replies that do not settle it today, by a rule "
+              "Knight no longer uses: the verdict stands as it was written and shows nothing")
 BODY_UNCHECKED = ("the body leak check could not run for the send at audit chain entry {seq}: no input member under the Knight home "
                   "holds the bytes its change log SHA-256 names, so a run of that body in the sanitized tier would not be found")
 

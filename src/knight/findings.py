@@ -3174,20 +3174,20 @@ def collect(engagement: str, upto: int | None = None, reader: records.Reader | N
 
 def collect_complete(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True,
                      ai: bool = True, *, public_key: Path | None = None, resume: dict[str, int] | None = None,
-                     resettle: bool = True) -> list[dict[str, Any]]:
+                     resettle: bool = True, older: list[str] | None = None) -> list[dict[str, Any]]:
     """`collect`, but refuses an incomplete scan: a FindingError when any record was left not judged (a reading's build
     returned None at read, as a web record's does when its secrets pass the cap on the scrub). The signed and scored
     readers (report, the results file, ci, metrics, verify) use this, so a
     capped record never silently drops from an attested artifact; `knight findings` uses `collect` with a `capped` list
     and lists the record instead, so the one interactive listing still shows the findings it can and names what it cannot.
-    `ai`, `public_key`, `resume` and `resettle` are collect's. It refuses too, naming the entries, when any finding rejection did not verify
+    `ai`, `public_key`, `resume`, `resettle` and `older` are collect's. It refuses too, naming the entries, when any finding rejection did not verify
     with the operator's pair or was read with no key, so no signed or scored reader shows a finding a rejection names
     as a candidate or verified; read with a key, it adds what gets past such an entry (unverified_past).
     """
     capped: list[str] = []
     unverified: list[int] = []
     found = collect(engagement, upto=upto, reader=reader, reopen=reopen, capped=capped, ai=ai, public_key=public_key, unverified=unverified, resume=resume,
-                    resettle=resettle)
+                    resettle=resettle, older=older)
     if capped:
         raise FindingError(
             f"the scan is incomplete: {len(capped)} record(s) not judged at read; "

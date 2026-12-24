@@ -10532,6 +10532,34 @@ def test_sign_prints_the_fixed_ids_it_signs(home, keys, signed):
     assert shown.index(f"fixed, 1: {f['id']}") == shown.index("still candidates, 0: none") + 1, shown
 
 
+# The listing and the render say that a verdict rests on replies today's rule would not take, and
+# the check a client runs did not. Failed before: lint gave no notice.
+def test_lint_names_a_finding_only_the_older_rule_lets_stand_as_a_notice_and_no_problem(home, signed, monkeypatch, capsys):
+    from test_findings import dropped_on_blocks
+
+    report = importlib.import_module("knight.report")
+    scan()
+    f = csp_at_root()
+    drop = dropped_on_blocks(monkeypatch, f)
+    at = audit.entries(ENGAGEMENT)[-1]["seq"]
+    for renderer in ("knight.report/3", "knight.report/9", report.RENDERER):
+        model = report.build(ENGAGEMENT, scope.verify(*signed), at, report.load_notes(NOTES), renderer=renderer)
+        for m, tier, fid in ((model, "full", f["id"]), (report.sanitize(model, ENGAGEMENT), "sanitized", report.keyed_id(ENGAGEMENT, f["id"]))):
+            kept, _entry = report.write(m, tier, report.render(m, tier))
+            notices: list[str] = []
+            assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES, notices=notices) == [], (renderer, tier)
+            assert notices == [f"finding {fid} is dropped by the verdict at audit chain entry {drop['seq']}, on replies that do not settle it today, "
+                               "by a rule Knight no longer uses: the verdict stands as it was written and shows nothing"], (renderer, tier)
+    capsys.readouterr()
+    assert cli.main(["report", "lint", str(kept), "--engagement", ENGAGEMENT, "--pub", str(signed[1]), "--scope", str(signed[0]), "--notes", str(NOTES)]) == 0
+    assert f"notice: finding {fid} is dropped by the verdict at audit chain entry {drop['seq']}, on replies" in capsys.readouterr().out
+    # A verdict today's rule gives is no news.
+    three_verdict("finding_dropped", f, three(f, "10038-negative.jsonl", run="w"))
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    kept, _entry = report.write(model, "full", report.render(model, "full"))
+    assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES, notices=(quiet := [])) == [] and quiet == []
+
+
 def seen_again(scans=1):
     """The SQL finding a retest showed fixed, then reported again by `scans` later scans: the finding, the retest's entry and the scans'."""
     from test_findings import SQL_REPORT, retest, retested, scan_by, sql_verified
