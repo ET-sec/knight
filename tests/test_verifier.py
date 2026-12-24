@@ -33,7 +33,7 @@ import pytest
 import yaml
 from opabin import needs_opa
 
-from knight import approval, audit, cli, container, credential, decision, dispatch, failure, findings, gate, modelpipe, modelshim, parse, paths, records, run, scope, verifier
+from knight import approval, audit, cli, container, credential, daemons, decision, dispatch, failure, findings, gate, modelpipe, modelshim, parse, paths, records, run, scope, verifier
 from knight.verify import ai, web
 from test_run import ZAP_JUICE_SHOP, ZAP_SCAN, docker, home, verified  # noqa: F401 - fixtures
 from test_run import audience_profile, token_profile, token_world  # noqa: F401 - fixtures
@@ -7652,9 +7652,9 @@ def test_a_retest_whose_own_reproduce_block_is_broken_is_refused_in_words_and_wr
     sql_replays(verified, monkeypatch, "fixed")
     real_shape = verifier._shape
 
-    def broken(row, g):
+    def broken(row, g, *shape):
         """The lane part, whose verdict would build a reproduce block the schema refuses."""
-        part = real_shape(row, g)
+        part = real_shape(row, g, *shape)
 
         def blocks(*args, **kwargs):
             return {"not": "a reproduce block"}, part.blocks(*args, **kwargs)[1]
@@ -7813,3 +7813,301 @@ def test_only_a_retest_hands_the_run_loop_a_verified_or_fixed_finding(verified, 
     assert retest_cli(verified, "r1", f["id"], "--workers", "1", "--approvals", str(tmp_path / "approvals-r1")) == 0
     assert {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]["status"] == "fixed"
     assert retested and set(retested) == {findings.REPLAYED}
+
+
+# --- Off the lab, an exploit class replay is one call of three sends -------------
+# Part 13 marks knight-net used up at an exploit class call's first road, so a replay of an active scan's finding as
+# three calls of one send was refused at its second call ("is marked for recreate") and the finding stayed a candidate
+# for good. Off the lab it is one call of every send: one approval, one road, one mark, judged in the shape the chain
+# reader already judges (a verdict that cites one call of three sends). The mark's own rule is unchanged.
+OFF_LAB_RELAY = {"pid": 4242, "started": 1766300000.5}
+
+
+def _active_record(report, run_id, off_lab, origin=None):
+    """One ZAP active scan's record of `report`, written as the run loop writes it; `off_lab`, its start naming the net
+    relay, as an off-lab call's start does (commit.entry_data's `net_relay`), so the chain says the scan went off the
+    lab. The target stays the lab's name, which the stand-in daemons answer; off the lab is the start entry's word alone."""
+    raw = json.dumps(report).encode()
+    alerts = [{"target": ZAP_SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+    origin = origin or {"scheme": "http", "port": 3000}
+    call = {**ZAP_SCAN, "run_id": run_id, "profile": "active",
+            "inputs": {**ZAP_SCAN["inputs"], **({"scheme": origin["scheme"], "port": origin["port"]} if origin["scheme"] == "https" else {}),
+                       "scan_minutes": 1, "policy": "lab-1"}}
+    extra = {"origin": origin}
+    if off_lab:
+        call_id = hashlib.sha256(run_id.encode()).hexdigest()[:32]
+        start = audit.append(ENGAGEMENT, audit.CALL_STARTED, {
+            "call_id": call_id, "run_id": run_id, "lane": "web", "tool": "zap", "plan": None, "target": call["target"], "address": None,
+            "daemon": {"name": "knight-net", "host": "unix:///knight-test/net.sock", "id": "net-1"}, "net_relay": OFF_LAB_RELAY})
+        extra |= {"call_id": call_id, "start_entry": start["seq"]}
+    run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, raw), alerts=alerts), extra)
+
+
+def active_scanned_off_lab(report=None):
+    """The active scan's findings, the scan gone off the lab (_active_record); its one finding when it has one."""
+    _active_record(report or ACTIVE_REPORT, "za", True)
+    found = sorted((f for f in findings.collect(ENGAGEMENT) if f["found_by"]["profile"] == "active"), key=lambda f: f["id"])
+    return found[0] if report is None else found
+
+
+# A second SQL injection at another request of the same scan: its own group, its own road.
+SECOND_PATH = "/rest/products/search?name=%27%28"
+TWO_REQUESTS = {**ACTIVE_REPORT, "site": [{**ACTIVE_REPORT["site"][0], "alerts": [{**ACTIVE_REPORT["site"][0]["alerts"][0], "instances": [
+    ACTIVE_REPORT["site"][0]["alerts"][0]["instances"][0],
+    {**ACTIVE_REPORT["site"][0]["alerts"][0]["instances"][0], "uri": f"http://juice-shop.lab.test:3000{SECOND_PATH}", "param": "name"}]}]}]}
+
+
+def _replay_lines(fs, method, path, host, sends, tail, page="attacked", status=None, fixed=False, control_body=None):
+    """The replay tool's lines for one call: a lone quote at an attacked path gets the database's error, unless `fixed`;
+    the control send gets `control_body` when given, else the page `page` names."""
+    attacked = any(path == f["location"]["path"] for f in (fs if isinstance(fs, list) else [fs])) and not fixed
+    body = b"SQLITE_ERROR" if attacked else b"[]"
+    lines = [{"send": n, "request_sha256": findings.request_bytes(method, path, host)[1],
+              "status": (status(n) if status else (500 if attacked else 200)), "headers": OPEN,
+              "body_b64": base64.b64encode(body).decode(), "body_truncated": False, "started": "2026-10-29T10:00:00.000000Z"}
+             for n in range(1, int(sends) + 1)]
+    if "--controls" in tail:
+        control = tail[tail.index("--control-path") + 1]
+        held = control_body if control_body is not None else b"SQLITE_ERROR" if page == "static" else b"[]"
+        lines.append({"send": int(sends) + 1, "control": True, "request_sha256": findings.request_bytes(method, control, host)[1], "status": 200,
+                      "headers": OPEN, "body_b64": base64.b64encode(held).decode(),
+                      "body_truncated": False, "started": "2026-10-29T10:00:00.000000Z"})
+    return lines
+
+
+def _road(verified, monkeypatch, fs, *, halted_at=None, **answer):
+    """dispatch.execute_many stood in for, the road off the lab included: each call is built as the run loop builds it (a
+    dry run), and an exploit class call goes through the real run.through_route with stand-ins for the relay and
+    the turn (daemons.open_route and close_route), its spend mark the real one on daemon net-1. A call the road refuses
+    is recorded refused with the road's words; `halted_at` halts the engagement after that many sends of a call, which
+    then ends halted; `answer` goes to _replay_lines. Gives the roads opened and every call's argv."""
+    opened, tails = [], []
+
+    class Proc:
+        pid = 4242
+
+    monkeypatch.setattr(daemons, "open_route", lambda *a, **k: opened.append(1) or daemons.NetRoute(Proc(), 1766300000.5, turned=True))
+    monkeypatch.setattr(daemons, "close_route", lambda route, deadline=None: ({"connections": 1, "refused": 0, "to_target": 5, "from_target": 7}, []))
+
+    def execute_many(calls, *args, **kwargs):
+        results = []
+        for c in calls:
+            # A retest's calls replay a verified finding: the verifier hands the run loop the statuses they may read.
+            given = {"statuses": kwargs["statuses"]} if kwargs.get("statuses") is not None else {}
+            dry = run.execute({k: v for k, v in c.items() if k != "approval"}, verified[0], verified[2], dry_run=True, **given)
+            assert dry.status == "dry_run", dry.reasons
+            tail = dry.argv
+            tails.append(tail)
+            method, path, host, sends = (tail[tail.index(flag) + 1] for flag in ("--method", "--path", "--host-header", "--sends"))
+            lines = _replay_lines(fs, method, path, host, sends, tail, **answer)
+            if halted_at is not None:
+                lines = lines[:halted_at]
+            out = b"".join(json.dumps(x).encode() + b"\n" for x in lines)
+
+            def tool(out=out, dry=dry):
+                return container.Outcome(proc=subprocess.CompletedProcess(dry.argv, 0, out, b""), guarded=True)
+
+            extra: dict = {}
+            try:
+                if dry.call.get("approval") or c.get("approval"):
+                    run.through_route(True, ENGAGEMENT, "203.0.113.7", 3000, extra, tool, daemon_id="net-1", spend=True,
+                                      call_id=f"{len(tails):032x}")
+            except daemons.RouteError as exc:
+                result = run.Result("refused", dry.call, reasons=[str(exc)])
+                result.record = run.write_record(result, extra)
+                results.append(result)
+                continue
+            if halted_at is not None:
+                result = run.Result("halted", dry.call, argv=dry.argv, reasons=["engagement halted by kill switch while the tool ran"])
+            else:
+                result = run.Result("done", dry.call, argv=dry.argv, evidence_sha256=run.store_evidence(ENGAGEMENT, out), exit_code=0,
+                                    responses=parse.replay_v1(out))
+            result.record = run.write_record(result, {"origin": {"scheme": "http", "port": 3000}, **extra})
+            results.append(result)
+        return dispatch.Results(results)
+
+    monkeypatch.setattr(dispatch, "execute_many", execute_many)
+    return opened, tails
+
+
+@needs_opa
+def test_an_off_lab_active_finding_is_planned_as_one_call_of_three_sends(verified, home, docker, monkeypatch, tmp_path):
+    scanned(verified, docker, monkeypatch)
+    f = active_scanned_off_lab()
+    calls = tmp_path / "calls"
+    assert verify(verified, "--emit-calls", str(calls)) == 0
+    # One call file, so one approval: every send of the request in it, and the control send with them.
+    assert sorted(p.name for p in calls.iterdir()) == [f"{f['id']}-1.json"]
+    doc = json.loads((calls / f"{f['id']}-1.json").read_text())
+    assert doc["inputs"] == {"finding": f["id"], "scheme": "http", "port": 3000, "sends": 3, "ordinal": 1, "controls": 1}
+
+
+@needs_opa
+def test_an_active_finding_found_on_the_lab_keeps_its_three_calls(verified, home, docker, monkeypatch, tmp_path):
+    scanned(verified, docker, monkeypatch)
+    f = active_scanned()
+    calls = tmp_path / "calls"
+    assert verify(verified, "--emit-calls", str(calls)) == 0
+    assert sorted(p.name for p in calls.iterdir()) == [f"{f['id']}-{n}.json" for n in (1, 2, 3)]
+
+
+@needs_opa
+def test_an_off_lab_active_finding_is_verified_on_one_road_and_one_mark(verified, home, docker, monkeypatch, tmp_path):
+    scanned(verified, docker, monkeypatch)
+    f = active_scanned_off_lab()
+    calls, approvals = tmp_path / "calls", tmp_path / "approvals"
+    assert verify(verified, "--emit-calls", str(calls)) == 0
+    approve_each(verified, calls, approvals, tmp_path)
+    opened, tails = _road(verified, monkeypatch, f)
+    verify(verified, "--workers", "1", "--approvals", str(approvals))
+    mine = [e for e in replay_calls() if e["data"]["replay_of"]["finding"] == f["id"]]
+    # Before: three calls, the second refused by the first one's mark, and the verdict inconclusive.
+    assert [e["data"]["status"] for e in mine] == ["done"], [(e["data"]["status"], e["data"]["reasons"]) for e in mine]
+    assert len(opened) == 1 and run.read_net_stamp("net-1")["spent"]
+    (v,) = [e for e in verdicts() if e["data"]["finding"] == f["id"]]
+    status = {g["id"]: g["status"] for g in findings.collect(ENGAGEMENT)}[f["id"]]
+    assert (v["kind"], status) == ("finding_replayed", "verified"), v["data"]
+    # The verdict cites a list of one call, the shape the chain reader takes, judged as three calls are (2191, M1).
+    assert v["data"]["replay_entries"] == [mine[0]["seq"]] and v["data"]["replay_entry"] == mine[0]["seq"]
+
+
+# A retest off the lab is judged by the writer and the chain reader with the same judge
+# (web.judge_retest_replays on a list of one call), so each of its three answers is written, and the engagement's
+# findings still list after it. Before the fold the writer judged it by web.judge_retest and the reader by the other.
+@needs_opa
+@pytest.mark.parametrize(("answer", "result", "status"), [({}, "reproduced", "verified"), ({"fixed": True}, "fixed", "fixed"),
+                                                          ({"fixed": True, "control_body": b""}, "cannot_confirm", "verified")])
+def test_an_off_lab_retest_is_one_call_and_each_answer_reads_back(verified, home, docker, monkeypatch, tmp_path, answer, result, status):
+    scanned(verified, docker, monkeypatch)
+    f = active_scanned_off_lab()
+    calls, approvals = tmp_path / "calls", tmp_path / "approvals"
+    assert verify(verified, "--emit-calls", str(calls)) == 0
+    approve_each(verified, calls, approvals, tmp_path)
+    opened, _ = _road(verified, monkeypatch, f)
+    verify(verified, "--workers", "1", "--approvals", str(approvals))
+    assert {g["id"]: g["status"] for g in findings.collect(ENGAGEMENT)}[f["id"]] == "verified"
+    # The operator makes knight-net new (the spend mark goes with it), then retests: one call too.
+    run.net_stamp_path("net-1").unlink()
+    _road(verified, monkeypatch, f, **answer)
+    calls2, approvals2 = tmp_path / "calls2", tmp_path / "approvals2"
+    assert verify(verified, "--retest", f["id"], "--emit-calls", str(calls2)) == 0
+    assert sorted(p.name for p in calls2.iterdir()) == [f"{f['id']}-1.json"]
+    approve_each(verified, calls2, approvals2, tmp_path)
+    verify(verified, "--retest", f["id"], "--workers", "1", "--approvals", str(approvals2), "--run-id", "v2")
+    retests = [e for e in audit.entries(ENGAGEMENT) if e["kind"] in findings.RETESTS and e["data"].get("finding") == f["id"]]
+    assert len(retests) == 1 and retests[0]["data"]["result"] == result, retests
+    assert len(retests[0]["data"]["replay_entries"]) == 1
+    # The reader judges it again as it was written: the findings list, and the finding stands where the retest put it.
+    assert {g["id"]: g["status"] for g in findings.collect(ENGAGEMENT)}[f["id"]] == status
+
+
+@needs_opa
+def test_a_halt_inside_the_one_off_lab_call_ends_as_a_halt_between_calls_does(verified, home, docker, monkeypatch, tmp_path):
+    scanned(verified, docker, monkeypatch)
+    f = active_scanned_off_lab()
+    calls, approvals = tmp_path / "calls", tmp_path / "approvals"
+    assert verify(verified, "--emit-calls", str(calls)) == 0
+    approve_each(verified, calls, approvals, tmp_path)
+    _road(verified, monkeypatch, f, halted_at=1)
+    verify(verified, "--workers", "1", "--approvals", str(approvals))
+    (v,) = [e for e in verdicts() if e["data"]["finding"] == f["id"]]
+    status = {g["id"]: g["status"] for g in findings.collect(ENGAGEMENT)}[f["id"]]
+    assert (v["kind"], status) == ("finding_replay_inconclusive", "candidate") and "halted" in v["data"]["reason"], v["data"]
+
+
+# The firewall fix's rules, each reply's status and the control page, read one call of three sends as they read three
+# calls of one: the one-call judge gives what the three-call judge gives on the same replies.
+@pytest.mark.parametrize(("page", "status"), [("attacked", None), ("static", None), ("attacked", lambda n: 403 if n == 2 else 500)])
+def test_the_one_call_shape_is_judged_as_three_calls_are(verified, home, docker, monkeypatch, page, status):
+    scanned(verified, docker, monkeypatch)
+    f = active_scanned()
+    host, path = "juice-shop.lab.test:3000", f["location"]["path"]
+    tail = ["--controls", "1", "--control-path", CONTROL_PATH]
+    one = parse.replay_v1(b"".join(json.dumps(x).encode() + b"\n" for x in _replay_lines(f, "GET", path, host, 3, tail, page=page, status=status)))
+    split = [[r for r in one if r.get("control") or r["send"] == 1]] + [[dict(r, send=1)] for r in one if not r.get("control") and r["send"] > 1]
+    single = findings.WEB_ONE_CALL_VERIFY.judge(f, [{"responses": one}])
+    joined = findings.WEB_VERIFY.judge(f, [{"responses": s} for s in split])
+    assert (single.result, single.criteria, single.met) == (joined.result, joined.criteria, joined.met), (single, joined)
+
+
+# Off the lab a run replays one exploit class request, since its one road uses knight-net
+# up. Before the fold, a scan's two findings at two requests made two signed calls, the second refused by the first's
+# mark and its finding inconclusive; now the second is skipped before any signing, in fixed words that name what ran.
+@needs_opa
+def test_off_the_lab_a_run_replays_one_exploit_request_and_skips_the_next_before_signing(verified, home, docker, monkeypatch, tmp_path, capsys):
+    scanned(verified, docker, monkeypatch)
+    first, second = active_scanned_off_lab(TWO_REQUESTS)
+    calls, approvals = tmp_path / "calls", tmp_path / "approvals"
+    assert verify(verified, "--emit-calls", str(calls)) == 0
+    assert sorted(p.name for p in calls.iterdir()) == [f"{first['id']}-1.json"]
+    words = verifier.ONE_ROAD.format(fid=second["id"], ran=first["id"])
+    assert f"skip {second['id']}: {words}" in capsys.readouterr().out
+    # The dry run's JSON names the skip by its fixed code.
+    doc = verifier.dry_json(verifier.verify(ENGAGEMENT, "v9", verified[0], verified[2], dry_run=True), ENGAGEMENT, "v9")
+    assert {"finding": second["id"], "reason": verifier.SKIP_ONE_ROAD} in doc["skipped"]
+    approve_each(verified, calls, approvals, tmp_path)
+    opened, _ = _road(verified, monkeypatch, [first, second])
+    verify(verified, "--workers", "1", "--approvals", str(approvals))
+    assert f"skip {second['id']}: {words}" in capsys.readouterr().out
+    assert len(opened) == 1 and [e["data"]["status"] for e in replay_calls()
+                                 if e["data"]["replay_of"]["finding"] in (first["id"], second["id"])] == ["done"]
+    # No refusal and no verdict for the second: it stays a candidate for the next run, on a knight-net made new.
+    assert [e["data"]["finding"] for e in verdicts() if e["data"]["finding"] in (first["id"], second["id"])] == [first["id"]]
+    status = {g["id"]: g["status"] for g in findings.collect(ENGAGEMENT)}
+    assert (status[first["id"]], status[second["id"]]) == ("verified", "candidate")
+
+
+# "off the lab" is the finding's newest source call's word, both ways.
+@needs_opa
+@pytest.mark.parametrize(("older", "newer", "files"), [(False, True, 1), (True, False, 3)])
+def test_the_newest_source_call_says_whether_a_finding_went_off_the_lab(verified, home, docker, monkeypatch, tmp_path, older, newer, files):
+    scanned(verified, docker, monkeypatch)
+    _active_record(ACTIVE_REPORT, "za1", older)
+    _active_record(ACTIVE_REPORT, "za2", newer)
+    (f,) = [f for f in findings.collect(ENGAGEMENT) if f["found_by"]["profile"] == "active"]
+    assert len(f["sources"]) == 2
+    calls = tmp_path / "calls"
+    assert verify(verified, "--emit-calls", str(calls)) == 0
+    assert sorted(p.name for p in calls.iterdir()) == [f"{f['id']}-{n}.json" for n in range(1, files + 1)]
+
+
+# A chain that cannot be read for the off-lab question keeps the three calls, today's shape.
+@needs_opa
+def test_a_chain_the_off_lab_question_cannot_read_keeps_three_calls(verified, home, docker, monkeypatch, tmp_path):
+    scanned(verified, docker, monkeypatch)
+    f = active_scanned_off_lab()
+
+    def unread(engagement, *a, **k):
+        raise audit.AuditError("the chain cannot be read")
+
+    monkeypatch.setattr(verifier.audit, "read", unread)
+    calls = tmp_path / "calls"
+    assert verify(verified, "--emit-calls", str(calls)) == 0
+    assert sorted(p.name for p in calls.iterdir()) == [f"{f['id']}-{n}.json" for n in (1, 2, 3)]
+
+
+# An https request takes no place, since replay.active never replays https, so it cannot
+# hold the run's one place from a request that can run; and the skip's words name the --finding that replays it next.
+HTTPS_PATHS = [f"/rest/user/search?q=%27%28&n={n}" for n in range(6)]
+
+
+@needs_opa
+def test_an_https_finding_takes_no_place_and_the_skip_names_its_finding(verified, home, docker, monkeypatch, tmp_path, capsys):
+    scanned(verified, docker, monkeypatch)
+    first, second = active_scanned_off_lab(TWO_REQUESTS)
+    instance = ACTIVE_REPORT_HTTPS["site"][0]["alerts"][0]["instances"][0]
+    https_report = {**ACTIVE_REPORT_HTTPS, "site": [{**ACTIVE_REPORT_HTTPS["site"][0], "alerts": [{**ACTIVE_REPORT_HTTPS["site"][0]["alerts"][0],
+                    "instances": [{**instance, "uri": f"https://juice-shop.lab.test:443{p}"} for p in HTTPS_PATHS]}]}]}
+    _active_record(https_report, "zh", True, {"scheme": "https", "port": 443})
+    https = [f for f in findings.collect(ENGAGEMENT) if f["found_by"]["profile"] == "active" and f["location"]["scheme"] == "https"]
+    # The case the fold is for: an https finding ahead of both http ones in id order.
+    assert len(https) == len(HTTPS_PATHS) and min(f["id"] for f in https) < first["id"]
+    calls = tmp_path / "calls"
+    assert verify(verified, "--emit-calls", str(calls)) == 0
+    # The lower http finding holds the place, and its file is written; no https one held it.
+    assert sorted(p.name for p in calls.iterdir()) == [f"{first['id']}-1.json"]
+    out = capsys.readouterr().out
+    words = verifier.ONE_ROAD.format(fid=second["id"], ran=first["id"])
+    assert f"skip {second['id']}: {words}" in out and f"knight verify --finding {second['id']}" in words
+    assert "this run's one place is finding" in words
+    assert not [f for f in https if f"skip {f['id']}: " in out and "one place" in out.split(f"skip {f['id']}: ")[1].splitlines()[0]]

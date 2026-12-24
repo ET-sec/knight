@@ -180,7 +180,7 @@ import json
 import re
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -4193,6 +4193,20 @@ def _web_verify_blocks(row: Lane, f: dict[str, Any], data: dict[str, Any], ref: 
 WEB_VERIFY = Verifying(lane="web", calls=web.SENDS, which=_web_which, gave="replies", inputs=_web_inputs, judge=_web_judge,
                        inconclusive=_web_inconclusive, table_sha256=_web_table_sha256, entry=_web_entry, cited=_web_cited,
                        fresh=_web_fresh, blocks=_web_verify_blocks)
+
+
+# Off the lab, Knight marks knight-net used up at an exploit class call's first
+# road, so a replay of an active or API scan's finding as three calls stops at the second. There it is one call of
+# all web.SENDS sends of the request (replay.active's own default), under one approval and one road. It is WEB_VERIFY
+# with calls=1 and these inputs, judged by the same judges, which take one call of three (web.judge_replays and, for a
+# retest, web.judge_retest_replays), and its verdict cites a list of one, as the chain reader takes it (no
+# judge of its own, so a writer and a reader never judge it by two rules). The mark's rule is unchanged.
+def _web_one_inputs(key: tuple[Any, ...], f: dict[str, Any], n: int) -> dict[str, Any]:
+    """The one replay call of a request off the lab: every send of the request, as ordinal 1."""
+    return {"finding": f["id"], "scheme": key[0], "port": key[1], "sends": web.SENDS, "ordinal": 1}
+
+
+WEB_ONE_CALL_VERIFY = replace(WEB_VERIFY, calls=1, inputs=_web_one_inputs)
 
 
 def host_header(host: str, scheme: str, port: int) -> str:

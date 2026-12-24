@@ -1743,6 +1743,24 @@ def broker_unstarted(failed: Exception | None, left: Exception | None) -> None:
     raise failed
 
 
+def _unless_stopped(stopped: Callable[[bool], str | None] | None, said: list[str], start: Callable[..., Any], *args: Any,
+                    **kwargs: Any) -> Any:
+    """`start(*args, **kwargs)`, a broker's or an egress proxy's start; when it raises and the call's stop question then
+    says stop (a halt kills the starting container by its labels), None, with that answer kept in `said`, so the call
+    is filed as that stop and not as the start's fault, as the holder's start is. The answer
+    is the one the call keeps: the question is not asked again after it. With no stop, or a start
+    whose container may still stand (its error's `left`), which the run loop must record unstopped, the start's error
+    is raised."""
+    try:
+        return start(*args, **kwargs)
+    except Exception as exc:
+        answer = stopped(True) if stopped is not None and getattr(exc, "left", None) is None else None
+        if answer:
+            said.append(answer)
+            return None
+        raise
+
+
 class Docker:
     """Containers on one local Docker daemon, each tool behind a guard container of its own, except a `none` spec's, which has no network and no guard."""
 
@@ -2398,19 +2416,21 @@ class Docker:
                 # The broker, the egress proxy or the relay starts last before the tool, in the guard's network, and
                 # returns only once it says it is ready; its error lands in `failed` below, so no tool starts beside one
                 # that is not ready. It can take its READY_SECONDS, so it is named as a docker run in flight.
+                said: list[str] = []
                 with observe.stage("start"), observe.in_flight("docker run"):
                     if launch is not None:
-                        handle = brokers.start(launch.spec, launch.credential, daemon=self.daemon, name=name, image=launch.image,
-                                               guard_name=guard_name, **_beside_labels(isolation))
+                        handle = _unless_stopped(stopped, said, brokers.start, launch.spec, launch.credential, daemon=self.daemon, name=name,
+                                                 image=launch.image, guard_name=guard_name, **_beside_labels(isolation))
                     elif proxy is not None:
-                        proxy_handle = proxies.start(proxy, daemon=self.daemon, name=name, guard_name=guard_name, **_beside_labels(isolation))
+                        proxy_handle = _unless_stopped(stopped, said, proxies.start, proxy, daemon=self.daemon, name=name, guard_name=guard_name,
+                                                       **_beside_labels(isolation))
                     elif relay is not None:
                         # Set before the start, which may leave the relay's container up whatever it raises (_guard_end).
                         relay_tried = True
                         relay_handle = relaycall.start(relay, daemon=self.daemon, name=name, guard_name=guard_name, **_beside_labels(isolation))
                 # Its start can take up to its READY_SECONDS, so a halt or a stop in that time, or the window's end,
-                # still keeps the tool from starting, as for the guard's start.
-                why = stopped(True) if stopped else None
+                # still keeps the tool from starting, as for the guard's start. A stop a failed start was filed as is kept.
+                why = said[0] if said else (stopped(True) if stopped else None)
                 if not why:
                     cut = capped(timeout, deadline, (clock or _wall)())
                     if cut is None:

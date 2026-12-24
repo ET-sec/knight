@@ -2218,8 +2218,9 @@ def test_json_goes_only_with_the_dry_run(verified, home, capsys, tmp_path):
 def test_each_way_a_candidate_is_skipped_has_one_fixed_code():
     from knight import verifier
 
+    # one_road_off_lab: an exploit class request after the run's first, off the lab.
     assert verifier.SKIP_CODES == ("no_replay_for_lane", "not_replayable", "needs_approval", "approval_unreadable", "callback_only",
-                                   "source_unread", "token_not_ready")
+                                   "source_unread", "token_not_ready", "one_road_off_lab")
     why = verifier.Why("ZAP rule 10109 has no row", "not_replayable")
     # The reason reads and compares as the text it always was, and carries its code beside it.
     assert why == "ZAP rule 10109 has no row" and isinstance(why, str) and why.code == "not_replayable"

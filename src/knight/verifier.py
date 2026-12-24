@@ -152,6 +152,11 @@ NEEDS_APPROVAL_ONE = "needs a signed approval for its one replay call"
 # skips the finding in these fixed words, and no call is made.
 UNBUILT = ("the record of the run finding {fid} came from cannot be read now, so knight verify cannot build its fresh run's call "
            "and makes none; it stays a candidate")
+# Off the lab, an exploit class replay's one road marks knight-net used up, so one run
+# replays one such request; every other is skipped before any signing, in these fixed words, and stays a candidate.
+ONE_ROAD = ("finding {fid} is not replayed in this run: off the lab a run has one place for an exploit class request, and this "
+            "run's one place is finding {ran}'s, since its one road uses knight-net up; make knight-net new (vm/knight-net.sh "
+            "delete, create, build and start), then run knight verify --finding {fid}")
 # The records of a knight verify run's calls are read back once the calls are done, and a
 # record that cannot be read then leaves each finding of each group of the run unrecorded in these fixed words, with
 # no group judged and no verdict written.
@@ -191,7 +196,9 @@ CALLBACK_NO_DAEMON = "the daemon Knight's callback listener runs on cannot be re
 # cannot be read. `verify` adds a fifth: a candidate only a callback confirms gets no replay call (CALLBACK_DRY).
 # `_keyed` and `verify` add two for an mcp-fuzz fresh run: the record of the run its call is
 # built from cannot be read now (UNBUILT), or its call presents a token and the token table's slot would open none now.
-# The sentence beside each code is for a person and may hold a finding's text, so the JSON prints the code alone.
+# `plan` adds one more off the lab: an exploit class request after the run's first, which knight-net's one road leaves
+# for the next run (ONE_ROAD). The sentence beside each code is for a person and may hold a finding's text, so the JSON
+# prints the code alone.
 SKIP_NO_HOOK = "no_replay_for_lane"
 SKIP_NOT_REPLAYABLE = "not_replayable"
 SKIP_NEEDS_APPROVAL = "needs_approval"
@@ -199,8 +206,9 @@ SKIP_APPROVAL_UNREADABLE = "approval_unreadable"
 SKIP_CALLBACK_ONLY = "callback_only"
 SKIP_SOURCE_UNREAD = "source_unread"
 SKIP_TOKEN_NOT_READY = "token_not_ready"
+SKIP_ONE_ROAD = "one_road_off_lab"
 SKIP_CODES = (SKIP_NO_HOOK, SKIP_NOT_REPLAYABLE, SKIP_NEEDS_APPROVAL, SKIP_APPROVAL_UNREADABLE, SKIP_CALLBACK_ONLY,
-              SKIP_SOURCE_UNREAD, SKIP_TOKEN_NOT_READY)
+              SKIP_SOURCE_UNREAD, SKIP_TOKEN_NOT_READY, SKIP_ONE_ROAD)
 # Why `knight verify` refuses --json anywhere but beside --dry-run: only the dry run's plan has a JSON form (`dry_json`).
 JSON_WITH_DRY_RUN = "--json prints the dry run's plan as ids and numbers; give it with --dry-run"
 # Why `knight verify` refuses --json beside --ai: the ai branch's dry run prints its calls as text for signing, and has
@@ -250,6 +258,9 @@ class Group:
     approvals: list[dict[str, Any]] | None = None
     # The control path its findings' row needs (web.control_for), or None: the first call then adds one control send.
     control: str | None = None
+    # Whether the group replays as one call of every send (findings.WEB_ONE_CALL_VERIFY): an exploit class replay of a
+    # finding its source found off the lab (_one_call).
+    one_call: bool = False
 
     @property
     def url(self) -> str:
@@ -283,7 +294,7 @@ class Group:
         for each of its row's calls (three for a web replay and a rug pull's fresh definitions runs, one for any other
         mcp-fuzz run)."""
         row = findings.lane_row(self.findings[0].get("lane"), f"finding {self.findings[0]['id']}")
-        return [f"{self.findings[0]['id']}-{n}.json" for n in range(1, _shape(row, self.findings[0]).calls + 1)]
+        return [f"{self.findings[0]['id']}-{n}.json" for n in range(1, _shape(row, self.findings[0], self.one_call).calls + 1)]
 
     def calls(self, engagement: str, run_id: str) -> list[dict[str, Any]]:
         """The group's calls, as its row's verify part shapes them: for web, three replay calls of one send each that
@@ -302,7 +313,7 @@ class Group:
         # an mcp fuzz finding through a fresh mcp-fuzz run of its profile, and every other finding through its lane's replay call.
         lane, tool, prof = row.replay_for(*self.source)
         # verify refuses a row whose part judges another lane before any call (NO_JUDGE); a plan may still shape its calls.
-        part = _shape(row, self.findings[0])
+        part = _shape(row, self.findings[0], self.one_call)
         target = part.target(engagement, self.findings[0]) if part.target is not None else host
         signed = self.approvals or [None] * part.calls
         out: list[dict[str, Any]] = []
@@ -330,7 +341,30 @@ def _part(row: findings.Lane, f: dict[str, Any]) -> findings.Verifying:
     return part
 
 
-def _shape(row: findings.Lane, f: dict[str, Any]) -> findings.Verifying:
+def _one_call(by_seq: dict[int, dict[str, Any]], f: dict[str, Any]) -> bool:
+    """Whether finding `f` replays as one call of every send: a web finding whose
+    replay is exploit class (findings.REPLAY_ACTIVE_SOURCES: replay.active) and whose newest source call went off the
+    lab, as its start entry says by naming the net relay (commit.entry_data's `net_relay`). The chain says it; no daemon
+    is asked."""
+    by = f.get("found_by") or {}
+    if f.get("lane") != JUDGED or (by.get("tool"), by.get("profile")) not in findings.REPLAY_ACTIVE_SOURCES:
+        return False
+    seqs: list[int] = [s["chain_seq"] for s in f.get("sources") or [] if isinstance(s, dict) and type(s.get("chain_seq")) is int]
+    call = by_seq.get(max(seqs)) if seqs else None
+    start = (call or {}).get("data", {}).get("start_entry") if isinstance((call or {}).get("data"), dict) else None
+    data = by_seq.get(start, {}).get("data") if type(start) is int else None
+    return isinstance(data, dict) and bool(data.get("net_relay"))
+
+
+def _by_seq(engagement: str) -> dict[int, dict[str, Any]]:
+    """The engagement's chain by seq, for _one_call; empty when it cannot be read, so a group keeps today's shape."""
+    try:
+        return {e["seq"]: e for e in audit.read(engagement) if isinstance(e, dict) and type(e.get("seq")) is int}
+    except (audit.AuditError, OSError, UnicodeDecodeError):
+        return {}
+
+
+def _shape(row: findings.Lane, f: dict[str, Any], one_call: bool = False) -> findings.Verifying:
     """The part that shapes and judges the finding's calls: the row's part for its source, of whatever lane, since
     verify refuses another lane's before any call (NO_JUDGE) and a plan may still shape its calls; a row with none is
     refused by name. Every caller runs after _judged, which refuses such a row first, so the refusal here is for a
@@ -339,7 +373,8 @@ def _shape(row: findings.Lane, f: dict[str, Any]) -> findings.Verifying:
     part = row.part_for(by.get("tool"), by.get("profile"))
     if part is None:
         raise VerifierError(NO_JUDGE.format(fid=f["id"], lane=f.get("lane")))
-    return part
+    # Off the lab an exploit class replay is one call of every send.
+    return findings.WEB_ONE_CALL_VERIFY if one_call and part is findings.WEB_VERIFY else part
 
 
 @dataclass
@@ -457,7 +492,8 @@ def plan_retest(engagement: str, finding_ids: list[str], verified_scope: dict[st
     if (f.get("reproduce") or {}).get("request") != want:
         raise VerifierError(RETEST_REQUEST.format(fid=fid))
     by = f.get("found_by") or {}
-    group = Group((loc["scheme"], loc["port"], loc["method"], loc["path"], loc["host"]), [f], (by.get("tool"), by.get("profile")), control=control)
+    group = Group((loc["scheme"], loc["port"], loc["method"], loc["path"], loc["host"]), [f], (by.get("tool"), by.get("profile")), control=control,
+                  one_call=_one_call(_by_seq(engagement), f))
     return [group], Retest(fid, at, findings.reproduce_sha256(f), decision.scope_sha256(verified_scope))
 
 
@@ -532,8 +568,18 @@ def plan(engagement: str, only: list[str] | None = None, *,
         control = web.control_for(f) if f["lane"] == JUDGED else None
         key = (f["lane"], request, (by.get("tool"), by.get("profile")), control)
         groups.setdefault(key, []).append(f)
-    ordered = [Group(k, sorted(v, key=lambda f: str(f["id"])), source, control=control) for (_lane, k, source, control), v in groups.items()]
-    return sorted(ordered, key=lambda g: str(g.findings[0]["id"])), skipped
+    by_seq = _by_seq(engagement)
+    ordered = [Group(k, sorted(v, key=lambda f: str(f["id"])), source, control=control, one_call=_one_call(by_seq, sorted(v, key=lambda f: str(f["id"]))[0]))
+               for (_lane, k, source, control), v in groups.items()]
+    ordered.sort(key=lambda g: str(g.findings[0]["id"]))
+    # Off the lab one exploit class request a run (ONE_ROAD): the first in id order is planned, every
+    # other such group is skipped here, before any signing, so --emit-calls writes and a run sends that one alone. An
+    # https group takes no road, since replay.active never replays https (emit_calls records it inconclusive), so it
+    # never holds the place from a request that can run; the skip's words name `--finding` for the next.
+    roads = [g for g in ordered if g.one_call and g.key[0] != "https"]
+    for g in roads[1:]:
+        skipped += [(f, Why(ONE_ROAD.format(fid=f["id"], ran=roads[0].findings[0]["id"]), SKIP_ONE_ROAD)) for f in g.findings]
+    return [g for g in ordered if not any(g is r for r in roads[1:])], skipped
 
 
 def _by_callback(f: dict[str, Any]) -> bool:
@@ -576,7 +622,8 @@ def _signed(groups: list[Group], skipped: list[tuple[dict[str, Any], str]], appr
             continue
         names = g.names()
         if g.exploit:
-            said = f"found by {g.source[0]}/{g.source[1]}, {SIGNED_ONLY} class work, so it {NEEDS_APPROVALS}"
+            # One call off the lab, three on it: the count is the group's own.
+            said = f"found by {g.source[0]}/{g.source[1]}, {SIGNED_ONLY} class work, so it {NEEDS_APPROVAL_ONE if len(names) == 1 else NEEDS_APPROVALS}"
         else:
             said = (f"found by {g.source[0]}/{g.source[1]}, whose fresh run carries never-auto {', '.join(g.never_auto)}, so it "
                     f"{NEEDS_APPROVAL_ONE if len(names) == 1 else NEEDS_APPROVALS}")
@@ -661,15 +708,19 @@ def _keyed(groups: list[Group], skipped: list[tuple[dict[str, Any], str]], verif
 
 
 def emit_calls(engagement: str, run_id: str, verified_scope: dict[str, Any], public_key: Path, folder: Path,
-               only: list[str] | None = None, retest: list[str] | None = None) -> list[Path]:
+               only: list[str] | None = None, retest: list[str] | None = None,
+               skipped: list[tuple[dict[str, Any], str]] | None = None) -> list[Path]:
     """Write the replay calls of each signed-only group (Group.signed_only) to `folder`, one file per call named by the
     group's lowest finding id and the ordinal, for `knight approve --call`; the files written. Each holds the argument hash the
     harness takes for it, from a dry run that sends nothing and records nothing, and `knight verify --approvals` reads
     each signed file back under the same name. A group whose calls cannot be built, its source record unread since the
-    plan, is skipped in UNBUILT's words, printed, and no call of it is written (S5-3)."""
+    plan, is skipped in UNBUILT's words, printed, and no call of it is written (S5-3). Off the lab only one exploit class
+    request is planned a run (ONE_ROAD); each finding the plan skips so joins `skipped`, when given, for the caller to say."""
     # With `retest`, the one group a retest of that finding replays (plan_retest).
-    groups = (plan_retest(engagement, retest, verified_scope, public_key=public_key)[0] if retest is not None
-              else plan(engagement, only, public_key=public_key)[0])
+    groups, left = ((plan_retest(engagement, retest, verified_scope, public_key=public_key)[0], []) if retest is not None
+                    else plan(engagement, only, public_key=public_key))
+    if skipped is not None:
+        skipped += [(f, why) for f, why in left if getattr(why, "code", None) == SKIP_ONE_ROAD]
     _judged(groups)
     files = []
     unverifiable: list[Group] = []
@@ -1342,9 +1393,11 @@ def _judge_group(engagement: str, group: Group, results: list[Any], by_record: d
     NotMade for one the second pass did not make."""
     of = len(results)
     row = findings.lane_row(group.findings[0].get("lane"), f"finding {group.findings[0]['id']}")
-    part = _shape(row, group.findings[0])
+    part = _shape(row, group.findings[0], group.one_call)
     if retest is not None:
         part = replace(part, judge=functools.partial(_retest_judge, engagement), inconclusive=_retest_inconclusive)
+    # Each cited call's sends, as the reader reads them from its call: every send of the request in one call off the lab.
+    sends = web.SENDS if group.one_call else CALL_SENDS
     entries: list[dict[str, Any] | None] = []
     for n, result in enumerate(results, 1):
         entry: dict[str, Any] | None = None
@@ -1377,7 +1430,7 @@ def _judge_group(engagement: str, group: Group, results: list[Any], by_record: d
                 out.append(Outcome(f["id"], "unrecorded", why))
                 continue
             # A rug pull reproduced cites the first fresh run that shows it, every other verdict the last (R5C2).
-            out.append(_append(engagement, f, reached[cite], verdict, {}, reached, listed=listed, resumed=resumed, retest=retest))
+            out.append(_append(engagement, f, reached[cite], verdict, {}, reached, listed=listed, resumed=resumed, retest=retest, sends=sends))
         return out
     # A call that did not finish leaves nothing to judge, so the finding stays a candidate whatever the cause; the
     # first such call names why, and records from fewer than all of a group's finished calls are never judged.
@@ -1391,7 +1444,7 @@ def _judge_group(engagement: str, group: Group, results: list[Any], by_record: d
         failure_class = _failure_class(cdata, result)
         if failure_class is not None:
             extra["failure_class"] = failure_class
-        out.append(_append(engagement, f, entry, verdict, extra, reached, listed=listed, resumed=resumed, retest=retest))
+        out.append(_append(engagement, f, entry, verdict, extra, reached, listed=listed, resumed=resumed, retest=retest, sends=sends))
     return out
 
 
@@ -1450,11 +1503,12 @@ EXTRA_KEYS = ("failure", "failure_class")
 
 def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, verdict: Any, extra: dict[str, Any],
             replays: list[dict[str, Any]] | None = None, *, listed: dict[str, dict[str, Any]] | None = None,
-            resumed: dict[str, int] | None = None, retest: Retest | None = None) -> Outcome:
+            resumed: dict[str, int] | None = None, retest: Retest | None = None, sends: int = CALL_SENDS) -> Outcome:
     """Append one verdict entry for a finding findings.collect lists at the head, under a check that no verdict moved
     the finding first, that each entry it cites is in the chain and is one of this finding's calls (for web, a replay
     of its request), that no later call reported the finding again after the first of its finished calls, and that
-    the finding as the verdict would move it still fits its schema.
+    the finding as the verdict would move it still fits its schema. `sends` is each cited call's sends, as the schema
+    check reads them: one, or every send of the request for a group of one call off the lab.
 
     `call` is the entry `replay_entry` names. `replays` lists every call entry of the group that reached the chain, in
     chain order, and the verdict cites them as `replay_entries`; without it the verdict cites `call` alone, in the shape a
@@ -1571,7 +1625,7 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
             return (f"finding {fid} was reported again by audit entry {later}, after its replay entry {first}, so no verdict is written "
                     "on that replay; it stays a candidate for the next knight verify")
         held = None if replays is None else [{"chain_seq": e["seq"], "run_id": e["data"].get("run_id"), "evidence_sha256": e["data"].get("evidence_sha256"),
-                                               "sends": CALL_SENDS} for e in replays]
+                                               "sends": sends} for e in replays]
         # A retest read its finding before its replays ran, and the reader will hold it with every source up to this
         # entry: those collect listed after the replays, since a call that reported it later was refused above.
         at = {**f, "sources": listed[fid]["sources"]} if retest is not None else f

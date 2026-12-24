@@ -1414,3 +1414,26 @@ def test_the_lab_bundle_folder_is_gone_when_the_call_raises_or_is_halted(monkeyp
     else:
         assert box.run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=30, bundle=data).stopped == "halted"
     assert seen["mode"] == 0o444 and not seen["path"].parent.exists()
+
+
+# A halt kills a starting proxy by its labels, the start then raises, and the call was filed
+# as the proxy's fault, infra_transient. The holder's start asks the stop first and lets it win; the proxy's does too.
+@pytest.mark.parametrize("backend", ["docker"], indirect=True)
+def test_a_stop_that_lands_while_the_proxy_starts_is_filed_as_the_stop(backend, monkeypatch):
+    box, log, _ = backend
+    stub_proxy(box, log, monkeypatch, fails="the egress proxy exited before it said it was ready")
+    # The halt is answered once, as the proxy's start fails, and is lifted at once after: the first answer is the one
+    # the call keeps, and the question is not asked again, so no tool starts with no proxy.
+    stopped = asking(log, halt_when=lambda log, guard_up: ("start", EGRESS_NAME) in log
+                     and sum(1 for e in log[log.index(("start", EGRESS_NAME)):] if e[0] == "asked") == 1)
+    outcome = box.run(PROF, ARGV, "knight-nmap:test", PROXIED, name=NAME, stopped=stopped, ran=lambda: log.append(("ran",)), egress=a_proxy())
+    assert outcome.stopped == "halted" and ("ran",) not in log, (outcome, log)
+    assert [e for e in log[log.index(("start", EGRESS_NAME)):] if e[0] == "asked"] == [("asked", True)], log
+
+
+@pytest.mark.parametrize("backend", ["docker"], indirect=True)
+def test_a_proxy_start_that_fails_with_no_stop_still_raises(backend, monkeypatch):
+    box, log, _ = backend
+    stub_proxy(box, log, monkeypatch, fails="the egress proxy exited before it said it was ready")
+    with pytest.raises(egress.ProxyError):
+        box.run(PROF, ARGV, "knight-nmap:test", PROXIED, name=NAME, stopped=asking(log), ran=lambda: log.append(("ran",)), egress=a_proxy())

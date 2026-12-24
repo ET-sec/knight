@@ -3723,8 +3723,11 @@ def _verify_findings(args: argparse.Namespace) -> int:
             raise verifier.VerifierError(verifier.JSON_WITH_DRY_RUN)
         if verified.get("engagement") != args.engagement:
             raise verifier.VerifierError(f"the scope is for engagement {verified.get('engagement')!r}, not {args.engagement!r}")
+        one_road: list[tuple[dict[str, Any], str]] = []
         written = verifier.emit_calls(args.engagement, args.run_id, verified, Path(args.pub), Path(args.emit_calls), only=args.finding,
-                                      retest=args.retest)
+                                      retest=args.retest, skipped=one_road)
+        for f, why in one_road:
+            print(f"skip {f['id']}: {t(why)}")
         for path in written:
             print(f"wrote {t(str(path))}")
         # A retest's next step is the whole retest command, --retest included, since knight verify without it plans
@@ -4880,8 +4883,8 @@ def build_parser() -> argparse.ArgumentParser:
                             "timeout in seconds for every group, and a fixed reason code for every candidate it skips; no URL and no reason text")
     signed_cmd = verify_cmd.add_mutually_exclusive_group()
     signed_cmd.add_argument("--emit-calls", metavar="FOLDER",
-                            help="write the three replay calls of each request whose findings came from exploit class work, and the "
-                                 "one fresh run of each mcp-fuzz audience finding group, to FOLDER, one file each for knight approve --call; "
+                            help="write the three replay calls of each request whose findings came from exploit class work (off the lab, "
+                                 "one call of three sends, for one such request a run), and the one fresh run of each mcp-fuzz audience finding group, to FOLDER, one file each for knight approve --call; "
                                  "send nothing")
     signed_cmd.add_argument("--approvals", metavar="FOLDER",
                             help="the signed approvals for those calls, each under its call file's name; without one, such a request is skipped")

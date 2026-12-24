@@ -6356,11 +6356,11 @@ def _execute(
                     unmarked = mark_knight_net_spent(ident["id"], call["engagement"], SPENT_ROWS.format(engagement=call["engagement"]))
                     reasons += [unmarked] if unmarked else []
                 return refuse(reasons, failure.INFRA_FATAL, run_wide=True)
-            bound = bind_net_stamp(ident["id"], call["engagement"])
-            if bound:
-                if bound[1] == failure.INFRA_FATAL:
+            stamp_refused = bind_net_stamp(ident["id"], call["engagement"])
+            if stamp_refused:
+                if stamp_refused[1] == failure.INFRA_FATAL:
                     extra["failure"] = "harness"
-                return refuse([bound[0]], bound[1], run_wide=True)
+                return refuse([stamp_refused[0]], stamp_refused[1], run_wide=True)
             extra["isolation_basis"] = basis
         # A run paused or stopped while this call was checked or its image built: no claim, no approval spent.
         halted_why = run_stopped() if run_stopped else None
