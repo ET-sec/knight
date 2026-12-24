@@ -111,7 +111,6 @@ which its lane's own check will set, and nothing here sets it.
 
 from __future__ import annotations
 
-import contextlib
 import ipaddress
 import json
 import re
@@ -167,6 +166,21 @@ CONTAINER_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
 
 class GuardError(Exception):
     """The guard image could not be built, a guard did not come up, or a guard may not have been removed."""
+
+
+def left_of(exc: BaseException) -> str | None:
+    """The sentence start put on the exception that left it (`guard_left`), naming a guard that failed to start and may
+    still stand, its removal not confirmed, or None. Its own name,
+    since a RouteError's `left` is a yes or no. Any exception may carry it: a GuardError, the call's budget running out
+    (commit.BudgetSpent), a daemon's error or an interrupt."""
+    said = getattr(exc, "guard_left", None)
+    return said if isinstance(said, str) and said else None
+
+
+def words_with_left(exc: BaseException) -> str:
+    """The refusal's words for an exception a guard's start raised: its own, and the guard left standing, when one is."""
+    left = left_of(exc)
+    return f"{exc}; {left}" if left else str(exc)
 
 
 def image_tag(root: Path | None = None) -> str:
@@ -482,12 +496,17 @@ def start(
             if proc.returncode != 0:
                 raise GuardError(f"egress guard did not start: {proc.stderr.strip()}")
             _ready(name, daemon=daemon, env=env, limit=limit)
-    except Exception:
+    except BaseException as exc:
         # A guard whose docker run timed out or failed may still have been created and started by the daemon, and
         # one that never said ready, or whose call's budget ran out while it came up, may still run: each stands open
-        # to its address with no tool behind it.
-        with contextlib.suppress(GuardError, daemons.DaemonError):
+        # to its address with no tool behind it. An interrupt, a stop signal or a closed terminal while it comes up is
+        # caught too, so it is removed on the way out as cli.py says. A removal not confirmed is named on
+        # the exception that goes out (`guard_left`).
+        try:
             stop(name, daemon=daemon)
+        except (GuardError, daemons.DaemonError) as unremoved:
+            # On whatever goes out, a budget run out or an interrupt as much as a GuardError.
+            exc.guard_left = f"the guard {name} did not start and may still stand: {unremoved}"  # type: ignore[attr-defined]
         raise
     return name
 
@@ -672,6 +691,14 @@ def stop(name: str, *, daemon: daemons.Daemon) -> None:
         raise GuardError(f"{failed}, and {exc}") from failed
     if listed or listed.more:
         raise GuardError(f"{failed}, and docker ps still lists it") from failed
+    try:
+        # One made and not yet started, as after a docker run that ran out of time, is about to start, as
+        # the relay's kill asks it (relaycall._kill).
+        made = daemons.created(daemon, "--filter", f"name=^/?{name}$")
+    except daemons.DaemonError as exc:
+        raise GuardError(f"{failed}, and {exc}") from failed
+    if made or made.more:
+        raise GuardError(f"{failed}, and docker ps lists it created, about to start") from failed
 
 
 def drop_all(engagement: str, *, daemon: daemons.Daemon) -> list[str]:

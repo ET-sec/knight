@@ -1792,7 +1792,8 @@ def _execute(
                 ran=ran, deadline=hard, clock=now, broker=launch,
             )
         except (guard.GuardError, daemons.DaemonError) as exc:
-            return refuse([str(exc)], "failed", cls=failure.INFRA_TRANSIENT)
+            # A guard that failed to start and may still stand keeps the start open, named (guard.left_of).
+            return refuse([guard.words_with_left(exc)], "failed", cls=failure.INFRA_TRANSIENT, **({"unstopped": True} if guard.left_of(exc) else {}))
         except brokers.BrokerError as exc:
             # The broker did not say it was ready, so no fetcher started and nothing was sent; its text names the key id
             # alone, and its key was zeroed. A broker whose kill its daemon did not confirm may still run holding the

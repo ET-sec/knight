@@ -2654,6 +2654,16 @@ def through_route(routed: bool, engagement: str, address: str, port: object, ext
     return outcome
 
 
+def mark_guard_left(exc: BaseException, extra: dict[str, Any]) -> str:
+    """Mark the call unstopped when its guard failed to start and may still stand (guard.left_of), whatever the exception,
+    so a halt or knight reconcile finds it by its labels; there is no start in the chain yet. Returns the refusal's
+    failure class, the error's own or infra_transient, so an arm of _execute calls it in its refusal and stays one line;
+    the reason's words are guard.words_with_left's."""
+    if guard.left_of(exc) is not None:
+        extra["unstopped"] = True
+    return str(getattr(exc, "failure_class", failure.INFRA_TRANSIENT))
+
+
 def _lock_until(deadline: datetime | None, wait: Callable[[], float] | None) -> datetime | None:
     """How long a call may wait for knight-net's route lock: until its hard deadline or until what it may still wait
     before its commit (`wait`, the budget's left), whichever is sooner."""
@@ -3009,9 +3019,11 @@ def unsaid(words: str, engagement: str | None) -> str:
 def refusal_of(error: BaseException) -> str:
     """An error's words as a refusal's reason, carrying on its `sealed` (daemons.RouteError's, or the Refusal it was
     raised with, as audit.append raises a commit check's), so a refusal that passed through a raise keeps what goes to
-    the sealed record alone."""
+    the sealed record alone. A guard the error left standing is named after its words
+    (guard.words_with_left)."""
     sealed = getattr(error, "sealed", None) or getattr(error.args[0] if error.args else None, "sealed", None)
-    return Refusal(str(error), **sealed) if sealed else str(error)
+    said = guard.words_with_left(error)
+    return Refusal(said, **sealed) if sealed else said
 
 
 class Refusal(str):
@@ -6490,11 +6502,11 @@ def _execute(
                 return refuse([str(exc)], failure.INFRA_TRANSIENT)
             return failed_run(exc, template)
         except (RunError, guard.GuardError, daemons.DaemonError, commit.BudgetSpent) as exc:
-            # A stop the lookup asked about refuses as that stop, and the caller's hold hands the call back; anything
-            # else is the guard or the daemon failing, or the call's budget running out before its commit.
+            # A stop refuses as that stop, the caller's hold hands the call back; else the guard, daemon or budget failed.
+            mark_guard_left(exc, extra)
             if held_said:
                 return held_back()
-            return refuse([str(exc)], stop_class() if stop_said else failure.INFRA_TRANSIENT)
+            return refuse([guard.words_with_left(exc)], stop_class() if stop_said else failure.INFRA_TRANSIENT)
         call["resolved_address"] = address
         if removes is not None and address != plant_address:
             # A remove whose target now resolves to another address than its plant's would delete nothing of the
@@ -6823,7 +6835,7 @@ def _execute(
                 **({} if model_pipe is None else {"consume": model_pipe.consume, "pipe": model_pipe.feed}), **({} if relay_tag is None else {"relay": relay_for(relay_tag, address, egress_port, target)}),
             ), daemon_id=ident["id"], spend=call_class(call, prof, catalog_raw) == "exploit", deadline=hard, stopped=stopped, call_id=call_id, credential=bool(account or token_row), filed=lambda: bool(audit.halted(call["engagement"]) or (lane_stopped and lane_stopped()) or (run_killed and run_killed())), keep_output=unparsed_cap(output_cap, token=token, password=password, piped=model_pipe is not None, framed=prof.output_manifest is not None or capture is not None), wait=budget.left))
         except (guard.GuardError, daemons.DaemonError, commit.BudgetSpent) as exc:
-            return refuse([refusal_of(exc)], getattr(exc, "failure_class", failure.INFRA_TRANSIENT))
+            return refuse([refusal_of(exc)], mark_guard_left(exc, extra))
         except (egress.ProxyError, relaycall.RelayError) as exc:
             # The proxy or the relay did not say it was ready, so no tool started and nothing went out through it; its
             # text holds no key and no byte it carried. One whose kill, or a guard whose removal, the daemon did not

@@ -1968,6 +1968,44 @@ def test_a_guard_that_fails_refuses_the_call(verified, home, docker, monkeypatch
     assert len(docker.calls) == 1 and "-sL" in docker.calls[0]
 
 
+# A guard that failed to start and may still stand (GuardError.left) marks the call
+# unstopped, the tool's guard and the lookup's alike, so its start stays open for a halt or knight reconcile. Failed
+# before: a plain refusal.
+# The guard's sentence goes out on whatever exception left it, a budget run out included,
+# and the refusal's words name it.
+@needs_opa
+@pytest.mark.parametrize("which", ["tool", "lookup"])
+@pytest.mark.parametrize("raised", ["guard", "budget"])
+def test_a_guard_that_failed_to_start_and_may_still_stand_marks_the_call_unstopped(verified, home, docker, monkeypatch, which, raised):
+    from knight import commit
+
+    left = "the guard knight-left did not start and may still stand: egress guard knight-left may not have been removed: docker rm exited with 1"
+
+    def broken(*a, resolve=False, **k):
+        if resolve != (which == "lookup"):
+            return a[2]
+        exc = run.guard.GuardError("egress guard did not report ready") if raised == "guard" else commit.BudgetSpent("the call spent its budget")
+        exc.guard_left = left
+        raise exc
+
+    monkeypatch.setattr(run.guard, "start", broken)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and left in result.reasons[0] and "knight-left" in result.reasons[0], result.reasons
+    assert json.loads(sealed.text(result.record))["unstopped"] is True and _calls()[-1]["unstopped"] is True
+
+
+def test_a_refusal_names_a_guard_left_standing_and_keeps_its_sealed_half():
+    # The relay's end and the guard's end together: the tool's arm says both, and what a refusal keeps for
+    # the sealed record alone (Refusal.sealed) passes through beside the guard's sentence.
+    left = "the guard g did not start and may still stand: docker rm exited with 1"
+    plain, kept = run.guard.GuardError("egress guard did not report ready"), run.guard.GuardError(run.Refusal("no route", holder="h"))
+    assert run.refusal_of(plain) == "egress guard did not report ready"
+    plain.guard_left = kept.guard_left = left
+    assert run.refusal_of(plain) == f"egress guard did not report ready; {left}"
+    said = run.refusal_of(kept)
+    assert said == f"no route; {left}" and isinstance(said, run.Refusal) and said.sealed == {"holder": "h"}
+
+
 def test_a_call_whose_hash_differs_from_the_profile_is_refused(verified, home, docker):
     with pytest.raises(run.RunError, match="args_sha256"):
         run.execute(dict(SCAN, args_sha256="0" * 64), verified[0], verified[2])

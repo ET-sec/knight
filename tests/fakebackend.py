@@ -595,6 +595,7 @@ class FakeBackend:
         self.relay_fails: str | None = None
         self.relay_left: str | None = None
         self.drop_fails: str | None = None
+        self.drop_raises: BaseException | None = None  # raised during the drop, as an interrupt is
         # What the fake daemon says of a user namespace remap (identity), and the connections a relay call's guard let
         # out as the backend reads them before its drop and removal (guard.Counts), or why they were not read.
         self.userns: bool | None = False
@@ -920,13 +921,22 @@ class FakeBackend:
                     with self._lock:
                         self.events.append(("counts", run.guard_box.name))
                 relay_guard = self.relay_guard if stopped else container.RELAY_COUNTS_DROPPED
-            if run.guard_box is not None and may_run:
-                with self._lock:
-                    self.events.append(("drop", run.guard_box.name))
-            if run.guard_box is not None and may_run and self.drop_fails is not None:
-                left = container.RunError(f"the guard {run.guard_box.name} was told to drop all traffic and did not confirm it ({self.drop_fails}), so it was left standing")
+            # As Docker._guard_end: the guard is removed in every case, since its removal cuts the
+            # road, an interrupt during the drop included; only a removal not confirmed after a drop not
+            # confirmed is named with both.
+            try:
+                if run.guard_box is not None and may_run:
+                    with self._lock:
+                        self.events.append(("drop", run.guard_box.name))
+                    if self.drop_raises is not None:
+                        raise self.drop_raises
+            finally:
+                removed = self._remove(run.guard_box) if run.guard_box is not None else None
+            if run.guard_box is not None and may_run and self.drop_fails is not None and removed is not None:
+                left = container.RunError(f"the guard {run.guard_box.name} was told to drop all traffic and did not confirm it ({self.drop_fails}), "
+                                          f"and its removal was not confirmed ({removed}), so it may stand until its `until`")
             else:
-                left = self._remove(run.guard_box) if run.guard_box is not None else None
+                left = removed
             # OOM-FC: the holder is removed last, after the tool and the guard, as container.Docker._run removes it; a
             # holder that may still stand folds into `left`, so the call is marked unstopped, as for a guard. Its
             # message is _holder_stop's, naming it a holder, not a guard.

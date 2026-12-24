@@ -2440,6 +2440,25 @@ def test_a_bound_refusal_writes_its_code_into_the_lookups_query_entry(signed, bo
     assert "example.com" not in json.dumps(refused["reasons"])
 
 
+# A fetch whose guard failed to start and may still stand (GuardError.left) keeps its
+# start open, marked unstopped. Failed before: a plain failed query.
+def test_a_fetch_whose_guard_failed_to_start_and_may_still_stand_is_marked_unstopped(signed, box, monkeypatch):
+    allow_every_call(monkeypatch)
+    left = "the guard knight-left did not start and may still stand: egress guard knight-left may not have been removed: docker rm exited with 1"
+
+    def broken(*a, **k):
+        exc = osint.guard.GuardError("egress guard did not report ready")
+        exc.guard_left = left
+        raise exc
+
+    # The fetcher's guard, which the real backend starts before the fetcher, fails and may still stand.
+    monkeypatch.setattr(osint.guard, "start", broken)
+    result = go(box, call(), verified(signed))
+    assert result.status == "failed" and left in result.reasons[0], result.reasons
+    queries = [e["data"] for e in audit.read("lab-001") if e["kind"] == osint.QUERY]
+    assert queries and queries[-1]["unstopped"] is True
+
+
 def test_a_bound_refusal_after_a_fetch_whose_guard_cannot_be_removed_keeps_its_start_open(signed, box, monkeypatch, outer_deadline):
     # The bound's query says what every query of that fetch says, so it does not close a start whose guard may stand.
     allow_every_call(monkeypatch)

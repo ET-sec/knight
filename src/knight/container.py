@@ -994,7 +994,8 @@ class Backend(Protocol):
         the relay reaches the call's address. A relaycall.RelayError it raises ends the call as a BrokerError does, and
         its report lands on the outcome's `relay`. A relay its close did not confirm gone marks the call unstopped, and
         when the relay, or the tool beside it, may still run, the guard is told to drop all traffic before its removal
-        (guard.drop_one), and a drop not confirmed leaves it standing, named as left. A call handed no relay runs
+        (guard.drop_one) and then removed in every case, since its removal cuts the road; a removal
+        not confirmed is named as left, with the drop's word when that was not confirmed either. A call handed no relay runs
         exactly as it did before.
         """
         ...
@@ -2146,20 +2147,28 @@ class Docker:
         was confirmed too. Anything else, a start that raised something else, a kill or close not confirmed, a close
         that gave no report, or a tool's container whose removal was not confirmed, may leave something in the network.
 
-        The guard's rules outlive its container, and they open the destination to the relay's user. The drop is this
-        guard's alone (guard.drop_one), never guard.drop_all's, which would cut every call of the engagement; after it
-        nothing passes, loopback included. A drop not confirmed leaves the guard standing, named as left, since a
-        standing guard still drops everything at its `until`.
+        The guard's rules do not outlive its container: removing the guard takes its network card away, and the tool in
+        its namespace keeps loopback alone (measured on Docker 29.10.1: from the guard's `docker rm -f`
+        nothing arrived and the tool's eth0 was gone, while it kept running). So the guard is told to drop all traffic
+        first, this guard's alone (guard.drop_one), never guard.drop_all's, which would cut every call of the
+        engagement, and is then removed in every case, the drop confirmed or not: a guard left standing would keep the
+        road open until its `until`. Only a removal not confirmed leaves `until` as the last cut, named as left.
         """
         if not guarded:
             return None
         refused = isinstance(failed, relaycall.RelayError) and failed.left is None and relay_report is None
         stopped = relay_report is not None and not relay_report.unstopped and discarded is None
-        if relay_tried and not (refused or stopped):
-            why = guard.drop_one(guard_name, daemon=self.daemon)
-            if why is not None:
-                return RunError(f"the guard {guard_name} was told to drop all traffic and did not confirm it ({why}), so it was left standing")
-        return self._remove(guard_name)
+        why = None
+        try:
+            if relay_tried and not (refused or stopped):
+                why = guard.drop_one(guard_name, daemon=self.daemon)
+        finally:
+            # An interrupt during the drop still removes the guard.
+            left = self._remove(guard_name)
+        if left is not None and why is not None:
+            return RunError(f"the guard {guard_name} was told to drop all traffic and did not confirm it ({why}), and its removal "
+                            f"was not confirmed ({left}), so it may stand until its `until`")
+        return left
 
     def run(
         self,

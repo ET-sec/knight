@@ -425,6 +425,42 @@ def test_real_guard_cuts_its_tool_off_at_its_deadline_and_stays_cut(net, juice, 
             guard.stop(name, daemon=net)
 
 
+def test_removing_a_guard_cuts_its_tools_road_at_once_and_the_tool_keeps_running(net, juice, guard_image):
+    # Owed on the VM's list: the measurement is the lab's daemon's alone, the Linux test machine's
+    # Docker 29.10.1, where from a guard's `docker rm -f` nothing its tool fetched arrived and the tool's eth0 was gone,
+    # while it kept running, so container.Docker._guard_end removes a guard in every case. knight-net's rootless daemon
+    # is owed this run: a tool in the guard's namespace fetches once a second, the guard is removed with no drop and no
+    # `until`, and from then on no fetch arrives, the tool's eth0 is gone, and it still runs. Some kernels put an idle
+    # tunnel card into every new network, so the card asked about is eth0 alone.
+    eng = livelab.engagement("net-guard-removed")
+    name = guard.start(juice, lab.NETWORK, f"knight-test-guard-removed-{eng}", "g", eng, daemon=net)
+    held_tool = f"knight-test-removed-tool-{eng}"
+
+    def get():
+        return livelab.docker("exec", held_tool, "wget", "-q", "-T", "3", "-O", "/dev/null", f"http://{juice}:{JUICE_PORT}/", daemon=net)
+
+    try:
+        held = livelab.docker("run", "-d", "--rm", "--name", held_tool, "--network", f"container:{name}", "--cap-drop", "ALL",
+                              "--user", "65534:65534", "--read-only", "--entrypoint", "sleep", guard_image, "300", daemon=net)
+        assert held.returncode == 0, held.stderr
+        for _ in range(3):
+            assert get().returncode == 0
+            time.sleep(1)
+        guard.stop(name, daemon=net)
+        assert livelab.ps("-q", "--filter", f"name=^{name}$", daemon=net) == []
+        assert livelab.ps("-q", "--filter", f"name=^{held_tool}$", daemon=net) != [], "the tool stopped with its guard"
+        for _ in range(10):
+            cut = get()
+            assert cut.returncode != 0 and "No such container" not in cut.stderr, (cut.returncode, cut.stderr)
+            time.sleep(1)
+        cards = livelab.docker("exec", held_tool, "ls", "/sys/class/net", daemon=net)
+        assert cards.returncode == 0 and "eth0" not in cards.stdout.split(), cards.stdout
+    finally:
+        livelab.docker("rm", "-f", held_tool, daemon=net)
+        with contextlib.suppress(guard.GuardError):
+            guard.stop(name, daemon=net)
+
+
 def test_a_brokered_guard_lets_only_the_brokers_user_dial_out(net, juice, guard_image):
     # The guard of a brokered call opens its address only to the broker's user (guard.sh --owner), and the tool beside
     # it, which shares the namespace, is refused. The owner match runs in the guard's namespace on a rootless daemon

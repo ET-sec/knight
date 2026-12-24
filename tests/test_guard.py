@@ -126,6 +126,78 @@ def test_guard_that_never_reports_ready_is_removed(fake):
     assert ["rm", "-f", "g"] in [dockerargv.args(c) for c in f.calls]
 
 
+# A guard that failed to start and whose removal was not confirmed may still stand; its
+# GuardError names it (`left`), so the arms that catch it mark the call unstopped. Failed before: no `left`.
+def test_a_guard_that_failed_to_start_and_may_still_stand_is_named(fake, monkeypatch):
+    fake(ready=False)
+    unconfirmed = "egress guard g may not have been removed: docker rm exited with 1"
+
+    def stuck(name, *, daemon):
+        raise guard.GuardError(unconfirmed)
+
+    monkeypatch.setattr(guard, "stop", stuck)
+    with pytest.raises(guard.GuardError, match="did not report ready") as raised:
+        guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", daemon=daemons.lanes())
+    said = f"the guard g did not start and may still stand: {unconfirmed}"
+    assert guard.left_of(raised.value) == said and guard.words_with_left(raised.value) == f"egress guard did not report ready; {said}"
+
+
+# The likeliest case. The call's budget runs out while the guard comes up, which raises
+# commit.BudgetSpent, not a GuardError, and the slow daemon then does not confirm the removal: the sentence goes out on
+# the BudgetSpent too. Failed before: no sentence, a plain refusal.
+def test_a_budget_that_runs_out_while_a_guard_comes_up_names_the_guard_it_could_not_remove(fake, monkeypatch):
+    from knight import commit
+
+    fake()
+    unconfirmed = "egress guard g may not have been removed: docker rm did not finish in 60 seconds"
+
+    def spent(name, **_):
+        raise commit.BudgetSpent("the call spent its budget before its commit")
+
+    def stuck(name, *, daemon):
+        raise guard.GuardError(unconfirmed)
+
+    monkeypatch.setattr(guard, "_ready", spent)
+    monkeypatch.setattr(guard, "stop", stuck)
+    with pytest.raises(commit.BudgetSpent) as raised:
+        guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", daemon=daemons.lanes())
+    assert guard.left_of(raised.value) == f"the guard g did not start and may still stand: {unconfirmed}"
+
+
+def test_a_guard_that_failed_to_start_and_was_removed_names_nothing(fake):
+    fake(ready=False)
+    with pytest.raises(guard.GuardError, match="did not report ready") as raised:
+        guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", daemon=daemons.lanes())
+    assert guard.left_of(raised.value) is None and guard.words_with_left(raised.value) == "egress guard did not report ready"
+
+
+# A guard whose docker rm failed was read as gone when docker ps listed it made and not
+# yet started, as after a docker run that ran out of time. It is not gone. Failed before: stop returned.
+def test_a_guard_made_and_not_yet_started_is_not_read_as_removed(monkeypatch):
+    monkeypatch.setattr(guard, "_docker", lambda argv, env, what, verb, seconds=None: subprocess.CompletedProcess(argv, 1, "", ""))
+    monkeypatch.setattr(guard.daemons, "running", lambda daemon, *filters: daemons.Listed([]))
+    monkeypatch.setattr(guard.daemons, "created", lambda daemon, *filters: daemons.Listed(["0123456789ab"]))
+    with pytest.raises(guard.GuardError, match="lists it created, about to start"):
+        guard.stop("g", daemon=daemons.lanes())
+
+
+# An interrupt, a stop signal or a closed terminal while the guard comes up left it
+# standing, since start cleaned up on Exception alone. It is removed on the way out now, and the interrupt goes on.
+# Failed before: no removal.
+def test_an_interrupt_while_a_guard_comes_up_removes_it_and_goes_on(fake, monkeypatch):
+    fake()
+    removed = []
+
+    def interrupted(name, **_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(guard, "_ready", interrupted)
+    monkeypatch.setattr(guard, "stop", lambda name, *, daemon: removed.append(name))
+    with pytest.raises(KeyboardInterrupt):
+        guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", daemon=daemons.lanes())
+    assert removed == ["g"]
+
+
 def test_guard_that_exits_early_is_reported(fake):
     fake(ready=False, inspect_ok=False)
     with pytest.raises(guard.GuardError, match="exited before"):
@@ -1114,7 +1186,9 @@ def test_a_refused_guard_removal_docker_ps_no_longer_lists_counts_as_removed(mon
     # `rm -f` comes, which then fails for that alone; docker ps not listing it confirms it no longer runs.
     daemon = removal(monkeypatch, 1, "")
     assert guard.stop("g", daemon=daemons.lanes()) is None
-    assert daemon.calls == [["rm", "-f", "g"], ["ps", "-q", "--filter", "name=^/?g$"]]
+    # A guard made and not yet started is asked about too, as the relay's kill asks it.
+    assert daemon.calls == [["rm", "-f", "g"], ["ps", "-q", "--filter", "name=^/?g$"],
+                            ["ps", "-a", "-q", "--filter", "status=created", "--filter", "name=^/?g$"]]
 
 
 def test_a_guard_removal_that_exits_0_asks_nothing_more(monkeypatch):

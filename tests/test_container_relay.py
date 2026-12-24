@@ -178,19 +178,50 @@ def test_a_relay_that_fails_to_start_runs_no_tool_on_either_backend(backend, mon
 
 @pytest.mark.parametrize("drop", ["confirmed", "unconfirmed"])
 def test_a_relay_whose_kill_at_its_start_is_unconfirmed_gets_its_guards_drop_before_the_removal(backend, monkeypatch, drop):
-    """And the guard's rules outlive its container and open the destination to the
-    relay's user, so the guard is told to drop all traffic first; a drop not confirmed leaves it standing, named."""
+    """And the guard is told to drop all traffic first. Removing the guard takes its network card away, so it is removed
+    whether the drop was confirmed or not; a guard left standing would keep the road open until its `until`. Failed
+    before: an unconfirmed drop left it standing, with no removal."""
     box, log, _ = backend
     stub_relay(box, log, monkeypatch, fails=NOT_READY, left=LEFT, drop_fails=None if drop == "confirmed" else "guard.sh drop exited with 1")
     with pytest.raises(relaycall.RelayError) as info:
         box.run(PAGES, ARGV, "knight-nmap:test", RELAYED, name=NAME, relay=a_relay())
-    assert info.value.left.startswith(LEFT)
-    if drop == "confirmed":
-        assert log == [("start", GUARD_NAME), ("start", RELAY_NAME), ("drop", GUARD_NAME), ("remove", GUARD_NAME)]
-        assert info.value.left == LEFT
+    assert log == [("start", GUARD_NAME), ("start", RELAY_NAME), ("drop", GUARD_NAME), ("remove", GUARD_NAME)]
+    assert info.value.left == LEFT and "left standing" not in info.value.left
+
+
+def test_an_interrupt_during_the_guards_drop_still_removes_it(backend, monkeypatch):
+    """Ctrl-C, a stop signal or a closed terminal during the drop, which may take seconds,
+    jumped over the removal, in the one case where a relay or a tool may still run. The removal is in the drop's
+    finally now, on both backends. Failed before: no removal."""
+    box, log, _ = backend
+    stub_relay(box, log, monkeypatch, fails=NOT_READY, left=LEFT)
+    if isinstance(box, fakebackend.FakeBackend):
+        box.drop_raises = KeyboardInterrupt()
     else:
-        assert log == [("start", GUARD_NAME), ("start", RELAY_NAME), ("drop", GUARD_NAME)]
-        assert f"the guard {GUARD_NAME} was told to drop all traffic and did not confirm it (guard.sh drop exited with 1), so it was left standing" in info.value.left
+        def interrupted(name, *, daemon):
+            log.append(("drop", name))
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(guard, "drop_one", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        box.run(PAGES, ARGV, "knight-nmap:test", RELAYED, name=NAME, relay=a_relay())
+    assert log[-2:] == [("drop", GUARD_NAME), ("remove", GUARD_NAME)]
+
+
+def test_a_guard_whose_drop_and_removal_are_both_unconfirmed_is_named_with_both_and_its_until(backend, monkeypatch):
+    """Only a removal not confirmed leaves `until` as the last cut, and the call names it so."""
+    box, log, _ = backend
+    stub_relay(box, log, monkeypatch, fails=NOT_READY, left=LEFT, drop_fails="guard.sh drop exited with 1")
+    why = "docker rm exited with 1"
+    if isinstance(box, fakebackend.FakeBackend):
+        box.remove_fails = why
+    else:
+        monkeypatch.setattr(container.Docker, "_remove", lambda self, name: log.append(("remove", name)) or guard.GuardError(why))
+    with pytest.raises(relaycall.RelayError) as info:
+        box.run(PAGES, ARGV, "knight-nmap:test", RELAYED, name=NAME, relay=a_relay())
+    assert ("drop", GUARD_NAME) in log and ("remove", GUARD_NAME) in log
+    assert (f"the guard {GUARD_NAME} was told to drop all traffic and did not confirm it (guard.sh drop exited with 1), and its "
+            "removal was not confirmed") in info.value.left and "so it may stand until its `until`" in info.value.left
 
 
 @pytest.mark.parametrize("drop", ["confirmed", "unconfirmed"])
@@ -203,10 +234,11 @@ def test_both_backends_mark_a_call_whose_relay_may_still_run_unstopped_and_drop_
     assert f"the relay {RELAY_NAME} may still run" in outcome.cleanup
     # No count read stands between a relay that may still run and its guard's drop, which
     # clears the counts, so they are unread in fixed words, never 0.
-    tail = [("close", RELAY_NAME), ("drop", GUARD_NAME), *([("remove", GUARD_NAME)] if drop == "confirmed" else [])]
+    # Removed whether the drop was confirmed or not, since the removal cuts the road.
+    tail = [("close", RELAY_NAME), ("drop", GUARD_NAME), ("remove", GUARD_NAME)]
     assert log[-len(tail):] == tail and ("counts", GUARD_NAME) not in log
     assert outcome.relay_guard == container.RELAY_COUNTS_DROPPED
-    assert (f"the guard {GUARD_NAME} was told to drop all traffic" in outcome.cleanup) is (drop == "unconfirmed")
+    assert f"the guard {GUARD_NAME} was told to drop all traffic" not in outcome.cleanup
 
 
 def unremoved(box, monkeypatch):
