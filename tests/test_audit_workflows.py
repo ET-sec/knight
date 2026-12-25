@@ -209,7 +209,7 @@ def _copy_tracked(at: Path, where=lambda name: True) -> Path:
 def root_template(tmp_path_factory):
     """The tree `root` copies, built once per worker: every tracked file of this repository outside .github, copied and
     staged in a git repository. Its one `git add` hashes the whole tree (48 MB), which took 1.2 to 1.9 s alone and
-    outran gitrepo's 60 s in a whole suite's disk stall (cause e), so it is built under the 600 s a hang
+    outran the 60 s gitrepo then gave in a whole suite's disk stall (cause e), so it is built under the 600 s a hang
     guard gives, once, not under each test."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(gitrepo, "GIT_SECONDS", 600)
@@ -233,7 +233,7 @@ def whole(root):
 
 @pytest.mark.parametrize("name", ["root", "whole"])
 def test_the_root_copy_hashes_no_tree_under_its_own_test(tmp_path, monkeypatch, request, name):
-    # Each test's root once copied the whole tree and ran one `git add .` over it under gitrepo's 60 s,
+    # Each test's root once copied the whole tree and ran one `git add .` over it under the 60 s of then,
     # which a whole suite's disk stall outran (two setup errors; 1.2 to 1.9 s alone). A git add under this
     # test's own folder is refused here, but for .github's: the copy it gets is a whole one all the same.
     real = gitrepo._git

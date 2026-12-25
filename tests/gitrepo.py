@@ -9,7 +9,8 @@ import os
 import subprocess
 from pathlib import Path
 
-GIT_SECONDS = 60
+# A hang guard and no measure of git: one `git add` of a whole copy outran 60 seconds on a busy disk, with nothing wrong.
+GIT_SECONDS = 600
 # Set by a git hook or by the shell, any of these would point git at another repository or index.
 CLEARED = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
 
