@@ -2,6 +2,8 @@
 067555fa288c21c73e3fb10173bbb3ec22617967:docs/concepts/web-and-apis.md:generic-api-key:157
 # tests/fixtures/binding/exec_sha256.json, row web/zap/api: the value is the public SHA-256 of the profile's members, which tests/test_binding.py recomputes, not a credential; line 31 after an earlier merge; line 33 once new rows joined above it; line 34 once the web/signin/swap row joins above it; line 35 once the web/api-map/static row is above it too; line 36 once the web/replay/race row joins above it; line 37 once the web/signin/seed row joins above it; line 41 once the web/playwright/browse, web/smugglex/scan, web/web-cache-vulnerability-scanner/scan and web/signin/upgrade rows are above it too; line 42 once the web/api-map/browser row is above it too
 tests/fixtures/binding/exec_sha256.json:generic-api-key:42
+# The same row at line 41 in main's history, the busybox pin, which the full history scan still reads after the line above moved to 42; pinned to that commit alone
+038ef2711c4e751b87ae76f429713784f084365b:tests/fixtures/binding/exec_sha256.json:generic-api-key:41
 # The same row at line 32 in main's history, in an earlier merge, which the full history scan still reads after the line above moved to 33; pinned to that commit alone
 3987c0307f3450e2cacc01b4268c3e4f92b94c9d:tests/fixtures/binding/exec_sha256.json:generic-api-key:32
 # The same row at line 33 in main's history, in another merge, which the full history scan still reads after the line above moved to 36; pinned to that commit alone
