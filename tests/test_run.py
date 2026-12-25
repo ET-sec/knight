@@ -40,8 +40,6 @@ import dockerargv
 import dockercli
 import dockerinfo
 import fakebackend
-import livelab
-from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import sealed
 from fakedns import R1, R2, World
 from test_binding import read_from, reclassed, set_entry
@@ -58,10 +56,6 @@ EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
 ZAP_SESSION_VALUES = ROOT / "tests" / "fixtures" / "zap" / "session-values.json"
 ZAP_SCAN = {"engagement": "lab-001", "run_id": "z1", "lane": "web", "tool": "zap", "profile": "baseline", "target": "juice-shop.lab.test",
             "inputs": {"scheme": "http", "port": 3000, "spider_minutes": 1, "max_depth": 3}}
-live = pytest.mark.skipif(
-    os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
-    reason="set KNIGHT_LAB_TESTS=1 with Docker running and the lab up",
-)
 
 SCAN = {
     "engagement": "lab-001",
@@ -2778,46 +2772,6 @@ def test_run_calls_dry_run_refuses_where_its_scope_verify_would_write(verified, 
     assert shown.err.startswith("refuse: ") and "has not recorded the passkey settings in force, and a read only verify writes nothing" in shown.err
     assert_wrote_nothing(home, before, docker, fake, "lab-001", ["r1"])
     assert_verify_would_write(verified[3], verified[2], "lab-001")
-
-
-# --- the real thing ---------------------------------------------------------------
-
-
-@live
-def test_real_scan_of_the_lab_finds_juice_shop(verified, home):
-    from knight import lab
-
-    lab.up()
-    eng = livelab.engagement("scan")
-    _, public, scope_doc = livelab.signed(home.parent, eng)
-    result = run.execute(dict(SCAN, engagement=eng), scope_doc, public)
-    assert result.status == "done", result.reasons
-    xml = sealed.evidence_bytes(eng, result.evidence_sha256).decode()
-    assert 'portid="3000"' in xml and 'state="open"' in xml
-    assert any(a["port"] == 3000 and a["state"] == "open" for a in result.assets)
-
-
-@live
-def test_the_recorded_image_ids_match_docker_image_inspect(verified, home, monkeypatch):
-    # The exit sentence: run records carry image ids that docker image inspect matches. A lab name scan readies nmap's
-    # image for the lookup and the scan and the guard's image; each id the record holds is the one docker image
-    # inspect gives that image on the lanes daemon.
-    from knight import lab
-
-    lab.up()
-    guards = []
-    real = container.Docker.guard_image
-    monkeypatch.setattr(container.Docker, "guard_image", lambda self, *a, **k: guards.append(real(self, *a, **k)) or guards[-1])
-    eng = livelab.engagement("image-ids")
-    _, public, scope_doc = livelab.signed(home.parent, eng)
-    result = run.execute(dict(SCAN, engagement=eng), scope_doc, public)
-    assert result.status == "done", result.reasons
-    record = json.loads(sealed.text(result.record))
-    (guard_image,) = guards
-    for key, name in (("image_id", record["image"]), ("resolve_image_id", record["resolve_image"]), ("guard_image_id", guard_image)):
-        inspected = livelab.docker("image", "inspect", "--format", "{{.Id}}", name)
-        assert inspected.returncode == 0, inspected.stderr
-        assert record[key] == inspected.stdout.strip(), key
 
 
 # --- audit chain and halt in the run loop ---------------------------------------

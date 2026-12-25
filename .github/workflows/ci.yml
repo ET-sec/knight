@@ -532,6 +532,7 @@ jobs:
           tests/test_records.py
           tests/test_report_joust.py
           tests/test_run.py
+          tests/live/test_run_live.py
           tests/test_run_api_map.py
           tests/test_run_egress.py
           tests/test_run_signin.py
@@ -1605,13 +1606,14 @@ jobs:
           sudo grep "listening on" "$dir/tcpdump.log"
           echo "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"
       # Three modules moved here unchanged, so each lab job records under the 2160 s warning line in
-      # scripts/lab-minutes.toml: tests/test_zap.py from lab-2, tests/test_run.py from lab-3 (where it had come from
-      # lab) and tests/live/test_crash_points_live.py from lab. U2b's brief exit test,
+      # scripts/lab-minutes.toml: tests/test_zap.py from lab-2, tests/test_run.py from lab-3 (where it had come from lab)
+      # and tests/live/test_crash_points_live.py from lab. The two live tests of tests/test_run.py
+      # have a module of their own since, tests/live/test_run_live.py, and the unit shards alone run the offline ones. U2b's brief exit test,
       # tests/live/test_m5_brief_exit.py, runs here too, so lab stays under that line.
       # The browser egress live tests (re-anchored onto 2e1e40269) ran here in place of
       # tests/live/test_crash_points_live.py, which went to lab-2 then and is back in lab. The live retest test,
-      # tests/live/test_m3b_retest.py, went back to lab-2, where it had run before. Later the browser egress tests
-      # moved on to lab-5 and the retest test back here, so each lab job records under that line.
+      # tests/live/test_m3b_retest.py, went back to lab-2, where it had run before. Later the browser egress tests moved on to lab-5 and the
+      # retest test back here, so each lab job records under that line.
       - name: Live tests against the bundled lab, the ZAP, run, brief exit and retest tests
         env:
           PYTHONPATH: src
@@ -1622,7 +1624,7 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: >-
           timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/test_zap.py
-          tests/test_run.py
+          tests/live/test_run_live.py
           tests/live/test_m5_brief_exit.py
           tests/live/test_m3b_retest.py
           --durations=15

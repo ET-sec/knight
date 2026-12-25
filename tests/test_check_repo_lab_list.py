@@ -401,6 +401,15 @@ def test_the_shipped_lab_account_test_runs_with_short_tracebacks_and_a_step_with
         " traceback prints each frame's arguments, which hold the lab's seeded accounts there"]
 
 
+def test_the_run_loops_live_tests_have_a_module_of_their_own():
+    # A lab job runs a listed module whole, so with tests/test_run.py on its list lab-4 ran that module's offline tests
+    # again, one after another: about 850 to 960 s of its 2520 (runs 51338108382, 51338097250 and 51270335093).
+    doc = yaml.safe_load((REPO / CI).read_text())
+    holding = [n for n in _lab_jobs(doc) if "tests/live/test_run_live.py" in _lab_modules(doc, n)]
+    assert holding == ["lab-4"], holding
+    assert not [n for n in _lab_jobs(doc) if "tests/test_run.py" in _lab_modules(doc, n)]
+
+
 # The one live module that runs knight tools install for itself (tests/test_livelab.py INSTALLS_ITSELF).
 INSTALLS = "tests/live/test_tools_install_live.py"
 

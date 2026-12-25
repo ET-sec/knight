@@ -179,7 +179,9 @@ install_seconds = 450.44
 [lab-4.modules]
 "tests/test_zap.py" = 350.167  # measured in the lab-2 job on run 47091893550, moved here
 # Measured in the lab job, which ran it before an earlier decision moved it to lab-3; moved here.
-"tests/test_run.py" = 551.266
+# The two live tests of tests/test_run.py, which stand here since that module's offline tests left the lab job. A
+# projection: their calls took 20.15 s and 18.36 s on run 51338108382, and 6.49 s for their set-up and take-down.
+"tests/live/test_run_live.py" = 45.0
 # The two live calls of garak's brief buff, closing t2 and closing model, each with
 # the ai profile's services started and removed by its own ai_lab: the module's own run, 101.89 s, measured locally on
 # 2026-12-05, not on CI. It runs here, not in lab; replaced after lab-4's first run with it.
