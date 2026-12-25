@@ -124,6 +124,9 @@ GAPS = "exhausted_with_gaps"
 # A retest that reproduces a fixed finding moves it back to verified, and is not a finding the loop found.
 FINDING_MOVES = ("finding_replayed", "finding_dropped", "finding_rejected", "finding_retest_fixed", "finding_retest_reproduced")
 VERIFIED = "finding_replayed"
+# The one of them that ends no goal by itself: of a verified finding it says what already stands, and a finding it moved
+# back had been shown fixed first, by an entry that ended the goal.
+BACK = "finding_retest_reproduced"
 # The one of them a person signs (findings.REJECTED): it moves its finding only when its statement verifies (_rejection_signed).
 REJECTED = "finding_rejected"
 # A copy of scope.GOAL_SEVERITIES, ZAP's risk words, lowest first: the severity a `verified_finding` goal signs and
@@ -834,7 +837,8 @@ def verified_finding(entries: list[dict[str, Any]], said: Any, severity: Any, *,
     beside each, the number of its verdict entry under `entries`. The goal is reached only when `met` is true, the two
     lists are lists of one length that name at least one finding, each finding and each entry number once, and for
     every pair the chain read here holds that entry number as a `finding_replayed` entry, written after the newest
-    loop's `loop_started`, that names that finding, with no later entry that moves the same finding (FINDING_MOVES):
+    loop's `loop_started`, that names that finding, with no later entry that moves the same finding (FINDING_MOVES
+    but BACK, which follows one of the others whenever it moves a finding):
     a drop or a signed rejection after it means the chain no longer holds the finding verified, whatever the child
     read. A rejection is signed only when its statement verifies with the operator's pair in `public_key`
     (_rejection_signed; with no key none is), the test the goal child reads it by. One pair that fails reaches
@@ -873,7 +877,7 @@ def verified_finding(entries: list[dict[str, Any]], said: Any, severity: Any, *,
     for e in entries:
         by_seq[e["seq"]] = e
         named = _data(e).get("finding")
-        if isinstance(named, str) and _moves(e, signed):
+        if isinstance(named, str) and _moves(e, signed) and e.get("kind") != BACK:
             moved[named] = max(e["seq"], moved.get(named, e["seq"]))
     for at, finding in enumerate(ids):
         number = numbers[at]

@@ -17,7 +17,7 @@ the repository's own .github, called here as they are, so they have one source:
   statuses, or leaves its permissions unset;
 - check_workflows: every action is pinned to a commit;
 - check_lab_list: a lab job is one pinned shape (lab equals one of two pinned shapes, LAB_STEPS and
-  LAB_STEPS_BEFORE_JOUST, step for step, every lab-<n> equals the same one less the lab-only steps it omits, and all
+  LAB_STEPS_BEFORE_DISK, step for step, every lab-<n> equals the same one less the lab-only steps it omits, and all
   the lab jobs hold the same shape, until the narrow pull request of the three pull request path leaves LAB_STEPS
   alone; the lab jobs are exactly one set of LAB_JOB_NAME_SETS, the runner and timeout are pinned by value, the live
   step is the exact pytest form, and KNIGHT_LAB_TESTS is found by name only in a lab job's live step env across all of

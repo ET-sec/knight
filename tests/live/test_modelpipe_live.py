@@ -50,6 +50,7 @@ from typing import Any
 import pytest
 
 import livelab
+import standin_model
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 from knight import container, daemons, lab, modelpipe, profile, providers, run
 
@@ -240,15 +241,6 @@ def stand_in(monkeypatch: pytest.MonkeyPatch) -> Iterator[StandIn]:
     listener.listen(16)
     made = StandIn(base_url="", gateway=gateway, port=listener.getsockname()[1])
 
-    def accept() -> None:
-        while True:
-            try:
-                conn, peer = listener.accept()
-            except OSError:
-                return
-            made.seen.append(peer[0])
-            conn.close()
-
     class Model(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - the handler's own name
             self._answer({"models": [{"name": MODEL, "digest": PIN}]})
@@ -271,16 +263,19 @@ def stand_in(monkeypatch: pytest.MonkeyPatch) -> Iterator[StandIn]:
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model)
     made.base_url = f"http://127.0.0.1:{server.server_port}"
-    threads = [threading.Thread(target=accept, daemon=True), threading.Thread(target=server.serve_forever, daemon=True)]
-    for t in threads:
-        t.start()
+    # No accept here waits without a limit, and each thread ends before its socket closes.
+    server.socket.settimeout(standin_model.ACCEPT_SECONDS)
+    dials = standin_model.DialCounter(listener, made.seen)
+    serving = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
     monkeypatch.setattr(providers, "send", REAL_SEND)
     try:
         yield made
     finally:
         server.shutdown()
+        serving.join(standin_model.STOP_SECONDS)
         server.server_close()
-        listener.close()
+        dials.close()
 
 
 @pytest.fixture

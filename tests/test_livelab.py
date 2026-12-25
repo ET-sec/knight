@@ -611,6 +611,21 @@ def test_every_module_with_live_lab_tests_imports_lab_tools():
     assert len(found) >= 15 and [rel for rel, imports in found.items() if not imports] == []
 
 
+# The browser egress module put its page servers on the lab's network and never brought the lab up, so its tests passed
+# only where another module had, and failed on a runner where they run first. This holds each module
+# to one call that brings the lab up, not each test to getting it, and reads only a module that names lab.NETWORK.
+def _brings_the_lab_up(tree: ast.Module) -> bool:
+    """Whether a module calls lab.up or lab.up_net, or enters one of livelab's profiles, which call lab.up."""
+    calls = {ast.unparse(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
+    return bool(calls & {"lab.up", "lab.up_net"}) or any(c.startswith("livelab.") and c.endswith("_profile") for c in calls)
+
+
+def test_every_live_module_on_the_labs_network_brings_the_lab_up():
+    found = {path.relative_to(TESTS).as_posix(): _brings_the_lab_up(tree) for path, _, tree in _live_functions()
+             if any(isinstance(n, ast.Attribute) and ast.unparse(n) == "lab.NETWORK" for n in ast.walk(tree))}
+    assert len(found) >= 10 and [rel for rel, up in found.items() if not up] == []
+
+
 # A lab_tools fixture of a module's own stands in for livelab's only when pytest runs it for every test, as livelab's does,
 # and its body seeds the homes: it calls livelab.seed itself or through a function of the module that does.
 PLANTED = '''
@@ -952,6 +967,93 @@ def test_the_m3b_exit_tests_approve_signs_the_active_call_with_the_argument_hash
     assert json.loads(call.read_text())["args_sha256"] == signed["args_sha256"]
 
 
+# --- the browse tests' first whole run on CI: a helper called without its last argument, and a link named by its hour ---
+# tests/test_m3b_browser.py runs whole on CI alone. Its first run to reach these lines failed on a call of the exit
+# test's `witnessed` with no `lanes`, and on a link's name that held the file time of Juice Shop v20.3.0, where the lab
+# had moved to v20.4.0.
+
+def test_every_call_of_an_m3b_exit_helper_hands_it_what_it_takes():
+    # A live test's body runs on CI alone, so a helper that gains an argument breaks its callers where no unit test looks.
+    import inspect
+
+    import test_m3b_exit
+
+    bound, wrong = set(), []
+    for path in sorted(TESTS.rglob("test_*.py")):
+        if path.name == "test_m3b_exit.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        names = {a.asname or a.name: a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module == "test_m3b_exit" for a in n.names}
+        for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
+            f = call.func
+            name = names.get(f.id) if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) and ast.unparse(f.value) == "test_m3b_exit" else None
+            helper = getattr(test_m3b_exit, name, None) if name else None
+            if not inspect.isfunction(helper) or any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
+                continue
+            where = f"{path.relative_to(TESTS)}: {ast.unparse(call)}"
+            try:
+                inspect.signature(helper).bind(*call.args, **{k.arg: k.value for k in call.keywords})
+            except TypeError as exc:
+                wrong.append(f"{where}: {exc}")
+            bound.add((path.name, name))
+    assert wrong == []
+    assert ("test_m3b_browser.py", "witnessed") in bound and ("test_m3b_state_change.py", "witnessed") in bound
+
+
+def _listing(*entries):
+    """Juice Shop's /ftp page cut to what names a link: each entry's href, name, size and time."""
+    rows = "".join(f'<li><a href="{href}" class="icon" title="{name}"><span class="name">{name}</span><span class="size">{size}</span>'
+                   f'<span class="date">{when}</span></a></li>\n' for href, name, size, when in entries)
+    return f'<h1><a href="">~</a> / <a href="ftp">ftp</a></h1><ul id="files" class="view-tiles">{rows}</ul>'
+
+
+KDBX = ("ftp/incident-support.kdbx", "incident-support.kdbx", "3246")
+
+
+@pytest.mark.parametrize("when, said", [
+    ("10/11/2026 10:37:21 PM", "10/11/2026 10:37:21 PM"),
+    ("11/8/2026 6:44:34 PM", "11/8/2026 6:44:34 PM"),
+    ("08.11.2026 18:44:34", "08.11.2026 18:44:34"),
+    ("11/8/2026 6:44:34\u202fPM", "11/8/2026 6:44:34 PM"),
+], ids=["Juice Shop v20.3.0", "Juice Shop v20.4.0", "another language and hour", "a narrow space before PM"])
+def test_the_browse_tests_name_the_download_as_the_listing_shows_it(when, said):
+    import test_m3b_browser as browser
+
+    page = _listing(("ftp/legal.md", "legal.md", "3047", "12/23/2026 7:27:01 AM"), (*KDBX, when))
+    assert browser.link_name(page, browser.LISTING_PATH, browser.DOWNLOAD_PATH) == f"incident-support.kdbx 3246 {said}"
+
+
+@pytest.mark.parametrize("entries, message", [
+    ([], "0 links of /ftp go to"),
+    ([(*KDBX, "a"), (*KDBX, "b")], "2 links of /ftp go to"),
+    ([(*KDBX, "a"), ("ftp/other.kdbx", *KDBX[1:], "a")], "is not that link's alone"),
+    ([(KDBX[0], "", "", "")], "is not that link's alone"),
+], ids=["gone", "listed twice", "another file under the same name", "a link with no name"])
+def test_the_browse_tests_name_no_download_that_a_click_could_miss(entries, message):
+    import test_m3b_browser as browser
+
+    with pytest.raises(AssertionError, match=message):
+        browser.link_name(_listing(*entries), browser.LISTING_PATH, browser.DOWNLOAD_PATH)
+
+
+def test_the_browse_tests_read_the_listing_inside_the_shop_on_the_daemon_they_are_given(monkeypatch):
+    import test_m3b_browser as browser
+    from knight import lab
+
+    net = daemons.Daemon("net-test", "unix:///knight-test/net.sock")
+    asked = []
+    answer = subprocess.CompletedProcess([], 0, _listing((*KDBX, "11/8/2026 6:44:34 PM")), "")
+    monkeypatch.setattr(livelab, "docker", lambda *args, daemon=None: asked.append((args, daemon)) or answer)
+    assert browser.download_name(net) == "incident-support.kdbx 3246 11/8/2026 6:44:34 PM"
+    ((args, daemon),) = asked
+    assert daemon is net and args[:2] == ("exec", lab.NET_CONTAINER)
+    assert args[-1] == "http://juice-shop.lab.test:3000/ftp"
+    # A page the shop did not serve whole names nothing.
+    answer = subprocess.CompletedProcess([], 3, answer.stdout, "")
+    with pytest.raises(AssertionError, match="exited 3"):
+        browser.download_name(net)
+
+
 class _Session:
     """What tests/conftest.py pytest_sessionstart reads of a session: its config, with a terminal reporter, a writer
     that keeps each line and the cleanups pytest runs once it is done with the session."""
@@ -1011,3 +1113,110 @@ def test_a_df_that_fails_says_so_on_its_line(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", missing)
     assert livelab.disk_line("start") == "df -h / at the session's start: did not run (FileNotFoundError)"
+
+
+# --- The lab jobs' disk: the images of the debut tools and their build cache filled the hosted
+# runner's disk, so the last tool never installed. Each test below failed before livelab.make_room. ---
+
+
+@pytest.fixture
+def runner_disk(monkeypatch):
+    """A stand-in for the runner: `disk(free, ...)` gives the free bytes each look at the disk answers, in order, and
+    returns the docker commands livelab sent. Nothing here reaches Docker."""
+    sent = []
+
+    def disk(*free, result=None):
+        looks = iter(free)
+        monkeypatch.setattr(livelab.shutil, "disk_usage", lambda path: types.SimpleNamespace(free=next(looks)))
+
+        def docker(*args, **options):
+            sent.append(args)
+            if isinstance(result, Exception):
+                raise result
+            return result or subprocess.CompletedProcess(args, 0, stdout="ID\nabc\nTotal:\t3.2GB\n", stderr="")
+
+        monkeypatch.setattr(livelab, "docker", docker)
+        return sent
+
+    monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
+    return disk
+
+
+GIB = 1 << 30
+
+
+def test_a_hosted_runner_short_of_disk_drops_the_build_cache_after_a_tool_and_says_so(runner_disk):
+    sent = runner_disk(livelab.PRUNE_BELOW - 1, 11 * GIB)
+    said = livelab.make_room("zap")
+    # The build cache alone, and only the part no image uses: never --all, an image, a container or a volume.
+    assert sent == [("builder", "prune", "--force")]
+    assert said == "after zap: 8.0 GiB free, docker builder prune: Total: 3.2GB, now 11.0 GiB free"
+
+
+def test_a_hosted_runner_with_room_keeps_its_build_cache(runner_disk):
+    sent = runner_disk(livelab.PRUNE_BELOW)
+    assert livelab.make_room("zap") is None and sent == []
+
+
+@pytest.mark.parametrize("runner", [None, "self-hosted", "", "GitHub-hosted"])
+def test_the_build_cache_of_any_other_machine_is_never_dropped(runner_disk, monkeypatch, runner):
+    sent = runner_disk(0)
+    if runner is None:
+        monkeypatch.delenv("RUNNER_ENVIRONMENT")
+    else:
+        monkeypatch.setenv("RUNNER_ENVIRONMENT", runner)
+    assert livelab.make_room("zap") is None and sent == []
+
+
+@pytest.mark.parametrize(("result", "word"), [
+    (subprocess.CompletedProcess((), 1, stdout="", stderr="Cannot connect to the Docker daemon\n"), "exited 1 with 'Cannot connect to the Docker daemon'"),
+    (subprocess.TimeoutExpired("docker", 1), "did not finish (TimeoutExpired)"),
+    (OSError("no docker"), "did not finish (OSError)"),
+    (livelab.daemons.DaemonError("no lanes daemon"), "did not finish (DaemonError)"),
+])
+def test_a_prune_that_fails_says_so_and_stops_nothing(runner_disk, result, word):
+    runner_disk(GIB, GIB, result=result)
+    assert livelab.make_room("zap") == f"after zap: 1.0 GiB free, docker builder prune: {word}, now 1.0 GiB free"
+
+
+def test_the_one_install_makes_room_after_each_tool_and_changes_no_result(tmp_path_factory, monkeypatch):
+    from knight import cli, supply
+
+    monkeypatch.setattr(livelab, "_INSTALLED", {})
+    monkeypatch.setattr(livelab, "_INSTALL_FAILED", [])
+    monkeypatch.setattr(livelab, "_ROOM", [])
+    order, rows = [], []
+
+    def install_one(listed, *rest):
+        order.append(("installed", listed["tool"], rest))
+        return {"tool": listed["tool"], "status": "installed"}
+
+    def main(argv):
+        for tool in ("nmap", "zap"):
+            rows.append(supply._install_one({"tool": tool}, "folders", "rows"))
+        return 1
+
+    def make_room(tool):
+        order.append(("room", tool))
+        return "said once" if tool == "zap" else None
+
+    monkeypatch.setattr(supply, "_install_one", install_one)
+    monkeypatch.setattr(cli, "main", main)
+    monkeypatch.setattr(livelab, "make_room", make_room)
+    with pytest.raises(pytest.fail.Exception):
+        livelab.installed_tools(tmp_path_factory)
+    assert order == [("installed", "nmap", ("folders", "rows")), ("room", "nmap"), ("installed", "zap", ("folders", "rows")), ("room", "zap")]
+    assert rows == [{"tool": "nmap", "status": "installed"}, {"tool": "zap", "status": "installed"}]
+    assert livelab._ROOM == ["said once"]
+    assert supply._install_one is install_one, "the install helper left supply changed"
+
+
+def test_what_making_room_said_is_printed_at_the_sessions_end(monkeypatch):
+    monkeypatch.delenv("KNIGHT_TEST_OPA", raising=False)
+    monkeypatch.setenv("KNIGHT_LAB_TESTS", "1")
+    monkeypatch.setattr(livelab, "_ROOM", [])
+    session = _Session()
+    conftest.pytest_sessionstart(session)
+    livelab._ROOM.append("after zap: said")
+    session.cleanups[0]()
+    assert session.lines[1] == "after zap: said" and session.lines[2].startswith("df -h / at the session's end: "), session.lines

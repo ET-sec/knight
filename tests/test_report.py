@@ -10364,13 +10364,57 @@ def test_sign_prints_the_fixed_ids_it_signs(home, keys, signed):
     assert shown.index(f"fixed, 1: {f['id']}") == shown.index("still candidates, 0: none") + 1, shown
 
 
-def test_a_finding_fixed_then_reproduced_is_verified_again_in_section_4_and_the_signed_list(home, keys, signed):
-    from test_findings import by_id, retest, retested, sql_verified
+def test_a_returned_findings_verdict_names_the_replays_it_was_judged_on(home, tmp_path):
+    # Section 4's verdict line, asked of the printer alone. Failed before the fix: it named the first proof's replay.
+    from test_findings import by_id, fixed_then_back
 
     report = importlib.import_module("knight.report")
-    f = sql_verified()
-    retest("finding_retest_fixed", f, [retested("40018-negative.jsonl", "r1")])
-    retest("finding_retest_reproduced", by_id(f["id"]), [retested("40018-positive.jsonl", "r2")])
+    f, rep, back = fixed_then_back(tmp_path)
+    first = f["reproduce"]["chain_seq"]
+    chain = report._Chain(audit.entries(ENGAGEMENT))
+    lines = report.web_section4(chain, by_id(f["id"]), findings.lifecycle(ENGAGEMENT), report.RENDERER)
+    said = {line: "".join(p if isinstance(p, str) else p.text for p in line.parts) for line in lines}
+    (verdict,) = [line for line, words in said.items() if words.startswith("Verified: ")]
+    assert f"at audit chain entry {back['seq']}, " in said[verdict] and f", judged on replay entry {rep['seq']}: " in said[verdict]
+    assert [seq for seq, _hash in verdict.claim.entries] == [rep["seq"], back["seq"]]
+    assert verdict.claim.sha256 == (rep["data"]["evidence_sha256"],)
+    assert report.CAME_BACK in said.values()
+    assert not [w for w in said.values() if w.startswith("Reproduced again: ")] and len([w for w in said.values() if w.startswith("Reproduced earlier: ")]) == 1
+    # The proof it keeps is still named as what reproduced it.
+    (kept,) = [line for line, words in said.items() if words.startswith("Reproduced by lane ")]
+    assert [seq for seq, _hash in kept.claim.entries] == [first] and f["reproduce"]["evidence_sha256"] in said[kept]
+
+
+def test_a_returned_finding_names_the_isolation_basis_of_the_replays_its_verdict_was_judged_on(home, tmp_path, monkeypatch):
+    # Failed before the fix: section 4 read the basis of the first proof's replays alone, so a return judged on
+    # CI's stand-in did not say it is test evidence only.
+    import test_findings as t
+
+    report = importlib.import_module("knight.report")
+    f = t.sql_verified()
+    t.retest("finding_retest_fixed", f, [t.retested("40018-negative.jsonl", "r1")])
+    real = run.write_record
+    with monkeypatch.context() as m:
+        m.setattr(run, "write_record", lambda result, extra, may_run=None: real(result, {**extra, "isolation_basis": "ci_stand_in"}, may_run))
+        rep = t.retested(t.at_another_time(tmp_path, "40018-positive.jsonl", "2026-12-23T05:59:00.000000Z"), "r2")
+    t.retest("finding_retest_reproduced", t.by_id(f["id"]), [rep])
+    lines = report.web_section4(report._Chain(audit.entries(ENGAGEMENT)), t.by_id(f["id"]), findings.lifecycle(ENGAGEMENT), report.RENDERER)
+    said = ["".join(p if isinstance(p, str) else p.text for p in line.parts) for line in lines]
+    assert [w for w in said if w.startswith("Isolation basis")] == [f"Isolation basis recorded by the call at audit chain entry {rep['seq']}: ci_stand_in."]
+    assert report.STAND_IN in said
+
+
+def test_the_report_page_gives_the_words_of_a_finding_that_came_back():
+    report = importlib.import_module("knight.report")
+    page = (ROOT / "docs" / "report.md").read_text(encoding="utf-8")
+    assert f'"{report.CAME_BACK}"' in page and '"Reproduced earlier"' in page and '"Reproduced again"' in page
+
+
+def test_a_finding_fixed_then_reproduced_is_verified_again_in_section_4_and_the_signed_list(home, keys, signed, tmp_path):
+    from test_findings import fixed_then_back
+
+    report = importlib.import_module("knight.report")
+    f, _rep, _back = fixed_then_back(tmp_path)
     model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
     kept = {}
     for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):

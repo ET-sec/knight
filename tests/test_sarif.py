@@ -145,6 +145,21 @@ def test_a_verified_finding_is_one_fail_result_at_a_level_by_severity(home, sign
     assert finding_results(doc) == [r]
 
 
+def test_a_finding_that_came_back_refuses_no_document(home, signed, tmp_path):
+    # Failed before the fix: the retest's entry was no verdict here, so the whole document was refused, for good.
+    from test_findings import by_id, fixed_then_back
+
+    f, _rep, back = fixed_then_back(tmp_path)
+    assert by_id(f["id"])["status"] == "verified"
+    doc = document(signed)
+    # ZAP's active scan reported it, so it is counted beside the baseline's findings, as before it was shown fixed.
+    assert finding_results(doc) == [] and [r["kind"] for r in results(doc) if r["ruleId"] == f"knight/coverage/{sarif().OTHER_SOURCE}"] == ["open"]
+    # No rule of the baseline reads a body, so none of its findings is shown fixed today. One that were would say the same.
+    csp, _replayed, verified_by = verified_csp()
+    one = sarif()._finding_result(scope.verify(*signed), csp, "fail", {**verified_by, "kind": back["kind"]})
+    assert one["properties"]["verdict_result"] == "reproduced"
+
+
 def test_an_inconclusive_candidate_is_an_open_result(home, signed):
     f, _rep, _v, ftp, rep2, v2, _refused = mixed()
     # A third finding the verifier dropped is left out of SARIF.

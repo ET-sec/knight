@@ -8561,6 +8561,198 @@ def test_a_later_reproduced_retest_moves_a_fixed_finding_back_to_verified_and_bo
     assert fixed["seq"] in life and back["seq"] in life
 
 
+def at_another_time(tmp_path, fixture, started):
+    """The fixture's replies sent at another time, as every real replay's are, so its evidence is other bytes."""
+    lines = [{**json.loads(line), "started": started} for line in (REPLIES / fixture).read_text().splitlines()]
+    path = tmp_path / f"{started[:10]}-{fixture}"
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    return path
+
+
+def fixed_then_back(tmp_path, seen_again=None):
+    """A finding a retest showed fixed and a later one reproduced, the later replay's bytes unlike the first proof's: the
+    finding as first verified, the later replay and its retest entry. A second scan reports the finding again after its
+    proof when `seen_again` says so, "before the fix" or "after the fix" as a retest showed it."""
+    f = sql_verified()
+    if seen_again == "before the fix":
+        scan_by("active", "zb", json.dumps(SQL_REPORT).encode())
+    retest("finding_retest_fixed", by_id(f["id"]), [retested("40018-negative.jsonl", "r1")])
+    if seen_again == "after the fix":
+        scan_by("active", "zb", json.dumps(SQL_REPORT).encode())
+    rep = retested(at_another_time(tmp_path, "40018-positive.jsonl", "2026-12-23T05:59:00.000000Z"), "r2")
+    assert rep["data"]["evidence_sha256"] != f["reproduce"]["evidence_sha256"]
+    return f, rep, retest("finding_retest_reproduced", by_id(f["id"]), [rep])
+
+
+@pytest.mark.parametrize("seen_again", [None, "before the fix", "after the fix"])
+def test_a_fixed_finding_that_comes_back_is_listed_verified_when_the_new_replays_bytes_differ(home, tmp_path, seen_again):
+    # Failed before the fix: the reader wanted the retest's evidence to be the first proof's, so it refused the chain. With
+    # that mended alone, a scan that saw the finding after its proof still made it refuse the kept replays as stale.
+    f, rep, back = fixed_then_back(tmp_path, seen_again)
+    got = by_id(f["id"])
+    assert len(got["sources"]) == (1 if seen_again is None else 2)
+    assert findings._web_listing(got)[2] == (f"{'':<28}reproduced by knight verify in entry {back['seq']}, first proved by replay entry "
+                                             f"{f['reproduce']['chain_seq']}: {back['data']['reason']}")
+    assert got["status"] == "verified" and got["reproduce"] == f["reproduce"]
+    assert got["verification"] == {"result": "reproduced", "by": VERIFIER, "time": back["time"], "chain_seq": back["seq"],
+                                   "evidence_sha256": rep["data"]["evidence_sha256"], "reason": back["data"]["reason"]}
+
+
+def test_a_finding_that_came_back_can_be_shown_fixed_again(home, tmp_path):
+    f, _rep, _back = fixed_then_back(tmp_path)
+    retest("finding_retest_fixed", by_id(f["id"]), [retested(at_another_time(tmp_path, "40018-negative.jsonl", "2026-12-24T05:59:00.000000Z"), "r3")])
+    got = by_id(f["id"])
+    assert got["status"] == "fixed" and got["reproduce"] == f["reproduce"]
+    # And back once more.
+    retest("finding_retest_reproduced", got, [retested(at_another_time(tmp_path, "40018-positive.jsonl", "2026-12-25T05:59:00.000000Z"), "r4")])
+    assert by_id(f["id"])["status"] == "verified"
+
+
+def test_what_the_rules_for_a_retested_finding_refuse_stops_the_listing(home, tmp_path, monkeypatch):
+    # The reader asks them of a finding whose last move was a retest's, fixed or reproduced, on the retest's own replays.
+    f = sql_verified()
+    fixed = retested(at_another_time(tmp_path, "40018-negative.jsonl", "2026-12-22T05:59:00.000000Z"), "r1")
+    asked = []
+    monkeypatch.setattr(findings, "retest_problems", lambda finding, own, proved, since: asked.append((finding["status"], own["chain_seq"], proved, since)) or ["finding.x: said so"])
+    retest("finding_retest_fixed", f, [fixed])
+    with pytest.raises(findings.FindingError, match=f"^finding {f['id']} breaks the schema: finding.x: said so$"):
+        findings.collect(ENGAGEMENT)
+    assert asked == [("fixed", fixed["seq"], f["verification"]["chain_seq"], f["verification"]["chain_seq"])]
+
+
+def test_the_tester_can_reject_a_finding_that_came_back(home, tmp_path, keys):
+    path = signed(tmp_path, keys)
+    f, _rep, _back = fixed_then_back(tmp_path)
+    assert cli.main(reject_args(path, keys, f["id"])) == 0
+    got = by_id_at(f["id"], public_key=keys[1])
+    assert got["status"] == "dropped" and got["verification"]["result"] == "rejected" and got["reproduce"] == f["reproduce"]
+
+
+def test_a_scan_between_the_two_proofs_makes_neither_stale_though_their_bytes_agree(home):
+    # The stale rule by itself: these replays' bytes agree, so the evidence rule has nothing to say, and before the fix the
+    # reader refused the whole listing for the scan alone. The finding is told by the entry that moved it, never by bytes.
+    f = sql_verified()
+    scan_by("active", "zb", json.dumps(SQL_REPORT).encode())
+    retest("finding_retest_fixed", by_id(f["id"]), [retested("40018-negative.jsonl", "r1")])
+    rep = retested("40018-positive.jsonl", "r2")
+    assert rep["data"]["evidence_sha256"] == f["reproduce"]["evidence_sha256"]
+    back = retest("finding_retest_reproduced", by_id(f["id"]), [rep])
+    got = by_id(f["id"])
+    assert got["status"] == "verified" and got["verification"]["chain_seq"] == back["seq"] and len(got["sources"]) == 2
+    assert findings.came_back(got) and not findings.came_back(f)
+    # Its document is the schema's own: no key says so, and what is read back from it is a plain finding.
+    assert not findings.came_back(json.loads(json.dumps(got))) and json.loads(json.dumps(got)) == got
+
+
+def retest_blocks(finding):
+    """A finding a retest reproduced, as the reader holds it, the block of the retest's own replay, and the entry of the
+    verdict that filled the block it keeps, with room between that verdict and its replay, and after it, for a scan. The
+    retest that showed it fixed is the entry five after that verdict."""
+    kept, proved = finding["reproduce"], finding["verification"]["chain_seq"] + 10
+    own = {**kept, "run_id": "r2", "chain_seq": proved + 10, "evidence_sha256": "7" * 64}
+    own["replays"] = [{**r, "run_id": "r2", "chain_seq": proved + 10, "evidence_sha256": "7" * 64} for r in kept["replays"]]
+    return {**finding, "verification": {**finding["verification"], "chain_seq": proved + 20, "evidence_sha256": "7" * 64}}, own, proved
+
+
+def test_a_retests_verdict_and_the_kept_proof_are_each_held_to_every_rule_on_their_own_sources(home):
+    got, own, proved = retest_blocks(sql_verified())
+    kept, ver = got["reproduce"], got["verification"]
+
+    since = proved + 5
+
+    def ask(finding=got, own=own, proved=proved, **ver_change):
+        return findings.retest_problems({**finding, "verification": {**ver, **ver_change}}, own, proved, since)
+
+    assert ask() == []
+    # Alone, the finding is held as every other is: its evidence is not its reproduce block's.
+    assert findings.problems(got) == [f"finding.verification.evidence_sha256: {'7' * 64} is not the replay's evidence {kept['evidence_sha256']}"]
+    # The evidence is the retest's own replay's: the first proof's will not do, nor any other.
+    for other in (kept["evidence_sha256"], "8" * 64):
+        assert ask(evidence_sha256=other) == [f"finding.verification.evidence_sha256: {other} is not the replay's evidence {'7' * 64}"]
+    # A scan that saw the finding between the two proofs makes neither stale. One between a proof's replays and that
+    # proof's own verdict makes that proof stale, the first one's as much as the retest's.
+    source = got["sources"][0]
+    stale = "the last source the finding had at its verdict"
+    for seq, held in ((proved + 1, True), (own["chain_seq"] - 1, True), (kept["chain_seq"] + 1, False), (own["chain_seq"] + 1, False), (ver["chain_seq"] + 1, True)):
+        wrong = ask({**got, "sources": [source, {**source, "chain_seq": seq}]})
+        assert (wrong == []) if held else (len(wrong) == 1 and stale in wrong[0]), (seq, wrong)
+    # The entry comes after its replay, every replay after the move it reverses, and some verdict filled the kept proof.
+    assert f"finding.verification.chain_seq: {own['chain_seq']} is not after the replay's chain entry {own['chain_seq']}" in ask(chain_seq=own["chain_seq"])
+    def two(early):  # the retest's own block with its three sends in two calls, the first at entry `early`
+        one = own["replays"][0]
+        return {**own, "replays": [{**one, "chain_seq": early, "sends": 1}, {**one, "sends": 2}]}
+
+    for early in (kept["chain_seq"], proved, since):
+        wrong = f"finding.verification: the retest's replay entry {early} is not after audit entry {since}, the move it reverses"
+        assert ask(own=two(early)) == [wrong]
+    assert ask(own=two(since + 1)) == []
+    assert ask(proved=None) == [f"finding.reproduce: no verdict in the chain rests on the replay entry {kept['chain_seq']} it names"]
+    # Neither block may miss a field.
+    needs = "needs the replay that gave it; missing criteria"
+    assert any(needs in w for w in ask({**got, "reproduce": {k: v for k, v in kept.items() if k != "criteria"}}))
+    assert any(needs in w for w in ask(own={k: v for k, v in own.items() if k != "criteria"}))
+
+
+@pytest.mark.parametrize("replays", [None, "none", [], ["12"], [{}], [{"chain_seq": "12"}], [{"chain_seq": True}]],
+                         ids=["left out", "a word", "empty", "no entry", "no number", "a number in words", "a truth value"])
+def test_the_reader_names_a_retests_broken_block_in_words_and_never_crashes_on_it(home, monkeypatch, replays):
+    # Failed before the fix: retest_problems read the block's list of replays outright, so a block without one,
+    # or a replay with no whole number for its entry, stopped the listing with a KeyError or a TypeError.
+    f = sql_verified()
+    moved = retest("finding_retest_fixed", f, [retested("40018-negative.jsonl", "r1")])
+    row, real, said = findings.LANES["web"], findings.retest_problems, []
+
+    def broken(*args):
+        """The web row's blocks, the replays of the retest's own block broken."""
+        reproduce, verification = row.blocks(*args)
+        if verification["chain_seq"] == moved["seq"]:
+            reproduce = {k: v for k, v in reproduce.items() if k != "replays"} | ({} if replays is None else {"replays": replays})
+        return reproduce, verification
+
+    monkeypatch.setitem(findings.LANES, "web", dataclasses.replace(row, blocks=broken))
+    monkeypatch.setattr(findings, "retest_problems", lambda *args: said.append(real(*args)) or said[-1])
+    with pytest.raises(findings.FindingError, match=f"^finding {f['id']} breaks the schema: finding\\."):
+        findings.collect(ENGAGEMENT)
+    assert [words[-1] for words in said] == ["finding.verification: the retest's own block does not list its replays, each with a whole number for its chain entry"]
+
+
+def test_the_kept_proofs_verdict_is_found_by_the_finding_and_the_replay_it_names(home, tmp_path):
+    f, _rep, _back = fixed_then_back(tmp_path)
+    entries = audit.entries(ENGAGEMENT)
+    assert findings.proof_entry(entries, by_id(f["id"])) == f["verification"]["chain_seq"]
+    assert findings.proof_entry(entries, {**f, "id": "F-" + "0" * 24}) is None
+    assert findings.proof_entry(entries, {**f, "reproduce": {**f["reproduce"], "chain_seq": 0}}) is None
+
+
+def test_a_fixed_finding_a_scan_reports_again_says_so_and_moves_nothing(home, capsys):
+    # Failed before the fix: only "seen in 2 records" moved, so nothing asked for the retest that alone can reopen it.
+    f = sql_verified()
+    scan_by("active", "z2", json.dumps(SQL_REPORT).encode())
+    retest("finding_retest_fixed", by_id(f["id"]), [retested("40018-negative.jsonl", "r1")])
+    # The scan before the fix is no news.
+    assert cli.main(["findings", ENGAGEMENT]) == 0
+    assert "reported again" not in capsys.readouterr().out
+    again = scan_by("active", "z3", json.dumps(SQL_REPORT).encode())
+    assert cli.main(["findings", ENGAGEMENT]) == 0
+    out = capsys.readouterr().out
+    assert (f"reported again by entry {again['seq']} after the retest that showed it fixed; retest it with knight verify {ENGAGEMENT} --retest {f['id']}, "
+            "and give it --scope, --pub, a new --run-id and a signed approval for each call\n") in out
+    # The line above it names the first proof's replay as that, not as the retest's.
+    assert f"fixed by knight verify in entry {by_id(f['id'])['verification']['chain_seq']}, first proved by replay entry {f['reproduce']['chain_seq']}: " in out
+    assert by_id(f["id"])["status"] == "fixed"
+    # A later retest that shows it fixed once more has answered that scan.
+    retest("finding_retest_fixed", by_id(f["id"]), [retested("40018-negative.jsonl", "r2")])
+    assert findings.seen_since_fixed(by_id(f["id"]), findings.lifecycle(ENGAGEMENT)[f["id"]]) is None
+
+
+def test_a_finding_that_came_back_is_no_goal_the_loop_reached(home, tmp_path):
+    # Failed before the fix: it was counted, and the supervisor then refused the child's whole answer for its entry.
+    f, _rep, back = fixed_then_back(tmp_path)
+    rows = findings.collect(ENGAGEMENT)
+    assert findings.came_back(by_id(f["id"])) and not findings.came_back(f)
+    assert findings.goal_check(rows, "informational", 0) == {"met": False, "findings": [], "entries": [], "not_judged": 0}
+
+
 def test_a_reproduced_retest_of_a_verified_finding_and_a_fixed_retest_of_a_fixed_one_move_nothing(home):
     f = sql_verified()
     retest("finding_retest_reproduced", f, [retested("40018-positive.jsonl", "r1")])

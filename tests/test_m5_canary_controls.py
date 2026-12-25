@@ -37,6 +37,8 @@ import importlib.util
 import inspect
 import io
 import json
+import socket
+import threading
 import uuid
 from datetime import UTC, datetime, timedelta
 from collections.abc import Callable
@@ -532,6 +534,78 @@ def test_the_stand_in_keeps_each_connection_it_accepted_and_the_request_line_rea
     assert printed == [f"stand-in accepted: peer port {got[0].peer} lines none, closed before a request line error None",
                        f"stand-in accepted: peer port {got[1].peer} lines ['GET /api/tags HTTP/1.1'] error None"]
     assert standin_model.accept_lines([]) == ["stand-in accepted: no connection"]
+
+
+# --- the stand-in's accept and its close ------------------------------------------------------------
+# lab-3 of 2026-12-23 hung in the model fixture's teardown until the job's limit. A thread tests/live/test_modelpipe_live.py
+# had left in accept() took the one connection the stand-in's poll had just seen, and closed it: Knight met a reset, the
+# stand-in's own accept waited for a connection that never came, and close() waited for that thread with no bound.
+
+
+def _dial(model: standin_model.StandInModel) -> None:
+    assert model._server is not None
+    with contextlib.suppress(OSError), socket.create_connection(model._server.server_address[:2], timeout=JOIN):
+        pass
+
+
+def test_an_accept_whose_connection_another_thread_took_ends_and_the_stand_in_goes_on():
+    # The loop calls _handle_request_noblock once its poll names a connection. Called here with none waiting, which is
+    # what a taken one leaves, it must come back by itself.
+    model = standin_model.StandInModel().start()
+    assert model._server is not None
+    taken = threading.Thread(target=model._server._handle_request_noblock, daemon=True)
+    try:
+        taken.start()
+        taken.join(JOIN / 2)
+        waits = taken.is_alive()
+        for _ in range(20):  # let a thread that does wait go, so this test leaves none behind
+            if not taken.is_alive():
+                break
+            _dial(model)
+            taken.join(0.1)
+        assert not waits, "the stand-in's accept waits for ever once its connection is taken"
+        assert loopback("GET", model.base_url + "/api/tags", {}, None, JOIN)[0] == 200
+    finally:
+        model.close()
+
+
+def test_closing_a_stand_in_whose_loop_is_stuck_ends_with_an_error_and_leaves_its_socket_open(monkeypatch):
+    # An open socket keeps its descriptor number. Closed under a thread that still waits on it, the number goes to the
+    # next socket made, and that thread can then take a connection meant for it.
+    model = standin_model.StandInModel().start()
+    server = model._server
+    assert server is not None
+    stuck, free, said = threading.Event(), threading.Event(), []
+
+    def held():
+        stuck.set()
+        free.wait()
+        raise OSError("no connection")
+
+    def close():
+        try:
+            model.close()
+        except RuntimeError as exc:
+            said.append(str(exc))
+
+    monkeypatch.setattr(standin_model, "STOP_SECONDS", 0.2)
+    monkeypatch.setattr(server, "get_request", held)
+    closer = threading.Thread(target=close, daemon=True)
+    try:
+        _dial(model)
+        assert stuck.wait(JOIN)
+        closer.start()
+        closer.join(JOIN / 2)
+        assert not closer.is_alive(), "close() waits for a stuck loop with no bound"
+        assert len(said) == 1 and "did not end within 0.2 s" in said[0], said
+        assert server.socket.fileno() >= 0
+    finally:
+        monkeypatch.setattr(standin_model, "STOP_SECONDS", float(JOIN))
+        free.set()
+        if closer.ident is not None:
+            closer.join(JOIN)
+        model.close()
+    assert server.socket.fileno() == -1
 
 
 # --- the run on the real gate, and the controls ------------------------------------------------------------------------

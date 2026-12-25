@@ -3352,7 +3352,8 @@ def _retest_line(f: dict[str, Any], life: list[dict[str, Any]]) -> list[str]:
     """The line `knight findings` prints under a verified or fixed finding for its latest retest: the verifier's retest
     entry naming it since its verification entry, with its result, chain entry and run. A retest that moved the finding
     is that verification entry, whose line gives its reason; one that moved nothing (cannot confirm, or reproduced on a
-    verified finding) gives its own. None for any other finding, or one no retest named since it last moved."""
+    verified finding) gives its own. None for any other finding, or one no retest named since it last moved. A second
+    line says when a call reported a fixed finding again since (findings.seen_since_fixed), which moves nothing."""
     ver = f["verification"]
     if f["status"] not in findings.RETESTED or ver is None:
         return []
@@ -3364,7 +3365,12 @@ def _retest_line(f: dict[str, Any], life: list[dict[str, Any]]) -> list[str]:
     run_id, reason = data.get("run_id"), data.get("reason")
     line = f"{'':<28}latest retest: {RETEST_WORDS[findings.RETESTS[latest['kind']]]} in entry {latest['seq']}"
     line += f", run {t(run_id)}" if isinstance(run_id, str) else ""
-    return [line if latest["seq"] == ver["chain_seq"] or not isinstance(reason, str) else f"{line}: {t(reason)}"]
+    lines = [line if latest["seq"] == ver["chain_seq"] or not isinstance(reason, str) else f"{line}: {t(reason)}"]
+    again = findings.seen_since_fixed(f, life)
+    if again is not None:
+        lines.append(f"{'':<28}reported again by entry {again} after the retest that showed it fixed; retest it with "
+                     f"knight verify {t(f['engagement'])} --retest {f['id']}, and give it --scope, --pub, a new --run-id and a signed approval for each call")
+    return lines
 
 
 def _findings(args: argparse.Namespace) -> int:

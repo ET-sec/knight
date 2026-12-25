@@ -253,7 +253,8 @@ VERDICTS = {"finding_replayed": "reproduced", "finding_dropped": "not_reproduced
 # finding as it stood, and the SHA-256 of the verified scope it ran under.
 RETEST_FIXED = "finding_retest_fixed"
 RETEST_CANNOT_CONFIRM = "finding_retest_cannot_confirm"
-RETESTS = {"finding_retest_reproduced": "reproduced", RETEST_FIXED: "fixed", RETEST_CANNOT_CONFIRM: "cannot_confirm"}
+RETEST_REPRODUCED = "finding_retest_reproduced"
+RETESTS = {RETEST_REPRODUCED: "reproduced", RETEST_FIXED: "fixed", RETEST_CANNOT_CONFIRM: "cannot_confirm"}
 RETEST_FIELDS = ("reproduce_sha256", "scope_sha256")
 # The statuses a finding is retested in: one a verify reproduced, and one a retest showed fixed.
 RETESTED = ("verified", "fixed")
@@ -747,6 +748,64 @@ def problems(finding: Any) -> list[str]:
             # A finding/1 document has no lane, and every finding/1 finding is a web one, so web's replay rules hold it.
             out += _replay_problems(finding)
     return out
+
+
+def proof_entry(entries: list[dict[str, Any]], finding: dict[str, Any]) -> int | None:
+    """The chain entry of the verdict that filled the reproduce block `finding` holds: the first `finding_replayed` entry
+    that names the finding and the block's last replay entry. None when no entry does."""
+    kept = finding["reproduce"].get("chain_seq")
+    for e in entries:
+        d = e.get("data")
+        if e.get("kind") == "finding_replayed" and isinstance(d, dict) and d.get("finding") == finding["id"] and d.get("replay_entry") == kept:
+            return int(e["seq"])
+    return None
+
+
+def retest_problems(finding: dict[str, Any], replayed: dict[str, Any], proved: int | None, since: int) -> list[str]:
+    """`problems` for a finding a retest moved: `replayed` the reproduce block of the retest's own replays, `proved` the
+    entry of the verdict that filled the block the finding keeps (proof_entry), and `since` the entry of the move the
+    retest reverses, the finding's verification entry before it.
+
+    Such a finding holds two proofs: the block it keeps, which the retest replayed, and the retest's verdict, judged on
+    replays sent later, whose bytes are never the first's. Each is held to the rules `problems` has for the status the
+    retest gave, on the sources the finding had at its own verdict: a scan that saw the finding again since the first
+    proof is newer than that proof and older than the retest's replays, and makes neither stale. For a finding shown
+    fixed `problems` asks neither the evidence rule nor the stale one; there _judged_again alone holds the retest's
+    replays to both. Every replay of the retest comes after `since`, and a block that does not list them, each with a
+    whole number for its chain entry, is a problem and never a crash, as the writer asks this under the chain's lock.
+    `problems` alone is given no entry to tell a retest by, and still refuses a reproduced verdict on evidence other than
+    its block's."""
+    kept, ver = finding["reproduce"], finding["verification"]
+    out = problems({**finding, "reproduce": replayed})
+    if proved is None:
+        return [*out, f"finding.reproduce: no verdict in the chain rests on the replay entry {kept.get('chain_seq')} it names"]
+    then = {**ver, "evidence_sha256": kept.get("evidence_sha256"), "chain_seq": proved}
+    out += [w for w in problems({**finding, "verification": then}) if w not in out]
+    sent = replayed.get("replays")
+    if not isinstance(sent, list) or not sent or not all(isinstance(r, dict) and type(r.get("chain_seq")) is int for r in sent):
+        return [*out, "finding.verification: the retest's own block does not list its replays, each with a whole number for its chain entry"]
+    out += [f"finding.verification: the retest's replay entry {r['chain_seq']} is not after audit entry {since}, the move it reverses"
+            for r in sent if r["chain_seq"] <= since]
+    return out
+
+
+class FoundBack(dict[str, Any]):
+    """The verification block of a finding a retest showed fixed and a later one reproduced: the block's own keys and no
+    more, so it prints and compares as any other. The reader alone makes one, from the entry that moved the finding
+    (_verdicts), and came_back alone asks for it. A finding read back from its JSON has a plain block."""
+
+
+def came_back(f: dict[str, Any]) -> bool:
+    """Whether a verified finding, as collect gives it, is one a retest showed fixed and a later one reproduced."""
+    return f.get("status") == "verified" and isinstance(f.get("verification"), FoundBack)
+
+
+def seen_since_fixed(f: dict[str, Any], life: list[dict[str, Any]]) -> int | None:
+    """The newest call that reported a fixed finding after the last retest that showed it fixed, by its chain entry, or
+    None. `life` is the finding's entries (lifecycle). Such a report moves nothing: only a retest, or the tester, does."""
+    fixed = [e["seq"] for e in life if e.get("kind") == RETEST_FIXED]
+    since = [s["chain_seq"] for s in f["sources"] if fixed and s["chain_seq"] > fixed[-1]]
+    return max(since) if f["status"] == "fixed" and since else None
 
 
 def _ai_problems(f: dict[str, Any]) -> list[str]:
@@ -3240,8 +3299,9 @@ def goal_check(rows: list[dict[str, Any]], severity: str, since: int) -> dict[st
     `since` carry no ZAP risk word, so their severity could not be compared.
     Such a finding never reaches the goal. Nothing a target wrote is in the
     answer: no title, excerpt, path, host or reason, and an id that is not of
-    the minted shape is refused, never printed. A candidate, a dropped finding
-    and a verdict at or before `since` count for nothing.
+    the minted shape is refused, never printed. A candidate, a dropped finding,
+    a verdict at or before `since` and a finding a retest found back, which the
+    loop did not find, count for nothing.
     """
     if severity not in GOAL_SEVERITIES:
         raise FindingError(f"{severity!r} is not a severity the goal check judges; it judges {', '.join(GOAL_SEVERITIES)}")
@@ -3252,7 +3312,7 @@ def goal_check(rows: list[dict[str, Any]], severity: str, since: int) -> dict[st
     for f in rows:
         ver = f.get("verification")
         seq = ver.get("chain_seq") if isinstance(ver, dict) else None
-        if f.get("status") != "verified" or type(seq) is not int or seq <= since:
+        if f.get("status") != "verified" or type(seq) is not int or seq <= since or came_back(f):
             continue
         sev = f.get("severity")
         risk = sev.get("risk") if isinstance(sev, dict) and sev.get("scale") == "zap" else None
@@ -3349,13 +3409,16 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
         # Every source is merged in before a verdict is read, so a drop a later scan reports again can reopen on that source.
         whole: list[dict[str, Any]] = []
         entries = _entries(engagement, head, whole)
+        retested: dict[str, tuple[dict[str, Any], dict[str, Any], int]] = {}
         life = _verdicts(reader, found, replays, entries, reopen, bool(capped), moved, ai,
-                         signed=_operator_signed(whole, public_key), unverified=unverified)
+                         signed=_operator_signed(whole, public_key), unverified=unverified, retested=retested)
     except (records.RecordError, loot.LootError) as exc:
         raise FindingError(str(exc)) from exc
     # Checked once every source is merged in, so a finding that grew past what the schema allows is caught too.
     for f in found.values():
-        wrong = problems(f)
+        # A finding whose last move was a retest's is held by the rules for one; any later move took its block's place.
+        ver, replayed, since = retested.get(f["id"], (None, {}, 0))
+        wrong = retest_problems(f, replayed, proof_entry(entries, f), since) if ver is not None and f["verification"] is ver else problems(f)
         if wrong:
             raise FindingError(f"finding {f['id']} breaks the schema: {wrong[0]}")
     return found, life, capped
@@ -3412,7 +3475,8 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
               entries: list[dict[str, Any]], reopen: bool, incomplete: bool = False,
               moved: dict[str, tuple[tuple[Any, Any], int]] | None = None, ai: bool = True, *,
               signed: Callable[[dict[str, Any]], bool] = lambda entry: False,
-              unverified: list[int] | None = None) -> dict[str, list[dict[str, Any]]]:
+              unverified: list[int] | None = None,
+              retested: dict[str, tuple[dict[str, Any], dict[str, Any], int]] | None = None) -> dict[str, list[dict[str, Any]]]:
     """Walk the chain once: list the entries that name each finding, check every verdict, and move each finding by TRANSITIONS.
     A verdict is judged again by its finding's row, on that row's replays alone (`replays[row.name]`). With `reopen`
     False no scan reopens a drop. `moved` holds, for a finding whose found_by a later source took, the work it named
@@ -3420,7 +3484,8 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
     the finding by the TRANSITIONS row of the verdict kind that states it (AI_VERDICT_KINDS); with `ai` False it is
     not read, as the ai row builds no finding then. A rejection moves its finding only when `signed` holds for it
     (_operator_signed); one that does not moves nothing and its sequence number goes to `unverified`, before its shape
-    or its finding is read."""
+    or its finding is read. `retested` takes, for each finding a retest moved, its verification block, the
+    reproduce block of the retest's own replays and the entry of the move it reversed (retest_problems)."""
     moved = moved or {}
     life: dict[str, list[dict[str, Any]]] = {fid: [] for fid in found}
     rows = {(row[0], row[1]): row for row in TRANSITIONS}
@@ -3527,13 +3592,16 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
         life[f["id"]].append(entry)
         own = lane_row(f.get("lane"), f"finding {f['id']}")
         held = own.judged_again(reader, f, entry, replays[own.name], by_seq, moved.get(f["id"]))
-        if kind in RETESTS and held is not None:
+        replayed = held[0] if kind in RETESTS and held is not None else None
+        if replayed is not None and held is not None:
             # A retest keeps the reproduce block it replayed, the proof any later retest replays too; its verification
             # block is the retest's own.
-            held = (f["reproduce"], held[1])
+            held = (f["reproduce"], FoundBack(held[1]) if kind == RETEST_REPRODUCED else held[1])
         row = rows.get((f["status"], moves)) if moves is not None else None
         if row is not None and held is not None and data["by"]["kind"] == row[3]:
             f["status"] = row[2]
+            if replayed is not None and retested is not None:
+                retested[f["id"]] = (held[1], replayed, f["verification"]["chain_seq"])
             f["reproduce"], f["verification"] = held
             # Only a verifier drop reopens on a later scan; a verified finding keeps its verdict.
             if f["status"] == "dropped" and reopen:
@@ -4192,7 +4260,9 @@ def _web_listing(f: dict[str, Any]) -> list[str]:
              f"{'':<28}{loc['method']} {t(loc['url'])}{param}  {cwe}  {owasp}  zap {std['zap_alert_ref']}  seen in {seen} record{'' if seen == 1 else 's'}"]
     ver, rep = f["verification"], f["reproduce"]
     if ver is not None and "chain_seq" in rep:
-        lines.append(f"{'':<28}{ver['result']} by {t(ver['by']['name'])} in entry {ver['chain_seq']}, replay entry {rep['chain_seq']}: {t(ver['reason'] or '')}")
+        # A retest that moved it was judged on replays of its own, so the entry named here is the first proof's.
+        replay = "first proved by replay entry" if f["status"] == "fixed" or came_back(f) else "replay entry"
+        lines.append(f"{'':<28}{ver['result']} by {t(ver['by']['name'])} in entry {ver['chain_seq']}, {replay} {rep['chain_seq']}: {t(ver['reason'] or '')}")
     return lines
 
 

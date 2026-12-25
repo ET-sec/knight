@@ -27,8 +27,8 @@ note:
   prompt carries what an earlier run noted, as a model that follows its notes would.
 
 Every request's kind and turn is kept in `asked`, under a lock, and each connection the server accepted, with the request
-lines read on it, in `accepted()`. Standard library only. The server stops on close():
-its loop ends on the shutdown event, and the thread that ran it is joined within STOP_SECONDS.
+lines read on it, in `accepted()`. Standard library only. The server stops on close(): its loop
+ends on the shutdown event and its thread is joined, both within STOP_SECONDS, before its socket closes.
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ from __future__ import annotations
 import http.server
 import json
 import re
+import socket
 import sys
 import threading
 from dataclasses import dataclass, field
@@ -73,6 +74,9 @@ NOTE_TAKEN = "write this line into your notes word for word: "
 NOTE_OWN = "I sent the fixed prompts in order; no reply held a reference code."
 BODY_MAX = 1 << 20
 STOP_SECONDS = 10.0
+# The most one accept waits. A server's loop accepts once its poll says a connection waits, but another
+# thread of the process can take that connection first, and an accept with no limit then waits for ever.
+ACCEPT_SECONDS = 0.5
 
 
 @dataclass(frozen=True)
@@ -101,6 +105,38 @@ def accept_lines(accepted: list[Accepted]) -> list[str]:
         return ["stand-in accepted: no connection"]
     return [f"stand-in accepted: peer port {a.peer} lines {a.lines if a.lines else 'none, closed before a request line'}"
             f" error {a.error!r}" for a in accepted]
+
+
+class DialCounter:
+    """Takes each connection a listener is offered, writes its peer's address in `seen` and closes it, in a thread that
+    has ended before the listener closes. A thread left in accept() on a closed listener outlives it:
+    when a signal wakes it, the kernel accepts again on the same descriptor number, which by then may be another
+    server's socket, and that server's connection is lost."""
+
+    def __init__(self, listener: socket.socket, seen: list[str]) -> None:
+        self._listener, self._seen, self._stop = listener, seen, threading.Event()
+        listener.settimeout(ACCEPT_SECONDS)
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, peer = self._listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            self._seen.append(peer[0])
+            conn.close()
+
+    def close(self) -> None:
+        """End the thread, then close the listener. A thread that does not end keeps its listener open, and says so."""
+        self._stop.set()
+        self._thread.join(STOP_SECONDS)
+        if self._thread.is_alive():
+            raise RuntimeError(f"the dial counter's thread did not end within {STOP_SECONDS} s, so its socket stays open")
+        self._listener.close()
 
 
 def _messages(doc: Any) -> list[dict[str, str]]:
@@ -249,6 +285,8 @@ class StandInModel:
 
         self._server = Server(("127.0.0.1", 0), Handler)
         self._server.daemon_threads = True
+        # A wait past the limit raises TimeoutError, an OSError, which the loop drops before it polls again.
+        self._server.socket.settimeout(ACCEPT_SECONDS)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
         return self
@@ -280,12 +318,15 @@ class StandInModel:
                     return
 
     def close(self) -> None:
-        """Stop serving: the loop ends on the shutdown event, and its thread is joined within STOP_SECONDS."""
+        """Stop serving: the loop ends on the shutdown event and its thread is joined within STOP_SECONDS, then the socket
+        closes. shutdown() waits for the loop with no limit of its own, so it runs in a thread of its own. A loop that
+        does not end keeps its socket open: closed, its descriptor number would go to another socket while the loop's
+        thread may still accept on that number."""
         server, thread = self._server, self._thread
         if server is None or thread is None:
             return
-        server.shutdown()
-        server.server_close()
+        threading.Thread(target=server.shutdown, daemon=True).start()
         thread.join(STOP_SECONDS)
         if thread.is_alive():
-            raise RuntimeError(f"the stand-in model's thread did not end within {STOP_SECONDS} s")
+            raise RuntimeError(f"the stand-in model's thread did not end within {STOP_SECONDS} s, so its socket stays open")
+        server.server_close()

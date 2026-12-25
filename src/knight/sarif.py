@@ -276,7 +276,7 @@ def _finding_result(sc: dict[str, Any], finding: dict[str, Any], kind: str, verd
     out["properties"] = {
         "record_sha256": _hashes([*(s.get("record_sha256") for s in sources), d.get("record_sha256")]),
         "evidence_sha256": _hashes([*(s.get("evidence_sha256") for s in sources), d.get("evidence_sha256")]),
-        "verdict_result": findings.VERDICTS[str(verdict.get("kind"))],
+        "verdict_result": findings.JUDGED_KINDS[str(verdict.get("kind"))],
     }
     return out
 
@@ -445,7 +445,8 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
         if f["lane"] != WEB_LANE:
             continue
         verdict = next((e for e in life.get(fid, []) if e.get("seq") == ver.get("chain_seq")), None)
-        if verdict is None or verdict.get("kind") not in findings.VERDICTS:
+        # A finding a retest showed fixed and a later one found back stands on that retest's entry, never on a verify's.
+        if verdict is None or verdict.get("kind") not in (*findings.VERDICTS, findings.RETEST_REPRODUCED):
             raise SarifError(f"finding {fid} has no verdict entry at audit chain entry {ver.get('chain_seq')}")
         if not exported(f):
             left += 1

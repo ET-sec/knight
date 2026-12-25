@@ -1399,23 +1399,26 @@ def test_a_hint_written_a_second_way_never_verifies_though_it_says_the_same():
         assert _mldsa_library_takes(public, message, bent, context) is False
 
 
+# One signature by _mldsa_key(12) over a message whose hint holds nothing for one polynomial after one it holds something
+# for. Signing is randomized, and about 1 signature in 150 is such a one, so a search of 500 found none in about 1 run
+# in 27 (measured over 40000 signatures; main's CI met it on 2026-12-22). A signature once made verifies for good.
+# Its empty polynomial stands at place 4 of 0 to 5, and no other place is tried: the checker reads every place in one loop.
+EMPTY_POLYNOMIAL = Path(__file__).resolve().parent / "fixtures" / "checker" / "mldsa65-empty-polynomial.json"
+
+
 def test_a_hint_count_lower_than_the_one_before_is_no_hint_though_it_would_say_the_same():
     # A polynomial with no hint has the count of the one before it. Written lower, its
     # read takes no index and the next polynomial starts where it would have, so the hint said is the very one signed:
     # only the rule that a count is no less than the one before refuses this second spelling.
     checker = bundlefix.load_checker()
-    key = _mldsa_key(12)
-    public = key.public_key().public_bytes_raw()
-    for m in range(500):
-        message = b"empty %d" % m
-        signature = key.sign(message, context=b"")
-        counts = signature[-6:]
-        empty = next((i for i in range(1, 6) if counts[i] == counts[i - 1] > 0), None)
-        if empty is not None:
-            break
-    else:
-        raise AssertionError("no signature with an empty polynomial after a full one")
-    assert checker.mldsa65_verify(public, message, signature, b"") is True
+    recorded = json.loads(EMPTY_POLYNOMIAL.read_text(encoding="utf-8"))
+    public = _mldsa_key(recorded["key"]).public_key().public_bytes_raw()
+    message, signature = recorded["message"].encode(), bytes.fromhex(recorded["signature"])
+    counts = signature[-6:]
+    (empty,) = [i for i in range(1, 6) if counts[i] == counts[i - 1] > 0]
+    assert empty == 4
+    assert _hints(signature)[empty] == [] and _hints(signature)[empty - 1] != []
+    assert checker.mldsa65_verify(public, message, signature, b"") is True and _mldsa_library_takes(public, message, signature, b"")
     bent = signature[:-6 + empty] + b"\x00" + signature[len(signature) - 6 + empty + 1:]
     assert len(bent) == len(signature) and bent != signature
     assert checker.unpack_hint(bent[MLDSA_HINT:]) is None

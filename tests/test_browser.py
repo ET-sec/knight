@@ -28,8 +28,9 @@ from pathlib import Path
 import pytest
 
 import livelab
+import realknight
 from opabin import needs_opa
-from knight import daemons
+from knight import anchor, daemons, lab
 from livelab import lab_tools  # noqa: F401 (the debut tools in each live lab test's home)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -812,11 +813,36 @@ def test_the_compare_key_holds_the_body_the_browser_sent_and_the_har_records(bro
 
 
 def _egress_live():
-    """tests/live/test_browser_egress_live.py, loaded under a name of its own for its wire proof's unit test."""
+    """tests/live/test_browser_egress_live.py, loaded under a name of its own for the unit tests of its own parts."""
     spec = importlib.util.spec_from_file_location("egress_live_under_test", ROOT / "tests" / "live" / "test_browser_egress_live.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def test_the_live_egress_module_brings_the_lab_up_from_a_private_home_under_the_tripwire(tmp_path_factory, monkeypatch):
+    """Not live: a module fixture is set up before tests/conftest.py's private home, anchor seams and tripwire, so
+    driven by hand from that state, with lab.up stubbed, lab_up must bring its own, as tests/live/test_ipv6_live.py's
+    families does: lab.up asks daemons.lanes, which reads the home's knight.toml."""
+    seen, armed_before = [], len(realknight._armed)
+
+    def up():
+        seen.append((os.environ.get("KNIGHT_HOME"), anchor.anchor_path(), anchor.STOP_AT, [roots for roots, _ in realknight._armed]))
+
+    live = _egress_live()
+    with monkeypatch.context() as m:
+        m.delenv("KNIGHT_HOME")
+        m.setattr(anchor, "anchor_path", lambda: anchor.REAL_PATH)
+        m.setattr(anchor, "STOP_AT", None)
+        m.setattr(lab, "up", up)
+        live.lab_up.__wrapped__(tmp_path_factory)
+        # The fixture's own seams are gone once it returns.
+        assert "KNIGHT_HOME" not in os.environ and anchor.anchor_path() == anchor.REAL_PATH and anchor.STOP_AT is None
+    [(home, path, stop_at, armed)] = seen
+    base = tmp_path_factory.getbasetemp()
+    assert home and realknight.under(home, (str(base),)) and not realknight.under(home, realknight.REAL_ROOTS), home
+    assert path != anchor.REAL_PATH and realknight.under(str(path), (str(base),)) and stop_at == base
+    assert len(armed) == armed_before + 1 and armed[-1] == realknight.REAL_ROOTS
 
 
 def test_the_live_wire_proof_counts_each_request_line_against_the_har(browse):

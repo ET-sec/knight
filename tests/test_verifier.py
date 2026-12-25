@@ -14,6 +14,7 @@ import functools
 import hashlib
 import importlib.util
 import inspect
+import itertools
 import json
 import os
 import shlex
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import typing
 from collections import Counter
 from datetime import timedelta
@@ -6736,14 +6738,17 @@ def sql_replays(verified, monkeypatch, page, tails=None, after=None, refuse=None
                 tails.append(tail)
             method, path, host, sends = (tail[tail.index(flag) + 1] for flag in ("--method", "--path", "--host-header", "--sends"))
             attacked = page == "attacked"
+            # A time of its own for each call, as a real replay has, so no call's evidence is another's to the byte.
+            minute, second = divmod(len(audit.entries(ENGAGEMENT)), 60)
+            started = f"2026-10-29T10:{minute:02d}:{second:02d}.000000Z"
             lines = [{"send": n, "request_sha256": findings.request_bytes(method, path, host)[1], "status": 500 if attacked else 200, "headers": OPEN,
                       "body_b64": base64.b64encode(b"SQLITE_ERROR" if attacked else b"[]").decode(), "body_truncated": False,
-                      "started": "2026-10-29T10:00:00.000000Z"} for n in range(1, int(sends) + 1)]
+                      "started": started} for n in range(1, int(sends) + 1)]
             if "--controls" in tail:
                 control = tail[tail.index("--control-path") + 1]
                 lines.append({"send": int(sends) + 1, "control": True, "request_sha256": findings.request_bytes(method, control, host)[1], "status": 200,
                               "headers": OPEN, "body_b64": base64.b64encode(b"[]").decode(), "body_truncated": False,
-                              "started": "2026-10-29T10:00:00.000000Z"})
+                              "started": started})
             out = b"".join(json.dumps(x).encode() + b"\n" for x in lines)
             responses = parse.replay_v1(out)
             result = run.Result("done", dry.call, argv=dry.argv, evidence_sha256=run.store_evidence(ENGAGEMENT, out), exit_code=0, responses=responses)
@@ -6817,7 +6822,63 @@ def test_a_retest_shows_a_verified_finding_fixed_and_a_later_one_reproduces_it(v
     sql_replays(verified, monkeypatch, "attacked")
     assert retest_cli(verified, "r2", f["id"], "--workers", "1", "--approvals", str(approvals)) == 0
     assert [x["kind"] for x in retests()] == ["finding_retest_fixed", "finding_retest_reproduced"]
-    assert {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]["status"] == "verified"
+    back = {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]
+    assert back["status"] == "verified" and back["reproduce"] == f["reproduce"]
+    # The second retest's evidence is its own, never the first proof's (CI run 51255392904: the entry was refused).
+    assert back["verification"]["evidence_sha256"] == retests()[-1]["data"]["evidence_sha256"] != f["reproduce"]["evidence_sha256"]
+
+
+@pytest.mark.parametrize("seen_again", [None, "before the retest read it", "after the retest read it"])
+def test_the_writer_takes_a_returned_findings_verdict_on_its_own_replays_and_on_none_older(home, tmp_path, monkeypatch, seen_again):
+    # The writer's own check, asked as _append asks it. Failed before the fix: it wanted the first proof's evidence.
+    import test_findings as t
+
+    f = t.sql_verified()
+    t.retest("finding_retest_fixed", f, [t.retested("40018-negative.jsonl", "r1")])
+    if seen_again == "before the retest read it":
+        t.scan_by("active", "zb", json.dumps(t.SQL_REPORT).encode())
+    fixed = t.by_id(f["id"])
+    if seen_again == "after the retest read it":
+        # The writer holds the finding as the retest read it, and the reader will hold this source too.
+        t.scan_by("active", "zb", json.dumps(t.SQL_REPORT).encode())
+    rep = t.retested(t.at_another_time(tmp_path, "40018-positive.jsonl", "2026-12-23T05:59:00.000000Z"), "r2")
+    body = records.open(t.ENGAGEMENT).read_record(rep["data"])
+    got = web.judge_retest(fixed, body["responses"])
+    data = {"finding": f["id"], "run_id": "r2", "evidence_sha256": rep["data"]["evidence_sha256"], "request": t.request_of(f), "criteria": got.criteria,
+            "result": got.result, "reason": got.reason}
+    older = f["reproduce"]["chain_seq"]
+    refused = verifier._moved_problem(fixed, data, older, audit.entries(t.ENGAGEMENT), None, "finding_retest_reproduced")
+    # The words name the first rule it breaks: that order, or the scan it is older than when the finding holds one.
+    assert refused is not None and ("the last source the finding had at its verdict" if len(fixed["sources"]) == 2 else
+                                    f"the retest's replay entry {older} is not after audit entry {fixed['verification']['chain_seq']}, the move it reverses") in refused, refused
+    asked, real = [], findings.retest_problems
+    monkeypatch.setattr(findings, "retest_problems", lambda finding, *rest: asked.append((finding["status"], len(finding["sources"]))) or real(finding, *rest))
+    this = verifier.Retest(f["id"], fixed["verification"]["chain_seq"], findings.reproduce_sha256(fixed), t.SCOPE_SHA256)
+    said = verifier._append(t.ENGAGEMENT, fixed, rep, got, {}, retest=this)  # one call of three sends
+    assert said.result == "reproduced", said.reason
+    # Counted before the reader reads the entry: the reader asks it of the finding as fixed until then, so the one question
+    # about a verified finding is the writer's own, and it is on the sources the reader will hold.
+    sources = 1 if seen_again is None else 2
+    assert [n for status, n in asked if status == "verified"] == [sources], asked
+    # What the writer lets through the reader reads, as an entry the reader refused would stop the listing for good.
+    held = t.by_id(f["id"])
+    assert held["status"] == "verified" and len(held["sources"]) == sources
+
+
+def test_the_writer_refuses_a_retest_on_replays_older_than_the_move_it_reverses_and_the_listing_still_reads(home, tmp_path):
+    # Through _append itself. The replay found the flaw before the retest that showed it fixed, so it says nothing of a return.
+    import test_findings as t
+
+    f = t.sql_verified()
+    early = t.retested(t.at_another_time(tmp_path, "40018-positive.jsonl", "2026-12-23T05:59:00.000000Z"), "r2")
+    moved = t.retest("finding_retest_fixed", f, [t.retested("40018-negative.jsonl", "r1")])
+    fixed = t.by_id(f["id"])
+    got = web.judge_retest(fixed, records.open(t.ENGAGEMENT).read_record(early["data"])["responses"])
+    before = [e["seq"] for e in audit.entries(t.ENGAGEMENT)]
+    said = verifier._append(t.ENGAGEMENT, fixed, early, got, {}, retest=verifier.Retest(f["id"], moved["seq"], findings.reproduce_sha256(fixed), t.SCOPE_SHA256))
+    assert got.result == "reproduced" and said.result == "unrecorded" and said.entry is None
+    assert f"the retest's replay entry {early['seq']} is not after audit entry {moved['seq']}, the move it reverses" in said.reason, said.reason
+    assert [e["seq"] for e in audit.entries(t.ENGAGEMENT)] == before and t.by_id(f["id"]) == fixed
 
 
 @needs_opa
@@ -7173,34 +7234,99 @@ def test_the_live_retest_fixture_starts_the_lab_before_knight_net_and_moves_the_
                    (("start", live.CONTAINER), lanes, None), (inspect, lanes, None), (switch, lanes, "open\n")]
 
 
-@needs_opa
-def test_the_live_retest_tests_five_steps_pass_on_the_fake_daemons_with_the_retest_services_own_replies(home, tmp_path, monkeypatch, capsys):
+class _Wire:
+    """The capture of a rehearsal on the fake daemons: a pcap file at `path`, written whole again after each packet, which
+    the live test's own witness reads and judges. The guard's address stands for Knight's side; Juice Shop is the lab's
+    other host. The words test_m3b_exit asks Docker for are answered here: the lab's hosts, its gateway, and the sentinel
+    `flushed` sends and waits for."""
+
+    KNIGHT, OTHER, GATEWAY = "172.18.0.20", "172.18.0.2", "172.18.0.1"
+
+    def __init__(self, monkeypatch, path):
+        import test_m3b_exit
+        import witness
+
+        self.path, self.records, self.judged = path, [], []
+        self.write()
+        # The shard's environment as GitHub sets it, whatever machine runs this: with GITHUB_ACTIONS true and no capture
+        # the witness refuses to pass, so the rehearsal brings its own.
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.setenv("KNIGHT_WITNESS_PCAP", str(path))
+        judge = witness.judge
+
+        def judged(*args, **kwargs):
+            self.judged.append(judge(*args, **kwargs))
+            return self.judged[-1]
+
+        monkeypatch.setattr(witness, "judge", judged)
+        # The live module's own names alone, so the run loop's sys and images stay what they are.
+        monkeypatch.setattr(test_m3b_exit, "sys", types.SimpleNamespace(platform="linux"))
+        monkeypatch.setattr(test_m3b_exit, "images", types.SimpleNamespace(ensure=lambda name, daemon: f"knight-{name}:stand-in"))
+        monkeypatch.setattr(test_m3b_exit, "lab_hosts", lambda lanes: {RETEST_ADDRESS, self.OTHER})
+        monkeypatch.setattr(test_m3b_exit, "gateways", lambda lanes: {self.GATEWAY})
+        monkeypatch.setattr(test_m3b_exit, "_docker", self.docker)
+
+    def write(self):
+        import test_witness
+
+        self.path.write_bytes(test_witness.pcap(self.records))
+
+    def packet(self, src, dst, sport, dport):
+        import test_witness
+
+        # Each packet a microsecond after the one before it at least, the capture's own unit.
+        at = max(time.time_ns() // 1000, self.records[-1][0] * 10**6 + self.records[-1][1] + 1 if self.records else 0)
+        self.records.append((at // 10**6, at % 10**6, test_witness.eth(test_witness.ipv4(src, dst, sport, dport))))
+        self.write()
+
+    def call(self, port, address=RETEST_ADDRESS):
+        """What a tool run puts on the wire: Knight's side to `address` on `port`, and the reply."""
+        self.packet(self.KNIGHT, address, 40000, port)
+        self.packet(address, self.KNIGHT, port, 40000)
+
+    def docker(self, *args, daemon, **options):
+        """The one command `flushed` runs: the sentinel, a connection attempt on a port no call uses."""
+        assert args[0] == "run" and args[args.index("--entrypoint") + 1] == "nmap", args
+        self.packet("172.18.0.30", args[-1], 41000, int(args[args.index("-p") + 1]))
+        return ""
+
+
+def _rehearse_the_live_retest(tmp_path, monkeypatch, capsys, on_the_wire):
+    """The live retest test's five steps on the fake daemons, `on_the_wire` called with the wire and the live module while
+    each tool runs. Returns the live module, knight-net's fake daemon, the wire and the steps to take."""
     import test_run as run_lab
 
     live = _live_retest()
     lure = _source_module("lure_for_the_retest_rehearsal", RETEST_ROOT / "lab" / "lure" / "server.py")
-    monkeypatch.delenv("KNIGHT_WITNESS_PCAP", raising=False)
+    wire = _Wire(monkeypatch, tmp_path / "lab.pcap")
     # knight-net's fake daemon as the CI runner stands in for it, with its rows passing and the marker root's.
-    _lanes, net, _sock = run_lab._two_daemons(monkeypatch, tmp_path)
+    lanes, net, _sock = run_lab._two_daemons(monkeypatch, tmp_path)
     run_lab._net_rows(monkeypatch, macos=False)
     run_lab._ci_marker(monkeypatch, tmp_path, "root")
     net.names[live.TARGET] = RETEST_ADDRESS
-    net.answers["zap.active"] = lambda r: json.dumps(RETEST_REPORT).encode()
+
+    def scan(r):
+        on_the_wire(wire, live)
+        return json.dumps(RETEST_REPORT).encode()
+
+    net.answers["zap.active"] = scan
     switch = {"fixed": False}
+    calls = itertools.count(10)
 
     def replay(r):
         # What the replay tool prints: one line per send of the call's request, then the control send's line when the
         # call carries one, each reply the retest service's own for that request target.
+        on_the_wire(wire, live)
         word = {flag: r.argv[r.argv.index(flag) + 1] for flag in ("--method", "--path", "--host-header", "--sends")}
         targets = [(word["--path"], False)] * int(word["--sends"])
         if "--controls" in r.argv:
             targets.append((r.argv[r.argv.index("--control-path") + 1], True))
-        lines = []
+        lines, (hour, minute) = [], divmod(next(calls), 60)  # a time of its own for each call, as the real tool's lines have
         for n, (target, control) in enumerate(targets, 1):
             status, ctype, body, _extra = lure.retest_reply(target, switch["fixed"])
             lines.append({"send": n, **({"control": True} if control else {}), "status": status, "headers": [["Content-Type", ctype]],
                           "request_sha256": findings.request_bytes(word["--method"], target, word["--host-header"])[1],
-                          "body_b64": base64.b64encode(body.encode()).decode(), "body_truncated": False, "started": f"2026-12-10T10:00:0{n}.000000Z"})
+                          "body_b64": base64.b64encode(body.encode()).decode(), "body_truncated": False, "started": f"2026-12-10T{10 + hour}:{minute:02d}:0{n}.000000Z"})
         return b"".join(json.dumps(line).encode() + b"\n" for line in lines)
 
     net.answers["replay.active"] = replay
@@ -7208,7 +7334,16 @@ def test_the_live_retest_tests_five_steps_pass_on_the_fake_daemons_with_the_rete
     # as Docker's resolver answers only for a running container, and it resolves again once it is started.
     moves = live.Moves(switch=lambda fixed: switch.update(fixed=fixed), stop=lambda: net.names.pop(live.TARGET),
                        start=lambda: net.names.__setitem__(live.TARGET, RETEST_ADDRESS))
-    eng = live.five_steps(tmp_path, capsys, ["--allow-rootful"], None, moves)
+    return live, net, wire, lambda: live.five_steps(tmp_path, capsys, ["--allow-rootful"], lanes.daemon, moves)
+
+
+@needs_opa
+def test_the_live_retest_tests_five_steps_pass_on_the_fake_daemons_with_the_retest_services_own_replies(home, tmp_path, monkeypatch, capsys):
+    live, net, wire, steps = _rehearse_the_live_retest(tmp_path, monkeypatch, capsys, lambda wire, live: wire.call(live.PORT))
+    eng = steps()
+    # The witness judged the wire of the scan and of the three retests that settled, and found nothing against any of them.
+    # Failed on CI before the wire: with GITHUB_ACTIONS true and no capture, the scan's own witness refused.
+    assert wire.judged == [[], [], [], []]
     # Every call ran on knight-net's daemon: the scan, and the replays of the verify and of the three retests that reached
     # the service, three each. The stopped step's first call ended at the name lookup, refused, so no tool ran and the
     # run sent nothing more; its retest entry is cannot confirm with that reason (step 4 above).
@@ -7219,6 +7354,33 @@ def test_the_live_retest_tests_five_steps_pass_on_the_fake_daemons_with_the_rete
     (entry,) = [e["data"] for e in audit.entries(eng) if e["kind"] == "finding_retest_cannot_confirm"]
     assert entry["reason"] == f"replay call 1 of 3 was refused, so it gave no replies to judge: cannot resolve '{live.TARGET}' on the knight-lab network", entry
     assert entry["replay_entries"] == [e["seq"] for e in audit.entries(eng) if e["kind"] == "call" and e["data"].get("run_id") == "retest-down"]
+
+
+@needs_opa
+def test_the_live_retest_test_fails_when_a_packet_goes_to_another_lab_host(home, tmp_path, monkeypatch, capsys):
+    # The rehearsal's witness judges: one packet to Juice Shop beside the scan's own, and the first step fails by its name.
+    def astray(wire, live):
+        wire.call(live.PORT)
+        wire.packet(wire.KNIGHT, wire.OTHER, 40001, live.PORT)
+
+    _live, net, wire, steps = _rehearse_the_live_retest(tmp_path, monkeypatch, capsys, astray)
+    with pytest.raises(AssertionError) as caught:
+        steps()
+    assert caught.traceback[-1].name == "witnessed"
+    ((reason,),) = wire.judged
+    assert f"{wire.KNIGHT} sent to {wire.OTHER} but the running call was approved for {RETEST_ADDRESS}" in reason
+    assert [r.profile_id for r in net.tools] == ["zap.active"]
+
+
+@needs_opa
+def test_the_live_retest_test_fails_on_a_capture_that_shows_none_of_the_calls_packets(home, tmp_path, monkeypatch, capsys):
+    # A silent capture agrees with any chain, so the witness refuses one: the scan ran and nothing of it is on the wire.
+    import witness
+
+    _live, net, wire, steps = _rehearse_the_live_retest(tmp_path, monkeypatch, capsys, lambda wire, live: None)
+    with pytest.raises(witness.CaptureError, match=f"holds no packet to or from {RETEST_ADDRESS}"):
+        steps()
+    assert wire.judged == [[]] and [r.profile_id for r in net.tools] == ["zap.active"]
 
 
 # --- five plan_retest refusals no other test reaches ------
@@ -7262,7 +7424,10 @@ def test_plan_retest_refuses_each_finding_it_cannot_retest_in_its_own_words(veri
 
 
 @needs_opa
-def test_a_retest_entry_is_checked_with_the_reproduce_block_it_replayed(verified, home, docker, monkeypatch, tmp_path):
+def test_a_retest_whose_own_reproduce_block_is_broken_is_refused_in_words_and_writes_no_entry(verified, home, docker, monkeypatch, tmp_path, capsys):
+    # Turned. The old rule checked a retest's entry with the block it replayed alone, and recorded this one.
+    # A verdict is held to the block of its own replays now, by the writer and the reader both, so a broken one is refused.
+    # Failed before: the writer crashed on the block, a KeyError under the chain's lock.
     f = sql_verified_by_knight(verified, docker, monkeypatch, tmp_path)
     approvals = signed_calls(verified, tmp_path, "r1", "--retest", f["id"])
     sql_replays(verified, monkeypatch, "fixed")
@@ -7277,9 +7442,13 @@ def test_a_retest_entry_is_checked_with_the_reproduce_block_it_replayed(verified
         return dataclasses.replace(part, blocks=blocks)
 
     monkeypatch.setattr(verifier, "_shape", broken)
-    assert retest_cli(verified, "r1", f["id"], "--workers", "1", "--approvals", str(approvals)) == 0
-    assert [e["kind"] for e in retests()] == ["finding_retest_fixed"]
-    assert {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]["status"] == "fixed"
+    capsys.readouterr()
+    assert retest_cli(verified, "r1", f["id"], "--workers", "1", "--approvals", str(approvals)) == 1
+    out = capsys.readouterr().out
+    assert f"finding {f['id']} would break {web.FINDING_SCHEMA} with this verdict (finding." in out and "so no verdict is written" in out, out
+    assert "retest: 0 reproduced, 0 fixed, 0 cannot confirm, 1 unrecorded" in out, out
+    # No entry, and the finding is as it was, in a listing that still reads.
+    assert retests() == [] and {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]] == f
 
 
 # An access finding is judged on its swap call's

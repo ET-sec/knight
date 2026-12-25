@@ -1562,7 +1562,10 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
                     "on that replay; it stays a candidate for the next knight verify")
         held = None if replays is None else [{"chain_seq": e["seq"], "run_id": e["data"].get("run_id"), "evidence_sha256": e["data"].get("evidence_sha256"),
                                                "sends": CALL_SENDS} for e in replays]
-        return _moved_problem(f, data, ref, entries, held, kind)
+        # A retest read its finding before its replays ran, and the reader will hold it with every source up to this
+        # entry: those collect listed after the replays, since a call that reported it later was refused above.
+        at = {**f, "sources": listed[fid]["sources"]} if retest is not None else f
+        return _moved_problem(at, data, ref, entries, held, kind)
 
     try:
         written = audit.append(engagement, kind, data, check=check)
@@ -1586,10 +1589,11 @@ def _moved_problem(f: dict[str, Any], data: dict[str, Any], ref: int, entries: l
     row = findings.lane_row(f.get("lane"), f"finding {f['id']}")
     part = _shape(row, f)
     reproduce, verification = part.blocks(row, f, data, ref, audit._now(), seq, replays)
-    if kind in findings.RETESTS:
-        # A retest keeps the reproduce block it replayed, as the reader does (findings._verdicts).
-        reproduce = f["reproduce"]
-    wrong = findings.problems({**f, "status": to[0], "reproduce": reproduce, "verification": verification})
+    after = {**f, "status": to[0], "verification": verification}
+    # A retest keeps the reproduce block it replayed, and its verdict is held to the block of its own replays, as the
+    # reader does both (findings._verdicts).
+    wrong = findings.retest_problems(after, reproduce, findings.proof_entry(entries, f), f["verification"]["chain_seq"]) if kind in findings.RETESTS \
+        else findings.problems({**after, "reproduce": reproduce})
     if wrong:
         return f"finding {f['id']} would break {web.FINDING_SCHEMA} with this verdict ({wrong[0]}), so no verdict is written"
     return None

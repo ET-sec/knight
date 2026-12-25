@@ -8,7 +8,8 @@
    foreign origin is named, and the sealed record's egress names the approved address and port alone. With a capture
    witness the wire says the same, read as tests/test_m3b_exit.py reads it.
 3. A click on a file in the lab's /ftp listing starts a download, which browse.py cancels. Its summary in the stderr
-   evidence counts one refused download, and the engagement's evidence holds the capture and the summary alone.
+   evidence counts one refused download, and the engagement's evidence holds the capture and the summary alone. The
+   link's name is read from the listing the lab serves at that moment, since it holds the file's time.
 4. The same browse under a scope that names no web_daemon is refused at the gate's first ask, with the gate's browser
    rule held word for word.
 
@@ -33,8 +34,10 @@ import shutil
 import sys
 import time
 from collections.abc import Iterator
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, NoReturn, cast
+from urllib.parse import urljoin
 
 import pytest
 
@@ -62,11 +65,17 @@ OVERLAYS = [
 ]
 OFF_SCOPE_LINK = "Go to OWASP Juice Shop GitHub page"
 OUTSIDE_HOST = "github.com"
-# The accessible name of the /ftp entry for incident-support.kdbx. It ends with the file's size and its time in the
-# pinned Juice Shop image, the same at each lab start: only legal.md's time is the container's start, and that entry
-# is not used. browse.py matches a name whole, so this one is written whole.
-DOWNLOAD = "incident-support.kdbx 3246 10/11/2026 10:37:21 PM"
+# The /ftp entry that Chromium downloads, named by its path. browse.py matches a link's accessible name whole, and this
+# entry's name ends with the file's size and its time as the shop writes them, so it moves with each Juice Shop build
+# and with the shop's own time zone and language. `download_name` reads it from the page the lab serves.
+LISTING_PATH = "/ftp"
 DOWNLOAD_PATH = "/ftp/incident-support.kdbx"
+# Run by the shop's own Node.js, which its health check uses the same way: the page of one URL, on standard output.
+READ_PAGE = ("fetch(process.argv[1], {headers: {accept: 'text/html'}})"
+             ".then(async r => { process.stdout.write(await r.text()); process.exitCode = r.ok ? 0 : 3 })"
+             ".catch(() => { process.exitCode = 4 })")
+# What `knight_net` gives: knight-net's daemon, then the lanes daemon, or None on macOS.
+Net = tuple[daemons.Daemon, daemons.Daemon | None]
 OPEN = {"type": "open", "path": "/"}
 CAPTURE = {"type": "capture"}
 BROWSER_ONLY_ON_NET = ("playwright/browse drives a browser, which runs only on knight-net and only in the web lane;"
@@ -74,14 +83,16 @@ BROWSER_ONLY_ON_NET = ("playwright/browse drives a browser, which runs only on k
 
 
 @pytest.fixture
-def knight_net(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[daemons.Daemon]:
+def knight_net(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Net]:
     """knight-net's daemon with the lab's Juice Shop up on it, as tests/test_m3b_exit.py builds it, with the browse
-    images ready there. A scan class call adds no word to `knight run`, so only the daemon is given."""
+    images ready there, and the lanes daemon the capture witness reads the lab from, resolved before its socket is
+    linked as knight-net's. On macOS there is no lanes daemon to give, so it is None. A scan class call adds no word to
+    `knight run`, so none is given."""
     if sys.platform == "darwin":
         if os.environ.get("KNIGHT_NET_TESTS") != "1":
             pytest.skip("on macOS knight-net is its own VM, started by vm/knight-net.sh; set KNIGHT_NET_TESTS=1 with it running")
         monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
-        yield mac_net()
+        yield mac_net(), None
         return
     with monkeypatch.context() as real:
         skip_off_ci(real)
@@ -100,7 +111,7 @@ def knight_net(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[daem
         assert net.host == f"unix://{sock}" and net.on_knight_net
         lab.up_net(net)
         assert lab.status_net(net) == {"juice-shop": "healthy"}
-        yield net
+        yield net, lanes
 
 
 def skip_or_fail(reason: str) -> NoReturn:
@@ -158,16 +169,17 @@ def lab_tools(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -
 
 
 @pytest.fixture
-def engagement(knight_net: daemons.Daemon, request: pytest.FixtureRequest) -> Iterator[str]:
+def engagement(knight_net: Net, request: pytest.FixtureRequest) -> Iterator[str]:
     """The one engagement of this test's Knight home. Knight removes each container of its calls, and any it left is
     removed here once the test ends, whatever the test did."""
+    net, _lanes = knight_net
     eng = livelab.engagement(request.node.name.removeprefix("test_")[:24])
     try:
         yield eng
     finally:
-        left = livelab.ps("-aq", "--filter", f"label=knight.engagement={eng}", daemon=knight_net)
+        left = livelab.ps("-aq", "--filter", f"label=knight.engagement={eng}", daemon=net)
         if left:
-            livelab.docker("rm", "--force", *left, daemon=knight_net)
+            livelab.docker("rm", "--force", *left, daemon=net)
 
 
 def browse_call(tmp: Path, eng: str, run_id: str, steps: list[dict[str, str]]) -> Path:
@@ -200,6 +212,53 @@ def kept_evidence(eng: str) -> set[str]:
     """The name of each evidence object the engagement holds."""
     folder = sealed.evidence_file(eng, "0" * 64).parent
     return {p.name for p in folder.iterdir()}
+
+
+# --- the name of the link that starts the download -------------------------------------------------------------------
+
+
+class Links(HTMLParser):
+    """Each link of a page, in order: its href and the pieces of text inside it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.found: list[tuple[str, list[str]]] = []
+        self.inside = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "a":
+            self.found.append((dict(attrs).get("href") or "", []))
+            self.inside = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a":
+            self.inside = False
+
+    def handle_data(self, data: str) -> None:
+        if self.inside:
+            self.found[-1][1].append(data)
+
+
+def link_name(page: str, at: str, path: str) -> str:
+    """The accessible name of the one link to `path` on `page`, a listing served at the path `at`: the text of its
+    pieces with one space between words, as Playwright compares names. It fails unless one link goes there and no
+    other link has that name, so a click by the name can start that one file alone."""
+    links = Links()
+    links.feed(page)
+    links.close()
+    named = [(urljoin(at, href), " ".join(" ".join(text).split())) for href, text in links.found]
+    names = [name for where, name in named if where == path]
+    assert len(names) == 1, f"{len(names)} links of {at} go to {path}: {named}"
+    assert names[0] and [name for _, name in named].count(names[0]) == 1, f"the name {names[0]!r} is not that link's alone: {named}"
+    return names[0]
+
+
+def download_name(net: daemons.Daemon) -> str:
+    """The accessible name of the DOWNLOAD_PATH entry, from the listing the lab's Juice Shop serves now. A process inside
+    the shop's own container asks for the page by the URL the browse opens, so nothing of it crosses the lab network."""
+    out = livelab.docker("exec", lab.NET_CONTAINER, "/nodejs/bin/node", "-e", READ_PAGE, f"{SCHEME}://{TARGET}:{PORT}{LISTING_PATH}", daemon=net)
+    assert out.returncode == 0, f"reading {LISTING_PATH} inside {lab.NET_CONTAINER} exited {out.returncode}: {out.stderr.strip()[-300:]}"
+    return link_name(out.stdout, LISTING_PATH, DOWNLOAD_PATH)
 
 
 # --- what each test holds, read from the call entry and the sealed record ------------------------------------------
@@ -251,24 +310,26 @@ def check_download(data: dict[str, Any], record: dict[str, Any], summary: dict[s
 # --- the tests -------------------------------------------------------------------------------------------------------
 
 
-def test_a_browse_of_the_lab_spa_records_a_har_that_parses(knight_net: daemons.Daemon, engagement: str, tmp_path: Path) -> None:
+def test_a_browse_of_the_lab_spa_records_a_har_that_parses(knight_net: Net, engagement: str, tmp_path: Path) -> None:
     code, data = browse(tmp_path, engagement, "browse-spa", [OPEN, CAPTURE], web_daemon="knight-net")
     assert code == 0, data["reasons"]
     check_spa(data, record_of(engagement, data))
 
 
-def test_an_off_scope_link_is_refused_and_the_guard_saw_only_the_approved_address(knight_net: daemons.Daemon, engagement: str, tmp_path: Path) -> None:
+def test_an_off_scope_link_is_refused_and_the_guard_saw_only_the_approved_address(knight_net: Net, engagement: str, tmp_path: Path) -> None:
+    _net, lanes = knight_net
     steps = [OPEN, *OVERLAYS, {"type": "click", "role": "button", "name": "Open Sidenav"},
              {"type": "click", "role": "link", "name": OFF_SCOPE_LINK}, CAPTURE]
     start_ns = time.time_ns()
     code, data = browse(tmp_path, engagement, "browse-off-scope", steps, web_daemon="knight-net")
     assert code == 0, data["reasons"]
     check_off_scope_link(data, record_of(engagement, data))
-    test_m3b_exit.witnessed(engagement, "browse-off-scope", start_ns, PORT)
+    test_m3b_exit.witnessed(engagement, "browse-off-scope", start_ns, PORT, lanes)
 
 
-def test_a_download_is_refused(knight_net: daemons.Daemon, engagement: str, tmp_path: Path) -> None:
-    steps = [{"type": "open", "path": "/ftp"}, {"type": "click", "role": "link", "name": DOWNLOAD}, CAPTURE]
+def test_a_download_is_refused(knight_net: Net, engagement: str, tmp_path: Path) -> None:
+    net, _lanes = knight_net
+    steps = [{"type": "open", "path": LISTING_PATH}, {"type": "click", "role": "link", "name": download_name(net)}, CAPTURE]
     code, data = browse(tmp_path, engagement, "browse-download", steps, web_daemon="knight-net")
     assert code == 0, data["reasons"]
     record = record_of(engagement, data)
@@ -276,7 +337,7 @@ def test_a_download_is_refused(knight_net: daemons.Daemon, engagement: str, tmp_
     check_download(data, record, summary_of(engagement, record), kept_evidence(engagement), named)
 
 
-def test_a_browse_off_knight_net_is_refused_with_its_reason(knight_net: daemons.Daemon, engagement: str, tmp_path: Path) -> None:
+def test_a_browse_off_knight_net_is_refused_with_its_reason(knight_net: Net, engagement: str, tmp_path: Path) -> None:
     # The lab scope as it is: no web_daemon, so web work is planned for the lanes daemon, and the gate refuses a
     # browser there at the first ask.
     code, data = browse(tmp_path, engagement, "browse-lanes", [OPEN, CAPTURE])

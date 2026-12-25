@@ -1255,6 +1255,10 @@ def _findings(chain: _Chain, verified: list[dict[str, Any]], life: dict[str, lis
     return Section(4, "Findings", tuple(lines))
 
 
+# Said of a verified finding a retest moved, since a retest moves only a fixed one back to verified.
+CAME_BACK = "A retest had shown this finding fixed, and a later one reproduced it: the finding came back."
+
+
 def web_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
     """Section 4's lines for one verified web finding, between its heading and the tester's notes: where ZAP saw it, its
     weakness, sources, the replay calls that reproduced it and the verdicts (the web row of findings.LANES). An access
@@ -1296,9 +1300,15 @@ def web_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str
     req = rep["request"]
     ran = _replay_entries(rep, renderer)
     cites = [seq for seq, _run, _evidence, _sends in ran]
+    # A retest that found a fixed finding back keeps the first proof's block, the replays `cites` names, and was judged on
+    # replays of its own, which its entry cites. No report in an older renderer holds one: until that entry could be
+    # written with evidence of its own, none was.
+    back = findings.came_back(f)
+    stands = chain.by_seq[ver["chain_seq"]]["data"]
+    judged = (stands.get("replay_entries") or [stands["replay_entry"]]) if back else cites
     replay = chain.claim("call", cites, [h for seq, _run, evidence, _sends in ran for h in (_record_sha(chain, seq), evidence)])
     if renderer not in BEFORE_THE_BASIS:
-        lines += _isolation(chain, [*sources, *cites])
+        lines += _isolation(chain, [*sources, *cites, *judged])
     lines.append(_fact(replay, "Reproduced by lane ", _v(rep["lane"], "name"), ", tool ", _v(rep["tool"], "name"), ", profile ", _v(rep["profile"], "name"),
                        ", run ", _v(rep["run_id"], "id"), ": ", _v(req["method"], "name"), " ", _v(req["url"], "url"), ", request SHA-256 ",
                        _v(req["request_sha256"], "hash"), ", evidence ", _v(rep.get("evidence_sha256"), "hash"), ".", full_only=True))
@@ -1308,20 +1318,23 @@ def web_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str
             lines.append(_fact(chain.claim("call", [seq], [_record_sha(chain, seq), evidence]), f"Replay {k} of {len(ran)}: run ", _v(run_id, "id"),
                                f", entry {seq}, evidence ", _v(evidence, "hash"), f", sends {sends}.", full_only=True))
     lines.append(_fact(replay, "Criteria the replies were judged by: ", _v(json.dumps(rep.get("criteria"), sort_keys=True), "text"), ".", full_only=True))
-    lines.append(_fact(chain.claim("finding", [ver["chain_seq"], *cites], [ver.get("evidence_sha256")]),
+    lines.append(_fact(chain.claim("finding", [ver["chain_seq"], *judged], [ver.get("evidence_sha256")]),
                        "Verified: result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}, written ",
-                       _v(ver["time"], "time"), f", judged on {_entries_named(cites)}: ", _v(ver["reason"], "text"), "."))
+                       _v(ver["time"], "time"), f", judged on {_entries_named(judged)}: ", _v(ver["reason"], "text"), "."))
+    if back:
+        lines.append(_text(CAME_BACK))
     for e in life.get(f["id"], []):
         d = e.get("data") or {}
         if e.get("kind") != "finding_replayed" or e["seq"] == ver["chain_seq"]:
             continue
+        when = "earlier" if back and e["seq"] < ver["chain_seq"] else "again"
         again = d.get("replay_entries")
         if renderer != CITES_ONE_REPLAY and isinstance(again, list):
             lines.append(_fact(chain.claim("finding", [e["seq"], *again], [d.get("evidence_sha256")]),
-                               f"Reproduced again: verdict at audit chain entry {e['seq']}, judged on {_entries_named(again)}, result ", _v(d.get("result"), "name"), "."))
+                               f"Reproduced {when}: verdict at audit chain entry {e['seq']}, judged on {_entries_named(again)}, result ", _v(d.get("result"), "name"), "."))
             continue
         lines.append(_fact(chain.claim("finding", [e["seq"], d.get("replay_entry", e["seq"])], [d.get("evidence_sha256")]),
-                           f"Reproduced again: verdict at audit chain entry {e['seq']}, judged on replay entry {d.get('replay_entry')}, result ",
+                           f"Reproduced {when}: verdict at audit chain entry {e['seq']}, judged on replay entry {d.get('replay_entry')}, result ",
                            _v(d.get("result"), "name"), "."))
     return lines
 

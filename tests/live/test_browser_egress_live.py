@@ -35,7 +35,8 @@ from urllib.parse import parse_qsl, urlsplit
 import pytest
 
 import livelab
-from knight import daemons, images, lab
+import realknight
+from knight import anchor, daemons, images, lab
 from livelab import lab_tools  # noqa: F401 (the debut tools in each live lab test's home)
 from test_browser import HARDENED, word
 import test_tools
@@ -46,6 +47,24 @@ pytestmark = pytest.mark.skipif(
 )
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def lab_up(tmp_path_factory):
+    """The lab brought up once, before the first test here, and left up as the other live modules leave it. Each page
+    server and listener joins its network, and in the lab-5 job no module runs before this one.
+
+    A module fixture is set up before tests/conftest.py's private home, anchor seams and tripwire, so it sets its own
+    for its run, as tests/live/test_ipv6_live.py's families does: lab.up asks daemons.lanes, which reads the home's
+    knight.toml, and the operator's must not decide the daemon here.
+    """
+    base = tmp_path_factory.getbasetemp()
+    with realknight.untouched(realknight.REAL_ROOTS), pytest.MonkeyPatch.context() as m:
+        m.setenv("KNIGHT_HOME", str(tmp_path_factory.mktemp("egress-lab-home")))
+        m.setattr(anchor, "anchor_path", lambda: base / "no-anchor" / "anchor.toml")
+        m.setattr(anchor, "STOP_AT", base)
+        lab.up()
+
 
 # HARDENED on the lab network with one CPU, as production runs it, so the page comes from a throwaway server there
 # and nothing else is reachable.

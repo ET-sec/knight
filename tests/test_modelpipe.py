@@ -5,6 +5,7 @@ Each test failed before 2.3: src/knight/modelpipe.py and src/knight/modelshim.py
 or a bound join, never a sleep (flakes.md).
 """
 
+import contextlib
 import copy
 import hashlib
 import importlib.util
@@ -2800,3 +2801,31 @@ def test_a_pipe_holds_no_chain_class_until_a_chain_error_ends_its_call(home, mod
     p = pipe(turns=1)
     consumed(p, request() * (modelpipe.FRAMES_PER_TURN + 1) + report())
     assert p.error == modelpipe.FRAMES_CAP and p.error_class is None
+
+
+def test_the_live_stand_in_ends_every_thread_it_started_before_its_sockets_close(monkeypatch):
+    # The live fixture closed its gateway listener under the thread that waited in accept() on it. The
+    # thread stayed for the rest of the session, one for each test, and when the end of a child process woke it, it
+    # accepted on whatever socket then held the listener's old descriptor number: in lab-3 of 2026-12-23, the stand-in
+    # model's of the next module. The fixture is driven by hand here, with Docker's answer written out.
+    spec = importlib.util.spec_from_file_location("modelpipe_live_fixture", Path(__file__).parent / "live" / "test_modelpipe_live.py")
+    assert spec is not None and spec.loader is not None
+    live = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, live)
+    spec.loader.exec_module(live)
+    monkeypatch.setattr(live, "_docker", lambda *args, **options: json.dumps([{"Gateway": "127.0.0.1"}]))
+    before = set(threading.enumerate())
+    fixture = live.stand_in.__wrapped__(monkeypatch)
+    made = next(fixture)
+    started = set(threading.enumerate()) - before
+    assert len(started) == 2, started
+    with socket.create_connection((made.gateway, made.port), timeout=JOIN) as dialled:
+        assert dialled.recv(1) == b""
+    assert made.seen == ["127.0.0.1"]
+    with pytest.raises(StopIteration):
+        next(fixture)
+    left = [thread for thread in started if thread.is_alive()]
+    for _ in left:  # let each go, so this test leaves none behind
+        with contextlib.suppress(OSError), socket.create_connection((made.gateway, made.port), timeout=JOIN):
+            pass
+    assert left == [], "a thread still waits in accept() on a listener the fixture closed"

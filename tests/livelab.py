@@ -53,6 +53,11 @@ LAB_DOWN_TEST = "test_real_lab_comes_up_isolated_and_goes_down"
 DOCKER_SECONDS = 120
 # How long `df -h /` may take before the disk line says it did not answer.
 DF_SECONDS = 10
+# A hosted runner with less free disk than this after a tool installs drops its build cache (make_room). The largest debut
+# image is the browser's, about 5 gigabytes, and this leaves room for it and the base image a build pulls beside it.
+PRUNE_BELOW = 8 << 30
+# The most a prune of the build cache may take, in seconds.
+PRUNE_SECONDS = 300
 
 
 @contextmanager
@@ -86,7 +91,7 @@ def disk_line(when: str) -> str:
 
 def report_disk(config: pytest.Config) -> None:
     """With KNIGHT_LAB_TESTS=1, write the disk line once as the session starts, and once more when pytest is done with
-    the session, after its summary. Called from tests/conftest.py pytest_sessionstart. Under pytest-xdist only the
+    the session, after its summary, with a line before it for each time make_room dropped the build cache. Called from tests/conftest.py pytest_sessionstart. Under pytest-xdist only the
     process that writes the terminal reports it, and a session with no terminal reporter gets no line."""
     if os.environ.get("KNIGHT_LAB_TESTS") != "1" or hasattr(config, "workerinput"):
         return
@@ -94,7 +99,13 @@ def report_disk(config: pytest.Config) -> None:
         return
     writer = config.get_terminal_writer()
     writer.line(disk_line("start"))
-    config.add_cleanup(lambda: writer.line(disk_line("end")))
+
+    def end() -> None:
+        for said in _ROOM:
+            writer.line(said)
+        writer.line(disk_line("end"))
+
+    config.add_cleanup(end)
 
 
 def engagement(tag: str = "lab") -> str:
@@ -297,6 +308,33 @@ def wait_stopped(engagement_id: str, started: float, seconds: float) -> float:
 # What installed_tools read from the one real install of this process: file name to bytes, or why it failed.
 _INSTALLED: dict[str, bytes] = {}
 _INSTALL_FAILED: list[str] = []
+# What make_room said during that install, printed at the session's end (report_disk), since the install's own output is
+# captured.
+_ROOM: list[str] = []
+
+
+def make_room(tool: str) -> str | None:
+    """Drop Docker's build cache once `tool` is installed, on a GitHub-hosted runner whose disk has under PRUNE_BELOW
+    free, and say what it freed; None when nothing was done.
+
+    The debut tools' images and the cache their builds leave fill a hosted runner's disk before the last tool builds.
+    `docker builder prune --force` removes cache no image uses, such as a Go build stage, and never an image, a container
+    or a volume; a later build of the same folder makes again what it finds gone. A developer's machine and a self-hosted
+    runner keep their cache. A prune that fails is said and stops nothing: the install it follows has its own result."""
+    if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        return None
+    free = shutil.disk_usage("/").free
+    if free >= PRUNE_BELOW:
+        return None
+    try:
+        out = docker("builder", "prune", "--force", timeout=PRUNE_SECONDS)
+    except (OSError, subprocess.TimeoutExpired, daemons.DaemonError) as exc:
+        said = f"did not finish ({type(exc).__name__})"
+    else:
+        last = " ".join((out.stdout.strip().splitlines() or ["printed nothing"])[-1].split())
+        said = last if out.returncode == 0 else f"exited {out.returncode} with {out.stderr.strip()[-200:]!r}"
+    now = shutil.disk_usage("/").free
+    return f"after {tool}: {free / (1 << 30):.1f} GiB free, docker builder prune: {said}, now {now / (1 << 30):.1f} GiB free"
 
 
 def lab_test(node: Any) -> bool:
@@ -314,7 +352,8 @@ def installed_tools(tmp_path_factory: pytest.TempPathFactory) -> dict[str, bytes
     empty payload, the stand-in anchor of tests/anchorfix.py pinning that home with admin mode off, the stand-in CI
     runner marker beside it holding the lock hash the screen shows, and no run credential made here. All of it is
     undone when the install returns. An install that fails, or leaves any debut tool out of the manifest, fails this
-    test and every later one that asks, with what the command printed, so no live test runs on a half install.
+    test and every later one that asks, with what the command printed, so no live test runs on a half install. After
+    each tool, make_room keeps a hosted runner's disk from filling with build cache.
     """
     if _INSTALL_FAILED:
         pytest.fail(_INSTALL_FAILED[0], pytrace=False)
@@ -339,6 +378,16 @@ def installed_tools(tmp_path_factory: pytest.TempPathFactory) -> dict[str, bytes
         anchorfix.ci_runner(tmp, shown.lock_sha256)
         mp.setattr(credential, "_ISSUED", [])
         mp.setattr(cli, "_at_a_terminal", lambda: False)
+        real = supply._install_one
+
+        def install_one(listed: dict[str, str], *rest: Any) -> dict[str, Any]:
+            row = real(listed, *rest)
+            said = make_room(listed["tool"])
+            if said is not None:
+                _ROOM.append(said)
+            return row
+
+        mp.setattr(supply, "_install_one", install_one)
         with redirect_stdout(out), redirect_stderr(err):
             code = cli.main(["tools", "install", "--accept-lock", shown.lock_sha256])
         wanted = {row["tool"] for row in shown.tools}

@@ -497,7 +497,7 @@ def test_the_entry_must_name_the_finding_the_child_pairs_it_with():
 
 # A retest that shows the finding fixed, or one that reproduces it, moves it too (campaign.FINDING_MOVES).
 # Failed before the part: neither retest kind was a move, so a finding a later retest showed fixed still met the goal.
-@pytest.mark.parametrize("later", ["finding_dropped", "finding_replayed", "finding_retest_fixed", "finding_retest_reproduced"])
+@pytest.mark.parametrize("later", ["finding_dropped", "finding_replayed", "finding_retest_fixed"])
 def test_a_finding_the_chain_moved_again_after_the_entry_named_reaches_nothing(later):
     # The child read the finding as verified by this entry. If the chain the supervisor reads holds a later move of
     # the same finding, the two do not agree, and the chain is the one that counts.
@@ -511,6 +511,25 @@ def test_a_finding_the_chain_moved_again_after_the_entry_named_reaches_nothing(l
     chain.add("finding_retest_cannot_confirm", finding=FIRST)
     assert reached(chain, said([FIRST], [verdict["seq"]])) is not None
     assert moved["seq"] > verdict["seq"]
+
+
+def test_a_retest_that_reproduces_a_verified_finding_moves_nothing_and_one_of_a_fixed_finding_does():
+    # Failed before the fix: a person's retest during the loop, which left the finding verified as it was, was
+    # read as a move, so the goal was refused for the whole answer.
+    chain, verdict = verified_loop()
+    chain.add("finding_retest_reproduced", finding=FIRST)
+    assert reached(chain, said([FIRST], [verdict["seq"]])) is not None
+    # Shown fixed and then found back, it is verified by the retest, and no finding the loop found, by either entry.
+    chain.add("finding_retest_fixed", finding=FIRST)
+    assert reached(chain, said([FIRST], [verdict["seq"]])) is None
+    back = chain.add("finding_retest_reproduced", finding=FIRST)
+    for entry in (verdict, back):
+        assert reached(chain, said([FIRST], [entry["seq"]])) is None
+    # A retest of another finding shown fixed says nothing of this one.
+    chain, verdict = verified_loop()
+    chain.add("finding_retest_fixed", finding=SECOND)
+    chain.add("finding_retest_reproduced", finding=FIRST)
+    assert reached(chain, said([FIRST], [verdict["seq"]])) is not None
 
 
 # --- a finding rejection is a move only when the operator's pair signed it ------------------
