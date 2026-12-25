@@ -232,8 +232,8 @@ def test_a_same_origin_get_of_the_five_types_with_no_credential_is_let_through(a
     paused("POST", "/api/login", "Fetch", {"Content-Type": "application/json"}, b'{"a": 1}'),
     paused("POST", "/checkout", "Document", {"Content-Type": "application/x-www-form-urlencoded"}, b"a=1"),
     paused("GET", "/static/app.js", "Script", {"Authorization": "Bearer x"}),
-    paused("GET", "/static/app.js", "Script", {"Cookie": "a=b"}),
-], ids=["xhr", "fetch", "event-source", "ping", "post", "form-page-load", "auth-header", "cookie-header"])
+    paused("GET", "/api/users", "XHR", {"Cookie": "a=b"}),
+], ids=["xhr", "fetch", "event-source", "ping", "post", "form-page-load", "auth-header", "xhr-cookie-header"])
 def test_anything_but_a_credential_free_get_of_the_five_types_is_answered_locally_and_written_down(apimap, world, request_):
     world.during["/"] = [request_]
     code, lines, summary, _ = run(apimap, world)
@@ -649,6 +649,59 @@ def test_the_browsers_cookies_are_cleared_before_each_request_it_lets_through(ap
                               ["Fetch.failRequest"]]
     [clear] = [params for method, params in world.session.sent if method == "Storage.clearCookies"]
     assert clear == {"browserContextId": "context-1"}
+
+
+@pytest.mark.parametrize("kind", ["Document", "Script", "Stylesheet", "Image", "Font"])
+def test_a_load_paused_with_the_jars_cookie_is_let_through_once_the_jar_is_empty(apimap, world, kind):
+    # Red on GitHub twice: the browser names the jar's cookie on a paused load, and the stub took that
+    # for a credential and answered the load itself. The jar is cleared only when a load passes, so one cookie of a reply
+    # had it answer every later load of the site, the next page's own too, whose line then said 200. The token itself in
+    # that header changes nothing: the clear takes it out of the jar. Failed before.
+    world.during["/set"] = [paused("GET", "/set", kind, {"Cookie": f"token={apimap.FAKE_TOKEN}"})]
+    _, lines, _, _ = run(apimap, world, pages=("/", "/set"))
+    assert world.messages == [["Storage.clearCookies", "Fetch.continueRequest"]]
+    assert lines[-1]["passed"] == 1 and lines[-1]["answered"] == 0
+
+
+def test_a_load_is_judged_only_after_the_jar_is_cleared_whatever_the_judgment(apimap, world):
+    # The clear comes before the judgment, so a load the stub answers empties the jar as well.
+    world.during["/"] = [paused("GET", "/a.png", "Image", {"Authorization": "x", "Cookie": "a=b"}),
+                         paused("GET", f"/a.png?t={apimap.FAKE_TOKEN}", "Image", {"Cookie": "a=b"})]
+    run(apimap, world)
+    assert world.messages == [["Storage.clearCookies", "Fetch.fulfillRequest"]] * 2
+
+
+# The stub's own answer as Playwright reports it: `ANSWER`'s status and its one header, and nothing a server adds.
+STUB_SAID = {"content-type": "application/json"}
+
+
+def test_a_page_whose_load_the_stub_answered_did_not_open(apimap, world):
+    # A 200 of the mapper's own stood on the page's line as if the target had sent it. Failed before.
+    world.replies["/set"] = reply(200, "OK", STUB_SAID)
+    code, lines, _, _ = run(apimap, world, pages=("/", "/set"))
+    assert [(line["path"], line["status"], line["loaded"]) for line in lines if line["kind"] == "page"] == [
+        ("/", 200, True), ("/set", None, False)]
+    assert code == 0 and lines[-1]["opened"] == 1
+    # With no other page, nothing of the target was reached.
+    code, _, summary, _ = run(apimap, world, pages=("/set",))
+    assert code == apimap.browse.REFUSED and summary["refusal"] == "target_unreached"
+
+
+def test_the_stubs_own_answer_never_marks_the_run_reached_and_a_targets_json_page_does(apimap):
+    origin = apimap.job_of([*ARGV, "--pages", '["/"]'])[0]
+    job = apimap.Mapper(origin, apimap.browse.clock() + 300)
+    job.page, job.opening = types.SimpleNamespace(main_frame=object()), True
+
+    def navigation(headers):
+        answer = reply(200, "OK", headers)
+        answer.frame, answer.url = job.page.main_frame, ORIGIN + "/"
+        answer.request = types.SimpleNamespace(is_navigation_request=lambda: True)
+        return answer
+
+    job.response(navigation(STUB_SAID))
+    assert job.reached is False
+    job.response(navigation({**STUB_SAID, "content-length": "2"}))
+    assert job.reached is True
 
 
 def test_with_no_browser_context_known_a_request_is_failed_not_let_through_with_its_cookies(apimap, world, monkeypatch):

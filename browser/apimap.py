@@ -21,20 +21,23 @@ cap, the watchdog and a fresh context that keeps nothing. It adds three things:
   Cookie Store API, and a reply the mapper lets through can carry Set-Cookie, so either can fill the real jar; the
   stub clears it (below).
 - The stub, at the browser's own DevTools session, for every paused request of every target, in this order: one off
-  the origin, or past MAX_REQUESTS, is failed and counted, as browse.py fails it; a same-origin GET of one of the
-  five PASSED types whose URL and header values hold no part of the fake token and that names no Authorization or
-  Cookie header is let through and counted, after the jar of the page's browser context is cleared at that same
-  session (Storage.clearCookies), so no cookie of the jar rides it: with no browser context named by target discovery
-  yet, nothing can be cleared and the request is failed instead; anything else on the origin is answered with ANSWER
-  and written as a request line.
+  the origin, or past MAX_REQUESTS, is failed and counted, as browse.py fails it; for one of the five PASSED types the
+  jar of the page's browser context is cleared at that same session (Storage.clearCookies), before the request is
+  judged, so no cookie of the jar rides it; a same-origin GET of those types whose URL and header values hold no part
+  of the fake token and that names no Authorization header is let through and counted: with no browser context named by
+  target discovery yet, nothing can be cleared and the request is failed instead; anything else on the origin is
+  answered with ANSWER and written as a request line. A Cookie header on a paused load is not judged: page script
+  cannot set one, so it is the browser's word for what the jar held at the pause, and the clear has taken that away
+  (judged, one cookie of a reply had the stub answer every later load of the site itself).
 - What a request line keeps: the method, the path with its query (the parser cuts the query and folds each value it
   can see), the page the harness had open when it was paused, the header names as the browser gave them, and the
   body as one closed
   word with its byte count and, for a JSON object, its count of keys. Never a header value and never a byte of a body.
 
 What wall 1 cannot see, and what holds it: DevTools pauses a request before the network stack adds the cookie jar's
-cookies, so a cookie in the jar is not in the paused headers; the clear before each continue is what keeps the jar
-empty, and a cookie written between the clear and the send is the race it leaves. The relay in front
+cookies, so what rides is what the jar holds after the pause, whatever the paused headers name; the clear before each
+continue is what keeps the jar empty, and a cookie written between the clear and the send is the race it leaves. The
+relay in front
 of the browser (proxy/relay.py in its read-only mode, its default, given this file's markers) refuses any request with a Cookie or an
 Authorization header, a body, a method but GET or a fake token's bytes, before it dials. The relay's record is what
 shows that nothing forged left.
@@ -48,8 +51,8 @@ HttpsUpgrades feature, and turns off its three HTTPS-First features (HTTPS_FIRST
 carries Playwright's own whole (PLAYWRIGHT_DISABLED).
 
 The relay answers some requests itself, with a fixed 400, 403, 431 or 502 and no body: one it refuses, and one whose
-target it could not reach. A page whose load got such an answer got nothing from the target, so it did not open, and
-a run in which no page got more is refused as target_unreached.
+target it could not reach. A page whose load got such an answer, or the stub's own ANSWER, got nothing from the target,
+so it did not open, and a run in which no page got more is refused as target_unreached.
 
 Each page is left for about:blank, which loads nothing, before the next listed page opens, so a request a page's
 timer makes late is paused while that page is still the one open, and is written under it. A request a page made
@@ -98,7 +101,9 @@ SETTLE_SECONDS = 5
 MAX_BODY_READ = 1024 * 1024
 # The resource types a same-origin GET may be let through as (DevTools' Network.ResourceType).
 PASSED = frozenset({"Document", "Script", "Stylesheet", "Image", "Font"})
-CREDENTIAL_HEADERS = frozenset({"authorization", "cookie"})
+CREDENTIAL_HEADERS = frozenset({"authorization"})
+# The header the browser names on a paused request for what its cookie jar holds. Page script cannot set it.
+JAR_HEADER = "cookie"
 # The one answer of every request the mapper keeps from the target: 200 with an empty JSON object.
 ANSWER = {"responseCode": 200, "responseHeaders": [{"name": "Content-Type", "value": "application/json"}],
           "body": base64.b64encode(b"{}").decode("ascii")}
@@ -140,6 +145,13 @@ RELAY_ANSWER_HEADERS = {"content-length": "0", "connection": "close"}
 def relay_answered(response: Any) -> bool:
     """Whether a response the browser got is one of the relay's own fixed answers, not a reply from the target."""
     return RELAY_ANSWERS.get(response.status) == response.status_text and dict(response.headers) == RELAY_ANSWER_HEADERS
+
+
+def stub_answered(response: Any) -> bool:
+    """Whether a response the browser got is the stub's own ANSWER, not a reply from the target. A target that sends the
+    same status with that one header alone reads as unanswered, which claims less."""
+    said = {header["name"].lower(): header["value"] for header in ANSWER["responseHeaders"]}
+    return bool(response.status == ANSWER["responseCode"] and dict(response.headers) == said)
 
 
 def launch_args(origin: Any) -> list[str]:
@@ -304,14 +316,16 @@ def _utf8(data: bytes) -> bool:
 
 def passes(params: dict[str, Any]) -> bool:
     """Whether a paused same-origin request may leave: a GET of a PASSED type whose URL and header values hold no part
-    of the fake token, with no Authorization or Cookie header."""
+    of the fake token, with no Authorization header. What it names of the cookie jar (JAR_HEADER) is not judged: the
+    caller cleared the jar first (Mapper.paused)."""
     request = params.get("request") or {}
     headers = request.get("headers") or {}
     if request.get("method") != "GET" or params.get("resourceType") not in PASSED or request.get("hasPostData"):
         return False
     if not isinstance(headers, dict) or any(str(name).lower() in CREDENTIAL_HEADERS for name in headers):
         return False
-    return not _token_in(str(request.get("url", ""))) and not any(_token_in(str(v)) for v in headers.values())
+    values = [str(value) for name, value in headers.items() if str(name).lower() != JAR_HEADER]
+    return not _token_in(str(request.get("url", ""))) and not any(_token_in(value) for value in values)
 
 
 class Mapper(browse.Job):
@@ -355,9 +369,9 @@ class Mapper(browse.Job):
         self._unsent(str(websocket.url))
 
     def response(self, response: Any) -> None:
-        """browse.Job's mark of a reply from the target, which one of the relay's own fixed answers is not."""
+        """browse.Job's mark of a reply from the target, which the relay's own fixed answers and the stub's are not."""
         try:
-            if relay_answered(response):
+            if relay_answered(response) or stub_answered(response):
                 return
         except Exception:  # a response whose fields cannot be read: not one this job can count
             return
@@ -386,9 +400,11 @@ class Mapper(browse.Job):
             self.counts["failed"] += 1
             self._unsent(url)
             session.send("Fetch.failRequest", {"requestId": params["requestId"], "errorReason": "BlockedByClient"})
-        elif passes(params) and self.contexts:
+            return
+        if params.get("resourceType") in PASSED:  # before it is judged, so no cookie of the jar decides or rides
             for context in sorted(self.contexts):
                 session.send("Storage.clearCookies", {"browserContextId": context})
+        if passes(params) and self.contexts:
             self.counts["passed"] += 1
             session.send("Fetch.continueRequest", {"requestId": params["requestId"]})
         elif passes(params):  # no jar it could clear: failed, never sent with the jar's cookies
@@ -408,7 +424,7 @@ class Mapper(browse.Job):
 
     def open(self, path: str) -> int | None:
         """Opens one page; its status, or None when the target never answered its load, the relay's own fixed answer
-        (relay_answered) included. A page whose response came but whose load event did not fire in its time keeps its
+        (relay_answered) and the stub's (stub_answered) included. A page whose response came but whose load event did not fire in its time keeps its
         status and its lines, and is noted in `unloaded`, so its page line says it did not load whole,
         where it lost its whole map before."""
         start = browse.clock()
@@ -417,7 +433,7 @@ class Mapper(browse.Job):
         self.opening = True
         try:
             answer = self.page.goto(self.origin.url(path), timeout=ms, wait_until="commit")
-            if answer is not None and relay_answered(answer):
+            if answer is not None and (relay_answered(answer) or stub_answered(answer)):
                 answer = None
             if answer is not None:
                 try:

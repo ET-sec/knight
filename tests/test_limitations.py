@@ -8874,17 +8874,17 @@ def test_limitations_says_a_cookie_value_the_target_chose_passes_both_walls_in_a
     for phrase in ("`Set-Cookie`", "the page's own script", "an image or page URL", "both walls pass",
                    "the target's own value going back to the target", "no `Cookie` header, no `Authorization` header and no body",
                    "a limit and not a leak",
-                   # The mapper judges the paused headers, before the jar's cookies are
-                   # added, so it lets no such request through; what it sends is the next row's race.
-                   "The mapper lets through no request that names a `Cookie` header"):
+                   # A paused load can name the jar's cookie, and the clear before the judgment takes
+                   # it away; what can still ride is the next row's race.
+                   "The mapper empties the cookie jar before it judges a load"):
         assert phrase in effect, phrase
     assert "sends no request" not in effect
     assert "None planned" in closed
     # Beside the fake token's row, which says what the walls match.
     names = _gap_names()
     assert names.index(gap) == names.index("The fake token is matched as its bytes, and by the mapper once unescaped") + 1
-    # The walls refuse what the row says: a Cookie header and the token's bytes, in the mapper and in the relay.
-    assert 'CREDENTIAL_HEADERS = frozenset({"authorization", "cookie"})' in APIMAP_TEXT.read_text()
+    # The walls hold what the row says: the mapper clears the jar, and the relay refuses a Cookie header.
+    assert 'JAR_HEADER = "cookie"' in APIMAP_TEXT.read_text()
     assert "a Cookie header (cookie)" in RELAY_TEXT.read_text()
 
 
