@@ -9,7 +9,8 @@ request the server makes of its own on a reply is counted, and the first MAX_ANS
 fixed method-not-found error each, outside the MAX_REQUESTS budget the checks draw on. No
 redirect is followed, no pagination cursor is sent back, and no address or URL a server names is ever dialled: each
 request is one new connection to the address the caller gave. Every read is bounded in bytes and in time, by the
-constants below, and a reply with the event-stream media type is recorded as such and never parsed.
+constants below, and a reply with the event-stream media type is recorded as such and never parsed here; the origin run
+alone reads the data lines of one (checks.py _streamed).
 
 Besides the JSON-RPC methods, fetch sends one GET, and only for a protected resource metadata document (RFC 9728,
 OAuth 2.0 Protected Resource Metadata) at the well-known path on the same address, whose path is Knight's own

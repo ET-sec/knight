@@ -55,7 +55,8 @@ The origin run sends three fixed initialize requests, each on its own connection
 control with no Origin header, one whose Origin names a site that is not the target's, and one whose Host is not the
 target's name (client.Forged; both names sit under `invalid`, which never resolves). The MCP transport's Streamable
 HTTP security warning, in revisions 2025-11-25 and 2026-07-28, says a server must answer a present and invalid Origin
-with 403 Forbidden, so a foreign check passes on 403 alone: a 2xx fails as accepted, and any other refusal is error
+with 403 Forbidden, so a foreign check passes on 403 alone: a 2xx that answers the initialize, as one JSON document or
+in an event stream, fails as accepted, and any other 2xx or refusal is error
 with its exact status in the record, never a pass. The control guards the two: a server that answers 403 to
 everything would pass both with no header check at all, so they are judged only when the control passed (a 2xx, or a
 401 when the server wants a token first), and a 401 to a foreign request after a 401 control is error, since the
@@ -958,13 +959,72 @@ ORIGIN_PROBES = ((ORIGIN_FOREIGN, client.Forged.FOREIGN_ORIGIN), (HOST_FOREIGN, 
 ORIGIN_REQUESTS = 1 + len(ORIGIN_PROBES)
 
 
+# The id of the origin run's one request, an initialize.
+ORIGIN_IDENT = 1
+# What ends a line of an event stream (the HTML standard's server-sent events format).
+STREAM_LINE = re.compile(rb"\r\n|\r|\n")
+
+
+def _streamed(body: bytes) -> list[Any]:
+    """The JSON documents an event stream holds, in order: each event's data lines, joined by a line feed. An event with no
+    data, or whose data is no JSON document, gives none: a server may open its stream with an empty one. The last event
+    counts with no blank line after it, since a document the read cut is not whole JSON."""
+    docs: list[Any] = []
+    data: list[bytes] = []
+    for line in [*STREAM_LINE.split(body.removeprefix(b"\xef\xbb\xbf")), b""]:
+        if not line:
+            if data:
+                try:
+                    docs.append(client.load_json(b"\n".join(data)))
+                except ValueError:
+                    pass
+            data = []
+            continue
+        field, _, value = line.partition(b":")
+        if field == b"data":
+            data.append(value.removeprefix(b" "))
+    return docs
+
+
+def _greeted(reply: client.Reply) -> str | None:
+    """None when a 2xx reply is an MCP server's answer to the origin run's initialize, or the word for what it is instead. A
+    login wall or an application that answers every address with its front page sends a 2xx too, and says nothing of how
+    an MCP server treats the header. An answer is the JSON-RPC result of the request's own id that names a
+    protocol version, as one JSON document or in an event stream, where many servers put it; what the read got
+    before a stream's deadline is read. A JSON-RPC error is a refusal, whatever its status and its form; one with a null id
+    or none is what a server sends that refuses before it reads the request, and the answer itself outweighs it."""
+    word = "no_result"
+    if reply.form == "sse":
+        docs = _streamed(reply.body)
+    else:
+        try:
+            doc = client.load_json(reply.body) if reply.form == "json" else None
+        except ValueError:
+            doc = None
+        if doc is None:
+            return "not_json"
+        docs = [doc]
+    for item in [one for doc in docs for one in (doc if isinstance(doc, list) else [doc])]:
+        if isinstance(item, dict) and item.get("jsonrpc") == "2.0" and item.get("id") is None and "error" in item:
+            word = "rpc_error"
+        if isinstance(item, dict) and "method" not in item and type(item.get("id")) is int and item["id"] == ORIGIN_IDENT:
+            if "error" in item:
+                return "rpc_error"
+            result = item.get("result")
+            if isinstance(result, dict) and isinstance(result.get("protocolVersion"), str):
+                return None
+    return word
+
+
 def _origin_control(reply: client.Reply) -> dict[str, Any]:
-    """The control: pass on a 2xx, or on a 401 with `token_required`; error with `refused_all` on a 403, since a server
-    that refuses a request with no Origin refuses every client that sends none; error otherwise."""
+    """The control: pass on a 2xx that answers the initialize, or on a 401 with `token_required`; error with the word
+    `_greeted` gives on any other 2xx; error with `refused_all` on a 403, since a server that refuses a request with no
+    Origin refuses every client that sends none; error otherwise."""
     if reply.status is None:
         return noted(ORIGIN_CONTROL, ERROR, reply, reply.fault or "no_reply")
     if 200 <= reply.status < 300:
-        return noted(ORIGIN_CONTROL, PASS, reply, None)
+        other = _greeted(reply)
+        return noted(ORIGIN_CONTROL, PASS if other is None else ERROR, reply, other)
     if reply.status == 401:
         return noted(ORIGIN_CONTROL, PASS, reply, "token_required")
     if reply.status == FORBIDDEN:
@@ -974,8 +1034,8 @@ def _origin_control(reply: client.Reply) -> dict[str, Any]:
 
 def _origin_foreign(word: str, reply: client.Reply, control: client.Reply, judged: bool) -> dict[str, Any]:
     """A foreign check: error with `control` when the control did not pass; else pass on 403 alone, fail as accepted on
-    a 2xx, error with `token_required` on a 401 after a 401 control, `other_refusal` on any other 4xx, `server_error`
-    on a 5xx and `status` on anything else. The record holds the exact status either way."""
+    a 2xx that answers the initialize, error with the word `_greeted` gives on any other 2xx, error with `token_required`
+    on a 401 after a 401 control, `other_refusal` on any other 4xx, `server_error` on a 5xx and `status` on anything else. The record holds the exact status either way."""
     if not judged:
         return noted(word, ERROR, reply, "control")
     if reply.status is None:
@@ -983,7 +1043,8 @@ def _origin_foreign(word: str, reply: client.Reply, control: client.Reply, judge
     if reply.status == FORBIDDEN:
         return noted(word, PASS, reply, None)
     if 200 <= reply.status < 300:
-        return noted(word, FAIL, reply, "accepted")
+        other = _greeted(reply)
+        return noted(word, FAIL, reply, "accepted") if other is None else noted(word, ERROR, reply, other)
     if reply.status == 401 and control.status == 401:
         return noted(word, ERROR, reply, "token_required")
     if 400 <= reply.status < 500:
@@ -997,7 +1058,7 @@ def origin(mcp: client.Client) -> list[dict[str, Any]]:
     """The origin run on one server: the control, then the foreign Origin, then the foreign Host, each an initialize
     with no token on its own connection to the client's one address, each sent whatever the one before gave. Returns
     the three check records in ORIGIN_CHECKS order."""
-    body = client.message(client.Method.INITIALIZE, 1, client.initialize_params())
+    body = client.message(client.Method.INITIALIZE, ORIGIN_IDENT, client.initialize_params())
     control = mcp.exchange(body)
     first = _origin_control(control)
     judged = first["result"] == PASS

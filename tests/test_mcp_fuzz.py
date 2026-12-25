@@ -3072,8 +3072,8 @@ ORIGIN_CHECKS = ("origin_absent_control", "origin_foreign_refused", "host_foreig
 
 class Gate:
     """A stand-in that answers each origin request by what it carries: `origin` for a request with an Origin header,
-    `host` for one whose Host is not the address, `control` for any other. Each is a status line, or STALL or None for
-    no reply; a 2xx answers as default_answer does."""
+    `host` for one whose Host is not the address, `control` for any other. Each is a status line, STALL or None for no
+    reply, or the whole reply as bytes; a 2xx status line answers as default_answer does."""
 
     def __init__(self, standin: Callable[..., StandIn], control: Any, origin: Any, host: Any) -> None:
         self.answers = {"control": control, "origin": origin, "host": host}
@@ -3090,7 +3090,7 @@ class Gate:
             kind = "control"
         self.kinds.append(kind)
         status = self.answers[kind]
-        if status is None or status == StandIn.STALL:
+        if status is None or status == StandIn.STALL or isinstance(status, bytes):
             return status
         if status.startswith("2"):
             return default_answer(message, raw)
@@ -3153,6 +3153,102 @@ def test_the_origin_run_passes_only_on_403_and_records_the_exact_status_of_each_
     assert server["requests"] == len(gate.s.requests) == 3
     # The client dials the approved address alone and looks no name up, the two invalid ones included.
     assert set(connects) == {("127.0.0.1", gate.s.port)} and looked_up == []
+
+
+PAGE = http("200 OK", b"<!doctype html><title>Sign in</title><form method=post>", content_type="text/html")
+FRONT = http("200 OK", b'{"status":"ok","version":"1.4.2"}')
+RPC_ERROR = http("200 OK", b'{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"Origin not allowed"}}')
+NO_VERSION = http("200 OK", b'{"jsonrpc":"2.0","id":1,"result":{}}')
+OTHER_ID = http("200 OK", b'{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2025-11-25"}}')
+STREAM = http("200 OK", b'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}\n\n', content_type="text/event-stream")
+
+
+def stream(*events: bytes) -> bytes:
+    return http("200 OK", b"".join(event + b"\n\n" for event in events), content_type="text/event-stream")
+
+
+GREETING = b'{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}'
+STREAM_ERROR = stream(b'event: message\ndata: {"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Origin not allowed"}}')
+TICKS = stream(b"data: tick", b"data: tick")
+# What a real server's stream may hold before its answer: a comment, an event with an id and no data, and a request of its own.
+PRIMED = stream(b": hello", b"id: 7\ndata:", b'data: {"jsonrpc":"2.0","id":1,"method":"ping"}', b"event: message\ndata: " + GREETING)
+# A server that refuses before it reads the request has no id to give back: null, or none at all.
+NULL_ID = http("200 OK", b'{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Origin not allowed"}}')
+NO_ID = stream(b'data: {"jsonrpc":"2.0","error":{"code":-32000,"message":"Origin not allowed"}}')
+GREETED, TAKEN = ("pass", None), ("fail", "accepted")
+UNJUDGED = ("error", "control")
+
+
+@pytest.mark.parametrize(("answers", "expected"), [
+    # A login wall, or an application that answers every address with its front page: the control is no server's answer, so
+    # nothing is judged. Failed before: the control passed and both foreign checks failed as accepted, which is a finding.
+    ((PAGE, PAGE, PAGE), [("error", "not_json"), UNJUDGED, UNJUDGED]),
+    ((FRONT, FRONT, FRONT), [("error", "no_result"), UNJUDGED, UNJUDGED]),
+    ((http("204 No Content", content_type=""),) * 3, [("error", "not_json"), UNJUDGED, UNJUDGED]),
+    ((NO_VERSION, NO_VERSION, NO_VERSION), [("error", "no_result"), UNJUDGED, UNJUDGED]),
+    ((OTHER_ID, OTHER_ID, OTHER_ID), [("error", "no_result"), UNJUDGED, UNJUDGED]),
+    # A server that greets a plain request and refuses the foreign one inside a 200, or whose gateway answers it with a
+    # page, did not accept it.
+    (("200 OK", RPC_ERROR, PAGE), [GREETED, ("error", "rpc_error"), ("error", "not_json")]),
+    (("401 Unauthorized", PAGE, FRONT), [("pass", "token_required"), ("error", "not_json"), ("error", "no_result")]),
+    # A server that greets in an event stream is an MCP server, and one that takes the foreign Origin so is still found.
+    ((STREAM, PRIMED, "403 Forbidden"), [GREETED, TAKEN, GREETED]),
+    # One that greets in a stream and refuses the foreign one inside a stream did not accept it.
+    ((STREAM, STREAM_ERROR, STREAM_ERROR), [GREETED, ("error", "rpc_error"), ("error", "rpc_error")]),
+    ((STREAM, NULL_ID, NO_ID), [GREETED, ("error", "rpc_error"), ("error", "rpc_error")]),
+    # A stream of a site that is no MCP server answers nothing.
+    ((TICKS, TICKS, TICKS), [("error", "no_result"), UNJUDGED, UNJUDGED]),
+], ids=["login wall", "front page", "no body", "no version", "another id", "refused in a 200", "page behind a token", "event stream",
+        "refused in a stream", "refused with no id", "stream of a site"])
+def test_a_2xx_that_does_not_answer_the_greeting_neither_passes_the_control_nor_proves_the_finding(mods, standin, capsys, answers, expected):
+    # The origin run read the status alone, so any 200 page to all three requests was a finding, and verified.
+    from knight import parse
+
+    _, fuzz = mods
+    gate = Gate(standin, *answers)
+    records, server = origin_run(fuzz, capsys, gate.s.port)
+    assert [result(r) for r in records] == expected
+    # The parser takes each combination the run writes, and the words are its own.
+    lines = b"".join(json.dumps(r, separators=(",", ":")).encode() + b"\n" for r in [*records, server])
+    kept = [r for r in parse.mcp_fuzz_v1(lines) if r["record"] == "check"]
+    assert [(r["state"], r["detail"]) for r in kept] == expected
+
+
+@pytest.mark.parametrize(("body", "word"), [
+    (b"data: " + GREETING + b"\r\n\r\n", None),
+    (b"data:" + GREETING + b"\r\r", None),
+    # One event's data lines are one document, and an event the read ended on is read when its document is whole.
+    (b'data: {"jsonrpc":"2.0","id":1,\ndata: "result":{"protocolVersion":"2025-11-25"}}\n\n', None),
+    (b"\xef\xbb\xbfdata: " + GREETING, None),
+    (b"data: [" + GREETING + b"]\n\n", None),
+    (b"data: " + GREETING[:-9], "no_result"),
+    # Two events are two documents, and another field's text is no data.
+    (b'data: {"jsonrpc":"2.0","id":1,\n\ndata: "result":{"protocolVersion":"2025-11-25"}}\n\n', "no_result"),
+    (b"note: " + GREETING + b"\n\n: " + GREETING + b"\n\ndatas: " + GREETING + b"\n\n", "no_result"),
+    (b'data: {"jsonrpc":"2.0","id":1,"result":{}}\n\n', "no_result"),
+    (b"data: \xff\n\n", "no_result"),
+    # An error of no request is a refusal unless the answer comes after it, and only in the words of JSON-RPC.
+    (b'data: {"jsonrpc":"2.0","id":null,"error":{"code":-32000}}\n\n', "rpc_error"),
+    (b'data: {"jsonrpc":"2.0","id":null,"error":{"code":-32000}}\n\ndata: ' + GREETING + b"\n\n", None),
+    (b'data: {"jsonrpc":"2.0","id":2,"error":{"code":-32000}}\n\n', "no_result"),
+    (b'data: {"error":"sign in first"}\n\n', "no_result"),
+], ids=["crlf", "cr", "two data lines", "no last blank line", "a batch", "cut short", "two events", "another field", "no version", "not utf-8", "a null id", "a null id, then the answer", "another id", "no JSON-RPC"])
+@pytest.mark.parametrize("fault", [None, "deadline"])
+def test_the_origin_run_reads_an_event_streams_data_lines_and_a_stream_left_open_after_its_greeting_still_counts(mods, body, word, fault):
+    client, fuzz = mods
+    reply = client.Reply(200, "sse", "0" * 64, "1" * 64, False, fault, (), body)
+    assert fuzz.checks._greeted(reply) == word
+
+
+def test_the_parser_takes_an_origin_checks_not_greeted_words_on_a_2xx_error_alone():
+    from knight import parse
+
+    written = parse._fuzz_origin_written
+    for check in ORIGIN_CHECKS:
+        for word in ("not_json", "no_result", "rpc_error"):
+            assert written(check, "error", 200, word) and not written(check, "error", 404, word) and not written(check, "error", None, word)
+            assert not written(check, "pass", 200, word) and not written(check, "fail", 200, word)
+        assert not written(check, "error", 200, "status") and not written(check, "error", 200, None)
 
 
 def test_the_origin_run_records_a_connection_that_failed_as_error_on_every_check(mods, standin, capsys):
@@ -3263,11 +3359,13 @@ def test_every_origin_record_the_checks_write_parses_and_every_other_combination
     # The faults of a TLS handshake are no-status faults too; the cert_ words come from the client's shared table.
     faults = sorted((set(re.findall(r'"([a-z_]+)"', talk)) & set(parse.MCP_FUZZ_WORDS) - {"short"}) | set(client.TLS_FAULTS))
 
-    def reply(status: int | None, fault: str | None = None) -> Any:
-        return client.Reply(status, "json", "a" * 64, "b" * 64, False, fault, (), b"")
+    def reply(status: int | None, fault: str | None = None, body: bytes = b"") -> Any:
+        return client.Reply(status, "json", "a" * 64, "b" * 64, False, fault, (), body)
 
     replies = [reply(None, fault) for fault in (*faults, None)]
-    replies += [reply(status, fault) for status in ORIGIN_STATUSES for fault in (None, "short", "timeout")]
+    # A 2xx is judged by what it holds: the answer, no JSON document, another one, or a refusal.
+    bodies = (GREETING, b"", b'{"status":"ok"}', b'{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"no"}}')
+    replies += [reply(status, fault, body) for status in ORIGIN_STATUSES for fault in (None, "short", "timeout") for body in bodies]
     written = []
     for one in replies:
         written.append(checks._origin_control(one))
@@ -3287,7 +3385,7 @@ def test_every_origin_record_the_checks_write_parses_and_every_other_combination
         shapes.add((record["check"], record["result"], record["http_status"], record["detail"]))
     # The grid reaches every word _origin_foreign writes, and every fault the client gives with no status.
     assert {detail for check, _, _, detail in shapes if check == checks.ORIGIN_FOREIGN} == {
-        None, "accepted", "control", "token_required", "other_refusal", "server_error", "status", *faults}
+        None, "accepted", "not_json", "no_result", "rpc_error", "control", "token_required", "other_refusal", "server_error", "status", *faults}
     template = dict(written[0], request_sha256="a" * 64, response_sha256="b" * 64)
     for check in checks.ORIGIN_CHECKS:
         for state in parse.MCP_FUZZ_RESULTS:

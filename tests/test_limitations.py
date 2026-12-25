@@ -5700,9 +5700,9 @@ def test_limitations_says_what_the_fuzz_harness_does_not_test() -> None:
                              "under a signed approval for the exact call"), closed
 
 
-def test_limitations_says_which_fuzz_checks_never_met_their_weakness_and_that_event_streams_are_not_read() -> None:
+def test_limitations_says_which_fuzz_checks_never_met_their_weakness_and_which_run_reads_an_event_stream() -> None:
     """Row 12: the 2026-07-28 header checks never ran against the lab, the query-token check has no lab weakness and
-    only the audience run gives it a token, a reply in the event-stream form is recorded and never read, and a protocol check holds a
+    only the audience run gives it a token, a reply in the event-stream form is read by the origin run alone, and a protocol check holds a
     server to refusing, not to the exact code."""
     client = FUZZ_CLIENT.read_text(encoding="utf-8")
     checks = FUZZ_CHECKS.read_text(encoding="utf-8")
@@ -5734,8 +5734,9 @@ def test_limitations_says_which_fuzz_checks_never_met_their_weakness_and_that_ev
                    "got no status (a timeout, a reset, a failed connection) it is `skipped` with `no_token_unknown`",
                    "gives `skipped` with `no_token` on every run", "The lab has no query-token weakness",
                    "their failing evidence is a stand-in server in the unit tests",
-                   "(`text/event-stream`) is recorded as form `sse` and never read",
-                   "a server that answers everything as a stream is not judged",
+                   "(`text/event-stream`) is recorded as form `sse`, and only the `origin` run reads one",
+                   "a server that answers everything as a stream is judged by the `origin` run alone",
+                   "may rest on a login page that answered it", "the tester rejects it by hand",
                    "holds a server to refusing and never to the exact code the specification names",
                    "`HeaderMismatch` (-32020)"):
         assert phrase in effect, phrase

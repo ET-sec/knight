@@ -3011,6 +3011,9 @@ MCP_FUZZ_STABILITY = ("definitions_stable_in_session", "definitions_stable_acros
 # writes each check's result, status and detail only in the combinations _fuzz_origin_written takes. A handshake that
 # failed over https is such a fault too.
 MCP_FUZZ_ORIGIN_CHECKS = ("origin_absent_control", "origin_foreign_refused", "host_foreign_refused")
+# What the origin run says of a 2xx that is no answer to its initialize (mcpfuzz/checks.py _greeted): a page, another JSON
+# document, or a JSON-RPC error.
+MCP_FUZZ_NOT_GREETED = ("not_json", "no_result", "rpc_error")
 MCP_FUZZ_NO_STATUS = ("budget", "cert_expired", "cert_name", "cert_other", "cert_untrusted", "connect_failed", "cut",
                       "deadline", "no_reply", "not_http", "reset", "send_failed", "timeout", "tls_failed")
 # The protocol revisions the client names, and the word it writes for any other a server answered with.
@@ -3293,7 +3296,8 @@ def _fuzz_origin_written(check: str, state: str, status: int | None, detail: str
     detail for `check`. Any of the three is error with the client's fault word when no status came. The control passes
     on a 2xx, or on a 401 with token_required, and is error with refused_all on a 403 and with status on any other. A
     foreign check is error with control, whatever the status, when the control did not pass; otherwise it passes on a
-    403, fails as accepted on a 2xx, and is error with token_required on a 401, other_refusal on any other 4xx or a
+    403, fails as accepted on a 2xx, and any of the three is error with a word of MCP_FUZZ_NOT_GREETED on a 2xx that did not
+    answer the request. A foreign check is error with token_required on a 401, other_refusal on any other 4xx or a
     401, server_error on a 5xx and status on anything else. Whether a foreign token_required follows a 401 control is
     a fact of two records, which findings reads."""
     foreign = check != "origin_absent_control"
@@ -3302,6 +3306,8 @@ def _fuzz_origin_written(check: str, state: str, status: int | None, detail: str
     if status is None:
         return state == "error" and detail in MCP_FUZZ_NO_STATUS
     ok = 200 <= status < 300
+    if ok and state == "error":
+        return detail in MCP_FUZZ_NOT_GREETED
     if not foreign:
         written = (("pass", None) if ok else ("pass", "token_required") if status == 401
                    else ("error", "refused_all") if status == 403 else ("error", "status"))
