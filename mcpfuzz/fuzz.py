@@ -202,7 +202,8 @@ def main(argv: list[str]) -> int:
                 # the query check could show nothing, so it sends nothing. The authorization run sets challenge_open
                 # itself when its own request is taken.
                 bare = [r for r in found if r["check"] == checks.NO_TOKEN]
-                if any(r["result"] == checks.FAIL and r["detail"] == checks.OPEN for r in bare):
+                # A page counts as taken here too: it asks for no token, so it shows nothing of one.
+                if any(r["http_status"] is not None and 200 <= r["http_status"] < 300 for r in bare):
                     opened = checks.OPEN
                 elif not bare or any(r["http_status"] is None for r in bare):
                     opened = checks.NO_TOKEN_UNKNOWN

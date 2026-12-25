@@ -9,6 +9,7 @@ client's own constants and counts what happened, so no test holds a wall-clock b
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import importlib.util
 import itertools
@@ -20,6 +21,7 @@ import socketserver
 import ssl
 import sys
 import threading
+import time
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable
@@ -2343,8 +2345,9 @@ def test_the_audience_check_sends_no_token_then_a_garbage_token_then_the_foreign
     assert [json.loads(r.split(b"\r\n\r\n", 1)[1])["method"] for r in first] == ["initialize"] * 3
     none, garbage, foreign = server.seen[:3]
     assert none is None and foreign == FOREIGN
-    # The garbage token is Knight's own, random, of the bearer form, and never the foreign one.
-    assert garbage is not None and garbage != FOREIGN and client.TOKEN.fullmatch(garbage) and len(garbage) >= 32
+    # The garbage token is Knight's own, random, of the bearer form, as long as the foreign one and never the foreign one.
+    assert garbage is not None and garbage != FOREIGN and client.TOKEN.fullmatch(garbage) and len(garbage) == len(FOREIGN)
+    assert sum(1 for mine, real in zip(garbage, FOREIGN, strict=True) if mine != real) >= 12, "too little of it was drawn anew"
     # One pair of hashes per request: the request's with the token's bytes held by the placeholder, and the reply's.
     for check, raw, token in zip(found, first, (None, garbage, FOREIGN), strict=True):
         assert set(check) == CHECK_KEYS and check["basis"] == "observed"
@@ -2366,7 +2369,7 @@ def test_a_server_that_accepts_the_foreign_token_fails_audience_enforced_and_one
     _, fuzz = mods
     # W3: the server takes a token its issuer made for any audience, so the foreign one opens it; a garbage token,
     # which its issuer never made, does not.
-    lax = Audience(standin, lambda token: token is not None and token.startswith(b"lab."))
+    lax = Audience(standin, lambda token: token is not None and token.startswith(b"lab.reports."))
     code, out, err = audience_run(fuzz, capsys, monkeypatch, lax.s.port, frame(FOREIGN))
     assert code == 0, err
     checks = {c["check"]: c for c in audience_checks(out)}
@@ -2378,6 +2381,126 @@ def test_a_server_that_accepts_the_foreign_token_fails_audience_enforced_and_one
     checks = {c["check"]: c for c in audience_checks(out)}
     assert [result(checks[w]) for w in AUDIENCE_CHECKS] == [("pass", None)] * 3
     assert checks["audience_enforced"]["http_status"] == 401
+
+
+# --- A page that answers 200 is no server that takes another server's token ---------------------
+# Each test below failed before: the three answers were judged by their status alone, and the garbage token was plain hex.
+FOREIGN_JWT = ".".join(base64.urlsafe_b64encode(part).rstrip(b"=").decode() for part in (
+    b'{"alg":"ES256","typ":"JWT","kid":"reports-1"}', b'{"iss":"https://login.example.com/","aud":"reports"}', bytes(range(64)))).encode()
+SIGN_IN = b"<!doctype html><title>Sign in</title>"
+PAGES = {"a sign-in page": (SIGN_IN, "not_json"), "another JSON document": (b'{"status":"ok"}', "no_result"),
+         "a refusal inside a 200": (b'{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"wrong audience"}}', "rpc_error")}
+
+
+class Fronted:
+    """A gateway that refuses each request whose token `passes` does not let through, with `behind` answering the others."""
+
+    def __init__(self, standin: Callable[..., StandIn], passes: Callable[[bytes | None], bool], behind: Callable[[Any, bytes], bytes]) -> None:
+        self.passes, self.behind = passes, behind
+        self.seen: list[bytes | None] = []
+        self.s = standin(self.answer)
+
+    def answer(self, message: Any, raw: bytes) -> bytes:
+        found = BEARER.search(raw)
+        token = found.group(1) if found else None
+        self.seen.append(token)
+        return self.behind(message, raw) if self.passes(token) else http("401 Unauthorized", b"", (("WWW-Authenticate", "Bearer"),))
+
+
+def looks_like_a_jwt(token: bytes | None) -> bool:
+    """What a gateway can ask of a token with no key: three parts, a header that names an algorithm, claims not yet ended."""
+    parts = (token or b"").split(b".")
+    if len(parts) != 3 or not all(re.fullmatch(rb"[A-Za-z0-9_-]+", part) for part in parts):
+        return False
+    try:
+        head, claims = (json.loads(base64.urlsafe_b64decode(part + b"=" * (-len(part) % 4))) for part in parts[:2])
+    except ValueError:
+        return False
+    return isinstance(head.get("alg"), str) and claims.get("exp", time.time() + 1) > time.time()
+
+
+@pytest.mark.parametrize("name", PAGES)
+def test_a_page_behind_a_gateway_that_lets_the_foreign_token_through_is_never_said_to_take_it(mods, standin, capsys, monkeypatch, name):
+    _, fuzz = mods
+    page, word = PAGES[name]
+    s = Fronted(standin, lambda token: token == FOREIGN_JWT, lambda message, raw: http("200 OK", page))
+    code, out, err = audience_run(fuzz, capsys, monkeypatch, s.s.port, frame(FOREIGN_JWT))
+    assert code == 0, err
+    checks = {c["check"]: c for c in audience_checks(out)}
+    assert result(checks["garbage_token_refused"]) == ("pass", None)
+    assert result(checks["audience_enforced"]) == ("error", word) and checks["audience_enforced"]["http_status"] == 200
+    # The query check meets the same page, and the operator's real token goes in no address line of it.
+    assert result(query_check(out)) == ("error", word)
+    assert not [r for r in s.s.requests if FOREIGN_JWT in r.split(b"\r\n", 1)[0]]
+
+
+def test_a_gateway_that_drops_shapeless_tokens_lets_the_garbage_one_as_far_as_the_real_one(mods, standin, capsys, monkeypatch):
+    client, fuzz = mods
+    # Behind it a page answers whoever passes: the control meets it first, so the operator's real token is never sent.
+    s = Fronted(standin, looks_like_a_jwt, lambda message, raw: http("200 OK", SIGN_IN))
+    code, out, err = audience_run(fuzz, capsys, monkeypatch, s.s.port, frame(FOREIGN_JWT))
+    assert code == 0, err
+    checks = {c["check"]: c for c in audience_checks(out)}
+    assert result(checks["garbage_token_refused"]) == ("error", "not_json") and unsent(checks["audience_enforced"])
+    assert looks_like_a_jwt(s.seen[1]) and client.TOKEN.fullmatch(s.seen[1]) and FOREIGN_JWT not in s.seen
+
+
+def test_a_page_for_everybody_is_no_open_server_and_is_handed_no_token(mods, standin, capsys, monkeypatch):
+    _, fuzz = mods
+    s = Fronted(standin, lambda token: True, lambda message, raw: http("200 OK", SIGN_IN))
+    code, out, err = audience_run(fuzz, capsys, monkeypatch, s.s.port, frame(FOREIGN_JWT))
+    assert code == 0, err
+    checks = {c["check"]: c for c in audience_checks(out)}
+    assert [result(checks[w]) for w in AUDIENCE_CHECKS[:2]] == [("error", "not_json")] * 2 and unsent(checks["audience_enforced"])
+    assert result(query_check(out)) == ("skipped", "no_token") and FOREIGN_JWT not in s.seen
+
+
+def test_a_page_for_whoever_brings_no_token_counts_as_open_so_the_real_token_goes_in_no_address_line(mods, standin, capsys, monkeypatch):
+    # The garbage token is refused here, so the real one is sent once in its header; the query check then sends nothing.
+    _, fuzz = mods
+    s = Fronted(standin, lambda token: token in (None, FOREIGN_JWT), lambda message, raw: http("200 OK", SIGN_IN))
+    code, out, err = audience_run(fuzz, capsys, monkeypatch, s.s.port, frame(FOREIGN_JWT))
+    assert code == 0, err
+    checks = {c["check"]: c for c in audience_checks(out)}
+    assert [result(checks[w]) for w in AUDIENCE_CHECKS] == [("error", "not_json"), ("pass", None), ("error", "not_json")]
+    assert result(query_check(out)) == ("skipped", "open") and s.seen.count(FOREIGN_JWT) == 1
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["json", "stream"])
+def test_a_server_that_greets_the_holder_of_a_foreign_token_still_fails(mods, standin, capsys, monkeypatch, streamed):
+    # The other side of the mend, green before it as JSON: a real server that takes the token must not slip away.
+    _, fuzz = mods
+
+    def greets(message: Any, raw: bytes) -> bytes:
+        if not streamed:
+            return default_answer(message, raw) or b""
+        body = json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": {"protocolVersion": client_version(message), "capabilities": {},
+                                                                              "serverInfo": {"name": "lab"}}}).encode()
+        return http("200 OK", b"event: message\ndata: " + body + b"\n\n", content_type="text/event-stream")
+
+    s = Fronted(standin, lambda token: token == FOREIGN_JWT, greets)
+    code, out, err = audience_run(fuzz, capsys, monkeypatch, s.s.port, frame(FOREIGN_JWT))
+    assert code == 0, err
+    checks = {c["check"]: c for c in audience_checks(out)}
+    assert result(checks["audience_enforced"]) == ("fail", "accepted")
+
+
+def test_a_garbage_token_has_the_shape_of_the_real_one_and_no_word_of_it(mods):
+    client, fuzz = mods
+    like = fuzz.checks.garbage_like
+    for token in (FOREIGN_JWT, FOREIGN, b"knt_" + b"Ab3" * 12, b"0123456789abcdef" * 4):
+        real = bytearray(token)
+        first, second = like(real), like(real)
+        assert first != second and token not in (first, second) and client.TOKEN.fullmatch(first) and real == token
+    assert looks_like_a_jwt(bytes(like(bytearray(FOREIGN_JWT))))
+    head, claims, signature = bytes(like(bytearray(FOREIGN_JWT))).split(b".")
+    assert len(signature) == len(FOREIGN_JWT.rsplit(b".", 1)[1]) and head != FOREIGN_JWT.split(b".")[0] and claims not in FOREIGN_JWT
+    # Every other token keeps its length, its marks and the kind of each letter.
+    kind = [re.sub(rb"[a-z]", b"a", re.sub(rb"[A-Z]", b"A", re.sub(rb"[0-9]", b"0", bytes(t)))) for t in (FOREIGN, like(bytearray(FOREIGN)))]
+    assert kind[0] == kind[1]
+    # One too short to draw enough of gives plain hex, whatever it is.
+    for token in (b"abc123", b"-._~" * 20, b"eyJ.a.b"):
+        assert len(like(bytearray(token))) >= 32
 
 
 def test_the_audience_profiles_estimate_floor_and_total_are_what_the_client_sends(mods, standin, capsys, monkeypatch):

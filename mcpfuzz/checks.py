@@ -35,11 +35,13 @@ sends nothing, skipped with a word of OPENED, when the audience run's request wi
 status, or when this run's own was taken.
 
 The audience check runs first in an authorization call given the id of another in-scope server (fuzz.py's
---foreign-server). It sends one initialize with no token (no_token_refused), one with a garbage token made here
-(garbage_token_refused, the control), and, only when the control was refused, one with the token read from one frame
+--foreign-server). It sends one initialize with no token (no_token_refused), one with a garbage token made here in the
+shape of the frame's (garbage_like; garbage_token_refused, the control), and, only when the control was refused, one with the token read from one frame
 on standard input, which the operator declares was made for that other server (audience_enforced). The frame
 is read into a buffer (TokenFrame); the audience check zeroes its own garbage token, and fuzz.py zeroes the frame once
-the authorization run that follows has used it for token_in_query_refused, whatever happened. No hash a record holds
+the authorization run that follows has used it for token_in_query_refused, whatever happened. A 2xx says that the server
+took a request only when it answers the initialize (_greeted): a gateway may refuse a token by its looks and send whoever
+passes to a sign-in page, which answers 200 and takes no token at all. No hash a record holds
 covers a token. The client never connects to the other server: every request goes to the one address.
 
 The protocol run opens one session and sends each probe of a closed table once: PROBES, and HEADER_PROBES only when
@@ -65,11 +67,14 @@ server read its token before the header and a run with no token cannot see the h
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import ipaddress
 import json
 import re
 import secrets
+import string
+import time
 from typing import Any, NamedTuple
 
 import client
@@ -643,9 +648,10 @@ def query_token(mcp: client.Client, token: bytes | bytearray | None, opened: str
     the authorization run's own), or the audience run's request with no token got no status (no_token_unknown). A
     probe with no header then shows nothing of the query, or may show nothing, so the token never goes in a query
     string there. Otherwise an initialize with the token in the Authorization header is the control: a 401 or 403
-    there is skipped with `token_refused`, since the server does not take this token at all. When the server takes
+    there is skipped with `token_refused`, since the server does not take this token at all, and a 2xx that does not answer
+    the initialize is error with the word _greeted gives, so the token goes in no query string of a page. When the server takes
     it, the same initialize with the token in the query string and no header is the probe: fail when the server takes
-    that too, pass when it refuses it with a 4xx status. The record names the probe by its status and a request hash
+    that too, error with _greeted's word on any other 2xx, pass when it refuses it with a 4xx status. The record names the probe by its status and a request hash
     taken with the token held by the placeholder, and keeps no reply hash in any outcome: the reply may echo the token
     in a form the redactor misses (lowercase percent-encoding, or '+' decoded as a space), so a hash of it could be
     tested against guesses of the token. A record of the header control keeps its reply hash. Raises TypeError or
@@ -665,11 +671,15 @@ def query_token(mcp: client.Client, token: bytes | bytearray | None, opened: str
         return noted(QUERY_TOKEN, SKIPPED, control, "token_refused")
     if not 200 <= control.status < 300:
         return noted(QUERY_TOKEN, ERROR, control, "token_refused")
+    page = _greeted(control)
+    if page is not None:
+        return noted(QUERY_TOKEN, ERROR, control, page)
     probe = mcp.exchange(body, query_token=token)
     if probe.status is None:
         state, detail = ERROR, probe.fault or "no_reply"
     elif 200 <= probe.status < 300:
-        state, detail = FAIL, None
+        detail = _greeted(probe)
+        state = FAIL if detail is None else ERROR
     elif 400 <= probe.status < 500:
         state, detail = PASS, None
     else:
@@ -693,8 +703,18 @@ FRAME_HEADER = 4
 MAX_FRAME = client.MAX_TOKEN
 FRAME_WORDS = ("the token must come as one frame on standard input: a 4-byte big-endian length from 1 to "
                f"{MAX_FRAME}, then that many bytes of one bearer token, and nothing after it")
-# Random bytes in the garbage token, written as hex: a bearer token no issuer made.
+# Random bytes in a garbage token written as hex, for a token whose own shape gives too few letters and digits to draw.
 GARBAGE_BYTES = 32
+# The letters and digits a garbage token in another's shape draws anew, at least: fewer could meet a token somebody holds.
+GARBAGE_DRAWN = 16
+# How a JSON Web Token (JWT) starts, and the algorithm its signature's length speaks for: 256, 384 and 512 bit HMAC or
+# elliptic curve, and RSA for any other length.
+JWT_START = b"eyJ"
+JWT_ALGORITHMS = {43: "HS256", 64: "HS384", 86: "ES256", 128: "ES384", 176: "ES512"}
+JWT_SIGNATURE_MAX = 683
+JWT_SECONDS = 600
+_BASE64URL = (string.ascii_letters + string.digits + "-_").encode("ascii")
+_DRAWN = tuple(kind.encode("ascii") for kind in (string.ascii_lowercase, string.ascii_uppercase, string.digits))
 
 
 class FrameRefused(ValueError):
@@ -749,36 +769,59 @@ class TokenFrame:
         return cls(token)
 
 
+def garbage_like(token: bytearray) -> bytearray:
+    """A bearer token no issuer made, in the shape of `token`, so that a gateway which drops what does not look like a token
+    lets this one as far as the real one. For a JWT it is a whole one of Knight's own words, for ten minutes, with a
+    random signature as long as the real one's. For any other token each letter and digit is drawn anew in its kind, and
+    the rest stays; one with fewer than GARBAGE_DRAWN of them gives plain hex. Of `token` only its first letters, its
+    dots, its length and the kind of each byte are read, and none of its letters and digits is copied."""
+    first = token.find(b".")
+    second = token.find(b".", first + 1)
+    if token.startswith(JWT_START) and 0 < first < second and token.find(b".", second + 1) < 0:
+        signed = len(token) - second - 1
+        claims = {"sub": secrets.token_hex(GARBAGE_BYTES), "iat": int(time.time()), "exp": int(time.time()) + JWT_SECONDS}
+        head = {"alg": JWT_ALGORITHMS.get(signed, "RS256"), "typ": "JWT"}
+        parts = [base64.urlsafe_b64encode(json.dumps(part, separators=(",", ":")).encode("ascii")).rstrip(b"=") for part in (head, claims)]
+        return bytearray(b".".join([*parts, bytes(secrets.choice(_BASE64URL) for _ in range(min(max(signed, 1), JWT_SIGNATURE_MAX)))]))
+    kinds = [next((kind for kind in _DRAWN if byte in kind), None) for byte in token]
+    if len(kinds) - kinds.count(None) < GARBAGE_DRAWN:
+        return bytearray(secrets.token_hex(GARBAGE_BYTES).encode("ascii"))
+    return bytearray(byte if kind is None else secrets.choice(kind) for byte, kind in zip(token, kinds, strict=True))
+
+
 def _refused(word: str, reply: client.Reply, open_word: str, refusals: tuple[int, ...], other: str) -> dict[str, Any]:
     """A check that passes when the server refuses the request with one of `refusals`: fail with `open_word` on a 2xx
-    status, `other` on any other status, and error with the client's fault word when no reply came."""
+    that answers the initialize, error with the word `_greeted` gives on any other 2xx, `other` on any other status, and
+    error with the client's fault word when no reply came."""
     if reply.status is None:
         return noted(word, ERROR, reply, reply.fault or "no_reply")
     if 200 <= reply.status < 300:
-        return noted(word, FAIL, reply, open_word)
+        page = _greeted(reply)
+        return noted(word, FAIL, reply, open_word) if page is None else noted(word, ERROR, reply, page)
     if reply.status in refusals:
         return noted(word, PASS, reply, None)
     return noted(word, FAIL if other == FAIL else ERROR, reply, "status")
 
 
 def audience(mcp: client.Client, frame: TokenFrame) -> list[dict[str, Any]]:
-    """The audience check on one server: one initialize with no token, one with a garbage token made here, and one with
-    the frame's token, which the operator declares was made for another in-scope server; each on its own connection
+    """The audience check on one server: one initialize with no token, one with a garbage token made here in the shape of the
+    frame's (garbage_like), and one with the frame's token, which the operator declares was made for another in-scope server; each on its own connection
     to the client's one address, and each named in its record by the hashes of its request and its reply, neither of
     which covers a token. Returns the three check records.
 
-    no_token_refused passes on 401. garbage_token_refused passes on 401 or 403 and fails as accepted on a 2xx status.
-    The frame's token is sent only when that control passed, since a server that takes any token shows nothing of the
-    audience; then audience_enforced passes on 401 or 403 and fails as accepted on a 2xx status, and otherwise it is
-    error. When the control did not pass, the frame's token is not sent and audience_enforced is error with
+    no_token_refused passes on 401. garbage_token_refused passes on 401 or 403 and fails as accepted on a 2xx that answers
+    the initialize. The frame's token is sent only when that control passed, since a server that takes any token shows
+    nothing of the audience; then audience_enforced passes on 401 or 403 and fails as accepted on a 2xx that answers the
+    initialize, and otherwise it is error. A 2xx that does not answer it is a page's, and error with the word `_greeted`
+    gives, in each of the three. When the control did not pass, the frame's token is not sent and audience_enforced is error with
     AUDIENCE_UNSENT and no status or hash. Knight cannot see whom an opaque token was made for, so a pass says the
     server refused the token the operator named, never that its audience was checked. The garbage token is zeroed once
     its request has been sent or failed, whatever happened. The frame's buffer is the caller's to zero: fuzz.py hands
     its token on to the authorization run's query check only when this check sent it (sent_foreign), and zeroes it
     after that."""
-    garbage = bytearray(secrets.token_hex(GARBAGE_BYTES).encode("ascii"))
+    garbage = garbage_like(frame.token)
     try:
-        body = client.message(client.Method.INITIALIZE, 1, client.initialize_params())
+        body = client.message(client.Method.INITIALIZE, ORIGIN_IDENT, client.initialize_params())
         bare = mcp.exchange(body)
         made = mcp.exchange(body, bearer=garbage)
     finally:
@@ -959,7 +1002,7 @@ ORIGIN_PROBES = ((ORIGIN_FOREIGN, client.Forged.FOREIGN_ORIGIN), (HOST_FOREIGN, 
 ORIGIN_REQUESTS = 1 + len(ORIGIN_PROBES)
 
 
-# The id of the origin run's one request, an initialize.
+# The id of an initialize whose answer is read: the origin run's, the audience check's and the query check's, each 1.
 ORIGIN_IDENT = 1
 # What ends a line of an event stream (the HTML standard's server-sent events format).
 STREAM_LINE = re.compile(rb"\r\n|\r|\n")
@@ -987,9 +1030,9 @@ def _streamed(body: bytes) -> list[Any]:
 
 
 def _greeted(reply: client.Reply) -> str | None:
-    """None when a 2xx reply is an MCP server's answer to the origin run's initialize, or the word for what it is instead. A
-    login wall or an application that answers every address with its front page sends a 2xx too, and says nothing of how
-    an MCP server treats the header. An answer is the JSON-RPC result of the request's own id that names a
+    """None when a 2xx reply is an MCP server's answer to an initialize of the id ORIGIN_IDENT, or the word for what it is
+    instead. A login wall or an application that answers every address with its front page sends a 2xx too, and says nothing of how
+    an MCP server treats the header or the token. An answer is the JSON-RPC result of the request's own id that names a
     protocol version, as one JSON document or in an event stream, where many servers put it; what the read got
     before a stream's deadline is read. A JSON-RPC error is a refusal, whatever its status and its form; one with a null id
     or none is what a server sends that refuses before it reads the request, and the answer itself outweighs it."""

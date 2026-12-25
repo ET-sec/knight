@@ -12,6 +12,7 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | MITRE | The name of the not-for-profit that publishes ATT&CK and ATLAS |
 | HPKE | Hybrid Public Key Encryption (RFC 9180), the scheme an engagement's evidence is sealed under |
 | RFC | Request for Comments, the Internet Engineering Task Force's numbered standards series |
+| RSA | Rivest, Shamir and Adleman, a public key signature scheme named after its authors |
 | CWE | Common Weakness Enumeration, MITRE's numbered list of software weakness types, which a report's findings cite |
 | OWASP | Open Worldwide Application Security Project, the foundation that publishes the Top 10 list of web application risks a report's findings cite |
 | OSINT | Open source intelligence: facts read from public sources, the work of Knight's OSINT lane |
