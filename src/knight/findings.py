@@ -5804,10 +5804,10 @@ def _scout_inconclusive(f: dict[str, Any], why: str) -> scout.Verdict:
     return scout.Verdict("inconclusive", None, None, None, scout.table().sha256, why)
 
 
-def _scout_second_look(f: dict[str, Any], body: dict[str, Any]) -> scout.Verdict:
+def _scout_second_look(f: dict[str, Any], body: dict[str, Any], *, by_path: bool = True) -> scout.Verdict:
     """The verdict a second fingerprint record gives on `f`, the finding as it stood before the record: verify/scout.py's
-    judge on its platforms, or inconclusive in fixed words when the record does not say which origin it read, or that
-    origin is not the finding's."""
+    judge on its platforms (`by_path` is the judge's), or inconclusive in fixed words when the record does not say which
+    origin it read, or that origin is not the finding's."""
     call = body.get("call")
     if not isinstance(call, dict):
         return _scout_inconclusive(f, SCOUT_UNREAD_SECOND)
@@ -5823,7 +5823,7 @@ def _scout_second_look(f: dict[str, Any], body: dict[str, Any]) -> scout.Verdict
     if (target != f.get("target")
             or scout_finding_id(str(f.get("engagement")), target, scheme, port, str(standards.get("platform"))) != f.get("id")):
         return _scout_inconclusive(f, SCOUT_OTHER_ORIGIN)
-    return scout.judge(f, body.get("platforms"))
+    return scout.judge(f, body.get("platforms"), by_path=by_path)
 
 
 def _scout_which(ordinal: int, of: int) -> str:
@@ -5958,7 +5958,8 @@ def _scout_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[s
     that gives, the table hash among them. A verdict on a probe older than a source the finding had at the verdict, other
     than the second probe itself, moves nothing, as does one whose source entries miss a source the finding had before
     the second probe. A reproduced verdict that moves a candidate sets the finding's version back to the one the verdict
-    judged, since a probe after the verdict folded its own in."""
+    judged, since a probe after the verdict folded its own in. A record written by an older Knight holds no path's
+    status, so a verdict on it that today's rule does not give is judged as it was then, and stands as it was written."""
     seq, kind, data = entry["seq"], entry["kind"], entry["data"]
     where = f"audit entry {seq}, a {kind} verdict for finding {f['id']},"
     if data.get("by") != VERIFIER:
@@ -5994,6 +5995,8 @@ def _scout_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[s
         return None
     got = _scout_second_look(before, body)
     stated = [data.get(k) for k in ("result", "reason", *SCOUT_VERDICT_FIELDS[1:], "table_sha256")]
+    if [got.result, got.reason, got.present, got.version, got.auth_required, got.criteria_sha256] != stated and not scout.has_statuses(body.get("platforms")):
+        got = _scout_second_look(before, body, by_path=False)
     if [got.result, got.reason, got.present, got.version, got.auth_required, got.criteria_sha256] != stated:
         raise FindingError(f"{where} does not hold when its second probe is judged again: by {scout.TABLE_PATH} ({scout.table().sha256[:12]}) "
                            f"the probe gives {got.result}")

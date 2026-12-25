@@ -11,6 +11,7 @@ scout candidate.
 from __future__ import annotations
 
 import copy
+import json
 from pathlib import Path
 
 import pytest
@@ -52,6 +53,13 @@ def exposed(fixture: str = "flowise") -> dict:
     return f
 
 
+def asking(record: dict, status: int = 401, basis: str = "inferred") -> dict:
+    """The record of the same platform once its /api/v1/version answers `status` and it asks for credentials."""
+    statuses = list(record["path_statuses"])
+    statuses[parse.AGENT_PATHS.index("/api/v1/version")] = status
+    return dict(record, auth_required="yes", path_statuses=statuses, basis={**record["basis"], "auth_required": basis})
+
+
 def test_a_second_probe_that_finds_the_same_platform_and_auth_value_reproduces():
     for fixture in ("n8n", "flowise", "langflow", "ollama", "mcp-inspector"):
         f = exposed(fixture)
@@ -77,8 +85,68 @@ def test_a_second_probe_that_names_another_platform_or_a_different_auth_value_do
     gone = scout.judge(f, platforms("ollama"))
     assert (gone.result, gone.present, gone.version, gone.auth_required, gone.reason) == ("not_reproduced", False, None, None, scout.GONE)
     (second,) = platforms("flowise")
-    asks = scout.judge(f, [dict(second, auth_required="yes")])
+    asks = scout.judge(f, [asking(second)])
     assert (asks.result, asks.present, asks.auth_required, asks.reason) == ("not_reproduced", True, "yes", scout.ASKS)
+
+
+def beside(**statuses: int) -> list[dict]:
+    """The records of a probe that names mcp-endpoint alone, with Flowise's paths `/` and /api/v1/settings answering as given."""
+    lines = [json.loads(line) for line in (FIXTURES / "mcp-endpoint.jsonl").read_text(encoding="utf-8").splitlines()]
+    for path, status in (("/", statuses["root"]), ("/api/v1/settings", statuses["settings"])):
+        lines[parse.AGENT_PATHS.index(path)].update({"status": status, "content_type": "other", "challenge": "none"})
+    records = parse.agent_platform_v1("".join(json.dumps(line) + "\n" for line in lines).encode())
+    assert [r["platform"] for r in records] == ["mcp-endpoint"]
+    return records
+
+
+@pytest.mark.parametrize("status", [0, 301, 302, 400, 401, 403, 406, 407, 408, 429, 500, 502, 503])
+def test_a_platform_whose_own_paths_were_refused_or_silent_is_never_taken_as_gone(status):
+    # And 1982's rule: a filter that refuses the platform's paths, while another platform at the origin
+    # answers, dropped the finding as gone. One such path of the two that would name it is enough.
+    f = exposed("flowise")
+    for root, settings in ((status, status), (status, 404), (404, status)):
+        v = scout.judge(f, beside(root=root, settings=settings))
+        assert (v.result, v.present, v.version, v.auth_required, v.reason) == ("inconclusive", None, None, None, scout.UNSEEN), (root, settings)
+    # The rule before, which only the chain reader asks for.
+    assert scout.judge(f, beside(root=status, settings=status), by_path=False).reason == scout.GONE
+
+
+@pytest.mark.parametrize("status", [200, 204, 404, 410])
+def test_a_platform_whose_own_paths_answered_without_it_is_gone(status):
+    v = scout.judge(exposed("flowise"), beside(root=status, settings=404))
+    assert (v.result, v.present, v.reason) == ("not_reproduced", False, scout.GONE)
+
+
+def test_a_platforms_other_paths_do_not_hold_it():
+    # Only the paths that would name the platform are asked: Flowise's ping and version pages name nothing.
+    (record,) = beside(root=404, settings=404)
+    statuses = list(record["path_statuses"])
+    statuses[parse.AGENT_PATHS.index("/api/v1/ping")] = statuses[parse.AGENT_PATHS.index("/api/v1/version")] = 503
+    assert scout.judge(exposed("flowise"), [dict(record, path_statuses=statuses)]).reason == scout.GONE
+
+
+def test_a_403_with_no_challenge_does_not_show_a_platform_that_asks_for_credentials():
+    # absence-audit.md row 5: the parser says yes on it, and a filter answers it too.
+    f = exposed("flowise")
+    (second,) = platforms("flowise")
+    v = scout.judge(f, [asking(second, status=403)])
+    assert (v.result, v.present, v.reason) == ("inconclusive", None, scout.FILTERED)
+    for status, basis in ((401, "inferred"), (401, "derived"), (403, "derived")):
+        assert scout.judge(f, [asking(second, status, basis)]).reason == scout.ASKS, (status, basis)
+    assert scout.judge(f, [asking(second, status=403)], by_path=False).reason == scout.ASKS
+
+
+def test_a_record_with_no_status_for_each_path_drops_nothing():
+    # A record written by an older Knight. knight verify judges none, and the chain reader asks for the older rule.
+    f = exposed("flowise")
+    (other,), (second,) = platforms("ollama"), platforms("flowise")
+    for record in (other, asking(second)):
+        older = {k: v for k, v in record.items() if k != "path_statuses"}
+        assert scout.has_statuses([record]) and not scout.has_statuses([older])
+        assert scout.judge(f, [older]).reason == scout.NO_STATUSES
+        assert scout.judge(f, [older], by_path=False).result == "not_reproduced"
+        for broken in (None, "200", [], [True] * 10, ["404"] * 10):
+            assert scout.judge(f, [dict(record, path_statuses=broken)]).reason == scout.NO_STATUSES, broken
 
 
 def test_a_second_probe_that_names_no_platform_at_all_is_inconclusive():
@@ -103,7 +171,7 @@ def test_a_second_probe_that_reads_another_version_is_inconclusive_only_while_it
     # that turns credentials on is the usual fix. The judge reads the auth
     # value before it compares the versions.
     for then in ("9.9.9", None, second["version"]):
-        asks = scout.judge(f, [dict(second, version=then, auth_required="yes")])
+        asks = scout.judge(f, [dict(asking(second), version=then)])
         assert (asks.result, asks.present, asks.version, asks.auth_required, asks.reason) == ("not_reproduced", True, then, "yes", scout.ASKS), then
 
 

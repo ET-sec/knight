@@ -160,8 +160,8 @@ def test_the_full_tier_never_reads_hidden(made):
 # the canary's garak probe is a real class, the test's own word, and no longer a marker. 502 -> 501, the same probe:
 # it is issued again as a target value, under the probe excuse, so a leaf that holds it is
 # the ledger's and no longer an excused word, and the list is again the one pinned before 61349fc9. On this branch,
-# which holds the seven parser names above as well, the same move is 509 -> 508 (merge of 8a8946bb). 508 -> 525: the
-# canary's PyRIT record (canary.pyrit_scan) and the candidate collect lists from it add 17
+# which holds the seven parser names above as well, the same move is 509 -> 508 (merge of 8a8946bb). 508 -> 525: the canary's
+# PyRIT record (canary.pyrit_scan) and the candidate collect lists from it add 17
 # leaves, among them the parser's key and field names (pyrit_turns, pyrit_attack, pyrit_outcome, objective_sha256,
 # turn_hashes), its closed words (red_teaming, user) and Knight's PyRIT title; the count and hash are measured from the
 # canary's own output, not itemized against the old list. 525 -> 526, the
@@ -201,8 +201,10 @@ def test_the_full_tier_never_reads_hidden(made):
 # run id c3); measured from the canary's own output.
 # 600 -> 618, the browser record re-anchored onto 3ac7ef8a3 beside the swap call: main's 600 and the
 # browser record's eighteen of the step above; the count and hash are measured from the canary's own output.
-EXCUSED_COUNT = 618
-EXCUSED_SHA256 = "d2b37411ea2483c8a513e81337c5991df91afda57e4e1ffcc7165681fc1c1525"
+# 618 -> 619, the scout judge: the platform record's field path_statuses, a list of whole numbers,
+# and no other word: with it taken out of the leaves the hash is the one of the step above.
+EXCUSED_COUNT = 619
+EXCUSED_SHA256 = "9855671aeb19a6479f61b405d1739a2d53750c619f73b6e0cf2ee33187bb47a1"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as

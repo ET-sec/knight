@@ -436,6 +436,10 @@ OUTPUTS = {
 }
 
 
+# Keys every record holds today, declared optional since the graph checks each record of a chain and an older one lacks them.
+LATER = {("agent_platform_v1", "path_statuses")}
+
+
 def test_the_declared_fields_match_what_each_parser_emits_on_its_fixture():
     # A declaration that misses a key, or calls a field never empty when a rare branch leaves it None, would fail a live
     # call (map risk 2), so every nullable field is seen both empty and set, and every other field is never None.
@@ -448,7 +452,7 @@ def test_the_declared_fields_match_what_each_parser_emits_on_its_fixture():
         for key, field in parsers.REGISTRY[name].fields.items():
             # An optional key (replay_v1's control) is on some records only, and is seen both left out and set.
             if field.optional:
-                assert {key in r for r in records} == {True, False}, (name, key)
+                assert {key in r for r in records} == ({True} if (name, key) in LATER else {True, False}), (name, key)
             assert {r[key] is None for r in records if key in r} == ({True, False} if field.nullable else {False}), (name, key)
 
 

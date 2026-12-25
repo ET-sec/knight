@@ -1041,6 +1041,34 @@ def test_knight_verify_keeps_a_scout_finding_a_candidate_when_its_second_probe_g
 
 
 @needs_opa
+@pytest.mark.parametrize("status", [0, 403, 503])
+def test_knight_verify_keeps_a_scout_finding_whose_own_paths_the_target_blocks(status, verified, home, monkeypatch, capsys):
+    # End to end: a filter refuses every path of Flowise while the MCP endpoint beside it still answers.
+    # Before the fix the verdict was not_reproduced and the finding was dropped.
+    import fakebackend
+    from knight import audit, cli, findings, run
+    from knight.verify import scout
+
+    fixtures = Path(__file__).parent / "fixtures" / "agent_probe"
+    first = (fixtures / "flowise.jsonl").read_bytes()
+    lines = [json.loads(line) for line in (fixtures / "mcp-endpoint.jsonl").read_text().splitlines()]
+    for line in lines[:9]:
+        line.update(status=status, content_type="other", challenge="none")
+    answers = [first, "".join(json.dumps(line, separators=(",", ":")) + "\n" for line in lines).encode()]
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["agent-probe.fingerprint"] = lambda r: answers.pop(0)
+    call = {"engagement": "lab-001", "run_id": "s1", "lane": "scout", "tool": "agent-probe", "profile": "fingerprint",
+            "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000}}
+    assert run.execute(call, verified[0], verified[2]).status == "done"
+    assert cli.main(["verify", "lab-001", "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", "v1", "--workers", "1"]) == 1
+    assert "0 reproduced, 0 not reproduced, 1 inconclusive" in capsys.readouterr().out
+    (f,) = [f for f in findings.collect("lab-001") if f["standards"]["platform"] == "flowise"]
+    assert (f["status"], f["verification"]) == ("candidate", None)
+    (v,) = [e for e in audit.entries("lab-001") if e["kind"] in findings.VERDICTS]
+    assert (v["kind"], v["data"]["reason"]) == ("finding_replay_inconclusive", scout.UNSEEN)
+
+
+@needs_opa
 def test_one_second_probe_judges_every_scout_finding_at_an_origin_whatever_its_primary_path(verified, home, monkeypatch, capsys):
     # Langflow's finding sits at /api/v1/version and Flowise's at /, and one fingerprint record names
     # both platforms. Before the fix knight verify grouped them by path and made two second probes of the one origin;

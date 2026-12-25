@@ -5055,7 +5055,8 @@ def test_a_recorded_style_probe_output_gives_one_record_per_identified_platform(
             "status": 200, "content_type": "json" if path.startswith("/api") or path.startswith("/.well") else (
                 "text" if role == "ollama" else "html"),
             "challenge": "none", "body_sha256": hashlib.sha256(body).hexdigest(), "body_length": len(body),
-            "paths_answered": answered, "paths_marked": marked, "token_marker": token, "basis": AGENT_BASIS,
+            "paths_answered": answered, "paths_marked": marked,
+            "path_statuses": [json.loads(line)["status"] for line in agent_fixture(role).splitlines()], "token_marker": token, "basis": AGENT_BASIS,
         }], role
         # No text of a reply reaches the record: no title, no page, no token, no URL, no JSON a body held.
         said = json.dumps(records)
@@ -5155,6 +5156,17 @@ def test_paths_answered_counts_every_whole_reply_of_the_platform_and_no_failed_s
     }))
     assert (record["platform"], record["paths_answered"], record["paths_marked"]) == ("n8n", 2, 1)
     assert (record["version"], record["auth_required"], record["token_marker"]) == (None, "no", None)
+
+
+def test_a_record_holds_the_status_of_every_listed_path_and_0_for_one_with_no_reply_or_no_line():
+    # A record says what the paths of a platform it does not name answered, so a block of those is seen.
+    answers = {"/": {"status": 200, "content_type": "html", "markers": [0]}, "/healthz": {"status": 0, "content_type": "other"},
+               "/api/v1/settings": {"status": 403}, "/api/version": {"status": 302}}
+    [record] = parse.agent_platform_v1(agent_output(answers))
+    assert record["platform"] == "n8n" and record["path_statuses"] == [200, 0, 404, 404, 404, 403, 404, 302, 404, 404]
+    # A probe cut short printed no line for its last paths.
+    [record] = parse.agent_platform_v1(b"\n".join(agent_output(answers).splitlines()[:6]) + b"\n")
+    assert record["path_statuses"] == [200, 0, 404, 404, 404, 403, 0, 0, 0, 0] and len(record["path_statuses"]) == len(parse.AGENT_PATHS)
 
 
 def test_a_platform_is_never_named_by_the_reply():

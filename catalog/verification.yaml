@@ -377,17 +377,20 @@ verification:
   # platform of parse.AGENT_PLATFORMS, each the same rule: the second probe
   # names the finding's platform with the same auth value, auth_required no,
   # and the same version when both calls read one, so it is reproduced. A
-  # probe that names another platform and not the finding's, or names the
-  # finding's with auth_required yes, whatever version it reads, is
-  # not_reproduced (the judge reads the auth value first). It is inconclusive
+  # probe that names another platform and not the finding's, while each path
+  # that would name the finding's answered a 2xx, a 404 or a 410, or names the
+  # finding's with auth_required yes on a 401 or a challenge, whatever version
+  # it reads, is not_reproduced (the judge reads the auth value first). It is
+  # inconclusive when such a path got no reply or any other status, when the
+  # yes rests on a 403 with no challenge, as a filter answers too,
   # when the second probe did not finish or its output was refused, when it
   # names no platform at all (a probe whose sends all failed names none),
   # when it names the platform more than once or in a record out of shape,
   # or when it names the platform with auth_required no and the two calls
   # read versions that differ. The mcp-endpoint row is here as
   # the table's other rows are, and it judges nothing: that platform always
-  # asks for credentials, so it never makes a finding. The judge reads the platform id, the version and
-  # the auth value alone. The version is the one field the platform wrote that it reads, held by the
+  # asks for credentials, so it never makes a finding. The judge reads the platform id, the version,
+  # the auth value and the status of the platform's own paths. The version is the one field the platform wrote that it reads, held by the
   # parser to digits and dots of at most 32 characters. web.table().sha256,
   # ai.table().sha256 and mcp.table().sha256 each cover their own part, so
   # this part moves none of them.

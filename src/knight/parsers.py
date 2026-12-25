@@ -94,6 +94,7 @@ from knight.parse import (
     TLS_VERSION_WORDS,
     AGENT_CHALLENGES,
     AGENT_CONTENT_TYPES,
+    AGENT_PATHS_MAX,
     AGENT_PLATFORMS,
     AGENT_VERSION,
     API_BODY_WORDS,
@@ -504,6 +505,8 @@ FIELDS["agent_platform_v1"] = {
     "body_length": INT,
     "paths_answered": INT,
     "paths_marked": INT,
+    # Every record holds it today; optional, since the graph checks each record of a chain and an older one has none.
+    "path_statuses": Field("list", AGENT_PATHS_MAX, items=INT, optional=True),
     "token_marker": Field("bool", nullable=True),
     "basis": Field("map", keys={key: _text(len("inferred")) for key in ("platform", "version", "auth_required")}),
 }

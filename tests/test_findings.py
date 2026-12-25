@@ -4897,6 +4897,35 @@ def test_a_scout_verdict_the_second_probe_bears_out_moves_the_finding(home):
     assert got["status"] == "verified" and findings.problems(got) == []
 
 
+def test_a_scout_drop_on_a_record_with_no_path_statuses_stands_and_one_on_a_block_seen_does_not(home, monkeypatch):
+    # An older chain: its second probe's record holds no path_statuses, so its drop is judged as it was then and still
+    # reads. The same drop beside a record that shows the block is no verdict the judge gives, and stops the listing.
+    real = parse.agent_platform_v1
+    lines = [json.loads(line) for line in (AGENT_PROBE_FIXTURES / "mcp-endpoint.jsonl").read_text().splitlines()]
+    raw = "".join(json.dumps(dict(line, status=403) if n < 9 else line) + "\n" for n, line in enumerate(lines)).encode()
+    gone = {"result": "not_reproduced", "reason": scout.GONE, "present": False, "version": None, "auth_required": None}
+    probe("flowise")
+    (f,) = findings.collect(ENGAGEMENT)
+    with monkeypatch.context() as older:
+        older.setattr(parse, "agent_platform_v1", lambda data: [{k: v for k, v in r.items() if k != "path_statuses"} for r in real(data)])
+        second = probe_raw(raw, "v1")
+    scout_verdict("finding_dropped", f, second, **gone)
+    assert by_id(f["id"])["status"] == "dropped"
+    probe("flowise", "s2")
+    f = by_id(f["id"])
+    assert f["status"] == "candidate"
+    # Today's own verdict on such a record, which says it cannot judge it, reads too and moves nothing.
+    with monkeypatch.context() as older:
+        older.setattr(parse, "agent_platform_v1", lambda data: [{k: v for k, v in r.items() if k != "path_statuses"} for r in real(data)])
+        third = probe_raw(raw, "v2")
+    assert scout_verdict_data(f, third)["reason"] == scout.NO_STATUSES
+    scout_verdict("finding_replay_inconclusive", f, third)
+    assert by_id(f["id"])["status"] == "candidate"
+    scout_verdict("finding_dropped", f, probe_raw(raw, "v3"), **gone)
+    with pytest.raises(findings.FindingError, match="judged again"):
+        findings.collect(ENGAGEMENT)
+
+
 @pytest.mark.parametrize(("fixture", "port"), [("n8n", 3000), ("flowise", 8080)], ids=["a probe that does not name it", "a probe of port 8080"])
 def test_a_forged_scout_verdict_stops_the_listing_when_its_second_probe_is_judged_again(home, fixture, port):
     # A finding_replayed verdict stating what a held verdict states, on a second probe that names another platform, or

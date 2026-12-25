@@ -2151,53 +2151,30 @@ def test_limitations_says_the_agent_probe_user_agent_is_a_fixed_public_string_a_
     assert names.index(gap) == names.index("The replay User-Agent is a fixed public string") + 1
 
 
-def test_limitations_says_a_scout_finding_can_be_dropped_when_the_second_probe_cannot_reach_the_platforms_own_paths() -> None:
-    """agent_platform_v1's records keep no status for each path, so a second probe whose sends to the
-    finding platform's own paths failed, while another platform's deciding path at the origin answered, names the
-    other platform alone, and the judge reads the finding's platform as gone. A Known gaps row says so, beside the agent
-    probe's User-Agent row, and names the queued fix. The test fails when the gap closes: a record that gains a field,
-    such as a status for each path, or a judge that no longer drops on such a probe."""
-    from knight import parse, parsers
-    from knight.verify import scout
+def test_limitations_says_a_scout_finding_is_dropped_by_the_statuses_of_the_platforms_own_paths() -> None:
+    """A record holds the status of every path, so a second probe the
+    platform's own paths refused drops nothing. The row says what the statuses cannot tell and what the rule costs."""
+    from knight import parsers
 
     rows = _gap_rows()
-    gap, effect, closed = _row_with(rows, "A scout finding can be dropped when the second probe cannot reach the platform's own paths")
+    gap, effect, closed = _row_with(rows, "A scout finding is dropped by the statuses of the platform's own paths, so a filter's page sent with 200 or 404 still drops it")
     for phrase in (
         "one more agent-probe `fingerprint` call of the same origin",
-        "status 0 when no whole reply arrived",
         "`agent_platform_v1` names a platform only when one of its deciding paths answered 2xx with every marker of that path",
-        "`paths_answered` and `paths_marked`",
-        "no status for each path",
-        "`/.well-known/oauth-protected-resource` naming `mcp-endpoint`",
-        f"`not_reproduced`, `present` false, \"{scout.GONE}\"",
-        "the finding is dropped",
-        "the platform may still be there and still answer no 401 or 403 on its fingerprint paths",
-        "names no platform at all is `inconclusive` and drops nothing",
-        "reopens the finding to a candidate",
+        "the status of every path (`path_statuses`)",
+        "only when every path that would name it answered a 2xx, a 404 or a 410",
+        "the verdict is `inconclusive` and the finding stays a candidate",
+        "only on a 401 or a challenge header",
+        "a platform its owner closed that way stays a candidate, and the tester decides it by hand",
+        "still reads as a platform that is gone",
+        "A verdict on a record written before `path_statuses` stands as it was judged then",
+        "reopens such a drop",
     ):
         assert phrase in effect, phrase
-    for phrase in ("right after M5 pull request 7", "security read", "`src/knight/parse.py`", "`src/knight/run.py`"):
-        assert phrase in closed, phrase
+    assert closed.startswith("By design"), closed
     names = [row[0] for row in rows]
     assert names.index(gap) == names.index("The agent probe's User-Agent is a fixed public string") + 1
-    # The record as the row describes it: the deciding reply's fields and two counts, and no status for each path.
-    assert set(parsers.FIELDS["agent_platform_v1"]) == {"platform", "version", "auth_required", "status", "content_type", "challenge",
-                                                        "body_sha256", "body_length", "paths_answered", "paths_marked", "token_marker", "basis"}
-    # The case the row names: every send to flowise's own paths failed, and the OAuth metadata path answered with
-    # mcp-endpoint's marker. The second probe names mcp-endpoint alone, and the judge drops the finding as gone.
-    lines = [json.loads(line) for line in (ROOT / "tests" / "fixtures" / "agent_probe" / "flowise.jsonl").read_text().splitlines() if line.strip()]
-    [flowise] = [p for p in parse.AGENT_PLATFORMS if p.id == "flowise"]
-    own = {parse.AGENT_PATHS.index(row.path) for row in flowise.paths}
-    failed = {"status": 0, "content_type": "other", "challenge": "none", "markers": [], "version": None}
-    oauth = parse.AGENT_PATHS.index("/.well-known/oauth-protected-resource")
-    assert oauth not in own
-    second = [dict(line, **failed) if line["index"] in own else line for line in lines]
-    second[oauth] = dict(second[oauth], status=200, content_type="json", markers=[0])
-    records = parse.agent_platform_v1("".join(json.dumps(line) + "\n" for line in second).encode())
-    assert [r["platform"] for r in records] == ["mcp-endpoint"]
-    finding = {"standards": {"type": scout.TYPE, "platform": "flowise", "version": "3.1.4"}, "severity": {"auth_required": "no"}}
-    verdict = scout.judge(finding, records)
-    assert (verdict.result, verdict.present, verdict.reason) == ("not_reproduced", False, scout.GONE)
+    assert "path_statuses" in parsers.FIELDS["agent_platform_v1"]
 
 
 def test_limitations_says_a_reply_outside_the_gateway_statuses_with_no_fingerprint_is_filed_as_done_with_no_platform() -> None:

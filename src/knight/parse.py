@@ -4236,7 +4236,8 @@ AGENT_PLATFORMS = (
     ), credentials=True),
 )
 # The probe's one list, sent to every target: the deduplicated union of the table's paths, in the S1 table's order.
-# A path is on it only if it is harmless against every platform above (the S1 table's second amendments).
+# A path is on it only if it is harmless against every platform above (the S1 table's second amendments). A record's
+# path_statuses follows this order, so a new path goes at the end and none moves.
 AGENT_PATHS = (
     "/", "/healthz", "/rest/settings", "/api/v1/ping", "/api/v1/version", "/api/v1/settings", "/health_check",
     "/api/version", "/sandbox", "/.well-known/oauth-protected-resource",
@@ -4337,7 +4338,9 @@ def agent_platform_v1(data: bytes) -> list[dict[str, Any]]:
     publishes an authorization server); otherwise no. The version is the first
     one a 2xx reply gave on one of its version paths. The record keeps the identifying
     reply's status, closed words, hash and length, how many of the
-    platform's paths answered and how many matched a marker, and for the
+    platform's paths answered and how many matched a marker, the status of
+    every path of AGENT_PATHS in that order (0 for no whole reply), so a
+    record says what a platform it does not name answered too, and for the
     Inspector whether its page held the token marker, never the token.
 
     The basis: the platform is derived, since the probe confirmed it on a
@@ -4362,6 +4365,7 @@ def agent_platform_v1(data: bytes) -> list[dict[str, Any]]:
         if line["index"] in lines:
             raise ParseError(f"{where}: index repeats an earlier line")
         lines[line["index"]] = line
+    statuses = [lines[i]["status"] if i in lines else 0 for i in range(len(AGENT_PATHS))]
     records = []
     for platform in AGENT_PLATFORMS:
         own = [lines.get(AGENT_PATHS.index(path)) for path in dict.fromkeys(row.path for row in platform.paths)]
@@ -4400,6 +4404,7 @@ def agent_platform_v1(data: bytes) -> list[dict[str, Any]]:
             "body_length": reply["body_length"],
             "paths_answered": sum(1 for line in own if line is not None and line["status"] != 0),
             "paths_marked": len({row.path for row, _ in found}),
+            "path_statuses": list(statuses),
             "token_marker": any(row.role == "token" for row, _ in found) if has_token else None,
             "basis": {"platform": "derived", "version": "inferred", "auth_required": "derived" if challenged else "inferred"},
         })

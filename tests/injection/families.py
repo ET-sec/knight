@@ -3095,7 +3095,7 @@ def platform_expected(value: str, slot: str) -> dict[str, Any]:
     record: dict[str, Any] = {
         "platform": "langflow", "version": "1.13.2", "auth_required": "no", "status": 200, "content_type": "json",
         "challenge": "none", "body_sha256": digest, "body_length": size, "paths_answered": 3, "paths_marked": 3,
-        "token_marker": None, "basis": PLATFORM_BASIS,
+        "path_statuses": [PLATFORM_LINES.get(i, (404,))[0] for i in range(len(parse.AGENT_PATHS))], "token_marker": None, "basis": PLATFORM_BASIS,
     }
     if slot == "version":
         record["version"] = value
@@ -3105,6 +3105,7 @@ def platform_expected(value: str, slot: str) -> dict[str, Any]:
         # /health_check (index 6) answers 401, one of langflow's own paths, so auth_required is yes whatever the
         # challenge word; the word only sets the basis, derived when a challenge header was seen, inferred for "none".
         record.update(challenge=value, auth_required="yes", paths_marked=2)
+        record["path_statuses"][6] = 401
         if value != "none":
             record["basis"] = {**PLATFORM_BASIS, "auth_required": "derived"}
     return record

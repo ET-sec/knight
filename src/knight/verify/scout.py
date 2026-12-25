@@ -12,11 +12,13 @@ read one. It returns a Verdict:
 - `reproduced` when the second probe names the finding's platform with
   auth_required no, and the same version when both calls read one;
 - `not_reproduced` when it ran, its output was parsed, and it names another
-  platform but no record of the finding's, or names the finding's with
-  auth_required yes, whatever version it reads;
+  platform but no record of the finding's while each path that would name the
+  finding's answered a 2xx, a 404 or a 410, or names the finding's with
+  auth_required yes on a 401 or a challenge, whatever version it reads;
 - `inconclusive` when it did not run or its output was refused (None), when it
-  names no platform at all, when its records are out of shape, when it names
-  the platform more than once, or when it names the platform with
+  names no platform at all, when a path that would name the finding's got no
+  reply or any other status, when the yes rests on a 403 with no challenge,
+  when its records are out of shape, when it names the platform more than once, or when it names the platform with
   auth_required no and both calls read a version and the two differ. None of
   these is ever a not_reproduced.
 
@@ -24,10 +26,12 @@ The probe prints status 0 for a send that failed, and the parser names a
 platform only from a 2xx deciding line, so a probe that got no reply names no
 platform. An empty list cannot tell a platform that went away from a network
 fault, and a fault must not drop a finding, so the judge does not decide on it.
-A probe that names another platform got a reply at the origin, and the judge
-takes the finding's platform as gone from it. A failed send to one of the
-finding's own paths reads the same way, since the parser's records keep no
-status for each path; telling the two apart needs that status in the record.
+A probe that names another platform got a reply at the origin, but not always
+on the paths of the finding's. A filter that refuses those, or a send that
+failed, is no sign that the platform went away, so the judge reads the status
+of each (path_statuses) by the web judge's rule (web.GONE). A 403 with no
+challenge is what such a filter answers too, so it does not show a platform
+that now asks for credentials.
 
 The judge reads the auth value before the version, as plan Decision 10 has
 it: a platform whose fingerprint paths now ask for credentials no longer reads
@@ -78,6 +82,11 @@ REPRODUCED = "the second probe names the platform at the finding's origin, and n
 GONE = "the second probe does not name the platform at the finding's origin"
 NOTHING = "the second probe names no platform at all, as a probe that got no reply names none, so it cannot judge the finding"
 ASKS = "the second probe names the platform, and it now asks for credentials"
+UNSEEN = ("the second probe does not name the platform, and a path that would name it got no reply or a status other than a 2xx, "
+          "a 404 or a 410, so it cannot say the platform is gone")
+FILTERED = ("the second probe names the platform, and it was refused by a 403 with no challenge alone, as a filter in front of it "
+            "answers too, so it cannot say the platform asks for credentials")
+NO_STATUSES = "the second probe's record does not hold the status of each path, so it cannot say what the platform's paths answered"
 
 Platforms = Sequence[Mapping[str, Any]] | None
 
@@ -162,11 +171,28 @@ def _key(finding: Mapping[str, Any]) -> tuple[str, str | None] | None:
     return platform, version
 
 
-def judge(finding: Mapping[str, Any], platforms: Platforms) -> Verdict:
+def has_statuses(platforms: Any) -> bool:
+    """Whether any platform record holds path_statuses, as every record today's parser writes does."""
+    return isinstance(platforms, Sequence) and any(isinstance(r, Mapping) and "path_statuses" in r for r in platforms)
+
+
+def _answered(platform: str, record: Mapping[str, Any], role: str | None = None) -> list[int] | None:
+    """The statuses the platform's own paths got, those of `role` alone when given, by the record's path_statuses; None when
+    it holds no such list. A path put on parse.AGENT_PATHS after the record was written has no place in it and is left out."""
+    held = record.get("path_statuses")
+    if not isinstance(held, list) or not all(type(s) is int for s in held):
+        return None
+    (row,) = [p for p in parse.AGENT_PLATFORMS if p.id == platform]
+    own = [parse.AGENT_PATHS.index(path) for path in dict.fromkeys(p.path for p in row.paths if role in (None, p.role))]
+    return [held[i] for i in own if i < len(held)] or None
+
+
+def judge(finding: Mapping[str, Any], platforms: Platforms, *, by_path: bool = True) -> Verdict:
     """The verdict a second probe's platform records give on a scout finding: whether the finding's platform is still
     named at its origin with auth_required no, and the same version when both calls read one. The finding's version is
     the one its newest source read (findings._scout_fold), so after an upgrade one new first probe lets the next second
-    probe judge it."""
+    probe judge it. `by_path` False is the older rule, which read no path's status. Only the chain
+    reader asks for it, on a record that holds none (findings._scout_judged_again); no new verdict is judged so."""
     criteria = table().sha256
 
     def cannot(reason: str) -> Verdict:
@@ -184,6 +210,12 @@ def judge(finding: Mapping[str, Any], platforms: Platforms) -> Verdict:
         return cannot(NOTHING)
     held = [r for r in platforms if r.get("platform") == platform]
     if not held:
+        if by_path:
+            answered = _answered(platform, platforms[0], "decides")
+            if answered is None:
+                return cannot(NO_STATUSES)
+            if not all(200 <= s <= 299 or s in web.GONE for s in answered):
+                return cannot(UNSEEN)
         return Verdict("not_reproduced", False, None, None, criteria, GONE)
     if len(held) != 1:
         return cannot(f"the second probe names the platform {len(held)} times, and a verdict needs one record of it")
@@ -194,6 +226,12 @@ def judge(finding: Mapping[str, Any], platforms: Platforms) -> Verdict:
     # The auth value is judged before the version, as plan Decision 10 reads: a platform that now asks for credentials
     # is not_reproduced whatever version it reads, since an upgrade that turns credentials on is the usual fix.
     if record["auth_required"] == "yes":
+        if by_path:
+            answered, basis = _answered(platform, record), record.get("basis")
+            if answered is None:
+                return cannot(NO_STATUSES)
+            if 401 not in answered and not (isinstance(basis, Mapping) and basis.get("auth_required") == "derived"):
+                return cannot(FILTERED)
         return Verdict("not_reproduced", True, then, "yes", criteria, ASKS)
     # One whose fingerprint paths still ask for no credentials under another version may be another deployment, so it says nothing sure.
     if version is not None and then is not None and then != version:
