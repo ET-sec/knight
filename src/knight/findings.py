@@ -5630,7 +5630,8 @@ def scout_finding_id(engagement: str, target: str, scheme: str, port: int, platf
 
 
 def candidate_scout(engagement: str, call: dict[str, Any], record: Any, source: dict[str, Any], origin: dict[str, Any]) -> dict[str, Any] | None:
-    """One candidate scout finding from one agent_platform_v1 record, or None when the platform asks for credentials.
+    """One candidate scout finding from one agent_platform_v1 record, or None when the platform asks for credentials, or
+    when the probe could not tell (auth_required unknown).
 
     `call` is the agent-probe fingerprint call whose run record's platforms hold `record`, `source` the chain entry that
     vouches for it, and `origin` the scheme and port the run record says the call used. The location is that origin on
@@ -5642,7 +5643,7 @@ def candidate_scout(engagement: str, call: dict[str, Any], record: Any, source: 
     `collect` builds them through the scout row of `LANES` (`_scout_candidates`)."""
     if (call.get("lane"), call.get("tool"), call.get("profile")) != ("scout", *SCOUT_SOURCE):
         raise FindingError(f"a scout finding comes from agent-probe's fingerprint in the scout lane, not {call.get('lane')}/{call.get('tool')}/{call.get('profile')}")
-    if (not isinstance(record, Mapping) or record.get("platform") not in scout.PLATFORMS or record.get("auth_required") not in scout.AUTH_VALUES
+    if (not isinstance(record, Mapping) or record.get("platform") not in scout.PLATFORMS or record.get("auth_required") not in parse.AGENT_AUTH
             or not scout.version_text(record.get("version")) or not isinstance(record.get("basis"), Mapping)
             or record["basis"].get("auth_required") not in scout.BASIS_VALUES):
         raise FindingError("the agent probe's record is not a platform record of the parser's shape, so it makes no finding")

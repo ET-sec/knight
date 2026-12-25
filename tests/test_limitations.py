@@ -2168,7 +2168,11 @@ def test_limitations_says_a_scout_finding_is_dropped_by_the_statuses_of_the_plat
         "a platform its owner closed that way stays a candidate, and the tester decides it by hand",
         "still reads as a platform that is gone",
         "A verdict on a record written before `path_statuses` stands as it was judged then",
-        "reopens such a drop",
+        "a later `fingerprint` call that names the platform and calls it open reopens such a drop",
+        "A platform is called open only when each of its own listed paths, a health or helper page aside, answered a 2xx, a 404 or a 410",
+        "which makes no finding and no verdict",
+        "Knight lists no path of Langflow that asks for a login, so a Langflow whose login is on is called open too when its listed paths answer",
+        "a sign-in page sent with 200 on the path that would ask still reads as a platform that asks for nothing",
     ):
         assert phrase in effect, phrase
     assert closed.startswith("By design"), closed

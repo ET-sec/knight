@@ -497,7 +497,7 @@ FIELDS["garak_report_v1"] = {
 FIELDS["agent_platform_v1"] = {
     "platform": _text(max(len(platform.id) for platform in AGENT_PLATFORMS)),
     "version": _text(AGENT_VERSION, nullable=True),
-    "auth_required": _text(len("yes")),
+    "auth_required": _text(len("unknown")),
     "status": INT,
     "content_type": _text(max(len(word) for word in AGENT_CONTENT_TYPES)),
     "challenge": _text(max(len(word) for word in AGENT_CHALLENGES)),

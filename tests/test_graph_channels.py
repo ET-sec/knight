@@ -222,10 +222,10 @@ def test_a_finished_fingerprint_call_gives_an_agent_platform_node_whose_platform
         "platform": "ollama", "version": "0.12.6", "auth_required": "no", "evidence": [evidence(data)],
     }
     assert edges(g) == [(HOST, "exposes", platform_id("ollama")), ("vantage", "reaches", platform_id("ollama"))]
-    # The auth words are the two the parser writes, the ones the scout judge reads; it writes no third.
+    # The auth words are the three the parser writes: the two the scout judge reads, and the one it decides nothing on.
     from knight.verify import scout
 
-    assert graph.AUTH_VALUES == scout.AUTH_VALUES == ("yes", "no")
+    assert graph.AUTH_VALUES == ("yes", "no", "unknown") == parse.AGENT_AUTH == (*scout.AUTH_VALUES, scout.AUTH_UNKNOWN)
     assert g["sources"] == [record_sha256(path)]
     # A platform that read no version and asks for credentials, on https.
     fingerprint("mcp-endpoint", scheme="https", port=8443, run_id="p2")

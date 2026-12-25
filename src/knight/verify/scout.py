@@ -18,7 +18,8 @@ read one. It returns a Verdict:
 - `inconclusive` when it did not run or its output was refused (None), when it
   names no platform at all, when a path that would name the finding's got no
   reply or any other status, when the yes rests on a 403 with no challenge,
-  when its records are out of shape, when it names the platform more than once, or when it names the platform with
+  when one of the finding's platform's own paths, a health or helper page aside,
+  did not say whether it asks for credentials (auth_required unknown), when its records are out of shape, when it names the platform more than once, or when it names the platform with
   auth_required no and both calls read a version and the two differ. None of
   these is ever a not_reproduced.
 
@@ -73,6 +74,9 @@ PLATFORMS = tuple(p.id for p in parse.AGENT_PLATFORMS)
 # Each row: the fields the second probe's record must share with the finding, and the one it must share when both read it.
 RULE = {"same": ["platform", "auth_required"], "same_when_both_read": ["version"]}
 AUTH_VALUES = ("yes", "no")
+# The parser's third word (parse.AGENT_AUTH): the platform is there and one of its own paths did not say whether it asks. It makes
+# no finding and no verdict, so no finding and no reproduce block holds it.
+AUTH_UNKNOWN = "unknown"
 # The auth basis a platform record can carry (parse.agent_platform_v1): derived when a credential challenge was seen,
 # inferred otherwise. A scout finding carries this through (findings.candidate_scout), and only `no` findings are kept,
 # whose basis is always inferred.
@@ -86,6 +90,8 @@ UNSEEN = ("the second probe does not name the platform, and a path that would na
           "a 404 or a 410, so it cannot say the platform is gone")
 FILTERED = ("the second probe names the platform, and it was refused by a 403 with no challenge alone, as a filter in front of it "
             "answers too, so it cannot say the platform asks for credentials")
+UNTOLD = ("the second probe names the platform, and one of its own paths that could ask got no reply or a status other than a 2xx, a 404 or a 410, "
+          "so it cannot say whether the platform asks for credentials")
 NO_STATUSES = "the second probe's record does not hold the status of each path, so it cannot say what the platform's paths answered"
 
 Platforms = Sequence[Mapping[str, Any]] | None
@@ -220,6 +226,8 @@ def judge(finding: Mapping[str, Any], platforms: Platforms, *, by_path: bool = T
     if len(held) != 1:
         return cannot(f"the second probe names the platform {len(held)} times, and a verdict needs one record of it")
     record = held[0]
+    if record.get("auth_required") == AUTH_UNKNOWN:
+        return cannot(UNTOLD)
     if record.get("auth_required") not in AUTH_VALUES or not version_text(record.get("version")):
         return cannot("the second probe's record of the platform does not hold an auth value and a version of the parser's shape")
     then = record["version"]

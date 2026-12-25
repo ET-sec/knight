@@ -267,7 +267,7 @@ def node_problem(n: dict[str, Any]) -> str | None:
         if n["error"] is not None and n["error"] not in parse.SCAN_ERRORS:
             return f"node {n['id']} holds an error word inspect does not write"
     elif kind == "agent_platform":
-        if n["platform"] not in families.PLATFORM_IDS or n["auth_required"] not in ("yes", "no") or n["scheme"] not in ("http", "https"):
+        if n["platform"] not in families.PLATFORM_IDS or n["auth_required"] not in parse.AGENT_AUTH or n["scheme"] not in ("http", "https"):
             return f"node {n['id']} holds a platform, auth value or scheme out of its closed words"
         if n["version"] is not None and not (len(n["version"]) <= parse.AGENT_VERSION and VERSION.fullmatch(n["version"])):
             return f"node {n['id']} holds a version that is not a dotted number"

@@ -136,6 +136,19 @@ def test_a_403_with_no_challenge_does_not_show_a_platform_that_asks_for_credenti
     assert scout.judge(f, [asking(second, status=403)], by_path=False).reason == scout.ASKS
 
 
+@pytest.mark.parametrize("status", [0, 302, 429, 503])
+def test_a_platform_whose_login_path_failed_makes_no_finding_and_verifies_none(status):
+    # The probe's lines as the platform prints them, with the one path that would ask for credentials failing.
+    lines = [json.loads(line) for line in (FIXTURES / "flowise.jsonl").read_text().splitlines()]
+    at = parse.AGENT_PATHS.index("/api/v1/settings")
+    lines[at].update(status=status, markers=[], content_type="other", challenge="none", version=None)
+    (record,) = parse.agent_platform_v1(b"".join(json.dumps(line).encode() + b"\n" for line in lines))
+    assert (record["platform"], record["auth_required"]) == ("flowise", "unknown")
+    assert findings.candidate_scout(ENGAGEMENT, CALL, dict(record, target=TARGET), SOURCE, ORIGIN) is None
+    verdict = scout.judge(exposed(), [record])
+    assert (verdict.result, verdict.reason) == ("inconclusive", scout.UNTOLD) and (verdict.present, verdict.auth_required) == (None, None)
+
+
 def test_a_record_with_no_status_for_each_path_drops_nothing():
     # A record written by an older Knight. knight verify judges none, and the chain reader asks for the older rule.
     f = exposed("flowise")

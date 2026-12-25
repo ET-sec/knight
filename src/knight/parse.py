@@ -4249,6 +4249,11 @@ AGENT_PATHS = (
     "/api/version", "/sandbox", "/.well-known/oauth-protected-resource",
 )
 AGENT_PATHS_MAX = 24  # paths on the list
+# What agent_platform_v1 says of whether a platform asks for credentials. unknown: none of its own paths asked, and one of
+# them, a health or helper page aside, did not say, since it got no reply, or a status that is neither a page nor the
+# absence of one (_agent_told).
+AGENT_AUTH = ("yes", "no", "unknown")
+AGENT_ABSENT = (404, 410)
 AGENT_PLATFORMS_MAX = 6  # platforms in the table
 AGENT_LINE = 1024  # characters of one line of probe output
 AGENT_VERSION = 32  # characters of a version
@@ -4328,6 +4333,12 @@ def _agent_matched(row: AgentPath, line: dict[str, Any]) -> bool:
     return all(at.index(marker) in line["markers"] for marker in row.markers)
 
 
+def _agent_told(line: dict[str, Any] | None) -> bool:
+    """Whether a path's answer says it asks for no credentials: a page that was read, or none there. A login path that
+    answered 503 or 429, sent the probe elsewhere or never answered may be the one that would have asked."""
+    return line is not None and (200 <= line["status"] <= 299 or line["status"] in AGENT_ABSENT)
+
+
 def agent_platform_v1(data: bytes) -> list[dict[str, Any]]:
     """One record per platform of AGENT_PLATFORMS the agent probe's output identifies, in the table's order.
 
@@ -4341,7 +4352,11 @@ def agent_platform_v1(data: bytes) -> list[dict[str, Any]]:
     never from the output. It asks for credentials (auth_required yes) when
     one of its own listed paths answered 401 or 403, a challenge header seen
     or not, or when the table says it always does (an MCP server that
-    publishes an authorization server); otherwise no. The version is the first
+    publishes an authorization server); no when each of its own paths, those of
+    role supports aside, answered a 2xx, a 404 or a 410; and unknown otherwise,
+    since the path that would have asked may be the one that did not say. A
+    supports row is a health or helper page, which asks nobody, so its failure
+    says nothing. The version is the first
     one a 2xx reply gave on one of its version paths. The record keeps the identifying
     reply's status, closed words, hash and length, how many of the
     platform's paths answered and how many matched a marker, the status of
@@ -4353,7 +4368,7 @@ def agent_platform_v1(data: bytes) -> list[dict[str, Any]]:
     deciding path; the version is inferred, read from a field the platform
     wrote about itself; auth_required is derived only when a 401 or 403 with
     a challenge was seen on one of the platform's own paths, and inferred
-    when it comes from the table or from no challenge seen.
+    when it comes from the table or from no challenge seen, an unknown's too.
     """
     if len(data) > MAX_INPUT:
         raise ParseError(f"agent probe output is larger than {MAX_INPUT} bytes")
@@ -4389,6 +4404,7 @@ def agent_platform_v1(data: bytes) -> list[dict[str, Any]]:
         # derived only where a challenge header was actually seen, and inferred otherwise (from the table, or from the
         # status alone with no challenge).
         refused = any(line is not None and line["status"] in (401, 403) for line in own)
+        told = all(_agent_told(lines.get(AGENT_PATHS.index(row.path))) for row in platform.paths if row.role != "supports")
         challenged = any(
             line is not None and line["status"] in (401, 403) and line["challenge"] != "none" for line in own
         )
@@ -4402,7 +4418,7 @@ def agent_platform_v1(data: bytes) -> list[dict[str, Any]]:
         records.append({
             "platform": platform.id,
             "version": version,
-            "auth_required": "yes" if asks else "no",
+            "auth_required": "yes" if asks else "no" if told else "unknown",
             "status": reply["status"],
             "content_type": reply["content_type"],
             "challenge": reply["challenge"],

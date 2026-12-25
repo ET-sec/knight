@@ -69,7 +69,7 @@ def test_agent_platform_v1_declares_its_text_fields_as_tight_as_the_table_and_th
     fields = parsers.FIELDS["agent_platform_v1"]
     assert fields["version"].cap == parse.AGENT_VERSION and fields["version"].nullable
     assert fields["platform"].cap == max(len(p.id) for p in parse.AGENT_PLATFORMS)
-    assert fields["auth_required"].cap == len("yes")
+    assert fields["auth_required"].cap == len("unknown")
     assert fields["content_type"].cap == max(len(word) for word in parse.AGENT_CONTENT_TYPES)
     assert fields["challenge"].cap == max(len(word) for word in parse.AGENT_CHALLENGES)
     record = parse.agent_platform_v1((FIXTURES / "agent_probe" / "n8n.jsonl").read_bytes())[0]

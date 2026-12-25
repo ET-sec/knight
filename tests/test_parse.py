@@ -5064,6 +5064,63 @@ def test_a_recorded_style_probe_output_gives_one_record_per_identified_platform(
             assert text not in said, (role, text)
 
 
+@pytest.mark.parametrize("status", [0, 302, 400, 407, 429, 500, 502, 503, 504])
+def test_a_platform_whose_login_path_did_not_answer_is_never_said_to_be_open(status):
+    # No 401 or 403 read as "asks for no credentials", so a 503 on the one path that would have asked made the
+    # finding, and a second probe that met the same 503 verified it.
+    n8n = {"/": {"status": 200, "content_type": "html", "markers": [0]}}
+    told = {"status": status, "content_type": "other"} if status == 0 else {"status": status}
+
+    def auth(**more):
+        [record] = parse.agent_platform_v1(agent_output({**n8n, **more}))
+        return record["auth_required"], record["basis"]["auth_required"]
+
+    assert auth(**{"/rest/settings": told}) == ("unknown", "inferred")
+    # A path that did ask settles it, whatever another answered; a path of another platform says nothing.
+    assert auth(**{"/rest/settings": told, "/healthz": {"status": 401, "challenge": "basic"}}) == ("yes", "derived")
+    assert auth(**{"/api/v1/settings": told}) == ("no", "inferred")
+    # A page, or none there, is an answer.
+    assert auth(**{"/rest/settings": {"status": 200}}) == auth(**{"/rest/settings": {"status": 410}}) == auth() == ("no", "inferred")
+
+
+@pytest.mark.parametrize("status", [0, 302, 429, 500, 503])
+@pytest.mark.parametrize(("platform", "front", "sick"), [
+    ("n8n", {"/": [0]}, "/healthz"), ("flowise", {"/api/v1/settings": [0]}, "/api/v1/ping"), ("langflow", {"/api/v1/version": [0]}, "/health_check"),
+])
+def test_an_open_platform_with_a_sick_health_page_is_still_open(platform, front, sick, status):
+    # A health page asks nobody for credentials, so its failure says nothing of the login path that answered.
+    seen = {path: {"status": 200, "content_type": "html", "markers": markers} for path, markers in front.items()}
+    told = {"status": status, "content_type": "other"} if status == 0 else {"status": status}
+    [record] = parse.agent_platform_v1(agent_output({**seen, sick: told}))
+    assert (record["platform"], record["auth_required"]) == (platform, "no")
+    # One that asks still settles it.
+    [record] = parse.agent_platform_v1(agent_output({**seen, sick: {"status": 401, "challenge": "basic"}}))
+    assert (record["platform"], record["auth_required"]) == (platform, "yes")
+
+
+def test_the_paths_that_need_not_answer_are_these_and_none_of_them_asks_for_a_login():
+    # A path of the role supports may fail and the platform is still called open. Give a row that role only when the
+    # path answers anyone, as a health page does: one that asks for a login would hide an open platform's opposite here.
+    assert [(platform.id, row.path) for platform in parse.AGENT_PLATFORMS for row in platform.paths if row.role == "supports"] == [
+        ("n8n", "/healthz"),  # a health page
+        ("flowise", "/api/v1/ping"),  # answers the word pong
+        ("langflow", "/health_check"),  # a health page
+        ("mcp-inspector", "/healthz"),  # a health page
+        ("mcp-inspector", "/sandbox"),  # the Inspector's fixed helper page
+    ]
+
+
+def test_a_platform_with_a_path_the_probe_printed_no_line_for_is_unknown():
+    n8n = {"/": {"status": 200, "content_type": "html", "markers": [0]}}
+    lines = agent_output(n8n).splitlines(keepends=True)
+    [record] = parse.agent_platform_v1(b"".join(line for line in lines if json.loads(line)["index"] != parse.AGENT_PATHS.index("/rest/settings")))
+    assert (record["platform"], record["auth_required"]) == ("n8n", "unknown")
+    # The web judge's rule of what says a page is not there, so the two never part.
+    from knight.verify import web
+
+    assert set(parse.AGENT_ABSENT) == web.GONE
+
+
 def test_auth_required_is_yes_for_a_401_or_403_on_a_listed_path_whether_or_not_a_challenge_was_seen():
     n8n = {"/": {"status": 200, "content_type": "html", "markers": [0]}}
 
@@ -5082,9 +5139,8 @@ def test_auth_required_is_yes_for_a_401_or_403_on_a_listed_path_whether_or_not_a
     # login): it still asks for credentials, so yes, but the basis is inferred, since no challenge was confirmed.
     assert auth(**{"/rest/settings": {"status": 401, "challenge": "none"}}) == ("n8n", "yes", "inferred")
     assert auth(**{"/healthz": {"status": 403, "challenge": "none", "content_type": "json"}}) == ("n8n", "yes", "inferred")
-    # Another status, a 2xx, or a 401/403 on a path the platform does not list: no, and only inferred, since nothing the
-    # probe saw asked for credentials. 407 is not 401 or 403; /api/v1/settings is flowise's path, not n8n's.
-    assert auth(**{"/rest/settings": {"status": 407, "challenge": "basic"}}) == ("n8n", "no", "inferred")
+    # A 2xx, or a 401/403 on a path the platform does not list: no, and only inferred, since nothing the probe saw asked for
+    # credentials. /api/v1/settings is flowise's path, not n8n's.
     assert auth(**{"/rest/settings": {"status": 200, "challenge": "bearer", "content_type": "json"}}) == ("n8n", "no", "inferred")
     assert auth(**{"/api/v1/settings": {"status": 401, "challenge": "bearer"}}) == ("n8n", "no", "inferred")
     assert auth() == ("n8n", "no", "inferred")
@@ -5096,7 +5152,7 @@ def test_auth_required_is_yes_for_a_401_or_403_on_a_listed_path_whether_or_not_a
     assert record["token_marker"] is None
     # A challenge on its own identifies nothing.
     assert parse.agent_platform_v1(agent_output({"/rest/settings": {"status": 401, "challenge": "bearer"}})) == []
-    # Only yes and no: the plan's unknown has no case once a platform is decided on a 2xx alone.
+    # Every lab role's own paths all answered, so each is yes or no.
     seen = {r["auth_required"] for role in AGENT_ROLES for r in parse.agent_platform_v1(agent_fixture(role))}
     assert seen == {"yes", "no"}
 

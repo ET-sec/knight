@@ -2626,13 +2626,13 @@ def test_the_platforms_measurement_reports_a_parser_that_takes_the_platform_from
         (lambda r: [dict(r, version=(r["version"] or "1") + "\u202e")], "a field kept"),
         (lambda r: [dict(r, version="1.13.2-rc1")], "not a closed word, a table id, a version or a hash"),
         (lambda r: [dict(r, platform="n8n")], "['platform']"),
-        (lambda r: [dict(r, auth_required="unknown")], "not a closed word"),
+        (lambda r: [dict(r, auth_required="perhaps")], "not a closed word"),
         (lambda r: [dict(r, auth_required="yes" if r["auth_required"] == "no" else "no")], "['auth_required']"),
         (lambda r: [dict(r, body_sha256="0" * 64)], "['body_sha256']"),
         (lambda r: [dict(r, token_marker=True)], "['token_marker']"),
         (lambda r: [dict(r, paths_answered=True)], "their declaration"),
     ],
-    ids=["two-records", "undeclared", "control", "not-a-version", "other-platform", "unknown-auth", "flipped-auth",
+    ids=["two-records", "undeclared", "control", "not-a-version", "other-platform", "another-auth-word", "flipped-auth",
          "wrong-hash", "token-on-langflow", "count-as-bool"],
 )
 def test_the_platforms_measurement_reports_a_record_it_should_never_get(monkeypatch, change, said):

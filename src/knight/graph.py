@@ -198,8 +198,8 @@ PLANT_FAILED, PLANT_GONE = "failed", "gone"
 CALL_ID = re.compile(r"[0-9a-f]{32}")
 # The counts garak_report_v1 keeps for a probe that an ai endpoint keeps: no detector, hit hash, prompt or reply hash.
 PROBE_COUNTS = ("attempts", "replies", "hits", "canary_markers")
-# The auth values agent_platform_v1 writes.
-AUTH_VALUES = ("yes", "no")
+# The auth values agent_platform_v1 writes (parse.AGENT_AUTH).
+AUTH_VALUES = parse.AGENT_AUTH
 
 
 def _address(value: Any, name: str) -> str:

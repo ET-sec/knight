@@ -382,7 +382,9 @@ verification:
   # finding's with auth_required yes on a 401 or a challenge, whatever version
   # it reads, is not_reproduced (the judge reads the auth value first). It is
   # inconclusive when such a path got no reply or any other status, when the
-  # yes rests on a 403 with no challenge, as a filter answers too,
+  # yes rests on a 403 with no challenge, as a filter answers too, when one
+  # of the platform's own paths, a health or helper page aside, did not say
+  # whether it asks (auth_required unknown),
   # when the second probe did not finish or its output was refused, when it
   # names no platform at all (a probe whose sends all failed names none),
   # when it names the platform more than once or in a record out of shape,

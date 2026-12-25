@@ -3123,7 +3123,7 @@ def _platform_problem(records: list[dict[str, Any]]) -> str | None:
             if _unsafe(text):
                 return f"a field kept {text[:80]!r}"
             if not (
-                text in PLATFORM_IDS or text in PLATFORM_CONTENT or text in PLATFORM_CHALLENGE or text in ("yes", "no")
+                text in PLATFORM_IDS or text in PLATFORM_CONTENT or text in PLATFORM_CHALLENGE or text in parse.AGENT_AUTH
                 or text in PLATFORM_BASIS_WORDS or SHA256.fullmatch(text)
                 or (len(text) <= parse.AGENT_VERSION and PLATFORM_VERSION.fullmatch(text))
             ):
