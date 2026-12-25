@@ -195,18 +195,20 @@ def test_a_missing_github_folder_exits_1(tmp_path):
 
 
 def _copy_tracked(at: Path, where=lambda name: True) -> Path:
-    """The tracked files of this repository that `where` accepts, copied under the git repository `at` and staged."""
-    for name in [n for n in tracked.files(REPO) if where(n)]:
+    """The tracked files of this repository that `where` accepts, copied under the git repository `at` and staged. The
+    `git add` names their top folders, so what `at` held before is not hashed again."""
+    names = [n for n in tracked.files(REPO) if where(n)]
+    for name in names:
         (at / name).parent.mkdir(parents=True, exist_ok=True)
         (at / name).write_bytes((REPO / name).read_bytes())
-    gitrepo.stage(at, ".")
+    gitrepo.stage(at, *sorted({n.split("/")[0] for n in names}))
     return at
 
 
 @pytest.fixture(scope="module")
 def root_template(tmp_path_factory):
     """The tree `root` copies, built once per worker: every tracked file of this repository outside .github, copied and
-    staged in a git repository. Its one `git add .` hashes the whole tree (48 MB), which took 1.2 to 1.9 s alone and
+    staged in a git repository. Its one `git add` hashes the whole tree (48 MB), which took 1.2 to 1.9 s alone and
     outran gitrepo's 60 s in a whole suite's disk stall (cause e), so it is built under the 600 s a hang
     guard gives, once, not under each test."""
     with pytest.MonkeyPatch.context() as patch:
@@ -222,20 +224,28 @@ def root(tmp_path, root_template):
     return Path(shutil.copytree(root_template, tmp_path / "root", symlinks=True))
 
 
-def test_the_root_copy_hashes_no_tree_under_its_own_test(tmp_path, monkeypatch, request):
+@pytest.fixture
+def whole(root):
+    """`root` with this repository's own .github in it, staged: every tracked file, of which the test's own `git add`
+    hashes .github alone."""
+    return _copy_tracked(root, lambda n: n.startswith(".github/"))
+
+
+@pytest.mark.parametrize("name", ["root", "whole"])
+def test_the_root_copy_hashes_no_tree_under_its_own_test(tmp_path, monkeypatch, request, name):
     # Each test's root once copied the whole tree and ran one `git add .` over it under gitrepo's 60 s,
     # which a whole suite's disk stall outran (two setup errors; 1.2 to 1.9 s alone). A git add under this
-    # test's own folder is refused here: the copy it gets is a whole one all the same.
+    # test's own folder is refused here, but for .github's: the copy it gets is a whole one all the same.
     real = gitrepo._git
 
     def no_add_here(at, *args):
-        if "add" in args and Path(at).resolve().is_relative_to(tmp_path.resolve()):
+        if "add" in args and args[-2:] != ("--", ".github") and Path(at).resolve().is_relative_to(tmp_path.resolve()):
             raise subprocess.TimeoutExpired(["git", "add"], gitrepo.GIT_SECONDS)
         return real(at, *args)
 
     monkeypatch.setattr(gitrepo, "_git", no_add_here)
-    got = request.getfixturevalue("root")
-    assert set(tracked.files(got)) == {n for n in tracked.files(REPO) if not n.startswith(".github/")}
+    got = request.getfixturevalue(name)
+    assert set(tracked.files(got)) == {n for n in tracked.files(REPO) if name == "whole" or not n.startswith(".github/")}
 
 
 def test_the_test_modules_come_from_the_repo_root_given(pr, root):
@@ -263,10 +273,10 @@ def test_a_workflow_the_folder_lacks_is_not_read_from_the_repository(pr):
     assert f"{CI}: missing or not tracked; its shard jobs run the unit tests" in pr()
 
 
-def test_the_repositorys_own_github_folder_is_read_as_git_tracks_it(tmp_path):
+def test_the_repositorys_own_github_folder_is_read_as_git_tracks_it(whole):
     # Given the .github of the repo root itself, the audit reads it as check_repo does, so an untracked draft beside
     # the tracked workflows is never read.
-    at = _copy_tracked(gitrepo.init(tmp_path / "repo"))
+    at = whole
     (at / ".github/zizmor.yml").write_text("rules: {}\n")
     assert _module().audit(at / ".github", at) == []
     gitrepo.stage(at, ".github/zizmor.yml")
@@ -281,13 +291,13 @@ def test_a_repo_root_that_is_no_git_repository_stops_the_audit(pr, tmp_path):
     assert run.returncode == 1 and "error: git ls-files failed" in run.stdout, run.stdout + run.stderr
 
 
-def test_check_repo_reports_the_same_findings_on_the_same_tree(tmp_path):
+def test_check_repo_reports_the_same_findings_on_the_same_tree(whole):
     """One source: check_repo's own functions, on a git repository holding the edited tree, find what the audit
     finds on it."""
     spec = importlib.util.spec_from_file_location("check_repo_beside_audit", REPO / "scripts" / "check_repo.py")
     check_repo = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(check_repo)  # with no store (tests/textstore.py), so its answers are its own
-    at = _copy_tracked(gitrepo.init(tmp_path / "repo"))
+    at = whole
     doc = yaml.safe_load((at / CI).read_text())
     # A lab-list finding (a live module on no lab job) and a shard finding (a deleted shard), both read by the audit
     # and by check_repo. A lab job shape change would short-circuit check_lab_list before the partition, so the planted
@@ -297,7 +307,7 @@ def test_check_repo_reports_the_same_findings_on_the_same_tree(tmp_path):
     lab["run"] = lab["run"].replace(" tests/test_graph.py", "")  # a module still on lab after the lab-2 split
     (at / CI).write_text(yaml.safe_dump(doc, sort_keys=False))
     _plant_hook(at)
-    gitrepo.stage(at, ".")
+    gitrepo.stage(at, CI, "tests/hook_helper.py")
     check_repo.ROOT = at
     found: list[str] = []
     for check in (check_repo.check_workflows, check_repo.check_shards, check_repo.check_workflow_audit,

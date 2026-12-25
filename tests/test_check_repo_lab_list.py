@@ -47,6 +47,20 @@ def _tests():
     return [n for n in tracked.files(REPO) if n.startswith("tests/") and n.rsplit("/", 1)[-1].startswith("test_") and n.endswith(".py")]
 
 
+def _names_the_switch(name):
+    return b"KNIGHT_LAB_TESTS" in (REPO / name).read_bytes()
+
+
+def _copy_modules(root):
+    """The real ci.yml and a file for every test module under `root`: with its text where that names the live switch, and
+    empty where it does not. check_lab_list reads the text for a lab marker alone, which holds the switch's name, so an
+    empty file and a module with no marker are the same to it; and one `git add` hashes 4 MB in place of 22."""
+    _copy(root, [CI, *(n for n in _tests() if _names_the_switch(n))])
+    for name in _tests():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).touch()
+
+
 def _live_step(steps):
     return next(s for s in steps if (s.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1")
 
@@ -111,13 +125,13 @@ def _add_lab_job(doc, name, modules, break_step=None):
 
 @pytest.fixture(scope="module")
 def tests_template(tmp_path_factory):
-    """The tree `lab_list` and `lab_minutes` copy, built once per worker: the real ci.yml and every test module, staged in
-    a git repository. Its one `git add` hashes every test module, so it runs here, under the 600 s a hang guard gives,
-    and not under each test, as tests/test_audit_workflows.py `root_template` does for the whole tree."""
+    """The tree `lab_list` and `lab_minutes` copy, built once per worker: the real ci.yml and the test modules as
+    `_copy_modules` lays them, staged in a git repository. Its one `git add` runs here, under the 600 s a hang guard
+    gives, and not under each test, as tests/test_audit_workflows.py `root_template` does for the whole tree."""
     root = tmp_path_factory.mktemp("tests-template") / "root"
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(gitrepo, "GIT_SECONDS", 600)
-        _copy(gitrepo.init(root), [CI, *_tests()])
+        _copy_modules(gitrepo.init(root))
         gitrepo.stage(root, ".")
     return root
 
@@ -176,6 +190,16 @@ def test_each_tree_is_a_whole_copy_that_changes_no_other(lab_list, tests_templat
     assert "tests/test_new.py" not in tracked.files(tests_template)
     # The change is seen in this tree: the emptied module holds no marker any more, and lab's list still names it.
     assert [e for e in lab_list() if "tests/test_guard.py" in e and "not a tracked test module" in e]
+
+
+def test_the_template_holds_the_text_of_the_modules_that_name_the_switch_alone(tests_template):
+    with_text = {n for n in _tests() if (tests_template / n).stat().st_size}
+    assert with_text == {n for n in _tests() if _names_the_switch(n)}
+    assert all((tests_template / n).read_bytes() == (REPO / n).read_bytes() for n in with_text)
+    # Every module the lab jobs list is among them, and most modules are not.
+    ci = yaml.safe_load((REPO / CI).read_text())
+    assert {m for job in _lab_jobs(ci) for m in _lab_modules(ci, job)} <= with_text
+    assert len(with_text) < len(_tests()) / 2
 
 
 def test_the_real_lab_list_passes():
@@ -266,7 +290,7 @@ def test_the_live_step_prints_each_modules_seconds(lab_list):
 def test_a_ci_file_git_does_not_track_is_reported(tmp_path):
     # The file is on disk but not staged, so the check must not read it.
     mod = _module(tmp_path)
-    _copy(tmp_path, [CI, *_tests()])
+    _copy_modules(tmp_path)
     gitrepo.init(tmp_path)
     gitrepo.stage(tmp_path, "tests")
     errors: list[str] = []

@@ -58,11 +58,16 @@ def _shard_step(job):
 
 @pytest.fixture
 def shards(tmp_path):
-    """A tree with the real ci.yml and test modules; `run(edit)` lets `edit` change the loaded ci.yml, then checks."""
+    """A tree with the real ci.yml and an empty file for each test module; `run(edit)` lets `edit` change the loaded
+    ci.yml, then checks. check_shards reads the modules' names and never their text, and with the text (22 MB) each
+    test's own `git add` hashed them all, which a slow disk can hold past gitrepo's limit."""
     mod = _module(tmp_path)
-    for name in [CI, "src/knight/opa.py", "scripts/requirements.txt", *_tests()]:  # the shard setup reads both
+    for name in [CI, "src/knight/opa.py", "scripts/requirements.txt"]:  # the shard setup reads the last two
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO / name, tmp_path / name)
+    for name in _tests():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).touch()
     gitrepo.init(tmp_path)
     gitrepo.stage(tmp_path, ".")
 
@@ -92,6 +97,12 @@ def test_the_real_shards_pass():
     errors: list[str] = []
     _module(REPO).check_shards(errors)
     assert errors == []
+
+
+def test_the_tree_holds_every_test_module_by_name_and_none_of_its_text(shards):
+    assert set(tracked.files(shards.root)) == {CI, "src/knight/opa.py", "scripts/requirements.txt", *_tests()}
+    assert [n for n in _tests() if (shards.root / n).stat().st_size] == []
+    assert shards() == []
 
 
 def test_each_shard_runs_pytest_with_work_stealing_and_the_slowest_tests_timed():
