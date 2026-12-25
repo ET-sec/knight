@@ -24,7 +24,9 @@ three sends and returns a Verdict:
   a payload reply is no page of the application's (ABSENT_ON), and for any row
   while a payload reply got a status a gateway or a proxy sends in the
   application's place (IN_PLACE), which are inconclusive
-  (`_inconclusive_if_unsettled`);
+  (`_inconclusive_if_unsettled`), and except while a payload reply holds the
+  header or the marker on an error page that may be a filter's own, which is
+  inconclusive too (`_inconclusive_if_a_filters`);
 - `not_reproduced` when all three arrived and none meets them, except for
   a row that judges an alert on its status line alone
   (only_with_status_evidence) while a payload reply still got that status
@@ -38,8 +40,10 @@ three sends and returns a Verdict:
 So a drop needs three replies that all arrived, all missed and each have a
 2xx, a 404 or a 410, or the status the row asks for,
 and anything the replay could not show leaves the finding a candidate.
-A missing header is confirmed on a 2xx alone, and
-nothing a 407, 429, 502, 503 or 504 reply holds confirms a finding. A
+A missing header is confirmed on a 2xx alone, a header
+that is seen on a 2xx or a 3xx, and a marker on a 2xx or on the status the
+row's own evidence names; nothing a 407, 429, 502, 503 or
+504 reply holds confirms a finding. A
 block page sent with status 200 still reads as a page without the finding.
 
 A row that reads the reply's body (a body_contains criterion, `needs_control`)
@@ -53,8 +57,8 @@ without any marker the row reads; a control reply that got another answer
 (a redirect, an error or an empty body), holds a marker, was cut before it
 could be ruled out, did not arrive, or is missing leaves the finding a
 candidate. The payload replies' status is never compared with the control's,
-so an error page that holds the marker against a normal page without it
-verifies. A drop needs the same normal answer, and one that is another page than
+so a page with the status 500 the alert showed that holds the marker against
+a normal page without it verifies. A drop needs the same normal answer, and one that is another page than
 the payload replies: a target that does not answer
 the harmless request, or answers every request with one page, shows nothing by a
 marker it lacks.
@@ -157,6 +161,9 @@ ABSENT_ON_ANY = (2,)
 # it confirms nothing.
 GATEWAY = frozenset({429, 502, 503, 504})
 IN_PLACE = GATEWAY | {407}
+# The first digits of the statuses on which a header a row finds is taken for the application's: a page and a redirect. A web
+# filter answers with an error page of its own, and its Server header names the filter's version.
+SEEN_ON = (2, 3)
 # An HTTP status line as ZAP writes a reply's in an alert's evidence: a version, a three digit status and an optional reason
 # phrase of letters. Knight's fixed pattern, matched in full against the evidence, which is text a target shaped and is
 # never compiled, copied or printed; the row's only_with_status_evidence names the status (`_status_line_is`).
@@ -712,8 +719,8 @@ def _inconclusive_if_unsettled(verdict: Verdict, payload: Sequence[Any]) -> Verd
     A web filter's page, a sign-in redirect, a rate limit or a fault lacks a header or a marker whether or not the finding
     is there. So a drop needs three replies that each settle it (_settles), and a header is
     found missing only on a page of the application's (ABSENT_ON). A reply with a status a gateway or a
-    proxy sends (IN_PLACE) confirms no row at all, since what it holds may be the gateway's own. A
-    header or a marker any other reply holds was seen, whatever its status. A status the row asks for is its answer."""
+    proxy sends (IN_PLACE) confirms no row at all, since what it holds may be the gateway's own. What
+    any other reply holds is _inconclusive_if_a_filters'. A status the row asks for is its answer."""
     absent = [c["name"] for c in verdict.criteria if c["kind"] == "header_absent"]
     for n, reply in enumerate(payload, 1):
         if verdict.result == "not_reproduced" and not _settles(verdict.criteria, reply):
@@ -734,10 +741,37 @@ def _inconclusive_if_unsettled(verdict: Verdict, payload: Sequence[Any]) -> Verd
     return verdict
 
 
+def _inconclusive_if_a_filters(row: Mapping[str, Any], verdict: Verdict, payload: Sequence[Any]) -> Verdict:
+    """A reproduced verdict turned inconclusive when a payload reply holds what its row looks for on a page that may be a web
+    filter's own; the first such reply is the reason.
+
+    A header a row finds counts on a 2xx or a 3xx (SEEN_ON), and a marker on a 2xx or on the status the row's own evidence
+    names (only_with_status_evidence), the page the alert rested on. A status the row asks for is its answer. A drop is
+    never touched, so the finding stays a candidate, and a retest cannot confirm."""
+    if verdict.result != "reproduced":
+        return verdict
+    kinds = {c["kind"] for c in verdict.criteria}
+    named = row.get("only_with_status_evidence")
+    for n, reply in enumerate(payload, 1):
+        if _asked(verdict.criteria, reply):
+            continue
+        said = f"send {n} got status {reply['status']}, and only a 2xx"
+        if kinds & {"header_present", "header_matches"} and reply["status"] // 100 not in SEEN_ON:
+            return Verdict("inconclusive", verdict.criteria, verdict.met,
+                           f"{said} or a 3xx shows a header the application sends, so the header the reply holds may be a filter's own and "
+                           "cannot confirm the finding")
+        if "body_contains" in kinds and not (200 <= reply["status"] <= 299 or (isinstance(named, str) and _status({"value": named}, reply))):
+            evidence = f" or the status {named} the alert's evidence names" if isinstance(named, str) else ""
+            return Verdict("inconclusive", verdict.criteria, verdict.met,
+                           f"{said}{evidence} shows a page the application sends, so the marker the reply holds may be a filter's own and "
+                           "cannot confirm the finding")
+    return verdict
+
+
 def _payload_verdict(row: Mapping[str, Any], payload: Sequence[Any], settled_only: bool) -> Verdict:
     """The verdict the payload replies give, each rule that keeps a finding applied to a drop; judge and judge_retest share it."""
     verdict = _inconclusive_if_status_kept(row, _judge_payload(row, payload), payload)
-    return _inconclusive_if_unsettled(verdict, payload) if settled_only else verdict
+    return _inconclusive_if_a_filters(row, _inconclusive_if_unsettled(verdict, payload), payload) if settled_only else verdict
 
 
 def _judge_payload(row: Mapping[str, Any], responses: Sequence[Any]) -> Verdict:
@@ -836,7 +870,8 @@ def judge_retest(finding: Mapping[str, Any], responses: Sequence[Any], *, settle
     """The result a retest's three replay replies and its one control reply give on a verified finding. A client told
     `fixed` wrongly is worse than a tester asked to look.
 
-    reproduced when all three payload replies meet every criterion of the row, whatever the control says: the attack
+    reproduced when all three payload replies meet every criterion of the row on a page that is taken for the application's
+    (_inconclusive_if_a_filters), whatever the control says: the attack
     showed the finding again. fixed when all three arrived with a 2xx and a body, none met the criteria, and the control send, the one
     control, last, as send 4, arrived whole and got a normal answer (the row's control status and a body that is not
     empty) that is the page `first` holds, the one the first proof got for the same request (proof_page, _other_page).
@@ -864,7 +899,7 @@ def judge_retest(finding: Mapping[str, Any], responses: Sequence[Any], *, settle
                                f"send {n} got {got}, which the application or something in front of it may have sent, so this shows no "
                                "fix; ask the client which of the two said no")
     elif settled_only:
-        verdict = _inconclusive_if_unsettled(verdict, payload)
+        verdict = _inconclusive_if_a_filters(row, _inconclusive_if_unsettled(verdict, payload), payload)
     if verdict.result == "reproduced":
         return Verdict("reproduced", criteria, met, verdict.reason)
     if verdict.result != "not_reproduced":

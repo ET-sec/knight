@@ -329,6 +329,33 @@ def test_a_drop_on_blocked_replies_that_is_not_word_for_word_the_older_rules_sto
 
 
 @needs_opa
+def test_a_finding_verified_on_a_filters_403_before_the_rule_still_reads_and_is_named(verified, home, docker, monkeypatch):
+    # A verdict written before it stands as it was recorded and is named; today's judge writes none so.
+    found = scanned(verified, docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN, status=403)
+    real = web.judge_replays
+    with monkeypatch.context() as before:
+        before.setattr(web, "judge_replays", lambda f, calls, **kw: real(f, calls, settled_only=False))
+        verify(verified)
+    held = {f["id"] for f in by_path(found, 10098).values()}
+    older = []
+    after = {f["id"]: f for f in findings.collect(ENGAGEMENT, older=older)}
+    assert held and {after[fid]["status"] for fid in held} == {"verified"} and held <= set(older)
+
+
+@needs_opa
+def test_verify_writes_no_verified_finding_on_a_403_that_holds_the_header(verified, home, docker, monkeypatch):
+    # Failed before the fix: finding_replayed, on what may be a web filter's own page.
+    found = scanned(verified, docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN, status=403)
+    verify(verified)
+    held = {f["id"] for f in by_path(found, 10098).values()}
+    kinds = {e["kind"] for e in verdicts() if e["data"]["finding"] in held}
+    assert held and kinds == {"finding_replay_inconclusive"}, kinds
+    assert {f["status"] for f in findings.collect(ENGAGEMENT) if f["id"] in held} == {"candidate"}
+
+
+@needs_opa
 def test_a_drop_neither_rule_gives_still_stops_the_listing(verified, home, docker, monkeypatch):
     # Reading an older verdict opens no way for one the replies never gave: a drop on replies that meet the row is refused.
     scanned(verified, docker, monkeypatch)

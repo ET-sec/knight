@@ -10944,13 +10944,13 @@ def test_a_returned_findings_differential_line_reads_the_retests_replay_not_the_
     retest("finding_retest_fixed", f, [retested("40018-negative.jsonl", "r1")])
     sends = [json.loads(line) for line in (REPLIES / SQL_FIXTURE).read_text().splitlines()]
     later = tmp_path / "later-positive.jsonl"
-    later.write_text("".join(json.dumps({**s, "started": "2026-12-23T05:59:00.000000Z", **({} if s.get("control") else {"status": 501})}) + "\n" for s in sends))
+    later.write_text("".join(json.dumps({**s, "started": "2026-12-23T05:59:00.000000Z", **({} if s.get("control") else {"status": 203})}) + "\n" for s in sends))
     rep = retested(later, "r2")
     back = retest("finding_retest_reproduced", by_id(f["id"]), [rep])
     assert by_id(f["id"])["status"] == "verified" and rep["seq"] != first
     for raw in both_tiers(signed):
         (line,) = differential_rows(raw)
-        assert "; the payload sends got 501, 501 and 501, and 3 of the 3 held a marker the criteria read." in line[0], line[0]
+        assert "; the payload sends got 203, 203 and 203, and 3 of the 3 held a marker the criteria read." in line[0], line[0]
         assert seqs_of(raw, line[1]) == {back["seq"], rep["seq"]}
 
 

@@ -319,14 +319,16 @@ def test_a_lab_report_lints(tmp_path, monkeypatch):
     # Content-Security-Policy finding on /ftp gets a reply, that one finding is inconclusive, and knight verify ends 1.
     # The day the target sends a whole reply this test fails, and then the /ftp finding is reproduced or dropped. Juice Shop
     # also refuses each file under /ftp/ that is no .md or .pdf with a 403, and a finding on such a page is inconclusive
-    # too: an older Knight dropped it on the three 403s.
+    # too: an older Knight dropped it on the three 403s. A header such a page holds confirms nothing either,
+    # so a 10098 filed there reads as inconclusive in words of its own.
     assert cli.main(["verify", eng, *keys, "--run-id", "m3-report-verify", "--workers", "1"]) == 1
     chain = audit.entries(eng)
     verdicts = [e for e in chain if e["kind"] in findings.VERDICTS and e["data"].get("run_id") == "m3-report-verify"]
     assert sorted(e["data"]["finding"] for e in verdicts) == to_judge, (to_judge, verdicts)
     by_id = {f["id"]: f for f in found}
     held = [e["data"] for e in verdicts if e["kind"] == "finding_replay_inconclusive"]
-    refused = [d for d in held if d["reason"].startswith("send 1 got status 403, and only a 2xx, a 404 or a 410 can say")]
+    refused = [d for d in held if d["reason"].startswith(("send 1 got status 403, and only a 2xx, a 404 or a 410 can say",
+                                                               "send 1 got status 403, and only a 2xx or a 3xx shows a header"))]
     # None is needed: whether ZAP files a finding on such a page is its spider's to say.
     assert all(by_id[d["finding"]]["location"]["path"].startswith("/ftp/") for d in refused), held
     (short,) = [d for d in held if d not in refused]

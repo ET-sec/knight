@@ -3773,8 +3773,8 @@ def _web_judged_again(f: dict[str, Any], replies: list[list[Any]], stated: list[
     """The verdict the replies of a recorded web verdict give, judged again as the verifier judged them; `first` is the
     page a retest's answer is held to (web.judge_retest).
 
-    A verdict written by an older Knight could drop or verify a finding, or call a retest fixed, on replies that
-    settle nothing (web._inconclusive_if_unsettled). When today's rule does not give what the entry `stated` and the rule before it gives
+    A verdict written by an older Knight could drop or verify a finding, or call a retest fixed or still
+    open, on replies that settle nothing (web._inconclusive_if_unsettled, web._inconclusive_if_a_filters). When today's rule does not give what the entry `stated` and the rule before it gives
     exactly that, the entry is not forged and stands as it was written, so an older chain and a report signed over it
     still read the same, and collect names each such finding (`older`). Such a drop is open to the next knight verify at
     once (`resume`), and a later scan reopens it as it does any other."""

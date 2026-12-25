@@ -374,8 +374,10 @@ def test_a_row_that_judges_marker_evidence_still_judges_only_that(monkeypatch):
     assert web.replayable(active_finding(evidence="SQLITE_ERROR near ...")) is None
     for evidence in (LAB_EVIDENCE, "true", None):
         assert "without a marker of its row" in web.replayable(active_finding(evidence=evidence)), evidence
-    # The fixture check gives such a row a marker as its evidence, so its fixtures are judged and not refused.
-    assert web.fixture_problems(FIXTURES) == []
+    # The fixture check gives such a row a marker as its evidence, so its fixtures are judged and not refused. This row names
+    # no status, so the marker on the positive fixture's 500 is no proof for it.
+    [only] = web.fixture_problems(FIXTURES)
+    assert only.startswith("40018-positive.jsonl: row 40018 judged it inconclusive") and "only a 2xx shows a page the application sends" in only, only
 
 
 @pytest.mark.parametrize("keys", [("only_with_status_evidence", "only_with_marker_evidence"),
@@ -1226,11 +1228,81 @@ def test_only_the_applications_own_page_confirms_a_header_that_is_missing(plugin
 # --- A gateway's page, a sign-in page and a refusal are no answer of the application ---------
 
 
-def test_a_blocked_reply_that_holds_what_its_row_looks_for_still_counts():
-    # A 403 page that carries the header the row looks for shows it: only an absence is nothing seen.
-    f = row_finding(10098)
-    for status in (401, 403, 404, 500, 501):
-        assert web.judge(f, [dict(r, status=status) for r in replies("10098-positive.jsonl")]).result == "reproduced", status
+# The statuses a web filter, a sign-in or a fault answers with, beside the ones a gateway or a proxy sends (web.IN_PLACE).
+REFUSING = (400, 401, 403, 404, 405, 406, 410, 418, 422, 451, 500, 501, 520)
+
+
+@pytest.mark.parametrize("status", REFUSING)
+@pytest.mark.parametrize("plugin", [10098, 10036, 10037])
+def test_a_header_on_an_error_page_confirms_nothing_since_a_filter_may_have_sent_it(plugin, status):
+    # Which turned this round: a header seen was a header seen, whoever sent the page. Failed before:
+    # reproduced, and the retest said still open.
+    f = row_finding(plugin)
+    held = [dict(r, status=status) for r in replies(f"{plugin}-positive.jsonl")]
+    reason = (f"send 1 got status {status}, and only a 2xx or a 3xx shows a header the application sends, so the header the reply holds may be "
+              "a filter's own and cannot confirm the finding")
+    for got in (web.judge(f, held), web.judge_replays(f, three_calls(held))):
+        assert (got.result, got.met, got.reason) == ("inconclusive", [True, True, True], reason), got
+    for got in (web.judge_retest(f, held), web.judge_retest_replays(f, three_calls(held))):
+        assert (got.result, got.reason) == ("cannot_confirm", reason), got
+    # A verdict written before it reads by the rule it was judged by.
+    assert web.judge(f, held, settled_only=False).result == web.judge_retest(f, held, settled_only=False).result == "reproduced"
+    one = [dict(r, status=status if r["send"] == 3 else 200) for r in held]
+    assert web.judge(f, one).reason.startswith(f"send 3 got status {status}, ")
+
+
+@pytest.mark.parametrize("plugin", [10098, 10036, 10037])
+def test_a_header_on_a_page_or_a_redirect_still_confirms(plugin):
+    f = row_finding(plugin)
+    for status in (200, 204, 299, 301, 302, 308):
+        held = [dict(r, status=status) for r in replies(f"{plugin}-positive.jsonl")]
+        assert web.judge(f, held).result == web.judge_retest(f, held).result == "reproduced", status
+
+
+def test_a_web_filters_own_block_page_neither_confirms_a_finding_nor_tells_a_client_it_is_still_open():
+    """A filter in front answers all three replays with its own 403 page and its
+    own Server header, which names the filter's version. Failed before, twice: the finding read as reproduced, and the
+    retest of a client who had mended the header read as reproduced too."""
+    page = base64.b64encode(b"<html><title>403 Forbidden</title><p>Request blocked.</p></html>").decode()
+    lines = [{"send": n, "request_sha256": "a" * 64, "status": 403, "headers": [["Content-Type", "text/html"], ["Server", "BlockWall/9.4"]],
+              "body_b64": page, "body_truncated": False, "started": f"2026-12-25T10:00:0{n}.000000Z"} for n in (1, 2, 3)]
+    blocked_by_filter = parse.replay_v1("".join(json.dumps(line) + "\n" for line in lines).encode())
+    assert [[h[1] for h in r["headers"] if h[0].lower() == "server"] for r in blocked_by_filter] == [["BlockWall/9.4"]] * 3
+    f = row_finding(10036)
+    assert (web.judge(f, blocked_by_filter).result, web.judge_retest(f, blocked_by_filter).result) == ("inconclusive", "cannot_confirm")
+
+
+@pytest.mark.parametrize("status", [301, 302, *(s for s in REFUSING if s != 500)])
+def test_a_marker_on_an_error_page_the_alert_did_not_show_confirms_nothing(status):
+    # Rule 40018's alert rests on a 500, so its marker counts on a 500 or on a 2xx. Failed before:
+    # reproduced, by the word on any page.
+    f = active_finding()
+    lines = [{**r, "status": status} if r["send"] < 4 else r for r in replies("40018-positive.jsonl")]
+    reason = (f"send 1 got status {status}, and only a 2xx or the status 500 the alert's evidence names shows a page the application sends, so "
+              "the marker the reply holds may be a filter's own and cannot confirm the finding")
+    assert len(reason) <= web.REASON_MAX
+    for got in (web.judge(f, lines), web.judge_replays(f, three_calls(lines))):
+        assert (got.result, got.met, got.reason) == ("inconclusive", [True, True, True], reason), got
+    for got in (web.judge_retest(f, lines), web.judge_retest_replays(f, three_calls(lines))):
+        assert (got.result, got.reason) == ("cannot_confirm", reason), got
+    assert web.judge(f, lines, settled_only=False).result == web.judge_retest(f, lines, settled_only=False).result == "reproduced"
+
+
+@pytest.mark.parametrize("status", [200, 203, 500])
+def test_a_marker_on_a_page_or_on_the_status_the_alert_showed_still_confirms(status):
+    f = active_finding()
+    lines = [{**r, "status": status} if r["send"] < 4 else r for r in replies("40018-positive.jsonl")]
+    assert web.judge(f, lines).result == web.judge_retest(f, lines).result == "reproduced"
+
+
+def test_a_marker_of_a_row_that_names_no_status_counts_on_a_2xx_alone(monkeypatch):
+    real = web.table()
+    row = {k: v for k, v in real.rows[web.ACTIVE][40018].items() if k != "only_with_status_evidence"}
+    monkeypatch.setattr(web, "table", lambda: real._replace(rows={**real.rows, web.ACTIVE: {40018: row}}))
+    lines = replies("40018-positive.jsonl")
+    got = web.judge(active_finding(), lines)
+    assert lines[0]["status"] == 500 and got.result == "inconclusive" and "only a 2xx shows a page the application sends" in got.reason, got
+    assert web.judge(active_finding(), [{**r, "status": 200} for r in lines]).result == "reproduced"
 
 
 @pytest.mark.parametrize("status", [407, 429, 502, 503, 504])

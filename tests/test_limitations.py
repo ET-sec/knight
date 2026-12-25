@@ -2103,19 +2103,21 @@ def test_limitations_says_which_statuses_let_a_replay_drop_a_finding_and_what_th
     from knight.verify import web
 
     _gap, effect, closed = _row_with(_gap_rows(), "Only a 2xx, a 404 or a 410 lets a replay drop a finding, and a block page sent with one of them still does")
+    assert web.SEEN_ON == (2, 3) and "403 is not reliable" not in effect
     assert web.GONE == {404, 410} and web.IN_PLACE == {407, 429, 502, 503, 504} and web.ABSENT_ON == {"strict-transport-security": (2, 3)}
-    for phrase in ("`web._settles`", "is verified on a 2xx alone", "a 407, 429, 502, 503 or 504 confirms nothing by a header it holds",
+    for phrase in ("`web._settles`", "is verified on a 2xx alone", "confirms on a 2xx or a 3xx alone", "or on the 500 the rule's own evidence names", "a 407, 429, 502, 503 or 504 confirms nothing at all",
                    "drops nothing without a normal answer", "four like pages leave the finding a candidate",
                    "a sign-in page that repeats the address it was asked for", "a later scan raises the finding again",
                    "a page that starts with `{` or `[`, is held to its SHA-256 alone", "differ in numbers alone read as one",
                    "only when each of the three attack replies is a 2xx with a body", "numbers and long tokens left out",
                    "A site that fixes an injection by answering 400, 404 or 422", "a cache", "header rule has no such request",
                    "still drops the finding, and in a retest calls it fixed", "the reason of a fixed result says so",
-                   "a 403 or a 500", "A verdict written before it stands as it was recorded",
+                   "a retest on such a page cannot confirm", "a sign-in service in front may send its own header on a redirect",
+                   "a true finding that shows only on an error page stays a candidate", "A verdict written before it stands as it was recorded",
                    "`knight findings` and `knight report render` name each finding",
                    "the next `knight verify` replays each one it dropped", "One it verified stays verified until the tester rejects it"):
         assert phrase in effect, phrase
-    assert closed.startswith("By design"), closed
+    assert closed.startswith("By design") and "2426" in closed, closed
 
 
 def test_limitations_says_what_metrics_and_sarif_do_with_a_fixed_finding() -> None:
