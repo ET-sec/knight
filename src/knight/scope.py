@@ -933,6 +933,7 @@ def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner
     A scope with two ai_endpoints entries for one host, or an entry whose
     target names no one host (ai_endpoint_problem), is refused before
     anything is signed, asked or written, as verify refuses it. So is one
+    with a time Knight cannot read (time_problem), one
     whose campaign block is unsound (campaign_problem), one with an unsound
     brief (brief_problem) or obtain block (obtain_problem), and one whose text could pass for a part of the
     summary its signer reads (separator_problem), which verify does not refuse.
@@ -940,7 +941,7 @@ def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner
     doc = load(scope_path)
     document = canonical_bytes(doc)
     # After canonical_bytes, which refuses a value that is not plain JSON, so the reason's ids are plain JSON too.
-    duplicate = (ai_endpoint_problem(doc) or mcp_server_problem(doc) or api_definition_problem(doc) or account_problem(doc)
+    duplicate = (time_problem(doc) or ai_endpoint_problem(doc) or mcp_server_problem(doc) or api_definition_problem(doc) or account_problem(doc)
                  or campaign_problem(doc) or brief_problem(doc) or obtain_problem(doc) or separator_problem(doc))
     if duplicate is not None:
         raise ScopeError(f"{scope_path}: {duplicate}")
@@ -1105,6 +1106,34 @@ STEER_TRIES = (1, 2)
 # (_strategy_fault).
 STEER_PROFILES = {"red_teaming": "red_teaming", "crescendo": "crescendo", "pair": "pair", "suggest": "suggest"}
 STEER_LANE, STEER_TOOL = "ai", "pyrit"
+
+
+# schemas/scope.schema.json's own pattern for a timestamp, held equal by a test.
+_TIMESTAMP = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$")
+
+
+def time_problem(scope: dict[str, Any]) -> str | None:
+    """Why a time the scope bounds work by cannot be read, or None: the window's two ends and each standing approval's
+    expires. The gate reads them with OPA and everything after it with Python, and the two readers differ: Go's takes an
+    offset of 24 hours or of 60 minutes, which the schema's pattern takes too, and Python does not, or not in every version. A window end only the
+    gate can read lets a call through and caps nothing after it (read r9, find 6), so such a scope is neither signed nor
+    used. The time is read here as every cap reads it (credential._stamp)."""
+    window = scope.get("window") if isinstance(scope.get("window"), dict) else {}
+    standing = scope.get("standing_approvals") if isinstance(scope.get("standing_approvals"), list) else []
+    held = [(f"window.{name}", window[name]) for name in ("start", "end") if name in window]
+    held += [(f"standing_approvals entry {n} expires", a["expires"]) for n, a in enumerate(standing, start=1) if isinstance(a, dict) and "expires" in a]
+    for name, value in held:
+        if not isinstance(value, str) or _TIMESTAMP.search(value) is None:
+            continue  # not of the schema's form, which verify refuses in the schema's own words
+        try:
+            datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            # An offset's hours and minutes by RFC 3339, whatever this Python takes: 3.12 reads 60 minutes as an hour and a
+            # later one refuses them, and a signed scope is as good on one machine as on another.
+            if not value.endswith("Z") and (int(value[-5:-3]) > 23 or int(value[-2:]) > 59):
+                raise ValueError
+        except ValueError:
+            return f"{name} {_shown(value)} is no time Knight can read, so nothing could stop at it; write it in UTC, as 2027-12-31T23:59:59Z"
+    return None
 
 
 def _window_seconds(scope: dict[str, Any]) -> float | None:
@@ -1749,7 +1778,7 @@ def verify(scope_path: Path, public_key_path: Path, read_only: bool = False, exp
     if problems:
         shown = "; ".join(problems[:5]) + (f"; and {len(problems) - 5} more" if len(problems) > 5 else "")
         raise ScopeError(f"{scope_path} does not match the scope schema: {shown}")
-    duplicate = (ai_endpoint_problem(scope) or mcp_server_problem(scope) or api_definition_problem(scope) or account_problem(scope)
+    duplicate = (time_problem(scope) or ai_endpoint_problem(scope) or mcp_server_problem(scope) or api_definition_problem(scope) or account_problem(scope)
                  or campaign_problem(scope) or brief_problem(scope) or obtain_problem(scope))
     if duplicate is not None:
         raise ScopeError(f"{scope_path}: {duplicate}")

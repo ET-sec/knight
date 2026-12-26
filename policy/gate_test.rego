@@ -1223,3 +1223,40 @@ test_a_current_confirm_call_would_run_only_on_its_own_signed_approval_on_knight_
 		sprintf("confirm/bearer is exploit class web work, which runs only on knight-net (decision 0020, as amended); the harness reports daemon %s", [daemon]) in reasons(elsewhere) with data.catalog.tools as confirm_current
 	}
 }
+
+# OPA reads an offset of 24 hours or of 60 minutes, and the rest of Knight does not, so a window
+# written so let a call through and capped no tool after it. The gate takes the one form every reader of a time takes.
+unread_window := "the engagement window has a start or an end that only this gate could read, so nothing after it could stop at the end; write both in UTC, as 2027-12-31T23:59:59Z, and re-sign the scope"
+
+test_a_window_only_this_gate_could_read_refuses_the_scope if {
+	every w in [
+		{"start": "2026-10-13T00:00:00Z", "end": "2026-10-20T00:00:00+24:00"},
+		{"start": "2026-10-13T00:00:00Z", "end": "2026-10-20T00:00:00-24:00"},
+		{"start": "2026-10-13T00:00:00Z", "end": "2026-10-20T00:00:00+05:60"},
+		{"start": "2026-10-13T00:00:00+24:00", "end": "2026-10-20T00:00:00Z"},
+	] {
+		# This gate's own reader takes both ends, and the clock stands between them.
+		time.parse_rfc3339_ns(w.start) < noon
+		noon < time.parse_rfc3339_ns(w.end)
+		s := object.union(scope, {"window": w})
+		not allowed_with(recon, s)
+		{"call is outside the engagement window", unread_window} & reasons_with(recon, s) == {"call is outside the engagement window", unread_window}
+		gate.run_wide with input as recon with data.scope as s with time.now_ns as noon
+	}
+}
+
+test_a_window_every_reader_takes_is_judged_as_before if {
+	every end in ["2026-10-20T00:00:00.5Z", "2026-10-20T00:00:00+23:59", "2026-10-20T00:00:00-05:30", "2026-10-20T00:00:00+00:00"] {
+		s := object.union(scope, {"window": {"start": "2026-10-13T00:00:00Z", "end": end}})
+		allowed_with(recon, s)
+	}
+	not unread_window in reasons_at(recon, scope, after_window)
+}
+
+test_a_standing_expiry_only_this_gate_could_read_refuses_the_scope if {
+	every e in ["2026-10-19T00:00:00+24:00", "2026-10-19T00:00:00-24:00", "2026-10-19T00:00:00+05:60"] {
+		time.parse_rfc3339_ns(e) <= time.parse_rfc3339_ns(standing.window.end)
+		not allowed_with(recon, standing_until(e))
+		unexpiring_standing in reasons_with(recon, standing_until(e))
+	}
+}

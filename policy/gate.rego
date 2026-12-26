@@ -1455,9 +1455,26 @@ scope_running if data.scope.halted == false
 
 engagement_matches if input.engagement == data.scope.engagement
 
+# A time the scope bounds work by, in the one form every reader of it takes: RFC 3339, its offset at most 23 hours and 59
+# minutes. OPA's own reader takes an offset of 24 hours or of 60 minutes too, and what reads the window after this gate
+# does not (src/knight/scope.py time_problem), so a window written so would let a call through and cap nothing.
+time_form(t) if {
+	is_string(t)
+	regex.match(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$`, t)
+}
+
+window_unread if {
+	some k in {"start", "end"}
+	is_string(data.scope.window[k])
+	time.parse_rfc3339_ns(data.scope.window[k])
+	not time_form(data.scope.window[k])
+}
+
 # Time comes from the gate's own clock, never from the caller, so a
 # backdated request cannot reopen a closed window. Tests mock time.now_ns.
 in_window if {
+	time_form(data.scope.window.start)
+	time_form(data.scope.window.end)
 	now := time.now_ns()
 	now >= time.parse_rfc3339_ns(data.scope.window.start)
 	now <= time.parse_rfc3339_ns(data.scope.window.end)
@@ -1700,7 +1717,7 @@ standing_unexpiring if {
 }
 
 standing_expiry_ok(s) if {
-	is_string(s.expires)
+	time_form(s.expires)
 	time.parse_rfc3339_ns(s.expires) <= time.parse_rfc3339_ns(data.scope.window.end)
 }
 
@@ -3158,6 +3175,8 @@ deny contains "a black_box scope cannot also provide material or test accounts" 
 }
 
 deny contains "call is outside the engagement window" if not in_window
+
+deny contains "the engagement window has a start or an end that only this gate could read, so nothing after it could stop at the end; write both in UTC, as 2027-12-31T23:59:59Z, and re-sign the scope" if window_unread
 
 # A replay of exploit work has its own reason above, and no plan holds a replay.
 deny contains msg if {

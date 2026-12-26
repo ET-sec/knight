@@ -1755,7 +1755,7 @@ CLOCK_MSG = ("names the built-in time.now_ns outside the one body of each of in_
              " rules that read the clock; the tests mock the clock, so a rule that reads it anywhere else, or in a"
              " second body of one of those rules, could hold on every date they mock and turn at a date they never"
              " reach; read the clock in those bodies alone")
-IN_WINDOW = "in_window if {\n\tnow := time.now_ns()\n"
+IN_WINDOW = "in_window if {\n\ttime_form(data.scope.window.start)\n\ttime_form(data.scope.window.end)\n\tnow := time.now_ns()\n"
 
 
 def _guard_in_window(gate: str, line: str) -> str:

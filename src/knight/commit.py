@@ -320,6 +320,9 @@ def last_moment(
         return unanswered
     if window_now is not None:
         end = credential.window_end(verified_scope)
+        # scope.verify refuses such a scope (scope.time_problem). Should one come here all the same, no end is not read as no limit.
+        if end is None and isinstance(verified_scope.get("window"), dict):
+            return "the scope's window has an end Knight cannot read, so nothing could stop the call at it; it does not start"
         if end is not None and window_now >= end:
             return f"the engagement window ended at {verified_scope['window']['end']} before the call's commit"
     signed = call.get("approval")

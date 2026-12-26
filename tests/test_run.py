@@ -26312,3 +26312,38 @@ def test_a_commit_refused_by_another_engagements_mark_keeps_its_id_in_the_sealed
     assert result.status == "refused" and all("lab-001" not in reason for reason in result.reasons), result.reasons
     record = json.loads(sealed.text(result.record))
     assert record["other_engagements"] == ["lab-001"] and "call_started" not in [e["kind"] for e in audit.read("lab-002")]
+
+
+# --- The gate's window has an end that Knight cannot read ---------------------------------------
+
+
+@needs_opa
+@pytest.mark.parametrize("end, utc", [("2027-12-31T00:00:00+24:00", "2027-12-30T00:00:00+00:00"), ("2027-12-30T00:00:00-24:00", "2027-12-31T00:00:00+00:00"),
+                                      ("2027-12-31T00:00:00+05:60", "2027-12-30T18:00:00+00:00")])
+def test_no_tool_outlives_a_window_whose_end_only_the_gate_can_read(verified, home, monkeypatch, end, utc):
+    """The deciding test. The real gate judges the call and nothing here stands in for its answer: when OPA cannot read the
+    end either, the gate refuses and there is no hole. When it can, the call must be refused or its tool capped at the end:
+    90 seconds before it, the tool got its profile's whole time (the first two; Python 3.12 reads the third as the gate does,
+    and a later Python does not)."""
+    from datetime import datetime
+
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    # A scope as scope.verify hands it on, but for the end: verify refuses this one, so this asks the walls behind it.
+    signed = {**verified[0], "window": {**verified[0]["window"], "end": end}}
+    monkeypatch.setattr(credential, "_now", lambda: datetime.fromisoformat(utc) - timedelta(seconds=90))
+    result = run.execute(dict(SCAN), signed, verified[2])
+    assert (result.status == "refused" and fake.tools == []) or max(t.timeout for t in fake.tools) <= 90, (result.status, result.reasons, [t.timeout for t in fake.tools])
+
+
+def test_the_commit_refuses_a_window_end_it_cannot_read_and_asks_nothing_of_a_scope_with_no_window():
+    from datetime import UTC, datetime
+
+    from knight import commit
+
+    def late(scope_doc):
+        return commit.last_moment([], {"engagement": "lab-001"}, verified_scope=scope_doc, halted=False, halts_seen=None, window_now=datetime(2026, 12, 25, tzinfo=UTC), approval_now=None)
+
+    for end in ("2027-12-31T00:00:00+24:00", "whenever", None):
+        assert late({"window": {"start": "2026-01-01T00:00:00Z", "end": end}}) == "the scope's window has an end Knight cannot read, so nothing could stop the call at it; it does not start"
+    assert late({"window": {"start": "2026-01-01T00:00:00Z", "end": "2027-12-31T00:00:00Z"}}) is None and late({}) is None

@@ -4676,3 +4676,57 @@ def test_every_tracked_scope_still_loads_under_the_one_reading(tmp_path):
         path = tmp_path / "one.yaml"
         path.write_text(text, encoding="utf-8")
         assert scope.load(path) == yaml.safe_load(text)["scope"], name
+
+
+# --- A time that OPA may read and Python cannot -------------------------------------------------
+# Go's general reader takes an offset of 24 hours or of 60 minutes. Python takes neither, but for 3.12, which reads 60
+# minutes as an hour; both pass
+# the schema's pattern. The gate then judges by a window whose end no cap of Knight's can read.
+UNREAD_TIMES = ["2027-12-31T00:00:00+24:00", "2027-12-31T00:00:00-24:00", "2027-12-31T00:00:00+05:60"]
+NO_TIME = "is no time Knight can read, so nothing could stop at it; write it in UTC, as 2027-12-31T23:59:59Z"
+
+
+def _standing_until(expires):
+    return {**ENTRY, "expires": expires}
+
+
+@pytest.mark.parametrize("end", UNREAD_TIMES)
+@pytest.mark.parametrize("field", ["window.start", "window.end", "standing_approvals entry 1 expires"])
+def test_a_time_python_cannot_read_is_refused_at_the_signature_and_at_every_read(lab, keys, field, end):
+    from knight import schema
+
+    doc = yaml.safe_load(lab.read_text())
+    if field.startswith("window."):
+        doc["scope"]["window"][field.removeprefix("window.")] = end
+    else:
+        doc["scope"] |= {"autonomy": {"level": "standing"}, "standing_approvals": [_standing_until(end)]}
+    lab.write_text(yaml.safe_dump(doc))
+    # The schema's pattern takes it, so nothing before this check says no.
+    assert not [p for p in schema.check_scope(doc) if "window" in p or "expires" in p]
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0])
+    assert str(refused.value) == f"{lab}: {field} {end!r} {NO_TIME}"
+    assert not scope.signature_path(lab).exists()
+    signed_by_hand(lab, keys)
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.verify(lab, keys[1])
+    assert str(refused.value) == f"{lab}: {field} {end!r} {NO_TIME}"
+
+
+@pytest.mark.parametrize("end", ["2027-12-31T23:59:59Z", "2027-12-31T23:59:59.5Z", "2027-12-31T23:59:59+23:59", "2027-12-31T23:59:59-05:30"])
+def test_a_time_both_read_is_signed_and_verified_as_before(lab, keys, end):
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["window"]["end"] = end
+    lab.write_text(yaml.safe_dump(doc))
+    scope.sign(lab, keys[0])
+    assert scope.verify(lab, keys[1])["window"]["end"] == end
+
+
+def test_the_form_time_problem_asks_about_is_the_schemas_own_and_any_other_is_left_to_it():
+    import json
+
+    held = json.loads((REPO / "schemas" / "scope.schema.json").read_text(encoding="utf-8"))["$defs"]["timestamp"]["pattern"]
+    assert scope._TIMESTAMP.pattern == held
+    for other in ("whenever", "2027-12-31", 1830297599, None, ["2027-12-31T23:59:59Z"]):
+        assert scope.time_problem({"window": {"start": other, "end": other}, "standing_approvals": [{"expires": other}, "x"]}) is None
+    assert scope.time_problem({}) is None and scope.time_problem({"window": "always", "standing_approvals": "none"}) is None
