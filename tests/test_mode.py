@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 import sealed
-from knight import cli, passkey, run, scope
+from knight import audit, cli, passkey, run, scope
 from test_decision import keys  # noqa: F401 - fixture
 from test_run import SCAN, home, verified  # noqa: F401 - fixtures
 
@@ -101,6 +101,7 @@ def test_every_command_but_halt_and_doctor_refuses_under_an_unbuilt_edition(monk
 
 def test_halt_still_works_under_an_unbuilt_edition(idle_daemons, capsys):
     """The kill switch never depends on a settings line: a bad or unbuilt mode must not keep a halt from landing."""
+    audit.append("e-mode-01", "call", {})
     _operator_file('mode = "team"\n')
     assert cli.main(["halt", "e-mode-01", "--reason", "drill"]) == 0
     assert "halted e-mode-01" in capsys.readouterr().out

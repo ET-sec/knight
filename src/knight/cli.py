@@ -1655,23 +1655,33 @@ def _halt(args: argparse.Namespace) -> int:
     # A KNIGHT_HOME that is not an absolute path never stops the halt: with no anchor that can be trusted it halts in
     # ~/.knight, and says that an engagement kept in another home is not halted yet.
     fallback = paths.home_fallback()
-    doc = audit.halt(args.engagement, args.reason, getpass.getuser())
+    try:
+        user = getpass.getuser()
+    except (KeyError, OSError):
+        # No such user in this system's list, as in a container: the kill waits for no name.
+        user = "unknown"
+    doc = audit.halt(args.engagement, args.reason, user)
     also = f" and {len(doc['containers_also_removed'])} other containers of the same calls" if doc.get("containers_also_removed") else ""
     print(f"halted {args.engagement}; killed {len(doc['containers_killed'])} running containers" + (f"; removed {len(doc['containers_swept'])} stopped leftovers{also}" if doc.get("containers_swept") or also else ""))
     incomplete = list(doc["incomplete"])
     if fallback is not None:
         incomplete.append(f"KNIGHT_HOME is not an absolute path, so this halt used {fallback}; an engagement kept in another "
                           "Knight home is not halted until KNIGHT_HOME names that home as an absolute path and knight halt runs again")
+    # Containers that were killed carried this name, so it is an engagement's, whatever its chain holds.
+    known = None if doc["containers_killed"] else audit.stranger(args.engagement)
+    if known is not None:
+        print(f"INCOMPLETE: Knight knows no engagement of the name {t(args.engagement)}: its audit chain holds nothing but halts. That name is halted, and no other. "
+              + (f"If you meant another, run knight halt with its name now: {', '.join(t(name) for name in known[:20])}{f' and {len(known) - 20} more' if len(known) > 20 else ''}"
+                 if known else "This Knight home holds no other engagement"), file=sys.stderr)
     if incomplete:
         # Exit 1 says Knight cannot vouch that everything stopped, or, when the halt file could not be written, that new calls are refused.
         for why in incomplete:
             print(f"INCOMPLETE: {t(why)}", file=sys.stderr)
         if doc.get("halt_file") is False:
-            print("New calls are NOT refused: the halt file could not be written. Free space where Knight keeps its halt files, then run knight halt again.", file=sys.stderr)
+            print("New calls are NOT refused: the halt file could not be written. Free space where Knight keeps its halt files, and see that you may read and write that folder, then run knight halt again.", file=sys.stderr)
         else:
             print("New calls are refused, but Knight cannot say everything stopped; check those daemons by hand, then run knight halt again.", file=sys.stderr)
-        return 1
-    return 0
+    return 1 if incomplete or known is not None else 0
 
 
 def _campaign_start(args: argparse.Namespace) -> int:

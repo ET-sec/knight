@@ -7882,6 +7882,27 @@ def test_an_approval_that_expires_while_the_call_prepares_is_refused_at_the_comm
 
 
 @needs_opa
+def test_a_halt_only_the_chain_shows_refuses_a_call_until_a_resume_lifts_it(verified, home, docker, idle_daemons):
+    # The halt file was lost, or could never be written, and the chain's last word is a halt no resume
+    # answered. The gate and the commit asked for the file alone, so the call ran, and knight resume said "not halted".
+    audit.halt("lab-001", "drill", "tester")
+    audit.halt_path("lab-001").unlink()
+    assert not audit.halted("lab-001")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused", result.reasons
+    (halt,) = [e for e in audit.read("lab-001") if e["kind"] == "halt"]
+    assert result.reasons == [f"audit chain entry {halt['seq']} is a halt no resume has lifted, though no halt file stands, so nothing starts; "
+                              "run knight resume to lift it"]
+    assert "call_started" not in [e["kind"] for e in audit.read("lab-001")] and _tools_run(docker) == []
+    # It only follows the stop: a batch of such calls is no sign of an injection.
+    assert _calls()[-1]["run_stopped"] is True
+    lifted = audit.resume("lab-001", verified[0]["operator"], verified[1], verified[2], verified_scope=verified[0])
+    assert lifted["data"]["halt_entry"] == {"seq": halt["seq"], "hash": halt["hash"]}
+    again = run.execute(dict(SCAN), verified[0], verified[2])
+    assert again.status == "done", again.reasons
+
+
+@needs_opa
 def test_a_halt_then_resume_between_the_address_gate_and_the_tool_is_refused_at_the_commit(verified, home, docker, idle_daemons, monkeypatch):
     # A halt that was lifted before the tool's guard came up left no halt file, so the call that passed its checks
     # before the halt ran as if nothing had happened. The commit compares the halts in the chain with the count the

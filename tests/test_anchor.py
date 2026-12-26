@@ -1235,6 +1235,9 @@ def test_halt_still_lands_in_the_pinned_state_when_the_environment_names_another
     # command reads them, never in the folder an agent named.
     pinned, elsewhere = tmp_path / "pinned", tmp_path / "elsewhere"
     _pin_state(tmp_path, monkeypatch, pinned)
+    monkeypatch.setenv("KNIGHT_HOME", str(pinned))
+    # An engagement Knight has worked for: a halt of a name it never saw says so and exits 1.
+    audit.append(ENGAGEMENT, "call", {})
     monkeypatch.setenv("KNIGHT_HOME", str(elsewhere))
     assert cli.main(["halt", ENGAGEMENT, "--reason", "drill"]) == 0, capsys.readouterr().err
     assert (pinned / "halt" / f"{ENGAGEMENT}.json").exists()
@@ -1257,6 +1260,7 @@ def test_halt_works_when_the_anchor_is_unsafe(tmp_path, monkeypatch, idle_daemon
     # A pin, true before and after: an anchor anyone can write pins nothing, and the halt goes to the environment's
     # folder instead of failing, so the kill switch never waits on the anchor being fixed.
     home = paths.home()
+    audit.append(ENGAGEMENT, "call", {})
     _pin_state(tmp_path, monkeypatch, tmp_path / "pinned").chmod(0o666)
     assert cli.main(["halt", ENGAGEMENT, "--reason", "drill"]) == 0, capsys.readouterr().err
     assert (home / "halt" / f"{ENGAGEMENT}.json").exists()

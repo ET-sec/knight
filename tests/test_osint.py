@@ -3578,6 +3578,59 @@ def test_halt_stops_the_lookup_before_the_fetch(signed, box, idle_daemons):
     assert result.status == "refused" and box.cmds == []
 
 
+def _only_the_chain_says_halted():
+    audit.halt("lab-001", "test", "tester")
+    audit.halt_path("lab-001").unlink()
+    assert not audit.halted("lab-001")
+    return [e for e in audit.read("lab-001") if e["kind"] == "halt"][-1]
+
+
+@needs_opa
+def test_a_halt_only_the_chain_shows_refuses_a_lookup_until_a_resume_lifts_it(signed, box, idle_daemons):
+    # The twin of the run loop's test: this lane writes its own start, and asked the halt file alone.
+    path, public = signed
+    halt = _only_the_chain_says_halted()
+    result = go(box, call(), verified(signed), public_key=public)
+    assert result.status == "refused" and result.reasons == [audit.standing(audit.entries("lab-001"))]
+    assert f"audit chain entry {halt['seq']} is a halt no resume has lifted" in result.reasons[0]
+    assert box.cmds == [] and box.guards == [] and entries("call_started") == []
+    # It only follows the stop, so nothing counts it toward a pause.
+    assert entries(osint.QUERY)[-1]["run_stopped"] is True
+    audit.resume("lab-001", verified(signed)["operator"], path.parent / "op.key", public, verified_scope=verified(signed))
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    assert go(box, call(), verified(signed), public_key=public).status == "done"
+
+
+@needs_opa
+def test_a_halt_whose_file_is_lost_while_a_lookup_prepares_refuses_its_start_under_the_lock(signed, box, idle_daemons, monkeypatch):
+    # The lane's first read of the chain is over. The start is refused by the chain it is about to follow.
+    real = audit.append
+
+    def append(engagement, kind, *args, **kwargs):
+        if kind == audit.CALL_STARTED and not [e for e in audit.read(engagement) if e["kind"] == "halt"]:
+            _only_the_chain_says_halted()
+        return real(engagement, kind, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "append", append)
+    result = go(box, call(), verified(signed))
+    assert result.status == "refused" and "is a halt no resume has lifted" in result.reasons[0]
+    assert box.cmds == [] and entries("call_started") == [] and entries(osint.QUERY)[-1]["run_stopped"] is True
+
+
+@needs_opa
+def test_a_halt_with_its_file_while_a_lookup_prepares_is_refused_in_the_kill_switchs_words(signed, box, idle_daemons, monkeypatch):
+    real = audit.append
+
+    def append(engagement, kind, *args, **kwargs):
+        if kind == audit.CALL_STARTED and not audit.halted(engagement):
+            audit.halt(engagement, "test", "tester")
+        return real(engagement, kind, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "append", append)
+    result = go(box, call(), verified(signed))
+    assert result.reasons == ["engagement halted by kill switch before the fetch started"] and box.cmds == []
+
+
 # The test below failed before its fix.
 
 

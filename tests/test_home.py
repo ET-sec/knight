@@ -98,6 +98,9 @@ def test_with_a_trusted_anchor_knight_halt_under_a_relative_home_halts_in_the_pi
     work = tmp_path / "work"
     work.mkdir()
     with monkeypatch.context() as m:
+        # An engagement Knight has worked for: a halt of a name it never saw says so and exits 1.
+        m.setenv("KNIGHT_HOME", str(pinned))
+        audit.append("lab-001", "call", {})
         m.chdir(work)
         m.setenv("KNIGHT_HOME", "home-main")
         code = cli.main(["halt", "lab-001", "--reason", "test"])

@@ -1358,6 +1358,23 @@ def execute(
                         pinned=pinned, held=held)
 
 
+def _start_refusal(engagement: str, chained: list[dict[str, Any]], held: Callable[[], bool] | None, held_under_lock: list[bool], unanswered: list[str]) -> str | None:
+    """Why a lookup's start must not be written, asked under the chain's lock, or None. What refused it is left in
+    `unanswered` or `held_under_lock`, for the caller to say."""
+    # A halt only the chain shows refuses this start as it does a tool's (commit.last_moment). Where the file
+    # stands, `stopped` refuses just after the start, in the kill switch's own words.
+    standing = None if audit.halted(engagement) else audit.standing(chained)
+    if standing is not None:
+        unanswered.append(standing)
+        return standing
+    # The caller's hold, asked once more under the chain's lock: a hold that landed while this append waited
+    # for the lock hands the lookup back too, with nothing sent and nothing written (run.py `ask_under_lock`).
+    if held is not None and run.ask_under_lock(held):
+        held_under_lock.append(True)
+        return run.HELD_BEFORE_COMMIT
+    return None
+
+
 def _execute(
     call: dict[str, Any],
     verified_scope: dict[str, Any],
@@ -1723,18 +1740,9 @@ def _execute(
         # this engagement's work, the fetcher's included, even when the process running this lookup dies, and
         # knight reconcile finds the call's containers by the call id it records.
         held_under_lock: list[bool] = []
-
-        def unheld(_: list[dict[str, Any]]) -> str | None:
-            # The caller's hold, asked once more under the chain's lock: a hold that landed while this append waited
-            # for the lock hands the lookup back too, with nothing sent and nothing written (run.py `ask_under_lock`).
-            if held is not None and run.ask_under_lock(held):
-                held_under_lock.append(True)
-                return run.HELD_BEFORE_COMMIT
-            return None
+        unanswered: list[str] = []
 
         try:
-            # Without a caller's hold the start is appended as before, with no check, so `knight osint run` reads the
-            # chain under the lock no more than it did.
             with observe.stage("commit"), observe.in_flight("chain lock wait"):
                 started = audit.append(call["engagement"], audit.CALL_STARTED, {
                     "call_id": call_id, "run_id": call["run_id"], "lane": LANE, "tool": call["tool"], "plan": None, "daemon": call["daemon"],
@@ -1744,10 +1752,12 @@ def _execute(
                     # Only for a brokered lookup, so every other start keeps its shape: the id of the key it runs with,
                     # and the max age that key was held to, which knight doctor reads its warning from.
                     **({"key_id": call["key_id"], "key_max_age_days": key_max_days} if "key_id" in call else {}),
-                }, check=unheld if held is not None else None)
+                }, check=lambda chained: _start_refusal(call["engagement"], chained, held, held_under_lock, unanswered))
         except audit.AuditError:
             if held_under_lock:
                 return held_back()
+            if unanswered:
+                return refuse(unanswered, cls=failure.POLICY, run_stopped=True)
             raise
         call["start_entry"] = started["seq"]
         # One construction site for every source and every redirect hop, so each guard opens 443 and nothing else. The

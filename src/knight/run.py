@@ -1700,7 +1700,10 @@ def pause_check(engagement: str, run_id: str, public_key: Path | None) -> tuple[
     except (audit.AuditError, UnicodeDecodeError) as exc:
         return (f"the audit chain does not verify, so whether run {run_id} is paused cannot be checked: {exc}", False, failure.of_error(exc, failure.POLICY)), 0
     if pause is None:
-        return None, commit.halts(chain)
+        # A halt only the chain shows is a stop this call follows, never a refusal of its own, so nothing counts it toward
+        # a pause. Where the file stands the gate gives the halt's reason. The commit asks once more, under the lock.
+        unanswered = None if audit.halted(engagement) else audit.standing(chain)
+        return (None if unanswered is None else (unanswered, True, failure.POLICY)), commit.halts(chain)
     return (
         f"run {run_id} is paused: audit chain entry {pause['seq']} ({pause['kind']}) stopped it and no operator has "
         f"acknowledged it; read the reasons with knight audit attempts {engagement}, then run "

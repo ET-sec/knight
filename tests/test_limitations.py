@@ -2131,7 +2131,8 @@ def test_limitations_says_when_a_halt_the_chain_did_not_record_is_lifted() -> No
         assert f"`audit.{name}`" in effect and callable(getattr(audit, name)), name
     for phrase in ("writes its halt file first and its `halt` entry last", "is refused and changes nothing", "a halt whose entry could not be written",
                    "run `knight halt` again", "stands, whatever moment it lands at", "exits 1",
-                   "New calls can start then, until the first halt ends", "runs on until `knight halt` runs again", "On a disk with no hard links"):
+                   "New calls can start then, until the first halt ends", "runs on until `knight halt` runs again",
+                   "leaves neither a file nor an entry", "`knightd` holds its queue for a halt file alone", "submitted again after the resume", "On a disk with no hard links"):
         assert phrase in effect, phrase
     assert closed.startswith("By design") and "2474" in closed
     assert not any("is still sweeping lifts a halt" in row[0] for row in rows)

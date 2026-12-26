@@ -163,6 +163,7 @@ import time
 from collections.abc import Callable, Collection
 from datetime import UTC, datetime
 from dataclasses import dataclass, field, fields
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -1887,14 +1888,16 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     written. A halt file that cannot be written (a full disk) never stops the sweep; the halt is then incomplete,
     since nothing refuses new calls.
     """
-    # The pinned state folder whatever the environment names, and the named one when the anchor cannot be trusted:
-    # the halt never waits on the anchor (paths.py `home`, strict=False).
-    path = halt_path(engagement, strict=False)
     doc = {"engagement": engagement, "halted": True, "reason": reason, "by": by, "time": _now()}
     raw = json.dumps(doc).encode("utf-8")
     ended: list[tuple[bool, list[str]]] = []
     unwritten = None
     try:
+        # The pinned state folder whatever the environment names, and the named one when the anchor cannot be trusted:
+        # the halt never waits on the anchor (paths.py `home`, strict=False).
+        # Building the name lists the audit and the halt folder (`_one_case`), and one that cannot be listed is a file that
+        # cannot be written: the kill goes on by the name as typed.
+        path = halt_path(engagement, strict=False)
         paths.private_dir(path.parent)
         # Flushed as a temp file, renamed, then its folder flushed: a power loss leaves the old state or the whole file.
         paths.replace_private(path, raw)
@@ -1973,6 +1976,47 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
             why += [f"the halt could not be recorded in the audit chain: {said}" + ("; the halt file stands" if stands else ""), *again]
     return {**doc, "guards_dropped": dropped, "containers_killed": killed, "containers_swept": swept_ids, "containers_also_removed": also_ids, "daemons": rows,
             **({"relays": relays} if relays else {}), "incomplete": why, "halt_file": stands}
+
+
+def _only_halts(path: Path) -> bool:
+    """Whether the chain at `path` holds nothing but what knight halt writes; any doubt is no. Read line by line without
+    the lock, for knight halt's screen alone, and only as far as the first line that is something else. Opened without
+    waiting and read only when it is an ordinary file, so a pipe left at the name never holds the halt's answer back."""
+    try:
+        with open(path, encoding="utf-8", errors="replace", opener=lambda name, _: os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)) as fh:
+            return stat.S_ISREG(os.fstat(fh.fileno()).st_mode) and all(json.loads(line).get("kind") in ("halt", HALT_INCOMPLETE) for line in fh if line.strip())
+    except (OSError, ValueError, RecursionError, AttributeError):
+        return False
+
+
+def stranger(engagement: str) -> list[str] | None:
+    """For knight halt, once the halt is done: None when Knight has worked for `engagement`, and otherwise the names it
+    has worked for, the latest first. A halt never refuses a name, so one typed wrongly was halted, and the engagement
+    that was meant runs on. Its chain holds halts alone, the second time it is typed too. Never raises."""
+    try:
+        if not _only_halts(chain_path(engagement, strict=False)):
+            return None
+        # An ordinary file alone is a chain: a link to nowhere has no time to sort by, and must not make a stranger known.
+        chains = sorted((p for p in (_home(strict=False) / "audit").glob("*.jsonl") if p.is_file()), key=lambda p: p.stat().st_mtime, reverse=True)
+    except (AuditError, OSError, ValueError):
+        return None
+    return [p.name.removesuffix(".jsonl") for p in chains if not _only_halts(p)]
+
+
+def _unanswered(engagement: str) -> bool:
+    """Whether the chain verifies and its newest halt was answered by no resume. For a resume that finds no halt file."""
+    try:
+        return _unlifted(entries(engagement)) is not None
+    except (AuditError, OSError, ValueError):
+        return False
+
+
+def standing(chain: list[dict[str, Any]]) -> str | None:
+    """Why nothing may start while the newest halt of `chain` is answered by no resume, or None. For every start, where no
+    halt file refused it already: the file can be lost, or never have been written."""
+    halt = _unlifted(chain)
+    return None if halt is None else (f"audit chain entry {halt['seq']} is a halt no resume has lifted, though no halt file stands, so nothing "
+                                      "starts; run knight resume to lift it")
 
 
 def _unlifted(chain: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -2233,7 +2277,9 @@ def resume(
     """
     from knight import passkey
 
-    if not halted(engagement):
+    # A halt whose file was lost, or never written, still stands in the chain, and the commit refuses for it.
+    lost = not halted(engagement)
+    if lost and not _unanswered(engagement):
         raise AuditError(f"engagement {engagement!r} is not halted")
     if verified_scope.get("engagement") != engagement:
         raise AuditError(f"the scope is for {verified_scope.get('engagement')!r}, not {engagement!r}")
@@ -2244,8 +2290,8 @@ def resume(
     shut = closed_entry(chain)
     if shut is not None or marker_there(engagement):
         raise AuditError(closed_refusal(engagement, shut) if shut else f"engagement {engagement} is closed ({closed_path(engagement)}); reopening it needs a new engagement id")
-    halt_file = _halt_bytes(engagement)
-    if not _halt_recorded(chain, halt_file):
+    halt_file = None if lost else _halt_bytes(engagement)
+    if halt_file is not None and not _halt_recorded(chain, halt_file):
         raise AuditError(f"the audit chain of engagement {engagement} does not record the halt its halt file is of: knight halt writes the "
                          "file first and its chain entry last, so that halt may still be at work, and it is not lifted. Run knight resume "
                          f"again once knight halt has returned; if it returned and the chain took no entry, run knight halt {engagement} "
@@ -2279,14 +2325,14 @@ def resume(
                 return "the halt this resume names was lifted while it was signed"
             return f"a newer halt, audit chain entry {now['seq']}, landed while this resume was signed; run knight resume again to lift it"
         try:
-            same = _halt_bytes(engagement) == halt_file
-        except AuditError as exc:
+            same = not halted(engagement) if halt_file is None else _halt_bytes(engagement) == halt_file
+        except (AuditError, OSError) as exc:
             return str(exc)
         # A halt writes its file before its chain entry, so a new file is a newer halt the chain does not show yet.
         return None if same else "a newer halt landed while this resume was signed: the halt file changed; run knight resume again to lift it"
 
     entry = append_signed(engagement, "resume", {"operator": operator, "halt_entry": lifts, "statement": statement.decode(), "signature": document, "signer": signer}, operator, private_key, public_key, same_halt,
-                          after=lambda: _lift_file(engagement, halt_file))
+                          after=None if halt_file is None else partial(_lift_file, engagement, halt_file))
     return entry
 
 

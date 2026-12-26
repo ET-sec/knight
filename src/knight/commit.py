@@ -301,7 +301,7 @@ def last_moment(
 
     `halted` says a halt file stands; `halts_seen` is the count of `halt` entries (`halts`) the call read when it began,
     or None to skip that test; `window_now` and `approval_now` are the clocks the window and the approval are read
-    by (credential._now and approval._now), or None to skip each. Only a window that has ended refuses here: one that
+    by (credential._now and approval._now), or None to skip each. A halt no resume answered refuses by the chain alone. Only a window that has ended refuses here: one that
     ends while the tool runs cuts the tool's timeout instead (container.capped). A closed engagement refuses on its
     chain's entry alone, so no file reopens it.
     """
@@ -314,6 +314,10 @@ def last_moment(
         landed = [e for e in entries if e.get("kind") == "halt"][halts_seen:]
         if landed:
             return f"a halt landed at audit chain entry {landed[0]['seq']} after this call began, so it does not start; run it again"
+    # The halt file refuses above. A halt the chain records and no resume answered stands without it too.
+    unanswered = audit.standing(entries)
+    if unanswered is not None:
+        return unanswered
     if window_now is not None:
         end = credential.window_end(verified_scope)
         if end is not None and window_now >= end:

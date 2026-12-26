@@ -1915,7 +1915,8 @@ def test_cli_halt_resume_and_audit(home, keys, tmp_path, idle_daemons, capsys):
     lab = tmp_path / "lab.yaml"
     shutil.copy(ROOT / "examples" / "scope" / "lab.yaml", lab)
     scope.sign(lab, keys[0])
-    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 0
+    # Nothing but halts in its chain: Knight has not worked for this name, and says so.
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 1
     assert cli.main(["audit", "verify", "lab-001"]) == 0
     assert "1 entries" in capsys.readouterr().out
     assert cli.main(["resume", "lab-002", "--scope", str(lab), "--key", str(keys[0]), "--pub", str(keys[1])]) == 2
@@ -4786,7 +4787,7 @@ def test_no_death_at_any_step_of_a_halt_or_a_resume_hides_a_halt(home, keys, tmp
             # One halt alone may stand by the chain and no file: the dead one itself, cut off between its entry and its file.
             if not (died and mortal == "the first halt" and chain[-1]["data"].get("reason") == "first"):
                 return "a halt that ended is hidden"
-            if audit._unlifted(audit.entries("lab-001")) is None:
+            if audit.standing(audit.entries("lab-001")) is None:
                 return "neither a file nor the chain shows the dead halt"
         if died and mortal == "the first halt" and files and files[-1].startswith(mortal) and "first" not in recorded and not stands:
             return "the file of a halt cut off before its entry is gone"
@@ -4882,6 +4883,98 @@ def test_a_file_put_back_between_two_looks_is_still_seen(home, monkeypatch):
 
     monkeypatch.setattr(audit, "_there", there)
     assert audit.halt_there("lab-001") and looks == [path, audit._aside(path), path]
+
+
+def test_a_halt_that_lands_while_a_halt_without_a_file_is_resumed_stands(home, keys, tmp_path, idle_daemons, monkeypatch):
+    # The resume has no file to take away, so it touches none.
+    verified = scope.verify(signed_lab(tmp_path, keys), keys[1])
+    audit.halt("lab-001", "drill", "tester")
+    audit.halt_path("lab-001").unlink()
+    real_write, landed = audit._write_entry, []
+
+    def write(fd, line, *args):
+        real_write(fd, line, *args)
+        if b'"kind": "resume"' in line:
+            landed.append(halt_lands())
+
+    monkeypatch.setattr(audit, "_write_entry", write)
+    assert lift(keys, verified)["data"]["halt_entry"]["seq"] == 0
+    assert len(landed) == 1 and audit.halt_path("lab-001").read_bytes() == landed[0]
+
+
+@pytest.mark.parametrize("folder", ["halt", "audit"])
+def test_a_folder_that_cannot_be_listed_never_stops_the_kill(home, idle_daemons, monkeypatch, capsys, folder):
+    # The halt file's name is built by listing both folders, outside any net, so one that cannot be
+    # listed, as a single run under sudo leaves it, ended knight halt in a traceback before a container was killed.
+    audit.append("lab-001", "call", {"n": 1})
+    audit.halt_path("lab-001").parent.mkdir(mode=0o700, exist_ok=True)
+    real, swept = audit.sweep, []
+
+    def sweep(engagement, *args, **kwargs):
+        swept.append(engagement)
+        return real(engagement, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "sweep", sweep)
+    (home / folder).chmod(0)
+    try:
+        assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 1
+    finally:
+        (home / folder).chmod(0o700)
+    said = capsys.readouterr().err
+    assert swept and set(swept) == {"lab-001"}
+    assert "INCOMPLETE: the halt file could not be written" in said and "New calls are NOT refused" in said and "Traceback" not in said
+
+
+def test_a_name_knight_never_worked_for_is_halted_and_says_so(home, idle_daemons, capsys):
+    # A name typed wrongly in a hurry was halted with a good word and exit 0, and the engagement that
+    # was meant ran on. It is still halted, never refused, and the screen says what is so, the second time too.
+    audit.append("lab-001", "call", {"n": 1})
+    for _ in range(2):
+        assert cli.main(["halt", "lab-01", "--reason", "drill"]) == 1
+        said = capsys.readouterr().err
+        assert "INCOMPLETE: Knight knows no engagement of the name lab-01" in said and said.rstrip().endswith("run knight halt with its name now: lab-001")
+        assert audit.halted("lab-01") and not audit.halted("lab-001")
+    # A name Knight has worked for, with nothing running, still ends well.
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 0
+    assert "INCOMPLETE" not in capsys.readouterr().err and audit.halted("lab-001")
+
+
+def test_a_pipe_among_the_chains_never_holds_the_halts_answer_back(home, idle_daemons, capsys):
+    audit.append("lab-001", "call", {"n": 1})
+    os.mkfifo(home / "audit" / "lab-002.jsonl")
+    ended, value, _ = in_thread(lambda: cli.main(["halt", "lab-01", "--reason", "drill"]))
+    assert ended and value == 1, "the halt's answer waits on a pipe"
+    assert "Knight knows no engagement of the name lab-01" in capsys.readouterr().err
+
+
+def test_a_dead_link_among_the_chains_makes_no_wrong_name_a_known_one(home, idle_daemons, capsys):
+    audit.append("lab-001", "call", {"n": 1})
+    os.symlink(home / "nowhere", home / "audit" / "lab-003.jsonl")
+    assert cli.main(["halt", "lab-01", "--reason", "drill"]) == 1
+    said = capsys.readouterr().err
+    assert "Knight knows no engagement of the name lab-01" in said and said.rstrip().endswith("run knight halt with its name now: lab-001")
+
+
+def test_a_halt_in_a_home_that_holds_no_engagement_says_that(home, idle_daemons, capsys):
+    assert cli.main(["halt", "lab-01", "--reason", "drill"]) == 1
+    assert "This Knight home holds no other engagement" in capsys.readouterr().err and audit.halted("lab-01")
+
+
+def test_a_user_the_system_does_not_know_never_stops_the_kill(home, idle_daemons, monkeypatch):
+    def nobody():
+        raise KeyError("getpwuid(): uid not found")
+
+    audit.append("lab-001", "call", {"n": 1})
+    monkeypatch.setattr(cli.getpass, "getuser", nobody)
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 0
+    assert audit.halted("lab-001") and audit.read("lab-001")[-1]["data"]["by"] == "unknown"
+
+
+def test_a_name_whose_containers_were_killed_is_known_whatever_its_chain_holds(home, idle_daemons, monkeypatch, capsys):
+    real = audit.halt
+    monkeypatch.setattr(audit, "halt", lambda *args: {**real(*args), "containers_killed": ["c1"]})
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 0
+    assert "Knight knows no engagement" not in capsys.readouterr().err
 
 
 def test_knight_resume_says_so_and_exits_1_when_a_newer_halt_stands(home, keys, tmp_path, idle_daemons, monkeypatch, capsys):
