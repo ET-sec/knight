@@ -1081,3 +1081,34 @@ def test_no_stealth_class_is_ever_made_in_the_crawler_and_its_one_session_says_w
     keywords = {k.arg: k.value for k in session.keywords}
     assert isinstance(keywords["impersonate"], ast.Constant) and keywords["impersonate"].value is None
     assert isinstance(keywords["stealthy_headers"], ast.Constant) and keywords["stealthy_headers"].value is False
+
+
+# The orjson alert (CVE-2026-120506, no fixed orjson release): Scrapling passes each request's fingerprint to
+# orjson.dumps, and a target's link URL is in it. The two dumps flaws need nested arrays or strings followed by numbers,
+# which the fingerprint holds only with fp_include_kwargs or fp_include_headers on, and development mode writes and reads
+# a response cache through orjson.loads. crawl.py's spider sets all three to False itself, so a later Scrapling default
+# cannot turn one on, and nothing else in crawl.py names them. Red before crawl.py set them: it left all three to
+# Scrapling's defaults. The source is read, since the spider class is made inside main().
+ORJSON_SHAPES = ("fp_include_kwargs", "fp_include_headers", "development_mode")
+
+
+def test_the_spider_never_turns_on_the_fingerprint_shapes_or_the_cache_that_reach_orjson():
+    """The orjson alert (CVE-2026-120506, no fixed release): Scrapling's request fingerprint takes the request's keyword
+    arguments and headers, the nested shapes the flaws need, only with fp_include_kwargs or fp_include_headers on, and
+    both are off by default, as is development_mode. crawl.py must set none of the three to anything but False: absent
+    is right, since setting them moves the crawler's folder hash and its image; freshness change two sets them to False
+    when it builds that image anew. Read with Python's `ast` module, since Scrapling is not importable here."""
+    import ast
+
+    tree = ast.parse((ROOT / "crawler" / "crawl.py").read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                name = target.id if isinstance(target, ast.Name) else target.attr if isinstance(target, ast.Attribute) else None
+                if name in ORJSON_SHAPES:
+                    assert isinstance(node.value, ast.Constant) and node.value.value is False, (name, ast.dump(node.value))
+        elif isinstance(node, ast.keyword) and node.arg in ORJSON_SHAPES:
+            assert isinstance(node.value, ast.Constant) and node.value.value is False, (node.arg, ast.dump(node.value))
+        elif isinstance(node, ast.Call) and getattr(node.func, "id", None) == "setattr":
+            assert not any(isinstance(arg, ast.Constant) and arg.value in ORJSON_SHAPES for arg in node.args), ast.dump(node)
