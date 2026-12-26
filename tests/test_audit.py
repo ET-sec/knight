@@ -367,6 +367,307 @@ def test_a_halt_still_kills_when_the_chain_lock_is_held(home, real_stop_containe
     assert audit.chain_path("lab-001").read_bytes() == before
 
 
+def within(seconds, true):
+    """Whether `true()` comes to hold within `seconds`, looked at every hundredth of one."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if true():
+            return True
+        time.sleep(0.01)
+    return bool(true())
+
+
+def halt_beside():
+    """Knight halt on a thread of its own: the thread, and what it returned once it has ended."""
+    out = []
+    worker = threading.Thread(target=lambda: out.append(cli.main(["halt", "lab-001", "--reason", "drill"])), daemon=True)
+    worker.start()
+    return worker, out
+
+
+def test_the_first_kill_waits_for_no_chain_lock(home, real_stop_containers, monkeypatch):
+    # Failed before its fix: the halt read the chain before any sweep and waited up to LOCK_SECONDS, a whole minute,
+    # for its lock, which a process that hangs holds while its tools run on. The test above cuts that wait to 0.2 seconds,
+    # so it never showed this. Here the wait is the one Knight ships.
+    assert audit.LOCK_SECONDS == 60.0
+    desktop, re = two_daemons(monkeypatch)
+    here, there = desktop.place("lab-001", "scout"), re.place("lab-001", "re")
+    started("knight-re", RE, "re-1")
+    holder = hold_chain_lock()
+    try:
+        worker, out = halt_beside()
+        killed = within(3, lambda: here.state == there.state == "killed")
+        waiting, file = worker.is_alive(), audit.halt_path("lab-001").exists()
+    finally:
+        let_go(holder)
+    worker.join(20)
+    assert killed, "nothing was killed while the chain's lock was held"
+    assert waiting and file, "the halt did not wait for the lock, so this shows nothing"
+    # Once the lock is let go the halt ends as any other, its entry in the chain.
+    assert out == [0] and audit.read("lab-001")[-1]["kind"] == "halt"
+
+
+def test_what_starts_while_the_halt_waits_for_the_chain_is_killed_after_it(home, real_stop_containers, monkeypatch, capsys):
+    # Both passes of the first sweep can be over long before the lock is let go, by a process that then goes on.
+    monkeypatch.setattr(audit, "PROMPT_READ_SECONDS", 0.0, raising=False)
+    desktop, _ = two_daemons(monkeypatch)
+    here = desktop.place("lab-001", "scout")
+    started("desktop-linux", DESKTOP, "desktop-1")
+    holder = hold_chain_lock()
+    try:
+        worker, out = halt_beside()
+        assert within(3, lambda: here.state == "killed")
+        time.sleep(0.3)  # the second pass, at once in this home, is over too
+        late = desktop.place("lab-001", "scout")
+    finally:
+        let_go(holder)
+    worker.join(20)
+    assert out == [0] and late.state == "killed"
+    assert "Still waiting for the audit chain" in capsys.readouterr().err
+    [row] = [r for r in audit.read("lab-001")[-1]["data"]["daemons"] if r["host"] == DESKTOP]
+    assert len(row["killed"]) == 2 and row["reached"] is True
+
+
+def test_a_known_daemon_that_stalls_delays_no_daemon_the_chain_alone_names(home, real_stop_containers, monkeypatch):
+    desktop, re = two_daemons(monkeypatch, re_configured=False)
+    box = re.place("lab-001", "re")
+    started("knight-re", RE, "re-1")
+    go_on, real = threading.Event(), desktop.identity
+
+    def stalled():
+        go_on.wait(20)
+        return real()
+
+    monkeypatch.setattr(desktop, "identity", stalled)
+    try:
+        worker, out = halt_beside()
+        killed = within(3, lambda: box.state == "killed")
+        waiting = worker.is_alive()
+    finally:
+        go_on.set()
+    worker.join(20)
+    assert killed and waiting and out == [0]
+
+
+def test_with_no_thread_the_first_sweep_still_comes_before_the_chain(home, idle_daemons, monkeypatch):
+    events = []
+    real_sweep, real_read, real_start = audit.sweep, audit._sweep_entries, threading.Thread.start
+
+    def no_thread(self):
+        if self.name == "halt-first-sweep":
+            raise RuntimeError("can't start new thread")
+        return real_start(self)
+
+    monkeypatch.setattr(audit, "sweep", lambda *a, **k: events.append("sweep") or real_sweep(*a, **k))
+    monkeypatch.setattr(audit, "_sweep_entries", lambda engagement: events.append("chain") or real_read(engagement))
+    monkeypatch.setattr(threading.Thread, "start", no_thread)
+    said = audit.halt("lab-001", "drill", "tester")
+    assert events[:2] == ["sweep", "chain"] and said["incomplete"] == []
+
+
+def test_a_sweep_that_raises_never_ends_the_halt(home, idle_daemons, monkeypatch, capsys):
+    # A sweep holds itself to raising nothing, and two readers found ways it can. The first one's error came out where the
+    # halt asked for the rows and ended it: no second try, no entry, a traceback. It is said now, and the halt goes on.
+    audit.append("lab-001", "call", {"n": 1})
+    real, calls = audit.sweep, []
+
+    def sweep(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise ValueError("stand-in: the sweep's contract is broken")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(audit, "sweep", sweep)
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 1
+    assert "INCOMPLETE: a sweep ended in an error (ValueError: stand-in: the sweep's contract is broken)" in capsys.readouterr().err
+    [halt, note] = audit.read("lab-001")[-2:]
+    assert (halt["kind"], note["kind"]) == ("halt", audit.HALT_INCOMPLETE) and "a sweep ended in an error" in note["data"]["reason"]
+    # It was swept once more in the main line, and that sweep's daemons are in the entry.
+    assert [r["reached"] for r in halt["data"]["daemons"]] == [True] and audit.halted("lab-001")
+
+
+def test_when_every_sweep_raises_the_halt_still_leaves_its_file_and_its_entry(home, monkeypatch, capsys):
+    audit.append("lab-001", "call", {"n": 1})
+
+    def broken(*args, **kwargs):
+        raise ValueError("stand-in: the sweep's contract is broken")
+
+    monkeypatch.setattr(audit, "sweep", broken)
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 1
+    assert "INCOMPLETE: a sweep ended in an error" in capsys.readouterr().err
+    assert audit.halted("lab-001") and kinds()[-2:] == ["halt", audit.HALT_INCOMPLETE]
+
+
+def test_a_lanes_daemon_that_cannot_be_named_for_any_reason_leaves_the_others_swept(home, real_stop_containers, monkeypatch, capsys):
+    # docker context inspect can print bytes that are no text, and only DaemonError and OSError were caught there.
+    _, re = two_daemons(monkeypatch)
+    box = re.place("lab-001", "re")
+    started("knight-re", RE, "re-1")
+
+    def unnameable(path=None):
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "stand-in")
+
+    monkeypatch.setattr(daemons, "lanes", unnameable)
+    cli.main(["halt", "lab-001", "--reason", "drill"])
+    assert box.state == "killed" and "halt" in kinds() and "Traceback" not in capsys.readouterr().err
+
+
+def no_threads(monkeypatch):
+    def refused(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", refused)
+
+
+def test_a_machine_with_no_thread_left_still_kills_and_leaves_the_entry(home, real_stop_containers, monkeypatch, capsys):
+    # Each alone: one sweep starts a thread for every daemon, and nothing caught a machine that gives
+    # none, so the halt killed nothing and left no entry. It works in its own thread then, one daemon after the other.
+    desktop, re = two_daemons(monkeypatch)
+    here, there = desktop.place("lab-001", "scout"), re.place("lab-001", "re")
+    started("knight-re", RE, "re-1")
+    no_threads(monkeypatch)
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 0
+    assert here.state == there.state == "killed" and kinds()[-1] == "halt" and audit.halted("lab-001")
+    # Nothing was waited for, so nothing says so.
+    assert "Still waiting" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("line", "code", "out", "err"), [
+    ("echo out; echo err >&2; exit 3", 3, b"out\n", b"err\n"),
+    ("exit 0", 0, b"", b""),
+    ("head -c 200000 /dev/zero", None, bytes(1000), b""),
+])
+def test_a_docker_command_of_the_stop_is_read_without_a_thread_as_with_one(monkeypatch, line, code, out, err):
+    # The other half of the same find: every docker command is read by two threads, so on such a machine a sweep in the
+    # halt's own thread ran and killed nothing. The commands of a stop are read right there then.
+    cmd = ["/bin/sh", "-c", line]
+    with_threads = daemons.short(cmd, 10, (1000, 1000), None)
+    no_threads(monkeypatch)
+    alone = daemons.short(cmd, 10, (1000, 1000), None)
+    assert (alone.stdout, alone.stderr) == (out, err) == (with_threads.stdout, with_threads.stderr)
+    if code is not None:
+        assert alone.returncode == with_threads.returncode == code
+
+
+def test_a_docker_command_read_without_a_thread_keeps_its_time_limits(monkeypatch):
+    no_threads(monkeypatch)
+    begun = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        daemons.short(["/bin/sh", "-c", "exec sleep 30"], 0.5, (1000, 1000), None)
+    # A child that keeps the pipe open past the command's exit holds nothing for longer than its bound.
+    monkeypatch.setattr(daemons, "READER_END_SECONDS", 0.3)
+    with pytest.raises(daemons.StreamsHeld) as held:
+        daemons.short(["/bin/sh", "-c", "echo said; sleep 5 & exit 0"], 10, (1000, 1000), None)
+    assert held.value.stdout == b"said\n" and held.value.returncode == 0 and time.monotonic() - begun < 4
+
+
+def test_guards_are_told_to_drop_without_a_thread_too(monkeypatch):
+    told = []
+    monkeypatch.setattr(daemons, "failure", lambda daemon, *args: told.append(args[1]))
+    no_threads(monkeypatch)
+    assert guard._drops(daemons.Daemon("desktop-linux", DESKTOP), ["g1", "g2"]) == {"g1": None, "g2": None} and told == ["g1", "g2"]
+
+
+def test_the_person_who_waits_is_told_what_for_and_nobody_else_is(home, real_stop_containers, monkeypatch):
+    # The screen was silent for up to a minute for each wait, so whoever pressed stop took it for hung and pressed Ctrl-C.
+    monkeypatch.setattr(audit, "PROMPT_READ_SECONDS", 0.2)
+    desktop, _ = two_daemons(monkeypatch)
+    desktop.place("lab-001", "scout")
+    started("desktop-linux", DESKTOP, "desktop-1")
+    lines = []
+    holder = hold_chain_lock()
+    try:
+        worker = threading.Thread(target=lambda: audit.halt("lab-001", "drill", "tester", tell=lines.append), daemon=True)
+        worker.start()
+        told = within(5, lambda: lines)
+    finally:
+        let_go(holder)
+    worker.join(20)
+    assert told and len(lines) == 1
+    assert lines[0].startswith("killed 1 running containers on the daemons Knight knows; new calls are refused. Still waiting for the audit chain")
+    assert "Let this halt end by itself" in lines[0]
+    # With the lock free there is nothing to say, and a line that cannot be printed costs the halt nothing.
+    audit.halt("lab-001", "again", "tester", tell=lines.append)
+    assert len(lines) == 1
+
+
+def test_a_waiting_line_that_cannot_be_printed_costs_the_halt_nothing(home, idle_daemons, monkeypatch):
+    monkeypatch.setattr(audit, "PROMPT_READ_SECONDS", 0.0)
+
+    def closed(line):
+        raise BrokenPipeError(errno.EPIPE, "stand-in: nobody reads")
+
+    holder = hold_chain_lock()
+    worker = threading.Thread(target=lambda: audit.halt("lab-001", "drill", "tester", tell=closed), daemon=True)
+    worker.start()
+    time.sleep(0.5)
+    let_go(holder)
+    worker.join(20)
+    assert audit.read("lab-001")[-1]["kind"] == "halt"
+
+
+def test_two_sweeps_of_one_halt_never_take_the_same_daemon(home, real_stop_containers, monkeypatch):
+    # Each sweep names the lanes daemon for itself. When only the first could, the second found it in the chain and swept it
+    # at the same time. The first hands over what it took.
+    desktop, _ = two_daemons(monkeypatch, re_configured=False)
+    desktop.place("lab-001", "scout")
+    started("desktop-linux", DESKTOP, "desktop-1")
+    names, real = [], desktop.kill
+    kills = []
+
+    def lanes(path=None):
+        names.append(1)
+        if len(names) > 1:
+            raise daemons.DaemonError("stand-in: docker context inspect did not finish")
+        return desktop.daemon
+
+    monkeypatch.setattr(daemons, "lanes", lanes)
+    monkeypatch.setattr(desktop, "kill", lambda *args, **kwargs: kills.append(1) or real(*args, **kwargs))
+    audit.halt("lab-001", "drill", "tester")
+    # The first sweep's two passes, and no other.
+    assert len(kills) == 2 and len(names) >= 2
+
+
+ENDS_EARLY = """
+import sys, time
+from pathlib import Path
+from knight import audit
+def sweep(*args, **kwargs):
+    time.sleep(1.0)
+    Path(sys.argv[1]).write_text("swept to its end")
+    return []
+def interrupted(engagement):
+    raise KeyboardInterrupt
+audit.sweep, audit._sweep_entries = sweep, interrupted
+audit.halt("lab-001", "drill", "tester")
+"""
+
+
+def test_a_halt_that_is_interrupted_ends_only_once_its_first_sweep_has(home, tmp_path):
+    # Ctrl-C while the halt waits for the chain: the process used to end with the sweep's thread in the middle of its kills.
+    home.mkdir(parents=True, exist_ok=True)
+    mark = tmp_path / "mark"
+    child = subprocess.run([sys.executable, "-c", ENDS_EARLY, str(mark)], check=False, env=childenv.child_env(home), capture_output=True, text=True, timeout=60)
+    assert child.returncode != 0 and "KeyboardInterrupt" in child.stderr, child.stderr
+    assert mark.read_text() == "swept to its end"
+
+
+def test_a_pipe_at_the_settings_file_never_holds_the_halt(home):
+    # The sweep reads the docker context from knight.toml before its first kill, and a plain open waits on a pipe for ever.
+    home.mkdir(parents=True, exist_ok=True)
+    settings = home / "knight.toml"
+    os.mkfifo(settings)
+    ended, value, _ = in_thread(lambda: daemons.context_name(settings))
+    assert ended, "the read of knight.toml waits on a pipe"
+    assert isinstance(value, daemons.DaemonError) and "is not an ordinary file" in str(value)
+    # An ordinary file is read as before, through a link too.
+    settings.unlink()
+    real = home / "real.toml"
+    real.write_text('[docker]\ncontext = "lab"\n')
+    settings.symlink_to(real)
+    assert daemons.context_name(settings) == "lab"
+
+
 # --- durability of a chain write -------------------------------------------------
 
 
@@ -5071,7 +5372,7 @@ def test_a_user_the_system_does_not_know_never_stops_the_kill(home, idle_daemons
 
 def test_a_name_whose_containers_were_killed_is_known_whatever_its_chain_holds(home, idle_daemons, monkeypatch, capsys):
     real = audit.halt
-    monkeypatch.setattr(audit, "halt", lambda *args: {**real(*args), "containers_killed": ["c1"]})
+    monkeypatch.setattr(audit, "halt", lambda *args, **more: {**real(*args, **more), "containers_killed": ["c1"]})
     assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 0
     assert "Knight knows no engagement" not in capsys.readouterr().err
 
@@ -5293,11 +5594,20 @@ def test_a_late_relay_is_signalled_before_the_port_read_is_waited_for(home, idle
     # start time and needs no port read, yet its signal waited for the port's first read to end.
     proc, started = _sleeper()
     events: list[str] = []
-    real_sweep, real_close = audit.sweep, audit.close_relays
+    real_sweep, real_close, real_entries = audit.sweep, audit.close_relays, audit._sweep_entries
+    first_read = threading.Event()
+
+    def sweep_entries(engagement):
+        try:
+            return real_entries(engagement)
+        finally:
+            first_read.set()
 
     def sweep(*args, **kwargs):
         if kwargs.get("twice"):
-            _relay_start(proc.pid, started)  # written while the first sweep ran: only the second chain read names it
+            # Written while the first sweep ran and after the first chain read, which goes on beside it: only the second read names it.
+            first_read.wait(10)
+            _relay_start(proc.pid, started)
         return real_sweep(*args, **kwargs)
 
     def close_relays(entries, *args, **kwargs):
@@ -5312,6 +5622,7 @@ def test_a_late_relay_is_signalled_before_the_port_read_is_waited_for(home, idle
         return [], None
 
     try:
+        monkeypatch.setattr(audit, "_sweep_entries", sweep_entries)
         monkeypatch.setattr(audit, "sweep", sweep)
         monkeypatch.setattr(audit, "close_relays", close_relays)
         monkeypatch.setattr(audit, "port_relays", port_relays)

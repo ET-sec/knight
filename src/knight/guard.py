@@ -792,9 +792,17 @@ def _drops(daemon: daemons.Daemon, ids: list[str]) -> dict[str, str | None]:
                 answers[cid] = why
 
     workers = [threading.Thread(target=work, daemon=True) for _ in range(min(DROP_WORKERS, len(ids)))]
+    started = []
     for w in workers:
-        w.start()
-    for w in workers:
+        try:
+            w.start()
+        except RuntimeError:
+            break
+        started.append(w)
+    if not started:
+        # The host gives no thread: the guards are told from here, one after the other, for as long.
+        work()
+    for w in started:
         w.join(max(0.0, deadline - time.monotonic()))
     with lock:
         return dict(answers)

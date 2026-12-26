@@ -2138,6 +2138,20 @@ def test_limitations_says_when_a_halt_the_chain_did_not_record_is_lifted() -> No
     assert not any("is still sweeping lifts a halt" in row[0] for row in rows)
 
 
+def test_limitations_says_what_a_halt_waits_for_and_when_it_can_kill_nothing() -> None:
+    """The first kill waits for no chain, a net relay does, and a halt can take minutes."""
+    from knight import audit, daemons
+
+    rows = _gap_rows()
+    _gap, effect, closed = _row_with(rows, "A halt on a machine that starts no more processes stops nothing that runs")
+    assert "`audit._on_threads`" in effect and callable(audit._on_threads) and "`daemons._unthreaded`" in effect and callable(daemons._unthreaded)
+    assert "starts no docker command either" in effect and "exits 1" in effect and "run `knight halt` again" in closed
+    _gap, effect, _closed = _row_with(rows, "A halt ends every net relay the port proves, whatever engagement's")
+    assert "the route stays open until then" in effect and "can delay by a minute" in effect
+    _gap, effect, _closed = _row_with(rows, "A halt the audit chain did not record is lifted only after `knight halt` has run again")
+    assert "can take several minutes" in effect
+
+
 def test_limitations_says_what_metrics_and_sarif_do_with_a_fixed_finding() -> None:
     """SARIF no longer leaves out a fixed finding a later scan reported again, and the
     row says so. tests/test_sarif.py shows both halves."""

@@ -1731,7 +1731,9 @@ def test_a_lane_stop_abandoned_mid_stopped_step_still_names_its_killed(monkeypat
     class Recorded(threading.Thread):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            made[getattr(kwargs.get("target"), "__qualname__", "")] = self.daemon
+            target = kwargs.get("target")
+            # The work of audit._on_threads is a functools.partial of the function it runs.
+            made[getattr(getattr(target, "func", target), "__qualname__", "")] = self.daemon
 
     monkeypatch.setattr(threading, "Thread", Recorded)
     try:

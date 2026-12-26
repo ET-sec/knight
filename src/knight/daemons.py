@@ -71,6 +71,7 @@ import json
 import os
 import re
 import select
+import selectors
 import shutil
 import signal
 import stat
@@ -260,6 +261,15 @@ def config_path() -> Path:
     return paths.home(strict=False) / "knight.toml"
 
 
+def _settings(path: Path) -> str:
+    """The settings file's text, opened without waiting and read only when it is an ordinary file, through a link or not:
+    a halt's sweep reads it before its first kill, and a named pipe at that name would hold the kill for ever."""
+    with open(path, encoding="utf-8", opener=lambda name, _: os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)) as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise DaemonError(f"cannot read {path}: it is not an ordinary file")
+        return fh.read()
+
+
 def context_name(path: Path | None = None) -> str | None:
     """The docker context `[docker] context` names, or None when the file or the key is not there.
 
@@ -269,7 +279,7 @@ def context_name(path: Path | None = None) -> str | None:
     if not path.exists():
         return None
     try:
-        doc = tomllib.loads(path.read_text(encoding="utf-8"))
+        doc = tomllib.loads(_settings(path))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise DaemonError(f"cannot read {path}: {exc}") from exc
     if "docker" not in doc:
@@ -784,6 +794,53 @@ def bounded(
     return subprocess.CompletedProcess(cmd, code, bytes(out), bytes(err))
 
 
+def short(cmd: list[str], timeout: float, limits: tuple[int, int], env: dict[str, str] | None) -> subprocess.CompletedProcess[bytes]:
+    """`bounded` for the docker commands a halt, a lane stop and a guard drop run, which must go through on a machine that
+    gives no thread: they are run again with their output read here (`_unthreaded`). Each of them can be run twice:
+    a listing, a question, a kill, a drop, a removal. Any other command keeps bounded's refusal."""
+    try:
+        return bounded(cmd, timeout, limits, lambda p: p.kill(), env)
+    except RuntimeError:
+        return _unthreaded(cmd, timeout, limits, env)
+
+
+def _unthreaded(cmd: list[str], timeout: float, limits: tuple[int, int], env: dict[str, str] | None) -> subprocess.CompletedProcess[bytes]:
+    """What `bounded` does with no feed and no consumer, on the caller's own thread: both streams are read as they have
+    something, each kept to its limit, past which the command is killed. A pipe that another process holds open past
+    READER_END_SECONDS from the command's exit raises StreamsHeld, and the time limit TimeoutExpired, as there."""
+    until = _clock() + timeout
+    kept: dict[str, tuple[bytearray, int]] = {"stdout": (bytearray(), limits[0]), "stderr": (bytearray(), limits[1])}
+    exited: float | None = None
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as proc, selectors.DefaultSelector() as open_streams:
+        open_streams.register(proc.stdout, selectors.EVENT_READ, "stdout")
+        open_streams.register(proc.stderr, selectors.EVENT_READ, "stderr")
+        try:
+            while open_streams.get_map():
+                now = _clock()
+                if exited is None and proc.poll() is not None:
+                    exited = now
+                if exited is not None and now >= exited + READER_END_SECONDS:
+                    held = tuple(key.data for key in open_streams.get_map().values())
+                    raise StreamsHeld(cmd, proc.returncode, bytes(kept["stdout"][0]), bytes(kept["stderr"][0]), held, False)
+                if exited is None and now >= until:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                for key, _ in open_streams.select(READ_SLICE_SECONDS):
+                    chunk = os.read(key.fd, HAND_CHUNK)
+                    if not chunk:
+                        open_streams.unregister(key.fileobj)
+                        continue
+                    found, limit = kept[key.data]
+                    room = limit - len(found)
+                    found.extend(chunk[:max(0, room)])
+                    if len(chunk) > room:
+                        proc.kill()
+            code = proc.wait(max(0.0, until - _clock()))
+        except BaseException:
+            proc.kill()
+            raise
+    return subprocess.CompletedProcess(cmd, code, bytes(kept["stdout"][0]), bytes(kept["stderr"][0]))
+
+
 def _join(threads: list[threading.Thread], until: float, enough: Callable[[], bool]) -> None:
     """Join `threads` until each has ended, `enough` says so, or the monotonic time `until` has passed."""
     for t in threads:
@@ -868,7 +925,7 @@ def _words(daemon: Daemon, args: list[str]) -> tuple[list[str], bool, bool]:
     # The cap bounds what Knight reads from the docker command line, not what that command line reads: docker ps
     # decodes the daemon's whole reply before it prints a line, for up to PS_SECONDS.
     try:
-        proc = bounded(daemon.argv(*args), PS_SECONDS, (MAX_PS + 1, MAX_REPLY), lambda p: p.kill(), daemon.env())
+        proc = short(daemon.argv(*args), PS_SECONDS, (MAX_PS + 1, MAX_REPLY), daemon.env())
     except subprocess.TimeoutExpired as exc:
         raise DaemonError(f"{where} did not answer: docker ps did not finish in {PS_SECONDS} seconds") from exc
     except StreamsHeld as exc:
@@ -907,7 +964,7 @@ def failure(daemon: Daemon, *args: str) -> str | None:
     """
     command = f"docker {args[0]}"
     try:
-        proc = bounded(daemon.argv(*args), PS_SECONDS, (MAX_REPLY + 1, MAX_REPLY + 1), lambda p: p.kill(), daemon.env())
+        proc = short(daemon.argv(*args), PS_SECONDS, (MAX_REPLY + 1, MAX_REPLY + 1), daemon.env())
     except subprocess.TimeoutExpired:
         return f"{command} did not finish in {PS_SECONDS} seconds"
     except StreamsHeld as exc:

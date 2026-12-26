@@ -1660,7 +1660,7 @@ def _halt(args: argparse.Namespace) -> int:
     except (KeyError, OSError):
         # No such user in this system's list, as in a container: the kill waits for no name.
         user = "unknown"
-    doc = audit.halt(args.engagement, args.reason, user)
+    doc = audit.halt(args.engagement, args.reason, user, tell=lambda line: print(t(line), file=sys.stderr, flush=True))
     also = f" and {len(doc['containers_also_removed'])} other containers of the same calls" if doc.get("containers_also_removed") else ""
     print(f"halted {args.engagement}; killed {len(doc['containers_killed'])} running containers" + (f"; removed {len(doc['containers_swept'])} stopped leftovers{also}" if doc.get("containers_swept") or also else ""))
     incomplete = list(doc["incomplete"])

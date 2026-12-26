@@ -2035,7 +2035,7 @@ class Docker:
     def identity(self) -> dict[str, Any]:
         where = f"the Docker daemon {self.daemon.name} at {self.daemon.host}"
         try:
-            proc = daemons.bounded(self.daemon.argv("info", "--format", "{{json .}}"), INFO_SECONDS, (MAX_INFO + 1, MAX_INFO), lambda p: p.kill(), self.daemon.env())
+            proc = daemons.short(self.daemon.argv("info", "--format", "{{json .}}"), INFO_SECONDS, (MAX_INFO + 1, MAX_INFO), self.daemon.env())
         except subprocess.TimeoutExpired as exc:
             raise daemons.DaemonTimeout(f"{where} did not answer: docker info did not finish in {INFO_SECONDS} seconds") from exc
         if len(proc.stdout) > MAX_INFO:
