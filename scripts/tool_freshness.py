@@ -971,7 +971,8 @@ def gh(*args: str) -> str:
 
 
 def _issues() -> tuple[list[dict], list[dict]]:
-    found = json.loads(gh("issue", "list", "--state", "all", "--search", f'in:title "{TITLE}"',
+    # Only an issue the workflow opened: anyone can open one of this title, and its author can edit it at any time.
+    found = json.loads(gh("issue", "list", "--state", "all", "--app", "github-actions", "--search", f'in:title "{TITLE}"',
                           "--json", "number,title,state,body", "--limit", "100"))
     mine = sorted((i for i in found if i["title"] == TITLE), key=lambda i: i["number"])
     return [i for i in mine if i["state"] == "OPEN"], [i for i in mine if i["state"] != "OPEN"]

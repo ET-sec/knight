@@ -2307,6 +2307,20 @@ def test_known_gaps_says_ci_runs_no_unit_tests_on_a_pull_request_until_the_debut
         assert "if" not in ci["jobs"][job] or ci["jobs"][job]["if"] == "always()", job
 
 
+def test_contributing_says_that_a_forks_pull_request_never_passes_the_lab_check(tmp_path) -> None:
+    from knight import ci
+
+    page = " ".join((ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8").split())
+    assert "A pull request from a fork never passes the `lab` check, and that is on purpose" in page
+    # What the sentence stands on: that job alone runs the guide with --accept-lock, and a fork's event is refused there.
+    jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
+    guide = [name for name, job in jobs.items() if any("scripts/quickstart.py docs/quickstart.md --ci" in str(step.get("run")) for step in job["steps"])]
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {"head": {"repo": {"full_name": "a/knight"}}, "base": {"repo": {"full_name": "b/knight"}}}}))
+    refusal = ci.event_refusal({"GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(event)})
+    assert guide == ["lab"] and "from a fork" in str(refusal)
+
+
 def test_the_pages_that_give_the_shard_rule_name_its_pull_request_exception() -> None:
     """AGENTS.md, CONTRIBUTING.md, the facts.yaml required_checks comment
     and the facts.py docstring said the policy job fails unless each shard passed, with no word of the pull request,

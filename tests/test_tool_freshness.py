@@ -175,7 +175,8 @@ class FakeGH:
     def __call__(self, *args):
         self.calls.append(args)
         if args[:2] == ("issue", "list"):
-            return json.dumps(self.issues)
+            ours = "--app" in args and args[args.index("--app") + 1] == "github-actions"
+            return json.dumps([i for i in self.issues if not (ours and i.get("stranger"))])
         if args[:2] == ("issue", "create"):
             return "https://github.com/ET-sec/knight/issues/99\n"
         return ""
@@ -214,6 +215,16 @@ def test_an_unchanged_state_leaves_the_issue_alone(monkeypatch):
     did, fake = sync(monkeypatch, [issue(7, body=tf.render(r))], r)
     assert did == "unchanged #7"
     assert fake.verbs() == []
+
+
+def test_an_issue_a_stranger_opened_under_the_same_title_is_never_taken_for_ours(monkeypatch):
+    # On a public repository anyone can open one. Its author can edit its text at any time, so the table there would be theirs.
+    r = report(BEHIND)
+    for theirs in (issue(3), issue(3, body=tf.render(r)), issue(99, state="CLOSED")):
+        did, fake = sync(monkeypatch, [theirs | {"stranger": True}, issue(7)], r)
+        assert did == "updated #7" and [c[2] for c in fake.calls if c[1] == "edit"] == ["7"]
+        did, fake = sync(monkeypatch, [theirs | {"stranger": True}], r)
+        assert did.startswith("opened") and fake.verbs() == ["create"]
 
 
 def test_findings_reopen_the_newest_closed_issue(monkeypatch):
