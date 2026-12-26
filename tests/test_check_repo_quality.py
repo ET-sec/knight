@@ -259,6 +259,78 @@ def planted(root: Path, files: dict[str, str], registry: str = MERGED) -> Path:
     return root
 
 
+def yaml_keys(tmp_path, files: dict[str, str], untracked: dict[str, str] | None = None) -> list[str]:
+    """What check_yaml_keys says of a repository that tracks `files` and holds `untracked` beside them."""
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    gitrepo.init(tmp_path)
+    gitrepo.stage(tmp_path, *files)
+    for name, text in (untracked or {}).items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    mod = load()
+    errors: list[str] = []
+    mod.check_yaml_keys(errors, mod.facts.Tree(tmp_path))
+    return errors
+
+
+# PyYAML keeps the last of two equal keys and says nothing, so a person could read one value in a shipped table and Knight
+# use the other. The readers of the files a person signs refuse it themselves; this check holds the rest.
+KEEPS_THE_LAST = "a YAML library keeps the last and says nothing, so write it once"
+
+
+def test_every_yaml_file_the_repository_tracks_writes_each_key_once():
+    errors: list[str] = []
+    load().check_yaml_keys(errors)
+    assert errors == []
+
+
+def test_a_key_written_twice_in_any_tracked_yaml_file_is_an_error_with_both_lines(tmp_path):
+    errors = yaml_keys(tmp_path, {
+        "catalog/verification.yaml": "rows:\n  - id: a\n    status: held\n    id: b\n",
+        "config/deep.yml": "a:\n  b: {c: 1, c: 2}\na: 1\n",
+        "lab/compose.yaml": "services:\n  one: {image: x}\n  two: {image: x}\n",
+        "docs/note.md": "a: 1\na: 2\n",
+    }, untracked={"config/mine.yaml": "a: 1\na: 2\n"})
+    assert errors == [
+        f"catalog/verification.yaml:4: the key 'id' stands on line 2 of the same mapping; {KEEPS_THE_LAST}",
+        f"config/deep.yml:2: the key 'c' stands on line 2 of the same mapping; {KEEPS_THE_LAST}",
+        f"config/deep.yml:3: the key 'a' stands on line 1 of the same mapping; {KEEPS_THE_LAST}",
+    ]
+
+
+@pytest.mark.parametrize("text, line, first", [
+    ('a: 1\n"a": 2\n', 2, 1), ("yes: 1\non: 2\n", 2, 1), ("a: 1\n---\nb: 1\nb: 2\n", 4, 3),
+    ("=: 1\n'=': 2\n", 2, 1),
+], ids=["once-quoted", "one-value-two-spellings", "second-document", "bare-equals"])
+def test_two_keys_are_one_when_the_library_reads_them_as_one(tmp_path, text, line, first):
+    (error,) = yaml_keys(tmp_path, {"config/a.yaml": text})
+    assert error.startswith(f"config/a.yaml:{line}: the key ") and f"stands on line {first} of the same mapping" in error
+
+
+def test_two_merge_keys_in_one_mapping_are_an_error_that_says_to_write_one(tmp_path):
+    assert yaml_keys(tmp_path, {"config/a.yaml": "x: &k {a: 1}\ny:\n  <<: *k\n  <<: *k\n"}) == [
+        "config/a.yaml:4: a merge key (<<) stands on line 3 of the same mapping; YAML allows one, so write one with a list: <<: [*a, *b]"]
+
+
+def test_a_merged_key_written_again_and_a_node_that_holds_itself_are_no_doubled_key(tmp_path):
+    assert yaml_keys(tmp_path, {"config/a.yaml": "x: &k {a: 1}\ny: {<<: *k, a: 2}\n", "config/b.yaml": "&s [*s]\n",
+                                "config/c.yaml": "=: 1\n", "config/d.yaml": "x: &k {a: 1}\ny: {<<: *k, '<<': 2}\n",
+                                "config/e.yaml": "!!seq a: 1\n",
+                                "config/empty.yaml": "# nothing\n"}) == []
+
+
+def test_a_tracked_yaml_file_that_cannot_be_read_is_an_error(tmp_path):
+    (error,) = yaml_keys(tmp_path, {"config/a.yaml": "a: [1\n"})
+    assert error.startswith("config/a.yaml: cannot be read as YAML: ")
+
+
+def test_a_run_of_the_checker_asks_for_the_yaml_keys():
+    import inspect
+
+    assert "    check_yaml_keys(errors)\n" in inspect.getsource(load().run)
+
+
 def test_the_real_tree_names_no_merged_slice_as_still_to_come(monkeypatch):
     assert stale(monkeypatch, REPO) == []
 

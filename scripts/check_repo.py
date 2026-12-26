@@ -53,7 +53,7 @@ if __name__ == "__main__":
     sys.path[:] = kept_on_path(tuple(sys.path))
 import importlib.machinery  # noqa: E402
 import importlib.util  # noqa: E402
-from collections.abc import Sequence  # noqa: E402
+from collections.abc import Hashable, Sequence  # noqa: E402
 from types import CodeType, ModuleType  # noqa: E402
 
 
@@ -7706,6 +7706,71 @@ def _check_lab_service(errors: list[str], name: str, service: dict[str, object],
         _check_lab_build(errors, f"{LAB_COMPOSE}:{_node_line(ctext, 'services', name, 'build')}: service {name}", service["build"])
 
 
+# Stands for every merge key of a mapping, so that a quoted "<<", which is a plain text key, is another.
+MERGE = object()
+
+
+def _keys_twice(text: str) -> list[tuple[int, str, int]]:
+    """Each key of the YAML `text` that its mapping already holds: its line, the key and the line of the one before it.
+    Two keys are one when PyYAML reads them as one value, so "a" and a are, and yes and on. A key taken in by a merge
+    (<<) and written again is no doubled key: it is what a merge is for."""
+    found: list[tuple[int, str, int]] = []
+    loader = yaml.SafeLoader(text)
+    try:
+        while loader.check_node():
+            left, seen = [loader.get_node()], set()
+            while left:
+                node = left.pop()
+                if id(node) in seen:  # an alias, which can also stand inside the node it names
+                    continue
+                seen.add(id(node))
+                if isinstance(node, yaml.SequenceNode):
+                    left.extend(node.value)
+                if not isinstance(node, yaml.MappingNode):
+                    continue
+                lines: dict[object, int] = {}
+                for key_node, value in node.value:
+                    left += [key_node, value]
+                    if not isinstance(key_node, yaml.ScalarNode):  # PyYAML refuses a list or a mapping as a key
+                        continue
+                    line = key_node.start_mark.line + 1
+                    if key_node.tag == "tag:yaml.org,2002:merge":
+                        key: object = MERGE
+                    elif key_node.tag == "tag:yaml.org,2002:value":  # a bare =, which PyYAML takes as its text
+                        key = key_node.value
+                    else:
+                        key = loader.construct_object(key_node)
+                    if not isinstance(key, Hashable):  # a text tagged as a list, which PyYAML refuses as a key
+                        continue
+                    if key in lines:
+                        found.append((line, "<<" if key is MERGE else repr(key_node.value), lines[key]))
+                    lines[key] = line
+    finally:
+        loader.dispose()
+    return sorted(found)
+
+
+def check_yaml_keys(errors: list[str], tree: facts.Tree | None = None) -> None:
+    """Every YAML file git tracks writes each key once in its mapping. YAML asks for that, and PyYAML keeps the last of
+    two and says nothing, so a reviewer could read one value of a shipped table and Knight use the other."""
+    source = tree or facts.Tree(ROOT)
+    for name in source.names():
+        if not name.lower().endswith((".yaml", ".yml")):
+            continue
+        try:
+            doubled = _keys_twice(source.read(name))
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            errors.append(f"{name}: cannot be read as YAML: {exc}")
+            continue
+        for line, key, first in doubled:
+            if key == "<<":
+                errors.append(f"{name}:{line}: a merge key (<<) stands on line {first} of the same mapping; YAML allows one, so write one "
+                              "with a list: <<: [*a, *b]")
+                continue
+            errors.append(f"{name}:{line}: the key {key} stands on line {first} of the same mapping; a YAML library keeps the last and "
+                          "says nothing, so write it once")
+
+
 def check_pins(errors: list[str], tree: facts.Tree | None = None) -> None:
     """Every image a profile, a Dockerfile, a compose file or a workflow names is pinned by tag and digest,
     every release binary a workflow downloads is checked by SHA-256, every pip install in a workflow or a
@@ -8191,6 +8256,7 @@ def run(args: argparse.Namespace) -> int:
     check_joust_blind(errors)
     check_quality_gates(errors)
     check_pins(errors)
+    check_yaml_keys(errors)
     check_python_cleanup(errors)
     check_python_base(errors)
     check_sensors(errors)
