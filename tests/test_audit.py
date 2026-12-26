@@ -1096,20 +1096,26 @@ def test_a_lane_stop_and_a_revoked_proof_end_their_calls_relays(home, idle_daemo
         proc.kill()
 
 
-def test_a_lane_stop_signals_its_relays_before_the_container_sweep(home, idle_daemons, monkeypatch):
+def test_a_lane_stop_signals_its_relays_while_a_container_sweep_stalls(home, idle_daemons, monkeypatch):
     # As a halt does, so a guest that stalls the docker commands keeps no route open.
+    # The sweep begins first and the relay waits for no daemon.
     proc, started = _sleeper()
-    order = []
-    real_kill, real_sweep = audit.os.kill, audit.sweep
-    monkeypatch.setattr(audit.os, "kill", lambda pid, sig: order.append(("kill", pid)) or real_kill(pid, sig))
-    monkeypatch.setattr(audit, "sweep", lambda *a, **k: order.append(("sweep",)) or real_sweep(*a, **k))
+    go_on, real_sweep = threading.Event(), audit.sweep
+
+    def stalled(*args, **kwargs):
+        go_on.wait(20)
+        return real_sweep(*args, **kwargs)
+
+    monkeypatch.setattr(audit, "sweep", stalled)
     try:
         _relay_start(proc.pid, started)
-        audit.stop_containers("lab-001", lane="web")
-        assert proc.wait(timeout=10) == -signal.SIGTERM
-        assert order.index(("kill", proc.pid)) < order.index(("sweep",)), order
+        worker, _ = stop_beside("web")
+        assert proc.wait(timeout=10) == -signal.SIGTERM and worker.is_alive()
     finally:
+        go_on.set()
         proc.kill()
+    worker.join(20)
+    assert not worker.is_alive()
 
 
 def test_a_relay_check_that_cannot_be_read_says_the_read_failed(home, monkeypatch):
@@ -2613,6 +2619,119 @@ def test_a_lane_stop_kills_that_lane_on_every_daemon_a_call_started_on(home, rea
     desktop, re = two_daemons(monkeypatch, re_configured=False)
     here, there, other = desktop.place("lab-001", "scout"), re.place("lab-001", "scout"), re.place("lab-001", "web")
     started("knight-re", RE, "re-1")
+    assert sorted(audit.stop_containers("lab-001", "scout")) == sorted([here.id, there.id])
+    assert here.state == there.state == "killed" and other.state == "running"
+
+
+def stop_beside(lane):
+    """stop_containers on a thread of its own: the thread, and what it returned once it has ended."""
+    out = []
+    worker = threading.Thread(target=lambda: out.append(audit.stop_containers("lab-001", lane)), daemon=True)
+    worker.start()
+    return worker, out
+
+
+@pytest.mark.parametrize("lane", ["scout", None], ids=["a_lane_stop", "a_revoked_proof"])
+def test_a_lane_stops_first_kill_waits_for_no_chain_lock(home, real_stop_containers, monkeypatch, lane):
+    # A lane stop and a revoked proof read the chain before they killed, so a
+    # process that hung on its lock left the tools beside a decoy running for a minute, and for another at the second read.
+    assert audit.LOCK_SECONDS == 60.0
+    desktop, vm = two_daemons(monkeypatch)
+    here, there, other = desktop.place("lab-001", "scout"), vm.place("lab-001", "scout"), vm.place("lab-001", "web")
+    started("knight-re", RE, "re-1")
+    holder = hold_chain_lock()
+    try:
+        worker, out = stop_beside(lane)
+        killed = within(3, lambda: here.state == there.state == "killed")
+        waiting = worker.is_alive()
+    finally:
+        let_go(holder)
+    worker.join(20)
+    assert killed, "nothing was killed while the chain's lock was held"
+    assert waiting, "the stop did not wait for the lock, so this shows nothing"
+    [stop] = out
+    assert sorted(stop) == sorted([here.id, there.id] + ([other.id] if lane is None else [])) and stop.errors == []
+    assert other.state == ("killed" if lane is None else "running")
+
+
+def test_what_starts_while_a_lane_stop_waits_for_the_chain_is_killed_after_it(home, real_stop_containers, monkeypatch):
+    # A call past its last look before the stop can start its container after the first kill and before the chain is read.
+    monkeypatch.setattr(audit, "PROMPT_READ_SECONDS", 0.0)
+    desktop, _ = two_daemons(monkeypatch)
+    here = desktop.place("lab-001", "scout")
+    started("desktop-linux", DESKTOP, "desktop-1")
+    holder = hold_chain_lock()
+    try:
+        worker, out = stop_beside("scout")
+        assert within(3, lambda: here.state == "killed")
+        time.sleep(0.3)  # the first sweep is over too
+        late = desktop.place("lab-001", "scout")
+    finally:
+        let_go(holder)
+    worker.join(20)
+    assert late.state == "killed" and sorted(out[0]) == sorted([here.id, late.id]) and out[0].errors == []
+
+
+def test_a_lane_stop_whose_chain_cannot_be_read_says_what_it_may_have_missed(home, real_stop_containers, monkeypatch):
+    # The reason was dropped, so a stop that looked for no relay and for no daemon of the chain's own read as a whole one.
+    monkeypatch.setattr(audit, "LOCK_SECONDS", 0.2)
+    desktop, _ = two_daemons(monkeypatch)
+    here = desktop.place("lab-001", "scout")
+    started("desktop-linux", DESKTOP, "desktop-1")
+    holder = hold_chain_lock()
+    try:
+        ended, stop, _ = in_thread(lambda: audit.stop_containers("lab-001", "scout"))
+    finally:
+        let_go(holder)
+    assert ended and list(stop) == [here.id] and here.state == "killed"
+    [said] = stop.errors
+    assert said.startswith("the audit chain could not be read whole, so a net relay or a Docker daemon that it alone names may have been missed (")
+    assert "lock" in said
+
+
+def test_a_known_daemon_that_stalls_delays_no_lane_stop_on_a_daemon_the_chain_alone_names(home, real_stop_containers, monkeypatch):
+    desktop, vm = two_daemons(monkeypatch, re_configured=False)
+    box = vm.place("lab-001", "scout")
+    started("knight-re", RE, "re-1")
+    go_on, real = threading.Event(), desktop.identity
+
+    def stalled():
+        go_on.wait(20)
+        return real()
+
+    monkeypatch.setattr(desktop, "identity", stalled)
+    try:
+        worker, out = stop_beside("scout")
+        killed = within(3, lambda: box.state == "killed")
+        waiting = worker.is_alive()
+    finally:
+        go_on.set()
+    worker.join(20)
+    assert killed and waiting and list(out[0]) == [box.id] and out[0].errors == []
+
+
+def test_a_lane_stop_whose_sweep_ends_in_an_error_sweeps_once_more_and_says_so(home, real_stop_containers, monkeypatch):
+    desktop, _ = two_daemons(monkeypatch)
+    here = desktop.place("lab-001", "scout")
+    real, calls = audit.sweep, []
+
+    def once(*args, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise ValueError("no such letter")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(audit, "sweep", once)
+    stop = audit.stop_containers("lab-001", "scout")
+    assert here.state == "killed" and list(stop) == [here.id]
+    assert stop.errors == ["a sweep ended in an error (ValueError: no such letter)"]
+
+
+def test_a_lane_stop_on_a_machine_with_no_thread_left_still_kills_its_lane(home, real_stop_containers, monkeypatch):
+    desktop, vm = two_daemons(monkeypatch)
+    here, there, other = desktop.place("lab-001", "scout"), vm.place("lab-001", "scout"), vm.place("lab-001", "web")
+    started("knight-re", RE, "re-1")
+    no_threads(monkeypatch)
     assert sorted(audit.stop_containers("lab-001", "scout")) == sorted([here.id, there.id])
     assert here.state == there.state == "killed" and other.state == "running"
 

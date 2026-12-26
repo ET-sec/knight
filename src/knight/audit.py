@@ -1658,27 +1658,59 @@ class Killed(list):
 def stop_containers(engagement: str, lane: str | None = None) -> Killed:
     """Kill every running container labelled with this engagement, or with this engagement and lane, on every daemon a sweep reaches. Returns their ids.
 
-    Used by a lane stop and by a proof that stopped holding; it never raises. A daemon it cannot reach kills nothing,
+    Used by a lane stop and by a proof that stopped holding; it never raises, and it kills before it waits for the chain
+    or for anything else. A daemon it cannot reach kills nothing,
     and the result's `errors` say so, so the chain entry that records the stop never reads as one with nothing to kill.
     A daemon that listed and killed but did not say who it is answered (`answered`): its kills count and it is not
     named, since a lane stop matches no recorded work to a daemon's id. Once the kill is done the stopped leftovers
     are listed and reported, never removed (`_sweep_stopped`); a listing that fails on a daemon whose kill answered is
     reported in `stopped_errors` and is no kill error.
     """
+    # The kill first, as a halt's: the daemons Knight knows without the chain are swept at once, in a thread beside the read
+    # of the chain, whose lock a process that hangs can hold for LOCK_SECONDS while its tools run on.
+    begun, taken = time.monotonic(), threading.Event()
+    hosts: set[str] = set()
+    failed: list[str] = []
+
+    def takes(sockets: Collection[str]) -> None:
+        hosts.update(sockets)
+        taken.set()
+
+    def known_daemons(_: bool) -> list[dict[str, Any]]:
+        try:
+            return sweep(engagement, lane, entries=[], guards=False, targeted=takes)
+        finally:
+            taken.set()
+
+    first = _at_once(known_daemons)
     # A lane stop and a proof that stopped holding end the net relays of their calls too, as
-    # a halt does, and as a halt does before the container sweep, so a guest that
-    # stalls the docker commands keeps no route open meanwhile; their exits are confirmed after it.
+    # soon as the chain names them and whatever the daemons do, so a guest that
+    # stalls the docker commands keeps no route open meanwhile; their exits are confirmed after the sweeps.
+    chain: list[dict[str, Any]] = []
+    unread: str | None = None
     try:
-        chain, _ = _sweep_entries(engagement)
-        relays: list[dict[str, Any]] | None = close_relays(chain, lane=lane)
-        unread = None
+        chain, broken = _sweep_entries(engagement)
+        if broken is not None:
+            unread = f"the audit chain could not be read whole, so a net relay or a Docker daemon that it alone names may have been missed ({broken})"
+        relays: list[dict[str, Any]] = close_relays(chain, lane=lane)
     except Exception as exc:  # noqa: BLE001 - never raises
-        relays, unread = None, f"the audit chain could not be read, so no net relay was looked for ({type(exc).__name__}: {exc})"
-    rows = _sweep_stopped(engagement, lane, sweep(engagement, lane, guards=False), halt=False)
-    relay_lines = [unread] if relays is None else relay_gaps(confirm_relays(relays))
+        relays, unread = [], f"the audit chain could not be read, so no net relay was looked for ({type(exc).__name__}: {exc})"
+    late = time.monotonic() - begun > PROMPT_READ_SECONDS
+    named: list[dict[str, Any]] = []
+    if _recorded(chain)[0]:
+        # A daemon only the chain names is swept beside the others, once the first sweep has said which it takes.
+        taken.wait(SWEEP_SECONDS)
+        named = _sweep_anyway([lambda: sweep(engagement, lane, entries=chain, guards=False, swept=hosts)], failed)
+    # A first sweep that ended in an error is run once more here.
+    rows = _merge(_sweep_anyway([first, lambda: sweep(engagement, lane, entries=[], guards=False)], failed), named)
+    if late:
+        # The first kill may have been over long before the chain was read, and a call past its last look started since.
+        rows = _merge(rows, _sweep_anyway([lambda: sweep(engagement, lane, entries=[], guards=False)], failed))
+    rows = _sweep_stopped(engagement, lane, rows, halt=False)
     return Killed(
         [cid for row in rows for cid in row["killed"]],
-        [*(row["error"] or f"the Docker daemon {row['name']} at {row['host']} was not reached" for row in rows if not answered(row)), *relay_lines],
+        [*(row["error"] or f"the Docker daemon {row['name']} at {row['host']} was not reached" for row in rows if not answered(row)), *failed,
+         *([unread] if unread is not None else []), *relay_gaps(confirm_relays(relays))],
         [cid for row in rows for cid in row.get("swept", [])],
         [cid for row in rows for cid in row.get("left", [])],
         [row["stopped_error"] for row in rows if row.get("stopped_error") and answered(row)],
@@ -1800,7 +1832,7 @@ def _widened(gaps: dict[str, Any] | None, why: list[str], reason: str, verified:
 
 
 def _at_once(work: Callable[[bool], list[dict[str, Any]]]) -> Callable[[], list[dict[str, Any]]]:
-    """Start a halt's first sweep (`work`) in a thread of its own and give the function that waits for its rows, so no
+    """Start the first sweep (`work`) of a halt or a lane stop in a thread of its own and give the function that waits for its rows, so no
     kill waits for the chain. What the sweep raises is raised by that function. A thread that cannot start sweeps here,
     before the chain is read: the kill comes first. `work` is told whether it runs beside the halt. The thread is no
     daemon thread, so a halt that ends early, by an error or by Ctrl-C, ends its process only once this sweep is done;
