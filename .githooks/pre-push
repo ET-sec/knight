@@ -21,7 +21,14 @@ scan() {
   shift
   git rev-list "$@" -- >/dev/null 2>&1 </dev/null || {
     echo "pre-push: BLOCKED, the secret scanner failed: git cannot list the commits $where"; exit 1; }
-  out="$(gitleaks git --redact --no-banner --log-level error --exit-code "$LEAK" --config "$CONFIG" --log-opts="$*" "$ROOT" 2>&1 </dev/null)" || rc=$?
+  # git skips the remerge diff of a merge of three or more branches and shows nothing, so the scan below cannot see it.
+  if [ -n "$(git rev-list --min-parents=3 -1 "$@" -- </dev/null)" ]; then
+    echo "pre-push: BLOCKED, $where a merge of three or more branches, which the hook cannot scan"; exit 1
+  fi
+  # --remerge-diff: git log prints no patch for a merge commit unless asked, so what only a merge brings went
+  # unscanned. It shows what the merge itself changed against git's own merge of its parents, and nothing the
+  # parents brought, so a leak the remote already holds is not flagged again.
+  out="$(gitleaks git --redact --no-banner --log-level error --exit-code "$LEAK" --config "$CONFIG" --log-opts="--remerge-diff $*" "$ROOT" 2>&1 </dev/null)" || rc=$?
   if [ "$rc" -eq "$LEAK" ]; then
     echo "pre-push: BLOCKED, secret or personal data in unpushed history; rewrite the commit before pushing"
     echo "pre-push: the leak is in the commits $where"
@@ -61,10 +68,11 @@ scan_message() {
   fi
 }
 
-# The commits the remote being pushed to already holds are left out, by its NAME (git passes the remote as $1); a bare
-# address, which is not a configured remote, leaves nothing out, so its whole reachable history is scanned. A commit
-# only ANOTHER remote holds is not left out, so a key block pushed to a new remote is still scanned.
-if git remote get-url "${1:-}" >/dev/null 2>&1; then pushed_excl=(--not "--remotes=${1:-}"); else pushed_excl=(); fi
+# Only what the remote itself says it holds counts as already there: the remote hash git hands the hook for each ref.
+# The tracking refs refs/remotes/<name>/* are NOT used: they say what was last fetched under that name,
+# which after a set-url or a push address of its own may be another repository, so a first push to a new one would
+# have left its whole history unscanned. A new ref, or a commit the remote names that this clone has never seen, is
+# scanned with its whole reachable history.
 
 # git hands the hook one line per ref the push updates: local ref, local hash, remote ref, remote hash.
 lines=""
@@ -94,15 +102,14 @@ count=0
     # An update: the commits after the one the remote holds at that ref.
     scan "$where" "$commit" --not "$base"
   else
-    # A new ref, or a forced update over a commit this clone has never seen: the commits the remote being pushed to
-    # does not already hold (another remote's copy does not exclude them).
-    scan "$where" "$commit" ${pushed_excl[@]+"${pushed_excl[@]}"}
+    # A new ref, or a forced update over a commit this clone has never seen: its whole reachable history.
+    scan "$where" "$commit"
   fi
 done <<<"$lines"
 
 # git runs the hook with no lines when every ref is up to date, so nothing leaves. The hook then runs the scan it ran
 # before it read the lines, and says so, so a call with no lines is never weaker than that scan and never silent.
 if [ "$count" -eq 0 ]; then
-  echo "pre-push: git named no refs to push; scanned the unpushed commits on every local branch instead"
-  scan "on local branches" --branches ${pushed_excl[@]+"${pushed_excl[@]}"}
+  echo "pre-push: git named no refs to push; scanned every commit on every local branch instead"
+  scan "on local branches" --branches
 fi

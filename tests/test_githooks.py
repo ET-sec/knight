@@ -801,10 +801,11 @@ def test_pre_push_lets_a_delete_through_while_a_leak_waits_on_an_unpushed_local_
     assert pushes.on_remote("refs/heads/doomed") is None
 
 
-@pytest.mark.parametrize("target", ["refs/heads/side", "refs/heads/fresh"], ids=["update", "new-ref"])
+@pytest.mark.parametrize("target", ["refs/heads/side"], ids=["update"])
 def test_pre_push_does_not_flag_again_a_leak_the_remote_already_holds(pushes, target):
-    # Passed before too. An update scans from the commit the remote holds at the ref, and a new ref leaves out what the
-    # fetched remote-tracking refs hold, so the leak under the clean commit is not scanned again.
+    # Passed before too. An update scans from the commit the remote says it holds at the ref, so the leak under the clean
+    # commit is not scanned again. A new ref is no longer here: since read O086 the tracking refs count for nothing, so a
+    # new ref's whole history is scanned (test_pre_push_scans_a_first_push_to_a_new_repository_whole_...).
     other = pushes.elsewhere()
     pushes.commit(LEAK, where=other)
     pushes.repo.git(other, "push", "-q", "origin", "HEAD:refs/heads/side")
@@ -819,7 +820,7 @@ def test_pre_push_does_not_flag_again_a_leak_the_remote_already_holds(pushes, ta
 @pytest.mark.parametrize("leaks", [True, False], ids=["leak", "clean"])
 def test_pre_push_scans_a_forced_update_over_a_remote_commit_this_clone_has_never_seen(pushes, leaks):
     # The remote's commit at side came from elsewhere and was never fetched, so the hook cannot start the range there:
-    # it scans the pushed commit less what the remote-tracking refs hold. Before, a leak from a detached head went out.
+    # it scans the pushed commit's whole history. Before, a leak from a detached head went out.
     other = pushes.elsewhere()
     theirs = pushes.commit(CLEAN, where=other)
     pushes.repo.git(other, "push", "-q", "origin", "HEAD:refs/heads/side")
@@ -832,6 +833,80 @@ def test_pre_push_scans_a_forced_update_over_a_remote_commit_this_clone_has_neve
     else:
         assert pushed.returncode == 0, pushed.stdout + pushed.stderr
         assert pushes.on_remote("refs/heads/side") == ours
+
+
+@pytest.mark.parametrize("how", ["set-url", "pushurl"])
+def test_pre_push_scans_a_first_push_to_a_new_repository_whole_whatever_old_tracking_refs_hold(pushes, how):
+    # Read O086 (leads-O.md): the hook left out what refs/remotes/<name>/* hold, which is what was last fetched under that
+    # name, not what the address pushed to holds. With origin pointed at a new, empty repository, a leak the old one
+    # already held was left out of the first push, and the whole history went to the new one unscanned. Only what the
+    # remote itself says it holds, the remote hash git hands the hook, counts as already there now. Failed before: the
+    # push went through and the leak reached the new repository.
+    other = pushes.elsewhere()
+    pushes.commit(LEAK, where=other)
+    pushes.repo.git(other, "push", "-q", "origin", "HEAD:refs/heads/side")
+    pushes.repo.git(pushes.tree, "fetch", "-q", "origin")
+    pushes.repo.git(pushes.tree, "checkout", "-q", "--detach", "origin/side")
+    pushes.commit(CLEAN)
+    fresh = pushes.repo.base / "new-public.git"
+    pushes.repo.git(pushes.repo.base, "init", "-q", "--bare", str(fresh))
+    if how == "set-url":
+        pushes.repo.git(pushes.tree, "remote", "set-url", "origin", str(fresh))
+    else:
+        pushes.repo.git(pushes.tree, "remote", "set-url", "--push", "origin", str(fresh))
+    pushed = pushes.run("HEAD:refs/heads/main")
+    assert_blocked(pushed, LEAK_BLOCKED)
+    assert pushes.repo.git(pushes.repo.base, "--git-dir", str(fresh), "for-each-ref").strip() == ""
+
+
+def test_pre_push_blocks_a_merge_of_three_or_more_branches_it_cannot_scan(pushes):
+    # git skips the remerge diff of a merge with three or more parents ("octopus") and shows
+    # nothing, so the scanner saw nothing and said all was well. The hook cannot scan such a merge, so it blocks it and
+    # says so, whatever it holds: this one is clean. Failed before: the push went through.
+    base = pushes.repo.git(pushes.tree, "rev-parse", "HEAD").strip()
+    parents = []
+    for n in range(3):
+        pushes.repo.git(pushes.tree, "checkout", "-q", "-b", f"part-{n}", base)
+        put(pushes.tree, f"part-{n}.txt", CLEAN)
+        pushes.repo.git(pushes.tree, "add", f"part-{n}.txt")
+        pushes.repo.git(pushes.tree, "commit", "-q", "-m", f"part {n}")
+        parents.append(pushes.repo.git(pushes.tree, "rev-parse", "HEAD").strip())
+    pushes.repo.git(pushes.tree, "checkout", "-q", "side")
+    pushes.repo.git(pushes.tree, "merge", "-q", "--no-ff", "-m", "three parts", *[f"part-{n}" for n in range(3)])
+    assert len(pushes.repo.git(pushes.tree, "rev-list", "--parents", "-1", "HEAD").split()) == 5
+    before = pushes.refs()
+    pushed = pushes.run("side")
+    assert_blocked(pushed, "a merge of three or more branches, which the hook cannot scan")
+    assert pushes.refs() == before
+
+
+@pytest.mark.parametrize("merged_already", [False, True], ids=["new-merge", "parents-on-remote"])
+def test_pre_push_blocks_a_leak_only_a_merge_commit_brings(pushes, merged_already):
+    # Read A039 (verdicts-A.md): git log prints no patch for a merge commit unless asked, so content that only the merge
+    # itself adds, a file neither parent holds, went out unscanned. The merge is made by commit-tree, as a hook that was
+    # passed by would leave it; both parents are clean. With merged_already both parents are on the remote first, so
+    # only the merge is new. Failed before: the push went through and the leak reached the remote.
+    base = pushes.repo.git(pushes.tree, "rev-parse", "HEAD").strip()
+    ours = pushes.commit(CLEAN)
+    pushes.repo.git(pushes.tree, "checkout", "-q", "-b", "other", base)
+    put(pushes.tree, "other-side.txt", CLEAN)  # a name of its own, so the two clean sides merge with no conflict
+    pushes.repo.git(pushes.tree, "add", "other-side.txt")
+    pushes.repo.git(pushes.tree, "commit", "-q", "-m", "other side")
+    theirs = pushes.repo.git(pushes.tree, "rev-parse", "HEAD").strip()
+    pushes.repo.git(pushes.tree, "checkout", "-q", "side")
+    if merged_already:
+        assert pushes.run("side", "other").returncode == 0
+    pushes.repo.git(pushes.tree, "merge", "-q", "--no-commit", "--no-ff", "other")
+    put(pushes.tree, "merged-only.txt", LEAK)
+    pushes.repo.git(pushes.tree, "add", "merged-only.txt")
+    tree = pushes.repo.git(pushes.tree, "write-tree").strip()
+    merge = pushes.repo.git(pushes.tree, "commit-tree", tree, "-p", ours, "-p", theirs, "-m", "merge other").strip()
+    pushes.repo.git(pushes.tree, "merge", "--abort")
+    pushes.repo.git(pushes.tree, "reset", "-q", "--hard", merge)
+    before = pushes.refs()
+    pushed = pushes.run("side")
+    assert_blocked(pushed, LEAK_BLOCKED)
+    assert pushes.refs() == before
 
 
 @pytest.mark.parametrize("leak_first", [False, True], ids=["clean-first", "leak-first"])
@@ -850,7 +925,7 @@ def test_pre_push_blocks_a_push_of_two_refs_when_one_of_them_leaks(pushes, leak_
 
 def test_pre_push_with_no_refs_to_push_scans_every_local_branch_and_says_so(pushes):
     # git runs pre-push with no lines when every ref is up to date. Nothing leaves then, and the hook runs the scan it
-    # ran before, over the unpushed commits on local branches, and says it did. Before, it said nothing.
+    # ran before, over every commit on every local branch, and says it did. Before, it said nothing.
     first = pushes.repo.git(pushes.tree, "rev-parse", "HEAD").strip()
     quiet = pushes.run("side")
     assert quiet.returncode == 0, quiet.stdout + quiet.stderr
