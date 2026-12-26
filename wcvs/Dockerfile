@@ -17,7 +17,7 @@
 #
 # Both bases are pinned by the digest of their multi-platform index, so this builds on arm64 and amd64. The Go builder
 # is naabu's, by the same digest.
-FROM golang:1.27.3-alpine3.24@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18 AS build
+FROM golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 # The committed go.sum, kept aside so the step after the download can hold the image's go.sum to it.

@@ -9,7 +9,7 @@
 # build context through src/knight/images.py `stage_wrapper`, as Knight does
 # for nmap and naabu. The run stage is the Alpine base nmap/ and naabu/ pin,
 # by the same digest. busybox stays, since the probe is a shell script.
-FROM golang:1.27.3-alpine3.24@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18 AS wrapper
+FROM golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868 AS wrapper
 WORKDIR /src
 COPY wrapper/ ./
 ENV CGO_ENABLED=0 GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=off

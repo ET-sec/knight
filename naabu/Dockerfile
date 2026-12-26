@@ -17,7 +17,7 @@
 # keeps only the newest build of each package in a release branch, so when a
 # fix lands the old version disappears, this build fails loudly, and the pin
 # is raised by hand (docs/tools/scout.md, "Built images and their pins").
-FROM golang:1.27.3-alpine3.24@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18 AS build
+FROM golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868 AS build
 RUN ["apk", "add", "--no-cache", "build-base=0.5-r4", "libpcap-dev=1.10.7-r0"]
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -69,7 +69,7 @@ RUN --network=none go mod edit -replace=github.com/projectdiscovery/naabu/v2=./n
 # (src/knight/images.py, stage_wrapper) and its folder hash covers it. One
 # static binary from the standard library alone, built on the same Go
 # builder digest as the naabu stage above.
-FROM golang:1.27.3-alpine3.24@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18 AS wrapper
+FROM golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868 AS wrapper
 WORKDIR /src
 COPY wrapper/ ./
 ENV CGO_ENABLED=0 GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=off

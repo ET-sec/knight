@@ -793,7 +793,7 @@ WCVS_MODULE = "github.com/Hackmanit/Web-Cache-Vulnerability-Scanner"
 WCVS_COMMIT = "v0.0.0-20250824140513-dcbff2215b7a"
 # What the 2.0.0 release's own go.mod requires, and what wcvs/go.mod raises each to.
 RELEASE_PINS = {"golang.org/x/net": "v0.43.0", "golang.org/x/text": "v0.28.0"}
-RAISED = {"golang.org/x/net": "v0.62.0", "golang.org/x/text": "v0.43.0"}
+RAISED = {"golang.org/x/net": "v0.64.0", "golang.org/x/text": "v0.44.0"}
 
 
 def _semver(version: str) -> tuple[int, ...]:

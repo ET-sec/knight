@@ -1338,7 +1338,7 @@ def test_limitations_says_the_cache_scanner_is_built_from_its_release_commit_wit
     gap, effect, closed = _row_with(_gap_rows(), "Web Cache Vulnerability Scanner is built from its 2.0.0 commit")
     assert "two modules raised past the release's pins" in gap
     for named in ("from 2026-12-10 it took the upstream's prebuilt binary", "names that commit as the module version", "as naabu is built", "`v0.0.0-20250824140513-dcbff2215b7a`",
-                  "`golang.org/x/net` from v0.43.0 to v0.62.0", "`golang.org/x/text` from v0.28.0 to v0.43.0",
+                  "`golang.org/x/net` from v0.43.0 to v0.64.0", "`golang.org/x/text` from v0.28.0 to v0.44.0",
                   "never released WCVS with and never tested it against", "`wcvs/go.sum`", "is not used yet",
                   "test_the_build_stops_once_the_release_pins_the_raised_versions_itself",
                   "has not been scanned by any Knight check yet", "the live runs' `knight tools install` built it"):

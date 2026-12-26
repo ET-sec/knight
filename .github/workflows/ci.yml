@@ -1909,12 +1909,12 @@ jobs:
       # hash; GOTOOLCHAIN=local keeps Go from fetching a release other than the one it pins.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: 1.27.3
+          go-version: 1.27.5
           cache: false
       - name: The Go release on the path is the pinned one
         env:
           GOTOOLCHAIN: local
-        run: go version | grep -F ' go1.27.3 '
+        run: go version | grep -F ' go1.27.5 '
       - name: Vet the wrapper
         working-directory: wrapper
         env:
