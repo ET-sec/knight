@@ -277,7 +277,10 @@ verification:
   # still raises a signal is reproduced, every tool of that name read. The
   # description hashes and signals of both inventories are recorded, and a
   # change in either is recorded in fixed words and fails nothing. The tool
-  # gone, or no signal left, is not_reproduced. It is inconclusive when the
+  # gone, or no signal left, is inconclusive: the server knows that it was
+  # looked at, so one clean look never drops the finding, and only a person's
+  # signed rejection closes it. (An older Knight dropped it there, and such a
+  # drop in an older chain still reads.) It is inconclusive too when the
   # second inventory did not run or its parse was refused; its record is not
   # one the mcp row reads (its origin, or not exactly one server); it was read
   # from another server than the finding's; inspect could not read the

@@ -4193,7 +4193,7 @@ def mcp_moved(f, status, second_seq, verdict_seq):
         tools[2] = server.export_tool(server.EXPORT_DESCRIPTION[:-1] + "!")
     else:
         tools = mcp_lab.fresh_tools(pulled=True)
-    verdict = mcp.judge(f, mcp_lab.inventory(tools))
+    verdict = mcp.judge(f, mcp_lab.inventory(tools), clears=True)
     block = findings.reproduce_mcp(f, verdict, {"run_id": "m2", "chain_seq": second_seq, "evidence_sha256": "c" * 64})
     block["changed"] = [*block["changed"], server.SINK]
     return dict(f, status=status, reproduce=block, verification={
@@ -4313,7 +4313,8 @@ def mcp_verdict_data(f, second, **change):
     """The verdict entry knight verify appends for `f`, as it stood before the second inventory, judged on the inspect
     call at `second`: the fields verifier._append writes for an mcp finding."""
     d = second["data"]
-    got = mcp.judge(f, records.open(ENGAGEMENT).read_record(d)["inventory"])
+    # By the rule that could drop a finding on an inventory, as the entries of an older chain were written.
+    got = mcp.judge(f, records.open(ENGAGEMENT).read_record(d)["inventory"], clears=True)
     data = {"finding": f["id"], "replay_entry": second["seq"], "run_id": d["run_id"], "record": d["record"], "record_sha256": d["record_sha256"],
             "evidence_sha256": d["evidence_sha256"], "source_entries": [s["chain_seq"] for s in f["sources"]], "present": got.present,
             "description_sha256s": got.description_sha256s, "signals": got.signals, "first_description_sha256s": got.first_description_sha256s,

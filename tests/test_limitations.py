@@ -6364,7 +6364,12 @@ def test_limitations_says_each_fuzz_type_is_verified_by_a_fresh_run_and_an_obser
                  "Its verdict comes with the audience replay"):
         assert gone not in section, gone
     _gap, decides, _closed = _row_with(_gap_rows(), "The server decides whether its MCP finding is verified or dropped")
-    assert ("The same holds for an `mcp.origin_not_validated` finding, judged on one fresh mcp-fuzz origin run of the same server "
+    # An inspect finding is never dropped on one clean look.
+    for phrase in ("never gets that finding verified: the verdict is `inconclusive`", "closed only by a person's signed rejection",
+                   "A drop an older Knight wrote on such a look stands as it was written", "A finding of `mcp-fuzz` is still dropped on a clean fresh run",
+                   "not that the tool turned clean", "an open finding does not fail `knight ci`"):
+        assert phrase in decides, phrase
+    assert ("This holds for an `mcp.origin_not_validated` finding, judged on one fresh mcp-fuzz origin run of the same server "
             "(`src/knight/verify/mcp_fuzz.py` `judge_origin`)") in decides, decides
     # A rug pull is judged on three fresh runs (Y6) and an audience finding is never dropped (Y5).
     assert ("for an internal authorization server finding, judged on one fresh authorization run (`judge_internal`): a server "

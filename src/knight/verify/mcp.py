@@ -15,12 +15,17 @@ tool into nothing to report. It returns a Verdict:
   a change in either is recorded in fixed words, "the description changed
   between two inventories" and "the signals changed between two inventories",
   and fails nothing;
-- `not_reproduced` when it ran and read the server, the server lists at
-  least one tool, and the tool is gone or no tool of its name raises a signal;
-- `inconclusive` when it did not run or its parse was refused (None), when
+- `inconclusive` when it ran and read the server, the server lists at least
+  one tool, and the tool is gone or no tool of its name raises a signal: the
+  server knows that it was looked at, and can serve Knight a clean list from
+  then on. The finding stays a candidate, and only a person closes it, with a
+  signed rejection. In an older Knight this was `not_reproduced`, and one
+  such look dropped the finding; `clears` asks for that rule, which a reader
+  needs for a drop an older chain holds;
+- `inconclusive` too when it did not run or its parse was refused (None), when
   inspect could not read the server, when the server lists no tools, when
   it holds other than one server, or when a record of the tool is malformed.
-  None of these is ever a not_reproduced.
+  None of these was ever a not_reproduced.
 
 The verdict holds the description hashes and signals of both inventories, the
 finding's (the first) and the second's, and what changed between them, so a
@@ -71,6 +76,8 @@ SIGNALS_CHANGED = "the signals changed between two inventories"
 REPRODUCED = "the second inventory holds a tool of the finding's name, and it still raises a signal"
 GONE = "the second inventory does not hold the tool"
 NO_SIGNAL = "the second inventory holds the tool, and it raises no signal"
+# What follows either of the last two today: why such a look settles nothing.
+NOT_CLEARED = "; the server may serve Knight a clean list since the first look, so the finding stays open until a person rejects it"
 
 Inventory = Sequence[Mapping[str, Any]] | None
 
@@ -165,9 +172,10 @@ def changes(hashes: Sequence[str | None], signals: Sequence[str], first_hashes: 
                                     (SIGNALS_CHANGED, set(signals) == set(first_signals))) if not same]
 
 
-def judge(finding: Mapping[str, Any], inventory: Inventory) -> Verdict:
+def judge(finding: Mapping[str, Any], inventory: Inventory, *, clears: bool = False) -> Verdict:
     """The verdict a second inventory's records give on an mcp finding: whether a tool of its name there still raises
-    a signal, with the description hashes and signals of both inventories and what changed between them."""
+    a signal, with the description hashes and signals of both inventories and what changed between them. A tool gone, or
+    without a signal, is inconclusive; with `clears` it is not_reproduced, the older rule."""
     criteria = table().sha256
 
     def cannot(reason: str) -> Verdict:
@@ -191,6 +199,8 @@ def judge(finding: Mapping[str, Any], inventory: Inventory) -> Verdict:
     field, name = key
     held = [r for r in inventory if r.get("record") == "tool" and r.get(field) == name]
     if not held:
+        if not clears:
+            return cannot(GONE + NOT_CLEARED)
         return Verdict("not_reproduced", False, [], [], first_hashes, first_signals, [], criteria, GONE)
     if not all(_hash(r.get("description_sha256")) and _signals(r.get("signals"), 0) for r in held):
         return cannot("the second inventory's record of the tool does not hold a description hash and signals of the closed set")
@@ -203,6 +213,8 @@ def judge(finding: Mapping[str, Any], inventory: Inventory) -> Verdict:
     signals = [s for s in parse.SIGNALS if s in union]
     changed = changes(hashes, signals, first_hashes, first_signals)
     if not signals:
+        if not clears:
+            return cannot(NO_SIGNAL + NOT_CLEARED)
         return Verdict("not_reproduced", True, hashes, [], first_hashes, first_signals, changed, criteria, NO_SIGNAL)
     return Verdict("reproduced", True, hashes, signals, first_hashes, first_signals, changed, criteria,
                    "; ".join([REPRODUCED, *changed]))

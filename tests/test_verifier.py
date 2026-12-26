@@ -2093,16 +2093,16 @@ def test_a_halted_engagement_refuses_before_any_second_call(verified, home, idle
     ("gone", "the second inventory does not hold the tool"),
     ("pulled", "the second inventory holds the tool, and it raises no signal"),
 ], ids=["gone", "rug-pull"])
-def test_a_tool_gone_or_pulled_on_the_second_look_is_dropped_and_section_6_says_which(tools, words, verified, home, monkeypatch):
-    # The server is the adversary: a clean description on the second look drops the finding, and the drop is never
-    # silent. The verdict records what differed in fixed words, and section 6 prints them.
+def test_a_drop_an_older_knight_wrote_on_a_tool_gone_or_pulled_stands_and_section_6_says_which(tools, words, verified, home, monkeypatch):
+    # An older rule dropped the finding on one clean look. A chain that holds such a drop reads as it did.
     import test_verify_mcp as mcp_lab
     from test_report import NOTES, section, text_of
 
     f = inventoried(verified, monkeypatch)
     second = [t for t in mcp_lab.fresh_tools() if t["name"] != "export_report"] if tools == "gone" else mcp_lab.fresh_tools(pulled=True)
     second_look(monkeypatch, tools=second)
-    (o,) = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1).outcomes
+    with mcp_lab.older_rule(monkeypatch):
+        (o,) = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1).outcomes
     assert o.result == "not_reproduced" and o.reason.startswith(words)
     (v,) = verdicts()
     assert v["kind"] == "finding_dropped"
@@ -2114,13 +2114,37 @@ def test_a_tool_gone_or_pulled_on_the_second_look_is_dropped_and_section_6_says_
     assert f"Dropped: finding {f['id']}" in six and f"{words[0].upper()}{words[1:]}." in six
 
 
+@pytest.mark.parametrize("tools", ["gone", "pulled"])
+def test_a_server_that_turns_clean_once_it_was_looked_at_never_gets_its_finding_dropped(tools, verified, home, monkeypatch):
+    # Failed before: knight verify dropped the finding on this one look.
+    import test_verify_mcp as mcp_lab
+    from test_report import NOTES, section, text_of
+
+    f = inventoried(verified, monkeypatch)
+    second_look(monkeypatch, tools=[t for t in mcp_lab.fresh_tools() if t["name"] != "export_report"] if tools == "gone" else mcp_lab.fresh_tools(pulled=True))
+    for run_id in ("v1", "v2"):
+        (o,) = verifier.verify(ENGAGEMENT, run_id, mcp_scope(verified), verified[2], workers=1).outcomes
+        assert o.result == "inconclusive" and "so the finding stays open until a person rejects it" in o.reason
+    assert [v["kind"] for v in verdicts()] == ["finding_replay_inconclusive"] * 2
+    (after,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]]
+    assert after["status"] == "candidate" and findings.problems(after) == []
+    report = importlib.import_module("knight.report")
+    six = text_of(section(report.render(report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES)), "full"), 6).encode())
+    assert "was inconclusive, so it is still a candidate" in six and "Dropped: finding" not in six
+    # A person who looked closes it, signed, and it stays closed.
+    findings.reject(ENGAGEMENT, f["id"], "the server was mended and read by hand", "operator-1", verified[1], verified[2], verified_scope=verified[0])
+    (closed,) = [g for g in findings.collect(ENGAGEMENT, public_key=verified[2]) if g["id"] == f["id"]]
+    assert closed["status"] == "dropped"
+
+
 def test_a_later_inventory_that_reports_a_dropped_mcp_finding_again_reopens_it(verified, home, monkeypatch):
     import test_verify_mcp as mcp_lab
     from test_report import mcp_scan_through_the_run_loop
 
     f = inventoried(verified, monkeypatch)
     second_look(monkeypatch, tools=[t for t in mcp_lab.fresh_tools() if t["name"] != "export_report"])
-    verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1)
+    with mcp_lab.older_rule(monkeypatch):
+        verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1)
     (drop,) = verdicts()
     assert drop["kind"] == "finding_dropped"
     # A later inventory serves the poisoned tool again: the finding is a candidate once more, as a later scan reopens a

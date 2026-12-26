@@ -4780,10 +4780,10 @@ def _mcp_tool_key(f: dict[str, Any]) -> str:
     return str(std["tool"]) if std.get("tool") is not None else f"sha256:{std.get('tool_name_sha256')}"
 
 
-def _mcp_second_look(f: dict[str, Any], body: dict[str, Any]) -> mcp.Verdict:
+def _mcp_second_look(f: dict[str, Any], body: dict[str, Any], *, clears: bool = False) -> mcp.Verdict:
     """The verdict a second inspect record gives on `f`, the finding as it stood before the record: verify/mcp.py's
     judge on its inventory, or inconclusive in fixed words when the mcp row does not read the record (mcp_unread) or
-    the record's server is not the finding's."""
+    the record's server is not the finding's. `clears` is the judge's own."""
     if not isinstance(body.get("call"), dict) or mcp_unread(body) is not None:
         return _mcp_inconclusive(f, MCP_UNREAD_SECOND)
     origin = _mcp_origin(body, "")
@@ -4795,7 +4795,7 @@ def _mcp_second_look(f: dict[str, Any], body: dict[str, Any]) -> mcp.Verdict:
     if (target != f.get("target") or origin["scheme"] != (f.get("location") or {}).get("scheme")
             or mcp_finding_id(str(f.get("engagement")), target, server, _mcp_tool_key(f)) != f.get("id")):
         return _mcp_inconclusive(f, MCP_OTHER_SERVER)
-    return mcp.judge(f, body.get("inventory"))
+    return mcp.judge(f, body.get("inventory"), clears=clears)
 
 
 def _mcp_which(ordinal: int, of: int) -> str:
@@ -5309,7 +5309,8 @@ def _mcp_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str
     record (verify/mcp.py), and every field the verdict states must be what that gives, the table hash among them.
     A verdict on an inventory older than a source the finding had at the verdict, other than the second inventory
     itself, speaks for an earlier state of the server and moves nothing, as does one whose source entries miss a
-    source the finding had before the second inventory."""
+    source the finding had before the second inventory. A drop is judged by the older rule, the only one
+    that gives one: a drop an older chain holds stands as it was written, and knight verify writes none on an inventory."""
     seq, kind, data = entry["seq"], entry["kind"], entry["data"]
     where = f"audit entry {seq}, a {kind} verdict for finding {f['id']},"
     if (f.get("found_by") or {}).get("tool") == MCP_FUZZ_SOURCE:
@@ -5347,7 +5348,7 @@ def _mcp_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str
     if had != named or any(ref < s["chain_seq"] < seq for s in f["sources"]):
         # An inventory the verdict did not judge reported the finding before the verdict: stale, not forged.
         return None
-    got = _mcp_second_look(before, body)
+    got = _mcp_second_look(before, body, clears=kind == "finding_dropped")
     stated = [data.get(k) for k in ("result", "reason", *MCP_VERDICT_FIELDS[1:], "table_sha256")]
     if [got.result, got.reason, got.present, got.description_sha256s, got.signals, got.first_description_sha256s, got.first_signals, got.changed,
             got.criteria_sha256] != stated:

@@ -7,6 +7,7 @@ markdown-it-py, the dev dependency, as a reader's viewer would show it."""
 
 import ast
 import base64
+import contextlib
 import dataclasses
 import hashlib
 import html
@@ -4996,6 +4997,7 @@ def m5_lab_engagement(tmp_path: Path, monkeypatch) -> tuple[dict, Path, Path, Pa
     from test_run import GARAK, INSPECT, MCP_SERVER
     from test_parse import as_server, inspect
     from test_verifier import AI_RUN, ai_approvals, ai_lab
+    from test_verify_mcp import older_rule
 
     from knight import approval, modelpipe, plan
 
@@ -5038,7 +5040,10 @@ def m5_lab_engagement(tmp_path: Path, monkeypatch) -> tuple[dict, Path, Path, Pa
         assert run.execute(dict(crawl, run_id=run_id), s, pub).status == "failed"
     common = ["--scope", str(path), "--pub", str(pub)]
     assert cli.main(["plan", ENGAGEMENT, *common]) == 0
-    assert cli.main(["verify", ENGAGEMENT, *common, "--run-id", "v1", "--workers", "1"]) == 0
+    # The pair shows a drop on one clean second inventory, as an older Knight wrote it and as its chain still reads.
+    # knight verify writes none there and leaves the finding open.
+    with older_rule(monkeypatch):
+        assert cli.main(["verify", ENGAGEMENT, *common, "--run-id", "v1", "--workers", "1"]) == 0
     files = []
     for n, doc in enumerate(ai_approvals(verified, s)):
         files += ["--approval", str(tmp_path / f"m5-approval-{n}.json")]
@@ -5751,8 +5756,9 @@ def test_a_verified_mcp_findings_tool_name_is_in_the_sanitized_tier_by_its_handl
 @pytest.mark.parametrize("name", MCP_NAMES)
 def test_an_mcp_candidates_tool_name_is_in_the_sanitized_tier_by_its_handle_alone_whatever_its_shape(verified, home, monkeypatch, name, why):
     # Every way an mcp finding stays a candidate prints section 6's Not verified line: with no verdict, after an
-    # inconclusive one (the gate refused the second call), and once a later inventory reopened a drop.
+    # inconclusive one (the gate refused the second call), and once a later inventory reopened a drop an older Knight wrote.
     from test_verifier import mcp_scope, second_look
+    from test_verify_mcp import older_rule
 
     from knight import verifier
 
@@ -5760,7 +5766,8 @@ def test_an_mcp_candidates_tool_name_is_in_the_sanitized_tier_by_its_handle_alon
     if why != "no verdict":
         refused = (lambda call: run.gate.Decision(False, ["refused for this test"])) if why == "inconclusive" else None
         second_look(monkeypatch, tools=[t for t in mcp_named(name) if t["name"] != name], ask=refused)
-        verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1)
+        with older_rule(monkeypatch) if why == "reopened" else contextlib.nullcontext():
+            verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1)
     if why == "reopened":
         mcp_inventoried(verified, monkeypatch, name, "m2")
     (after,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]]
@@ -5777,7 +5784,11 @@ def test_an_mcp_finding_knight_verify_dropped_shows_its_tool_name_in_the_sanitiz
     # The server drops its own finding: a second inventory without the tool, or with its description clean. Before the
     # fix section 6's Dropped line held the name raw in the title, and lint passed it.
     tools = [t for t in mcp_named(name) if t["name"] != name] if second == "gone" else mcp_named(name, pulled=True)
-    after = mcp_verified_by_knight(verified, monkeypatch, name, tools)
+    # Such a drop stands in older chains alone.
+    from test_verify_mcp import older_rule
+
+    with older_rule(monkeypatch):
+        after = mcp_verified_by_knight(verified, monkeypatch, name, tools)
     assert after["status"] == "dropped" and after["verification"]["result"] == "not_reproduced" and findings.problems(after) == []
     full, clean = mcp_name_only_by_handle(verified, name, 6)
     assert f"Dropped: finding {after['id']}, MCP tool {name} raised description signals" in text_of(section(full, 6).encode())

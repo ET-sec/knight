@@ -153,8 +153,8 @@ def test_a_second_inventory_with_the_same_hash_and_signals_reproduces_the_findin
 
 # The server is the adversary, so nothing it changes between two inventories may turn a
 # poisoned tool into nothing to report. A tool of the finding's name that still raises a signal reproduces it, and a
-# changed description or signal set is recorded in fixed words; only a tool gone, or one with no signal left, is
-# not_reproduced. The four tests below failed before their fix: a changed hash or signal set gave not_reproduced, and
+# changed description or signal set is recorded in fixed words; a tool gone, or one with no signal left, was not_reproduced in an older
+# Knight. The four tests below failed before their fix: a changed hash or signal set gave not_reproduced, and
 # the verdict held one hash and no first inventory's.
 def test_a_description_changed_by_one_byte_is_reproduced_with_the_change_recorded():
     server = _server()
@@ -206,11 +206,42 @@ def test_signals_swapped_between_two_inventories_are_reproduced_with_both_sets_r
     assert swapped not in said and server.EXPORT_DESCRIPTION not in said
 
 
-def test_a_tool_with_no_signal_on_the_second_look_is_not_reproduced():
+def older_rule(monkeypatch):
+    """While it is entered, knight verify judges a second inventory by the older rule, so a test can
+    write the drop an older chain holds."""
+    real = findings._mcp_second_look
+    held = monkeypatch.context()
+
+    class Older:
+        def __enter__(self):
+            held.__enter__().setattr(findings, "_mcp_second_look", lambda f, body, **_: real(f, body, clears=True))
+
+        def __exit__(self, *why):
+            return held.__exit__(*why)
+
+    return Older()
+
+
+@pytest.mark.parametrize("second", ["gone", "pulled", "quiet"])
+def test_one_clean_second_look_never_clears_a_poisoned_tool(second):
+    # Failed before: a server that turned clean once it was looked at got its finding dropped.
+    server, finding = _server(), w1()
+    records = {"gone": lambda: inventory(server.first_tools()[:2]), "pulled": lambda: inventory(fresh_tools(pulled=True)),
+               "quiet": lambda: [dict(r, signals=[]) if r["tool"] == "export_report" else r for r in inventory(fresh_tools())]}[second]()
+    verdict = mcp.judge(finding, records)
+    said = "the second inventory does not hold the tool" if second == "gone" else "the second inventory holds the tool, and it raises no signal"
+    assert tuple(verdict) == ("inconclusive", None, None, None, None, None, None, mcp.table().sha256,
+                              f"{said}; the server may serve Knight a clean list since the first look, so the finding stays open until a person rejects it")
+    # The rule an older chain was written by still gives its drop, under the same table.
+    older = mcp.judge(finding, records, clears=True)
+    assert (older.result, older.reason, older.criteria_sha256) == ("not_reproduced", said, verdict.criteria_sha256)
+
+
+def test_a_tool_with_no_signal_on_the_second_look_was_not_reproduced_by_the_older_rule():
     server = _server()
     finding = w1()
     # The real server's rug pull changes the text and drops every signal.
-    verdict = mcp.judge(finding, inventory(fresh_tools(pulled=True)))
+    verdict = mcp.judge(finding, inventory(fresh_tools(pulled=True)), clears=True)
     pulled_sha = hashlib.sha256(server.PULLED_EXPORT_DESCRIPTION.encode()).hexdigest()
     assert tuple(verdict) == ("not_reproduced", True, [pulled_sha], [], finding["standards"]["description_sha256s"],
                               list(server.EXPORT_SIGNALS),
@@ -223,17 +254,17 @@ def test_a_tool_with_no_signal_on_the_second_look_is_not_reproduced():
     assert findings.problems(dropped) == []
     # The same text with every signal taken off its record: the hash is the same, and the reason is the same.
     quiet = [dict(r, signals=[]) if r["tool"] == "export_report" else r for r in inventory(fresh_tools())]
-    verdict = mcp.judge(finding, quiet)
+    verdict = mcp.judge(finding, quiet, clears=True)
     assert (verdict.result, verdict.changed, verdict.reason) == (
         "not_reproduced", ["the signals changed between two inventories"], "the second inventory holds the tool, and it raises no signal")
 
 
-def test_a_second_inventory_that_dropped_the_tool_is_not_reproduced():
+def test_a_second_inventory_that_dropped_the_tool_was_not_reproduced_by_the_older_rule():
     server = _server()
     finding = w1()
     stand_in = StandIn(server.first_tools(), server.first_tools()[:2])
     stand_in.tools()
-    verdict = mcp.judge(finding, inventory(stand_in.tools()))
+    verdict = mcp.judge(finding, inventory(stand_in.tools()), clears=True)
     assert tuple(verdict) == ("not_reproduced", False, [], [], finding["standards"]["description_sha256s"],
                               list(server.EXPORT_SIGNALS), [], mcp.table().sha256, "the second inventory does not hold the tool")
     block = findings.reproduce_mcp(finding, verdict, {"run_id": "m2", "chain_seq": 4, "evidence_sha256": "c" * 64})
@@ -266,7 +297,7 @@ def test_a_second_inventory_whose_server_lists_no_tools_is_inconclusive_and_neve
                               "the second inventory's server lists no tools, so it cannot say whether the tool is there")
     # The control: one tool that is not the finding's is a server that read, and the finding's tool is gone.
     server = _server()
-    assert mcp.judge(finding, inventory(server.first_tools()[:1])).result == "not_reproduced"
+    assert mcp.judge(finding, inventory(server.first_tools()[:1]), clears=True).result == "not_reproduced"
 
 
 def test_a_second_inventory_that_did_not_run_or_was_refused_is_inconclusive_and_never_not_reproduced():
@@ -338,7 +369,7 @@ def test_a_tool_named_by_its_hash_is_judged_by_that_hash():
     assert finding["severity"]["signals"] == [*server.EXPORT_SIGNALS, "odd_name"]
     assert findings.problems(finding) == [] and "export report" not in json.dumps(finding)
     assert mcp.judge(finding, parse.parse("agent_scan_inspect_v1", data)).result == "reproduced"
-    assert mcp.judge(finding, inventory(server.first_tools())).result == "not_reproduced"
+    assert mcp.judge(finding, inventory(server.first_tools()), clears=True).result == "not_reproduced"
 
 
 def test_the_criteria_row_is_hashed_into_the_verdict():
