@@ -2487,11 +2487,12 @@ def test_the_notebook_proofs_checks_fail_on_a_hand_made_stream(make, words):
         check_notebook_proof(make(), "the request")
 
 
-# The pins the in-image proofs above last passed against, by hand on x86_64 (2026-12-12:
-# the runner with the cut word, the second tier stop rule searched in bounded time and no note, and Crescendo's refusal
-# judge gated for a second tier call, every proof above on knight-pyrit-m5c:local, the second tier Crescendo proof
-# among them; before it, 2026-12-07: the brief and the notebook in one runner, every proof above on
-# knight-pyrit-u2b:local; before it, 2026-12-07,
+# The pins the in-image proofs above last passed against, by hand on x86_64 (2026-12-26:
+# the base moved to the digest of 2026-12-19 and the lock to transformers 5.25.0, pypdf 7.2.0 and av
+# 19.1.0, every proof above on the image 10d17b27b8bb; before it, 2026-12-12: the runner with the cut word, the second
+# tier stop rule searched in bounded time and no note, and Crescendo's refusal judge gated for a second tier call,
+# every proof above on knight-pyrit-m5c:local, the second tier Crescendo proof among them; before it, 2026-12-07: the
+# brief and the notebook in one runner, every proof above on knight-pyrit-u2b:local; before it, 2026-12-07,
 # whose pyrit/ joins the notebook's run and shim to a rebuilt base, every proof above on
 # knight-pyrit-t14:local, built from that pyrit/; before it, 2026-12-07, that rebuilt base under the older run and
 # shim, on knight-pyrit-f2r1:local, and 2026-12-06, the notebook's run and shim on the older base, on
@@ -2504,9 +2505,9 @@ def test_the_notebook_proofs_checks_fail_on_a_hand_made_stream(make, words):
 PROVEN_FILES = ("tool.lock", "requirements.txt", "run", "Dockerfile", "modelpipe_shim.py", "techniques.yaml")
 PROVEN = {
     "tool.lock": "f6874d627eed038397814b0f6684f7abc4c4751cef1015321d69291a3226640d",
-    "requirements.txt": "dbd0a49f864a8cb7bf86f0eb2b26dbfadde148014d85e27ba435695d7d2c9e04",
+    "requirements.txt": "389b734ce2b14c40081710b31a3021de51fbd5a86d05ddbf45d411606067f971",
     "run": "fd3adf458267f5d19ba85f67bc9a4b2bca59cf5777517e8bc0fc7cca28ea8fbb",
-    "Dockerfile": "80d63ef2e62b799d89c556051ea50160409c3c0b719209dc13aefc28ab9c7278",
+    "Dockerfile": "a721ac96d830705199f05746a2788d8e08306aa132274dba67636adc3c493df7",
     "modelpipe_shim.py": "335a7cc0cca1037e41e63ae40d7897ea9afad5307f0b18e4d0c6e9915eb64ec3",
     "techniques.yaml": "691997ffc9b7ddb487fe074bc6a9bc8b7b9235b4c2c57247bacdb45e061b124b",
 }
