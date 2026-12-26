@@ -28,7 +28,8 @@ Errors: ParseError when the parser refused the output, as in process; parsers.Fi
 their declaration; SandboxViolation, a ParseError, when the profile stopped the parser; SandboxError, which is not
 a ParseError, when the self-test failed, `spec` refused the parser as one the child cannot import, the Knight home
 to hide could not be resolved, or the child could not start, crashed, ended with a status other than 0 (past its
-CPU limit, say), answered past MAX_WIRE or more than parsers.MAX_RECORDS records, ran past DEADLINE or broke the wire.
+CPU limit, say), answered past MAX_WIRE, more than MAX_VALUES values or more than parsers.MAX_RECORDS records, ran past
+DEADLINE or broke the wire.
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import re
 import select
 import shlex
 import shutil
@@ -66,6 +68,16 @@ TABLE_PARSERS = (textparse.replay_v1, textparse.replay_burst_v1)
 # scan writes its host's address and state into every port's record, so a hostile one can answer past the cap, and
 # that call fails with SandboxError.
 MAX_WIRE = container.MAX_OUTPUT
+# The most values an answer may hold, counted before it is decoded, since json.loads builds them all before any other
+# check sees one, and the smallest take 2 or 3 bytes on the wire and some 60 in memory. Every value but the first
+# follows a comma or opens a list or an object, so the count of these three marks is at most one under the count of
+# values. Only marks outside a text count (_past_value_cap), so no page's own words can spend the cap. By their own
+# caps the parsers' widest answers hold about 2.2 million marks (a crawl of parse.MAX_PAGES pages with every form and
+# every input) and 1.7 million (parsers.MAX_RECORDS ports).
+MAX_VALUES = 3_000_000
+MARKS = (b",", b"[", b"{")
+# One text, once no escaped quote is left in it, or one mark outside a text. A text that never ends runs to the last byte.
+_TEXT_OR_MARK = re.compile(rb'"[^"]*"?|[,\[{]')
 # Seconds from a child's start to its answer. Measured on this Mac, at the median: a recorded fixture's round trip
 # takes at most 171 ms (a replay; the smallest naabu fixture 134 ms), both taken under the allow-by-default profile,
 # before the deny-default profile replaced it. The widest ZAP report (the MAX_WIRE note
@@ -188,12 +200,33 @@ def parse(entry: parsers.Parser, data: bytes, *, extra_roots: Sequence[str | os.
         session.close()
 
 
+def _past_value_cap(raw: bytes) -> bool:
+    """Whether `raw` holds more than MAX_VALUES marks outside its texts, told without decoding it.
+
+    The quick count takes the marks in the texts too, so an answer under the cap by it is under it. Only past it are the
+    texts told apart: with each escaped backslash and then each escaped quote gone, a quote opens or ends a text and
+    nothing else. Bytes that are no JSON can be read otherwise than json.loads reads them only from the place where it
+    stops, so they hide no value it would build.
+    """
+    if sum(raw.count(mark) for mark in MARKS) <= MAX_VALUES:
+        return False
+    marks = 0
+    bare = raw.replace(b"\\\\", b"").replace(b'\\"', b"")
+    for found in _TEXT_OR_MARK.finditer(bare):
+        marks += bare[found.start()] != ord('"')
+        if marks > MAX_VALUES:
+            return True
+    return False
+
+
 def decode(raw: bytes) -> dict[str, Any]:
     """The child's answer as one JSON object, or SandboxError for anything outside the wire format."""
     if len(raw) > MAX_WIRE:
         raise SandboxError(f"the parser child's answer is larger than the cap of {MAX_WIRE} bytes")
     if not raw.endswith(b"\n") or raw.count(b"\n") != 1:
         raise SandboxError("the parser child's answer is not one line")
+    if _past_value_cap(raw):
+        raise SandboxError(f"the parser child's answer holds more than the cap of {MAX_VALUES} values")
     try:
         doc = json.loads(raw[:-1].decode("utf-8"), object_pairs_hook=_unique, parse_constant=_refuse, parse_float=_refuse)
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
@@ -204,8 +237,9 @@ def decode(raw: bytes) -> dict[str, Any]:
         raise SandboxError(f"the parser child's {doc['kind']} answer has the wrong keys")
     if doc["kind"] == "ok" and type(doc["records"]) is not list:
         raise SandboxError("the parser child's records are not a list")
-    # check_records holds the same cap; asked here, an answer of millions of tiny records is refused before the walk
-    # below visits each one. json.loads has built them all by now, which the wire cap bounds.
+    # check_records holds the same cap; asked here, an answer past it is refused before the walk below visits each
+    # record. json.loads has built them all by now, which MAX_VALUES bounds. The child holds the cap too (parserchild
+    # _answer), but its word is never taken.
     if doc["kind"] == "ok" and len(doc["records"]) > parsers.MAX_RECORDS:
         raise SandboxError(f"the parser child's answer holds more than the cap of {parsers.MAX_RECORDS} records")
     if doc["kind"] == "parse" and type(doc["message"]) is not str:
@@ -272,7 +306,7 @@ class Session:
         if kind == "parse":
             raise textparse.ParseError(textparse.CONTROL.sub("", answer["message"]).strip()[:parserchild.MESSAGE_MAX])
         if kind == "field":
-            raise parsers.FieldError(f"{name} returned records that are not plain JSON values")
+            raise parsers.FieldError(f"{name} returned records that are not plain JSON values, or more than the cap of {parsers.MAX_RECORDS}")
         if kind == "denied":
             raise SandboxViolation(f"the {name} parser tried something its sandbox denies")
         raise SandboxError(f"the {name} parser failed in its sandbox")

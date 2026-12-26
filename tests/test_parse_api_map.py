@@ -155,6 +155,24 @@ def test_output_past_the_caps_is_refused():
         parse.api_map_v1(output(*scripts, summary(len(scripts), len(scripts), 0)))
 
 
+def test_lines_past_what_one_map_writes_are_refused_before_the_rest_are_decoded(monkeypatch):
+    # Every line was decoded into one list before the first cap was asked, so 16 MiB of two-byte lines made millions.
+    decoded = []
+    real = parse.loads
+    monkeypatch.setattr(parse, "loads", lambda *args, **kwargs: decoded.append(1) or real(*args, **kwargs))
+    most = parse.MAX_API_SCRIPTS + parse.MAX_API_ENDPOINTS + 1
+    for read in (parse.api_map_v1, parse.api_map_summarized_v1):
+        decoded.clear()
+        with pytest.raises(parse.ParseError, match=f"more than {most} lines"):
+            read(b"1\n" * (most + 500))
+        assert len(decoded) == most
+    # The control: a map at every cap, a line for each script, each endpoint and the summary, is read whole.
+    scripts = [script(f"/s{i}.js") for i in range(parse.MAX_API_SCRIPTS)]
+    points = [endpoint(f"/api/p{i}", script_path="/s0.js", offset=i) for i in range(parse.MAX_API_ENDPOINTS)]
+    whole = output(*scripts, *points, summary(len(scripts), len(scripts), len(points)))
+    assert len(parse.api_map_v1(whole)) == parse.MAX_API_ENDPOINTS
+
+
 def test_text_that_is_not_json_lines_is_refused():
     for data in (b"not json\n", b"[1, 2]\n", b"\xff\xfe\n", b""):
         with pytest.raises(parse.ParseError):

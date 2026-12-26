@@ -103,6 +103,103 @@ def test_host_without_an_ip_is_skipped():
     assert parse.parse("nmap_xml_v1", data) == []
 
 
+@pytest.mark.parametrize("depth", [200, 90], ids=["past_the_record_cap", "under_the_record_cap"])
+def test_a_host_inside_a_host_is_refused_and_its_ports_are_never_counted_again(depth):
+    # nmap writes each host under the root. A walk of the whole tree read every port of the innermost of 200 nested
+    # hosts once for each host around it, 200,000 records from 1,000 ports. Of 90 it gave 90,000, which no cap refused.
+    host = '<host><address addr="10.0.0.1" addrtype="ipv4"/>'
+    ports = '<ports>' + '<port protocol="tcp" portid="1"/>' * 1000 + "</ports>"
+    data = f"<nmaprun>{host * depth}{ports}{'</host>' * depth}</nmaprun>".encode()
+    with pytest.raises(parse.ParseError, match="host or a port out of its place"):
+        parse.nmap_xml_v1(data)
+    # The control: the same ports under one host are read once each.
+    assert len(parse.nmap_xml_v1(f"<nmaprun>{host}{ports}</host></nmaprun>".encode())) == 1000
+
+
+PORT = '<port protocol="tcp" portid="22"><state state="open"/></port>'
+PLACED = f'<host><address addr="10.0.0.1" addrtype="ipv4"/><ports>{PORT}</ports></host>'
+
+
+@pytest.mark.parametrize("body", [
+    f'<host><address addr="10.0.0.1" addrtype="ipv4"/>{PORT}</host>',
+    f'<host><address addr="10.0.0.1" addrtype="ipv4"/><ports><extraports>{PORT}</extraports></ports></host>',
+    f"<runstats>{PLACED}</runstats>",
+    f"{PLACED}<ports>{PORT}</ports>",
+    f'<host><address addr="aa:bb" addrtype="mac"/>{PLACED}</host>',
+], ids=["port_under_the_host", "port_deeper_in_ports", "host_deeper", "ports_under_the_root", "host_in_a_host_with_no_address"])
+def test_a_host_or_a_port_nmap_would_not_write_there_refuses_the_output(body):
+    # Refused, and never left out: a port dropped without a word would read as a port that is not open.
+    with pytest.raises(parse.ParseError, match="host or a port out of its place"):
+        parse.nmap_xml_v1(f"<nmaprun>{PLACED}{body}</nmaprun>".encode())
+
+
+def test_every_host_of_a_scan_is_read_beside_the_elements_nmap_writes_around_it():
+    extra = ('<extraports state="closed" count="998"/>', '<hostscript><script id="x" output="y"/></hostscript>')
+    hosts = "".join(f'<host><status state="up"/><address addr="10.0.0.{n}" addrtype="ipv4"/><ports>{extra[0]}{PORT}</ports>{extra[1]}</host>'
+                    for n in (1, 2))
+    data = f'<nmaprun><hosthint><address addr="10.0.0.1" addrtype="ipv4"/></hosthint>{hosts}<runstats><hosts up="2"/></runstats></nmaprun>'
+    assert [(r["address"], r["port"]) for r in parse.nmap_xml_v1(data.encode())] == [("10.0.0.1", 22), ("10.0.0.2", 22)]
+
+
+def test_nmap_ports_past_the_record_cap_are_refused_before_the_next_record_is_made(monkeypatch):
+    # The registry counts the records once they all stand; by then a flat report at the input cap held some 400,000.
+    monkeypatch.setattr(parsers, "MAX_RECORDS", 3)
+    read = []
+    real = parse._service_name
+    monkeypatch.setattr(parse, "_service_name", lambda service: read.append(1) or real(service))
+    with pytest.raises(parse.ParseError, match="more than 3 ports"):
+        parse.nmap_xml_v1(nmap(PORT * 10))
+    assert len(read) == 3
+    # The cap itself is allowed, and it counts over every host of the report.
+    assert len(parse.nmap_xml_v1(nmap(PORT * 3))) == 3
+    with pytest.raises(parse.ParseError, match="more than 3 ports"):
+        parse.nmap_xml_v1(f"<nmaprun>{PLACED * 4}</nmaprun>".encode())
+
+
+def test_a_number_of_thousands_of_digits_is_no_port_and_no_confidence():
+    # int() raises ValueError past 4300 digits, which is no ParseError, so the call was filed as Knight's own fault.
+    digits = "1" * 5000
+    with pytest.raises(parse.ParseError, match="valid port"):
+        parse.nmap_xml_v1(nmap(f'<port protocol="tcp" portid="{digits}"/>'))
+    [record] = parse.nmap_xml_v1(nmap(f'<port protocol="tcp" portid="22"><service name="ssh" conf="{digits}"/></port>'))
+    assert record["conf"] is None
+
+
+def test_agent_probe_lines_past_the_paths_are_refused_before_they_are_all_kept():
+    # Each line past the cap was kept in a list with its number before the list was counted: 10 MB and more here.
+    data = b"a\n" * 200_000
+    started = not tracemalloc.is_tracing()
+    if started:
+        tracemalloc.start()
+    tracemalloc.reset_peak()
+    before = tracemalloc.get_traced_memory()[0]
+    try:
+        with pytest.raises(parse.ParseError, match="more lines than its"):
+            parse.agent_platform_v1(data)
+        grown = tracemalloc.get_traced_memory()[1] - before
+    finally:
+        if started:
+            tracemalloc.stop()
+    assert grown < 6_000_000, f"{grown} bytes at the peak: every line was kept"
+
+
+def test_wcvs_results_past_the_techniques_are_refused_before_a_record_is_made_of_any(monkeypatch):
+    # One record was made of every result, some 300,000 at the input cap, before a technique named twice was looked for.
+    made = []
+    real = parse._wcvs_result
+    monkeypatch.setattr(parse, "_wcvs_result", lambda *args: made.append(1) or real(*args))
+    doc = _wcvs_doc()
+    site = doc["websites"][0]
+    whole = [{**site["results"][0], "technique": name} for name in parse.WCVS_TECHNIQUES]
+    site["results"] = [*whole, whole[0]]
+    with pytest.raises(parse.ParseError, match="more results than the techniques Knight asks for"):
+        parse.wcvs_json_v1(_wcvs_bytes(doc))
+    assert made == []
+    # The control: one result for each technique is read.
+    site["results"] = whole
+    assert len(parse.wcvs_json_v1(_wcvs_bytes(doc))) == len(made) == len(parse.WCVS_TECHNIQUES)
+
+
 def test_unknown_parser_is_refused():
     with pytest.raises(parse.ParseError, match="no parser"):
         parse.parse("guess", b"")

@@ -39,6 +39,7 @@ from knight.verify import VerifyError, web
 
 MAX_INPUT = 16 * 1024 * 1024
 MAX_FIELD = 256
+MAX_DIGITS = 10  # digits of a whole number nmap writes as text
 # Control, format, zero-width, separator, direction and tag characters: none belongs in a field a person
 # reads. One list, kept in output.py, so what a parser strips is what a renderer would escape.
 CONTROL = output.UNSAFE
@@ -58,7 +59,8 @@ def clean(value: str | None) -> str | None:
 
 def _int(value: str | None) -> int | None:
     # str.isdigit is true for digits of other scripts as well: int() reads "٣" as 3 and raises ValueError on "²".
-    if value is None or not value.isascii() or not value.isdigit():
+    # Past 4300 digits int() raises ValueError too, and no number nmap writes here has more than MAX_DIGITS.
+    if value is None or len(value) > MAX_DIGITS or not value.isascii() or not value.isdigit():
         return None
     return int(value)
 
@@ -212,7 +214,14 @@ def _xml(text: str) -> ET.Element:
 
 
 def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
-    """One record per scanned port from nmap's XML output (`-oX -`)."""
+    """One record per scanned port from nmap's XML output (`-oX -`).
+
+    A host is read under the root and a port under its host's `ports`, where nmap writes them. One anywhere else
+    refuses the output: a host inside a host would have its ports read once for each host around it, under the wrong
+    address, and one left out without a word would read as a port that is not open. The ports are counted as they are
+    read, since off macOS this runs in the harness's own process: past parsers.MAX_RECORDS the output is refused before
+    the next record is made.
+    """
     if len(data) > MAX_INPUT:
         raise ParseError(f"nmap output is larger than {MAX_INPUT} bytes")
     text = _utf8(data)
@@ -232,8 +241,14 @@ def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
         raise ParseError(f"nmap output uses XML that defusedxml refuses ({type(exc).__name__}); refused") from exc
     if root.tag != "nmaprun":
         raise ParseError(f"expected <nmaprun>, found <{clean(root.tag) or ''}>")
+    placed = sum(1 for _ in root.iterfind("host")) + sum(1 for _ in root.iterfind("host/ports/port"))
+    if sum(1 for element in root.iter() if element.tag in ("host", "port")) != placed:
+        raise ParseError("nmap output holds a host or a port out of its place")
+    # Imported here because knight.parsers imports this module to build its table.
+    from knight import parsers
+
     records: list[dict[str, Any]] = []
-    for host in root.iter("host"):
+    for host in root.iterfind("host"):
         address = next(
             (clean(a.get("addr")) for a in host.findall("address") if a.get("addrtype") in ("ipv4", "ipv6")),
             None,
@@ -242,7 +257,9 @@ def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
             continue
         status = host.find("status")
         host_state = clean(status.get("state")) if status is not None else None
-        for port in host.iter("port"):
+        for port in host.iterfind("ports/port"):
+            if len(records) == parsers.MAX_RECORDS:
+                raise ParseError(f"nmap output holds more than {parsers.MAX_RECORDS} ports")
             state_el = port.find("state")
             service = port.find("service")
             name, method = _service_name(service)
@@ -442,9 +459,14 @@ def api_map_summarized_v1(data: bytes) -> dict[str, Any]:
 
 
 def _api_docs(data: bytes) -> list[tuple[int, Any]]:
+    """Every line that is not blank, decoded, with its number. A map writes at most a line for each script (a browser's
+    pages are fewer), one for each endpoint and its summary, so a line past that is refused before it is decoded."""
+    most = MAX_API_SCRIPTS + MAX_API_ENDPOINTS + 1
     docs: list[tuple[int, Any]] = []
     for n, raw in enumerate(utf8(data, "api map output").splitlines(), 1):
         if raw.strip():
+            if len(docs) == most:
+                raise ParseError(f"api map output holds more than {most} lines")
             docs.append((n, loads(raw, f"api map line {n}", unique_keys=True)))
     return docs
 
@@ -4374,9 +4396,12 @@ def agent_platform_v1(data: bytes) -> list[dict[str, Any]]:
         raise ParseError(f"agent probe output is larger than {MAX_INPUT} bytes")
     text = utf8(data, "agent probe output")
     # Only a line feed ends a line, as in garak_report_v1.
-    raws = [(n, raw) for n, raw in enumerate(text.split("\n"), 1) if raw.strip(" \t\r")]
-    if len(raws) > len(AGENT_PATHS):
-        raise ParseError(f"agent probe output holds more lines than its {len(AGENT_PATHS)} paths")
+    raws: list[tuple[int, str]] = []
+    for n, raw in enumerate(text.split("\n"), 1):
+        if raw.strip(" \t\r"):
+            if len(raws) == len(AGENT_PATHS):
+                raise ParseError(f"agent probe output holds more lines than its {len(AGENT_PATHS)} paths")
+            raws.append((n, raw))
     lines: dict[int, dict[str, Any]] = {}
     for n, raw in raws:
         where = f"agent probe line {n}"
@@ -5657,6 +5682,9 @@ def wcvs_json_v1(data: bytes) -> list[dict[str, Any]]:
     # A report whose website holds no technique result tested nothing, whatever else it says, so it is no done call.
     if not results:
         raise ParseError(f"{WCVS}: the website holds no technique result, so the scan tested nothing")
+    # Each technique is named once at most, so more results than techniques are refused before a record is made of any.
+    if len(results) > len(WCVS_TECHNIQUES):
+        raise ParseError(f"{WCVS}: the website holds more results than the techniques Knight asks for")
     records = [_wcvs_result(result, host, port, indicator, proxy) for result in results]
     if len({r["technique"] for r in records}) != len(records):
         raise ParseError(f"{WCVS}: the website names a technique twice")

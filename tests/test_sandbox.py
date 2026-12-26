@@ -9,6 +9,7 @@ import ast
 import base64
 import contextlib
 import hashlib
+import io
 import json
 import os
 import pwd
@@ -19,6 +20,7 @@ import sys
 import sysconfig
 import tempfile
 import time
+import tracemalloc
 import types
 import uuid
 from pathlib import Path
@@ -138,24 +140,102 @@ def test_the_wire_decoder_refuses_duplicate_keys_nan_and_a_second_line(sandbox):
 
 def test_an_answer_of_more_records_than_the_cap_is_refused_before_its_depth_is_walked(sandbox, monkeypatch):
     # Empty lists, three bytes each: an answer just under the wire cap holds over 22 million records, and walking each
-    # one for its depth once took the parent about 20 seconds and 2 GiB. The bound is on this process's CPU time, so
-    # a loaded host under pytest -n auto, where the wall clock passed 20 seconds, does not fail it.
+    # one for its depth once took the parent about 20 seconds and 2 GiB. It is refused now before it is decoded (the
+    # test below). The bound is on this process's CPU time, so a loaded host under pytest -n auto, where the wall clock
+    # passed 20 seconds, does not fail it.
     count = (sandbox.MAX_WIRE - 64) // 3
     raw = b'{"kind":"ok","records":[' + b"[]," * (count - 1) + b"[]]}\n"
     assert len(raw) <= sandbox.MAX_WIRE and count > parsers.MAX_RECORDS
     start = time.process_time()
-    with pytest.raises(sandbox.SandboxError, match=f"more than the cap of {parsers.MAX_RECORDS} records"):
+    with pytest.raises(sandbox.SandboxError, match="more than the cap of 3000000 values"):
         sandbox.decode(raw)
     assert time.process_time() - start < 10
     del raw
     # The count is checked before the depth: one record past the cap never reaches the walk, one at it does.
     walked = []
     monkeypatch.setattr(sandbox, "_depth", walked.append)
-    with pytest.raises(sandbox.SandboxError, match="more than the cap"):
+    with pytest.raises(sandbox.SandboxError, match=f"more than the cap of {parsers.MAX_RECORDS} records"):
         sandbox.decode(b'{"kind":"ok","records":[' + b",".join([b"{}"] * (parsers.MAX_RECORDS + 1)) + b"]}\n")
     assert walked == []
     assert len(sandbox.decode(b'{"kind":"ok","records":[' + b",".join([b"{}"] * parsers.MAX_RECORDS) + b"]}\n")["records"]) == parsers.MAX_RECORDS
     assert len(walked) == 1
+
+
+@pytest.mark.parametrize(("head", "one", "count", "tail"), [
+    (b"", b"[],", 20_000_000, b"[]"),
+    # One record, so the record cap never sees it.
+    (b'{"a":[', b"{},", 20_000_000, b"{}]}"),
+    (b'{"a":[', b"0,", 30_000_000, b"0]}"),
+    # Behind a text that holds an escaped quote, and one that ends in an escaped backslash: neither ends elsewhere.
+    (b'{"b":"\\"","a":[', b"[],", 20_000_000, b"[]]}"),
+    (b'{"b":"\\\\","a":[', b"[],", 20_000_000, b"[]]}"),
+], ids=["records", "inside_one_record", "numbers", "behind_an_escaped_quote", "behind_an_escaped_backslash"])
+def test_an_answer_of_millions_of_values_is_refused_before_it_is_decoded(sandbox, head, one, count, tail):
+    raw = b'{"kind":"ok","records":[' + head + one * count + tail + b"]}\n"
+    # The byte cap holds before the read, but 60 MB of the smallest values decoded to over a gigabyte in the harness.
+    assert len(raw) <= sandbox.MAX_WIRE
+    started = not tracemalloc.is_tracing()
+    if started:
+        tracemalloc.start()
+    tracemalloc.reset_peak()
+    before = tracemalloc.get_traced_memory()[0]
+    try:
+        with pytest.raises(sandbox.SandboxError, match="more than the cap of 3000000 values"):
+            sandbox.decode(raw)
+        grown = tracemalloc.get_traced_memory()[1] - before
+    finally:
+        if started:
+            tracemalloc.stop()
+    assert grown < 200_000_000, f"{grown} bytes at the peak: the answer was decoded"
+
+
+def test_commas_in_a_pages_own_text_spend_nothing_of_the_value_cap(sandbox):
+    # A site that names its form fields with commas made its own crawl fail on a Mac, as Knight's
+    # fault: 4 pages of 64 forms of 64 names of 256 characters.
+    form = {"action": None, "method": "get", "inputs": ["," * parse.MAX_FIELD] * parse.MAX_ITEMS}
+    page = {"kind": "page", "path": "/", "status": 200, "forms": [form] * parse.MAX_ITEMS}
+    lines = [json.dumps(page)] * 4 + [json.dumps({"kind": "summary", "pages": 4})]
+    records = parsers.parse("scrapling_crawl_v1", "\n".join(lines).encode())
+    raw = sandbox.parserchild._line({"kind": "ok", "records": records})
+    assert raw.count(b",") > 4_000_000
+    assert sandbox.decode(raw) == {"kind": "ok", "records": records}
+
+
+@pytest.mark.parametrize(("one", "count"), [(b"[],", 20_000_000), (b'\\"', 30_000_000)], ids=["marks", "escaped_quotes"])
+def test_a_text_that_never_ends_is_refused_and_hides_no_value(sandbox, one, count):
+    # Nothing after an open quote is a value to json.loads either, so it stops there, and the count costs one pass.
+    start = time.process_time()
+    with pytest.raises(sandbox.SandboxError, match="not strict JSON"):
+        sandbox.decode(b'{"kind":"ok","records":["' + one * count + b"," * 4_000_000 + b"\n")
+    assert time.process_time() - start < 10
+
+
+def test_the_value_cap_takes_every_parser_at_its_own_caps(sandbox):
+    # The two widest by count: a port record at the record cap, and a crawl whose every page holds every form and input.
+    [port] = parsers.parse("nmap_xml_v1", (FIXTURES / "nmap" / "juice-shop.xml").read_bytes())
+    raw = sandbox.parserchild._line({"kind": "ok", "records": [port] * parsers.MAX_RECORDS})
+    assert len(sandbox.decode(raw)["records"]) == parsers.MAX_RECORDS
+    form = {"action": None, "method": "get", "inputs": ["a"] * parse.MAX_ITEMS}
+    page = {"kind": "page", "path": "/", "status": 200, "forms": [form] * parse.MAX_ITEMS, "scripts": ["/a"] * parse.MAX_ITEMS}
+    [record] = parse.scrapling_crawl_v1(json.dumps(page).encode() + b'\n{"kind":"summary","pages":1}\n')
+    one = sandbox.parserchild._line({"kind": "ok", "records": [record]})
+    assert sum(one.count(mark) for mark in sandbox.MARKS) * parse.MAX_PAGES < sandbox.MAX_VALUES
+
+
+@pytest.mark.parametrize("said", [
+    lambda records: records,
+    lambda records: {"records": records, "summary": {}},
+], ids=["records", "summarized"])
+def test_the_child_answers_no_more_records_than_the_cap(sandbox, monkeypatch, said):
+    child = sandbox.parserchild
+    monkeypatch.setattr(child, "MAX_RECORDS", 2)
+    for count, kind in ((2, "ok"), (3, "field")):
+        monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(b"")))
+        monkeypatch.setattr(parse, "naabu_json_v1", lambda data, count=count: said([{}] * count))
+        assert json.loads(child._answer("knight.parse:naabu_json_v1"))["kind"] == kind
+    # The parent says what the word covers, since the child gives no count.
+    with pytest.raises(parsers.FieldError, match=f"or more than the cap of {parsers.MAX_RECORDS}"):
+        _finish(sandbox, "naabu_json_v1", {"kind": "field"})
 
 
 def _knight_named(function, qualname):

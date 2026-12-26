@@ -5,9 +5,9 @@ environment it builds and its standard error dropped. Before it reads its input 
 above 2 and lowers its CPU, open file and core dump limits. It then calls the parser the spec names and writes one
 JavaScript Object Notation (JSON) line with a fixed kind: `ok` with the records (and, for a parser that declares one,
 its summary: the spec then names the parser's summarized function, which returns both), `parse` with the parser's own
-refusal cleaned and capped, or `field`, `denied` or `crash` alone. It never writes an exception's text otherwise,
-since that can quote the target. The parent decodes the line strictly, checks the records against their declared
-fields itself and trusts nothing else this module says.
+refusal cleaned and capped, or `field` (records past their cap, or not plain JSON), `denied` or `crash` alone. It
+never writes an exception's text otherwise, since that can quote the target. The parent decodes the line strictly,
+checks the records against their declared fields itself and trusts nothing else this module says.
 
 `canary` and `canary_exec` are the self-test's probes: they try what the profile must deny and say what happened.
 """
@@ -25,7 +25,7 @@ from collections.abc import Callable
 from typing import Any
 
 from knight.parse import CONTROL, MAX_INPUT, ParseError
-from knight.parsers import FieldError
+from knight.parsers import MAX_RECORDS, FieldError
 
 # What one parse may spend: CPU seconds (SIGXCPU past it), open descriptors, and no core file. The widest ZAP report
 # (sandbox.MAX_WIRE's note) takes under a second of wall time in the child, so the CPU cap leaves room; the
@@ -109,7 +109,7 @@ def _answer(spec: str) -> bytes:
     try:
         function: Callable[[bytes], object] = getattr(importlib.import_module(module), name)
         data = sys.stdin.buffer.read(MAX_INPUT + 1)
-        records = function(data)
+        records: Any = function(data)
     except FieldError:
         return _line({"kind": "field"})
     except ParseError as exc:
@@ -117,8 +117,13 @@ def _answer(spec: str) -> bytes:
         return _line({"kind": "parse", "message": CONTROL.sub("", str(exc)).strip()[:MESSAGE_MAX]})
     except BaseException as exc:
         return _line({"kind": "denied" if _denied(exc) else "crash"})
+    summarized = type(records) is dict and set(records) == {"records", "summary"}
+    held = records["records"] if summarized else records
+    if type(held) is list and len(held) > MAX_RECORDS:
+        # Never written, so the parent is not handed what it would refuse. It holds the cap itself all the same.
+        return _line({"kind": "field"})
     try:
-        if type(records) is dict and set(records) == {"records", "summary"}:
+        if summarized:
             # A summarized parser's records and its summary (parsers.SUMMARIES), each plain JSON; the parent checks the
             # summary against its declaration and the records, and takes it only from a parser that declares one.
             _json_only(records["records"])
