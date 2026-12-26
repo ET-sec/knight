@@ -5261,6 +5261,15 @@ def _own(text: str) -> bool:
     return any(p.fullmatch(text) for p in (FINDING_ID, OWN_SHA256, OWN_RECORD))
 
 
+def _split_url(text: str) -> urllib.parse.SplitResult | None:
+    """`text` split as a URL, or None when it cannot be: a bracket of the host left open, among others. A target can write
+    such text into a page's title, and it must not stop a report."""
+    try:
+        return urllib.parse.urlsplit(text)
+    except ValueError:
+        return None
+
+
 class _Handles:
     """The handles of one engagement, made through loot.handle and kept only for one sanitize call."""
 
@@ -5297,8 +5306,11 @@ class _Handles:
 
     def url(self, text: str) -> str:
         """A URL rebuilt from handles: the scheme and port kept, the host a handle, the path one `P-` handle, each query
-        parameter name a `P-` handle with its value left out, and no fragment. A name with no scheme reads as a host."""
-        u = urllib.parse.urlsplit(text)
+        parameter name a `P-` handle with its value left out, and no fragment. A name with no scheme reads as a host, and
+        text no URL can be read from is one `P-` handle."""
+        u = _split_url(text)
+        if u is None:
+            return self.of("path", text)
         if u.scheme and u.netloc:
             try:
                 port = u.port
@@ -5338,8 +5350,8 @@ class _Handles:
         if value.kind == UNCATALOGUED_KIND:
             return [(text, self.of("path", text))]
         out = [(text, self.url(text))]
-        u = urllib.parse.urlsplit(text)
-        if u.scheme and u.netloc:
+        u = _split_url(text)
+        if u is not None and u.scheme and u.netloc:
             if u.hostname:
                 out.append((u.hostname, self.host(u.hostname)))
             if u.path:
@@ -6521,8 +6533,10 @@ def _claimed(model: Model) -> tuple[set[str], set[str]]:
                 elif p.kind in ("path", "param"):
                     routes.add(p.text)
                 elif p.kind == "url":
-                    u = urllib.parse.urlsplit(p.text)
-                    if u.scheme and u.netloc:
+                    u = _split_url(p.text)
+                    if u is None:
+                        routes.add(p.text)
+                    elif u.scheme and u.netloc:
                         names.add(_name(u.hostname or ""))
                         routes.add(u.path)
                     else:
@@ -6558,7 +6572,9 @@ def _prose_problem(kind: str, value: str, sanitized: bool, names: set[str], rout
     """True when prose naming `value` adds a fact about a target: in the full tier a value no claim holds, in the
     sanitized tier anything that is not a handle."""
     if kind == "URL":
-        u = urllib.parse.urlsplit(value)
+        u = _split_url(value)
+        if u is None:
+            return True
         host, path = u.hostname or "", u.path
         if sanitized:
             return not re.fullmatch(r"[ha]-[0-9a-f]{12}", host) or not _handle_path(path)

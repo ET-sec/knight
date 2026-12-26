@@ -3356,6 +3356,31 @@ def test_a_short_value_only_a_record_holds_is_left_alone_unless_it_reads_as_a_pa
     assert re.search(r"the login page passes a sid query parameter at P-[0-9a-f]{12}", raw)
 
 
+@pytest.mark.parametrize("title", ["http://[quillword/login", "see://quill[word]x/login", "https://quillword\u2100/login"])
+def test_a_page_title_no_url_can_be_read_from_stops_neither_tier(home, signed, title):
+    # The record walk learns a page's title that starts as a URL does as one, and urlsplit raises on a bracket
+    # left open, so one page of a target's stopped the sanitized tier, its lint and the signature for good.
+    report = importlib.import_module("knight.report")
+    with pytest.raises(ValueError):
+        urllib.parse.urlsplit(title)
+    scan()
+    record_of("c1", pages=[{"path": "/welcome", "status": 200, "title": title}])
+    audit.append(ENGAGEMENT, "halt", {"by": "tester", "reason": f"the page calls itself {title} here"})
+    raws = render_and_lint(signed, report.RENDERER)
+    assert "quillword" in text_of(raws["full"]) or "quill[word]" in text_of(raws["full"])
+    assert "quill" not in text_of(raws["sanitized"])
+    assert re.search(r"the page calls itself P-[0-9a-f]{12} here", text_of(raws["sanitized"]))
+
+
+def test_tester_prose_with_a_url_nothing_can_read_is_named_by_lint_and_never_raises():
+    report = importlib.import_module("knight.report")
+    for sanitized in (True, False):
+        assert report._prose_problem("URL", "http://[quillword/login", sanitized, set(), set()) is True
+    line = report.Line("fact", (report.Value("http://[quillword/login", "url"),), None)
+    names, routes = report._claimed(types.SimpleNamespace(sections=(report.Section(4, "x", (line,)),)))
+    assert names == set() and routes == {"http://[quillword/login"}
+
+
 def test_a_record_value_that_is_also_a_short_excerpt_is_learned(home, tmp_path, signed):
     # The record walk left out every string equal to a finding's
     # excerpt, as the excerpt rule's to learn, and that rule leaves an excerpt under MIN_EXCERPT alone. nmap's product
