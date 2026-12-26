@@ -192,9 +192,10 @@ SECRET_NAME = re.compile(r"(?i)(?:.*(?:sess|token|secret|passw|pwd|auth(?!or)|cr
 COOKIE_LINE = re.compile(r"(?i)\b(set-cookie|cookie)[ \t]*:[ \t]*([^\r\n]*)")
 # Neither a name nor a value runs into a quote or a bracket, so a URL quoted inside HTML evidence gives the bare value and
 # the markup after it stays. A path parameter (after `;`) applies to its own segment, so its value ends at a slash too;
-# a query value (after `?` or `&`) keeps a slash, which is part of it. HTML writes the `&` as `&amp;` or `&#38;`, whose
-# `;` would otherwise read as a path parameter and cut the value at its first slash.
-URL_VALUE = re.compile(r"""(?:(?:&amp;|&#38;|[?&])([^=;?&#\s/"'<>]+)=([^;?&#\s"'<>)]+)|;([^=;?&#\s/"'<>]+)=([^;?&#\s/"'<>)]+))""")
+# a query value (after `?` or `&`) keeps a slash, which is part of it, and so does the first pair of a fragment (after
+# `#`), where a sign-in answer carries its token. HTML writes the `&` as `&amp;`, `&#38;` or `&#x26;`, zeros in front
+# and either case allowed, whose `;` would otherwise read as a path parameter and cut the value at its first slash.
+URL_VALUE = re.compile(r"""(?:(?:&(?:[aA][mM][pP]|#0*38|#[xX]0*26);|[?&#])([^=;?&#\s/"'<>]+)=([^;?&#\s"'<>)]+)|;([^=;?&#\s/"'<>]+)=([^;?&#\s/"'<>)]+))""")
 AUTHORIZATION = re.compile(r"(?i)\bauthorization[ \t]*:[ \t]*(?:[a-z][a-z0-9-]*[ \t]+)?([^\s,;]+)")
 # The registered authentication schemes (RFC 9110 section 11, the HTTP Authentication Scheme Registry): a header that
 # carries one of these and nothing after it, as a challenge flow or a proxy sends it, holds no credential.

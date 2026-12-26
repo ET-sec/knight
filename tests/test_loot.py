@@ -48,6 +48,14 @@ DETECTED = [
     # HTML writes a link's query separator as `&amp;` or `&#38;`: the value after it is a query value, slash and all.
     ('<a href="/x?a=1&amp;' + 'token=' + 'KNIGHTCANARY/TOKEN0018+==">x</a>', "url_secret", "KNIGHTCANARY/TOKEN0018+=="),
     ('<a href="/x?a=1&#38;' + 'token=' + 'KNIGHTCANARY/TOKEN0019+==">x</a>', "url_secret", "KNIGHTCANARY/TOKEN0019+=="),
+    # Every spelling HTML has for that `&`, and the first pair of a fragment, where a sign-in answer puts
+    # its token (OAuth's implicit grant). The first pair stood bare, and the other spellings lost what follows the slash.
+    ('<a href="/x?a=1&#038;' + 'token=' + 'KNIGHTCANARY/TOKEN0020+==">x</a>', "url_secret", "KNIGHTCANARY/TOKEN0020+=="),
+    ('<a href="/x?a=1&#x26;' + 'token=' + 'KNIGHTCANARY/TOKEN0021+==">x</a>', "url_secret", "KNIGHTCANARY/TOKEN0021+=="),
+    ('<a href="/x?a=1&#X0026;' + 'token=' + 'KN/KNIGHTCANARYTOKEN0022">x</a>', "url_secret", "KN/KNIGHTCANARYTOKEN0022"),
+    ('<a href="/x?a=1&AMP;' + 'token=' + 'KNIGHTCANARY/TOKEN0023+==">x</a>', "url_secret", "KNIGHTCANARY/TOKEN0023+=="),
+    ("Location: https://app.example.com/back#" + "access_token=" + "KNIGHTCANARY/TOKEN0024&state=1", "url_secret", "KNIGHTCANARY/TOKEN0024"),
+    ("/back#" + "id_token=" + "KNIGHTCANARYTOKEN0025", "url_secret", "KNIGHTCANARYTOKEN0025"),
     # The name and the value are joined at run time, so the file holds no `name=value` pair the secret scan reads as a key.
     ("/api?api_key=" + "KNIGHTCANARYAPIKEY0008", "url_secret", "KNIGHTCANARYAPIKEY0008"),
     ("/reset?password=" + "KNIGHTCANARYPASSWORD09", "url_secret", "KNIGHTCANARYPASSWORD09"),
