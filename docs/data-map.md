@@ -705,7 +705,7 @@ The check reads the Python modules under `src/knight` and nothing else:
 ### tool-keys
 
 - Where: `H/engagements/<engagement>.noindex/toolkeys/<source>.key`
-- Holds: a source's API key, sealed
+- Holds: a source's API key, a test account's password, an agent server's token or a credential an AI endpoint returned, sealed under a key the writer card in the same store gives, so a copy of the store opens it without the passphrase
 - Cap: fixed size
 - Lifetime: destroyed at close; replaced by the next key of the source
 - Written by: `src/knight/records.py` `_tool_key_folder`, `src/knight/records.py` `write_tool_key`

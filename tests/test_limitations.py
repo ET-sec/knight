@@ -9152,3 +9152,38 @@ def test_limitations_says_which_typed_secrets_a_refusal_withholds_and_which_it_d
                    "`injection_suspected`", "whatever the input is called", "the call's lane, tool or run id",
                    "The sealed run record keeps the call as it was typed", "A chain written before this keeps the value"):
         assert phrase in effect, phrase
+
+
+def test_each_known_fault_says_what_happens_and_what_to_do_until_it_is_mended() -> None:
+    """The public copy's first table: a stranger reads what this version does wrong, in rows of their own above the limits. A fault of a
+    tool this version runs says what to do meanwhile; one of a tool that is off, or lab alone, says so. Failed before: no such table."""
+    text = (ROOT / "LIMITATIONS.md").read_text(encoding="utf-8")
+    table = text.split("## Known faults in this version", 1)[1].split("## Known gaps", 1)[0]
+    rows = [[cell.strip() for cell in line.strip().strip("|").split("|")] for line in table.splitlines() if line.startswith("| ") and not line.startswith("| Fault |")]
+    assert len(rows) >= 40 and all(len(row) == 3 for row in rows)
+    assert len({row[0] for row in rows}) == len(rows)
+    off = "Before the tool is turned on for targets outside the lab"
+    for gap, effect, closed in rows:
+        assert closed == off or "Meanwhile, " in effect, gap
+        assert closed != off or "`proposed`" in effect or "in the lab alone in this version" in effect, gap
+        assert not any(mark in gap + effect + closed for mark in ("\u2013", "\u2014", "decision", " maintainer ", " train ")), gap
+    assert "[SECURITY.md](SECURITY.md)" in table
+
+
+def test_the_pages_say_that_a_copy_of_the_store_opens_four_kinds_of_secret_without_the_passphrase() -> None:
+    """The slots in `toolkeys/` are sealed under a key the writer card gives, and the card lies in clear beside them. Failed before: the
+    threat model said that nothing in a copy opens a sealed object, and the data map named a source's API key alone."""
+    from knight import datamap, records
+
+    assert records.TOOL_KEY in records.KEY_LABELS  # a label of the key derived from the card, never of the evidence key
+    kinds = ("API key", "password", "token", "credential an AI endpoint returned")
+    model = next(line for line in (ROOT / "docs" / "threat-model.md").read_text(encoding="utf-8").splitlines() if line.startswith("18. "))
+    (row,) = [r for r in datamap.ROWS if r.id == "tool-keys"]
+    _gap, effect, _closed = _row_with(_gap_rows(), "A tool key opens for whoever can read the writer card")
+    for where, words in (("threat model", model), ("data map", row.holds)):
+        for kind in kinds:
+            assert kind in words, (where, kind)
+        assert "passphrase" in words, where
+    assert "Nothing in such a copy opens a sealed object" not in model and "`toolkeys/`" in model
+    for phrase in ("Four kinds of secret", "test account's password", "access token", "live credential an AI endpoint returned", "without the evidence passphrase"):
+        assert phrase in effect, phrase

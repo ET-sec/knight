@@ -114,6 +114,7 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | Golden run | A recorded lab run committed to the repo; CI fails if its findings change without a code change |
 | Canary | A synthetic record, string or credential planted to prove reach or detect misuse without real data |
 | Capture witness | CI infrastructure, not a Knight control: a packet capture on the CI runner's own network namespace, outside every container. Each live test reads it back and judges it against the audit chain while the capture is still running, and the stop step after the tests fails the job when the capture dropped a packet ([witness.md](witness.md)). In prose it is an independent measurement. It is neither the `capture` lane of the catalog nor the audit witness that co-signs chain checkpoints in the editions research |
+| Debut | The release in the last row of the [roadmap](roadmap.md#milestones). A repository that is public before that release is not the debut, so what a page says waits "until the debut" waits for the release, such as the unit tests on a pull request |
 | Decoy | A target the scope flags as a trap; the gate refuses it and the lane stops |
 | SOC | Security operations center, the defender's monitoring team |
 | AJAX | Asynchronous JavaScript and XML: a page that fetches data after it has loaded |

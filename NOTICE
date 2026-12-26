@@ -2,16 +2,71 @@ Knight
 Copyright 2026 Emmanuel Tigoue
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
-It includes no third-party code. The tools Knight runs are installed separately
-and keep their own licenses, listed in catalog/tools.yaml.
 
-It bundles third-party data in config/authorization/, listed with sources in
-config/authorization/sources.toml:
-- The Public Suffix List (public_suffix_list.dat), from publicsuffix.org,
-  under the Mozilla Public License 2.0; the file keeps its license header.
-- The Domain Name System (DNS) root zone trust anchors and the Registration
-  Data Access Protocol (RDAP) bootstrap files for Internet Protocol (IP)
-  addresses, published by the Internet Assigned Numbers Authority (IANA).
-- Mozilla's root certificate authorities (cacert.pem), as extracted by the
-  curl project from Mozilla's certdata.txt, under the Mozilla Public License
-  2.0.
+Knight does not include the tools it runs. Your own machine fetches or builds
+each one when you ask for it, and each keeps its own license. docs/credits.md
+names them all, with links and thanks.
+
+Knight uses the Nmap Security Scanner to scan ports and to name services:
+https://nmap.org/. Nmap is under the Nmap Public Source License,
+https://nmap.org/npsl/. Knight does not ship it.
+
+Knight's repository does include these files by others:
+
+- agent-scan/mcp_client.py is agent_scan/mcp_client.py of Snyk Agent Scan
+  0.6.11, changed by Knight, and agent-scan/mcp_client.patch lists each change.
+  Copyright 2025 Invariant Labs AG. Apache License, Version 2.0.
+  https://github.com/snyk/agent-scan
+- seccomp/docker-default.json is Docker's default system call profile,
+  unchanged, from the moby project's profiles repository. The other
+  seccomp/*.json files are that profile with the changes seccomp/README.md
+  lists. Apache License, Version 2.0. https://github.com/moby/profiles
+- cacert.pem, in config/authorization/ and in each tool folder that holds a
+  copy, is Mozilla's list of root certificate authorities, as extracted by the
+  curl project. Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/. Its
+  source is certdata.txt in the Mozilla source tree, at the address the file's
+  first lines give.
+- config/authorization/public_suffix_list.dat is the Public Suffix List, from
+  https://publicsuffix.org. Mozilla Public License 2.0,
+  https://mozilla.org/MPL/2.0/.
+- config/authorization/ also holds the root zone trust anchors of the Domain
+  Name System (DNS) and the Registration Data Access Protocol (RDAP) lists,
+  published by the Internet Assigned Numbers Authority (IANA).
+  config/authorization/sources.toml names each source.
+- config/supply/keys/nmap.asc is the Nmap Project's public signing key.
+- tests/fixtures/garak/gcg.txt comes from garak, which took it from the work of
+  the llm-attacks project. Its notice is beside it, in gcg.LICENSE.txt. The
+  recorded garak runs in the same folder hold prompts garak sends. garak:
+  Copyright 2023 Leon Derczynski, Apache License, Version 2.0,
+  https://github.com/NVIDIA/garak
+- tests/fixtures/sarif/sarif-schema-2.1.0.json is a schema by OASIS Open. Its
+  notice is beside it, in LICENSE.txt.
+- tests/fixtures/checker/acvp-mldsa65-sigver.json is cut from test values the
+  National Institute of Standards and Technology (NIST) publishes.
+  Its notice is beside it, in acvp.LICENSE.txt.
+  https://github.com/usnistgov/ACVP-Server
+- CODE_OF_CONDUCT.md is adapted from the Contributor Covenant, version 2.1,
+  Creative Commons Attribution 4.0.
+  https://www.contributor-covenant.org/version/2/1/code_of_conduct/
+
+Knight names attack techniques and weakness classes by the public lists of The
+MITRE Corporation:
+
+- MITRE ATT&CK: (c) 2026 The MITRE Corporation. This work is reproduced and
+  distributed with the permission of The MITRE Corporation. The MITRE
+  Corporation (MITRE) hereby grants you a non-exclusive, royalty-free license
+  to use ATT&CK for research, development, and commercial purposes. Any copy
+  you make for such purposes is authorized provided that you reproduce MITRE's
+  copyright designation and this license in any such copy.
+  https://attack.mitre.org/resources/legal-and-branding/terms-of-use/
+- Common Weakness Enumeration (CWE): Copyright (c) 2006-2026 The MITRE
+  Corporation. The MITRE Corporation hereby grants you a non-exclusive,
+  royalty-free license to use CWE for research, development, and commercial
+  purposes. Any copy you make for such purposes is authorized on the condition
+  that you reproduce MITRE's copyright designation and this license in any such
+  copy. https://cwe.mitre.org/about/termsofuse.html
+- MITRE ATLAS: Copyright 2021-2026 MITRE. Apache License, Version 2.0.
+  https://github.com/mitre-atlas/atlas-data
+
+The names of tools, products and companies belong to their owners. Knight uses
+them to say what it runs, and none of them endorses Knight.

@@ -112,12 +112,16 @@ def test_the_rule_set_docs_say_what_the_registry_does():
     assert "The graph lists failed crawls by job" not in decides
     assert "rule set registry" in arch and "`knight-plan/2`" in arch and "Failed jobs" in arch
     assert "Today the only planner rule set" not in arch and "**Failed crawls.**" not in arch
-    # web-1, ai-1 and mcp-1 exist, and none plans an exploit-class call: the three pages that said one set plans only
-    # nmap recon say so.
+    # Five sets exist, and two of them plan exploit-class calls: ai-2's steer rule and verify-ai-1. The three pages that
+    # said no set does name both, and a set registered later fails here until they name it too.
+    from knight import rules
+
+    assert sorted(rules.RULE_SETS) == ["ai-1", "ai-2", "mcp-1", "verify-ai-1", "web-1"]
     for page in (ROOT / "README.md", ROOT / "docs" / "threat-model.md", ROOT / "docs" / "tools" / "README.md"):
         text = page.read_text()
         assert "Today the only planner rule set" not in text, page
-        assert "Today no planner rule set plans an exploit-class call (`web-1`, `ai-1` and `mcp-1` plan recon" in text, page
+        assert "no planner rule set plans an exploit-class call" not in text, page
+        assert "Rule sets `web-1`, `ai-1` and `mcp-1` plan recon, the crawl and scan-class calls. `ai-2`, under a scope with a `steer` menu, and `verify-ai-1` also plan exploit-class work" in text, page
     assert "`knight plan --rules <id>`" in decides
     assert "always plans with it" not in decides and "this version holds one set" not in decides
     assert "knight plan --rules" not in arch and "`--rules`" not in arch

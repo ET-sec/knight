@@ -95,6 +95,8 @@ Facts this record relies on, checked on 2026-10-14 (sources in the notes):
 4. Passkeys never add prompts. The user sets how often Knight asks through the autonomy level, batches and never-auto lifts.
 5. Everything is built and tested before the public release, so these defaults ship together.
 
+Note, 2026-12-26: of these defaults the solo ones are built; the team and enterprise ones are design. The hand check of a real security key, Windows Hello and Touch ID is still owed ([passkeys.md](../passkeys.md)).
+
 ## Notes
 
 - Sources checked on 2026-10-14: W3C WebAuthn Level 3 (Recommendation, 25 August 2026), sections 6.1 and 7.2; FIDO Alliance passkey types; Apple WWDC23 "Deploy passkeys at work" (attestation only on managed devices); Yubico WebAuthn developer guide (algorithms by firmware) and attestation guidance; RFC 9864 (COSE Ed25519 as -19); python-fido2 2.2.1 release notes and source (no macOS platform client); Yubico security advisory YSA-2026-01 (CVE-2026-40947, fixed in python-fido2 2.2.0); W3C WebAuthn issue 1204 (localhost as a secure context); SquareX "Passkeys Pwned" (browser extensions, 2025); SpecterOps "Pass-the-Passkey" (August 2026, assertion replay from logs).

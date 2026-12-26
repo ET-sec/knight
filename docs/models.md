@@ -241,7 +241,7 @@ Use it only after the local model works, with your own Anthropic API key, never 
 
    **Upgrading:** a `knight.toml` written before prices were keyed by model, with `input_usd_per_million_tokens` and `output_usd_per_million_tokens` directly under `[advisor.prices]`, is refused when it is read, and `knight plan` stops until the pair is moved under `[advisor.prices."<model ID>"]` for the configured model, as in the block above. Check the figures against the provider's price page for that model as you move them.
 
-3. Put the key in the environment for the one command: `ANTHROPIC_API_KEY=... knight plan ...`. Knight reads it from there only, never writes it, and refuses a value that looks like a Claude.ai sign-in token.
+3. Put the key in the environment of one terminal without typing it into a command, which the shell would keep in its history: `read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY`, then `knight plan ...`, then `unset ANTHROPIC_API_KEY`. Knight reads it from there only, never writes it, and refuses a value that looks like a Claude.ai sign-in token.
 
 Knight asks only the Anthropic models it holds a request shape for (`ANTHROPIC_MODELS` in `src/knight/providers.py`), because the current models refuse settings the earlier ones took. Any other model ID is refused when the configuration is read, before any request:
 

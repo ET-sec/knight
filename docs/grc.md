@@ -116,7 +116,7 @@ Nothing is published before the final Release milestone: no public repository, n
 - every milestone is finished and its exit test passes
 - an independent reviewer attacks Knight itself, and every finding is fixed or listed in [LIMITATIONS.md](../LIMITATIONS.md)
 - counsel has answered the open legal questions in [LIMITATIONS.md](../LIMITATIONS.md)
-- diagrams are re-rendered and private vulnerability reporting is turned on
+- diagrams are re-rendered, and private vulnerability reporting is turned on from the first day the repository is public
 
 Each milestone close is planned to get a review covering policy bypass, the evidence chain, documentation claims, an attack on Knight, a clean-machine install and writing quality. The [security checklist](security-checklist.md) is run before every release and after any change to the gate, the harness, a lane or a deployment file.
 

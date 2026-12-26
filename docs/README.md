@@ -55,6 +55,7 @@ Status: partly built. The policy gate, scope and approval signing, batch approva
 | [diagrams/](diagrams/README.md) | Rendered views of the system, harness, decisions and each lane |
 | [lessons.md](lessons.md) | Problems found while building Knight, the principle each one taught, and why the code looks the way it does |
 | [glossary.md](glossary.md) | Knight's own terms: lane, Joust, Squire, harness, gate |
+| [credits.md](credits.md) | The tools, images, libraries and lists Knight stands on, each with its maker, license and link |
 | [research/](research/) | The market, threat, regulatory and agent-security research behind the design (reports 01 to 05 and the synthesis) |
 
 ## Repository files
