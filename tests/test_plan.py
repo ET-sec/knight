@@ -1429,7 +1429,7 @@ def test_reading_a_sealed_plan_twice_leaves_it_current(home, tmp_path, keys, cap
 
 @needs_opa
 def test_cli_prints_the_ranking_with_its_factors(home, tmp_path, keys, capsys):
-    path = signed(tmp_path, keys, targets=["lure.lab.test", TARGET], flagged_decoys=["lure.lab.test"])
+    path = signed(tmp_path, keys, targets=["lure.lab.test", TARGET], flagged_decoys=["lure.lab.test"], resolved={"lure.lab.test": []})
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
     out = capsys.readouterr().out
     assert "rules web-1  advisor off" in out
@@ -2363,7 +2363,7 @@ def test_the_preflight_refuses_a_decoy_candidate_as_a_decoy_whether_or_not_the_g
     path = signed(tmp_path, keys)
     doc = plan.make("lab-001", path, keys[1])
     verified = scope.verify(path, keys[1])
-    verified["flagged_decoys"] = [TARGET]
+    verified["flagged_decoys"], verified["resolved"] = [TARGET], {TARGET: []}
     if gate_state != "answered":
         unanswered_calls(monkeypatch)
     words = f'target "{TARGET}" is flagged as a decoy, lane stops'

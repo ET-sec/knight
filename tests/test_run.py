@@ -3211,7 +3211,7 @@ def test_tool_and_guard_containers_carry_the_lane(verified, home, docker):
 def test_a_gate_refusal_for_a_decoy_sets_stop_lane(tmp_path, home, docker):
     path = tmp_path / "decoy.yaml"
     doc = yaml.safe_load(EXAMPLE.read_text())
-    doc["scope"]["flagged_decoys"] = ["juice-shop.lab.test"]
+    doc["scope"] |= {"flagged_decoys": ["juice-shop.lab.test"], "resolved": {"juice-shop.lab.test": []}}
     path.write_text(yaml.safe_dump(doc))
     private, public = tmp_path / "d.key", tmp_path / "d.pub"
     scope.generate_key(private, public)
@@ -3222,11 +3222,44 @@ def test_a_gate_refusal_for_a_decoy_sets_stop_lane(tmp_path, home, docker):
     assert entry["decoy"] is True and entry["lane_stopped"] is False
 
 
+class _DecoyProofProver(authorize.Prover):
+    """A prover whose proof for the call's target was refused at a decoy (authorize.DecoyAnswer), or at no decoy."""
+
+    def __init__(self, decoy: bool) -> None:
+        super().__init__()
+        self.decoy = decoy
+
+    def attach(self, scope: dict, target: str) -> dict:
+        out = copy.deepcopy(scope)
+        proof = {"verified": False, "method": "well_known", "reason": "its name points at a decoy", **({"decoy": True} if self.decoy else {})}
+        out.setdefault("authorization", {})["domain_proofs"] = {target: proof}
+        return out
+
+
+@needs_opa
+@pytest.mark.parametrize("decoy", [True, False])
+def test_a_gate_refusal_of_a_call_whose_owners_proof_met_a_decoy_stops_the_lane(tmp_path, home, docker, decoy):
+    # The prover no longer fetches a host's file from a decoy, and its refused proof
+    # carries the decoy; the call the gate then refuses still stops its lane, as the screen would have. Failed before
+    # its change: the lane went on. With no decoy on the proof, a refusal stops nothing more than before.
+    path = tmp_path / "excluded.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    # An empty resolved record for the name, as A011 asks of an excluded name (it lies on the joint tree beside this).
+    doc["scope"] |= {"excluded": ["juice-shop.lab.test"], "resolved": {"juice-shop.lab.test": []}}
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / "e.key", tmp_path / "e.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    result = run.execute(dict(SCAN), scope.verify(path, public), public, prover=_DecoyProofProver(decoy))
+    assert result.status == "refused" and result.gate_refused is True and result.stop_lane is decoy
+    assert result.failure_class == (failure.DECOY if decoy else failure.TARGET_CAUSED)
+
+
 def _decoy_scope(tmp_path):
     """The lab scope with the lab's shop flagged as a decoy, signed and verified, and the public key."""
     path = tmp_path / "decoy.yaml"
     doc = yaml.safe_load(EXAMPLE.read_text())
-    doc["scope"]["flagged_decoys"] = ["juice-shop.lab.test"]
+    doc["scope"] |= {"flagged_decoys": ["juice-shop.lab.test"], "resolved": {"juice-shop.lab.test": []}}
     path.write_text(yaml.safe_dump(doc))
     private, public = tmp_path / "d.key", tmp_path / "d.pub"
     scope.generate_key(private, public)
@@ -9146,12 +9179,19 @@ OFF_LAB = dict(SCAN, target=NAME)
 UNTESTED = "a family 4 call connects over IPv4 alone"
 
 
+def recorded_names(*lists) -> dict:
+    """The scope's `resolved` record for the names of the exclusions and decoys given, each with no address: the gate and
+    scope.verify refuse a scope that leaves one out."""
+    return {e: [] for entries in lists for e in entries if any(c.isalpha() for c in e) and ":" not in e}
+
+
 def off_lab_scope(*more: str, excluded=(), decoys=()) -> dict:
     """The lab scope in internal mode, which lets a name off the lab be a target, with the documentation range its
     answers use under the targets, since the screen wants a scope range for a special-use answer."""
     s = scope.load(EXAMPLE)
     s["targets"] = [NAME, "203.0.113.0/24", *more]
     s["excluded"], s["flagged_decoys"] = list(excluded), list(decoys)
+    s["resolved"] = recorded_names(excluded, decoys)
     s["authorization"] = {"mode": "internal", "approver": "lab owner", "ticket": "LAB-1", "signature_verified": True}
     return s
 
@@ -10586,6 +10626,7 @@ def signed_off_lab(tmp_path, targets=(NAME, "203.0.113.0/24"), excluded=(), deco
     doc = yaml.safe_load(EXAMPLE.read_text())
     doc["scope"]["targets"] = list(targets)
     doc["scope"]["excluded"], doc["scope"]["flagged_decoys"] = list(excluded), list(decoys)
+    doc["scope"]["resolved"] = recorded_names(excluded, decoys)
     doc["scope"]["authorization"] = authorization or {"mode": "internal", "approver": "lab owner", "ticket": "LAB-1"}
     if address_families is not None:
         doc["scope"]["address_families"] = list(address_families)

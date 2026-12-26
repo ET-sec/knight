@@ -162,7 +162,7 @@ def resign(doc, keys, **changes):
     "changes, reason",
     [
         ({"run_id": "r0"}, "batch run_id 'r0' does not match"),
-        ({"engagement": "other"}, "batch engagement 'other' does not match"),
+        ({"engagement": "other"}, "batch engagement does not match the call's"),
         ({"plan_sha256": "0" * 64}, "batch plan_sha256"),
         ({"signed_by": "someone"}, "the scope operator is"),
         ({"nonce": ""}, "batch has no nonce"),
@@ -177,6 +177,15 @@ def test_a_signed_batch_for_something_else_is_refused(home, tmp_path, keys, caps
     result = run.execute(dict(calls[0]), verified(path, keys), keys[1], batch_doc=doc)
     assert result.status == "refused"
     assert reason in result.reasons[0]
+
+
+def test_a_batch_of_another_engagement_leaves_its_id_in_no_entry_of_this_chain(home, tmp_path, keys, capsys, docker):
+    _, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
+    doc = resign(json.loads(out.read_text()), keys, engagement="other-client-007")
+    result = run.execute(dict(calls[0]), verified(path, keys), keys[1], batch_doc=doc)
+    chain = audit.chain_path("lab-001").read_text(encoding="utf-8")
+    assert result.status == "refused" and "batch engagement does not match the call's" in chain
+    assert "other-client-007" not in chain and "other-client-007" not in " ".join(result.reasons)
 
 
 def test_an_item_that_differs_from_the_call_is_refused(home, tmp_path, keys, capsys, docker):
@@ -359,7 +368,7 @@ def test_a_plan_the_chain_contradicts_is_never_signed(home, tmp_path, keys, caps
 
 def test_a_plan_from_another_scope_is_never_signed(home, tmp_path, keys, capsys):
     path, doc, _ = planned(tmp_path, keys, capsys)
-    other = signed(tmp_path, keys, flagged_decoys=["decoy.lab.test"])
+    other = signed(tmp_path, keys, flagged_decoys=["decoy.lab.test"], resolved={"decoy.lab.test": []})
     with pytest.raises(batch.BatchError, match="another scope"):
         batch.sign(doc, verified(other, keys), keys[1], keys[0], "r9")
 

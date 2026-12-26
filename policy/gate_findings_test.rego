@@ -61,3 +61,33 @@ test_blank_owner_statement_refused if {
 	s := object.union(g.with_auth(object.union(g.self_owned, {"owner_statement": "   "})), {"targets": ["localhost"], "excluded": [], "flagged_decoys": []})
 	not A(object.union(g.recon, {"target": "localhost"}), s)
 }
+
+# An excluded or decoy name with no key under resolved was accepted, and its host
+# then stayed reachable by address, through an in-scope range or behind another in-scope name. Every call under such a
+# scope is refused, and the reason names the entry. Failed before: the calls below were allowed.
+unrecorded_msg(e) := sprintf("the scope excludes or flags %q and its resolved record has no key for it, so that host could be reached by address: list the name's A and AAAA addresses there, or an empty list when it has none, and sign the scope again", [e])
+
+test_a_scope_with_an_unrecorded_excluded_or_decoy_name_refuses_every_call if {
+	bare := object.remove(g.scope, ["excluded", "flagged_decoys", "resolved"])
+	every key in ["excluded", "flagged_decoys"] {
+		other := {"excluded": "flagged_decoys", "flagged_decoys": "excluded"}[key]
+		s := object.union(bare, {key: ["Printer.lab."], other: []})
+		every call in [at("10.20.0.7"), at("juice-shop"), object.union(at("juice-shop"), {"resolved_address": "10.20.0.7"})] {
+			not A(call, s)
+			unrecorded_msg("Printer.lab.") in D(call, s)
+			gate.run_wide with input as call with data.scope as s with time.now_ns as g.noon
+		}
+
+		# The record is what refuses the host by address, and an empty list is the signer's word that it has none.
+		recorded := object.union(s, {"resolved": {"printer.lab": ["10.20.0.7"]}})
+		not A(at("10.20.0.7"), recorded)
+		not unrecorded_msg("Printer.lab.") in D(at("10.20.0.7"), recorded)
+		A(at("10.20.0.5"), recorded)
+		A(at("10.20.0.7"), object.union(s, {"resolved": {"printer.lab": []}}))
+	}
+}
+
+test_an_excluded_or_decoy_address_or_range_needs_no_record if {
+	bare := object.remove(g.scope, ["excluded", "flagged_decoys", "resolved"])
+	A(at("10.20.0.7"), object.union(bare, {"excluded": ["10.20.0.16/28", "2001:db8::5"], "flagged_decoys": ["10.20.0.40"]}))
+}

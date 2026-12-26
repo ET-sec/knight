@@ -267,6 +267,9 @@ SERVED_CHECKED = "Knight fetched the file served from it: "
 # How a refusal of the file on a host under well_known names the DNS record Knight looked for first.
 RECORD_CHECKED = "Knight looked for the owner's DNS record first: "
 WELL_KNOWN_PATH = "/.well-known/knight-authorization.txt"
+SECURITY_TXT_PATH = "/.well-known/security.txt"
+# The contact check's reason when the host's name gives no address Knight may dial (Prover.screened_address).
+SECURITY_TXT_UNSCREENED = "not fetched: Knight fetches it only from an address its resolvers agree on and the scope's lists allow, and this name gave none"
 # No lookup request for a target name off the lab starts after this many seconds, the list scan's old timeout; a
 # request already sent still ends within doh.DEADLINE_SECONDS.
 RESOLVE_SECONDS = 60
@@ -297,6 +300,11 @@ class AuthorizationError(Exception):
     def __init__(self, message: str = "", outside: dict[str, list[str]] | None = None) -> None:
         super().__init__(message)
         self.outside = {kind: list(values) for kind, values in (outside or {}).items() if values}
+
+
+class DecoyAnswer(AuthorizationError):
+    """A host's own file is not fetched since its name points at an address or alias the scope flags as a decoy. The proof
+    carries `decoy`, and the call stops its lane on it as the screen would have stopped it (Prover.decoy_reason)."""
 
 
 class PinnedFileError(AuthorizationError):
@@ -680,6 +688,16 @@ def _lost(entry: str, result: dict[str, Any]) -> str:
         # The reason already says the pinned data changed; the stop says it is Knight's, never the owner's.
         return f"Knight cannot check the owner's proof for {entry}: {result.get('reason')}"
     return f"the owner's proof for {entry} no longer holds: {result.get('reason')}"
+
+
+def _weakened(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    """A proof that held at a strength in STRONG and holds now at one outside it."""
+    return holds(before) and holds(after) and before.get("strength") in STRONG and after.get("strength") not in STRONG
+
+
+def _weaker(entry: str, before: dict[str, Any], after: dict[str, Any]) -> str:
+    """Why a proof that fell from a strong strength to a weak one stopped the run: work the strong one opened may be running."""
+    return f"the owner's proof for {entry} fell from strength {before.get('strength')} to {after.get('strength')}, which {opens(after.get('strength'))}, so work it no longer opens may be running"
 
 
 def _expired(proof: dict[str, Any], now: datetime) -> bool:
@@ -1088,6 +1106,7 @@ class Prover:
         now = self._now()
         kept_at: datetime | None = None
         first = stale = revoke = False
+        weaker: str | None = None
         with self._lock:
             # Compared with what is stored now, under the lock: of several workers that noticed at once, one acts.
             current = self._cache.get(key)
@@ -1106,6 +1125,9 @@ class Prover:
                     self._owed.discard(key)
             if kept_at is None:
                 revoke = held and not holds(result)
+                if not revoke and current is not None and _weakened(current[1], result):
+                    # A strong proof fell to a weak one: the gate refuses new strong work, and the run stops what runs.
+                    revoke, weaker = True, _weaker(entry, current[1], result)
                 self._cache[key] = (now, result)
                 if key[0] not in self._cache_scopes:
                     self._cache_scopes[key[0]] = copy.deepcopy(scope)
@@ -1133,7 +1155,7 @@ class Prover:
                             self._owed.add(key)
             return result
         if revoke:
-            self._stop(scope, entry, result, stale, own=own)
+            self._stop(scope, entry, result if weaker is None else {**result, "reason": weaker}, stale, why=weaker, own=own)
         elif own is not None:
             self._write(own)
         return result
@@ -1272,6 +1294,8 @@ class Prover:
                 return scope
             if holds(before) and not holds(after):
                 raise AuthorizationError(_lost(entry, after))
+            if _weakened(before, after):
+                raise AuthorizationError(_weaker(entry, before, after))
         return scope
 
     # --- the signed phone callback (decision 0030, OQ6)
@@ -1557,7 +1581,7 @@ class Prover:
         except (AuthorizationError, doh.DnsError) as exc:
             # The outside values the reason quotes go beside it, so the report's sanitized tier can learn them.
             outside = getattr(exc, "outside", None)
-            result = {"verified": False, "method": method, "reason": str(exc), **({"outside": outside} if outside else {})}
+            result = {"verified": False, "method": method, "reason": str(exc), **({"outside": outside} if outside else {}), **({"decoy": True} if isinstance(exc, DecoyAnswer) else {})}
         except Exception as exc:  # noqa: BLE001 - fail closed: any other failure is a failed proof, with its reason
             # A target, its zone or a registry may have written the text, and this entry outlives the evidence, so it
             # names the type and hash alone (doh._failure). Knight's own errors above keep their words.
@@ -1748,14 +1772,62 @@ class Prover:
             return self._well_known_file(scope, entry, now, lookups)
         except ProofUnknown as exc:
             raise ProofUnknown(f"{exc}. {RECORD_CHECKED}{record}") from exc
+        except DecoyAnswer as exc:
+            # A decoy answer stays one, so the call still stops its lane on it.
+            raise DecoyAnswer(f"{exc}. {RECORD_CHECKED}{record}") from exc
         except AuthorizationError as exc:
             raise AuthorizationError(f"{exc}. {RECORD_CHECKED}{record}") from exc
 
     def _well_known_file(self, scope: dict[str, Any], entry: str, now: datetime, lookups: list[dict[str, Any]]) -> dict[str, Any]:
-        url = f"https://{_canonical(entry)}{WELL_KNOWN_PATH}"
-        expires = self._owner_file(scope, url, lambda: self._fetcher()(url, None, {"accept": "text/plain"}), now, lookups, {})
+        host = _canonical(entry)
+        url = f"https://{host}{WELL_KNOWN_PATH}"
+        address = self.screened_address(scope, host)
+        expires = self._owner_file(scope, url, lambda: self._fetcher_at()(address, host, WELL_KNOWN_PATH, {"accept": "text/plain"}), now, lookups,
+                                   {"address": address})
         # One vantage point and no DNSSEC: weaker than the DNS record, and the record says so.
         return {"verified": True, "method": "well_known", "name": url, "resolvers": [], "dnssec": "not_applicable", "strength": "well_known", "expires": expires}
+
+    def screened_address(self, scope: dict[str, Any], name: str) -> str:
+        """The address Knight dials for a file of the host's own (the owner's file under well_known, its security.txt):
+        the one its resolvers agree on for the name, with every answer of both families and every alias held to the
+        screen a call's target meets (screen), this machine's own networks among them, so a name that points at an
+        address the scope excludes or flags as a decoy, or at one on the never-connect list, is never dialled.
+        Before it the file was fetched by name through this machine's own lookup. A lookup that only
+        Knight's side failed is unknown (ProofUnknown); any other refusal is the target's (AuthorizationError)."""
+        found = self.target_address(name)
+        why, decoy = screen(found, scope, lambda: host_networks())
+        if why is None and found.address is None:
+            why = found.reason or f"{name!r} has no address to screen"
+        if why is not None:
+            said = f"Knight fetches a file of {name} only from an address its resolvers agree on and the scope's lists allow: {why}"
+            if decoy:
+                # Never an early end at a decoy: the call still stops its lane on this proof.
+                raise DecoyAnswer(said)
+            if found.failure_class == failure.INFRA_TRANSIENT:
+                raise ProofUnknown(said)
+            raise AuthorizationError(said)
+        return found.address
+
+    def decoy_reason(self, scope: dict[str, Any], target: str) -> str | None:
+        """Why the call stops its lane, as the run loop's screen stops one at a decoy: the owner's proof attach gave an entry
+        `target` falls under was refused since the entry's name points at a flagged decoy (DecoyAnswer); or None."""
+        proofs = (scope.get("authorization") or {}).get("domain_proofs") or {}
+        for entry in self.entries_for(scope, target):
+            proof = proofs.get(_canonical(entry))
+            if isinstance(proof, dict) and proof.get("decoy") is True:
+                return str(proof.get("reason"))
+        return None
+
+    def security_txt(self, scope: dict[str, Any], host: str, now: datetime) -> dict[str, Any]:
+        """security_txt for a host the scope names, fetched from its screened address (screened_address), or not fetched."""
+        name = _canonical(host)
+        try:
+            address = self.screened_address(scope, name)
+        except AuthorizationError:
+            # The host's own proof names the screen's reason; this entry keeps Knight's fixed words.
+            return {"url": f"https://{name}{SECURITY_TXT_PATH}", "found": False, "reason": SECURITY_TXT_UNSCREENED}
+        at = self._fetcher_at()
+        return security_txt(lambda url, body, headers: at(address, name, SECURITY_TXT_PATH, headers), name, now)
 
     def _served(self, scope: dict[str, Any], entry: str, now: datetime, lookups: list[dict[str, Any]]) -> dict[str, Any]:
         """The scope's file fetched from one address for one host listed under well_known (OQ2): bound to that host.
@@ -2771,7 +2843,7 @@ def security_txt(fetch: doh.Fetch, host: str, now: datetime) -> dict[str, Any]:
     entry and to the terminal, so each is given by its length and SHA-256, never as text. The operator reads the file
     itself at the recorded URL, and can tell a value they read there from another by its hash.
     """
-    url = f"https://{_canonical(host)}/.well-known/security.txt"
+    url = f"https://{_canonical(host)}{SECURITY_TXT_PATH}"
     try:
         status, headers, body = fetch(url, None, {"accept": "text/plain"})
     except doh.DnsError as exc:

@@ -4823,3 +4823,46 @@ def test_the_form_time_problem_asks_about_is_the_schemas_own_and_any_other_is_le
     for other in ("whenever", "2027-12-31", 1830297599, None, ["2027-12-31T23:59:59Z"]):
         assert scope.time_problem({"window": {"start": other, "end": other}, "standing_approvals": [{"expires": other}, "x"]}) is None
     assert scope.time_problem({}) is None and scope.time_problem({"window": "always", "standing_approvals": "none"}) is None
+
+
+# A scope that excluded a host, or flagged a decoy, by a name with no key under
+# resolved was signed and verified, and the host then stayed reachable by its address. Neither happens now, and the
+# signer reads which name lacks its record. Failed before: both were accepted.
+def _unrecorded(field, name):
+    return (f"{field} lists {name!r} and resolved has no key for it, so that host could be reached by address: list the name's A and AAAA "
+            "addresses under resolved, or an empty list when it has none, and sign the scope again")
+
+
+@pytest.mark.parametrize("resolved", [None, {}, {"other.lab.test": ["192.0.2.7"]}])
+@pytest.mark.parametrize("field", ["excluded", "flagged_decoys"])
+def test_an_excluded_or_decoy_name_with_no_record_is_refused_at_the_signature_and_at_every_read(lab, keys, field, resolved):
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"][field] = ["192.0.2.0/29", "Printer.lab.test"]
+    if resolved is not None:
+        doc["scope"]["resolved"] = resolved
+    lab.write_text(yaml.safe_dump(doc))
+    assert schema.check_scope(doc) == [], "nothing before this check says no"
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0])
+    assert str(refused.value) == f"{lab}: {_unrecorded(field, 'Printer.lab.test')}"
+    assert not scope.signature_path(lab).exists()
+    signed_by_hand(lab, keys)
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.verify(lab, keys[1])
+    assert str(refused.value) == f"{lab}: {_unrecorded(field, 'Printer.lab.test')}"
+
+
+@pytest.mark.parametrize("addresses_of", [["192.0.2.7", "2001:db8::7"], []])
+def test_a_recorded_name_an_address_and_a_range_are_signed_and_verified_as_before(lab, keys, addresses_of):
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"] |= {"excluded": ["Printer.lab.test", "192.0.2.9", "192.0.2.16/28"], "flagged_decoys": ["2001:db8::/64", "::ffff:192.0.2.40"],
+                     "resolved": {"printer.lab.test.": addresses_of}}
+    lab.write_text(yaml.safe_dump(doc))
+    scope.sign(lab, keys[0])
+    assert scope.verify(lab, keys[1])["resolved"] == {"printer.lab.test.": addresses_of}
+
+
+def test_lists_not_of_the_schemas_form_are_left_to_the_schema():
+    for lists in ({}, {"excluded": "a.test"}, {"excluded": [7], "flagged_decoys": None}):
+        assert scope.tripwire_problem(lists) is None
+    assert scope.tripwire_problem({"excluded": ["a.test"], "resolved": ["a.test"]}) == _unrecorded("excluded", "a.test")

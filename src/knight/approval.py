@@ -220,6 +220,8 @@ def verify(approval: dict[str, Any], call: dict[str, Any], operator: str, public
         raise ApprovalError(f"approval is signed by {approval.get('signed_by')!r}, the scope operator is {operator!r}")
     for field in BOUND:
         if approval.get(field) != call.get(field):
+            if field == "engagement":  # the reason goes into this engagement's chain, and the other may be another client's
+                raise ApprovalError("approval engagement does not match the call's")
             raise ApprovalError(f"approval {field} {approval.get(field)!r} does not match the call's {call.get(field)!r}")
     try:
         expires = datetime.strptime(str(approval.get("expires")), STAMP).replace(tzinfo=UTC)

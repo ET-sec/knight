@@ -184,7 +184,7 @@ test_unlisted_subject_refused_with_reason if {
 	"subject \"example.org\" is not listed under osint.subjects.domains in the signed scope" in D(i)
 }
 
-test_decoy_subject_refused if not A_with(ct, object.union(scope, {"flagged_decoys": ["EXAMPLE.com"]}))
+test_decoy_subject_refused if not A_with(ct, object.union(scope, {"flagged_decoys": ["EXAMPLE.com"], "resolved": {"example.com": []}}))
 
 test_range_overlapping_exclusion_refused if {
 	s := object.union(scope, {"excluded": ["198.51.100.64/26", "tunnel"]})
@@ -197,16 +197,21 @@ test_range_overlapping_exclusion_refused if {
 # An excluded subject had one reason with a decoy, "excluded or flagged as a decoy"; it now names
 # the exclusion alone, and an exclusion never stops the lane.
 test_excluded_subject_refused if {
-	s := object.union(scope, {"excluded": ["example.com"]})
+	s := object.union(scope, {"excluded": ["example.com"], "resolved": {"example.com": []}})
 	not A_with(ct, s)
 	"subject \"example.com\" is excluded in the scope" in D_with(ct, s)
 	not gate.stop_lane with input as ct with data.scope as s with time.now_ns as g.noon
+
+	# A name with no key under resolved refuses a lookup of any other subject too, and its key opens it again.
+	unrecorded := object.union(scope, {"excluded": ["edge.example.net"]})
+	not A_with(ct, unrecorded)
+	A_with(ct, object.union(unrecorded, {"resolved": {"edge.example.net": []}}))
 }
 
 # A decoy reached by any route stops the lane (decision 0016, point 4). A decoy named as a lookup
 # subject was refused as an exclusion is, and the OSINT lane went on to the next lookup.
 test_a_decoy_named_as_a_lookup_subject_stops_the_osint_lane if {
-	s := object.union(scope, {"flagged_decoys": ["keycloak", "EXAMPLE.com."]})
+	s := object.union(scope, {"flagged_decoys": ["keycloak", "EXAMPLE.com."], "resolved": {"example.com": []}})
 	not A_with(ct, s)
 	D_with(ct, s) == {"subject \"example.com\" is flagged as a decoy in the scope, so the OSINT lane stops"}
 	gate.stop_lane with input as ct with data.scope as s with time.now_ns as g.noon
@@ -214,7 +219,7 @@ test_a_decoy_named_as_a_lookup_subject_stops_the_osint_lane if {
 	not A_with(rdap_ip, r)
 	gate.stop_lane with input as rdap_ip with data.scope as r with time.now_ns as g.noon
 	h := object.union(ct, {"subject_kind": "hostname", "subject": "mail.example.net"})
-	gate.stop_lane with input as h with data.scope as object.union(scope, {"flagged_decoys": ["mail.example.net"]}) with time.now_ns as g.noon
+	gate.stop_lane with input as h with data.scope as object.union(scope, {"flagged_decoys": ["mail.example.net"], "resolved": {"mail.example.net": []}}) with time.now_ns as g.noon
 }
 
 # --- the source is listed, takes the kind, and lookups are allowed ----------------------

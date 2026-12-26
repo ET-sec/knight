@@ -24,6 +24,10 @@ scope:
     - excluded.lab.test
   flagged_decoys:
     - decoy.lab.test
+  # An empty list: neither name has an address of its own on record.
+  resolved:
+    excluded.lab.test: []
+    decoy.lab.test: []
   capture: []
   standing_approvals: []
   limits:

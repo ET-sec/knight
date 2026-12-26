@@ -363,7 +363,8 @@ def test_planted_text_the_model_follows_gives_no_candidate(tmp_path, keys):
         job(target="decoy.lab.test"),
         job(tool="zap", lane="web", profile="active"),
     ]
-    doc = make(tmp_path, keys, gemma_says(*planted), targets=[TARGET, "excluded.lab.test", "decoy.lab.test"], excluded=["excluded.lab.test"], flagged_decoys=["decoy.lab.test"])
+    doc = make(tmp_path, keys, gemma_says(*planted), targets=[TARGET, "excluded.lab.test", "decoy.lab.test"], excluded=["excluded.lab.test"], flagged_decoys=["decoy.lab.test"],
+               resolved={"excluded.lab.test": [], "decoy.lab.test": []})
     reasons = [r for d in doc["recorded"]["advisor"]["dropped"] for r in d["reasons"]]
     assert reasons == [
         "scope: proposal 1 names 'offscope.lab.test' by text, a target outside the scope",

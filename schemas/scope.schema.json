@@ -496,7 +496,7 @@
           }
         },
         "resolved": {
-          "description": "Every A and AAAA address of each excluded and decoy name. The gate and the harness refuse these addresses as well as the names. When the scope marks a target staging, list here too every A and AAAA address of each scope target written as a name and not marked staging: a staging_only call or a destructive API scan is refused while such a name, or any other target not marked staging that is no address or range, has no key here, and the gate refuses either one whose resolved address the map lists for a scope target not marked staging. Nothing in Knight writes this field yet: list the addresses before you sign.",
+          "description": "Every A and AAAA address of each excluded and decoy name. The gate and the harness refuse these addresses as well as the names. Each such name needs a key here, with an empty list when it has no address, or the scope is neither signed nor used. When the scope marks a target staging, list here too every A and AAAA address of each scope target written as a name and not marked staging: a staging_only call or a destructive API scan is refused while such a name, or any other target not marked staging that is no address or range, has no key here, and the gate refuses either one whose resolved address the map lists for a scope target not marked staging. Nothing in Knight writes this field yet: list the addresses before you sign.",
           "type": "object",
           "additionalProperties": { "$ref": "#/$defs/entries" }
         },

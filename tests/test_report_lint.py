@@ -1607,7 +1607,7 @@ def test_lint_with_another_notes_file_or_scope_names_it(home, tmp_path, keys, si
     path, pub = signed
     other = tmp_path / "other-scope.yaml"
     doc = yaml.safe_load(path.read_text())
-    doc["scope"]["flagged_decoys"] = ["decoy.lab.test"]
+    doc["scope"] |= {"flagged_decoys": ["decoy.lab.test"], "resolved": {"decoy.lab.test": []}}
     other.write_text(yaml.safe_dump(doc))
     scope.sign(other, keys[0])
     assert "the scope given is not the one the report was rendered with: its SHA-256 differs" in lint(kept, (other, pub))

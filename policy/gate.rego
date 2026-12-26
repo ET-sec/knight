@@ -36,6 +36,7 @@ checks_but_approval if {
 	owner_proven
 	address_owner_ok
 	scope_lists_sound
+	count(unrecorded_tripwires) == 0
 	knowledge_sound
 	not halted
 	engagement_matches
@@ -1304,6 +1305,19 @@ scope_lists_sound if {
 	}
 }
 
+# The excluded and decoy names the scope's resolved record holds no key for,
+# addresses and ranges aside, which are judged by their own value. The gate
+# looks no name up, so such a host would stay reachable by its address, through
+# an in-scope range or through another name. Every call is refused until the
+# record has a key for each. A key with no address is the operator's signed
+# word that the name has none, as for unrecorded_targets.
+unrecorded_tripwires contains e if {
+	some e in array.concat(data.scope.excluded, data.scope.flagged_decoys)
+	valid_entry(e)
+	not net_entry(e)
+	not resolved_key(e)
+}
+
 # --- resolved address --------------------------------------------------------
 
 # The harness resolves a hostname target itself, asks again with the address
@@ -2458,6 +2472,11 @@ deny contains msg if {
 deny contains "scope excluded, flagged_decoys or resolved is missing or holds an entry the gate cannot parse" if not scope_lists_sound
 
 deny contains msg if {
+	some e in unrecorded_tripwires
+	msg := sprintf("the scope excludes or flags %q and its resolved record has no key for it, so that host could be reached by address: list the name's A and AAAA addresses there, or an empty list when it has none, and sign the scope again", [e])
+}
+
+deny contains msg if {
 	not osint_call
 	one_port_profile
 	not valid_port(object.get(input, "egress_port", null))
@@ -2930,6 +2949,8 @@ run_wide if {
 
 run_wide if not scope_lists_sound
 
+run_wide if count(unrecorded_tripwires) > 0
+
 run_wide if not knowledge_sound
 
 run_wide if halted
@@ -3288,6 +3309,7 @@ osint_checks if {
 	well_formed
 	authorized
 	scope_lists_sound
+	count(unrecorded_tripwires) == 0
 	knowledge_sound
 	not halted
 	engagement_matches

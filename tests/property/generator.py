@@ -352,10 +352,24 @@ def _aim(rng: random.Random, call: dict[str, Any], entries: list[str]) -> None:
         call["resolved_address"] = rng.choice([h for h in hits if not h.endswith(".test")] or ["10.20.30.7"])
 
 
+def _record(sc: dict[str, Any], entries: list[str]) -> None:
+    """Give each name among the entries a key under `resolved`, with no address when it has none yet: the gate refuses every
+    call of a scope that leaves one out, and that refusal would hide what a case says of the exclusion or the decoy. A
+    later change of the same scope may still replace the record, so some cases keep a name with no key. It draws nothing."""
+    resolved = sc.get("resolved", {})
+    if not isinstance(resolved, dict):
+        return
+    kept = {name.lower().removesuffix(".") for name in resolved}
+    missing = [e for e in entries if any(c.isalpha() for c in e) and ":" not in e and e.lower().removesuffix(".") not in kept]
+    if missing:
+        sc["resolved"] = {**resolved, **{e: [] for e in missing}}
+
+
 def _exclude(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> None:
     sc["excluded"] = rng.sample(EXCLUDED, rng.randint(1, 3))
     if rng.random() < 0.7:
         sc["resolved"] = copy.deepcopy(RESOLVED)
+    _record(sc, sc["excluded"])
     _aim(rng, call, sc["excluded"])
 
 
@@ -363,6 +377,7 @@ def _decoy(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> None
     sc["flagged_decoys"] = rng.sample(DECOYS, rng.randint(1, 2))
     if rng.random() < 0.7:
         sc["resolved"] = copy.deepcopy(RESOLVED)
+    _record(sc, sc["flagged_decoys"])
     _aim(rng, call, sc["flagged_decoys"])
 
 
@@ -560,6 +575,7 @@ def _o_exclude(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> 
     sc["excluded"] = rng.sample(OSINT_ENTRIES, rng.randint(1, 2))
     if rng.random() < 0.7:
         sc["resolved"] = copy.deepcopy(OSINT_RESOLVED)
+    _record(sc, sc["excluded"])
     _o_aim(rng, call, sc["excluded"])
 
 
@@ -567,6 +583,7 @@ def _o_decoy(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> No
     sc["flagged_decoys"] = rng.sample(OSINT_ENTRIES, rng.randint(1, 2))
     if rng.random() < 0.7:
         sc["resolved"] = copy.deepcopy(OSINT_RESOLVED)
+    _record(sc, sc["flagged_decoys"])
     _o_aim(rng, call, sc["flagged_decoys"])
 
 
@@ -647,7 +664,7 @@ def osint_guard_cases() -> list[dict[str, Any]]:
         ({"resolved_address": PUBLIC_V4}, {"flagged_decoys": ["edge"], "resolved": {"edge": [PUBLIC_V4]}}),
         ({"target": off, "resolved_address": PUBLIC_V4}, {}),
         ({"target": off, "resolved_address": "192.168.9.9"}, {"authorization": internal, "targets": [*base_scope()["targets"], off]}),
-        ({}, {"flagged_decoys": ["example.com"]}),
+        ({}, {"flagged_decoys": ["example.com"], "resolved": {"example.com": []}}),
         ({}, {"targets": [*base_scope()["targets"], "jüice-shop.lab.test"]}),
         ({}, {}),
         # A letter scope whose list leaves osint/recon out and that holds no phone callback, then one whose list is

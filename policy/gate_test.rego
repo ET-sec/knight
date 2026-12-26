@@ -36,6 +36,7 @@ scope := {
 	"targets": ["juice-shop", "keycloak", "10.20.0.0/24"],
 	"excluded": ["tunnel", "10.20.0.16/28"],
 	"flagged_decoys": ["keycloak"],
+	"resolved": {"tunnel": [], "keycloak": []},
 	"window": {"start": "2026-10-13T00:00:00Z", "end": "2026-10-20T00:00:00Z"},
 	"authorization": {"signature_verified": true, "mode": "letter", "letter_sha256": "f00d", "domain_proofs": proofs, "address_proofs": address_proofs, "authority_check": {"confirmed": true, "entry": 1}},
 	"capture": ["10.20.0.0/24"],

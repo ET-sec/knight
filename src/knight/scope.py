@@ -986,7 +986,7 @@ def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner
     document = canonical_bytes(doc)
     # After canonical_bytes, which refuses a value that is not plain JSON, so the reason's ids are plain JSON too.
     duplicate = (time_problem(doc) or ai_endpoint_problem(doc) or mcp_server_problem(doc) or api_definition_problem(doc) or account_problem(doc)
-                 or campaign_problem(doc) or brief_problem(doc) or obtain_problem(doc) or separator_problem(doc))
+                 or campaign_problem(doc) or brief_problem(doc) or obtain_problem(doc) or separator_problem(doc) or tripwire_problem(doc))
     if duplicate is not None:
         raise ScopeError(f"{scope_path}: {duplicate}")
     from knight import signer
@@ -1154,6 +1154,27 @@ STEER_LANE, STEER_TOOL = "ai", "pyrit"
 
 # schemas/scope.schema.json's own pattern for a timestamp, held equal by a test.
 _TIMESTAMP = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$")
+
+
+def tripwire_problem(scope: dict[str, Any]) -> str | None:
+    """Why an excluded or decoy name leaves its host reachable by address, or None: `resolved` holds no key for the name, so
+    nothing refuses the host's address in an in-scope range or behind another name. The gate refuses every call under
+    such a scope (gate.rego `unrecorded_tripwires`), so it is neither signed nor used. An address or a range needs no key,
+    and an empty list is the signer's word that the name has none. A name is folded as the gate folds it."""
+    resolved = scope.get("resolved") if isinstance(scope.get("resolved"), dict) else {}
+    recorded = {str(name).lower().removesuffix(".") for name in resolved}
+    for field in ("excluded", "flagged_decoys"):
+        for entry in scope[field] if isinstance(scope.get(field), list) else []:
+            if not isinstance(entry, str):
+                continue  # not of the schema's form, which verify refuses in the schema's own words
+            name = entry.lower().removesuffix(".")
+            try:
+                ipaddress.ip_network(name, strict=False)
+            except ValueError:
+                if name not in recorded:
+                    return (f"{field} lists {entry!r} and resolved has no key for it, so that host could be reached by address: list the "
+                            "name's A and AAAA addresses under resolved, or an empty list when it has none, and sign the scope again")
+    return None
 
 
 def time_problem(scope: dict[str, Any]) -> str | None:
@@ -1823,7 +1844,7 @@ def verify(scope_path: Path, public_key_path: Path, read_only: bool = False, exp
         shown = "; ".join(problems[:5]) + (f"; and {len(problems) - 5} more" if len(problems) > 5 else "")
         raise ScopeError(f"{scope_path} does not match the scope schema: {shown}")
     duplicate = (time_problem(scope) or ai_endpoint_problem(scope) or mcp_server_problem(scope) or api_definition_problem(scope) or account_problem(scope)
-                 or campaign_problem(scope) or brief_problem(scope) or obtain_problem(scope))
+                 or campaign_problem(scope) or brief_problem(scope) or obtain_problem(scope) or tripwire_problem(scope))
     if duplicate is not None:
         raise ScopeError(f"{scope_path}: {duplicate}")
     verified = unverified(scope)

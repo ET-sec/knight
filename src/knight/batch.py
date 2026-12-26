@@ -247,6 +247,8 @@ def expand(batch: dict[str, Any], call: dict[str, Any], ref: dict[str, Any] | No
         raise BatchError("batch names no plan record")
     for field, want in (("engagement", call.get("engagement")), ("run_id", call.get("run_id")), ("plan_sha256", ref["sha256"])):
         if batch.get(field) != want:
+            if field == "engagement":  # the reason goes into this engagement's chain, and the other may be another client's
+                raise BatchError("batch engagement does not match the call's")
             raise BatchError(f"batch {field} {batch.get(field)!r} does not match the call's {want!r}")
     items = batch.get("items")
     if not isinstance(items, list):

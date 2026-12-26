@@ -5645,7 +5645,7 @@ def test_an_osint_decoy_the_gate_gives_no_answer_about_stops_its_lane_as_an_answ
     # decoy destination address, the lookup was refused with no lane stop and its query read decoy False. Each is
     # held to the answered gate's refusal of the same lookup. Failed before the fix.
     s = verified(signed)
-    s["flagged_decoys"] = ["example.com"] if ask == "first" else [PUBLIC]
+    s["flagged_decoys"], s["resolved"] = ["example.com"] if ask == "first" else [PUBLIC], {"example.com": []}
     answered = go(box, call(run_id="r0"), s)
     real = gate._evaluate
 

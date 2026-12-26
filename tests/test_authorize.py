@@ -1607,7 +1607,15 @@ def _outage_prover(world: World, down: set[str], recheck: int | None = None, pub
             raise doh.DnsTransportError(f"cannot reach {url}: [Errno 61] Connection refused")
         return world.web(url, body, headers)
 
-    return authorize.Prover(fetch=fetch, now=lambda: world.clock[0], resolver_urls=[R1, R2], anchors=world.h.anchors(), recheck=recheck, public_key=public_key)
+    def fetch_at(address, name, path, headers):
+        # A file fetched from an address is down when its address or its URL is (A069: a host's file comes from its address).
+        url = f"https://{name}{path}"
+        if address in down or url in down:
+            raise doh.DnsTransportError(f"cannot reach {url}: [Errno 61] Connection refused")
+        return world.web.at(address, name, path, headers)
+
+    return authorize.Prover(fetch=fetch, fetch_at=fetch_at, now=lambda: world.clock[0], resolver_urls=[R1, R2], anchors=world.h.anchors(), recheck=recheck,
+                            public_key=public_key)
 
 
 def _fake_waits(world: World, prover: authorize.Prover, waited: list[float], after: Callable[[], None] | None = None) -> None:
@@ -1627,7 +1635,7 @@ def _kinds(kind: str) -> list[dict]:
     return [e["data"] for e in audit.read("eng-1") if e["kind"] == kind]
 
 
-def test_only_a_check_knight_could_not_make_is_unknown():
+def test_only_a_check_knight_could_not_make_is_unknown(own_quiet):
     # Unknown only when every failure is transport. An answer any resolver gives that refuses (no record, another
     # scope, an expired record) is a validated negative, and a DNSSEC failure beside a transport one is the zone's.
     sc = letter()
@@ -1641,9 +1649,9 @@ def test_only_a_check_knight_could_not_make_is_unknown():
     dnssec = World({rec("app.example.test"): [value(sc)]}, tampers=(_strip_txt_signatures, None))
     assert "unknown" not in _outage_prover(dnssec, {R2}).check(sc, "app.example.test")
     # The file on one host and the registry: a fetch that cannot be made is unknown, an HTTP answer is not.
-    wk = letter(well_known=["app.example.test"])
-    assert _outage_prover(World(), {WK}).check(wk, "app.example.test")["unknown"] is True
-    assert "unknown" not in _outage_prover(World(pages={WK: (503, {}, b"")}), set()).check(wk, "app.example.test")
+    wk = wk_letter(well_known=["app.example.test"])
+    assert _outage_prover(wk_world({}), {WK}).check(wk, "app.example.test")["unknown"] is True
+    assert "unknown" not in _outage_prover(wk_world({(WK_ADDR, "app.example.test"): (503, {}, b"")}), set()).check(wk, "app.example.test")
     # A public range: its reverse zone decides (3A/3). Resolvers that cannot be asked leave it unknown; a registry that
     # cannot be reached does not, since the registry's answer is supporting evidence only.
     assert _outage_prover(World(), {R1, R2}).check(attested(), "203.0.113.0/28")["unknown"] is True
@@ -1939,6 +1947,26 @@ def test_an_unknown_proof_beside_a_refused_one_is_not_only_unknown():
 
 
 WK = "https://app.example.test/.well-known/knight-authorization.txt"
+# The address the name of a host under well_known resolves to, which its file is fetched from (A069). It is
+# documentation space, which the screen opens only when a scope target covers it, so wk_letter's scope names it.
+WK_ADDR = "203.0.113.80"
+
+
+def wk_letter(targets=("app.example.test",), **auth) -> dict:
+    return letter(targets=(*targets, WK_ADDR), **auth)
+
+
+def wk_world(served: dict, address: str = WK_ADDR, name: str = "app.example.test", records=None, **kw) -> World:
+    """A World where `name` resolves to `address` and the server there answers as `served` says."""
+    world = World(records, served=served, **kw)
+    world.address(name, address)
+    return world
+
+
+@pytest.fixture
+def own_quiet(monkeypatch):
+    """This machine's own networks read as none, so a host's own file is screened with no interface read (A069)."""
+    monkeypatch.setattr(authorize, "host_networks", lambda: [])
 
 
 @pytest.mark.parametrize(
@@ -1951,12 +1979,12 @@ WK = "https://app.example.test/.well-known/knight-authorization.txt"
         (doh.DnsError("cannot reach it"), False, "cannot reach it"),
     ],
 )
-def test_the_well_known_file(page, verified, reason):
+def test_the_well_known_file(page, verified, reason, own_quiet):
     # Every fetch, including a failed one, lands in the audit chain.
-    sc = letter(well_known=["App.Example.Test"])
+    sc = wk_letter(well_known=["App.Example.Test"])
     if page == "ok":
         page = (200, {}, (value(sc) + "\n").encode())
-    world = World(pages={WK: page})
+    world = wk_world({(WK_ADDR, "app.example.test"): page})
     proof = proofs_for(world, sc)["app.example.test"]
     assert proof["verified"] is verified and proof["method"] == "well_known"
     if verified:
@@ -1966,7 +1994,90 @@ def test_the_well_known_file(page, verified, reason):
     # The owner's DNS record is looked for first; with none, the file decides, and its fetch is recorded last.
     assert world.queries() > 0
     entry = [e for e in audit.read("eng-1") if e["kind"] == "authorization_check"][-1]
-    assert entry["data"]["lookups"][-1]["name"] == WK
+    assert entry["data"]["lookups"][-1]["name"] == WK and entry["data"]["lookups"][-1]["address"] == WK_ADDR
+    # The file comes from the address Knight's resolvers gave the name, never by name through the system's lookup.
+    assert world.web.dialled == [(WK_ADDR, "app.example.test", authorize.WELL_KNOWN_PATH)] and WK not in world.web.fetched
+
+
+SCREENED = "Knight fetches a file of app.example.test only from an address its resolvers agree on and the scope's lists allow: "
+
+
+# The file of a host under well_known was fetched
+# by name through this machine's own lookup, with no screen, so a host whose name points at an address the scope
+# excludes or flags as a decoy, at one on the never-connect list or at this machine's own, was dialled for it before the
+# gate's first word, by every caller of the prover (knight run, gate check, plan, verify). Every answer of both
+# families and every alias is held to the screen now. Failed before its change: the file was fetched and the proof held.
+@pytest.mark.parametrize("case", ["excluded", "decoy", "excluded AAAA beside a clean A", "decoy alias", "link-local", "cloud metadata", "this machine's own"])
+def test_the_file_of_a_host_under_well_known_is_never_fetched_from_an_address_the_screen_refuses(case, monkeypatch):
+    sc = wk_letter(well_known=["app.example.test"])
+    file = (200, {}, (value(sc) + "\n").encode())
+    world = World(pages={WK: file}, served={(WK_ADDR, "app.example.test"): file})
+    name, ips, said = "app.example.test", [WK_ADDR], f"'app.example.test' resolves to or through {WK_ADDR}, which the scope excludes"
+    own_list: list[authorize.OwnNetwork] = []
+    if case == "excluded":
+        sc["excluded"] = [WK_ADDR]
+    elif case == "decoy":
+        sc["flagged_decoys"] = [WK_ADDR]
+        said = f"'app.example.test' resolves to or through {WK_ADDR}, which the scope flags as a decoy, lane stops"
+    elif case == "excluded AAAA beside a clean A":
+        ips, sc["excluded"] = [WK_ADDR, "2001:db8::80"], ["2001:db8::80"]
+        said = "'app.example.test' resolves to or through 2001:db8::80, which the scope excludes"
+    elif case == "decoy alias":
+        world.alias("app.example.test", "decoy.example.test")
+        name, sc["flagged_decoys"] = "decoy.example.test", ["decoy.example.test"]
+        said = "'app.example.test' resolves to or through decoy.example.test, which the scope flags as a decoy, lane stops"
+    elif case in {"link-local", "cloud metadata"}:
+        address, kind = ("169.254.169.254", "link-local") if case == "link-local" else ("100.100.100.200", "a cloud metadata address")
+        ips, said = [address], f"'app.example.test' resolves to {address}, {kind}, which no target off the lab can be; Knight does not connect to it"
+        world.web.served[(address, "app.example.test")] = file
+    else:
+        own_list, said = [own(f"{WK_ADDR}/32", "address")], ""
+    monkeypatch.setattr(authorize, "host_networks", lambda: own_list)
+    world.address(name, *ips)
+    proof = proofs_for(world, sc)["app.example.test"]
+    assert proof["verified"] is False and SCREENED + said in proof["reason"] and "unknown" not in proof, proof
+    assert world.web.dialled == [] and WK not in world.web.fetched
+
+
+def test_a_host_under_well_known_whose_name_points_at_a_decoy_carries_the_lane_stop_on_its_proof(own_quiet):
+    # The file is not fetched, and the proof does not end the call early: it carries
+    # the decoy, so the call still stops its lane, as the run loop's screen would have stopped it (run._execute
+    # refuse_gate). A refusal that is no decoy carries nothing.
+    sc = wk_letter(well_known=["app.example.test"])
+    sc["flagged_decoys"] = [WK_ADDR]
+    world = wk_world({(WK_ADDR, "app.example.test"): (200, {}, (value(sc) + "\n").encode())})
+    prover = world.prover()
+    attached = prover.attach(sc, "app.example.test")
+    proof = attached["authorization"]["domain_proofs"]["app.example.test"]
+    assert proof["decoy"] is True and proof["verified"] is False and world.web.dialled == []
+    assert prover.decoy_reason(attached, "app.example.test") == proof["reason"]
+    assert proof["reason"].startswith(SCREENED) and "which the scope flags as a decoy, lane stops" in proof["reason"]
+    sc["flagged_decoys"], sc["excluded"] = [], [WK_ADDR]
+    excluded = world.prover().attach(sc, "app.example.test")
+    assert "decoy" not in excluded["authorization"]["domain_proofs"]["app.example.test"]
+    assert prover.decoy_reason(excluded, "app.example.test") is None
+
+
+def test_the_file_of_a_host_under_well_known_is_unknown_while_this_machines_networks_cannot_be_read(monkeypatch):
+    # An outage on Knight's side stays unknown, never the target's refusal.
+    def unread():
+        raise authorize.AuthorizationError("cannot read this machine's own addresses: ip is not in /usr/sbin:/usr/bin:/sbin:/bin")
+
+    monkeypatch.setattr(authorize, "host_networks", unread)
+    sc = wk_letter(well_known=["app.example.test"])
+    world = wk_world({(WK_ADDR, "app.example.test"): (200, {}, (value(sc) + "\n").encode())})
+    proof = proofs_for(world, sc)["app.example.test"]
+    assert proof["verified"] is False and proof["unknown"] is True and proof["reason"].startswith(SCREENED), proof
+    assert world.web.dialled == []
+
+
+def test_the_file_of_a_host_under_well_known_whose_name_has_no_address_is_never_fetched(own_quiet):
+    sc = wk_letter(well_known=["app.example.test"])
+    file = (200, {}, (value(sc) + "\n").encode())
+    world = World(pages={WK: file}, served={(WK_ADDR, "app.example.test"): file})
+    proof = proofs_for(world, sc)["app.example.test"]
+    assert proof["verified"] is False and proof["reason"].startswith(SCREENED), proof
+    assert "unknown" not in proof and world.web.dialled == [] and WK not in world.web.fetched
 
 
 # --- attested addresses -----------------------------------------------------------------
@@ -2700,7 +2811,7 @@ def test_cli_record_says_the_well_known_file_served_from_the_address_proves_it_f
 
 
 @needs_opa
-def test_a_served_file_opens_a_web_call_naming_the_host_and_never_a_scan(tmp_path, monkeypatch):
+def test_a_served_file_opens_a_web_call_naming_the_host_and_never_a_scan(tmp_path, monkeypatch, own_quiet):
     # The served half of OQ2 end to end: the gate opens a one port web call that names the host and refuses a scan by
     # address, saying why. The scope names the address too, since 203.0.113.0/24 is documentation space the gate opens
     # only when a target covers it. The host serves the file under its own name as well, which proves the name.
@@ -2708,7 +2819,9 @@ def test_a_served_file_opens_a_web_call_naming_the_host_and_never_a_scan(tmp_pat
     path, pub = write_scope(tmp_path, sc)
     verified = scope.verify(path, pub)
     confirm(pub, verified)
-    world = reverse_world(served=served(sc), pages={SERVED_URL: (200, {}, (value(sc) + "\n").encode())})
+    world = reverse_world(served=served(sc))
+    # The host serves the file under its own name too, fetched from the address its name resolves to (A069).
+    world.address(HOST, ADDR)
     on_the_clock(monkeypatch, lambda: world.clock[0])
     prover = world.prover(public_key=pub)
     attached = prover.attach_address(prover.attach(verified, HOST), ADDR, host=HOST)
@@ -2731,12 +2844,12 @@ def test_a_host_under_well_known_keeps_the_strength_of_its_dns_record():
     assert auth["address_proofs"][ADDR]["bound"] == "host" and auth["address_proofs"][ADDR]["strength"] == "address_bound"
 
 
-def test_a_host_under_well_known_with_no_record_falls_back_to_its_file_and_names_both():
-    sc = letter(well_known=[HOST])
-    world = World(pages={SERVED_URL: (200, {}, (value(sc) + "\n").encode())})
+def test_a_host_under_well_known_with_no_record_falls_back_to_its_file_and_names_both(own_quiet):
+    sc = wk_letter(well_known=[HOST])
+    world = wk_world(served(sc, WK_ADDR))
     proof = proofs_for(world, sc)[HOST]
     assert proof["method"] == "well_known" and proof["strength"] == "well_known"
-    refused = proofs_for(World(pages={SERVED_URL: (404, {}, b"")}), sc)[HOST]
+    refused = proofs_for(wk_world({(WK_ADDR, HOST): (404, {}, b"")}), sc)[HOST]
     assert refused["reason"] == f"{SERVED_URL} answered HTTP 404. Knight looked for the owner's DNS record first: no owner's record at {rec(HOST)}, {rec('example.test')}; the owner publishes the record knight authorize record prints"
 
 
@@ -2792,13 +2905,15 @@ def test_an_unsigned_reverse_record_and_a_served_file_open_a_verify_call_naming_
 LEGACY = "legacy.test"
 
 
-def test_each_proof_method_writes_its_strength():
+def test_each_proof_method_writes_its_strength(own_quiet):
     # A validated zone, an unsigned one and one signed with SHA-1; the file on one host; a private range's attestation.
     targets = ("app.example.test", "unsigned.test", LEGACY, "files.example.test", "10.20.0.0/24")
     sc = letter(targets=targets, well_known=["files.example.test"], attested=[{"range": "10.20.0.0/24", "owner": "Client", "statement": "s"}])
     records = {rec(t): [value(sc)] for t in ("app.example.test", "unsigned.test", LEGACY)}
-    world = World(records, pages={"https://files.example.test/.well-known/knight-authorization.txt": (200, {}, (value(sc) + "\n").encode())},
+    world = World(records, served={("10.20.0.7", "files.example.test"): (200, {}, (value(sc) + "\n").encode())},
                   extra_zones=[f.Zone(f"{LEGACY}.", algorithm=dns.dnssec.Algorithm.RSASHA1)])
+    # The file comes from the address the host's name resolves to (A069), inside the private range the scope names.
+    world.address("files.example.test", "10.20.0.7")
     prover = world.prover()
     strengths = {t: prover.proof(sc, t)["strength"] for t in targets}
     assert strengths == {"app.example.test": "validated", "unsigned.test": "unsigned", LEGACY: "validated_legacy", "files.example.test": "well_known", "10.20.0.0/24": "attested_private"}
@@ -3531,10 +3646,12 @@ def test_cli_record_needs_a_token_and_a_window_end(tmp_path, capsys):
 def world_cli(monkeypatch):
     def install(world: World):
         real = authorize.Prover
-        monkeypatch.setattr(authorize, "Prover", functools.partial(real, fetch=world.web, now=lambda: world.clock[0], resolver_urls=[R1, R2], anchors=world.h.anchors()))
+        monkeypatch.setattr(authorize, "Prover", functools.partial(real, fetch=world.web, fetch_at=world.web.at, now=lambda: world.clock[0], resolver_urls=[R1, R2], anchors=world.h.anchors()))
         monkeypatch.setattr(authorize.Prover, "required", real.required, raising=False)
         monkeypatch.setattr(doh, "https", world.web)
         on_the_clock(monkeypatch, lambda: world.clock[0])
+        # A host's own files are fetched from its screened address (A069); this machine's networks read as none.
+        monkeypatch.setattr(authorize, "host_networks", lambda: [])
         # `knight authorize check` hands the security.txt check the real time; here it gets the World's.
         security_txt = authorize.security_txt
         monkeypatch.setattr(authorize, "security_txt", lambda fetch, host, now: security_txt(fetch, host, world.clock[0]))
@@ -3547,7 +3664,10 @@ def test_cli_check_reports_what_knight_verified_and_what_a_person_attested(tmp_p
     ranges = [{"range": r, "owner": "Example Hosting", "statement": "s"} for r in ("203.0.113.0/28", "10.20.0.0/24")]
     sc = letter(targets=("app.example.test", "203.0.113.0/28", "10.20.0.0/24"), attested=ranges)
     path, pub = write_scope(tmp_path, sc)
-    world_cli(World({rec("app.example.test"): [value(sc)]}, pages={RDAP: (200, {}, rdap_doc()), SEC: (200, PLAIN, b"Contact: mailto:s@example.test\nExpires: 2027-01-01T00:00:00Z\n")}))
+    world = World({rec("app.example.test"): [value(sc)]}, pages={RDAP: (200, {}, rdap_doc())}, served={("203.0.113.9", "app.example.test"): (200, PLAIN, b"Contact: mailto:s@example.test\nExpires: 2027-01-01T00:00:00Z\n")})
+    # The security.txt comes from the address the name screens to, one the scope's /28 covers (A069).
+    world.address("app.example.test", "203.0.113.9")
+    world_cli(world)
     # The public range's attestation is supporting evidence only, so letter mode does not accept it (OQ2).
     assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 2
     out = capsys.readouterr().out
@@ -3581,12 +3701,16 @@ def test_a_host_answering_the_contact_check_with_planted_text_leaves_none_of_it_
         tmp_path: Path, capsys: pytest.CaptureFixture[str], world_cli: Callable[[World], World]) -> None:
     # The contact_check entry kept what the host's security.txt said (each contact and the Expires
     # value) and the Content-Type it was served with as the host wrote them, and the terminal printed the contacts.
-    sc = letter(targets=("app.example.test", "www.example.test"))
+    # Both names resolve inside an attested private range the scope names, so the screen lets their security.txt through (A069).
+    sc = letter(targets=("app.example.test", "www.example.test", "10.20.0.0/24"), attested=[{"range": "10.20.0.0/24", "owner": "Example Hosting", "statement": "s"}])
     path, pub = write_scope(tmp_path, sc)
     body = "".join(f"Contact: {c}\n" for c in _PLANTED_CONTACTS) + f"Expires: {_PLANTED_EXPIRES}\n"
     www = "https://www.example.test/.well-known/security.txt"
-    pages = {SEC: (200, PLAIN, body.encode("utf-8")), www: (200, {"content-type": _PLANTED_KIND}, body.encode("utf-8"))}
-    world_cli(World({rec("app.example.test"): [value(sc)], rec("www.example.test"): [value(sc)]}, pages=pages))
+    served = {("10.20.0.5", "app.example.test"): (200, PLAIN, body.encode("utf-8")), ("10.20.0.5", "www.example.test"): (200, {"content-type": _PLANTED_KIND}, body.encode("utf-8"))}
+    world = World({rec("app.example.test"): [value(sc)], rec("www.example.test"): [value(sc)]}, served=served)
+    world.address("app.example.test", "10.20.0.5")
+    world.address("www.example.test", "10.20.0.5")
+    world_cli(world)
     assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 0
     out = capsys.readouterr().out
     entries = {e["data"]["entry"]: e["data"] for e in audit.read("eng-1") if e["kind"] == "contact_check"}
@@ -3625,7 +3749,25 @@ def test_cli_check_fails_when_a_letter_target_has_no_proof(tmp_path, capsys, wor
     out = capsys.readouterr().out
     assert "www.example.test: NOT accepted (dns): no owner's record" in out
     assert "client co-signature: failed: ssh-keygen refused" in out
-    assert "no security.txt (HTTP 404); recorded, not refused" in out
+    # Neither name resolves in this World, so no security.txt is fetched by name for either (A069).
+    assert f"no security.txt ({authorize.SECURITY_TXT_UNSCREENED}); recorded, not refused" in out
+
+
+def test_cli_check_never_fetches_security_txt_from_an_address_the_screen_refuses(tmp_path, capsys, world_cli):
+    # knight authorize check once fetched every host target's security.txt by name through
+    # this machine's own lookup, listed under well_known or not, so a name pointing at an excluded address was dialled.
+    # Failed before its change: the file was fetched by name, and the entry recorded what it said.
+    sc = letter()
+    sc["excluded"] = ["203.0.113.81"]
+    path, pub = write_scope(tmp_path, sc)
+    body = (200, PLAIN, b"Contact: mailto:s@example.test\n")
+    world = world_cli(wk_world({("203.0.113.81", "app.example.test"): body}, address="203.0.113.81", records={rec("app.example.test"): [value(sc)]}, pages={SEC: body}))
+    cli.main(["authorize", "check", str(path), "--pub", str(pub)])
+    out = capsys.readouterr().out
+    assert f"no security.txt ({authorize.SECURITY_TXT_UNSCREENED}); recorded, not refused" in out
+    assert SEC not in world.web.fetched and world.web.dialled == []
+    (entry,) = [e["data"] for e in audit.read("eng-1") if e["kind"] == "contact_check"]
+    assert entry == {"entry": "app.example.test", "url": SEC, "found": False, "reason": authorize.SECURITY_TXT_UNSCREENED}
 
 
 def test_cli_check_in_a_mode_that_needs_no_proof(tmp_path, capsys, world_cli):
@@ -4376,7 +4518,8 @@ def test_a_default_prover_asks_through_doh_https_at_request_time(monkeypatch, pa
     # well_known asks for its DNS record first and then fetches its file.
     assert asked[:1] == ["https://cloudflare-dns.com/dns-query"]
     assert path != "attested" or RDAP in asked
-    assert path != "well_known" or asked[-1] == WK
+    # A host under well_known has its file fetched only from an address its resolvers agree on (A069), and offline none does.
+    assert path != "well_known" or WK not in asked
 
 
 def test_the_non_global_ranges_match_the_gates_special_ranges():
@@ -5503,7 +5646,7 @@ def test_a_first_check_refused_by_a_changed_ca_bundle_is_infra_fatal_and_uncount
 
 def _down_with_file(sc: dict, file) -> tuple[World, authorize.Prover, set[str]]:
     """A validated record for HOST under well_known, its file answering `file`, and a prover whose outage set starts empty."""
-    world = World({rec(HOST): [value(sc)]}, pages={WK: file} if file is not None else None)
+    world = wk_world({(WK_ADDR, HOST): file} if file is not None else {}, records={rec(HOST): [value(sc)]})
     outage: set[str] = set()
     return world, _outage_prover(world, outage), outage
 
@@ -5517,7 +5660,7 @@ def test_a_resolver_outage_on_a_host_under_well_known_is_unknown_whatever_its_fi
     assert proof["unknown"] is True and proof["verified"] is False and proof["method"] == "well_known", proof
     assert "cannot reach" in proof["reason"]
     # The weak file never stood in for a record that may still hold.
-    assert WK not in world.web.fetched
+    assert WK not in world.web.fetched and world.web.dialled == []
 
 
 @pytest.mark.parametrize("file", [None, "holds"], ids=["404", "file holds"])
@@ -5537,6 +5680,38 @@ def test_a_held_record_on_a_host_under_well_known_keeps_its_strength_through_a_r
     assert len(_kinds("proof_unknown")) == 1
     again = prover.attach(sc, HOST)["authorization"]["domain_proofs"][HOST]
     assert again["verified"] is True and again["strength"] == "validated" and again["method"] == "dns"
+
+
+# A strong proof that fell to a weak one, a host under well_known
+# whose record in a validated zone went away while its file still held, was kept as holding, so exploit class work only
+# the strong proof opened ran on to its own deadline. Failed before its change: nothing was revoked or killed, and no
+# authorization_revoked entry was written.
+def test_a_strong_proof_that_falls_to_a_weak_one_stops_the_run(monkeypatch):
+    killed = []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or [])
+    monkeypatch.setattr(authorize, "host_networks", lambda: [])
+    address = "203.0.113.82"
+    sc = letter(targets=(HOST, address), well_known=[HOST])
+    file = (200, {}, (value(sc) + "\n").encode())
+    # The file is served by name and from the address its name resolves to, so it holds however it is fetched.
+    world = World({rec(HOST): [value(sc)]}, pages={SERVED_URL: file}, served={(address, HOST): file})
+    world.address(HOST, address)
+    on_the_clock(monkeypatch, lambda: world.clock[0])
+    prover = world.prover()
+    assert prover.attach(sc, HOST)["authorization"]["domain_proofs"][HOST]["strength"] == "validated"
+    cred = credential.RunCredential("eng-1", {"r1"}, lambda: prover.recheck(sc))
+    prover.on_revoke = cred.revoke
+    world.records = {}
+    world.publish()
+    for _ in range(12):
+        world.clock[0] += credential.RENEW_EVERY
+        cred.renew()
+    after = prover.attach(sc, HOST)["authorization"]["domain_proofs"][HOST]
+    assert after["verified"] is True and after["strength"] == "well_known"
+    said = f"the owner's proof for {HOST} fell from strength validated to well_known, which {authorize.opens('well_known')}, so work it no longer opens may be running"
+    assert cred.revoked_reason is not None and said in cred.revoked_reason and killed == ["eng-1"]
+    (stop,) = _kinds("authorization_revoked")
+    assert stop["entry"] == HOST and stop["reason"] == said
 
 
 def test_a_reverse_zone_outage_beside_a_refused_served_file_is_unknown():
@@ -5661,20 +5836,20 @@ def planted_status_server(tmp_path):
     listener.close()
 
 
-def test_a_status_line_the_target_writes_never_reaches_the_authorization_check_entry(planted_status_server, monkeypatch, real_https):
+def test_a_status_line_the_target_writes_never_reaches_the_authorization_check_entry(planted_status_server, monkeypatch, real_https, own_quiet):
     assert len(PLANTED_STATUS) > 5000 and "\x1b" in PLANTED_STATUS
     local, cert = planted_status_server
     monkeypatch.setattr(doh, "CA_FILE", cert)
-    sc = letter(well_known=[HOST])
-    world = World()
+    sc = wk_letter(well_known=[HOST])
+    world = wk_world({}, name=HOST)
 
-    def fetch(url, body, headers):
-        # The owner's file request goes to the stand-in through the real client; the resolvers stay fakedns's.
-        if url == WK:
-            return doh.https(local, body, headers)
-        return world.web(url, body, headers)
+    def fetch_at(address, name, path, headers):
+        # The owner's file request, made from the address the name resolves to (A069), goes to the stand-in through the
+        # real client; the resolvers stay fakedns's.
+        assert (address, name, path) == (WK_ADDR, HOST, authorize.WELL_KNOWN_PATH)
+        return doh.https(local, None, headers)
 
-    prover = authorize.Prover(fetch=fetch, now=lambda: world.clock[0], resolver_urls=[R1, R2], anchors=world.h.anchors())
+    prover = authorize.Prover(fetch=world.web, fetch_at=fetch_at, now=lambda: world.clock[0], resolver_urls=[R1, R2], anchors=world.h.anchors())
     proof = prover.check(sc, HOST)
     assert proof["verified"] is False and proof["method"] == "well_known", proof
     (entry,) = _kinds("authorization_check")
@@ -6980,6 +7155,8 @@ _KNIGHTS_OWN: dict[str, set[tuple[str, str]]] = {
     },
     "a reason the walk reads where it is stored: every value stored to a reason attribute is itself a sink": {
         ("authorize.Prover.target_address", "found.reason"),
+        # A069: the same lookup's reason, quoted when a host's own file is not fetched.
+        ("authorize.Prover.screened_address", "found.reason"),
     },
     "an alias reaches a reason only through _tripwire, which names it in the gate's spelling of the scope entry it equals": {
         ("authorize._aliases", "got.chain"),

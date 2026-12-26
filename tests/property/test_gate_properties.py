@@ -328,8 +328,8 @@ def drop_between(before: list[str], drop: list[str], after: list[str]) -> Callab
 
 # Each stand-in, the patch that makes it, and the properties it breaks (the first is the one it is named for).
 STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
-    "allow while halted": (drop_lines(40, ["\tnot halted"]), ("allow_means_no_reason", "allow_means_not_halted")),
-    "allow outside the window": (drop_lines(52, ["\tin_window"]), ("run_wide_means_no_allow", "allow_means_in_window")),
+    "allow while halted": (drop_lines(41, ["\tnot halted"]), ("allow_means_no_reason", "allow_means_not_halted")),
+    "allow outside the window": (drop_lines(53, ["\tin_window"]), ("run_wide_means_no_allow", "allow_means_in_window")),
     "no reason for a call outside the window": (
         drop_once(['deny contains "call is outside the engagement window" if not in_window']),
         ("no_reason_means_allow",),
@@ -338,9 +338,9 @@ STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
         drop_between(["needs_signature if {"], ["\tnot allow"], ["", "\t# A signed approval names the scope's operator, so a scope with none can never be signed for."]),
         ("signature_means_no_allow",),
     ),
-    "allow out of scope": (drop_lines(45, ["\ttarget_in_scope"]), ("allow_means_in_scope",)),
-    "allow on an excluded target": (drop_lines(46, ["\tnot target_excluded"]), ("allow_means_not_excluded",)),
-    "allow on a decoy": (drop_lines(47, ["\tnot target_is_decoy"]), ("lane_stop_means_no_allow", "allow_means_not_decoy")),
+    "allow out of scope": (drop_lines(46, ["\ttarget_in_scope"]), ("allow_means_in_scope",)),
+    "allow on an excluded target": (drop_lines(47, ["\tnot target_excluded"]), ("allow_means_not_excluded",)),
+    "allow on a decoy": (drop_lines(48, ["\tnot target_is_decoy"]), ("lane_stop_means_no_allow", "allow_means_not_decoy")),
     "no resolved branch in matching": (
         drop_once(
             [
@@ -784,7 +784,7 @@ REASONS: dict[str, tuple[dict[str, Any], dict[str, Any], dict[str, Any], str, bo
         f'destination address "{V6}" of "crt.sh" is flagged as a decoy in the scope, so the OSINT lane stops', True,
     ),
     "a decoy subject": (
-        _lookup(), {"flagged_decoys": ["EXAMPLE.COM."]}, {},
+        _lookup(), {"flagged_decoys": ["EXAMPLE.COM."], "resolved": {"example.com": []}}, {},
         'subject "example.com" is flagged as a decoy in the scope, so the OSINT lane stops', True,
     ),
     "a private answer no target covers": (

@@ -6140,8 +6140,9 @@ def _execute(
             # The one reason is an owner's proof Knight could not check (decision 0014): no owner and no resolver
             # said no, so the refusal is Knight's own and no run credential counts it.
             return refuse(verdict.reasons, failure.INFRA_TRANSIENT, by_gate=True, run_wide=verdict.run_wide)
-        cls = failure.DECOY if verdict.stop_lane else failure.POLICY if verdict.run_wide else failure.TARGET_CAUSED
-        return refuse(verdict.reasons, cls, verdict.stop_lane, by_gate=True, run_wide=verdict.run_wide)
+        stop = verdict.stop_lane or prover.decoy_reason(verified_scope, call["target"]) is not None  # a decoy stops the lane
+        cls = failure.DECOY if stop else failure.POLICY if verdict.run_wide else failure.TARGET_CAUSED
+        return refuse(verdict.reasons, cls, stop, by_gate=True, run_wide=verdict.run_wide)
 
     def failed_run(exc: RunError, argv: list[str]) -> Result:
         # Knight killed the container at the profile's timeout, or could not run it: neither is the target's doing. A

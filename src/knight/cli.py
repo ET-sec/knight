@@ -1475,7 +1475,8 @@ def _authorize_check(args: argparse.Namespace) -> int:
             # The gate opens call classes by the proof's strength (decision 0030).
             print(f"  strength {t(p.get('strength'))}: {authorize.opens(p.get('strength'))}")
         if not authorize.is_address(entry):
-            contact = authorize.security_txt(authorize.doh.https, entry, datetime.now(UTC))
+            # Fetched from the address the name screens to, never by name through this machine's lookup.
+            contact = prover.security_txt(verified, entry, datetime.now(UTC))
             audit.append(verified["engagement"], "contact_check", {"entry": entry, **contact})
             if contact.get("found"):
                 state = "current" if contact.get("current") else "expired or undated"

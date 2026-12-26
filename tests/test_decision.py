@@ -578,7 +578,7 @@ def test_a_plan_entry_with_a_broken_head_refuses_claims(home, tmp_path, keys):
 
 
 def test_audit_decisions_shows_every_candidate_and_what_became_of_it(home, tmp_path, keys, capsys, docker):
-    path, doc, calls = planned(tmp_path, keys, capsys, targets=["a.lab.test", "b.lab.test"], excluded=["c.lab.test"])
+    path, doc, calls = planned(tmp_path, keys, capsys, targets=["a.lab.test", "b.lab.test"], excluded=["c.lab.test"], resolved={"c.lab.test": []})
     run.execute(calls[0], scope.verify(path, keys[1]), keys[1])
     assert cli.main(["audit", "decisions", "lab-001"]) == 0
     out = capsys.readouterr().out

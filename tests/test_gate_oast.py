@@ -37,6 +37,7 @@ SCOPE = {
         "letter_sha256": "f00d", "mode": "letter", "signature_verified": True,
     },
     "capture": ["10.20.0.0/24"], "engagement": "lab-001", "excluded": ["tunnel", "10.20.0.16/28"], "flagged_decoys": ["keycloak"],
+    "resolved": {"tunnel": [], "keycloak": []},
     "halted": False, "operator": "operator-1", "standing_approvals": [], "targets": ["juice-shop", "keycloak", "10.20.0.0/24"],
     "techniques": ["infra/exploit", "infra/scan", "scout/recon", "scout/scan", "web/exploit", "web/recon", "web/scan", "web/verify"],
     "window": {"start": "2000-01-01T00:00:00Z", "end": "2100-01-01T00:00:00Z"},
@@ -136,7 +137,8 @@ LISTENER_REFUSED = {
     "a scope target": (OAST, {"targets": [*SCOPE["targets"], "10.20.1.9"]}, SCOPE_COVERS),
     "inside a scope target range": (OAST, {"targets": [*SCOPE["targets"], "10.20.1.0/24"]}, SCOPE_COVERS),
     "the lab network listed whole as a scope target": (OAST, {"targets": [*SCOPE["targets"], "10.20.0.0/16"]}, SCOPE_COVERS),
-    "the address a scope target name resolves to": (OAST, {"targets": [*SCOPE["targets"], "callback-host"], "resolved": {"callback-host": ["10.20.1.9"]}}, SCOPE_COVERS),
+    "the address a scope target name resolves to": (OAST, {"targets": [*SCOPE["targets"], "callback-host"], "resolved": {**SCOPE["resolved"], "callback-host": ["10.20.1.9"]}},
+                                                      SCOPE_COVERS),
 }
 
 

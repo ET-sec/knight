@@ -110,6 +110,15 @@ def test_approval_for_another_call_is_refused(signed, keys, field):
         approval.verify(signed, other, "operator-1", keys[1])
 
 
+def test_the_refusal_names_neither_engagement(signed, keys):
+    # The reason goes into this engagement's audit chain, which its client is handed and nobody can edit later.
+    theirs = approval.sign(dict(CALL, engagement="other-client-007"), "operator-1", keys[0])
+    for document, call in ((theirs, CALL), (signed, dict(CALL, engagement="other-client-007"))):
+        with pytest.raises(approval.ApprovalError, match="approval engagement does not match the call's") as refused:
+            approval.verify(document, call, "operator-1", keys[1])
+        assert "other-client-007" not in str(refused.value) and CALL["engagement"] not in str(refused.value)
+
+
 def test_a_profile_dropped_from_the_call_is_refused(signed, keys):
     call = {k: v for k, v in CALL.items() if k != "profile"}
     with pytest.raises(approval.ApprovalError, match="approval profile"):
