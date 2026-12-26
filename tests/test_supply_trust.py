@@ -419,7 +419,9 @@ def test_playwright_is_hash_only_and_exempt_by_name_with_its_pins_in_place():
     assert supply._fetches(browser) == []
     pinned = {line.split(" ")[0] for line in supply._logical_lines((browser / "requirements.txt").read_text(encoding="utf-8"))
               if line and not line.startswith("#")}
-    assert pinned == {"greenlet==3.5.6", "playwright==1.64.0", "pyee==14.0.0", "typing-extensions==4.16.0"}
+    # Playwright 1.66.1 asks for greenlet alone (its PyPI requires_dist), so pyee and typing-extensions
+    # fall away.
+    assert pinned == {"greenlet==3.5.6", "playwright==1.66.1"}
     text = (REPO / "config" / "supply" / "trust.yaml").read_text(encoding="utf-8")
     comment = text.split("  - tool: playwright", 1)[0].rsplit("cooldown_days", 1)[1]
     assert "2026-11-13: no publisher identity is checked for Playwright" in " ".join(comment.replace("#", " ").split())

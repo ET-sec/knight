@@ -8618,7 +8618,8 @@ EGRESS_ROWS = {
     # Commit A2 (M1 and M2 on commit A): what cannot be switched off, written as residuals with their bounds.
     "WebTransport and WebRTC's relay reach the target unrecorded on an https origin": (
         ("WebTransport and the WebRTC (Web Real Time Communication) entry points cannot be switched off in this build",
-         "every Blink and Chromium feature name this build holds for them was tried in the browser image",
+         "every Blink and Chromium feature name the build of Playwright 1.64.0 held for them was tried in the browser image",
+         "the names of the build it runs now have not been tried again",
          "a live test pins that each is still there",
          "the proxy rule sends every URL but the approved origin's own to a proxy that never resolves",
          "neither reaches another port or another name",
@@ -8970,11 +8971,13 @@ def test_limitations_names_every_way_an_http_page_turns_into_https_behind_the_re
                    "the mapper fails an https request as off the origin", "a wss socket",
                    "a whole top-level name on its preload list", "a domain preloaded with its subdomains",
                    "an origin that redirects to https", "`upgrade-insecure-requests`", "that first document and nothing after it",
-                   "https-first", "is not expected to", "`chrome-headless-shell`", "Chromium 156.0.8078.4",
-                   # The binary named is the image's, by its hash, and the arm64 build's
-                   # too, and the proof is live.
-                   "whose binary in the image, the same by its SHA-256 as the one read", "no `HttpsUpgrades` feature",
-                   "no https-only preference", "the arm64 build", "its three HTTPS-First features", "W5's live probe",
+                   "https-first", "is not expected to", "`chrome-headless-shell`",
+                   # Playwright 1.66.1's Chromium 161, its binary read by its hash,
+                   # the arm64 build too, holding one HTTPS-First feature, and the proof is live.
+                   "Playwright 1.66.1's", "Chromium 161.0.8219.4", "read by its SHA-256, holds",
+                   "no `HttpsUpgrades` feature", "no https-only preference", "the arm64 build",
+                   "one HTTPS-First feature, `HttpsFirstModeV2ForTypicallySecureUsers`",
+                   "`HttpsFirstBalancedModeAutoEnable` off, so each name is named once", "W5's live probe",
                    "Two things cannot turn a page into https",
                    "`Strict-Transport-Security`", "RFC 6797 section 8.1", "a fresh browser and context"):
         assert phrase in effect, phrase
@@ -8986,10 +8989,10 @@ def test_limitations_names_every_way_an_http_page_turns_into_https_behind_the_re
     assert names.index(gap) == names.index("Behind the relay, the browser API mapper can hold only an http origin") + 1
     # The dead proxy is a name that never resolves (.invalid, RFC 6761).
     assert 'PROXY_RULES = "socks5://ws-sink.invalid:9"' in (ROOT / "browser" / "browse.py").read_text()
-    # The facts the row names are the mapper's: three HTTPS-First names after Playwright's own list, which turns
-    # HttpsUpgrades off, and the count on each page line.
+    # The facts the row names are the mapper's: two HTTPS-First names, one in Playwright 1.66.1's own list, which turns
+    # HttpsUpgrades off too, and the one after it the binary holds, and the count on each page line.
     mapper = APIMAP_TEXT.read_text()
-    assert mapper.count('"HttpsFirst') == 3 and '"HttpsUpgrades"' in mapper and '"https_unsent"' in mapper
+    assert mapper.count('"HttpsFirst') == 2 and '"HttpsUpgrades"' in mapper and '"https_unsent"' in mapper
 
 
 # A: row 237 said every other request the app makes on the origin is never sent,

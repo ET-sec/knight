@@ -417,8 +417,8 @@ def test_a_target_the_tripwire_refuses_prints_no_line(apimap, world, monkeypatch
 
 
 def test_chromium_starts_headless_with_no_channel_under_its_own_sandbox_with_the_mappers_own_switches(apimap, world):
-    # Headless with no channel is Playwright 1.64.0's chromium-headless-shell, whose binary holds no HttpsUpgrades
-    # feature (W4); a channel or a headed launch would run the full Chromium, which has it, and fails here first.
+    # Headless with no channel is Playwright's chromium-headless-shell (W4); a channel or a headed launch would run the
+    # full Chromium, and fails here first.
     run(apimap, world)
     origin = apimap.job_of([*ARGV, "--pages", '["/"]'])[0]
     assert world.launched == {"headless": True, "chromium_sandbox": True, "args": apimap.launch_args(origin)}
@@ -427,17 +427,20 @@ def test_chromium_starts_headless_with_no_channel_under_its_own_sandbox_with_the
 
 # --- Chromium's switches behind the relay -------------------------------
 
-# Playwright 1.64.0's own --disable-features list, in its order: chromiumSwitches.ts in the wheel browser/tool.lock pins.
+# Playwright 1.66.1's own --disable-features list, in its order: chromiumSwitches.ts in the wheel browser/tool.lock
+# pins. Out since 1.64.0: DialMediaRouteProvider, GlobalMediaControls,
+# BlockOriginHeaderModificationOnRedirect, Translate and AutoDeElevate. In: HttpsFirstBalancedModeAutoEnable,
+# SuppressFullscreenFromUnfocusedView, TcpPortRandomizationWin and PreconnectToSearch.
 PLAYWRIGHT_DISABLED = [
-    "AvoidUnnecessaryBeforeUnloadCheckSync", "DestroyProfileOnBrowserClose", "DialMediaRouteProvider",
-    "GlobalMediaControls", "HttpsUpgrades", "LensOverlay", "MediaRouter", "PaintHolding",
-    "ThirdPartyStoragePartitioning", "BlockOriginHeaderModificationOnRedirect", "AvoidCorsURLLoaderRestartOnRedirect",
-    "Translate", "AutoDeElevate", "OptimizationHints", "NetworkTimeServiceQuerying", "AimEnabled",
+    "AvoidUnnecessaryBeforeUnloadCheckSync", "DestroyProfileOnBrowserClose", "HttpsUpgrades",
+    "HttpsFirstBalancedModeAutoEnable", "LensOverlay", "MediaRouter", "PaintHolding",
+    "SuppressFullscreenFromUnfocusedView", "ThirdPartyStoragePartitioning", "AvoidCorsURLLoaderRestartOnRedirect",
+    "TcpPortRandomizationWin", "OptimizationHints", "NetworkTimeServiceQuerying", "AimEnabled", "PreconnectToSearch",
     "msForceBrowserSignIn", "msEdgeUpdateLaunchServicesPreferredVersion",
 ]
-# The HTTPS-First feature names the image's chrome-headless-shell (Chromium 156.0.8078.4) holds.
-HTTPS_FIRST = ["HttpsFirstBalancedModeAutoEnable", "HttpsFirstBalancedModeAutoEnableDesktop",
-               "HttpsFirstModeV2ForTypicallySecureUsers"]
+# The one HTTPS-First feature name the mapper turns off beside Playwright's list: the one Chromium 161.0.8219.4's
+# chrome-headless-shell holds, read out of its binary (build 1260, amd64 and arm64) on 2026-12-24.
+HTTPS_FIRST = ["HttpsFirstModeV2ForTypicallySecureUsers"]
 
 
 def test_every_http_url_goes_to_the_relay_and_every_other_scheme_to_the_dead_proxy_and_nothing_bypasses(apimap):
@@ -493,10 +496,13 @@ def test_one_feature_switch_carries_playwrights_own_list_whole_and_then_the_http
     origin = apimap.job_of([*ARGV, "--pages", '["/"]'])[0]
     switches = [arg for arg in apimap.launch_args(origin) if arg.startswith("--disable-features")]
     assert switches == ["--disable-features=" + ",".join(PLAYWRIGHT_DISABLED + HTTPS_FIRST)]
+    # No name stands twice in the one list (1.66.1's own list names HttpsFirstBalancedModeAutoEnable).
+    names = switches[0].removeprefix("--disable-features=").split(",")
+    assert len(names) == len(set(names)), names
     lock = json.loads((ROOT / "browser" / "tool.lock").read_text(encoding="utf-8"))
     built_from = (ROOT / "browser" / "Dockerfile").read_text(encoding="utf-8")
-    # The copy is 1.64.0's: a new Playwright needs its chromiumSwitches.ts read again, and the image's Chromium too.
-    assert lock["version"] == "1.64.0" and "mcr.microsoft.com/playwright/python:v1.64.0-noble@" in built_from
+    # The copy is 1.66.1's: a new Playwright needs its chromiumSwitches.ts read again, and the image's Chromium too.
+    assert lock["version"] == "1.66.1" and "mcr.microsoft.com/playwright/python:v1.66.1-noble@" in built_from
 
 
 def test_the_relay_address_is_relaycalls_port_on_the_loopback_address_relay_py_listens_on(apimap):

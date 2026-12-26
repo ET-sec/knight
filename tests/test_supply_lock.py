@@ -2282,11 +2282,11 @@ def test_the_browser_lock_names_playwrights_linux_wheels_and_a_moved_hash_or_bas
     # and the base image's index digest stays in browser/Dockerfile alone, which the pin check holds to a digest.
     assert supply.lock_problems(REPO) == []
     entry = supply.read_lock("browser", REPO)
-    assert (entry["tool"], entry["folder"], entry["version"]) == ("playwright", "browser", "1.64.0")
+    assert (entry["tool"], entry["folder"], entry["version"]) == ("playwright", "browser", "1.66.1")
     assert entry["signer"] == {"kind": "pypi_hash", "identity": ""} and entry["signature"] == ""
     names = [a["name"] for a in entry["artifacts"]]
-    assert names == ["playwright-1.64.0-py3-none-manylinux1_x86_64.whl",
-                     "playwright-1.64.0-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl"]
+    assert names == ["playwright-1.66.1-py3-none-manylinux1_x86_64.whl",
+                     "playwright-1.66.1-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl"]
     requirements = (REPO / "browser" / "requirements.txt").read_text(encoding="utf-8")
     for artifact in entry["artifacts"]:
         assert f"--hash=sha256:{artifact['sha256']}" in requirements
@@ -2299,8 +2299,8 @@ def test_the_browser_lock_names_playwrights_linux_wheels_and_a_moved_hash_or_bas
     # A wheel hash the requirements file does not pin is refused, naming the wheel.
     edit_lock(repo, "browser", lambda e: e["artifacts"][0].update(sha256="0" * 64))
     assert supply.lock_problems(repo) == [
-        "browser/tool.lock: artifact playwright-1.64.0-py3-none-manylinux1_x86_64.whl is not a hash "
-        "browser/requirements.txt pins for playwright==1.64.0"]
+        "browser/tool.lock: artifact playwright-1.66.1-py3-none-manylinux1_x86_64.whl is not a hash "
+        "browser/requirements.txt pins for playwright==1.66.1"]
     write_lock(repo, "browser", supply.read_lock("browser", REPO))
     assert supply.lock_problems(repo) == []
     # A base that is no longer pinned by its digest is refused too, though the lock itself did not move.
@@ -3499,7 +3499,9 @@ def test_the_fetch_refuses_a_gosumdb_lock_released_inside_its_cooldown(repo):
 
 
 def test_check_tool_locks_reports_a_gosumdb_lock_released_inside_its_cooldown(repo, monkeypatch):
-    today = datetime.date(2026, 12, 7)
+    # A month after the newest committed lock, so only the locks this test moves are young. It was 2026-12-07, before
+    # the release day of playwright 1.66.1, whose lock was then too young here for good.
+    today = max(datetime.date.fromisoformat(lock(repo, name)["released"]) for name in LOCKED) + datetime.timedelta(days=30)
     rows = {row.tool: row for row in supply.trust_rows(repo)}
     for name in GOSUMDB_FOLDERS:
         edit_lock(repo, name, lambda e: e.update(released=today.isoformat()))

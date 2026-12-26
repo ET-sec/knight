@@ -1101,7 +1101,7 @@ def _failed_entry(url, failure=None, status=-1, kind="document"):
 
 def har_of(*entries):
     """A HAR of the entries, each (url, status, failure text, resource type) as _failed_entry takes them."""
-    return json.dumps({"log": {"version": "1.2", "creator": {"name": "Playwright", "version": "1.64.0"}, "pages": [],
+    return json.dumps({"log": {"version": "1.2", "creator": {"name": "Playwright", "version": "1.66.1"}, "pages": [],
                                "entries": [_failed_entry(url, failure, status, kind)
                                            for url, status, failure, kind in entries]}}).encode()
 
@@ -1629,9 +1629,10 @@ def chromium_roles(found):
 
 
 # What SANDBOX_PROBE found in the browser image under seccomp/browser.json with the sandbox on, long switches and the
-# probe's own source trimmed. The browser process kept its argv, NUL-separated; Chromium rewrote each child's
+# probe's own source trimmed. It was found in the image of Playwright 1.64.0 (Chromium build 1248), and SHELL is moved to
+# build 1260's path by hand: the next live run records it again. The browser process kept its argv, NUL-separated; Chromium rewrote each child's
 # process title into one string, which the kernel shows as one argv word.
-SHELL = "/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell"
+SHELL = "/ms-playwright/chromium_headless_shell-1260/chrome-headless-shell-linux64/chrome-headless-shell"
 OUTER = {"seccomp": "2", "filters": 1, "userns": "user:[4026531837]", "uid_map": ["0", "0", "4294967295"]}
 INNER = {"seccomp": "2", "filters": 1, "userns": "user:[4026532671]", "uid_map": ["65534", "65534", "1"]}
 RECORDED = [
@@ -1742,9 +1743,11 @@ def test_mount_setns_and_pivot_root_stay_refused_under_the_browser_profile():
 
 # --- the image keeps Chromium only ----------------------------------------------------------------------------------
 
-# The browsers Playwright's base image keeps under /ms-playwright for release 1.64.0 (v1.64.0-noble): Chromium, its
-# headless shell and ffmpeg, which Playwright records video with, and the Firefox and WebKit builds, which nothing runs.
-KEPT = ("chromium-1248", "chromium_headless_shell-1248", "ffmpeg-1013")
+# The browsers Playwright's base image keeps under /ms-playwright for release 1.66.1 (v1.66.1-noble, its browsers.json:
+# chromium and chromium-headless-shell 1260, Chromium 161.0.8219.4, and ffmpeg 1013): Chromium, its headless shell and
+# ffmpeg, which Playwright records video with, and the Firefox and WebKit builds, which nothing runs.
+KEPT = ("chromium-1260", "chromium_headless_shell-1260", "ffmpeg-1013")
+BASE = "mcr.microsoft.com/playwright/python:v1.66.1-noble@"
 REMOVED = ("/ms-playwright/firefox-*", "/ms-playwright/webkit-*")
 
 
@@ -1758,9 +1761,12 @@ def run_steps(text: str) -> list[str]:
 def test_the_image_keeps_chromium_only_and_removes_playwrights_firefox_and_webkit():
     """The base image carries Playwright's Firefox and
     WebKit builds beside Chromium, and nothing runs them, so the image's one RUN step removes both. Failed before its
-    fix: the RUN step removed neither."""
+    fix: the RUN step removed neither. KEPT is the builds of the base the Dockerfile names, so a base
+    that moves moves KEPT with it; failed on 1.64.0's base, whose builds are 1248."""
     assert SHELL.startswith(f"/ms-playwright/{KEPT[1]}/")
-    [run] = run_steps((ROOT / "browser" / "Dockerfile").read_text(encoding="utf-8"))
+    dockerfile = (ROOT / "browser" / "Dockerfile").read_text(encoding="utf-8")
+    assert [line.split(" ", 1)[1].startswith(BASE) for line in dockerfile.splitlines() if line.startswith("FROM ")] == [True]
+    [run] = run_steps(dockerfile)
     commands = [c.strip() for c in run.removeprefix("RUN ").split("&&")]
     assert "rm -rf /ms-playwright/firefox-* /ms-playwright/webkit-*" in commands
     removed = [word for c in commands if c.startswith("rm ") for word in c.split()[1:] if "ms-playwright" in word]

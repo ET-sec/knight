@@ -21156,7 +21156,7 @@ def _har(*exchanges):
         "response": response(status),
         "cache": {}, "timings": {"send": 0.1, "wait": 8.2, "receive": 0.7},
     } for url, status in exchanges]
-    return json.dumps({"log": {"version": "1.2", "creator": {"name": "Playwright", "version": "1.64.0"}, "pages": [], "entries": entries}}).encode()
+    return json.dumps({"log": {"version": "1.2", "creator": {"name": "Playwright", "version": "1.66.1"}, "pages": [], "entries": entries}}).encode()
 
 
 def _browse(net_scope, monkeypatch, tmp_path, har):

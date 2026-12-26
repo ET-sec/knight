@@ -197,7 +197,7 @@ rows:
   # 2026-11-13: no publisher identity is checked for Playwright. The browser image (browser/Dockerfile) builds
   # from Microsoft's Playwright image pinned by digest, which carries the Chromium build of the same release, and
   # installs the Python package and its dependencies from browser/requirements.txt with every wheel pinned by
-  # hash. Both manylinux wheels of 1.64.0 carry a PyPI attestation from Trusted Publishing,
+  # hash. Both manylinux wheels of 1.66.1 carry a PyPI attestation from Trusted Publishing,
   # github.com/microsoft/playwright-python, workflow publish.yml, environment pypi; Knight has no Sigstore
   # verifier to check it, so the row is pypi_hash with its second source and 7-day cooldown, and the tool is on
   # NO_IDENTITY_EXEMPT (src/knight/supply.py) beside the other hash-only tools.

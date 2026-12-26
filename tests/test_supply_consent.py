@@ -185,7 +185,7 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
     # has a build folder with a lock, so the screen names none as not installed.
     playwright = block(text, "playwright")
     for arch in ("manylinux1_x86_64", "manylinux_2_17_aarch64.manylinux2014_aarch64"):
-        assert f"Artifact playwright-1.64.0-py3-none-{arch}.whl: https://files.pythonhosted.org/packages/" in playwright
+        assert f"Artifact playwright-1.66.1-py3-none-{arch}.whl: https://files.pythonhosted.org/packages/" in playwright
     assert "Upstream signs: nothing Knight checks; Knight checks the hash in the lock (each wheel's SHA-256)" in playwright
     assert "Also not installed by this command" not in text and "no build folder yet" not in text
     # The lock hash is the SHA-256 of the canonical map of every lock entry shown, and the screen hash covers every

@@ -46,9 +46,9 @@ What an http call cannot send, and how a page line says so: every https or wss U
 Playwright's route fails an https request, every socket goes to the dead proxy first, and an https hop the browser
 makes after the pause dies there too. Each page line counts the https and wss URLs its page tried that the mapper saw
 (https_unsent), so a map that came back thin says why; a try no handler sees, such as a WebTransport session or a
-socket opened as the page unloads, is not counted. The launch runs Playwright's chrome-headless-shell, which holds no
-HttpsUpgrades feature, and turns off its three HTTPS-First features (HTTPS_FIRST), in one --disable-features list that
-carries Playwright's own whole (PLAYWRIGHT_DISABLED).
+socket opened as the page unloads, is not counted. The launch runs Playwright's chrome-headless-shell and turns off,
+in one --disable-features list, Playwright's own whole (PLAYWRIGHT_DISABLED, HttpsUpgrades among it) and the one
+HTTPS-First feature its binary holds beside those (HTTPS_FIRST).
 
 The relay answers some requests itself, with a fixed 400, 403, 431 or 502 and no body: one it refuses, and one whose
 target it could not reach. A page whose load got such an answer, or the stub's own ANSWER, got nothing from the target,
@@ -112,21 +112,24 @@ ANSWER = {"responseCode": 200, "responseHeaders": [{"name": "Content-Type", "val
 # first, goes to browse.py's dead proxy (the fallback form), so no scheme goes direct.
 RELAY = "127.0.0.1:3128"
 PROXY_RULES = f"http={RELAY};socks={browse.PROXY_RULES}"
-# Playwright 1.64.0's own --disable-features list, in its order (chromiumSwitches.ts in the wheel browser/tool.lock
+# Playwright 1.66.1's own --disable-features list, in its order (chromiumSwitches.ts in the wheel browser/tool.lock
 # pins). Playwright puts a launch's switches after its own and Chromium keeps a switch's last value, so the mapper's
-# one list carries this whole, or Playwright's names would be turned back on. HttpsUpgrades is among them.
+# one list carries this whole, or Playwright's names would be turned back on: PreconnectToSearch among them, without
+# which the browser may try www.google.com at its start. HttpsUpgrades and HttpsFirstBalancedModeAutoEnable are
+# among them.
 PLAYWRIGHT_DISABLED = (
-    "AvoidUnnecessaryBeforeUnloadCheckSync", "DestroyProfileOnBrowserClose", "DialMediaRouteProvider",
-    "GlobalMediaControls", "HttpsUpgrades", "LensOverlay", "MediaRouter", "PaintHolding",
-    "ThirdPartyStoragePartitioning", "BlockOriginHeaderModificationOnRedirect", "AvoidCorsURLLoaderRestartOnRedirect",
-    "Translate", "AutoDeElevate", "OptimizationHints", "NetworkTimeServiceQuerying", "AimEnabled",
+    "AvoidUnnecessaryBeforeUnloadCheckSync", "DestroyProfileOnBrowserClose", "HttpsUpgrades",
+    "HttpsFirstBalancedModeAutoEnable", "LensOverlay", "MediaRouter", "PaintHolding",
+    "SuppressFullscreenFromUnfocusedView", "ThirdPartyStoragePartitioning", "AvoidCorsURLLoaderRestartOnRedirect",
+    "TcpPortRandomizationWin", "OptimizationHints", "NetworkTimeServiceQuerying", "AimEnabled", "PreconnectToSearch",
     "msForceBrowserSignIn", "msEdgeUpdateLaunchServicesPreferredVersion",
 )
-# The HTTPS-First feature names in the binary this launch runs, Playwright 1.64.0's chrome-headless-shell (Chromium
-# 156.0.8078.4; the image's, by its SHA-256, and the arm64 build hold the same), which holds no HttpsUpgrades feature
-# and no https-only preference: off, so no page should be tried over https first (W5's live probe is the proof).
-HTTPS_FIRST = ("HttpsFirstBalancedModeAutoEnable", "HttpsFirstBalancedModeAutoEnableDesktop",
-               "HttpsFirstModeV2ForTypicallySecureUsers")
+# The HTTPS-First feature name this launch turns off beside Playwright's list: the one Playwright 1.66.1's
+# chrome-headless-shell (Chromium 161.0.8219.4, build 1260) holds, read out of its binary on 2026-12-24, the amd64 and
+# the arm64 build alike, which hold no HttpsUpgrades feature and no https-only preference either. Playwright's own list
+# turns HttpsFirstBalancedModeAutoEnable off, and HttpsFirstBalancedModeAutoEnableDesktop is no longer in the binary.
+# A live probe is the proof that no page is tried over https first.
+HTTPS_FIRST = ("HttpsFirstModeV2ForTypicallySecureUsers",)
 # The schemes of a URL an http call never sends: each one a page tries is counted under that page (https_unsent), up
 # to MAX_UNSENT (parse.MAX_API_UNSENT, browse.py's MAX_REQUESTS), since the page sets how many it tries.
 SECURE = ("https://", "wss://")

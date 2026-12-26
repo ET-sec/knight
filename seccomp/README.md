@@ -74,7 +74,7 @@ The flags come from Chromium's source at commit `8644f2d9196582149391741005eb4c2
 - `sandbox/policy/linux/sandbox_linux.cc` line 638 calls `Credentials::MoveToNewUserNS()`, which calls `sys_unshare(CLONE_NEWUSER)` at `credentials.cc` line 329: the `unshare` rule.
 - `sandbox_linux.cc` line 644 calls `Credentials::DropFileSystemAccess`, which calls `ChrootToSafeEmptyDir` (`credentials.cc` lines 344 to 352), whose child calls `sys_chroot("/proc/self/fdinfo/")` at `credentials.cc` line 56: the `chroot` rule. That child is made by a `clone` with `CLONE_FS`, `CLONE_VM`, `CLONE_VFORK` and `CLONE_SETTLS` (`credentials.cc` lines 97 and 107) and no namespace flag, which the default already allows.
 
-None of that code calls `mount`, `setns` or `pivot_root`. Playwright 1.64.0 drives a Chromium build older than that commit; the live tests in `tests/test_browser.py` show the sandbox on, and those three calls refused, in the image itself.
+None of that code calls `mount`, `setns` or `pivot_root`. Playwright 1.66.1 drives Chromium 161.0.8219.4, newer than that commit: the six sandbox files these rules rest on were compared at 8644f2d9 and at 161.0.8219.4 on 2026-12-24, and they are the same but for one error message, so no new system call is asked for. The live tests in `tests/test_browser.py` show the sandbox on, and those three calls refused, in the image itself.
 
 ## smugglex
 

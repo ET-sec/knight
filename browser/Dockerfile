@@ -16,7 +16,7 @@
 # WebKit builds, which nothing here runs, and every shell, and makes the
 # browsers folder, which the base leaves writable to all, writable by root
 # alone. Chromium, its headless shell and ffmpeg stay.
-FROM mcr.microsoft.com/playwright/python:v1.64.0-noble@sha256:684df257a1fa0ef3fa288239819984008f560e8f8db5b635ee9e2a50cbcd2e23
+FROM mcr.microsoft.com/playwright/python:v1.66.1-noble@sha256:1d5f6a9023d01cfbde83df74ac04bd7993bdde2ca3533ae78d1d06db8a2bc9f2
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
 COPY requirements.txt /opt/knight/requirements.txt
 RUN python3 -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt \
