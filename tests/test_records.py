@@ -102,6 +102,56 @@ def test_a_record_that_is_a_json_list_is_refused_as_having_no_call(body):
         records.open(ENGAGEMENT).read_record(entry)
 
 
+def _kept_call(asked, name="record.json", **entry):
+    """A run record of a call for the target `asked`, sealed as run.write_record seals one, and its chain entry's data."""
+    body = {"call": {"engagement": ENGAGEMENT, "run_id": "run-1", "lane": "scout", "tool": "nmap", "target": asked}}
+    raw = json.dumps(body).encode()
+    sealed.key(ENGAGEMENT)
+    records.write_run_record(ENGAGEMENT, "run-1", name, raw)
+    return body, {"record": name, "run_id": "run-1", "record_sha256": hashlib.sha256(raw).hexdigest(), "target": asked, "status": "refused", **entry}
+
+
+@pytest.mark.parametrize("asked", [7, 1.5, True, ["juice-shop.lab.test"], {"host": "juice-shop.lab.test"}], ids=str)
+def test_a_refused_call_whose_target_is_no_text_is_read_as_it_was_asked(asked):
+    # Failed before: the record was refused, and with it every later report of the engagement.
+    body, entry = _kept_call(asked)
+    assert records.open(ENGAGEMENT).read_record(entry) == body
+
+
+@pytest.mark.parametrize("entry", [{"status": "done"}, {"status": "failed"}, {"status": "halted"}, {"status": None}, {"target": 8}, {"target": 7.0},
+                                   {"target": "7"}, {"target": None}], ids=str)
+def test_a_target_that_is_no_text_is_refused_in_any_other_entry(entry):
+    # Holds before the mend too: a call that was let through names its target in text, and the entry names the same one.
+    _body, data = _kept_call(7, **entry)
+    with pytest.raises(records.RecordError, match=r"^record record\.json has no call with a target$"):
+        records.open(ENGAGEMENT).read_record(data)
+
+
+SECRET_LIST = ["https://beside-the-token.example/?token=KNIGHTCANARYTYPED0001"]
+
+
+@pytest.mark.parametrize("asked, words", [(SECRET_LIST, records.TYPED_SECRET), (SECRET_LIST, records.UNSEARCHED), (7, records.UNSEARCHED)], ids=str)
+def test_a_refused_target_that_is_no_text_is_read_under_the_words_that_withhold_it(asked, words):
+    # Failed before, as the test above. The words stand in the entry for a target that held a secret, or could not be searched.
+    body, entry = _kept_call(asked, target=words)
+    assert records.open(ENGAGEMENT).read_record(entry) == body
+
+
+def test_the_words_for_a_secret_stand_for_no_target_that_holds_none():
+    # Holds before the mend too.
+    _body, data = _kept_call(["juice-shop.lab.test"], target=records.TYPED_SECRET)
+    with pytest.raises(records.RecordError, match="has no call with a target$"):
+        records.open(ENGAGEMENT).read_record(data)
+
+
+def test_a_refused_target_that_is_missing_or_holds_a_secret_as_it_was_typed_is_still_refused():
+    # Holds before the mend too: an older entry keeps such a list as it was typed, so a report made from it would print the secret.
+    for n, asked in enumerate((None, SECRET_LIST)):
+        _body, data = _kept_call(asked, name=f"record-{n}.json")
+        with pytest.raises(records.RecordError, match="has no call with a target$"):
+            records.open(ENGAGEMENT).read_record(data)
+
+
 def files_under(home: Path) -> set[Path]:
     return {p for p in home.rglob("*") if p.is_file()} if home.exists() else set()
 

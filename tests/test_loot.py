@@ -2240,3 +2240,65 @@ def test_when_the_search_raises_the_short_words_of_a_text_go_with_it_however_it_
     (said,) = loot.withhold([f"target {quote(text)} is not a single host"], {**typed_call(), "target": text})
     assert loot.UNSEARCHED in said and said.startswith("target ") and said.endswith(" is not a single host"), said
     assert not any(word in said for word in re.findall("[A-Za-z0-9]+", text)), said
+
+
+# A target or a profile typed as a list or a map is refused, and its entry kept it whole, secret and all: the search asked a
+# text alone. The first four cases failed before; the last three hold no secret, and stand as they were asked.
+@pytest.mark.parametrize("field", ["target", "profile"])
+@pytest.mark.parametrize(("asked", "said"), [
+    ([TYPED_URL], loot.TYPED), ({"host": ["q7.example", {"at": TYPED_URL}]}, loot.TYPED), ({TYPED_URL: 1}, loot.TYPED),
+    ({"password": TYPED_TOKEN}, loot.TYPED), (["q7.example"], ["q7.example"]), ({"host": "q7.example"}, {"host": "q7.example"}), ([7, None], [7, None]),
+], ids=["in a list", "deep in a map", "as a key", "under a secret's name", "a plain list", "a plain map", "no text"])
+def test_an_entrys_field_that_is_a_list_or_a_map_is_withheld_whole_when_a_text_in_it_holds_a_secret(field, asked, said):
+    assert loot.entry_text({**typed_call(), field: asked}, field) == said
+
+
+def test_a_list_nobody_could_search_is_withheld_whole_too(monkeypatch):
+    no_search(monkeypatch)
+    call = {**typed_call(), "target": [TYPED_URL]}
+    assert loot.entry_text(call, "target") == loot.UNSEARCHED
+    assert loot.entry_text({**call, "target": 7}, "target") == 7
+
+
+# --- a long text of a call's own ------------------------------------------------------------------------------------------
+# The jwt shape began again at every `ey` behind a hyphen and read the rest of the text from each, so a call's own text of
+# `ey-` repeated, which nothing caps, held Knight for the square of its length: hours for a few megabytes. The first two
+# tests failed before by their bound, in the processor time of this thread, which a busy machine does not stretch.
+def test_a_long_text_of_token_beginnings_is_searched_in_bounded_time():
+    call = {**typed_call(), "inputs": {"a": "ey-" * 40_000}}
+    start = time.thread_time()
+    assert loot.withhold(["refused"], call) == ["refused"]
+    assert time.thread_time() - start < 2
+
+
+def test_a_token_behind_a_long_text_of_token_beginnings_is_still_withheld():
+    text = "ey-" * 40_000 + " " + JWT
+    start = time.thread_time()
+    assert loot.withhold([f"target {JWT} is not a single host"], {**typed_call(), "inputs": {"a": text}}) == [f"target {loot.TYPED} is not a single host"]
+    assert time.thread_time() - start < 2
+
+
+# The same harm by the name of a value inside an input: with a line break in it, each `sess` before the break was tried and
+# read on to the break. Both failed before, the second since a name with a break in it was no secret's name.
+def test_a_long_name_with_a_line_break_is_searched_in_bounded_time():
+    start = time.thread_time()
+    assert loot.withhold(["refused"], typed_call(a={"sess" * 80_000 + "\nx": "v"})) == ["refused"]
+    assert time.thread_time() - start < 2
+
+
+def test_a_value_under_a_secrets_name_with_a_line_break_in_it_is_withheld():
+    said = loot.withhold(["no such KNIGHTCANARYVALUE0011 here"], typed_call(a={"access\ntoken": "KNIGHTCANARYVALUE0011"}))
+    assert said == [f"no such {loot.TYPED} here"]
+
+
+# What the search finds is what each shape's own search finds, find by find: held before and after.
+def test_each_shape_finds_every_value_its_own_search_finds_in_any_text_of_their_pieces():
+    pieces = ["ey", "ey", JWT, SLACK_TOKEN, "xoxb-", "xoxa-", "-", "_", ".", ".", "..", " ", chr(0xE9), "A", "A" * 10, "0123456789", AWS_KEY, GITHUB_TOKEN, PRIVATE_KEY, "\n"]
+    pick, seen = random.Random(2690), dict.fromkeys(parse.SHAPES, 0)
+    for _ in range(4000):
+        text = "".join(pick.choices(pieces, k=pick.randrange(1, 40)))
+        for detector, (kind, pattern) in zip(loot.DETECTORS, parse.SHAPES.items(), strict=False):
+            wanted = [m.group(0) for m in pattern.finditer(text)]
+            assert detector(text) == [(kind, value) for value in wanted if len(value) >= loot.MIN_LENGTH], (kind, text)
+            seen[kind] += len(wanted) > 1
+    assert min(seen.values()) > 20, seen

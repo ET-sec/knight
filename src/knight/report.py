@@ -1104,7 +1104,7 @@ def _refused_inputs(reader: records.Reader, entries: list[dict[str, Any]], rende
             # every text of the inputs and the profile but one that reads as a field's name, such as `http` or `baseline`, which
             # the report prints elsewhere. A stopped lane's sentence alone may hold another call's words.
             learned = [text for text in (*texts, call.get("profile")) if isinstance(text, str) and not loot.FIELD_NAME.fullmatch(text)]
-            learned += [call["target"]] if d.get("target") == loot.UNSEARCHED else []
+            learned += _keys_and_strings(call["target"]) if d.get("target") == loot.UNSEARCHED else []
             out += [Value(s, UNCATALOGUED_KIND) for text in learned for s in (repr(text)[1:-1], paths.unplaced(repr(text))[1:-1], text) if s and not _short(s)]
             continue
         withheld: list[str] = []
@@ -1113,7 +1113,7 @@ def _refused_inputs(reader: records.Reader, entries: list[dict[str, Any]], rende
             # with none to be told by the call, every input is learned. The target and the profile are learned with them. The words in a
             # stopped lane's sentence stand for another call's target (dispatch._named_at_decoy), so they teach nothing of this one.
             withheld = loot.typed_secrets(call) or ([] if d.get("lane_stopped") else texts)
-            texts += [call[field] for field in ("target", "profile") if d.get(field) == loot.TYPED and isinstance(call.get(field), str)]
+            texts += [text for field in ("target", "profile") if d.get(field) == loot.TYPED for text in _keys_and_strings(call.get(field))]
         for text in texts:
             quoted = [q for q in dict.fromkeys((repr(text), paths.unplaced(repr(text)))) if any(q in r for r in said) or text in withheld]
             out += [Value(s, UNCATALOGUED_KIND) for s in dict.fromkeys([*(q[1:-1] for q in quoted), *([text] if quoted else [])])

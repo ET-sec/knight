@@ -186,8 +186,9 @@ CUT_DROP = {"header_names[]": ("header_names", "header_names_dropped")}
 # A placeholder or a handle as scrub writes it.
 WRITTEN = re.compile(r"\{loot:[a-z_]+(?::L-[0-9a-f]{12})?\}")
 
-# A parameter or cookie name that says its value is a session, token, key, secret, password or credential.
-SECRET_NAME = re.compile(r"(?i)(?:.*(?:sess|token|secret|passw|pwd|auth(?!or)|credential|bearer|api[-_]?key|access[-_]?key|private[-_]?key).*|(?:.*[-_.])?(?:sid|ssid|key|jwt|otp))")
+# A parameter or cookie name that says its value is a session, token, key, secret, password or credential. A dot takes a line
+# break too: a name in a call's own input may hold one, and the search then began again at each word before the break.
+SECRET_NAME = re.compile(r"(?is)(?:.*(?:sess|token|secret|passw|pwd|auth(?!or)|credential|bearer|api[-_]?key|access[-_]?key|private[-_]?key).*|(?:.*[-_.])?(?:sid|ssid|key|jwt|otp))")
 # A header ends at its line, so the space around the colon is a space or a tab and never a line break.
 COOKIE_LINE = re.compile(r"(?i)\b(set-cookie|cookie)[ \t]*:[ \t]*([^\r\n]*)")
 # Neither a name nor a value runs into a quote or a bracket, so a URL quoted inside HTML evidence gives the bare value and
@@ -294,6 +295,22 @@ def _authorization(text: str) -> Found:
     return out
 
 
+def _finds(kind: str, pattern: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
+    """What `pattern.finditer(text)` finds, in time that grows with the length of `text` alone, parse.shape_search's way: a run
+    of the shape's own characters is tried at its first beginning only (parse.SHAPE_STARTS), and the search goes on behind
+    each find. A call's own text has no cap on its length, and the jwt shape began again at every `ey` of `ey-` repeated."""
+    starts = parse.SHAPE_STARTS.get(kind)
+    if starts is None:
+        yield from pattern.finditer(text)
+        return
+    start = starts.search(text)
+    while start is not None:
+        found = pattern.match(text, start.start())
+        if found is not None:
+            yield found
+        start = starts.search(text, (found or start).end())
+
+
 def _shape(kind: str, pattern: re.Pattern[str]) -> Callable[[str], Found]:
     # A shape whose character class can run into handle text (a JWT or Slack token swallows a trailing `L-<hex>`) is split
     # at the boundary so the real token before it is isolated and redacted, not rejected whole as handle-bearing (row 12
@@ -305,7 +322,7 @@ def _shape(kind: str, pattern: re.Pattern[str]) -> Callable[[str], Found]:
     # split either: a planted `{loot:...}` inside a key breaks the block, and splitting would redact the block's framing.
     if kind == "private_key":
         return lambda text: [(kind, m.group(0)) for m in pattern.finditer(text) if _worth(m.group(0))]
-    return lambda text: [(kind, piece) for m in pattern.finditer(text) for piece in _pieces(m.group(0)) if _worth(piece)]
+    return lambda text: [(kind, piece) for m in _finds(kind, pattern, text) for piece in _pieces(m.group(0)) if _worth(piece)]
 
 
 # Shapes first, so a token that also sits in a query or a cookie keeps the name of what it is. The five shapes are
@@ -430,9 +447,10 @@ def _named(doc: Any, name: str | None = None) -> set[str]:
 
 
 def _call_secrets(call: Mapping[str, Any]) -> set[str]:
-    """The secrets a call holds: what any text of it holds (_secrets_in), and what an input's own mapping names as one."""
+    """The secrets a call holds: what any text of it holds (_secrets_in), and what a mapping names as one, inside an input or typed
+    as the target or the profile."""
     inputs = call.get("inputs")
-    held = {value for v in inputs.values() for value in _named(v)} if isinstance(inputs, dict) else set()
+    held = {value for v in (*(inputs.values() if isinstance(inputs, dict) else ()), call.get("target"), call.get("profile")) for value in _named(v)}
     return held | {value for text in _typed(call) for value in _secrets_in(text)}
 
 
@@ -443,13 +461,15 @@ def typed_secrets(call: Mapping[str, Any]) -> list[str]:
 
 
 def entry_text(call: Mapping[str, Any], field: str) -> Any:
-    """A call's own `field` as the chain entry of a call that never started holds it: TYPED when its text holds a secret, and
-    UNSEARCHED when the search for one raised, whatever it raised, so the entry is written all the same."""
+    """A call's own `field` as the chain entry of a call that never started holds it: TYPED when its text holds a secret, or any
+    text inside it when it is a list or a mapping, for the whole of it, and UNSEARCHED when the search for one raised, whatever it
+    raised, so the entry is written all the same. A value that holds no text stands as it was asked."""
     value = call.get(field)
-    if not isinstance(value, str):
+    texts = _strings(value)
+    if not texts:
         return value
     try:
-        return TYPED if value in typed_secrets(call) else value
+        return TYPED if not set(texts).isdisjoint(typed_secrets(call)) else value
     except Exception:  # noqa: BLE001 - withholding never costs the entry
         return UNSEARCHED
 

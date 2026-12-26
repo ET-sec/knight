@@ -10440,6 +10440,70 @@ def test_a_refused_calls_quoted_input_prints_by_its_handle_in_the_sanitized_tier
         assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
 
 
+# A calls file with one target that is no text. The dispatcher keeps it as it was asked, and no report
+# of the engagement could be made from then on: "has no call with a target". Both failed before.
+def _asked_no_text(asked, signed, monkeypatch):
+    """The model of an engagement with one finished scan and one call for `asked`, refused through the dispatcher."""
+    from knight import dispatch
+
+    report = importlib.import_module("knight.report")
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    verified = scope.verify(*signed)
+    run.execute({**SCAN, "run_id": "good"}, verified, signed[1])
+    (result,) = dispatch.execute_many([{**SCAN, "run_id": "odd", "target": asked}], verified, signed[1], workers=1)
+    entry = last_call()["data"]
+    assert (result.status, entry["status"], entry["run_id"], entry["target"]) == ("refused", "refused", "odd", asked)
+    return report.build(ENGAGEMENT, verified, None, report.load_notes(NOTES))
+
+
+@needs_opa
+@pytest.mark.parametrize("asked", [7, ["juice-shop.lab.test"]], ids=str)
+def test_a_refused_call_whose_target_is_no_text_stops_no_later_report(asked, home, signed, docker, monkeypatch):
+    report = importlib.import_module("knight.report")
+    model = _asked_no_text(asked, signed, monkeypatch)
+    assert f"Refused: target {asked}, lane web, tool zap" in text_of(section(report.render(model, "full"), 7).encode())
+
+
+@needs_opa
+@pytest.mark.parametrize("asked", [7, ["juice-shop.lab.test"]], ids=str)
+def test_a_report_with_a_refused_target_that_is_no_text_lints_in_both_tiers(asked, home, signed, docker, monkeypatch):
+    report = importlib.import_module("knight.report")
+    model = _asked_no_text(asked, signed, monkeypatch)
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        written, _entry = report.write(m, tier, report.render(m, tier))
+        assert report.lint(written, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
+
+
+# A target typed as a list or a map stood in the chain entry whole, and every report printed it. Failed before in each case: the
+# token stood in the chain. The search that raises is the third case: its report ended in a TypeError once the entry was right.
+@needs_opa
+@pytest.mark.parametrize("raises", [False, True], ids=["searched", "the search raises"])
+@pytest.mark.parametrize("shape", [lambda url: [url], lambda url: {"host": url}], ids=["a list", "a map"])
+def test_a_secret_in_a_refused_target_that_is_no_text_stands_in_no_entry_and_no_report(shape, raises, home, signed, docker, monkeypatch):
+    from knight import dispatch, loot
+
+    def fails(*args):
+        raise LookupError("no such codec")
+
+    report = importlib.import_module("knight.report")
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    verified, token = scope.verify(*signed), "KNIGHTCANARYTYPED0001"
+    run.execute({**SCAN, "run_id": "good"}, verified, signed[1])
+    call = {**SCAN, "run_id": "odd", "target": shape(f"https://beside-the-token.example/?token={token}")}
+    with monkeypatch.context() as patched:
+        if raises:
+            patched.setattr(loot, "detect", fails)
+        (result,) = dispatch.execute_many([call], verified, signed[1], workers=1)
+    entry = last_call()["data"]
+    assert (result.status, entry["status"], entry["target"]) == ("refused", "refused", loot.UNSEARCHED if raises else loot.TYPED)
+    assert token not in audit.chain_path(ENGAGEMENT).read_text(encoding="utf-8")
+    model = report.build(ENGAGEMENT, verified, None, report.load_notes(NOTES))
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        raw = report.render(m, tier)
+        written, _entry = report.write(m, tier, raw)
+        assert token not in text_of(raw) and report.lint(written, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
+
+
 # Withholding never costs the entry, nor the report made from it. Failed before: the search raised, and the
 # refused call had no run record and no entry.
 @needs_opa

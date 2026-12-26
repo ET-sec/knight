@@ -2010,6 +2010,24 @@ def open(engagement: str, custody: keystore.Custody | None = None) -> Reader:
     return Reader(engagement, custody)
 
 
+def _refused_as_asked(data: dict[str, Any], call: dict[str, Any]) -> bool:
+    """Whether `data` is the entry of a refused call whose target is there but is no text, such as 7 or a list, and names what
+    `call` names. The dispatcher keeps such a target as the call gave it, so what was asked is not lost
+    (dispatch._name_missing), and no call that was let through has one. Without this the one refusal stopped every later
+    report of the engagement. The entry names the same value, or the fixed words for one that holds a secret
+    or could not be searched, as for a text (read_record). One that holds a secret and stands in the entry as it was typed is
+    still refused, since the report prints what the entry holds."""
+    asked, said = call.get("target"), data.get("target")
+    if data.get("status") != "refused" or asked is None:
+        return False
+    if said == UNSEARCHED:
+        return True
+    from knight import loot
+
+    secret = any(json.dumps(text) in json.dumps(asked) for text in loot.typed_secrets(call))
+    return bool(said == TYPED_SECRET) if secret else json.dumps(said) == json.dumps(asked)
+
+
 class Reader:
     """Opens an engagement's sealed objects, then checks each against the hash its verified audit chain holds."""
 
@@ -2085,12 +2103,14 @@ class Reader:
         if not isinstance(body, dict):
             raise RecordError(f"record {name} has no call with a target")
         call = body.get("call")
-        if not isinstance(call, dict) or not isinstance(call.get("target"), str):
+        if not isinstance(call, dict) or not (isinstance(call.get("target"), str) or _refused_as_asked(data, call)):
             raise RecordError(f"record {name} has no call with a target")
         if call.get("engagement") != self.engagement or call.get("run_id") != run_id:
             raise RecordError(f"record {name} belongs to another engagement or run")
         said = data.get("target")
-        if said == TYPED_SECRET and data.get("status") in ("refused", "halted"):
+        if not isinstance(call["target"], str):
+            said = call["target"]  # held to the entry above (_refused_as_asked)
+        elif said == TYPED_SECRET and data.get("status") in ("refused", "halted"):
             # A refused call's target that holds a secret is withheld from its entry (run._record_call). The words stand for
             # this record's own target only when the same function says so of the sealed call.
             from knight import loot
