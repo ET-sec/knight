@@ -4617,6 +4617,99 @@ def test_scope_load_refuses_an_anchor_an_alias_and_a_merge_key_with_the_line_and
     assert "secretname" not in said and "lab-001" not in said, said
 
 
+# YAML forbids a key written twice in one mapping, and PyYAML keeps
+# the last and says nothing. So a person could read one `targets` at the top of a scope and sign another further down.
+# scope.load refuses it with the key and both lines, and scope.sign, scope.verify and add_approver read through it. Each
+# failed before: the file loaded with the last value.
+TWICE_CASES = {
+    "targets": ("scope:\n  targets: [a.lab.test]\n  engagement: lab-001\n  targets: [b.lab.test]\n", "targets", 2, 4),
+    "the head itself": ("scope:\n  engagement: lab-001\nscope:\n  engagement: lab-002\n", "scope", 1, 3),
+    "a limit inside": ("scope:\n  limits:\n    model_calls_max: 1\n    model_calls_max: 9\n", "model_calls_max", 3, 4),
+    "in one row of a list": ("scope:\n  accounts:\n    - id: a\n      target: a.lab.test\n      target: b.lab.test\n", "target", 4, 5),
+    "on one line": ("scope: {halted: true, halted: false}\n", "halted", 1, 1),
+    "once quoted": ("scope:\n  excluded: [a.lab.test]\n  \"excluded\": []\n", "excluded", 2, 3),
+}
+
+
+@pytest.mark.parametrize("case", sorted(TWICE_CASES))
+def test_scope_load_refuses_a_key_written_twice_with_the_key_and_both_lines(tmp_path, case):
+    text, key, first, second = TWICE_CASES[case]
+    path = tmp_path / "scope.yaml"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(scope.ScopeError) as caught:
+        scope.load(path)
+    said = str(caught.value)
+    assert f"line {second} writes the key {key} again, which line {first} of the same mapping holds" in said, said
+    # The key is named, and neither of its values.
+    assert "a.lab.test" not in said and "b.lab.test" not in said, said
+
+
+def test_a_doubled_key_that_is_no_plain_name_is_refused_and_not_shown(tmp_path):
+    path = tmp_path / "scope.yaml"
+    path.write_text('scope:\n  "a\\e[2Jb": 1\n  "a\\e[2Jb": 2\n', encoding="utf-8")
+    with pytest.raises(scope.ScopeError) as caught:
+        scope.load(path)
+    assert "line 3 writes a key again, which line 2 of the same mapping holds" in str(caught.value), str(caught.value)
+    assert "[2J" not in str(caught.value)
+
+
+def test_one_key_in_two_mappings_is_written_once_in_each(tmp_path):
+    path = tmp_path / "scope.yaml"
+    path.write_text("scope:\n  a: {target: x}\n  b: {target: y}\n  c: [{target: x}, {target: y}]\n", encoding="utf-8")
+    assert scope.load(path) == {"a": {"target": "x"}, "b": {"target": "y"}, "c": [{"target": "x"}, {"target": "y"}]}
+
+
+def test_a_scope_that_names_its_targets_twice_is_neither_signed_nor_verified_nor_given_an_approver(lab, keys, tmp_path):
+    text = lab.read_text(encoding="utf-8")
+    assert text.count("\n  targets:\n    - juice-shop.lab.test\n") == 1
+    # The one a reader of the last key alone is left with, signed whole and by itself.
+    lab.write_text(text.replace("    - juice-shop.lab.test\n", "    - other.lab.test\n"), encoding="utf-8")
+    scope.sign(lab, keys[0])
+    assert scope.verify(lab, keys[1])["targets"] == ["other.lab.test"]
+    # Under that signature, the file a person reads: juice-shop.lab.test at the top, the other one at the end.
+    lab.write_text(text.rstrip("\n") + "\n  targets:\n    - other.lab.test\n", encoding="utf-8")
+    kept = scope.signature_path(lab).read_bytes()
+    with pytest.raises(scope.ScopeError, match="writes the key targets again"):
+        scope.verify(lab, keys[1])
+    with pytest.raises(scope.ScopeError, match="writes the key targets again"):
+        scope.sign(lab, keys[0])
+    before = lab.read_bytes()
+    with pytest.raises(scope.ScopeError, match="writes the key targets again"):
+        scope.add_approver(lab, {"credential_id": "x"})
+    assert scope.signature_path(lab).read_bytes() == kept and lab.read_bytes() == before
+    # The way out the refusal names: the earlier copy deleted, the kept signature holds, as it covers what was read.
+    with pytest.raises(scope.ScopeError, match="keep the last to leave a signature as it is, or write the one you mean and sign again"):
+        scope.verify(lab, keys[1])
+    lab.write_text(lab.read_text(encoding="utf-8").replace("  targets:\n    - juice-shop.lab.test\n", ""), encoding="utf-8")
+    assert scope.verify(lab, keys[1])["targets"] == ["other.lab.test"]
+
+
+# Two sisters of the doubled key. Each file loaded before, with a value no person had seen.
+@pytest.mark.parametrize("end, name", [("\x85", "U+0085"), ("\u2028", "U+2028"), ("\u2029", "U+2029"), ("\r", "U+000D")])
+def test_a_line_hidden_in_a_comment_by_a_line_end_editors_do_not_show_is_refused(tmp_path, end, name):
+    path = tmp_path / "scope.yaml"
+    path.write_bytes(f"scope:\n  engagement: lab-001\n  # keep this short{end}  autonomy: {{level: autonomous}}\n".encode())
+    with pytest.raises(scope.ScopeError) as caught:
+        scope.load(path)
+    said = str(caught.value)
+    assert f"line 3 holds a line end most editors do not show ({name})" in said, said
+    assert "autonom" not in said and end not in said, said
+
+
+def test_a_scope_with_windows_line_ends_or_an_escaped_separator_loads(tmp_path):
+    path = tmp_path / "scope.yaml"
+    path.write_bytes(b'scope:\r\n  engagement: lab-001\r\n  note: "a\\u2028b"\r\n  text: |\r\n    one\r\n    two\r\n')
+    assert scope.load(path) == {"engagement": "lab-001", "note": "a\u2028b", "text": "one\ntwo\n"}
+
+
+def test_a_top_level_key_beside_scope_is_refused_and_so_is_the_signing(lab, keys):
+    scope.sign(lab, keys[0])
+    lab.write_text(lab.read_text(encoding="utf-8").rstrip("\n") + "\ntargets:\n  - other.lab.test\n", encoding="utf-8")
+    for read in (lambda: scope.load(lab), lambda: scope.verify(lab, keys[1]), lambda: scope.sign(lab, keys[0])):
+        with pytest.raises(scope.ScopeError, match="holds 1 more top-level key"):
+            read()
+
+
 def test_a_quoted_merge_spelling_is_a_plain_key_and_loads(tmp_path):
     path = tmp_path / "scope.yaml"
     path.write_text('scope:\n  engagement: lab-001\n  "<<": text\n', encoding="utf-8")

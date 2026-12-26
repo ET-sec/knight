@@ -2204,14 +2204,13 @@ def test_an_old_list_of_this_scopes_own_ranges_alone_is_not_named(made):
         assert (said is None) if not count else said is not None and f"holds what an older Knight wrote: {count} internal address range" in said, targets
 
 
-@pytest.mark.parametrize(("where", "named"), [("beside", "remarks"), ("inside", "admin_ranges")])
-def test_export_refuses_a_scope_file_with_words_its_signature_does_not_cover(home, signed, keys, tmp_path, monkeypatch, capsys, where, named):
+def test_export_refuses_a_scope_file_with_words_its_signature_does_not_cover(home, signed, keys, tmp_path, monkeypatch, capsys):
     # Failed before: nobody read these words, nobody refused them, and the bundle handed them over.
+    # A key beside `scope` is refused when the scope is read (tests/test_scope.py), and named here should one come this far.
+    assert "under remarks: " in bundle.unsigned_warning(b"scope: {}\nremarks: they owe us for March\n")
+    named = "admin_ranges"
     doc = yaml.safe_load(signed[0].read_text(encoding="utf-8"))
-    if where == "beside":
-        doc[named] = "they owe us for March"
-    else:
-        doc["scope"]["authorization"][named] = ["203.0.113.0/24"]
+    doc["scope"]["authorization"][named] = ["203.0.113.0/24"]
     signed[0].write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
     made = _made(signed, keys)
     monkeypatch.setattr(bundle, "sign", lambda *a, **k: pytest.fail("the bundle was signed"))

@@ -36,7 +36,7 @@ scope:
   standing_approvals: []
 ```
 
-Write timestamps in quotes so YAML keeps them as strings.
+Write timestamps in quotes so YAML keeps them as strings. Write each key once: a scope that writes one key twice in the same mapping is refused when it is signed and whenever it is read, with the key and both lines, since a YAML library keeps the last and says nothing, and the value a person reads need not be the one they sign. For the same reason a scope is refused that holds a top-level key beside `scope`, which nothing reads or signs, or a line end most editors do not show (a lone carriage return, U+0085, U+2028 or U+2029), which can hide a live line in a comment.
 
 ## Fields the gate reads today
 

@@ -37,7 +37,7 @@ import ipaddress
 import json
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -94,12 +94,30 @@ class _NotOneReading(Exception):
         self.line, self.kind = line, kind
 
 
+# Where PyYAML ends a line and most editors, and a YAML 1.2 reader, need not: next line, line separator, paragraph separator,
+# and a carriage return with no line feed after it. What follows one in a comment is a live line to Knight.
+HIDDEN_LINE_END = re.compile("[\\x85\\u2028\\u2029]|\\r(?!\\n)")
+
+
+class _KeyTwice(Exception):
+    """A scope mapping that writes one key twice: the key, and the lines of the first and of the second."""
+
+    def __init__(self, key: object, first: int, second: int) -> None:
+        super().__init__(key, first, second)
+        self.key, self.first, self.second = key, first, second
+
+
+# The one text of the file a refusal shows: a doubled key that is a plain name, which holds nothing a terminal acts on.
+SHOWN_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
+
+
 class ScopeReader(yaml.SafeLoader):
     """PyYAML's safe loader, refusing every anchor (&name), alias (*name) and merge key (<<) before a mapping is built,
     the way tools.py CatalogReader refuses them in the catalog: an anchor or an alias at its parser event, a merge key at
     its key node. PyYAML 6.0.4 reverses which mapping of a merge list wins, so a scope that merged
     could be signed afresh and hold other limits with nothing to warn; with none of the three a scope has one reading
-    under any PyYAML. A quoted "<<" is a plain text key and stays one."""
+    under any PyYAML. A quoted "<<" is a plain text key and stays one. A key written twice in one mapping is refused too:
+    PyYAML keeps the last and says nothing, so a person could read one value and sign the other."""
 
     def compose_node(self, parent: yaml.Node | None, index: int) -> yaml.Node | None:
         event = self.peek_event()  # type: ignore[no-untyped-call]
@@ -111,18 +129,36 @@ class ScopeReader(yaml.SafeLoader):
         return super().compose_node(parent, index)
 
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        lines: dict[Hashable, int] = {}
         for key_node, _ in node.value:
+            line = key_node.start_mark.line + 1
             if key_node.tag == "tag:yaml.org,2002:merge":
-                raise _NotOneReading(key_node.start_mark.line + 1, "merge key (<<)")
+                raise _NotOneReading(line, "merge key (<<)")
+            # Compared as the mapping below holds it, so a quoted key and a plain one of the same text are one key. A key
+            # that is a list or a mapping is refused by the library.
+            key = self.construct_object(key_node, deep=deep)
+            if isinstance(key, Hashable):
+                if key in lines:
+                    raise _KeyTwice(key, lines[key], line)
+                lines[key] = line
         mapping: dict[Any, Any] = super().construct_mapping(node, deep=deep)
         return mapping
 
 
 def load(path: Path) -> dict[str, Any]:
     """Read a scope file and return the mapping under its top-level `scope` key. ScopeReader reads it, so an anchor, an
-    alias or a merge key is refused with the line and the kind, and no text of the file."""
+    alias or a merge key is refused with the line and the kind, and no text of the file, and a key written twice in one
+    mapping with both lines and the key, when that is a plain name. A line end most editors do not show and a second
+    top-level key are refused too: a person would read a comment where Knight reads a line, or a block Knight never reads."""
     try:
-        loader = ScopeReader(path.read_text(encoding="utf-8"))
+        # As bytes, since text mode turns a lone carriage return into a line feed before it can be seen.
+        text = path.read_bytes().decode("utf-8")
+        hidden = HIDDEN_LINE_END.search(text)
+        if hidden:
+            raise ScopeError(f"{path}: line {text.count(chr(10), 0, hidden.start()) + 1} holds a line end most editors do not show "
+                             f"(U+{ord(hidden.group()):04X}), so what a person reads as one line, such as a comment, can be two to Knight: "
+                             "delete it, or write it as an escape in a quoted text")
+        loader = ScopeReader(text.replace("\r\n", "\n"))
         try:
             doc = loader.get_single_data()
         finally:
@@ -130,10 +166,18 @@ def load(path: Path) -> dict[str, Any]:
     except _NotOneReading as exc:
         raise ScopeError(f"{path}: line {exc.line} writes a YAML {exc.kind}; a scope must read the same under every YAML "
                          "library release, so Knight reads no scope that writes an anchor, an alias or a merge key") from None
+    except _KeyTwice as exc:
+        named = f"the key {exc.key}" if isinstance(exc.key, str) and SHOWN_KEY.fullmatch(exc.key) else "a key"
+        raise ScopeError(f"{path}: line {exc.second} writes {named} again, which line {exc.first} of the same mapping holds; a YAML "
+                         "library keeps the last and says nothing, so the scope a person reads need not be the one they sign. Write it "
+                         "once: keep the last to leave a signature as it is, or write the one you mean and sign again") from None
     except (OSError, yaml.YAMLError) as exc:
         raise ScopeError(f"cannot read scope {path}: {exc}") from exc
     if not isinstance(doc, dict) or not isinstance(doc.get("scope"), dict):
         raise ScopeError(f"{path} has no top-level `scope` mapping")
+    if len(doc) != 1:
+        raise ScopeError(f"{path} holds {len(doc) - 1} more top-level key(s) beside `scope`; Knight reads and signs `scope` alone, so "
+                         "what stands beside it binds nothing: move it under `scope`, or delete it")
     return doc["scope"]
 
 
