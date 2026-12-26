@@ -43,6 +43,13 @@ def _row_with(rows, phrase: str) -> tuple[str, str, str]:
     return found[0]
 
 
+def test_limitations_says_that_the_export_names_what_an_older_chain_holds() -> None:
+    """Failed before: the row told the operator to look for the entries, and nothing named them."""
+    gap, effect, closed = _row_with(_gap_rows(), "An older audit chain can hold a user name of this machine")
+    assert "`knight bundle export` says on standard error how many such ranges and user names it holds and in which chain entries" in effect
+    assert "Before an older engagement's report leaves you" in effect
+
+
 # The tripwire for the claim that the capture streams. That capture is built (run.FramedCapture),
 # so the rows that describe the capture must make the claim.
 STREAMING = re.compile(

@@ -1654,9 +1654,7 @@ def _authorize_callback(args: argparse.Namespace) -> int:
     return 0
 
 
-# Who a halt names: never the user name the operating system gives, since a halt's entry goes into both tiers of the report
-# and, with the whole chain, to the client.
-HALTED_BY = "the operator's account on this machine"
+HALTED_BY = audit.HALTED_BY
 
 
 def _halt(args: argparse.Namespace) -> int:
@@ -3515,6 +3513,8 @@ SANITIZED_WARNING = ("knight: the sanitized tier is known to print some target v
 
 
 def _report_render(args: argparse.Namespace) -> int:
+    from knight import bundle
+
     verified = scope.verify(Path(args.scope), Path(args.pub))
     notes_file = report.load_notes(Path(args.notes))
     model = report.build(args.engagement, verified, args.at, notes_file, public_key=Path(args.pub))
@@ -3541,6 +3541,7 @@ def _report_render(args: argparse.Namespace) -> int:
     full = next((raw for tier, _m, raw in rendered if tier == "full"), None) or report.render(model, "full")
     warnings = [w for w in (report.hidden_warning(Path(args.notes).read_bytes(), "the notes file"),
                             report.hidden_warning(Path(args.scope).read_bytes(), "the scope file"),
+                            bundle.unsigned_warning(Path(args.scope).read_bytes()),
                             report.unlisted_warning(full, notes_file)) if w is not None]
     for tier, m, raw in rendered:
         kept, entry = report.write(m, tier, raw, Path(args.out) if args.out else None)
@@ -3704,9 +3705,9 @@ def _bundle_export(args: argparse.Namespace) -> int:
         why = bundle.not_for_the_client(got)
         if why is not None:
             raise bundle.BundleError(why)
-        others = bundle.others_named(got)
-        if others is not None:
-            print(t(others), file=sys.stderr)
+        for warning in (bundle.others_named(got), bundle.older_words(got)):
+            if warning is not None:
+                print(t(warning), file=sys.stderr)
         signed = bundle.sign(got, key=Path(args.key), pub=Path(args.pub), passkey_signer=_signer(args) if listed else None)
         written = bundle.write(Path(args.out), got, signed)
         print(t(bundle.DISCLOSURE.format(out=args.out, engagement=args.engagement)), file=sys.stderr)

@@ -33,7 +33,7 @@ import yaml
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from knight import anchor, audit, gate, passkey, paths, report, scope, signer
+from knight import anchor, audit, gate, passkey, paths, ranges, report, scope, signer
 
 SCHEMA = "knight.bundle/1"
 MANIFEST = "manifest.json"
@@ -552,15 +552,20 @@ OTHERS = ("warning: this bundle holds the ids of other engagements: {count}, in 
           "chain cannot be edited and still verify; read those places before the bundle leaves you")
 # How many chain entries that warning names, so a chain that names an engagement on every line does not fill the screen.
 OTHERS_SHOWN = 5
+# The same, of an engagement begun or halted under an older Knight: its chain can hold the administrator's whole list of internal
+# ranges, other clients' networks among them, and the user name of who halted it.
+OLDER = ("warning: this bundle's audit chain holds what an older Knight wrote: {held}. The client who gets it can read them, and a chain "
+         "cannot be edited and still verify; read those entries before the bundle leaves you")
 
 
 def not_for_the_client(got: Contents) -> str | None:
     """Why the notes file or the scope file of a bundle holds words the tester did not mean to hand over, or None: a
-    comment, a key written twice or a merge key, which no report prints, or a note on a finding the report does not list. The operator
-    signed the notes file's hash with the report, so the export cannot take the words out itself. BundleError when
+    comment, a key written twice or a merge key, which no report prints, a key of the scope file no signature covers, or a note on a finding the report
+    does not list. The operator signed the notes file's hash with the report, so the export cannot take the words out itself. BundleError when
     either file cannot be read for them."""
     try:
         said = report.hidden_warning(got.files[SCOPE], "the scope file")
+        said = said or unsigned_warning(got.files[SCOPE])
         if said is not None:
             return f"{said}. Take it out and export again: the signature does not cover it, so it still holds"
         said = (report.hidden_warning(got.files[NOTES], "the notes file")
@@ -568,6 +573,60 @@ def not_for_the_client(got: Contents) -> str | None:
     except report.ReportError as exc:
         raise BundleError(str(exc)) from exc
     return None if said is None else f"{said}. Take it out, then render and sign the report again: the report signs the notes file's hash"
+
+
+def unsigned_warning(raw: bytes) -> str | None:
+    """What to say of a scope file that holds a key nobody signed, by the key's name, or None: one beside `scope`, which nothing reads, or
+    one under `authorization` that only the harness writes, which scope.unverified drops before it signs or checks."""
+    doc = yaml.safe_load(raw)
+    held = doc.get("scope") if isinstance(doc, dict) else None
+    auth = held.get("authorization") if isinstance(held, dict) else None
+    keys = [*(str(key) for key in doc or {} if key != "scope"), *(key for key in scope.HARNESS_FIELDS if isinstance(auth, dict) and key in auth)]
+    return (f"the scope file holds words its signature does not cover, under {', '.join(keys)}: a bundle hands the file to the client whole, "
+            "so knight bundle export refuses it") if keys else None
+
+
+def _entries_said(entries: list[str]) -> str:
+    """Audit chain entries by their numbers, OTHERS_SHOWN of them at most."""
+    more = f" and {len(entries) - OTHERS_SHOWN} more" if len(entries) > OTHERS_SHOWN else ""
+    return f"audit chain {'entry' if len(entries) == 1 else 'entries'} {', '.join(entries[:OTHERS_SHOWN])}{more}"
+
+
+def older_words(got: Contents) -> str | None:
+    """OLDER filled in when the bundle's chain holds a list of internal ranges as an older Knight wrote it, with a range
+    the scope's own address targets do not meet or the reason such a list was refused for, which quoted it, or a halt that
+    names a user of the machine; else None. How many of each and
+    in which entries, and never the words themselves. An `internal_ranges` entry of today holds `count` and no range but the
+    scope's own (ranges.record); a halt of today names audit.HALTED_BY, and an older one with no name to give says "unknown"."""
+    others: set[str] = set()
+    users: set[str] = set()
+    ranged: list[str] = []
+    refused: list[str] = []
+    halted: list[str] = []
+    for line in got.files[f"chain/{got.engagement}.jsonl"].decode("utf-8").split("\n"):
+        entry = json.loads(line) if line.strip() else {}
+        data = entry.get("data")
+        if not isinstance(data, dict):
+            continue
+        if entry.get("kind") == ranges.KIND and "count" not in data:
+            listed = [text for text in data.get("ranges") or [] if isinstance(text, str)]
+            foreign = set(listed) - set(ranges.own(got.verified_scope.get("targets"), listed))
+            if foreign:
+                others |= foreign
+                ranged.append(str(entry["seq"]))
+            if data.get("refused"):
+                refused.append(str(entry["seq"]))
+        elif entry.get("kind") == "halt" and isinstance(data.get("by"), str) and data["by"] not in (audit.HALTED_BY, "unknown"):
+            users.add(data["by"])
+            halted.append(str(entry["seq"]))
+    held = []
+    if others:
+        held.append(f"{len(others)} internal address range{'' if len(others) == 1 else 's'} this scope's own targets do not meet, in {_entries_said(ranged)}")
+    if refused:
+        held.append(f"{len(refused)} reason{'' if len(refused) == 1 else 's'} a list was refused for, which can quote its ranges, in {_entries_said(refused)}")
+    if users:
+        held.append(f"{len(users)} user name{'' if len(users) == 1 else 's'} of who halted it, in {_entries_said(halted)}")
+    return OLDER.format(held="; ".join(held)) if held else None
 
 
 def others_named(got: Contents) -> str | None:
@@ -605,8 +664,7 @@ def others_named(got: Contents) -> str | None:
     entries = [str(json.loads(line)["seq"]) for line in lines if named(re.sub(r"\\(?:u[0-9a-fA-F]{4}|.)", " ", line))]
     places = [path for path in (SCOPE, got.report, NOTES) if named(f"{path}\n{got.files[path].decode('utf-8', 'replace')}")]
     if entries:
-        more = f" and {len(entries) - OTHERS_SHOWN} more" if len(entries) > OTHERS_SHOWN else ""
-        places.insert(0, f"audit chain {'entry' if len(entries) == 1 else 'entries'} {', '.join(entries[:OTHERS_SHOWN])}{more}")
+        places.insert(0, _entries_said(entries))
     return OTHERS.format(count=len(found), places="; ".join(places)) if found else None
 
 

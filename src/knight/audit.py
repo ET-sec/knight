@@ -2003,6 +2003,11 @@ def relay_gaps(rows: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+# Who a halt names: never the user name the operating system gives, since a halt's entry goes into both tiers of the report
+# and, with the whole chain, to the client.
+HALTED_BY = "the operator's account on this machine"
+
+
 def halt(engagement: str, reason: str, by: str, tell: Callable[[str], None] | None = None) -> dict[str, Any]:
     """Write the halt file first, so no new call starts, then sweep every daemon that may run the engagement's work.
 

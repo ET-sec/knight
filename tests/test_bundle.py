@@ -2150,6 +2150,82 @@ def test_export_warns_before_it_signs_or_writes_how_many_other_engagements_an_ol
     assert (out / chain_name()).read_bytes() == Path(audit.chain_path(ENGAGEMENT)).read_bytes()
 
 
+OLD_LIST = {"ranges": ["198.51.100.0/24", "203.0.113.0/24"], "sha256": "0" * 64, "path": "/etc/knight/knight.toml", "previous": None}
+
+
+def test_export_names_what_an_older_chain_holds_by_kind_number_and_entry_before_it_signs_or_writes(home, signed, keys, tmp_path, monkeypatch, capsys):
+    # Failed before: one general sentence, on every export, after the folder stood.
+    ids = audit.append(ENGAGEMENT, "passkey_fresh_engagement", {"pinned_elsewhere": ["pin-blue"]})
+    ranged = audit.append(ENGAGEMENT, "internal_ranges", OLD_LIST)
+    halts = [audit.append(ENGAGEMENT, "halt", {"engagement": ENGAGEMENT, "halted": True, "reason": "a test", "by": by, "time": "2026-12-01T10:00:00Z"}) for by in ("alex", "alex", "sam")]
+    made = _made(signed, keys)
+    capsys.readouterr()
+    out, real, seen = tmp_path / "out", bundle.sign, []
+
+    def sign(*args, **kwargs):
+        seen.append((capsys.readouterr().err, out.exists()))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(bundle, "sign", sign)
+    assert cli.main(export_args(made, out)) == 0
+    [(err, there)] = seen
+    assert not there and f"ids of other engagements: 1, in audit chain entry {ids['seq']}. " in err
+    assert bundle.OLDER.format(held=f"2 internal address ranges this scope's own targets do not meet, in audit chain entry {ranged['seq']}; 2 user names of who halted "
+                                    f"it, in audit chain entries {', '.join(str(e['seq']) for e in halts)}") in err
+    # The number and the place, never the words themselves: the terminal is no second copy.
+    assert not any(word in err for word in ("198.51.100", "203.0.113", "alex", "sam", "knight.toml"))
+    assert (out / chain_name()).read_bytes() == Path(audit.chain_path(ENGAGEMENT)).read_bytes()
+
+
+@pytest.mark.parametrize(("kind", "data", "said"), [
+    ("internal_ranges", {"count": 2, "list_hmac": "0" * 64, "ranges": ["198.51.100.0/24"]}, None),
+    ("internal_ranges", {**OLD_LIST, "ranges": []}, None),
+    ("internal_ranges", {**OLD_LIST, "ranges": ["198.51.100.0/24"]}, "1 internal address range this scope's own targets do not meet, in audit chain entry 900"),
+    ("internal_ranges", {**OLD_LIST, "ranges": [], "refused": "203.0.113.0/21 is wider than a /22"},
+     "1 reason a list was refused for, which can quote its ranges, in audit chain entry 900"),
+    ("halt", {"by": audit.HALTED_BY}, None),
+    ("halt", {"by": "unknown"}, None),
+    ("halt", {"by": "alex"}, "1 user name of who halted it, in audit chain entry 900"),
+], ids=["a list as it is written now", "an empty old list", "an old list", "an old list refused whole", "a halt as it is written now", "a halt no name was found for", "an old halt"])
+def test_only_what_an_older_knight_wrote_is_named(made, kind, data, said):
+    got = contents(made)
+    assert bundle.older_words(got) is None
+    line = json.dumps({"seq": 900, "engagement": ENGAGEMENT, "kind": kind, "data": data}) + "\n"
+    held = dataclasses.replace(got, files={**got.files, chain_name(): got.files[chain_name()] + line.encode()})
+    assert bundle.older_words(held) == (None if said is None else bundle.OLDER.format(held=said))
+
+
+def test_an_old_list_of_this_scopes_own_ranges_alone_is_not_named(made):
+    got = contents(made)
+    line = json.dumps({"seq": 900, "engagement": ENGAGEMENT, "kind": "internal_ranges", "data": OLD_LIST}) + "\n"
+    files = {**got.files, chain_name(): got.files[chain_name()] + line.encode()}
+    for targets, count in ((["198.51.100.7", "203.0.113.0/28"], 0), (["198.51.100.7"], 1), ([], 2)):
+        said = bundle.older_words(dataclasses.replace(got, files=files, verified_scope={**got.verified_scope, "targets": targets}))
+        assert (said is None) if not count else said is not None and f"holds what an older Knight wrote: {count} internal address range" in said, targets
+
+
+@pytest.mark.parametrize(("where", "named"), [("beside", "remarks"), ("inside", "admin_ranges")])
+def test_export_refuses_a_scope_file_with_words_its_signature_does_not_cover(home, signed, keys, tmp_path, monkeypatch, capsys, where, named):
+    # Failed before: nobody read these words, nobody refused them, and the bundle handed them over.
+    doc = yaml.safe_load(signed[0].read_text(encoding="utf-8"))
+    if where == "beside":
+        doc[named] = "they owe us for March"
+    else:
+        doc["scope"]["authorization"][named] = ["203.0.113.0/24"]
+    signed[0].write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    made = _made(signed, keys)
+    monkeypatch.setattr(bundle, "sign", lambda *a, **k: pytest.fail("the bundle was signed"))
+    capsys.readouterr()
+    assert cli.main(export_args(made, tmp_path / "out")) == 2
+    err = capsys.readouterr().err
+    assert f"the scope file holds words its signature does not cover, under {named}: " in err and "Take it out and export again" in err
+    assert "owe us" not in err and "203.0.113" not in err and not (tmp_path / "out").exists()
+    # The render says it first, while the file can still change, as it says of a comment.
+    assert cli.main(["report", "render", ENGAGEMENT, "--scope", str(made.scope), "--pub", str(made.pub), "--notes", str(NOTES), "-o", str(tmp_path / "tiers")]) == 0
+    err = capsys.readouterr().err
+    assert f"warning: the scope file holds words its signature does not cover, under {named}: " in err and "owe us" not in err
+
+
 def _holding(got: bundle.Contents, where: str, *texts: str) -> bundle.Contents:
     """`got` with each text put in one of its files: in the chain, as the reason of an entry of its own, from 900 on."""
     added = "\n" + "\n".join(texts) if where != chain_name() else "".join(
