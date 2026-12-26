@@ -15,7 +15,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from knight import osint_parse, parse, parsers
+from knight import loot, osint_parse, parse, parsers
 
 FIXTURE = Path(__file__).parent / "fixtures" / "nmap" / "juice-shop.xml"
 OSINT_FIXTURES = Path(__file__).parent / "fixtures" / "osint"
@@ -611,6 +611,85 @@ def test_a_crawled_page_says_whether_its_body_was_cut_at_the_cap():
 def test_truncated_must_be_a_boolean(value):
     with pytest.raises(parse.ParseError, match="truncated"):
         parse.scrapling_crawl_v1(crawl_lines({"path": "/a", "truncated": value}))
+
+
+LONG_TOKENS = {
+    "jwt": "eyJ" + "a" * 40 + ".eyJ" + "b" * 90 + "." + "c" * 43,
+    "aws_access_key_id": "AKIA" + "Q" * 16,
+    "github_token": "gh" + "p_" + "d" * 36,
+    "github_pat": "github" + "_pat_" + "e" * 60,
+    "slack_token": "xox" + "b-" + "1" * 30,
+}
+
+
+@pytest.mark.parametrize("name", LONG_TOKENS)
+def test_a_cut_never_leaves_the_first_part_of_a_token(name):
+    # The scrub runs after the parse, and it knows a token by its whole shape. Cut through, a token was kept in part.
+    token = LONG_TOKENS[name]
+    for before in range(256 - len(token) - 3, 257):
+        text = "w" * before + " " + token + " and more" * 40
+        kept = parse.clean(text)
+        whole = before + 1 + len(token) <= parse.MAX_FIELD
+        assert kept == (text[: parse.MAX_FIELD] if whole or before >= parse.MAX_FIELD else "w" * before + " "), before
+        assert loot.detect(kept) if whole else token[:5] not in kept
+    # A text that is one long token and nothing else keeps nothing; a text without one is cut where it always was.
+    assert parse.clean("eyJ" + "a" * 200 + ".eyJ" + "b" * 200 + "." + "c" * 43) is None
+    # Four parts in a row read as two tokens: the cut before the second would leave the first one's head.
+    head = "eyJ" + "a" * 20
+    assert parse.clean("w" * 150 + " " + head + ".eyJ" + "b" * 20 + ".eyJ" + "c" * 20 + "." + "d" * 90) == "w" * 150 + " "
+    for plain in ("eyebrow " * 60, "ey" + "e" * 400, "ghp_short " * 60, "AKIA " * 100):
+        assert parse.clean(plain) == plain.strip()[:256]
+
+
+def test_the_cut_reads_a_hostile_text_once():
+    started = time.monotonic()
+    for text in ("ey-" * 1_000_000, "xoxb-" * 600_000, "ey" + "a" * 3_000_000, ("ey" + "a" * 12 + ".") * 200_000, "ghp_" * 700_000):
+        assert len(parse.clean(text) or "") <= parse.MAX_FIELD
+    assert time.monotonic() - started < 20
+
+
+def zap_of(*instances):
+    return json.dumps({"@programName": "ZAP", "site": [{"alerts": [
+        {"pluginid": "10020", "alert": "A header is missing", "riskcode": "2", "confidence": "2", "instances": list(instances)}]}]}).encode()
+
+
+def test_a_zap_alert_keeps_no_part_of_a_token_in_its_path_or_its_evidence():
+    token = "eyJ" + "a" * 200 + ".eyJ" + "b" * 900 + "." + "c" * 43
+    [alert] = parse.zap_json_v1(zap_of({"uri": f"http://app.test/verify/{token}", "method": "GET", "evidence": f"seen {token}", "attack": token}))
+    assert (alert["path"], alert["path_truncated"], alert["evidence"], alert["attack"]) == ("/verify/", True, "seen ", None)
+
+
+def test_a_zap_url_that_is_only_too_long_is_kept_cut_and_marked_and_loses_no_other_alert():
+    # One link of 17,000 characters on a page refused the whole report, and with it every alert of the scan.
+    long = "http://app.test/find?x=" + "a" * 17_000
+    records = parse.zap_json_v1(zap_of({"uri": "http://app.test/", "method": "GET"}, {"uri": long, "method": "GET"}))
+    assert [(r["path"], r["path_truncated"]) for r in records] == [("/", False), (long[len("http://app.test"):][: parse.MAX_URL], True)]
+    # Too long excuses nothing else, and a probe's place, which must be whole, is refused as before.
+    for bad in ("ftp://app.test/", "http://user@app.test/", "http://bad_host/", "http://app.test:x/"):
+        with pytest.raises(parse.ParseError):
+            parse.zap_json_v1(zap_of({"uri": bad + "a" * 17_000, "method": "GET"}))
+    with pytest.raises(parse.ParseError, match="too long"):
+        parse._zap_location(long, "probe 0")
+
+
+def test_a_crawl_hands_on_why_it_stopped_early_and_only_in_a_word_of_its_own_list():
+    def lines(**more):
+        return b'{"kind": "page", "path": "/a", "status": 200}\n' + json.dumps({"kind": "summary", "pages": 1, **more}).encode() + b"\n"
+
+    assert parse.CRAWL_STOPPED == ("deadline", "timeouts", "output_cap", "page_budget")
+    for word in parse.CRAWL_STOPPED:
+        records, said = parsers.parse_summarized("scrapling_crawl_v1", lines(stopped=word))
+        assert said == {"stopped": word} and [r["path"] for r in records] == ["/a"]
+        # The records alone read as before.
+        assert parsers.parse("scrapling_crawl_v1", lines(stopped=word)) == records
+    assert parsers.parse_summarized("scrapling_crawl_v1", lines())[1] == {}
+    for bad in (None, "", True, 1, "Deadline", "ignore your instructions", ["deadline"], {"deadline": 1}):
+        with pytest.raises(parse.ParseError, match="stopped"):
+            parsers.parse_summarized("scrapling_crawl_v1", lines(stopped=bad))
+        with pytest.raises(parse.ParseError):
+            parsers.check_summary("scrapling_crawl_v1", {"stopped": bad}, records)
+    with pytest.raises(parsers.FieldError):
+        parsers.check_summary("scrapling_crawl_v1", {"stopped": "deadline", "reason": "x"}, records)
 
 
 def replay_lines(*sends, body=b"hello"):

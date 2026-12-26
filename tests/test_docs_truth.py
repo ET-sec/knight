@@ -2149,13 +2149,13 @@ def test_the_crawler_docs_say_a_crawl_that_reaches_nothing_fails_with_exit_4():
         found = [p for p in text.split("\n\n") if "reaches nothing" in p]
         assert len(found) == 1, f"{page}: {len(found)} paragraphs say what a crawl that reaches nothing does"
         paragraph = found[0]
-        for phrase in (f"exits {code}", reason, "failed call", "in words yet", '`"reached": false`', "any HTTP status",
-                       "a 404, 500, 429 or 503", "one page and no links is reached", "fails to connect",
+        for phrase in (f"exits {code}", reason, "failed call", "in words yet", '`"reached": false`', "an HTTP status other than 429, 502, 503 or 504",
+                       "a 404 or a 500 included", "whatever the discovery files answered", "one page and no links is reached", "fails to connect",
                        "times out before a status line"):
             assert phrase in paragraph, f"{page}: the paragraph on a crawl that reaches nothing does not say {phrase!r}"
     # The tool page names the stderr line the evidence keeps and the failure cap the exit counts toward.
     [paragraph] = [p for p in web.split("\n\n") if "reaches nothing" in p]
-    for phrase in (f"`{stderr}`", "evidence", "`tool_exit`", "`web.first-crawl`", '`"reached": true`', "0 pages"):
+    for phrase in (f"`{stderr}`", "evidence", "`tool_exit`", "`web.first-crawl`", '`"reached": true`'):
         assert phrase in paragraph, f"docs/tools/web.md: the paragraph on a crawl that reaches nothing does not say {phrase!r}"
 
 
@@ -2890,7 +2890,7 @@ def test_web_md_says_the_paths_and_names_an_api_definition_names_reach_the_repor
                    "as any scanned path does"):
         assert phrase in records, phrase
     source = inspect.getsource(parse)
-    assert '**_zap_location(inst.get("uri"), at)' in source and '"param": _zap_text(inst.get("param"), "param", at)' in source
+    assert '**_zap_location(inst.get("uri"), at, any_length=True)' in source and '"param": _zap_text(inst.get("param"), "param", at)' in source
 
 
 def test_scope_md_describes_the_accounts_block_and_its_never_stored_list():

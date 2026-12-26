@@ -100,6 +100,8 @@ from knight.parse import (
     API_BODY_WORDS,
     API_METHODS,
     API_STOPPED,
+    CRAWL_STOPPED,
+    scrapling_crawl_summarized_v1,
     api_map_summarized_v1,
     CALLBACK_METHODS,
     CALLBACK_PROTOS,
@@ -1128,6 +1130,8 @@ SUMMARIES: dict[str, tuple[Callable[[bytes], dict[str, Any]], dict[str, Field]]]
     "api_map_v1": (api_map_summarized_v1,
                    {"stopped": BOOL, "reason": _words(API_STOPPED), "done": INT, "listed": INT,
                     "passed": Field("int", optional=True), "unloaded": Field("int", optional=True)}),
+    # A crawl's says why it stopped early, and holds nothing when it did not.
+    "scrapling_crawl_v1": (scrapling_crawl_summarized_v1, {"stopped": _words(CRAWL_STOPPED, nullable=False, optional=True)}),
 }
 
 REGISTRY: dict[str, Parser] = {
@@ -1191,6 +1195,10 @@ def check_summary(name: str, summary: object, records: list[dict[str, Any]]) -> 
         raise FieldError(f"{name} declares no summary")
     _check(summary, entry.summary, f"{name} summary")
     assert isinstance(summary, dict)
+    if name == "scrapling_crawl_v1":
+        if summary.get("stopped", CRAWL_STOPPED[0]) not in CRAWL_STOPPED:
+            raise FieldError(f"{name} summary field 'stopped' is no word the crawler writes")
+        return
     if summary["reason"] not in (None, *API_STOPPED):
         raise FieldError(f"{name} summary field 'reason' is no word the mapper writes")
     if summary["stopped"] is not (summary["reason"] is not None):

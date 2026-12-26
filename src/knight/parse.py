@@ -49,12 +49,32 @@ class ParseError(Exception):
     """The output is too large, malformed or hostile, so nothing from it is used."""
 
 
+def cut(text: str, limit: int) -> str:
+    """The first `limit` characters of `text`, less the start of a token that goes on past them: the scrub knows a token
+    by its whole shape, so the first part of one would stay in the record. A private key's block
+    needs none of this: its shape reads a block with no end."""
+    if len(text) <= limit:
+        return text
+    end = limit
+    for shape, starts in ((SHAPES[form], SHAPE_STARTS.get(form)) for form in SHAPES if form != "private_key"):
+        # A token of a shape with no `starts` is at most 266 characters long, so no more of the text is read for it. For
+        # the others each run of the shape's own characters is read once, from its first beginning (shape_search).
+        for run in (starts or shape).finditer(text, 0, len(text) if starts else limit + 300):
+            if run.start() >= limit:
+                break
+            token = shape.match(text, run.start())
+            if token and token.end() > limit:
+                end = min(end, run.start())
+                break
+    # A token that ended before the limit can go on past the new end: four parts in a row read as two tokens.
+    return text[:end] if end == limit else cut(text[:limit], end)
+
+
 def clean(value: str | None) -> str | None:
-    """Strip control and bidirectional override characters and cap the length."""
+    """Strip control and bidirectional override characters and cap the length, never inside a token (cut)."""
     if value is None:
         return None
-    text = CONTROL.sub("", value).strip()
-    return text[:MAX_FIELD] or None
+    return cut(CONTROL.sub("", value).strip(), MAX_FIELD) or None
 
 
 def _int(value: str | None) -> int | None:
@@ -317,8 +337,20 @@ def _list(value: Any, name: str, line: int) -> list[Any]:
     return value
 
 
+# Why a crawl did not ask for all it found (crawler/crawl.py): its own deadline, timeouts in a row, its output cap, or
+# its page budget, max_pages.
+CRAWL_STOPPED = ("deadline", "timeouts", "output_cap", "page_budget")
+
+
 def scrapling_crawl_v1(data: bytes) -> list[dict[str, Any]]:
-    """One record per fetched page from Knight's crawler (crawler/crawl.py), JSON Lines.
+    """The page records of scrapling_crawl_summarized_v1 alone."""
+    records: list[dict[str, Any]] = scrapling_crawl_summarized_v1(data)["records"]
+    return records
+
+
+def scrapling_crawl_summarized_v1(data: bytes) -> dict[str, Any]:
+    """One record per fetched page from Knight's crawler (crawler/crawl.py), JSON Lines, and its summary: `stopped`, a
+    word of CRAWL_STOPPED, when the crawl stopped early, and no key when it did not say so (parsers.SUMMARIES).
 
     The output repeats what the target sent, so every field is taken by name,
     typed, cleaned and capped, and anything else is refused. A page path must
@@ -378,7 +410,9 @@ def scrapling_crawl_v1(data: bytes) -> list[dict[str, Any]]:
             raise ParseError(f"crawl output holds more than {MAX_PAGES} pages")
     if summary is None or type(summary.get("pages")) is not int or summary["pages"] != len(records):
         raise ParseError("crawl output has no summary, or the summary's page count does not match its pages")
-    return records
+    if "stopped" in summary and summary["stopped"] not in CRAWL_STOPPED:
+        raise ParseError("crawl output's summary gives a stopped that is no word the crawler writes")
+    return {"records": records, "summary": {"stopped": summary["stopped"]} if "stopped" in summary else {}}
 
 
 MAX_API_SCRIPTS = 64
@@ -786,15 +820,17 @@ def _zap_text(value: Any, name: str, where: str) -> str | None:
 
 
 def _zap_location(
-    uri: Any, where: str, schemes: tuple[str, ...] = ("http", "https")
+    uri: Any, where: str, schemes: tuple[str, ...] = ("http", "https"), *, any_length: bool = False
 ) -> dict[str, Any]:
     """The scheme, host, port and path of an instance's URI, every part checked and the path percent-encoded.
 
     A host must be a plain DNS name or an IP address, so a target cannot
     smuggle another name, a user name or a password into the location.
-    `schemes` names the schemes read; with no port, https and wss are 443 and the rest 80.
+    `schemes` names the schemes read; with no port, https and wss are 443 and the rest 80. With `any_length`, an
+    alert's, a URI that is only too long is kept, its path cut and marked: a page of the target chooses how long its
+    links are, and one must not cost the scan every other alert.
     """
-    if not isinstance(uri, str) or not uri or len(uri) > 16 * MAX_URL:
+    if not isinstance(uri, str) or not uri or (len(uri) > 16 * MAX_URL and not any_length):
         raise ParseError(f"{where}: uri is missing or too long")
     try:
         parts = urlsplit(uri)
@@ -825,7 +861,7 @@ def _zap_location(
         "scheme": parts.scheme,
         "host": host,
         "port": port or (443 if parts.scheme in ("https", "wss") else 80),
-        "path": full[:MAX_URL],
+        "path": cut(full, MAX_URL),
         "path_truncated": len(full) > MAX_URL,
     }
 
@@ -961,7 +997,7 @@ def zap_json_v1(data: bytes) -> list[dict[str, Any]]:
                 method = _zap_text(inst.get("method"), "method", at)
                 records.append({
                     **base,
-                    **_zap_location(inst.get("uri"), at),
+                    **_zap_location(inst.get("uri"), at, any_length=True),
                     "method": method.upper() if method and method.upper() in HTTP_METHODS else "OTHER",
                     "param": _zap_text(inst.get("param"), "param", at),
                     "attack": _zap_text(inst.get("attack"), "attack", at),

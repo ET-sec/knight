@@ -4,7 +4,9 @@
 It crawls one origin: the address the gate approved, on one port, with the
 in-scope name sent as the Host header. The egress guard already drops
 traffic to any other address; this script also refuses to queue a URL for
-any other scheme, address or port, so the crawl never even tries.
+any other scheme, host or port, so the crawl never even tries. A link that
+names the in-scope name on the same scheme and port is this origin too: it is
+asked for at the approved address, and the name is never looked up.
 
 Scrapling does the fetching (its HTTP fetcher), the link following and the
 backoff: AutoThrottle slows the crawl down when the site answers slowly and
@@ -24,6 +26,10 @@ The crawl keeps its own deadline, a margin before the profile's timeout
 MAX_TIMEOUTS timeouts in a row, it starts no new request, lets the one in
 flight finish and prints its summary with what it has. A site that answers
 one byte a second therefore ends a crawl early, never makes Knight kill it.
+It ends the same way once its records have spent MAX_OUTPUT. A crawl that
+stopped early says why in its summary's `stopped`: `deadline`, `timeouts` or
+`output_cap`, or `page_budget` when it found links past --max-pages. A crawl
+that asked for all it found has no such field.
 
 Output is JSON Lines on stdout: one record per page that answered, a 429 or
 503 that arrives in full getting none, then one summary record. Every value is
@@ -31,11 +37,14 @@ capped here and again by Knight's parser, which treats the whole output as
 untrusted. Logs go to stderr only.
 
 The crawl reached its target when at least one seed (SEEDS, cut to the
---max-pages budget) got any HTTP status, an error or a 429 included. The
-summary says so in its "reached" field. When no seed the crawl sent got one,
-because each failed to connect, was reset or timed out before a status line,
-the crawl exits NOT_REACHED after its summary, and Knight records a failed
-call, never a crawl done with 0 pages. The seeds go out one at a time, the
+--max-pages budget) got an HTTP status other than PUSHED_BACK's four, an error
+included. The summary says so in its "reached" field. When no seed the crawl
+sent got one, because each was pushed back, failed to connect, was reset or
+timed out before a status line, the crawl exits NOT_REACHED after its summary,
+and Knight records a failed call, never a crawl done with nothing seen, after
+which the plan would not crawl that origin again. It exits so too when the home
+page was pushed back and no page beside the seeds was recorded, whatever the
+discovery files answered. The seeds go out one at a time, the
 three discovery files before the home page, so the links robots.txt and
 sitemap.xml name are queued before the home page's links can fill the request
 budget. MAX_TIMEOUTS timeouts in a row stop the crawl only once every seed has
@@ -60,6 +69,7 @@ MAX_FIELD = 256
 MAX_LIST = 64
 MAX_LINKS = 256  # links read from one page
 MAX_OUTPUT = 8 * 1024 * 1024  # bytes this crawler writes in all; it stops at the cap
+MAX_RECORD = 2 * 1024 * 1024  # bytes of one page's record: past it the end of its form list is cut and it says truncated
 MAX_BODY = 4 * 1024 * 1024  # decoded bytes kept from one response; past it the transfer stops
 # What a curl write callback returns to stop the transfer (curl's CURL_WRITEFUNC_ERROR).
 STOP = 0xFFFFFFFF
@@ -69,8 +79,10 @@ TIMED_OUT = 28
 DEADLINE_MARGIN = 60
 # Timeouts in a row that end the crawl: a site that stalls every request is not crawled for the whole budget.
 MAX_TIMEOUTS = 3
-# The exit code of a crawl whose seeds got no HTTP status: it reached nothing, which is no clean crawl of 0 pages.
+# The exit code of a crawl whose seeds got no HTTP status, or none but these: it reached nothing, which is no clean
+# crawl of 0 pages. A rate limiter answers 429 or 503, and a gateway 502, 503 or 504, before the application is asked.
 NOT_REACHED = 4
+PUSHED_BACK = frozenset({429, 502, 503, 504})
 clock = time.monotonic
 
 
@@ -88,9 +100,40 @@ URL_SAFE = "!#$%&'()*+,/:;=?@[]~|"
 UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 
 
+# The shapes of a token and where a run of each begins: `SHAPES` and `SHAPE_STARTS` of parse.py, which this image does not hold.
+TOKENS = {
+    "jwt": (re.compile(r"\bey[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), re.compile(r"\bey[A-Za-z0-9_-]*")),
+    "aws_access_key_id": (re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"), None),
+    "github_token": (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b"), None),
+    "slack_token": (re.compile(r"\bxox[abeprs]-[A-Za-z0-9-]{10,}\b"), re.compile(r"\bxox[abeprs]-[A-Za-z0-9-]*")),
+}
+
+
+def cut(text: str, limit: int) -> str:
+    """The first `limit` characters of `text`, less the start of a token that goes on past them: the scrub knows a token
+    by its whole shape, so the first part of one would stay in the record. parse.py's cut, once more:
+    tests/test_crawler.py holds the two equal."""
+    if len(text) <= limit:
+        return text
+    end = limit
+    for shape, starts in TOKENS.values():
+        # A token of a shape with no `starts` is at most 266 characters long, so no more of the text is read for it. For
+        # the others each run of the shape's own characters is read once, from its first beginning.
+        for run in (starts or shape).finditer(text, 0, len(text) if starts else limit + 300):
+            if run.start() >= limit:
+                break
+            token = shape.match(text, run.start())
+            if token and token.end() > limit:
+                end = min(end, run.start())
+                break
+    # A token that ended before the limit can go on past the new end: four parts in a row read as two tokens.
+    return text[:end] if end == limit else cut(text[:limit], end)
+
+
 def cap(value: object) -> str:
-    """Control, format and separator characters out first, so JSON escaping cannot grow a field."""
-    return UNSAFE.sub("", str(value or ""))[:MAX_FIELD]
+    """Control, format and separator characters out first. JSON escaping still grows a character outside ASCII, to 12
+    bytes at most, so record() holds one page's record to MAX_RECORD."""
+    return cut(UNSAFE.sub("", str(value or "")), MAX_FIELD)
 
 
 def requote(path: str) -> str:
@@ -111,9 +154,9 @@ def requote(path: str) -> str:
     return quote("".join(parts), safe=URL_SAFE)
 
 
-def origin_path(url: str, scheme: str, address: str, port: int) -> str | None:
+def origin_path(url: str, scheme: str, address: str, port: int, name: str | None = None) -> str | None:
     """The path and query of a URL on this one origin, in the form curl sends them (requote), or None for any other
-    place or a URL that does not parse."""
+    place or a URL that does not parse. The origin's host is the approved address or `name`, the in-scope name."""
     try:
         parts = urlsplit(url)
         url_port = parts.port or (443 if parts.scheme == "https" else 80)
@@ -122,7 +165,7 @@ def origin_path(url: str, scheme: str, address: str, port: int) -> str | None:
     if parts.scheme != scheme or parts.hostname is None or parts.username is not None or parts.password is not None:
         # Credentials in a link would let the page choose the crawler's Authorization header.
         return None
-    if parts.hostname.strip("[]") != address or url_port != port:
+    if parts.hostname.strip("[]") not in (address, (name or address).lower()) or url_port != port:
         return None
     path = parts.path or "/"
     if path.startswith("//") or "\\" in path:
@@ -191,15 +234,33 @@ def main() -> int:
     pages = 0
     written = 0
     reached = False
+    home_pushed_back = False
+    full = False  # the output budget is spent
+    stopped: str | None = None  # why the crawl stopped early
+    left_out = False  # a link on this origin was past max_pages
 
     def same_origin(url: str) -> str | None:
-        return origin_path(url, a.scheme, a.address, a.port)
+        return origin_path(url, a.scheme, a.address, a.port, a.host)
 
-    def answered(url: str) -> None:
-        """An HTTP status reached the crawl for this URL: when it is a seed, the target answered."""
-        nonlocal reached
-        if same_origin(url) in seeds:
+    def local(value: object) -> str:
+        """A link the page holds, as its path when it names this origin's own host: Knight's parser keeps no value that
+        names a host. Any other link stays as the page wrote it."""
+        text = str(value or "").strip()
+        try:
+            path = same_origin(urljoin(origin, text)) if urlsplit(text).netloc else None
+        except ValueError:
+            path = None
+        return text if path is None else path
+
+    def answered(url: str, status: int) -> None:
+        """An HTTP status reached the crawl for this URL: when it is a seed and the status none of PUSHED_BACK's, the
+        target answered."""
+        nonlocal reached, home_pushed_back
+        path = same_origin(url)
+        if status not in PUSHED_BACK and path in seeds:
             reached = True
+        elif path == "/":
+            home_pushed_back = status in PUSHED_BACK
 
     def finished(url: str) -> None:
         """A request for this URL ended, with an answer or an error: when it is a seed, it was sent."""
@@ -244,11 +305,8 @@ def main() -> int:
             finished(str(response.url))
             self.over()
             # Only "slow down" answers count as blocking. A 401, 403 or 404 is an answer, and the page is recorded.
-            blocked = response.status in (429, 503)
-            if blocked:
-                # It reaches no callback, but its status line arrived: a seed answered.
-                answered(str(response.url))
-            return blocked
+            answered(str(response.url), int(response.status))
+            return response.status in (429, 503)
 
         def configure_sessions(self, manager) -> None:
             # The in-scope name goes in the Host header; the connection goes to the approved address.
@@ -285,26 +343,28 @@ def main() -> int:
                 yield self.request(url)
 
         def over(self) -> None:
-            """Past the deadline, or MAX_TIMEOUTS timeouts in a row once every seed has ended: start nothing more.
-            The timeouts stop never skips a seed, so a site that stalls on its discovery files is still asked for /.
-            The summary still prints."""
-            late = clock() >= stop_at
-            if late or (timeouts >= MAX_TIMEOUTS and seeds_done >= seeds):
-                if not getattr(self, "_knight_stopping", False):
-                    self._knight_stopping = True
-                    print(f"stopping: {'deadline reached' if late else f'{timeouts} timeouts in a row'}", file=sys.stderr)
-                    self.pause()
+            """The output budget spent, past the deadline, or MAX_TIMEOUTS timeouts in a row once every seed has ended:
+            start nothing more. The timeouts stop never skips a seed, so a site that stalls on its discovery files is
+            still asked for /. The summary still prints, and says which of the three it was."""
+            nonlocal stopped
+            late = not full and clock() >= stop_at
+            if (full or late or (timeouts >= MAX_TIMEOUTS and seeds_done >= seeds)) and stopped is None:
+                stopped = "output_cap" if full else "deadline" if late else "timeouts"
+                print(f"stopping: {'output cap reached' if full else 'deadline reached' if late else f'{timeouts} timeouts in a row'}", file=sys.stderr)
+                self.pause()
 
         async def parse(self, response: Response):
             nonlocal timeouts
             timeouts = 0
-            answered(str(response.url))
             finished(str(response.url))
             self.over()
             body = (getattr(response, "meta", None) or {}).get("knight_body")
             content = bytes(body.data) if isinstance(body, Body) else (response.body or b"")
-            for link in record(str(response.url), int(response.status), response.headers or {}, content, False):
-                if getattr(self, "_knight_stopping", False):
+            links = record(str(response.url), int(response.status), response.headers or {}, content, False)
+            if full:
+                self.over()
+            for link in links:
+                if stopped:
                     break
                 yield self.request(link)
 
@@ -323,14 +383,16 @@ def main() -> int:
             if has_status:
                 # The answer was cut short after its status line, so a seed answered. A refused or reset connection,
                 # or a timeout before any status, leaves curl's status 0 or no answer at all, and counts for nothing.
-                answered(str(request.url))
+                answered(str(request.url), status)
             if isinstance(body, Body) and (body.truncated or timed_out) and has_status:
                 # Its links are not followed: on_error cannot queue requests, and a page cut short is not read for more.
                 record(request.url, status, getattr(answer, "headers", None) or {}, bytes(body.data), True)
+                if full:
+                    self.over()
 
     def record(url: str, status: int, raw_headers, content: bytes, truncated: bool) -> list[str]:
         """Record one page and return the same-origin URLs to queue next."""
-        nonlocal pages
+        nonlocal pages, full, left_out
         path = same_origin(url)
         if path is None or path in seen or pages >= a.max_pages:
             return []
@@ -345,7 +407,7 @@ def main() -> int:
             "content_type": cap(headers.get("content-type")),
             "server": cap(headers.get("server")),
             "powered_by": cap(headers.get("x-powered-by")),
-            "location": cap(headers.get("location")),
+            "location": cap(local(headers.get("location"))),
             "title": "",
             "forms": [],
             "scripts": [],
@@ -358,11 +420,11 @@ def main() -> int:
                 page["title"] = cap(doc.css("title::text").get())
                 for form in doc.css("form")[:MAX_LIST]:
                     page["forms"].append({
-                        "action": cap(form.attrib.get("action")),
+                        "action": cap(local(form.attrib.get("action"))),
                         "method": cap((form.attrib.get("method") or "get").lower()),
                         "inputs": [cap(i.attrib.get("name")) for i in form.css("input, select, textarea")[:MAX_LIST] if i.attrib.get("name")],
                     })
-                page["scripts"] = [cap(s) for s in doc.css("script::attr(src)").getall()[:MAX_LIST]]
+                page["scripts"] = [cap(local(s)) for s in doc.css("script::attr(src)").getall()[:MAX_LIST]]
                 links = (doc.css("a::attr(href), link::attr(href)").getall() + page["scripts"])[:MAX_LINKS]
             elif path == "/robots.txt" and status == 200:
                 # utf-8-sig removes one leading byte order mark, which strip() would leave on the first key.
@@ -378,32 +440,45 @@ def main() -> int:
             page["title"], page["forms"], page["scripts"], links = "", [], [], []
         if headers.get("location"):
             links.append(str(headers["location"]))
+        while page["forms"] and len(json.dumps(page, sort_keys=True)) > MAX_RECORD:
+            page["forms"] = page["forms"][: len(page["forms"]) // 2]
+            page["truncated"] = True
         if not emit(page):
             # The output budget is spent: record nothing more and queue nothing more.
             pages -= 1
             a.max_pages = 0
+            full = True
             return []
         if truncated:
             return []
         out = []
         for link in links:
             try:
-                full = urljoin(origin + path, link.strip().split("#")[0])
+                link = urljoin(origin + path, link.strip().split("#")[0])
             except ValueError:
                 continue
-            target = same_origin(full)
+            target = same_origin(link)
             # max_pages bounds requests, not just records: every queued URL counts.
-            if target is None or target in seen or target in queued or len(queued) + 1 > a.max_pages:
+            if target is None or target in seen or target in queued:
+                continue
+            if len(queued) + 1 > a.max_pages:
+                left_out = True
                 continue
             queued.add(target)
-            out.append(full)
+            # Always to the approved address: a link under the in-scope name is never looked up.
+            parts = urlsplit(link)
+            out.append(link if parts.hostname == a.address else parts._replace(netloc=netloc).geturl())
         return out
 
     queued.update(s for s in SEEDS[: a.max_pages])
     Crawl().start()
-    print(json.dumps({"kind": "summary", "pages": pages, "origin_port": a.port, "scheme": a.scheme, "reached": reached}, sort_keys=True), flush=True)
+    if home_pushed_back and seen <= seeds:
+        reached = False
+    stopped = stopped or ("page_budget" if left_out else None)
+    print(json.dumps({"kind": "summary", "pages": pages, "origin_port": a.port, "scheme": a.scheme, "reached": reached,
+                      **({"stopped": stopped} if stopped and reached else {})}, sort_keys=True), flush=True)
     if not reached:
-        print("no seed got an HTTP status: the target was not reached", file=sys.stderr)
+        print("the home page got no HTTP status other than 429, 502, 503 or 504, and no page beside the seeds was read: the target was not reached", file=sys.stderr)
         return NOT_REACHED
     return 0
 

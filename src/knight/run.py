@@ -4972,8 +4972,12 @@ def note_summary(extra: dict[str, Any], records: list[dict[str, Any]], summary: 
     report names it not mapped whole (report._map_cut). Nothing changes for a parser with no summary.
 
     A browser map's note also gets `past_wall` when its relay forwarded more requests than the mapper let through
-    (api_map_past_wall), so the record says that requests left that the mapper's wall never saw."""
-    if summary is not None:
+    (api_map_past_wall), so the record says that requests left that the mapper's wall never saw.
+
+    A crawl's summary, which holds something only when the crawl stopped early, becomes the record's `crawl_stopped`."""
+    if summary is not None and extra.get("parser") == "scrapling_crawl_v1":
+        extra["crawl_stopped"] = [{"reason": summary["stopped"]}]
+    elif summary is not None:
         noted = extra.get("api_map")
         extra["api_map"] = {**(noted if isinstance(noted, dict) else {}), **summary}
         past = api_map_past_wall(extra)
@@ -7750,6 +7754,11 @@ def pages(engagement: str, run_id: str) -> list[dict[str, Any]]:
         for page in held:
             merged[(page["target"], page["path"])] = page
     return [merged[k] for k in sorted(merged)]
+
+
+def crawl_stops(engagement: str, run_id: str) -> list[str]:
+    """Why each crawl of a run that stopped early did, a word of parse.CRAWL_STOPPED for each, in chain order."""
+    return [str(one["reason"]) for held in _vouched_lists(engagement, run_id, "crawl_stopped") for one in held]
 
 
 def assets(engagement: str, run_id: str) -> list[dict[str, Any]]:

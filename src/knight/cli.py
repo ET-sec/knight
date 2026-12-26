@@ -3151,6 +3151,8 @@ def _joust_navigator(args: argparse.Namespace) -> int:
 
 def _pages(args: argparse.Namespace) -> int:
     rows = run.pages(args.engagement, args.run_id)
+    for why in run.crawl_stops(args.engagement, args.run_id):
+        print(f"a crawl of this run stopped early ({t(why)}), so the site may hold pages that are not here", file=sys.stderr)
     if args.json:
         print(json.dumps(rows, indent=2))
         return 0

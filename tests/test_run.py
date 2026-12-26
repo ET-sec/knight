@@ -1788,6 +1788,31 @@ def test_a_bad_record_in_another_run_never_stops_the_run_named(home, damage):
             getattr(run, kind)("lab-001", "r2")
 
 
+def test_a_crawl_that_stopped_early_is_kept_in_its_record_and_the_pages_command_says_so(home, capsys):
+    # The record of a crawl cut short read like one that saw the whole site, and so did what `knight pages` printed.
+    page = {"target": "juice-shop.lab.test", "path": "/", "status": 200, "content_type": None, "title": None, "forms": []}
+
+    def crawled(run_id, pages, said):
+        extra = {"parser": "scrapling_crawl_v1"}
+        assert run.note_summary(extra, pages, said) == pages
+        sealed.key("lab-001")
+        result = run.Result("done", dict(SCAN, engagement="lab-001", run_id=run_id), evidence_sha256=run.store_evidence("lab-001", NMAP_XML), pages=pages)
+        run.write_record(result, dict(extra))
+        return extra
+
+    assert crawled("whole", [page], None) == {"parser": "scrapling_crawl_v1"}
+    assert crawled("cut", [page], {"stopped": "timeouts"}) == {"parser": "scrapling_crawl_v1", "crawl_stopped": [{"reason": "timeouts"}]}
+    crawled("empty", [], {"stopped": "deadline"})
+    assert cli.main(["pages", "lab-001", "whole"]) == 0
+    assert "stopped early" not in "".join(capsys.readouterr())
+    for run_id, code, word in (("cut", 0, "timeouts"), ("empty", 1, "deadline")):
+        for flags in ([], ["--json"]):
+            assert cli.main(["pages", "lab-001", run_id, *flags]) == (0 if flags else code)
+            shown = capsys.readouterr()
+            assert f"a crawl of this run stopped early ({word}), so the site may hold pages that are not here" in shown.err
+            assert not flags or json.loads(shown.out) == run.pages("lab-001", run_id)
+
+
 def test_pages_and_assets_never_list_a_folder(home, monkeypatch, capsys):
     vouched_call("lab-001", "r1", assets=[port(3000)], pages=[{"target": "juice-shop.lab.test", "path": "/", "status": 200}])
     raw = json.dumps({"engagement": "lab-001", "run_id": "r1", "source": "crtsh", "subject_kind": "domain", "subject": "example.com",

@@ -24,8 +24,8 @@ build removes the Node.js driver of each, and no browser binaries are installed.
 
 A crawl that reaches nothing fails. The crawl reached its target when at
 least one seed (`/robots.txt`, `/sitemap.xml`, `/.well-known/security.txt`
-and `/`) got any HTTP status: a 404, 500, 429 or 503 counts, so a site with
-one page and no links is reached and the crawl exits 0. A seed that
+and `/`) got an HTTP status other than 429, 502, 503 or 504, a 404 or a 500 included, so a site with
+one page and no links is reached and the crawl exits 0. A seed that is pushed back with one of those four,
 fails to connect, is reset or times out before a status line counts for
 nothing. The seeds go out one at a time in that order, the discovery
 files first, so the links robots.txt and sitemap.xml name are queued before
@@ -33,7 +33,8 @@ the home page's links can fill the request budget. Three timeouts in a row
 stop the crawl only once every seed has been sent, so a site that stalls on
 its discovery files is still asked for `/`, at the cost of one more request
 timeout, 20 seconds at most. Only the crawl's own deadline can stop it
-before every seed is sent. When no seed got a status,
+before every seed is sent. A home page pushed back that way is not reached either when no page beside the seeds
+was recorded, whatever the discovery files answered. When the crawl did not reach its target,
 `crawl.py` prints its summary with `"reached": false` and exits 4. Knight records a failed call whose reason
 reads `tool exited with 4`. That reason does not say what the exit means
 in words yet, so [docs/tools/web.md](../docs/tools/web.md#scrapling) says it.
