@@ -7915,6 +7915,11 @@ def _road(verified, monkeypatch, fs, *, halted_at=None, **answer):
 
     monkeypatch.setattr(daemons, "open_route", lambda *a, **k: opened.append(1) or daemons.NetRoute(Proc(), 1766300000.5, turned=True))
     monkeypatch.setattr(daemons, "close_route", lambda route, deadline=None: ({"connections": 1, "refused": 0, "to_target": 5, "from_target": 7}, []))
+    # knight-net with a generation of its own, its two marks stood in as test_run's _route does. On
+    # macOS route_waits refuses every off-lab route on a knight-net with no generation, and conftest hands out None.
+    monkeypatch.setattr(run, "net_generation", lambda: "0123456789abcdef0123456789abcdef")
+    monkeypatch.setattr(run, "mark_generation_spent", lambda generation, why: None)
+    monkeypatch.setattr(run, "mark_generation_touched", lambda why: None)
 
     def execute_many(calls, *args, **kwargs):
         results = []

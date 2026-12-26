@@ -14182,6 +14182,17 @@ def _road_open(monkeypatch):
     monkeypatch.setattr(run, "NET_OFF_LAB_SHOWN", True, raising=False)
 
 
+def _a_generation(monkeypatch):
+    """knight-net with a generation of its own, as vm/knight-net.sh create writes one on a Mac, its two marks stood in
+    as _route and _routed stand them in. On macOS route_waits refuses every off-lab route on a
+    knight-net with no generation, a wall test_no_route_opens_on_a_knight_net_with_no_generation holds, and conftest
+    hands every test None; so a test that turns the road's lock for itself, to show something past that wall, gives it
+    one, and passes on a Mac as on Linux."""
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    monkeypatch.setattr(run, "mark_generation_spent", lambda generation, why: None)
+    monkeypatch.setattr(run, "mark_generation_touched", lambda why: None)
+
+
 def _route(monkeypatch, net, *, fail=None, problems=(), off_lab=True):
     """daemons.open_route and close_route stood in: no relay starts and no wrapper runs. Each records, in order, what the
     chain held and what knight-net had run when it was asked."""
@@ -24664,6 +24675,7 @@ def test_an_exploit_class_call_off_the_lab_marks_the_generation_spent(monkeypatc
 def test_a_relay_that_ended_before_the_call_did_fails_the_call(monkeypatch):
     # The tool saw a dead target where the relay had ended, so its output is not the target's; the
     # call fails (container.RunError, which the run loop records failed, infra_transient), and the record says why.
+    _a_generation(monkeypatch)
     class Proc:
         pid = 4242
 
@@ -24725,6 +24737,7 @@ def test_a_knight_net_with_no_pin_refuses_until_lab_up_net(home, monkeypatch):
 def test_a_call_whose_relay_refused_or_failed_a_connection_says_so(monkeypatch):
     # Connections over the cap or whose dial failed reached no target; the record says how many,
     # so a scan that met them is not read as the target's answer alone.
+    _a_generation(monkeypatch)
     class Proc:
         pid = 4242
 
@@ -24753,6 +24766,7 @@ def test_a_halted_engagement_opens_no_route(monkeypatch):
 
 
 def test_the_route_is_handed_the_engagements_halt_question(monkeypatch):
+    _a_generation(monkeypatch)
     asked = []
     monkeypatch.setattr(audit, "entries", lambda engagement: [])
     monkeypatch.setattr(audit, "halted", lambda engagement, *a, **k: asked.append(engagement) or False)
@@ -24794,6 +24808,7 @@ def _live(monkeypatch, route):
 # The relay had no clock of its own, so while box.run was still returning past the hard deadline
 # it went on carrying. A timer set at open kills it at the deadline, whatever the run loop is doing.
 def test_the_relay_is_killed_at_the_hard_deadline_while_the_tool_still_returns(home, monkeypatch):
+    _a_generation(monkeypatch)
     from datetime import UTC, datetime
 
     route = _live_relay()
@@ -24822,6 +24837,7 @@ def test_the_relay_is_killed_at_the_hard_deadline_while_the_tool_still_returns(h
 # halted, when the run loop's own stop answers it.
 @pytest.mark.parametrize("own_halt", [False, True])
 def test_a_relay_signalled_mid_call_fails_the_call_unless_its_own_engagement_is_halted(home, monkeypatch, own_halt):
+    _a_generation(monkeypatch)
     route = _live_relay()
     _live(monkeypatch, route)
     state = {"halted": False}
@@ -24885,6 +24901,7 @@ def test_every_knight_net_spend_marks_the_generation_too(monkeypatch):
 
 # The raise for an early end threw the tool step's outcome away, its unstopped mark too.
 def test_a_relay_that_ended_early_keeps_the_outcomes_unstopped_and_a_stop_stands(monkeypatch):
+    _a_generation(monkeypatch)
     class Proc:
         pid = 4242
 
@@ -24950,6 +24967,7 @@ def test_a_close_with_time_left_before_the_deadline_gets_only_that_time():
 def test_an_expired_route_fails_the_call_unless_its_outcome_is_already_a_stop(monkeypatch):
     # The 5.6 follow-up's A: after a Mac sleep the relay ends at its wall-clock deadline (P9),
     # sets route.expired, and nothing read it.
+    _a_generation(monkeypatch)
     class Proc:
         pid = 4242
 
@@ -25017,6 +25035,7 @@ def test_an_exploit_class_call_is_not_refused_by_its_own_spent_mark(home, monkey
 
 
 def test_an_exploit_class_call_waits_while_another_call_of_the_engagement_runs_on_knight_net(home, monkeypatch):
+    _a_generation(monkeypatch)
     running = [{"seq": 3, "kind": audit.CALL_STARTED, "data": {"call_id": "e" * 32, "daemon": {"name": "knight-net", "host": "unix:///x/knight-net/sock/docker.sock", "id": "net-1"}}}]
     monkeypatch.setattr(audit, "entries", lambda engagement: running)
     monkeypatch.setattr(audit, "halted", lambda engagement, *a, **k: False)
@@ -25050,6 +25069,7 @@ def test_a_run_or_lane_stop_opens_no_route_and_is_the_calls_outcome(monkeypatch)
 
 
 def test_the_route_asks_the_calls_own_stop_once_its_relay_is_ready(monkeypatch):
+    _a_generation(monkeypatch)
     monkeypatch.setattr(audit, "entries", lambda engagement: [])
     # Asked before the marks, twice in the route lock's wait (DM1), once just before the route opens
     # (2061, Low B), then once the relay is ready.
@@ -25216,6 +25236,7 @@ def test_a_start_says_it_carried_a_credential_and_an_older_one_that_cannot_say_c
 
 # A finished tool's output, on a route that ended early or expired, is kept sealed and unparsed.
 def test_an_expired_routes_tool_output_is_kept_sealed_and_never_parsed(monkeypatch):
+    _a_generation(monkeypatch)
     import subprocess as sp
 
     class Proc:
@@ -25286,6 +25307,7 @@ def test_a_password_call_on_an_expired_route_stores_no_evidence(home, tmp_path, 
 
 
 def test_a_plain_scan_on_an_expired_route_keeps_its_output_unparsed(verified, home, monkeypatch):
+    _a_generation(monkeypatch)
     _expired_routes(monkeypatch)
     fake = _unwrapped_nmap(monkeypatch)
     fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
@@ -25320,6 +25342,7 @@ def test_a_hold_landing_while_the_route_opens_hands_the_call_back(home, tmp_path
 # the run's kill); a revoked proof that killed nothing says yes to the stop question and still fails the call.
 @pytest.mark.parametrize("filed", [False, True])
 def test_a_signalled_relay_is_excused_only_by_a_stop_the_run_loop_files(home, monkeypatch, filed):
+    _a_generation(monkeypatch)
     route = _live_relay()
     _live(monkeypatch, route)
 
@@ -25490,6 +25513,7 @@ def test_a_credential_calls_touched_mark_counts_as_used(home, monkeypatch):
 
 # Evidence that cannot be stored is said, and the route's own error is what is raised.
 def test_evidence_that_cannot_be_stored_never_hides_why_the_call_failed(monkeypatch):
+    _a_generation(monkeypatch)
     import subprocess as sp
 
     class Proc:
@@ -25546,6 +25570,24 @@ def test_no_route_opens_on_a_knight_net_with_no_generation(home, monkeypatch):
     with pytest.raises(daemons.RouteError) as caught:
         run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: "ran", daemon_id="net-1", call_id="w" * 32)
     assert str(caught.value) == run.NET_OFF_LAB_NO_GENERATION and opened == []
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_on_a_mac_route_waits_refuses_a_knight_net_with_no_generation_in_both_reads(home, monkeypatch, locked):
+    # The wall, in both of route_waits' reads (the plain one before the route lock, the one under the
+    # chain's write lock after the marks). On a Mac with no generation it refuses as policy; off a Mac, where knight-net
+    # is a stand-in and has none, and on a Mac with one, it passes.
+    monkeypatch.setattr(audit, "entries", lambda engagement: [])
+    monkeypatch.setattr(run, "on_macos", lambda: True)
+    monkeypatch.setattr(run, "net_generation", lambda: None)
+    with pytest.raises(daemons.RouteError) as caught:
+        run.route_waits("lab-001", False, locked=locked)
+    assert str(caught.value) == run.NET_OFF_LAB_NO_GENERATION and caught.value.failure_class == failure.POLICY
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    assert run.route_waits("lab-001", False, locked=locked) is None
+    monkeypatch.setattr(run, "on_macos", lambda: False)
+    monkeypatch.setattr(run, "net_generation", lambda: None)
+    assert run.route_waits("lab-001", False, locked=locked) is None
 
 
 # A start on a knight-net with no generation file says so in its own word and never blocks a

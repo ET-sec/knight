@@ -834,7 +834,49 @@ def test_a_halt_with_no_relay_keeps_its_entrys_shape(home, idle_daemons):
     assert "relays" not in doc and "relays" not in halt["data"]
 
 
-def test_halt_kills_labelled_containers(home, real_stop_containers, monkeypatch):
+# What a halt on a Mac asks about the net relay's port (confine._relay_port_rows), written out here, so a change of it is seen.
+PORT_ASK = ["/usr/sbin/lsof", "-nP", "-iTCP:60023", "-sTCP:LISTEN", "-iUDP:60023"]
+
+
+@pytest.fixture(params=["as-this-machine", "as-a-mac"])
+def either_host(request, monkeypatch):
+    """The test run as this machine is and as on a Mac, where a halt also asks who holds the net relay's port."""
+    if request.param == "as-a-mac":
+        monkeypatch.setattr(audit.sys, "platform", "darwin")
+
+
+def on_the_port(run, asked, held=""):
+    """`run`, a test's stand in for subprocess.run, which also answers PORT_ASK as a Mac does: exit 1 and no line with
+    nobody on the port, or the lines `held`. Each time it is asked goes to `asked`; any other command goes to `run`."""
+
+    def answer(cmd, **kwargs):
+        if list(cmd) != PORT_ASK:
+            return run(cmd, **kwargs)
+        asked.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1, held, "")
+
+    return answer
+
+
+def test_a_halt_on_a_mac_asks_who_holds_the_relays_port_beside_its_docker_commands(home, real_stop_containers, monkeypatch):
+    # The tests' stand ins took this question for a docker command, which only a Mac could show. With
+    # nobody on the port the halt is complete; a holder that is not Knight's relay is named, so the answer is read.
+    from knight import confine
+
+    monkeypatch.setattr(audit.sys, "platform", "darwin")
+    monkeypatch.setattr(confine, "_is_relay", lambda pid: False)
+    docker = dockercli.DockerCLI(dockercli.Engine(TEST_HOST, "test-daemon")).install(monkeypatch)
+    asked = []
+    monkeypatch.setattr(subprocess, "run", on_the_port(docker.run, asked))
+    doc = audit.halt("lab-001", "drill", "tester")
+    assert asked and doc["incomplete"] == [] and "relays" not in doc
+    line = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nnc 77 tester 3u IPv4 0x1 0t0 TCP 127.0.0.1:60023 (LISTEN)\n"
+    monkeypatch.setattr(subprocess, "run", on_the_port(docker.run, asked, held=line))
+    doc = audit.halt("lab-001", "drill", "tester")
+    assert any("nc (pid 77) holds port 60023" in why for why in doc["incomplete"]), doc["incomplete"]
+
+
+def test_halt_kills_labelled_containers(home, real_stop_containers, monkeypatch, either_host):
     calls = []
 
     def fake(cmd, **kwargs):
@@ -844,7 +886,7 @@ def test_halt_kills_labelled_containers(home, real_stop_containers, monkeypatch)
         return subprocess.CompletedProcess(cmd, 0, "0123456789ab\n0123456789cd\n" if "ps" in cmd and not killed else "", "")
 
     monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
-    monkeypatch.setattr(container.subprocess, "run", fake)
+    monkeypatch.setattr(container.subprocess, "run", on_the_port(fake, []))
     monkeypatch.setattr(subprocess, "Popen", dockercli.popen_from(fake))
     doc = audit.halt("lab-001", "drill", "tester")
     assert doc["containers_killed"][:2] == ["0123456789ab", "0123456789cd"] and doc["incomplete"] == []
@@ -863,7 +905,7 @@ def test_halt_without_docker_still_blocks_new_calls(home, real_stop_containers, 
     assert doc["incomplete"] and audit.read("lab-001")[-1]["kind"] == "halt_incomplete"
 
 
-def test_a_unit_test_halt_that_stubs_nothing_fails_before_any_docker_command(tmp_path, monkeypatch):
+def test_a_unit_test_halt_that_stubs_nothing_fails_before_any_docker_command(tmp_path, monkeypatch, either_host):
     # Failed before its fix (tests/conftest.py): two halts in test_plan.py stubbed nothing, so every run of the suite
     # listed and killed lab-001's containers on whatever daemon the developer's shell or CI named. A halt sweeps
     # through audit.sweep, a lane stop through audit.stop_containers, and a guard drop through guard.drop_all.
@@ -871,7 +913,7 @@ def test_a_unit_test_halt_that_stubs_nothing_fails_before_any_docker_command(tmp
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
     monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
-    monkeypatch.setattr(container.subprocess, "run", lambda cmd, **k: seen.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""))
+    monkeypatch.setattr(container.subprocess, "run", on_the_port(lambda cmd, **k: seen.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""), []))
     with pytest.raises(pytest.fail.Exception, match=r"through audit\.sweep\('lab-001',\)"):
         audit.halt("lab-001", "drill", "tester")
     with pytest.raises(pytest.fail.Exception, match=r"through audit\.stop_containers\('lab-001', 'scout'\)"):
@@ -2131,7 +2173,7 @@ def test_a_halt_on_a_chain_with_a_torn_tail_still_kills_and_exits_1(home, real_s
     assert path.read_bytes() == before
 
 
-def test_a_hostile_daemons_ps_output_never_becomes_a_flag(home, real_stop_containers, real_drop_all, monkeypatch):
+def test_a_hostile_daemons_ps_output_never_becomes_a_flag(home, real_stop_containers, real_drop_all, monkeypatch, either_host):
     # A daemon VM root controls answers docker ps with anything. Its words went straight into docker kill and
     # docker exec, so a reply of `--signal=0` made the halt's kill a signal that kills nothing.
     calls = []
@@ -2141,7 +2183,7 @@ def test_a_hostile_daemons_ps_output_never_becomes_a_flag(home, real_stop_contai
         return subprocess.CompletedProcess(cmd, 0, "--signal=0\nabc123def456\n" if dockerargv.sub(cmd) == "ps" else "", "")
 
     monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker")
-    monkeypatch.setattr(container.subprocess, "run", fake)
+    monkeypatch.setattr(container.subprocess, "run", on_the_port(fake, []))
     monkeypatch.setattr(subprocess, "Popen", dockercli.popen_from(fake))
     audit.halt("lab-001", "drill", "tester")
     kills = [dockerargv.args(c) for c in calls if dockerargv.sub(c) == "kill"]
@@ -2655,7 +2697,7 @@ def slow_exec(docker, delay, stalled=()):
     return popen, seen
 
 
-def test_a_halt_starts_its_kill_within_the_drops_time_however_many_guards_there_are(home, real_stop_containers, real_drop_all, real_identity, monkeypatch):
+def test_a_halt_starts_its_kill_within_the_drops_time_however_many_guards_there_are(home, real_stop_containers, real_drop_all, real_identity, monkeypatch, either_host):
     # Every listed guard was told to drop one docker exec at a time before any kill. Five 32 worker batches put 160
     # guards on Docker Desktop; at a few tenths of a second an exec, the first kill came only after the sweep's own
     # deadline. The drops run side by side now, under a time of their own, and the kill follows them.
@@ -2666,6 +2708,7 @@ def test_a_halt_starts_its_kill_within_the_drops_time_however_many_guards_there_
     monkeypatch.setattr(guard, "DROP_SECONDS", 3.0, raising=False)
     popen, seen = slow_exec(docker, 0.05)
     monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(subprocess, "run", on_the_port(docker.run, []))
     began = time.monotonic()
     doc = audit.halt("lab-001", "drill", "tester")
     assert seen["kill"] - began < 3.5, f"the first docker kill came {seen['kill'] - began:.1f} seconds into the halt"

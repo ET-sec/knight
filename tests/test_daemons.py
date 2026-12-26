@@ -2013,10 +2013,16 @@ def test_an_interrupt_while_the_turn_goes_in_ends_the_relay_and_unturns(route, m
 
 
 @pytest.mark.parametrize("words", ["not run: the caller held the batch before this call's commit", "lane web stopped: a decoy answered"])
-def test_a_stop_landing_while_the_real_route_opens_keeps_its_own_words(route, words):
+def test_a_stop_landing_while_the_real_route_opens_keeps_its_own_words(route, words, monkeypatch):
     # Inside the real open_route: the relay is ended before any turn, and the stop's own words
     # come back as the call's outcome, never "the engagement was halted".
     from knight import run
+
+    # knight-net with a generation of its own, its two marks stood in as test_run's _route does. On
+    # macOS route_waits refuses every off-lab route on a knight-net with no generation, and conftest hands out None.
+    monkeypatch.setattr(run, "net_generation", lambda: "0123456789abcdef0123456789abcdef")
+    monkeypatch.setattr(run, "mark_generation_spent", lambda generation, why: None)
+    monkeypatch.setattr(run, "mark_generation_touched", lambda why: None)
 
     # Asked before the marks, twice in the route lock's wait, once before the route opens (2053, 2061), then at the ready line.
     answers = iter([None, None, None, None, words])
