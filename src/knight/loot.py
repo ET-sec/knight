@@ -50,6 +50,7 @@ import hashlib
 import hmac
 import json
 import re
+import unicodedata
 import urllib.parse
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Any
@@ -349,14 +350,70 @@ def _typed(call: Mapping[str, Any]) -> list[str]:
     return list(dict.fromkeys(_strings({k: v for k, v in call.items() if k != "approval"})))
 
 
-# A run of characters that Python, JSON, Go and the gate's json.marshal all write as they are, long enough to say something.
-PLAIN_RUN = re.compile(r"[A-Za-z0-9._~+/=:@%?#!*,;$()\[\]{}|^-]{8,}")
+# One character that Python, JSON, Go and the gate's json.marshal all write as it is, and a run of them long enough to say something.
+_PLAIN = r"[A-Za-z0-9._~+/=:@%?#!*,;$()\[\]{}|^-]"
+PLAIN_RUN = re.compile(_PLAIN + "{8,}")
+PLAIN_TEXT = re.compile(_PLAIN + "*")
+# A sentence read piece by piece, a text in it quoted once or twice (a backslash of the first quoting doubled): an escape, a
+# plain character (group 1), or any other. Each piece is read one way, so a long run of escapes costs one pass and no search.
+_READ = tuple(re.compile(slash + r"(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|x[0-9a-fA-F]{2}|.)|(" + _PLAIN + ")|.", re.DOTALL) for slash in (r"\\", r"\\{1,2}"))
+# The password in a URL's user part, up to its last at sign. A port with a query behind it is none.
+_USER_WORD = re.compile(r"//[^/\s@:]*:(?![0-9]{1,5}[?#])([^/\s]{6,})@")
 
 
 def _spellings(text: str) -> list[str]:
     """`text` as a refusal may write it, the quotes left off: bare, as Python quotes it (profile.Profile.values), and as
     the gate and JSON do."""
     return list(dict.fromkeys((text, repr(text)[1:-1], json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1])))
+
+
+def spelled_in(text: str, sentence: str) -> list[str]:
+    """The pieces of `sentence` that spell `text` whole, each as it stands there, whatever quoted it. Go writes a bell as `\\a`,
+    json.marshal an ampersand as `\\u0026` and Python a no-break space as `\\xa0`, so the two are compared by their plain
+    characters in order, and the escapes at the text's own ends go with it. One with fewer than eight plain characters
+    counts only between two quotes, or it would be found inside common words."""
+    marks = [PLAIN_TEXT.fullmatch(c) is not None for c in text]
+    if True not in marks:
+        return []
+    plain, before, after = "".join(re.findall(_PLAIN, text)), marks.index(True), marks[::-1].index(True)
+    out: list[str] = []
+    for read in _READ:
+        pieces = [(m.start(), m.end(), m.group(1) or "") for m in read.finditer(sentence)]
+        kept = [i for i, piece in enumerate(pieces) if piece[2]]
+        flat = "".join(pieces[i][2] for i in kept)
+        at = flat.find(plain)
+        while at != -1:
+            first, last = kept[at], kept[at + len(plain) - 1]
+            low, high = first, last
+            while low > max(0, first - before) and not pieces[low - 1][2]:
+                low -= 1
+            while high < min(len(pieces) - 1, last + after) and not pieces[high + 1][2]:
+                high += 1
+            start, end = pieces[low][0], pieces[high][1]
+            if len(plain) >= 8 or (sentence[start - 1:start] in ("'", '"') and sentence[end:end + 4].lstrip("\\")[:1] in ("'", '"')):
+                out.append(sentence[start:end])
+            at = flat.find(plain, at + len(plain))
+    return list(dict.fromkeys(out))
+
+
+def _pasted(text: str) -> list[str]:
+    """`text`, and what else a paste may stand for: without the characters nobody sees, percent decoded up to twice, and a
+    URL's fragment read as its query. A typed text alone is read so; a tool's output is not, and its scrub stays as it is."""
+    def seen(held: str) -> str:
+        return "".join(c for c in held if c in "\t\r\n" or unicodedata.category(c) not in ("Cc", "Cf"))
+
+    bare = seen(text)
+    once = seen(urllib.parse.unquote(bare))
+    return list(dict.fromkeys((text, *(form.replace("#", "?") for form in (bare, once, seen(urllib.parse.unquote(once)))))))
+
+
+def _secrets_in(text: str) -> set[str]:
+    """The secrets of a typed text: what `detect` finds in any form of it (_pasted), and a URL's password."""
+    return {value for form in _pasted(text) for value in (*(value for _kind, value in detect(form)), *_USER_WORD.findall(form))}
+
+
+def _holds(text: str, values: set[str]) -> bool:
+    return any(value in form for form in _pasted(text) for value in values)
 
 
 def _named(doc: Any, name: str | None = None) -> set[str]:
@@ -372,16 +429,16 @@ def _named(doc: Any, name: str | None = None) -> set[str]:
 
 
 def _call_secrets(call: Mapping[str, Any]) -> set[str]:
-    """The secrets a call holds: what `detect` finds in any text of it, and what an input's own mapping names as one."""
+    """The secrets a call holds: what any text of it holds (_secrets_in), and what an input's own mapping names as one."""
     inputs = call.get("inputs")
     held = {value for v in inputs.values() for value in _named(v)} if isinstance(inputs, dict) else set()
-    return held | {value for text in _typed(call) for _kind, value in detect(text)}
+    return held | {value for text in _typed(call) for value in _secrets_in(text)}
 
 
 def typed_secrets(call: Mapping[str, Any]) -> list[str]:
     """The texts of a call that hold a secret (_call_secrets), each whole."""
     values = _call_secrets(call)
-    return [text for text in _typed(call) if any(value in text for value in values)] if values else []
+    return [text for text in _typed(call) if _holds(text, values)] if values else []
 
 
 def entry_text(call: Mapping[str, Any], field: str) -> Any:
@@ -412,19 +469,18 @@ def _withheld(reasons: list[Any], call: Mapping[str, Any]) -> list[Any]:
         values |= {value for value in said if any(value in s for s in inputs)}
     if not values:
         return reasons
-    hidden = {s for forms in map(_spellings, typed) if any(value in s for value in values for s in forms) for s in forms}
-    hidden |= {s for value in values for s in _spellings(value)}
-    # The longest first at each point, so a text that holds the secret goes whole.
-    pattern = re.compile("|".join(re.escape(s) for s in sorted(hidden, key=len, reverse=True)))
-    # A refusal may spell a text in a way not known here: the gate quotes as Go does, a bell as `\\a`, and json.marshal writes `&`
-    # as `\\u0026`. Where no known spelling of a text stands, each run of it that every quoting leaves alone goes instead.
-    holding = [text for text in typed if any(value in text for value in values)]
+    forms = {text: _spellings(text) for text in typed}
+    holding = [text for text in typed if _holds(text, values) or any(value in s for value in values for s in forms[text])]
+    hidden = {s for text in holding for s in forms[text]} | {s for value in values for s in _spellings(value)}
 
     def said_without(reason: str) -> str:
-        runs = {run for text in holding if not any(s in reason for s in _spellings(text)) for run in PLAIN_RUN.findall(text)}
+        spelled = {text: [s for s in (*forms[text], *spelled_in(text, reason)) if s in reason] for text in holding}
+        # Where a text stands in no spelling known here, each run of it that every quoting leaves alone goes instead.
+        runs = {run for text in holding if not spelled[text] for run in PLAIN_RUN.findall(text)}
         runs |= {run for value in values if not any(s in reason for s in _spellings(value)) for run in PLAIN_RUN.findall(value)}
-        out = pattern.sub(TYPED, reason) if not runs else re.compile("|".join(re.escape(s) for s in sorted(hidden | runs, key=len, reverse=True))).sub(TYPED, reason)
-        return out
+        # The longest first at each point, so a text that holds the secret goes whole.
+        gone = sorted(hidden | runs | {s for found in spelled.values() for s in found}, key=len, reverse=True)
+        return re.compile("|".join(map(re.escape, gone))).sub(TYPED, reason)
 
     return [said_without(reason) if isinstance(reason, str) else reason for reason in reasons]
 
@@ -455,9 +511,9 @@ def _opening(reason: Any) -> str:
 
 def _unsearched(reason: str, typed: list[str]) -> str:
     """`reason` with UNSEARCHED in place of all that `typed`, the texts of a call, may have put into it, asking no detector:
-    each text whole, where it stands apart from other words, then each word left that shares _SHARED characters in a row with
+    each text whole, however it is quoted (spelled_in), where it stands apart from other words, then each word left that shares _SHARED characters in a row with
     one, or holds a backslash, which only quoted text does. It takes more than it must."""
-    spelled = sorted({s for text in typed for s in _spellings(text) if s.strip()}, key=len, reverse=True)
+    spelled = sorted({s for text in typed for s in (*_spellings(text), *spelled_in(text, reason)) if s.strip()}, key=len, reverse=True)
     cased = [s.lower() for s in spelled]
 
     def word_said(found: re.Match[str]) -> str:

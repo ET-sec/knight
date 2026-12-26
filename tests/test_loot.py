@@ -12,6 +12,7 @@ import json
 import random
 import re
 import time
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -2143,3 +2144,91 @@ def test_withholding_twice_gives_the_same_words():
     call = typed_call(scheme=TYPED_URL)
     once = loot.withhold([f"scheme {TYPED_URL!r} is not one of ['http']"], call)
     assert loot.withhold(once, call) == once and loot.detect(once[0]) == []
+
+
+# The second mend: a token no detector read as it was pasted stood in the chain, the full
+# report and the bundle, in all of these forms, and in the first in the sanitized tier as well. Each case failed before.
+UNSEEN = chr(0x200B)
+PASTES = {
+    "a character nobody sees in the name": TYPED_URL.replace("token=", f"tok{UNSEEN}en="),
+    "a character nobody sees in the token": TYPED_URL.replace(TYPED_TOKEN, TYPED_TOKEN[:16] + UNSEEN + TYPED_TOKEN[16:]),
+    "percent-coded whole": urllib.parse.quote(TYPED_URL, safe=""),
+    "percent-coded twice": urllib.parse.quote(urllib.parse.quote(TYPED_URL, safe=""), safe=""),
+    "a coded equals sign": TYPED_URL.replace("token=", "token%3D"),
+    "behind a hash": f"https://refused.example/#access_token={TYPED_TOKEN}",
+    "a password before the host": f"https://bob:{TYPED_TOKEN}@refused.example/",
+    "a password with an at sign in it": f"https://bob:p@{TYPED_TOKEN}@refused.example/",
+    "a bell after every fifth character": TYPED_URL.replace(TYPED_TOKEN, "\a".join(re.findall(".{1,5}", TYPED_TOKEN))),
+}
+
+
+def as_go(text):
+    """`text` as Go's strconv.Quote writes it, which is the gate's %q."""
+    short = {"\a": "\\a", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t", "\v": "\\v", "\\": "\\\\", '"': '\\"'}
+    return '"' + "".join(short.get(c) or (c if c.isprintable() else f"\\x{ord(c):02x}" if ord(c) < 0x80
+                                          else f"\\u{ord(c):04x}" if ord(c) < 0x10000 else f"\\U{ord(c):08x}") for c in text) + '"'
+
+
+def as_marshal(text):
+    """`text` as the gate's json.marshal writes it: Go's JSON, which escapes three more characters."""
+    return json.dumps(text, ensure_ascii=False).replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+
+
+QUOTES = {"Python": repr, "JSON": json.dumps, "the gate": as_go, "the gate's JSON": as_marshal, "twice": lambda text: json.dumps(repr(text))}
+
+
+@pytest.mark.parametrize("quote", QUOTES.values(), ids=QUOTES)
+@pytest.mark.parametrize("text", PASTES.values(), ids=PASTES)
+def test_a_pasted_secret_no_detector_reads_as_it_stands_leaves_the_reason_whole(text, quote):
+    call = {**typed_call(), "target": text}
+    (said,) = loot.withhold([f"target {quote(text)} is not a single host"], call)
+    assert loot.TYPED in said and said.startswith("target ") and said.endswith(" is not a single host"), said
+    assert not any(piece in said for piece in ("refused.example", TYPED_TOKEN[5:10], TYPED_TOKEN[10:15])), said
+    assert loot.entry_text(call, "target") == loot.TYPED and loot.typed_secrets(call) == [text]
+
+
+def test_a_secret_pasted_with_a_character_nobody_sees_is_withheld_where_another_input_repeats_it_plain():
+    call = typed_call(url=PASTES["a character nobody sees in the token"], max_depth=TYPED_TOKEN)
+    assert loot.withhold([f"max_depth {TYPED_TOKEN!r} is not a whole number"], call) == [f"max_depth '{loot.TYPED}' is not a whole number"]
+
+
+@pytest.mark.parametrize("text", [
+    "https://refused.example:8443/a?x=1#top", "https://refused.example:8443?mail=someone@example.com", "git@refused.example:team/repo",
+    "python:3.12-slim@sha256:" + "ab" * 32, "https://refused.example/a%20b%2520c", "someone@example.com", f"https://refused.example/x{UNSEEN}",
+])
+def test_an_address_with_no_secret_in_it_is_quoted_as_it_was(text):
+    # Holds before the second mend and after it: what the detectors see more of must not blur a reason that is right.
+    call = {**typed_call(note=text), "target": text}
+    reasons = [f"target {as_go(text)} is not a single host"]
+    assert loot.withhold(reasons, call) is reasons and loot.typed_secrets(call) == []
+
+
+def test_a_paste_of_many_escapes_is_read_in_one_pass():
+    # A pattern that lets one character be one escape or two tries every split of a run it cannot match whole, here 399 of 400.
+    text = PASTES["a character nobody sees in the name"] + "\a" * 400
+    (said,) = loot.withhold([f"target {as_go(text)[:-3]}, and no more"], {**typed_call(), "target": text})
+    assert loot.TYPED in said and TYPED_TOKEN not in said and "refused.example" not in said, said
+
+
+@pytest.mark.parametrize("quote", QUOTES.values(), ids=QUOTES)
+def test_a_text_is_found_as_the_sentence_spells_it_with_its_own_ends_and_without_the_quotes(quote):
+    text = f"\a{TYPED_URL}<{chr(0xE9)}>{UNSEEN}\t"
+    spelled = quote(text)
+    found = loot.spelled_in(text, f"target {spelled} is not a single host, and not {TYPED_URL[:-1]}")
+    assert max(found, key=len) == spelled.strip("\"'"), found
+
+
+def test_a_short_text_is_found_between_quotes_alone():
+    assert loot.spelled_in("q7.io\t", 'target "q7.io\\t" is not a single host') == ["q7.io\\t"]
+    assert loot.spelled_in("is\t", 'this "q7.io" is no host') == loot.spelled_in("\t", 'target "\\t" is no host') == []
+
+
+# Failed before: spelled the gate's way a typed text was not found whole, and each of its words too short to
+# share six characters with it stood in the chain. Failed before for the gate's own two spellings and for a text quoted twice.
+@pytest.mark.parametrize("quote", QUOTES.values(), ids=QUOTES)
+@pytest.mark.parametrize("text", ["password: blue cat red dog\a", "1234 5678 9012 3456\a", "Ann & Bob Ltd <q7>"], ids=["short words", "a number in fours", "a name"])
+def test_when_the_search_raises_the_short_words_of_a_text_go_with_it_however_it_is_quoted(text, quote, monkeypatch):
+    no_search(monkeypatch)
+    (said,) = loot.withhold([f"target {quote(text)} is not a single host"], {**typed_call(), "target": text})
+    assert loot.UNSEARCHED in said and said.startswith("target ") and said.endswith(" is not a single host"), said
+    assert not any(word in said for word in re.findall("[A-Za-z0-9]+", text)), said

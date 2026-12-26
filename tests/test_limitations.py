@@ -9125,6 +9125,7 @@ def test_limitations_says_which_typed_secrets_a_refusal_withholds_and_which_it_d
 
     _gap, effect, _closed = _row_with(_gap_rows(), "A secret typed into a refused call is withheld only when the detectors know it for one")
     for phrase in (f"`{loot.TYPED}`", "`loot.withhold`", "a password in a URL's user part", "the call's target and profile",
+                   "percent decoded up to twice", "without the characters nobody sees", "its fragment", "with no `//` before it",
                    "`injection_suspected`", "whatever the input is called", "the call's lane, tool or run id",
                    "The sealed run record keeps the call as it was typed", "A chain written before this keeps the value"):
         assert phrase in effect, phrase

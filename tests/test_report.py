@@ -10496,10 +10496,24 @@ def test_a_secret_typed_into_a_refused_call_is_in_neither_tier_nor_the_chain(nam
 
 
 # The likeliest slip is a whole address with its token pasted as the target, and the entry's own field held it.
+# From the zero width character on, a paste no detector read as it stands: each failed before the mend.
+PASTED = {
+    "plain": lambda h, t: f"https://{h}/callback?token={t}",
+    "amp": lambda h, t: f"https://{h}/callback?token={t}&next=/home",
+    "vt": lambda h, t: f"https://{h}/callback?token={t}\vz",
+    "bell": lambda h, t: f"https://{h}/callback?token={t}\az",
+    "zero width in the name": lambda h, t: f"https://{h}/callback?tok{chr(0x200B)}en={t}",
+    "bells in the token": lambda h, t: f"https://{h}/callback?token=" + "\a".join(re.findall(".{1,5}", t)),
+    "percent-coded": lambda h, t: urllib.parse.quote(f"https://{h}/callback?token={t}", safe=""),
+    "behind a hash": lambda h, t: f"https://{h}/#access_token={t}",
+    "a password before the host": lambda h, t: f"https://bob:{t}@{h}/",
+}
+
+
 @needs_opa
-@pytest.mark.parametrize("tail", ["", "&next=/home", "\u000bz", "\u0007z"], ids=["plain", "amp", "vt", "bell"])
+@pytest.mark.parametrize("paste", PASTED.values(), ids=PASTED)
 @pytest.mark.parametrize("field", ["target", "profile"])
-def test_a_secret_typed_as_the_target_or_the_profile_is_in_neither_tier_nor_the_chain(field, tail, home, signed, docker, monkeypatch):
+def test_a_secret_typed_as_the_target_or_the_profile_is_in_neither_tier_nor_the_chain(field, paste, home, signed, docker, monkeypatch):
     from knight import loot, records
 
     report = importlib.import_module("knight.report")
@@ -10507,11 +10521,12 @@ def test_a_secret_typed_as_the_target_or_the_profile_is_in_neither_tier_nor_the_
     verified = scope.verify(*signed)
     run.execute({**SCAN, "run_id": "good"}, verified, signed[1])
     token, host = "KNIGHTCANARYTYPED0001", "beside-the-token.example"
-    typed = f"https://{host}/callback?token={token}{tail}"
+    typed = paste(host, token)
     result = run.execute({**SCAN, "run_id": "odd", field: typed}, verified, signed[1])
     assert result.status == "refused", result
     entry, chain = last_call(), audit.chain_path(ENGAGEMENT).read_text(encoding="utf-8")
-    assert entry["data"][field] == loot.TYPED and token not in chain and host not in chain, entry["data"]
+    assert entry["data"][field] == loot.TYPED and host not in chain, entry["data"]
+    assert not any(piece in chain for piece in (token, token[5:10], token[10:15])), entry["data"]
     # The record's own target is vouched for by the fixed words only while the sealed call says the same.
     kept = records.Reader(ENGAGEMENT).read_record(entry["data"])
     assert kept["call"][field] == typed
