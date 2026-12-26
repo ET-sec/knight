@@ -4226,7 +4226,7 @@ def test_the_ipv6_live_families_fixture_reads_a_private_home_under_the_tripwire(
         seen.append((os.environ.get("KNIGHT_HOME"), anchor.anchor_path(), len(realknight._armed)))
         return conftest.TEST_DAEMON
 
-    box = types.SimpleNamespace(egress_subnets=lambda: [], lab_subnets=lambda: [], lab_gateways=lambda: [])
+    box = types.SimpleNamespace(egress_subnets=lambda: [], lab_subnets=lambda: [], lab_gateways=lambda: [], daemon_networks=lambda: [])
     request = types.SimpleNamespace(config=types.SimpleNamespace(pluginmanager=types.SimpleNamespace(get_plugin=lambda name: None)))
     with monkeypatch.context() as m:
         m.delenv("KNIGHT_HOME")

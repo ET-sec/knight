@@ -1097,7 +1097,8 @@ def test_run_and_admission_drop_the_same_harness_fields():
 
     assert run.HARNESS_ONLY == ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy",
                                 "callback_address", "callback_port", "oast_listener", "oast_port", "oast_network", "metadata_reach", "canary",
-                                "api_definition", "api_methods", "api_values", "api_sha256", "api_scheme", "api_map_scripts", "api_map_pages")
+                                "api_definition", "api_methods", "api_values", "api_sha256", "api_scheme", "api_map_scripts", "api_map_pages",
+                                "host_platform")
     assert admission.HARNESS_FIELDS == (*run.HARNESS_ONLY, *run.gate.EMBEDDED_FIELDS, *run.EXEC_FIELDS)
     # run._execute's one discard reads the tuple by name and spells out no field of it.
     (dropped,) = [n for n in ast.walk(ast.parse(inspect.getsource(run._execute))) if isinstance(n, ast.DictComp) and ast.unparse(n.generators[0].iter) == "call.items()"]
@@ -9156,6 +9157,7 @@ def quiet_host(monkeypatch):
     the egress network on the test daemon has no subnet yet, so only the answers decide."""
     monkeypatch.setattr(authorize, "host_networks", lambda: [])
     monkeypatch.setattr(run.container.Docker, "egress_subnets", lambda self: [])
+    monkeypatch.setattr(run.container.Docker, "daemon_networks", lambda self: [], raising=False)
 
 
 def scanned_at(docker, address: str) -> None:
@@ -9406,6 +9408,9 @@ def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quie
         def egress_subnets(self):
             return []
 
+        def daemon_networks(self):
+            return []
+
         def identity(self):
             return {"name": "recorder", "host": "unix:///recorder.sock", "id": "recorder-1", "rootless": False, "version": "28.5.1"}
 
@@ -9508,6 +9513,58 @@ def test_a_literal_link_local_target_is_refused_before_the_claim(home, docker, q
     assert "call_started" not in [e["kind"] for e in audit.read("lab-001")]
 
 
+def test_a_literal_on_another_network_of_the_calls_daemon_is_refused(home, docker, quiet_host, monkeypatch):
+    # On a Mac the lanes daemon is a Linux VM, and its docker0 (172.17.0.1) and the
+    # gateways of its other bridges were never screened, so an internal scope over 172.16.0.0/12 opened the Docker host.
+    box = fakebackend.FakeBackend(subnets=["172.18.0.0/16"], egress=["172.19.0.0/16"], networks=[("bridge", ["172.17.0.0/16"]), ("bridge", ["172.20.0.0/16"])])
+    fakebackend.install(monkeypatch, box)
+    monkeypatch.setattr(authorize, "host_networks", lambda: [])
+    scope = {"targets": ["172.16.0.0/12"], "authorization": {"mode": "internal"}}
+    for target, net in (("172.17.0.1", "172.17.0.0/16"), ("172.17.0.5", "172.17.0.0/16"), ("172.20.0.1", "172.20.0.0/16")):
+        refused = run.literal_refusal(target, target, own=lambda: authorize.own_networks(box.daemon), scope=scope)
+        assert refused == f"{target!r} is inside {net}, a network of the Docker daemon the call runs on, whose gateway is the Docker host itself; Knight does not connect to it"
+    # A network the daemon does not hold stays as before, and a daemon that cannot name its networks refuses.
+    assert run.literal_refusal("172.21.0.1", "172.21.0.1", own=lambda: authorize.own_networks(box.daemon), scope=scope) is None
+    box.down = "connection refused"
+    with pytest.raises(daemons.DaemonError):
+        authorize.own_networks(box.daemon)
+
+
+@pytest.mark.parametrize("driver", ["macvlan", "ipvlan"])
+def test_a_macvlan_or_ipvlan_network_stays_the_clients_network(home, docker, quiet_host, monkeypatch, driver):
+    # A macvlan or ipvlan network's subnet is the real network the machine is plugged into,
+    # the client's, so counting it as the Docker host's closed that network to every call the scope signs for it.
+    scope = {"targets": ["192.168.1.0/24"], "authorization": {"mode": "internal"}}
+    for kind, refused in ((driver, False), ("bridge", True)):
+        box = fakebackend.FakeBackend(subnets=["172.18.0.0/16"], egress=["172.19.0.0/16"], networks=[(kind, ["192.168.1.0/24"])])
+        fakebackend.install(monkeypatch, box)
+        monkeypatch.setattr(authorize, "host_networks", lambda: [])
+        found = run.literal_refusal("192.168.1.20", "192.168.1.20", own=functools.partial(authorize.own_networks, box.daemon), scope=scope)
+        assert (found is not None) == refused, (kind, found)
+
+
+LIMA_KIND = "Lima's user-mode network, which on a Colima daemon reaches this Mac's own loopback"
+
+
+@pytest.mark.parametrize("address", ["192.168.5.2", "192.168.5.0", "192.168.5.255"])
+def test_a_literal_in_limas_user_mode_network_is_refused_on_a_mac_alone(home, docker, quiet_host, monkeypatch, address):
+    # On a Mac whose lanes daemon is Colima, 192.168.5.2 is the Mac's own loopback, and a
+    # scope that lists 192.168.5.0/24 opened it. Refused on macOS alone: on Linux the range is a client's office network.
+    scope = {"targets": ["192.168.5.0/24"]}
+    monkeypatch.setattr("knight.mac_ranges.host_platform", lambda: "darwin")
+    assert run.literal_refusal(address, address, own=lambda: [], scope=scope) == never_refused(address, LIMA_KIND)
+    allow_every_call(monkeypatch)
+    result = run.execute(dict(SCAN, target=address), off_lab_scope("192.168.0.0/16"), Path("unused.pub"), prover=World().prover())
+    assert result.status == "refused" and result.reasons == [never_refused(address, LIMA_KIND)]
+    assert result.failure_class == "target_caused" and docker.calls == [] and docker.guard_events == []
+    monkeypatch.setattr("knight.mac_ranges.host_platform", lambda: "linux")
+    assert run.literal_refusal(address, address, own=lambda: [], scope=scope) is None
+    # Just outside the row on a Mac, the neighbours stay as before.
+    monkeypatch.setattr("knight.mac_ranges.host_platform", lambda: "darwin")
+    for neighbour in ("192.168.4.255", "192.168.6.0"):
+        assert run.literal_refusal(neighbour, neighbour, own=lambda: [], scope=scope) is None, neighbour
+
+
 def test_a_literal_docker_desktop_host_address_is_refused(home, docker, quiet_host, monkeypatch):
     # Docker Desktop's host network sits inside 192.168.0.0/16, so a scope with that private range reached it.
     assert run.literal_refusal("192.168.65.5", "192.168.65.5") == never_refused("192.168.65.5", "Docker Desktop's host network")
@@ -9551,6 +9608,7 @@ def ipv6_path(monkeypatch, egress=("172.19.0.0/16", EGRESS_ULA), route="en0", la
     interface it leaves by, or None for none). Set without raising, so a test fails on what the harness does."""
     monkeypatch.setattr(run.container.Docker, "egress_subnets", lambda self: [run.ipaddress.ip_network(n) for n in egress])
     monkeypatch.setattr(run.container.Docker, "lab_subnets", lambda self: [run.ipaddress.ip_network(n) for n in lab])
+    monkeypatch.setattr(run.container.Docker, "daemon_networks", lambda self: [], raising=False)
     monkeypatch.setattr(authorize, "host_ipv6_route", lambda: route, raising=False)
 
 
@@ -9814,6 +9872,7 @@ def test_own_networks_that_cannot_be_read_refuse_a_literal_as_infrastructure(hom
         raise authorize.AuthorizationError("cannot read this machine's own addresses: ifconfig exited with 1")
 
     monkeypatch.setattr(run.container.Docker, "egress_subnets", lambda self: [])
+    monkeypatch.setattr(run.container.Docker, "daemon_networks", lambda self: [], raising=False)
     monkeypatch.setattr(authorize, "host_networks", unreadable)
     allow_every_call(monkeypatch)
     result = run.execute(dict(SCAN, target="203.0.113.9"), off_lab_scope(), Path("unused.pub"), prover=World().prover())

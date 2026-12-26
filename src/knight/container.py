@@ -219,6 +219,13 @@ CALL_ID = daemons.CALL_ID
 # (older engines say "No such network", newer ones "network knight-lab not found").
 NETWORK_SECONDS = 10
 NO_NETWORK = "No such network|network {} not found"
+# The most networks Knight reads from one daemon for its own networks (Backend.daemon_networks). A daemon past the
+# limit, or a driver or subnet Knight cannot read, refuses the call, never a part read.
+MAX_NETWORKS = 512
+# The drivers whose subnet is the real network the machine's interface is on, a client's own, and never the Docker
+# host's side of a bridge: their networks are not counted as Knight's own. Every other
+# driver, one Knight does not know among them, is.
+SHARED_DRIVERS = frozenset({"macvlan", "ipvlan"})
 # How long the kill of one container by name may take: a timeout kill or a kill for output over the cap.
 KILL_SECONDS = 10
 # docker inspect of a tool container's State once it has exited: how long the daemon has to answer, and the most of its
@@ -880,6 +887,16 @@ class Backend(Protocol):
         """The egress network's subnets on this backend, the network made to exist first, as a guard there would make it;
         the screen of a name off the lab refuses answers inside them. Raises daemons.DaemonError when the daemon does not
         answer or the network still does not exist, and the screen refuses on it."""
+        ...
+
+    def daemon_networks(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+        """Every subnet of every network the daemon names but those of SHARED_DRIVERS (macvlan and ipvlan, whose subnet
+        is the client's real network), knight-egress and the lab network among them, read in one bounded `docker
+        network ls` and one bounded `docker network inspect`, both once more when a network went between the two; at
+        most MAX_NETWORKS networks. On a Mac the lanes daemon is a Linux VM, whose docker0 and other bridges no interface
+        of the Mac shows. A network's name is not read. Raises daemons.DaemonError
+        when the daemon fails, hangs, names more networks than that, or a driver or subnet Knight cannot read, and the
+        screen refuses on it."""
         ...
 
     def egress_fallback(self) -> bool:
@@ -1990,6 +2007,63 @@ class Docker:
             return guard.egress_fallback(daemon=self.daemon)
         except guard.GuardError as exc:
             raise daemons.DaemonError(f"the Docker daemon {self.daemon.name} at {self.daemon.host} did not answer: {exc}") from exc
+
+    def daemon_networks(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+        where = f"the Docker daemon {self.daemon.name} at {self.daemon.host}"
+        for attempt in (1, 2):
+            ids = self._network_read(("network", "ls", "--no-trunc", "--quiet"), "docker network ls").split()
+            if len(ids) > MAX_NETWORKS:
+                raise daemons.DaemonError(f"{where} names {len(ids)} networks, more than the {MAX_NETWORKS} Knight reads for its own networks")
+            if not all(re.fullmatch(r"[0-9a-f]{12,64}", i) for i in ids):
+                raise daemons.DaemonError(f"{where} answered docker network ls with a network id Knight cannot read")
+            if not ids:
+                return []
+            # One line per network, its driver as JSON and then its subnets. A network removed between the two reads
+            # fails the inspect with Docker's words for a network it does not have, and both are read once more; a
+            # second such failure, or any other, refuses the call rather than screening against part of the daemon.
+            try:
+                out = self._network_read(("network", "inspect", "--format", "{{json .Driver}} {{range .IPAM.Config}}{{.Subnet}} {{end}}", *ids), "docker network inspect")
+            except daemons.DaemonError as exc:
+                if attempt == 1 and re.search(NO_NETWORK.format(r"\S+"), str(exc)):
+                    continue
+                raise
+            break
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        if len(lines) != len(ids):
+            raise daemons.DaemonError(f"{where} answered docker network inspect for {len(lines)} of the {len(ids)} networks it names")
+        found: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+        for line in lines:
+            try:
+                driver, end = json.JSONDecoder().raw_decode(line)
+            except ValueError:
+                driver, end = None, 0
+            if not isinstance(driver, str):
+                raise daemons.DaemonError(f"{where} answered docker network inspect with a driver Knight cannot read: {parse.clean(line)[:80]!r}")
+            subnets = line[end:].split()
+            if driver in SHARED_DRIVERS:
+                continue
+            for word in subnets:
+                try:
+                    found.append(ipaddress.ip_network(word))
+                except ValueError as exc:
+                    raise daemons.DaemonError(f"{where} gave a network a subnet Knight cannot read: {parse.clean(word)[:80]!r}") from exc
+        return found
+
+    def _network_read(self, args: tuple[str, ...], label: str) -> str:
+        """What one bounded docker network command prints; a failure, a hang or an answer past MAX_INFO raises
+        daemons.DaemonError."""
+        where = f"the Docker daemon {self.daemon.name} at {self.daemon.host}"
+        try:
+            proc = daemons.bounded(self.daemon.argv(*args), NETWORK_SECONDS, (MAX_INFO + 1, MAX_INFO), lambda p: p.kill(), self.daemon.env())
+        except subprocess.TimeoutExpired as exc:
+            raise daemons.DaemonError(f"{where} did not answer: {label} did not finish in {NETWORK_SECONDS} seconds") from exc
+        except OSError as exc:
+            raise daemons.DaemonError(f"{where} did not answer: {exc}") from exc
+        if proc.returncode != 0:
+            raise daemons.DaemonError(f"{where} did not answer: {daemons.reason(proc, label)}")
+        if len(proc.stdout) > MAX_INFO:
+            raise daemons.DaemonError(f"{where} answered {label} with more than {MAX_INFO} bytes")
+        return proc.stdout.decode("utf-8", "replace")
 
     def _subnets(self, network: str, shown: str, created: bool = False) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
         """The subnets Docker gives `network`; none when the daemon has no such network, unless the network was just

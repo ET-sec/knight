@@ -521,8 +521,12 @@ class FakeBackend:
         runtimes: dict[str, Any] | None = None,
         gateways: dict[str, str] | None = None,
         desktop: bool = False,
+        networks: list[tuple[str, list[str]]] | None = None,
     ) -> None:
         self.names = dict(names or {})
+        # The daemon's networks other than knight-egress and the lab network, as (driver, subnets) pairs
+        # (container.Backend.daemon_networks): none unless a test names them.
+        self.networks = [(driver, [ipaddress.ip_network(s) for s in subs]) for driver, subs in (networks or [])]
         self.desktop = desktop
         self.default_address = default_address
         self.subnets = [ipaddress.ip_network(s) for s in subnets or []]
@@ -661,6 +665,12 @@ class FakeBackend:
     def egress_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
         self._answering()
         return list(self.egress)
+
+    def daemon_networks(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+        # As container.Docker does: every network the daemon names, knight-egress and the lab network among them, but
+        # those of a driver whose subnet is the client's real network (container.SHARED_DRIVERS).
+        self._answering()
+        return [*self.egress, *self.subnets, *(n for driver, subs in self.networks if driver not in container.SHARED_DRIVERS for n in subs)]
 
     def egress_fallback(self) -> bool:
         self._answering()

@@ -300,6 +300,33 @@ test_the_resolved_never_connect_refusal_names_the_address if {
 	reasons(lab, g.owned_scope(["juice-shop.lab.test"])) == {never_address_msg("192.168.65.5", "juice-shop.lab.test", "192.168.65.0/24")}
 }
 
+# On a Mac whose lanes daemon is Colima,
+# 192.168.5.2 is the Mac's own loopback. gate.ask says darwin on a Mac alone.
+on_mac(i) := object.union(i, {"host_platform": "darwin"})
+
+test_limas_user_mode_network_is_never_a_target_on_a_mac if {
+	s := in_scope(["192.168.5.0/24"], {})
+	not allowed(on_mac(scan("192.168.5.2")), s)
+	reasons(on_mac(scan("192.168.5.2")), s) == {never_target_msg("192.168.5.2", "192.168.5.0/24")}
+	not allowed(on_mac(at("juice-shop", "192.168.5.2")), in_scope(["juice-shop", "192.168.5.0/24"], {}))
+	reasons(on_mac(at("juice-shop", "192.168.5.2")), in_scope(["juice-shop", "192.168.5.0/24"], {})) == {never_address_msg("192.168.5.2", "juice-shop", "192.168.5.0/24")}
+
+	# An administrator's range does not open it either, and a self_owned scope is refused it as well.
+	not allowed(on_mac(scan("192.168.5.2")), in_scope(["192.168.5.0/24"], {"admin_ranges": ["192.168.4.0/22"]}))
+	not allowed(on_mac(scan("192.168.5.2")), g.owned_scope(["192.168.5.0/24"]))
+}
+
+test_limas_user_mode_network_stays_a_clients_network_off_a_mac if {
+	s := in_scope(["192.168.5.0/24"], {})
+	allowed(scan("192.168.5.2"), s)
+	allowed(object.union(scan("192.168.5.2"), {"host_platform": "linux"}), s)
+	allowed(at("192.168.5.2", "192.168.5.2"), s)
+
+	# On a Mac the rest of 192.168.0.0/16 is as before.
+	allowed(on_mac(scan("192.168.4.255")), in_scope(["192.168.0.0/16"], {}))
+	allowed(on_mac(scan("192.168.6.0")), in_scope(["192.168.0.0/16"], {}))
+}
+
 test_docker_desktops_host_network_is_not_free_inside_a_private_range if {
 	s := in_scope(["192.168.0.0/16"], {})
 	not allowed(scan("192.168.65.5"), s)

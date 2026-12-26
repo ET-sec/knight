@@ -1092,6 +1092,25 @@ never_connect_row(a) := r if {
 	net.cidr_contains(r, a)
 }
 
+# The rows that hold on macOS alone, the harness's mac_ranges.MAC_NEVER_V4 in its
+# order (tests/test_ranges.py holds the two equal).
+# On a Mac every lanes daemon is a Linux VM, and Colima's is Lima's, whose
+# user-mode network maps 192.168.5.2 to the Mac's own loopback. On Linux
+# 192.168.5.0/24 is a common office network, which no row cuts. The platform is
+# input.host_platform, which gate.ask writes from the harness's own
+# sys.platform on every call, after the caller's fields, so no caller sets or
+# clears it; an input with no such field reads as no Mac. These rows sit apart
+# from never_connect_ranges, so an administrator's range is judged the same on
+# every platform; they meet no other row, so an address sits in at most one.
+mac_never_connect_ranges := ["192.168.5.0/24"]
+
+never_connect_row(a) := r if {
+	input.host_platform == "darwin"
+	is_ip(a)
+	some r in mac_never_connect_ranges
+	net.cidr_contains(r, a)
+}
+
 target_never_connect if never_connect_row(target)
 
 address_never_connect if never_connect_row(resolved_address)

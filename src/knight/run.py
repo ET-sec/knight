@@ -269,7 +269,7 @@ import ipaddress
 
 import yaml
 
-from knight import accounts, addresses, anchor, approval, audit, authorize, batch, binding, brief, broker, changelog, commit, confine, container, credential, daemons, decision, egress, evidence, failure, findings, gate, guard, images, lab, loot, modelpipe, observe, parse, parsers, passkey, paths, profile, reconcile, records, relaycall, scope, supply, tools, keystore, frames, sandbox, toolkey, wire
+from knight import accounts, addresses, anchor, approval, audit, authorize, batch, binding, brief, broker, changelog, commit, confine, container, credential, daemons, decision, egress, evidence, failure, findings, gate, guard, images, lab, loot, mac_ranges, modelpipe, observe, parse, parsers, passkey, paths, profile, reconcile, records, relaycall, scope, supply, tools, keystore, frames, sandbox, toolkey, wire
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.verify import VerifyError, access, web
@@ -285,7 +285,7 @@ NO_IPV6_PATH = "no IPv6 path from this machine"
 EXEC_FIELDS = ("exec_sha256", "isolation", "network_mode", "effective_class", "artifact_proofs")
 # The other fields only the harness sets on a call. _execute drops a caller's value of each, and admission.py
 # HARNESS_FIELDS reads this tuple, so the queue drops the same ones.
-HARNESS_ONLY = ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy", "callback_address", "callback_port", "oast_listener", "oast_port", "oast_network", "metadata_reach", "canary", *profile.API_FIELDS, "api_map_scripts", "api_map_pages")
+HARNESS_ONLY = ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy", "callback_address", "callback_port", "oast_listener", "oast_port", "oast_network", "metadata_reach", "canary", *profile.API_FIELDS, "api_map_scripts", "api_map_pages", "host_platform")
 GATED_CLASSES = {"exploit", "capture"}
 # What a failed call's record says failed (its `failure` field). The graph counts the causes graph.COUNTED_FAILURES
 # lists against an origin (graph.py): the tool's own exit, output the parser refused, and a scrub flood past the secret
@@ -3771,16 +3771,16 @@ def literal_refusal(call_target: str, target: str, own: Callable[[], list[author
     `target` is the address in its one spelling and `call_target` as the call gave it. Off the lab the tool joins its
     guard's network namespace, so a loopback address there is the guard's own empty loopback. An IPv4 address on the
     never-connect list (a cloud metadata address, link-local, Docker Desktop's host network and the rest of
-    addresses.NEVER_V4) is refused here in every mode, before any claim, and the gate refuses it too (decision 0030).
-    In both families, an address inside Knight's own networks for the call's daemon, as `own` reads them
-    (authorize.own_networks: knight-egress and the lab network's subnets, this machine's addresses, and the prefixes
-    it is on unless a target of `scope` lies inside one), is refused as the screen refuses such an answer. `own` may
-    raise, and the caller refuses the call on it.
+    addresses.NEVER_V4, with mac_ranges.MAC_NEVER_V4 on macOS) is refused here in every mode, before any claim, and the
+    gate refuses it too (decision 0030). In both families, an address inside Knight's own networks for the call's
+    daemon, as `own` reads them (authorize.own_networks: knight-egress and the lab network's subnets, this machine's
+    addresses, and the prefixes it is on unless a target of `scope` lies inside one), is refused as the screen refuses
+    such an answer. `own` may raise, and the caller refuses the call on it.
     """
     ip = ipaddress.ip_address(target)
     if ip.is_loopback:
         return f"{call_target!r} names this machine; off the lab the tool's loopback is the guard's own empty namespace, so there is nothing to test"
-    kind = addresses.never_kind(ip) if ip.version == 4 else None
+    kind = mac_ranges.never_kind(ip) if ip.version == 4 else None
     if kind is not None:
         return f"{call_target!r} is {kind}, which no target off the lab can be; Knight does not connect to it"
     if ip.version == 6 and ip.is_unspecified:

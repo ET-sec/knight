@@ -117,6 +117,50 @@ def test_each_address_no_target_off_the_lab_can_be_names_its_kind(value, kind):
     assert addresses.never_kind(value) == kind
 
 
+@pytest.mark.parametrize(("value", "platform", "kind"), [
+    ("192.168.5.2", "darwin", "Lima's user-mode network, which on a Colima daemon reaches this Mac's own loopback"),
+    ("192.168.5.0", "darwin", "Lima's user-mode network, which on a Colima daemon reaches this Mac's own loopback"),
+    ("192.168.5.255", "darwin", "Lima's user-mode network, which on a Colima daemon reaches this Mac's own loopback"),
+    ("192.168.5.2", "linux", None),
+    ("192.168.4.255", "darwin", None),
+    ("192.168.6.0", "darwin", None),
+    ("192.168.65.5", "linux", "Docker Desktop's host network"),
+])
+def test_limas_user_mode_network_is_never_a_target_on_a_mac_alone(value, platform, kind):
+    # The row holds on macOS alone, whatever platform the test runs on.
+    from knight import mac_ranges
+
+    assert mac_ranges.never_kind(value, platform=platform) == kind
+
+
+def test_the_platform_the_mac_rows_turn_on_is_this_ones_by_default(monkeypatch):
+    from knight import mac_ranges
+
+    monkeypatch.setattr(mac_ranges, "host_platform", lambda: "darwin")
+    assert mac_ranges.never_kind("192.168.5.2") is not None
+    monkeypatch.setattr(mac_ranges, "host_platform", lambda: "linux")
+    assert mac_ranges.never_kind("192.168.5.2") is None
+    assert mac_ranges.MAC_PLATFORM == "darwin"
+
+
+@pytest.mark.parametrize("value", ["127.0.0.1", "169.254.169.254", "::1", "203.0.113.5", "192.168.5.2", "::ffff:192.168.5.2", "app.example.test", None])
+def test_off_a_mac_the_two_never_kinds_answer_alike(value):
+    # The rule sets freeze addresses.py by its hash, so the Mac rows stand in a module of their own.
+    from knight import mac_ranges
+
+    assert mac_ranges.never_kind(value, platform="linux") == addresses.never_kind(value)
+
+
+def test_the_mac_rows_stand_in_no_module_a_rule_set_freezes():
+    # They stood in addresses.py first, and every plan was refused: its hash is in the frozen table of each rule set.
+    from knight import mac_ranges, rules
+    from knight.rules import hashing
+
+    assert not hasattr(addresses, "MAC_NEVER_V4")
+    for rule_set in rules.RULE_SETS.values():
+        assert mac_ranges.__name__ not in rule_set.modules and hashing.frozen_problems(rule_set) == []
+
+
 def test_the_run_loop_reads_carried_addresses_from_the_one_home():
     # run.carried_ipv4 moved here, so the run loop, the authorization checks and the screen read one list; the run
     # loop and the injection suite still reach it under its old name.

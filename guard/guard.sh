@@ -6,9 +6,9 @@
 # broker share this namespace and the broker alone dials out.
 # ADDRESS is exactly one address literal in the canonical text guard.start
 # hands down; a prefix, a list, a range, a name, a zone id, a multicast
-# address, an IPv6 address that carries another host's IPv4 address, a 6to4
-# relay anycast address, 0.0.0.0, :: and 255.255.255.255 are refused before
-# any rule. With --callback the guard opens one second address, Knight's
+# address, an IPv6 address in one of the translated ranges the gate names or
+# in SIIT's IPv4-translated form, a 6to4 relay anycast address, 0.0.0.0, ::
+# and 255.255.255.255 are refused before any rule. With --callback the guard opens one second address, Knight's
 # out-of-band application security testing (OAST) listener, on TCP
 # --callback-port alone: a call that names OAST reaches its target and that
 # listener and nothing else. ADDR is checked by the same address rule as
@@ -403,6 +403,13 @@ check_literal() {
     # IPv4-compatible ::/96. The text is canonical by now, so a /96 holds :: and
     # at most two groups after it, Teredo's zero second group is 0 or the start
     # of the ::, and ::1, loopback, is left out of ::/96 as the gate leaves it.
+    # SIIT's IPv4-translated form ::ffff:0:0:0/96 (RFC 2765): a translator
+    # takes it to the IPv4 host in its last two groups. The text is canonical,
+    # so the block is ::ffff:0: with exactly two groups after it.
+    case "$a" in
+      ::ffff:0:*:*:*) ;;
+      ::ffff:0:*:*) refuse "a guard opens no IPv6 address that carries another host's IPv4 address (SIIT's IPv4-translated form, ::ffff:0:0:0/96), as $a does" ;;
+    esac
     case "$a" in
       64:ff9b::*:*:* | ::*:*:* | ::1) ;;
       64:ff9b::* | 64:ff9b:1:* | 2002:* | 2001::* | 2001:0:* | ::*) refuse "a guard opens no IPv6 address that carries another host's IPv4 address (NAT64, 6to4, Teredo or IPv4-compatible), as $a does" ;;

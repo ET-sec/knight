@@ -176,7 +176,7 @@ import dns.name
 import dns.rcode
 import dns.rdatatype
 
-from knight import addresses, audit, callback, container, credential, daemons, doh, failure, guard, lab, trust
+from knight import addresses, audit, callback, container, credential, daemons, doh, failure, guard, lab, mac_ranges, trust
 from knight import ranges as internal_ranges
 from knight import scope as scope_file
 from knight.gate import repo_root
@@ -892,7 +892,7 @@ class Prover:
         # Read again here, never taken from the scope handed in, so only this prover's reading reaches the gate.
         admin = self.admin_ranges(scope)
         auth["admin_ranges"] = admin
-        if internal_ranges.free_address(address, admin) or addresses.never_kind(address) is not None:
+        if internal_ranges.free_address(address, admin) or mac_ranges.never_kind(address) is not None:
             return out
         auth["address_proofs"] = {_canonical(address): self.address_proof(scope, address, host)}
         if isinstance(host, str) and not is_address(host):
@@ -907,7 +907,7 @@ class Prover:
             ip = ipaddress.ip_address(_canonical(address))
         except ValueError:
             return {"attested": False, "reason": f"{address!r} is not an IP address"}
-        never = addresses.never_kind(ip)
+        never = mac_ranges.never_kind(ip)
         # No target off the lab can be one (decision 0030), so Knight neither looks it up nor dials it for a file. A
         # loopback address is left to its range's attestation, which dials nothing, as the run loop refuses it itself.
         if never is not None and never != "loopback":
@@ -2054,9 +2054,10 @@ class TargetAddress:
 
 @dataclass(frozen=True)
 class OwnNetwork:
-    """One of Knight's own networks: a Docker network of its own (`docker`), one of this machine's addresses
-    (`address`), or a prefix this machine is on (`prefix`). The first two refuse whatever the scope says; a scope
-    target entry inside a prefix that covers the answer opens it, since that names the operator's network on purpose.
+    """One of Knight's own networks: a Docker network of its own (`docker`), any other network the call's daemon holds
+    (`daemon`), one of this machine's addresses (`address`), or a prefix this machine is on (`prefix`). The first three
+    refuse whatever the scope says; a scope target entry inside a prefix that covers the answer opens it, since that
+    names the operator's network on purpose.
     """
 
     network: ipaddress.IPv4Network | ipaddress.IPv6Network
@@ -2216,7 +2217,7 @@ def screen(found: TargetAddress, scope: dict[str, Any], own: Callable[[], list[O
        spelling, as the gate matches a name. An IPv4 address an AAAA answer only may carry is matched against single
        addresses alone, since read against a range a guessed position would refuse by chance. A match stops the lane.
     2. Exclusions, matched the same way.
-    3. Addresses no target off the lab can be (addresses.never_kind): an agreed one refuses in the call's family and is
+    3. Addresses no target off the lab can be (mac_ranges.never_kind): an agreed one refuses in the call's family and is
        recorded as `never` in the other, and an IPv4 address an AAAA answer carries exactly refuses.
     4. Knight's own networks (`own`, normally own_networks): an agreed address equal to one of this machine's own
        refuses in either family; one inside a Knight Docker network, or inside a prefix this machine is on with no
@@ -2248,17 +2249,17 @@ def screen(found: TargetAddress, scope: dict[str, Any], own: Callable[[], list[O
     # With no pick in the call's family nothing there is connected to, and the agreement's reason refuses the call.
     connecting = families[call].agreed if found.address is not None else []
     for address in connecting:
-        kind = addresses.never_kind(address)
+        kind = mac_ranges.never_kind(address)
         if kind:
             _mark(found, call, "never", f"{address} is {kind}, which no target off the lab can be")
             return refused(f"{name!r} resolves to {address}, {kind}, which no target off the lab can be; Knight does not connect to it")
     for aaaa in sixes:
         for v4 in addresses.embedded_ipv4(aaaa).exact:
-            kind = addresses.never_kind(v4)
+            kind = mac_ranges.never_kind(v4)
             if kind:
                 return refused(f"{name!r} resolves to {aaaa}, which carries {v4}, {kind}, which no target off the lab can be; Knight does not connect to it")
     for address in families[other].agreed:
-        kind = addresses.never_kind(address)
+        kind = mac_ranges.never_kind(address)
         if kind:
             _mark(found, other, "never", f"{address} is {kind}, which no target off the lab can be")
     agreed = [(call, a) for a in connecting] + [(other, a) for a in families[other].agreed]
@@ -2333,6 +2334,8 @@ def _where(net: OwnNetwork) -> str:
         return "an address of this machine"
     if net.kind == "docker":
         return f"inside Knight's own {net.name} network"
+    if net.kind == "daemon":
+        return f"inside {net.network}, a network of the Docker daemon the call runs on, whose gateway is the Docker host itself"
     return f"inside {net.network}, a network this machine is on"
 
 
@@ -2421,7 +2424,7 @@ def _scope_networks(scope: dict[str, Any]) -> list[ipaddress.IPv4Network | ipadd
 def _inside_own(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, nets: list[OwnNetwork], scoped: list[ipaddress.IPv4Network | ipaddress.IPv6Network]) -> OwnNetwork | None:
     """The own network an answer sits in that refuses it, this machine's own address first; None when none does."""
     holding = [n for n in nets if n.network.version == ip.version and ip in n.network]
-    for kind in ("address", "docker"):
+    for kind in ("address", "docker", "daemon"):
         for n in holding:
             if n.kind == kind:
                 return n
@@ -2432,18 +2435,28 @@ def _inside_own(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, nets: list[Ow
 
 
 def own_networks(daemon: daemons.Daemon) -> list[OwnNetwork]:
-    """Knight's own networks for a call on `daemon`: the subnets of knight-egress and knight-lab there, then this
-    machine's own addresses and the prefixes it is on (host_networks). Nothing for knight-re, which carries no egress.
-    knight-egress is made to exist before it is read, since Docker picks its subnet only when it is created.
+    """Knight's own networks for a call on `daemon`: the subnets of knight-egress and knight-lab there, then every other
+    subnet of every network that daemon names (`daemon`), then this machine's own addresses and the prefixes it is on
+    (host_networks). Nothing for knight-re, which carries no egress. knight-egress is made to exist before it is read,
+    since Docker picks its subnet only when it is created.
 
-    Raises daemons.DaemonError when the daemon cannot name its networks or did not create knight-egress, and
-    AuthorizationError when this machine's addresses cannot be read; the screen refuses the call on either.
+    The daemon's other networks are read too: on a Mac the lanes daemon is a Linux
+    VM, whose docker0 and other bridges no interface of the Mac shows, and a packet from knight-egress to another
+    bridge's gateway reaches the VM's own services and every port a container there publishes. A macvlan or ipvlan
+    network is left out (container.SHARED_DRIVERS): its subnet is the client's real network, which the scope judges.
+
+    Raises daemons.DaemonError when the daemon cannot name its networks, names more than container.MAX_NETWORKS, or did
+    not create knight-egress, and AuthorizationError when this machine's addresses cannot be read; the screen refuses
+    the call on either.
     """
     if daemon.on_knight_re:
         return []
     box = container.backend(daemon)
     found = [OwnNetwork(n, "docker", guard.EGRESS_NETWORK) for n in box.egress_subnets()]
     found += [OwnNetwork(n, "docker", lab.NETWORK) for n in box.lab_subnets()]
+    for net in box.daemon_networks():
+        if not any(n.network == net for n in found):
+            found.append(OwnNetwork(net, "daemon"))
     return found + host_networks()
 
 

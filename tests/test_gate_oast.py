@@ -273,9 +273,10 @@ OSINT_CALL = {"engagement": "lab-001", "run_id": "r1", "lane": "osint", "tool": 
 
 # Harness-only fields a path other than the gate's main allow path also reads, so an osint call may
 # legitimately hold one: egress_port is the osint egress port; daemon and planned are infra the osint
-# path ignores; resolved_address the osint path already forbids by name; the rest belong to other
+# path ignores; resolved_address the osint path already forbids by name; host_platform is what gate.ask
+# writes on every call, the caller's dropped, for the never-connect rows; the rest belong to other
 # target lanes. Every other harness-only field is one only the main allow path reads.
-OSINT_MAY_HOLD = {"resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy"}
+OSINT_MAY_HOLD = {"resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy", "host_platform"}
 
 # A value for each main-path-only harness field that would sail through on the main path; the default
 # covers any field added to run.HARNESS_ONLY later, which is then denied by default.

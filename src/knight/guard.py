@@ -306,6 +306,11 @@ _LITERAL = "the guard opens one address literal"
 # unspecified address, refused on its own, and ::1 is loopback, which passes.
 _CARRIES = tuple(ipaddress.ip_network(n) for n in ("64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "2001::/32", "::/96"))
 _CARRIES_NOT = ipaddress.ip_network("::/127")
+# SIIT's IPv4-translated form (RFC 2765 section 2.1), which the gate's list leaves out and ipaddress's ipv4_mapped does
+# not read: a translator takes ::ffff:0:a.b.c.d to the IPv4 host a.b.c.d. Other
+# forms that carry an IPv4 address, an ISATAP interface identifier or a network-specific NAT64 prefix (RFC 6052), are
+# not refused here; LIMITATIONS.md says so.
+_TRANSLATED_V4 = ipaddress.ip_network("::ffff:0:0:0/96")
 # The IPv4 side of 6to4, the relay anycast block the gate never connects to (policy/gate.rego): a rule open to an
 # address in it lets protocol 41 out to a relay, which takes it on to an IPv6 host the rule does not name.
 _RELAY_ANYCAST = ipaddress.ip_network("192.88.99.0/24")
@@ -322,9 +327,9 @@ def one_literal(address: object) -> str:
     comma or space list; a range; a dotted form the C library reads and Python does not; a malformed IPv6 address; a
     name, which the guard never resolves; any other character outside a literal; an IPv4-mapped address
     (::ffff:0:0/96) in any spelling, which the gate reads as IPv4 and the kernel sends as IPv4, while an ip6tables rule
-    would name it as IPv6; an IPv6 address that carries another host's IPv4 address (NAT64, 6to4, Teredo or
-    IPv4-compatible, _CARRIES), which a translator on the path would take to that host, as the gate's own translated
-    rule says; a 6to4 relay anycast address (192.88.99.0/24, _RELAY_ANYCAST), whose traffic goes through a relay to an
+    would name it as IPv6; an IPv6 address in one of the translated ranges the gate names (NAT64, 6to4, Teredo or
+    IPv4-compatible, _CARRIES), which a translator on the path would take to the IPv4 host it carries, as the gate's own
+    translated rule says, and one in SIIT's IPv4-translated form (::ffff:0:0:0/96, _TRANSLATED_V4) for the same reason; a 6to4 relay anycast address (192.88.99.0/24, _RELAY_ANYCAST), whose traffic goes through a relay to an
     IPv6 host the rule does not name; the unspecified addresses 0.0.0.0 and ::; a multicast address (224.0.0.0/4,
     ff00::/8); and the limited broadcast address 255.255.255.255. Each of the last two is one literal that reaches many
     hosts. Last, an IPv6 address written with a dotted IPv4 tail, a spelling the guard takes only in hex, is told to
@@ -367,6 +372,8 @@ def one_literal(address: object) -> str:
         raise GuardError(f"{_LITERAL}, and {address!r} is an IPv4 address inside an IPv6 one")
     if parsed.version == 6 and any(parsed in net for net in _CARRIES) and parsed not in _CARRIES_NOT:
         raise GuardError(f"{_LITERAL}, and {address!r} is an IPv6 address that carries another host's IPv4 address (NAT64, 6to4, Teredo or IPv4-compatible)")
+    if parsed.version == 6 and parsed in _TRANSLATED_V4:
+        raise GuardError(f"{_LITERAL}, and {address!r} is an IPv6 address that carries another host's IPv4 address (SIIT's IPv4-translated form, ::ffff:0:0:0/96)")
     if parsed in _RELAY_ANYCAST:
         raise GuardError(f"{_LITERAL}, and {address!r} is a 6to4 relay anycast address (192.88.99.0/24), whose traffic goes through a relay to an IPv6 host the rule does not name")
     if parsed.is_unspecified:

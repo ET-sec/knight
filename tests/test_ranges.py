@@ -189,6 +189,26 @@ def test_the_gates_two_lists_equal_the_harness_lists():
     assert [str(n) for n in ranges.NEVER] == rows
 
 
+def test_the_gates_mac_rows_equal_the_harness_mac_rows():
+    # One row list in each layer, held equal as the never-connect list is.
+    from knight import mac_ranges
+
+    assert gate_list("mac_never_connect_ranges") == [str(n) for n, _ in mac_ranges.MAC_NEVER_V4]
+    # They meet no row of the list every platform holds, so an address sits in at most one.
+    assert not any(m.overlaps(n) for m, _ in mac_ranges.MAC_NEVER_V4 for n in ranges.NEVER if n.version == 4)
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+@pytest.mark.parametrize("address", ["192.168.5.2", "192.168.5.0", "192.168.5.255", "192.168.4.255", "192.168.6.0", "192.168.65.5", "10.0.0.5"])
+def test_the_gates_never_answer_equals_the_harness_on_each_platform(address, platform):
+    from knight import mac_ranges
+
+    ip = ipaddress.ip_address(address)
+    rows = gate_list("never_connect_ranges") + (gate_list("mac_never_connect_ranges") if platform == "darwin" else [])
+    never = any(ip in ipaddress.ip_network(r) for r in rows)
+    assert never == (mac_ranges.never_kind(ip, platform=platform) is not None), (address, platform)
+
+
 def test_the_gate_and_the_reference_hold_the_administrators_limit_of_ranges():
     # The gate kept the /22 in a regex and the property reference in a third copy, so a change to
     # ADMIN_MIN_PREFIX would leave the gate ignoring every range between the old and the new limit.

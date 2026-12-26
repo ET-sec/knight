@@ -58,7 +58,7 @@ from typing import Any
 
 import yaml
 
-from knight import addresses, failure, opa
+from knight import addresses, failure, mac_ranges, opa
 
 # The only files the gate loads, relative to its root. Loading a whole folder would let one planted rule file in the
 # gate's package change every decision, so each file is named here and must be one git tracks.
@@ -179,6 +179,10 @@ def is_ip_literal(value: str) -> bool:
 # The fields that hold the IPv4 addresses the target and the resolved address carry. Only gate.ask
 # sets them; a caller's value is dropped.
 EMBEDDED_FIELDS = ("embedded_ipv4", "resolved_embedded_ipv4")
+# The platform the harness runs on, as sys.platform names it (mac_ranges.host_platform). gate.ask writes it on every
+# call after the caller's fields, so no caller sets or clears it, and the gate's mac_never_connect_ranges hold when it
+# reads darwin. run.HARNESS_ONLY names it too, so a caller's value never reaches the run record.
+HOST_PLATFORM_FIELD = "host_platform"
 
 
 def carried(value: Any) -> dict[str, list[str]] | None:
@@ -605,9 +609,9 @@ def ask(call: dict[str, Any], verified_scope: dict[str, Any], root: Path | None 
     its decoy refusal on a down gate instead (_decoy_hold), so its lane stops whatever kept the gate from answering.
 
     The gate is handed the IPv4 addresses an IPv6 target or resolved address carries (with_carried), never the
-    caller's own.
+    caller's own, and the platform the harness runs on (HOST_PLATFORM_FIELD), never the caller's.
     """
-    call = with_carried(call)
+    call = {**with_carried(call), HOST_PLATFORM_FIELD: mac_ranges.host_platform()}
     root = root or repo_root()
     # Every return below that is not the policy's answer first asks whether the call reaches a decoy (_decoy_hold).
     refusal = colon_refusal(root)

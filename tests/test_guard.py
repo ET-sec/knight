@@ -2395,6 +2395,32 @@ def test_guard_sh_refuses_every_address_but_one_canonical_literal_by_name_before
     assert not _ready_file(tmp_path).exists()
 
 
+# SIIT's IPv4-translated form ::ffff:0:0:0/96, which the comments said was refused
+# and the code let through. Each carries a documentation or no one's IPv4 address in its last two groups. Just outside
+# it, each still opened: the mapped block's neighbour ::ffff:1:0:0 and its widened twin ::fffe:0:1:2.
+TRANSLATED_V4 = ["::ffff:0:102:304", "::ffff:0:c000:207", "::ffff:0:0:0", "::ffff:0:ffff:ffff"]
+TRANSLATED_V4_NOT = ["::ffff:1:0:0", "::fffe:0:1:2", "::ffff:0:1:2:3"]
+
+
+@pytest.mark.parametrize("address", TRANSLATED_V4)
+def test_both_layers_refuse_the_ipv4_translated_form(tmp_path, address):
+    with pytest.raises(guard.GuardError) as exc:
+        guard.one_literal(address)
+    assert str(exc.value) == f"{LITERAL}, and {address!r} is an IPv6 address that carries another host's IPv4 address (SIIT's IPv4-translated form, ::ffff:0:0:0/96)"
+    proc, rules = _guard_sh(tmp_path, address)
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert proc.stderr == f"a guard opens no IPv6 address that carries another host's IPv4 address (SIIT's IPv4-translated form, ::ffff:0:0:0/96), as {address} does\n"
+    assert proc.stdout == "" and rules == [] and not _ready_file(tmp_path).exists()
+
+
+@pytest.mark.parametrize("address", TRANSLATED_V4_NOT)
+def test_both_layers_open_the_addresses_just_outside_the_ipv4_translated_form(tmp_path, address):
+    assert guard.one_literal(address) == address
+    proc, rules = _guard_sh(tmp_path, address)
+    assert proc.returncode == 0 and proc.stdout == "ready\n", proc.stderr
+    assert f"ip6tables -A OUTPUT -d {address} -j ACCEPT" in rules
+
+
 @pytest.mark.parametrize("address", ["-203.0.113.7", "--help", "-j", "-d", "-F", "-P", "-", "--until"])
 def test_guard_sh_never_hands_iptables_an_address_that_starts_with_a_dash(tmp_path, address):
     # Condition 1 of the plan read: a value starting with - would be read by iptables as an option, not an address.

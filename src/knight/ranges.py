@@ -40,7 +40,7 @@ import ipaddress
 from pathlib import Path
 from typing import Any
 
-from knight import addresses, audit, passkey
+from knight import addresses, audit, mac_ranges, passkey
 
 # The private ranges, in the gate's order.
 FREE: tuple[addresses.Network, ...] = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
@@ -152,7 +152,7 @@ def free_address(address: Any, admin: list[str]) -> bool:
         ip = ipaddress.ip_address(addresses.canonical(address))
     except (ValueError, addresses.AddressError):
         return False
-    if addresses.never_kind(ip) is not None:
+    if mac_ranges.never_kind(ip) is not None:
         return False
     return _within(ipaddress.ip_network(ip), admin)
 

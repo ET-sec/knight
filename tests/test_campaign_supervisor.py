@@ -112,7 +112,7 @@ def test_no_evidence_key_is_unwrapped_and_no_evidence_reader_loaded_after_a_whol
     assert not {m.split(".")[1] for m in eval(loaded) if m.count(".") == 1} & (FORBIDDEN - {"approval"}), loaded
     # Scope reads the account prefix from the leaf accountsource, never from accounts.
     assert eval(loaded) == ["knight", "knight.accountsource", "knight.addresses", "knight.allowances", "knight.anchor", "knight.approval",
-                            "knight.audit", "knight.campaign", "knight.failure", "knight.gate", "knight.mode", "knight.naming", "knight.observe",
+                            "knight.audit", "knight.campaign", "knight.failure", "knight.gate", "knight.mac_ranges", "knight.mode", "knight.naming", "knight.observe",
                             "knight.opa", "knight.output", "knight.passkey", "knight.paths", "knight.schema", "knight.scope", "knight.signer"]
 
 

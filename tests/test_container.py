@@ -4833,3 +4833,92 @@ def test_a_pair_of_keys_goes_only_where_one_key_goes_and_is_zeroed_when_refused(
     for key in keys if isinstance(keys, (tuple, list)) else ():
         if isinstance(key, kbroker.Credential):
             assert key.key == bytearray(len(key.key))
+
+
+# --- Every network of the call's daemon -------------------------------------------
+
+NETWORK_IDS = [c * 64 for c in "abc"]
+
+
+def _networks_answer(monkeypatch, ls: bytes, inspect: bytes, code: int = 0) -> list:
+    """docker network ls and docker network inspect as the bounded reader runs them, answered here; what was asked."""
+    asked = []
+
+    def bounded(cmd, timeout, limits, over, env, **kw):
+        sub = cmd[cmd.index("network"):]
+        asked.append((sub, timeout, limits))
+        out = ls if sub[1] == "ls" else inspect
+        return subprocess.CompletedProcess(cmd, code, out if code == 0 else b"", b"" if code == 0 else b"Cannot connect to the Docker daemon\n")
+
+    monkeypatch.setattr(daemons, "docker", lambda: "/usr/bin/docker")
+    monkeypatch.setattr(container.daemons, "bounded", bounded)
+    return asked
+
+
+def test_the_daemons_networks_are_read_in_two_bounded_commands(monkeypatch):
+    asked = _networks_answer(monkeypatch, ("\n".join(NETWORK_IDS) + "\n").encode(),
+                             b'"bridge" 172.17.0.0/16 \n"host" \n"bridge" 172.20.0.0/16 fd00:20::/64 \n')
+    found = container.Docker(daemons.lanes()).daemon_networks()
+    assert found == [ipaddress.ip_network("172.17.0.0/16"), ipaddress.ip_network("172.20.0.0/16"), ipaddress.ip_network("fd00:20::/64")]
+    assert [a[0] for a in asked] == [["network", "ls", "--no-trunc", "--quiet"],
+                                     ["network", "inspect", "--format", "{{json .Driver}} {{range .IPAM.Config}}{{.Subnet}} {{end}}", *NETWORK_IDS]]
+    assert all(t == container.NETWORK_SECONDS and lim == (container.MAX_INFO + 1, container.MAX_INFO) for _, t, lim in asked)
+
+
+def test_a_macvlan_or_ipvlan_networks_subnet_is_not_the_docker_hosts(monkeypatch):
+    # Their subnet is the client's real network. Any other driver counts, one Knight does
+    # not know among them, and a name is never read, so a loose one cannot refuse every call.
+    _networks_answer(monkeypatch, ("\n".join(NETWORK_IDS) + "\n").encode(),
+                     b'"macvlan" 192.168.1.0/24 \n"ipvlan" 192.168.2.0/24 \n"vendor/odd:1 a b" 10.9.0.0/16 \n')
+    assert container.Docker(daemons.lanes()).daemon_networks() == [ipaddress.ip_network("10.9.0.0/16")]
+    assert container.SHARED_DRIVERS == {"macvlan", "ipvlan"}
+
+
+def test_a_network_gone_between_the_two_reads_is_read_once_more(monkeypatch):
+    # A compose project that went between the reads would refuse the call as Knight's own
+    # trouble; both are read once more, and a second miss still refuses.
+    asked, misses = [], [2]
+
+    def bounded(cmd, timeout, limits, over, env, **kw):
+        sub = cmd[cmd.index("network"):]
+        asked.append(sub[1])
+        if sub[1] == "ls":
+            return subprocess.CompletedProcess(cmd, 0, (NETWORK_IDS[0] + "\n").encode(), b"")
+        if misses[0] > 0:
+            misses[0] -= 1
+            return subprocess.CompletedProcess(cmd, 1, b"", f"Error response from daemon: No such network: {NETWORK_IDS[0]}\n".encode())
+        return subprocess.CompletedProcess(cmd, 0, b'"bridge" 172.17.0.0/16\n', b"")
+
+    monkeypatch.setattr(daemons, "docker", lambda: "/usr/bin/docker")
+    monkeypatch.setattr(container.daemons, "bounded", bounded)
+    misses[0] = 1
+    assert container.Docker(daemons.lanes()).daemon_networks() == [ipaddress.ip_network("172.17.0.0/16")]
+    assert asked == ["ls", "inspect", "ls", "inspect"]
+    asked.clear()
+    misses[0] = 2
+    with pytest.raises(daemons.DaemonError, match="No such network"):
+        container.Docker(daemons.lanes()).daemon_networks()
+    assert asked == ["ls", "inspect", "ls", "inspect"]
+
+
+def test_a_daemon_with_no_networks_asks_no_inspect(monkeypatch):
+    asked = _networks_answer(monkeypatch, b"", b"")
+    assert container.Docker(daemons.lanes()).daemon_networks() == []
+    assert [a[0][1] for a in asked] == ["ls"]
+
+
+@pytest.mark.parametrize(("ls", "inspect", "code", "why"), [
+    ("\n".join([NETWORK_IDS[0]] * 513).encode(), b"", 0, "names 513 networks, more than the 512"),
+    (b"not-an-id\n", b"", 0, "a network id Knight cannot read"),
+    (("\n".join(NETWORK_IDS)).encode(), b'"bridge" 172.17.0.0/16\n', 0, "for 1 of the 3 networks it names"),
+    (NETWORK_IDS[0].encode(), b'"bridge" 172.17.0.0/33\n', 0, "gave a network a subnet Knight cannot read"),
+    (NETWORK_IDS[0].encode(), b"bridge 172.17.0.0/16\n", 0, "a driver Knight cannot read"),
+    (NETWORK_IDS[0].encode(), b"7 172.17.0.0/16\n", 0, "a driver Knight cannot read"),
+    (NETWORK_IDS[0].encode(), b"", 1, "did not answer: "),
+])
+def test_a_daemon_whose_networks_cannot_be_read_whole_refuses(monkeypatch, ls, inspect, code, why):
+    # A part read would screen against part of the daemon, so each of these raises and the call is refused.
+    assert container.MAX_NETWORKS == 512
+    _networks_answer(monkeypatch, ls, inspect, code)
+    with pytest.raises(daemons.DaemonError, match=re.escape(why)):
+        container.Docker(daemons.lanes()).daemon_networks()

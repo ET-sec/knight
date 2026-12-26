@@ -14,6 +14,7 @@ takes its command from; PATH is never read.
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -320,6 +321,15 @@ def asked_with(monkeypatch, call):
     assert gate.ask(call, {}).allow
     (asked,) = seen
     return asked
+
+
+def test_ask_hands_the_gate_this_platform_never_the_callers(monkeypatch):
+    # The gate's Mac rows turn on input.host_platform, so only the harness writes it.
+    assert asked_with(monkeypatch, dict(CALL))["host_platform"] == sys.platform
+    monkeypatch.setattr("knight.mac_ranges.host_platform", lambda: "linux")
+    assert asked_with(monkeypatch, dict(CALL, host_platform="darwin"))["host_platform"] == "linux"
+    monkeypatch.setattr("knight.mac_ranges.host_platform", lambda: "darwin")
+    assert asked_with(monkeypatch, dict(CALL, host_platform="linux"))["host_platform"] == "darwin"
 
 
 def test_ask_adds_the_carried_addresses_for_an_ipv6_target_and_answer(monkeypatch):

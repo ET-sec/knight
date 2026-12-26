@@ -6823,6 +6823,7 @@ SECURITY_MODULES = (
 "src/knight/anchor.py",
     "src/knight/trust.py",
     "src/knight/ranges.py",
+    "src/knight/mac_ranges.py",
 "src/knight/binding.py",
     "src/knight/frames.py",
     "src/knight/sandbox.py",

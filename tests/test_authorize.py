@@ -4903,6 +4903,21 @@ def test_own_networks_are_knights_docker_networks_and_this_machines_addresses(mo
     assert authorize.own_networks(fake.daemon) == [own("172.19.0.0/16", "docker", "knight-egress"), own("172.18.0.0/16", "docker", "knight-lab"), own("198.51.100.20/32", "address")]
 
 
+def test_own_networks_hold_every_other_network_of_the_daemon_once(monkeypatch):
+    # The daemon's other networks follow Knight's two, each subnet once, and a subnet
+    # that is knight-egress's or the lab's keeps its own name. A macvlan network's subnet is the client's, not counted.
+    networks = [("bridge", ["172.17.0.0/16", "fd00:17::/64"]), ("macvlan", ["192.168.1.0/24"])]
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(subnets=["172.18.0.0/16"], egress=["172.19.0.0/16"], networks=networks))
+    monkeypatch.setattr(authorize, "host_networks", lambda: [own("198.51.100.20/32", "address")])
+    assert authorize.own_networks(fake.daemon) == [
+        own("172.19.0.0/16", "docker", "knight-egress"), own("172.18.0.0/16", "docker", "knight-lab"),
+        own("172.17.0.0/16", "daemon"), own("fd00:17::/64", "daemon"), own("198.51.100.20/32", "address"),
+    ]
+    # Inside one, the answer is refused whatever the scope lists, as inside Knight's own.
+    held = authorize._inside_own(ipaddress.ip_address("172.17.0.1"), authorize.own_networks(fake.daemon), [ipaddress.ip_network("172.16.0.0/12")])
+    assert held == own("172.17.0.0/16", "daemon")
+
+
 def test_the_knight_re_daemon_has_no_own_networks(monkeypatch):
     # knight-re carries no egress, so nothing a lookup finds is reached from it.
     monkeypatch.setattr(authorize, "host_networks", lambda: pytest.fail("the host's interfaces were read for knight-re"))
@@ -6914,9 +6929,9 @@ _KNIGHTS_OWN: dict[str, set[tuple[str, str]]] = {
         ("authorize.Prover._dns", "answer.dnssec"),
         ("authorize.Prover._reverse_zone", "answer.dnssec"),
         ("authorize.Prover._cosign", "answer.dnssec"),
-        ("authorize.Prover.address_proof", "addresses.never_kind(ip)"),
-        ("authorize.screen", "addresses.never_kind(address)"),
-        ("authorize.screen", "addresses.never_kind(v4)"),
+        ("authorize.Prover.address_proof", "mac_ranges.never_kind(ip)"),
+        ("authorize.screen", "mac_ranges.never_kind(address)"),
+        ("authorize.screen", "mac_ranges.never_kind(v4)"),
         ("credential._transient", "failure.of_error(exc, failure.INFRA_TRANSIENT)"),
         ("doh._failure", "type(exc).__name__"),
     },

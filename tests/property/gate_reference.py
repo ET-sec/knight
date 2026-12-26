@@ -582,11 +582,17 @@ ADMIN_PREFIX_V6_RE = re.compile(r"[1-9][0-9]{1,2}")
 ADMIN_SPACE_V6 = ("2000::/3", "fc00::/7")
 
 
-def never_connect(a: Any) -> str | None:
-    """The never-connect row an address sits in, or None; text that is no address sits in none."""
+# mac_never_connect_ranges in policy/gate.rego: the rows that hold when the input's host_platform is darwin.
+MAC_NEVER_CONNECT_RANGES = ["192.168.5.0/24"]
+
+
+def never_connect(a: Any, call: dict[str, Any] | None = None) -> str | None:
+    """The never-connect row an address sits in, or None; text that is no address sits in none. A call whose
+    host_platform is darwin meets the Mac's rows too."""
     if not is_ip(a):
         return None
-    return next((r for r in NEVER_CONNECT_RANGES if cidr_contains(r, a)), None)
+    rows = NEVER_CONNECT_RANGES + (MAC_NEVER_CONNECT_RANGES if (call or {}).get("host_platform") == "darwin" else [])
+    return next((r for r in rows if cidr_contains(r, a)), None)
 
 
 def _auth(scope: dict[str, Any]) -> dict[str, Any]:
@@ -632,8 +638,8 @@ def free_entry(scope: dict[str, Any], e: Any) -> bool:
     return n is not None and any(cidr_contains_net(r, n) for r in [*PRIVATE_RANGES, *admin_ranges(scope)])
 
 
-def free_address(scope: dict[str, Any], a: Any) -> bool:
-    return is_ip(a) and any(cidr_contains(r, a) for r in [*PRIVATE_RANGES, *admin_ranges(scope)]) and never_connect(a) is None
+def free_address(scope: dict[str, Any], a: Any, call: dict[str, Any] | None = None) -> bool:
+    return is_ip(a) and any(cidr_contains(r, a) for r in [*PRIVATE_RANGES, *admin_ranges(scope)]) and never_connect(a, call) is None
 
 
 def proof_class_ok(p: dict[str, Any], cls: str | None) -> bool:
@@ -706,7 +712,7 @@ def internal_entry_ok(scope: dict[str, Any], call: dict[str, Any], cls: str | No
     if "resolved_address" not in call:
         return True
     a = resolved_address(call)
-    if a is None or free_address(scope, a):
+    if a is None or free_address(scope, a, call):
         return a is not None
     name_ok = is_ip(t) or any(entry_proven(scope, e, cls) for e in entries)
     return address_proven(scope, call, a, cls, tools) and name_ok
@@ -722,7 +728,7 @@ def proof_fits_class(scope: dict[str, Any], call: dict[str, Any], cls: str | Non
     if mode == "internal" and is_ip(t) and not any(free_entry(scope, e) or entry_proven(scope, e, cls) for e in entries):
         return False
     a = resolved_address(call)
-    if a is None or (mode == "internal" and free_address(scope, a)):
+    if a is None or (mode == "internal" and free_address(scope, a, call)):
         return True
     return address_proven(scope, call, a, cls, tools)
 
@@ -826,7 +832,7 @@ def carried_ok(scope: dict[str, Any], call: dict[str, Any]) -> bool:
             listed = _items(scope.get("excluded")) + _items(scope.get("flagged_decoys"))
             if any(carried_meets(scope, x, exact, m) for x in listed):
                 return False
-            row = never_connect(m)
+            row = never_connect(m, call)
             if row is not None and (exact or row in POSSIBLE_NEVER_ROWS):
                 return False
     return True
