@@ -2220,6 +2220,19 @@ def test_keygen_upgrade_on_a_host_whose_anchor_does_not_pin_the_pair_yet_still_w
 # --- command line ---------------------------------------------------------------
 
 
+def test_a_halt_from_the_command_line_records_no_user_name_of_this_machine(home, idle_daemons, monkeypatch, capsys):
+    # The chain goes to the client with the bundle, and section 8 of both tiers prints who halted.
+    import getpass
+
+    monkeypatch.setattr(getpass, "getuser", lambda: "quillfeather")
+    audit.append("lab-001", "call", {"n": 1})  # a halt of a name whose chain holds nothing exits 1
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 0
+    (entry,) = [e for e in audit.entries("lab-001") if e["kind"] == "halt"]
+    assert entry["data"]["by"] == "the operator's account on this machine"
+    assert "quillfeather" not in audit.chain_path("lab-001").read_text(encoding="utf-8") + audit.halt_path("lab-001").read_text(encoding="utf-8")
+    assert "quillfeather" not in "".join(capsys.readouterr())
+
+
 def test_cli_halt_resume_and_audit(home, keys, tmp_path, idle_daemons, capsys):
     lab = tmp_path / "lab.yaml"
     shutil.copy(ROOT / "examples" / "scope" / "lab.yaml", lab)
@@ -5487,7 +5500,7 @@ def test_a_user_the_system_does_not_know_never_stops_the_kill(home, idle_daemons
     audit.append("lab-001", "call", {"n": 1})
     monkeypatch.setattr(cli.getpass, "getuser", nobody)
     assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 0
-    assert audit.halted("lab-001") and audit.read("lab-001")[-1]["data"]["by"] == "unknown"
+    assert audit.halted("lab-001") and audit.read("lab-001")[-1]["data"]["by"] == cli.HALTED_BY
 
 
 def test_a_name_whose_containers_were_killed_is_known_whatever_its_chain_holds(home, idle_daemons, monkeypatch, capsys):

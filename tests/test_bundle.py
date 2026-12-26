@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+import yaml
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -30,8 +31,22 @@ import bundlefix
 from knight import allowances, anchor, audit, bundle, cli, passkey, paths, scope, signer
 from softauth import SoftAuthenticator
 from test_findings import ENGAGEMENT, csp_at_root, scan, three, three_verdict
-from test_report import NOTES, keys, signed  # noqa: F401 - fixtures
+from test_report import EXAMPLE, keys  # noqa: F401 - a fixture
+from test_report import NOTES as COMMENTED
 from test_run import home  # noqa: F401 - a fixture
+
+
+# The notes of tests/test_report.py without their comments, which knight bundle export refuses.
+NOTES = COMMENTED.with_name("notes-lab-bare.yaml")
+
+
+@pytest.fixture
+def signed(tmp_path, keys):  # noqa: F811 - the fixture above
+    """The example lab scope without its comments, signed with a throwaway key: its path and the public key."""
+    path = tmp_path / "scope.yaml"
+    path.write_text(yaml.safe_dump(yaml.safe_load(EXAMPLE.read_text(encoding="utf-8")), sort_keys=False), encoding="utf-8")
+    scope.sign(path, keys[0])
+    return path, keys[1]
 
 
 @dataclass(frozen=True)
@@ -527,7 +542,9 @@ def test_export_says_on_standard_error_that_the_bundle_holds_every_target_and_re
     assert cli.main(export_args(made, out)) == 0
     err = capsys.readouterr().err
     assert (f"the bundle in {out} holds the whole audit chain of engagement {ENGAGEMENT}: every target, address and refusal "
-            "reason, and the full tier of the report; it is for the client alone") in err
+            "reason, the reason given for each halt and each hold lifted, the notes and scope files as you wrote them, and the full tier ") in err
+    assert "a chain begun under an older Knight can also hold the user name of who halted it and address ranges of others" in err
+    assert "it is for the client alone" in err
 
 
 def test_the_checker_in_the_bundle_is_the_file_the_manifest_hashes(made, tmp_path):
@@ -2191,3 +2208,61 @@ def test_a_home_whose_other_engagements_cannot_be_listed_refuses_the_export(made
     monkeypatch.setattr(passkey, "read_pins", unread)
     with pytest.raises(bundle.BundleError, match="cannot be listed, .*it is not a pin file"):
         bundle.others_named(got)
+
+
+# --- Words the tester did not mean to hand over -------------------------------------------------
+
+
+def test_the_bare_notes_say_what_the_commented_ones_do():
+    assert yaml.safe_load(NOTES.read_text(encoding="utf-8")) == yaml.safe_load(COMMENTED.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("where, added, said", [
+    ("notes", "# they will not like this one\n", r"the notes file holds a comment on line [0-9]+: .*Take it out, then render and sign the report again"),
+    ("scope", "# owes us for March\n", r"the scope file holds a comment on line [0-9]+: .*Take it out and export again: the signature does not cover it"),
+    ("notes", "summary: The words we send.\n", r"the notes file writes a key twice or merges keys in \(<<\), on line [0-9]+: .*render and sign the report again"),
+    ("notes", "<<: {summary: They owe us for March.}\n", r"the notes file writes a key twice or merges keys in \(<<\), on line [0-9]+: .*render and sign the report again"),
+], ids=["the notes", "the scope", "a summary written twice", "a summary under a merge key"])
+def test_export_refuses_a_file_that_holds_a_comment_before_it_signs_or_writes(home, signed, keys, tmp_path, monkeypatch, capsys, where, added, said):
+    path = tmp_path / "notes.yaml" if where == "notes" else signed[0]
+    path.write_text((NOTES if where == "notes" else signed[0]).read_text(encoding="utf-8") + added, encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "NOTES", path if where == "notes" else NOTES)
+    made = _made(signed, keys)
+    monkeypatch.setattr(bundle, "sign", lambda *a, **k: pytest.fail("the bundle was signed"))
+    capsys.readouterr()
+    out = tmp_path / "out"
+    assert cli.main(export_args(made, out)) == 2
+    err = capsys.readouterr().err
+    assert re.search(said, err) and added.strip("# \n") not in err and not out.exists()
+
+
+def test_a_note_on_a_finding_the_report_does_not_list_is_warned_of_at_render_and_refused_at_export(home, signed, keys, tmp_path, monkeypatch, capsys):
+    doc = yaml.safe_load(NOTES.read_text(encoding="utf-8"))
+    doc["findings"]["F-0123456789ab0123456789ab"] = {"why": "A claim that did not hold.", "fix": "None needed."}
+    path = tmp_path / "notes.yaml"
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "NOTES", path)
+    made = _made(signed, keys)
+    capsys.readouterr()
+    assert cli.main(["report", "render", ENGAGEMENT, "--scope", str(made.scope), "--pub", str(made.pub), "--notes", str(path), "-o", str(tmp_path / "tiers")]) == 0
+    shown = capsys.readouterr()
+    assert "warning: the notes file writes about 1 finding the report does not list as verified: F-0123456789ab0123456789ab. " in shown.err
+    # The verified finding's own note is none of them, and the warning is no part of what a tier says.
+    assert csp_at_root()["id"] not in shown.err and "did not hold" not in shown.out + shown.err
+    out = tmp_path / "out"
+    assert cli.main(export_args(made, out)) == 2
+    assert "refuse: the notes file writes about 1 finding" in capsys.readouterr().err and not out.exists()
+
+
+def test_render_warns_of_a_comment_in_either_file_and_writes_the_report(home, signed, keys, tmp_path, capsys):
+    made = _made(signed, keys)
+    path = tmp_path / "commented.yaml"
+    path.write_text(NOTES.read_text(encoding="utf-8") + "# not for them\n", encoding="utf-8")
+    capsys.readouterr()
+    common = ["report", "render", ENGAGEMENT, "--scope", str(made.scope), "--pub", str(made.pub)]
+    assert cli.main([*common, "--notes", str(path), "-o", str(tmp_path / "one")]) == 0
+    err = capsys.readouterr().err
+    assert "warning: the notes file holds a comment on line " in err and "not for them" not in err and "the scope file" not in err
+    assert len(list((tmp_path / "one").iterdir())) == 2
+    assert cli.main([*common, "--notes", str(NOTES), "-o", str(tmp_path / "two")]) == 0
+    assert "warning: the" not in capsys.readouterr().err

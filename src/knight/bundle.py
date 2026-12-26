@@ -535,7 +535,9 @@ def sign(got: Contents, *, key: Path, pub: Path,
 
 # What the export says on standard error once the folder is written (the bundle plan's pick 5).
 DISCLOSURE = ("the bundle in {out} holds the whole audit chain of engagement {engagement}: every target, address and refusal "
-              "reason, and the full tier of the report; it is for the client alone")
+              "reason, the reason given for each halt and each hold lifted, the notes and scope files as you wrote them, and the full tier "
+              "of the report; a chain begun under an older Knight can also hold the user name of who halted it and address ranges of "
+              "others (LIMITATIONS.md); it is for the client alone")
 # What export says of the audit chain it carries (a bundle holds no run record): an entry keeps
 # the words it was written with, a newer Knight writes a place on the machine as fixed words, but never in a signed
 # entry, and every call's start names its Docker daemon's socket, which the halt dials and
@@ -550,6 +552,22 @@ OTHERS = ("warning: this bundle holds the ids of other engagements: {count}, in 
           "chain cannot be edited and still verify; read those places before the bundle leaves you")
 # How many chain entries that warning names, so a chain that names an engagement on every line does not fill the screen.
 OTHERS_SHOWN = 5
+
+
+def not_for_the_client(got: Contents) -> str | None:
+    """Why the notes file or the scope file of a bundle holds words the tester did not mean to hand over, or None: a
+    comment, a key written twice or a merge key, which no report prints, or a note on a finding the report does not list. The operator
+    signed the notes file's hash with the report, so the export cannot take the words out itself. BundleError when
+    either file cannot be read for them."""
+    try:
+        said = report.hidden_warning(got.files[SCOPE], "the scope file")
+        if said is not None:
+            return f"{said}. Take it out and export again: the signature does not cover it, so it still holds"
+        said = (report.hidden_warning(got.files[NOTES], "the notes file")
+                or report.unlisted_warning(got.files[got.report], report.notes_of(got.files[NOTES], "the notes file")))
+    except report.ReportError as exc:
+        raise BundleError(str(exc)) from exc
+    return None if said is None else f"{said}. Take it out, then render and sign the report again: the report signs the notes file's hash"
 
 
 def others_named(got: Contents) -> str | None:

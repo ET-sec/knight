@@ -16,9 +16,10 @@ import re
 from pathlib import Path
 
 import pytest
+import sealed
 from test_authorize import LABEL, World, gate_list, letter, write_scope
 
-from knight import addresses, audit, cli, decision, passkey, ranges, scope
+from knight import addresses, audit, cli, decision, doctor, loot, passkey, ranges, scope
 
 
 @pytest.fixture
@@ -44,6 +45,11 @@ def internal(targets=("app.example.test", "198.51.100.0/24"), **auth) -> dict:
 
 def recorded(engagement: str = "eng-1") -> list[dict]:
     return [e["data"] for e in audit.read(engagement) if e["kind"] == ranges.KIND] if audit.read_text(engagement) else []
+
+
+def keyed(*listed: str) -> str:
+    """The hash an entry of `eng-1` holds for a list: its SHA-256 under the engagement's own key."""
+    return loot.handle("eng-1", ranges.KIND, ranges.sha256(list(listed)), 64)[2:]
 
 
 # --- the administrator's file ---------------------------------------------------
@@ -265,6 +271,7 @@ def test_a_value_in_the_scope_file_is_discarded(admin, tmp_path):
 
 
 def test_the_list_in_force_is_recorded_once_per_change(admin):
+    sealed.key("eng-1")
     prover = World().prover()
     sc = internal()
     # No list and no record yet: nothing to record.
@@ -273,28 +280,58 @@ def test_the_list_in_force_is_recorded_once_per_change(admin):
     admin.write_text(listing("198.51.100.0/24"))
     for _ in range(3):
         assert prover.attach(sc, "198.51.100.7")["authorization"]["admin_ranges"] == ["198.51.100.0/24"]
-    first = ranges.sha256(["198.51.100.0/24"])
-    assert recorded() == [{"ranges": ["198.51.100.0/24"], "sha256": first, "path": str(admin), "previous": None}]
+    first = keyed("198.51.100.0/24")
+    assert recorded() == [{"count": 1, "list_hmac": first, "ranges": ["198.51.100.0/24"]}]
     admin.write_text(listing())
     assert prover.attach(sc, "198.51.100.7")["authorization"]["admin_ranges"] == []
     # A fresh prover reads the chain, so the same list is not written again.
     World().prover().attach(sc, "198.51.100.7")
-    assert recorded()[1:] == [{"ranges": [], "sha256": ranges.sha256([]), "path": str(admin), "previous": first}]
+    assert recorded()[1:] == [{"count": 0, "list_hmac": keyed(), "ranges": []}] and keyed() != first
+
+
+def test_an_engagements_chain_holds_no_range_but_the_ones_its_own_targets_meet(admin):
+    # The list is one for the machine and the chain goes to one client, so another party's range must not be in it, nor
+    # a plain hash that confirms a guess of it.
+    sealed.key("eng-1")
+    admin.write_text(listing("203.0.113.0/24", "198.51.100.0/24", "2001:db8:a00::/48"))
+    prover, sc = World().prover(), internal(targets=("app.example.test", "198.51.100.0/25"))
+    assert prover.attach(sc, "198.51.100.7")["authorization"]["admin_ranges"] == ["203.0.113.0/24", "198.51.100.0/24", "2001:db8:a00::/48"]
+    listed = ("203.0.113.0/24", "198.51.100.0/24", "2001:db8:a00::/48")
+    assert recorded() == [{"count": 3, "list_hmac": keyed(*listed), "ranges": ["198.51.100.0/24"]}]
+    text = audit.read_text("eng-1")
+    assert [w for w in ("203.0.113", "2001:db8:a00", ranges.sha256(list(listed)), str(admin)) if w in text] == []
+    # The scope's own part is written again when the scope changes, though the list did not.
+    prover.attach(internal(targets=("2001:db8:a00:1::/64",)), "2001:db8:a00:1::7")
+    assert [r["ranges"] for r in recorded()] == [["198.51.100.0/24"], ["2001:db8:a00::/48"]]
+
+
+@pytest.mark.parametrize("targets, met", [
+    (["198.51.100.7"], ["198.51.100.0/25"]), (["198.51.100.0/24"], ["198.51.100.0/25"]), (["198.51.100.128/25"], []),
+    (["app.example.test"], []), (["2001:DB8:A00::7"], ["2001:db8:a00::/48"]), ([None, 7, "198.51.100.0/33"], []), (None, []),
+], ids=["an address in it", "a range around it", "the range beside it", "a name", "another spelling", "no target at all", "no list"])
+def test_a_scopes_own_ranges_are_the_listed_ones_its_targets_meet(targets, met):
+    assert ranges.own(targets, ["198.51.100.0/25", "2001:db8:a00::/48"]) == met
+
+
+def test_an_engagement_with_no_key_yet_records_no_hash_of_the_list(admin):
+    admin.write_text(listing("198.51.100.0/24"))
+    assert World().prover().attach(internal(), "198.51.100.7")["authorization"]["admin_ranges"] == ["198.51.100.0/24"]
+    assert recorded() == [{"count": 1, "list_hmac": None, "ranges": ["198.51.100.0/24"]}]
 
 
 def test_a_list_refused_whole_is_recorded_as_the_empty_list_in_force_with_its_reason(admin):
     # A list refused whole returned [] before ranges.record, so the chain's last internal_ranges entry
     # still showed the earlier list and an auditor read the wrong reach for every later call.
+    sealed.key("eng-1")
     prover = World().prover()
     sc = internal()
     admin.write_text(listing("198.51.100.0/24"))
     prover.attach(sc, "198.51.100.7")
-    first = ranges.sha256(["198.51.100.0/24"])
     admin.write_text(listing("198.51.100.0/24", "198.51.100.0/21"))
     assert prover.attach(sc, "198.51.100.7")["authorization"]["admin_ranges"] == []
-    last = recorded()[-1]
-    assert {k: last[k] for k in ("ranges", "sha256", "path", "previous")} == {"ranges": [], "sha256": ranges.sha256([]), "path": str(admin), "previous": first}
-    assert "wider than a /22" in last["refused"]
+    # Why it was refused quotes the file, so the chain says only that it was, and knight doctor says why.
+    assert recorded()[-1] == {"count": 0, "list_hmac": keyed(), "ranges": [], "refused": ranges.REFUSED}
+    assert "/21" not in audit.read_text("eng-1") and "wider than a /22" in doctor.internal_ranges().detail
     # The same refusal is not written again, by this prover or a fresh one.
     prover.attach(sc, "198.51.100.7")
     World().prover().attach(sc, "198.51.100.7")

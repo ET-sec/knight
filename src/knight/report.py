@@ -675,17 +675,128 @@ def load_notes(path: Path) -> Notes:
     """The tester's notes from a YAML file, checked against schemas/report-notes.schema.json."""
     try:
         raw = Path(path).read_bytes()
-        data = yaml.safe_load(raw)
-    except (OSError, yaml.YAMLError) as exc:
+    except OSError as exc:
         raise ReportError(f"notes file {path} cannot be read: {exc}") from exc
+    return notes_of(raw, f"notes file {path}")
+
+
+def notes_of(raw: bytes, what: str) -> Notes:
+    """The tester's notes from a YAML file's bytes, as `load_notes` reads them; `what` names the file in a refusal."""
+    try:
+        data = yaml.safe_load(raw)
+    except yaml.YAMLError as exc:
+        raise ReportError(f"{what} cannot be read: {exc}") from exc
     s = notes_schema()
     wrong: list[str] = []
     schema.validate(data, s, s, "notes", wrong)
     if not wrong:
         wrong = [f"notes.findings: {k!r} is not a finding id" for k in (data.get("findings") or {}) if not isinstance(k, str) or not FINDING_ID.fullmatch(k)]
     if wrong:
-        raise ReportError(f"notes file {path} does not match the notes schema: {wrong[0]}")
+        raise ReportError(f"{what} does not match the notes schema: {wrong[0]}")
     return Notes(data, hashlib.sha256(raw).hexdigest())
+
+
+# How many comment lines or finding ids a warning about the notes file names before it only counts the rest.
+NOTED_SHOWN = 5
+
+
+def comment_lines(raw: bytes) -> list[int]:
+    """The line numbers of the comments of a YAML file, from 1; ReportError when it does not read as YAML.
+
+    A comment is what the scanner passes over between two tokens, or on the line that opens a block of text (`|`, `>`).
+    A `#` inside a value is part of a token and is none."""
+    found: set[int] = set()
+    try:
+        text = raw.decode("utf-8")
+        at = 0
+        for token in yaml.scan(text, Loader=yaml.SafeLoader):
+            start, end = token.start_mark.index, token.end_mark.index
+            gaps = [(at, start)]
+            if isinstance(token, yaml.ScalarToken) and token.style in ("|", ">"):
+                gaps.append((start, text.index("\n", start) if "\n" in text[start:end] else end))
+            for a, b in gaps:
+                found |= {text.count("\n", 0, a + n) + 1 for n, c in enumerate(text[a:b]) if c == "#"}
+            at = max(at, end)
+    except (UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise ReportError(f"the file cannot be read for its comments: {exc}") from exc
+    return sorted(found)
+
+
+def repeated_keys(raw: bytes) -> list[int]:
+    """The line numbers, from 1, of each key of a YAML file that the same mapping writes again further down, where Knight reads the
+    last one alone, and of each merge key (`<<`), whose words a key of the same name hides the same way: words a reader of the file
+    sees and no report prints. A quoted "<<" is a plain key. ReportError when it does not read as YAML."""
+    found: set[int] = set()
+    try:
+        root = yaml.compose(raw.decode("utf-8"), Loader=yaml.SafeLoader)
+    except (UnicodeDecodeError, yaml.YAMLError, RecursionError) as exc:
+        raise ReportError(f"the file cannot be read for its repeated keys: {exc}") from exc
+    seen: set[int] = set()
+    todo = [root]
+    while todo:
+        node = todo.pop()
+        if node is None or id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, yaml.MappingNode):
+            last: dict[tuple[str, str], int] = {}
+            for key, value in node.value:
+                if key.tag == "tag:yaml.org,2002:merge":
+                    found.add(key.start_mark.line + 1)
+                elif isinstance(key, yaml.ScalarNode):
+                    name = (key.tag, key.value)
+                    if name in last:
+                        found.add(last[name])
+                    last[name] = key.start_mark.line + 1
+                todo += [key, value]
+        elif isinstance(node, yaml.SequenceNode):
+            todo += node.value
+    return sorted(found)
+
+
+def hidden_warning(raw: bytes, what: str) -> str | None:
+    """What to say of a notes or scope file that holds words no report prints, a comment, a key written twice or a merge key, or None."""
+    said = comments_warning(raw, what)
+    if said is not None:
+        return said
+    lines = repeated_keys(raw)
+    if not lines:
+        return None
+    return (f"{what} writes a key twice or merges keys in (<<), on {_lines(lines)}: Knight reads one value alone, and a bundle hands the file to the "
+            "client whole, so knight bundle export refuses it")
+
+
+def _lines(lines: list[int]) -> str:
+    """`line 3`, or `lines 3, 4 and 2 more` past NOTED_SHOWN."""
+    shown = ", ".join(map(str, lines[:NOTED_SHOWN])) + (f" and {len(lines) - NOTED_SHOWN} more" if len(lines) > NOTED_SHOWN else "")
+    return f"{'line' if len(lines) == 1 else 'lines'} {shown}"
+
+
+def comments_warning(raw: bytes, what: str) -> str | None:
+    """What to say of a notes or scope file that holds a comment, which no report prints and a bundle hands over; None
+    when it holds none."""
+    lines = comment_lines(raw)
+    if not lines:
+        return None
+    return (f"{what} holds a comment on {_lines(lines)}: a bundle hands the file to the client whole, and "
+            "no report shows a comment, so knight bundle export refuses it")
+
+
+def unlisted_notes(raw: bytes, notes: Notes) -> list[str]:
+    """The finding ids the notes file writes about and section 4 of the full tier `raw` does not list, sorted: a finding
+    dropped, not verified or never made. No tier prints such a note, and the notes file holds it all the same."""
+    lines = raw.decode("utf-8").split("\n")
+    return sorted(set(notes.data.get("findings") or {}) - set(_section_ids(lines, *_body(lines), 4)))
+
+
+def unlisted_warning(raw: bytes, notes: Notes) -> str | None:
+    """What to say of a note on a finding section 4 does not list, or None when there is none."""
+    ids = unlisted_notes(raw, notes)
+    if not ids:
+        return None
+    shown = ", ".join(ids[:NOTED_SHOWN]) + (f" and {len(ids) - NOTED_SHOWN} more" if len(ids) > NOTED_SHOWN else "")
+    return (f"the notes file writes about {_plural(len(ids), 'finding', 'findings')} the report does not list as verified: {shown}. No report "
+            "prints that, and a bundle hands the file to the client whole, so knight bundle export refuses it")
 
 
 # --- building ---------------------------------------------------------------------

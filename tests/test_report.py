@@ -67,6 +67,45 @@ def signed(tmp_path, keys):
     return path, keys[1]
 
 
+# --- what a notes or scope file holds and no report prints ---
+
+
+@pytest.mark.parametrize("text, lines", [
+    ("a: 1\nb: [2, 3]\n", []),
+    ("# one\na: 1 # two\n\n  # three\nb: 2\n# four", [1, 2, 4, 6]),
+    ("a: 'x # y'\nb: \"x # y\"\nc: x#y\nd: http://h.example/#top\n", []),
+    ("a: |\n  # kept text\n  more\nb: >-  # said here\n  # kept too\n# and here\nc: 1\n", [4, 6]),
+    ("%YAML 1.1 # a\n---\na: !!str 1 # b\n... # c\n", [1, 3, 4]),
+    ("a: plain text\n  over two lines # said\nb: &x 1\nc: *x # said\n", [2, 4]),
+    ("\ufeff# first\na: 1\n", [1]),
+], ids=["none", "in every place", "inside values", "blocks of text", "directives", "after a long value", "after a byte order mark"])
+def test_each_comment_of_a_yaml_file_is_found_and_no_value_is_taken_for_one(text, lines):
+    report = importlib.import_module("knight.report")
+    assert report.comment_lines(text.encode("utf-8")) == lines
+
+
+@pytest.mark.parametrize("text, lines", [
+    ("a: 1\nb: {a: 2}\nc: [{a: 3}, {a: 4}]\n", []),
+    ("why: old words\nfix: x\nwhy: new words\n", [1]),
+    ("f:\n  why: one\n  why: two\n  why: three\ng: {k: 1, k: 2}\n", [2, 3, 5]),
+    ("a: &x {k: 1}\nb: *x\nc: *x\n", []), ("1: a\n'1': b\n", []), ("", []),
+    ("<<: {why: old words}\nwhy: new words\n", [1]), ("f:\n  why: one\n  <<: [{why: two}, {fix: x}]\n", [3]), ("'<<': {why: a}\nwhy: b\n", []),
+    ("'<<': a\n'<<': b\n", [1]),
+], ids=["the same name in other places", "at the top", "deeper down", "one value named twice", "a number and its text", "an empty file",
+        "a merge key", "a merge key of a list deeper down", "a quoted merge sign is a plain key", "which written twice counts as any other"])
+def test_each_key_a_yaml_file_writes_twice_is_found(text, lines):
+    # The loader takes the last of two equal keys and says nothing, so the first leaves in the file unread. A key beats
+    # what a merge key brings in under its name, wherever the merge key stands.
+    assert importlib.import_module("knight.report").repeated_keys(text.encode("utf-8")) == lines
+
+
+def test_a_file_that_cannot_be_read_for_its_comments_is_said():
+    report = importlib.import_module("knight.report")
+    for raw in (b"a: '", "a: 1".encode("utf-16")):
+        with pytest.raises(report.ReportError, match="cannot be read for its comments"):
+            report.comment_lines(raw)
+
+
 def rendered(signed, at=None) -> bytes:
     """The full tier at `at` (the head when None), built and rendered without writing anything."""
     report = importlib.import_module("knight.report")

@@ -17,9 +17,13 @@ It now reaches two kinds of range with no proof from the owner:
 
 Any other address needs the proof letter mode needs. The harness writes the
 list under `authorization.admin_ranges` (scope.HARNESS_FIELDS, so a value in
-the scope file is discarded) and writes it to the engagement's audit chain
-each time it changes, so the chain shows what internal mode could reach. A
-file refused whole is written as the empty list in force with the reason.
+the scope file is discarded). The list is one for the machine, and an
+engagement's audit chain goes to its client, so the chain never gets the
+whole list: each time the list or the scope's part of it
+changes, it gets how many ranges there are, a hash of them under the
+engagement's own key, and the ranges the scope's own targets meet. A file
+refused whole is written as the empty list in force, and why is said by
+`knight doctor` alone, since the reason quotes the file.
 
 The never-connect list (`NEVER`) is addresses.NEVER_V4 and NEVER_V6 without
 loopback, the gate's `never_connect_ranges`: the gate refuses it in every
@@ -37,7 +41,6 @@ for Comments (RFC).
 from __future__ import annotations
 
 import ipaddress
-from pathlib import Path
 from typing import Any
 
 from knight import addresses, audit, mac_ranges, passkey
@@ -161,24 +164,50 @@ def sha256(listed: list[str]) -> str:
     return passkey.digest_json(listed)
 
 
-def record(engagement: str, listed: list[str], path: Path | None = None, refused: str | None = None) -> None:
-    """Write the list in force into the engagement's chain when it differs from the last one recorded.
+def own(targets: Any, listed: list[str]) -> list[str]:
+    """The ranges of `listed` a scope's own address targets meet, in the list's order. A name meets none: the address it
+    resolves to stands in the entry of each call that reached it."""
+    nets = []
+    for entry in targets if isinstance(targets, list) else []:
+        try:
+            nets.append(ipaddress.ip_network(addresses.canonical(entry.lower().rstrip(".")), strict=False))
+        except (AttributeError, ValueError, addresses.AddressError):
+            continue
+    return [text for text in listed if any(n.version == r.version and n.overlaps(r) for r in (ipaddress.ip_network(text),) for n in nets)]
 
-    An empty list is written only once a list was recorded, so an engagement that never had one gets no entry.
-    `refused` is the reason a file was refused whole; its entry records the empty list in force with that reason.
-    Raises audit.AuditError when the chain cannot be read or written.
+
+def _keyed(engagement: str, listed: list[str]) -> str | None:
+    """The list's hash under the engagement's own key, or None before it has one. A plain hash of a short list confirms a
+    guess, and the client who gets the chain could guess every range there is."""
+    from knight import loot
+
+    try:
+        return loot.handle(engagement, KIND, sha256(listed), 64)[2:]
+    except loot.LootError:
+        return None
+
+
+# What the chain says of a file refused whole.
+REFUSED = "the administrator's file was refused whole, so its list opens nothing; knight doctor on this machine says why"
+
+
+def record(engagement: str, listed: list[str], targets: Any = None, refused: bool = False) -> None:
+    """Write the list in force into the engagement's chain when it, or the scope's part of it, differs from the last one recorded.
+
+    The entry holds how many ranges are listed, the list's keyed hash (`_keyed`) and the ranges `targets`, the scope's
+    own, meet (`own`): never another range, and never the file's path. An empty list is written only once a list was
+    recorded, so an engagement that never had one gets no entry. `refused` says a file was refused whole; its entry
+    records the empty list in force with REFUSED. Raises audit.AuditError when the chain cannot be read or written.
     """
     text = audit.read_text(engagement)
     if not listed and (text is None or f'"{KIND}"' not in text):
         return
-    digest = sha256(listed)
+    data: dict[str, Any] = {"count": len(listed), "list_hmac": _keyed(engagement, listed), "ranges": own(targets, listed)}
+    if refused:
+        data["refused"] = REFUSED
     # An unterminated last line was never an entry, as passkey.record_policy reads it.
     entries = audit.verified_entries(audit.whole_lines(text)[0], engagement) if text else []
     last = next((e for e in reversed(entries) if e["kind"] == KIND), None)
-    if last is not None and last["data"].get("sha256") == digest:
+    if last is not None and last["data"] == data:
         return
-    where = path if path is not None else passkey.admin_path()
-    data = {"ranges": listed, "sha256": digest, "path": str(where), "previous": last["data"].get("sha256") if last else None}
-    if refused is not None:
-        data["refused"] = refused
     audit.append(engagement, KIND, data)

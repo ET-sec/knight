@@ -801,19 +801,20 @@ class Prover:
 
         A file that cannot be trusted or read, or a chain that cannot take the record, gives no list: internal mode
         then reaches the private ranges only, and an address on the list needs its owner's proof. A file refused whole
-        is recorded as the empty list in force with the reason, so the chain never shows an earlier list as the reach.
+        is recorded as the empty list in force, so the chain never shows an earlier list as the reach. The chain gets the
+        list's size, its keyed hash and the ranges this scope's own targets meet, never the rest (ranges.record).
         """
         engagement = str(scope.get("engagement", ""))
         try:
             try:
-                listed, refused = internal_ranges.admin_ranges(), None
-            except internal_ranges.RangesError as exc:
-                listed, refused = [], str(exc)
-            digest = internal_ranges.sha256(listed)
+                listed, refused = internal_ranges.admin_ranges(), False
+            except internal_ranges.RangesError:
+                listed, refused = [], True
+            digest = internal_ranges.sha256([*listed, *internal_ranges.own(scope.get("targets"), listed)])
             with self._lock:
                 seen = self._recorded_ranges.get(engagement)
             if seen != digest:
-                internal_ranges.record(engagement, listed, refused=refused)
+                internal_ranges.record(engagement, listed, scope.get("targets"), refused=refused)
                 with self._lock:
                     self._recorded_ranges[engagement] = digest
         except (audit.AuditError, OSError, UnicodeDecodeError, ValueError):

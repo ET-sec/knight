@@ -1654,16 +1654,16 @@ def _authorize_callback(args: argparse.Namespace) -> int:
     return 0
 
 
+# Who a halt names: never the user name the operating system gives, since a halt's entry goes into both tiers of the report
+# and, with the whole chain, to the client.
+HALTED_BY = "the operator's account on this machine"
+
+
 def _halt(args: argparse.Namespace) -> int:
     # A KNIGHT_HOME that is not an absolute path never stops the halt: with no anchor that can be trusted it halts in
     # ~/.knight, and says that an engagement kept in another home is not halted yet.
     fallback = paths.home_fallback()
-    try:
-        user = getpass.getuser()
-    except (KeyError, OSError):
-        # No such user in this system's list, as in a container: the kill waits for no name.
-        user = "unknown"
-    doc = audit.halt(args.engagement, args.reason, user, tell=lambda line: print(t(line), file=sys.stderr, flush=True))
+    doc = audit.halt(args.engagement, args.reason, HALTED_BY, tell=lambda line: print(t(line), file=sys.stderr, flush=True))
     also = f" and {len(doc['containers_also_removed'])} other containers of the same calls" if doc.get("containers_also_removed") else ""
     print(f"halted {args.engagement}; killed {len(doc['containers_killed'])} running containers" + (f"; removed {len(doc['containers_swept'])} stopped leftovers{also}" if doc.get("containers_swept") or also else ""))
     incomplete = list(doc["incomplete"])
@@ -3536,6 +3536,12 @@ def _report_render(args: argparse.Namespace) -> int:
                 raise
             refused = exc
     rendered = [(tier, m, report.render(m, tier)) for tier, m in made]
+    # Said while both files can still change, since the report signs the notes file's hash and a bundle holds both files
+    # whole; read before either tier is written, so a file that cannot be read for them leaves nothing half done.
+    full = next((raw for tier, _m, raw in rendered if tier == "full"), None) or report.render(model, "full")
+    warnings = [w for w in (report.hidden_warning(Path(args.notes).read_bytes(), "the notes file"),
+                            report.hidden_warning(Path(args.scope).read_bytes(), "the scope file"),
+                            report.unlisted_warning(full, notes_file)) if w is not None]
     for tier, m, raw in rendered:
         kept, entry = report.write(m, tier, raw, Path(args.out) if args.out else None)
         shown = Path(args.out) / kept.name if args.out else kept
@@ -3543,6 +3549,8 @@ def _report_render(args: argparse.Namespace) -> int:
               f"recorded as audit chain entry {entry['seq']}")
         if tier == "sanitized":
             print(SANITIZED_WARNING, file=sys.stderr)
+    for warning in warnings:
+        print(f"warning: {t(warning)}", file=sys.stderr)
     # Said beside the report and never in it, so no byte of a report moves: a client's reader sees such a finding as settled.
     older: list[str] = []
     for line in _older_lines(findings.collect(args.engagement, model.head["seq"], public_key=Path(args.pub), older=older), older):
@@ -3691,6 +3699,9 @@ def _bundle_export(args: argparse.Namespace) -> int:
         listed = [] if args.no_passkey else passkey.approvers(got.verified_scope)
         # The folder is looked at before the key or a passkey is asked for anything.
         why = bundle.out_refusal(Path(args.out))
+        if why is not None:
+            raise bundle.BundleError(why)
+        why = bundle.not_for_the_client(got)
         if why is not None:
             raise bundle.BundleError(why)
         others = bundle.others_named(got)
@@ -5032,7 +5043,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     halt_cmd = sub.add_parser("halt", help="stop an engagement now: no new calls, running containers killed on every daemon that may run them; exit 1 when a daemon holding its work could not be reached")
     halt_cmd.add_argument("engagement")
-    halt_cmd.add_argument("--reason", required=True)
+    halt_cmd.add_argument("--reason", required=True, help="why the engagement stops; it is kept in the audit chain, printed in both tiers of the report and "
+                          "handed to the client with the bundle, so name no other client and nobody in it")
     halt_cmd.set_defaults(func=_halt)
 
     reconcile_cmd = sub.add_parser("reconcile", help="settle the calls a dead process left open and remove orphaned containers, each only while no live process holds its call; exit 1 when something stays open")
@@ -5308,7 +5320,7 @@ def build_parser() -> argparse.ArgumentParser:
     hold_sub = hold_cmd.add_subparsers(dest="hold_action", required=True)
     hold_release = hold_sub.add_parser("release", help="lift the legal hold standing, naming its triggers and a reason; needs the operator's key, and a passkey when the scope lists approvers")
     hold_release.add_argument("engagement")
-    hold_release.add_argument("--reason", required=True, help="why the hold may be lifted; it is kept in the audit chain")
+    hold_release.add_argument("--reason", required=True, help="why the hold may be lifted; it is kept in the audit chain, which a bundle hands to the client")
     hold_release.add_argument("--scope", required=True)
     hold_release.add_argument("--key", required=True, help="the operator's private key")
     hold_release.add_argument("--pub", required=True, help="the operator's public key")
