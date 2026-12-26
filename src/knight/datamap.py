@@ -220,6 +220,7 @@ ROWS: tuple[Row, ...] = (
         gap='LIMITATIONS: The audit chain names the evidence after the evidence is destroyed',
         sites=(
             ('src/knight/audit.py', 'append'),
+            ('src/knight/audit.py', '_open_chain'),
             ('src/knight/audit.py', '_write_entry'),
             ('src/knight/audit.py', 'repair'),
         ),

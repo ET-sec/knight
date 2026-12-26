@@ -163,7 +163,7 @@ The check reads the Python modules under `src/knight` and nothing else:
 - Cap: none
 - Lifetime: kept after close, by design
 - Gap: LIMITATIONS: The audit chain names the evidence after the evidence is destroyed
-- Written by: `src/knight/audit.py` `append`, `src/knight/audit.py` `_write_entry`, `src/knight/audit.py` `repair`
+- Written by: `src/knight/audit.py` `append`, `src/knight/audit.py` `_open_chain`, `src/knight/audit.py` `_write_entry`, `src/knight/audit.py` `repair`
 
 ### tools-chain
 

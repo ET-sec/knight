@@ -517,7 +517,9 @@ def test_the_seal_scan_closes_every_file_it_opens(monkeypatch) -> None:
     real_open, real_close = keystore.os.open, keystore.os.close
     def rec_open(path, flags, *a, **k):
         fd = real_open(path, flags, *a, **k)
-        if flags & os.O_NONBLOCK:  # only the seal scan opens O_NONBLOCK; _read_private's open does not
+        # The seal scan's own opens alone, by their place: the audit chain is opened O_NONBLOCK too (audit._open_chain) and
+        # closed by its file object, which this never sees, so its number stood in the live set until another file took it.
+        if flags & os.O_NONBLOCK and Path(path).is_relative_to(d):
             opened.append(fd)
             live.add(fd)
         return fd

@@ -7,6 +7,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import shutil
 import signal
 import stat
@@ -2172,6 +2173,104 @@ def test_a_halt_on_a_chain_with_a_torn_tail_still_kills_and_exits_1(home, real_s
     assert here.state == there.state == "killed" and audit.halted("lab-001")
     assert "INCOMPLETE: the halt could not be recorded in the audit chain: the chain's last line, line 2, is cut short: it has no newline" in capsys.readouterr().err
     assert path.read_bytes() == before
+
+
+# What stands where the chain should: a link to a whole chain, a link to nothing, a link to a named pipe, and the pipe
+# itself.
+CHAIN_STANDS = ("link", "dangling", "link_to_a_pipe", "pipe")
+
+
+def _stand_in(path, shape):
+    """Move the chain at `path` aside and put `shape` in its place. Returns the file the chain is in now."""
+    kept = path.parent.parent / "kept.jsonl"
+    path.rename(kept)
+    if shape == "link":
+        path.symlink_to(kept)
+    elif shape == "dangling":
+        path.symlink_to(path.parent.parent / "made-elsewhere.jsonl")
+    else:
+        pipe = path if shape == "pipe" else path.parent.parent / "pipe"
+        os.mkfifo(pipe, 0o600)
+        if shape != "pipe":
+            path.symlink_to(pipe)
+    return kept
+
+
+@contextlib.contextmanager
+def _pipe_freed(path):
+    """Free a reader that waits on the pipe at `path`, from 3 seconds on, so a test of one ends; yields the list of the
+    times it had to. A write end opened without waiting is refused as long as nobody reads."""
+    freed, over = [], threading.Event()
+
+    def free():
+        wait = 3.0
+        while not over.wait(wait):
+            wait = 0.2
+            with contextlib.suppress(OSError):
+                os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+                freed.append(time.monotonic())
+
+    thread = threading.Thread(target=free, daemon=True)
+    thread.start()
+    try:
+        yield freed
+    finally:
+        over.set()
+        thread.join()
+
+
+@pytest.mark.parametrize("shape", ["link", "dangling"])
+@pytest.mark.parametrize("write", [
+    lambda: audit.append("lab-001", "call", {"n": 9}),
+    lambda: audit.append("lab-001", "call", {"n": 9}, check=lambda _chain: None),
+    lambda: audit.append("lab-001", "halt", {"n": 9}, follow_broken_tail=True),
+    lambda: audit.ask_locked("lab-001", lambda _chain: None),
+], ids=["append", "append_with_a_check", "the_halts_append", "a_commits_look"])
+def test_no_writer_follows_a_link_in_the_chains_place(chain, shape, write):
+    # Every writer opened the chain through a link, so the entries of an engagement went into a file Knight never made,
+    # and a link to nothing had that file made wherever it pointed.
+    kept = _stand_in(chain, shape)
+    before = kept.read_bytes()
+    with pytest.raises(audit.AuditError, match=f"^the audit chain {re.escape(str(chain))} is a symbolic link"):
+        write()
+    assert kept.read_bytes() == before and chain.is_symlink()
+    assert not (chain.parent.parent / "made-elsewhere.jsonl").exists()
+
+
+@pytest.mark.parametrize("check", [None, lambda _chain: None], ids=["append", "append_with_a_check"])
+def test_no_writer_takes_another_users_chain(chain, monkeypatch, check):
+    before, real = chain.read_bytes(), os.fstat
+
+    def anothers(fd):
+        info = real(fd)
+        return types.SimpleNamespace(st_mode=info.st_mode, st_uid=info.st_uid + 1, st_size=info.st_size, st_dev=info.st_dev, st_ino=info.st_ino)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(audit.os, "fstat", anothers)
+        with pytest.raises(audit.AuditError, match=f"^the audit chain {re.escape(str(chain))} is not an ordinary file of this user's own"):
+            audit.append("lab-001", "call", {"n": 9}, check=check)
+    assert chain.read_bytes() == before
+
+
+@pytest.mark.parametrize("shape", CHAIN_STANDS)
+def test_a_halt_never_stops_for_what_stands_in_the_chains_place(home, real_stop_containers, monkeypatch, capsys, shape):
+    # Every writer refuses such a chain, and knight halt alone goes on. It
+    # kills, writes its file and says `INCOMPLETE` for the entry it could not write. A pipe there had the halt wait for a
+    # writer before it killed anything, for as long as none came.
+    desktop, vm = two_daemons(monkeypatch)
+    here, there = desktop.place("lab-001", "scout"), vm.place("lab-001", "re")
+    started("knight-re", RE, "re-1")
+    path = audit.chain_path("lab-001")
+    kept = _stand_in(path, shape)
+    before = kept.read_bytes()
+    with _pipe_freed(path) if "pipe" in shape else contextlib.nullcontext([]) as freed:
+        assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 1
+    assert freed == [], "the halt waited on the pipe"
+    assert here.state == there.state == "killed" and audit.halted("lab-001")
+    said = capsys.readouterr().err
+    what = "is not an ordinary file" if shape == "pipe" else "is a symbolic link"
+    assert f"INCOMPLETE: the halt could not be recorded in the audit chain: the audit chain {path} {what}" in said
+    assert kept.read_bytes() == before and not (path.parent.parent / "made-elsewhere.jsonl").exists()
 
 
 def test_a_hostile_daemons_ps_output_never_becomes_a_flag(home, real_stop_containers, real_drop_all, monkeypatch, either_host):

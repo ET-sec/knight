@@ -150,6 +150,7 @@ word (decision 0020).
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import json
@@ -382,13 +383,28 @@ def _broken_tail(text: str, why: AuditError) -> tuple[str, int]:
     return last["hash"], last["seq"] + 1
 
 
+def _open_chain(path: Path, flags: int) -> int:
+    """The chain at `path` opened for a writer: never through a link, and only when it is an ordinary file of this
+    user's own. AuditError names the path otherwise. O_NONBLOCK, so a named pipe there is refused and never waited on."""
+    try:
+        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise AuditError(f"the audit chain {path} is a symbolic link; it must be the file Knight wrote, so nothing is written") from exc
+        raise
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        os.close(fd)
+        raise AuditError(f"the audit chain {path} is not an ordinary file of this user's own; it must be the file Knight wrote, so nothing is written")
+    return fd
+
+
 def ask_locked(engagement: str, ask: Callable[[list[dict[str, Any]]], Any]) -> Any:
     """Ask `ask` of the verified chain under its exclusive write lock, writing nothing, and return its answer:
     a call's commit checks and writes its start under the same lock, so nothing can pass between. A chain
     not there is asked as empty."""
-    path = chain_path(engagement)
     try:
-        fd = os.open(path, os.O_RDONLY)
+        fd = _open_chain(chain_path(engagement), os.O_RDONLY)
     except FileNotFoundError:
         return ask([])
     with os.fdopen(fd, "r", encoding="utf-8") as fh:
@@ -430,13 +446,15 @@ def append(
     it can be, and still refuses a torn last line (LIMITATIONS.md). It also
     finds the chain as the kill switch does, in the pinned state folder whatever
     the environment names (paths.py `home`, strict=False).
+    A chain that is a link, no ordinary file or another user's takes no entry from any writer (_open_chain), the halt's
+    among them: `halt` goes on without it and says so.
     """
     path = chain_path(engagement, strict=not follow_broken_tail)
     # The places a reason must not name are worked out here, before the lock, so no look at the file system for them
     # runs while every other writer waits.
     places = paths.machine_places()
     paths.private_dir(path.parent)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+    fd = _open_chain(path, os.O_RDWR | os.O_CREAT | os.O_APPEND)
     with os.fdopen(fd, "r+", encoding="utf-8") as fh:
         # The halt names no holder and writes no sidecar, so it never reads or waits on one.
         _wait_chain(fh.fileno(), fcntl.LOCK_EX, engagement, named=not follow_broken_tail)
@@ -588,11 +606,17 @@ def read_text(engagement: str, errors: str = "strict", strict: bool = True) -> s
 
     `errors` is how bytes that are not UTF-8 are decoded; a halt reads with "replace", so such a byte breaks the
     chain's verification instead of the halt. A sweep reads with strict=False, so it finds the chain as the halt does.
+    A read follows a link, since the chain behind it may name the daemons a halt has to reach, and refuses whatever is
+    no ordinary file: a halt reads before it kills, and a named pipe would hold it there.
     """
+    path = chain_path(engagement, strict)
     try:
-        fd = os.open(chain_path(engagement, strict), os.O_RDONLY)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise AuditError(f"the audit chain {path} is not an ordinary file")
     with os.fdopen(fd, "r", encoding="utf-8", errors=errors) as fh:
         # The halt's read (strict=False) names no holder, so it never reads a sidecar.
         _wait_chain(fh.fileno(), fcntl.LOCK_SH, engagement, named=strict)
@@ -2530,9 +2554,10 @@ def _torn_tail(engagement: str, data: bytes) -> tuple[int, dict[str, Any], bytes
 
 
 def _chain_bytes(engagement: str) -> bytes | None:
-    """The chain's bytes, read under a shared lock; None if there is no chain."""
+    """The chain's bytes for a repair, read under a shared lock; None if there is no chain. A chain the repair could not
+    write to is refused here, before anything is signed."""
     try:
-        fd = os.open(chain_path(engagement), os.O_RDONLY)
+        fd = _open_chain(chain_path(engagement), os.O_RDONLY)
     except FileNotFoundError:
         return None
     with os.fdopen(fd, "rb") as fh:
@@ -2585,7 +2610,7 @@ def repair(
     if warning:
         signer["counter_warning"] = warning
     try:
-        fd = os.open(chain_path(engagement), os.O_RDWR | os.O_APPEND)
+        fd = _open_chain(chain_path(engagement), os.O_RDWR | os.O_APPEND)
     except FileNotFoundError:
         raise AuditError(f"the audit chain of {engagement!r} was removed while this repair was signed") from None
     with os.fdopen(fd, "r+b", buffering=0) as fh:
