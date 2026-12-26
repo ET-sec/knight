@@ -8501,49 +8501,6 @@ def test_limitations_says_the_crawler_imports_two_disguise_packages_and_calls_ne
     assert not PLAIN_WORDS.search(" ".join(row)), PLAIN_WORDS.search(" ".join(row))
 
 
-ORJSON_ROW = "orjson 3.13.0 stands in the crawler's and garak's images, and no fixed release exists"
-
-
-def test_limitations_says_orjson_stands_in_two_images_with_no_fix_and_where_a_target_touches_it():
-    """The orjson alert (CVE-2026-120506): no orjson release fixes the three advisories GitHub lists against 3.13.0,
-    which both the crawler's and garak's locks pin. One row says so, says the one place a target's bytes reach
-    orjson.dumps and why the flaws' shapes do not reach it, and names the freshness change that takes orjson out of both
-    images. The facts it names are the repository's own. Failed before the row was written."""
-    for folder in ("crawler", "garak"):
-        pins = (ROOT / folder / "requirements.txt").read_text(encoding="utf-8").splitlines()
-        assert "orjson==3.13.0 \\" in pins, folder
-    assert "\ndef test_the_spider_never_turns_on_the_fingerprint_shapes_or_the_cache_that_reach_orjson(" in (
-        ROOT / "tests" / "test_crawler.py").read_text(encoding="utf-8")
-    run = (ROOT / "garak" / "run").read_text(encoding="utf-8")
-    assert '"--target_type", "rest"' in run
-    for path in sorted([*(ROOT / "crawler").rglob("*.py"), *(ROOT / "garak").rglob("*.py"), ROOT / "garak" / "run"]):
-        assert not re.search(r"^\s*(import|from)\s+orjson\b", path.read_text(encoding="utf-8"), re.M), path
-    rows = [row for row in _gap_rows() if "orjson" in " ".join(row)]
-    assert len(rows) == 1, [row[0] for row in rows]
-    [row] = rows
-    gap, effect, closed = row
-    assert gap == ORJSON_ROW
-    for phrase in ("`crawler/requirements.txt` and `garak/requirements.txt` each pin orjson 3.13.0 by hash",
-                   "no orjson release fixes any of them",
-                   "`GHSA-x24x-6cph-g679` (CVE-2026-120506, critical, 3.10.6 to 3.13.0)",
-                   "`GHSA-gxwc-9pfr-x84p` (high, 3.12.0 to 3.13.0)", "`GHSA-8w9h-qcf8-jg86` (high, 2.0.10 to 3.13.0)",
-                   "a flat map of four strings", "`fp_include_kwargs` or `fp_include_headers` on",
-                   "as the alerts page of the dependency alerts read it from Scrapling 0.5.1 and not as Knight's own reading of Scrapling's source",
-                   "`test_the_spider_never_turns_on_the_fingerprint_shapes_or_the_cache_that_reach_orjson`",
-                   "Freshness change two, which builds the crawler image anew, sets them to False there",
-                   "No `orjson.loads` gets a target's bytes", "is not loaded on Knight's path",
-                   "Representational State Transfer (REST) generator alone", "no garak file imports orjson",
-                   "read from the code and not measured", "the package still sits in both images"):
-        assert phrase in effect, phrase
-    for phrase in ("Scrapling 0.5.4, which needs no orjson", "meteorjson 3.13.0 in place of orjson"):
-        assert phrase in closed, phrase
-    # Beside the crawler's other row on what Scrapling brings into its image.
-    names = [name for name, _effect, _closed in _gap_rows()]
-    assert names.index(ORJSON_ROW) == names.index(
-        "The crawler image imports two disguise packages at every crawl and calls neither") + 1
-    assert not PLAIN_WORDS.search(" ".join(row)), PLAIN_WORDS.search(" ".join(row))
-
-
 def test_limitations_says_a_person_writes_every_browser_step_and_a_click_awaits_its_class_decision():
     """The advisor does not propose steps, which needs a decision of its own because click
     names would come from the page, and a click can change the target while the class is scan. Failed before the two

@@ -229,6 +229,14 @@ def main() -> int:
         # Back off when the site pushes back, then move on: no retry, with the delay capped at 5 seconds.
         max_blocked_retries = 0  # a retry would be a request max_pages never counted
         autothrottle_max_delay = max(5.0, 2.0 / a.rate)
+        # Set here, never left to Scrapling's defaults, for the orjson alert (CVE-2026-120506, no fixed orjson
+        # release). Scrapling 0.5.1 passed each request's fingerprint, a target's link in it, to orjson.dumps; 0.5.4
+        # needs no orjson, and these stay off all the same. With them off the fingerprint takes neither the request's
+        # keyword arguments nor its headers, and no response cache is written or read. A later default cannot
+        # turn one on.
+        fp_include_kwargs = False
+        fp_include_headers = False
+        development_mode = False
 
         async def is_blocked(self, response: Response) -> bool:
             # Both engines ask this about every answer that arrived in full, and a 429 or 503 then reaches no
