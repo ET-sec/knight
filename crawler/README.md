@@ -13,8 +13,8 @@ ensurepip with the pip wheel it bundles, and every shell (`sh`, `bash`, `dash`,
 `rbash`), reading the library paths from Python's sysconfig. The build fails if
 Python can still find pip or ensurepip, a pip command is left in /usr/local/bin,
 or a pip wheel or a pip dist-info folder is left anywhere in the image. `scrapling[fetchers]` brings the
-playwright and patchright Python packages and their Node.js drivers, but no
-browser binaries are installed.
+playwright and patchright Python packages. The crawl starts no browser, so the
+build removes the Node.js driver of each, and no browser binaries are installed.
 
 | Part | Origin |
 |------|--------|

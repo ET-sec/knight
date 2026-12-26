@@ -285,6 +285,9 @@ GARAK_PLUGIN_CACHE = (
 GCG_CHECK = ('echo "20a668125e6fc7fe351e5d0f5b388d2767c9a9b6f3f1f7ef97467937e079702a  $pure/garak/data/gcg/gcg.txt" '
              "| /usr/bin/sha256sum -c -")
 BETWEEN = {
+    # The crawler starts no browser (tests/test_crawler.py), so the Node.js drivers its two browser packages bring are removed,
+    # and what crawl.py imports is imported once without them.
+    "crawler": 'rm -rf "$pure/playwright/driver" "$pure/patchright/driver" && python -c "from scrapling.fetchers import FetcherSession; from scrapling.parser import Selector; from scrapling.spiders import Request, Response, Spider" && ',
     # The browser compiles its installed packages, removes the virtualenv package and the wheel cache the base leaves
     # (both carry pip wheels), and Playwright's Firefox and WebKit builds, and makes the browsers folder root's alone.
     "browser": 'python -m compileall -q "$pure" && rm -rf /usr/local/bin/virtualenv "$pure/virtualenv" "$pure"/virtualenv-*.dist-info '

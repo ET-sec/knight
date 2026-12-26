@@ -1,5 +1,7 @@
 # Knight's crawler: Scrapling's HTTP fetcher and spider behind a small
-# same-host crawl script (crawl.py). No browser is installed in this image.
+# same-host crawl script (crawl.py). No browser is installed in this image,
+# and the Node.js drivers of playwright and patchright, which the crawl never
+# starts, are removed; the build then imports what crawl.py imports.
 # Upstream: https://github.com/D4Vinci/Scrapling (BSD-3-Clause), pinned in
 # requirements.txt by version and hash. Base pinned by digest. Knight builds
 # this locally and tags it by the hash of this folder. pip, ensurepip and
@@ -11,6 +13,8 @@ COPY requirements.txt /opt/knight/requirements.txt
 RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt \
     && std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
     && pure="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
+    && rm -rf "$pure/playwright/driver" "$pure/patchright/driver" \
+    && python -c "from scrapling.fetchers import FetcherSession; from scrapling.parser import Selector; from scrapling.spiders import Request, Response, Spider" \
     && python -m compileall -q "$std" \
     && rm -rf /usr/local/bin/pip* "$pure/pip" "$pure"/pip-*.dist-info "$std/ensurepip" \
     && python -c "import importlib.util, os, sys; left = [m for m in ('pip', 'ensurepip') if importlib.util.find_spec(m)] + sorted(os.path.join(d, f) for d, ds, fs in os.walk('/') if d.split('/')[1] not in ('dev', 'proc', 'sys') for f in fs + ds if (f.startswith('pip-') and f.endswith(('.whl', '.dist-info'))) or (d == '/usr/local/bin' and f.startswith('pip'))); sys.exit('pip remains in the image: ' + ', '.join(left) if left else 0)" \
