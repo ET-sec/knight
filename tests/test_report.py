@@ -13045,3 +13045,25 @@ def test_the_starts_before_the_change_log_follow_their_own_lead(home, signed):
     lead, before = lines.index(report.CHANGES_LEAD), lines.index(report.BEFORE_LOG_LEAD)
     assert lead < before and "started before the change log" not in lines[lead + 1] and "started before the change log" in lines[before + 1], lines
     assert all("started before the change log" not in line for line in lines[:before]), lines
+
+
+@needs_opa
+@pytest.mark.parametrize("shown", ["lure.lab.test", "TYPED"], ids=["a plain target", "the fixed words"])
+def test_a_stopped_lanes_later_call_teaches_the_report_none_of_its_plain_inputs(shown, home, signed, docker, monkeypatch):
+    from knight import loot
+
+    report = importlib.import_module("knight.report")
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    verified = scope.verify(*signed)
+    run.execute({**SCAN, "run_id": "good"}, verified, signed[1])
+    why = f"lane {SCAN['lane']} stopped: call 0 reached a flagged decoy ({loot.TYPED if shown == 'TYPED' else shown})"
+    result = run.execute({**SCAN, "run_id": "later"}, verified, signed[1], lane_stopped=lambda: why)
+    assert result.reasons == [why], result
+    assert last_call()["data"]["lane_stopped"] is True and last_call()["data"]["status"] == "refused", last_call()["data"]
+    model = report.build(ENGAGEMENT, verified, None, report.load_notes(NOTES))
+    learned = sorted(v.text for v in model.hidden if v.kind == report.UNCATALOGUED_KIND)
+    raw = report.render(report.sanitize(model, ENGAGEMENT), "sanitized")
+    written, _entry = report.write(report.sanitize(model, ENGAGEMENT), "sanitized", raw)
+    problems = report.lint(written, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES)
+    assert problems == []
+    assert learned == []

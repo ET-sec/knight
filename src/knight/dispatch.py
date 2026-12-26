@@ -408,6 +408,15 @@ class HeldBack(run.Result):
     Nothing Knight checks refused it and nothing records it, so the caller may run it later."""
 
 
+def _named_at_decoy(call: dict[str, Any]) -> Any:
+    """The target a lane stop names: loot.TYPED when its text holds a secret. Every later call of the lane is refused in
+    these words, and the entry of each withholds only what that call typed itself. Never raises, since the kill comes after."""
+    try:
+        return loot.entry_text(call, "target")
+    except Exception:  # noqa: BLE001 - the stop and its kill come first, whatever the call holds
+        return loot.TYPED
+
+
 def execute_many(
     calls: list[dict[str, Any]],
     verified_scope: dict[str, Any],
@@ -624,7 +633,7 @@ def execute_many(
         with guard:
             if lane in stopped or n in gave_up or GIVEN_UP in gave_up:
                 return
-            why = stopped[lane] = f"lane {lane} stopped: call {n} reached a flagged decoy ({calls[n].get('target')})"
+            why = stopped[lane] = f"lane {lane} stopped: call {n} reached a flagged decoy ({_named_at_decoy(calls[n])})"
         told: Exception | None = None
         if on_lane_stop is not None:
             # Told before the sweep and the entry, so every batch the caller runs reads the stop before it is written.

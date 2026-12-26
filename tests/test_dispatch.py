@@ -2814,3 +2814,32 @@ def test_a_lane_stops_entry_holds_no_secret_the_call_typed(monkeypatch, home):
     (result,) = dispatch.execute_many([{**ranked("lure.lab.test", 0), "inputs": {"scheme": typed}}], {"engagement": "lab-001"}, Path("x"), workers=1)
     (stop,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]
     assert stop["reasons"] == [f"scheme '{loot.TYPED}' meets a flagged decoy, lane stops"] and typed in result.reasons[0]
+
+
+# The reason of a lane stop names the target of the call that met the decoy, and every later call of the lane is refused in
+# those words. loot.withhold asks each call for its own typed secrets, so another call's stood in the later entries. A target
+# Knight cannot match against the decoys stops its lane whatever it holds (gate.UNMATCHED), a pasted address with a token too.
+@pytest.mark.parametrize("fails", [False, True], ids=["read", "the reading raises"])
+def test_the_reason_a_stopped_lane_gives_its_later_calls_holds_no_secret_the_first_one_typed(monkeypatch, home, fails):
+    from knight import loot
+
+    typed = "https://beside-the-token.example/?token=KNIGHTCANARYTYPED0001"
+
+    def execute(c, *args, **kwargs):
+        return run.Result("refused", dict(c), reasons=["fixed words"], stop_lane=True, gate_refused=True)
+
+    def raises(*args):
+        raise RecursionError("too deep")
+
+    swept = []
+    monkeypatch.setattr(run, "execute", execute)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: swept.append(lane) or [])
+    if fails:
+        entry_text = loot.entry_text
+        # The stop's own reading alone fails; the entry's is asked later, once the lane was swept.
+        monkeypatch.setattr(loot, "entry_text", lambda *args: entry_text(*args) if swept else raises())
+    first, later = dispatch.execute_many([ranked(typed, 0, rank=1), ranked("juice-shop.lab.test", 1, rank=2)], {"engagement": "lab-001"}, Path("x"), workers=1)
+    assert first.stop_lane and later.reasons == [f"lane scout stopped: call 0 reached a flagged decoy ({loot.TYPED})"] and swept == ["scout"]
+    # The stop's own entry names the target too, and that chain goes to the client.
+    (stop,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]
+    assert stop["target"] == loot.TYPED
