@@ -192,6 +192,24 @@ def _lookup(call: dict[str, Any]) -> dict[str, Any]:
 # What the fixed reasons below say for an exception whose type name is not held to a name's form.
 UNNAMED = "an exception"
 
+# A call that raises out of its lane and names no target, lane or tool is recorded with a fixed word in that place: a
+# target that never resolves, or UNNAMED_PART, which is no lane and no tool. One more reason says which were missing
+# (the lane and the tool).
+NO_TARGET = "no-target.invalid"
+UNNAMED_PART = "unnamed"
+MISSING_PARTS = {"target": NO_TARGET, "lane": UNNAMED_PART, "tool": UNNAMED_PART}
+
+
+def _name_missing(result: run.Result) -> None:
+    """Fill what a raised call leaves out of the three words run.write_record's chain entry names, so the entry is
+    written. Failed before: with no target or no lane the record was sealed, the entry raised KeyError and `raised`
+    swallowed it, so a sealed record stood with no `call` entry, in every lane but osint; with no tool neither was
+    written. A word that is there but is no text stays as the call gave it, so what was asked is not lost."""
+    for part, word in MISSING_PARTS.items():
+        if result.call.get(part) in (None, ""):
+            result.call[part] = word
+            result.reasons = [*result.reasons, f"the call names no {part}, so its record and its chain entry name {word} in its place"]
+
 
 def _type_name(exc: BaseException) -> str:
     """The exception's type name when it is a plain str with a name's form (osint.EXCEPTION_NAME, as the osint parse
@@ -474,6 +492,7 @@ def execute_many(
             try:
                 if call.get("lane") == osint.LANE:
                     return osint.record_refusal(_lookup(call), verified_scope, [why], failure_class=cls, raised=_said(name, exc))
+                _name_missing(result)
                 result.record = run.write_record(result, {"plan": None})
             except Exception:  # noqa: BLE001 - the record is best effort; the call is refused either way
                 pass

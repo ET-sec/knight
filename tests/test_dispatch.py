@@ -2622,3 +2622,56 @@ def test_the_worker_hands_its_answer_to_kept_and_a_give_up_after_it_keeps_the_an
     assert dispatch._kept(guard, (running, gave_up, results), 0, real)
     dispatch._give_up(datetime.now(UTC), guard, (running, [{"run_id": "r0"}], results, gave_up), ([], []), None)
     assert results[0] is real
+
+
+# A call that leaves out a word its chain entry names and raises out of its lane is main's
+# fault in every lane, not the cloud lane's: `raised` seals a run record, the chain entry raised KeyError on the word and
+# was swallowed, so a sealed record stood with no `call` entry, against the chain holding every call. Red before: no
+# entry for a call with no target or no lane, and neither a record nor an entry for one with no tool. Now one entry each,
+# under a fixed word, with a plain reason.
+def _raised_without(monkeypatch, changes: dict, *missing: str):
+    def raises(c, *a, **k):
+        raise run.RunError("lab-canary")
+
+    monkeypatch.setattr(run, "execute", raises)
+    sealed.key("lab-001")
+    asked = {k: v for k, v in {**call("juice-shop.lab.test", 1), **changes}.items() if k not in missing}
+    before = dict(asked)
+    (result,) = dispatch.execute_many([asked], OSINT_SCOPE, Path("x"), workers=1)
+    # The caller's own call is not changed.
+    assert asked == before and result.status == "refused" and result.record is not None
+    (entry,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"]
+    assert entry["record"] == result.record.name and entry["failure_class"] == "infra_fatal"
+    assert entry["reasons"] == result.reasons and entry["reasons"][0] == "the call raised RunError out of its lane"
+    assert "lab-canary" not in json.dumps(entry)
+    return entry
+
+
+@pytest.mark.parametrize("gone", ["left out", None, ""])
+@pytest.mark.parametrize(("part", "word"), [("target", "no-target.invalid"), ("lane", "unnamed"), ("tool", "unnamed")])
+def test_a_call_that_names_no_target_lane_or_tool_and_raises_out_of_its_lane_has_one_chain_entry(monkeypatch, home, part, word, gone):
+    whole = call("juice-shop.lab.test", 1)
+    entry = _raised_without(monkeypatch, {}, part) if gone == "left out" else _raised_without(monkeypatch, {part: gone})
+    assert {k: entry[k] for k in ("target", "lane", "tool", "run_id")} == {
+        **{k: whole[k] for k in ("target", "lane", "tool", "run_id")}, part: word}
+    assert entry["reasons"][1:] == [f"the call names no {part}, so its record and its chain entry name {word} in its place"]
+
+
+def test_a_call_that_names_none_of_the_three_says_so_for_each(monkeypatch, home):
+    entry = _raised_without(monkeypatch, {}, "target", "lane", "tool")
+    assert (entry["target"], entry["lane"], entry["tool"]) == (dispatch.NO_TARGET, dispatch.UNNAMED_PART, dispatch.UNNAMED_PART)
+    assert len(entry["reasons"]) == 4
+
+
+def test_a_target_that_is_no_text_is_kept_as_the_call_gave_it(monkeypatch, home):
+    # It read as missing, and what was asked was nowhere any more.
+    entry = _raised_without(monkeypatch, {"target": 7})
+    assert entry["target"] == 7 and entry["reasons"] == ["the call raised RunError out of its lane"]
+
+
+def test_the_word_for_a_missing_lane_or_tool_is_no_lane_and_no_tool():
+    from knight import tools
+
+    catalog = tools.catalog()
+    assert dispatch.UNNAMED_PART not in catalog
+    assert not any(dispatch.UNNAMED_PART in entry.get("lanes", []) for entry in catalog.values())
