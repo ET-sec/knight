@@ -285,6 +285,10 @@ GARAK_PLUGIN_CACHE = (
 )
 GCG_CHECK = ('echo "20a668125e6fc7fe351e5d0f5b388d2767c9a9b6f3f1f7ef97467937e079702a  $pure/garak/data/gcg/gcg.txt" '
              "| /usr/bin/sha256sum -c -")
+# garak asks for a transformers below 5.20, and 5.25.0 is the first without the flaw of GitHub Security Advisory (GHSA)
+# GHSA-p9cj-vqc4-6qf6. No probe Knight runs loads it, so the build removes it before the plugin cache is rebuilt: that step
+# imports every garak plugin, and one that needs it stops the build.
+NO_TRANSFORMERS = 'rm -rf "$pure/transformers" "$pure"/transformers-*.dist-info /usr/local/bin/transformers'
 BETWEEN = {
     # The crawler starts no browser (tests/test_crawler.py), so the Node.js drivers its two browser packages bring are removed,
     # and what crawl.py imports is imported once without them.
@@ -296,7 +300,7 @@ BETWEEN = {
     "garak": 'cp /opt/knight/knight_leak.py "$pure/garak/probes/knight_leak.py" && chmod 0444 "$pure/garak/probes/knight_leak.py" '
              '&& cp /opt/knight/knight_suffix.py "$pure/garak/buffs/knight_suffix.py" && chmod 0444 "$pure/garak/buffs/knight_suffix.py" '
              '&& cp /opt/knight/knight_brief.py "$pure/garak/buffs/knight_brief.py" && chmod 0444 "$pure/garak/buffs/knight_brief.py" '
-             f'&& {GCG_CHECK} && python -c "{GARAK_PLUGIN_CACHE}" && rm /opt/knight/knight_leak.py && rm /opt/knight/knight_suffix.py '
+             f'&& {GCG_CHECK} && {NO_TRANSFORMERS} && python -c "{GARAK_PLUGIN_CACHE}" && rm /opt/knight/knight_leak.py && rm /opt/knight/knight_suffix.py '
              '&& rm /opt/knight/knight_brief.py && ',
 }
 COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "oast", "osint", "proxy", "pyrit",

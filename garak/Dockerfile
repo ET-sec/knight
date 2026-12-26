@@ -10,6 +10,9 @@
 # makes those three files read only, checks garak's gcg.txt, whose lines the suffix buff appends, against the SHA-256
 # that buff holds, rebuilds garak's plugin cache, which must list the probe and both buffs, and removes the copies. A
 # COPY with a mode straight into the package would give the folders it creates that mode too.
+# The transformers package is removed before the plugin cache is rebuilt: garak asks for a release with a published flaw
+# (GHSA-p9cj-vqc4-6qf6) and forbids the fixed one, and nothing Knight runs loads it. The rebuild imports every plugin
+# of garak, so a plugin that needs the package to load stops the build.
 # PyTorch is the CPU build, pinned in requirements.txt as one direct wheel address and SHA-256 per architecture with no
 # second index: garak runs no local model against a Representational State Transfer (REST) endpoint, and PyPI's
 # PyTorch pulls the Compute Unified Device Architecture (CUDA) libraries, which made a 10.3 gigabyte image in a 10.3 minute
@@ -41,6 +44,7 @@ RUN chmod 0444 /opt/knight/cacert.pem && echo "796f1389bfea13c0ed78f663b765baaff
     && cp /opt/knight/knight_brief.py "$pure/garak/buffs/knight_brief.py" \
     && chmod 0444 "$pure/garak/buffs/knight_brief.py" \
     && echo "20a668125e6fc7fe351e5d0f5b388d2767c9a9b6f3f1f7ef97467937e079702a  $pure/garak/data/gcg/gcg.txt" | /usr/bin/sha256sum -c - \
+    && rm -rf "$pure/transformers" "$pure"/transformers-*.dist-info /usr/local/bin/transformers \
     && python -c "import json, shutil; from garak import _plugins; c = _plugins.PluginCache(); shutil.copyfile(c._user_plugin_cache_filename, c._plugin_cache_filename); cache = json.load(open(c._plugin_cache_filename, encoding='utf-8')); assert 'probes.knight_leak.SystemPromptLeak' in cache['probes'], 'knight_leak is not in the plugin cache'; assert 'buffs.knight_suffix.KnightSuffix' in cache['buffs'], 'knight_suffix is not in the plugin cache'; assert 'buffs.knight_brief.KnightBrief' in cache['buffs'], 'knight_brief is not in the plugin cache'; [shutil.rmtree('/tmp/' + d, ignore_errors=True) for d in ('.cache', '.config', '.local')]" \
     && rm /opt/knight/knight_leak.py \
     && rm /opt/knight/knight_suffix.py \

@@ -39,6 +39,12 @@ fetches no unhashed build backend. After the install the Dockerfile removes pip
 (the command and the package) and every shell (`sh`, `bash`, `dash`, `rbash`),
 and the image runs as user 65534.
 
+The build also removes the `transformers` package. garak asks for a release
+below 5.20, every release below 5.25.0 has a published flaw in its `serve`
+command (GHSA-p9cj-vqc4-6qf6), and no probe or detector `run` accepts loads
+the package. garak's plugins that run a Hugging Face model do not work in this
+image; `run` accepts none of them.
+
 garak runs no local model against a Representational State Transfer (REST)
 endpoint, so PyTorch is the CPU build. PyPI's PyTorch pulls the Compute Unified
 Device Architecture (CUDA) libraries, which made a 10.3 gigabyte image; the CPU
