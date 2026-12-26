@@ -16,8 +16,10 @@ Docker's default allows `ptrace`, `process_vm_readv` and `process_vm_writev` wit
 - `<name>.remove`: one system call name a line, each a name the default allows.
 - `<name>.add`: one system call name a line, each one of the three `scripts/make_seccomp.py` `ADD_RULES` holds: `clone`, `unshare` and `chroot`, the calls Chromium's own sandbox makes to build its namespaces. A name has an add list or a removal list, never both.
 - `<name>.json`: the default with the names of `<name>.remove` taken out of every rule that allows them, or with the rules `ADD_RULES` holds for the names of `<name>.add` appended after every rule of the default, written by `python scripts/make_seccomp.py`. The default refuses a name no rule allows, with the error "operation not permitted" (EPERM), so a removed name is refused.
+- Every `<name>.json` runs the native 64-bit system calls alone: no architecture keeps a sub-architecture of the default, so a 32-bit program in the container is refused, and no rule allows `socketcall`, the one call through which 32-bit code reaches the socket calls with its arguments in memory, where the socket family filter cannot read them (`scripts/make_seccomp.py` `native`).
+- A tool profile that names no file here runs under Docker's own default profile, as Docker ships it, the 32-bit calls and `socketcall` included: nmap, naabu, the crawler, ZAP's baseline and the MCP fuzzer are among them (21 profiles name no file).
 
-`check_seccomp` holds all of it: the vendored file's SHA-256 is the one recorded below, every name in a removal list is one the default allows, every name in an add list is one of the three, each generated file is what the script writes, a file made from an add list keeps every rule and key of the default as it is, every exploit class profile names a profile that exists, and only a profile that runs under runc names one.
+`check_seccomp` holds all of it: the vendored file's SHA-256 is the one recorded below, every name in a removal list is one the default allows, every name in an add list is one of the three, each generated file is what the script writes, a file made from an add list keeps every rule and key of the default as `native` leaves it, every exploit class profile names a profile that exists, and only a profile that runs under runc names one.
 
 ## The vendored default
 

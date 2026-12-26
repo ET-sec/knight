@@ -7,6 +7,12 @@ rule left with no name dropped. Every other rule, and every key beside the
 rules, is the default's own, in the default's order. The default's action
 for a name no rule allows is an error, so a removed name is refused.
 
+Every profile it writes, cut or extended, runs the native 64-bit system calls
+alone (native): each architecture keeps no sub-architecture, so a
+32-bit program in the container is refused, and no rule allows socketcall, the
+one call through which 32-bit code reaches the socket family filter's calls
+with its arguments in memory where no filter can read them.
+
 Each `seccomp/<name>.add` lists, the same way, names from ADD_RULES: the
 system calls Chromium's own sandbox makes to build its namespaces, which the
 default allows only to a container that holds CAP_SYS_ADMIN or
@@ -42,6 +48,9 @@ NAMESPACES = 0x7E020000
 S390 = ["s390", "s390x"]
 # Chromium's source at commit 8644f2d9196582149391741005eb4c2653c3c803; seccomp/README.md names each line.
 CHROMIUM = "Chromium's sandbox (seccomp/README.md)"
+# The call every profile refuses whatever its list says (native): its arguments lie in memory, so the
+# socket family filter cannot read them.
+MULTIPLEXED = "socketcall"
 
 
 def _clone(flags: int, why: str) -> list[dict[str, Any]]:
@@ -80,6 +89,22 @@ def allowed(doc: dict[str, Any]) -> set[str]:
     return {n for rule in doc["syscalls"] if rule.get("action") == ALLOW for n in rule.get("names", [])}
 
 
+def native(doc: dict[str, Any]) -> dict[str, Any]:
+    """`doc` as every written profile runs: each architecture with no sub-architecture, so only the native
+    64-bit calls are allowed, and MULTIPLEXED taken out of every allow rule, a rule left with no name dropped."""
+    doc["archMap"] = [{**arch, "subArchitectures": None} for arch in doc["archMap"]]
+    rules = []
+    for rule in doc["syscalls"]:
+        if rule.get("action") == ALLOW and MULTIPLEXED in rule.get("names", []):
+            kept = [n for n in rule["names"] if n != MULTIPLEXED]
+            if not kept:
+                continue
+            rule = {**rule, "names": kept}
+        rules.append(rule)
+    doc["syscalls"] = rules
+    return doc
+
+
 def cut(default: bytes, removed: list[str]) -> bytes:
     """The profile `default` with the names in `removed` taken out of its allow rules, as the bytes this script writes:
     JSON indented with tabs, as the default is, keys in the default's order, ending in a newline."""
@@ -94,7 +119,7 @@ def cut(default: bytes, removed: list[str]) -> bytes:
             rule = {**rule, "names": kept}
         rules.append(rule)
     doc["syscalls"] = rules
-    return (json.dumps(doc, indent="\t", ensure_ascii=False) + "\n").encode("utf-8")
+    return (json.dumps(native(doc), indent="\t", ensure_ascii=False) + "\n").encode("utf-8")
 
 
 def extend(default: bytes, added: list[str]) -> bytes:
@@ -102,7 +127,7 @@ def extend(default: bytes, added: list[str]) -> bytes:
     order of `added`, as the bytes this script writes. Raises KeyError for a name ADD_RULES does not hold."""
     doc = json.loads(default)
     doc["syscalls"] = doc["syscalls"] + [rule for name in added for rule in ADD_RULES[name]]
-    return (json.dumps(doc, indent="\t", ensure_ascii=False) + "\n").encode("utf-8")
+    return (json.dumps(native(doc), indent="\t", ensure_ascii=False) + "\n").encode("utf-8")
 
 
 def main() -> int:

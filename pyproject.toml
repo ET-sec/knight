@@ -10,7 +10,8 @@ readme = "README.md"
 license = "Apache-2.0 AND MPL-2.0"
 requires-python = ">=3.11"
 dependencies = [
-    "cryptography>=44",
+    # Below the next major version, the one the lock is tested with: 51 deprecates DSA, which dnspython loads, and warns at every command.
+    "cryptography>=44,<51",
     "defusedxml>=0.7.1",
     "dnspython>=2.9",
     "pyyaml>=6.0.2",

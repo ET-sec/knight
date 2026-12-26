@@ -2582,7 +2582,7 @@ def check_seccomp(errors: list[str]) -> None:
     seccomp/<name>.json beside it is byte for byte what scripts/make_seccomp.py writes from the two. Each
     seccomp/<name>.add names, each once, only calls of make_seccomp.ADD_RULES, the namespace calls Chromium's sandbox
     needs, has no removal list beside it, and its seccomp/<name>.json is what the script writes and keeps every rule
-    and key of the default as it is, its own rules after them. Every other JSON file there has one of the two lists.
+    and key of the default as `native` leaves it (no 32-bit sub-architecture, no socketcall), its own rules after them. Every other JSON file there has one of the two lists.
     A profile file naming `seccomp` names one of those files, is a runc profile, has no
     `resolve_argv` of its own and never names the default itself; an exploit class profile, and a profile that takes a
     finding (seccomp_holder), names one, whose removal list takes out at least SECCOMP_FLOOR (C3). profile.validate
@@ -2673,7 +2673,7 @@ def check_seccomp(errors: list[str]) -> None:
         if unknown or written != make_seccomp.extend(default, names):
             errors.append(f"{out_at}: is not what scripts/make_seccomp.py writes from {default_at} and {at}; run it")
         try:
-            base, doc = json.loads(default), json.loads(written)
+            base, doc = make_seccomp.native(json.loads(default)), json.loads(written)  # the default as every written file runs it
             kept = (isinstance(doc, dict) and {k: v for k, v in doc.items() if k != "syscalls"} == {k: v for k, v in base.items() if k != "syscalls"}
                     and isinstance(doc.get("syscalls"), list) and doc["syscalls"][:len(base["syscalls"])] == base["syscalls"])
         except ValueError:

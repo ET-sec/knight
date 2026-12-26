@@ -14,6 +14,8 @@ import http.server
 import re
 import socket
 import ssl
+import subprocess
+import sys
 import threading
 import types
 import urllib.error
@@ -34,6 +36,7 @@ import dns.rdatatype
 import dns.rrset
 import pytest
 
+import childenv
 import conftest
 import fakedns as f
 from knight import doh
@@ -2333,3 +2336,22 @@ def test_an_alias_target_the_zone_chose_is_named_by_its_hash_and_so_is_every_nam
     message = str(caught.value)
     _no_planted_name(message)
     assert message == "the aliases of www.example.test. loop back to a name they already passed"
+
+
+def test_the_declared_bound_of_cryptography_is_the_major_version_the_lock_holds():
+    # cryptography 51 calls the Digital Signature Algorithm (DSA) deprecated, and dnspython names two of its classes as it
+    # loads, so with no upper bound every command of a fresh install began with eight lines of warnings; once those classes
+    # are gone, dnspython may not load at all.
+    import tomllib
+
+    root = Path(__file__).resolve().parent.parent
+    declared = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["dependencies"]
+    (bound,) = [d for d in declared if d.startswith("cryptography")]
+    (locked,) = re.findall(r"^cryptography==(\d+)\.", (root / "requirements-dev.txt").read_text(encoding="utf-8"), re.MULTILINE)
+    assert bound == f"cryptography>=44,<{int(locked) + 1}"
+
+
+def test_loading_the_name_library_warns_of_nothing(tmp_path):
+    run = subprocess.run([sys.executable, "-B", "-W", "error", "-c", "import dns.dnssec, dns.dnssecalgs"], capture_output=True, text=True, timeout=60, check=False,
+                         env=childenv.child_env(tmp_path))
+    assert (run.returncode, run.stderr) == (0, "")

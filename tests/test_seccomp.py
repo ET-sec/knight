@@ -67,19 +67,21 @@ def test_the_zap_active_profile_is_dockers_default_minus_the_removal_list():
     # A name no rule allows is refused: the default's action is an error, so removing a name from the allow rules
     # refuses it.
     assert default["defaultAction"] == active["defaultAction"] == "SCMP_ACT_ERRNO"
-    assert {k: v for k, v in active.items() if k != "syscalls"} == {k: v for k, v in default.items() if k != "syscalls"}
-    # Each allow rule is the default's rule less the removed names, a rule left with no name is dropped, and every
-    # other rule is the default's own, in the default's order.
+    assert {k: v for k, v in active.items() if k not in ("syscalls", "archMap")} == {k: v for k, v in default.items() if k not in ("syscalls", "archMap")}
+    # Native 64-bit calls alone: every architecture of the default, none with a sub-architecture.
+    assert active["archMap"] == [{**a, "subArchitectures": None} for a in default["archMap"]]
+    # Each allow rule is the default's rule less the removed names and socketcall, a rule left with no name
+    # is dropped, and every other rule is the default's own, in the default's order.
     want = []
     for rule in default["syscalls"]:
         if rule["action"] == "SCMP_ACT_ALLOW":
-            names = [n for n in rule["names"] if n not in REMOVED]
+            names = [n for n in rule["names"] if n not in REMOVED and n != "socketcall"]
             if not names:
                 continue
             rule = {**rule, "names": names}
         want.append(rule)
     assert active["syscalls"] == want
-    assert allowed(default) - allowed(active) == set(REMOVED) and not allowed(active) & set(REMOVED)
+    assert allowed(default) - allowed(active) == {*REMOVED, "socketcall"} and not allowed(active) & {*REMOVED, "socketcall"}
     # The committed file is byte for byte what the generator writes, and the checker regenerates and compares.
     make = _script("make_seccomp")
     assert make.cut(default_bytes, REMOVED) == (SECCOMP / "zap-active.json").read_bytes()
@@ -412,17 +414,60 @@ NAMESPACE_MASK = 2114060288  # every flag above, the mask the default's own clon
 SANDBOX_CALLS = ["clone", "unshare", "chroot"]
 
 
+def test_no_profile_knight_writes_lets_32_bit_code_or_socketcall_past_the_socket_family_filter():
+    """Read A063 (verdicts-A.md): the profiles allowed socketcall with no condition and kept the 32-bit sub-architectures
+    of Docker's default, so 32-bit code in a container could ask for a socket family the socket rules leave out, with
+    its arguments in memory where no filter reads them. Every profile Knight writes now runs native 64-bit calls alone
+    and allows no socketcall, the browser's added profile too. Failed before: all eleven allowed socketcall and kept
+    SCMP_ARCH_X86 under SCMP_ARCH_X86_64."""
+    written = sorted(p for p in SECCOMP.glob("*.json") if p.name != "docker-default.json")
+    assert {p.stem for p in written} == {p.stem for p in SECCOMP.glob("*.remove")} | {p.stem for p in SECCOMP.glob("*.add")}
+    default = json.loads((SECCOMP / "docker-default.json").read_bytes())
+    assert "socketcall" in allowed(default) and any(a["subArchitectures"] for a in default["archMap"])
+    for path in written:
+        doc = json.loads(path.read_bytes())
+        assert "socketcall" not in allowed(doc), path.name
+        assert [a["architecture"] for a in doc["archMap"]] == [a["architecture"] for a in default["archMap"]], path.name
+        assert all(a["subArchitectures"] is None for a in doc["archMap"]), path.name
+        assert {n for rule in doc["syscalls"] for n in rule.get("names", []) if rule["action"] == "SCMP_ACT_ALLOW"} >= {"socket"}, path.name
+
+
+def test_check_repo_finds_the_shipped_seccomp_folder_clean(tree):
+    """check_seccomp held an add list's file to Docker's default as vendored, so the native
+    browser.json was red. It holds it to the default as make_seccomp.native leaves it now. Failed before: one error,
+    seccomp/browser.json drops or changes a rule or key of the default."""
+    assert tree() == []
+
+
+@pytest.mark.parametrize("fault", ["a-rule-taken-out", "a-32-bit-brother-put-back"])
+def test_the_check_still_names_an_add_lists_file_that_drops_a_rule_or_takes_a_32_bit_brother_back(tree, fault):
+    """The check must still bite on the native default. Passed before too, for the rule; the
+    32-bit brother is new with A063."""
+    path = tree.root / "seccomp" / "browser.json"
+    doc = json.loads(path.read_bytes())
+    if fault == "a-rule-taken-out":
+        doc["syscalls"] = doc["syscalls"][1:]
+    else:
+        doc["archMap"][0]["subArchitectures"] = ["SCMP_ARCH_X86"]
+    path.write_text(json.dumps(doc, indent="\t") + "\n")
+    errors = tree()
+    assert any("seccomp/browser.json: drops or changes a rule or key of seccomp/docker-default.json" in e for e in errors), errors
+
+
 def test_the_browser_profile_is_dockers_default_plus_the_add_list_and_removes_nothing():
     default_bytes = (SECCOMP / "docker-default.json").read_bytes()
     default = json.loads(default_bytes)
     browser = json.loads((SECCOMP / "browser.json").read_bytes())
     assert removal(SECCOMP / "browser.add") == SANDBOX_CALLS
     assert not (SECCOMP / "browser.remove").exists()
-    # Every key and every rule of the default is kept, in the default's order; the added rules come after it.
-    assert {k: v for k, v in browser.items() if k != "syscalls"} == {k: v for k, v in default.items() if k != "syscalls"}
-    kept, added = browser["syscalls"][:len(default["syscalls"])], browser["syscalls"][len(default["syscalls"]):]
-    assert kept == default["syscalls"]
-    assert allowed(default) <= allowed(browser)
+    # Every key and every rule of the default is kept, in the default's order, but the 32-bit sub-architectures and
+    # socketcall; the added rules come after it.
+    make = _script("make_seccomp")
+    native = make.native(json.loads(default_bytes))
+    assert {k: v for k, v in browser.items() if k != "syscalls"} == {k: v for k, v in native.items() if k != "syscalls"}
+    kept, added = browser["syscalls"][:len(native["syscalls"])], browser["syscalls"][len(native["syscalls"]):]
+    assert kept == native["syscalls"]
+    assert allowed(default) - {"socketcall"} <= allowed(browser) and "socketcall" not in allowed(browser)
     assert added and all(rule["action"] == "SCMP_ACT_ALLOW" for rule in added)
     assert {n for rule in added for n in rule["names"]} == set(SANDBOX_CALLS)
     assert all(len(rule["names"]) == 1 for rule in added)
