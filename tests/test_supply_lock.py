@@ -2228,7 +2228,7 @@ def test_only_base2048_carries_a_marker_and_installs_on_x86_64_alone_through_the
     readme = " ".join((PYRIT / "README.md").read_text(encoding="utf-8").split())
     for machine in ("x86_64", "aarch64"):
         assert (f"uv pip compile --python-platform {machine}-manylinux_2_28 --python-version 3.12 --exclude-newer "
-                "2026-11-23 --generate-hashes --only-binary :all: --no-binary ecoji --overrides overrides.txt "
+                "2026-12-15 --generate-hashes --only-binary :all: --no-binary ecoji --overrides overrides.txt "
                 f"requirements.in") in readme, machine
 
 

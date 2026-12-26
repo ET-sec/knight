@@ -1947,6 +1947,18 @@ def test_the_readme_says_what_the_image_leaves_out_and_holds_both_compile_comman
     assert all("--overrides overrides.txt" in c and "--generate-hashes" in c and "--upgrade" not in c for c in commands)
 
 
+def test_the_lock_is_past_the_releases_with_a_published_flaw():
+    # Transformers before 5.25.0 (GHSA-p9cj-vqc4-6qf6) and pypdf before 7.2.0 (GHSA-vxwm-8m4v-3m2w),
+    # each High. transformers 5.25.0 brings kernels, and kernels brings tomlkit. Av before 19.1.0 carries
+    # an FFmpeg before 9.1, with fourteen published flaws, two of them Critical, the newest CVE-2026-154752. Failed before
+    # the lock moved.
+    lock = (FOLDER / "requirements.txt").read_text(encoding="utf-8")
+    pins = dict(re.findall(r"(?m)^([a-z0-9.-]+)==([0-9][0-9.]*)[ ;]", lock))
+    for name, fixed in (("transformers", (5, 25, 0)), ("pypdf", (7, 2, 0)), ("av", (19, 1, 0))):
+        assert tuple(int(part) for part in pins[name].split(".")) >= fixed, (name, pins[name])
+    assert {"kernels", "tomlkit"} <= set(pins)
+
+
 def test_the_image_installs_every_requirement_by_hash_with_no_deps_and_checks_the_closed_set():
     lines = dockerfile_lines()
     froms = [line for line in lines if line.startswith("FROM ")]

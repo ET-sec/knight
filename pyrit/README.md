@@ -159,9 +159,9 @@ to the scope's rate, follows no redirect and reads no proxy setting.
    the same pins:
 
    ```sh
-   uv pip compile --python-platform x86_64-manylinux_2_28 --python-version 3.12 --exclude-newer 2026-11-23 --generate-hashes --only-binary :all: --no-binary ecoji --overrides overrides.txt requirements.in -o requirements.txt
+   uv pip compile --python-platform x86_64-manylinux_2_28 --python-version 3.12 --exclude-newer 2026-12-15 --generate-hashes --only-binary :all: --no-binary ecoji --overrides overrides.txt requirements.in -o requirements.txt
    cp requirements.txt "$TMPDIR/aarch64.txt"
-   uv pip compile --python-platform aarch64-manylinux_2_28 --python-version 3.12 --exclude-newer 2026-11-23 --generate-hashes --only-binary :all: --no-binary ecoji --overrides overrides.txt requirements.in -o "$TMPDIR/aarch64.txt"
+   uv pip compile --python-platform aarch64-manylinux_2_28 --python-version 3.12 --exclude-newer 2026-12-15 --generate-hashes --only-binary :all: --no-binary ecoji --overrides overrides.txt requirements.in -o "$TMPDIR/aarch64.txt"
    ```
 
    The first compile passed `--exclude-newer` at the cooldown's cutoff, since
