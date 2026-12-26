@@ -560,7 +560,7 @@ def test_the_requirements_name_the_wheel_the_lock_pins_and_no_index():
 
 # The patched client's bytes, and the bytes of the file it replaces: agent_scan/mcp_client.py of the wheel tool.lock
 # pins, as that wheel's .dist-info/RECORD lists it. A change to either shows in this file too.
-CLIENT_SHA256 = "83d0778f01a9a3e3ad6c894c43696f29a2c82d7d6f713f3ccabaeb879b0e0775"
+CLIENT_SHA256 = "120232c2ce8546ccee4f806e05766135d846e607cfa6eda15548a2292e2d41f5"
 UPSTREAM_CLIENT_SHA256 = "9fe3cee7172737c35a043097b2784f12ed5ff76e25a1d24e5b17fc894cf5f2d7"
 HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
@@ -625,6 +625,13 @@ def test_the_committed_diff_is_the_whole_change_from_the_upstream_client():
     upstream = apply_diff(patched, diff, reverse=True)
     assert hashlib.sha256(upstream).hexdigest() == UPSTREAM_CLIENT_SHA256
     assert apply_diff(upstream, diff) == patched
+
+
+def test_the_patched_client_says_whose_it_is_and_that_knight_changed_it():
+    """The Apache License 2.0, section 4 (b), asks a changed file to carry a prominent notice of it; the image takes the file alone."""
+    first, second = (FOLDER / "mcp_client.py").read_text(encoding="utf-8").splitlines()[:2]
+    assert first == "# From Snyk Agent Scan 0.6.11, agent_scan/mcp_client.py. Copyright 2025 Invariant Labs AG. Apache License 2.0."
+    assert second == "# Changed by Knight: mcp_client.patch beside this file lists each change."
 
 
 def test_the_diff_applied_to_the_wheels_own_client_gives_the_patched_file():

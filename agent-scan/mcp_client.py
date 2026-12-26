@@ -1,3 +1,5 @@
+# From Snyk Agent Scan 0.6.11, agent_scan/mcp_client.py. Copyright 2025 Invariant Labs AG. Apache License 2.0.
+# Changed by Knight: mcp_client.patch beside this file lists each change.
 import asyncio
 import logging
 import os

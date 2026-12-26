@@ -43,6 +43,7 @@ ALLOWED = frozenset({
     "URL", "USB", "UTC", "UTF", "VM", "XML", "YAML", "AES", "GNU", "HMAC", "NUL", "POSIX", "URI", "UUID",
     "AGENTS", "CONTRIBUTING", "DISCLAIMER", "GOVERNANCE", "LICENSE", "LIMITATIONS", "MANIFEST", "NOTICE", "README",
     "SECURITY", "STATE", "TODO", "CODEOWNERS", "UNVERIFIED", "HOME", "PATH",
+    "AG",  # a company's legal form, in a copyright line that stays as its owner wrote it
     "SIGHUP", "SIGINT", "SIGKILL", "SIGQUIT", "SIGTERM", "SIGABRT", "SIGILL", "SIGTRAP", "SIGBUS", "SIGFPE", "SIGSEGV",
     "SIGSTKFLT", "SIGSYS", "SIGPIPE",
     "EACCES", "EAGAIN", "EBADF", "EEXIST", "EINTR", "EINVAL", "EISDIR", "ELOOP", "ENAMETOOLONG", "ENOENT", "ENOSPC",
