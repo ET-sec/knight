@@ -1329,16 +1329,17 @@ def test_limitations_says_smugglex_calls_the_cl_te_probe_te_cl() -> None:
     assert "`tests/live/test_smuggle_cache_live.py`" in closed and "reads the probe from the raw report" in closed
 
 
-def test_limitations_says_the_cache_scanner_is_built_from_its_release_commit_with_two_modules_raised() -> None:
+def test_limitations_says_the_cache_scanner_is_built_from_its_release_commit_with_three_modules_raised() -> None:
     """The Web Cache Vulnerability Scanner is built from source as naabu is, and
-    its row says what that trusts and what it changes: the commit tagged 2.0.0 by its module version, the two modules
+    its row says what that trusts and what it changes: the commit tagged 2.0.0 by its module version, the three modules
     raised past the release's pins and that the upstream never tested those versions, go.sum as the check, the database
     key not used yet, the build step that stops when the release catches up, and an image scan still owed. The live runs'
     install built the image, so the row no longer says it was never built."""
     gap, effect, closed = _row_with(_gap_rows(), "Web Cache Vulnerability Scanner is built from its 2.0.0 commit")
-    assert "two modules raised past the release's pins" in gap
+    assert "three modules raised past the release's pins" in gap
     for named in ("from 2026-12-10 it took the upstream's prebuilt binary", "names that commit as the module version", "as naabu is built", "`v0.0.0-20250824140513-dcbff2215b7a`",
                   "`golang.org/x/net` from v0.43.0 to v0.64.0", "`golang.org/x/text` from v0.28.0 to v0.44.0",
+                  "`github.com/klauspost/compress` from v1.18.0 to v1.20.2", "That scan is older than the raise of `compress`",
                   "never released WCVS with and never tested it against", "`wcvs/go.sum`", "is not used yet",
                   "test_the_build_stops_once_the_release_pins_the_raised_versions_itself",
                   "has not been scanned by any Knight check yet", "the live runs' `knight tools install` built it"):

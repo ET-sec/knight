@@ -4,9 +4,10 @@
 # (Apache-2.0).
 #
 # Built from source, as naabu/ builds naabu. The 2.0.0 release binaries
-# carry golang.org/x/net v0.43.0 and golang.org/x/text v0.28.0, the release's own pins, each with a fixable High
-# advisory. go.mod names WCVS as a tool at the commit tagged 2.0.0, which the Go module proxy names
-# v0.0.0-20250824140513-dcbff2215b7a since the tag has no v, and raises those two modules past the release's pins;
+# carry golang.org/x/net v0.43.0, golang.org/x/text v0.28.0 and github.com/klauspost/compress v1.18.0, the release's
+# own pins, each with a fixable High advisory. go.mod names WCVS as a tool at the commit tagged 2.0.0, which the Go
+# module proxy names v0.0.0-20250824140513-dcbff2215b7a since the tag has no v, and raises those three modules past the
+# release's pins;
 # go.sum pins every module by hash, and the download checks each against go.sum, as naabu's does
 # (config/supply/trust.yaml, kind gosumdb; the Go checksum database key it pins waits for a later release). The
 # download is the one step that reaches the network; every later step runs with --network=none, and the build runs
@@ -32,7 +33,7 @@ RUN --network=none cmp go.sum /knight/go.sum && go mod verify
 # The release's own go.mod still requires each raised module at the pin go.mod raises, or the build stops: a WCVS bump
 # whose release raised them itself is read again, and the raise is dropped or moved past the new pin
 # (tests/test_wcvs.py test_the_build_stops_once_the_release_pins_the_raised_versions_itself).
-RUN --network=none up="$(go list -m -f '{{.Dir}}' github.com/Hackmanit/Web-Cache-Vulnerability-Scanner)/go.mod" && test "$(grep -cE '^[[:space:]]+golang\.org/x/net v0\.43\.0( |$)' "$up")" -eq 1 && test "$(grep -cE '^[[:space:]]+golang\.org/x/text v0\.28\.0( |$)' "$up")" -eq 1
+RUN --network=none up="$(go list -m -f '{{.Dir}}' github.com/Hackmanit/Web-Cache-Vulnerability-Scanner)/go.mod" && test "$(grep -cE '^[[:space:]]+golang\.org/x/net v0\.43\.0( |$)' "$up")" -eq 1 && test "$(grep -cE '^[[:space:]]+golang\.org/x/text v0\.28\.0( |$)' "$up")" -eq 1 && test "$(grep -cE '^[[:space:]]+github\.com/klauspost/compress v1\.18\.0( |$)' "$up")" -eq 1
 RUN --network=none GOPROXY=off go build -trimpath -ldflags='-s -w' -o /out/wcvs github.com/Hackmanit/Web-Cache-Vulnerability-Scanner
 
 # The image Knight runs: the same base, standard library only, so nothing is installed. pip, ensurepip and every shell

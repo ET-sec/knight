@@ -180,10 +180,11 @@ rows:
   # The Web Cache Vulnerability Scanner publishes no signature Knight can check (release 2.0.0 carries one checksums
   # file and no .asc, .sig or Sigstore bundle), so from 2026-12-10 it installed its prebuilt binary by pinned hash on
   # the exempt list. Knight builds it from source at the commit
-  # tagged 2.0.0, as naabu is built: wcvs/go.mod names that commit's module version and raises golang.org/x/net and
-  # golang.org/x/text past the release's pins, and go mod download checks every module against go.sum, as naabu's
-  # does. The identity below is the Go checksum database's key line, pinned for a later release as naabu's is.
-  # The 2.0.0 commit was published 2025-08-24, more than 7 days before it was pinned.
+  # tagged 2.0.0, as naabu is built: wcvs/go.mod names that commit's module version and raises golang.org/x/net,
+  # golang.org/x/text and github.com/klauspost/compress past the release's pins, and go mod download checks every module
+  # against go.sum, as naabu's does. The identity below is the Go checksum database's key line, pinned for a later
+  # release as naabu's is. The 2.0.0 commit was published 2025-08-24, more than 7 days before
+  # it was pinned.
   - tool: web-cache-vulnerability-scanner
     kind: gosumdb
     identity: sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+s3Ux18htTTAD8OuAn8

@@ -784,16 +784,17 @@ def test_the_wall_clock_sits_under_the_profiles_timeout(cache):
 
 
 # --- the build from source ---------------------------------------------
-# WCVS 2.0.0's release binaries carry golang.org/x/net v0.43.0 (GO-2026-5026) and golang.org/x/text v0.28.0
-# (GO-2026-5970), the release's own pins. The image builds WCVS from its 2.0.0 commit through the Go module proxy, as
-# naabu/ builds naabu: wcvs/go.mod names WCVS as a tool and raises the two modules past the release's pins, go.sum
+# WCVS 2.0.0's release binaries carry golang.org/x/net v0.43.0 (GO-2026-5026), golang.org/x/text v0.28.0
+# (GO-2026-5970) and github.com/klauspost/compress v1.18.0 (GHSA-fpmh-frq8-7rj8, GHSA-259r-337f-4rfw), the release's
+# own pins. The image builds WCVS from its 2.0.0 commit through the Go module proxy, as
+# naabu/ builds naabu: wcvs/go.mod names WCVS as a tool and raises the three modules past the release's pins, go.sum
 # checks every module, and the trust row is gosumdb. Each test below failed before the fix
 WCVS_MODULE = "github.com/Hackmanit/Web-Cache-Vulnerability-Scanner"
 # The Go module proxy's name for the commit WCVS tagged 2.0.0 (the tag has no v, so it is no module version).
 WCVS_COMMIT = "v0.0.0-20250824140513-dcbff2215b7a"
 # What the 2.0.0 release's own go.mod requires, and what wcvs/go.mod raises each to.
-RELEASE_PINS = {"golang.org/x/net": "v0.43.0", "golang.org/x/text": "v0.28.0"}
-RAISED = {"golang.org/x/net": "v0.64.0", "golang.org/x/text": "v0.44.0"}
+RELEASE_PINS = {"golang.org/x/net": "v0.43.0", "golang.org/x/text": "v0.28.0", "github.com/klauspost/compress": "v1.18.0"}
+RAISED = {"golang.org/x/net": "v0.64.0", "golang.org/x/text": "v0.44.0", "github.com/klauspost/compress": "v1.20.2"}
 
 
 def _semver(version: str) -> tuple[int, ...]:
@@ -804,7 +805,7 @@ def _requires(text: str) -> dict[str, str]:
     return dict(re.findall(r"(?m)^\s*(?:require\s+)?(\S+) (v\S+)(?:\s|$)", text))
 
 
-def test_wcvs_go_mod_names_the_release_commit_as_a_tool_and_raises_x_net_and_x_text():
+def test_wcvs_go_mod_names_the_release_commit_as_a_tool_and_raises_three_modules():
     mod = (ROOT / "wcvs" / "go.mod").read_text(encoding="utf-8")
     assert mod.startswith("module knight/wcvs\n") and f"\ntool {WCVS_MODULE}\n" in mod
     requires = _requires(mod)
@@ -822,7 +823,7 @@ def test_the_build_stops_once_the_release_pins_the_raised_versions_itself():
     # the release's own pin, the one wcvs/go.mod raises. A bump to a release that raised them itself stops the build, and
     # this test then fails until the raise is dropped or moved past the new pin, so the raise never rots.
     text = (ROOT / "wcvs" / "Dockerfile").read_text(encoding="utf-8")
-    checked = dict(re.findall(r"\^\[\[:space:\]\]\+(golang\.org/x/[a-z]+) (v[0-9.]+)\(", text.replace("\\.", ".")))
+    checked = dict(re.findall(r"\^\[\[:space:\]\]\+((?:golang\.org/x|github\.com/klauspost)/[a-z]+) (v[0-9.]+)\(", text.replace("\\.", ".")))
     assert checked == RELEASE_PINS
     requires = _requires((ROOT / "wcvs" / "go.mod").read_text(encoding="utf-8"))
     for module, pin in checked.items():
