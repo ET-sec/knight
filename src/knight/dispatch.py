@@ -379,6 +379,23 @@ class Results(list):
     """The results, in the order the calls were given, and `paused`: why the run paused, or None."""
 
     paused: str | None = None
+    # The kinds of the entries this run ends without, since the audit chain did not take them (authorize.Prover.finish).
+    unwritten: tuple[str, ...] = ()
+
+
+def _drained(cred: credential.RunCredential | None, prover: authorize.Prover, drain: Callable[[], None]) -> tuple[str, ...]:
+    """Run `drain` under the run's credential, then wait for a stop still at work and for the entries it owes; the kinds
+    the chain still did not take."""
+    if cred is None:
+        drain()
+        return ()
+    missing: list[str] = []
+    try:
+        with credential.Renewer(cred):
+            drain()
+    finally:
+        missing = prover.finish(cred)
+    return tuple(missing)
 
 
 # Why a call the caller's hold stopped, once it held its target's slot or as its lane prepared it, was not run.
@@ -778,13 +795,9 @@ def execute_many(
                 raise
         settle(finished)
 
-    if cred is None:
-        drain()
-    else:
-        with credential.Renewer(cred):
-            drain()
+    unwritten = _drained(cred, prover, drain)
     # A call no worker answered is refused with the reason, never dropped.
     why = f"not run: the dispatcher stopped ({died[0]})" if died else "not run: the dispatcher stopped"
     done = Results(r if r is not None else run.Result("refused", dict(calls[n]), reasons=[why], failure_class=failure.INFRA_FATAL) for n, r in enumerate(results))
-    done.paused = paused[0] if paused else None
+    done.paused, done.unwritten = paused[0] if paused else None, unwritten
     return done

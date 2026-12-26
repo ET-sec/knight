@@ -52,6 +52,7 @@ Lanes never renew their own credentials; only this harness does.
 
 from __future__ import annotations
 
+import contextlib
 import secrets
 import threading
 import time
@@ -73,6 +74,8 @@ UNCOUNTED = tuple(failure.MARKS)
 # The pauses before each retry of a renewal that failed on Knight's own infrastructure (TRANSIENT). The failure after
 # the last pause revokes the credential with its reason.
 RENEW_RETRY_SECONDS = (1, 5, 15)
+# How long the end of a run waits for a renewal under way.
+RENEWER_END_SECONDS = 5
 # What a renewal retries: OSError from a chain write or a scope read, and a chain lock that stayed held. The owner's
 # proof needs no entry here: Prover.check turns authorize.ProofUnknown into an unknown answer, which Prover.recheck
 # asks again itself within decision 0014's bound, so it never reaches renew.
@@ -143,10 +146,18 @@ class RunCredential:
         self.run_id = ",".join(sorted(self.run_ids))
         self._recheck = recheck
         self.scope = scope
+        # Held through a renewal, its wait for the chain's lock included.
         self._lock = threading.Lock()
+        # Held only to read or set the two below, never while anything is written, so a revocation waits for nothing.
+        self._state = threading.Lock()
         self.revoked_reason: str | None = None
         # (cause, reason) when a revocation also killed the run's running containers (revoke kills=True); see killed.
         self._killed: tuple[str, str] | None = None
+        # What the revocation's entry says besides its token, the token it was last written for, and whether the chain
+        # still owes the entry (write_owed).
+        self._revocation: dict[str, Any] = {}
+        self._revoked_token: str | None = None
+        self.owes = False
         # Set when the run ends (end); it wakes a renewal waiting to ask about an owner's proof again (wait, ended).
         self._ended = threading.Event()
         self.token = ""
@@ -172,27 +183,47 @@ class RunCredential:
         )
         self.token, self.renewed_at, self.expires, self.issued_seq = token, renewed, expires, entry["seq"]
 
-    def revoke(self, reason: str, kills: bool = False, cause: str | None = None) -> None:
+    def revoke(self, reason: str, kills: bool = False, cause: str | None = None, after: Callable[[], None] | None = None) -> None:
         """Revoke for good. Never raises: the revocation holds in memory even when the chain cannot take its entry.
+
+        `after`, when given, is called once the revocation holds in memory and before its entry is written, for a kill
+        that must wait for no lock (authorize.Prover._stop). It is called for a credential revoked before as well.
 
         `kills` says the revocation also kills the run's running containers, for `cause` (`proof_stale` when an
         owner's proof could not be checked within decision 0014's bound), so a call whose tool that kill ended is
         recorded halted with the cause (killed), never as a tool that failed.
         """
-        with self._lock:
+        with self._state:
             if kills and self._killed is None:
                 self._killed = (cause or "credential_revoke", reason)
-            if self.revoked_reason is not None:
+            first = self.revoked_reason is None
+            if first:
+                self.revoked_reason = reason
+                self._revocation = {"reason": reason, **({"kills": True, "cause": cause} if kills else {})}
+                self.owes = True
+        if after is not None:
+            after()
+        if not first:
+            return
+        try:
+            self.write_owed()
+        except Exception:  # noqa: BLE001, S110 - a chain that cannot take the entry must not keep the credential alive
+            pass
+
+    def write_owed(self) -> None:
+        """Write the revocation's entry when the chain has not taken it yet: as the credential is revoked, and once more
+        as the run ends (authorize.Prover.finish). Raises what the chain raises; the entry is then still owed."""
+        with self._state:
+            if not self.owes:
                 return
-            self.revoked_reason = reason
-            try:
-                audit.append(self.engagement, "credential_revoke", {"run_id": self.run_id, "token_id": self.token[:8], "reason": reason, **({"kills": True, "cause": cause} if kills else {})})
-            except Exception:  # noqa: BLE001, S110 - a chain that cannot take the entry must not keep the credential alive
-                pass
+            token = self.token[:8]
+        audit.append(self.engagement, "credential_revoke", {"run_id": self.run_id, "token_id": token, **self._revocation})
+        with self._state:
+            self.owes, self._revoked_token = False, token
 
     def killed(self) -> tuple[str, str] | None:
         """The cause and the reason when a revocation killed the run's running work, else None: the dispatcher's run_killed."""
-        with self._lock:
+        with self._state:
             return self._killed
 
     def wait(self, seconds: float) -> bool:
@@ -246,6 +277,9 @@ class RunCredential:
             try:
                 return self._renew_once()
             except _Transient as exc:
+                if self.revoked_reason is not None:
+                    # The check stopped the run, and what failed is an entry of that stop, which the run's end tries again.
+                    return False
                 self._renew_failed(attempt, exc)
                 if pause is None:
                     self.revoke(f"the run credential could not be renewed after {attempt} tries: {exc.reason}")
@@ -292,6 +326,11 @@ class RunCredential:
         counted: list[str] = []
 
         def unrefused(entries: list[dict[str, Any]]) -> str | None:
+            # A revocation waits for no renewal (`_state`), so one that landed while this waited for the chain's lock is
+            # read here, and nothing is renewed after it.
+            if self.revoked_reason is not None:
+                counted.append(self.revoked_reason)
+                return counted[0]
             # Read under the chain's write lock: a close that landed since the check above refuses the renewal in its own
             # words, and no refusal lands between this count and the renewal entry.
             shut = audit.closed_entry(entries)
@@ -310,6 +349,16 @@ class RunCredential:
                     return False
                 self._issue("renew", unrefused)
                 self.scope = scope
+            with self._state:
+                # A revocation that landed between the renewal's entry and its token names the token before it, and the
+                # chain would then show the new one alive: it is written for the new one too.
+                late = self.revoked_reason is not None
+                if late and self._revoked_token not in (None, self.token[:8]):
+                    self.owes = True
+            if late:
+                with contextlib.suppress(Exception):
+                    self.write_owed()
+                return False
         except audit.LockTimeout as exc:
             raise _Transient(f"the renewal could not be written to the audit chain: {exc}", exc.failure_class) from exc
         except TRANSIENT as exc:
@@ -371,4 +420,5 @@ class Renewer:
         self._stop.set()
         # A renewal waiting between retries of an owner's proof wakes here, so nothing outlives the run.
         self.credential.end()
-        self._thread.join(timeout=5)
+        # A stop this renewal is still at is waited for after this, however long it takes (authorize.Prover.finish).
+        self._thread.join(timeout=RENEWER_END_SECONDS)

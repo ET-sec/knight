@@ -667,6 +667,15 @@ def test_a_run_with_a_failed_call_and_a_refused_call_exits_refused(home, tmp_pat
     assert run_calls(tmp_path, keys, monkeypatch, lambda kwargs: dispatch.Results([refused, halted])) == campaign.RUN_HALTED
 
 
+@pytest.mark.parametrize(("status", "code"), [("done", campaign.RUN_ERROR), ("failed", campaign.RUN_ERROR), ("refused", campaign.RUN_REFUSED),
+                                              ("halted", campaign.RUN_HALTED)])
+def test_a_run_that_ends_with_entries_the_chain_did_not_take_never_exits_done(home, tmp_path, keys, monkeypatch, status, code):
+    # The entries that say why the run stopped, and set its legal hold, are missing, so its end is no plain one.
+    ended = dispatch.Results([run.Result(status, dict(CALL), reasons=["stand-in"])])
+    ended.unwritten = ("credential_revoke", "authorization_revoked")
+    assert run_calls(tmp_path, keys, monkeypatch, lambda kwargs: ended) == code
+
+
 def test_a_run_whose_worker_died_after_some_calls_exits_error(home, tmp_path, keys, monkeypatch):
     # A worker that dies leaves its calls refused as `not run: the dispatcher stopped`, which the chain never holds, so
     # RUN_REFUSED would read as refusals the chain hides (injection suspected). The run says it met an error instead.

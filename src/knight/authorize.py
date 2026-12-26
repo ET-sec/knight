@@ -146,6 +146,7 @@ address record (AAAA), canonical name record (CNAME), Delegation Signer
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
 import hashlib
 import ipaddress
@@ -156,6 +157,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -685,6 +687,14 @@ def _expired(proof: dict[str, Any], now: datetime) -> bool:
     return isinstance(expires, str) and _parse_stamp(expires) <= now
 
 
+def _say(line: str) -> None:
+    """One line on the screen of whoever runs this, or in knightd's log. Never raises: nothing here may end a stop."""
+    from knight.output import terminal
+
+    with contextlib.suppress(Exception):
+        print(terminal(line), file=sys.stderr, flush=True)
+
+
 class Prover:
     """Checks and remembers owner proofs for one run, and looks target names off the lab up (decision 0023).
 
@@ -722,6 +732,13 @@ class Prover:
         # Called with the reason when a proof stops holding, and with kills=True and the cause when a proof that could
         # not be checked reached decision 0014's bound; the dispatcher points it at the run credential.
         self.on_revoke: Callable[..., None] | None = None
+        # The entries the chain did not take, by kind, oldest first: each is tried again before the next check's own
+        # (_write_late) and as the run ends (finish).
+        self._late: list[tuple[str, Callable[[], None]]] = []
+        # How many stops are at work, and whether one's own entry is in the chain, which sets the legal hold.
+        self._stopping = threading.Condition()
+        self._stops = 0
+        self._stop_written = False
         # The pause before each retry of a due proof that could not be checked; True means the run is over, so stop
         # asking. The dispatcher points it at the run credential, whose end wakes it.
         self.wait: Callable[[float], bool] = _sleep
@@ -1000,14 +1017,73 @@ class Prover:
             return cached[1]
         if not fresh and cached and pending is not None and now < self._stale_at(scope, cached[0]) and not _expired(cached[1], now):
             return pending
-        return self._settle(scope, entry, key, self.check(scope, entry))
+        result, lookups = self._ask(scope, entry)
+
+        def own() -> None:
+            self._write_check(scope, entry, result, lookups)
+
+        with self._lock:
+            current = self._cache.get(key)
+        if holds(result) or current is None or not holds(current[1]):
+            # The check's entry first: an answer the chain did not take is not remembered, and no call runs on it.
+            self._write(own)
+            return self._settle(scope, entry, key, result)
+        # The answer that held does not any more: it is judged and acted on first, and the entry comes after.
+        return self._settle(scope, entry, key, result, own)
+
+    def _write(self, own: Callable[[], None]) -> None:
+        """Write a check's entry, `own`, behind those the chain still owes."""
+        self._write_late()
+        own()
+
+    def _write_late(self) -> None:
+        """Write the entries the chain did not take (`_late`), oldest first. The first it still does not take is kept
+        with those behind it, and its error raised."""
+        while True:
+            with self._lock:
+                if not self._late:
+                    return
+                kind, write = self._late.pop(0)
+            try:
+                write()
+            except Exception:
+                with self._lock:
+                    self._late.insert(0, (kind, write))
+                raise
+
+    def finish(self, cred: credential.RunCredential) -> list[str]:
+        """The end of a run: wait for a stop still at work, then try the entries the chain did not take once more. The
+        kinds it still does not take, said on the screen too; empty when nothing is owed. Never raises for the chain.
+
+        A stop kills first and writes after, so the call it kills can end the run before its entries are
+        written, and those entries set the legal hold.
+        """
+        with self._stopping:
+            if not self._stopping.wait_for(lambda: self._stops == 0, credential.RENEWER_END_SECONDS):
+                _say("the run is over, and its stop is still at work: waiting for its entries in the audit chain, which set the legal hold")
+                self._stopping.wait_for(lambda: self._stops == 0)
+        why = ""
+        for write in (self._write_late, cred.write_owed):
+            try:
+                write()
+            except Exception as exc:  # noqa: BLE001 - said below, by name, and the run ends red for it
+                why = why or str(exc) or type(exc).__name__
+        with self._lock:
+            missing = [kind for kind, _ in self._late] + (["credential_revoke"] if cred.owes else [])
+            held = self._stop_written or not cred.owes
+        if missing:
+            _say(f"warning: this run ends with entries the audit chain did not take: {', '.join(missing)} ({why})"
+                 + ("" if held else f". So no legal hold stands for why it stopped ({cred.revoked_reason}): keep the evidence of {cred.engagement} yourself, and close or shred nothing of it"))
+        return missing
 
     def _stale_at(self, scope: dict[str, Any], checked: datetime) -> datetime:
         """Decision 0014's bound for a proof of `scope` whose last holding answer was checked at `checked`."""
         return checked + self.after(scope) + credential.RENEW_EVERY
 
-    def _settle(self, scope: dict[str, Any], entry: str, key: tuple[str, str], result: dict[str, Any]) -> dict[str, Any]:
-        """Keep a fresh answer and act on it: revoke when a holding proof stops holding, or note that it went unknown."""
+    def _settle(self, scope: dict[str, Any], entry: str, key: tuple[str, str], result: dict[str, Any], own: Callable[[], None] | None = None) -> dict[str, Any]:
+        """Keep a fresh answer and act on it: revoke when a holding proof stops holding, or note that it went unknown.
+        `own` writes the check's own entry, when it is not written yet: after the kill of a proof that stopped holding. One
+        the chain does not take is kept (`_late`)."""
         now = self._now()
         kept_at: datetime | None = None
         first = stale = revoke = False
@@ -1035,6 +1111,14 @@ class Prover:
                 self._unknown.pop(key, None)
                 self._owed.discard(key)
         if kept_at is not None:
+            if own is not None:
+                try:
+                    self._write(own)
+                except (audit.AuditError, OSError):
+                    # The calls get the unknown answer, which the gate refuses, and the bound must be looked at whether
+                    # or not this check could be written (decision 0014). The next check writes it, or the end of the run.
+                    with self._lock:
+                        self._late.append(("authorization_check", own))
             if first:
                 # One entry when a holding proof goes unknown, never one per retry; every check has its own entry too.
                 try:
@@ -1048,7 +1132,9 @@ class Prover:
                             self._owed.add(key)
             return result
         if revoke:
-            self._stop(scope, entry, result, stale)
+            self._stop(scope, entry, result, stale, own=own)
+        elif own is not None:
+            self._write(own)
         return result
 
     def _stale(self, scope: dict[str, Any], checked: datetime, result: dict[str, Any]) -> dict[str, Any]:
@@ -1064,23 +1150,82 @@ class Prover:
             **({"outside": result["outside"]} if result.get("outside") else {}),
         }
 
-    def _stop(self, scope: dict[str, Any], entry: str, result: dict[str, Any], stale: bool, why: str | None = None) -> None:
-        """Whatever noticed first, a call or the credential's check, the run stops here."""
+    def _stop(self, scope: dict[str, Any], entry: str, result: dict[str, Any], stale: bool, why: str | None = None, own: Callable[[], None] | None = None) -> None:
+        """_stop_now, marked as at work until it is over, so the end of the run waits for it (finish)."""
+        with self._stopping:
+            self._stops += 1
+        try:
+            self._stop_now(scope, entry, result, stale, why, own)
+        finally:
+            with self._stopping:
+                self._stops -= 1
+                self._stopping.notify_all()
+
+    def _stop_now(self, scope: dict[str, Any], entry: str, result: dict[str, Any], stale: bool, why: str | None, own: Callable[[], None] | None) -> None:
+        """Whatever noticed first, a call or the credential's check, the run stops here: the credential is revoked in
+        memory, the containers are killed, and only then is anything written, since each entry can wait for the chain's
+        lock as long as another process holds it. `own` writes the check's own entry, tried once more after the stop's
+        own when the chain did not take it. What it takes neither time is kept for the end of the run (finish)."""
         engagement = str(scope.get("engagement", ""))
         why = why or _lost(entry, result)
+        done: list[audit.Killed] = []
+        unwritten: list[Callable[[], None]] = []
+
+        def kill() -> None:
+            # Once, called by the revocation, or below when nothing takes one.
+            if done:
+                return
+            # Said at once, since the kill waits for every daemon, and it may be all that ever says it: on a full disk no
+            # entry can be written.
+            _say(f"the run is stopped: {why}; killing what runs, no new call starts")
+            done.append(audit.stop_containers(engagement))
+            missed = "; ".join(getattr(done[0], "errors", []))
+            _say(f"killed {len(done[0])} running container{'' if len(done[0]) == 1 else 's'} of the stopped run"
+                 + (f". Not every kill was confirmed: {missed}" if missed else ""))
+            if own is not None:
+                try:
+                    self._write(own)
+                except Exception:  # noqa: BLE001 - tried again below: the revocation's and the stop's entries come first
+                    unwritten.append(own)
+
         if self.on_revoke is not None:
             # No new calls start: the run credential every worker checks is revoked first. A stale proof's revocation
-            # also says it kills, so a call whose tool the kill below ends is recorded halted with its cause.
+            # also says it kills, so a call whose tool the kill ends is recorded halted with its cause.
             if stale:
-                self.on_revoke(why, kills=True, cause=PROOF_STALE)
+                self.on_revoke(why, kills=True, cause=PROOF_STALE, after=kill)
             else:
-                self.on_revoke(why)
-        killed = audit.stop_containers(engagement)
+                self.on_revoke(why, after=kill)
+        kill()
+        # Read whole, not by its number, so the walk over the reasons (tests/test_authorize.py) follows it to the kill above.
+        killed = next(iter(done))
+
+        def stop_line() -> None:
+            self._write_stop(engagement, entry, result, stale, killed)
+
+        written = False
+        missing = f"this stop's entry, authorization_revoked{', nor the entry of the check behind it, authorization_check' if unwritten else ''}"
+        try:
+            stop_line()
+            written = True
+            missing = "the entry of the check behind this stop, authorization_check; the stop's own is written"
+            while unwritten:
+                self._write(unwritten[0])
+                unwritten.pop()
+        except Exception as exc:
+            with self._lock:
+                self._late += [("authorization_check", write) for write in unwritten]
+                if not written:
+                    self._late.append(("authorization_revoked", stop_line))
+            _say(f"warning: the audit chain did not take {missing} ({exc}); what ran is killed and no new call starts all the same")
+            raise
+
+    def _write_stop(self, engagement: str, entry: str, result: dict[str, Any], stale: bool, killed: audit.Killed) -> None:
         # Every daemon the kill did not reach is named, so nothing reads as stopped that was never reached.
         audit.append(engagement, "authorization_revoked", {"entry": entry, "reason": result.get("reason"), **({"outside": result["outside"]} if result.get("outside") else {}),
                                                            "containers_killed": list(killed), "containers_swept": list(getattr(killed, "swept", [])), "containers_left": list(getattr(killed, "left", [])), "kill_error": "; ".join(getattr(killed, "errors", [])) or None, "stopped_error": "; ".join(getattr(killed, "stopped_errors", [])) or None,
                                                            **({"cause": PROOF_STALE} if stale else {}),
                                                            **({"failure_class": failure.INFRA_FATAL} if result.get("failure_class") == failure.INFRA_FATAL else {})})
+        self._stop_written = True
 
     def recheck(self, scope: dict[str, Any]) -> dict[str, Any]:
         """For the run credential: check again every proof older than `after` of its summary's scope. A proof that stopped holding stops the run.
@@ -1375,6 +1520,16 @@ class Prover:
 
     def check(self, scope: dict[str, Any], entry: str) -> dict[str, Any]:
         """Check one entry now and record the result, with every lookup, in the audit chain."""
+        result, lookups = self._ask(scope, entry)
+        self._write_check(scope, entry, result, lookups)
+        return result
+
+    @staticmethod
+    def _write_check(scope: dict[str, Any], entry: str, result: dict[str, Any], lookups: list[dict[str, Any]]) -> None:
+        audit.append(str(scope.get("engagement", "")), "authorization_check", {"entry": entry, **result, "lookups": lookups})
+
+    def _ask(self, scope: dict[str, Any], entry: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Check one entry now: the result and every lookup, written nowhere yet."""
         lookups: list[dict[str, Any]] = []
         now = self._now()
         if entry.startswith(ADDRESS_KEY) and SERVED_SEPARATOR in entry:
@@ -1406,8 +1561,7 @@ class Prover:
             # names the type and hash alone (doh._failure). Knight's own errors above keep their words.
             result = {"verified": False, "method": method, "reason": f"the proof check raised {doh._failure(exc)}"}
         result["checked_at"] = now.strftime(STAMP)
-        audit.append(str(scope.get("engagement", "")), "authorization_check", {"entry": entry, **result, "lookups": lookups})
-        return result
+        return result, lookups
 
     @staticmethod
     def _well_known(scope: dict[str, Any]) -> list[str]:

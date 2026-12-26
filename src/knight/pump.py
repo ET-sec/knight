@@ -974,6 +974,7 @@ class Pump:
                 observe.clear(ids)
                 self._release(sub, ids, handed - freed, taken)
                 self._settle(sub, ids, calls, taken - answered, results)
+                failed += [f"it ended with entries the audit chain did not take: {', '.join(results.unwritten)}"] if results is not None and results.unwritten else []
                 if failed:
                     self._hold(sub, DISPATCH_FAILED, f"submission {sub.sub_id} stopped: {failed[0]}")
                 paused = results.paused if results is not None and results.paused is not None else None

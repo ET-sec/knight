@@ -1012,10 +1012,14 @@ def _job(scope_path: Path, public_key: Path, sarif_path: Path, verified: dict[st
         results = dispatch.execute_many(calls(jobs, engagement, run_id), verified, public_key, recheck=recheck, prover=prover,
                                         settle_by=dispatch.settle_deadline(verified))
         trouble = problems(results, results.paused)
+        if results.unwritten:
+            trouble.append(f"the audit chain did not take {', '.join(results.unwritten)} as the scan ended")
         checked = None
         if not trouble:
             checked = verifier.verify(engagement, run_id + VERIFY_SUFFIX, verified, public_key, recheck=recheck, prover=prover)
             trouble += problems(checked.results, checked.paused)
+            if checked.unwritten:
+                trouble.append(f"the audit chain did not take {', '.join(checked.unwritten)} as the verify ended")
             unrecorded = sum(o.result == "unrecorded" for o in checked.outcomes)
             if unrecorded:
                 trouble.append(f"{unrecorded} finding verdict{'s' if unrecorded != 1 else ''} could not be recorded")

@@ -1278,6 +1278,9 @@ def _run(args: argparse.Namespace) -> int:
             return campaign.RUN_ERROR
         if counts["refused"]:
             return campaign.RUN_REFUSED
+        if results.unwritten:
+            # Named on the screen as the run ended: the chain does not say why it stopped, so it never ends as done.
+            return campaign.RUN_ERROR
         return campaign.RUN_FAILED if counts["failed"] else campaign.RUN_DONE
     if not args.call:
         raise run.RunError("give --call for one call or --calls for many")
@@ -3818,7 +3821,7 @@ def _verify_findings(args: argparse.Namespace) -> int:
     # A halt that lands between two calls leaves the later ones refused, not halted, so the halt file is read too.
     if any(r.status == "halted" for r in report.results) or audit.halted(args.engagement):
         return campaign.VERIFY_HALTED
-    return campaign.VERIFY_UNSETTLED if counts["inconclusive"] or counts["unrecorded"] else campaign.VERIFY_DONE
+    return campaign.VERIFY_UNSETTLED if counts["inconclusive"] or counts["unrecorded"] or report.unwritten else campaign.VERIFY_DONE
 
 
 def _verify_replay_options(verify_cmd: argparse.ArgumentParser) -> None:
@@ -3848,7 +3851,7 @@ def _retest_lines(args: argparse.Namespace, report: verifier.Report) -> int:
         print(f"ALERT: {dispatch.PAUSED}. Read knight audit attempts and check the targets; the run id stays refused until knight audit acknowledge, or start a new run.", file=sys.stderr)
     if any(r.status == "halted" for r in report.results) or audit.halted(args.engagement):
         return campaign.VERIFY_HALTED
-    return campaign.VERIFY_UNSETTLED if counts["cannot_confirm"] or counts["unrecorded"] or not report.outcomes else campaign.VERIFY_DONE
+    return campaign.VERIFY_UNSETTLED if counts["cannot_confirm"] or counts["unrecorded"] or report.unwritten or not report.outcomes else campaign.VERIFY_DONE
 
 
 def _verify_ai(args: argparse.Namespace, verified: dict[str, Any], prover: authorize.Prover) -> int:
@@ -3941,11 +3944,12 @@ def _verify_ai(args: argparse.Namespace, verified: dict[str, Any], prover: autho
 
 def _ai_exit(report: verifier.AiReport, halted: bool) -> int:
     """knight verify --ai's exit status: 3 when a call was halted or the engagement is (`halted`), 0 when a verdict of
-    reproduced or not reproduced was written and the plant is not left in place, and 1 otherwise."""
+    reproduced or not reproduced was written, the plant is not left in place and the chain took every entry of the
+    run's end, and 1 otherwise."""
     if halted or any(r.status == "halted" for r in report.results):
         return 3
     done = [o for o in report.outcomes if o.result in ("reproduced", "not_reproduced")]
-    return 0 if done and report.removed is not False else 1
+    return 0 if done and report.removed is not False and not report.unwritten else 1
 
 
 # knight verify --ai's pause line when the pause refused the remove: a new run id would leave the plant on the target, so

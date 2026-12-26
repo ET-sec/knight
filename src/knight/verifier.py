@@ -394,6 +394,8 @@ class Report:
     results: list[run.Result] = field(default_factory=list)
     outcomes: list[Outcome] = field(default_factory=list)
     paused: str | None = None
+    # The kinds of the entries the chain did not take as a run of its calls ended (dispatch.Results.unwritten).
+    unwritten: list[str] = field(default_factory=list)
     # The candidates only a callback confirms (callbacks): judged on one read of Knight's listener, never replayed.
     callbacks: list[dict[str, Any]] = field(default_factory=list)
     # The two-account read's candidates (swaps): judged on each one's swap call's own record, never replayed.
@@ -859,6 +861,7 @@ def verify(
                                         settle_by=dispatch.settle_deadline(verified_scope),
                                         statuses=findings.REPLAYED if retesting is not None else findings.CANDIDATE)
         report.paused = report.paused or results.paused
+        report.unwritten += results.unwritten
         return list(results)
 
     # Ordinal 1 of every request first. Ordinals 2 and 3 go only for a request whose first call finished, so a request
@@ -1875,6 +1878,7 @@ class AiReport:
     unread_after_remove: bool = False
     reason: str | None = None
     paused: str | None = None
+    unwritten: list[str] = field(default_factory=list)  # as Report's
 
 
 @dataclass
@@ -2106,6 +2110,7 @@ def verify_ai(
                                recheck=recheck, prover=prover, call_ids=call_ids, settle_by=dispatch.settle_deadline(verified_scope),
                                batch_doc=batch_doc)
         report.paused = report.paused or results.paused
+        report.unwritten += results.unwritten
         report.results += list(results)
         return list(results)
 
