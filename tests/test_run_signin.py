@@ -1044,8 +1044,8 @@ SWAP = dict(SIGNIN, run_id="w1", profile="swap", owner_account="owner",
 SWAP_ARGV = ["signin", "--swap", "--address", "172.18.0.2", "--host-header", "juice-shop.lab.test:3000", "--target",
              "juice-shop.lab.test", "--scheme", "http", "--port", "3000", "--kind", "json", "--path", "/rest/user/login",
              "--username-field", "email", "--password-field", "password", "--session-kind", "bearer", "--session-name",
-             "token", "--session-send", "header", "--request-method", "GET", "--request-path", OBJECT_PATH,
-             "--marker", MARKER]
+             "token", "--check-path", "/rest/user/whoami", "--session-send", "header", "--request-method", "GET",
+             "--request-path", OBJECT_PATH, "--marker", MARKER]
 
 
 def swap_profile() -> profile.Profile:
@@ -1140,6 +1140,7 @@ def swap_line(error: str | None = None) -> bytes:
     one = {"owner": read, "actor": read, "none": dict(read, status=401, marker_seen=False)}
     rounds = None if error else [one, one, one]
     return json.dumps({"owner_signin_status": 401 if error else 200, "actor_signin_status": None if error else 200,
+                       "checks": None if error else [{"owner": 200, "actor": 200, "none": 401}] * 2,
                        "rounds": rounds, "error": error, "nonce": LINE_NONCE}).encode() + b"\n"
 
 
@@ -1370,6 +1371,7 @@ def seed_line(error: str | None = None, written: int = 204) -> bytes:
                                                   "canary_seen": False}}
     rounds = None if error else [one, one, one]
     return json.dumps({"owner_signin_status": 401 if error else 200, "actor_signin_status": None if error else 200,
+                       "checks": None if error else [{"owner": 200, "actor": 200, "none": 401}] * 2,
                        "seed_status": None if error else written, "canary_sha256": None if error else "c" * 64,
                        "rounds": rounds, "error": error, "nonce": LINE_NONCE}).encode() + b"\n"
 
@@ -1406,7 +1408,7 @@ def test_a_seed_line_with_an_error_word_fails_the_call_and_its_outcome_says_to_t
 def test_a_seed_whose_read_failed_after_its_write_was_answered_logs_the_writes_status(swap_world):
     w = swap_world
     whole = json.loads(seed_line(written=200))
-    w.fake.answers["signin.seed"] = lambda r: json.dumps({**whole, "rounds": whole["rounds"][:1], "error": "timeout"}).encode() + b"\n"
+    w.fake.answers["signin.seed"] = lambda r: json.dumps({**whole, "checks": whole["checks"][:1], "rounds": whole["rounds"][:1], "error": "timeout"}).encode() + b"\n"
     result = w.run(copy.deepcopy(SEED), allow_rootful=True)
     assert result.status == "failed" and result.swaps is None, result.reasons
     assert _entry(result)["change_outcome"] == {"sent": True, "status": 200, "replied": True}

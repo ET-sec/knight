@@ -2437,17 +2437,18 @@ def swap_marker(call: Any) -> tuple[bool, bool]:
     return True, access.echoed(marker, place["method"], place["path"], host_header(place["host"], place["scheme"], place["port"]))
 
 
-def access_verdict(body: dict[str, Any]) -> tuple[str, str]:
+def access_verdict(body: dict[str, Any], older: bool = False) -> tuple[str, str]:
     """The verdict on one access source's vouched record, so both its callers (knight verify's _judge_swaps and the
     reader's _swap_judged_again) say the same. The judge is the call's profile's, never the keys its line holds:
     a seeded read's record by access.judge_seed, a swap's by access.judge
-    with the call's marker (swap_marker). Which source a verdict rests on is access_source's. Raises access.JudgeError
-    as the judges do."""
+    with the call's marker (swap_marker). Which source a verdict rests on is access_source's. `older` asks for the older
+    rule, which a verdict already in a chain may have been written by; no new verdict is. Raises
+    access.JudgeError as the judges do."""
     call = body["call"]
     if (call.get("tool"), call.get("profile")) == SEED_SOURCE:
-        return access.judge_seed(body["swaps"][0])
+        return access.judge_seed(body["swaps"][0], older=older)
     marked, echoed = swap_marker(call)
-    return access.judge(body["swaps"][0], marked=marked, echoed=echoed)
+    return access.judge(body["swaps"][0], marked=marked, echoed=echoed, older=older)
 
 
 def planted_seed(reader: records.Reader, entry: Any) -> bool:
@@ -2963,6 +2964,12 @@ def _record_judged_again(row: RecordJudged, reader: records.Reader, f: dict[str,
         raise FindingError(f"{where} names evidence that is not its {name} call's")
     try:
         result, reason = row.judge(body)  # the swap's row judges by access_verdict (_judge_swap)
+        if row is SWAP_KIND and [result, reason] != [data.get("result"), data.get("reason")]:
+            # A drop on a refused actor nobody showed signed in, written by an older Knight: it is not forged, so it
+            # stands as it was written and the chain still reads; knight verify writes no such verdict any more.
+            before = access_verdict(body, older=True)
+            if list(before) == [data.get("result"), data.get("reason")]:
+                result, reason = before
     except JUDGE_ERRORS as exc:
         raise FindingError(f"{where} names {_an(name)} record the judge refuses: {exc}") from exc
     if [result, reason] != [data.get("result"), data.get("reason")]:

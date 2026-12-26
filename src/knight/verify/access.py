@@ -15,6 +15,13 @@ With a marker, a fixed word the owner's object holds:
 - inconclusive: anything else, an owner who cannot read their own object, rounds that disagree, a redirect, or a swap
   that did not finish its rounds.
 
+The actor's refusals drop a finding only when both sessions were shown signed in on the account's check path, before the
+reads and after them (`checks`): an actor that never signed in is refused everything, and that is no
+control that works. A session that ended during the reads, a check path that answers a request with no session too, a
+check with no reply and a record from an image before the checks each show no such thing, so a refused actor there is
+inconclusive (UNCHECKED). What the actor did read, and what a request with no session read, needs no such proof and is
+judged as before, so no check throws away a hole the reads have shown.
+
 With no marker the body hashes stand in for it, the actor's read counting as the owner's only when its body is the
 owner's own and not empty, so an object holding a time or a counter ends inconclusive.
 
@@ -40,6 +47,7 @@ from typing import Any
 RESULTS = ("reproduced", "not_reproduced", "inconclusive")
 WHO = ("owner", "actor", "none")
 ROUNDS = 3  # signin.py ROUNDS, parse.SWAP_ROUNDS
+CHECKS = 2  # parse.SWAP_CHECKS: before the reads and after them
 REFUSED = (401, 403, 404)
 
 ACTOR_READS = "the actor read the owner's object in every round, and a read with no session did not"
@@ -49,6 +57,8 @@ NO_BASELINE = "the owner did not read their own object in every round, so nothin
 ROUNDS_DISAGREE = "the three rounds did not agree on what the actor got"
 UNFINISHED = "the two-account read did not finish its three rounds"
 BODIES_DIFFER = "with no marker, the actor's body was not the owner's, and a body that holds a time or a counter differs"
+UNCHECKED = ("nothing shows that both accounts were signed in while the object was read, so a refused actor shows no control "
+             "that works; run the read again, with a check path that only a signed-in account gets")
 REDIRECTED = "a read was answered with a redirect, which is never followed and never counts as reading the object"
 MARKER_ECHOED = ("the marker is in the text the read itself sent, so a page that echoes the request would hold it, and "
                  "nothing is judged on it")
@@ -131,7 +141,28 @@ def _verdict(rounds: Sequence[dict[str, dict[str, Any]]], marked: bool) -> tuple
     return "inconclusive", BODIES_DIFFER if not marked else ROUNDS_DISAGREE
 
 
-def judge(record: Any, *, marked: bool, echoed: bool) -> tuple[str, str]:
+def _signed_in(record: dict[str, Any]) -> bool | None:
+    """Whether the record's checks show both sessions signed in before the reads and after them: a 2xx for each and none for
+    a request with no session, a null status among them showing nothing. None for a record of an image from before the
+    checks, which holds no such key."""
+    if "checks" not in record:
+        return None
+    checks = record["checks"]
+    return (isinstance(checks, list) and len(checks) == CHECKS
+            and all(isinstance(c, dict) and sorted(c) == sorted(WHO) and all(type(c[w]) is int for w in WHO)
+                    and _ok({"status": c["owner"]}) and _ok({"status": c["actor"]}) and not _ok({"status": c["none"]}) for c in checks))
+
+
+def _held(record: dict[str, Any], verdict: tuple[str, str], older: bool) -> tuple[str, str]:
+    """The verdict, or UNCHECKED where it rests on a refused actor nobody showed signed in. `older` keeps the older rule
+    for a record with no checks, for the reader alone (findings.access_verdict)."""
+    shown = _signed_in(record)
+    if verdict[1] not in (ACTOR_REFUSED, CANARY_REFUSED) or shown or (shown is None and older):
+        return verdict
+    return "inconclusive", UNCHECKED
+
+
+def judge(record: Any, *, marked: bool, echoed: bool, older: bool = False) -> tuple[str, str]:
     """The verdict on one swap record and its fixed reason, a word of RESULTS. Raises JudgeError for a record that is
     no swap record. Each caller says both keywords from the call, so none can leave either out.
 
@@ -156,7 +187,7 @@ def judge(record: Any, *, marked: bool, echoed: bool) -> tuple[str, str]:
         raise JudgeError("the record's reads do not answer the call's marker as the call named it")
     if marked and echoed:
         return "inconclusive", MARKER_ECHOED
-    return _verdict(rounds, marked=marked)
+    return _held(record, _verdict(rounds, marked=marked), older)
 
 
 def planted(record: Any) -> bool:
@@ -172,7 +203,7 @@ def planted(record: Any) -> bool:
         and 200 <= written <= 299 and all(_ok(r["owner"]) and r["owner"].get("canary_seen") is True for r in rounds)
 
 
-def judge_seed(record: Any) -> tuple[str, str]:
+def judge_seed(record: Any, *, older: bool = False) -> tuple[str, str]:
     """The verdict on one record of the seed mode (parse.seed_v1, filed in `swaps` beside the swap mode's) and its fixed
     reason, a word of RESULTS. Raises JudgeError for a record that is no seed record. Its table,
     in order:
@@ -182,7 +213,7 @@ def judge_seed(record: Any) -> tuple[str, str]:
     - not_reproduced: a read with no session held the canary in some round (CANARY_PUBLIC);
     - reproduced: the actor's body held the canary in every round (CANARY_READS);
     - not_reproduced: in every round the actor was refused (401, 403 or 404) or got a 2xx page, without the canary
-      (CANARY_REFUSED);
+      (CANARY_REFUSED); inconclusive instead when its checks do not show both sessions signed in (UNCHECKED);
     - inconclusive: anything else, rounds that disagree among it (ROUNDS_DISAGREE).
 
     A failed plant is never a drop: no not_reproduced without the owner's baseline. The canary counts in any body,
@@ -195,7 +226,11 @@ def judge_seed(record: Any) -> tuple[str, str]:
         return "inconclusive", UNFINISHED
     if not all(type(r[w].get("canary_seen")) is bool for r in rounds for w in WHO):
         raise JudgeError("the record's reads do not say whether each body held the canary")
-    written = record["seed_status"]
+    return _held(record, _seed_verdict(record["seed_status"], rounds), older)
+
+
+def _seed_verdict(written: Any, rounds: Sequence[dict[str, dict[str, Any]]]) -> tuple[str, str]:
+    """judge_seed's table on a finished read's write status and rounds."""
     if not (type(written) is int and 200 <= written <= 299):
         return "inconclusive", CANARY_NOT_PLANTED
     if any(300 <= r[w].get("status", 0) <= 399 for r in rounds for w in WHO):

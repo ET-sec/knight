@@ -71,18 +71,29 @@ password or the session is zeroed once used, on every path. The harness
 parses the line (src/knight/parse.py, signin_v1).
 
 With --swap as its first argument the tool tests whether one test
-account can read an object another owns. It takes the sign-in flags but
---check-path, then --request-method (GET or HEAD) and --request-path (origin
+account can read an object another owns. It takes the sign-in flags,
+then --request-method (GET or HEAD) and --request-path (origin
 form, at most 1,024 characters, as the replay tool's path), and --marker at
 most once (8 to 64 characters of letters, digits, _ and -, a fixed word that
 is no secret). It reads two frames from standard input, the owner's and then
 the actor's, and no byte after them, and signs in as each by the step above,
-the owner first. Then three times, a second apart, it sends the request as the
+the owner first. A sign-in's 2xx reply that sets the cookie is no proof (many
+applications give every visitor one and answer a wrong password 200), so it
+then asks --check-path with GET as the owner, as the actor and with no session.
+Unless both sessions get a 2xx the run ends check_refused, before any read of
+the object. The same three are asked again after the last read, and that
+check only records what it got, a null for a request with no whole reply: the
+reads are done, and what the actor read needs no proof that it signed in. A
+path that answers a request with no session too shows nothing of either
+session, and is recorded the same way; the judge then takes no refusal of the
+actor for a control that works.
+Then three times, a second apart, it sends the request as the
 owner, as the actor and with no session: the Host, User-Agent and Accept
 headers above, the session header the step's --session-send gives (none for
 the read with no session), then Connection: close, and no body. It follows no
 redirect. It prints one JSON line, owner_signin_status, actor_signin_status,
-rounds, error and nonce: rounds a list of each round finished, each holding
+checks, rounds, error and nonce: checks a list of each check finished, each
+holding the status owner, actor and none got; rounds a list of each round finished, each holding
 owner, actor and none, each of those status, body_sha256, body_bytes and
 marker_seen (whether the body holds the marker, null with no --marker). The
 same rules hold: no header value, body, user name, password or session is
@@ -92,7 +103,10 @@ With --seed as its first argument the tool plants a
 canary in an object the owner holds and reads whether the actor is served it.
 It takes the swap mode's flags but --request-method and --marker, and
 --seed-field, one JSON member name (a letter or _, then at most 63 letters,
-digits or _). It reads the two frames and signs in as the swap mode does. Then
+digits or _). It reads the two frames, signs in and checks both sessions as the
+swap mode does, before the write and after the last read. A check path that
+answers a request with no session too ends the run check_open before the write,
+since nothing would be judged for the change it makes to the owner's object. Then
 it makes a canary, 16 bytes of the operating system's randomness written as 32
 lower-case hexadecimal characters, and sends one PATCH of --request-path
 through the owner's session: the Host, User-Agent and Accept headers above,
@@ -101,7 +115,7 @@ Connection: close, and the body {"<seed field>":"<canary>"} and nothing else.
 It follows no redirect. Whatever the write's status, it then reads the object
 three times, a second apart and a second after the write, as the owner, as the
 actor and with no session, with GET alone, as the swap mode reads. It prints
-one JSON line, owner_signin_status, actor_signin_status, seed_status (the
+one JSON line, owner_signin_status, actor_signin_status, checks, seed_status (the
 write's status), canary_sha256 (the SHA-256 of the canary's 32 characters, so
 a value found later can be shown to be this run's), rounds, error and nonce,
 each read holding status, body_sha256, body_bytes and canary_seen. The canary
@@ -905,11 +919,11 @@ def signin(argv: list[str]) -> int:
 # marker, an error word and the nonce. The module docstring's rules for the sign-in hold here too; nothing in this
 # part prints, logs or raises a header value, a body or a secret.
 
-SWAP_KEYS = ("owner_signin_status", "actor_signin_status", "rounds", "error", "nonce")
+SWAP_KEYS = ("owner_signin_status", "actor_signin_status", "checks", "rounds", "error", "nonce")
 SEND_KEYS = ("status", "body_sha256", "body_bytes", "marker_seen")
 SWAP_WHO = ("owner", "actor", "none")
-# The sign-in step's flags but the check path, then the object's method and path; --marker may be left out.
-SWAP_FLAGS = (*(flag for flag in SIGNIN_FLAGS if flag != "--check-path"), "--request-method", "--request-path")
+# The sign-in step's flags, then the object's method and path; --marker may be left out.
+SWAP_FLAGS = (*SIGNIN_FLAGS, "--request-method", "--request-path")
 SWAP_OPTIONAL = ("--marker",)
 SWAP_METHODS = ("GET", "HEAD")  # a read alone: the same request goes out nine times
 ROUNDS = 3
@@ -924,7 +938,7 @@ MARKER = re.compile(r"[A-Za-z0-9_-]{8,64}")
 
 
 def swap_arguments(argv: list[str]) -> dict[str, str]:
-    """--swap, the sign-in step's flags but --check-path, --request-method and --request-path, each once, and
+    """--swap, the sign-in step's flags, --request-method and --request-path, each once, and
     --marker at most once, checked as signin_arguments checks them. Raises Stop as signin_arguments does."""
     a = signin_arguments(argv, "--swap", SWAP_FLAGS, SWAP_OPTIONAL)
     if a["request_method"] not in SWAP_METHODS:
@@ -934,6 +948,42 @@ def swap_arguments(argv: list[str]) -> dict[str, str]:
     if "marker" in a and MARKER.fullmatch(a["marker"]) is None:
         raise Stop("bad_argument")
     return a
+
+
+def answered(status: int | None) -> bool:
+    return status is not None and 200 <= status < 300
+
+
+def check_sessions(a: dict[str, str], owner: bytearray, actor: bytearray, held: list[bytearray], checks: list[dict[str, int | None]],
+                   last: bool = False) -> None:
+    """Ask the check path as the owner, as the actor and with no session, one GET each, following no redirect, and put
+    the three statuses in `checks`. The swap and seed modes run it before their reads and after them.
+
+    Before the reads it raises Stop("check_refused") unless both sessions got a 2xx, and exchange's Stop as every send
+    does. After them (`last`) it raises neither, and a request with no whole reply is None: the reads are done, and a
+    run that failed here would throw away what the actor was already shown to read."""
+    one: dict[str, int | None] = {}
+    for who, session in zip(SWAP_WHO, (owner, actor, None), strict=True):
+        parts: list[bytes | bytearray | memoryview] = [request_head(a, "GET", a["check_path"])]
+        if session is not None:
+            parts += [session_header(a, session), session, b"\r\n"]
+        request = _joined([*parts, b"Connection: close\r\n\r\n"])
+        held.append(request)
+        reply = Reply()
+        held.append(reply.buffer)
+        one[who] = None
+        try:
+            exchange(a, request, reply)
+            one[who] = reply.status
+        except Stop:
+            if not last:
+                raise
+        finally:
+            zero(request)
+            zero(reply.buffer)
+    checks.append(one)
+    if not last and not (answered(one["owner"]) and answered(one["actor"])):
+        raise Stop("check_refused")
 
 
 def swap_read(a: dict[str, str], session: bytearray | None, held: list[bytearray]) -> dict[str, Any]:
@@ -964,7 +1014,8 @@ def swap_read(a: dict[str, str], session: bytearray | None, held: list[bytearray
 
 def swap(argv: list[str]) -> int:
     """The swap mode: print one line of SWAP_KEYS and return 0, whatever its word, as signin does. `rounds` holds each
-    round finished before a failure, and is null when the run ended before both sign-ins went through."""
+    round finished before a failure, and is null when the run ended before both sessions got a 2xx on the check path;
+    `checks` is null when it ended before both sign-ins went through."""
     nonce = secrets.token_hex(NONCE_BYTES)
     out: dict[str, Any] = {**dict.fromkeys(SWAP_KEYS), "nonce": nonce}
     held: list[bytearray] = []
@@ -976,6 +1027,9 @@ def swap(argv: list[str]) -> int:
         held.append(frames[1])
         owner = signed_session(a, frames[0], held, out, "owner_signin_status")
         actor = signed_session(a, frames[1], held, out, "actor_signin_status")
+        checks: list[dict[str, int | None]] = []
+        out["checks"] = checks
+        check_sessions(a, owner, actor, held, checks)
         rounds: list[dict[str, Any]] = []
         out["rounds"] = rounds
         for count in range(ROUNDS):
@@ -983,6 +1037,7 @@ def swap(argv: list[str]) -> int:
                 time.sleep(GAP_SECONDS)
             rounds.append(dict(zip(SWAP_WHO, (swap_read(a, owner, held), swap_read(a, actor, held), swap_read(a, None, held)),
                                    strict=True)))
+        check_sessions(a, owner, actor, held, checks, last=True)
     except Stop as stop:
         out["error"] = stop.word
     except Exception:
@@ -1002,11 +1057,11 @@ def swap(argv: list[str]) -> int:
 # swap mode does, but with GET alone, saying per read whether the body holds the canary. The actor's request never
 # carries the canary, so no echo of it can hold it. The line carries the canary's SHA-256, never the canary.
 
-SEED_KEYS = ("owner_signin_status", "actor_signin_status", "seed_status", "canary_sha256", "rounds", "error", "nonce")
+SEED_KEYS = ("owner_signin_status", "actor_signin_status", "checks", "seed_status", "canary_sha256", "rounds", "error", "nonce")
 SEED_READ_KEYS = ("status", "body_sha256", "body_bytes", "canary_seen")
-# The sign-in step's flags but the check path, then the object's path and the one JSON member the write sets: no
+# The sign-in step's flags, then the object's path and the one JSON member the write sets: no
 # method (the write is PATCH and the reads GET) and no marker (the canary is the one witness).
-SEED_FLAGS = (*(flag for flag in SIGNIN_FLAGS if flag != "--check-path"), "--request-path", "--seed-field")
+SEED_FLAGS = (*SIGNIN_FLAGS, "--request-path", "--seed-field")
 # One JSON member name: a letter or _ first, so it needs no escaping in the body and reads as no number or path.
 SEED_FIELD = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 CANARY_BYTES = 16  # 128 random bits, written as 32 lower-case hexadecimal characters
@@ -1014,7 +1069,7 @@ LOWER_HEX = b"0123456789abcdef"
 
 
 def seed_arguments(argv: list[str]) -> dict[str, str]:
-    """--seed, the sign-in step's flags but --check-path, --request-path and --seed-field, each once, checked as
+    """--seed, the sign-in step's flags, --request-path and --seed-field, each once, checked as
     swap_arguments checks them. Raises Stop as signin_arguments does."""
     a = signin_arguments(argv, "--seed", SEED_FLAGS)
     if len(a["request_path"]) > REQUEST_PATH_MAX or REQUEST_PATH.fullmatch(a["request_path"]) is None:
@@ -1086,7 +1141,7 @@ def seed_read(a: dict[str, str], session: bytearray | None, canary: bytearray, h
 
 def seed(argv: list[str]) -> int:
     """The seed mode: print one line of SEED_KEYS and return 0, whatever its word, as swap does. The canary is made
-    after both sign-ins, and its SHA-256 is on the line from then on; the write's status is on it once the write was
+    after both sessions were shown signed in, and its SHA-256 is on the line from then on; the write's status is on it once the write was
     answered, and the three rounds follow whatever that status is, so the judge reads a failed plant from a whole
     record. `rounds` holds each round finished before a failure."""
     nonce = secrets.token_hex(NONCE_BYTES)
@@ -1100,6 +1155,11 @@ def seed(argv: list[str]) -> int:
         held.append(frames[1])
         owner = signed_session(a, frames[0], held, out, "owner_signin_status")
         actor = signed_session(a, frames[1], held, out, "actor_signin_status")
+        checks: list[dict[str, int | None]] = []
+        out["checks"] = checks
+        check_sessions(a, owner, actor, held, checks)
+        if answered(checks[0]["none"]):
+            raise Stop("check_open")  # the seed mode's one word of its own: nothing is written on a page that shows no session
         canary = new_canary(held)
         out["canary_sha256"] = hashlib.sha256(canary).hexdigest()
         seed_write(a, owner, canary, held, out)
@@ -1109,6 +1169,7 @@ def seed(argv: list[str]) -> int:
             time.sleep(GAP_SECONDS)
             rounds.append(dict(zip(SWAP_WHO, (seed_read(a, owner, canary, held), seed_read(a, actor, canary, held),
                                               seed_read(a, None, canary, held)), strict=True)))
+        check_sessions(a, owner, actor, held, checks, last=True)
     except Stop as stop:
         out["error"] = stop.word
     except Exception:

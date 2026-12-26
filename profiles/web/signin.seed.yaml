@@ -4,7 +4,9 @@
 # container, writes it into the object through the owner's session with one PATCH of one JSON member, and then reads
 # the object three rounds in turn as the owner, as the actor and with no session, printing statuses, body hashes,
 # lengths, whether each body holds the canary, and the canary's SHA-256. The canary is the read's one witness: the
-# target does not choose it, and the actor's request never carries it.
+# target does not choose it, and the actor's request never carries it. Both sessions must be shown signed in on
+# the account's check path before the write, or the call ends with nothing written, and they are asked again after the
+# last read.
 #
 # It changes the owner's object, so it is exploit class, with the never-auto effects credential_use and data_change:
 # it runs only on knight-net and on its own signed approval, and its change log entry is written before the tool
@@ -38,17 +40,17 @@ inputs:
   object: {type: object_path}
   seed_field: {type: seed_field}
 argv_by_profile:
-  http: [signin, --seed, --address, "{resolved_ip}", --host-header, "{account.host_header}", --target, "{target}", --scheme, http, --port, "{inputs.port}", --kind, "{account.kind}", --path, "{account.path}", --username-field, "{account.username_field}", --password-field, "{account.pass_field}", --session-kind, "{account.session_kind}", --session-name, "{account.session_name}", --session-send, "{account.session_send}", --request-path, "{inputs.object}", --seed-field, "{inputs.seed_field}"]
-  https: [signin, --seed, --address, "{resolved_ip}", --host-header, "{account.host_header}", --target, "{target}", --scheme, https, --port, "{inputs.port}", --kind, "{account.kind}", --path, "{account.path}", --username-field, "{account.username_field}", --password-field, "{account.pass_field}", --session-kind, "{account.session_kind}", --session-name, "{account.session_name}", --session-send, "{account.session_send}", --request-path, "{inputs.object}", --seed-field, "{inputs.seed_field}"]
+  http: [signin, --seed, --address, "{resolved_ip}", --host-header, "{account.host_header}", --target, "{target}", --scheme, http, --port, "{inputs.port}", --kind, "{account.kind}", --path, "{account.path}", --username-field, "{account.username_field}", --password-field, "{account.pass_field}", --session-kind, "{account.session_kind}", --session-name, "{account.session_name}", --check-path, "{account.check_path}", --session-send, "{account.session_send}", --request-path, "{inputs.object}", --seed-field, "{inputs.seed_field}"]
+  https: [signin, --seed, --address, "{resolved_ip}", --host-header, "{account.host_header}", --target, "{target}", --scheme, https, --port, "{inputs.port}", --kind, "{account.kind}", --path, "{account.path}", --username-field, "{account.username_field}", --password-field, "{account.pass_field}", --session-kind, "{account.session_kind}", --session-name, "{account.session_name}", --check-path, "{account.check_path}", --session-send, "{account.session_send}", --request-path, "{inputs.object}", --seed-field, "{inputs.seed_field}"]
 forbidden_flags: []
 capabilities: []
-# Twelve exchanges of at most DEADLINE_SECONDS each (two sign-ins, the write, nine reads) and three gaps make 243 s;
-# the container gets that and room to start (commit 4's round 1: 240 was the swap's, which makes one exchange less).
-timeout_seconds: 300
+# Eighteen exchanges of at most DEADLINE_SECONDS each (two sign-ins, six checks of the sessions, the write, nine reads)
+# and three gaps make 363 s; the container gets that and room to start.
+timeout_seconds: 420
 memory: 128m
 pids: 16
 seccomp: signin
 evidence: [stdout_jsonl]
 parser: seed_v1
 estimate:
-  requests_at_least: {http: 12, https: 12}
+  requests_at_least: {http: 18, https: 18}

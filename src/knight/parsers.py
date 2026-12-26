@@ -114,6 +114,7 @@ from knight.parse import (
     SCAN_ERRORS,
     SIGNIN_ERRORS,
     SEED_ERRORS,
+    SWAP_CHECKS,
     SWAP_ERRORS,
     SWAP_ROUNDS,
     SMUGGLEX_CHECKS,
@@ -735,9 +736,13 @@ FIELDS["confirm_v1"] = {
 # rounds of the owner's, the actor's and the sessionless read, each a status, a hash, a byte count and true, false or
 # None, a word of its closed list, and the nonce. No key holds a byte of any reply or of either session.
 SWAP_READ = _map({"status": INT, "body_sha256": _SHA256, "body_bytes": INT, "marker_seen": Field("bool", nullable=True)})
+# The status each account's session, and a request with none, got on the check path, before the reads and after them:
+# null only after them, for a request that got no whole reply.
+SESSION_CHECKS = Field("list", SWAP_CHECKS, nullable=True, items=_map({"owner": _COUNT, "actor": _COUNT, "none": _COUNT}))
 FIELDS["swap_v1"] = {
     "owner_signin_status": _COUNT,
     "actor_signin_status": _COUNT,
+    "checks": SESSION_CHECKS,
     "rounds": Field("list", SWAP_ROUNDS, nullable=True, items=_map({"owner": SWAP_READ, "actor": SWAP_READ, "none": SWAP_READ})),
     "error": _words(SWAP_ERRORS),
     "nonce": _SHA256,
@@ -750,6 +755,7 @@ SEED_READ = _map({"status": INT, "body_sha256": _SHA256, "body_bytes": INT, "can
 FIELDS["seed_v1"] = {
     "owner_signin_status": _COUNT,
     "actor_signin_status": _COUNT,
+    "checks": SESSION_CHECKS,
     "seed_status": _COUNT,
     "canary_sha256": _text(64, nullable=True),
     "rounds": Field("list", SWAP_ROUNDS, nullable=True, items=_map({"owner": SEED_READ, "actor": SEED_READ, "none": SEED_READ})),

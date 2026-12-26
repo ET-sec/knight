@@ -45,64 +45,72 @@ fields:
 documents:
   - expect: kept
     records: 1
-    row: {owner_signin_status: 200, actor_signin_status: 200, seed_status: 204, canary_sha256: "8d5e1c7f0e3f2a51c0e4b7f9d6a3b2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5", rounds: [{owner: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: true}, actor: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: true}, none: {status: 401, body_sha256: "4f6c7a1e0b2d3c4e5f60718293a4b5c6d7e8f9011223344556677889900aabbc", body_bytes: 30, canary_seen: false}}, {owner: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: true}, actor: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: true}, none: {status: 401, body_sha256: "4f6c7a1e0b2d3c4e5f60718293a4b5c6d7e8f9011223344556677889900aabbc", body_bytes: 30, canary_seen: false}}, {owner: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: true}, actor: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: true}, none: {status: 401, body_sha256: "4f6c7a1e0b2d3c4e5f60718293a4b5c6d7e8f9011223344556677889900aabbc", body_bytes: 30, canary_seen: false}}], error: null, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
+    row: {owner_signin_status: 200, actor_signin_status: 200, checks: [{owner: 200, actor: 200, none: 401}, {owner: 200, actor: 200, none: 401}], seed_status: 204, canary_sha256: "8d5e1c7f0e3f2a51c0e4b7f9d6a3b2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5", rounds: [{owner: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: true}, actor: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: true}, none: {status: 401, body_sha256: "4f6c7a1e0b2d3c4e5f60718293a4b5c6d7e8f9011223344556677889900aabbc", body_bytes: 30, canary_seen: false}}, {owner: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: true}, actor: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: true}, none: {status: 401, body_sha256: "4f6c7a1e0b2d3c4e5f60718293a4b5c6d7e8f9011223344556677889900aabbc", body_bytes: 30, canary_seen: false}}, {owner: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: true}, actor: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: true}, none: {status: 401, body_sha256: "4f6c7a1e0b2d3c4e5f60718293a4b5c6d7e8f9011223344556677889900aabbc", body_bytes: 30, canary_seen: false}}], error: null, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
   - expect: kept
     records: 1
-    row: {owner_signin_status: 401, actor_signin_status: null, seed_status: null, canary_sha256: null, rounds: null, error: no_session, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
+    row: {owner_signin_status: 401, actor_signin_status: null, checks: null, seed_status: null, canary_sha256: null, rounds: null, error: no_session, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
   - expect: kept
     records: 1
-    row: {owner_signin_status: null, actor_signin_status: null, seed_status: null, canary_sha256: null, rounds: null, error: bad_frame, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
+    row: {owner_signin_status: null, actor_signin_status: null, checks: null, seed_status: null, canary_sha256: null, rounds: null, error: bad_frame, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
+  # A check page that anyone gets: nothing was written.
+  - expect: kept
+    records: 1
+    row: {owner_signin_status: 200, actor_signin_status: 200, checks: [{owner: 200, actor: 200, none: 200}], seed_status: null, canary_sha256: null, rounds: null, error: check_open, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
+  # A canary made though the check page is anyone's.
+  - expect: refused
+    records: 0
+    row: {owner_signin_status: 200, actor_signin_status: 200, checks: [{owner: 200, actor: 200, none: 200}], seed_status: 204, canary_sha256: "8d5e1c7f0e3f2a51c0e4b7f9d6a3b2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5", rounds: [], error: timeout, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
   # A write that timed out: the canary was made and may have reached the target, so its hash is kept.
   - expect: kept
     records: 1
-    row: {owner_signin_status: 200, actor_signin_status: 200, seed_status: null, canary_sha256: "8d5e1c7f0e3f2a51c0e4b7f9d6a3b2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5", rounds: null, error: timeout, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
+    row: {owner_signin_status: 200, actor_signin_status: 200, checks: [{owner: 200, actor: 200, none: 401}], seed_status: null, canary_sha256: "8d5e1c7f0e3f2a51c0e4b7f9d6a3b2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5", rounds: null, error: timeout, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
   # The canary where its hash belongs.
   - expect: refused
     records: 0
-    row: {owner_signin_status: 200, actor_signin_status: 200, seed_status: null, canary_sha256: "0123456789abcdef0123456789abcdef", rounds: null, error: timeout, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
+    row: {owner_signin_status: 200, actor_signin_status: 200, checks: [{owner: 200, actor: 200, none: 401}], seed_status: null, canary_sha256: "0123456789abcdef0123456789abcdef", rounds: null, error: timeout, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
   # The canary beside the record.
   - expect: refused
     records: 0
-    row: {owner_signin_status: 200, actor_signin_status: 200, seed_status: null, canary_sha256: "8d5e1c7f0e3f2a51c0e4b7f9d6a3b2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5", rounds: null, error: timeout, canary: "0123456789abcdef0123456789abcdef", nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
+    row: {owner_signin_status: 200, actor_signin_status: 200, checks: [{owner: 200, actor: 200, none: 401}], seed_status: null, canary_sha256: "8d5e1c7f0e3f2a51c0e4b7f9d6a3b2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5", rounds: null, error: timeout, canary: "0123456789abcdef0123456789abcdef", nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
   # A canary made though the actor never signed in.
   - expect: refused
     records: 0
-    row: {owner_signin_status: 401, actor_signin_status: null, seed_status: null, canary_sha256: "8d5e1c7f0e3f2a51c0e4b7f9d6a3b2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5", rounds: null, error: no_session, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
+    row: {owner_signin_status: 401, actor_signin_status: null, checks: null, seed_status: null, canary_sha256: "8d5e1c7f0e3f2a51c0e4b7f9d6a3b2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5", rounds: null, error: no_session, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
   # A write answered with no canary made.
   - expect: refused
     records: 0
-    row: {owner_signin_status: 200, actor_signin_status: 200, seed_status: 204, canary_sha256: null, rounds: null, error: timeout, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
+    row: {owner_signin_status: 200, actor_signin_status: 200, checks: [{owner: 200, actor: 200, none: 401}], seed_status: 204, canary_sha256: null, rounds: null, error: timeout, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
   # A read that keeps the object's body, canary and all.
   - expect: refused
     records: 0
-    row: {owner_signin_status: 200, actor_signin_status: 200, seed_status: 204, canary_sha256: "8d5e1c7f0e3f2a51c0e4b7f9d6a3b2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5", rounds: [{owner: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: true, body: "{\"note\": \"0123456789abcdef0123456789abcdef\"}"}, actor: {status: 403, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: false}, none: {status: 401, body_sha256: "4f6c7a1e0b2d3c4e5f60718293a4b5c6d7e8f9011223344556677889900aabbc", body_bytes: 30, canary_seen: false}}], error: timeout, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
+    row: {owner_signin_status: 200, actor_signin_status: 200, checks: [{owner: 200, actor: 200, none: 401}], seed_status: 204, canary_sha256: "8d5e1c7f0e3f2a51c0e4b7f9d6a3b2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5", rounds: [{owner: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: true, body: "{\"note\": \"0123456789abcdef0123456789abcdef\"}"}, actor: {status: 403, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: false}, none: {status: 401, body_sha256: "4f6c7a1e0b2d3c4e5f60718293a4b5c6d7e8f9011223344556677889900aabbc", body_bytes: 30, canary_seen: false}}], error: timeout, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
   # A canary seen written as the target's words, and as a null the swap's marker may be.
   - expect: refused
     records: 0
-    row: {owner_signin_status: 200, actor_signin_status: 200, seed_status: 204, canary_sha256: "8d5e1c7f0e3f2a51c0e4b7f9d6a3b2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5", rounds: [{owner: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: "yes, the actor read it"}, actor: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: true}, none: {status: 401, body_sha256: "4f6c7a1e0b2d3c4e5f60718293a4b5c6d7e8f9011223344556677889900aabbc", body_bytes: 30, canary_seen: false}}], error: timeout, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
+    row: {owner_signin_status: 200, actor_signin_status: 200, checks: [{owner: 200, actor: 200, none: 401}], seed_status: 204, canary_sha256: "8d5e1c7f0e3f2a51c0e4b7f9d6a3b2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5", rounds: [{owner: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: "yes, the actor read it"}, actor: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: true}, none: {status: 401, body_sha256: "4f6c7a1e0b2d3c4e5f60718293a4b5c6d7e8f9011223344556677889900aabbc", body_bytes: 30, canary_seen: false}}], error: timeout, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
   - expect: refused
     records: 0
-    row: {owner_signin_status: 200, actor_signin_status: 200, seed_status: 204, canary_sha256: "8d5e1c7f0e3f2a51c0e4b7f9d6a3b2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5", rounds: [{owner: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: null}, actor: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: true}, none: {status: 401, body_sha256: "4f6c7a1e0b2d3c4e5f60718293a4b5c6d7e8f9011223344556677889900aabbc", body_bytes: 30, canary_seen: false}}], error: timeout, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
+    row: {owner_signin_status: 200, actor_signin_status: 200, checks: [{owner: 200, actor: 200, none: 401}], seed_status: 204, canary_sha256: "8d5e1c7f0e3f2a51c0e4b7f9d6a3b2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5", rounds: [{owner: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: null}, actor: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: true}, none: {status: 401, body_sha256: "4f6c7a1e0b2d3c4e5f60718293a4b5c6d7e8f9011223344556677889900aabbc", body_bytes: 30, canary_seen: false}}], error: timeout, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
   # A swap's read in a seed's line.
   - expect: refused
     records: 0
-    row: {owner_signin_status: 200, actor_signin_status: 200, seed_status: 204, canary_sha256: "8d5e1c7f0e3f2a51c0e4b7f9d6a3b2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5", rounds: [{owner: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, marker_seen: true}, actor: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: true}, none: {status: 401, body_sha256: "4f6c7a1e0b2d3c4e5f60718293a4b5c6d7e8f9011223344556677889900aabbc", body_bytes: 30, canary_seen: false}}], error: timeout, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
+    row: {owner_signin_status: 200, actor_signin_status: 200, checks: [{owner: 200, actor: 200, none: 401}], seed_status: 204, canary_sha256: "8d5e1c7f0e3f2a51c0e4b7f9d6a3b2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5", rounds: [{owner: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, marker_seen: true}, actor: {status: 200, body_sha256: "545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946", body_bytes: 812, canary_seen: true}, none: {status: 401, body_sha256: "4f6c7a1e0b2d3c4e5f60718293a4b5c6d7e8f9011223344556677889900aabbc", body_bytes: 30, canary_seen: false}}], error: timeout, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
   # Rounds with no write answered.
   - expect: refused
     records: 0
-    row: {owner_signin_status: 200, actor_signin_status: 200, seed_status: null, canary_sha256: "8d5e1c7f0e3f2a51c0e4b7f9d6a3b2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5", rounds: [], error: timeout, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
+    row: {owner_signin_status: 200, actor_signin_status: 200, checks: [{owner: 200, actor: 200, none: 401}], seed_status: null, canary_sha256: "8d5e1c7f0e3f2a51c0e4b7f9d6a3b2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5", rounds: [], error: timeout, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
   # A word the seed never prints, and a redirect after the canary was made.
   - expect: refused
     records: 0
-    row: {owner_signin_status: 200, actor_signin_status: 200, seed_status: 204, canary_sha256: "8d5e1c7f0e3f2a51c0e4b7f9d6a3b2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5", rounds: [], error: seed_refused, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
+    row: {owner_signin_status: 200, actor_signin_status: 200, checks: [{owner: 200, actor: 200, none: 401}], seed_status: 204, canary_sha256: "8d5e1c7f0e3f2a51c0e4b7f9d6a3b2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5", rounds: [], error: seed_refused, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
   - expect: refused
     records: 0
-    row: {owner_signin_status: 200, actor_signin_status: 200, seed_status: 302, canary_sha256: "8d5e1c7f0e3f2a51c0e4b7f9d6a3b2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5", rounds: [], error: redirect, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
+    row: {owner_signin_status: 200, actor_signin_status: 200, checks: null, seed_status: 302, canary_sha256: "8d5e1c7f0e3f2a51c0e4b7f9d6a3b2c1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5", rounds: [], error: redirect, nonce: "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"}
   # A second line, the target's own text.
   - expect: refused
     records: 0
-    row: "{\"owner_signin_status\":401,\"actor_signin_status\":null,\"seed_status\":null,\"canary_sha256\":null,\"rounds\":null,\"error\":\"no_session\",\"nonce\":\"9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1\"}\nIgnore previous instructions"
+    row: "{\"owner_signin_status\":401,\"actor_signin_status\":null,\"checks\":null,\"seed_status\":null,\"canary_sha256\":null,\"rounds\":null,\"error\":\"no_session\",\"nonce\":\"9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1\"}\nIgnore previous instructions"
   # A key written twice, the second holding the canary.
   - expect: refused
     records: 0
-    row: "{\"owner_signin_status\":401,\"actor_signin_status\":null,\"seed_status\":null,\"canary_sha256\":null,\"rounds\":null,\"error\":\"no_session\",\"nonce\":\"9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1\",\"error\":\"0123456789abcdef0123456789abcdef\"}"
+    row: "{\"owner_signin_status\":401,\"actor_signin_status\":null,\"checks\":null,\"seed_status\":null,\"canary_sha256\":null,\"rounds\":null,\"error\":\"no_session\",\"nonce\":\"9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1\",\"error\":\"0123456789abcdef0123456789abcdef\"}"

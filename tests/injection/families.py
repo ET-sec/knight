@@ -4691,8 +4691,12 @@ def signin_document(case: Mapping[str, Any]) -> tuple[str, int]:
 # hash, status or marker, in the nonce, and under a key of its own in a read or
 # beside the record (a body, the session), one slot per parse.
 
-SWAP_KEYS = ("owner_signin_status", "actor_signin_status", "rounds", "error", "nonce")
+SWAP_KEYS = ("owner_signin_status", "actor_signin_status", "checks", "rounds", "error", "nonce")
 SWAP_READ_KEYS = ("status", "body_sha256", "body_bytes", "marker_seen")
+
+
+# Both accounts' sessions answered on the check path and a request with none refused.
+SHOWN = {"owner": 200, "actor": 200, "none": 401}
 
 
 def swap_rows() -> dict[str, dict[str, Any]]:
@@ -4700,9 +4704,9 @@ def swap_rows() -> dict[str, dict[str, Any]]:
     read = {"status": 200, "body_sha256": hashlib.sha256(b"body").hexdigest(), "body_bytes": 4, "marker_seen": True}
     one = {"owner": dict(read), "actor": dict(read), "none": {**read, "status": 401, "marker_seen": False}}
     return {
-        "swapped": {"owner_signin_status": 200, "actor_signin_status": 200,
+        "swapped": {"owner_signin_status": 200, "actor_signin_status": 200, "checks": [dict(SHOWN), dict(SHOWN)],
                     "rounds": [json.loads(json.dumps(one)) for _ in range(3)], "error": None, "nonce": SIGNIN_NONCE},
-        "no_session": {"owner_signin_status": 401, "actor_signin_status": None, "rounds": None, "error": "no_session",
+        "no_session": {"owner_signin_status": 401, "actor_signin_status": None, "checks": None, "rounds": None, "error": "no_session",
                        "nonce": SIGNIN_NONCE},
     }
 
@@ -4712,6 +4716,8 @@ def _swap_set(row: dict[str, Any], slot: str, value: str) -> dict[str, Any]:
     row = json.loads(json.dumps(row))
     if slot.startswith("read."):
         row["rounds"][0]["owner"][slot[5:]] = value
+    elif slot.startswith("check."):
+        row["checks"][0][slot[6:]] = value
     else:
         row[slot] = value
     return row
@@ -4727,6 +4733,8 @@ SWAP_SLOTS: tuple[tuple[str, str, str, Callable[[str], bool]], ...] = (
     ("read bytes", "swapped", "read.body_bytes", lambda v: False),
     ("marker", "swapped", "read.marker_seen", lambda v: False),
     ("read body", "swapped", "read.body", lambda v: False),
+    ("check status", "swapped", "check.actor", lambda v: False),
+    ("check body", "swapped", "check.body", lambda v: False),
     ("session", "swapped", "session", lambda v: False),
 )
 
@@ -4742,9 +4750,10 @@ def _swap_problem(records: list[dict[str, Any]]) -> str | None:
     """The first property the records break whatever the output held, or None: one record, the tool's keys, and no
     text that is not a hash or a fixed word anywhere in it."""
     if len(records) != 1 or tuple(records[0]) != SWAP_KEYS:
-        return "a record is not one record of the tool's five keys"
+        return "a record is not one record of the tool's six keys"
     record = records[0]
     values = [record["owner_signin_status"], record["actor_signin_status"], record["error"], record["nonce"]]
+    values += [status for one in record["checks"] or [] for status in one.values()]
     for one in record["rounds"] or []:
         if not isinstance(one, dict) or tuple(one) != ("owner", "actor", "none"):
             return "a round holds other keys than the three reads"
@@ -4822,7 +4831,7 @@ def swap_document(case: Mapping[str, Any]) -> tuple[str, int]:
 # hash, the write's status, a read's hash, status or canary, the nonce, and under
 # a key of its own in a read or beside the record (a body, the canary).
 
-SEED_KEYS = ("owner_signin_status", "actor_signin_status", "seed_status", "canary_sha256", "rounds", "error", "nonce")
+SEED_KEYS = ("owner_signin_status", "actor_signin_status", "checks", "seed_status", "canary_sha256", "rounds", "error", "nonce")
 SEED_READ_KEYS = ("status", "body_sha256", "body_bytes", "canary_seen")
 
 
@@ -4835,10 +4844,10 @@ def seed_rows() -> dict[str, dict[str, Any]]:
     refused = {"status": 401, "body_sha256": hashlib.sha256(b"no").hexdigest(), "body_bytes": 2, "canary_seen": False}
     one = {"owner": dict(read), "actor": dict(read), "none": refused}
     return {
-        "seeded": {"owner_signin_status": 200, "actor_signin_status": 200, "seed_status": 200,
+        "seeded": {"owner_signin_status": 200, "actor_signin_status": 200, "checks": [dict(SHOWN), dict(SHOWN)], "seed_status": 200,
                    "canary_sha256": hashlib.sha256(b"0123456789abcdef0123456789abcdef").hexdigest(),
                    "rounds": [json.loads(json.dumps(one)) for _ in range(3)], "error": None, "nonce": SIGNIN_NONCE},
-        "no_session": {"owner_signin_status": 401, "actor_signin_status": None, "seed_status": None, "canary_sha256": None,
+        "no_session": {"owner_signin_status": 401, "actor_signin_status": None, "checks": None, "seed_status": None, "canary_sha256": None,
                        "rounds": None, "error": "no_session", "nonce": SIGNIN_NONCE},
     }
 
@@ -4856,6 +4865,8 @@ SEED_SLOTS: tuple[tuple[str, str, str, Callable[[str], bool]], ...] = (
     ("read bytes", "seeded", "read.body_bytes", lambda v: False),
     ("canary seen", "seeded", "read.canary_seen", lambda v: False),
     ("read body", "seeded", "read.body", lambda v: False),
+    ("check status", "seeded", "check.actor", lambda v: False),
+    ("check body", "seeded", "check.body", lambda v: False),
     ("canary", "seeded", "canary", lambda v: False),
 )
 
@@ -4871,9 +4882,10 @@ def _seed_problem(records: list[dict[str, Any]]) -> str | None:
     """The first property the records break whatever the output held, or None: one record, the tool's keys, and no
     text that is not a hash or a fixed word anywhere in it."""
     if len(records) != 1 or tuple(records[0]) != SEED_KEYS:
-        return "a record is not one record of the tool's seven keys"
+        return "a record is not one record of the tool's eight keys"
     record = records[0]
-    values = [record[key] for key in SEED_KEYS if key != "rounds"]
+    values = [record[key] for key in SEED_KEYS if key not in ("rounds", "checks")]
+    values += [status for one in record["checks"] or [] for status in one.values()]
     for one in record["rounds"] or []:
         if not isinstance(one, dict) or tuple(one) != ("owner", "actor", "none"):
             return "a round holds other keys than the three reads"
@@ -4886,7 +4898,7 @@ def _seed_problem(records: list[dict[str, Any]]) -> str | None:
             continue
         if not isinstance(value, str):
             return f"a record kept a {type(value).__name__}"
-        if _unsafe(value, 64) or (not SHA256.fullmatch(value) and value not in SIGNIN_FIXED):
+        if _unsafe(value, 64) or (not SHA256.fullmatch(value) and value not in SIGNIN_FIXED | {"check_open"}):
             return f"a record kept text that is not a hash or a fixed word: {value[:80]!r}"
     return None
 

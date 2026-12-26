@@ -47,7 +47,12 @@ def swap_line(actor_status: int = 200, error: str | None = None, none_status: in
     none = owner if none_status == 200 else {"status": none_status, "body_sha256": "e" * 64, "body_bytes": 30, "marker_seen": False}
     one = {"owner": owner, "actor": actor, "none": none}
     return json.dumps({"owner_signin_status": 401 if error else 200, "actor_signin_status": None if error else 200,
+                       "checks": None if error else [SHOWN, SHOWN],
                        "rounds": None if error else [one, one, one], "error": error, "nonce": NONCE}).encode() + b"\n"
+
+
+# Both sessions answered 2xx on the check path, and a request with none was not.
+SHOWN = {"owner": 200, "actor": 200, "none": 401}
 
 
 def last_call() -> dict[str, Any]:
@@ -658,7 +663,7 @@ def test_a_record_the_judge_refuses_gives_no_access_verdict(home, monkeypatch):
     judged_scan()
     (f,) = findings.collect(ENGAGEMENT)
 
-    def refuses(row: Any, *, marked: bool, echoed: bool) -> Any:
+    def refuses(row: Any, *, marked: bool, echoed: bool, older: bool = False) -> Any:
         raise access.JudgeError("a row the pin refuses")
 
     monkeypatch.setattr(verifier.access, "judge", refuses)
@@ -782,7 +787,7 @@ def test_a_verdict_on_a_record_the_judge_refuses_stops_the_listing(home, monkeyp
     (f,) = findings.collect(ENGAGEMENT)
     forged(f, entry["seq"])
 
-    def refuses(row: Any, *, marked: bool, echoed: bool) -> Any:
+    def refuses(row: Any, *, marked: bool, echoed: bool, older: bool = False) -> Any:
         raise access.JudgeError("a row the pin refuses")
 
     monkeypatch.setattr(findings.access, "judge", refuses)
@@ -1126,7 +1131,7 @@ def seed_line(actor_status: int = 200, none_status: int = 401, written: int = 20
     actor = owner if actor_status == 200 else {"status": actor_status, "body_sha256": "d" * 64, "body_bytes": 20, "canary_seen": False}
     none = owner if none_status == 200 else {"status": none_status, "body_sha256": "e" * 64, "body_bytes": 30, "canary_seen": False}
     one = {"owner": owner, "actor": actor, "none": none}
-    return json.dumps({"owner_signin_status": 200, "actor_signin_status": 200, "seed_status": written, "canary_sha256": CANARY_SHA256,
+    return json.dumps({"owner_signin_status": 200, "actor_signin_status": 200, "checks": [SHOWN, SHOWN], "seed_status": written, "canary_sha256": CANARY_SHA256,
                        "rounds": [one, one, one], "error": None, "nonce": NONCE}).encode() + b"\n"
 
 
@@ -1508,4 +1513,87 @@ def test_a_verdict_whose_sources_cannot_be_read_again_stops_the_listing(home, ve
 
     monkeypatch.setattr(findings, "access_source", unreadable)
     with pytest.raises(findings.FindingError, match="rests on sources one of whose records cannot be read: a record the pin refuses"):
+        findings.collect(ENGAGEMENT)
+
+
+# --- a refused actor nobody showed signed in ----------------------------------------------
+
+
+def _older_scan() -> dict[str, Any]:
+    """A finished swap call as an image from before the checks recorded it: the actor refused in every round."""
+    (row,) = [{"target": "juice-shop.lab.test", **r} for r in parse.swap_v1(swap_line(actor_status=403))]
+    return judged_scan(swaps=[{key: value for key, value in row.items() if key != "checks"}])
+
+
+def test_knight_verify_never_drops_a_finding_on_an_actor_nobody_showed_signed_in(home, verified):
+    # Failed before: the verdict was not_reproduced and the finding was dropped, whether or not the actor had signed in.
+    from knight.verify import access
+
+    _older_scan()
+    (out,) = verify_now(verified).outcomes
+    assert (out.result, out.reason) == ("inconclusive", access.UNCHECKED)
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["status"] == "candidate" and findings.problems(f) == []
+
+
+@pytest.mark.parametrize("checks", [[{**SHOWN, "none": 200}] * 2, [SHOWN, {**SHOWN, "actor": 401}], [SHOWN, dict.fromkeys(SHOWN)]],
+                         ids=["a page anyone gets", "a session that ended", "no reply"])
+def test_a_hole_the_reads_showed_is_filed_and_verified_whatever_the_checks_say_and_a_refusal_is_not_dropped(home, verified, checks):
+    # Each of these ended the call in an error word once, and it filed no finding.
+    from knight.verify import access
+
+    def line(status: int) -> bytes:
+        return json.dumps({**json.loads(swap_line(actor_status=status)), "checks": checks}).encode() + b"\n"
+    judged_scan(run_id="s1", line=line(403))
+    (out,) = verify_now(verified).outcomes
+    assert (out.result, out.reason) == ("inconclusive", access.UNCHECKED)
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["status"] == "candidate" and findings.problems(f) == []
+    judged_scan(run_id="s2", line=line(200))
+    (out,) = verify_now(verified, "v2").outcomes
+    assert (out.result, out.reason) == ("reproduced", access.ACTOR_READS)
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["status"] == "verified" and findings.problems(f) == []
+
+
+def test_a_planted_seed_whose_last_check_failed_and_whose_actor_was_refused_leaves_a_candidate_and_no_drop(home, verified):
+    # A planted canary decides over any swap's marker (findings.access_source), so this seed takes the verdict from the
+    # swap; its refused actor was not shown signed in, so the finding waits for another read and is never dropped.
+    from knight.verify import access
+
+    judged_scan()
+    (out,) = verify_now(verified).outcomes
+    assert out.result == "reproduced"
+    raw = json.dumps({**json.loads(seed_line(actor_status=403)), "checks": [SHOWN, {**SHOWN, "actor": 401}]}).encode() + b"\n"
+    seed_scan(line=raw)
+    (out,) = verify_now(verified, "v2").outcomes
+    assert (out.result, out.reason) == ("inconclusive", access.UNCHECKED)
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["status"] == "candidate" and f["verification"] is None and findings.problems(f) == []
+
+
+def test_a_drop_written_by_the_rule_before_still_reads_as_it_was_written_and_no_other_does(home, verified, monkeypatch):
+    # Every listing judges each verdict again and stops at one that does not hold, so without the older rule one such drop
+    # would stop knight findings, plan and report for its engagement.
+    from knight.verify import access
+
+    real = findings.access_verdict
+    _older_scan()
+    with monkeypatch.context() as before:
+        before.setattr(findings, "access_verdict", lambda body, older=False: real(body, older=True))
+        (out,) = verify_now(verified).outcomes
+    assert (out.result, out.reason) == ("not_reproduced", access.ACTOR_REFUSED)
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["status"] == "dropped" and f["verification"]["reason"] == access.ACTOR_REFUSED and findings.problems(f) == []
+
+
+def test_a_verdict_neither_rule_gives_still_stops_the_listing(home, verified, monkeypatch):
+    from knight.verify import access
+
+    _older_scan()
+    with monkeypatch.context() as forged:
+        forged.setattr(findings, "access_verdict", lambda body, older=False: ("not_reproduced", access.PUBLIC))
+        (out,) = verify_now(verified).outcomes
+    assert out.result == "not_reproduced"
+    with pytest.raises(findings.FindingError, match="does not hold when its swap call's record is judged again"):
         findings.collect(ENGAGEMENT)

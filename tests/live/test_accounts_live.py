@@ -61,6 +61,9 @@ TARGET = "juice-shop.lab.test"
 # answer, sent back at the check as the cookie token, and the page that says who the session belongs to.
 # The lab shop serves http alone, so the step writes http, as a signed scope must for a password to go over it;
 # a step that names no scheme signs in over https.
+# This check path answers 200 to a request with no session too. The sign-in alone, which this file runs, never asks that.
+# A two-account call with these accounts would: its seed mode ends check_open, and no refusal of its swap counts,
+# so such a test needs another check path.
 SIGNIN = {"kind": "json", "path": "/rest/user/login", "username_field": "email", "password_field": "password",
           "session": {"kind": "bearer", "name": "authentication.token", "send": "cookie", "cookie_name": "token"},
           "check_path": "/rest/user/whoami", "port": 3000, "scheme": "http"}

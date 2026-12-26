@@ -1837,8 +1837,8 @@ def _swap_lines():
     read = {"status": 200, "body_sha256": body, "body_bytes": 11, "marker_seen": True}
     one = {"owner": read, "actor": read, "none": {**read, "status": 401, "marker_seen": False}}
     rows = [
-        {"owner_signin_status": 200, "actor_signin_status": 200, "rounds": [one, one, one], "error": None},
-        {"owner_signin_status": 401, "actor_signin_status": None, "rounds": None, "error": "no_session"},
+        {"owner_signin_status": 200, "actor_signin_status": 200, "checks": [{"owner": 200, "actor": 200, "none": 401}] * 2, "rounds": [one, one, one], "error": None},
+        {"owner_signin_status": 401, "actor_signin_status": None, "checks": None, "rounds": None, "error": "no_session"},
     ]
     return [json.dumps({**row, "nonce": nonce}).encode() + b"\n" for row in rows]
 
@@ -1851,9 +1851,9 @@ def _seed_lines():
     read = {"status": 200, "body_sha256": body, "body_bytes": 11, "canary_seen": True}
     one = {"owner": read, "actor": read, "none": {**read, "status": 401, "canary_seen": False}}
     rows = [
-        {"owner_signin_status": 200, "actor_signin_status": 200, "seed_status": 204, "canary_sha256": canary,
+        {"owner_signin_status": 200, "actor_signin_status": 200, "checks": [{"owner": 200, "actor": 200, "none": 401}] * 2, "seed_status": 204, "canary_sha256": canary,
          "rounds": [one, one, one], "error": None},
-        {"owner_signin_status": 401, "actor_signin_status": None, "seed_status": None, "canary_sha256": None, "rounds": None,
+        {"owner_signin_status": 401, "actor_signin_status": None, "checks": None, "seed_status": None, "canary_sha256": None, "rounds": None,
          "error": "no_session"},
     ]
     return [json.dumps({**row, "nonce": nonce}).encode() + b"\n" for row in rows]

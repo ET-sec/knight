@@ -14,13 +14,17 @@ A, B = "a" * 64, "b" * 64
 EMPTY = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 
+# Both sessions answered 2xx on the check path, and a request with none was not.
+SHOWN = {"owner": 200, "actor": 200, "none": 401}
+
+
 def read(status=200, sha=A, size=40, seen=True) -> dict:
     return {"status": status, "body_sha256": sha, "body_bytes": size, "marker_seen": seen}
 
 
 def record(owner=None, actor=None, none=None, rounds=3, error=None) -> dict:
     one = {"owner": owner or read(), "actor": actor or read(), "none": none or read(401, B, 30, False)}
-    return {"owner_signin_status": 200, "actor_signin_status": 200, "rounds": [one] * rounds, "error": error,
+    return {"owner_signin_status": 200, "actor_signin_status": 200, "checks": [dict(SHOWN), dict(SHOWN)], "rounds": [one] * rounds, "error": error,
             "nonce": "c" * 64}
 
 
@@ -159,7 +163,7 @@ def seen(status=200, canary=True, sha=A, size=40) -> dict:
 
 def seeded(owner=None, actor=None, none=None, written=204, rounds=3, error=None) -> dict:
     one = {"owner": owner or seen(), "actor": actor or seen(), "none": none or seen(401, False, B, 30)}
-    return {"owner_signin_status": 200, "actor_signin_status": 200, "seed_status": written, "canary_sha256": "c" * 64,
+    return {"owner_signin_status": 200, "actor_signin_status": 200, "checks": [dict(SHOWN), dict(SHOWN)], "seed_status": written, "canary_sha256": "c" * 64,
             "rounds": [one] * rounds, "error": error, "nonce": "c" * 64}
 
 
@@ -278,3 +282,49 @@ def test_a_round_whose_keys_a_stored_record_sorted_is_judged_as_the_tools_order_
     assert judge(rec) == ("reproduced", access.ACTOR_READS)
     with pytest.raises(access.JudgeError):
         judge(record() | {"rounds": [{"actor": read(), "owner": read(), "other": read()}] * 3})
+
+
+# --- an actor nobody showed signed in is never a control that works ------------------------
+# Failed before: the judge read three refusals as not_reproduced whether or not the actor had ever signed in.
+
+
+def before_the_checks(rec: dict) -> dict:
+    """The record as an image from before the checks wrote it."""
+    return {key: value for key, value in rec.items() if key != "checks"}
+
+
+@pytest.mark.parametrize("make, judged, refusal, reason, reads, public", [
+    (record, judge, read(403, B, 20, False), access.ACTOR_REFUSED, access.ACTOR_READS, record(none=read())),
+    (seeded, access.judge_seed, seen(403, False, B, 20), access.CANARY_REFUSED, access.CANARY_READS, seeded(none=seen())),
+], ids=["swap", "seed"])
+def test_a_record_with_no_check_of_its_sessions_never_drops_on_a_refused_actor(make, judged, refusal, reason, reads, public):
+    old = before_the_checks(make(actor=refusal))
+    assert judged(old) == ("inconclusive", access.UNCHECKED)
+    # What the actor read, and what anyone reads, needs no such proof: the verdict stands on the object itself.
+    assert judged(before_the_checks(make())) == ("reproduced", reads)
+    assert judged(before_the_checks(public))[0] == "not_reproduced"
+    # The rule before, which a verdict already in a chain was written by.
+    kept = access.judge(old, marked=True, echoed=False, older=True) if make is record else access.judge_seed(old, older=True)
+    assert kept == ("not_reproduced", reason)
+    # With both checks the refusal is a control that works, as before.
+    assert judged(make(actor=refusal)) == ("not_reproduced", reason)
+
+
+# A check that fails holds back a refusal, the one verdict that needs it, and nothing else. A page anyone
+# gets, a session that ended and a request with no reply each show too little; a hole the actor was shown to read stands.
+@pytest.mark.parametrize("checks", [None, [], [SHOWN], [SHOWN, {**SHOWN, "actor": 401}], [SHOWN, {**SHOWN, "owner": 401}],
+                                    [{**SHOWN, "owner": 302}, SHOWN], [SHOWN, {**SHOWN, "none": 200}], [{**SHOWN, "none": 200}] * 2,
+                                    [SHOWN, dict.fromkeys(SHOWN)], [SHOWN, {**SHOWN, "none": None}], [SHOWN, {**SHOWN, "actor": True}],
+                                    [SHOWN] * 3, ["x", "y"], "x"])
+@pytest.mark.parametrize("older", [False, True])
+def test_checks_that_do_not_show_both_sessions_hold_back_a_refusal_alone(checks, older):
+    def swap(**reads):
+        return access.judge({**record(**reads), "checks": checks}, marked=True, echoed=False, older=older)
+
+    def seed(**reads):
+        return access.judge_seed({**seeded(**reads), "checks": checks}, older=older)
+    assert swap(actor=read(403, B, 20, False)) == swap(actor=read(200, B, 20, False)) == ("inconclusive", access.UNCHECKED)
+    assert seed(actor=seen(403, False, B, 20)) == seed(actor=seen(200, False, B, 20)) == ("inconclusive", access.UNCHECKED)
+    assert (swap(), seed()) == (("reproduced", access.ACTOR_READS), ("reproduced", access.CANARY_READS))
+    assert (swap(none=read()), seed(none=seen())) == (("not_reproduced", access.PUBLIC), ("not_reproduced", access.CANARY_PUBLIC))
+    assert (swap(owner=read(500)), seed(written=403)) == (("inconclusive", access.NO_BASELINE), ("inconclusive", access.CANARY_NOT_PLANTED))

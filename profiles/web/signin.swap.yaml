@@ -2,7 +2,10 @@
 # as two test accounts of the practice lab that the signed scope lists for the call's target on one sign-in step, the
 # owner (the call's owner_account) and then the actor (its account), and reads one object three rounds in turn as the
 # owner, as the actor and with no session, printing statuses, body hashes, lengths and whether each body holds the
-# marker. It answers whether the actor, or anyone with no session, can read what the owner owns.
+# marker. It answers whether the actor, or anyone with no session, can read what the owner owns. Before the reads and
+# after them it asks the account's check path as both and with no session: an actor that never signed
+# in is refused everything, and that is no control. A session refused there before the reads ends the call; anything else
+# the checks fail to show is recorded, and the judge then takes no refusal of the actor.
 #
 # The harness (run.account_slots) fills the account slots from the account's entry, holds the owner's entry to the same
 # target and the same sign-in step, and hands the tool both sealed passwords on its standard input, the owner's frame
@@ -35,14 +38,15 @@ inputs:
   object: {type: object_path}
   marker: {type: marker}
 argv_by_profile:
-  http: [signin, --swap, --address, "{resolved_ip}", --host-header, "{account.host_header}", --target, "{target}", --scheme, http, --port, "{inputs.port}", --kind, "{account.kind}", --path, "{account.path}", --username-field, "{account.username_field}", --password-field, "{account.pass_field}", --session-kind, "{account.session_kind}", --session-name, "{account.session_name}", --session-send, "{account.session_send}", --request-method, "{inputs.method}", --request-path, "{inputs.object}", --marker, "{inputs.marker}"]
-  https: [signin, --swap, --address, "{resolved_ip}", --host-header, "{account.host_header}", --target, "{target}", --scheme, https, --port, "{inputs.port}", --kind, "{account.kind}", --path, "{account.path}", --username-field, "{account.username_field}", --password-field, "{account.pass_field}", --session-kind, "{account.session_kind}", --session-name, "{account.session_name}", --session-send, "{account.session_send}", --request-method, "{inputs.method}", --request-path, "{inputs.object}", --marker, "{inputs.marker}"]
+  http: [signin, --swap, --address, "{resolved_ip}", --host-header, "{account.host_header}", --target, "{target}", --scheme, http, --port, "{inputs.port}", --kind, "{account.kind}", --path, "{account.path}", --username-field, "{account.username_field}", --password-field, "{account.pass_field}", --session-kind, "{account.session_kind}", --session-name, "{account.session_name}", --check-path, "{account.check_path}", --session-send, "{account.session_send}", --request-method, "{inputs.method}", --request-path, "{inputs.object}", --marker, "{inputs.marker}"]
+  https: [signin, --swap, --address, "{resolved_ip}", --host-header, "{account.host_header}", --target, "{target}", --scheme, https, --port, "{inputs.port}", --kind, "{account.kind}", --path, "{account.path}", --username-field, "{account.username_field}", --password-field, "{account.pass_field}", --session-kind, "{account.session_kind}", --session-name, "{account.session_name}", --check-path, "{account.check_path}", --session-send, "{account.session_send}", --request-method, "{inputs.method}", --request-path, "{inputs.object}", --marker, "{inputs.marker}"]
 forbidden_flags: []
 capabilities: []
-timeout_seconds: 240
+# Seventeen exchanges of at most DEADLINE_SECONDS each (two sign-ins, six checks, nine reads) and two gaps make 342 s.
+timeout_seconds: 390
 memory: 128m
 pids: 16
 evidence: [stdout_jsonl]
 parser: swap_v1
 estimate:
-  requests_at_least: {http: 11, https: 11}
+  requests_at_least: {http: 17, https: 17}

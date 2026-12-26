@@ -390,13 +390,18 @@ OUTPUTS = {
     # whole with no marker given (marker_seen null in every read, which the read's declared field must allow), and
     # one refused before any connection, which sets the error alone.
     "swap_v1": [
-        json.dumps({"owner_signin_status": 200, "actor_signin_status": 200, "rounds": [
+        json.dumps({"owner_signin_status": 200, "actor_signin_status": 200, "checks": [{"owner": 200, "actor": 200, "none": 401}] * 2, "rounds": [
             {who: {"status": 200, "body_sha256": "a" * 64, "body_bytes": 9, "marker_seen": True} for who in ("owner", "actor", "none")}] * 3,
             "error": None, "nonce": "c" * 64}).encode() + b"\n",
-        json.dumps({"owner_signin_status": 200, "actor_signin_status": 200, "rounds": [
+        json.dumps({"owner_signin_status": 200, "actor_signin_status": 200, "checks": [{"owner": 200, "actor": 200, "none": 401}] * 2, "rounds": [
             {who: {"status": 200, "body_sha256": "a" * 64, "body_bytes": 9, "marker_seen": None} for who in ("owner", "actor", "none")}] * 3,
             "error": None, "nonce": "e" * 64}).encode() + b"\n",
-        json.dumps({"owner_signin_status": None, "actor_signin_status": None, "rounds": None, "error": "bad_frame",
+        # A last check whose three requests got no whole reply: each status null, which the declared field must allow.
+        json.dumps({"owner_signin_status": 200, "actor_signin_status": 200,
+                    "checks": [{"owner": 200, "actor": 200, "none": 401}, {"owner": None, "actor": None, "none": None}], "rounds": [
+            {who: {"status": 200, "body_sha256": "a" * 64, "body_bytes": 9, "marker_seen": True} for who in ("owner", "actor", "none")}] * 3,
+            "error": None, "nonce": "f" * 64}).encode() + b"\n",
+        json.dumps({"owner_signin_status": None, "actor_signin_status": None, "checks": None, "rounds": None, "error": "bad_frame",
                     "nonce": "d" * 64}).encode() + b"\n",
     ],
     # The made-up smugglex fixture, built from the shape smugglex's source writes, not recorded from a run,
@@ -412,14 +417,14 @@ OUTPUTS = {
     # Built by hand as signin.py --seed prints them: a seeded read whole, one whose write
     # timed out (the canary's hash kept, no write status, no rounds), and one refused before any connection.
     "seed_v1": [
-        json.dumps({"owner_signin_status": 200, "actor_signin_status": 200, "seed_status": 204, "canary_sha256": "b" * 64,
+        json.dumps({"owner_signin_status": 200, "actor_signin_status": 200, "checks": [{"owner": 200, "actor": 200, "none": 401}] * 2, "seed_status": 204, "canary_sha256": "b" * 64,
                     "rounds": [{who: {"status": 200, "body_sha256": "a" * 64, "body_bytes": 40, "canary_seen": True}
                                 for who in ("owner", "actor")}
                                | {"none": {"status": 401, "body_sha256": "f" * 64, "body_bytes": 9, "canary_seen": False}}] * 3,
                     "error": None, "nonce": "c" * 64}).encode() + b"\n",
-        json.dumps({"owner_signin_status": 200, "actor_signin_status": 200, "seed_status": None, "canary_sha256": "b" * 64,
+        json.dumps({"owner_signin_status": 200, "actor_signin_status": 200, "checks": [{"owner": 200, "actor": 200, "none": 401}], "seed_status": None, "canary_sha256": "b" * 64,
                     "rounds": None, "error": "timeout", "nonce": "e" * 64}).encode() + b"\n",
-        json.dumps({"owner_signin_status": None, "actor_signin_status": None, "seed_status": None, "canary_sha256": None,
+        json.dumps({"owner_signin_status": None, "actor_signin_status": None, "checks": None, "seed_status": None, "canary_sha256": None,
                     "rounds": None, "error": "bad_frame", "nonce": "d" * 64}).encode() + b"\n",
     ],
     # Built by hand as signin.py --upgrade prints them: three rounds whole, three 101s with their

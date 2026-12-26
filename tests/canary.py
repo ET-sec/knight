@@ -914,7 +914,7 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
     actor, owner, thing = ledger.issue("S", "swap_account", "name"), ledger.issue("S", "swap_owner", "name"), ledger.path("swap_object")
     read = {"status": 200, "body_sha256": "a" * 64, "body_bytes": 40, "marker_seen": True}
     one = {"owner": read, "actor": read, "none": dict(read, status=401, body_sha256="b" * 64, marker_seen=False)}
-    keep_record(ledger, "swap_v1", json.dumps({"owner_signin_status": 200, "actor_signin_status": 200, "rounds": [one] * 3, "error": None,
+    keep_record(ledger, "swap_v1", json.dumps({"owner_signin_status": 200, "actor_signin_status": 200, "checks": [{"owner": 200, "actor": 200, "none": 401}] * 2, "rounds": [one] * 3, "error": None,
                                                "nonce": "c" * 64}).encode() + b"\n",
                 {"engagement": ENGAGEMENT, "run_id": "x9", "lane": "web", "tool": "signin", "profile": "swap", "target": TARGET,
                  "resolved_address": APPROVED, "account": actor, "owner_account": owner,

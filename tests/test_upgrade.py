@@ -285,7 +285,8 @@ def test_the_tool_and_the_parser_hold_one_word_list_and_one_key_list(tool):
     assert parse.UPGRADE_WHO == WHO
     assert tool.UPGRADE_ERRORS == parse.UPGRADE_ERRORS
     assert (tool.ROUNDS, tool.UPGRADE_HEAD_MAX) == (parse.UPGRADE_ROUNDS, parse.UPGRADE_HEAD_MAX)
-    assert parse.UPGRADE_ERRORS == (*parse.SWAP_ERRORS, "not_cookie_session", "head_too_large")
+    # The upgrade sends no check, so it ends with every word of the sign-in's but check_refused, which the swap can end with.
+    assert parse.UPGRADE_ERRORS == (*(w for w in parse.SIGNIN_ERRORS if w != "check_refused"), "not_cookie_session", "head_too_large")
     assert parse.UPGRADE_BEFORE == (*parse.SIGNIN_BEFORE, "not_cookie_session")
     assert tuple(w.decode() for w in tool.SAMESITE_WORDS) == parse.UPGRADE_SAMESITE[:3]
     assert parse.UPGRADE_SAMESITE == ("none", "lax", "strict", "absent", "other") and parse.UPGRADE_PATH == ("covers", "outside")

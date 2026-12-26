@@ -571,6 +571,9 @@ SIGNIN_SENTENCES = {
     "second_cookie": "the target's sign-in reply sets the session cookie more than once",
     "bad_session": "the target's sign-in reply gives a session out of form, or names its field twice",
     "fault": "the sign-in tool failed in its own code",
+    # The seed mode's word of its own (parse.SEED_ERRORS).
+    "check_open": ("the target answered the check path 2xx with no session too, so it cannot show that either account signed in, and "
+                   "nothing was written; name a check_path in the signed scope that only a signed-in account gets"),
     # The upgrade mode's two words of its own (parse.UPGRADE_ERRORS). The run loop refuses an account that
     # is not a cookie sent as itself first (ACCOUNT_NOT_COOKIE), so not_cookie_session means the two disagree.
     "not_cookie_session": "the sign-in tool refused a session that is not a cookie sent as itself and made no connection",
@@ -586,6 +589,8 @@ SIGNIN_FAILURES = {word: (SIGNIN_SENTENCES[word], *(("harness", failure.INFRA_FA
 # sign-in's own closed list.
 UPGRADE_FAILURES = {word: (SIGNIN_SENTENCES[word], *(("harness", failure.INFRA_FATAL) if word in SIGNIN_OWN else ("tool_exit", failure.TOOL)))
                     for word in parse.UPGRADE_ERRORS if word not in parse.SIGNIN_ERRORS}
+# The seed mode's own word, the same way.
+SEED_FAILURES = {word: (SIGNIN_SENTENCES[word], "tool_exit", failure.TOOL) for word in parse.SEED_ERRORS if word not in parse.SIGNIN_ERRORS}
 # The values the harness fills a proxied profile's two proxy slots with (profile.PROXY_SLOTS): the proxy's loopback
 # address and the path of the call's trust file inside the tool's container. No input can name either slot.
 PROXY_SLOTS = {profile.PROXY_URL_SLOT: profile.PROXY_URL, profile.PROXY_TRUST_SLOT: profile.PROXY_TRUST}
@@ -4570,12 +4575,12 @@ def passwords_gone(call: dict[str, Any], signed_scope: dict[str, Any], extra: di
 
 
 def signin_failure(records: Sequence[dict[str, Any]]) -> tuple[str, str, str] | None:
-    """The fixed sentence, failure word and class (SIGNIN_FAILURES, UPGRADE_FAILURES) a sign-in call fails in when its
+    """The fixed sentence, failure word and class (SIGNIN_FAILURES, UPGRADE_FAILURES, SEED_FAILURES) a sign-in call fails in when its
     record carries an error word, or None for a record with none. The call fails once and files no sign-in record;
     nothing retries it. Each parser gives an error only from its own word list, so the fault entry it falls back on is
     never reached."""
     word = next((r.get("error") for r in records if r.get("error") is not None), None)
-    return None if word is None else (SIGNIN_FAILURES | UPGRADE_FAILURES).get(word, SIGNIN_FAILURES["fault"])
+    return None if word is None else (SIGNIN_FAILURES | UPGRADE_FAILURES | SEED_FAILURES).get(word, SIGNIN_FAILURES["fault"])
 
 
 def signin_failed(result: Result, extra: dict[str, Any], records: Sequence[dict[str, Any]], failed: tuple[str, str, str]) -> None:

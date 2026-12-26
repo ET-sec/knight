@@ -3830,12 +3830,12 @@ def signin_v1(data: bytes) -> list[dict[str, Any]]:
 # nonce. The parser keeps that line as it is once every value is checked and the values agree, so no header, body or
 # secret a target sent can ride in a record. Its records go to the field swaps.
 SWAP = "swap output"
-SWAP_KEYS = ("owner_signin_status", "actor_signin_status", "rounds", "error", "nonce")
+SWAP_KEYS = ("owner_signin_status", "actor_signin_status", "checks", "rounds", "error", "nonce")
 SWAP_WHO = ("owner", "actor", "none")
 SWAP_READ_KEYS = ("status", "body_sha256", "body_bytes", "marker_seen")
 SWAP_ROUNDS = 3  # signin.py ROUNDS
-# signin.py's words the swap can end with: the sign-in's list but check_refused, since the swap sends no check.
-SWAP_ERRORS = tuple(word for word in SIGNIN_ERRORS if word != "check_refused")
+SWAP_CHECKS = 2  # the checks of both sessions, before the reads and after them
+SWAP_ERRORS = SIGNIN_ERRORS  # signin.py's words the swap can end with: the sign-in's list
 SWAP_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
 
@@ -3868,8 +3868,49 @@ def _swap_rounds(value: Any, at: str) -> list[dict[str, Any]] | None:
     return rounds
 
 
+def _session_checks(value: Any, at: str) -> list[dict[str, Any]] | None:
+    """The checks of a swap or seed line: null, or at most SWAP_CHECKS, each the status the owner's session, the actor's
+    and a request with none got on the check path. A status is null in the second alone, for a request after the reads
+    that got no whole reply."""
+    if value is None:
+        return None
+    if type(value) is not list or len(value) > SWAP_CHECKS:
+        raise ParseError(f"{at} checks is not a list of at most {SWAP_CHECKS} checks")
+    checks = []
+    for n, one in enumerate(value):
+        if type(one) is not dict or tuple(one) != SWAP_WHO:
+            raise ParseError(f"{at} checks item {n} does not hold exactly the owner's, the actor's and the sessionless status")
+        checks.append({who: _fuzz_int(one[who], 100, 599, n > 0, f"{at} checks item {n} {who}") for who in SWAP_WHO})
+    return checks
+
+
+def session_word(check: dict[str, Any]) -> str | None:
+    """What the first check says, in signin.py's words: check_refused unless both sessions got a 2xx, check_open when a
+    request with none got one too, or None when it shows both signed in."""
+    if not all(200 <= check[who] <= 299 for who in ("owner", "actor")):
+        return "check_refused"
+    return "check_open" if 200 <= check["none"] <= 299 else None
+
+
+def _checks_agree(actor: int | None, checks: list[dict[str, Any]] | None, rounds: list[Any] | None, error: str | None, open_ends: bool,
+                  at: str) -> None:
+    """Hold a line's checks to the rest of it: none before the actor's 2xx sign-in, the second with no error and no error
+    without it, a first that both sessions did not pass ends the run in its own word, and no round comes before a first
+    that lets the run go on. `open_ends` says a first check that a request with no session passed ends the run too, as
+    the seed mode has it and the swap mode does not. What the second says is the judge's to weigh (access.judge)."""
+    if checks is not None and (actor is None or not 200 <= actor <= 299):
+        raise ParseError(f"{at} checks does not agree with actor_signin_status")
+    word = session_word(checks[0]) if checks else None
+    ends = word if open_ends or word == "check_refused" else None
+    said = error if error in ("check_refused", "check_open") else None
+    if said != ends or (error is None) != (checks is not None and len(checks) == SWAP_CHECKS):
+        raise ParseError(f"{at} error does not agree with checks")
+    if rounds is not None and (not checks or ends is not None):
+        raise ParseError(f"{at} rounds does not agree with checks")
+
+
 def swap_v1(data: bytes) -> list[dict[str, Any]]:
-    """One record for the one object the swap mode prints, its five keys kept in the tool's order.
+    """One record for the one object the swap mode prints, its six keys kept in the tool's order.
 
     The output must be exactly one object and one final line feed, holding exactly SWAP_KEYS in order. Each sign-in
     status is a whole number from 100 to 599 or null; rounds is null or a list of at most SWAP_ROUNDS rounds, each the
@@ -3877,8 +3918,8 @@ def swap_v1(data: bytes) -> list[dict[str, Any]]:
     byte count from 0 to SIGNIN_BODY_MAX that is 0 exactly when the hash is the empty body's, and marker_seen true,
     false or null, null in every read or in none; the error is a word of SWAP_ERRORS or null, and the nonce 64
     lowercase hexadecimal characters. The values must agree: the actor signs in only after the owner's 2xx sign-in,
-    rounds come only after both, no error only with all SWAP_ROUNDS rounds and three rounds only with no error, a
-    refusal before any connection or a fault with nothing else, a session word or a redirect with no rounds and the
+    rounds come only after both, no error only with all SWAP_ROUNDS rounds and three rounds only with no error, the
+    checks as _checks_agree says, a refusal before any connection or a fault with nothing else, a session word or a redirect with no rounds and the
     status of the sign-in it ended, which for a redirect is a 3xx. Anything else refuses the whole output, and a
     refusal names a key, never a value.
     """
@@ -3900,6 +3941,7 @@ def swap_v1(data: bytes) -> list[dict[str, Any]]:
     at = f"{SWAP}:"
     owner = _fuzz_int(line["owner_signin_status"], 100, 599, True, f"{at} owner_signin_status")
     actor = _fuzz_int(line["actor_signin_status"], 100, 599, True, f"{at} actor_signin_status")
+    checks = _session_checks(line["checks"], at)
     rounds = _swap_rounds(line["rounds"], at)
     error = _fuzz_word(line["error"], SWAP_ERRORS, True, f"{at} error")
     nonce = line["nonce"]
@@ -3911,14 +3953,15 @@ def swap_v1(data: bytes) -> list[dict[str, Any]]:
         raise ParseError(f"{at} rounds does not agree with actor_signin_status")
     if (error is None) != (rounds is not None and len(rounds) == SWAP_ROUNDS):
         raise ParseError(f"{at} error does not agree with rounds")
-    if error in (*SIGNIN_BEFORE, "fault") and (owner, actor, rounds) != (None, None, None):
+    if error in (*SIGNIN_BEFORE, "fault") and (owner, actor, checks, rounds) != (None, None, None, None):
         raise ParseError(f"{at} error does not agree with the other keys")
     ended = actor if actor is not None else owner
-    if error in SIGNIN_SESSION_ERRORS and (rounds is not None or ended is None):
+    if error in SIGNIN_SESSION_ERRORS and (rounds is not None or checks is not None or ended is None):
         raise ParseError(f"{at} error does not agree with the sign-in statuses")
-    if error == "redirect" and (rounds is not None or ended is None or not 300 <= ended <= 399):
+    if error == "redirect" and (rounds is not None or checks is not None or ended is None or not 300 <= ended <= 399):
         raise ParseError(f"{at} error does not agree with the sign-in statuses")
-    return [{"owner_signin_status": owner, "actor_signin_status": actor, "rounds": rounds, "error": error,
+    _checks_agree(actor, checks, rounds, error, False, at)
+    return [{"owner_signin_status": owner, "actor_signin_status": actor, "checks": checks, "rounds": rounds, "error": error,
              "nonce": nonce}]
 
 
@@ -3928,12 +3971,13 @@ def swap_v1(data: bytes) -> list[dict[str, Any]]:
 # as it is once every value is checked and the values agree. Its records go to the field swaps, beside the swap mode's,
 # under a parser of their own, so a reader tells the two by the parser that made the record.
 SEED = "seed output"
-SEED_KEYS = ("owner_signin_status", "actor_signin_status", "seed_status", "canary_sha256", "rounds", "error", "nonce")
+SEED_KEYS = ("owner_signin_status", "actor_signin_status", "checks", "seed_status", "canary_sha256", "rounds", "error", "nonce")
 SEED_READ_KEYS = ("status", "body_sha256", "body_bytes", "canary_seen")
 # The canary's length as written into the object: signin.py CANARY_BYTES (16) as lower-case hexadecimal.
 SEED_CANARY_CHARS = 32
-# The swap mode's words: the seed mode ends with no word of its own, since a refused write is a status, not an end.
-SEED_ERRORS = SWAP_ERRORS
+# The swap mode's words, and one of its own: a check path that answers a request with no session too, on which the seed
+# mode writes nothing. A refused write is a status, not an end.
+SEED_ERRORS = (*SWAP_ERRORS, "check_open")
 
 
 def _seed_read(read: Any, at: str) -> dict[str, Any]:
@@ -3963,7 +4007,7 @@ def _seed_bodies_agree(rounds: list[dict[str, dict[str, Any]]], at: str) -> None
 
 
 def seed_v1(data: bytes) -> list[dict[str, Any]]:
-    """One record for the one object the seed mode prints, its seven keys kept in the tool's order.
+    """One record for the one object the seed mode prints, its eight keys kept in the tool's order.
 
     The output must be exactly one object and one final line feed, holding exactly SEED_KEYS in order. Each sign-in
     status and the write's status is a whole number from 100 to 599 or null, the canary's hash 64 lowercase hexadecimal
@@ -3971,9 +4015,9 @@ def seed_v1(data: bytes) -> list[dict[str, Any]]:
     sessionless read, each a status, a body hash, a byte count from 0 to SIGNIN_BODY_MAX that is 0 exactly when the hash
     is the empty body's, and canary_seen true or false; the error is a word of SEED_ERRORS or null, and the nonce 64
     lowercase hexadecimal characters. The values must agree: the actor signs in only after the owner's 2xx sign-in,
-    the canary is made only after the actor's 2xx sign-in, the write is answered only with a canary, rounds come only
-    after the write was answered, no error only with all SWAP_ROUNDS rounds and three rounds only with no error, a
-    refusal before any connection or a fault with nothing else, and a session word or a redirect, which only a sign-in
+    the canary is made only after a first check that shows both signed in, the write is answered only with a canary, rounds
+    come only after the write was answered, no error only with all SWAP_ROUNDS rounds and three rounds only with no error,
+    the checks as _checks_agree says, a refusal before any connection or a fault with nothing else, and a session word or a redirect, which only a sign-in
     ends a run with, with no canary and the status of the sign-in it ended, a 3xx for a redirect; a read that saw the
     canary holds at least SEED_CANARY_CHARS bytes, and two reads of one body hash say the same of the canary. Anything else
     refuses the whole output, and a refusal names a key, never a value.
@@ -3996,6 +4040,7 @@ def seed_v1(data: bytes) -> list[dict[str, Any]]:
     at = f"{SEED}:"
     owner = _fuzz_int(line["owner_signin_status"], 100, 599, True, f"{at} owner_signin_status")
     actor = _fuzz_int(line["actor_signin_status"], 100, 599, True, f"{at} actor_signin_status")
+    checks = _session_checks(line["checks"], at)
     written = _fuzz_int(line["seed_status"], 100, 599, True, f"{at} seed_status")
     canary = _fuzz_hash(line["canary_sha256"], True, f"{at} canary_sha256")
     value = line["rounds"]
@@ -4023,14 +4068,17 @@ def seed_v1(data: bytes) -> list[dict[str, Any]]:
         raise ParseError(f"{at} rounds does not agree with seed_status")
     if (error is None) != (rounds is not None and len(rounds) == SWAP_ROUNDS):
         raise ParseError(f"{at} error does not agree with rounds")
-    if error in (*SIGNIN_BEFORE, "fault") and (owner, actor, written, canary, rounds) != (None, None, None, None, None):
+    if error in (*SIGNIN_BEFORE, "fault") and (owner, actor, checks, written, canary, rounds) != (None, None, None, None, None, None):
         raise ParseError(f"{at} error does not agree with the other keys")
     ended = actor if actor is not None else owner
-    if error in (*SIGNIN_SESSION_ERRORS, "redirect") and (canary is not None or ended is None):
+    if error in (*SIGNIN_SESSION_ERRORS, "redirect") and (canary is not None or checks is not None or ended is None):
         raise ParseError(f"{at} error does not agree with the sign-in statuses")
     if error == "redirect" and not 300 <= ended <= 399:
         raise ParseError(f"{at} error does not agree with the sign-in statuses")
-    return [{"owner_signin_status": owner, "actor_signin_status": actor, "seed_status": written, "canary_sha256": canary,
+    _checks_agree(actor, checks, rounds, error, True, at)
+    if canary is not None and (not checks or session_word(checks[0]) is not None):
+        raise ParseError(f"{at} canary_sha256 does not agree with checks")
+    return [{"owner_signin_status": owner, "actor_signin_status": actor, "checks": checks, "seed_status": written, "canary_sha256": canary,
              "rounds": rounds, "error": error, "nonce": nonce}]
 
 
@@ -4051,10 +4099,10 @@ UPGRADE_ROUNDS = 3  # signin.py ROUNDS
 UPGRADE_HEAD_MAX = 16 * 1024  # signin.py UPGRADE_HEAD_MAX
 UPGRADE_SAMESITE = ("none", "lax", "strict", "absent", "other")
 UPGRADE_PATH = ("covers", "outside")
-# signin.py's words the upgrade can end with: the swap's, a session that is not a cookie sent as itself, which the
+# signin.py's words the upgrade can end with: the sign-in's but check_refused, since it sends no check, a session that is not a cookie sent as itself, which the
 # tool refuses before any connection, and a handshake reply head past UPGRADE_HEAD_MAX. A handshake ends in refused,
 # tls_failed, timeout, bad_reply or head_too_large, never reply_too_large, which only the sign-in's exchange gives.
-UPGRADE_ERRORS = (*SWAP_ERRORS, "not_cookie_session", "head_too_large")
+UPGRADE_ERRORS = (*(word for word in SIGNIN_ERRORS if word != "check_refused"), "not_cookie_session", "head_too_large")
 UPGRADE_BEFORE = (*SIGNIN_BEFORE, "not_cookie_session")
 
 

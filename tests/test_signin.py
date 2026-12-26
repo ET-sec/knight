@@ -1024,19 +1024,39 @@ def tool_bundle_literal() -> str:
 # times in turn as the owner, as the actor and with no session, and prints one line of statuses, hashes, lengths and
 # whether each body holds the call's marker. Each test below failed before: the tool had no --swap mode.
 
-SWAP_LINE_KEYS = ["owner_signin_status", "actor_signin_status", "rounds", "error", "nonce"]
+SWAP_LINE_KEYS = ["owner_signin_status", "actor_signin_status", "checks", "rounds", "error", "nonce"]
 SEND_KEYS = ["status", "body_sha256", "body_bytes", "marker_seen"]
 OBJECT = "/api/notes/1"
 MARKER = "knight-lab-note-of-owner"
+# A check of both sessions and of a request with none, sent before the reads and after them.
+SHOWN = {"owner": 200, "actor": 200, "none": 401}
+
+
+def unchecked(server) -> list[tuple[bytes, bytes]]:
+    """The requests the server saw but those for the check path, which tests of their own hold."""
+    return [r for r in server.requests if r[0].split(b" ", 2)[1] != CHECK_PATH.encode()]
+
+
+def checks(server) -> list[bytes]:
+    """The heads of the requests for the check path, in the order the server saw them."""
+    return [r[0] for r in server.requests if r[0].split(b" ", 2)[1] == CHECK_PATH.encode()]
+
+
+def signed_in_only(*accounts):
+    """A check page that only a session of `accounts` gets, as an application's own account page is."""
+    def page(head: bytes, body: bytes) -> bytes:
+        known = any(f"token={one.session}".encode() in head for one in accounts)
+        return reply(200, (), b'{"user": "someone"}') if known else reply(401, (), b'{"error": "sign in"}')
+    return page
 
 
 def swap_argv(port: int, /, **change: str | None) -> list[str]:
-    """The swap mode's arguments: the sign-in step's flags but the check path, then the object's method and path and
+    """The swap mode's arguments: the sign-in step's flags, then the object's method and path and
     the marker; `change` replaces or drops a value, a key's underscores standing for the flag's dashes."""
     flags = {
         "address": "127.0.0.1", "host_header": f"{TARGET}:{port}", "target": TARGET, "scheme": "http", "port": str(port),
         "kind": "json", "path": SIGNIN_PATH, "username_field": "email", "password_field": "password",
-        "session_kind": "cookie", "session_name": "token", "session_send": "header",
+        "session_kind": "cookie", "session_name": "token", "check_path": CHECK_PATH, "session_send": "header",
         "request_method": "GET", "request_path": OBJECT, "marker": MARKER,
     }
     flags.update(change)
@@ -1069,7 +1089,7 @@ def two_accounts(owner: Account, actor: Account, object_reply=None) -> dict:
     def signin(head: bytes, body: bytes) -> bytes:
         return (owner if owner.user.encode() in body else actor).signed_in()
     obj = object_reply or reply(200, (), json.dumps({"text": MARKER, "owner": "owner"}).encode())
-    return {("POST", SIGNIN_PATH): signin, ("GET", OBJECT): obj, ("HEAD", OBJECT): obj}
+    return {("POST", SIGNIN_PATH): signin, ("GET", CHECK_PATH): signed_in_only(owner, actor), ("GET", OBJECT): obj, ("HEAD", OBJECT): obj}
 
 
 def test_a_swap_signs_in_as_the_owner_then_the_actor_and_reads_the_object_three_rounds_each_with_its_own_session(lab):
@@ -1078,9 +1098,9 @@ def test_a_swap_signs_in_as_the_owner_then_the_actor_and_reads_the_object_three_
     with lab(two_accounts(owner, actor)) as server:
         port = server.port
         proc, line = run_swap(swap_argv(port), owner.stdin() + actor.stdin())
-        requests = list(server.requests)
+        requests = unchecked(server)
     seen = {"status": 200, "body_sha256": sha(body), "body_bytes": len(body), "marker_seen": True}
-    assert line == {"owner_signin_status": 200, "actor_signin_status": 200, "error": None,
+    assert line == {"owner_signin_status": 200, "actor_signin_status": 200, "checks": [SHOWN] * 2, "error": None,
                     "rounds": [{"owner": seen, "actor": seen, "none": seen}] * 3}
     # The two sign-ins, the owner's first, then nine reads: owner, actor, none, three times. Each read carries its own
     # session and nothing else of the account, and the read with no session carries no Cookie and no Authorization.
@@ -1112,14 +1132,14 @@ def test_a_swap_reads_with_head_and_follows_no_redirect(lab):
     moved = reply(302, (("Location", "http://elsewhere.knight-lab.test/"),), b"")
     with lab(two_accounts(owner, actor, moved)) as server:
         _, line = run_swap(swap_argv(server.port), owner.stdin() + actor.stdin())
-        count = len(server.requests)
+        count = len(unchecked(server))
     assert count == 11 and line["error"] is None
     assert {one[who]["status"] for one in line["rounds"] for who in one} == {302}
     # A HEAD's reply names a length and sends no body: it is read as empty, never waited for.
     head_reply = b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\nConnection: close\r\n\r\n"
     with lab(two_accounts(owner, actor, head_reply)) as server:
         _, line = run_swap(swap_argv(server.port, request_method="HEAD", marker=None), owner.stdin() + actor.stdin())
-        heads = [r[0].split(b" ", 1)[0] for r in server.requests[2:]]
+        heads = [r[0].split(b" ", 1)[0] for r in unchecked(server)[2:]]
     assert line["error"] is None and heads == [b"HEAD"] * 9
     assert {(one[who]["status"], one[who]["body_bytes"]) for one in line["rounds"] for who in one} == {(200, 0)}
 
@@ -1139,7 +1159,8 @@ def test_a_swap_reads_with_head_and_follows_no_redirect(lab):
     ({"marker": "/api/notes"}, "bad_argument"),
     ({"marker": "short"}, "bad_argument"),
     ({"marker": "m" * 65}, "bad_argument"),
-    ({"check_path": CHECK_PATH}, "bad_argument"),
+    ({"check_path": None}, "bad_argument"),
+    ({"check_path": "//elsewhere.knight-lab.test/x"}, "bad_argument"),
     ({"port": "0"}, "bad_argument"),
     ({"proxy": "http://127.0.0.1:3128"}, "proxy_refused"),
 ])
@@ -1148,7 +1169,7 @@ def test_a_swap_out_of_form_is_refused_before_any_connection(lab, change, word):
     with lab(two_accounts(owner, actor)) as server:
         proc, line = run_swap(swap_argv(server.port, **change), owner.stdin() + actor.stdin())
         seen = server.connections
-    assert seen == 0 and line == {"owner_signin_status": None, "actor_signin_status": None, "rounds": None, "error": word}
+    assert seen == 0 and line == {**dict.fromkeys(SWAP_LINE_KEYS[:-1]), "error": word}
     assert leaked(proc, [*owner.all(), *actor.all()]) == []
 
 
@@ -1234,7 +1255,7 @@ def test_a_swap_against_apishop_reads_each_object_as_the_access_key_says(lab):
     try:
         port = server.server_address[1]
         for row in key["objects"]:
-            proc, line = run_swap(swap_argv(port, path=shop.LOGIN_PATH, username_field="name", session_kind="bearer",
+            proc, line = run_swap(swap_argv(port, path=shop.LOGIN_PATH, check_path=key["signin"]["check_path"], username_field="name", session_kind="bearer",
                                             session_name="token", request_path=row["path"], marker=row["marker"]), stdin)
             assert line["error"] is None and line["owner_signin_status"] == line["actor_signin_status"] == 200
             got = {(one["owner"]["status"], one["actor"]["status"], one["none"]["status"],
@@ -1300,9 +1321,12 @@ def swap_read_row(status=200, body_sha256="b" * 64, body_bytes=17, marker_seen=T
 def swap_line(**change) -> dict:
     """A whole swap line as the tool prints it: both sign-ins 200, three rounds, no error; `change` replaces keys."""
     one = {"owner": swap_read_row(), "actor": swap_read_row(), "none": swap_read_row(401, "c" * 64, 30, False)}
-    line = {"owner_signin_status": 200, "actor_signin_status": 200, "rounds": [one, one, one], "error": None,
+    line = {"owner_signin_status": 200, "actor_signin_status": 200, "checks": None, "rounds": [one, one, one], "error": None,
             "nonce": "d" * 64}
     line.update(change)
+    if "checks" not in change:
+        # What the tool prints beside those rounds: both checks with no error, the first alone when a later send failed.
+        line["checks"] = [SHOWN] * (2 if line["error"] is None else 1) if line["error"] is None or line["rounds"] is not None else None
     return line
 
 
@@ -1335,7 +1359,7 @@ def test_swap_v1_keeps_a_line_the_tool_prints_as_it_is(line):
     (swap_line(rounds=[ONE_ROUND] * 2), "rounds"),  # no error, yet fewer than three rounds
     (swap_line(rounds=[ONE_ROUND] * 4, error="timeout"), "rounds"),
     (swap_line(rounds=None), "rounds"),
-    (swap_line(error="check_refused"), "error"),  # the swap sends no check
+    (swap_line(error="check_refused"), "error"),  # both checks before it were answered 2xx
     (swap_line(error="no such word"), "error"),
     (swap_line(owner_signin_status=None, actor_signin_status=None, rounds=None, error="proxy_refused", nonce="d" * 64) | {"owner_signin_status": 200}, "error"),
     (swap_line(rounds=None, error="bad_argument"), "error"),
@@ -1409,19 +1433,19 @@ def test_swap_v1_refuses_each_fault_in_the_words_of_its_own_check(data, words):
 # the actor and with no session, with GET alone, printing whether each body holds the canary and the canary's SHA-256,
 # never the canary. Each test below failed before the fix: the tool had no --seed mode and knight.parse no seed_v1.
 
-SEED_LINE_KEYS = ["owner_signin_status", "actor_signin_status", "seed_status", "canary_sha256", "rounds", "error", "nonce"]
+SEED_LINE_KEYS = ["owner_signin_status", "actor_signin_status", "checks", "seed_status", "canary_sha256", "rounds", "error", "nonce"]
 SEED_READ_KEYS = ["status", "body_sha256", "body_bytes", "canary_seen"]
 SEED_FIELD = "knight_seed"
 CANARY = re.compile(rb'\{"knight_seed":"([0-9a-f]{32})"\}')
 
 
 def seed_argv(port: int, /, **change: str | None) -> list[str]:
-    """The seed mode's arguments: the sign-in step's flags but the check path, then the object's path and the member the
+    """The seed mode's arguments: the sign-in step's flags, then the object's path and the member the
     write sets; `change` replaces or drops a value, or adds a flag, a key's underscores standing for the flag's dashes."""
     flags = {
         "address": "127.0.0.1", "host_header": f"{TARGET}:{port}", "target": TARGET, "scheme": "http", "port": str(port),
         "kind": "json", "path": SIGNIN_PATH, "username_field": "email", "password_field": "password",
-        "session_kind": "cookie", "session_name": "token", "session_send": "header",
+        "session_kind": "cookie", "session_name": "token", "check_path": CHECK_PATH, "session_send": "header",
         "request_path": OBJECT, "seed_field": SEED_FIELD,
     }
     flags.update(change)
@@ -1476,7 +1500,8 @@ class Seeded:
     def replies(self) -> dict:
         def signin(head: bytes, body: bytes) -> bytes:
             return (self.owner if self.owner.user.encode() in body else self.actor).signed_in()
-        return {("POST", SIGNIN_PATH): signin, ("PATCH", OBJECT): self.patch, ("GET", OBJECT): self.get}
+        return {("POST", SIGNIN_PATH): signin, ("GET", CHECK_PATH): signed_in_only(self.owner, self.actor),
+                ("PATCH", OBJECT): self.patch, ("GET", OBJECT): self.get}
 
 
 def test_a_seed_plants_a_canary_through_the_owners_session_and_reads_it_back_as_the_actor(lab):
@@ -1485,7 +1510,7 @@ def test_a_seed_plants_a_canary_through_the_owners_session_and_reads_it_back_as_
     with lab(store.replies()) as server:
         port = server.port
         proc, line = run_seed(seed_argv(port), owner.stdin() + actor.stdin())
-        requests = list(server.requests)
+        requests = unchecked(server)
     # Two sign-ins, the owner's first, one PATCH, then nine GETs: owner, actor, none, three times.
     assert [r[0].split(b" ", 2)[:2] for r in requests] == ([[b"POST", SIGNIN_PATH.encode()]] * 2 + [[b"PATCH", OBJECT.encode()]]
                                                            + [[b"GET", OBJECT.encode()]] * 9)
@@ -1505,7 +1530,7 @@ def test_a_seed_plants_a_canary_through_the_owners_session_and_reads_it_back_as_
     page = store.page()
     seen = {"status": 200, "body_sha256": sha(page), "body_bytes": len(page), "canary_seen": True}
     refused = {"status": 401, "body_sha256": sha(b'{"error": "sign in"}'), "body_bytes": 20, "canary_seen": False}
-    assert line == {"owner_signin_status": 200, "actor_signin_status": 200, "seed_status": 204, "canary_sha256": sha(canary),
+    assert line == {"owner_signin_status": 200, "actor_signin_status": 200, "checks": [SHOWN] * 2, "seed_status": 204, "canary_sha256": sha(canary),
                     "error": None, "rounds": [{"owner": seen, "actor": seen, "none": refused}] * 3}
     # The canary is never printed, in any form, nor any secret of either account.
     assert leaked(proc, [canary.decode(), *owner.all(), *actor.all()]) == []
@@ -1532,7 +1557,7 @@ def test_a_seed_whose_write_is_refused_or_redirected_keeps_its_status_follows_no
     owner, actor = Account(), Account()
     with lab(Seeded(owner, actor, write=write).replies()) as server:
         _, line = run_seed(seed_argv(server.port), owner.stdin() + actor.stdin())
-        requests = list(server.requests)
+        requests = unchecked(server)
     assert line["seed_status"] == status and line["error"] is None and len(line["rounds"]) == 3
     # The write was the only PATCH, no request went to the redirect's place, and the nine reads followed it.
     assert [r[0].split(b" ", 2)[:2] for r in requests][2:] == [[b"PATCH", OBJECT.encode()]] + [[b"GET", OBJECT.encode()]] * 9
@@ -1541,7 +1566,7 @@ def test_a_seed_whose_write_is_refused_or_redirected_keeps_its_status_follows_no
 @pytest.mark.parametrize("change", [
     dict(seed_field="1note"), dict(seed_field="a-b"), dict(seed_field="a.b"), dict(seed_field="a b"), dict(seed_field=""),
     dict(seed_field="n" * 65), dict(seed_field='a"b'), dict(seed_field=None), dict(request_path="//other.test/x"),
-    dict(request_path=None), dict(request_method="GET"), dict(marker="knight-lab-note-of-owner"), dict(check_path=CHECK_PATH),
+    dict(request_path=None), dict(request_method="GET"), dict(marker="knight-lab-note-of-owner"), dict(check_path=None),
 ], ids=lambda change: next(iter(change)) + ("=" + repr(next(iter(change.values())))[:12]))
 def test_a_seed_out_of_form_is_refused_before_any_connection(lab, change):
     owner, actor = Account(), Account()
@@ -1559,8 +1584,8 @@ def test_a_seed_whose_actor_cannot_sign_in_makes_no_canary_and_writes_nothing(la
                                                          else reply(401, (), b'{"error": "no"}'))
     with lab(replies) as server:
         _, line = run_seed(seed_argv(server.port), owner.stdin() + actor.stdin())
-        requests = list(server.requests)
-    assert line == {"owner_signin_status": 200, "actor_signin_status": 401, "seed_status": None, "canary_sha256": None,
+        requests = unchecked(server)
+    assert line == {"owner_signin_status": 200, "actor_signin_status": 401, "checks": None, "seed_status": None, "canary_sha256": None,
                     "rounds": None, "error": "no_session"}
     assert [r[0].split(b" ", 1)[0] for r in requests] == [b"POST", b"POST"]
 
@@ -1579,7 +1604,7 @@ def test_a_seed_zeroes_every_buffer_that_held_a_frame_a_session_a_reply_or_the_c
     with lab(store.replies()) as server:
         monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(buffer=types.SimpleNamespace(raw=io.BytesIO(owner.stdin() + actor.stdin()))))
         assert tool.main(seed_argv(server.port)) == 0
-        (canary,) = CANARY.fullmatch(server.requests[2][1]).groups()
+        (canary,) = CANARY.fullmatch(unchecked(server)[2][1]).groups()
     out = capsys.readouterr().out
     assert json.loads(out)["error"] is None and json.loads(out)["canary_sha256"] == sha(canary)
     # The canary's buffer (32 bytes), its random bytes (16) and the write's body were among the buffers zeroed, and every
@@ -1622,8 +1647,9 @@ def test_a_seed_zeroes_each_request_body_and_reply_it_made(tool, lab, capsys, mo
         monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(buffer=types.SimpleNamespace(raw=io.BytesIO(owner.stdin() + actor.stdin()))))
         assert tool.main(seed_argv(server.port)) == 0
     assert json.loads(capsys.readouterr().out)["error"] is None
-    # Two sign-ins (body, request, reply each), the write (body, request, reply) and nine reads (request, reply, body).
-    assert len(made) >= 6 + 3 + 27
+    # Two sign-ins (body, request, reply each), six checks (request, reply), the write (body, request, reply) and nine
+    # reads (request, reply, body).
+    assert len(made) >= 6 + 12 + 3 + 27
     assert [n for n, buffer in enumerate(made) if not any(buffer is z for z in zeroed)] == []
 
 
@@ -1719,11 +1745,12 @@ def test_a_seed_whose_write_or_read_reply_fails_still_zeroes_that_reply(tool, la
     with lab(routes) as server:
         monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(buffer=types.SimpleNamespace(raw=io.BytesIO(owner.stdin() + actor.stdin()))))
         assert tool.main(seed_argv(server.port)) == 0
-        methods = [r[0].split(b" ", 1)[0] for r in server.requests]
+        methods = [r[0].split(b" ", 1)[0] for r in unchecked(server)]
+        every = len(server.requests)
     line = json.loads(capsys.readouterr().out)
     assert line["error"] == "reply_too_large" and line["seed_status"] == (200 if where == "write" else 204)
     assert methods == [b"POST", b"POST", b"PATCH", *([b"GET"] if where == "read" else [])]
-    assert len(buffers) == len(methods) and all(not any(buffer) for buffer in buffers)
+    assert len(buffers) == every == len(methods) + 3 and all(not any(buffer) for buffer in buffers)
 
 
 # Commit 4's mutation: each frame is held from the moment it is read, so a run that ends before a frame is used still
@@ -1790,7 +1817,7 @@ def test_two_seeds_write_two_different_canaries(lab):
         owner, actor = Account(), Account()
         with lab(Seeded(owner, actor).replies()) as server:
             _, line = run_seed(seed_argv(server.port), owner.stdin() + actor.stdin())
-            (canary,) = CANARY.fullmatch(server.requests[2][1]).groups()
+            (canary,) = CANARY.fullmatch(unchecked(server)[2][1]).groups()
         assert line["canary_sha256"] == sha(canary)
         sent.append(canary)
     assert sent[0] != sent[1]
@@ -1802,9 +1829,9 @@ def test_a_seed_whose_write_reply_runs_past_the_cap_keeps_its_status_and_the_can
     owner, actor = Account(), Account()
     with lab(Seeded(owner, actor, write=reply(200, (), b"x" * (tool.MAX_REPLY + 10))).replies()) as server:
         _, line = run_seed(seed_argv(server.port), owner.stdin() + actor.stdin())
-        (canary,) = CANARY.fullmatch(server.requests[2][1]).groups()
-        methods = [r[0].split(b" ", 1)[0] for r in server.requests]
-    assert line == {"owner_signin_status": 200, "actor_signin_status": 200, "seed_status": 200, "canary_sha256": sha(canary),
+        (canary,) = CANARY.fullmatch(unchecked(server)[2][1]).groups()
+        methods = [r[0].split(b" ", 1)[0] for r in unchecked(server)]
+    assert line == {"owner_signin_status": 200, "actor_signin_status": 200, "checks": [SHOWN], "seed_status": 200, "canary_sha256": sha(canary),
                     "rounds": None, "error": "reply_too_large"}
     assert methods == [b"POST", b"POST", b"PATCH"]
 
@@ -1832,7 +1859,7 @@ def test_a_seeds_read_follows_no_redirect_and_keeps_its_status(lab):
     owner, actor = Account(), Account()
     with lab(SeededRedirect(owner, actor).replies()) as server:
         _, line = run_seed(seed_argv(server.port), owner.stdin() + actor.stdin())
-        paths = [r[0].split(b" ", 2)[1] for r in server.requests]
+        paths = [r[0].split(b" ", 2)[1] for r in unchecked(server)]
     assert b"/elsewhere" not in paths
     assert {one["actor"]["status"] for one in line["rounds"]} == {302} and not any(one["actor"]["canary_seen"] for one in line["rounds"])
 
@@ -1847,11 +1874,15 @@ def test_a_page_that_is_the_canary_alone_holds_it(lab):
 
 
 def test_the_seed_profile_gives_the_container_time_for_every_exchange_at_its_deadline(tool):
-    # Two sign-ins, the write and nine reads, each up
-    # to DEADLINE_SECONDS, and a gap before each round, all inside the container's limit with room to start.
-    seed = yaml.safe_load((ROOT / "profiles" / "web" / "signin.seed.yaml").read_text())
-    worst = (2 + 1 + 3 * tool.ROUNDS) * tool.DEADLINE_SECONDS + tool.ROUNDS * tool.GAP_SECONDS
-    assert worst == 243 and worst + 30 <= seed["timeout_seconds"]
+    # Two sign-ins, the six checks, the write and nine
+    # reads, each up to DEADLINE_SECONDS, and a gap before each round, all inside the container's limit with room to start.
+    seed, swap = (yaml.safe_load((ROOT / "profiles" / "web" / f"signin.{name}.yaml").read_text()) for name in ("seed", "swap"))
+    worst = (2 + 6 + 1 + 3 * tool.ROUNDS) * tool.DEADLINE_SECONDS + tool.ROUNDS * tool.GAP_SECONDS
+    assert worst == 363 and worst + 30 <= seed["timeout_seconds"]
+    # The swap's is one write and one gap less (240 was under its own worst case once the checks came).
+    assert (2 + 6 + 3 * tool.ROUNDS) * tool.DEADLINE_SECONDS + (tool.ROUNDS - 1) * tool.GAP_SECONDS + 30 <= swap["timeout_seconds"]
+    for prof, sent in ((swap, 17), (seed, 18)):
+        assert prof["estimate"]["requests_at_least"] == {"http": sent, "https": sent}
 
 
 def test_the_seed_field_rule_is_the_harness_input_rule():
@@ -1875,9 +1906,11 @@ SEED_ROUND = {"owner": seed_read_row(), "actor": seed_read_row(), "none": seed_r
 
 def seed_line(**change) -> dict:
     """A whole seed line as the tool prints it: both sign-ins 200, the write 204, three rounds, no error."""
-    line = {"owner_signin_status": 200, "actor_signin_status": 200, "seed_status": 204, "canary_sha256": "a" * 64,
+    line = {"owner_signin_status": 200, "actor_signin_status": 200, "checks": None, "seed_status": 204, "canary_sha256": "a" * 64,
             "rounds": [SEED_ROUND] * 3, "error": None, "nonce": "d" * 64}
     line.update(change)
+    if "checks" not in change:
+        line["checks"] = [SHOWN] * (2 if line["error"] is None else 1) if line["error"] is None or line["canary_sha256"] is not None else None
     return line
 
 
@@ -1917,7 +1950,7 @@ def test_seed_v1_keeps_a_line_the_tool_prints_as_it_is(line):
     (seed_line(owner_signin_status=200, actor_signin_status=None, seed_status=None, canary_sha256=None, rounds=None,
                error="redirect"), "error does not agree with the sign-in statuses"),
     (seed_line(seed_status=None, canary_sha256=None, rounds=None, error="bad_frame"), "error does not agree with the other keys"),
-    (seed_line(error="check_refused"), "error is not a word of its closed set"),
+    (seed_line(error="check_refused"), "error does not agree with rounds"),
     (seed_line(error="seed_refused"), "error is not a word of its closed set"),
     (seed_line(canary_sha256="0123456789abcdef0123456789abcdef"), "canary_sha256"),
     (seed_line(seed_status=99), "seed_status"),
@@ -2008,7 +2041,7 @@ def test_a_seed_against_apishop_plants_its_canary_and_is_judged_as_the_access_ke
     try:
         port = server.server_address[1]
         for row in key["objects"]:
-            proc, line = run_seed(seed_argv(port, path=shop.LOGIN_PATH, username_field="name", session_kind="bearer",
+            proc, line = run_seed(seed_argv(port, path=shop.LOGIN_PATH, check_path=key["signin"]["check_path"], username_field="name", session_kind="bearer",
                                             session_name="token", request_path=row["path"]), stdin)
             assert line["error"] is None and line["owner_signin_status"] == line["actor_signin_status"] == 200, row["path"]
             assert line["seed_status"] == (403 if row["owner"] is None else 200), row["path"]
@@ -2018,6 +2051,212 @@ def test_a_seed_against_apishop_plants_its_canary_and_is_judged_as_the_access_ke
     finally:
         server.shutdown()
         server.server_close()
+
+
+# --- each session is shown signed in, before the reads and after them ---------------------
+# The swap and seed modes took any 2xx that set the named cookie as a session. Many applications give every visitor a
+# cookie and answer a wrong password 200 with the form again, so an actor that never signed in was refused the object and a
+# real access hole was dropped as safe. Now the tool asks the signed scope's check path with each session, and with none,
+# before the reads and after them. Each test below failed before: the line had no checks, and the run went on.
+# Only a refusal needs that proof. What the actor did read stands whatever a check
+# shows, so a page that anyone gets ends the seed mode alone, before its write, and the last check only records.
+
+
+@pytest.mark.parametrize("mode", ["swap", "seed"])
+def test_each_session_and_a_request_with_none_ask_the_check_path_before_the_reads_and_after(lab, mode):
+    owner, actor = Account(), Account()
+    replies = two_accounts(owner, actor) if mode == "swap" else Seeded(owner, actor).replies()
+    with lab(replies) as server:
+        port = server.port
+        proc, line = (run_swap(swap_argv(port), owner.stdin() + actor.stdin()) if mode == "swap"
+                      else run_seed(seed_argv(port), owner.stdin() + actor.stdin()))
+        order = [r[0].split(b" ", 2)[1] for r in server.requests]
+        sent = checks(server)
+    assert line["error"] is None and line["checks"] == [SHOWN, SHOWN]
+    head = f"GET {CHECK_PATH} HTTP/1.1\r\nHost: {TARGET}:{port}\r\nUser-Agent: {AGENT}\r\nAccept: */*\r\n"
+    wanted = [(head + f"Cookie: token={owner.session}\r\nConnection: close\r\n\r\n").encode(),
+              (head + f"Cookie: token={actor.session}\r\nConnection: close\r\n\r\n").encode(),
+              (head + "Connection: close\r\n\r\n").encode()]
+    assert sent == wanted * 2
+    # Right after the two sign-ins, before the seed's write, and after the last read.
+    assert order[2:5] == [CHECK_PATH.encode()] * 3 == order[-3:] and CHECK_PATH.encode() not in order[5:-3]
+    assert leaked(proc, [*owner.all(), *actor.all()]) == []
+
+
+class Visitor(Account):
+    """An account whose sign-in failed, though its reply reads as one: 200, and the cookie every visitor gets."""
+
+
+@pytest.mark.parametrize("mode", ["swap", "seed"])
+@pytest.mark.parametrize("who", ["owner", "actor"])
+@pytest.mark.parametrize("page", [reply(401, (), b"no"), reply(302, (("Location", "/login"),)), reply(500, (), b"no")])
+def test_an_account_that_never_signed_in_ends_the_run_with_no_read_and_no_write(lab, mode, who, page):
+    owner, actor = (Visitor() if who == "owner" else Account()), (Visitor() if who == "actor" else Account())
+    replies = two_accounts(owner, actor) if mode == "swap" else Seeded(owner, actor, leaks=False).replies()
+    good = signed_in_only(*(one for one in (owner, actor) if not isinstance(one, Visitor)))
+    replies[("GET", CHECK_PATH)] = lambda head, body: good(head, body) if b"token=" in head and good(head, body).startswith(b"HTTP/1.1 200") else page
+    with lab(replies) as server:
+        _, line = (run_swap(swap_argv(server.port), owner.stdin() + actor.stdin()) if mode == "swap"
+                   else run_seed(seed_argv(server.port), owner.stdin() + actor.stdin()))
+        requests = unchecked(server)
+    status = int(page.split(b" ", 2)[1])
+    assert line["error"] == "check_refused" and line["rounds"] is None
+    assert line["checks"] == [{"owner": 200, "actor": 200, "none": status} | {who: status}]
+    # The sign-ins alone: no read whose refusal could pass for a control that works, and no write to the owner's object.
+    assert [r[0].split(b" ", 1)[0] for r in requests] == [b"POST", b"POST"]
+
+
+def its_object(owner: Account, actor: Account, reads: bool):
+    """The owner's object: its owner gets it, the actor too when `reads`, and a request with no session is refused."""
+    def page(head: bytes, body: bytes) -> bytes:
+        if f"token={owner.session}".encode() in head or (reads and f"token={actor.session}".encode() in head):
+            return reply(200, (), json.dumps({"text": MARKER}).encode())
+        return reply(403 if b"token=" in head else 401, (), b'{"error": "not yours"}')
+    return page
+
+
+def judged(mode: str, line: dict) -> tuple[str, str]:
+    """The judge's verdict on a run's line, as knight verify reads it from the call's record."""
+    from knight.verify import access
+
+    return access.judge(line, marked=True, echoed=False) if mode == "swap" else access.judge_seed(line)
+
+
+# Juice Shop's own /rest/user/whoami answers 200 to a request with no session, so a 2xx there shows nothing.
+ANYONES = reply(200, (), b'{"user":{}}')
+
+
+def test_a_seed_on_a_check_page_that_anyone_gets_writes_nothing(lab):
+    owner, actor = Account(), Account()
+    with lab({**Seeded(owner, actor).replies(), ("GET", CHECK_PATH): ANYONES}) as server:
+        _, line = run_seed(seed_argv(server.port), owner.stdin() + actor.stdin())
+        requests, asked = unchecked(server), len(checks(server))
+    assert line == {**dict.fromkeys(SEED_LINE_KEYS[:-1]), "owner_signin_status": 200, "actor_signin_status": 200,
+                    "checks": [{**SHOWN, "none": 200}], "error": "check_open"}
+    assert [r[0].split(b" ", 1)[0] for r in requests] == [b"POST", b"POST"] and asked == 3
+
+
+@pytest.mark.parametrize("reads", [True, False])
+def test_a_swap_on_a_check_page_that_anyone_gets_keeps_what_the_actor_read_and_counts_no_refusal(lab, reads):
+    from knight.verify import access
+
+    owner, actor = Account(), Account()
+    with lab({**two_accounts(owner, actor, its_object(owner, actor, reads)), ("GET", CHECK_PATH): ANYONES}) as server:
+        _, line = run_swap(swap_argv(server.port), owner.stdin() + actor.stdin())
+    assert line["error"] is None and line["checks"] == [{**SHOWN, "none": 200}] * 2 and len(line["rounds"]) == 3
+    assert judged("swap", line) == (("reproduced", access.ACTOR_READS) if reads else ("inconclusive", access.UNCHECKED))
+
+
+# The last check's faults: a session that ended during the reads, and a request with no whole reply, each of the target's.
+LAST_CHECKS = {"ended": (reply(401, (), b"expired"), 401), "no reply": (b"", None), "cut short": (reply(200, (), b"x" * 40)[:-20], None)}
+
+
+@pytest.mark.parametrize("mode", ["swap", "seed"])
+@pytest.mark.parametrize("reads", [True, False])
+@pytest.mark.parametrize("fault", list(LAST_CHECKS))
+def test_a_last_check_that_fails_keeps_what_the_actor_read_and_counts_no_refusal(lab, mode, reads, fault):
+    from knight.verify import access
+
+    owner, actor = Account(), Account()
+    state = {"checks": 0}
+    known, (page, status) = signed_in_only(owner, actor), LAST_CHECKS[fault]
+
+    def failing(head: bytes, body: bytes) -> bytes:
+        state["checks"] += 1
+        return page if state["checks"] > 3 and actor.session.encode() in head else known(head, body)
+    replies = two_accounts(owner, actor, its_object(owner, actor, reads)) if mode == "swap" else Seeded(owner, actor, leaks=reads).replies()
+    with lab({**replies, ("GET", CHECK_PATH): failing}) as server:
+        _, line = (run_swap(swap_argv(server.port), owner.stdin() + actor.stdin()) if mode == "swap"
+                   else run_seed(seed_argv(server.port), owner.stdin() + actor.stdin()))
+        asked = len(checks(server))
+    # The run ends whole: a fault here once ended it in an error word, and a hole the reads had shown was filed nowhere.
+    assert line["error"] is None and len(line["rounds"]) == 3 and asked == 6
+    assert line["checks"] == [SHOWN, {**SHOWN, "actor": status}]
+    wanted = access.ACTOR_READS if mode == "swap" else access.CANARY_READS
+    assert judged(mode, line) == (("reproduced", wanted) if reads else ("inconclusive", access.UNCHECKED))
+
+
+def test_a_first_check_with_no_whole_reply_ends_the_run_before_any_read(lab):
+    owner, actor = Account(), Account()
+    with lab({**two_accounts(owner, actor), ("GET", CHECK_PATH): b""}) as server:
+        _, line = run_swap(swap_argv(server.port), owner.stdin() + actor.stdin())
+        requests = unchecked(server)
+    assert line["error"] == "bad_reply" and line["checks"] == [] and line["rounds"] is None and len(requests) == 2
+
+
+def test_a_last_check_whose_reply_fails_zeroes_its_request_and_its_reply_before_it_returns(tool, monkeypatch):
+    made: list[bytearray] = []
+    real_joined, real_reply = tool._joined, tool.Reply
+
+    def joined(parts: list) -> bytearray:
+        made.append(real_joined(parts))
+        return made[-1]
+
+    def made_reply() -> object:
+        one = real_reply()
+        made.append(one.buffer)
+        return one
+
+    def cut(a: dict, request: bytearray, one: object, head: bool = False) -> None:
+        one.buffer[:4] = b"part"
+        raise tool.Stop("bad_reply")
+    for name, value in (("_joined", joined), ("Reply", made_reply), ("exchange", cut)):
+        monkeypatch.setattr(tool, name, value)
+    a = {"check_path": CHECK_PATH, "host_header": TARGET, "session_kind": "cookie", "session_name": "token", "session_send": "header"}
+    held: list[bytearray] = []
+    seen: list[dict] = []
+    tool.check_sessions(a, bytearray(b"owner-session"), bytearray(b"actor-session"), held, seen, last=True)
+    assert seen == [{"owner": None, "actor": None, "none": None}]
+    assert len(made) == 6 and all(not any(buffer) for buffer in made) and all(any(buffer is h for h in held) for buffer in made)
+    with pytest.raises(tool.Stop) as stopped:
+        tool.check_sessions(a, bytearray(b"owner-session"), bytearray(b"actor-session"), held, seen)
+    assert stopped.value.word == "bad_reply" and len(seen) == 1
+
+
+@pytest.mark.parametrize("make, name", [(lambda **c: swap_line(**c), "swap_v1"), (lambda **c: seed_line(**c), "seed_v1")], ids=["swap", "seed"])
+def test_the_parsers_hold_the_checks_to_the_word_the_run_ended_with(make, name):
+    read = getattr(parse, name)
+    bad, open_, silent = {**SHOWN, "actor": 401}, {**SHOWN, "none": 200}, dict.fromkeys(SHOWN)
+    seed = name == "seed_v1"
+    before = dict(rounds=None, seed_status=None, canary_sha256=None) if seed else dict(rounds=None)
+    part = dict(rounds=[SEED_ROUND if seed else ONE_ROUND])
+    # A first check that anyone passes ends the seed mode, which writes nothing on it, and never the swap mode.
+    opened = (make(checks=[open_], error="check_open", **before),) if seed else (
+        make(checks=[open_, open_]), make(checks=[open_, bad]), make(checks=[open_], error="timeout", **part))
+    for line in (*opened, make(checks=[bad], error="check_refused", **before), make(checks=[SHOWN, bad]), make(checks=[SHOWN, open_]),
+                 make(checks=[SHOWN, silent]), make(checks=[SHOWN], error="timeout", **part), make(checks=[], error="timeout", **before)):
+        assert read(swap_bytes(line)) == [line], line["checks"]
+    never = ((dict(checks=[open_, SHOWN]), "error does not agree with checks"),
+             (dict(checks=[open_], error="timeout", **before), "error does not agree with checks"),
+             (dict(checks=[open_], error="check_open", seed_status=None, rounds=None), "canary_sha256 does not agree with checks"),
+             (dict(checks=[SHOWN], error="check_open", **before), "error does not agree with checks")) if seed else (
+             (dict(checks=[open_], error="check_open", **before), "error is not a word of its closed set"),)
+    for change, words in (*never, (dict(checks=[SHOWN]), "error does not agree with checks"),
+                          (dict(checks=[SHOWN, bad], error="check_refused"), "error does not agree with rounds"),
+                          (dict(checks=[SHOWN], error="check_refused", **before), "error does not agree with checks"),
+                          (dict(checks=[SHOWN, SHOWN], error="timeout", **part), "error does not agree with checks"),
+                          (dict(checks=[bad, SHOWN]), "error does not agree with checks"),
+                          (dict(checks=[bad], error="timeout", **before), "error does not agree with checks"),
+                          (dict(checks=[bad], error="check_refused", **part), "rounds does not agree with checks"),
+                          (dict(checks=[], error="timeout", **part), "rounds does not agree with checks"),
+                          (dict(checks=[]), "error does not agree with checks"),
+                          (dict(checks=None), "error does not agree with checks"),
+                          (dict(checks=[SHOWN] * 3), "checks is not a list of at most 2 checks"),
+                          (dict(checks="lab-canary"), "checks is not a list of at most 2 checks"),
+                          (dict(checks=[{**SHOWN, "actor": None}] * 2), "checks item 0 actor"),
+                          (dict(checks=[{**SHOWN, "actor": "lab-canary"}] * 2), "checks item 0 actor"),
+                          (dict(checks=[SHOWN, {**SHOWN, "actor": "lab-canary"}]), "checks item 1 actor"),
+                          (dict(checks=[{"actor": 200, "owner": 200, "none": 401}] * 2), "checks item 0 does not hold"),
+                          (dict(checks=[SHOWN, SHOWN], rounds=[], error="timeout"), "error does not agree with checks"),
+                          (dict(checks=[SHOWN], error="bad_frame", owner_signin_status=None, actor_signin_status=None, **before),
+                           "error does not agree with the other keys")):
+        with pytest.raises(parse.ParseError) as refused:
+            read(swap_bytes(make(**change)))
+        assert words in str(refused.value) and "lab-canary" not in str(refused.value), change
+    # The line an image from before the checks prints is refused: the harness and its image change together.
+    old = {key: value for key, value in make().items() if key != "checks"}
+    with pytest.raises(parse.ParseError, match="exactly the keys"):
+        read(swap_bytes(old))
 
 
 # --- The upgrade mode --------------------------------------------------------------------------
@@ -2557,7 +2796,7 @@ def test_the_session_is_zeroed_when_a_round_fails(tool, capsys, monkeypatch):
 
 
 def test_the_signin_and_swap_lines_keep_their_keys(tool, lab, capsys, monkeypatch):
-    # The cookie words are read in signed_session, which the sign-in and swap modes share (plan r3 note 1): neither
+    # The cookie words are read in signed_session, which the sign-in and swap modes share (plan r3 note 1): no cookie word gets into either
     # mode's line gains a key, even for a cookie that names every attribute the upgrade mode reads.
     assert tool.SIGNIN_KEYS == tuple(LINE_KEYS) and tool.SWAP_KEYS == tuple(SWAP_LINE_KEYS)
     assert tool.SEND_KEYS == tuple(SEND_KEYS) and tool.SIGNIN_ERRORS == parse.SIGNIN_ERRORS
@@ -2571,7 +2810,7 @@ def test_the_signin_and_swap_lines_keep_their_keys(tool, lab, capsys, monkeypatc
         return cookie_reply(owner if owner.user.encode() in body else actor, attributes)
     obj = reply(200, (), json.dumps({"text": MARKER}).encode())
     monkeypatch.setattr(tool, "GAP_SECONDS", 0)
-    with lab({("POST", SIGNIN_PATH): signin, ("GET", OBJECT): obj}) as server:
+    with lab({("POST", SIGNIN_PATH): signin, ("GET", CHECK_PATH): signed_in_only(owner, actor), ("GET", OBJECT): obj}) as server:
         monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(buffer=types.SimpleNamespace(raw=io.BytesIO(owner.stdin() + actor.stdin()))))
         assert tool.main(swap_argv(server.port)) == 0
     out = capsys.readouterr().out
