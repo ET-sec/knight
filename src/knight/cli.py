@@ -3693,6 +3693,9 @@ def _bundle_export(args: argparse.Namespace) -> int:
         why = bundle.out_refusal(Path(args.out))
         if why is not None:
             raise bundle.BundleError(why)
+        others = bundle.others_named(got)
+        if others is not None:
+            print(t(others), file=sys.stderr)
         signed = bundle.sign(got, key=Path(args.key), pub=Path(args.pub), passkey_signer=_signer(args) if listed else None)
         written = bundle.write(Path(args.out), got, signed)
         print(t(bundle.DISCLOSURE.format(out=args.out, engagement=args.engagement)), file=sys.stderr)

@@ -47,8 +47,10 @@ def test_a_sealed_object_opens_only_with_its_engagement_key(suite: int) -> None:
 
     with pytest.raises(evidence.EvidenceError, match="does not open with this key"):
         evidence.open_(keypair(), blob, header, digest)
-    with pytest.raises(evidence.EvidenceError, match=f"belongs to engagement {ENGAGEMENT}"):
+    # The refusal never says whose object it is: its words can reach a call's entry, which a bundle hands to a client.
+    with pytest.raises(evidence.EvidenceError) as caught:
         evidence.open_(key, blob, evidence.Header(engagement=OTHER, kind="evidence"), digest)
+    assert str(caught.value) == f"this sealed object belongs to another engagement, not {OTHER}"
     with pytest.raises(evidence.EvidenceError, match="holds evidence, not run"):
         evidence.open_(key, blob, evidence.Header(engagement=ENGAGEMENT, kind="run"), digest)
     with pytest.raises(evidence.EvidenceError, match="does not match its hash"):

@@ -1017,7 +1017,8 @@ def test_a_fresh_engagement_beside_pinned_ones_is_warned_and_recorded_once(tmp_p
     err = capsys.readouterr().err
     # Said once, when it is recorded, never on every verify after.
     assert err.count("engagement lab-001b starts without the passkey pin that lab-001 on this machine have") == 1
-    assert [e["kind"] for e in audit.read("lab-001b")] == ["passkey_fresh_engagement"]
+    # The chain holds how many there are and never which.
+    assert [(e["kind"], e["data"]) for e in audit.read("lab-001b")] == [("passkey_fresh_engagement", {"pinned_elsewhere_count": 1})]
 
 
 def test_enterprise_holds_a_new_engagement_to_the_administrators_approvers(tmp_path, keys, owner, monkeypatch):

@@ -950,12 +950,16 @@ def note_fresh(engagement: str, others: list[str]) -> None:
     A new engagement ID is how a lost authenticator is recovered (decision
     0008), and also the way around a pin with a copied key file, so it is
     allowed and never silent. The warning comes with the record, once.
+
+    The chain gets how many others there are and never which: a bundle hands
+    it whole to the client, who must not read another client's id there.
+    The names go to the operator's terminal alone.
     """
     from knight import audit
 
     if fresh_noted(engagement):
         return
-    audit.append(engagement, "passkey_fresh_engagement", {"pinned_elsewhere": others})
+    audit.append(engagement, "passkey_fresh_engagement", {"pinned_elsewhere_count": len(others)})
     print(
         f"warning: engagement {engagement} starts without the passkey pin that {', '.join(others)} on this machine have; "
         "if you did not start this engagement on purpose, stop and check who signed its scope",

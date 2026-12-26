@@ -213,12 +213,15 @@ def _read_header(blob: bytes) -> tuple[int, Header, int]:
 
 def open_(private_key: PrivateKey, blob: bytes, expect: Header, sha256: str) -> bytes:
     """The plaintext of `blob`, once it names `expect`'s engagement and kind, opens with `private_key`, has every
-    chunk in place up to a marked last one, and hashes to `sha256`. Anything else raises EvidenceError."""
+    chunk in place up to a marked last one, and hashes to `sha256`. Anything else raises EvidenceError.
+
+    An object of another engagement is refused without saying whose it is: the words can reach a refused call's entry
+    in the audit chain, which a bundle hands to the client."""
     if not isinstance(sha256, str) or not _SHA256.fullmatch(sha256):
         raise EvidenceError(f"{sha256!r} is not a SHA-256 in lower-case hexadecimal")
     suite, header, start = _read_header(blob)
     if header.engagement != expect.engagement:
-        raise EvidenceError(f"this sealed object belongs to engagement {header.engagement}, not {expect.engagement}")
+        raise EvidenceError(f"this sealed object belongs to another engagement, not {expect.engagement}")
     if header.kind != expect.kind:
         raise EvidenceError(f"this sealed object holds {header.kind}, not {expect.kind}")
     recipient: x25519.X25519PrivateKey | hpke.MLKEM768X25519PrivateKey

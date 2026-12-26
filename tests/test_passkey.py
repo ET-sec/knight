@@ -1397,6 +1397,19 @@ def test_pin_moves_and_drops_are_recorded():
     assert sorted(kinds[1][1]["removed"]) == sorted([a["credential_id"], b["credential_id"]])
 
 
+def test_the_chain_counts_the_other_pinned_engagements_and_the_terminal_alone_names_them(capsys):
+    # A bundle hands the chain to the client, who read there the id of every other pinned engagement.
+    from knight import audit
+
+    for other in ("pin-blue", "pin-red"):
+        passkey.write_pin(other, [SoftAuthenticator().approver("a")], "1")
+    capsys.readouterr()
+    passkey.write_pin("e9", [SoftAuthenticator().approver("b")], "1")
+    assert [(e["kind"], e["data"]) for e in audit.read("e9")] == [("passkey_fresh_engagement", {"pinned_elsewhere_count": 2})]
+    assert b"pin-" not in Path(audit.chain_path("e9")).read_bytes()
+    assert "without the passkey pin that pin-blue, pin-red on this machine have" in capsys.readouterr().err
+
+
 def test_a_new_pin_beside_others_is_noted_once(capsys):
     from knight import audit
 

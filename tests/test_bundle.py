@@ -28,6 +28,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import anchorfix
 import bundlefix
 from knight import allowances, anchor, audit, bundle, cli, passkey, paths, scope, signer
+from softauth import SoftAuthenticator
 from test_findings import ENGAGEMENT, csp_at_root, scan, three, three_verdict
 from test_report import NOTES, keys, signed  # noqa: F401 - fixtures
 from test_run import home  # noqa: F401 - a fixture
@@ -2094,3 +2095,99 @@ def test_knight_bundle_export_says_that_its_audit_chain_may_hold_a_path_of_the_m
     assert cli.main(export_args(made, out)) == 0
     assert bundle.CHAIN_PLACES in capsys.readouterr().out
     assert not any(name.startswith("records") for name in bundle.layout("e", "report.md"))
+
+
+# --- A bundle names no other engagement, and export warns when an older chain does ---------------
+
+
+def test_a_bundle_made_beside_other_pinned_engagements_names_none_of_them(home, signed, keys, tmp_path, capsys):
+    for other in ("pin-blue", "pin-red"):
+        passkey.write_pin(other, [SoftAuthenticator().approver("a")], "1")
+    made = _made(signed, keys)
+    assert [e["data"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "passkey_fresh_engagement"] == [{"pinned_elsewhere_count": 2}]
+    capsys.readouterr()
+    out = tmp_path / "out"
+    assert cli.main(export_args(made, out)) == 0
+    assert [p for p in every_path(out) if p.is_file() and re.search(rb"pin-(blue|red)", p.read_bytes())] == []
+    assert "other engagements" not in capsys.readouterr().err
+
+
+def test_export_warns_before_it_signs_or_writes_how_many_other_engagements_an_older_chain_names(home, signed, keys, tmp_path, monkeypatch, capsys):
+    # The note as an older Knight wrote it. This home holds nothing else of either one: the list alone names them.
+    old = audit.append(ENGAGEMENT, "passkey_fresh_engagement", {"pinned_elsewhere": ["pin-blue", "pin-red"]})
+    made = _made(signed, keys)
+    capsys.readouterr()
+    # bundle.sign holds the passkey's prompt too, so a warning before it is a warning before the prompt. A prompt that moves
+    # out of it needs a line of its own here.
+    out, real, seen = tmp_path / "out", bundle.sign, []
+
+    def sign(*args, **kwargs):
+        seen.append((capsys.readouterr().err, out.exists()))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(bundle, "sign", sign)
+    assert cli.main(export_args(made, out)) == 0
+    [(err, there)] = seen
+    assert f"warning: this bundle holds the ids of other engagements: 2, in audit chain entry {old['seq']}. " in err and not there
+    # It warns and does not refuse, and the chain leaves as it verified.
+    assert (out / chain_name()).read_bytes() == Path(audit.chain_path(ENGAGEMENT)).read_bytes()
+
+
+def _holding(got: bundle.Contents, where: str, *texts: str) -> bundle.Contents:
+    """`got` with each text put in one of its files: in the chain, as the reason of an entry of its own, from 900 on."""
+    added = "\n" + "\n".join(texts) if where != chain_name() else "".join(
+        json.dumps({"seq": 900 + n, "engagement": ENGAGEMENT, "kind": "call", "data": {"reasons": [text]}}) + "\n" for n, text in enumerate(texts))
+    return dataclasses.replace(got, files={**got.files, where: got.files[where] + added.encode()})
+
+
+@pytest.mark.parametrize(("text", "found"), [
+    ("the daemon served engagement pin-red; recreate it", True), ("it served pin-red.", True), ("/srv/pin-red/scope.yaml", True),
+    ("letters/pin-red.pdf", True), ("pin-red.example", True), ("www.pin-red", True), ("it said\nPin-Red", True), ("\u201cpin-red\u201d", True),
+    ("C:\\new\\pin-red", True), ("pin-red-2", False), ("spin-red", False), ("pin-red_b", False)])
+def test_an_id_of_this_home_is_found_where_it_stands_as_a_word_of_its_own(made, text, found):
+    # Pinned once the bundle is in memory: read after it, the scope would first need its own note of the pin.
+    got = contents(made)
+    passkey.write_pin("pin-red", [SoftAuthenticator().approver("a")], "1")
+    assert bundle.others_named(got) is None
+    for where, said in ((chain_name(), "audit chain entry 900"), (bundle.SCOPE, bundle.SCOPE), (got.report, got.report), (bundle.NOTES, bundle.NOTES)):
+        warned = bundle.others_named(_holding(got, where, text))
+        assert warned == (bundle.OTHERS.format(count=1, places=said) if found else None), where
+
+
+def test_an_id_known_by_its_audit_chain_alone_is_found_and_a_long_list_of_entries_is_cut(made):
+    audit.append("pin-gray", "note", {})
+    got = _holding(contents(made), chain_name(), *["pin-gray"] * (bundle.OTHERS_SHOWN + 2))
+    got = _holding(got, bundle.NOTES, "pin-gray")
+    assert bundle.others_named(got) == bundle.OTHERS.format(count=1, places="audit chain entries 900, 901, 902, 903, 904 and 2 more; notes.yaml")
+
+
+def test_a_report_named_for_another_engagement_is_found_by_its_file_name(made):
+    audit.append("pin-gray", "note", {})
+    got = contents(made)
+    assert bundle.others_named(got) is None
+    path = "report/Pin-Gray.md"
+    moved = dataclasses.replace(got, report=path, files={path if name == got.report else name: held for name, held in got.files.items()})
+    assert bundle.others_named(moved) == bundle.OTHERS.format(count=1, places=path)
+
+
+def test_a_shorter_id_is_not_found_in_this_engagements_own_dotted_id(made):
+    # An id may hold a dot. This engagement is acme.2 here, and another client's is acme.
+    audit.append("acme", "note", {})
+    got = contents(made)
+    files = {name: b"" for name in got.files} | {"chain/acme.2.jsonl": b'{"seq": 7, "engagement": "acme.2"}\n'}
+    own = dataclasses.replace(got, engagement="acme.2", files=files)
+    assert bundle.others_named(own) is None
+    for text in ("acme", "acme.2.old", "acme.example"):
+        named = dataclasses.replace(own, files={**files, bundle.NOTES: text.encode()})
+        assert bundle.others_named(named) == bundle.OTHERS.format(count=1, places=bundle.NOTES), text
+
+
+def test_a_home_whose_other_engagements_cannot_be_listed_refuses_the_export(made, monkeypatch):
+    got = contents(made)
+
+    def unread():
+        raise passkey.PasskeyError("it is not a pin file")
+
+    monkeypatch.setattr(passkey, "read_pins", unread)
+    with pytest.raises(bundle.BundleError, match="cannot be listed, .*it is not a pin file"):
+        bundle.others_named(got)

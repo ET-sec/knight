@@ -544,6 +544,52 @@ CHAIN_PLACES = ("the audit chain in the bundle may hold paths of this machine, s
                 "reasons written before Knight wrote such places as fixed words, in signed entries, in each call's Docker "
                 "daemon socket, and in the evidence key's entry where Time Machine refused to leave a folder out of backups; "
                 "read it before the bundle leaves you")
+# What export says on standard error, before anything is signed or written, of a bundle that names other engagements.
+# With an older Knight a chain could list every other pinned engagement of the home (passkey.note_fresh).
+OTHERS = ("warning: this bundle holds the ids of other engagements: {count}, in {places}. The client who gets it can read them, and a "
+          "chain cannot be edited and still verify; read those places before the bundle leaves you")
+# How many chain entries that warning names, so a chain that names an engagement on every line does not fill the screen.
+OTHERS_SHOWN = 5
+
+
+def others_named(got: Contents) -> str | None:
+    """OTHERS filled in when the chain, the scope file, the report or the notes of a bundle hold another engagement's id,
+    or None. BundleError when the home's other engagements cannot be listed.
+
+    The ids looked for are those of this Knight home, by its audit chains and its passkey pins, and those a
+    `passkey_fresh_engagement` entry of an older Knight lists. One is found where it stands as a word of its own, in
+    any case, as passkey.pin_key compares ids: `acme` is found in `acme.example` and `acme.jsonl`, never in `acme-2` or in
+    this engagement's own `acme.2`, and an id that is an everyday word is found wherever that word stands. The report's
+    file name is read too, since it goes out with the bundle."""
+    lines = got.files[f"chain/{got.engagement}.jsonl"].decode("utf-8").split("\n")
+    try:
+        names = {path.name.removesuffix(".jsonl") for path in audit.chain_path(got.engagement).parent.glob("*.jsonl")}
+        names |= {str(pin["engagement"]) for pin in passkey.read_pins().values()}
+    except (OSError, audit.AuditError, passkey.PasskeyError) as exc:
+        raise BundleError(f"the other engagements of this Knight home cannot be listed, so no bundle is held clear of their ids: {exc}") from exc
+    for line in lines:
+        if '"pinned_elsewhere": [' in line:
+            names.update(str(name) for name in json.loads(line)["data"].get("pinned_elsewhere") or [])
+    own = passkey.pin_key(got.engagement)
+    words = {passkey.pin_key(name): re.compile(rf"(?<![a-z0-9_-]){re.escape(name)}(?![a-z0-9_-])", re.IGNORECASE)
+             for name in names if name and passkey.pin_key(name) != own}
+    itself = re.compile(rf"(?<![a-z0-9_-])(?<![a-z0-9]\.){re.escape(got.engagement)}(?![a-z0-9_-]|\.[a-z0-9])", re.IGNORECASE)
+    found: set[str] = set()
+
+    def named(text: str) -> bool:
+        text = itself.sub(" ", text)
+        here = {name for name, word in words.items() if word.search(text)}
+        found.update(here)
+        return bool(here)
+
+    # A chain line is JSON text, so a line break or a curly quote before an id stands there as an escape that ends in a letter
+    # or a digit. Each escape is read as a space.
+    entries = [str(json.loads(line)["seq"]) for line in lines if named(re.sub(r"\\(?:u[0-9a-fA-F]{4}|.)", " ", line))]
+    places = [path for path in (SCOPE, got.report, NOTES) if named(f"{path}\n{got.files[path].decode('utf-8', 'replace')}")]
+    if entries:
+        more = f" and {len(entries) - OTHERS_SHOWN} more" if len(entries) > OTHERS_SHOWN else ""
+        places.insert(0, f"audit chain {'entry' if len(entries) == 1 else 'entries'} {', '.join(entries[:OTHERS_SHOWN])}{more}")
+    return OTHERS.format(count=len(found), places="; ".join(places)) if found else None
 
 
 def _home_refusal(folder: Path, what: str) -> str | None:

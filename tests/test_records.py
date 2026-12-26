@@ -2306,7 +2306,8 @@ def test_evidence_bytes_opens_evidence_of_the_readers_own_engagement_only():
     blob = sealed.evidence_file(OTHER, theirs["evidence_sha256"]).read_bytes()
     sealed.evidence_file(ENGAGEMENT, theirs["evidence_sha256"]).write_bytes(blob)
     said = refusal(lambda: records.open(ENGAGEMENT).evidence_bytes(theirs, "r.json", parse.MAX_INPUT))
-    assert "no longer matches its hash, or was not sealed for this engagement" in said and f"belongs to engagement {OTHER}, not {ENGAGEMENT}" in said
+    assert "no longer matches its hash, or was not sealed for this engagement" in said and f"belongs to another engagement, not {ENGAGEMENT}" in said
+    assert OTHER not in said
     assert records.open(ENGAGEMENT).evidence_bytes(mine, "r.json", parse.MAX_INPUT) == NMAP
     assert records.open(OTHER).evidence_bytes(theirs, "r.json", parse.MAX_INPUT) == NMAP + b"\n"
 
