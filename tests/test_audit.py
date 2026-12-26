@@ -25,7 +25,7 @@ import dockerargv
 import dockercli
 import fakebackend
 from flushes import Flushes
-from knight import audit, cli, container, daemons, decision, guard, run, scope, signer
+from knight import audit, cli, close, container, daemons, decision, guard, paths, run, scope, signer
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 from softauth import SoftAuthenticator
 
@@ -4057,7 +4057,7 @@ ALLOWED_BUILDER_CALLERS: dict[tuple[str, str, str, str], tuple[int, str]] = {
                                                                "the writer), looked at by lstat through _there and never followed; any doubt reads as not there"),
     ("close.py", "_not_halted", "halt_path", "path"): (1, "close's precondition: an ordinary halt file by lstat, never followed"),
     ("audit.py", "_halt_bytes", "halt_path", "path"): (1, "resume's read of the halt file: O_NOFOLLOW, an ordinary file alone"),
-    ("audit.py", "resume", "halt_path", "path"): (1, "removes the halt file once the resume entry is in the chain"),
+    ("audit.py", "_lift_file", "halt_path", "path"): (1, "renames the halt file aside under the chain's lock, and removes it only when it is the resumed halt's"),
     ("audit.py", "resume", "closed_path", "words"): (1, "names the marker in its refusal"),
     ("audit.py", "marker_refusal", "closed_path", "words"): (1, "names the marker in its refusal"),
     ("keystore.py", "_marker_refusal", "closed_path", "words"): (1, "names the marker in its refusal"),
@@ -4281,6 +4281,631 @@ def test_resume_refuses_a_halt_file_that_changed_while_it_was_signed(home, keys,
     assert changed == [True]
     assert all(e["kind"] != "resume" for e in audit.read("lab-001"))
     assert halt.read_bytes() == newer and audit.halted("lab-001")
+
+
+# --- A resume never erases a halt it does not name ---------------------------------------------
+# resume wrote its entry, let the chain's lock go and only then removed the halt file by its name, so a halt that landed
+# between the two was erased: the engagement ran on beside a halt nobody had lifted. And a resume run while a halt was
+# still sweeping, its file written and its entry not, lifted that halt under the name of an older one.
+
+
+def halt_lands(reason="a newer halt"):
+    """What `knight halt` does first, whatever anybody holds: its file, by rename. Its bytes; its entry comes later."""
+    doc = {"engagement": "lab-001", "halted": True, "reason": reason, "by": "someone else", "time": audit._now()}
+    raw = json.dumps(doc).encode()
+    paths.private_dir(audit.halt_path("lab-001").parent)
+    paths.replace_private(audit.halt_path("lab-001"), raw)
+    return raw
+
+
+def lift(keys, verified):
+    return audit.resume("lab-001", "operator-1", keys[0], keys[1], verified_scope=verified)
+
+
+@pytest.mark.parametrize("moment", ["when the entry is written", "when the lock is let go", "after the file is taken aside"])
+def test_a_halt_that_lands_beside_a_resume_stands(home, keys, tmp_path, idle_daemons, monkeypatch, moment):
+    verified = scope.verify(signed_lab(tmp_path, keys), keys[1])
+    audit.halt("lab-001", "drill", "tester")
+    landed: list[bytes] = []
+
+    def land():
+        if not landed:
+            landed.append(halt_lands())
+
+    if moment == "when the entry is written":
+        real_write = audit._write_entry
+
+        def write(fd, line, *args):
+            real_write(fd, line, *args)
+            if b'"kind": "resume"' in line:
+                land()
+
+        monkeypatch.setattr(audit, "_write_entry", write)
+    elif moment == "when the lock is let go":
+        real_append = audit.append
+
+        def append(engagement, kind, *args, **kwargs):
+            entry = real_append(engagement, kind, *args, **kwargs)
+            if kind == "resume":
+                land()
+            return entry
+
+        monkeypatch.setattr(audit, "append", append)
+    else:
+        real_rename = os.rename
+
+        def rename(src, dst, **kwargs):
+            real_rename(src, dst, **kwargs)
+            if os.fspath(src) == os.fspath(audit.halt_path("lab-001")):
+                land()
+
+        monkeypatch.setattr(audit.os, "rename", rename)
+    entry = lift(keys, verified)
+    assert entry["kind"] == "resume" and entry["data"]["halt_entry"]["seq"] == 0
+    assert len(landed) == 1, "the halt never landed, so this shows nothing"
+    # The newer halt's own file, byte for byte, and nothing left beside it.
+    assert audit.halted("lab-001") and audit.halt_path("lab-001").read_bytes() == landed[0]
+    assert os.listdir(audit.halt_path("lab-001").parent) == ["lab-001.json"]
+
+
+def test_every_look_reads_halted_while_a_newer_halts_file_is_taken_aside_and_put_back(home, keys, tmp_path, idle_daemons, monkeypatch):
+    # The file is renamed aside to be compared, so for a moment nothing stands at its name. No reader may take that for
+    # a lifted halt: every step of it is stopped at here, and the kill switch asked.
+    verified = scope.verify(signed_lab(tmp_path, keys), keys[1])
+    audit.halt("lab-001", "drill", "tester")
+    seen: list[tuple[str, bool]] = []
+    real_write = audit._write_entry
+
+    def write(fd, line, *args):
+        real_write(fd, line, *args)
+        if b'"kind": "resume"' in line:
+            halt_lands()
+
+    def watched(name):
+        real = getattr(os, name)
+
+        def step(*args, **kwargs):
+            mine = any(os.fspath(a).startswith(os.fspath(audit.halt_path("lab-001").parent)) for a in args if isinstance(a, (str, os.PathLike)))
+            if mine:
+                seen.append((f"before {name}", audit.halted("lab-001")))
+            done = real(*args, **kwargs)
+            if mine:
+                seen.append((f"after {name}", audit.halted("lab-001")))
+            return done
+
+        return step
+
+    monkeypatch.setattr(audit, "_write_entry", write)
+    for name in ("rename", "link", "unlink"):
+        monkeypatch.setattr(audit.os, name, watched(name))
+    lift(keys, verified)
+    assert [name for name, _ in seen] == ["before rename", "after rename", "before link", "after link", "before unlink", "after unlink"]
+    assert all(halted for _, halted in seen), seen
+
+
+def test_a_still_newer_halt_is_not_replaced_by_the_one_put_back(home, keys, tmp_path, idle_daemons, monkeypatch):
+    verified = scope.verify(signed_lab(tmp_path, keys), keys[1])
+    audit.halt("lab-001", "drill", "tester")
+    real_write, real_link = audit._write_entry, os.link
+    landed: list[bytes] = []
+
+    def write(fd, line, *args):
+        real_write(fd, line, *args)
+        if b'"kind": "resume"' in line:
+            landed.append(halt_lands("the second halt"))
+
+    def link(src, dst, **kwargs):
+        landed.append(halt_lands("the third halt"))
+        return real_link(src, dst, **kwargs)
+
+    monkeypatch.setattr(audit, "_write_entry", write)
+    monkeypatch.setattr(audit.os, "link", link)
+    lift(keys, verified)
+    assert len(landed) == 2 and audit.halt_path("lab-001").read_bytes() == landed[1] and audit.halted("lab-001")
+    assert os.listdir(audit.halt_path("lab-001").parent) == ["lab-001.json"]
+
+
+@pytest.mark.parametrize("fails", ["rename", "link", "unlink"])
+def test_a_step_that_fails_while_the_file_is_lifted_leaves_the_engagement_halted_and_a_way_out(home, keys, tmp_path, idle_daemons, monkeypatch, fails):
+    verified = scope.verify(signed_lab(tmp_path, keys), keys[1])
+    audit.halt("lab-001", "drill", "tester")
+    real_write = audit._write_entry
+
+    def write(fd, line, *args):
+        real_write(fd, line, *args)
+        if fails == "link" and b'"kind": "resume"' in line:
+            halt_lands()
+
+    def failing(*args, **kwargs):
+        raise PermissionError(errno.EACCES, "stand-in: may not")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(audit, "_write_entry", write)
+        broken.setattr(audit.os, fails, failing)
+        with pytest.raises(OSError, match="stand-in: may not"):
+            lift(keys, verified)
+        assert audit.halted("lab-001")
+    assert audit.halted("lab-001") and audit.read("lab-001")[-1]["kind"] == "resume"
+    # The way out is the one every refusal of a halt file names: halt again, then resume.
+    audit.halt("lab-001", "again", "tester")
+    lift(keys, verified)
+    assert not audit.halted("lab-001") and os.listdir(audit.halt_path("lab-001").parent) == []
+
+
+@pytest.mark.parametrize("older", [False, True])
+def test_a_resume_run_while_a_halt_is_still_at_work_is_refused_and_lifts_nothing(home, keys, tmp_path, idle_daemons, older):
+    # halt writes its file first and its entry last, up to three minutes later. The chain shows no halt left to lift, or
+    # an older one: a resume that signed for that one took the newer halt's file with it.
+    verified = scope.verify(signed_lab(tmp_path, keys), keys[1])
+    if older:
+        audit.halt("lab-001", "drill", "tester")
+    else:
+        audit.append("lab-001", "call", {"n": 1})
+    raw = halt_lands("still sweeping")
+    before = audit.chain_path("lab-001").read_bytes()
+    with pytest.raises(audit.AuditError) as refused:
+        lift(keys, verified)
+    assert "does not record the halt its halt file is of" in str(refused.value) and "run knight halt lab-001 again" in str(refused.value)
+    assert audit.halted("lab-001") and audit.halt_path("lab-001").read_bytes() == raw and audit.chain_path("lab-001").read_bytes() == before
+    # Once its entry is in, that halt is the one lifted, by name.
+    recorded = audit.append("lab-001", "halt", {**json.loads(raw), "daemons": []})
+    entry = lift(keys, verified)
+    assert entry["data"]["halt_entry"] == {"seq": recorded["seq"], "hash": recorded["hash"]} and not audit.halted("lab-001")
+
+
+@pytest.mark.parametrize("raw", [b"", b"not json", b"[]", b"{}", b'{"engagement": "lab-001", "by": "tester", "time": null}', b"[" * 200000])
+def test_a_halt_file_that_is_no_halt_document_is_recorded_by_nothing(home, keys, tmp_path, idle_daemons, raw):
+    verified = scope.verify(signed_lab(tmp_path, keys), keys[1])
+    audit.halt("lab-001", "drill", "tester")
+    audit.halt_path("lab-001").write_bytes(raw)
+    with pytest.raises(audit.AuditError, match="does not record the halt its halt file is of"):
+        lift(keys, verified)
+    assert audit.halted("lab-001") and all(e["kind"] != "resume" for e in audit.read("lab-001"))
+
+
+def test_the_next_resume_removes_the_file_a_resume_left_that_died_right_after_its_entry(home, keys, tmp_path, idle_daemons):
+    # A resume that ended between its entry and the file's removal, by an older Knight or a kill, leaves the file of a
+    # halt the chain has lifted. The chain records that halt, so the next resume removes the file and names no halt.
+    verified = scope.verify(signed_lab(tmp_path, keys), keys[1])
+    audit.halt("lab-001", "drill", "tester")
+    held = audit.halt_path("lab-001").read_bytes()
+    lift(keys, verified)
+    paths.replace_private(audit.halt_path("lab-001"), held)
+    assert audit.halted("lab-001")
+    assert lift(keys, verified)["data"]["halt_entry"] is None
+    assert not audit.halted("lab-001")
+
+
+def beside_a_halt_at_work(monkeypatch, does):
+    """Run `does` once, in the middle of the next halt: its file is written, its entry is not."""
+    real, ran = audit.sweep, []
+
+    def sweep(*args, **kwargs):
+        if not ran:
+            ran.append(True)
+            does()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(audit, "sweep", sweep)
+    return ran
+
+
+def test_a_halt_whose_file_another_halt_and_a_resume_took_away_stands_once_it_ends(home, keys, tmp_path, idle_daemons, monkeypatch):
+    # Two people press stop. The second halt's file takes the first one's place, it ends first, and a resume lifts it by
+    # every rule. The first halt then ended with its entry in the chain, "halted" on its screen and no file at all.
+    verified = scope.verify(signed_lab(tmp_path, keys), keys[1])
+
+    def second_halt_and_its_resume():
+        audit.halt("lab-001", "the second halt", "someone else")
+        lift(keys, verified)
+        assert not audit.halted("lab-001")
+
+    ran = beside_a_halt_at_work(monkeypatch, second_halt_and_its_resume)
+    said = audit.halt("lab-001", "the first halt", "tester")
+    assert ran and [e["kind"] for e in audit.read("lab-001") if e["kind"] in ("halt", "resume")] == ["halt", "resume", "halt"]
+    assert audit.halted("lab-001") and said["halt_file"] is True
+    # A call may have started between that resume and now, and this halt's sweeps are over: it does not say all is stopped.
+    assert any("calls may have started since" in why and "run knight halt lab-001 again" in why for why in said["incomplete"])
+    note = audit.read("lab-001")[-1]
+    assert note["kind"] == audit.HALT_INCOMPLETE and "calls may have started since" in note["data"]["reason"]
+    assert json.loads(audit.halt_path("lab-001").read_bytes()) == {k: said[k] for k in ("engagement", "halted", "reason", "by", "time")}
+    # One more resume lifts it, by its own entry.
+    last = [e for e in audit.read("lab-001") if e["kind"] == "halt"][-1]
+    assert lift(keys, verified)["data"]["halt_entry"]["seq"] == last["seq"] and not audit.halted("lab-001")
+
+
+def test_a_halt_the_chain_took_no_entry_of_writes_its_file_again_and_no_resume_lifts_it(home, keys, tmp_path, idle_daemons, monkeypatch):
+    verified = scope.verify(signed_lab(tmp_path, keys), keys[1])
+    real_append = audit.append
+
+    def second_halt_and_its_resume():
+        audit.halt("lab-001", "the second halt", "someone else")
+        lift(keys, verified)
+
+        def append(engagement, kind, data, *args, **kwargs):
+            if kind == "halt":
+                raise audit.AuditError("stand-in: the chain takes nothing")
+            return real_append(engagement, kind, data, *args, **kwargs)
+
+        monkeypatch.setattr(audit, "append", append)
+
+    beside_a_halt_at_work(monkeypatch, second_halt_and_its_resume)
+    said = audit.halt("lab-001", "the first halt", "tester")
+    assert audit.halted("lab-001") and said["halt_file"] is True
+    assert any("could not be recorded" in why and why.endswith("the halt file stands") for why in said["incomplete"])
+    with pytest.raises(audit.AuditError, match="does not record the halt its halt file is of"):
+        lift(keys, verified)
+    assert audit.halted("lab-001")
+
+
+def test_a_halt_that_cannot_write_its_file_again_says_new_calls_may_not_be_refused(home, keys, tmp_path, idle_daemons, monkeypatch):
+    verified = scope.verify(signed_lab(tmp_path, keys), keys[1])
+
+    def second_halt_and_its_resume():
+        audit.halt("lab-001", "the second halt", "someone else")
+        lift(keys, verified)
+
+        def full(*args, **kwargs):
+            raise OSError(errno.ENOSPC, "stand-in: no space")
+
+        monkeypatch.setattr(audit.paths, "replace_private", full)
+
+    beside_a_halt_at_work(monkeypatch, second_halt_and_its_resume)
+    said = audit.halt("lab-001", "the first halt", "tester")
+    assert said["halt_file"] is False and any("could not be written again" in why for why in said["incomplete"])
+    chain = audit.read("lab-001")
+    assert [e["kind"] for e in chain[-2:]] == ["halt", audit.HALT_INCOMPLETE]
+    assert chain[-1]["data"]["halt_entry"] == chain[-2]["seq"] and "could not be written again" in chain[-1]["data"]["reason"]
+
+
+class Died(BaseException):
+    """An actor of Turns is gone at this step, as a killed process is: no `except Exception` of Knight's catches it."""
+
+
+class Turns:
+    """Runs actors one step at a time, in the order it is given. Each is a thread that stops just before every step that
+    touches the halt folder or takes the chain's lock, and moves only when it is told to: no sleep, no timing. An actor
+    that wants the lock while another holds it cannot be told to move, as the lock itself would have it. At any stop an
+    actor can be told to die instead; its lock goes with its file, as the system has it."""
+
+    def __init__(self, monkeypatch):
+        self.actors, self.holder = {}, None
+        path, real_write, real_wait, real_append = audit.halt_path("lab-001"), audit.paths.replace_private, audit._wait_chain, audit.append
+
+        def write(name, data):
+            if name == path:
+                self.stop("writes its file")
+            return real_write(name, data)
+
+        def wait(fd, operation, *args, **kwargs):
+            if operation & fcntl.LOCK_EX:
+                self.stop("takes the lock")
+            elif self.holder is not None:
+                self.stop("reads the chain")
+            real_wait(fd, operation, *args, **kwargs)
+            if operation & fcntl.LOCK_EX and threading.get_ident() in self.actors:
+                self.holder = threading.get_ident()
+
+        def append(*args, **kwargs):
+            try:
+                return real_append(*args, **kwargs)
+            finally:
+                if self.holder == threading.get_ident():
+                    self.holder = None
+
+        def watched(name):
+            real = getattr(os, name)
+
+            def step(*args, **kwargs):
+                if any(isinstance(a, (str, os.PathLike)) and Path(a).parent == path.parent for a in args):
+                    self.stop(f"{name}s")
+                return real(*args, **kwargs)
+
+            return step
+
+        # What reaches the drive before a power loss has tests of its own. It is most of the time here, and no order hangs on it.
+        monkeypatch.setattr(audit.paths, "flush", lambda fd: None)
+        monkeypatch.setattr(audit.paths, "fsync_dir", lambda path: None)
+        places = audit.paths.machine_places()
+        monkeypatch.setattr(audit.paths, "machine_places", lambda: places)
+        monkeypatch.setattr(audit.paths, "replace_private", write)
+        monkeypatch.setattr(audit, "_wait_chain", wait)
+        monkeypatch.setattr(audit, "append", append)
+        for name in ("rename", "link", "unlink"):
+            monkeypatch.setattr(os, name, watched(name))
+
+    def stop(self, step):
+        actor = self.actors.get(threading.get_ident())
+        if actor is not None:
+            actor["step"] = step
+            actor["stopped"].release()
+            assert actor["go"].acquire(timeout=60), "never told to go on"
+            if actor["dies"]:
+                raise Died
+
+    def start(self, name, does):
+        actor = {"name": name, "step": None, "error": None, "said": None, "dies": False, "go": threading.Semaphore(0), "stopped": threading.Semaphore(0)}
+
+        def run():
+            self.actors[threading.get_ident()] = actor
+            try:
+                self.stop("starts")
+                actor["said"] = does()
+            except Died:
+                pass
+            except Exception as exc:  # noqa: BLE001 - kept, and judged by the test
+                actor["error"] = exc
+            del self.actors[threading.get_ident()]
+            actor["step"] = None
+            actor["stopped"].release()
+
+        actor["thread"] = threading.Thread(target=run, daemon=True)
+        actor["thread"].start()
+        assert actor["stopped"].acquire(timeout=60), "never came to its first step"
+        return actor
+
+    def seen(self):
+        """What the halt folder and the chain hold: every file by the halt it is of, and the kinds of the chain's entries."""
+        files = {}
+        for path in audit.halt_path("lab-001").parent.glob(".lab-001.json.lifting"), audit.halt_path("lab-001").parent.glob("lab-001.json"):
+            for each in path:
+                files[each.name] = json.loads(each.read_bytes())["reason"]
+        text = audit.chain_path("lab-001").read_text()
+        return tuple(sorted(files.items())), tuple((e["kind"], e["data"].get("reason")) for e in map(json.loads, text.splitlines()))
+
+    def play(self, actors, choices, known, mortal=None):
+        """One whole order: at each point the actor `choices` names among those that can move, then the first one. Returns
+        what was chosen from how many, and the order in words. The actor named `mortal` can also die at each of its steps
+        but the first, whoever holds the lock, so an order with a death in it is one more order.
+
+        `known` holds every state an order has come to: what the disk holds, and what each actor saw at each of its steps,
+        which is all it can act on. From a state another order came to first, every way on has been or will be walked by
+        that one, so this order is played to its end and opens no way of its own."""
+        taken, said, old = [], [], False
+        history = {actor["name"]: () for actor in actors}
+        while any(actor["step"] for actor in actors):
+            disk = self.seen()
+            state = (disk, self.holder and self.actors[self.holder]["name"], tuple((a["step"], history[a["name"]]) for a in actors))
+            if len(taken) >= len(choices) and not old:
+                # Kept only by an order that opens every way on from here, so no way is ever left to nobody.
+                old = state in known
+                known.add(state)
+            free = [a for a in actors if a["step"] and (self.holder is None or a["step"] not in ("takes the lock", "reads the chain"))]
+            assert free, f"nobody can move after {said}"
+            ways = [(a, False) for a in free] + [(a, True) for a in actors if a["name"] == mortal and a["step"] not in (None, "starts")]
+            at = choices[len(taken)] if len(taken) < len(choices) else 0
+            taken.append((at, 1 if old else len(ways)))
+            actor, dies = ways[at]
+            actor["dies"] = dies
+            words = f"dies before it {actor['step']}" if actor["dies"] else actor["step"]
+            history[actor["name"]] += ((words, disk),)
+            said.append(f"{actor['name']} {words}")
+            actor["go"].release()
+            assert actor["stopped"].acquire(timeout=60), f"stuck after {said}"
+        for actor in actors:
+            actor["thread"].join(60)
+        return taken, said
+
+
+def every_order(home, keys, verified, monkeypatch, judge, mortal=None):
+    """Plays every order of two halts and one resume, by the real functions, from the home as it stands, and hands each to
+    `judge`: the actors by name, the order in words, the chain's halts and resumes, and what the disk holds at the end, by
+    whose file and whose entry it is (Turns.seen). Returns how many orders there were, and what `judge` found wrong, each
+    with its order."""
+    clean = {path: path.read_bytes() for path in home.rglob("*") if path.is_file()}
+    turns = Turns(monkeypatch)
+    choices, orders, wrong, known = [], 0, [], set()
+    while True:
+        for path in [path for path in home.rglob("*") if path.is_file()]:
+            if path not in clean:
+                path.unlink()
+        for path, raw in clean.items():
+            path.write_bytes(raw)
+        actors = [turns.start("the first halt", lambda: audit.halt("lab-001", "first", "tester")),
+                  turns.start("the second halt", lambda: audit.halt("lab-001", "second", "someone else")),
+                  turns.start("the resume", lambda: lift(keys, verified))]
+        taken, said = turns.play(actors, choices, known, mortal)
+        orders += 1
+        assert [a["error"] for a in actors[:2]] == [None, None] and isinstance(actors[2]["error"], (audit.AuditError, type(None))), said
+        found = judge({a["name"]: a for a in actors}, said, [e for e in audit.read("lab-001") if e["kind"] in ("halt", "resume")], turns.seen())
+        if found:
+            wrong.append((found, said))
+        while taken and taken[-1][0] + 1 == taken[-1][1]:
+            taken.pop()
+        if not taken:
+            return orders, wrong
+        choices = [at for at, _ in taken[:-1]] + [taken[-1][0] + 1]
+
+
+def begin(before):
+    audit.append("lab-001", "call", {"n": 1})
+    if before != "nothing halted":
+        audit.halt("lab-001", "drill", "tester")
+    if before == "only the chain says halted":
+        audit.halt_path("lab-001").unlink()
+
+
+def left_in_the_folder():
+    return os.listdir(audit.halt_path("lab-001").parent)
+
+
+@pytest.mark.parametrize("before", ["nothing halted", "a halt stands already", "only the chain says halted"])
+def test_no_order_of_two_halts_and_a_resume_hides_a_halt(home, keys, tmp_path, idle_daemons, monkeypatch, before):
+    # In every order, once all three have ended: the engagement is halted exactly when the chain's last
+    # word is a halt, a halt that had to write its file again says it is incomplete, on its screen and in the chain, and
+    # what stands can be lifted by one more resume, which leaves nothing in the halt folder.
+    verified = scope.verify(signed_lab(tmp_path, keys), keys[1])
+    begin(before)
+    words, ends = set(), set()
+
+    def judge(actors, said, chain, end):
+        last, stands = tuple(e["kind"] for e in chain), audit.halted("lab-001")
+        words.add(last)
+        if stands != (last[-1] == "halt"):
+            return f"halted is {stands} after {last}"
+        notes = [e["data"]["halt_entry"] for e in audit.read("lab-001") if e["kind"] == audit.HALT_INCOMPLETE]
+        for name in ("the first halt", "the second halt"):
+            again = said.count(f"{name} writes its file") == 2
+            entry = next(e["seq"] for e in chain if e["data"].get("time") == actors[name]["said"]["time"])
+            if again != any("calls may have started since" in why for why in actors[name]["said"]["incomplete"]) or again != (entry in notes):
+                return f"{name} wrote its file again: {again}, and does not say so"
+        if end not in ends:
+            ends.add(end)
+            if stands:
+                lift(keys, verified)
+            if audit.halted("lab-001") or left_in_the_folder():
+                return "what stands cannot be lifted"
+        return None
+
+    orders, wrong = every_order(home, keys, verified, monkeypatch, judge)
+    assert not wrong, f"{len(wrong)} of {orders} orders go wrong, the first: {wrong[0]}"
+    # The orders this is about were among them: a resume between the two halts' entries, and one that is refused.
+    start = () if before == "nothing halted" else ("halt",)
+    assert orders > 100 and {(*start, "halt", "resume", "halt"), (*start, "halt", "halt")} <= words, (orders, words)
+
+
+@pytest.mark.parametrize("mortal", ["the first halt", "the resume"])
+def test_no_death_at_any_step_of_a_halt_or_a_resume_hides_a_halt(home, keys, tmp_path, idle_daemons, monkeypatch, mortal):
+    # A process killed at any step, in every order with the other two. A halt whose file was the last one written, or whose
+    # entry is the chain's last word, still counts: by the file, or by the chain, which every start asks.
+    # The way out is always the same: knight halt, then knight resume.
+    verified = scope.verify(signed_lab(tmp_path, keys), keys[1])
+    begin("nothing halted")
+    deaths, ends = set(), set()
+
+    def judge(actors, said, chain, end):
+        died = [step for step in said if " dies before it " in step]
+        deaths.update(died)
+        if died and any(step == f"{mortal} writes its file" for step in said):
+            # The crash the chain alone shows: after its entry, before the file it has to write again.
+            deaths.update(f"{step} again" for step in died if step.endswith("writes its file"))
+        stands, last = audit.halted("lab-001"), chain[-1]["kind"] if chain else None
+        files = [step for step in said if step.endswith(" writes its file") and " dies " not in step]
+        recorded = {e["data"].get("reason") for e in chain}
+        if last == "halt" and not stands:
+            # One halt alone may stand by the chain and no file: the dead one itself, cut off between its entry and its file.
+            if not (died and mortal == "the first halt" and chain[-1]["data"].get("reason") == "first"):
+                return "a halt that ended is hidden"
+            if audit._unlifted(audit.entries("lab-001")) is None:
+                return "neither a file nor the chain shows the dead halt"
+        if died and mortal == "the first halt" and files and files[-1].startswith(mortal) and "first" not in recorded and not stands:
+            return "the file of a halt cut off before its entry is gone"
+        if end not in ends:
+            ends.add(end)
+            audit.halt("lab-001", "the way out", "tester")
+            lift(keys, verified)
+            if audit.halted("lab-001") or left_in_the_folder():
+                return "knight halt, then knight resume, does not lead out"
+        return None
+
+    orders, wrong = every_order(home, keys, verified, monkeypatch, judge, mortal)
+    assert not wrong, f"{len(wrong)} of {orders} orders go wrong, the first: {wrong[0]}"
+    steps = ("takes the lock", "writes its file", "writes its file again") if mortal == "the first halt" else ("takes the lock", "renames", "unlinks")
+    assert {f"{mortal} dies before it {step}" for step in steps} <= deaths, deaths
+
+
+def test_a_halt_whose_entry_is_in_never_comes_back_over_a_resume_when_its_note_fails(home, keys, tmp_path, idle_daemons, monkeypatch):
+    # The note that says why a halt is incomplete is a second entry. A resume that lands between the two lifts the halt by
+    # its entry, so a note that then fails must neither bring the file back nor say the halt is not in the chain.
+    verified = scope.verify(signed_lab(tmp_path, keys), keys[1])
+    real_append = audit.append
+
+    def second_halt_and_its_resume():
+        audit.halt("lab-001", "the second halt", "someone else")
+        lift(keys, verified)
+
+        def append(engagement, kind, data, *args, **kwargs):
+            if kind == audit.HALT_INCOMPLETE:
+                lift(keys, verified)
+                raise audit.AuditError("stand-in: the chain takes nothing")
+            return real_append(engagement, kind, data, *args, **kwargs)
+
+        monkeypatch.setattr(audit, "append", append)
+
+    beside_a_halt_at_work(monkeypatch, second_halt_and_its_resume)
+    said = audit.halt("lab-001", "the first halt", "tester")
+    assert any("the halt is in the audit chain, but why it is incomplete could not be recorded" in why for why in said["incomplete"])
+    assert not any("the halt could not be recorded" in why for why in said["incomplete"])
+    assert audit.read("lab-001")[-1]["kind"] == "resume" and not audit.halted("lab-001")
+
+
+def test_a_halt_that_ends_leaves_a_newer_halts_file_as_it_is(home, keys, tmp_path, idle_daemons, monkeypatch):
+    landed: list[bytes] = []
+    beside_a_halt_at_work(monkeypatch, lambda: landed.append(halt_lands("still at work")))
+    said = audit.halt("lab-001", "the first halt", "tester")
+    assert said["halt_file"] is True and audit.halt_path("lab-001").read_bytes() == landed[0]
+    # The file is of a halt still at work, so no resume lifts it, though the chain records the one that ended.
+    with pytest.raises(audit.AuditError, match="does not record the halt its halt file is of"):
+        lift(keys, scope.verify(signed_lab(tmp_path, keys), keys[1]))
+
+
+def test_a_second_name_left_on_the_halt_file_does_not_keep_a_resume_from_lifting_it(home, keys, tmp_path, idle_daemons):
+    # A resume that died between putting a newer halt's file back and letting its name aside go leaves one file under
+    # two names. A rename of the one onto the other does nothing and reports success.
+    verified = scope.verify(signed_lab(tmp_path, keys), keys[1])
+    audit.halt("lab-001", "drill", "tester")
+    path = audit.halt_path("lab-001")
+    os.link(path, audit._aside(path))
+    lift(keys, verified)
+    assert not audit.halted("lab-001") and os.listdir(path.parent) == []
+
+
+def test_a_halt_file_a_dead_resume_left_aside_keeps_the_engagement_halted_and_says_why(home, keys, tmp_path, idle_daemons):
+    verified = scope.verify(signed_lab(tmp_path, keys), keys[1])
+    audit.halt("lab-001", "drill", "tester")
+    path = audit.halt_path("lab-001")
+    os.rename(path, audit._aside(path))
+    assert audit.halted("lab-001")
+    with pytest.raises(audit.AuditError, match="lies aside: an earlier knight resume ended before it was done"):
+        lift(keys, verified)
+    assert "lies aside: a knight resume ended before it was done" in close._not_halted("lab-001")
+    assert audit.halted("lab-001")
+    audit.halt("lab-001", "again", "tester")
+    lift(keys, verified)
+    assert not audit.halted("lab-001") and os.listdir(path.parent) == []
+
+
+def test_a_file_put_back_between_two_looks_is_still_seen(home, monkeypatch):
+    # The first look comes while a newer halt's file lies aside, the second after it went back: the third finds it.
+    halt_lands()
+    path = audit.halt_path("lab-001")
+    os.rename(path, audit._aside(path))
+    real, looks = audit._there, []
+
+    def there(each):
+        answer = real(each)
+        looks.append(each)
+        if len(looks) == 1:
+            os.link(audit._aside(path), path)
+            os.unlink(audit._aside(path))
+        return answer
+
+    monkeypatch.setattr(audit, "_there", there)
+    assert audit.halt_there("lab-001") and looks == [path, audit._aside(path), path]
+
+
+def test_knight_resume_says_so_and_exits_1_when_a_newer_halt_stands(home, keys, tmp_path, idle_daemons, monkeypatch, capsys):
+    lab = signed_lab(tmp_path, keys)
+    audit.halt("lab-001", "drill", "tester")
+    real_write = audit._write_entry
+    armed = [True]
+
+    def write(fd, line, *args):
+        real_write(fd, line, *args)
+        if armed[0] and b'"kind": "resume"' in line:
+            armed[0] = False
+            halt_lands()
+
+    monkeypatch.setattr(audit, "_write_entry", write)
+    args = ["resume", "lab-001", "--scope", str(lab), "--key", str(keys[0]), "--pub", str(keys[1])]
+    assert cli.main(args) == 1
+    said = capsys.readouterr()
+    assert said.out.startswith("not resumed lab-001: lifted the halt at audit chain entry 0") and "is still halted: a newer halt landed" in said.err
+    assert audit.halted("lab-001")
+    # Lifted in its turn, once its entry is in.
+    audit.append("lab-001", "halt", {**json.loads(audit.halt_path("lab-001").read_bytes()), "daemons": []})
+    assert cli.main(args) == 0
+    assert capsys.readouterr().out.startswith("resumed lab-001: lifted the halt at audit chain entry") and not audit.halted("lab-001")
 
 
 # --- append's after step runs once its write is on disk, under the same lock ------

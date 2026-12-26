@@ -2645,11 +2645,18 @@ def _resume(args: argparse.Namespace) -> int:
     listed = [] if args.no_passkey else passkey.approvers(verified)
     entry = audit.resume(args.engagement, verified.get("operator"), Path(args.key), Path(args.pub), verified_scope=verified, passkey_signer=_signer(args) if listed else None)
     lifted, signer = entry["data"]["halt_entry"], entry["data"]["signer"]
-    where = f"lifted the halt at audit chain entry {lifted['seq']}" if lifted else "lifted a halt its audit chain does not record"
+    where = (f"lifted the halt at audit chain entry {lifted['seq']}" if lifted
+             else "removed the halt file of a halt its audit chain had lifted already")
     by = f"passkey {t(str(signer.get('name')))}" if signer["kind"] == passkey.WEBAUTHN else "the key file"
-    print(f"resumed {args.engagement}: {where}, signed with {by}")
+    # A halt waits for no lock, so one may have landed beside the resume, and it stands (audit._lift_file).
+    still = audit.halted(args.engagement)
+    print(f"{'not resumed' if still else 'resumed'} {args.engagement}: {where}, signed with {by}")
     if signer.get("counter_warning"):
         print(f"warning: {t(signer['counter_warning'])}", file=sys.stderr)
+    if still:
+        print(f"{t(args.engagement)} is still halted: a newer halt landed while this resume was written, and it stands; run knight "
+              "resume again once that knight halt has returned", file=sys.stderr)
+        return 1
     return 0
 
 

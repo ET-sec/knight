@@ -100,7 +100,7 @@ CAP = "cap"
 # The signed limit each budget is held to (scope.LOOP_BUDGETS).
 LIMITS = {"turns": "loop_turns_max", "calls": "loop_calls_max", "seconds": "loop_tool_seconds_max", "requests": "loop_requests_max"}
 # The kinds audit.halt and audit.resume write. A resume lifts a halt, and it is the only trace of one whose own entry
-# could not be written (audit.halt keeps the halt file then, and audit.resume lifts "a halt its chain does not record").
+# could not be written: audit.halt keeps the halt file then, and an older Knight's audit.resume lifted such a halt.
 HALT = "halt"
 LIFT = "resume"
 # Copies, each held equal to its source by a test: decision.PLAN; the entry kinds that close a call or a lookup
@@ -616,7 +616,7 @@ def halts(entries: list[dict[str, Any]], since: int) -> list[dict[str, Any]]:
     """Every `halt` entry and every `resume` entry after entry `since` (Loop.since), in the chain's order.
 
     A halt lifted before the loop's next check is still here. So is one the chain never recorded: a halt whose entry
-    could not be written leaves only its file, and its signed lift writes a `resume` that names no halt entry. A
+    could not be written leaves only its file, and its lift by an older Knight was a `resume` that names none. A
     resume means a halt stood, so each one after `since` is reported, whichever halt it lifted.
     """
     return [e for e in entries if e.get("kind") in (HALT, LIFT) and e["seq"] > since]

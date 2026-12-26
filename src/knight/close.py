@@ -336,6 +336,9 @@ def _not_halted(engagement: str) -> str | None:
     try:
         mode = os.lstat(path).st_mode
     except FileNotFoundError:
+        if audit.halt_there(engagement):
+            return (f"the halt file of engagement {engagement} lies aside: a knight resume ended before it was done, so close does not "
+                    f"count it as a halt; run: knight halt {engagement}, then close it once nothing runs")
         return f"engagement {engagement} is not halted; run: knight halt {engagement}, then close it once nothing runs"
     except OSError as exc:
         return (f"the halt file of engagement {engagement} ({path}) cannot be looked at ({exc.strerror}), so close does "

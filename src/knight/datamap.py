@@ -447,12 +447,14 @@ ROWS: tuple[Row, ...] = (
     Row(
         id='halt-file',
         cls='D',
-        where='H/halt/<engagement>.json',
+        where='H/halt/<engagement>.json, and H/halt/.<engagement>.json.lifting while a resume compares it',
         holds="the halt's reason, who halted and when",
         cap="fixed fields and the operator's reason",
         lifetime='removed by a signed resume',
         sites=(
             ('src/knight/audit.py', 'halt'),
+            ('src/knight/audit.py', '_lift_file'),
+            ('src/knight/audit.py', '_stand_again'),
         ),
     ),
     Row(

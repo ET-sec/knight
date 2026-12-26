@@ -327,11 +327,11 @@ The check reads the Python modules under `src/knight` and nothing else:
 
 ### halt-file
 
-- Where: `H/halt/<engagement>.json`
+- Where: `H/halt/<engagement>.json, and H/halt/.<engagement>.json.lifting while a resume compares it`
 - Holds: the halt's reason, who halted and when
 - Cap: fixed fields and the operator's reason
 - Lifetime: removed by a signed resume
-- Written by: `src/knight/audit.py` `halt`
+- Written by: `src/knight/audit.py` `halt`, `src/knight/audit.py` `_lift_file`, `src/knight/audit.py` `_stand_again`
 
 ### closed-marker
 

@@ -1160,10 +1160,15 @@ def test_an_injection_pause_holds_the_engagement_so_its_next_submission_waits_fo
     assert starts.ids()[-2:] == later
 
 
-def _halt(engagement: str) -> None:
+def _halt(engagement: str, recorded: bool = False) -> None:
+    """The halt file, which knight halt writes first. `recorded` writes the chain entry it writes last as well: no resume lifts
+    a halt the chain does not record."""
     path = audit.halt_path(engagement)
     paths.private_dir(path.parent)
-    path.write_text(json.dumps({"engagement": engagement, "halted": True}))
+    doc = {"engagement": engagement, "halted": True, "reason": "drill", "by": "tester", "time": audit._now()}
+    path.write_text(json.dumps(doc))
+    if recorded:
+        audit.append(engagement, "halt", {**doc, "daemons": []})
 
 
 def _resume(signed: tuple[Path, Path]) -> None:
@@ -1180,7 +1185,7 @@ def test_a_halt_lifted_while_its_submission_waits_behind_another_engagements_sti
         submitted(signed, kf.calls(2), workers=1)
         wait_for(lambda: starts.count == 1, what="the first call")
         waiting = kf.ask(kf.submit(other, kf.calls(2, "lab-002"), kf.operator_token(), workers=1))["admitted"]
-        _halt("lab-002")
+        _halt("lab-002", recorded=True)
         # What knightd's main thread does every POLL_SECONDS: the halt is held before the pump looks at lab-002.
         daemon.poll()
         assert daemon.holds.reason("lab-002") == pump.HALTED
@@ -1208,7 +1213,7 @@ def test_a_halt_that_outlasts_a_renewal_ends_the_batch_and_continue_runs_the_res
     with kf.running() as daemon:
         admitted = submitted(signed, kf.calls(6), workers=1)["admitted"]
         wait_for(lambda: starts.count == 1, what="the first call")
-        _halt(ENG)
+        _halt(ENG, recorded=True)
         starts.release.set()
         wait_for(lambda: daemon.commit.counts(ENG)["done"] == 1, what="the first call to finish")
         # Several renewals pass under the halt; each would revoke the credential of a batch still waiting.

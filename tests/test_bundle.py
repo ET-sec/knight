@@ -1487,8 +1487,7 @@ def test_the_checker_says_a_halted_engagement_is_still_halted(made, tmp_path, ca
 
 
 HALT_UNRECORDED = (f"the halt file of engagement {ENGAGEMENT} stands, but its audit chain records no halt that a resume has not lifted, so a "
-                   f"bundle would not show the halt; run knight halt {ENGAGEMENT} again to record it, or lift it with knight resume {ENGAGEMENT}, "
-                   "then export again")
+                   f"bundle would not show the halt; run knight halt {ENGAGEMENT} again to record it, then export again")
 
 
 def test_a_halt_file_the_chain_does_not_record_refuses_the_export_until_the_halt_is_recorded(made, tmp_path, capsys, idle_daemons):

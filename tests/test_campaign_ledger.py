@@ -1726,7 +1726,7 @@ def test_a_resume_after_the_entry_the_loop_reads_from_is_reported_since_a_halt_s
     assert campaign.halts(chain, campaign.loop(chain).since) == []
 
 
-def test_a_real_lift_of_a_halt_the_chain_never_recorded_is_what_the_ledger_reports(home, tmp_path, keys, monkeypatch):  # noqa: F811
+def test_a_halt_the_chain_never_recorded_is_lifted_only_once_a_halt_is_and_the_ledger_reports_both(home, tmp_path, keys, monkeypatch):  # noqa: F811
     path = signed(tmp_path, keys)
     verified = scope.verify(path, keys[1])
     audit.append("lab-001", "loop_started", {"loop": "L1"})
@@ -1743,10 +1743,16 @@ def test_a_real_lift_of_a_halt_the_chain_never_recorded_is_what_the_ledger_repor
     monkeypatch.setattr(audit, "append", real)
     assert said["halt_file"] is True and any("could not be recorded in the audit chain" in why for why in said["incomplete"])
     assert audit.halted("lab-001") and campaign.halts(audit.read("lab-001"), since) == []
+    # That halt may still be at work, so no resume lifts it, and nothing of it reaches the ledger.
+    with pytest.raises(audit.AuditError, match="does not record the halt its halt file is of"):
+        audit.resume("lab-001", "operator-1", keys[0], keys[1], verified_scope=verified)
+    assert audit.halted("lab-001") and campaign.halts(audit.read("lab-001"), since) == []
+    assert audit.halt("lab-001", "drill, again", "tester")["halt_file"] is True
     lift = audit.resume("lab-001", "operator-1", keys[0], keys[1], verified_scope=verified)
-    assert (lift["kind"], lift["data"]["halt_entry"]) == (campaign.LIFT, None)
     assert not audit.halted("lab-001")
-    assert campaign.halts(audit.read("lab-001"), since) == [audit.read("lab-001")[-1]] == [lift]
+    told = campaign.halts(audit.read("lab-001"), since)
+    assert [e["kind"] for e in told] == [campaign.HALT, campaign.LIFT] and told[1] == lift
+    assert lift["data"]["halt_entry"]["seq"] == told[0]["seq"] and told[0]["data"]["reason"] == "drill, again"
 
 
 def test_a_call_whose_tool_may_still_run_is_charged_its_span_and_the_guards_grace():

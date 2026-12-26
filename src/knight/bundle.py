@@ -332,8 +332,7 @@ def _chain(engagement: str) -> tuple[bytes, list[dict[str, Any]]]:
         raise BundleError(f"the halt file of {engagement} cannot be looked at, so no bundle is made: {exc}") from exc
     if halt_file and audit._unlifted(entries) is None:
         raise BundleError(f"the halt file of engagement {engagement} stands, but its audit chain records no halt that a resume has not lifted, "
-                          f"so a bundle would not show the halt; run knight halt {engagement} again to record it, or lift it with "
-                          f"knight resume {engagement}, then export again")
+                          f"so a bundle would not show the halt; run knight halt {engagement} again to record it, then export again")
     data = text.encode("utf-8")
     if len(data) > MAX_CHAIN:
         raise BundleError(f"the audit chain of {engagement} is over {_size(MAX_CHAIN)}, which the bundle's checker refuses")

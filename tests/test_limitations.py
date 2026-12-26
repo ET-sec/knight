@@ -2120,6 +2120,23 @@ def test_limitations_says_which_statuses_let_a_replay_drop_a_finding_and_what_th
     assert closed.startswith("By design") and "2426" in closed, closed
 
 
+def test_limitations_says_when_a_halt_the_chain_did_not_record_is_lifted() -> None:
+    """A resume lifts only a halt the chain records, so one run beside a halt still at work is
+    refused, and so is one after a halt whose entry could not be written. The row says what that costs and the way out."""
+    from knight import audit
+
+    rows = _gap_rows()
+    _gap, effect, closed = _row_with(rows, "A halt the audit chain did not record is lifted only after `knight halt` has run again")
+    for name in ("_halt_recorded", "_lift_file", "_stand_again"):
+        assert f"`audit.{name}`" in effect and callable(getattr(audit, name)), name
+    for phrase in ("writes its halt file first and its `halt` entry last", "is refused and changes nothing", "a halt whose entry could not be written",
+                   "run `knight halt` again", "stands, whatever moment it lands at", "exits 1",
+                   "New calls can start then, until the first halt ends", "runs on until `knight halt` runs again", "On a disk with no hard links"):
+        assert phrase in effect, phrase
+    assert closed.startswith("By design") and "2474" in closed
+    assert not any("is still sweeping lifts a halt" in row[0] for row in rows)
+
+
 def test_limitations_says_what_metrics_and_sarif_do_with_a_fixed_finding() -> None:
     """SARIF no longer leaves out a fixed finding a later scan reported again, and the
     row says so. tests/test_sarif.py shows both halves."""

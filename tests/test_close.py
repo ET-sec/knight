@@ -450,6 +450,52 @@ def test_from_every_bad_halt_file_the_steps_its_refusal_names_end_resumed_or_clo
         assert out.entry["kind"] == "engagement_closed" and stat.S_ISREG(os.lstat(audit.closed_path(ENGAGEMENT)).st_mode)
 
 
+def test_no_close_gets_in_between_a_resumes_entry_and_the_halt_file_it_lifts(home, tmp_path, keys, idle_daemons, monkeypatch):
+    # Resume let the chain's lock go before it removed the halt file, so a close that took the lock in
+    # between read a halted engagement the chain had just resumed, and closed it: its evidence key was destroyed.
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    records.forget()
+    halted(ENGAGEMENT)
+    real = audit.append
+    tried: list[str] = []
+
+    def append(engagement, kind, *args, **kwargs):
+        entry = real(engagement, kind, *args, **kwargs)
+        if kind == "resume":
+            # The first moment another writer can have the lock.
+            with pytest.raises(audit.AuditError) as refused:
+                closed(ENGAGEMENT, keys, verified)
+            tried.append(str(refused.value))
+        return entry
+
+    monkeypatch.setattr(audit, "append", append)
+    audit.resume(ENGAGEMENT, verified["operator"], keys[0], keys[1], verified_scope=verified)
+    assert len(tried) == 1 and "is not halted" in tried[0]
+    assert not audit.halted(ENGAGEMENT) and all(e["kind"] != "engagement_closed" for e in audit.read(ENGAGEMENT))
+
+
+def test_a_halt_that_lands_while_close_writes_its_entry_stands_beside_the_closed_marker(home, tmp_path, keys, idle_daemons, monkeypatch):
+    # Close removes no halt file, so a halt in its gap has nothing to be erased by. This holds that.
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    records.forget()
+    halted(ENGAGEMENT)
+    real, landed = audit.append, []
+
+    def append(engagement, kind, *args, **kwargs):
+        entry = real(engagement, kind, *args, **kwargs)
+        if kind == "engagement_closed":
+            landed.append(json.dumps({"engagement": ENGAGEMENT, "halted": True, "reason": "newer", "by": "someone else", "time": audit._now()}).encode())
+            paths.replace_private(audit.halt_path(ENGAGEMENT), landed[0])
+        return entry
+
+    monkeypatch.setattr(audit, "append", append)
+    closed(ENGAGEMENT, keys, verified)
+    assert len(landed) == 1 and audit.halt_path(ENGAGEMENT).read_bytes() == landed[0]
+    assert audit.halted(ENGAGEMENT) and audit.marker_there(ENGAGEMENT)
+
+
 @pytest.mark.parametrize("swap", ["link_to_a_file", "fifo", "folder"])
 def test_close_refuses_a_halt_file_swapped_at_its_open_and_purges_nothing(home, tmp_path, keys, idle_daemons, monkeypatch, swap):
     # For the three guards of close._unread: the halt file is an ordinary file at
