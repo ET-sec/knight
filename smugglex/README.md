@@ -66,7 +66,7 @@ smugglex 0.4.0 names the CL.TE timing probe, a Content-Length shorter than its c
 
 ## Not run end to end
 
-The gate runs smugglex only on knight-net, and knight-net's lab holds Juice Shop alone, with no staging front end, so no `knight run` of smugglex has run end to end yet. The staging lab, `knight lab up --staging`, runs on the lanes daemon, where a live test can run this image by hand behind the egress guard. The staging refusal, the signed approval and the change log are proven by `policy/gate_staging_test.rego` and `tests/test_changelog.py`, and the record by `tests/test_run.py` with the fake container backend. Still to do: a live `knight run` on a knight-net staging front end, a change of its own. The staging mark is the operator's claim, signed with the scope, and not proof the host is staging.
+The gate runs smugglex only on knight-net, and knight-net's lab holds Juice Shop alone, with no staging front end, so no `knight run` of smugglex has run end to end yet. The staging lab, `knight lab up --staging`, runs on the lanes daemon, where a live test can run this image by hand behind the egress guard. The staging refusal, the signed approval and the change log are proven by `policy/gate_staging_test.rego` and `tests/test_changelog.py`, and the record by `tests/test_run.py` with the fake container backend. Still to do, after M3b: a live `knight run` on a knight-net staging front end, which no pull request has yet. The staging mark is the operator's claim, signed with the scope, and not proof the host is staging.
 
 ## Bumping a version
 

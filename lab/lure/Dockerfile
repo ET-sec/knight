@@ -4,7 +4,7 @@
 # the same base the crawler image uses. No package is installed. pip, ensurepip
 # and every shell are removed, and the build fails if pip or ensurepip is left.
 # No key or certificate is copied in: the lab makes the TLS pair when it starts.
-FROM python:3.15-slim-trixie@sha256:41ffdbb4535cfbbf0217721cee1e491b961b3e72f2bd53b5504317a11f3ad381
+FROM python:3.15-slim-trixie@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
 # The tls volume's mount point, owner only for the user below; Docker gives an empty volume this owner and mode.
 RUN mkdir -m 0700 /run/tls && chown 65534:65534 /run/tls

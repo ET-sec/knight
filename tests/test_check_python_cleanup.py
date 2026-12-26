@@ -225,8 +225,9 @@ def test_the_python_images_the_tests_cover_are_the_ones_the_check_finds(check_re
 # signin's Dockerfile says its base is the one pin the replay tool, the crawler and the MCP call client share, but it
 # kept an older digest of its own (65a65fc7, Python 3.15.2 of 2026-11-05) when theirs moved, and with it the openssl
 # and libc rows Knight's image scan flags. It pins the index digest the registry served for python:3.15-slim-trixie on
-# 2026-12-10 (Python 3.15.3, built 2026-12-08), the one the other Python tools move to, and only that.
-PYTHON_315_BASE = "python:3.15-slim-trixie@sha256:41ffdbb4535cfbbf0217721cee1e491b961b3e72f2bd53b5504317a11f3ad381"
+# 2026-12-19 (Python 3.15.3, built that day, with Debian's fixed passwd and login.defs), the one every other Python tool
+# on this base pins, and only that.
+PYTHON_315_BASE = "python:3.15-slim-trixie@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f"
 
 
 def test_signin_pins_the_newest_python_base_by_digest(check_repo):
@@ -323,8 +324,8 @@ def test_each_python_image_runs_the_one_cleanup_word_for_word(check_repo, folder
 # confirm's Dockerfile says its base is the pin the replay tool uses, but it kept an older digest of its own (65a65fc7,
 # Python 3.15.2 of 2026-11-05) when replay's moved, and with it the openssl and libc rows Knight's image scan flags
 # (14 fixable critical or high). It pins the index digest the registry served for
-# python:3.15-slim-trixie on 2026-12-10 (Python 3.15.3, built 2026-12-08), the one replay pins, and only that.
-CONFIRM_BASE = "python:3.15-slim-trixie@sha256:41ffdbb4535cfbbf0217721cee1e491b961b3e72f2bd53b5504317a11f3ad381"
+# python:3.15-slim-trixie on 2026-12-19 (Python 3.15.3, built that day), the one replay pins, and only that.
+CONFIRM_BASE = "python:3.15-slim-trixie@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f"
 
 
 def test_confirm_pins_the_newest_python_base_by_digest(check_repo):
@@ -383,7 +384,7 @@ def test_build_files_on_the_python_base_at_two_digests_are_refused(tmp_path, mon
     files = {"a/Dockerfile": f"FROM {PYTHON_315_BASE}\n", "b/Dockerfile": f"FROM {PYTHON_315_BASE}\n",
              "c/Dockerfile": f"FROM {ALPINE}\nRUN true\nFROM {OLD_315_BASE}\n"}
     assert based(tmp_path, monkeypatch, check_repo, files) == [
-        "python:3.15-slim-trixie is pinned at 2 digests (sha256:41ffdbb4535cfbbf0217721cee1e491b961b3e72f2bd53b5504317a11f3ad381 "
+        "python:3.15-slim-trixie is pinned at 2 digests (sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f "
         "in a/Dockerfile:1, b/Dockerfile:1; sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928 in "
         "c/Dockerfile:3); every build file on it names one digest, so a base move leaves no image behind"]
 

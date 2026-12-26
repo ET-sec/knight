@@ -3677,7 +3677,7 @@ def test_web_md_describes_the_smuggling_and_cache_profiles_and_the_staging_rule(
     for readme in ("smugglex/README.md", "wcvs/README.md"):
         text = " ".join((ROOT / readme).read_text(encoding="utf-8").split())
         for phrase in ("knight-net's lab holds Juice Shop alone, with no staging front end", "has run end to end yet",
-                       "`knight lab up --staging`", "after M3b part 13"):
+                       "`knight lab up --staging`", "Still to do, after M3b: a live `knight run`"):
             assert phrase in text, f"{readme} does not say {phrase!r}"
     # docs/scope.md shows the block: every row names a target of the same example, one row marks it staging, and every
     # name is a documentation name.

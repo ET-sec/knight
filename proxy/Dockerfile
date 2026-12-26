@@ -11,7 +11,7 @@
 # pip or ensurepip is left. It runs as a user of its own, 65531, the one the
 # guard opens the call's address to (src/knight/relaycall.py UID), so neither
 # the browser's user nor any other image's user can dial out.
-FROM python:3.15-slim-trixie@sha256:41ffdbb4535cfbbf0217721cee1e491b961b3e72f2bd53b5504317a11f3ad381
+FROM python:3.15-slim-trixie@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
 COPY requirements.txt /opt/knight/requirements.txt
 RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt \
