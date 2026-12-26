@@ -61,6 +61,17 @@ for Linux on x86_64; compiled for Linux on aarch64 it names the same versions
 and hashes on every line but PyTorch's, so the two PyTorch lines, one from each
 compile, are the only difference between the architectures.
 
+garak needs LangChain, and through it langsmith and langgraph-sdk. Both used
+orjson, and orjson 3.10.6 through 3.13.0, the newest on 2026-12-22, has a
+Critical flaw that no release fixes (CVE-2026-120506); 3.13.0 has three lesser
+ones too. So the lock holds the releases of the two that use meteorjson instead,
+Trail of Bits' maintained copy of orjson, whose 3.13.0 fixes them. Nothing of
+garak is lost. An update must not bring orjson back
+(`tests/test_supply_lock.py` `test_no_image_lock_holds_orjson`). LiteLLM's proxy
+server still imports orjson by name: it is an extra this image never held whole,
+and Knight never starts it. Trail of Bits says it keeps the copy up until
+2027-05-31, so look at both packages again before then.
+
 ## What runs offline
 
 garak has no offline switch of its own. Every model, dataset and tokenizer it

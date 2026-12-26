@@ -54,6 +54,22 @@ def copy_repo(root: Path) -> Path:
     return root
 
 
+def test_no_image_lock_holds_orjson():
+    """orjson 3.10.6 through 3.13.0, the newest on 2026-12-22, can write past its buffer (CVE-2026-120506, Critical), and no
+    release fixes it. Each lock pip installs from is read, by either form a line may take, name==version or name @ address;
+    an image with no such lock, as ZAP's, is not seen here. garak took it through langsmith and langgraph-sdk, whose releases in its lock use meteorjson, Trail of
+    Bits' copy, now. Failed before: garak's lock held orjson 3.13.0."""
+    def names(text: str) -> set[str]:
+        return {name.lower() for name in re.findall(r"^([A-Za-z0-9._-]+)(?:\[[^\]]*\])?(?:==| @ )", text, re.M)}
+
+    locks = {path.relative_to(REPO).as_posix(): names(path.read_text(encoding="utf-8")) for path in sorted(REPO.glob("*/*requirements.txt"))}
+    assert {"crawler/requirements.txt", "garak/requirements.txt", "garak/build-requirements.txt", "pyrit/requirements.txt"} <= set(locks)
+    assert [lock for lock, held in locks.items() if "orjson" in held] == []
+    assert {"langsmith", "langgraph-sdk", "meteorjson", "torch"} <= locks["garak/requirements.txt"]
+    for line in ("orjson==3.13.0 \\", "orjson @ https://files.example/orjson.whl \\", "orjson[x2]==3.13.0", "OrJSON==3.13.0"):
+        assert names(line) == {"orjson"}, line
+
+
 @pytest.fixture
 def repo(tmp_path):
     return copy_repo(tmp_path / "repo")
