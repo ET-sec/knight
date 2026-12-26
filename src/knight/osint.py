@@ -659,6 +659,9 @@ def _store_only(engagement: str) -> bool:
 
 
 def _query_body(call: dict[str, Any], call_id: str | None, **data: Any) -> dict[str, Any]:
+    if isinstance(data.get("reasons"), list):
+        # A typed value that holds a secret never reaches the chain, as in a refused call's entry (run.write_record).
+        data["reasons"] = loot.withhold(data["reasons"], call)
     return {
         # The lookup's call id, the same in its start, its container names and labels, and every query it records.
         **({"call_id": call_id} if call_id is not None else {}),

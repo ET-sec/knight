@@ -43,6 +43,16 @@ def _row_with(rows, phrase: str) -> tuple[str, str, str]:
     return found[0]
 
 
+def test_limitations_says_what_a_refusal_leaves_out_when_the_search_for_secrets_failed() -> None:
+    """The row names the words, where the error's type stands, and the word the sanitized tier can miss."""
+    from knight import loot
+
+    _gap, effect, _closed = _row_with(_gap_rows(), "A refusal whose search for secrets failed leaves out all that was typed")
+    for phrase in (f"`{loot.UNSEARCHED}`", "`loot.withhold`", "the sealed run record alone, as `search_failed`", "a lookup has no such record",
+                   "a password of that form that a tester's note repeats prints there"):
+        assert phrase in effect, phrase
+
+
 def test_limitations_says_that_the_export_names_what_an_older_chain_holds() -> None:
     """Failed before: the row told the operator to look for the entries, and nothing named them."""
     gap, effect, closed = _row_with(_gap_rows(), "An older audit chain can hold a user name of this machine")
@@ -9102,3 +9112,14 @@ def test_limitations_names_what_the_net_relay_route_leaves_open() -> None:
         assert phrase in row, phrase
     merged = yaml.safe_load((ROOT / "facts.yaml").read_text())["merged_slices"]
     assert "M3b pull request 13" in merged
+
+
+def test_limitations_says_which_typed_secrets_a_refusal_withholds_and_which_it_does_not() -> None:
+    """The row names what loot.withhold reads, what it cannot know for a secret, and older chains."""
+    from knight import loot
+
+    _gap, effect, _closed = _row_with(_gap_rows(), "A secret typed into a refused call is withheld only when the detectors know it for one")
+    for phrase in (f"`{loot.TYPED}`", "`loot.withhold`", "a password in a URL's user part", "the call's target and profile",
+                   "`injection_suspected`", "whatever the input is called", "the call's lane, tool or run id",
+                   "The sealed run record keeps the call as it was typed", "A chain written before this keeps the value"):
+        assert phrase in effect, phrase

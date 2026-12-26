@@ -1961,3 +1961,185 @@ def test_a_header_name_the_scrub_must_cut_is_dropped_and_counted_and_the_names_s
     # One cut and dropped, one twin folded into its placeholder.
     assert out["header_names_dropped"] == row["header_names_dropped"] + 2
     assert loot.CUT_DROP == {"header_names[]": ("header_names", "header_names_dropped")}
+
+
+# --- a secret typed into a refused call -------------------------------------------------------
+# A refusal quotes the value it refuses, so a token pasted into the wrong field stood in the chain, the full report and the
+# bundle. loot.withhold puts fixed words in place of each typed value that holds a secret, whole, so no host beside the
+# token is left to print. Each test failed before: loot had no withhold.
+TYPED_TOKEN = "KNIGHTCANARYTYPED0001"
+TYPED_URL = f"https://refused.example/cb?token={TYPED_TOKEN}&next=/home"
+
+
+def typed_call(**inputs):
+    return {"engagement": ENGAGEMENT, "run_id": "r1", "lane": "web", "tool": "zap", "target": "juice-shop.lab.test", "inputs": inputs}
+
+
+@pytest.mark.parametrize("quote", [repr, json.dumps, str, lambda text: repr([text]), lambda text: repr({"at": text})],
+                         ids=["as Python quotes it", "as the gate quotes it", "bare", "in a list", "in a mapping"])
+def test_a_typed_value_that_holds_a_secret_leaves_the_reason_whole(quote):
+    reasons = [f"scheme {quote(TYPED_URL)} is not one of ['http', 'https']", "a second reason"]
+    said = loot.withhold(reasons, typed_call(scheme=TYPED_URL))
+    assert loot.TYPED in said[0] and said[0].startswith("scheme ") and said[0].endswith(" is not one of ['http', 'https']"), said
+    assert not any(w in said[0] for w in (TYPED_TOKEN, "refused.example", "next=/home")) and said[1] == "a second reason"
+    # The Result's own reasons, which the terminal prints, are not touched.
+    assert TYPED_URL in reasons[0]
+
+
+@pytest.mark.parametrize("text", [
+    f"it's \"https://refused.example/?token={TYPED_TOKEN}\"", f"https://refused.example/\u00e9?token={TYPED_TOKEN}\n", f"a\\b?token={TYPED_TOKEN}",
+], ids=["both quotes", "beyond ASCII and a line end", "a backslash"])
+@pytest.mark.parametrize("quote", [repr, json.dumps, lambda text: json.dumps(text, ensure_ascii=False)])
+def test_a_typed_value_is_found_in_every_spelling_a_refusal_quotes_it_in(text, quote):
+    (said,) = loot.withhold([f"max_depth {quote(text)} is not a whole number"], typed_call(max_depth=text))
+    assert TYPED_TOKEN not in said and "refused.example" not in said and loot.TYPED in said, said
+
+
+@pytest.mark.parametrize("inputs", [{TYPED_URL: 1}, {"scheme": {TYPED_URL: 1}}, {"scheme": [["a", TYPED_URL]]}],
+                         ids=["an input's name", "a key inside a value", "deep in a list"])
+def test_a_secret_is_found_wherever_the_call_holds_it(inputs):
+    (said,) = loot.withhold([f"unknown input {TYPED_URL!r}; this profile takes port"], typed_call(**inputs))
+    assert said == f"unknown input '{loot.TYPED}'; this profile takes port"
+    assert loot.typed_secrets(typed_call(**inputs)) == [TYPED_URL]
+
+
+@pytest.mark.parametrize("token", [JWT, AWS_KEY, GITHUB_TOKEN, SLACK_TOKEN])
+def test_a_token_known_by_its_shape_is_withheld_and_one_quoted_apart_from_its_value_too(token):
+    call = typed_call(profile_note=f"use {token} here")
+    assert loot.withhold([f"unknown input 'profile_note'; it held {token}"], call) == [f"unknown input 'profile_note'; it held {loot.TYPED}"]
+
+
+def test_a_secret_one_input_shows_is_withheld_in_another_that_repeats_it():
+    call = typed_call(url=TYPED_URL, max_depth=TYPED_TOKEN)
+    assert loot.withhold([f"max_depth {TYPED_TOKEN!r} is not a whole number"], call) == [f"max_depth '{loot.TYPED}' is not a whole number"]
+
+
+def test_a_value_only_the_refusal_shows_to_be_a_secret_is_withheld_when_the_call_typed_it():
+    # The name that says so stands in the reason alone: the detector reads the sentence as well as the call.
+    call = typed_call(value="KNIGHTCANARYTYPED0002")
+    assert loot.withhold(["the page sent back ?token=KNIGHTCANARYTYPED0002 at the end"], call) == [f"the page sent back ?token={loot.TYPED} at the end"]
+
+
+def test_words_nobody_typed_stay_and_a_reason_with_nothing_to_hide_is_the_list_it_was():
+    # Knight's own sentences can look like a header to the detector; only what the call holds is withheld.
+    reasons = ["authorization: revoked_by_the_owner", "authorization: juice-shop.lab.test holds no proof", "Cookie: sessionid=documentedexample", "target \"juice-shop.lab.test\" is not in scope", 7]
+    call = typed_call(port="3000", scheme="gopher")
+    assert loot.withhold(reasons, call) is reasons and loot.typed_secrets(call) == []
+    # An approval is a signature and never an input: it hides nothing.
+    assert loot.typed_secrets({**call, "approval": {"signature": JWT}}) == []
+
+
+# A name and its value inside an input's own mapping are two texts, so no detector saw them side by side.
+@pytest.mark.parametrize(("inside", "secret"), [
+    ({"password": "hunter2hunter2"}, "hunter2hunter2"), ({"Authorization": "Bearer KNIGHTCANARYTYPED0003"}, "KNIGHTCANARYTYPED0003"),
+    ({"headers": [{"api_key": ["KNIGHTCANARYTYPED0004"]}]}, "KNIGHTCANARYTYPED0004"), ({"Cookie": "sid=KNIGHTCANARYTYPED0005"}, "KNIGHTCANARYTYPED0005"),
+])
+def test_a_secret_under_its_own_name_inside_a_value_is_withheld(inside, secret):
+    (said,) = loot.withhold([f"max_depth {inside!r} is not a whole number"], typed_call(max_depth=inside))
+    assert secret not in said and loot.TYPED in said, said
+    # The same value under a name that says nothing, and an input's own name, tell the detectors nothing.
+    assert loot.typed_secrets(typed_call(max_depth={"colour": "hunter2hunter2"})) == loot.typed_secrets(typed_call(password="hunter2hunter2")) == []
+
+
+def test_an_entrys_field_is_withheld_only_when_its_own_text_holds_a_secret():
+    call = {**typed_call(port=80), "target": TYPED_URL, "profile": "fast"}
+    assert loot.entry_text(call, "target") == loot.TYPED and loot.entry_text(call, "profile") == "fast"
+    assert loot.entry_text({**call, "profile": TYPED_URL}, "profile") == loot.TYPED and loot.entry_text(typed_call(), "profile") is None
+
+
+# --- the search itself raises -------------------------------------------------------------------------
+# Withholding never costs the entry. Each test failed before: whatever the search raised went through loot.withhold and out of
+# the lane, so the call, the lookup, the lane stop or the pause had no entry at all.
+RAISED = [LookupError("no such codec"), RecursionError("too deep"), MemoryError(), UnicodeEncodeError("utf-8", "x", 0, 1, "surrogates not allowed")]
+
+
+def no_search(monkeypatch, exc=RAISED[0]):
+    def raises(*_args):
+        raise exc
+
+    monkeypatch.setattr(loot, "detect", raises)
+
+
+@pytest.mark.parametrize("exc", RAISED, ids=lambda exc: type(exc).__name__)
+@pytest.mark.parametrize("quote", [repr, json.dumps, str, lambda text: repr([text]), lambda text: repr({"at": text})],
+                         ids=["as Python quotes it", "as the gate quotes it", "bare", "in a list", "in a mapping"])
+def test_when_the_search_raises_all_that_was_typed_leaves_the_reason_and_the_reason_stands(quote, exc, monkeypatch):
+    no_search(monkeypatch, exc)
+    call = typed_call(scheme=TYPED_URL)
+    said = loot.withhold([f"scheme {quote(TYPED_URL)} is not one of ['http', 'https']", "a second reason", 7], call)
+    assert loot.UNSEARCHED in said[0] and said[0].startswith("scheme ") and said[0].endswith(" is not one of ['http', 'https']"), said
+    assert not any(w in said[0] for w in (TYPED_TOKEN, "refused.example", "next=/home")) and said[1:] == ["a second reason", 7]
+    assert loot.entry_text({**call, "target": TYPED_URL}, "target") == loot.UNSEARCHED and loot.entry_text(call, "profile") is None
+
+
+@pytest.mark.parametrize(("typed", "reason", "said"), [
+    ("KNIGH\aTCANA\aRYTYP", 'target "KNIGH\\aTCANA\\aRYTYP" is not a single host', 'target "{}" is not a single host'),
+    ("https://bob:hunter2@refused.example/", "the host REFUSED.EXAMPLE took hunter2", "the host {} took {}"),
+    ("KN\aIG\aHT\aCA\aNA", 'target "KN\\aIG\\aHT... is too long', 'target "{} is too long'),
+    ("80", "port '80' is not a whole number, and 8080 is free", "port '{}' is not a whole number, and 8080 is free"),
+    ("one two three", "it said 'one two three' to one", "it said '{}' to one"),
+], ids=["escapes only the gate writes", "a piece alone, in another case", "cut short behind an escape", "a short text", "a text with spaces"])
+def test_when_the_search_raises_a_typed_text_is_found_escaped_cut_or_short(typed, reason, said, monkeypatch):
+    no_search(monkeypatch)
+    assert loot.withhold([reason], typed_call(note=typed)) == [said.replace("{}", loot.UNSEARCHED)]
+
+
+def test_when_no_text_of_the_call_can_be_read_either_every_reason_is_left_out():
+    # Nothing stands in for the search here: a value nested past the interpreter's limit raises in it, and in what follows it.
+    deep = TYPED_URL
+    for _ in range(5000):
+        deep = [deep]
+    call = {**typed_call(max_depth=deep), "target": TYPED_URL}
+    said = loot.withhold([f"max_depth {TYPED_URL!r} is not a whole number", f"{loot.READ_BACK[3]}{TYPED_TOKEN}", 7, ""], call)
+    assert said == [loot.UNSEARCHED, loot.READ_BACK[3] + loot.UNSEARCHED, loot.UNSEARCHED, loot.UNSEARCHED]
+    assert loot.entry_text(call, "target") == loot.UNSEARCHED
+
+
+def test_the_openings_knight_reads_back_from_the_chain_stand_when_the_search_raises(monkeypatch):
+    from knight import container, joust, report, run
+
+    assert loot.READ_BACK == (run.NET_ROWS_FAILED, joust.WRAPPER_REFUSED, container.SECCOMP_NO_COPY, joust.LOOT_REFUSED)
+    no_search(monkeypatch)
+    # An engagement named like Knight's own network shares its letters, and the mark that spends the daemon must still be read.
+    call = {**typed_call(note=TYPED_TOKEN), "engagement": "knight-net"}
+    said = loot.withhold([f"{run.NET_ROWS_FAILED}: {TYPED_TOKEN}"], call)
+    assert said == [f"{run.NET_ROWS_FAILED}: {loot.UNSEARCHED}"] and run._spent_by({"reasons": said}) is not None
+    # The three that hold a time or a number, for a call whose engagement and input share their words.
+    window, late, code = ("the engagement window ended at 2026-12-26T09:00:00Z before the tool started",
+                          "tool did not finish in 90 seconds and was killed", report.CONFIRM_EXIT_2_REASON)
+    assert joust.WINDOW_BEFORE_TOOL.fullmatch(window) and report.TIMEOUT_REASON.match(late)
+    call = {**typed_call(note="finish"), "engagement": "engagement-7"}
+    assert loot.withhold([window, late, code], call) == [window, late, code]
+
+
+@pytest.mark.parametrize(("n", "failure_class"), [(1, "tool"), (2, "infra_fatal")], ids=["the wrapper's refusal", "no seccomp copy"])
+def test_a_sentence_its_reader_compares_whole_stands_whole_when_nothing_can_be_read(n, failure_class):
+    # Fixed words behind either would tell the Joust that a tool ran which never did.
+    from knight import joust
+
+    deep = TYPED_URL
+    for _ in range(5000):
+        deep = [deep]
+    said = loot.withhold([loot.READ_BACK[n]], typed_call(max_depth=deep))
+    assert said == [loot.READ_BACK[n]] and joust._ran({"status": "failed", "failure_class": failure_class, "reasons": said}) is False
+
+
+def test_the_words_for_a_failed_search_hold_nothing_a_later_search_finds():
+    # A stopped lane's sentence carries them into the entries of its later calls.
+    reasons = [f"lane web stopped: call 0 reached a flagged decoy ({loot.UNSEARCHED})"]
+    assert loot.withhold(reasons, typed_call(port=80)) is reasons
+
+
+def test_the_terminal_says_what_became_of_a_typed_secret_and_of_a_search_that_failed(monkeypatch):
+    from knight import cli, run
+
+    held = run.Result("refused", typed_call(scheme=TYPED_URL), reasons=["fixed words"])
+    assert cli._note_lines(held) == [cli.TYPED_LINE] and cli._note_lines(run.Result("refused", typed_call(port=80))) == []
+    no_search(monkeypatch)
+    assert cli._note_lines(held) == [cli.UNSEARCHED_LINE] and cli._note_lines(run.Result("done", typed_call(port=80))) == []
+
+
+def test_withholding_twice_gives_the_same_words():
+    call = typed_call(scheme=TYPED_URL)
+    once = loot.withhold([f"scheme {TYPED_URL!r} is not one of ['http']"], call)
+    assert loot.withhold(once, call) == once and loot.detect(once[0]) == []

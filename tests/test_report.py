@@ -10385,6 +10385,130 @@ def test_a_refused_calls_quoted_input_prints_by_its_handle_in_the_sanitized_tier
         assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
 
 
+# Withholding never costs the entry, nor the report made from it. Failed before: the search raised, and the
+# refused call had no run record and no entry.
+@needs_opa
+@pytest.mark.parametrize("field", ["scheme", "target", "profile", "a target of one word"])
+def test_a_refused_call_is_recorded_and_reported_when_the_search_for_secrets_raises(field, home, signed, docker, monkeypatch):
+    from knight import loot
+
+    def raises(*args):
+        raise LookupError("no such codec")
+
+    report = importlib.import_module("knight.report")
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    verified = scope.verify(*signed)
+    run.execute({**SCAN, "run_id": "good"}, verified, signed[1])
+    token, host = "KNIGHTCANARYTYPED0001", "beside-the-token.example"
+    typed = f"https://{host}/callback?token={token}" if " " not in field else "payroll"
+    field = field if " " not in field else "target"
+    call = {**SCAN, "run_id": "odd", **({"inputs": {**SCAN["inputs"], field: typed}} if field == "scheme" else {field: typed})}
+    with monkeypatch.context() as patched:
+        patched.setattr(loot, "detect", raises)
+        result = run.execute(call, verified, signed[1])
+    entry, chain = last_call()["data"], audit.chain_path(ENGAGEMENT).read_text(encoding="utf-8")
+    assert result.status == entry["status"] == "refused" and entry["run_id"] == "odd" and result.reasons, entry
+    assert entry["target"] == entry["profile"] == loot.UNSEARCHED and token not in chain and host not in chain, entry
+    assert field != "scheme" or loot.UNSEARCHED in entry["reasons"][0] and " is not one of " in entry["reasons"][0], entry["reasons"]
+    # The sealed record keeps the call as it was typed and vouches for its own target; no other entry may use the words.
+    kept = records.Reader(ENGAGEMENT).read_record(entry)
+    assert kept["reasons"] == entry["reasons"] and typed in json.dumps(kept["call"])
+    # Why the search failed stands in the sealed record, by the error's type alone, and never in the chain.
+    assert kept["search_failed"] == "LookupError" and "LookupError" not in chain and "no such codec" not in json.dumps(kept)
+    for wrong in ({"target": "another.example"}, {"status": "done"}):
+        with pytest.raises(records.RecordError, match="does not match its audit chain entry"):
+            records.Reader(ENGAGEMENT).read_record({**entry, **wrong})
+    model = report.build(ENGAGEMENT, verified, None, report.load_notes(NOTES))
+    assert report.Value(typed, report.UNCATALOGUED_KIND) in model.hidden and not any(p.text in ("http", "baseline", "max_depth") for p in model.hidden if p.kind == report.UNCATALOGUED_KIND)
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        raw = report.render(m, tier)
+        assert token not in text_of(raw) and host not in text_of(raw), (tier, text_of(raw))
+        written, _entry = report.write(m, tier, raw)
+        assert report.lint(written, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
+
+
+# A search that raises when the report is made is Knight's own fault, and the words for a changed
+# record are not said of it. Holds before the mend too.
+@needs_opa
+def test_a_search_that_raises_at_reading_is_never_told_as_a_changed_record(home, signed, docker, monkeypatch):
+    from knight import loot
+
+    def raises(*args):
+        raise LookupError("no such codec")
+
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    run.execute({**SCAN, "run_id": "odd", "target": "https://refused.example/?token=KNIGHTCANARYTYPED0001"}, scope.verify(*signed), signed[1])
+    entry = last_call()["data"]
+    assert entry["target"] == loot.TYPED
+    monkeypatch.setattr(loot, "detect", raises)
+    with pytest.raises(LookupError, match="no such codec"):
+        records.Reader(ENGAGEMENT).read_record(entry)
+
+
+# A refused input that holds a secret stood whole in the chain, the full tier and the bundle's
+# copy of the chain. The reason now holds fixed words in its place, so neither the token nor the host beside it is in the
+# chain or in either tier; the sealed record keeps the call as it was typed, and the terminal the operator's own words.
+@needs_opa
+@pytest.mark.parametrize("name", ["scheme", "max_depth", "an input the profile does not take"])
+def test_a_secret_typed_into_a_refused_call_is_in_neither_tier_nor_the_chain(name, home, signed, docker, monkeypatch):
+    from knight import loot
+
+    report = importlib.import_module("knight.report")
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    verified = scope.verify(*signed)
+    run.execute({**SCAN, "run_id": "good"}, verified, signed[1])
+    token, host = "KNIGHTCANARYTYPED0001", "beside-the-token.example"
+    typed = f"https://{host}/callback?token={token}"
+    inputs = {typed: 1} if " " in name else {name: typed}
+    result = run.execute({**SCAN, "run_id": "odd", "inputs": {**SCAN["inputs"], **inputs}}, verified, signed[1])
+    assert result.status == "refused" and typed in result.reasons[0], result.reasons
+    entry, chain = last_call(), audit.chain_path(ENGAGEMENT).read_text(encoding="utf-8")
+    assert loot.TYPED in entry["data"]["reasons"][0] and token not in chain and host not in chain, entry["data"]["reasons"]
+    kept = json.loads(sealed.text(result.record))
+    assert kept["reasons"] == entry["data"]["reasons"] and typed in json.dumps(kept["call"]["inputs"])
+    model = report.build(ENGAGEMENT, verified, None, report.load_notes(NOTES))
+    # The value is learned still, so a tester's note that repeats it prints by its handle.
+    assert report.Value(typed, report.UNCATALOGUED_KIND) in model.hidden
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        raw = report.render(m, tier)
+        assert token not in text_of(raw) and host not in text_of(raw), (tier, text_of(raw))
+        written, _entry = report.write(m, tier, raw)
+        assert report.lint(written, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
+
+
+# The likeliest slip is a whole address with its token pasted as the target, and the entry's own field held it.
+@needs_opa
+@pytest.mark.parametrize("tail", ["", "&next=/home", "\u000bz", "\u0007z"], ids=["plain", "amp", "vt", "bell"])
+@pytest.mark.parametrize("field", ["target", "profile"])
+def test_a_secret_typed_as_the_target_or_the_profile_is_in_neither_tier_nor_the_chain(field, tail, home, signed, docker, monkeypatch):
+    from knight import loot, records
+
+    report = importlib.import_module("knight.report")
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    verified = scope.verify(*signed)
+    run.execute({**SCAN, "run_id": "good"}, verified, signed[1])
+    token, host = "KNIGHTCANARYTYPED0001", "beside-the-token.example"
+    typed = f"https://{host}/callback?token={token}{tail}"
+    result = run.execute({**SCAN, "run_id": "odd", field: typed}, verified, signed[1])
+    assert result.status == "refused", result
+    entry, chain = last_call(), audit.chain_path(ENGAGEMENT).read_text(encoding="utf-8")
+    assert entry["data"][field] == loot.TYPED and token not in chain and host not in chain, entry["data"]
+    # The record's own target is vouched for by the fixed words only while the sealed call says the same.
+    kept = records.Reader(ENGAGEMENT).read_record(entry["data"])
+    assert kept["call"][field] == typed
+    if field == "target":
+        for wrong in ({"target": "another.example"}, {"status": "done"}):
+            with pytest.raises(records.RecordError, match="does not match its audit chain entry"):
+                records.Reader(ENGAGEMENT).read_record({**entry["data"], **wrong})
+    model = report.build(ENGAGEMENT, verified, None, report.load_notes(NOTES))
+    assert report.Value(typed, report.UNCATALOGUED_KIND) in model.hidden
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        raw = report.render(m, tier)
+        assert token not in text_of(raw) and host not in text_of(raw), (tier, text_of(raw))
+        written, _entry = report.write(m, tier, raw)
+        assert report.lint(written, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
+
+
 # Section 7 names an API map whose script list the cap cut, with
 # the count its record holds, in both tiers; a map handed every path found gets no line. Failed before: no record held
 # the count and the section had no line, so a map of the first 64 scripts read as a map of the origin.

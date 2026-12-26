@@ -160,7 +160,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from knight import anchor, audit, authorize, credential, failure, findings, keystore, osint, parse, run, records
+from knight import anchor, audit, authorize, credential, failure, findings, keystore, loot, osint, parse, run, records
 
 MAX_WORKERS = 32
 DEFAULT_WORKERS = 4
@@ -642,7 +642,7 @@ def execute_many(
             swept, told = owed.pop(n, ({}, None))
         if swept:
             # If this write fails the worker dies, and its remaining calls come back unanswered and refused.
-            audit.append(engagement, "lane_stopped", {"lane": lane, "call": n, "run_id": result.call.get("run_id"), "target": result.call.get("target"), "reasons": result.reasons, **swept})
+            audit.append(engagement, "lane_stopped", {"lane": lane, "call": n, "run_id": result.call.get("run_id"), "target": loot.entry_text(result.call, "target"), "reasons": loot.withhold(result.reasons, result.call), **swept})
         if told is not None:
             raise told
 
@@ -659,7 +659,7 @@ def execute_many(
             # The run already stopped for another reason; what follows is not a target's doing.
             return
         with guard:
-            refusals.append({"call": n, "lane": result.call.get("lane"), "tool": result.call.get("tool"), "target": result.call.get("target"), "reasons": result.reasons})
+            refusals.append({"call": n, "lane": result.call.get("lane"), "tool": result.call.get("tool"), "target": loot.entry_text(result.call, "target"), "reasons": loot.withhold(result.reasons, result.call)})
             if len(refusals) < PAUSE_AFTER_REFUSALS or paused:
                 return
             why = f"{PAUSED}: the gate refused or withheld {len(refusals)} of this run's calls; read the reasons with knight audit attempts, then acknowledge the pause with knight audit acknowledge or start a new run"

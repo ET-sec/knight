@@ -64,7 +64,7 @@ from typing import Any, NoReturn
 
 import getpass
 
-from knight import __version__, accounts, anchor, approval, audit, authorize, batch, binding, callback, campaign, ci, commit, commitsvc, control, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, notes, observe, onekey, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, supply, tokens, toolkey, tools, verifier
+from knight import __version__, accounts, anchor, approval, audit, authorize, batch, binding, callback, campaign, ci, commit, commitsvc, control, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, loot, notes, observe, onekey, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, supply, tokens, toolkey, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -1093,8 +1093,28 @@ def _dry_blocks(calls: list[dict], verified: dict[str, Any], pub: Path, prover: 
 
 def _note_lines(result: run.Result | osint.Result) -> list[str]:
     """The one fixed line beneath a notebook call whose note, named by its entry, could not be put in its slot after
-    that entry was written (run.Result.note_dropped); none for any other call. An osint lookup's result carries none."""
-    return [run.NOTE_UNWRITTEN_LINE] if getattr(result, "note_dropped", None) else []
+    that entry was written (run.Result.note_dropped); none for any other call. An osint lookup's result carries none.
+    Then the line of a refused call that typed a secret (_typed_line)."""
+    return [*([run.NOTE_UNWRITTEN_LINE] if getattr(result, "note_dropped", None) else []), *_typed_line(result)]
+
+
+# Said once beneath a refused call one of whose typed values looks like a secret: it stands in the shell's
+# history and in the sealed run record, and nowhere in the chain. It quotes nothing.
+TYPED_LINE = "a value you typed looks like a secret; it was kept out of the audit chain; change it if it is real"
+# Said in its place when the search for one raised, so nobody knows (loot.UNSEARCHED).
+UNSEARCHED_LINE = "what you typed could not be searched for secrets, so the reason in the audit chain leaves it out; change it if a secret was in it"
+
+
+def _typed_line(result: run.Result | osint.Result) -> list[str]:
+    """TYPED_LINE for a refused or halted call that typed a secret, but for one typed as its lane, tool or run id, which
+    the entry holds as it is; UNSEARCHED_LINE when the search for one raised."""
+    if result.status not in ("refused", "halted"):
+        return []
+    try:
+        secrets = loot.typed_secrets(result.call)
+    except Exception:  # noqa: BLE001 - the call is recorded, and its other lines and the exit code still come
+        return [UNSEARCHED_LINE]
+    return [TYPED_LINE] if secrets and not any(result.call.get(field) in secrets for field in ("lane", "tool", "run_id")) else []
 
 
 def _cleanup_lines(result: run.Result | osint.Result) -> list[str]:

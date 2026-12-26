@@ -165,6 +165,10 @@ from knight import approval, audit, canary, evidence, keystore, naming, paths
 from knight.queuestore import CALL_ID, SEALED_PREFIX
 
 RECORD_NAME = re.compile(r"[A-Za-z0-9_.-]{1,200}\.json")
+# What a chain entry says in place of a typed value that holds a secret (loot.TYPED, loot.withhold).
+TYPED_SECRET = "<a typed value that holds a secret>"
+# What it says in place of all a call typed when the search for secrets in it raised (loot.UNSEARCHED).
+UNSEARCHED = "<left out, as the search for secrets in it failed>"
 # The name report.write gives a rendered report: the head it is pinned at, its tier and the start of its SHA-256.
 REPORT_NAME = re.compile(r"at[0-9]{1,12}-[a-z]{1,16}-[0-9a-f]{12}\.md")
 # The name osint._keep_facts gives a facts record: its time stamp and the source.
@@ -2085,7 +2089,17 @@ class Reader:
             raise RecordError(f"record {name} has no call with a target")
         if call.get("engagement") != self.engagement or call.get("run_id") != run_id:
             raise RecordError(f"record {name} belongs to another engagement or run")
-        if call["target"] != data.get("target") or body.get("evidence_sha256") != data.get("evidence_sha256"):
+        said = data.get("target")
+        if said == TYPED_SECRET and data.get("status") in ("refused", "halted"):
+            # A refused call's target that holds a secret is withheld from its entry (run._record_call). The words stand for
+            # this record's own target only when the same function says so of the sealed call.
+            from knight import loot
+
+            said = call["target"] if call["target"] in loot.typed_secrets(call) else said
+        elif said == UNSEARCHED and data.get("status") in ("refused", "halted"):
+            # The search raised, so no function can say it again: the entry's own hash of this record, held above, vouches.
+            said = call["target"]
+        if call["target"] != said or body.get("evidence_sha256") != data.get("evidence_sha256"):
             raise RecordError(f"record {name} does not match its audit chain entry")
         return body
 

@@ -1083,8 +1083,9 @@ def _refused_inputs(reader: records.Reader, entries: list[dict[str, Any]], rende
     never read back out of the sentence, which a name holding both kinds of quote
     would cut short. A text is learned as the reason quotes it, the quotes left
     off, and as the call gave it, when the reason holds that quoting, written then or with the places as fixed words; one
-    too short to replace safely is left out (`_short`). A record that cannot be read refuses the report, as for any
-    other call."""
+    too short to replace safely is left out (`_short`). An input that holds a secret is no longer in the reason, which has
+    loot.TYPED in its place (loot.withhold): it is learned from the call all the same, so any other text that repeats it
+    is scrubbed. A record that cannot be read refuses the report, as for any other call."""
     if renderer in NO_PLACES:
         return []
     out: list[Value] = []
@@ -1097,8 +1098,23 @@ def _refused_inputs(reader: records.Reader, entries: list[dict[str, Any]], rende
         inputs = call.get("inputs") if isinstance(call, dict) else None
         if not isinstance(inputs, dict):
             continue
-        for text in dict.fromkeys(_keys_and_strings(inputs)):
-            quoted = [q for q in dict.fromkeys((repr(text), paths.unplaced(repr(text)))) if any(q in r for r in said)]
+        texts = list(dict.fromkeys(_keys_and_strings(inputs)))
+        if call is not None and (loot.UNSEARCHED in (d.get("target"), d.get("profile")) or not d.get("lane_stopped") and any(loot.UNSEARCHED in r for r in said)):
+            # The search for secrets raised when the entry was written, so none can be told from the rest: the target is learned, and
+            # every text of the inputs and the profile but one that reads as a field's name, such as `http` or `baseline`, which
+            # the report prints elsewhere. A stopped lane's sentence alone may hold another call's words.
+            learned = [text for text in (*texts, call.get("profile")) if isinstance(text, str) and not loot.FIELD_NAME.fullmatch(text)]
+            learned += [call["target"]] if d.get("target") == loot.UNSEARCHED else []
+            out += [Value(s, UNCATALOGUED_KIND) for text in learned for s in (repr(text)[1:-1], paths.unplaced(repr(text))[1:-1], text) if s and not _short(s)]
+            continue
+        withheld: list[str] = []
+        if call is not None and any(loot.TYPED in r for r in [*said, d.get("target"), d.get("profile")] if isinstance(r, str)):
+            # The sentence alone may have shown a value to be a secret (loot.withhold), and it is gone from the sentence:
+            # with none to be told by the call, every input is learned. The target and the profile are learned with them.
+            withheld = loot.typed_secrets(call) or texts
+            texts += [call[field] for field in ("target", "profile") if d.get(field) == loot.TYPED and isinstance(call.get(field), str)]
+        for text in texts:
+            quoted = [q for q in dict.fromkeys((repr(text), paths.unplaced(repr(text)))) if any(q in r for r in said) or text in withheld]
             out += [Value(s, UNCATALOGUED_KIND) for s in dict.fromkeys([*(q[1:-1] for q in quoted), *([text] if quoted else [])])
                     if s and not _short(s)]
     return list(dict.fromkeys(out))

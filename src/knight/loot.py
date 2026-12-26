@@ -325,6 +325,171 @@ def detect(text: str) -> Found:
     return [(kind, value) for value, kind in found.items()]
 
 
+# What a refusal says in place of a typed value that holds a secret. The chain is never purged, so the
+# value must not reach it: the words name no kind and no handle, and nothing is kept in the loot store, since the call's
+# sealed run record holds the call as it was typed.
+TYPED = records.TYPED_SECRET
+# What it says in place of every text a call typed when that search raised, but a field's name (FIELD_NAME).
+UNSEARCHED = records.UNSEARCHED
+# A mapping's key that reads as a field's name, such as `target` or `max_depth`: no detector finds a secret in such a text.
+FIELD_NAME = re.compile(r"[a-z][a-z_]{0,31}")
+
+
+def _strings(doc: Any, names: bool = True) -> list[str]:
+    """Every string key and string value of `doc`, at any depth; without `names`, no key that reads as a field's name."""
+    if isinstance(doc, dict):
+        return [s for k, v in doc.items() for s in (*([k] if isinstance(k, str) and (names or not FIELD_NAME.fullmatch(k)) else []), *_strings(v, names))]
+    if isinstance(doc, (list, tuple)):
+        return [s for v in doc for s in _strings(v, names)]
+    return [doc] if isinstance(doc, str) else []
+
+
+def _typed(call: Mapping[str, Any]) -> list[str]:
+    """Every text of a call, each once; its approval is a signature and no part of what was asked."""
+    return list(dict.fromkeys(_strings({k: v for k, v in call.items() if k != "approval"})))
+
+
+# A run of characters that Python, JSON, Go and the gate's json.marshal all write as they are, long enough to say something.
+PLAIN_RUN = re.compile(r"[A-Za-z0-9._~+/=:@%?#!*,;$()\[\]{}|^-]{8,}")
+
+
+def _spellings(text: str) -> list[str]:
+    """`text` as a refusal may write it, the quotes left off: bare, as Python quotes it (profile.Profile.values), and as
+    the gate and JSON do."""
+    return list(dict.fromkeys((text, repr(text)[1:-1], json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1])))
+
+
+def _named(doc: Any, name: str | None = None) -> set[str]:
+    """The secrets a mapping inside an input holds under a name that says so, such as `password` or an `Authorization`
+    header: the name and the value are two texts there, so no detector sees them side by side."""
+    if isinstance(doc, dict):
+        return {value for k, v in doc.items() for value in _named(v, k if isinstance(k, str) else None)}
+    if isinstance(doc, (list, tuple)):
+        return {value for v in doc for value in _named(v, name)}
+    if not isinstance(doc, str) or name is None:
+        return set()
+    return {value for _kind, value in detect(f"{name}: {doc}")} | ({doc} if SECRET_NAME.fullmatch(name) and _worth(doc) else set())
+
+
+def _call_secrets(call: Mapping[str, Any]) -> set[str]:
+    """The secrets a call holds: what `detect` finds in any text of it, and what an input's own mapping names as one."""
+    inputs = call.get("inputs")
+    held = {value for v in inputs.values() for value in _named(v)} if isinstance(inputs, dict) else set()
+    return held | {value for text in _typed(call) for _kind, value in detect(text)}
+
+
+def typed_secrets(call: Mapping[str, Any]) -> list[str]:
+    """The texts of a call that hold a secret (_call_secrets), each whole."""
+    values = _call_secrets(call)
+    return [text for text in _typed(call) if any(value in text for value in values)] if values else []
+
+
+def entry_text(call: Mapping[str, Any], field: str) -> Any:
+    """A call's own `field` as the chain entry of a call that never started holds it: TYPED when its text holds a secret, and
+    UNSEARCHED when the search for one raised, whatever it raised, so the entry is written all the same."""
+    value = call.get(field)
+    if not isinstance(value, str):
+        return value
+    try:
+        return TYPED if value in typed_secrets(call) else value
+    except Exception:  # noqa: BLE001 - withholding never costs the entry
+        return UNSEARCHED
+
+
+def _withheld(reasons: list[Any], call: Mapping[str, Any]) -> list[Any]:
+    """`reasons` with TYPED in place of each text of the call that holds a secret, and of the secret wherever else it stands;
+    `reasons` itself when there is nothing to hide.
+
+    The whole text goes and not the secret alone. The sanitized tier hides a refused input by finding it whole in the
+    reason (report._refused_inputs), so a reason left with the host beside a cut token would print that host. A secret the
+    detectors find only in the sentence counts when one of the call's inputs holds it: Knight's own sentences can read as a
+    header, `authorization: <target>` say, and a target or a tool is no secret for that."""
+    typed = _typed(call)
+    values = _call_secrets(call)
+    said = {value for reason in reasons if isinstance(reason, str) for _kind, value in detect(reason)} - values
+    if said:
+        inputs = [s for text in _strings(call.get("inputs")) for s in _spellings(text)]
+        values |= {value for value in said if any(value in s for s in inputs)}
+    if not values:
+        return reasons
+    hidden = {s for forms in map(_spellings, typed) if any(value in s for value in values for s in forms) for s in forms}
+    hidden |= {s for value in values for s in _spellings(value)}
+    # The longest first at each point, so a text that holds the secret goes whole.
+    pattern = re.compile("|".join(re.escape(s) for s in sorted(hidden, key=len, reverse=True)))
+    # A refusal may spell a text in a way not known here: the gate quotes as Go does, a bell as `\\a`, and json.marshal writes `&`
+    # as `\\u0026`. Where no known spelling of a text stands, each run of it that every quoting leaves alone goes instead.
+    holding = [text for text in typed if any(value in text for value in values)]
+
+    def said_without(reason: str) -> str:
+        runs = {run for text in holding if not any(s in reason for s in _spellings(text)) for run in PLAIN_RUN.findall(text)}
+        runs |= {run for value in values if not any(s in reason for s in _spellings(value)) for run in PLAIN_RUN.findall(value)}
+        out = pattern.sub(TYPED, reason) if not runs else re.compile("|".join(re.escape(s) for s in sorted(hidden | runs, key=len, reverse=True))).sub(TYPED, reason)
+        return out
+
+    return [said_without(reason) if isinstance(reason, str) else reason for reason in reasons]
+
+
+# The openings of Knight's own sentences that Knight reads back from a `call` entry, each held to its reader by a test:
+# run.NET_ROWS_FAILED, which marks a daemon spent, joust's WRAPPER_REFUSED, SECCOMP_NO_COPY and LOOT_REFUSED, and the three
+# that hold a time or a number (joust.WINDOW_BEFORE_TOOL, report.TIMEOUT_REASON, report.CONFIRM_EXIT_2_REASON). They quote
+# nothing a call typed, so they stand even when nothing could be searched.
+READ_BACK = (
+    "knight-net's confinement rows failed inside this call, so no call runs on it (decision 0020, as amended)",
+    "the in-image wrapper refused an input member before the tool started",
+    "a profile named a seccomp profile and the backend passed no checked copy of it, so the container never started",
+    "the loot store refused a secret the output carried: ",
+)
+_OPENING = re.compile("|".join((*map(re.escape, READ_BACK), r"the engagement window ended at [0-9TtZz:.+ -]+ before the tool started",
+                                r"tool did not finish in [0-9]+(?:\.[0-9]+)? seconds and ", r"tool exited with -?[0-9]+")))
+# A word of a sentence: what stands between two spaces or quotes.
+_WORD = re.compile(r"""[^\s"']+""")
+# The characters in a row a word shares with a typed text when it is read as a piece of it.
+_SHARED = 6
+
+
+def _opening(reason: Any) -> str:
+    """The opening of a reason that Knight reads back (_OPENING), or no text."""
+    found = _OPENING.match(reason) if isinstance(reason, str) else None
+    return found.group() if found else ""
+
+
+def _unsearched(reason: str, typed: list[str]) -> str:
+    """`reason` with UNSEARCHED in place of all that `typed`, the texts of a call, may have put into it, asking no detector:
+    each text whole, where it stands apart from other words, then each word left that shares _SHARED characters in a row with
+    one, or holds a backslash, which only quoted text does. It takes more than it must."""
+    spelled = sorted({s for text in typed for s in _spellings(text) if s.strip()}, key=len, reverse=True)
+    cased = [s.lower() for s in spelled]
+
+    def word_said(found: re.Match[str]) -> str:
+        word = found.group().lower()
+        shared = any(word[i:i + _SHARED] in text for i in range(len(word) - _SHARED + 1) for text in cased)
+        return UNSEARCHED if shared or "\\" in word else found.group()
+
+    opening = _opening(reason)
+    whole = re.compile("|".join(rf"(?<!\w){re.escape(s)}(?!\w)" for s in spelled) or "(?!)")
+    return opening + UNSEARCHED.join(_WORD.sub(word_said, piece) for piece in whole.split(reason[len(opening):]))
+
+
+def withhold(reasons: list[Any], call: Mapping[str, Any], faults: list[str] | None = None) -> list[Any]:
+    """A call's reasons as its record and the audit chain hold them (_withheld): the one place for a call, a lookup, a lane stop
+    and a pause. It never raises, since withholding never costs the entry. Whatever the search raises, the
+    reasons hold UNSEARCHED in place of all the call typed (_unsearched), and when that raises too, in place of every
+    reason, all but an opening Knight reads back (_opening). `faults`, when given, takes the name of the type the search
+    raised, which a call's sealed record keeps (run.write_record); no entry holds it."""
+    try:
+        return _withheld(reasons, call)
+    except Exception as exc:  # noqa: BLE001 - the words below say that the search failed
+        fault = exc
+    try:
+        if faults is not None:
+            faults.append(type(fault).__name__)
+        typed = list(dict.fromkeys(_strings({k: v for k, v in call.items() if k != "approval"}, names=False)))
+        return [_unsearched(reason, typed) if isinstance(reason, str) else reason for reason in reasons]
+    except Exception:  # noqa: BLE001 - nothing typed can be told from Knight's own words
+        # A reason that is an opening and no more stands as it is, since its reader compares it whole.
+        return [reason if reason and _opening(reason) == reason else _opening(reason) + UNSEARCHED for reason in reasons]
+
+
 # Where a pair's value ends in a payload: at a space, a quote, a bracket or a separator, so the injected text after a
 # value (`' AND 1=1-- -`) is never part of it.
 PAIR_VALUE = re.compile(r"""[^\s"'`()<>;&,\\]+""")

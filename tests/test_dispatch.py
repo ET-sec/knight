@@ -2747,3 +2747,70 @@ def test_the_word_for_a_missing_lane_or_tool_is_no_lane_and_no_tool():
     catalog = tools.catalog()
     assert dispatch.UNNAMED_PART not in catalog
     assert not any(dispatch.UNNAMED_PART in entry.get("lanes", []) for entry in catalog.values())
+
+
+# The entry of a paused run copies the target and the reasons of each refused call, 15 lines below the lane stop's.
+def test_a_paused_runs_entry_holds_no_secret_its_calls_typed(monkeypatch, home):
+    from knight import loot
+
+    typed = "https://beside-the-token.example/?token=KNIGHTCANARYTYPED0001"
+    monkeypatch.setattr(run, "execute", Gate())
+    calls = [ranked(typed, n, rank=n + 1) for n in range(dispatch.PAUSE_AFTER_REFUSALS)]
+    results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=1)
+    (paused,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "injection_suspected"]
+    assert [(r["target"], r["reasons"]) for r in paused["refusals"]] == [(loot.TYPED, [f'target "{loot.TYPED}" is not in scope'])] * len(calls)
+    assert all(typed in r.reasons[0] for r in results)
+
+
+# Withholding never costs the entry. The search for secrets raises, and the pause and the lane stop are written
+# all the same, with fixed words in place of what was typed. Both failed before: the worker died and the chain held no entry.
+@pytest.fixture
+def no_search(monkeypatch):
+    from knight import loot
+
+    def raises(*args):
+        raise LookupError("no such codec")
+
+    monkeypatch.setattr(loot, "detect", raises)
+    return loot.UNSEARCHED
+
+
+def test_a_paused_runs_entry_is_written_when_the_search_for_secrets_raises(monkeypatch, home, no_search):
+    typed = "https://beside-the-token.example/?token=KNIGHTCANARYTYPED0001"
+    monkeypatch.setattr(run, "execute", Gate())
+    calls = [ranked(typed, n, rank=n + 1) for n in range(dispatch.PAUSE_AFTER_REFUSALS)]
+    results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=1)
+    (paused,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "injection_suspected"]
+    assert [(r["target"], r["reasons"]) for r in paused["refusals"]] == [(no_search, [f'target "{no_search}" is not in scope'])] * len(calls)
+    assert all(typed in r.reasons[0] for r in results)
+
+
+def test_a_lane_stops_entry_is_written_when_the_search_for_secrets_raises(monkeypatch, home, no_search):
+    typed = "https://beside-the-token.example/?token=KNIGHTCANARYTYPED0001"
+
+    def execute(c, *args, **kwargs):
+        return run.Result("refused", dict(c), reasons=[f"scheme {typed!r} meets a flagged decoy, lane stops"], stop_lane=True, gate_refused=True)
+
+    monkeypatch.setattr(run, "execute", execute)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    (result,) = dispatch.execute_many([{**ranked("lure.lab.test", 0), "inputs": {"scheme": typed}}], {"engagement": "lab-001"}, Path("x"), workers=1)
+    (stop,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]
+    assert stop["target"] == no_search and stop["reasons"] == [f"scheme '{no_search}' meets a flagged decoy, lane stops"]
+    assert typed in result.reasons[0]
+
+
+# A lane stop's entry copies the reasons of the call that met the decoy, so a secret typed into that call
+# stood in it too.
+def test_a_lane_stops_entry_holds_no_secret_the_call_typed(monkeypatch, home):
+    from knight import loot
+
+    typed = "https://beside-the-token.example/?token=KNIGHTCANARYTYPED0001"
+
+    def execute(c, *args, **kwargs):
+        return run.Result("refused", dict(c), reasons=[f"scheme {typed!r} meets a flagged decoy, lane stops"], stop_lane=True, gate_refused=True)
+
+    monkeypatch.setattr(run, "execute", execute)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    (result,) = dispatch.execute_many([{**ranked("lure.lab.test", 0), "inputs": {"scheme": typed}}], {"engagement": "lab-001"}, Path("x"), workers=1)
+    (stop,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]
+    assert stop["reasons"] == [f"scheme '{loot.TYPED}' meets a flagged decoy, lane stops"] and typed in result.reasons[0]

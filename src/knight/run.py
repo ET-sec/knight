@@ -1596,8 +1596,11 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
     # in every entry it writes). The record's other reason keys, such as kill_error, stopped_error, left_why and
     # gate_no_answer, keep the path, which the entry does not: the record is sealed, the report prints its reasons from
     # the entry, and no bundle carries it. The Result keeps the operator's own words, which the terminal shows.
+    # A typed value that holds a secret becomes fixed words in both first, whole, so no part of it is left beside a place
+    # (loot.withhold); the record's `call` keeps it, sealed.
     places = paths.machine_places()
-    recorded = [paths.unplaced(r, places) if isinstance(r, str) else r for r in result.reasons]
+    faults: list[str] = []
+    recorded = [paths.unplaced(r, places) if isinstance(r, str) else r for r in loot.withhold(result.reasons, result.call, faults)]
     # What a refusal may not say, kept in the sealed record alone (Refusal).
     sealed = {k: v for r in result.reasons if isinstance(r, Refusal) for k, v in r.sealed.items()}
     shown_cleanup = extra.get("cleanup") or None
@@ -1610,6 +1613,8 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         "status": result.status,
         "call": call,
         "reasons": recorded,
+        # Only when the search for secrets raised (loot.withhold): the error's type, here and never in the chain.
+        **({"search_failed": faults[0]} if faults else {}),
         **sealed,
         "argv": result.argv,
         "evidence_sha256": result.evidence_sha256,
@@ -1791,6 +1796,10 @@ def record_refusal(result: Result, extra: dict[str, Any], may_run: list[str], at
 
 def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha256: str) -> None:
     start = extra.get("start_entry")
+    # A target or a profile typed with a secret in it is refused before anything starts, and its entry withholds it as the
+    # reasons do. A call that started names a target of the scope, which stands as it is.
+    named = {field: loot.entry_text(result.call, field) if result.status in ("refused", "halted") and type(start) is not int
+             else result.call.get(field) for field in ("target", "profile")}
     audit.append(
         result.call["engagement"],
         "call",
@@ -1800,12 +1809,12 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             "run_id": result.call["run_id"],
             "lane": result.call["lane"],
             "tool": result.call["tool"],
-            "profile": result.call.get("profile"),
-            "target": result.call["target"],
+            "profile": named["profile"],
+            "target": named["target"],
             "resolved_address": result.call.get("resolved_address"),
             "source_address": extra.get("source_address"),
             "args_sha256": result.call.get("args_sha256"),
-            "reasons": result.reasons,
+            "reasons": loot.withhold(result.reasons, result.call),
             "evidence_sha256": result.evidence_sha256,
             "record": path.name,
             "record_sha256": record_sha256,

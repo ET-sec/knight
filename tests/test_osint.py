@@ -8181,3 +8181,33 @@ def test_a_lookups_build_the_window_cut_is_filed_as_the_windows(signed, box, mon
     assert result.status == "halted" and result.failure_class == failure.POLICY, result.reasons
     (query,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == osint.QUERY]
     assert query["status"] == "halted" and query["cause"] == "window_closed"
+
+
+# Withholding never costs the entry. Failed before: the search raised and the lookup had no query at all.
+def test_a_refused_lookups_query_is_written_when_the_search_for_secrets_raises(signed, monkeypatch):
+    from knight import loot
+
+    def raises(*args):
+        raise LookupError("no such codec")
+
+    token, host = "KNIGHTCANARYTYPED0001", "beside-the-token.example"
+    typed = f"https://{host}/?token={token}"
+    lane = verified(signed)
+    monkeypatch.setattr(loot, "detect", raises)
+    result = osint.record_refusal(call(tool=typed), lane, [f"tool {typed!r} is no source of this lane"], failure_class=failure.POLICY)
+    (q,) = entries(osint.QUERY)
+    assert q["status"] == "refused" and q["reasons"] == [f"tool '{loot.UNSEARCHED}' is no source of this lane"] and q["source"] == osint.WITHHELD
+    assert token not in chain_text() and host not in chain_text() and typed in result.reasons[0]
+
+
+# A refused lookup's query withholds a typed value that holds a secret, as a refused call's entry does. A
+# lookup has no sealed record to learn the value from, so the whole value goes and never the token alone.
+def test_a_refused_lookups_query_holds_no_secret_its_call_typed(signed):
+    from knight import loot
+
+    token, host = "KNIGHTCANARYTYPED0001", "beside-the-token.example"
+    typed = f"https://{host}/?token={token}"
+    result = osint.record_refusal(call(tool=typed), verified(signed), [f"tool {typed!r} is no source of this lane"], failure_class=failure.POLICY)
+    (q,) = entries(osint.QUERY)
+    assert q["reasons"] == [f"tool '{loot.TYPED}' is no source of this lane"] and q["source"] == osint.WITHHELD
+    assert token not in chain_text() and host not in chain_text() and typed in result.reasons[0]
