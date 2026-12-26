@@ -18,7 +18,7 @@ the live tests read, from one `lab up`, in this order:
 That is thirteen probe calls, under the plan's cap of fourteen, made one after another with no sleep and no retry. The
 first live test that runs makes them and keeps what it read for the others, so a module run makes them once; an
 exercise that failed is not run again, and every later test fails on it. The test prints the wall time of each phase
-in the test output, for the lab-2 job's log; no test here reads a clock.
+in the test output, for the lab-4 job's log; no test here reads a clock.
 
 The live exercise asks for the real_sandbox fixture, so every parse goes through the real sandbox.backend, and each
 probe record names what that gives on the machine: `none` on CI and the Linux test machine, which run the parser in the harness
@@ -233,7 +233,7 @@ def exercise(tmp: Path, eng: str, path: Path, public: Path, capsys: pytest.Captu
 
 
 def timing_line(seconds: dict[str, float], calls: int) -> str:
-    """What the live test prints about the cost of its phases, for the lab-2 job's log."""
+    """What the live test prints about the cost of its phases, for the lab-4 job's log."""
     return "m5 agents timing: " + "; ".join(f"{phase} {took:.1f} s" for phase, took in seconds.items()) + f"; {calls} probe calls"
 
 
@@ -508,7 +508,7 @@ def test_an_absent_platform_gives_no_record(agents_run):
 
 def test_every_live_test_here_takes_agents_run_and_starts_no_lab_of_its_own():
     # livelab.agents_profile removes the agents services in a finally (tests/test_livelab.py proves it); this holds the
-    # live tests here to it. A live test that brought the lab up in its body would leave the responders past lab-2's
+    # live tests here to it. A live test that brought the lab up in its body would leave the responders past lab-4's
     # pinned down line.
     tests = {name: fn for name, fn in globals().items() if name.startswith("test_") and callable(fn)}
     live_tests = [name for name, fn in tests.items()

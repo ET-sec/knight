@@ -5214,7 +5214,7 @@ def test_limitations_says_a_get_cannot_show_an_mcp_endpoint_without_authenticati
     assert "M5" in closed and "approval" in closed, closed
 
 
-def test_scout_md_says_the_agents_lab_is_tested_in_the_unit_suite_and_by_the_live_test_in_lab_2() -> None:
+def test_scout_md_says_the_agents_lab_is_tested_in_the_unit_suite_and_by_the_live_test_in_lab_4() -> None:
     """The responders are driven in process and the compose services are read as a file. The
     probe's live test starts the `agents` profile in the `lab-2` job and removes its services itself,
     and no workflow line starts the profile. So the Lab paragraph says how far it is tested, as the roadmap note does,
@@ -5226,13 +5226,13 @@ def test_scout_md_says_the_agents_lab_is_tested_in_the_unit_suite_and_by_the_liv
         "each handler driven in process",
         "the compose services checked as a file",
         "`tests/live/test_m5_agents_live.py`",
-        "the continuous integration `lab-2` job",
+        "the continuous integration `lab-4` job",
         "removes the six responders after it",
     ):
         assert phrase in lab, phrase
     assert "`knight lab up --agents` starts" not in lab, lab
     workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
-    # The live module is on the lab-2 job's list, and the workflow names the profile only to take it down: the module's
+    # The live module is on the lab-4 job's list, and the workflow names the profile only to take it down: the module's
     # own fixture starts it (tests/livelab.py agents_profile).
     assert "lab up --agents" not in workflow
     assert "tests/live/test_m5_agents_live.py" in workflow
@@ -5251,7 +5251,7 @@ def test_the_opening_paragraph_says_the_agent_probe_its_parser_and_the_agents_la
         "the agent fingerprint probe (`agent-probe`), its parser `agent_platform_v1` and the agents lab "
         "(`knight lab up --agents`) are built and tested in the unit suite",
         "the tool is current in the catalog",
-        "`tests/live/test_m5_agents_live.py`, runs in the CI `lab` job",
+        "`tests/live/test_m5_agents_live.py`, runs in the CI `lab-4` job",
         "`knight run` for the nmap scout profile and the agent-probe `fingerprint` profile",
         "from MCP tool descriptions and from the agent probe's records of an exposed agent platform (`knight findings`)",
         "and for exposed agent platform findings (a second agent probe of the origin)",

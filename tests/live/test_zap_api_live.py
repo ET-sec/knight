@@ -29,7 +29,7 @@ SQL injection (rule 40018) on every weak operation lab/answers/api.yaml names fo
 ones; GraphQL's fields share one endpoint, so for GraphQL the scan must report the endpoint.
 
 Opt in with KNIGHT_LAB_TESTS=1; the capture test also needs KNIGHT_WITNESS_PCAP, which a workstation does not have, so
-there it skips and the lab job runs it.
+there it skips and CI's lab-4 job runs it.
 """
 
 from __future__ import annotations
@@ -67,15 +67,15 @@ captured = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None or witness.capture_path(os.environ) is None,
     reason="set KNIGHT_LAB_TESTS=1 with Docker running and a capture witness (KNIGHT_WITNESS_PCAP); CI's lab job records one, a workstation does not",
 )
-# The cases lab-3 has no time for: each is a full ZAP scan, 154 s to 214 s by the anchor
-# scripts/lab-minutes.toml records for this module, and lab-3 holds only the two refusals and the hostile lab scan
+# The cases no lab job has time for: each is a full ZAP scan, 154 s to 214 s by the anchor
+# scripts/lab-minutes.toml records for this module, and lab-4 holds only the two refusals and the hostile lab scan
 # below its 2160 s warning line. They are kept, never deleted, and run by hand on the Mac, as the knight-net and
 # knight-re tests are: on Linux, CI's runner among them, they skip.
 by_hand = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None or sys.platform != "darwin",
-    reason="run by hand on a Mac with KNIGHT_LAB_TESTS=1 and Docker: lab-3 has no time for this full ZAP scan",
+    reason="run by hand on a Mac with KNIGHT_LAB_TESTS=1 and Docker: no lab job has time for this full ZAP scan",
 )
-# The in-image cases lab-3 runs: the two refusals, which start no ZAP. Every scanned case runs by hand.
+# The in-image cases CI runs: the two refusals, which start no ZAP. Every scanned case runs by hand.
 IN_LAB_3 = ("ref-json", "alias-yaml")
 
 ANSWERS = yaml.safe_load((ROOT / "lab" / "answers" / "api.yaml").read_text(encoding="utf-8"))
@@ -333,7 +333,7 @@ def test_a_clean_definition_finds_the_weak_operations_and_leaves_the_clean_ones_
 
 
 def test_lab_3_runs_the_refusals_and_the_hostile_scan_and_every_other_case_runs_by_hand():
-    # lab-3 runs the two refusals and the hostile lab scan (and the capture test, which reads that same
+    # CI runs the two refusals and the hostile lab scan (and the capture test, which reads that same
     # scan); the five scanned in-image cases and the three clean scans are kept and run by hand on the Mac, never dropped.
     target = api_target_module()
     assert set(IN_LAB_3) == set(target.REFUSALS) and not set(IN_LAB_3) & set(target.METHODS)

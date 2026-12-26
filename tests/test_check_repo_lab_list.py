@@ -434,6 +434,17 @@ def test_the_run_loops_live_tests_have_a_module_of_their_own():
     assert not [n for n in _lab_jobs(doc) if "tests/test_run.py" in _lab_modules(doc, n)]
 
 
+def test_the_four_modules_that_left_lab_and_lab_2_run_in_lab_4():
+    # On run 51794078655 lab's live step used 2483 of its 2520 seconds, and lab-4's 1179. These four
+    # moved; what the pages tie to lab stays there. Failed before: three ran in lab and the callback scan in lab-2.
+    doc = yaml.safe_load((REPO / CI).read_text())
+    for module in ("m5_agents", "crash_points", "zap_api", "zap_oast"):
+        holding = [n for n in _lab_jobs(doc) if f"tests/live/test_{module}_live.py" in _lab_modules(doc, n)]
+        assert holding == ["lab-4"], (module, holding)
+    kept = {"tests/injection/test_m2_exit.py", "tests/live/test_witness_live.py", "tests/live/test_ipv6_live.py", "tests/live/test_joust_live.py"}
+    assert kept <= set(_lab_modules(doc, "lab"))
+
+
 # The one live module that runs knight tools install for itself (tests/test_livelab.py INSTALLS_ITSELF).
 INSTALLS = "tests/live/test_tools_install_live.py"
 
@@ -856,26 +867,23 @@ def test_the_real_lab_minutes_pass(lab_minutes):
 
 
 def test_a_lab_job_over_the_stop_line_is_an_error(lab_minutes):
-    # One module's seconds are raised so lab's recorded total (1500 puts it at ~3328 s) passes the 2400 s stop line.
-    errors, _ = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 286.094', '"tests/test_m3_exit.py" = 1500.0'))
+    # One module's seconds are raised so lab's recorded total (1500 puts it at ~3246 s) passes the 2400 s stop line.
+    errors, _ = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 343.956', '"tests/test_m3_exit.py" = 1500.0'))
     assert any("the lab job's recorded minutes total" in e and "stop line" in e for e in errors), errors
 
 
 def test_over_the_warning_line_is_a_warning_not_an_error(lab_minutes):
-    # 372 puts lab at ~2200 s, inside the 2160 to 2400 band (lab's recorded base is 2114 s as check_lab_minutes totals
-    # it, since an earlier decision took tests/live/test_crash_points_live.py back into lab; it was 1999 s, when this value
-    # was 487, after an earlier decision had moved that module to lab-4, 2114 s before that, when it was 372, after U3
-    # moved the module into lab and an earlier decision tests/live/test_zap_api_live.py, and 1829 s after tests/test_run.py
-    # moved to lab-3, when this value was 660). It is chosen close to 2160 so that dropping
-    # setup_seconds (79) or install_seconds (445.6) from the total would fall below 2160: both are load-bearing in the
-    # check (at 487, lab would come to ~2315 s, and less its setup_seconds still to ~2236 s, over the line).
-    errors, warnings = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 286.094', '"tests/test_m3_exit.py" = 372.0'))
+    # 450 puts lab at ~2196 s, inside the 2160 to 2400 band (lab's recorded base is ~2090 s as check_lab_minutes totals
+    # it, with three modules moved to lab-4 and the measured install here). It is chosen close to
+    # 2160 so that dropping setup_seconds (93) or install_seconds (630.32) from the total would fall below 2160: both
+    # are load-bearing in the check.
+    errors, warnings = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 343.956', '"tests/test_m3_exit.py" = 450.0'))
     assert any("the lab job's recorded minutes total" in w and "warning line" in w for w in warnings), (errors, warnings)
     assert not any("stop line" in e for e in errors), errors
 
 
 def test_a_row_missing_for_a_listed_module_is_an_error(lab_minutes):
-    errors, _ = lab_minutes.toml(lambda t: t.replace('"tests/test_graph.py" = 19.444\n', ""))
+    errors, _ = lab_minutes.toml(lambda t: t.replace('"tests/test_graph.py" = 20.873\n', ""))
     assert any("no row for" in e and "tests/test_graph.py" in e for e in errors), errors
 
 

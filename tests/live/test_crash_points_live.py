@@ -25,7 +25,7 @@ Crash point 3 relies on reconcile's kill by the `knight.call` label. Where a too
 wrapper ends it once the harness is gone; any other tool outlives a dead harness until its guard's deadline cuts its
 traffic or reconcile removes it.
 
-The live tests opt in with KNIGHT_LAB_TESTS=1 and run in the CI `lab` job; the tests without the marker run in the
+The live tests opt in with KNIGHT_LAB_TESTS=1 and run in the CI `lab-4` job; the tests without the marker run in the
 unit suite and check the counter's program, the reading of its lines, that every crash point has its test, and that
 the counter fixture runs inside a private home and anchor seams of its own.
 """

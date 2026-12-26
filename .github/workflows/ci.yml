@@ -895,10 +895,7 @@ jobs:
           tests/live/test_ipv6_live.py
           tests/live/test_broker_live.py
           tests/live/test_joust_live.py
-          tests/live/test_m5_agents_live.py
           tests/test_wrapper_live.py
-          tests/live/test_crash_points_live.py
-          tests/live/test_zap_api_live.py
           tests/live/test_tools_install_live.py
           --durations=15
           -o faulthandler_timeout=900
@@ -1165,7 +1162,6 @@ jobs:
           tests/live/test_m5_exit.py
           tests/live/test_memory_record_live.py
           tests/live/test_guard_counts_live.py
-          tests/live/test_zap_oast_live.py
           tests/live/test_accounts_live.py
           tests/live/test_swap_live.py
           tests/live/test_m5_proxy_exit.py
@@ -1216,7 +1212,7 @@ jobs:
         run: docker compose -p knight-lab -f lab/compose.yaml --profile injection --profile verify --profile joust down --remove-orphans
 
   # The third lab job: it runs two heavy live modules, tests/test_m3b_exit.py
-  # and tests/live/test_zap_oast_live.py, which leave the lab job here. The join put both trains' live tests in the one
+  # and tests/live/test_zap_oast_live.py, which left the lab job here (the second runs in lab-4 now). The join put both trains' live tests in the one
   # lab job, over the 2400 s stop line on projections no number may be lowered against (the hold stands); a third job is
   # the honest way under the line, built in this merge for the owner to accept before any push. check_lab_list holds this
   # job to the same pinned shape as lab and lab-2 (LAB_JOB_NAMES in scripts/check_repo.py names it), step for step less
@@ -1611,10 +1607,11 @@ jobs:
       # have a module of their own since, tests/live/test_run_live.py, and the unit shards alone run the offline ones. U2b's brief exit test,
       # tests/live/test_m5_brief_exit.py, runs here too, so lab stays under that line.
       # The browser egress live tests (re-anchored onto 2e1e40269) ran here in place of
-      # tests/live/test_crash_points_live.py, which went to lab-2 then and is back in lab. The live retest test,
-      # tests/live/test_m3b_retest.py, went back to lab-2, where it had run before. Later the browser egress tests moved on to lab-5 and the
-      # retest test back here, so each lab job records under that line.
-      - name: Live tests against the bundled lab, the ZAP, run, brief exit and retest tests
+      # tests/live/test_crash_points_live.py, which went to lab-2 then and to lab. The live retest test, tests/live/test_m3b_retest.py, went
+      # back to lab-2, where it had run before. Later the browser egress tests moved on to lab-5, and the retest test back here.
+      # ZAP's API scan, the agents' and the crash point tests came here from
+      # lab, and ZAP's callback scan from lab-2, once lab's live step had used 2483 of its 2520 seconds.
+      - name: Live tests against the bundled lab, the ZAP, run, brief exit, retest, agents and crash point tests
         env:
           PYTHONPATH: src
           KNIGHT_LAB_TESTS: "1"
@@ -1627,6 +1624,10 @@ jobs:
           tests/live/test_run_live.py
           tests/live/test_m5_brief_exit.py
           tests/live/test_m3b_retest.py
+          tests/live/test_zap_api_live.py
+          tests/live/test_zap_oast_live.py
+          tests/live/test_m5_agents_live.py
+          tests/live/test_crash_points_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
