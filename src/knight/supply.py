@@ -711,6 +711,10 @@ def lock_problems(root: Path | None = None, today: datetime.date | None = None) 
         found.extend(pin_problems(repo / name, entry, rows[tool]))
         if today is not None and (early := cooldown(entry, rows[tool], today)) is not None:
             found.append(f"{name}/{LOCK}: {early}")
+    # The build folders with no lock of their own, Knight's own tools and a tool's second image, are read by the same words.
+    for name in sorted(p.parent.name for p in repo.glob("*/Dockerfile")):
+        if name not in locked:
+            found.extend(unread_words(repo / name))
     return found
 
 
@@ -729,13 +733,14 @@ def pin_problems(path: Path, entry: dict[str, Any], row: TrustRow) -> list[str]:
     from is pinned by digest (`_digest_bases`), the build fetches nothing of its own and runs no here-document
     (`_fetches`), and for pypi_hash the whole dependency tree installs through pip --require-hashes from a
     requirements.txt that pins every requirement by version and hash, or a wheel by address on a host of the row
-    (`_hashed_tree`). These checks read the common forms of each instruction; they guard
+    (`_hashed_tree`). Whatever the kind, the Dockerfile holds nothing these checks would pass over (`unread_words`). These checks read the common forms of each instruction; they guard
     against drift, and review of the repository stays the control against a writer of the checkout.
     """
     shown = f"{path.name}/{LOCK}"
     found: list[str] = []
     if entry["tool"] != row.tool:
         found.append(f"{shown}: names tool {entry['tool']}, and its folder's trust row is {row.tool}'s")
+    found.extend(unread_words(path))
     want = {"kind": row.kind, "identity": row.identity}
     if entry["signer"] != want:
         found.append(f"{shown}: signer is {_sorted(entry['signer'])}, and {row.tool}'s trust row pins {_sorted(want)}")
@@ -769,9 +774,112 @@ def _sorted(mapping: dict[str, Any]) -> dict[str, Any]:
     return dict(sorted(mapping.items()))
 
 
+# The words an instruction of a build folder's Dockerfile begins with, all of them and in capitals. The checks here look at the
+# lines that begin with a word they know, so any other word would pass unread: `ONBUILD` runs its step in a later stage, with
+# the network, and `SHELL` names the program each RUN runs.
+DOCKER_WORDS = ("ADD", "ARG", "CMD", "COPY", "ENTRYPOINT", "ENV", "FROM", "LABEL", "RUN", "USER", "WORKDIR")
+# Every character but plain ASCII's printable ones, the line feed and the tab. Some others end a line for Python's splitlines and are
+# part of it for Docker; some show as nothing or turn the line round in an editor; and some look like another letter, so the
+# review these checks lean on would read a line that is not there. A list of the bad ones was never whole.
+ODD_END = re.compile(r"[^\n\t -~]")
+# What Docker takes out of a place, or out of the name of a stage or a file, before it uses it: quotes, backslashes, a second
+# slash and a step to the folder itself. The checks read a place letter for letter and would read another one.
+ODD_PLACE = re.compile(r"[\"'\\]|//|/\.(?:/|$)")
+
+
+def unread_words(path: Path) -> list[str]:
+    """What the Dockerfile at `path` holds that Docker acts on and a check of build folders would pass over, whatever signs the
+    tool. Docker gives a file whose first lines name a frontend to another build program, and
+    looks for that name behind a byte order mark, after a `#!` line and after `//` as well, so none of the three stands here,
+    nor a parser directive. Each instruction begins with one of DOCKER_WORDS, and none takes a here-document, whose lines
+    nothing here reads. No line ends for a check and not for Docker, which ends one at a line feed alone, and none ends in two
+    backslashes, where the instruction goes on for one of the two alone. An instruction goes on by a backslash at the very end
+    of its line and with no comment or empty line in between, which Docker drops and `_logical_lines` does not, and no comment
+    ends in one, which Docker never carries on. Each word of a COPY, an ADD and a WORKDIR stands as
+    Docker uses it (`_odd_places`)."""
+    try:
+        text = (path / "Dockerfile").read_bytes().decode("utf-8")
+    except OSError:
+        return []  # the checks of each kind, and the build itself, read the file too and say so
+    except UnicodeDecodeError as exc:
+        return [f"{path.name}/Dockerfile: is not UTF-8, so no check of build folders reads it: {exc}"]
+    at, found, goes_on = f"{path.name}/Dockerfile", [], False
+    first, whole = 0, ""
+    if text.startswith("\ufeff"):
+        found.append(f"{at}:1: begins with a byte order mark, which an editor does not show and Docker drops; write it without one")
+        text = text[1:]
+    if text.startswith("#!"):
+        found.append(f"{at}:1: begins with #!, after which Docker still looks for the name of another build program")
+    for number, line in enumerate(text.split("\n"), start=1):
+        if match := ODD_END.search(line):
+            found.append(f"{at}:{number}: holds the character U+{ord(match[0]):04X}; a build folder's Dockerfile holds plain ASCII "
+                         "alone, with no control character but a line feed and a tab, since any other could end a line for this check and not for "
+                         "Docker, show as nothing or look like another letter")
+        # Docker lets spaces and tabs alone stand after the backslash.
+        raw, end = line, line.rstrip(" \t")
+        line = line.strip()
+        if PARSER_DIRECTIVE.match(line):
+            found.append(f"{at}:{number}: a parser directive names another build program or changes how the lines are read")
+        if not line or line.startswith("#"):
+            if goes_on:
+                found.append(f"{at}:{number}: a comment or an empty line inside a continued instruction, which Docker drops and goes on after")
+            if line.endswith("\\"):
+                found.append(f"{at}:{number}: a comment that ends in a backslash, which would hide the next line from a check and not from Docker")
+            continue
+        if end.endswith("\\") and not raw.endswith("\\"):
+            found.append(f"{at}:{number}: a blank after the backslash, where Docker goes on to the next line and a check would not")
+        word = line.split()[0]
+        if not goes_on and word not in DOCKER_WORDS:
+            found.append(f"{at}:{number}: begins with {word!r}, which no check of build folders reads; an instruction begins with one of "
+                         f"{', '.join(DOCKER_WORDS)}")
+        if end.endswith("\\\\"):
+            found.append(f"{at}:{number}: ends in two backslashes, and whether the instruction goes on is read in two ways")
+        # Docker joins a continued line to the next with nothing between them.
+        first, whole = (first, whole) if goes_on else (number, "")
+        goes_on = end.endswith("\\")
+        whole += end[:-1] if goes_on else end
+        if not goes_on:
+            found.extend(_odd_places(f"{at}:{first}", whole))
+    return found + (_odd_places(f"{at}:{first}", whole) if goes_on else [])
+
+
+def _odd_places(at: str, instruction: str) -> list[str]:
+    """Each word of a COPY, an ADD or a WORKDIR that Docker would use in another form than it is written in: one with a quote or a
+    backslash, which Docker takes out, or with `//` or `/./`, which it reads as one slash. The quotes of a JSON array around a
+    COPY's or an ADD's words are the array's, and an address keeps the two slashes of its scheme. A RUN's flags are read too: they
+    hold no quote and no backslash, nor a `$`, which Docker fills in there. A here-document of any of the
+    three that take one is refused whole."""
+    name, _, rest = instruction.strip().replace("\t", " ").partition(" ")
+    if name in ("ADD", "COPY", "RUN") and "<<" in rest:
+        return [f"{at}: {name} takes a here-document (<<), whose lines no check of build folders reads as part of it"]
+    if name not in ("ADD", "COPY", "RUN", "WORKDIR"):
+        return []
+    words: list[str] = []
+    rest = rest.strip()
+    while name != "WORKDIR" and rest.startswith("--"):
+        flag, _, rest = rest.partition(" ")
+        words.append(flag)
+        rest = rest.strip()
+    if name == "RUN":
+        return [f"{at}: RUN holds the flag {word!r}, whose quotes, backslashes and variables Docker reads and a check does not; write it out"
+                for word in words if re.search(r"[\"'\\$]", word)]
+    array = None
+    if name != "WORKDIR" and rest.startswith("["):
+        try:
+            array = json.loads(rest)
+        except ValueError:
+            pass  # Docker reads it as plain words then, quotes and all
+    words += array if isinstance(array, list) and all(isinstance(word, str) for word in array) else rest.split()
+    return [f"{at}: {name} holds the word {word!r}, which Docker uses without its quotes, backslashes, second slashes and /./ "
+            "steps, so a check would read another place; write the place itself"
+            for word in words if ODD_PLACE.search(word.removeprefix("https://"))]
+
+
 def _logical_lines(text: str) -> list[str]:
-    """The lines of a Dockerfile or requirements file with each backslash continuation joined to the next line."""
-    return [" ".join(line.split()) for line in re.sub(r"\\\n", " ", text).splitlines()]
+    """The lines of a Dockerfile or requirements file with each backslash continuation joined to the next line, with nothing in
+    between, as Docker and pip join them, so a word cut over two lines is read whole. What else Docker carries on over is
+    refused by `unread_words`, and a comment pip does not carry on by `_hashed_tree`."""
+    return [" ".join(line.split()) for line in re.sub(r"\\\n", "", text).splitlines()]
 
 
 # A file the build copies from the verified artifacts Knight places beside the Dockerfile (supply.fetch).
@@ -882,7 +990,8 @@ def _digest_bases(path: Path) -> list[str]:
 
 
 def _read_from(line: str) -> list[str]:
-    """What a COPY --from= or each RUN --mount= with from= on `line` reads, stage or image; empty for any other line."""
+    """What a COPY --from= or each RUN --mount= with from= on `line` reads, stage or image; empty for any other line. Docker reads
+    a mount's key in either case of letters."""
     words = line.split(" ")
     flags = []
     for word in words[1:]:
@@ -892,8 +1001,8 @@ def _read_from(line: str) -> list[str]:
     if words[0].upper() == "COPY":
         return [w.removeprefix("--from=") for w in flags if w.startswith("--from=")]
     if words[0].upper() == "RUN":
-        return [part.removeprefix("from=") for w in flags if w.startswith("--mount=")
-                for part in w.removeprefix("--mount=").split(",") if part.startswith("from=")]
+        return [part.partition("=")[2] for w in flags if w.startswith("--mount=")
+                for part in w.removeprefix("--mount=").split(",") if part.lower().startswith("from=")]
     return []
 
 
@@ -1176,8 +1285,14 @@ def _hashed_tree(path: Path, hosts: tuple[str, ...] = ()) -> list[str]:
     row's hosts: garak takes PyTorch's CPU build that way, which PyPI does not serve. A name==version line may carry
     one marker before its hashes, platform_machine == "x86_64" or "aarch64", and no other, and only when the folder's
     overrides.txt names that line, name, version and marker, on a line of its own: PyRIT's base2048 has no Linux arm64
-    wheel and installs on x86_64 alone (pyrit/overrides.txt)."""
-    found = []
+    wheel and installs on x86_64 alone (pyrit/overrides.txt).
+
+    No comment line of either file ends in a backslash: pip ends the line there, and `_logical_lines` would take the next one,
+    a requirement, into the comment."""
+    found = [f"{path.name}/{file}:{number}: a comment that ends in a backslash, which would hide the next line from this check and not from pip"
+             for file in ("requirements.txt", "overrides.txt") if (path / file).is_file()
+             for number, line in enumerate((path / file).read_text(encoding="utf-8").splitlines(), start=1)
+             if line.lstrip().startswith("#") and line.rstrip().endswith("\\")]
     machines: set[tuple[str, str]] = set()
     overrides = path / "overrides.txt"
     named = set(_logical_lines(overrides.read_text(encoding="utf-8"))) if overrides.is_file() else set()

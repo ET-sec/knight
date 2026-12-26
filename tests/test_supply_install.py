@@ -373,6 +373,7 @@ def test_the_pin_check_reads_copies_mounts_exec_form_and_fetches(tmp_path):
     # earlier stage, by name or by index, names no image; one that names an image needs a digest. An exec-form RUN that
     # names pip, as pip or as python -m pip, is a pip install and needs --require-hashes -r requirements.txt. A tool with
     # no signer identity fetches nothing during its build, in shell form or exec form.
+    # Docker reads a mount's key in either case of letters, so FROM= names an image too.
     folder = tmp_path / "crawler"
     folder.mkdir()
     (folder / "Dockerfile").write_text(
@@ -381,10 +382,11 @@ def test_the_pin_check_reads_copies_mounts_exec_form_and_fetches(tmp_path):
         f"COPY --from={CRAWLER_BASE} /a /b\n", encoding="utf-8")
     assert supply._digest_bases(folder) == []
     (folder / "Dockerfile").write_text(
-        f"FROM {CRAWLER_BASE}\nCOPY --from=1 /a /b\nRUN --mount=type=cache,target=/c --mount=from=alpine:3,target=/m true\n",
+        f"FROM {CRAWLER_BASE}\nCOPY --from=1 /a /b\nRUN --mount=type=cache,target=/c --mount=from=alpine:3,target=/m true\n"
+        "RUN --mount=type=bind,FROM=docker.io/x/y:latest,target=/m --mount=From=busybox:1,target=/n true\n",
         encoding="utf-8")
     found = supply._digest_bases(folder)
-    assert [f.split(" is not")[0] for f in found] == ["crawler/Dockerfile: base 1", "crawler/Dockerfile: base alpine:3"]
+    assert [f.split(" is not")[0] for f in found] == [f"crawler/Dockerfile: base {one}" for one in ("1", "alpine:3", "docker.io/x/y:latest", "busybox:1")]
     (folder / "requirements.txt").write_text(ANYIO, encoding="utf-8")
     (folder / "Dockerfile").write_text(
         f"FROM {CRAWLER_BASE}\n"
