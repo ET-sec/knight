@@ -714,6 +714,22 @@ def test_the_event_checks_do_not_apply_outside_github_actions_and_pass_a_same_re
 # --- the pull request diff narrows focus only; evidence rides an ephemeral key shredded at job end -----------------
 
 
+@pytest.mark.parametrize("lines", [False, True], ids=["an-array", "json-lines"])
+def test_a_file_of_jobs_that_names_a_field_twice_is_refused(tmp_path, lines):
+    # A job runs unattended and with no approval, and the last of two targets was taken in
+    # silence, so a reviewer of the pull request could read the other. Failed before: the jobs loaded.
+    good = '{"lane": "scout", "tool": "nmap", "target": "a.lab.test"}'
+    twice = good[:-1] + ', "target": "b.lab.test"}'
+    path = tmp_path / "jobs"
+    path.write_text(f"{good}\n{twice}\n" if lines else f"[{good}, {twice}]", encoding="utf-8")
+    with pytest.raises(ci_mode.CiError) as refused:
+        ci_mode.load(path)
+    assert str(refused.value) == (f"the calls file {path} names one field twice in one object, so what a reviewer reads need not be what runs: "
+                                  "write it once")
+    path.write_text(f"{good}\n{good}\n" if lines else f"[{good}, {good}]", encoding="utf-8")
+    assert ci_mode.load(path) == [json.loads(good)] * 2
+
+
 def write_diff(tmp_path, *changed):
     """The changed paths of a pull request, one per line, as `git diff --name-only` writes them."""
     path = tmp_path / "changed.txt"

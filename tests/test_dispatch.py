@@ -146,6 +146,21 @@ def test_cli_batch_exit_codes(monkeypatch, signed, tmp_path, status, code):
     assert cli.main(["run", "--scope", str(signed[0]), "--pub", str(signed[1]), "--calls", str(path)]) == code
 
 
+@pytest.mark.parametrize("lines", [False, True], ids=["an-array", "json-lines"])
+def test_a_file_of_calls_that_names_a_field_twice_runs_nothing(monkeypatch, signed, tmp_path, capsys, lines):
+    # The file for one call (--call) was read strictly and the file of many kept the last of two in silence, so
+    # a person could read one target and Knight ask the gate about another. Failed before: the call ran.
+    ran: list[dict] = []
+    monkeypatch.setattr(run, "execute", lambda c, *a, **k: ran.append(c) or run.Result("done", c))
+    good = json.dumps(call("a.lab.test"))
+    twice = good[:-1] + ', "target": "b.lab.test"}'
+    path = tmp_path / "calls.json"
+    path.write_text(f"{good}\n{twice}\n" if lines else f"[{twice}]")
+    assert cli.main(["run", "--scope", str(signed[0]), "--pub", str(signed[1]), "--calls", str(path)]) == 2
+    assert capsys.readouterr().err == f"refuse: {path} names one field twice in one object, so what a person reads need not be what runs: write it once\n"
+    assert ran == []
+
+
 def test_cli_batch_rejects_mixed_flags_and_empty_files(signed, tmp_path, capsys):
     path = tmp_path / "calls.json"
     path.write_text("[]")

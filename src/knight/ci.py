@@ -95,7 +95,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
 
-from knight import anchor, audit, authorize, binding, dispatch, failure, findings, gate, keystore, paths, profile, records, report, run as runner, sarif, schema, scope, tools, verifier
+from knight import anchor, audit, authorize, binding, dispatch, failure, findings, gate, keystore, onekey, paths, profile, records, report, run as runner, sarif, schema, scope, tools, verifier
 
 # The levels --fail-on takes, highest first, and their rank. ZAP's risk tops out at high, so critical is never reached.
 FAIL_ON = ("critical", "high", "medium", "low", "informational")
@@ -479,13 +479,12 @@ def load(path: Path) -> list[dict[str, Any]]:
     except (OSError, UnicodeDecodeError) as exc:
         raise CiError(f"the calls file {path} cannot be read ({type(exc).__name__})") from exc
     try:
-        doc = json.loads(text)
-        jobs = doc if isinstance(doc, list) else [doc]
-    except ValueError:
-        try:
-            jobs = [json.loads(line) for line in text.splitlines() if line.strip()]
-        except json.JSONDecodeError as exc:
-            raise CiError(f"the calls file {path} is neither JSON nor JSON Lines (line {exc.lineno})") from exc
+        jobs = onekey.calls(text)
+    except onekey.FieldTwice as exc:
+        raise CiError(f"the calls file {path} names one field twice in one object, so what a reviewer reads need not be what runs: "
+                      "write it once") from exc
+    except json.JSONDecodeError as exc:
+        raise CiError(f"the calls file {path} is neither JSON nor JSON Lines (line {exc.lineno})") from exc
     if not jobs or not all(isinstance(j, dict) for j in jobs):
         raise CiError(f"the calls file {path} holds no jobs, or an entry that is not an object")
     return jobs

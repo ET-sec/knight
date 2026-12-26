@@ -2302,7 +2302,11 @@ def test_export_refuses_a_file_that_holds_a_comment_before_it_signs_or_writes(ho
     path = tmp_path / "notes.yaml" if where == "notes" else signed[0]
     path.write_text((NOTES if where == "notes" else signed[0]).read_text(encoding="utf-8") + added, encoding="utf-8")
     monkeypatch.setattr(sys.modules[__name__], "NOTES", path if where == "notes" else NOTES)
-    made = _made(signed, keys)
+    with monkeypatch.context() as older:
+        if not added.startswith("#"):
+            # Notes that write a key twice or merge one in no longer render: a report an older Knight rendered and signed.
+            older.setattr("knight.onekey.load", yaml.safe_load)
+        made = _made(signed, keys)
     monkeypatch.setattr(bundle, "sign", lambda *a, **k: pytest.fail("the bundle was signed"))
     capsys.readouterr()
     out = tmp_path / "out"

@@ -64,7 +64,7 @@ from typing import Any, NoReturn
 
 import getpass
 
-from knight import __version__, accounts, anchor, approval, audit, authorize, batch, binding, callback, campaign, ci, commit, commitsvc, control, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, notes, observe, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, supply, tokens, toolkey, tools, verifier
+from knight import __version__, accounts, anchor, approval, audit, authorize, batch, binding, callback, campaign, ci, commit, commitsvc, control, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, notes, observe, onekey, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, supply, tokens, toolkey, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -878,12 +878,10 @@ def _exec_fields(call: dict[str, Any]) -> dict[str, Any]:
 
 def _load_calls(path: Path) -> list[dict]:
     """A JSON array of calls, or JSON Lines with one call per line."""
-    text = path.read_text(encoding="utf-8")
     try:
-        doc = json.loads(text)
-        calls = doc if isinstance(doc, list) else [doc]
-    except ValueError:
-        calls = [json.loads(line) for line in text.splitlines() if line.strip()]
+        calls = onekey.calls(path.read_text(encoding="utf-8"))
+    except onekey.FieldTwice as exc:
+        raise run.RunError(f"{path} names one field twice in one object, so what a person reads need not be what runs: write it once") from exc
     if not calls or not all(isinstance(c, dict) for c in calls):
         raise run.RunError(f"{path} holds no calls")
     return calls

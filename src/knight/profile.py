@@ -50,7 +50,7 @@ from typing import Any
 
 import yaml
 
-from knight import frames, parsers, wire
+from knight import frames, onekey, parsers, wire
 from knight.gate import repo_root
 
 SLOT = re.compile(r"^\{([a-z_.]+)\}$")
@@ -962,7 +962,7 @@ def read(lane: str, tool: str, root: Path | None = None, catalog_profile: str | 
     whose = f"{lane}/{tool}{'/' + catalog_profile if catalog_profile else ''}"
     try:
         raw = path.read_bytes()
-        data = yaml.safe_load(raw.decode("utf-8"))
+        data = onekey.load(raw.decode("utf-8"))
     except OSError as exc:
         raise ProfileError(f"no usable profile for {whose}: {shown}: {exc.strerror or type(exc).__name__}") from exc
     except (UnicodeDecodeError, yaml.YAMLError) as exc:

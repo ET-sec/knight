@@ -361,6 +361,10 @@ def _history_covered(engagement: str, entries: list[dict[str, Any]], key: signer
                               "so no bundle of this engagement can pass, and none is made")
 
 
+# The way out when the notes file holds what no bundle may hand over.
+NOTES_AGAIN = "Take it out, then render and sign the report again: the report signs the notes file's hash"
+
+
 def _report(engagement: str, full: Path, notes: Path, scope_path: Path, pub: Path, entries: list[dict[str, Any]],
             canonical: bytes) -> tuple[bytes, bytes, bytes]:
     """The full tier's bytes, its signature file's and the notes file's, once the report lints as signed and the chain
@@ -372,6 +376,9 @@ def _report(engagement: str, full: Path, notes: Path, scope_path: Path, pub: Pat
     raw = _read(full, "the report", MAX_FILE)
     notes_raw = _read(notes, "the notes file", MAX_FILE)
     try:
+        # Asked before the lint, which reads the notes by onekey and would refuse them with no word on the report signed over them.
+        if report.repeated_keys(notes_raw):
+            raise BundleError(f"{report.hidden_warning(notes_raw, 'the notes file')}. {NOTES_AGAIN}")
         problems = report.lint(full, engagement, pub=pub, scope=scope_path, notes=notes, signed=True, read_only=True)
     except (OSError, ValueError, report.ReportError, scope.ScopeError, anchor.AnchorError) as exc:
         raise BundleError(f"the report {full} cannot be linted, so no bundle is made: {exc}") from exc
@@ -572,7 +579,7 @@ def not_for_the_client(got: Contents) -> str | None:
                 or report.unlisted_warning(got.files[got.report], report.notes_of(got.files[NOTES], "the notes file")))
     except report.ReportError as exc:
         raise BundleError(str(exc)) from exc
-    return None if said is None else f"{said}. Take it out, then render and sign the report again: the report signs the notes file's hash"
+    return None if said is None else f"{said}. {NOTES_AGAIN}"
 
 
 def unsigned_warning(raw: bytes) -> str | None:

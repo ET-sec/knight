@@ -158,6 +158,37 @@ def test_naabu_never_takes_another_port_list(arg):
         profile.validate(data, "scout", "naabu")
 
 
+# --- a key written twice ---------------------------------------------------------
+
+
+def test_a_profile_that_writes_a_key_twice_is_refused_with_both_lines(tmp_path):
+    # PyYAML keeps the last of two and says nothing, so a person could read one forbidden_flags and Knight hold a tool
+    # to another. Failed before: the file loaded with the second list.
+    text = (ROOT / "profiles" / "scout" / "nmap.yaml").read_text(encoding="utf-8")
+    first = next(n for n, one in enumerate(text.splitlines(), start=1) if one.startswith("forbidden_flags:"))
+    folder = tmp_path / "profiles" / "scout"
+    folder.mkdir(parents=True)
+    (folder / "nmap.yaml").write_text(text.rstrip("\n") + '\nforbidden_flags: ["--proxies"]\n', encoding="utf-8")
+    last = len(text.rstrip("\n").splitlines()) + 1
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.load("scout", "nmap", root=tmp_path)
+    said = str(refused.value)
+    assert "no usable profile for scout/nmap: profiles/scout/nmap.yaml" in said and str(tmp_path) not in said, said
+    assert f"line {last} writes the key 'forbidden_flags' again, which line {first} of the same mapping holds" in said, said
+
+
+@pytest.mark.parametrize("text", ['a:\n  <<: {f: 1, f: 2}\n', 'a:\n  <<: [{f: 1}, {f: 2}]\n', "a: &a {f: 1}\nb: {<<: *a, f: 2}\n"],
+                         ids=["doubled-inside", "a-list", "one-overridden"])
+def test_the_reader_of_profiles_and_notes_takes_no_merge_key(text):
+    # The doubled key inside a merge was never seen, and of two merged mappings the winner
+    # changed with PyYAML 6.0.4.
+    from knight import onekey
+
+    with pytest.raises(onekey.NotOnce, match=r"line 2 writes a YAML merge key \(<<\)"):
+        onekey.load(text)
+    assert onekey.load('"<<": 1\nb: [1, {c: 2}]\n') == {"<<": 1, "b": [1, {"c": 2}]}
+
+
 # --- a forbidden short flag with its value joined on ----------------------------------------
 # Every test below but the long flag one failed before the fix: a flag list was compared with whole words, so `-o/tmp/x` passed a
 # profile that forbids `-o`, though a tool that reads its flags the getopt way takes it as `-o /tmp/x`.

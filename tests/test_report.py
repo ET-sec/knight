@@ -1927,6 +1927,15 @@ def test_a_tool_name_an_inventory_holds_is_replaced_in_the_testers_prose_though_
     assert re.search(r"The tester read P-[0-9a-f]{12} by hand\.", clean)
 
 
+def test_a_notes_file_that_writes_a_key_twice_is_refused_before_any_report_is_made(tmp_path):
+    report = importlib.import_module("knight.report")
+    # The tester signs a report whose prose is these notes, and the last of two summaries was printed in silence.
+    notes_path = tmp_path / "notes.yaml"
+    notes_path.write_text(NOTES.read_text(encoding="utf-8").rstrip("\n") + "\nsummary: Another one.\n", encoding="utf-8")
+    with pytest.raises(report.ReportError, match="writes the key 'summary' again, which line [0-9]+ of the same mapping holds"):
+        report.load_notes(notes_path)
+
+
 def replay_sends(finding, fixture, lines, run_id, ordinal):
     """One replay call of the finding's request that asked for `len(lines)` sends, whose record holds those lines of a
     fixture as its replies, sends 1 onward; its chain entry. replay_one writes the one-send call."""

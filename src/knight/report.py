@@ -489,7 +489,7 @@ from typing import Any
 
 import yaml
 
-from knight import audit, brief, changelog, credential, decision, egress, failure, findings, joust, loot, modelpipe, osint, parse, parsers, passkey, paths, profile, records, relaycall, run, schema, toolkey, tools
+from knight import audit, brief, changelog, credential, decision, egress, failure, findings, joust, loot, modelpipe, onekey, osint, parse, parsers, passkey, paths, profile, records, relaycall, run, schema, toolkey, tools
 from knight.gate import repo_root
 from knight.scope import public_pair
 from knight.scope import verify as verify_scope
@@ -683,7 +683,7 @@ def load_notes(path: Path) -> Notes:
 def notes_of(raw: bytes, what: str) -> Notes:
     """The tester's notes from a YAML file's bytes, as `load_notes` reads them; `what` names the file in a refusal."""
     try:
-        data = yaml.safe_load(raw)
+        data = onekey.load(raw)
     except yaml.YAMLError as exc:
         raise ReportError(f"{what} cannot be read: {exc}") from exc
     s = notes_schema()
