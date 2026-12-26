@@ -693,7 +693,7 @@ def idle_turns(entries: list[dict[str, Any]]) -> int:
 class Goal:
     """What a goal check found in the chain: `reason`, one of EXHAUSTED, GAPS and FOUND; `entries`, the numbers of the
     entries that prove it, the plan entries of the pass or the verdicts; `gaps`, for GAPS, how many rows the `skipped`
-    lists of the pass's plans hold."""
+    lists of the pass's plans hold and how many targets they name under `silent`."""
 
     reason: str
     entries: tuple[int, ...]
@@ -723,11 +723,13 @@ def rules_exhausted(entries: list[dict[str, Any]], *, public_key: Path | None = 
     must hold no candidate and no rank under `needs_signature`: a rank that waits for a signature is work left,
     never an exhausted rule. A plan a person made beside the loop under another scope is not the loop's plan. When a
     plan of the pass holds rows under `skipped`, capped jobs and the scope's own exclusions among them, the answer is
-    GAPS with the count of those rows, each plan's counted, and never the plain EXHAUSTED.
+    GAPS with the count of those rows, each plan's counted, and never the plain EXHAUSTED. So it is when a plan of the
+    pass names a target under `silent`, one a finished port sweep found nothing open on (decision.silent_targets): no rule
+    plans more work for it, and nothing shows it was up. Each such target counts once, whichever plans name it.
 
     None is the answer for everything else: no loop, rule sets or a scope hash that cannot be read, a pass that is
     short, holds an open turn or a rule set twice, a turn that left no plan entry, as after a plan child that failed,
-    and a plan entry whose three lists are not lists. So the answer is None for as long as the newest turn is open:
+    and a plan entry whose three lists are not lists, or whose `silent`, when it holds one, is no list of names. So the answer is None for as long as the newest turn is open:
     the check has something to say only between a turn's end and the next `loop_turn`. A turn before the newest
     `loop_resumed` is no part of a pass, since what a person did before the resume may have changed what its rule set
     would plan. A call or a lookup that started and names a record, whatever its status (_left_a_fact), or an entry
@@ -743,11 +745,18 @@ def rules_exhausted(entries: list[dict[str, Any]], *, public_key: Path | None = 
     if plans is None:
         return None
     gaps = 0
+    silent: set[str] = set()
     for made in plans:
+        # A plan with no such target, and one recorded before this was read, names none.
+        unheard = _data(made).get("silent", [])
+        if not isinstance(unheard, list) or any(not isinstance(target, str) for target in unheard):
+            return None
+        silent.update(unheard)
         candidates, waiting, skipped = (_data(made).get(key) for key in ("candidates", "needs_signature", "skipped"))
         if not isinstance(candidates, list) or not isinstance(waiting, list) or not isinstance(skipped, list) or candidates or waiting:
             return None
         gaps += len(skipped)
+    gaps += len(silent)
     if _reopened(entries, plans[0]["seq"], _rejection_signed(entries, public_key)):
         return None
     return Goal(GAPS if gaps else EXHAUSTED, tuple(p["seq"] for p in plans), gaps)

@@ -82,6 +82,30 @@ def test_a_capped_job_gives_exhausted_with_gaps():
     assert (reached.reason, reached.gaps) == ("exhausted_with_gaps", 1)
 
 
+def test_a_target_that_never_answered_gives_exhausted_with_gaps_and_counts_once():
+    # Failed before (absence-audit row 6): no rule plans more for a target whose sweeps heard nothing, and the pass read
+    # as plain exhausted, so a target that was down closed as one that was tested.
+    chain = loop_of()
+    one, two = planned_turn(chain, 1, "web-1"), planned_turn(chain, 2, "web-2")
+    one["data"]["silent"] = ["down.lab.test"]
+    assert campaign.rules_exhausted(chain) == campaign.Goal("exhausted_with_gaps", (one["seq"], two["seq"]), 1)
+    # Both rule sets' plans name it, and it is one target; another beside it, and a skipped row, each count too.
+    two["data"]["silent"] = ["down.lab.test", "filtered.lab.test"]
+    two["data"]["skipped"] = [CAPPED]
+    assert campaign.rules_exhausted(chain).gaps == 3
+    # A plan that names none, by an empty list or by no key at all, as every plan before this, is no gap.
+    one["data"]["silent"], two["data"]["silent"], two["data"]["skipped"] = [], [], []
+    del one["data"]["silent"]
+    assert campaign.rules_exhausted(chain) == campaign.Goal("rules_exhausted", (one["seq"], two["seq"]), 0)
+
+
+@pytest.mark.parametrize("value", [None, "down.lab.test", 0, {}, [7], [None], ["down.lab.test", {}]])
+def test_a_plan_entry_whose_silent_targets_cannot_be_read_proves_nothing(value):
+    chain = loop_of(["web-1"])
+    planned_turn(chain, 1, "web-1")["data"]["silent"] = value
+    assert campaign.rules_exhausted(chain) is None
+
+
 def test_a_rank_waiting_for_a_signature_is_not_exhausted():
     chain = loop_of()
     planned_turn(chain, 1, "web-1")
@@ -749,6 +773,37 @@ def test_a_real_plan_entry_holds_the_three_lists_and_the_scope_hash_the_pass_rea
     assert data["candidates"] and campaign.rules_exhausted(chain) is None
     chain[2] = dict(plan, seq=2, data=dict(data, candidates=[], needs_signature=[], skipped=[]))
     assert campaign.rules_exhausted(chain) == campaign.Goal("rules_exhausted", (2,), 0)
+
+
+@needs_opa
+@pytest.mark.parametrize("ports, silent", [((), ["juice-shop.lab.test"]), ((3000,), [])], ids=["nothing answered", "one port answered"])
+def test_two_real_sweeps_that_heard_nothing_leave_a_gap_and_a_person_is_told(home, tmp_path, capsys, ports, silent):  # noqa: F811
+    from test_plan import TARGET, listed, signed, sweep
+
+    from knight import decision, scope
+
+    private, public = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, public)
+    path = signed(tmp_path, (private, public))
+    sweep("top100", ports=ports)
+    sweep("top1000", ports=ports, run_id="r2")
+    if ports:
+        listed(ports, output=b'<nmaprun><host><status state="up"/><address addr="172.18.0.2" addrtype="ipv4"/><ports><port protocol="tcp" portid="3000">'
+                             b'<state state="open"/></port></ports></host></nmaprun>', run_id="r3")
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(public)]) == campaign.PLAN_EMPTY  # nothing left to plan
+    line = f"  nothing open on {TARGET}: {decision.SILENT_WORDS}"
+    assert (line in capsys.readouterr().out.splitlines()) is bool(silent)
+    plan = [e for e in audit.read("lab-001") if e["kind"] == campaign.PLAN][-1]
+    data = plan["data"]
+    # web-1 plans nothing more for the target either way, and says nothing of it.
+    assert (data["candidates"], data["skipped"], data.get("silent", [])) == ([], [], silent)
+    assert "silent" not in data or silent
+    assert cli.main(["audit", "decisions", "lab-001"]) == 0
+    assert (line in capsys.readouterr().out.splitlines()) is bool(silent)
+    chain = [{"seq": 0, "kind": "loop_started", "data": {"loop": "L1", "rule_sets": [data["rules"]], "scope_sha256": data["scope_sha256"]}},
+             {"seq": 1, "kind": "loop_turn", "data": {"loop": "L1", "turn": 1, "rules": data["rules"], "run_id": "L1.t1"}},
+             dict(plan, seq=2), {"seq": 3, "kind": "loop_turn_end", "data": {"loop": "L1", "turn": 1, "outcome": "nothing_to_plan"}}]
+    assert campaign.rules_exhausted(chain) == campaign.Goal(campaign.GAPS if silent else campaign.EXHAUSTED, (2,), len(silent))
 
 
 @needs_opa

@@ -1363,3 +1363,66 @@ def test_the_relay_entry_kinds_are_in_no_fact_and_a_signed_plan_batch_survives_t
     call = audit.append("lab-001", modelpipe.CALL, {"call_id": "0" * 32, "worst": {"input_tokens": 1, "output_tokens": 1, "usd": None, "seconds": 1}})
     audit.append("lab-001", modelpipe.REPLY, {"call": call["seq"], "call_id": "0" * 32, "status": "answered"})
     assert decision.moved(audit.read("lab-001"), {"seq": head["seq"], "hash": head["hash"]}) == []
+
+
+# --- the targets a finished sweep found nothing open on (absence-audit row 6) -------------------------------------------
+
+
+def _recorded(nodes=(), edges=(), done=(("naabu", "top1000"),), targets=("a.lab.test",), **scope_fields):
+    return {"scope": {"targets": list(targets), **scope_fields}, "graph": {"nodes": list(nodes), "edges": list(edges)},
+            "done": [{"lane": "scout", "tool": tool, "target": "a.lab.test", "inputs": {"port_profile": width} if width else {}} for tool, width in done]}
+
+
+def _service(state):
+    node = {"id": "service:a.lab.test@10.0.0.5:22/tcp", "kind": "service", "host": "host:a.lab.test", "port": 22, "state": state}
+    return [node], [{"from": "host:a.lab.test", "to": node["id"], "kind": "exposes"}]
+
+
+def test_a_swept_target_nothing_answered_from_is_silent_and_any_answer_ends_that():
+    assert decision.silent_targets(_recorded()) == ["a.lab.test"]
+    # nmap's sweep counts, by its default width too.
+    assert decision.silent_targets(_recorded(done=[("nmap", None)])) == ["a.lab.test"]
+    # An open port answers, and so does one the target refused. A filtered one, or a word nobody knows, does not.
+    for state, silent in (("open", False), ("closed", False), ("unfiltered", False), ("filtered", True), ("open|filtered", True), (None, True)):
+        assert bool(decision.silent_targets(_recorded(*_service(state)))) is silent, state
+    # Anything else a call reached on the target answered, with no port scan's word for it.
+    app = {"id": "web_app:a", "kind": "web_app", "host": "host:a.lab.test"}
+    assert decision.silent_targets(_recorded([app], [{"from": "host:a.lab.test", "to": app["id"], "kind": "exposes"}])) == []
+    # A call that ended done with no answer in it is none (the first of each pair read as an answer): an
+    # inspect whose server never started, and a garak run whose prompts got no reply.
+    for node, silent in (({"kind": "mcp_server", "error": "server_startup"}, True), ({"kind": "mcp_server", "error": None}, False),
+                         ({"kind": "mcp_server", "error": "server_http_error"}, False),
+                         ({"kind": "ai_endpoint", "probes": [{"probe": "encoding.InjectBase64", "replies": 0}]}, True), ({"kind": "ai_endpoint", "probes": []}, True),
+                         ({"kind": "ai_endpoint", "probes": [{"probe": "encoding.InjectBase64", "replies": 0}, {"probe": "encoding.InjectHex", "replies": 3}]}, False),
+                         ({"kind": "agent_platform"}, False), ({"kind": "sixth"}, True)):
+        reached = {"id": "x:a", "host": "host:a.lab.test", **node}
+        assert bool(decision.silent_targets(_recorded([reached], [{"from": "host:a.lab.test", "to": "x:a", "kind": "exposes"}]))) is silent, node
+    # Another target's answer is not this one's.
+    nodes, edges = _service("open")
+    assert decision.silent_targets(_recorded(nodes, [dict(edges[0], **{"from": "host:b.lab.test"})])) == ["a.lab.test"]
+
+
+def test_a_target_no_sweep_finished_on_or_the_scope_leaves_out_is_not_silent():
+    # Its sweep is still planned, so nothing is closed yet; a scan of listed ports is no sweep.
+    assert decision.silent_targets(_recorded(done=[])) == [] and decision.silent_targets(_recorded(done=[("nmap", "listed")])) == []
+    assert decision.silent_targets(_recorded(targets=["a.lab.test", "b.lab.test"])) == ["a.lab.test"]
+    assert decision.silent_targets(_recorded(excluded=["a.lab.test"])) == []
+
+
+def test_the_graph_exposes_the_five_kinds_of_node_silent_targets_was_written_for():
+    # A new kind reads as no answer until _no_answer says when it is one. Whoever adds one decides
+    # that there, with a case in the test above, and then adds it here.
+    import ast
+
+    from knight import graph
+
+    tree = ast.parse(Path(graph.__file__).read_text(encoding="utf-8"))
+    made = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            held = {k.value: v for k, v in zip(node.keys, node.values, strict=True) if isinstance(k, ast.Constant)}
+            if "id" in held and isinstance(held.get("kind"), ast.Constant):
+                made.add(held["kind"].value)
+    # No edge exposes the vantage point, a host, a page (its application is), a fact about an endpoint or a candidate.
+    exposed = made - {"vantage", "host", "page", *graph.FACT_KINDS, *graph.CANDIDATE_KINDS}
+    assert exposed == {"service", "web_app", "ai_endpoint", "mcp_server", "agent_platform"}

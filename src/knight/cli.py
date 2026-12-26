@@ -2824,6 +2824,8 @@ def _audit_decisions(args: argparse.Namespace) -> int:
                     print(f"       {t(line)}")
         for s in d.get("skipped") or []:
             print(f"  skipped {t(s.get('entry'))}: {t(s.get('why'))}")
+        for target in d.get("silent") or []:
+            print(f"  nothing open on {t(target)}: {decision.SILENT_WORDS}")
         if d.get("needs_signature"):
             print(f"  needs your signature: ranks {t(', '.join(str(r) for r in d['needs_signature']))}")
         if isinstance(d.get("notes"), dict) and "unavailable" in d["notes"]:
@@ -4264,6 +4266,8 @@ def _plan(args: argparse.Namespace) -> int:
                 print(f"       {t(line)}")
         for s in doc["skipped"]:
             print(f"  skipped {t(s['entry'])}: {t(s['why'])}")
+        for target in decision.silent_targets(doc["recorded"]):
+            print(f"  nothing open on {t(target)}: {decision.SILENT_WORDS}")
         for line in advisor.lines(doc["recorded"].get("advisor")):
             print(t(line))
         if not doc["candidates"]:

@@ -5,7 +5,8 @@ audit chain as a `plan` entry. Among other fields it holds the plan hash, the
 chain entry the plan was built up to, the scope hash, the policy that approved
 it, every candidate with its rank, priority, score factors and the
 exec_sha256 of what its call runs (plan.py records it per job key; decision
-0021), and what was skipped and why. The entry is written only if nothing other than a plan
+0021), what was skipped and why, and under `silent` each target a finished port
+sweep found nothing open on and nothing else heard from (silent_targets). The entry is written only if nothing other than a plan
 record landed in the chain after the plan's head, so a decision recorded
 there was made from the chain as it stands.
 
@@ -287,6 +288,45 @@ def claimed_work(entries: list[dict[str, Any]]) -> str | None:
     return f"claimed work is still running (entry {running[0]['seq']}); wait for it to finish, or halt once the Docker daemon it runs on{at} answers, then plan again"
 
 
+# The port states in which a target answered: an open port, and a port it refused, which says the target is up.
+ANSWERED = ("open", "closed", "unfiltered")
+SILENT_WORDS = "a finished port sweep found no open port, so it may be down, filtered or have nothing open there; check that it is up and reachable from here"
+
+
+def _no_answer(node: dict[str, Any]) -> bool:
+    """Whether a graph node a call left is no sign that its target answered: a port in no state of ANSWERED; an MCP server
+    whose inspect ended in an error, which still ends done, but for the word that says HTTP came back; or an ai endpoint
+    none of whose probes got a reply."""
+    kind = node.get("kind")
+    if kind == "service":
+        return node.get("state") not in ANSWERED
+    if kind == "mcp_server":
+        return node.get("error") not in (None, "server_http_error")
+    if kind == "ai_endpoint":
+        return not any((p.get("replies") or 0) > 0 for p in node.get("probes") or [])
+    return kind not in ("web_app", "agent_platform")  # made only from a reply; a kind with no case here is no answer
+
+
+def silent_targets(recorded: dict[str, Any]) -> list[str]:
+    """The scope's targets, by name, that a finished port sweep looked at and that nothing in a plan's recorded
+    graph shows answering: down, filtered or empty, and nothing says which. A host that refused every port is one too,
+    since nmap folds those ports into a summary no parser of Knight's reads. A rule set plans no more work for such a
+    target, so without this a loop would report it as tested (absence-audit row 6).
+
+    Read from what the plan recorded, by the graph's own `exposes` edges: a target that exposes anything but a node
+    _no_answer names, such as an open port or a crawled application, did answer. A target no sweep has
+    finished on is not silent: its sweep is still planned. Outside the rule sets, some of which are frozen, and
+    outside the plan's hash, so a plan made before this reads and recomputes as it did."""
+    from knight.rules import common, web_1
+
+    graph, done, sc = recorded.get("graph") or {}, recorded.get("done") or [], recorded.get("scope") or {}
+    swept = {j.get("target") for j in done if j.get("lane") == "scout" and j.get("tool") in ("naabu", "nmap")
+             and (j.get("inputs") or {}).get("port_profile", web_1.DEFAULT_PORT_PROFILE) in web_1.SWEEPS}
+    unheard = {n.get("id") for n in graph.get("nodes") or [] if _no_answer(n)}
+    answered = {e.get("from") for e in graph.get("edges") or [] if e.get("kind") == "exposes" and e.get("to") not in unheard}
+    return sorted(t for t in common._targets(sc)[0] if t in swept and f"host:{t}" not in answered)
+
+
 def record_plan(doc: dict[str, Any], file_name: str, notes: dict[str, Any] | None = None) -> dict[str, Any]:
     """Write the plan's decision record into the audit chain. Refused if the chain moved since the plan was made.
 
@@ -315,6 +355,9 @@ def record_plan(doc: dict[str, Any], file_name: str, notes: dict[str, Any] | Non
         "skipped": doc["skipped"],
         "notes": notes or {},
     }
+    if silent := silent_targets(recorded):
+        # Only a plan that has one names them, so every other entry keeps the shape it had.
+        data["silent"] = silent
     if isinstance(recorded.get("advisor"), dict):
         from knight import advisor
 
