@@ -1768,6 +1768,27 @@ def one_outcome(start: int) -> Callable[[list[dict[str, Any]]], str | None]:
     return check
 
 
+def refusal_unwritten(exc: Exception) -> str:
+    """The reason a refusal at a decoy carries when its record or its entry could not be written: the audit chain's own
+    words, or the type name alone of any other exception, whose text can quote what a target wrote."""
+    return str(exc) if isinstance(exc, audit.AuditError) else f"the refusal could not be recorded: {type(exc).__name__}"
+
+
+def record_refusal(result: Result, extra: dict[str, Any], may_run: list[str], at_decoy: Callable[[], None] | None) -> Result:
+    """Write a refused call's record and return the call. At a flagged decoy `at_decoy` is called first, so the lane
+    stops before anything waits for the chain's lock, and a refusal that cannot be written is returned all the same,
+    saying so: an error raised here would take the lane stop with it."""
+    if not result.stop_lane or at_decoy is None:
+        result.record = write_record(result, extra, may_run)
+        return result
+    at_decoy()
+    try:
+        result.record = write_record(result, extra, may_run)
+    except Exception as exc:  # noqa: BLE001 - the lane is stopped and the call is refused whatever could not be written
+        result.reasons = [*result.reasons, refusal_unwritten(exc)]
+    return result
+
+
 def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha256: str) -> None:
     start = extra.get("start_entry")
     audit.append(
@@ -3945,6 +3966,7 @@ def execute(
     call_id: str | None = None,
     held: Callable[[], bool] | None = None,
     statuses: tuple[str, ...] = findings.CANDIDATE,
+    at_decoy: Callable[[], None] | None = None,
 ) -> Result:
     """Check and run one call. `lane_stopped`, when given, returns why the call's lane was stopped, or None.
     `statuses` are the finding statuses a replay call may replay (replay_request): a candidate alone, unless the caller
@@ -3980,6 +4002,8 @@ def execute(
     in a Result marked `held_back`, which the dispatcher hands back, unless the tool's guard was up and its removal is
     not confirmed: that call is refused and recorded, class infra_transient. It is never asked once the commit is written: a hold that lands after it lets the tool
     start (LIMITATIONS.md, Known gaps).
+    `at_decoy`, when given, is called once the call is refused at a flagged decoy and before that refusal is written, so
+    the caller's lane stop waits for no lock (record_refusal). It must not raise.
     """
     # The id of this attempt at the call, minted before any entry, so its commit, its outcome, its run record and its
     # containers' names and labels all name it, and a call refused before its commit names one too. The call's lease
@@ -3995,7 +4019,7 @@ def execute(
     engagement = call.get("engagement") if isinstance(call, dict) else None
     if dry_run or not isinstance(engagement, str) or not paths.safe_id(engagement):
         with contextlib.ExitStack() as kept:
-            return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held, kept=kept, statuses=statuses)
+            return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held, kept=kept, statuses=statuses, at_decoy=at_decoy)
     with contextlib.ExitStack() as kept:
         try:
             kept.enter_context(supply.call_hold())
@@ -4009,7 +4033,7 @@ def execute(
             # (findings-C row 16).
             return Result("refused", call, reasons=[str(exc)], failure_class=failure.INFRA_TRANSIENT)
         kept.enter_context(reconcile.lease(engagement, call_id))
-        result = _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held, kept=kept, statuses=statuses)
+        result = _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held, kept=kept, statuses=statuses, at_decoy=at_decoy)
         if result.unstopped and not result.standing:
             # A removal that only passed its bound (a holder's docker rm under load) kept the
             # start, its claim and its address held until a human ran knight reconcile, so the next call at the
@@ -5759,7 +5783,7 @@ def _execute(
     *, call_id: str,
     held: Callable[[], bool] | None = None,
     kept: contextlib.ExitStack,
-    statuses: tuple[str, ...] = findings.CANDIDATE,
+    statuses: tuple[str, ...] = findings.CANDIDATE, at_decoy: Callable[[], None] | None = None,
 ) -> Result:
     """execute's body, run under the lease of the call id execute minted. `kept` is execute's stack, which removes a
     framed call's temporary member files on every way out (FramedCapture.discard)."""
@@ -6079,8 +6103,7 @@ def _execute(
     def refuse(reasons: list[str], cls: str, stop_lane: bool = False, by_gate: bool = False, run_wide: bool = False) -> Result:
         result = Result("refused", call, reasons=reasons, argv=template, stop_lane=stop_lane, gate_refused=by_gate, run_wide=run_wide, failure_class=cls,
                         gate_no_answer=extra.get("gate_no_answer"))
-        result.record = write_record(result, extra, may_run)
-        return result
+        return record_refusal(result, extra, may_run, at_decoy)
 
     def refuse_gate(verdict: gate.Decision) -> Result:
         # A gate that could not answer at all is infrastructure, never the gate's refusal (gate.ask); otherwise the

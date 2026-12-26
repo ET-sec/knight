@@ -1321,6 +1321,7 @@ def execute(
     pinned: anchor.Anchor | None = None,
     call_id: str | None = None,
     held: Callable[[], bool] | None = None,
+    at_decoy: Callable[[], None] | None = None,
 ) -> Result:
     """Check and run one osint call, record every query, and keep what it found as candidate facts.
 
@@ -1352,10 +1353,47 @@ def execute(
     engagement = call.get("engagement") if isinstance(call, dict) else None
     if not isinstance(engagement, str) or not paths.safe_id(engagement):
         return _execute(call, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=via, redirects=redirects, public_key=public_key, call_id=call_id,
-                        pinned=pinned, held=held)
+                        pinned=pinned, held=held, at_decoy=at_decoy)
     with reconcile.lease(engagement, call_id):
         return _execute(call, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=via, redirects=redirects, public_key=public_key, call_id=call_id,
-                        pinned=pinned, held=held)
+                        pinned=pinned, held=held, at_decoy=at_decoy)
+
+
+def _refusal(call: dict[str, Any], call_id: str, result: Result, reasons: list[str], status: str, marks: dict[str, bool], absent: dict[str, str],
+             reported: dict[str, Any], at_decoy: Callable[[], None] | None, *, cls: str, by_gate: bool, run_wide: bool, code: str | None, max_age: int | None) -> Result:
+    """Fill `result` as a refused, failed or halted lookup and write its query. `marks` holds only the marks that are set.
+
+    A refusal that only follows a run, lane or source stop is marked as one (run_stopped, lane_stopped or
+    source_stopped), and one at a flagged decoy as `decoy`, as a call's record is, so a run credential can
+    leave it uncounted. A mark is written only when set, so every other query entry keeps its shape. The
+    failure class is written on every refused, failed or halted query, `code`, when given, as its reason_code, and
+    `max_age`, the key max age a key_too_old refusal was held to, as its key_max_age_days, as a start names it.
+
+    At a decoy `at_decoy`, when given, is called before the query is written, and a query that cannot be written leaves
+    the lane stop standing, as run.record_refusal does for a call.
+    """
+    stop_lane = marks.get("decoy", False)
+    result.status, result.reasons = status, reasons
+    result.gate_refused, result.run_wide, result.stop_lane = by_gate, run_wide, stop_lane
+    result.failure_class = cls
+    result.gate_no_answer = absent.get("gate_no_answer")
+    if stop_lane and at_decoy is not None:
+        at_decoy()
+    if _store_only(call["engagement"]):
+        # The chain is gone and a store is still sealed under its old key; writing this refusal would make a fresh
+        # chain at the path a backup must be restored to, so record nothing and leave queries 0.
+        return result
+    coded = {"reason_code": code} if code is not None else {}
+    held_to = {"key_max_age_days": max_age} if max_age is not None else {}
+    try:
+        _query(call, call_id=call_id, status=status, reasons=reasons, **marks, **coded, **held_to, **absent, **reported, failure_class=cls)
+    except Exception as exc:  # noqa: BLE001 - raised again but at a decoy, where the lane is stopped and must stay so
+        if not stop_lane or at_decoy is None:
+            raise
+        result.reasons = [*reasons, run.refusal_unwritten(exc)]
+        return result
+    result.queries = 1
+    return result
 
 
 def _start_refusal(engagement: str, chained: list[dict[str, Any]], held: Callable[[], bool] | None, held_under_lock: list[bool], unanswered: list[str]) -> str | None:
@@ -1390,6 +1428,7 @@ def _execute(
     call_id: str,
     pinned: anchor.Anchor | None = None,
     held: Callable[[], bool] | None = None,
+    at_decoy: Callable[[], None] | None = None,
 ) -> Result:
     """Check and run one osint call under the call id `call_id` (execute), record every query, and keep what it found.
 
@@ -1427,24 +1466,8 @@ def _execute(
     absent: dict[str, str] = {}
 
     def refuse(reasons: list[str], status: str = "refused", *, cls: str, by_gate: bool = False, run_wide: bool = False, stop_lane: bool = False, code: str | None = None, max_age: int | None = None, **marks: bool) -> Result:
-        # A refusal that only follows a run, lane or source stop is marked as one (run_stopped, lane_stopped or
-        # source_stopped), and one at a flagged decoy as `decoy`, as a call's record is, so a run credential can
-        # leave it uncounted. A mark is written only when set, so every other query entry keeps its shape. The
-        # failure class is written on every refused, failed or halted query, `code`, when given, as its reason_code, and
-        # `max_age`, the key max age a key_too_old refusal was held to, as its key_max_age_days, as a start names it.
-        result.status, result.reasons = status, reasons
-        result.gate_refused, result.run_wide, result.stop_lane = by_gate, run_wide, stop_lane
-        result.failure_class = cls
-        result.gate_no_answer = absent.get("gate_no_answer")
-        if _store_only(call["engagement"]):
-            # The chain is gone and a store is still sealed under its old key; writing this refusal would make a fresh
-            # chain at the path a backup must be restored to, so record nothing and leave queries 0.
-            return result
-        coded = {"reason_code": code} if code is not None else {}
-        held_to = {"key_max_age_days": max_age} if max_age is not None else {}
-        _query(call, call_id=call_id, status=status, reasons=reasons, **{k: True for k, v in {**marks, "decoy": stop_lane}.items() if v}, **coded, **held_to, **absent, **reported, failure_class=cls)
-        result.queries = 1
-        return result
+        return _refusal(call, call_id, result, reasons, status, {k: True for k, v in {**marks, "decoy": stop_lane}.items() if v}, absent, reported, at_decoy, cls=cls,
+                        by_gate=by_gate, run_wide=run_wide, code=code, max_age=max_age)
 
     def refuse_gate(verdict: gate.Decision) -> Result:
         # As run.execute reads the gate: a gate that could not answer at all is infrastructure, never its refusal, and
@@ -1929,7 +1952,7 @@ def _execute(
         again = {k: call[k] for k in CALL_FIELDS}
         # The next hop is a call of its own, checked like the first, and it follows the same run and lane stops and asks
         # the caller's hold the same way.
-        hop = execute(again, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=nxt, redirects=redirects - 1, public_key=public_key, held=held)
+        hop = execute(again, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=nxt, redirects=redirects - 1, public_key=public_key, held=held, at_decoy=at_decoy)
         if hop.held_back:
             # The first fetch wrote its start and its query, so the lookup cannot go back to queued: the held hop is a
             # refusal of its own, recorded, and the lookup finishes with it.

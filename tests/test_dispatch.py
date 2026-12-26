@@ -265,6 +265,32 @@ def test_a_decoy_stops_its_lane_and_only_its_lane(monkeypatch, home):
     assert stops[0]["data"]["stopped_error"] == "docker ps did not finish in 10 seconds" and stops[0]["data"]["kill_error"] is None
 
 
+def test_a_lane_is_stopped_from_inside_the_refusal_and_its_line_comes_after(monkeypatch, home):
+    # The kill waited for the refused call to come back, and so for that call's own entry in the chain.
+    order = []
+
+    def refusing(c, *args, at_decoy=None, **kwargs):
+        if c["target"] != "lure.lab.test":
+            order.append("ran")
+            return run.Result("done", dict(c))
+        at_decoy()
+        order.append("written")
+        return run.Result("refused", dict(c), reasons=["decoy"], stop_lane=True, gate_refused=True)
+
+    monkeypatch.setattr(run, "execute", refusing)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: order.append(("killed", lane)) or audit.Killed(["c1"], [], [], []))
+    real = audit.append
+    monkeypatch.setattr(audit, "append", lambda e, kind, *a, **k: (order.append(kind) if kind == "lane_stopped" else None, real(e, kind, *a, **k))[1])
+    told = []
+    results = dispatch.execute_many([ranked("lure.lab.test", 0, rank=1), ranked("a.lab.test", 1, rank=2)], {"engagement": "lab-001"}, Path("x"), workers=1,
+                                    on_lane_stop=lambda lane, why: told.append((lane, len(order))))
+    # The caller's own hold first, then the kill, then the call's entry, then the stop's line; each of them once.
+    assert order == [("killed", "scout"), "written", "lane_stopped"] and told == [("scout", 0)]
+    assert results[1].reasons == ["lane scout stopped: call 0 reached a flagged decoy (lure.lab.test)"]
+    (stop,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]
+    assert stop["containers_killed"] == ["c1"] and stop["call"] == 0 and stop["reasons"] == ["decoy"]
+
+
 def test_two_decoys_in_one_lane_stop_it_once(monkeypatch, home):
     rec = Recorder(decoys={"l1.lab.test", "l2.lab.test"}, seconds=0.05)
     monkeypatch.setattr(run, "execute", rec)

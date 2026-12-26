@@ -5498,6 +5498,26 @@ def test_a_lookup_the_gate_refuses_carries_the_gates_verdicts(signed, box, monke
     assert box.cmds == [] and "resolved" not in box.__dict__
 
 
+def test_a_decoy_lookup_tells_its_caller_before_its_query_is_written_and_keeps_the_stop(signed, box, monkeypatch):
+    # As run.execute: the query was written first, and one that could not be written lost the lane stop.
+    monkeypatch.setattr(osint.gate, "ask", lambda c, s: gate.Decision(False, ["decoy"], stop_lane=True))
+    told = []
+    result = go(box, call(), verified(signed), at_decoy=lambda: told.append(audit.chain_path("lab-001").exists() and len(entries(osint.QUERY))))
+    assert told in ([False], [0]) and result.queries == 1 and entries(osint.QUERY)[-1]["decoy"] is True
+
+    def held(*args, **kwargs):
+        raise audit.LockTimeout("the lock KNIGHTCANARY749")
+
+    monkeypatch.setattr(osint, "_query", held)
+    kept = go(box, call(run_id="r2"), verified(signed), at_decoy=lambda: told.append(2))
+    assert told[-1] == 2 and len(told) == 2 and (kept.status, kept.stop_lane, kept.failure_class, kept.queries) == ("refused", True, "decoy", 0)
+    assert kept.reasons == ["decoy", "the lock KNIGHTCANARY749"]
+    # Any other error's text can quote what a source wrote, so its type name stands for it.
+    assert run.refusal_unwritten(ValueError("KNIGHTCANARY749")) == "the refusal could not be recorded: ValueError"
+    with pytest.raises(audit.LockTimeout):
+        go(box, call(run_id="r3"), verified(signed))
+
+
 @pytest.mark.parametrize("failure_class", [None, "infra_transient"])
 def test_a_decoy_lookup_the_gate_gives_no_answer_about_stops_its_lane_and_says_why(signed, box, monkeypatch, failure_class):
     # Fail-open D3: osint.refuse_gate dropped the lane stop of a decision that carries a failure class, and the query

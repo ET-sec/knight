@@ -3196,6 +3196,82 @@ def test_a_gate_refusal_for_a_decoy_sets_stop_lane(tmp_path, home, docker):
     assert entry["decoy"] is True and entry["lane_stopped"] is False
 
 
+def _decoy_scope(tmp_path):
+    """The lab scope with the lab's shop flagged as a decoy, signed and verified, and the public key."""
+    path = tmp_path / "decoy.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["flagged_decoys"] = ["juice-shop.lab.test"]
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / "d.key", tmp_path / "d.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    return scope.verify(path, public), public
+
+
+@needs_opa
+def test_the_caller_is_told_of_a_decoy_before_the_refusal_is_written(tmp_path, home, docker):
+    # The refusal was written first, so a chain another process held the lock of kept the lane running meanwhile.
+    decoy, public = _decoy_scope(tmp_path)
+    told = []
+    chain = audit.chain_path("lab-001")
+    result = run.execute(dict(SCAN), decoy, public,
+                         at_decoy=lambda: told.append(chain.exists() and any(e["kind"] == "call" for e in audit.read("lab-001"))))
+    assert told == [False]
+    assert result.stop_lane is True and result.record is not None
+    assert [e["data"]["decoy"] for e in audit.read("lab-001") if e["kind"] == "call"] == [True]
+    # Any other refusal tells nobody.
+    assert run.execute(dict(SCAN, target="evil.example"), decoy, public, at_decoy=lambda: told.append("told")).status == "refused"
+    assert told == [False]
+
+
+@needs_opa
+def test_a_decoy_refusal_that_cannot_be_written_keeps_its_lane_stop(tmp_path, home, docker, monkeypatch):
+    decoy, public = _decoy_scope(tmp_path)
+    real, told = audit.append, []
+
+    def held(engagement, kind, *args, **kwargs):
+        if kind == "call":
+            raise audit.LockTimeout("the lock KNIGHTCANARY749")
+        return real(engagement, kind, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "append", held)
+    result = run.execute(dict(SCAN), decoy, public, at_decoy=lambda: told.append(1))
+    assert told == [1] and result.status == "refused" and result.stop_lane is True and result.record is None
+    assert result.failure_class == run.failure.DECOY and "decoy" in result.reasons[0]
+    assert result.reasons[-1].startswith("the audit chain took no entry for this call: the lock KNIGHTCANARY749; its run record ")
+    # With nobody to tell, as for one call by hand, the error comes out as before.
+    with pytest.raises(audit.AuditError, match="took no entry for this call"):
+        run.execute(dict(SCAN), decoy, public)
+
+
+@needs_opa
+def test_a_decoy_met_while_the_chains_lock_is_held_stops_its_lane(tmp_path, home, docker, monkeypatch):
+    # The whole way through the dispatcher: another process takes the chain's lock as the gate answers and never lets it
+    # go. The refusal's own entry ran out of time, the call came back as one that raised, and its lane was never stopped.
+    decoy, public = _decoy_scope(tmp_path)
+    ask, holder, killed = run.gate.ask, [], []
+
+    def hold_after(*args, **kwargs):
+        verdict = ask(*args, **kwargs)
+        if verdict.stop_lane and not holder:
+            holder.append(os.open(audit.chain_path("lab-001"), os.O_RDWR))
+            fcntl.flock(holder[0], fcntl.LOCK_EX)
+            monkeypatch.setattr(audit, "LOCK_SECONDS", 0.3)
+        return verdict
+
+    monkeypatch.setattr(run.gate, "ask", hold_after)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append((engagement, lane)) or audit.Killed([], [], [], []))
+    calls = [dict(SCAN, rank=1), dict(SCAN, run_id="r2", rank=2)]
+    try:
+        first, second = dispatch.execute_many(calls, decoy, public, workers=1)
+    finally:
+        for fd in holder:
+            os.close(fd)
+    assert holder and killed == [("lab-001", "scout")]
+    assert first.status == "refused" and first.stop_lane is True
+    assert second.status == "refused" and second.gate_refused is False
+
+
 @needs_opa
 def test_an_ordinary_gate_refusal_does_not_set_stop_lane(verified, home, docker):
     result = run.execute(dict(SCAN, target="evil.example"), verified[0], verified[2])

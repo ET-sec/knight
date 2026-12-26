@@ -17,10 +17,11 @@ and calls without a rank start after every ranked call, in the order given.
 
 A decoy interrupts the queue. When the gate refuses a call and
 reports `stop_lane` (its target or address is a flagged decoy; the runner
-reads that value, never the wording of a reason), the call's lane stops at once: the
-stop is written to the audit chain, every running container in the lane is
-killed, and every call in the lane still waiting is refused without running.
-Other lanes go on.
+reads that value, never the wording of a reason), the call's lane stops at once,
+before the refusal itself is written (`at_decoy`), so a chain another process
+holds the lock of delays no kill: every running container in the lane is
+killed, every call in the lane still waiting is refused without running, and
+the stop is written to the audit chain. Other lanes go on.
 
 Repeated refusals pause the whole run. A planned batch should pass the
 gate; a planned call that matches its plan's newest record, from this
@@ -329,6 +330,20 @@ def _give_up(until: datetime, guard: threading.Lock, state: tuple[set[int], list
 GIVEN_UP = -1
 
 
+def _lane_sweep(engagement: str, lane: str) -> dict[str, Any]:
+    """Kill the containers of `lane`, and what a `lane_stopped` entry says of it. Never raises."""
+    try:
+        killed = audit.stop_containers(engagement, lane)
+        # The sweep never raises; each daemon it did not reach is said here, so a stop that killed nothing on a
+        # daemon that was down never reads as a lane with nothing running.
+        kill_error = "; ".join(getattr(killed, "errors", [])) or None
+    except Exception as exc:  # noqa: BLE001 - the lane stays stopped whether or not the kill worked
+        # Fixed words and the type name, as `raised` writes: the entry is in the chain, and the text is not Knight's.
+        killed, kill_error = [], f"the container sweep raised {_type_name(exc)}"
+    return {"containers_killed": list(killed), "containers_swept": list(getattr(killed, "swept", [])), "containers_left": list(getattr(killed, "left", [])),
+            "kill_error": kill_error, "stopped_error": "; ".join(getattr(killed, "stopped_errors", [])) or None}
+
+
 def _kept(guard: threading.Lock, state: tuple[set[int], set[int], list[Any]], n: int, result: Any) -> bool:
     """A worker's answer to call `n`, under `guard`: taken unless settle gave up on `n` or on the run, else dropped, so
     the given-up answer stands and the worker touches nothing more; whether it
@@ -512,9 +527,9 @@ def execute_many(
                 pass
         return result
 
-    def one(call: dict[str, Any], call_id: str | None) -> run.Result | osint.Result:
+    def one(call: dict[str, Any], n: int, call_id: str | None) -> run.Result | osint.Result:
         # An id is passed on only when the caller gave one, so a run without call_ids calls each lane as it always did.
-        given = {} if call_id is None else {"call_id": call_id}
+        given: dict[str, Any] = {"at_decoy": lambda: at_decoy(str(call.get("lane", "")), n), **({} if call_id is None else {"call_id": call_id})}
         with guard:
             slot = limits[_key(call)]
         approval_doc = call.get("approval")
@@ -584,11 +599,15 @@ def execute_many(
     heapq.heapify(queue)
     results: list[run.Result | osint.Result | None] = [None] * len(calls)
 
-    def stop_lane(lane: str, n: int, result: run.Result | osint.Result) -> None:
+    # What a stopped lane owes the chain, by its decoy call's place: what the kill did, and what on_lane_stop raised.
+    owed: dict[int, tuple[dict[str, Any], Exception | None]] = {}
+
+    def at_decoy(lane: str, n: int) -> None:
+        """Stop `lane` for call `n`, once: called from inside the call's refusal, before that is written, and never raises."""
         with guard:
-            if lane in stopped:
+            if lane in stopped or n in gave_up or GIVEN_UP in gave_up:
                 return
-            why = stopped[lane] = f"lane {lane} stopped: call {n} reached a flagged decoy ({result.call.get('target')})"
+            why = stopped[lane] = f"lane {lane} stopped: call {n} reached a flagged decoy ({calls[n].get('target')})"
         told: Exception | None = None
         if on_lane_stop is not None:
             # Told before the sweep and the entry, so every batch the caller runs reads the stop before it is written.
@@ -596,22 +615,19 @@ def execute_many(
                 on_lane_stop(lane, why)
             except Exception as exc:  # noqa: BLE001 - the sweep and the entry come first; the worker dies after them
                 told = exc
-        if engagement:
-            sweep(lane, n, result)
+        swept = _lane_sweep(engagement, lane) if engagement else {}
+        with guard:
+            owed[n] = (swept, told)
+
+    def stop_lane(lane: str, n: int, result: run.Result | osint.Result) -> None:
+        at_decoy(lane, n)
+        with guard:
+            swept, told = owed.pop(n, ({}, None))
+        if swept:
+            # If this write fails the worker dies, and its remaining calls come back unanswered and refused.
+            audit.append(engagement, "lane_stopped", {"lane": lane, "call": n, "run_id": result.call.get("run_id"), "target": result.call.get("target"), "reasons": result.reasons, **swept})
         if told is not None:
             raise told
-
-    def sweep(lane: str, n: int, result: run.Result | osint.Result) -> None:
-        try:
-            killed = audit.stop_containers(engagement, lane)
-            # The sweep never raises; each daemon it did not reach is said here, so a stop that killed nothing on a
-            # daemon that was down never reads as a lane with nothing running.
-            kill_error = "; ".join(getattr(killed, "errors", [])) or None
-        except Exception as exc:  # noqa: BLE001 - the lane stays stopped whether or not the kill worked
-            # Fixed words and the type name, as `raised` writes: the entry is in the chain, and the text is not Knight's.
-            killed, kill_error = [], f"the container sweep raised {_type_name(exc)}"
-        # If this write fails the worker dies, and its remaining calls come back unanswered and refused.
-        audit.append(engagement, "lane_stopped", {"lane": lane, "call": n, "run_id": result.call.get("run_id"), "target": result.call.get("target"), "reasons": result.reasons, "containers_killed": list(killed), "containers_swept": list(getattr(killed, "swept", [])), "containers_left": list(getattr(killed, "left", [])), "kill_error": kill_error, "stopped_error": "; ".join(getattr(killed, "stopped_errors", [])) or None})
 
     def pause_if_due(n: int, result: run.Result | osint.Result) -> None:
         """Count a target_caused gate refusal or a withheld lookup; at the threshold, revoke the run credential and record why, once."""
@@ -716,7 +732,7 @@ def execute_many(
                 continue
             with guard:
                 running.add(n)
-            result = one(calls[n], call_ids[n] if call_ids is not None else None)
+            result = one(calls[n], n, call_ids[n] if call_ids is not None else None)
             if not _kept(guard, (running, gave_up, results), n, result):
                 return
             _answered(guard, gave_up, (stop_lane, pause_if_due, on_result), lane, n, result)
