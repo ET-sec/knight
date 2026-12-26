@@ -2199,6 +2199,244 @@ def check_tool_locks(errors: list[str]) -> None:
     errors.extend(sorted(found))
 
 
+# The line the README.md of a copyleft tool's build folder carries, letter for letter. The
+# General Public License (GPL) asks that whoever hands a program on can give its source; Knight ships no image, and the line
+# tells whoever builds one from the folder, and may hand it on, that the source is what upstream publishes.
+COPYLEFT_LINE = "Copyleft source: upstream's own, unmodified."
+# The spellings the catalog uses, the Lesser one with them, since it asks for the source of the part it covers too. Any other
+# text that names the licence is an error, so an odd spelling is never left alone in silence.
+COPYLEFT = re.compile(r"\b[AL]?GPL-[0-9]+(?:\.[0-9]+)*(?:-only|-or-later|\+)?(?![\w.+-])")
+COPYLEFT_NAMED = re.compile(r"GPL|General Public Licen[cs]e", re.IGNORECASE)
+# Build folders whose tool has another licence and carries parts under the GPL, each with where those parts are. A folder that
+# is not in the checkout yet is held from the commit that brings it.
+COPYLEFT_PARTS = {"ghidra": "the GPL/ folder of Ghidra's release zip"}
+# The one place a file of the folder may land in such an image. The steps that unpack upstream's tree are shell, so where the tree
+# lies cannot be read from them, and it may be /tmp itself.
+COPYLEFT_OWN = "/opt/knight"
+# The programs that put one file in another's place, write one or unpack some; `pip install` is not `install`.
+COPYLEFT_UNPACKERS = frozenset({"tar", "bsdtar", "unzip", "jar", "cpio"})
+# How each of them names the folder it unpacks in; jar names none that every release of it heeds.
+COPYLEFT_INTO = {"tar": r"-C|--directory", "bsdtar": r"-C|--directory", "unzip": r"-d", "cpio": r"-D|--directory"}
+COPYLEFT_MOVERS = frozenset({"cp", "mv", "install", "ln", "tee", "ed", "ex", "dd", "rsync", "busybox"}) | COPYLEFT_UNPACKERS
+# The in-image wrapper's source, which Knight stages beside the Dockerfile and a stage of its own builds.
+COPYLEFT_WRAPPER = "wrapper/"
+
+
+def _edits_source(text: str) -> str | None:
+    """The program in a RUN's text that edits a file in place or applies a patch, or None: patch, quilt, git apply, git am,
+    and sed or perl with its in-place flag, by name or by path."""
+    for part in re.split(r"[;&|\n]", text):
+        words = [word for word in re.split(r"[\s()\[\]{},\"'`\\]+", part) if word]
+        for at, word in enumerate(words):
+            name, rest = word.rsplit("/", 1)[-1], words[at + 1:]
+            if name in ("patch", "quilt"):
+                return name
+            if name == "git" and any(arg in ("apply", "am") for arg in rest):
+                return "git apply"
+            if name in ("sed", "gsed", "perl") and any(re.match(r"-[A-Za-z]*i|--in-place", arg) for arg in rest):
+                return f"{name} in place"
+    return None
+
+
+def _locked_files(folder: str) -> frozenset[str]:
+    """The files the folder's tool.lock names with their SHA-256, as `artifacts/<name>`: Knight fetches and checks each on the
+    host and places it beside the Dockerfile, so it is upstream's own and no file of the folder. Empty with no lock to read."""
+    try:
+        artifacts = json.loads((ROOT / folder / supply.LOCK).read_text(encoding="utf-8"))["artifacts"]
+        return frozenset(f"{supply.ARTIFACTS}/{one['name']}" for one in artifacts if "name" in one and "sha256" in one)
+    except (OSError, ValueError, KeyError, TypeError):
+        return frozenset()
+
+
+def _of_artifacts(source: str, locked: frozenset[str]) -> bool:
+    """Whether a COPY's `source` is the folder Knight puts the verified archives in, a part of it, or, in a folder whose lock names
+    some, the whole build folder or a pattern that takes it in."""
+    first = _plain(source).lstrip("/").split("/")[0]
+    return first == supply.ARTIFACTS or bool(locked) and (first in ("", ".") or fnmatch.fnmatchcase(supply.ARTIFACTS, first))
+
+
+def _plain(path: str) -> str:
+    """`path` as the system reads it: no `.` or `..` step and one slash at a time, the first two too, which normpath keeps."""
+    return re.sub(r"^//+", "/", posixpath.normpath(path))
+
+
+def _under(path: str, place: str) -> bool:
+    return path == place or path.startswith(place.rstrip("/") + "/")
+
+
+def _moves_own(text: str, own: set[str], here: str | None) -> str | None:
+    """The program of `COPYLEFT_MOVERS` in a RUN's text that is handed a path under /opt/knight or a place of `own`, and anything
+    that is not under /opt/knight beside it; None when there is none. So no file of Knight's lands in upstream's tree and
+    nothing of upstream's is unpacked under /opt/knight, where a later COPY may land. A path is read from the folder the step
+    stands in, `here` until a cd it can read, and from / where no line names one."""
+    for part in re.split(r"[;&|\n]", text):
+        words = [word for word in re.split(r"[\s()\[\]{},\"'`\\]+", part) if word]
+        for at, word in enumerate(words):
+            name = word.rsplit("/", 1)[-1]
+            if name in ("cd", "pushd") and at + 1 < len(words):
+                here = None if "$" in words[at + 1] or here is None and not words[at + 1].startswith("/") else _plain(posixpath.join(here or "/", words[at + 1]))
+            if name not in COPYLEFT_MOVERS or any(re.fullmatch(r"pip[0-9.]*", before.rsplit("/", 1)[-1]) for before in words[:at]):
+                continue
+            # -C/opt/knight/x and --directory=/opt/knight/x name a place too.
+            args = [re.sub(r"^-[A-Za-z]+(?=/)", "", arg.split("=", 1)[-1]).lstrip("<>") for arg in words[at + 1:]]
+            args = [arg if arg.startswith(("-", "$")) else _plain(posixpath.join(here or "/", arg)) for arg in args if arg]
+            # One that unpacks and names no place does it where it stands, and at / where no line names a folder.
+            if name in COPYLEFT_UNPACKERS and not any(re.match(COPYLEFT_INTO.get(name, "(?!)"), arg) for arg in words[at + 1:]):
+                args.append(here or "/")
+            mine = [arg for arg in args if any(_under(arg, place) for place in (COPYLEFT_OWN, *own))]
+            if mine and any(not arg.startswith("-") and not _under(arg, COPYLEFT_OWN) for arg in args):
+                return name
+    return None
+
+
+def _binds_folder(mount: str, stage: Callable[[str], object | None]) -> bool:
+    """Whether a RUN's --mount brings in the build folder, or a stage of the file: a bind, the type when none is written, with no
+    `from`, or a mount of any type, a cache too, whose `from` holds a variable or names a stage. Docker reads a key and a type in
+    either case of letters."""
+    keys = {key.lower(): value for key, _, value in (word.strip("\"'").partition("=") for word in mount.split(","))}
+    ref = keys.get("from", "")
+    return "$" in ref or stage(ref) is not None if ref else keys.get("type", "bind").lower() == "bind"
+
+
+class _Stage(NamedTuple):
+    """What a stage of a copyleft folder's Dockerfile holds so far: its working folder (None when a variable names it, or the image it starts from does), the
+    places the wrapper's source stands in, whether it fetched or took anything, and the steps that copied that source."""
+
+    workdir: str | None
+    own: set[str]
+    fetched: bool
+    wrapper: list[str]
+
+
+def _copyleft_build(folder: str, text: str) -> list[str]:
+    """Each step of the Dockerfile `text` that could put a file of the folder over upstream's source, or edits a file in place.
+
+    A file of the folder comes by COPY alone, since ADD unpacks a tar, and lands under `COPYLEFT_OWN` alone; an archive
+    of the verified artifacts (`_locked_files`) is upstream's and lands anywhere else, by whatever spelling of its name. A step whose
+    file or place holds a variable is refused, and so is `--parents`, since where it lands cannot be read. What a stage
+    takes from another stage's own places lands under /opt/knight, and nothing else does: a file of the folder may
+    always land there, so nothing of upstream's stands there. The wrapper's source may go anywhere in a stage that
+    holds nothing fetched or taken from elsewhere, and no step hands it on."""
+    found: list[str] = []
+    stages: list[tuple[str, _Stage]] = []
+    now = _Stage(None, set(), False, [])
+    locked = _locked_files(folder)
+
+    def named(ref: str) -> _Stage | None:
+        if ref.isdigit() and int(ref) < len(stages):
+            return stages[int(ref)][1]
+        return next((stage for name, stage in reversed(stages) if name and name == ref.lower()), None)
+
+    def placed(path: str) -> str | None:
+        if "$" in path or (now.workdir is None and not path.startswith("/")):
+            return None
+        return _plain(posixpath.join(now.workdir or "/", path))
+
+    def lands(source: str, dest: str) -> str | None:
+        place = placed(dest)
+        into = dest.endswith("/") or dest.rsplit("/", 1)[-1] in (".", "..")
+        return place if place is None or not into else posixpath.join(place, source.rstrip("/").rsplit("/", 1)[-1])
+
+    for instruction in _dockerfile_lines(text):
+        name, flags, args = _docker_words(instruction)
+        where = f"{folder}/Dockerfile:{instruction[0]}"
+        if name == "FROM" and args:
+            base = named(args[0])
+            now = _Stage(None, set(), False, []) if base is None else _Stage(base.workdir, set(base.own), base.fetched, list(base.wrapper))
+            stages.append((args[2].lower() if len(args) > 2 and args[1].upper() == "AS" else "", now))
+        elif name == "WORKDIR" and args:
+            now = now._replace(workdir=placed(" ".join(args)))
+        elif name in ("COPY", "ADD") and (any("$" in word for word in (*flags, *args)) or any(flag.split("=", 1)[0] == "--parents" for flag in flags)
+                                          or now.workdir is None and args and not args[-1].startswith("/")):
+            found.append(f"{where}: {name} {' '.join((*flags, *args))} holds a variable, or --parents, or stands in a folder no WORKDIR of the file names, so "
+                         "where a file lands cannot be read; a copyleft tool's folder writes each one out")
+        elif name in ("COPY", "ADD") and len(args) > 1:
+            dest = args[-1]
+            taken = next((flag.split("=", 1)[1] for flag in flags if flag.startswith("--from=")), None)
+            for source in args[:-1]:
+                at = lands(source, dest)
+                if taken is not None:
+                    now = now._replace(fetched=True)
+                    held = named(taken)
+                    if held is None:
+                        if at is None or _under(at, COPYLEFT_OWN):
+                            found.append(f"{where}: COPY takes {source} of {taken} to {at or dest}; nothing but the folder's own files stands in /opt/knight")
+                        continue
+                    path = _plain(posixpath.join("/", source))
+                    odd = any(mark in source for mark in "$*?[")
+                    if (odd or any(_under(path, place) or _under(place, path) for place in (COPYLEFT_OWN, *held.own))) and (at is None or not _under(at, COPYLEFT_OWN)):
+                        found.append(f"{where}: COPY takes {source} of the stage {taken}, where a file of the folder may stand, to {at or dest}; "
+                                     "what comes from there goes to /opt/knight alone")
+                    elif at is not None and _under(at, COPYLEFT_OWN) and (odd or not any(_under(path, place) for place in (COPYLEFT_OWN, *held.own))):
+                        found.append(f"{where}: COPY takes {source} of the stage {taken} to {at}; nothing but the folder's own files stands in /opt/knight")
+                elif "://" in source or name == "COPY" and (_plain(source).lstrip("/") in locked or _of_artifacts(source, locked) and at is not None and _under(at, COPYLEFT_OWN)):
+                    now = now._replace(fetched=True)
+                    if at is None or _under(at, COPYLEFT_OWN):
+                        found.append(f"{where}: {name} puts {source}, which is upstream's, at {at or dest}; nothing but the folder's own files stands in /opt/knight")
+                elif name == "ADD":
+                    found.append(f"{where}: ADD puts {source} of the folder at {at or dest}, and unpacks it when it is a tar; a copyleft tool's "
+                                 "folder puts its own files by COPY")
+                elif source == COPYLEFT_WRAPPER:
+                    now.wrapper.append(where)
+                    now.own.add(placed(dest) or "/")
+                elif at is None or not _under(at, COPYLEFT_OWN):
+                    found.append(f"{where}: COPY puts {source} of the folder at {at or dest}, where it could change upstream's "
+                                 "source; a copyleft tool's folder puts its own files in /opt/knight alone")
+        elif name == "RUN" and any(_binds_folder(mount, named) for mount in re.findall(r"--mount[=\s]+(\S+)", instruction[1])):
+            found.append(f"{where}: RUN mounts the build folder, or a stage that may hold a file of it, so a step reads the folder's files with no COPY; "
+                         "a copyleft tool's folder takes no such mount")
+        elif name == "RUN" and (tool := _edits_source(instruction[1])) is not None:
+            found.append(f"{where}: RUN edits files with {tool}, and the folder says upstream's source is unmodified")
+        elif name == "RUN" and (tool := _moves_own(instruction[1], now.own, now.workdir)) is not None:
+            found.append(f"{where}: RUN hands a file of the folder to {tool} with a place outside /opt/knight, and the folder says upstream's source is "
+                         "unmodified")
+        if stages:
+            stages[-1] = (stages[-1][0], now)
+    found.extend(f"{where}: COPY puts {COPYLEFT_WRAPPER} in a stage that holds more than its base; the wrapper is built in a stage of its own"
+                 for where in dict.fromkeys(where for _, stage in stages if stage.fetched for where in stage.wrapper))
+    return found
+
+
+def check_copyleft_source(errors: list[str]) -> None:
+    """A copyleft tool's build folder says its source is upstream's own, and is held to it.
+
+    The folders are the wrapper folder and the extra builds of each catalog tool whose license names a General Public License,
+    the plain, the Affero or the Lesser one, and the ones of `COPYLEFT_PARTS`. Each one's README.md holds `COPYLEFT_LINE` once, on a line of its own; a folder that holds the
+    line and is none of these is held to it too. Its Dockerfile then changes nothing of upstream's in the forms
+    `_copyleft_build` reads: no file of the folder lands outside Knight's own places, and no step patches or edits in
+    place, or hands one of Knight's files to cp and its like. That every archive comes from a host the trust row names, and
+    that the file holds no instruction and no line these checks pass over (supply.unread_words), is check_tool_locks's to hold.
+
+    This proves those forms alone. A step can still change a source file another way, such as by a redirect, a cp in a
+    folder a variable names or of a path written as a pattern, an install by pip into /opt/knight or a script of the folder's. So
+    these forms do not stand in for reading the folder's changes."""
+    tools = yaml.safe_load((ROOT / "catalog/tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]
+    held = dict(COPYLEFT_PARTS)
+    for tool, t in sorted(tools.items()):
+        said = str(t.get("license") or "")
+        if COPYLEFT_NAMED.search(COPYLEFT.sub("", said)):
+            errors.append(f"catalog/tools.yaml: {tool}'s license, {said}, names a GNU license in a spelling the copyleft rule does not read; "
+                          "write it as the Software Package Data Exchange (SPDX) list does, such as GPL-3.0-only")
+        if COPYLEFT.search(said):
+            extras = t.get("extra_builds")
+            for folder in (t.get("wrapper"), *(extras if isinstance(extras, list) else ())):
+                if isinstance(folder, str) and supply.FOLDER.fullmatch(folder.rstrip("/")):
+                    held[folder.rstrip("/")] = f"{tool}'s license, {t['license']}"
+    for dockerfile in sorted(ROOT.glob("*/Dockerfile")):
+        folder = dockerfile.parent.name
+        try:
+            readme = (dockerfile.parent / "README.md").read_text(encoding="utf-8") if (dockerfile.parent / "README.md").exists() else ""
+            text = dockerfile.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            errors.append(f"{folder}: cannot be read for its copyleft source: {exc}")
+            continue
+        lines = readme.splitlines().count(COPYLEFT_LINE)
+        if folder in held and lines != 1:
+            errors.append(f"{folder}/README.md: holds the line `{COPYLEFT_LINE}` {lines} times and must hold it once, for {held[folder]}")
+        if folder in held or lines:
+            errors.extend(_copyleft_build(folder, text))
+
+
 def _staged_table() -> dict[str, tuple[tuple[str, str], ...]]:
     """images.STAGED, read from the module's source as a literal: importing knight.images needs packages the
     repo-checks job does not install (scripts/requirements.txt)."""
@@ -7914,6 +8152,7 @@ def run(args: argparse.Namespace) -> int:
     check_trust_pins(errors)
     check_trust_roots(errors)
     check_tool_locks(errors)
+    check_copyleft_source(errors)
     check_extra_builds(errors)
     check_seccomp(errors)
     check_techniques(errors)
