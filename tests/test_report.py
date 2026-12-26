@@ -3764,6 +3764,35 @@ def test_registry_words_in_a_reason_with_no_outside_field_are_withheld_in_the_sa
     assert problems == {"full": [], "sanitized": []}
 
 
+@pytest.mark.parametrize("kind", ["authorization_check", "authorization_revoked"])
+def test_a_proof_reason_naming_the_address_a_hosts_own_file_was_refused_at_is_withheld_in_the_sanitized_tier(home, signed, kind):
+    # Knight fetches a host's own file only from an address the screen allows
+    # (authorize.Prover.screened_address). Its refusal quotes the host and the screen's reason, which names the address
+    # the host's name resolves to, and a decoy keeps its class through Prover._record_or_file (DecoyAnswer, the raise
+    # tests/fixtures/report/reason-sites.json lists). No field of the entry holds that address, so the sanitized tier
+    # withholds the whole reason (REASON) and prints neither host, address nor the screen's words; the full tier keeps
+    # them. A pin: report.py needed no change for A069, so this passes without A069 too.
+    report = importlib.import_module("knight.report")
+    authorize = importlib.import_module("knight.authorize")
+    scan()
+    host, decoy = SCAN["target"], "192.0.2.177"
+    screened = (f"Knight fetches a file of {host} only from an address its resolvers agree on and the scope's lists allow: "
+                f"{host!r} resolves to or through {decoy}, which the scope flags as a decoy, lane stops")
+    reason = f"{screened}. {authorize.RECORD_CHECKED}no TXT record at _knight-authorization.{host}"
+    if kind == "authorization_check":
+        proof(host, verified=False, method="well_known", reason=reason, decoy=True)
+    else:
+        audit.append(ENGAGEMENT, kind, {"entry": host, "reason": reason, "containers_killed": [], "kill_error": None})
+    full, raw, problems = tiers_linted(signed)
+    assert host in full and decoy in full and "flags as a decoy" in full
+    # Read as a client sees it: the file writes a dot outside a code span with a backslash before it.
+    seen = text_of(raw.encode("utf-8"))
+    for said in (host, decoy, "flags as a decoy", "resolves to or through", "fetches a file of"):
+        assert said not in seen, said
+    assert report.REASON_WITHHELD in seen
+    assert problems["sanitized"] == []
+
+
 @pytest.mark.parametrize("where", ["path", "url"])
 def test_a_query_split_by_semicolons_is_learned_value_by_value(home, signed, where):
     # X-sanitized fix round, deviation 4's residual (a run showed it): a query split by ';' was learned as one

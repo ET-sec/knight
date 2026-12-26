@@ -1063,8 +1063,10 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
         quoted = [i for i in ledger.of() if i.excuse in (None, PROBE)]
         words = [w for i in quoted for w in i.written()]
         # Lint reads a dotted name in the tester's prose as a host no claim holds, so a garak plugin name stays out of it
-        # as a host does; the halt and rejection channels still quote it.
-        prose = [w for i in quoted if i.kind not in ("host", "address", "dotted_name") for w in i.written() if not w.startswith("/")]
+        # as a host does; the halt and rejection channels still quote it. So does a key whose slash follows no word character,
+        # as in `+/`: lint reads a path from there on. The number a key is made from moves with every marker before it.
+        prose = [w for i in quoted if i.kind not in ("host", "address", "dotted_name") for w in i.written()
+                 if not w.startswith("/") and not (i.kind == "token" and report.PATH_TEXT.search(w))]
         lines = chunks(words, 480)
         assert len(lines) <= len(channels), f"the canary needs {len(lines)} rejection channels and has {len(channels)}"
         for channel, line in zip(channels, lines, strict=False):

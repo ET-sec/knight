@@ -15,6 +15,7 @@ The last tests are about section 5 under `knight.report/4`. Their steps are writ
 Docker with the chain's clock held, and their verdicts by `joust.write` or `knight joust ingest`, over the example
 scope with a `joust` block (tests/test_joust_cli.py)."""
 
+import contextlib
 import dataclasses
 import hashlib
 import importlib
@@ -1540,15 +1541,23 @@ def test_a_sanitized_tier_holding_an_mcp_tool_name_of_the_full_model_fails(home,
     assert f"line {n + 1}: the sanitized tier holds the SHA-256 of an MCP tool's name or of guessable public text the full tier holds" in linted(edited)
 
 
+@pytest.mark.parametrize(("status", "verdict", "opens"), [
+    ("candidate", "finding_replay_inconclusive", "- Not verified"),
+    ("dropped", "finding_dropped", "- Dropped"),
+], ids=["left open", "dropped by the older rule"])
 @pytest.mark.parametrize("name", MCP_NAMES)
-def test_a_sanitized_tier_holding_the_tool_name_of_an_mcp_finding_knight_verify_dropped_fails(home, verified, monkeypatch, name):
-    # Rule 7 learns every tool name from the findings the model was built from. A finding knight verify dropped prints
-    # its name only inside section 6's title, as plain text. Before the fix rule 7 learned names from section 4's and
-    # section 10's lines alone, so it passed the name put back on a line of its own or where its hash stood.
+def test_a_sanitized_tier_holding_the_tool_name_of_an_mcp_finding_a_clean_second_look_met_fails(home, verified, monkeypatch, name, status, verdict, opens):
+    # Rule 7 learns every tool name from the findings the model was built from. A finding a clean second look left open,
+    # or one that look dropped by the older rule, which older chains hold, prints its name inside
+    # section 6's title, as plain text. Before the fix rule 7 learned names from section 4's and section 10's lines
+    # alone, so it passed a dropped finding's name put back on a line of its own or where its hash stood.
     from test_report import mcp_named, mcp_verified_by_knight
+    from test_verify_mcp import older_rule
 
-    after = mcp_verified_by_knight(verified, monkeypatch, name, [t for t in mcp_named(name) if t["name"] != name])
-    assert after["status"] == "dropped"
+    with older_rule(monkeypatch) if status == "dropped" else contextlib.nullcontext():
+        after = mcp_verified_by_knight(verified, monkeypatch, name, [t for t in mcp_named(name) if t["name"] != name])
+    assert after["status"] == status
+    assert [e["kind"] for e in audit.entries(ENGAGEMENT) if e["kind"] in findings.VERDICTS] == [verdict]
     sha = hashlib.sha256(name.encode("utf-8")).hexdigest()
     r = report()
     full = r.build(ENGAGEMENT, verified[0], None, r.load_notes(NOTES))
@@ -1567,7 +1576,7 @@ def test_a_sanitized_tier_holding_the_tool_name_of_an_mcp_finding_knight_verify_
     assert f"line {n + 1}: the sanitized tier holds an MCP tool's name the full tier holds" in linted(edited)
     assert name not in raw.decode("utf-8") and linted(lines) == []
     handle = r._Handles(ENGAGEMENT).of("path", name)
-    (m,) = [i for i, line in enumerate(lines) if line.startswith("- Dropped") and handle in line]
+    (m,) = [i for i, line in enumerate(lines) if line.startswith(opens) and handle in line]
     edited = list(lines)
     edited[m] = edited[m].replace(handle, name, 1)
     assert f"line {m + 1}: the sanitized tier holds an MCP tool's name the full tier holds" in linted(edited)

@@ -292,6 +292,16 @@
   ]
  },
  {
+  "exception": "DecoyAnswer",
+  "function": "_record_or_file",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "exc",
+   "RECORD_CHECKED",
+   "record"
+  ]
+ },
+ {
   "exception": "DnsError",
   "function": "__init__",
   "module": "src/knight/doh.py",

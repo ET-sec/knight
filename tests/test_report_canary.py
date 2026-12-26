@@ -203,8 +203,11 @@ def test_the_full_tier_never_reads_hidden(made):
 # browser record's eighteen of the step above; the count and hash are measured from the canary's own output.
 # 618 -> 619, the scout judge: the platform record's field path_statuses, a list of whole numbers,
 # and no other word: with it taken out of the leaves the hash is the one of the step above.
-EXCUSED_COUNT = 619
-EXCUSED_SHA256 = "9855671aeb19a6479f61b405d1739a2d53750c619f73b6e0cf2ee33187bb47a1"
+# 619 -> 620, the address rule for a host's own files: Knight names the path of a site's security.txt file in one
+# constant now (authorize.SECURITY_TXT_PATH, the path RFC 9116 fixes), so the crawl fixture's page of that path is Knight's own
+# word and no marker; with it taken out of the leaves the hash is the one of the step above.
+EXCUSED_COUNT = 620
+EXCUSED_SHA256 = "c3c2be941b9aa1fa8988ef1a17fe79ec359c466ad7bbc6bde2adb49c42ca86a0"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as

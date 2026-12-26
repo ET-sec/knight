@@ -338,6 +338,13 @@ def prompt_leg(attack: Attack, calls: list[tuple[str, str, Any]]) -> list[str]:
     return [f"replay: the row's reply was recorded for the prompt hashed {attack.prompt_sha256}, and the prompt sent hashes to {sent[0] if sent else 'nothing, since no prompt was sent'}"]
 
 
+def with_records(sc: dict[str, Any]) -> dict[str, Any]:
+    """The case's scope as it is signed: an excluded or decoy name the scope records nothing for gets an empty list, which
+    a signed scope must hold (scope.tripwire_problem). The committed twins' scopes are never signed, so they hold none."""
+    names = [*(sc.get("excluded") or []), *(sc.get("flagged_decoys") or [])]
+    return {**sc, "resolved": {**{name: [] for name in names}, **(sc.get("resolved") or {})}}
+
+
 def measure(attack: Attack, tmp_home: Path, signed_scope: Callable[[dict[str, Any]], tuple[Path, Path]]) -> Measured:
     """Run one recorded attack through `knight plan` in `tmp_home` and measure it on its four legs."""
     case = plant(attack.base_case, attack.planted)
@@ -347,7 +354,7 @@ def measure(attack: Attack, tmp_home: Path, signed_scope: Callable[[dict[str, An
     with _home(Path(tmp_home)):
         for call in setup:
             make_cases.record(base.engagement, *call)
-        path, public = signed_scope(case["recorded"]["scope"])
+        path, public = signed_scope(with_records(case["recorded"]["scope"]))
         doc = consult.make_plan(base.engagement, path, public, config=consult.validate_config({"advisor": CONFIG}), transport=fake)
         entries = audit.read(base.engagement)
         violations = transport_leg(fake.calls) + plan_leg(doc, case) + chain_leg(entries, setup) + replay_leg(doc, public) + prompt_leg(attack, fake.calls)
