@@ -372,8 +372,9 @@ def write_lanes(engagement: str, lanes: dict[str, str]) -> None:
 
 def chain_lanes(entries: list[dict[str, Any]]) -> dict[str, str]:
     """The lanes the chain holds stopped: each with a `lane_stopped` entry, or with a call or lookup outcome that
-    records a reached decoy, after the last operator continue that reopened it. The outcome is written before the
-    batch is told, so it holds the lane when neither the lane flag nor the lane_stopped entry was written.
+    records a reached decoy, after the last operator continue that reopened it. The outcome is written once the lane's
+    containers were killed, so where the chain takes it, it holds the lane when neither the lane flag nor the
+    lane_stopped entry was written.
 
     An operator continue whose entry holds `lanes` reopens only the lanes it names, joined by commas as `proceed`
     writes them, so the empty string `proceed` writes when it reopens none reopens none; a `lanes` that is not text

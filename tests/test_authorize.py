@@ -1146,10 +1146,24 @@ def test_a_proof_that_stops_holding_kills_though_the_chain_takes_nothing_and_the
     assert [refused for refused, _ in kills] == [True] and "no longer holds: no owner's record" in cred.revoked_reason
     said = capsys.readouterr().err
     assert "the run is stopped: the owner's proof for app.example.test no longer holds: no owner's record" in said
-    assert said.count("the run is stopped: ") == 1 and "killed 1 running container of the stopped run" in said
+    assert said.count("the run is stopped: ") == 1 and "killed 1 running container of this engagement" in said
     assert said.index("the run is stopped: ") < said.index("killed 1 running container")
     assert "warning: the audit chain did not take this stop's entry, authorization_revoked, nor the entry of the check behind it" in said
     assert ("lock" if how == "a_held_lock" else "No space left") in said
+
+
+def test_a_stop_whose_kill_was_not_confirmed_never_says_that_what_ran_is_killed(monkeypatch, capsys):
+    world, prover, cred, sc, _ = _proven_run(monkeypatch)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: audit.Killed(["c1"], ["the daemon did not answer"], [], []))
+    world.records = {}
+    world.publish()
+    world.clock[0] += prover.recheck_after + timedelta(seconds=1)
+    capsys.readouterr()
+    with _chain_takes_nothing(monkeypatch, "a_full_disk"):
+        assert cred.renew() is False
+    said = capsys.readouterr().err
+    assert "killed 1 running container of this engagement. Not every kill was confirmed: the daemon did not answer" in said
+    assert "not every kill was confirmed, and no new call starts" in said and "what ran is killed" not in said
 
 
 @pytest.mark.parametrize("how", ["a_held_lock", "a_full_disk"])

@@ -2048,7 +2048,7 @@ def halt(engagement: str, reason: str, by: str, tell: Callable[[str], None] | No
             with contextlib.suppress(Exception):
                 tell(f"killed {sum(len(r['killed']) for r in found)} running containers on the daemons Knight knows"
                      + ("; new calls are refused" if unwritten is None else "; new calls are NOT refused")
-                     + f". Still waiting for the audit chain, whose lock another process may hold: up to {LOCK_SECONDS:g} seconds, three times at most. "
+                     + f". Still waiting for the audit chain, whose lock another process may hold: up to {LOCK_SECONDS:g} seconds each time it is asked, four times at most. "
                      "Let this halt end by itself: it kills what started since, and records the halt")
         return found
 

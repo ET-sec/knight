@@ -585,7 +585,8 @@ def test_the_person_who_waits_is_told_what_for_and_nobody_else_is(home, real_sto
     worker.join(20)
     assert told and len(lines) == 1
     assert lines[0].startswith("killed 1 running containers on the daemons Knight knows; new calls are refused. Still waiting for the audit chain")
-    assert "Let this halt end by itself" in lines[0]
+    # Two reads of the chain, the halt's entry, and the entry that says why it is incomplete.
+    assert "up to 60 seconds each time it is asked, four times at most" in lines[0] and "Let this halt end by itself" in lines[0]
     # With the lock free there is nothing to say, and a line that cannot be printed costs the halt nothing.
     audit.halt("lab-001", "again", "tester", tell=lines.append)
     assert len(lines) == 1

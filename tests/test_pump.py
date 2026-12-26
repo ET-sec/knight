@@ -26,11 +26,12 @@ import struct
 import sys
 import threading
 import time
+import types
 import zlib
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import yaml
@@ -2240,7 +2241,7 @@ def test_a_lane_stop_whose_entry_was_never_written_is_held_after_a_restart_by_it
 def test_a_lane_whose_decoy_was_reached_is_held_after_a_restart_with_no_lane_stop_entry_and_no_flag(
         monkeypatch, signed):
     """The lane flag cannot be written, so the hold returns an error, and knightd dies before
-    the lane_stopped entry. The decoy call's own outcome entry, which run.py writes before the batch is told, records
+    the lane_stopped entry. The decoy call's own outcome entry, which run.py writes once the lane is killed, records
     that the decoy was reached, and the next knightd holds the lane from it. Failed before its change: b0 ran with
     the lane open."""
     kf.scheduler_slots(3)
@@ -2291,6 +2292,14 @@ def test_a_lane_whose_decoy_was_reached_is_held_after_a_restart_with_no_lane_sto
     assert starts.targets() == ["lure.lab.test", "bw.lab.test"]
     assert [rows[i].state for i in b] == ["refused", "done"]
     assert control.read_lanes(ENG).keys() == {"scout"}
+
+
+def test_a_lane_flag_that_cannot_be_written_promises_the_outcome_entry_only_if_the_chain_takes_it():
+    """The outcome entry is written after the kill, and a disk too full for the lane flag is too full for it as well."""
+    said: list[str] = []
+    lanes = types.SimpleNamespace(hold=lambda engagement, lane, why: OSError("no space left"))
+    pump.Pump._stop_lane(cast(Any, types.SimpleNamespace(lanes=lanes, _warn=said.append)), ENG, "scout", "a decoy")
+    assert len(said) == 1 and said[0].endswith("the decoy call's outcome entry holds it, if the audit chain takes that entry")
 
 
 @pytest.mark.parametrize("kind", ["call", "osint_query"])

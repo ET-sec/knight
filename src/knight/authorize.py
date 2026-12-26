@@ -1180,7 +1180,7 @@ class Prover:
             _say(f"the run is stopped: {why}; killing what runs, no new call starts")
             done.append(audit.stop_containers(engagement))
             missed = "; ".join(getattr(done[0], "errors", []))
-            _say(f"killed {len(done[0])} running container{'' if len(done[0]) == 1 else 's'} of the stopped run"
+            _say(f"killed {len(done[0])} running container{'' if len(done[0]) == 1 else 's'} of this engagement"
                  + (f". Not every kill was confirmed: {missed}" if missed else ""))
             if own is not None:
                 try:
@@ -1216,7 +1216,8 @@ class Prover:
                 self._late += [("authorization_check", write) for write in unwritten]
                 if not written:
                     self._late.append(("authorization_revoked", stop_line))
-            _say(f"warning: the audit chain did not take {missing} ({exc}); what ran is killed and no new call starts all the same")
+            _say(f"warning: the audit chain did not take {missing} ({exc}); "
+                 + ("not every kill was confirmed, and no new call starts" if getattr(killed, "errors", []) else "what ran is killed and no new call starts all the same"))
             raise
 
     def _write_stop(self, engagement: str, entry: str, result: dict[str, Any], stale: bool, killed: audit.Killed) -> None:
