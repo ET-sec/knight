@@ -71,7 +71,7 @@ A waiver is a JSON file at `$KNIGHT_HOME/waivers/<hex>.json`, with the same `<he
 - `expires` is an ISO 8601 date or date and time. One with no time zone is read in Coordinated Universal Time (UTC). On and after that moment the waiver no longer applies. A bare date means 00:00 UTC at the start of that day, so the example above last applies on 2026-11-29; write `2026-11-30T23:59:59+00:00` to keep it through the 30th.
 - `reason` must say why running the image is acceptable until then.
 
-A waiver missing any of these, naming another id or already expired is ignored, and the refusal says which. Each call that runs under a waiver writes an `image_waiver` entry to the engagement's audit chain with the image, its id, the finding count, the scan time, the expiry, the reason and the SHA-256 of the waiver file. That entry does not make an approved plan stale.
+A waiver missing any of these, writing one field twice, holding any other field, naming another id or already expired is ignored, and the refusal says which. Each call that runs under a waiver writes an `image_waiver` entry to the engagement's audit chain with the image, its id, the finding count, the scan time, the expiry, the reason and the SHA-256 of the waiver file. That entry does not make an approved plan stale.
 
 ## OPA is behind
 

@@ -1278,3 +1278,65 @@ def test_the_name_walk_sees_each_form_and_spares_an_overload() -> None:
         "    def value(self, v): pass\n"
     )
     assert _names_bound_twice(ast.parse(source)) == [("helper", 3), ("other", 5), ("path", 7), ("test_a", 10)]
+
+
+def json_keys(tmp_path, files: dict[str, bytes], untracked: dict[str, bytes] | None = None) -> list[str]:
+    """What check_json_keys says of a repository that tracks `files` and holds `untracked` beside them."""
+    for name, data in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes(data)
+    gitrepo.init(tmp_path)
+    gitrepo.stage(tmp_path, *files)
+    for name, data in (untracked or {}).items():
+        (tmp_path / name).write_bytes(data)
+    mod = load()
+    errors: list[str] = []
+    mod.check_json_keys(errors, mod.facts.Tree(tmp_path))
+    return errors
+
+
+# Python's reader keeps the last of two equal keys and says nothing, so a person could read one value of a shipped schema
+# or a system call list and Knight use the other. The readers of the files a person writes at a client refuse it themselves.
+JSON_LAST = "a JSON library keeps the last and says nothing, so write it once"
+
+
+def test_every_json_file_a_person_edits_in_the_repository_writes_each_key_once():
+    errors: list[str] = []
+    load().check_json_keys(errors)
+    assert errors == []
+
+
+def test_a_key_written_twice_in_a_tracked_json_file_is_an_error_that_names_it(tmp_path):
+    errors = json_keys(tmp_path, {
+        "schemas/a.schema.json": b'{"type": "object", "properties": {"id": {"type": "string", "type": "integer"}}}',
+        "seccomp/b.JSON": b'[{"names": ["read"]}, {"names": ["ptrace"], "names": ["read"]}]',
+        "config/c.json": b'{"a": {"x": 1}, "b": {"x": 1}, "A": 2}',
+        "config/two.json": b'{"b": 1, "a": 1, "a": 2, "b": 2}',
+        "evals/d.jsonl": '{"a": "one \u2028 line"}\n\n{"a": 1, "a": 2}\n'.encode(),
+        "docs/note.md": b'{"a": 1, "a": 2}',
+        # What a test holds and what Knight recorded are no files a person edits, and a sealed record is no JSON at all.
+        "tests/fixtures/tool.json": b'{"a": 1, "a": 2}',
+        "demo/home/run-done.json": b"knight sealed \x96\xff",
+        # Written by hand, though it stands in the demo (demo/README.md).
+        "demo/falco-alerts.jsonl": b'{"rule": "a", "rule": "b"}\n',
+    }, untracked={"config/mine.json": b'{"a": 1, "a": 2}'})
+    assert errors == [
+        f"config/two.json: one object writes the key 'a' twice; {JSON_LAST}",
+        f"config/two.json: one object writes the key 'b' twice; {JSON_LAST}",
+        f"demo/falco-alerts.jsonl:1: one object writes the key 'rule' twice; {JSON_LAST}",
+        f"evals/d.jsonl:3: one object writes the key 'a' twice; {JSON_LAST}",
+        f"schemas/a.schema.json: one object writes the key 'type' twice; {JSON_LAST}",
+        f"seccomp/b.JSON: one object writes the key 'names' twice; {JSON_LAST}",
+    ]
+
+
+@pytest.mark.parametrize("data", [b"{", b"", b"\xff\xfe", b"[" * 100_000], ids=["cut", "empty", "not-utf-8", "too-deep"])
+def test_a_tracked_json_file_that_cannot_be_read_is_an_error(tmp_path, data):
+    (error,) = json_keys(tmp_path, {"config/a.json": data})
+    assert error.startswith("config/a.json: cannot be read as JSON: ") and len(error) < 300
+
+
+def test_a_run_of_the_checker_asks_for_the_json_keys():
+    import inspect
+
+    assert "    check_json_keys(errors)\n" in inspect.getsource(load().run)

@@ -773,7 +773,9 @@ def _descriptor(data: bytes, tmp_path) -> str:
     (b"Example Officer", "are not a JSON object"),
     (b"\xff\xfe", "are not a JSON object"),
     (b" " * (65536 + 1), "are longer than 65536 bytes"),
-], ids=["a-key-too-many", "a-key-missing", "a-list", "not-json", "not-utf-8", "too-long"])
+    # json keeps the last of two answers and says nothing, so the record would hold one nobody meant. Failed before: recorded.
+    (json.dumps({name: FIELDS[name] for name in PERSONAL}).encode()[:-1] + b', "title": "Another"}', "write one field twice"),
+], ids=["a-key-too-many", "a-key-missing", "a-list", "not-json", "not-utf-8", "too-long", "a-key-twice"])
 def test_a_fields_descriptor_that_is_not_the_five_fields_is_refused(tmp_path, capsys, data, said):
     path, key, pub = signed(tmp_path, letter())
     keyed("eng-1", scope.verify(path, pub))

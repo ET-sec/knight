@@ -6,7 +6,9 @@ as a yaml.YAMLError, so a reader that already refuses a file that is not YAML re
 refuses a merge key (<<) too: a doubled key inside one is never built as a mapping of its own, and PyYAML 6.0.4 changed
 which of two merged mappings wins.
 
-`calls` reads the JSON files of calls (`knight run --calls`, `knight ci`) the same way, so the two cannot come apart.
+`calls` reads the JSON files of calls (`knight run --calls`, `knight ci`) the same way, so the two cannot come apart. `value`
+reads one JSON value that a person writes: an image waiver, and a phone callback's answers. What carries a signature
+has its own strict reader, signer.loads.
 
 A scope has a stricter reader of its own (scope.ScopeReader), as the catalog (tools.CatalogReader), the trust table
 (supply.trust_rows), the knowledge base (kb) and the emulation screen (emulate_screen.Reader) do.
@@ -62,6 +64,11 @@ def _once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     if len(found) != len(pairs):
         raise FieldTwice("one object names one field twice")
     return found
+
+
+def value(text: str | bytes) -> Any:
+    """The one JSON value in `text`, as json.loads reads it, or FieldTwice when an object in it names a field twice."""
+    return json.loads(text, object_pairs_hook=_once)
 
 
 def calls(text: str) -> list[Any]:

@@ -61,7 +61,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from knight import approval, audit, confine, daemons, observe, parse, supply
+from knight import approval, audit, confine, daemons, observe, onekey, parse, supply
 from knight.gate import repo_root
 
 FOLDER = re.compile(r"[a-z0-9_-]+")
@@ -975,6 +975,9 @@ def not_kept(new: dict[str, Any], now: datetime | None = None) -> str | None:
     return None
 
 
+WAIVER_FIELDS = {"image_id", "expires", "reason"}
+
+
 def waiver(image_id: str, now: datetime | None = None) -> tuple[dict[str, Any] | None, str]:
     """The waiver for this image id when it applies now, with the hash of its file; otherwise None and why not."""
     path = waiver_path(image_id)
@@ -982,11 +985,16 @@ def waiver(image_id: str, now: datetime | None = None) -> tuple[dict[str, Any] |
         return None, f"no waiver at {path}"
     try:
         raw = path.read_bytes()
-        body = json.loads(raw)
-    except (OSError, ValueError):
+        body = onekey.value(raw)
+    except onekey.FieldTwice:
+        return None, f"the waiver {path} writes one field twice in one object, so what a person reads need not be what applies: write it once"
+    except (OSError, ValueError, RecursionError):
         return None, f"the waiver {path} cannot be read as JSON"
     if not isinstance(body, dict):
         return None, f"the waiver {path} is not a JSON object"
+    if not set(body) <= WAIVER_FIELDS:
+        # A field Knight passes over in silence could show a person another end, or another image, than the one that applies.
+        return None, f"the waiver {path} holds a field that is none of image_id, expires and reason; take it out"
     named = body.get("image_id")
     if named != image_id:
         return None, f"the waiver {path} names {str(named)[:19]}, another image"

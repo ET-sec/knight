@@ -957,6 +957,41 @@ def test_a_waiver_that_is_not_a_json_object_does_not_apply(tmp_path, monkeypatch
     assert not audit.chain_path("eng-scan").exists()
 
 
+def test_a_waiver_that_writes_one_field_twice_does_not_apply(tmp_path, monkeypatch):
+    """json keeps the last of two and says nothing, so a waiver could show an end that has passed and let a flagged image
+    run on the second. Failed before: the call went on."""
+    _built(tmp_path, monkeypatch)
+    _record()
+    path = _waiver()
+    held = json.loads(path.read_text())
+    ends = json.dumps(held["expires"])
+    for text in (f'{{"image_id": "{IMAGE_ID}", "expires": "2026-01-01", "reason": "looked at", "expires": {ends}}}',
+                 f'{{"image_id": "{IMAGE_ID}", "expires": {ends}, "reason": "looked at", "note": {{"by": "a", "by": "b"}}}}'):
+        path.write_text(text)
+        with pytest.raises(images.ImageError, match="is refused: ") as caught:
+            images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan")
+        assert f"the waiver {path} writes one field twice in one object" in str(caught.value) and "looked at" not in str(caught.value)
+    assert not audit.chain_path("eng-scan").exists()
+    page = (Path(__file__).resolve().parents[1] / "docs" / "tool-freshness.md").read_text(encoding="utf-8")
+    assert "writing one field twice" in page and "holding any other field" in page
+
+
+@pytest.mark.parametrize(("text", "said"), [
+    (f'{{"image_id": "{IMAGE_ID}", "Expires": "2026-01-01", "expires": "2099-01-01", "reason": "looked at"}}', "holds a field that is none of image_id, expires and reason"),
+    ("[" * 100_000, "cannot be read as JSON"),
+], ids=["another end beside it", "nested past reading"])
+def test_a_waiver_that_shows_another_end_or_cannot_be_read_does_not_apply(tmp_path, monkeypatch, text, said):
+    """Knight passed over a field it does not know, so `Expires` could show an end that has passed; and a file
+    nested past the parser's depth ended in a traceback."""
+    _built(tmp_path, monkeypatch)
+    _record()
+    path = _waiver()
+    path.write_text(text)
+    with pytest.raises(images.ImageError, match="is refused: ") as caught:
+        images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan")
+    assert f"the waiver {path} {said}" in str(caught.value) and "2026-01-01" not in str(caught.value)
+
+
 def test_a_waiver_with_a_bare_date_ends_at_the_start_of_that_day_in_utc():
     # Pins behavior docs/tool-freshness.md states: "expires": "2026-11-30" last applies on 2026-11-29.
     _waiver(expires="2026-11-30")

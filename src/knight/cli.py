@@ -1600,7 +1600,10 @@ def _personal_fields(fd: int | None) -> dict[str, Any]:
     if len(data) > _FIELDS_FD_BYTES:
         raise callback.CallbackError(f"the personal fields on file descriptor {fd} are longer than {_FIELDS_FD_BYTES} bytes")
     try:
-        doc = json.loads(data.decode("utf-8"))
+        doc = onekey.value(data.decode("utf-8"))
+    except onekey.FieldTwice:
+        raise callback.CallbackError(f"the personal fields on file descriptor {fd} write one field twice, so one of two answers would be "
+                                     "recorded and the other lost: write each once") from None
     except (UnicodeDecodeError, ValueError, RecursionError):
         raise callback.CallbackError(f"the personal fields on file descriptor {fd} are not a JSON object") from None
     if not isinstance(doc, dict) or set(doc) != set(callback.PERSONAL):

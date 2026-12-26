@@ -7865,6 +7865,37 @@ def _carries_python(path: str) -> bool:
     return path in ("/", "/usr") or path == "/usr/local" or path.startswith("/usr/local/")
 
 
+# Recorded by Knight's own demo run or held by a test, so no person edits them; the demo's run records are sealed, so no JSON.
+JSON_NOT_EDITED = ("demo/home/", "tests/")
+
+
+def check_json_keys(errors: list[str], tree: facts.Tree | None = None) -> None:
+    """Every .json and .jsonl file git tracks and a person edits writes each key once in its object: the schemas, the system call
+    lists, the authorization registries, the lab's definitions. Python's reader keeps the last of two and says nothing, so a
+    reviewer could read one value and Knight use the other. JSON gives no line for a key, so the error names the key."""
+    source = tree or facts.Tree(ROOT)
+    for name in source.names():
+        if not name.lower().endswith((".json", ".jsonl")) or name.startswith(JSON_NOT_EDITED):
+            continue
+        twice: set[str] = set()
+
+        def once(pairs: list[tuple[str, object]], twice: set[str] = twice) -> dict[str, object]:
+            keys = [key for key, _ in pairs]
+            twice.update(key for key in keys if keys.count(key) > 1)
+            return dict(pairs)
+
+        try:
+            text = source.read(name)
+            parts = [(f":{n}", line) for n, line in enumerate(text.split("\n"), 1) if line.strip()] if name.lower().endswith("l") else [("", text)]
+            for at, part in parts:
+                twice.clear()
+                json.loads(part, object_pairs_hook=once)
+                errors += [f"{name}{at}: one object writes the key {key!r} twice; a JSON library keeps the last and says nothing, so write it once"
+                           for key in sorted(twice)]
+        except (OSError, ValueError, RecursionError) as exc:
+            errors.append(f"{name}: cannot be read as JSON: {str(exc)[:200]}")
+
+
 def check_python_cleanup(errors: list[str], tree: facts.Tree | None = None, guarded_images: list[str] | None = None) -> None:
     """In every stage built on a Python image, no RUN names a /usr/local/lib/pythonX.Y path by hand and no line names one
     on another minor than the base's; and an image whose last stage is built on Python, or copies /, /usr or a path
@@ -8260,6 +8291,7 @@ def run(args: argparse.Namespace) -> int:
     check_python_cleanup(errors)
     check_python_base(errors)
     check_sensors(errors)
+    check_json_keys(errors)
     check_data_map(errors)
     check_long_functions(errors)
     for w in warnings:
