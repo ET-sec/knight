@@ -2211,6 +2211,36 @@ def test_a_target_with_no_done_call_is_listed(home, signed):
     assert rows_with(rendered(signed), 7, "no call ran") == []
 
 
+def test_section_7_says_a_platform_could_not_be_called_open_or_closed(home, signed):
+    # The report said nothing of it, so a client read a host with no finding. The sanitized tier says it
+    # too and names no platform, and a report an earlier renderer wrote keeps its bytes.
+    from test_findings import AGENT_PROBE_FIXTURES, probe_raw
+
+    def raw(version_status):
+        lines = [json.loads(line) for line in (AGENT_PROBE_FIXTURES / "ollama.jsonl").read_text().splitlines()]
+        lines[parse.AGENT_PATHS.index("/api/version")].update(status=version_status, markers=[], version=None)
+        return "".join(json.dumps(line) + "\n" for line in lines).encode()
+
+    scan()
+    call = probe_raw(raw(500))
+    report = importlib.import_module("knight.report")
+    raws = render_and_lint(signed, report.RENDERER)
+    said = ("so this call does not say whether it asks for credentials and made no finding of it; unless another call settled it, "
+            "it may be open to anyone.")
+    for tier, made in raws.items():
+        ((shown, cid),) = rows_with(made, 7, "Open or closed not known: ")
+        assert said in shown and "ollama" not in made.decode().lower(), tier
+        assert seqs_of(made, cid) == {call["seq"]}
+    assert said not in text_of(render_and_lint(signed, "knight.report/9")["full"])
+    # Another call settles it, so the finding stands in the report and the line claims nothing for Knight.
+    probe_raw(raw(404), run_id="s2")
+    full = render_and_lint(signed, report.RENDERER)["full"]
+    ((shown, cid),) = rows_with(full, 7, "Open or closed not known: ")
+    assert said in shown and "Knight cannot say" not in shown and seqs_of(full, cid) == {call["seq"]}
+    (found,) = [f for f in findings.collect(ENGAGEMENT) if f["lane"] == "scout"]
+    assert found["status"] == "candidate" and found["id"] in text_of(full)
+
+
 @needs_opa
 def test_a_crawl_the_planner_gave_up_on_is_listed(home, signed, idle_daemons):
     from test_plan import scan as nmap_scan

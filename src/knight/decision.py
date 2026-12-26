@@ -6,7 +6,8 @@ chain entry the plan was built up to, the scope hash, the policy that approved
 it, every candidate with its rank, priority, score factors and the
 exec_sha256 of what its call runs (plan.py records it per job key; decision
 0021), what was skipped and why, and under `silent` each target a finished port
-sweep found nothing open on and nothing else heard from (silent_targets). The entry is written only if nothing other than a plan
+sweep found nothing open on and nothing else heard from (silent_targets), and under
+`passed_over` each port a finished service scan ended on and no rule took (passed_over). The entry is written only if nothing other than a plan
 record landed in the chain after the plan's head, so a decision recorded
 there was made from the chain as it stands.
 
@@ -327,6 +328,48 @@ def silent_targets(recorded: dict[str, Any]) -> list[str]:
     return sorted(t for t in common._targets(sc)[0] if t in swept and f"host:{t}" not in answered)
 
 
+PASSED_OVER_WORDS = "a finished service scan found no web service there, so no rule looks at it; a site can answer under another name, or late, so look at it by hand"
+
+
+def passed_over(recorded: dict[str, Any]) -> list[dict[str, Any]]:
+    """The scope's targets with TCP ports a finished service scan ended on and no rule took, as {"target", "ports"}, in order.
+
+    web-1, and every rule set that holds it, asks nmap once about a port a sweep found open and works on it only when nmap
+    named HTTP there by probing (web_1._http_scheme). The target chooses what nmap hears: one that greets a silent client
+    as SSH and a browser with a page, closes each connection, or shuts nmap out after the sweep is asked nothing more, so
+    without this a loop would report the port as looked at. A port that truly speaks SSH is named too: no rule tests it.
+
+    Read from what the plan recorded: an open port nmap reported on, or was asked about by number, that it did not name
+    HTTP, and a port asked about by number that is no longer open, since a rule asks only about ports a sweep found open.
+    A port no service scan was asked about yet is still planned, and a port nmap's own sweep reported shut was never seen
+    open, so neither is named. Nor is one where another call got an answer, as a crawl a person started did, or one a
+    call of the ai or mcp lane finished at; one the scope lists for them and no call asked is a gap as any other. No name
+    nmap gave is kept, since the target chose it. Outside the rule sets, some of which are frozen, and outside the plan's hash, as silent_targets is."""
+    from knight.rules import common, web_1
+
+    graph, done = recorded.get("graph") or {}, recorded.get("done") or []
+    nodes = [n for n in graph.get("nodes") or [] if isinstance(n, dict)]
+    asked = {(f"host:{j.get('target')}", p) for j in done if j.get("lane") == "scout" and j.get("tool") == "nmap"
+             and (j.get("inputs") or {}).get("port_profile") == "listed" for p in (j.get("inputs") or {}).get("ports") or []}
+    looked = {(n.get("host"), n.get("address"), n.get("port")) for n in nodes
+              if n.get("kind") in ("web_app", "ai_endpoint", "mcp_server", "agent_platform") and not _no_answer(n)}
+    asked_there = {(f"host:{j.get('target')}", (j.get("inputs") or {}).get("port")) for j in done if j.get("lane") in ("ai", "mcp")}
+    found: dict[str, set[int]] = {}
+    for n in nodes:
+        host, port = str(n.get("host")), n.get("port")
+        if (n.get("kind") != "service" or n.get("protocol") != "tcp" or not isinstance(port, int) or (host, port) in asked_there
+                or (host, n.get("address"), port) in looked):
+            continue
+        by_number = (host, port) in asked
+        if n.get("state") == "open":
+            over = (by_number or "service" in (n.get("basis") or {})) and web_1._http_scheme(n) is None
+        else:
+            over = by_number
+        if over:
+            found.setdefault(host, set()).add(port)
+    return [{"target": t, "ports": sorted(found[f"host:{t}"])} for t in sorted(common._targets(recorded.get("scope") or {})[0]) if f"host:{t}" in found]
+
+
 def record_plan(doc: dict[str, Any], file_name: str, notes: dict[str, Any] | None = None) -> dict[str, Any]:
     """Write the plan's decision record into the audit chain. Refused if the chain moved since the plan was made.
 
@@ -358,6 +401,8 @@ def record_plan(doc: dict[str, Any], file_name: str, notes: dict[str, Any] | Non
     if silent := silent_targets(recorded):
         # Only a plan that has one names them, so every other entry keeps the shape it had.
         data["silent"] = silent
+    if over := passed_over(recorded):
+        data["passed_over"] = over
     if isinstance(recorded.get("advisor"), dict):
         from knight import advisor
 

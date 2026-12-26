@@ -188,6 +188,9 @@ of, or a stability check in error, with no failed check
 (`findings.mcp_fuzz_no_whole`), saying in fixed words (`NO_WHOLE_LIST`)
 that a list was paged, cut or got no answer, or that a check ended in
 error, so Knight never takes the run to show the server's tools stable,
+from `knight.report/10` on an "Open or closed not known" line for each target
+the agent probe found a platform on whose own path gave neither a success nor
+a not found (`findings.scout_untold`), which makes no finding,
 a "Not mapped whole" line for each done API map call whose record says the
 cap cut its script or page list (`_map_cut`), with the count of paths found
 and the count handed to the mapper, or that the count was not recorded,
@@ -4442,6 +4445,8 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
     if renderer not in NO_AI:
         lines += _ai_not_judged(chain, calls)
     lines += _no_whole_list(chain, calls)
+    if renderer not in NO_KEYED_REASONS:
+        lines += _platform_untold(chain, calls)
     lines += _map_cut(chain, calls)
     lost = [e for e in calls_at if e["data"].get("status") == ABANDONED]
     for egroup in _by_place(lost).values():
@@ -4785,6 +4790,23 @@ def _no_whole_list(chain: _Chain, calls: list[Ran]) -> list[Line]:
                            _v(group[0][1].get("target"), "host"), f", {_plural(len(group), 'definitions run', 'definitions runs')}: "
                            f"{NO_WHOLE_LIST[key]}, so Knight never takes {them} to show the server's tools stable."))
     return lines
+
+
+def _platform_untold(chain: _Chain, calls: list[Ran]) -> list[Line]:
+    """Section 7's line, from knight.report/10 on, for each target a done agent-probe call found a platform on that it
+    could not call open or closed (findings.scout_untold), so it never reads as a host with nothing to report. It speaks of
+    the calls it names alone, since another call, knight verify's among them, may have settled the platform. The line
+    names no platform: the sanitized tier learns such an id as a value of the target's, and knight findings names it."""
+    groups: dict[str, list[Ran]] = {}
+    for c in calls:
+        d = c[1]
+        if (d.get("lane"), d.get("tool"), d.get("profile")) == ("scout", *findings.SCOUT_SOURCE) and findings.scout_untold(c[2]):
+            groups.setdefault(str(d.get("target")), []).append(c)
+    return [_fact(chain.claim("call", _done(group), _call_hashes(group)), "Open or closed not known: ", *_where(group[0][1]),
+                  f", {_plural(len(group), 'call', 'calls')}: an agent platform answered there, and a path of its own gave neither a success nor a "
+                  f"not found, so {'this call does' if len(group) == 1 else 'these calls do'} not say whether it asks for credentials and made no "
+                  "finding of it; unless another call settled it, it may be open to anyone.")
+            for group in groups.values()]
 
 
 def _map_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:

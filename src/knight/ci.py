@@ -65,8 +65,10 @@ the defaults, the dry run refuses where `run`, whose verify writes, records that
 
 The exit code: `ERROR` (1) on any problem, `REACHED` (2) when a verified finding's ZAP risk is at or above
 `--fail-on`, else `CLEAN` (0). A problem is an error before the run, a halted call, a paused run, a call refused or
-failed for an infrastructure failure class (failure.INFRASTRUCTURE), or a finding whose verdict could not be recorded;
-1 wins over 2. A call the gate refuses or a tool that fails is coverage the SARIF file reports, and no problem, until
+failed for an infrastructure failure class (failure.INFRASTRUCTURE), a call or a replay that failed for any other
+cause, one refused for something the target did (class target_caused or decoy), a run none of whose calls ended done
+(`unfinished`), or a finding whose verdict could not be recorded; 1 wins over 2. A call the gate refuses for any other
+reason, beside one that ended done, is coverage the SARIF file reports, and no problem, until
 the gate has refused dispatch.PAUSE_AFTER_REFUSALS calls of the run for failure class target_caused: the dispatcher
 then pauses the run as likely injection, and the pause is a problem. Every
 finding section 4 of the report lists counts (`highest`): verified at the chain's head and rejected by no tester, at
@@ -757,6 +759,26 @@ def problems(results: list[runner.Result], paused: str | None) -> list[str]:
     return out
 
 
+def unfinished(results: list[runner.Result], replays: list[runner.Result]) -> list[str]:
+    """What makes a run exit 1 as not whole, though Knight itself met no fault: a call that failed for a
+    cause problems() does not count, such as a tool's own error or output its parser refused, which a hostile target can
+    bring about; a call refused for something the target did, such as a name that answers with another address the
+    second time (class target_caused or decoy; a decoy on a gate that was down has its line in problems()); and a run
+    none of whose calls ended done. Exit 0 would read as a clean scan. The replays still run,
+    since what the other calls found is worth its verdict. A run whose jobs the diff all left out has no call and no line."""
+    out = []
+    for what, made in (("", results), (" as a replay", replays)):
+        failed = sum(r.status == "failed" and r.failure_class not in failure.INFRASTRUCTURE for r in made)
+        if failed:
+            out.append(f"{_calls(failed)} not finished{what}: the tool failed or its output was refused, so the scan is not whole")
+        turned = sum(r.status == "refused" and r.failure_class in (failure.TARGET_CAUSED, failure.DECOY) and not gate.down(r.gate_no_answer) for r in made)
+        if turned:
+            out.append(f"{_calls(turned)} refused{what} for something the target did, so the scan is not whole")
+    if results and not out and not any(r.status == "done" for r in results):
+        out.append("no call of the run ended done, so nothing was scanned")
+    return out
+
+
 def _calls(n: int) -> str:
     return "1 call was" if n == 1 else f"{n} calls were"
 
@@ -1022,6 +1044,7 @@ def _job(scope_path: Path, public_key: Path, sarif_path: Path, verified: dict[st
             unrecorded = sum(o.result == "unrecorded" for o in checked.outcomes)
             if unrecorded:
                 trouble.append(f"{unrecorded} finding verdict{'s' if unrecorded != 1 else ''} could not be recorded")
+        trouble += unfinished(results, checked.results if checked is not None else [])
         if audit.halted(engagement):
             trouble.append(f"engagement {engagement} is halted")
         model = report.build(engagement, verified, None, note, public_key=public_key)

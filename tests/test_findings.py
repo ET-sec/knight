@@ -4790,6 +4790,35 @@ def test_a_platform_answering_401_or_403_on_its_own_paths_makes_no_without_crede
     assert [f for f in findings.collect(ENGAGEMENT) if f["standards"]["platform"] == "n8n"] == []
 
 
+@pytest.mark.parametrize("status", [500, 429, 302])
+@pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+def test_an_open_platform_whose_own_path_fails_is_named_and_never_reads_as_nothing_found(home, capsys, status, as_json):
+    # Ollama open to anyone, and one reply on /api/version that the target or a gateway chooses. The
+    # record makes no finding, and knight findings said "no findings recorded" alone, as of an empty host.
+    def raw(version_status):
+        lines = [json.loads(line) for line in (AGENT_PROBE_FIXTURES / "ollama.jsonl").read_text().splitlines()]
+        lines[parse.AGENT_PATHS.index("/api/version")].update(status=version_status, markers=[], version=None)
+        return "".join(json.dumps(line) + "\n" for line in lines).encode()
+
+    first = probe_raw(raw(status))
+    name = first["data"]["record"]
+    assert findings.collect(ENGAGEMENT) == []
+    assert findings.unjudged(ENGAGEMENT) == [(name, "auth_untold", "ollama")]
+    capsys.readouterr()
+    assert cli.main(["findings", ENGAGEMENT, *(["--json"] if as_json else [])]) == 1
+    out, err = capsys.readouterr()
+    line = f"not judged: record {name}: no word on whether it asks for credentials, so it may be open to anyone: ollama"
+    if as_json:
+        assert json.loads(out) == [] and err.splitlines() == [line]
+    else:
+        assert out.splitlines() == ["no findings recorded", line] and err == ""
+    # A probe that can tell gives its finding and no line of its own, open; and neither, closed.
+    probe_raw(raw(404), run_id="s2")
+    assert [f["standards"]["platform"] for f in findings.collect(ENGAGEMENT)] == ["ollama"]
+    probe_raw(raw(401), run_id="s3")
+    assert findings.unjudged(ENGAGEMENT) == [(name, "auth_untold", "ollama")]
+
+
 def test_an_exposed_platform_record_becomes_a_candidate_with_platform_version_and_auth_value_only(home):
     first = probe("flowise")
     (f,) = findings.collect(ENGAGEMENT)

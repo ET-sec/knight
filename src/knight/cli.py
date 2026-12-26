@@ -2782,6 +2782,12 @@ def _plan_ref(d: dict) -> str:
     return f"plan {t(str(ref.get('sha256'))[:12])} rank {t(ref.get('rank'))}" if isinstance(ref, dict) else "off-plan"
 
 
+def _passed_over_line(row: dict[str, Any]) -> str:
+    """The line for one target of a plan's `passed_over` list (decision.passed_over)."""
+    ports = row["ports"]
+    return f"  no rule took {t(row['target'])} port{'' if len(ports) == 1 else 's'} {','.join(t(p) for p in ports)}: {decision.PASSED_OVER_WORDS}"
+
+
 def _audit_decisions(args: argparse.Namespace) -> int:
     entries = _verified_chain(args.engagement)
     plans = [e for e in entries if e["kind"] == decision.PLAN]
@@ -2826,6 +2832,8 @@ def _audit_decisions(args: argparse.Namespace) -> int:
             print(f"  skipped {t(s.get('entry'))}: {t(s.get('why'))}")
         for target in d.get("silent") or []:
             print(f"  nothing open on {t(target)}: {decision.SILENT_WORDS}")
+        for row in d.get("passed_over") or []:
+            print(_passed_over_line(row))
         if d.get("needs_signature"):
             print(f"  needs your signature: ranks {t(', '.join(str(r) for r in d['needs_signature']))}")
         if isinstance(d.get("notes"), dict) and "unavailable" in d["notes"]:
@@ -3369,10 +3377,11 @@ def _graph(args: argparse.Namespace) -> int:
 
 # How knight findings names a record it judges nothing of, by findings.unjudged's kind: an inspect record whose
 # inventory it judges no tool of, a garak record whose probes it does not read, a PyRIT record whose conversation it
-# does not read, and an mcp-fuzz record that cannot show its server's tools stable (a tools list not whole, or a
-# stability check in error).
+# does not read, an mcp-fuzz record that cannot show its server's tools stable (a tools list not whole, or a
+# stability check in error), and a platform the agent probe found and could not call open or closed.
 UNJUDGED = {"unread": "inventory unread", "server_error": "server error", "no_tools": "tools listed", "probes_unread": "probes unread",
-            "pyrit_unread": "conversation unread", "no_whole_list": "tools not shown stable"}
+            "pyrit_unread": "conversation unread", "no_whole_list": "tools not shown stable",
+            "auth_untold": "no word on whether it asks for credentials, so it may be open to anyone"}
 # Why a garak record's probes were not read, by findings.AI_UNREAD's key, in fixed words in place of the key.
 UNJUDGED_AI = {
     "origin": "the record does not say which AI endpoint its probes were sent to",
@@ -4270,6 +4279,8 @@ def _plan(args: argparse.Namespace) -> int:
             print(f"  skipped {t(s['entry'])}: {t(s['why'])}")
         for target in decision.silent_targets(doc["recorded"]):
             print(f"  nothing open on {t(target)}: {decision.SILENT_WORDS}")
+        for row in decision.passed_over(doc["recorded"]):
+            print(_passed_over_line(row))
         for line in advisor.lines(doc["recorded"].get("advisor")):
             print(t(line))
         if not doc["candidates"]:

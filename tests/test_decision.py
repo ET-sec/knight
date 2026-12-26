@@ -1426,3 +1426,72 @@ def test_the_graph_exposes_the_five_kinds_of_node_silent_targets_was_written_for
     # No edge exposes the vantage point, a host, a page (its application is), a fact about an endpoint or a candidate.
     exposed = made - {"vantage", "host", "page", *graph.FACT_KINDS, *graph.CANDIDATE_KINDS}
     assert exposed == {"service", "web_app", "ai_endpoint", "mcp_server", "agent_platform"}
+
+
+# --- the open ports no rule took --------------------------------------------------
+
+
+def _port(name, basis="derived", state="open", port=3000, **more):
+    said = {"state": "observed", **({"service": basis} if basis else {})}
+    return {"id": f"service:a.lab.test@10.0.0.5:{port}/tcp", "kind": "service", "host": "host:a.lab.test", "address": "10.0.0.5", "port": port,
+            "protocol": "tcp", "state": state, "service": name, "basis": said, **more}
+
+
+def _asked(*nodes, ports=(3000,), **more):
+    recorded = _recorded(nodes, **more)
+    recorded["done"].append({"lane": "scout", "tool": "nmap", "target": "a.lab.test", "inputs": {"port_profile": "listed", "ports": list(ports)}})
+    return recorded
+
+
+OVER = [{"target": "a.lab.test", "ports": [3000]}]
+
+
+@pytest.mark.parametrize("name, basis, state, said", [
+    ("http", "derived", "open", []), ("https-alt", "derived", "open", []), ("ssl/http", "derived", "open", []),
+    # Any other name is the target's to choose, by its first words or by none, and no rule works on it.
+    ("ssh", "derived", "open", OVER), ("ssl/smtp", "derived", "open", OVER), ("jetdirect", "inferred", "open", OVER), ("http", "inferred", "open", OVER),
+    # A guess from nmap's port table is no name, and neither is a word nmap writes when nothing was said to it.
+    ("ppp", "inferred", "open", OVER), (None, "inferred", "open", OVER), (None, None, "open", OVER),
+    ("unknown", "derived", "open", OVER), ("tcpwrapped", "derived", "open", OVER), ("ssl/unknown", "derived", "open", OVER),
+    # A rule asks only about a port a sweep found open, so one that is shut now was open before.
+    (None, "inferred", "filtered", OVER), (None, "inferred", "closed", OVER),
+])
+def test_a_port_a_service_scan_ended_on_is_passed_over_unless_nmap_named_http_there(name, basis, state, said):
+    assert decision.passed_over(_asked(_port(name, basis, state))) == said
+
+
+def test_only_a_port_the_rules_are_done_with_is_passed_over():
+    # Its service scan is still planned, so nothing is closed yet.
+    assert decision.passed_over(_recorded([_port(None, None)])) == []
+    # nmap's own sweep asks every open port what it is, and lists shut ones nobody saw open.
+    assert decision.passed_over(_recorded([_port("ssh")])) == OVER
+    assert decision.passed_over(_recorded([_port("ppp", "inferred", "filtered")])) == []
+    # A scan of other ports, of another target or that nobody finished says nothing of this one.
+    assert decision.passed_over(_asked(_port(None, None), ports=(80,))) == []
+    assert decision.passed_over(_asked(_port(None, None), targets=["b.lab.test"])) == []
+    assert decision.passed_over(_asked(_port(None, None), excluded=["a.lab.test"])) == []
+    assert decision.passed_over(_asked(_port(None, None), {"id": "u", "kind": "service", "host": "host:a.lab.test", "port": 53, "protocol": "udp", "state": "open"},
+                                         ports=(53, 3000))) == OVER
+    # The scope lists it for the ai and the mcp lane and no call asked: named. A call of either lane that finished there, whatever
+    # it heard, takes it off; one at another port, on another target or of another lane does not.
+    entry = {"id": "x", "target": "a.lab.test", "port": 3000}
+    assert decision.passed_over(_asked(_port(None, None), ai_endpoints=[entry], mcp_servers=[entry])) == OVER
+    for lane, target, port, said in (("mcp", "a.lab.test", 3000, []), ("ai", "a.lab.test", 3000, []), ("mcp", "a.lab.test", 80, OVER),
+                                     ("mcp", "b.lab.test", 3000, OVER), ("web", "a.lab.test", 3000, OVER)):
+        dead = {"id": "m", "kind": "mcp_server", "host": "host:a.lab.test", "address": "10.0.0.5", "port": 3000, "error": "server_startup"}
+        recorded = _asked(_port(None, None), dead)
+        recorded["done"].append({"lane": lane, "tool": "x", "target": target, "inputs": {"port": port}})
+        assert decision.passed_over(recorded) == said, (lane, target, port)
+    # Each target once, its ports in order.
+    assert decision.passed_over(_asked(_port(None, None, port=9000), _port(None, None), _port("http", port=80), ports=(80, 3000, 9000))) == [
+        {"target": "a.lab.test", "ports": [3000, 9000]}]
+
+
+@pytest.mark.parametrize("node, said", [
+    ({"kind": "web_app"}, []), ({"kind": "agent_platform"}, []), ({"kind": "mcp_server", "error": None}, []),
+    ({"kind": "mcp_server", "error": "server_startup"}, OVER), ({"kind": "ai_endpoint", "probes": [{"replies": 0}]}, OVER),
+    ({"kind": "web_app", "port": 80}, OVER), ({"kind": "web_app", "address": "10.0.0.6"}, OVER), ({"kind": "web_app", "host": "host:b.lab.test"}, OVER),
+])
+def test_a_port_another_call_got_an_answer_from_was_looked_at(node, said):
+    reached = {"id": "x", "host": "host:a.lab.test", "address": "10.0.0.5", "port": 3000, **node}
+    assert decision.passed_over(_asked(_port(None, None), reached)) == said

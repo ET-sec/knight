@@ -3252,7 +3252,8 @@ def unjudged(engagement: str, upto: int | None = None, reader: records.Reader | 
     "probes_unread" and the AI_UNREAD key ai_unread gives, and each vouched PyRIT record it builds none from its name,
     "pyrit_unread" and the PYRIT_UNREAD key pyrit_unread gives. Each vouched mcp-fuzz record with a tools list that is
     not whole, or a stability check in error, and no failed check gives its name, "no_whole_list" and the key
-    mcp_fuzz_no_whole gives. knight findings prints one fixed line for each, so a record that lists no finding never
+    mcp_fuzz_no_whole gives. Each platform of a vouched agent-probe record that scout_untold names gives the record's
+    name, "auth_untold" and the platform's id. knight findings prints one fixed line for each, so a record that lists no finding never
     reads as a server or endpoint with nothing to report. `upto` stops the read as collect's does."""
     out: list[tuple[str, str, str]] = []
     try:
@@ -3261,6 +3262,9 @@ def unjudged(engagement: str, upto: int | None = None, reader: records.Reader | 
         reader = reader or records.open(engagement)
         _head, vouched = reader.vouched_records(upto)
         for _entry, data, body in vouched:
+            if (data.get("lane"), data.get("tool"), data.get("profile")) == ("scout", *SCOUT_SOURCE):
+                out += [(str(data.get("record")), "auth_untold", platform) for platform in scout_untold(body)]
+                continue
             if (data.get("lane"), data.get("tool")) == ("ai", AI_TOOL) and body.get("probes") is not None:
                 why = ai_unread(body)
                 if why is not None:
@@ -5713,6 +5717,15 @@ def reproduce_scout(finding: dict[str, Any], verdict: scout.Verdict, entry: dict
     return {"lane": "scout", "tool": SCOUT_SOURCE[0], "profile": SCOUT_SOURCE[1], "run_id": entry["run_id"], "chain_seq": entry["chain_seq"],
             "evidence_sha256": entry["evidence_sha256"], "present": verdict.present, "version": verdict.version,
             "auth_required": verdict.auth_required, "criteria_sha256": verdict.criteria_sha256}
+
+
+def scout_untold(body: Mapping[str, Any]) -> list[str]:
+    """The platforms of one agent-probe record that the probe could not call open or closed (auth_required unknown), in
+    the record's order. candidate_scout makes no finding of one, and one reply outside 2xx, 404 and 410 brings it about,
+    which the target or a gateway chooses, so it is named wherever a record with nothing to list is."""
+    held = body.get("platforms")
+    return [r["platform"] for r in (held if isinstance(held, list) else [])
+            if isinstance(r, Mapping) and r.get("platform") in scout.PLATFORMS and r.get("auth_required") == scout.AUTH_UNKNOWN]
 
 
 def _scout_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],

@@ -693,7 +693,7 @@ def idle_turns(entries: list[dict[str, Any]]) -> int:
 class Goal:
     """What a goal check found in the chain: `reason`, one of EXHAUSTED, GAPS and FOUND; `entries`, the numbers of the
     entries that prove it, the plan entries of the pass or the verdicts; `gaps`, for GAPS, how many rows the `skipped`
-    lists of the pass's plans hold and how many targets they name under `silent`."""
+    lists of the pass's plans hold, how many targets they name under `silent` and how many ports under `passed_over`."""
 
     reason: str
     entries: tuple[int, ...]
@@ -725,11 +725,12 @@ def rules_exhausted(entries: list[dict[str, Any]], *, public_key: Path | None = 
     plan of the pass holds rows under `skipped`, capped jobs and the scope's own exclusions among them, the answer is
     GAPS with the count of those rows, each plan's counted, and never the plain EXHAUSTED. So it is when a plan of the
     pass names a target under `silent`, one a finished port sweep found nothing open on (decision.silent_targets): no rule
-    plans more work for it, and nothing shows it was up. Each such target counts once, whichever plans name it.
+    plans more work for it, and nothing shows it was up. Each such target counts once, whichever plans name it. And so
+    does each port a plan names under `passed_over`, one a finished service scan ended on and no rule took (decision.passed_over).
 
     None is the answer for everything else: no loop, rule sets or a scope hash that cannot be read, a pass that is
     short, holds an open turn or a rule set twice, a turn that left no plan entry, as after a plan child that failed,
-    and a plan entry whose three lists are not lists, or whose `silent`, when it holds one, is no list of names. So the answer is None for as long as the newest turn is open:
+    and a plan entry whose three lists are not lists, or whose `silent` or `passed_over`, when it holds one, is no list of names or of ports. So the answer is None for as long as the newest turn is open:
     the check has something to say only between a turn's end and the next `loop_turn`. A turn before the newest
     `loop_resumed` is no part of a pass, since what a person did before the resume may have changed what its rule set
     would plan. A call or a lookup that started and names a record, whatever its status (_left_a_fact), or an entry
@@ -746,20 +747,39 @@ def rules_exhausted(entries: list[dict[str, Any]], *, public_key: Path | None = 
         return None
     gaps = 0
     silent: set[str] = set()
+    over: set[tuple[str, int]] = set()
     for made in plans:
         # A plan with no such target, and one recorded before this was read, names none.
         unheard = _data(made).get("silent", [])
         if not isinstance(unheard, list) or any(not isinstance(target, str) for target in unheard):
             return None
         silent.update(unheard)
+        ports = _passed_over(_data(made).get("passed_over", []))
+        if ports is None:
+            return None
+        over |= ports
         candidates, waiting, skipped = (_data(made).get(key) for key in ("candidates", "needs_signature", "skipped"))
         if not isinstance(candidates, list) or not isinstance(waiting, list) or not isinstance(skipped, list) or candidates or waiting:
             return None
         gaps += len(skipped)
-    gaps += len(silent)
+    gaps += len(silent) + len(over)
     if _reopened(entries, plans[0]["seq"], _rejection_signed(entries, public_key)):
         return None
     return Goal(GAPS if gaps else EXHAUSTED, tuple(p["seq"] for p in plans), gaps)
+
+
+def _passed_over(rows: Any) -> set[tuple[str, int]] | None:
+    """Each target and port a plan entry's `passed_over` list names, or None when the list is not one decision.record_plan writes."""
+    if not isinstance(rows, list):
+        return None
+    out: set[tuple[str, int]] = set()
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"target", "ports"} or not isinstance(row["target"], str) or not isinstance(row["ports"], list):
+            return None
+        if any(type(p) is not int for p in row["ports"]):
+            return None
+        out |= {(row["target"], p) for p in row["ports"]}
+    return out
 
 
 def _pass(entries: list[dict[str, Any]]) -> list[dict[str, Any]] | None:

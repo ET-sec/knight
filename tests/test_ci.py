@@ -311,14 +311,20 @@ def test_ci_write_refuses_a_folder_another_user_owns(home, monkeypatch, tmp_path
 
 
 @needs_opa
-def test_a_tool_that_fails_is_coverage_and_exits_0(verified, home, docker, monkeypatch, tmp_path):
-    # The tool's own failure is reported in the SARIF file as a coverage result, and is no error of the run.
+@pytest.mark.parametrize("cause", ["tool", "target_caused"])
+def test_a_tool_that_fails_is_coverage_and_exits_1(verified, home, docker, monkeypatch, tmp_path, capsys, cause):
+    # The tool's own failure, or output its parser refuses, is reported in the SARIF file as a coverage result. It once
+    # exited 0: a target that breaks the scanner made the job read as a clean scan.
     scanning(docker, monkeypatch)
-    docker.returncode = 1
+    if cause == "tool":
+        docker.returncode = 1
+    else:
+        docker.stdout = b"not a report"
     out = tmp_path / "knight.sarif"
-    assert ci(verified, write_jobs(tmp_path, ZAP), out, "--fail-on", "informational") == 0
+    assert ci(verified, write_jobs(tmp_path, ZAP), out, "--fail-on", "critical") == 1
+    assert "problem: 1 call was not finished: the tool failed or its output was refused, so the scan is not whole" in capsys.readouterr().err
     (made,) = calls()
-    assert made["data"]["status"] == "failed" and made["data"]["failure_class"] == "tool"
+    assert made["data"]["status"] == "failed" and made["data"]["failure_class"] == cause
     doc = json.loads(out.read_text(encoding="utf-8"))
     assert any(r["ruleId"].startswith("knight/coverage/") for r in doc["runs"][0]["results"])
 
@@ -335,6 +341,61 @@ def test_an_infrastructure_refusal_exits_1_and_skips_the_replays(verified, home,
     (made,) = calls()
     assert made["data"]["status"] == "refused" and made["data"]["failure_class"] == "infra_fatal"
     assert out.exists()
+
+
+def test_a_run_that_is_not_whole_is_a_problem_and_a_run_with_no_job_left_is_none():
+    # What a run's results say of a scan that did not happen, each line a count and never a reason.
+    def made(status, cls=None):
+        return run.Result(status, {}, reasons=["quillword"], failure_class=cls)
+
+    done, refused = made("done"), made("refused", "policy")
+    assert ci_mode.unfinished([], []) == [] and ci_mode.unfinished([done, refused], [done]) == []
+    lost = "not finished: the tool failed or its output was refused, so the scan is not whole"
+    assert ci_mode.unfinished([done, made("failed", "tool")], []) == [f"1 call was {lost}"]
+    assert ci_mode.unfinished([made("failed", "tool"), made("failed", "target_caused")], []) == [f"2 calls were {lost}"]
+    assert ci_mode.unfinished([done], [made("failed", "tool")]) == [f"1 call was {lost.replace('finished', 'finished as a replay')}"]
+    assert ci_mode.unfinished([refused], []) == ["no call of the run ended done, so nothing was scanned"]
+    # A refusal a target can steer counts beside a call that ended done, and never a decoy's twice.
+    turned = "refused for something the target did, so the scan is not whole"
+    assert ci_mode.unfinished([done, made("refused", "target_caused")], []) == [f"1 call was {turned}"]
+    assert ci_mode.unfinished([done, made("refused", "decoy"), made("refused", "target_caused")], []) == [f"2 calls were {turned}"]
+    assert ci_mode.unfinished([done], [made("refused", "decoy")]) == [f"1 call was {turned.replace('refused', 'refused as a replay')}"]
+    assert ci_mode.unfinished([done, run.Result("refused", {}, failure_class="decoy", gate_no_answer="x" + ci_mode.gate.DOWN)], []) == []
+    # An infrastructure failure is problems()'s own line, once.
+    assert ci_mode.unfinished([done, made("failed", "infra_fatal")], []) == []
+
+
+@needs_opa
+def test_a_target_that_turns_one_call_away_makes_the_job_exit_1(verified, home, docker, monkeypatch, tmp_path, capsys):
+    # ZAP ran, and the sweep's own lookup answered another address, so half the scan never happened.
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, CLOSED)
+    inner = run.subprocess.run
+
+    def fake(cmd, **kwargs):
+        if cmd[0] == "/usr/bin/docker" and "-sL" in cmd and docker.resolve_guards and docker.resolve_guards[-1][3] == "scout":
+            docker.calls.append(cmd)
+            docker.exits[cmd[cmd.index("--name") + 1]] = 0
+            return run.subprocess.CompletedProcess(cmd, 0, b'<address addr="169.254.169.254" addrtype="ipv4"/>', b"")
+        return inner(cmd, **kwargs)
+
+    monkeypatch.setattr(run.subprocess, "run", fake)
+    out = tmp_path / "knight.sarif"
+    assert ci(verified, write_jobs(tmp_path, ZAP, NAABU), out, "--fail-on", "critical") == 1
+    assert {e["data"]["tool"]: e["data"]["status"] for e in calls() if e["data"]["tool"] in ("zap", "naabu")} == {"zap": "done", "naabu": "refused"}
+    err = capsys.readouterr().err
+    assert "problem: 1 call was refused for something the target did, so the scan is not whole" in err and "169.254" not in err, err
+    assert out.exists()
+
+
+@needs_opa
+def test_a_run_whose_every_call_the_gate_refuses_exits_1(verified, home, docker, monkeypatch, tmp_path, capsys):
+    scanning(docker, monkeypatch)
+    docker.address = b'<address addr="169.254.169.254" addrtype="ipv4"/>'
+    assert ci(verified, write_jobs(tmp_path, NAABU), tmp_path / "knight.sarif", "--fail-on", "critical") == 1
+    (made,) = calls()
+    assert made["data"]["status"] == "refused"
+    assert "problem: 1 call was refused for something the target did, so the scan is not whole" in capsys.readouterr().err
 
 
 def test_a_decoy_call_refused_while_the_gate_was_down_makes_the_job_exit_1():
@@ -1435,7 +1496,8 @@ def test_one_run_writes_a_fail_an_inconclusive_and_a_refused_result_that_validat
     monkeypatch.setattr(run.subprocess, "run", fake)
     out = tmp_path / "knight.sarif"
     held = at_job_end(monkeypatch, lambda: findings.collect(ENGAGEMENT))
-    assert ci(verified, write_jobs(tmp_path, ZAP, NAABU), out, "--fail-on", "critical") == 0
+    # The target's own answer had the call refused, so the run exits 1 and still writes the whole file (A072).
+    assert ci(verified, write_jobs(tmp_path, ZAP, NAABU), out, "--fail-on", "critical") == 1
     text = out.read_text(encoding="utf-8")
     doc = json.loads(text)
     # The refused call's reasons name the metadata address; the file holds no address and nothing the scope did not name.

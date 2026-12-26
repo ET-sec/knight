@@ -106,6 +106,29 @@ def test_a_plan_entry_whose_silent_targets_cannot_be_read_proves_nothing(value):
     assert campaign.rules_exhausted(chain) is None
 
 
+def test_a_port_no_rule_took_gives_exhausted_with_gaps_and_counts_once():
+    # Failed before: no rule plans more for the port, and the pass read as plain exhausted.
+    chain = loop_of()
+    one, two = planned_turn(chain, 1, "web-1"), planned_turn(chain, 2, "web-2")
+    one["data"]["passed_over"] = [{"target": "a.lab.test", "ports": [3000]}]
+    assert campaign.rules_exhausted(chain) == campaign.Goal("exhausted_with_gaps", (one["seq"], two["seq"]), 1)
+    # The same port in both plans is one gap; another port, another target and a silent target each count too.
+    two["data"]["passed_over"] = [{"target": "a.lab.test", "ports": [3000, 8080]}, {"target": "b.lab.test", "ports": [3000]}]
+    two["data"]["silent"] = ["down.lab.test"]
+    assert campaign.rules_exhausted(chain).gaps == 4
+    one["data"]["passed_over"], two["data"]["passed_over"], two["data"]["silent"] = [], [], []
+    assert campaign.rules_exhausted(chain) == campaign.Goal("rules_exhausted", (one["seq"], two["seq"]), 0)
+
+
+@pytest.mark.parametrize("value", [None, "a.lab.test", 0, {}, [7], ["a.lab.test"], [{"target": "a.lab.test"}], [{"target": 7, "ports": [1]}],
+                                   [{"target": "a.lab.test", "ports": 3000}], [{"target": "a.lab.test", "ports": [True]}],
+                                   [{"target": "a.lab.test", "ports": ["3000"]}], [{"target": "a.lab.test", "ports": [1], "why": "x"}]])
+def test_a_plan_entry_whose_passed_over_ports_cannot_be_read_proves_nothing(value):
+    chain = loop_of(["web-1"])
+    planned_turn(chain, 1, "web-1")["data"]["passed_over"] = value
+    assert campaign.rules_exhausted(chain) is None
+
+
 def test_a_rank_waiting_for_a_signature_is_not_exhausted():
     chain = loop_of()
     planned_turn(chain, 1, "web-1")
@@ -778,7 +801,7 @@ def test_a_real_plan_entry_holds_the_three_lists_and_the_scope_hash_the_pass_rea
 @needs_opa
 @pytest.mark.parametrize("ports, silent", [((), ["juice-shop.lab.test"]), ((3000,), [])], ids=["nothing answered", "one port answered"])
 def test_two_real_sweeps_that_heard_nothing_leave_a_gap_and_a_person_is_told(home, tmp_path, capsys, ports, silent):  # noqa: F811
-    from test_plan import TARGET, listed, signed, sweep
+    from test_plan import TARGET, crawled, listed, signed, sweep
 
     from knight import decision, scope
 
@@ -789,7 +812,8 @@ def test_two_real_sweeps_that_heard_nothing_leave_a_gap_and_a_person_is_told(hom
     sweep("top1000", ports=ports, run_id="r2")
     if ports:
         listed(ports, output=b'<nmaprun><host><status state="up"/><address addr="172.18.0.2" addrtype="ipv4"/><ports><port protocol="tcp" portid="3000">'
-                             b'<state state="open"/></port></ports></host></nmaprun>', run_id="r3")
+                             b'<state state="open"/><service name="http" method="probed"/></port></ports></host></nmaprun>', run_id="r3")
+        crawled()
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(public)]) == campaign.PLAN_EMPTY  # nothing left to plan
     line = f"  nothing open on {TARGET}: {decision.SILENT_WORDS}"
     assert (line in capsys.readouterr().out.splitlines()) is bool(silent)
@@ -804,6 +828,53 @@ def test_two_real_sweeps_that_heard_nothing_leave_a_gap_and_a_person_is_told(hom
              {"seq": 1, "kind": "loop_turn", "data": {"loop": "L1", "turn": 1, "rules": data["rules"], "run_id": "L1.t1"}},
              dict(plan, seq=2), {"seq": 3, "kind": "loop_turn_end", "data": {"loop": "L1", "turn": 1, "outcome": "nothing_to_plan"}}]
     assert campaign.rules_exhausted(chain) == campaign.Goal(campaign.GAPS if silent else campaign.EXHAUSTED, (2,), len(silent))
+
+
+def _loop_over(plan: dict) -> campaign.Goal | None:
+    """What a loop whose one turn made the plan entry `plan` says of its rules."""
+    data = plan["data"]
+    return campaign.rules_exhausted([
+        {"seq": 0, "kind": "loop_started", "data": {"loop": "L1", "rule_sets": [data["rules"]], "scope_sha256": data["scope_sha256"]}},
+        {"seq": 1, "kind": "loop_turn", "data": {"loop": "L1", "turn": 1, "rules": data["rules"], "run_id": "L1.t1"}},
+        dict(plan, seq=2), {"seq": 3, "kind": "loop_turn_end", "data": {"loop": "L1", "turn": 1, "outcome": "nothing_to_plan"}}])
+
+
+@needs_opa
+@pytest.mark.parametrize("said", [None, {"name": "unknown", "method": "table"}, {"name": "tcpwrapped"}, {"state": "filtered"}, {"state": "closed"},
+                                  {"name": "ssh"}, {"name": "jetdirect", "method": "table"}],
+                         ids=["says nothing of the port", "cannot name the service", "was cut off at once", "is shut out", "is turned away",
+                              "is greeted as SSH", "is guessed from the port"])
+def test_an_open_port_no_rule_took_is_never_closed_as_all_rules_done(home, tmp_path, capsys, said):  # noqa: F811
+    # Failed before. Port 80 answers the scan and is crawled; 3000 was open to the sweep and is no web
+    # service to the scan. The target chose that, so a loop that plans no more work there must not end as if both had been looked at.
+    from test_plan import TARGET, crawled, listed, signed, sweep
+    from test_plan_web import nmap, service
+
+    from knight import decision, scope
+
+    private, public = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, public)
+    path = signed(tmp_path, (private, public))
+    sweep("top1000", ports=(80, 3000))
+    listed([80, 3000], output=nmap(service(80), *([] if said is None else [service(3000, **said)])))
+    crawled(port=80)
+
+    def planned() -> tuple[dict, list[str]]:
+        assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(public)]) == campaign.PLAN_EMPTY
+        return [e for e in audit.read("lab-001") if e["kind"] == campaign.PLAN][-1], capsys.readouterr().out.splitlines()
+
+    entry, shown = planned()
+    assert (entry["data"]["candidates"], entry["data"]["skipped"]) == ([], [])
+    assert _loop_over(entry) == campaign.Goal(campaign.GAPS, (2,), 1)
+    assert entry["data"]["passed_over"] == [{"target": TARGET, "ports": [3000]}]
+    line = f"  no rule took {TARGET} port 3000: {decision.PASSED_OVER_WORDS}"
+    assert line in shown
+    assert cli.main(["audit", "decisions", "lab-001"]) == 0 and line in capsys.readouterr().out.splitlines()
+    # A person crawls it by hand: it was looked at, and the gap is gone.
+    crawled(run_id="byhand")
+    entry, shown = planned()
+    assert "passed_over" not in entry["data"] and line not in shown
+    assert _loop_over(entry) == campaign.Goal(campaign.EXHAUSTED, (2,), 0)
 
 
 @needs_opa
