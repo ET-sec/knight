@@ -900,6 +900,7 @@ def test_the_decision_records_and_web_md_describe_the_callback_route_as_built():
                    "the last scan that reported it", "by a full match on the token's one shape", "an interaction above that snapshot carries any of those tokens",
                    "a request carrying this call's token reached Knight's listener after the call began", "It names no sender",
                    "`not_reproduced` when the listener was observed", "holds no token at that place", "judges it again at every read",
+                   "one does carry a token the same scan sent at another place", "With no callback of the scan at all it is `inconclusive`",
                    "stops the listing", "\"no replay call\""):
         assert phrase in para, phrase
     from knight import findings, parse, verifier

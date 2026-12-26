@@ -1900,10 +1900,10 @@ def _unconfirmed_probe(f: dict[str, Any]) -> bool:
 def _probe_state(f: dict[str, Any]) -> str:
     """What is known of a blind probe no callback confirmed (_unconfirmed_probe), as a key of PROBE_LINES.
 
-    `dropped`: a read of Knight's listener judged it and found no callback, a true negative (verify/web.py,
-    judge_callback). `rejected`: the tester rejected it before any callback. `pending`: still a candidate, so no verdict
+    `dropped`: a read of Knight's listener judged it and found no callback for it beside one the same scan drew, a true
+    negative (verify/web.py, judge_callback). `rejected`: the tester rejected it before any callback. `pending`: still a candidate, so no verdict
     has moved it: knight verify has not judged it, or its verdict was inconclusive (the listener not up, started again
-    or unreadable, or no snapshot). A probe in any other state has no line whose words are true of it, and the report
+    or unreadable, no snapshot, or no callback of the whole scan). A probe in any other state has no line whose words are true of it, and the report
     is not rendered."""
     status, result = f.get("status"), (f.get("verification") or {}).get("result")
     if status == "candidate":

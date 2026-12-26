@@ -2818,6 +2818,10 @@ def test_limitations_says_what_a_callback_proves_and_what_it_does_not() -> None:
                    "records no source address and no time in this slice", "any host that can reach it and holds the token could send the request",
                    "the token is known only to what received the planted address", "can therefore call it on purpose",
                    "never one Knight made and recorded before the tool ran", "reads `inconclusive`",
+                   "A finding is dropped only when another token of the same scan came back in that window", "a scan that drew no callback at all reads `inconclusive`",
+                   "a finding of a scan that sent one probe alone is never dropped", "a filter that stops only the probe at this place, or one that starts to stop the scanner part way through the scan",
+                   "A drop rests on one read of the listener's log, and a callback that comes after that read is not heard", "loses its finding for good when another place",
+                   "A drop on silence written before this rule stands as it was recorded", "for which it needs the listener up",
                    "such as one carried by a redirect the target served only to scan requests", "the close is the follow-up token Knight makes and records before the tool runs"):
         assert phrase in effect, phrase
     for phrase in ("peer address and the arrival time", "separate callback network", "a token Knight makes and records before the tool runs",
@@ -2843,7 +2847,8 @@ def test_limitations_says_a_line_written_after_the_end_read_can_be_rewritten_by_
                    "the result is a missed callback",
                    # The residual is every line no successful end read covered.
                    "A listener taken over during the call can rewrite or drop a line before the end read, which then keeps the altered bytes",
-                   "Each of these is a missed callback that reads `not_reproduced`, never a finding confirmed that is not real",
+                   "Each of these is a missed callback that reads `not_reproduced` when another callback of the same scan stands in the log and "
+                   "`inconclusive` when none does, never a finding confirmed that is not real",
                    # No negative is sealed over lines the harness did not keep.
                    "When the end read fails its field is null and only the snapshot's bytes are kept, and a taken-over listener can make that "
                    "read fail on purpose",

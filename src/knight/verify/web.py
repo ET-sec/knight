@@ -1229,7 +1229,8 @@ def callback_confirmable(finding: Mapping[str, Any]) -> str | None:
     return None
 
 
-def judge_callback(finding: Mapping[str, Any], token: Any, interactions: Any, *, observed: bool) -> CallbackVerdict:
+def judge_callback(finding: Mapping[str, Any], token: Any, interactions: Any, *, observed: bool, scan_tokens: Sequence[str] = (),
+                   silence_drops: bool = False) -> CallbackVerdict:
     """The verdict the listener's interactions give on a blind finding, matched against the call's own token.
 
     `token` is the call's token, or every token the call's own record holds at the finding's place (callback_tokens):
@@ -1248,8 +1249,12 @@ def judge_callback(finding: Mapping[str, Any], token: Any, interactions: Any, *,
     (callback_window). It has no default, so no caller judges without saying it. Not observed, the verdict is
     `inconclusive` whatever the interactions hold: a listener that was made again or started again, or
     whose log lost lines, gives neither a true negative nor a window a callback can be placed in. Observed, no match is
-    `not_reproduced`, a true negative. It is `inconclusive` too when no callback can confirm the finding, the call
-    carries no token, any token it carries is not well formed, or the interactions are not a list of records.
+    `not_reproduced`, a true negative, only when the window holds a token of `scan_tokens`, every token the same scan
+    sent (callback_scan_tokens): the scan has one target, so that callback shows it could reach the listener. Without
+    one the verdict is `inconclusive` (CALLBACK_SILENT). It is `inconclusive` too when no callback can
+    confirm the finding, the call carries no token, any token it carries is not well formed, or the interactions are not
+    a list of records. `silence_drops` True is the older rule; only the chain reader asks for it, to know a
+    verdict written then (findings._callback_judged_again).
     """
     criteria = table().sha256
 
@@ -1275,9 +1280,12 @@ def judge_callback(finding: Mapping[str, Any], token: Any, interactions: Any, *,
         return CallbackVerdict("reproduced", seq, hit.get("index"), hit.get("interaction_sha256"), criteria,
                                f"a request carrying this call's token reached Knight's listener after the call began, recorded at audit chain entry {seq}")
     kept = len(interactions)
-    return CallbackVerdict("not_reproduced", None, None, None, criteria,
-                           f"the listener recorded {kept} interaction{'' if kept == 1 else 's'} after the call began and none carried this call's token, "
-                           "so no callback confirms the finding")
+    said = f"the listener recorded {kept} interaction{'' if kept == 1 else 's'} after the call began and none carried this call's token, "
+    if silence_drops:
+        return CallbackVerdict("not_reproduced", None, None, None, criteria, said + "so no callback confirms the finding")
+    if not any(r.get("token") in scan_tokens for r in interactions if r.get("token") is not None):
+        return cannot(CALLBACK_SILENT)
+    return CallbackVerdict("not_reproduced", None, None, None, criteria, said + CALLBACK_SIBLING)
 
 
 # The keys of the block an OAST call's run record keeps of its listener (run.py, extra["oast_listener"]) that name the one
@@ -1318,6 +1326,18 @@ CALLBACK_END_UNREAD = ("the harness's read of the listener's log when the scan's
                        "were never kept, and a missing callback is not a true negative")
 CALLBACK_REWRITTEN = ("the listener's log as read now does not begin with the bytes the harness read of it for the scan, so a line it held may "
                       "have been rewritten, and a missing callback is not a true negative")
+
+
+# Silence is no answer. A scan that was blocked, or a target with no route to the listener, leaves the
+# same empty window as a target without the weakness, so a drop needs a callback that shows the way was open.
+CALLBACK_SILENT = ("no request carrying any token of this scan reached Knight's listener after the call began, so nothing shows the target could "
+                   "reach it, and a missing callback is not a true negative")
+
+
+# How the reason of a drop ends today. A drop whose words lack it was given on silence, by the rule before
+# (findings._unsettled_before).
+CALLBACK_SIBLING = ("while one carried a token the same scan sent at another place, so the target could reach the listener and no callback confirms "
+                    "the finding")
 
 
 def _kept_mark(mark: Any) -> tuple[int, str] | None:
@@ -1393,6 +1413,16 @@ def callback_tokens(finding: Mapping[str, Any], alerts: Any) -> tuple[str, ...]:
     return tuple(sorted(tokens))
 
 
+def callback_scan_tokens(alerts: Any) -> tuple[str, ...]:
+    """Every token the scan's own record says it sent, at any place, in sorted order: the scan has one target, so a
+    callback with any of them shows that target could reach the listener. The parser refuses a report in which one token
+    sits at two places (parse.zap_json_v1)."""
+    if isinstance(alerts, (str, bytes, Mapping)) or not isinstance(alerts, Sequence):
+        return ()
+    held = (r.get("attack") for r in alerts if isinstance(r, Mapping))
+    return tuple(sorted({t for t in held if isinstance(t, str) and CALLBACK_TOKEN.fullmatch(t)}))
+
+
 def callback_window(snapshot: tuple[str, str, int] | None, read: Any, interactions: Any) -> tuple[bool, list[Mapping[str, Any]]]:
     """Whether the listener was observed for a call, and the interactions inside the call's window.
 
@@ -1415,7 +1445,7 @@ def callback_window(snapshot: tuple[str, str, int] | None, read: Any, interactio
 
 
 def judge_callback_read(finding: Mapping[str, Any], alerts: Any, listener: Any, read: Any, interactions: Any, read_seq: int | None, *,
-                        log: bytes | None) -> CallbackVerdict:
+                        log: bytes | None, silence_drops: bool = False) -> CallbackVerdict:
     """The verdict on a blind finding from the scan's own vouched record and one read of the listener's log.
 
     `alerts` and `listener` are the scan record's alert records and its listener block: the first gives every token
@@ -1428,8 +1458,9 @@ def judge_callback_read(finding: Mapping[str, Any], alerts: Any, listener: Any, 
     the one before: a record that kept none
     gives CALLBACK_NOT_KEPT, and a log that does not begin with them CALLBACK_REWRITTEN, both inconclusive. With no end
     read kept, a token in the window still confirms, and no token gives CALLBACK_END_UNREAD, inconclusive, never
-    not_reproduced. knight verify judges with this when it writes a verdict, and findings.collect judges with it again,
-    from the same vouched record and the same sealed log, every time the chain is read.
+    not_reproduced. `silence_drops` is judge_callback's. knight
+    verify judges with this when it writes a verdict, and findings.collect judges with it again, from the same vouched
+    record and the same sealed log, every time the chain is read.
     """
     criteria = table().sha256
 
@@ -1454,15 +1485,17 @@ def judge_callback_read(finding: Mapping[str, Any], alerts: Any, listener: Any, 
     observed, window = callback_window(snapshot, read, interactions)
     if observed and not callback_log_begins(marks, log):
         return cannot(CALLBACK_REWRITTEN)
-    verdict = judge_callback(finding, tokens, [{**r, "chain_seq": read_seq} for r in window], observed=observed)
-    if verdict.result == "not_reproduced" and listener.get("end") is None:
+    verdict = judge_callback(finding, tokens, [{**r, "chain_seq": read_seq} for r in window], observed=observed,
+                             scan_tokens=callback_scan_tokens(alerts), silence_drops=silence_drops)
+    if (verdict.result == "not_reproduced" or verdict.reason == CALLBACK_SILENT) and listener.get("end") is None:
         return cannot(CALLBACK_END_UNREAD)
     return verdict
 
 
 def callback_fixture_problems(folder: Path) -> list[str]:
     """Each callback row judged on its fixtures in `folder`: <plugin id>-positive.jsonl, a listener log that carries the
-    call's token, must confirm, and -negative.jsonl, one that carries only other tokens or null, must not.
+    call's token, must confirm, and -negative.jsonl, one that carries only other tokens or null, must not: it is
+    inconclusive, and a drop once those other tokens are the same scan's.
 
     The repository checker runs this, so a judge that confirms every callback, or one that confirms none, fails the
     build. The fixtures are listener output, read through the registry's callback_v1 entry, and judged against the fixed
@@ -1476,14 +1509,16 @@ def callback_fixture_problems(folder: Path) -> list[str]:
             "found_by": {"lane": "web", "tool": CALLBACK_SOURCE[0], "profile": CALLBACK_SOURCE[1]},
             "standards": {"zap_plugin_id": plugin, "zap_alert_ref": row["alert_refs"][0]},
         }
-        for kind, want in (("positive", "reproduced"), ("negative", "not_reproduced")):
+        for kind, wants in (("positive", ("reproduced", "reproduced")), ("negative", ("inconclusive", "not_reproduced"))):
             name = f"{plugin}-{kind}.jsonl"
             try:
                 records = parse.parse("callback_v1", (folder / name).read_bytes())
             except (OSError, parse.ParseError) as exc:
                 problems.append(f"{name}: cannot read the callback fixture for row {plugin}: {exc}")
                 continue
-            got = judge_callback(finding, FIXTURE_TOKEN, [{**r, "chain_seq": r["index"]} for r in records], observed=True)
-            if got.result != want:
-                problems.append(f"{name}: callback row {plugin} judged it {got.result}, not {want} ({got.reason})")
+            held = tuple(r["token"] for r in records if r["token"] is not None)
+            for scan_tokens, want in zip(((), held), wants, strict=True):
+                got = judge_callback(finding, FIXTURE_TOKEN, [{**r, "chain_seq": r["index"]} for r in records], observed=True, scan_tokens=scan_tokens)
+                if got.result != want:
+                    problems.append(f"{name}: callback row {plugin} judged it {got.result}, not {want} ({got.reason})")
     return problems

@@ -2635,18 +2635,145 @@ def test_a_call_the_gate_refused_is_not_counted_against_the_confirmation(verifie
     assert after["status"] == "verified" and findings.problems(after) == []
 
 
-def test_a_true_negative_is_not_overridden_by_a_call_to_the_listener(verified, home, monkeypatch):
-    # A call to the listener can only add interactions, never remove the scan's own token from the window,
-    # so a not_reproduced verdict stays a negative and is not thrown away as inconclusive. The log holds another call's
-    # token above the snapshot and none of the scan's, so the finding is a true negative; the old override fired for any
-    # verdict that was not already inconclusive, so it discarded this one.
-    oast_scan()
-    plain_call("p1", CB_ADDRESS)
+TWO_PLACES = (("/fetch", "url", CB_TOKEN), ("/proxy", "to", CB_OTHER))
+
+
+def test_a_scan_that_drew_no_callback_at_all_drops_nothing(verified, home, monkeypatch):
+    # End to end: a blocked scan and a target with no route to the listener are
+    # as silent as a target without the weakness. Failed before: both findings were dropped.
+    oast_scan(sent=TWO_PLACES)
+    listening(monkeypatch, listener_log(None, CB_THIRD))
+    outcomes = cb_verify(verified).outcomes
+    assert [(o.result, o.reason) for o in outcomes] == [("inconclusive", web.CALLBACK_SILENT)] * 2, outcomes
+    assert {f["status"] for f in findings.collect(ENGAGEMENT)} == {"candidate"}
+
+
+@pytest.mark.parametrize("own", ["none", "a call to the listener", "a seed", "a canary text"])
+def test_a_drop_needs_a_callback_of_the_scan_that_no_call_of_knights_own_could_have_sent(verified, home, monkeypatch, own):
+    # An older rule let a true negative stand beside a call to the listener, since a call only adds lines. A
+    # drop rests on one of those lines, so what holds off a confirmation holds off a drop.
+    start = _last_seq()
+    oast_scan(sent=TWO_PLACES, start_entry=start)
+    signed_scope = verified[0]
+    if own == "a call to the listener":
+        plain_call("p1", CB_ADDRESS)
+    elif own == "a seed":
+        in_flight("172.18.0.2", seeds=[f"/x?a={CB_OTHER}"], target="relay.lab.test")
+    elif own == "a canary text":
+        ai_started("canary-plant", "plant")
+        signed_scope = scope_with(verified, body=f"See http://knight-oast.lab.test:8888/{CB_OTHER} [[marker]]")
     listening(monkeypatch, listener_log(CB_OTHER))
-    (o,) = cb_verify(verified).outcomes
-    assert o.result == "not_reproduced", o
-    (after,) = findings.collect(ENGAGEMENT)
-    assert after["status"] == "dropped" and findings.problems(after) == []
+    by_id = {f["id"]: f["location"]["path"] for f in findings.collect(ENGAGEMENT)}
+    outcomes = {by_id[o.finding]: o for o in verifier.verify(ENGAGEMENT, "v1", signed_scope, verified[2]).outcomes}
+    want = ("not_reproduced", "dropped") if own == "none" else ("inconclusive", "candidate")
+    after = {f["location"]["path"]: f for f in findings.collect(ENGAGEMENT)}
+    assert (outcomes["/fetch"].result, after["/fetch"]["status"]) == want, outcomes["/fetch"]
+    assert (outcomes["/fetch"].reason == verifier.KNIGHTS_OWN_CALLBACK) == (own != "none")
+    assert (outcomes["/proxy"].result == "reproduced") == (own == "none") and all(findings.problems(f) == [] for f in after.values())
+
+
+def test_a_drop_on_silence_an_older_knight_wrote_stands_and_the_next_verify_takes_it_up(verified, home, monkeypatch):
+    # The old judge dropped it, word for word as forged below. Judged again by today's rule alone it would not hold, and one
+    # such entry would stop every listing, plan and report of its engagement. It reads as it was written, so a report signed
+    # over it still checks out, and the operator is told; only knight verify takes it up again.
+    scan = oast_scan()
+    listening(monkeypatch, listener_log(CB_OTHER))
+    with monkeypatch.context() as held:
+        held.setattr(verifier, "_append_callback", lambda *a, **kw: verifier.Outcome(a[1]["id"], "unrecorded", "held back by the test"))
+        cb_verify(verified)
+    (read,), _none = callback_entries()
+    (f,) = findings.collect(ENGAGEMENT)
+    said = "the listener recorded 1 interaction after the call began and none carried this call's token, so no callback confirms the finding"
+    forged(read, scan["seq"], kind="finding_dropped", finding=f["id"], callback={"interaction_index": None, "interaction_sha256": None}, reason=said)
+    older: list[str] = []
+    (after,) = findings.collect(ENGAGEMENT, older=older)
+    assert after["status"] == "dropped" and after["verification"]["reason"] == said and older == [f["id"]] and findings.problems(after) == []
+    drop = _last_seq()
+    resumed: dict[str, int] = {}
+    (again,) = findings.collect(ENGAGEMENT, resume=resumed)
+    assert again["status"] == "candidate" and resumed == {f["id"]: drop} and [c["id"] for c in verifier.callbacks(ENGAGEMENT)] == [f["id"]]
+    (o,) = cb_verify(verified, run_id="v2").outcomes
+    assert (o.result, o.reason) == ("inconclusive", web.CALLBACK_SILENT), o
+    # From the new verdict on it is a candidate to every reader, and at the drop's own head it still reads dropped.
+    assert [g["status"] for g in findings.collect(ENGAGEMENT)] == ["candidate"] and [g["status"] for g in findings.collect(ENGAGEMENT, drop)] == ["dropped"]
+
+
+def dropped_on_silence(verified, monkeypatch, sent=(("/fetch", "url", CB_TOKEN),)):
+    """A scan of `sent` whose finding at /fetch the older rule dropped, word for word, on a log that held no
+    token: the finding's id, the drop's entry, and a function that writes one more such drop, as another process would."""
+    scan = oast_scan(sent=sent)
+    listening(monkeypatch, listener_log(None))
+    with monkeypatch.context() as held:
+        held.setattr(verifier, "_append_callback", lambda *a, **kw: verifier.Outcome(a[1]["id"], "unrecorded", "held back by the test"))
+        cb_verify(verified)
+    (read,), _none = callback_entries()
+    (fid,) = [f["id"] for f in findings.collect(ENGAGEMENT) if f["location"]["path"] == "/fetch"]
+    said = "the listener recorded 1 interaction after the call began and none carried this call's token, so no callback confirms the finding"
+
+    def drop():
+        return forged(read, scan["seq"], kind="finding_dropped", finding=fid, callback={"interaction_index": None, "interaction_sha256": None}, reason=said)
+
+    return fid, drop()["seq"], drop
+
+
+@pytest.mark.parametrize("later, want, status", [(CB_OTHER, "not_reproduced", "dropped"), (CB_TOKEN, "reproduced", "verified")])
+def test_a_verify_after_a_drop_on_silence_writes_its_own_verdict_and_the_next_one_leaves_it(verified, home, monkeypatch, later, want, status):
+    # The test before this one stops at a second silence. Here the log has grown since, so the
+    # new verdict moves the finding over the old drop, and from then on nothing is taken up again.
+    fid, old, _drop = dropped_on_silence(verified, monkeypatch, sent=TWO_PLACES)
+    listening(monkeypatch, listener_log(None, later))
+    (o,) = [o for o in cb_verify(verified, run_id="v2").outcomes if o.finding == fid]
+    assert o.result == want and (want == "reproduced" or o.reason.endswith(web.CALLBACK_SIBLING)), o
+    older: list[str] = []
+    resumed: dict[str, int] = {}
+    (after,) = [f for f in findings.collect(ENGAGEMENT, older=older, resume=resumed) if f["id"] == fid]
+    assert after["status"] == status and after["verification"]["chain_seq"] > old and findings.problems(after) == []
+    # `resume` still names the old drop, as it names each one a verify may write over: only while it is the newest move.
+    assert older == [] and resumed == {fid: old} and fid not in [c["id"] for c in verifier.callbacks(ENGAGEMENT)]
+    written = [v for v in callback_entries()[1] if v["data"]["finding"] == fid]
+    cb_verify(verified, run_id="v3")
+    assert [v for v in callback_entries()[1] if v["data"]["finding"] == fid] == written and len(written) == 2
+
+
+def test_a_drop_another_process_wrote_since_the_old_one_was_read_is_never_written_over(verified, home, monkeypatch):
+    # Only the very drop the run read may be moved, never one that landed before its append.
+    fid, old, drop = dropped_on_silence(verified, monkeypatch)
+    write, landed = verifier._append_callback, []
+
+    def raced(*args, **kw):
+        landed.append(drop()["seq"])
+        return write(*args, **kw)
+
+    monkeypatch.setattr(verifier, "_append_callback", raced)
+    (o,) = cb_verify(verified, run_id="v2").outcomes
+    assert len(landed) == 1 and landed[0] > old
+    assert (o.result, o.reason) == ("unrecorded", f"finding {fid} was already moved by audit entry {landed[0]}, so no second verdict is written"), o
+    assert _last_seq() == landed[0]
+
+
+def test_a_drop_beside_another_callback_of_the_scan_is_settled_and_verify_leaves_it(verified, home, monkeypatch):
+    oast_scan(sent=TWO_PLACES)
+    listening(monkeypatch, listener_log(CB_OTHER))
+    cb_verify(verified)
+    older: list[str] = []
+    resumed: dict[str, int] = {}
+    assert sorted(g["status"] for g in findings.collect(ENGAGEMENT, older=older, resume=resumed)) == ["dropped", "verified"]
+    assert older == [] and resumed == {} and verifier.callbacks(ENGAGEMENT) == []
+
+
+@pytest.mark.parametrize("token, count", [("other", 2), ("own", 1)])
+def test_a_drop_neither_callback_rule_gives_still_stops_the_listing(verified, home, monkeypatch, token, count):
+    # The old drop's words with the count wrong, or over a log that holds the finding's own token: neither rule gave them.
+    scan = oast_scan()
+    listening(monkeypatch, listener_log(CB_OTHER if token == "other" else CB_TOKEN))
+    monkeypatch.setattr(verifier, "_append_callback", lambda *a, **kw: verifier.Outcome(a[1]["id"], "unrecorded", "held back by the test"))
+    cb_verify(verified)
+    (read,), _none = callback_entries()
+    (f,) = findings.collect(ENGAGEMENT)
+    said = f"the listener recorded {count} interaction{'' if count == 1 else 's'} after the call began and none carried this call's token, so no callback confirms the finding"
+    forged(read, scan["seq"], kind="finding_dropped", finding=f["id"], callback={"interaction_index": None, "interaction_sha256": None}, reason=said)
+    with pytest.raises(findings.FindingError, match="does not hold when its callback is judged again"):
+        findings.collect(ENGAGEMENT)
 
 
 def test_the_chain_is_read_again_after_the_listeners_log(verified, home, monkeypatch):
@@ -2853,14 +2980,14 @@ def test_a_seed_holding_any_token_of_the_finding_not_only_its_first_holds_off_th
     assert o.result == "inconclusive" and o.reason == verifier.SEEDED_TOKEN, o
 
 
-def test_a_seeded_token_holds_off_only_a_verdict_that_would_be_reproduced(verified, home, monkeypatch):
-    # As with a call that reached the listener: a seed can only add interactions, so a true negative stays.
+def test_a_seeded_token_changes_nothing_of_a_scan_that_drew_no_callback(verified, home, monkeypatch):
+    # The seed's words are for a confirmation it holds off. Silence keeps its own.
     start = _last_seq()
     oast_scan(start_entry=start)
     in_flight("172.18.0.2", seeds=[f"/x?a={CB_TOKEN}"], target="relay.lab.test")
     listening(monkeypatch, listener_log(CB_OTHER))
     (o,) = cb_verify(verified).outcomes
-    assert o.result == "not_reproduced", o
+    assert (o.result, o.reason) == ("inconclusive", web.CALLBACK_SILENT), o
 
 
 def test_a_probe_is_confirmed_only_by_an_interaction_carrying_its_token_above_the_snapshot(verified, home, monkeypatch):
@@ -2909,17 +3036,19 @@ def test_the_listeners_log_is_sealed_whole_before_the_read_entry_and_the_read_en
 
 
 def test_a_probe_no_interaction_confirms_is_dropped_and_a_token_at_or_below_the_snapshot_never_counts(verified, home, monkeypatch):
-    oast_scan(last_index=1)
+    oast_scan(last_index=1, sent=TWO_PLACES)
     # The call's token sits only at index 0 and 1, both at or below the snapshot: lines the listener held before the call
-    # began. Above it there is a stray callback and one with no token.
+    # began. Above it there is the callback of the scan's other place and one with no token.
     listening(monkeypatch, listener_log(CB_TOKEN, CB_TOKEN, CB_OTHER, None))
-    (o,) = cb_verify(verified).outcomes
+    (fid,) = [f["id"] for f in findings.collect(ENGAGEMENT) if f["location"]["path"] == "/fetch"]
+    (o,) = [o for o in cb_verify(verified).outcomes if o.finding == fid]
     assert o.result == "not_reproduced" and "recorded 2 interactions after the call began and none carried this call's token" in o.reason, o
-    (read,), (verdict,) = callback_entries()
+    (read,), verdicts_ = callback_entries()
+    (verdict,) = [v for v in verdicts_ if v["data"]["finding"] == fid]
     assert verdict["kind"] == "finding_dropped"
     assert verdict["data"]["callback"] == {"source_entry": verdict["data"]["callback"]["source_entry"], "read_entry": read["seq"],
                                            "interaction_index": None, "interaction_sha256": None}
-    (after,) = findings.collect(ENGAGEMENT)
+    (after,) = [f for f in findings.collect(ENGAGEMENT) if f["id"] == fid]
     assert after["status"] == "dropped" and findings.problems(after) == []
 
 
@@ -3026,8 +3155,8 @@ def test_two_tokens_at_one_place_are_one_finding_any_of_its_tokens_confirms(veri
     (read,), (verdict,) = callback_entries()
     (after,) = findings.collect(ENGAGEMENT)
     if cited is None:
-        assert o.result == "not_reproduced" and after["status"] == "dropped", (o, after["status"])
-        assert verdict["data"]["callback"]["interaction_index"] is None and verdict["data"]["callback"]["read_entry"] == read["seq"]
+        assert (o.result, o.reason, after["status"]) == ("inconclusive", web.CALLBACK_SILENT, "candidate"), (o, after["status"])
+        assert verdict["data"]["callback"]["interaction_index"] is None and verdict["data"]["callback"]["read_entry"] is None
         return
     assert o.result == "reproduced", o
     assert verdict["data"]["callback"] == {"source_entry": after["sources"][-1]["chain_seq"], "read_entry": read["seq"],
@@ -3045,7 +3174,7 @@ def test_an_interaction_carrying_an_earlier_scans_token_never_confirms_the_later
     later = oast_scan(run_id="o2", sent=(("/fetch", "url", CB_OTHER),), last_index=0)
     listening(monkeypatch, listener_log(None, CB_TOKEN))
     (o,) = cb_verify(verified).outcomes
-    assert o.result == "not_reproduced", o
+    assert (o.result, o.reason) == ("inconclusive", web.CALLBACK_SILENT), o
     _reads, (verdict,) = callback_entries()
     assert verdict["data"]["callback"]["source_entry"] == later["seq"]
 
@@ -3328,13 +3457,13 @@ def test_a_true_negative_forged_over_a_failed_end_read_is_refused_at_read(verifi
         findings.collect(ENGAGEMENT)
 
 
-def test_a_scan_whose_end_read_was_kept_and_whose_window_holds_no_token_is_dropped_as_before(verified, home, monkeypatch):
+def test_a_scan_whose_end_read_was_kept_and_whose_window_holds_no_token_is_silence(verified, home, monkeypatch):
     oast_scan(last_index=0, kept=listener_log(CB_OTHER), end=listener_log(CB_OTHER, None))
     listening(monkeypatch, listener_log(CB_OTHER, None))
     (o,) = cb_verify(verified).outcomes
-    assert o.result == "not_reproduced", o
+    assert (o.result, o.reason) == ("inconclusive", web.CALLBACK_SILENT), o
     (after,) = findings.collect(ENGAGEMENT)
-    assert after["status"] == "dropped" and findings.problems(after) == []
+    assert after["status"] == "candidate" and findings.problems(after) == []
 
 
 # --- L-B an old verdict, and L-E one read compared, parsed and sealed ------------------------------------

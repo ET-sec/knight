@@ -3799,10 +3799,13 @@ def _web_judged_again(f: dict[str, Any], replies: list[list[Any]], stated: list[
 
 
 def _unsettled_before(f: dict[str, Any], entry: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]]) -> bool:
-    """Whether a web verdict that held and moved its finding rests on replies that settle nothing, as one can only by the
-    older rule (_web_judged_again). A callback's and a record's own verdict cite no replay."""
+    """Whether a web verdict that held and moved its finding rests on replies that settle nothing, as one can only by the older
+    rule (_web_judged_again). A record's own verdict cites no replay. A callback's drop does
+    when its words are the ones the older rule gave, on silence: it held word for word, so its words say which."""
     data = entry["data"]
-    if "callback" in data or _verdict_kind(f, data) is not None:
+    if "callback" in data:
+        return data["result"] == "not_reproduced" and not data["reason"].endswith(web.CALLBACK_SIBLING)
+    if _verdict_kind(f, data) is not None:
         return False
     refs = data["replay_entries"] if "replay_entries" in data else [data["replay_entry"]]
     replies = [replays[n][1]["responses"] for n in refs]
@@ -4091,7 +4094,15 @@ def _callback_judged_again(reader: records.Reader, f: dict[str, Any], entry: dic
         # nothing, so an old sealed verdict never makes the listing refuse the engagement.
         return None
     got = web.judge_callback_read(f, body.get("alerts"), body.get("oast_listener"), rdata, interactions, read, log=log)
-    if [got.result, got.reason, got.interaction_index, got.interaction_sha256] != [data.get("result"), data.get("reason"), cb["interaction_index"], cb["interaction_sha256"]]:
+    stated = [data.get("result"), data.get("reason"), cb["interaction_index"], cb["interaction_sha256"]]
+    if [got.result, got.reason, got.interaction_index, got.interaction_sha256] != stated:
+        # A drop on silence, written by an older Knight and word for word what that rule gave, is not forged and stands
+        # as it was written, so a report signed over it still reads the same. knight verify takes it up again at once
+        # (collect's `resume`), as it does a replay's (_web_judged_again).
+        before = web.judge_callback_read(f, body.get("alerts"), body.get("oast_listener"), rdata, interactions, read, log=log, silence_drops=True)
+        if before.result == "not_reproduced":
+            got = before
+    if [got.result, got.reason, got.interaction_index, got.interaction_sha256] != stated:
         raise FindingError(f"{where} does not hold when its callback is judged again: by {web.TABLE_PATH} ({web.table().sha256[:12]}) the scan's record "
                            f"and the listener's log give {got.result}")
     if inconclusive:

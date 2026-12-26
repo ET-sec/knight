@@ -8064,10 +8064,29 @@ def test_a_confirmed_probes_path_and_parameter_are_handles_in_the_sanitized_tier
 # and how many of them section 6 counts under each of its three lines (report.PROBE_LINES).
 UNCONFIRMED = {
     "no verdict yet": ({"verify": False}, ["candidate", "candidate"], {"pending": 2}),
-    "dropped by knight verify": ({"log": "other"}, ["dropped", "dropped"], {"dropped": 2}),
+    # Dropped until nothing of the scan came back. A drop is in the test after the next one.
+    "a scan that drew no callback": ({"log": "other"}, ["candidate", "candidate"], {"pending": 2}),
     "inconclusive, the listener not up": ({"up": False}, ["candidate", "candidate"], {"pending": 2}),
     "rejected by the tester before any callback": ({"verify": False, "reject": "/zzprobepath"}, ["candidate", "dropped"], {"pending": 1, "rejected": 1}),
 }
+
+
+def test_a_report_rendered_over_a_drop_on_silence_still_lints_since_the_rule_changed(home, tmp_path, keys, signed, monkeypatch):
+    # The chain reader took such a drop for a candidate, so section 6 counted it elsewhere and lint said
+    # a genuine report was not what the chain gives. Rendered and kept here under the older rule, then
+    # linted under today's.
+    import test_verifier
+
+    report = importlib.import_module("knight.report")
+    real, kept = test_verifier.web.judge_callback_read, []
+    write = report.write
+    with monkeypatch.context() as before:
+        before.setattr(test_verifier.web, "judge_callback_read", lambda *a, **kw: real(*a, **{**kw, "silence_drops": True}))
+        before.setattr(report, "write", lambda *a, **kw: (kept.append(write(*a, **kw)), kept[-1])[1])
+        _full, _clean, problems, found = probe_report(tmp_path, signed, (("/zzprobepath", "zzprobeparam", CB),), test_verifier.listener_log(CB_OTHER), monkeypatch=before)
+        assert problems == [] and [f["status"] for f in found] == ["dropped"]
+    path, pub = signed
+    assert len(kept) == 2 and [p for at, _entry in kept for p in report.lint(at, ENGAGEMENT, scope=path, pub=pub, notes=NOTES)] == []
 
 
 @pytest.mark.parametrize("case", sorted(UNCONFIRMED))

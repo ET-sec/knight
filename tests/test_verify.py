@@ -1737,14 +1737,47 @@ def test_a_finding_is_confirmed_only_by_an_interaction_whose_token_matches_the_c
         positive = web.judge_callback(f, CALL_TOKEN, interactions(f"{plugin}-positive.jsonl", chain_seq=7), observed=True)
         assert positive.result == "reproduced", (plugin, positive)
         assert positive.criteria_sha256 == web.table().sha256
-        # The negative log carries only other tokens or null: nothing equals the call, so it never confirms.
+        # The negative log carries only other tokens or null: nothing equals the call, so it never confirms. It drops the
+        # finding only when one of those tokens is the same scan's.
         negative = web.judge_callback(f, CALL_TOKEN, interactions(f"{plugin}-negative.jsonl"), observed=True)
-        assert negative.result == "not_reproduced", (plugin, negative)
+        assert (negative.result, negative.reason) == ("inconclusive", web.CALLBACK_SILENT), (plugin, negative)
+        assert web.judge_callback(f, CALL_TOKEN, interactions(f"{plugin}-negative.jsonl"), observed=True, scan_tokens=(CALL_TOKEN, STRAY_TOKEN)).result == "not_reproduced"
         # The same positive log judged against another call's token confirms nothing: only the call's own token counts.
         other = web.judge_callback(f, "deadbeef-dead-beef-dead-beefdeadbeef", interactions(f"{plugin}-positive.jsonl"), observed=True)
-        assert other.result == "not_reproduced", (plugin, other)
+        assert (other.result, other.reason) == ("inconclusive", web.CALLBACK_SILENT), (plugin, other)
     # The fixture check the repository checker runs finds each callback row's positive and negative fixture in order.
     assert web.callback_fixture_problems(CALLBACK_FIXTURES) == []
+
+
+STRAY_TOKEN = "beefbeef-beef-beef-beef-beefbeefbeef"  # gitleaks:allow (the token 40046-negative.jsonl carries)
+
+
+def test_silence_never_drops_a_blind_finding_and_another_callback_of_the_scan_does():
+    # A blocked scan, or a target with no route to the listener, records what a
+    # target without the weakness does: nothing. Each inconclusive below was not_reproduced before.
+    f = callback_finding()
+    log = [{**r, "chain_seq": 3} for r in interactions("40046-negative.jsonl")]
+    assert [r["token"] for r in log] == [None, STRAY_TOKEN]
+    for window, sent in (([], (CALL_TOKEN, STRAY_TOKEN)), (log[:1], (CALL_TOKEN, STRAY_TOKEN)), (log, ()), (log, (CALL_TOKEN,)), (log, (None, CALL_TOKEN))):
+        got = web.judge_callback(f, CALL_TOKEN, window, observed=True, scan_tokens=sent)
+        assert (got.result, got.reason, got.chain_seq, got.interaction_index) == ("inconclusive", web.CALLBACK_SILENT, None, None), (window, sent, got)
+    # A token the same scan sent at another place came back: the target could reach the listener, and this place did not.
+    got = web.judge_callback(f, CALL_TOKEN, log, observed=True, scan_tokens=(CALL_TOKEN, STRAY_TOKEN))
+    assert (got.result, got.chain_seq, got.interaction_index) == ("not_reproduced", None, None) and "one carried a token the same scan sent at another place" in got.reason, got
+    # A listener that was not observed drops nothing, whatever it holds.
+    assert web.judge_callback(f, CALL_TOKEN, log, observed=False, scan_tokens=(CALL_TOKEN, STRAY_TOKEN)).result == "inconclusive"
+    # The rule before, which only the chain reader asks for, word for word.
+    old = web.judge_callback(f, CALL_TOKEN, [], observed=True, silence_drops=True)
+    assert (old.result, old.reason) == ("not_reproduced", "the listener recorded 0 interactions after the call began and none carried this call's token, so no "
+                                        "callback confirms the finding")
+
+
+def test_the_scans_tokens_are_every_well_formed_one_its_record_holds_at_any_place():
+    first, second = TWO
+    assert web.callback_scan_tokens([probe_record(second), probe_record(first, path="/other"), probe_record(first)]) == tuple(sorted(TWO))
+    assert web.callback_scan_tokens([probe_record(first.upper()), {"attack": None}, {}, "x", 7]) == ()
+    for alerts in (None, "x", b"x", {"a": 1}, 7, []):
+        assert web.callback_scan_tokens(alerts) == ()
 
 
 def test_an_interaction_with_no_matching_token_is_recorded_and_never_confirms():
@@ -1753,10 +1786,10 @@ def test_an_interaction_with_no_matching_token_is_recorded_and_never_confirms():
     # The listener recorded each interaction (a stray token and a spoofed one), yet none carries the call's token.
     assert stray and all(r["token"] != CALL_TOKEN for r in stray)
     verdict = web.judge_callback(f, CALL_TOKEN, [{**r, "chain_seq": 3} for r in stray], observed=True)
-    assert verdict.result == "not_reproduced", verdict
-    assert verdict.chain_seq is None and verdict.interaction_index is None and "no callback confirms" in verdict.reason
-    # No interaction at all is a drop too, never a confirmation.
-    assert web.judge_callback(f, CALL_TOKEN, [], observed=True).result == "not_reproduced"
+    assert (verdict.result, verdict.reason) == ("inconclusive", web.CALLBACK_SILENT), verdict
+    assert verdict.chain_seq is None and verdict.interaction_index is None
+    # No interaction at all is never a confirmation either.
+    assert web.judge_callback(f, CALL_TOKEN, [], observed=True).result == "inconclusive"
 
 
 def test_a_token_one_character_from_the_calls_own_never_confirms():
@@ -1768,7 +1801,7 @@ def test_a_token_one_character_from_the_calls_own_never_confirms():
     assert CALL_TOKEN not in near and len(set(near)) == len(near)
     for token in near:
         verdict = web.judge_callback(f, CALL_TOKEN, [{**hit, "token": token, "chain_seq": 3}], observed=True)
-        assert verdict.result == "not_reproduced" and verdict.interaction_index is None, (token, verdict)
+        assert verdict.result == "inconclusive" and verdict.interaction_index is None, (token, verdict)
     # The same record with the call's own token is the one that confirms.
     assert web.judge_callback(f, CALL_TOKEN, [{**hit, "chain_seq": 3}], observed=True).result == "reproduced"
 
@@ -1778,11 +1811,11 @@ def test_a_listener_outage_reads_inconclusive_not_a_true_negative():
     # the listener was observed for the call's window; when it was not observed, the same absence is inconclusive,
     # since an outage or a listener that never ran records nothing just as a true negative does.
     f = callback_finding()
-    assert web.judge_callback(f, CALL_TOKEN, [], observed=True).result == "not_reproduced"
+    sent = (CALL_TOKEN, STRAY_TOKEN)
     assert web.judge_callback(f, CALL_TOKEN, [], observed=False).result == "inconclusive"
     stray = interactions("40046-negative.jsonl", chain_seq=3)
-    assert web.judge_callback(f, CALL_TOKEN, stray, observed=True).result == "not_reproduced"
-    assert web.judge_callback(f, CALL_TOKEN, stray, observed=False).result == "inconclusive"
+    assert web.judge_callback(f, CALL_TOKEN, stray, observed=True, scan_tokens=sent).result == "not_reproduced"
+    assert web.judge_callback(f, CALL_TOKEN, stray, observed=False, scan_tokens=sent).result == "inconclusive"
     assert "not a true negative" in web.judge_callback(f, CALL_TOKEN, [], observed=False).reason
     # observed has no default and takes no place in the line: a caller that does not say it does not judge, and only
     # the value True is observed, so a truthy word that is not it is not.
@@ -1813,7 +1846,7 @@ def test_an_interaction_carrying_another_calls_token_never_confirms_and_holds_no
     assert web.CALLBACK_TOKEN.fullmatch(b_token)  # a well-formed token, so the miss below is the token and not its shape
     a_log = interactions("40046-positive.jsonl", chain_seq=5)  # the listener recorded call A's callback
     assert any(r["token"] == a_token for r in a_log)
-    assert web.judge_callback(callback_finding(), b_token, a_log, observed=True).result == "not_reproduced"
+    assert web.judge_callback(callback_finding(), b_token, a_log, observed=True).result == "inconclusive"
     for r in a_log:
         assert set(r) == {"basis", "bytes", "index", "interaction_sha256", "method", "proto", "token", "chain_seq"}
 
@@ -1890,7 +1923,7 @@ def test_one_read_of_the_listener_judges_a_finding_from_the_scans_own_record():
     assert (got.result, got.chain_seq, got.interaction_index) == ("reproduced", 9, 1), got
     # The same log judged from a snapshot at index 1: the token's line is at the snapshot, before the call began.
     at = web.judge_callback_read(f, [probe_record()], {**SNAP, "last_index": 1}, READ, log, 9, log=b"")
-    assert at.result == "not_reproduced" and "recorded 0 interactions after the call began" in at.reason, at
+    assert (at.result, at.reason) == ("inconclusive", web.CALLBACK_SILENT), at
     cases = {
         "no snapshot": ([probe_record()], None, READ, log, "no callback listener with a snapshot"),
         "no token at the place": ([probe_record(path="/other")], SNAP, READ, log, "holds no token it sent at this place"),
@@ -1934,13 +1967,15 @@ def test_two_tokens_at_one_place_confirm_when_either_calls_back_and_the_verdict_
     for token in TWO:
         got = web.judge_callback_read(f, alerts, snap, {**READ, "interactions": 3}, two_token_log(None, foreign, token), 9, log=b"")
         assert (got.result, got.interaction_index, got.interaction_sha256) == ("reproduced", 2, f"{2:064x}"), (token, got)
-    # Neither called back: a true negative, as with one token. A token of another scan in the window confirms nothing.
+    # Neither called back, and nothing else of the scan did: silence, as with one token. A token of another scan in the
+    # window confirms nothing and shows nothing of this scan's target.
     got = web.judge_callback_read(f, alerts, snap, {**READ, "interactions": 3}, two_token_log(None, foreign, None), 9, log=b"")
-    assert got.result == "not_reproduced" and got.interaction_index is None and "recorded 2 interactions after the call began" in got.reason, got
+    assert (got.result, got.reason, got.interaction_index) == ("inconclusive", web.CALLBACK_SILENT, None), got
     # A token of the scan's own at or below the snapshot is before the call began, and confirms nothing.
     got = web.judge_callback_read(f, alerts, {**SNAP, "last_index": 1}, {**READ, "interactions": 3}, two_token_log(first, second, None), 9, log=b"")
-    assert got.result == "not_reproduced", got
-    # A record of another place holds a token of the same scan that is not this finding's: it never confirms this one.
+    assert got.result == "inconclusive", got
+    # A record of another place holds a token of the same scan that is not this finding's: it never confirms this one, and
+    # in the window it shows the target could reach the listener, so this one is dropped.
     elsewhere = [probe_record(first), probe_record(second, path="/other")]
     got = web.judge_callback_read(f, elsewhere, snap, {**READ, "interactions": 3}, two_token_log(None, foreign, second), 9, log=b"")
     assert got.result == "not_reproduced", got
@@ -1954,7 +1989,8 @@ def test_the_judge_takes_one_token_or_the_tokens_of_one_place_and_refuses_any_th
     for held in ((first, second), [first, second], {first, second}, frozenset((first, second))):
         got = web.judge_callback(f, held, log, observed=True)
         assert (got.result, got.interaction_index) == ("reproduced", 1), (held, got)
-    assert web.judge_callback(f, (first,), log, observed=True).result == "not_reproduced"
+    assert web.judge_callback(f, (first,), log, observed=True).result == "inconclusive"
+    assert web.judge_callback(f, (first,), log, observed=True, scan_tokens=TWO).result == "not_reproduced"
     # No token, or any token out of shape beside a good one, is no token to match: never a confirmation.
     for held in ((), [], None, 7, b"x", (first, second.upper()), (second, None), (second, ""), [second, 7], {"token": second}):
         got = web.judge_callback(f, held, log, observed=True)
@@ -2049,10 +2085,9 @@ def test_an_appended_line_still_counts():
     late = raw_log(None, None, CALL_TOKEN)
     got = judged(block, late)
     assert (got.result, got.interaction_index) == ("reproduced", 2), got
-    # Exactly the bytes kept, and those bytes with lines after them, are both observed: a true negative when none
-    # carries the call's token.
-    assert judged(block, at_end).result == "not_reproduced"
-    assert judged(block, raw_log(None, None, OTHER_TOKEN)).result == "not_reproduced"
+    # Exactly the bytes kept, and those bytes with lines after them, are both observed: with no token of the scan, silence.
+    assert judged(block, at_end).reason == web.CALLBACK_SILENT
+    assert judged(block, raw_log(None, None, OTHER_TOKEN)).reason == web.CALLBACK_SILENT
 
 
 def test_a_shorter_log_reads_inconclusive():
@@ -2151,11 +2186,11 @@ def test_a_null_end_read_confirms_a_token_but_never_gives_a_true_negative():
             assert (got.result, got.reason, got.chain_seq, got.interaction_index) == ("inconclusive", web.CALLBACK_END_UNREAD, None, None), (end, log, got)
         # The snapshot's prefix still holds first: a rewrite of a line it read is that refusal, not this one.
         assert judged(block, raw_log(None, None)).reason == web.CALLBACK_REWRITTEN
-    # An end mark present, and no token in the window: a true negative, as before.
+    # An end mark present, and no token of the scan in the window: silence, in words of its own.
     at_end = raw_log(OTHER_TOKEN, None)
     for log in (at_end, raw_log(OTHER_TOKEN, None, OTHER_TOKEN)):
         got = judged(kept_block(before, 0, end=mark(at_end)), log)
-        assert got.result == "not_reproduced", (log, got)
+        assert (got.result, got.reason) == ("inconclusive", web.CALLBACK_SILENT), (log, got)
     assert "never kept" in web.CALLBACK_END_UNREAD and "not a true negative" in web.CALLBACK_END_UNREAD
 
 
@@ -2166,7 +2201,7 @@ def test_the_log_must_begin_with_both_marks_and_the_end_read_may_not_be_shorter(
     # The harness's own two reads must agree: an end read shorter than the snapshot's, or one that does not begin with
     # it, is a log cut between them, and the verdict is the fixed words for a rewritten log, never a true negative.
     before, at_end = raw_log(OTHER_TOKEN, None), raw_log(OTHER_TOKEN, None, None)
-    assert judged(kept_block(before, 1, end=mark(at_end)), at_end).result == "not_reproduced"
+    assert judged(kept_block(before, 1, end=mark(at_end)), at_end).reason == web.CALLBACK_SILENT
     cases = {
         # the end read is a prefix of the snapshot's bytes: the log begins with both, and only the lengths say it was cut
         "an end read shorter than the snapshot": (raw_log(OTHER_TOKEN, None), raw_log(OTHER_TOKEN), raw_log(OTHER_TOKEN, None, None)),

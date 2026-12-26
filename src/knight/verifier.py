@@ -592,8 +592,8 @@ def _by_callback(f: dict[str, Any]) -> bool:
 def callbacks(engagement: str, only: list[str] | None = None, *, public_key: Path | None = None) -> list[dict[str, Any]]:
     """The candidates only a callback confirms, ordered by id; with `only`, the ones named. plan leaves them out of its
     groups and its skips, since no call replays them, and has already refused a name in `only` that is no candidate.
-    `public_key` is plan's."""
-    found = [f for f in findings.collect_complete(engagement, public_key=public_key) if f["status"] == "candidate" and _by_callback(f)]
+    `public_key` is plan's. As in plan, a finding an older verdict dropped, here on silence, is a candidate again."""
+    found = [f for f in findings.collect_complete(engagement, public_key=public_key, resume={}) if f["status"] == "candidate" and _by_callback(f)]
     if only:
         found = [f for f in found if f["id"] in set(only)]
     return sorted(found, key=lambda f: str(f["id"]))
@@ -995,6 +995,11 @@ SEEDED_TOKEN = ("a call of this engagement that started after the scan began nam
                 "finding, so a callback in the window could carry that seed and not the target's own request")
 
 
+# Why a drop does not stand when the callback it rests on could be Knight's own.
+KNIGHTS_OWN_CALLBACK = ("a call of this engagement that started after the scan began could have sent the one callback that shows the target can reach "
+                        "Knight's listener, so a missing callback is not a true negative")
+
+
 def _seed_holds_token(entries: list[dict[str, Any]], bound: int, tokens: tuple[str, ...]) -> bool:
     """Whether a `call_started` entry above `bound` names, in its change's seeds, a seed holding any of `tokens`,
     compared without case."""
@@ -1057,8 +1062,9 @@ def _judge_callbacks(engagement: str, run_id: str, verified_scope: dict[str, Any
     # another process appended after this head is caught by the append's own check.
     head, entries = records.counted(engagement)
     at = head["seq"] if head is not None else -1
+    resumed: dict[str, int] = {}
     try:
-        listed = {f["id"]: f for f in findings.collect_complete(engagement, upto=at, public_key=public_key)} if head is not None else {}
+        listed = {f["id"]: f for f in findings.collect_complete(engagement, upto=at, public_key=public_key, resume=resumed)} if head is not None else {}
     except findings.FindingError as exc:
         return [Outcome(f["id"], "unrecorded", f"findings.collect lists no finding at the head, so no verdict is written: {exc}") for f in found]
     reader = records.open(engagement).unlock()
@@ -1088,8 +1094,8 @@ def _judge_callbacks(engagement: str, run_id: str, verified_scope: dict[str, Any
         # is not a clean confirmation, so the verdict is inconclusive whatever the read held. This closes the hole
         # for a scope that covers the listener by a name the gate never sees, or by a scope change.
         block = body.get("oast_listener")
-        # Only a verdict that would confirm the finding is overridden: a call to the listener can only add interactions,
-        # never remove the scan's own token from the window, so a true negative stays a negative. The bound
+        # These three override a verdict that would confirm the finding; the check after them holds a drop to the same,
+        # since a drop rests on a callback too. The bound
         # is the scan's own start entry, so a call whose outcome is recorded while the scan ran is not missed (the
         # races still open are named in _reached_listener); the scan's final entry is the fallback
         # for a record that kept no start entry.
@@ -1107,15 +1113,22 @@ def _judge_callbacks(engagement: str, run_id: str, verified_scope: dict[str, Any
         # text holds to a target that fetches a link in it; that call resolves to the target and names no seed.
         if verdict.result == "reproduced" and _signed_text_holds_token(reached, bound, web.callback_tokens(f, body.get("alerts")), verified_scope):
             verdict = web.CallbackVerdict("inconclusive", None, None, None, web.table().sha256, SIGNED_TEXT_TOKEN)
+        # A drop rests on a callback with another token of the scan, which shows the target could reach the listener. When a
+        # call of Knight's own could have carried that one, nothing shows it, so silence is all there is (web.CALLBACK_SILENT).
+        if verdict.result == "not_reproduced":
+            sent = web.callback_scan_tokens(body.get("alerts"))
+            if (_reached_listener(reached, bound, block.get("address") if isinstance(block, dict) else None)
+                    or _seed_holds_token(reached, bound, sent) or _signed_text_holds_token(reached, bound, sent, verified_scope)):
+                verdict = web.CallbackVerdict("inconclusive", None, None, None, web.table().sha256, KNIGHTS_OWN_CALLBACK)
         # A verdict that names no interaction and gives no true negative cites no read: it rests on nothing the read held.
         cited = read if read is not None and verdict.result != "inconclusive" else None
-        out.append(_append_callback(engagement, f, source, cited, verdict, run_id, listed, at))
+        out.append(_append_callback(engagement, f, source, cited, verdict, run_id, listed, at, resumed))
     return out
 
 
 def _append_callback(engagement: str, f: dict[str, Any], source: int, read: dict[str, Any] | None, verdict: web.CallbackVerdict, run_id: str,
-                     listed: dict[str, dict[str, Any]], at: int) -> Outcome:
-    """Append one verdict entry a callback gave, under a check that no verdict moved the finding first, that no scan
+                     listed: dict[str, dict[str, Any]], at: int, resumed: dict[str, int]) -> Outcome:
+    """Append one verdict entry a callback gave, over a drop `resumed` names or none, under a check that no verdict moved the finding first, that no scan
     that could have reported the finding again landed after entry `at`, the head the finding's sources were read at,
     that the read it cites is in the chain, and that the finding as the verdict would move it still fits its schema.
 
@@ -1151,9 +1164,9 @@ def _append_callback(engagement: str, f: dict[str, Any], source: int, read: dict
     def check(entries: list[dict[str, Any]]) -> str | None:
         moved = [e for e in entries if e.get("kind") in MOVES and isinstance(e.get("data"), dict) and e["data"].get("finding") == fid]
         if moved:
-            # As for a replay verdict: only a drop a later scan reported again may be moved a second time.
+            # As for a replay verdict: only a drop a later scan reported again, or one on silence, may be moved a second time.
             last = moved[-1]
-            reopened = last.get("kind") == "finding_dropped" and any(s["chain_seq"] > last["seq"] for s in f["sources"])
+            reopened = last.get("kind") == "finding_dropped" and (last["seq"] == resumed.get(fid) or any(s["chain_seq"] > last["seq"] for s in f["sources"]))
             if not reopened:
                 return f"finding {fid} was already moved by audit entry {last['seq']}, so no second verdict is written"
         if not any(e.get("seq") == source and e.get("kind") == "call" for e in entries):
