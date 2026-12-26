@@ -10694,6 +10694,31 @@ def test_section_7_names_an_api_map_whose_script_list_the_cap_cut_in_both_tiers(
     assert SCAN["target"] not in clean_seven
 
 
+# A ZAP baseline whose record notes its scan was not whole (zap_scan, from the report's
+# knightScan key through the parser's summary) is named "Not scanned whole" in section 7, in both tiers, with how many
+# fetched pages its passive scanner never examined, or that ZAP gave no count, and a spider stopped at its time limit;
+# a whole scan gets no line, and every alert stays. Failed before: no record held the note and the section had no line.
+def test_section_7_names_a_zap_scan_that_was_not_whole_in_both_tiers(home, signed):
+    sealed.key(ENGAGEMENT)
+    for run_id, note in (("z1", {"passive_whole": False, "passive_left": 12, "spider_cut": True}),
+                         ("z2", {"passive_whole": False, "spider_cut": False}),
+                         ("z3", {"passive_whole": True, "passive_left": 0, "spider_cut": False})):
+        call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "zap", "profile": "baseline", "target": SCAN["target"],
+                "inputs": {"scheme": "http", "port": 3000}, "resolved_address": APPROVED}
+        ev = run.store_evidence(ENGAGEMENT, run_id.encode())
+        run.write_record(run.Result("done", call, evidence_sha256=ev, alerts=[]), {"zap_scan": note})
+    full, clean = both_tiers(signed)
+    lines = ("12 fetched pages were never examined by its passive scanner, so an alert only they would raise is not in the report.",
+             "the spider stopped at its time limit, so a page past it was never fetched or examined.",
+             "ZAP did not say how many fetched pages its passive scanner had left, so the scan is not taken as whole.")
+    for tier in (full, clean):
+        seven = text_of(section(tier, 7).encode())
+        for said in lines:
+            assert f", lane web, tool zap, profile baseline, 1 call: {said}" in seven, seven
+        assert seven.count("Not scanned whole: ") == 3, seven
+    assert SCAN["target"] not in text_of(section(clean, 7).encode())
+
+
 # A browser map (profile browser) notes its cut on the page list (api_map_pages), and section 7 read
 # only api_map_scripts, so a browser map cut at the page cap printed no line and a map of the first pages read as a map
 # of the origin. Section 7 now reads the page list of such a call, worded as page paths, and a cut note whose call holds

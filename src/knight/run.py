@@ -4965,7 +4965,8 @@ def relay_facts(engagement: str, report: relaycall.Report, counted: object) -> d
             **({"guard_disagrees": True} if differs else {})}
 
 
-def note_summary(extra: dict[str, Any], records: list[dict[str, Any]], summary: dict[str, Any] | None) -> list[dict[str, Any]]:
+def note_summary(extra: dict[str, Any], records: list[dict[str, Any]], summary: dict[str, Any] | None,
+                 parser: str = "api_map_v1") -> list[dict[str, Any]]:
     """`records`, after the summary a parser declares beside them (parsers.SUMMARIES), checked by the sandbox's parent,
     joins the record's `api_map` note: whether the mapper stopped early, why, and how many of its pages or scripts it
     did of those it was given. The map stays done and keeps every record; the
@@ -4974,9 +4975,15 @@ def note_summary(extra: dict[str, Any], records: list[dict[str, Any]], summary: 
     A browser map's note also gets `past_wall` when its relay forwarded more requests than the mapper let through
     (api_map_past_wall), so the record says that requests left that the mapper's wall never saw.
 
-    A crawl's summary, which holds something only when the crawl stopped early, becomes the record's `crawl_stopped`."""
+    A crawl's summary, which holds something only when the crawl stopped early, becomes the record's `crawl_stopped`.
+
+    A ZAP report's summary joins the record's `zap_scan` note instead: whether its passive scan was whole, its
+    queue's count, whether its spider was cut. The scan stays done with every alert; the report names it not scanned
+    whole (report._zap_cut)."""
     if summary is not None and extra.get("parser") == "scrapling_crawl_v1":
         extra["crawl_stopped"] = [{"reason": summary["stopped"]}]
+    elif summary is not None and parser == "zap_json_v1":
+        extra["zap_scan"] = dict(summary)
     elif summary is not None:
         noted = extra.get("api_map")
         extra["api_map"] = {**(noted if isinstance(noted, dict) else {}), **summary}
@@ -7342,7 +7349,7 @@ def _execute(
             # Through the sandbox, whose parent checks every record against its parser's declared fields before anything reads it.
             with observe.stage("collect"):
                 said: dict[str, Any] = {}
-                records = note_summary(extra, sandbox.parse(entry, output, summary=said), said or None)
+                records = note_summary(extra, sandbox.parse(entry, output, summary=said), said or None, entry.name)
             _hold_to_call(entry.record_field, records, call, prof, values, slots, late, extra, signed_scope)
             _hold_tls_to_signed_scheme(entry.record_field, records, call.get("lane"), mcp, ai)
             # The route is decided here, from _BRANCHED and never ROUTED_FIELDS, before the scrub, so a call refused as
@@ -7358,7 +7365,7 @@ def _execute(
             if fields and routed:
                 # A session value or other secret the target sent moves to the loot store and the record keeps a handle (loot.py);
                 # the raw output above is stored whole, so the chain's evidence hash is still the tool's own bytes.
-                records, _ = loot.scrub(call["engagement"], call["run_id"], call["tool"], records, fields, scope=loot.SCOPES.get(entry.name))
+                records = loot.scrub_written(call, entry.name, records)
         except sandbox.SandboxViolation:
             # The parser reached for something its sandbox denies. Output the target wrote can steer it there, and so can a
             # change to a parser, or to a library it loads, that needs a file, a sysctl or a Mach service the profile does

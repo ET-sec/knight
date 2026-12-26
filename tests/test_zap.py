@@ -2922,6 +2922,80 @@ def test_a_target_that_answered_once_and_then_went_silent_exits_4_though_the_own
     assert got["history"]["read"] == 3 and held(got) == counts(made_up_after_failure=3)
 
 
+# Failed before: a passive queue still not empty at its deadline, or a spider cut at its limit, ended as a whole scan,
+# exit 0 with a report that looked complete, and a missing recordsToScan read as an empty queue. The passive wait now
+# runs to 240 seconds before the profile's own limit, and the report keeps every alert and carries Knight's own
+# knightScan key, which the parser hands on as its summary, the run loop notes as zap_scan and section 7 prints as "Not
+# scanned whole". Each test failed before.
+def test_a126_the_passive_wait_ends_240_seconds_before_the_profiles_own_limit():
+    w = load_wrapper()
+    prof = profile.load("web", "zap", catalog_profile="baseline")
+    assert (w.PROFILE_SECONDS, w.END_SECONDS) == (prof.data["timeout_seconds"], 240)
+    assert w.PASSIVE_UNTIL == w.PROFILE_SECONDS - w.END_SECONDS
+
+
+def a126_scan(w, monkeypatch, tmp_path, answers, capsysbinary, **stub):
+    """The wrapper's main on history A with the passive wait cut short and no real sleep: exit code, report, summary."""
+    t = answers(OK_REPLY)
+    monkeypatch.setattr(w, "PASSIVE_UNTIL", 0.2)
+    monkeypatch.setattr(w.time, "sleep", lambda seconds: None)
+    rc, _, _ = run_wrapper(w, monkeypatch, tmp_path, t.port, history("A"), **stub)
+    out, err = capsysbinary.readouterr()
+    return rc, out, summary(err.decode())
+
+
+@pytest.mark.parametrize("answer, said", [
+    ({"recordsToScan": "3"}, {"passive_whole": False, "passive_left": 3, "spider_cut": False}),
+    ({}, {"passive_whole": False, "spider_cut": False}),
+    ({"recordsToScan": "0"}, {"passive_whole": True, "passive_left": 0, "spider_cut": False}),
+], ids=["queue-left", "no-count", "whole"])
+def test_a126_the_report_keeps_its_alerts_and_says_whether_the_passive_scan_was_whole(answers, monkeypatch, tmp_path, capsysbinary, answer, said):
+    w = load_wrapper()
+    views = {("pscan", "recordsToScan"): answer, ("core", "jsonreport"): raw(report(alert()))}
+    rc, out, got = a126_scan(w, monkeypatch, tmp_path, answers, capsysbinary, views=views)
+    assert rc == 0 and json.loads(out)["knightScan"] == said, out[:300]
+    records, summarized = parsers.parse_summarized("zap_json_v1", out)
+    assert records == parsers.parse("zap_json_v1", out) and records and summarized == said
+    # No count is never an empty queue: the summary's backlog is unknown, not 0.
+    assert got["passive_backlog"] == (3 if "3" in answer.values() else 0 if answer else -1)
+
+
+def test_a126_a_spider_that_took_its_whole_time_is_cut_though_zap_says_100(answers, monkeypatch, tmp_path, capsysbinary):
+    # ZAP's own limit stops the spider just before the wrapper's and says 100, so the clock decides too.
+    w = load_wrapper()
+    monkeypatch.setattr(w, "SPIDER_SLACK", 60)
+    rc, out, got = a126_scan(w, monkeypatch, tmp_path, answers, capsysbinary)
+    assert rc == 0 and json.loads(out)["knightScan"]["spider_cut"] is True and got["spider_stopped_at_limit"] is True
+
+
+@pytest.mark.parametrize("block", [
+    {"passive_whole": True, "passive_left": 3, "spider_cut": False},
+    {"passive_whole": False, "passive_left": 0, "spider_cut": False},
+    {"passive_whole": True, "spider_cut": False},
+    {"passive_whole": False, "passive_left": -1, "spider_cut": False},
+    {"passive_whole": "no", "spider_cut": False},
+    {"passive_whole": False, "spider_cut": False, "note": "x"},
+    {"spider_cut": False},
+    [],
+], ids=["whole-with-left", "not-whole-with-none", "whole-with-no-count", "below-zero", "word", "extra-key", "missing-key", "not-a-mapping"])
+def test_a126_a_knight_scan_key_out_of_shape_refuses_the_report(block):
+    data = raw({**report(alert()), "knightScan": block})
+    with pytest.raises((parse.ParseError, parsers.FieldError)):
+        parsers.parse_summarized("zap_json_v1", data)
+
+
+def test_a126_a_report_with_no_knight_scan_key_gives_an_empty_summary():
+    # zap-active's and an older baseline's report: the alerts as before, and nothing to note.
+    data = raw(report(alert()))
+    assert parsers.parse_summarized("zap_json_v1", data) == (parsers.parse("zap_json_v1", data), {})
+
+
+def test_a126_the_run_loop_notes_a_zap_summary_as_zap_scan_and_a_map_summary_as_api_map():
+    extra: dict = {}
+    said = {"passive_whole": False, "passive_left": 3, "spider_cut": True}
+    assert run.note_summary(extra, [], said, "zap_json_v1") == [] and extra == {"zap_scan": said}
+
+
 def test_a_history_of_never_sent_entries_alone_exits_4(answers, monkeypatch, tmp_path, capsysbinary):
     w = load_wrapper()
     t = answers(OK_REPLY)
@@ -3374,6 +3448,58 @@ def test_a_zap_session_value_is_redacted(verified, home, docker, monkeypatch, ca
     store = records.loot_dir("lab-001")
     assert len(list(store.iterdir())) == 6
     assert not [p for p in store.iterdir() if any(c.encode() in p.read_bytes() for c in CANARIES)]
+
+
+def report_with_a_plant(*pages, plant):
+    """A ZAP report of one rule the baseline's section judges at each page of `pages`, and one more alert at a link the target plants, whose secret-named
+    values are words of those pages."""
+    def alert(plugin, uri, param):
+        return {"pluginid": plugin, "alertRef": plugin, "alert": "X-Content-Type-Options Header Missing", "riskcode": "1", "confidence": "2", "cweid": "693", "wascid": "15", "desc": "<p>x</p>",
+                "instances": [{"uri": f"http://juice-shop.lab.test:3000{uri}", "method": "GET", "param": param, "attack": "", "evidence": "", "otherinfo": ""}]}
+    rows = [alert("10021", page, "q") for page in pages] + [alert("10024", f"/a?{plant}", "a")]
+    return json.dumps({"@programName": "ZAP", "@version": "2.17.0", "site": [{"@name": "http://juice-shop.lab.test:3000", "@host": "juice-shop.lab.test",
+                                                                              "@port": "3000", "@ssl": "false", "alerts": rows}]}).encode()
+
+
+@needs_opa
+def test_a_planted_link_never_turns_two_findings_into_one(verified, home, docker, monkeypatch, capsys):
+    # The same through the run loop. Failed before: both pages gave one finding with one source, and
+    # nothing said that two places were merged.
+    from knight import sarif
+    from knight.verify import web
+
+    pages = ("/shop/products?q=x%27", "/shop/invoices?q=x%27")
+    result = scan_through_the_loop(verified, docker, monkeypatch, body=report_with_a_plant(*pages, plant="token=products&key=invoices"))
+    assert result.status == "done", result.reasons
+    found = findings.collect("lab-001")
+    real = [f for f in found if f["standards"]["zap_plugin_id"] == 10021]
+    assert len(found) == 3 and len({f["id"] for f in real}) == 2 and {f["location"]["path"] for f in real} == {"/shop/{loot:secret}?q=x%27"}
+    for f in found:
+        assert findings.problems(f) == [], findings.problems(f)
+        assert findings.place_withheld(f) is (f in real) and len(f["sources"]) == 1
+    # Each says that its place is withheld, in the listing and to whoever would replay it, and neither page's name is shown.
+    assert cli.main(["findings", "lab-001"]) == 0
+    printed = capsys.readouterr().out
+    assert printed.count(findings.WITHHELD) == 2
+    assert all(findings.WITHHELD in web.replayable(f) for f in real)
+    assert not any(word in text for word in ("products", "invoices") for text in (printed, json.dumps(found), sealed.text(result.record)))
+    # The export does not join them again: one class, since the shown place is one, and two findings.
+    prints = [sarif.fingerprints(f) for f in real]
+    assert prints[0]["primary"] != prints[1]["primary"] and prints[0]["class"] == prints[1]["class"]
+    # A later scan that blanks the same words finds each again.
+    ids = {f["id"] for f in real}
+    again = scan_through_the_loop(verified, docker, monkeypatch, body=report_with_a_plant(*reversed(pages), plant="sid=invoices&auth_token=products"), run_id="z2")
+    assert again.status == "done", again.reasons
+    twice = {f["id"]: len(f["sources"]) for f in findings.collect("lab-001") if f["standards"]["zap_plugin_id"] == 10021}
+    assert twice == dict.fromkeys(ids, 2)
+
+
+def test_an_alert_with_no_digest_gives_the_id_it_always_gave():
+    # No id of a chain written before the digest moves: the key is the nine fields it always was.
+    alert = {"scheme": "http", "port": 3000, "method": "GET", "path": "/shop/{loot:secret}?q=x%27", "param": "q", "plugin_id": 40018, "alert_ref": "40018"}
+    key = {"engagement": "lab-001", "target": "juice-shop.lab.test", **alert}
+    want = "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+    assert findings.finding_id("lab-001", "juice-shop.lab.test", alert) == want == "F-88e5b9633b5dcad73f5d86a0"
 
 
 @needs_opa

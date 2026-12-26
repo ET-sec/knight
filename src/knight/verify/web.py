@@ -553,6 +553,10 @@ def replayable(finding: Mapping[str, Any]) -> str | None:
     if not isinstance(path, str) or len(path) > MAX_PATH or not ORIGIN_FORM.fullmatch(path):
         return "its path is not in origin form, so the replay tool would refuse it"
     if any(isinstance(v, str) and loot.HANDLE_TEXT.search(v) for v in (loc["path"], loc.get("param"))):
+        from knight import findings
+
+        if {"id", "engagement", "target"} <= finding.keys() and findings.place_withheld(finding):
+            return f"{findings.WITHHELD}, and Knight will not resend a secret"
         return "its path or parameter holds a secret, and Knight will not resend a secret"
     if needs_control(row) and control_path(path, loc.get("param")) is None:
         return (f"ZAP rule {plugin} is verified on a marker in the reply, which needs a control send with the attacked parameter "
@@ -1394,8 +1398,11 @@ def callback_tokens(finding: Mapping[str, Any], alerts: Any) -> tuple[str, ...]:
     so the place may hold two tokens. Each is this scan's own, from this scan's own vouched record, so a callback
     carrying any of them confirms the finding, and nothing foreign is accepted. With none, the caller's verdict is
     inconclusive: a token is never taken from a reply, from an alert's free text, or from anything but what the scan
-    recorded it sent.
+    recorded it sent. Two places another alert blanked to one text are two findings (findings.finding_id), so there a record
+    counts only when it gives this finding's own id: a callback for the one never confirms the other.
     """
+    from knight import findings, loot
+
     if isinstance(alerts, (str, bytes, Mapping)) or not isinstance(alerts, Sequence):
         return ()
     loc, std = finding.get("location"), finding.get("standards")
@@ -1406,6 +1413,9 @@ def callback_tokens(finding: Mapping[str, Any], alerts: Any) -> tuple[str, ...]:
         if not isinstance(record, Mapping) or record.get("plugin_id") != std.get("zap_plugin_id") or record.get("alert_ref") != std.get("zap_alert_ref"):
             continue
         if any(record.get(key) != loc.get(key) for key in PROBE_PLACE):
+            continue
+        blanked = any(f"{{loot:{loot.OTHER_KIND}}}" in str(loc.get(key)) for key in ("path", "param"))
+        if blanked and findings.finding_id(str(finding.get("engagement")), str(finding.get("target")), dict(record)) != finding.get("id"):
             continue
         attack = record.get("attack")
         if isinstance(attack, str) and CALLBACK_TOKEN.fullmatch(attack):

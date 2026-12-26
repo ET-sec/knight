@@ -400,6 +400,66 @@ def test_a_kind_only_placeholder_takes_its_kind_from_its_own_field_so_another_al
     assert alone == beside == in_evidence == [(alone[0][0], "/cart;jsessionid={loot:url_secret}")]
 
 
+def _written(pages, plant, run_id="w1"):
+    rows = [{"evidence": "", "attack": "", "path": page, "param": "q"} for page in pages] + [{"evidence": "", "attack": "", "path": f"/a?{plant}", "param": "a"}]
+    return rows, loot.scrub_written({"engagement": ENGAGEMENT, "run_id": run_id, "tool": "zap"}, "zap_json_v1", rows)
+
+
+def test_two_places_another_alert_blanked_to_one_text_are_told_apart_and_stay_withheld():
+    # Failed before: a target that shows two page names under a secret's name blanked both pages' paths to
+    # one text, and one finding stood for both. Failed before: loot had no scrub_written, and no record told them apart.
+    rows, (first, second, own) = _written(["/shop/products?q=x%27", "/shop/invoices?q=x%27"], "token=products&key=invoices")
+    assert first["path"] == second["path"] == "/shop/{loot:secret}?q=x%27"
+    assert re.fullmatch("[0-9a-f]{32}", first[loot.PLACE_KEY]) and first[loot.PLACE_KEY] != second[loot.PLACE_KEY]
+    # Nothing more is left bare, and the planted link's own row, which shows its values itself, gets no digest.
+    assert "products" not in json.dumps([first, second, own]) and "invoices" not in json.dumps([first, second, own])
+    assert loot.PLACE_KEY not in own and rows[0] == {"evidence": "", "attack": "", "path": "/shop/products?q=x%27", "param": "q"}
+    # The digest is of the place and of nothing the plant says, so another plant in a later scan gives the same one. The id hashes the
+    # shown place beside it, so a plant that blanks other words of one page still gives that page another id.
+    _rows, (again, *_rest) = _written(["/shop/products?q=x%27"], "sid=products&session=zzzzzzzzzz", "w2")
+    assert again[loot.PLACE_KEY] == first[loot.PLACE_KEY]
+    # It is keyed: another engagement's is another, and no plain hash of the place gives it.
+    other = loot.scrub_written({"engagement": "loot-unit-002", "run_id": "w3", "tool": "zap"}, "zap_json_v1", rows)
+    assert other[0][loot.PLACE_KEY] != first[loot.PLACE_KEY]
+    # A blanked parameter name is told apart the same way.
+    rows = [{"evidence": "", "attack": "", "path": "/login", "param": name} for name in ("username", "password1")]
+    named = loot.scrub_written({"engagement": ENGAGEMENT, "run_id": "w4", "tool": "zap"}, "zap_json_v1",
+                               [*rows, {"evidence": "", "attack": "", "path": "/a?token=username&key=password1", "param": "a"}])
+    assert named[0]["param"] == named[1]["param"] == "{loot:secret}" and named[0][loot.PLACE_KEY] != named[1][loot.PLACE_KEY]
+
+
+def test_a_place_that_shows_its_own_secret_gets_no_digest_and_a_read_never_makes_one():
+    call = {"engagement": ENGAGEMENT, "run_id": "w5", "tool": "zap"}
+    # A page whose own link carries the session value, in the path or as the parameter, keeps the id it always had, scan after scan.
+    for n in ("0021", "0022"):
+        sid = f"KNIGHTCANARYSESSION{n}"
+        rows = [{"evidence": f"Set-Cookie: JSESSIONID={sid}; Path=/", "attack": "", "path": f"/cart;jsessionid={sid}?sid={sid}", "param": "q"},
+                {"evidence": "", "attack": "", "path": f"/search?token={sid}", "param": sid}]
+        assert all(loot.PLACE_KEY not in row for row in loot.scrub_written(call, "zap_json_v1", rows))
+        # Nor one whose own evidence alone shows it, bare in the path: a digest is never of the row's own secret.
+        rows = [{"evidence": f"Set-Cookie: JSESSIONID={sid}; Path=/", "attack": "", "path": f"/app/{sid}/cart", "param": "q"}]
+        (row,) = loot.scrub_written(call, "zap_json_v1", rows)
+        assert row["path"] == "/app/{loot:secret}/cart" and loot.PLACE_KEY not in row
+    # A session value only another alert shows is in the digest, so this place gets a new one with each session.
+    new = []
+    for n in ("0023", "0024"):
+        rows = [{"evidence": f"Set-Cookie: JSESSIONID=KNIGHTCANARYSESSION{n}; Path=/", "attack": "", "path": "/login", "param": "q"},
+                {"evidence": "", "attack": "", "path": f"/app/KNIGHTCANARYSESSION{n}/cart", "param": "q"}]
+        new.append(loot.scrub_written(call, "zap_json_v1", rows)[1])
+    assert new[0]["path"] == new[1]["path"] == "/app/{loot:secret}/cart" and new[0][loot.PLACE_KEY] != new[1][loot.PLACE_KEY]
+    # A record from before the digest is scrubbed when it is read (findings._web_candidates), by scrub alone: no id of an older chain moves.
+    rows = [{"evidence": "", "attack": "", "path": "/shop/products", "param": "q"}, {"evidence": "", "attack": "", "path": "/a?token=products", "param": "a"}]
+    out, _count = loot.scrub(ENGAGEMENT, "w6", "zap", rows, loot.FIELDS["zap_json_v1"])
+    assert out[0]["path"] == "/shop/{loot:secret}" and all(loot.PLACE_KEY not in row for row in out)
+    # A record that holds one keeps it whole when it is read again.
+    kept = loot.scrub_written(call, "zap_json_v1", rows)
+    assert loot.PLACE_KEY in kept[0] and loot.scrub(ENGAGEMENT, "w7", "zap", kept, loot.FIELDS["zap_json_v1"]) == (kept, 0)
+    # Only a scanner alert's place makes a finding's id; a crawl's rows are written as they were.
+    page = {"path": "/shop/products", "title": "", "location": None, "forms": [], "scripts": []}
+    plant = {**page, "path": "/a?token=products"}
+    assert all(loot.PLACE_KEY not in row for row in loot.scrub_written({**call, "tool": "scrapling"}, "scrapling_crawl_v1", [page, plant]))
+
+
 def test_a_value_a_field_holds_only_because_another_field_showed_it_gets_a_fixed_kind():
     """A param that is the session value itself has no detector of its own, so its placeholder names no detector's kind."""
     sid = "KNIGHTCANARYSESSION0016"

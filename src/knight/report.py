@@ -194,6 +194,8 @@ a not found (`findings.scout_untold`), which makes no finding,
 a "Not mapped whole" line for each done API map call whose record says the
 cap cut its script or page list (`_map_cut`), with the count of paths found
 and the count handed to the mapper, or that the count was not recorded,
+a "Not scanned whole" line for each done ZAP call whose record says its
+passive scan left pages unexamined or its spider was cut (`_zap_cut`),
 what the latest plan skipped (from `knight.report/7` on, what the newest
 plan of each rule set skipped, `_newest_plans`), the tester's
 own rows from the notes, and what Knight does not test by design. The
@@ -4448,6 +4450,7 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
     if renderer not in NO_KEYED_REASONS:
         lines += _platform_untold(chain, calls)
     lines += _map_cut(chain, calls)
+    lines += _zap_cut(chain, calls)
     lost = [e for e in calls_at if e["data"].get("status") == ABANDONED]
     for egroup in _by_place(lost).values():
         lines.append(_fact(chain.claim("call", [e["seq"] for e in egroup], [e["data"].get("record_sha256") for e in egroup]), "Outcome unknown: ",
@@ -4891,6 +4894,30 @@ def _map_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
             groups.setdefault((*place, whole, said), []).append(c)
     return [_fact(chain.claim("call", _done(group), _call_hashes(group)), key[4], *_where(group[0][1]),
                   f", {_plural(len(group), 'call', 'calls')}: {key[5]}")
+            for key, group in groups.items()]
+
+
+def _zap_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
+    """Section 7's lines for each done ZAP call whose record says its scan was not whole (`zap_scan`, from the report's
+    knightScan key through the parser's summary), one per place and saying: fetched pages its passive scanner
+    never examined, with their count, or that ZAP gave no count; and a spider stopped at its time limit. Every alert
+    the scan raised stays; these lines say what it did not look at, so a partial scan never reads as whole."""
+    groups: dict[tuple[str, ...], list[Ran]] = {}
+    for c in calls:
+        d, note = c[1], c[2].get("zap_scan")
+        if not isinstance(note, dict):
+            continue
+        place = (str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")))
+        left = note.get("passive_left")
+        if note.get("passive_whole") is not True:
+            said = (f"{left} fetched pages were never examined by its passive scanner, so an alert only they would raise is "
+                    "not in the report." if type(left) is int and left > 0 else "ZAP did not say how many fetched pages its "
+                    "passive scanner had left, so the scan is not taken as whole.")
+            groups.setdefault((*place, said), []).append(c)
+        if note.get("spider_cut") is True:
+            groups.setdefault((*place, "the spider stopped at its time limit, so a page past it was never fetched or examined."), []).append(c)
+    return [_fact(chain.claim("call", _done(group), _call_hashes(group)), "Not scanned whole: ", *_where(group[0][1]),
+                  f", {_plural(len(group), 'call', 'calls')}: {key[4]}")
             for key, group in groups.items()]
 
 

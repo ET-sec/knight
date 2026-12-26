@@ -1428,7 +1428,9 @@ def _verdict_problems(rep: Any, ver: Any) -> list[str]:
 
 
 def finding_id(engagement: str, target: str, alert: dict[str, Any]) -> str:
-    """The same rule at the same place in the same engagement gives the same id, whatever run saw it."""
+    """The same rule at the same place in the same engagement gives the same id, whatever run saw it. A place the scrub blanked for
+    another alert's sake is told apart by the digest its record keeps (loot.PLACE_KEY), so a target that plants a page's name as a
+    secret cannot turn two findings into one. An alert with no digest, every one written before it, gives the id it always gave."""
     key = {
         "engagement": engagement,
         "target": target,
@@ -1439,8 +1441,24 @@ def finding_id(engagement: str, target: str, alert: dict[str, Any]) -> str:
         "param": alert.get("param"),
         "plugin_id": alert["plugin_id"],
         "alert_ref": alert["alert_ref"],
+        **({"place": alert[loot.PLACE_KEY]} if isinstance(alert.get(loot.PLACE_KEY), str) else {}),
     }
     return "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+
+
+def place_withheld(f: Mapping[str, Any]) -> bool:
+    """Whether a web finding's place was blanked for another alert's sake and told apart by its digest: its path or parameter holds
+    the scrub's word for a value only another field showed, and its id is not the one its shown place alone gives."""
+    loc, std = f["location"], f["standards"]
+    if not any(isinstance(text, str) and f"{{loot:{loot.OTHER_KIND}}}" in text for text in (loc["path"], loc["param"])):
+        return False
+    shown = {**{key: loc[key] for key in ("scheme", "port", "method", "path", "param")}, "plugin_id": std.get("zap_plugin_id"), "alert_ref": std.get("zap_alert_ref")}
+    return bool(f["id"] != finding_id(f["engagement"], f["target"], shown))
+
+
+# What a finding says of a place another alert blanked, in `knight findings`, in `knight verify` and in the export.
+WITHHELD = ("part of its path or parameter is withheld, since another alert of its scan showed the same text as a secret; the finding stands "
+            "for one place of its own")
 
 
 def _url(alert: dict[str, Any]) -> str:
@@ -4379,6 +4397,8 @@ def _web_listing(f: dict[str, Any]) -> list[str]:
     seen = len(f["sources"])
     lines = [f"{f['id']}  {f['status']:<9} {sev['risk']:<13} {sev['confidence']:<14} {t(f['title'])}",
              f"{'':<28}{loc['method']} {t(loc['url'])}{param}  {cwe}  {owasp}  zap {std['zap_alert_ref']}  seen in {seen} record{'' if seen == 1 else 's'}"]
+    if place_withheld(f):
+        lines.append(f"{'':<28}{WITHHELD}")
     ver, rep = f["verification"], f["reproduce"]
     if ver is not None and "chain_seq" in rep:
         # A retest that moved it was judged on replays of its own, so the entry named here is the first proof's.

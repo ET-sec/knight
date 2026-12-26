@@ -199,11 +199,13 @@ def rule_id(finding: dict[str, Any]) -> str:
 def fingerprints(finding: dict[str, Any]) -> dict[str, str]:
     """The primary and class fingerprints of a finding: SHA-256 over its rule and place, with no engagement in either.
 
-    The place's path is the one the location shows (`_path`), so nothing a target wrote after the cut moves either."""
+    The place's path is the one the location shows (`_path`), so nothing a target wrote after the cut moves either. A finding whose
+    place another alert blanked (findings.place_withheld) puts its id in the primary one, or two of them would read as one."""
     loc, std = finding["location"], finding["standards"]
     place = {"rule": rule_id(finding), "target": finding["target"], "scheme": loc["scheme"], "port": loc["port"], "method": loc["method"],
              "path": _path(loc["path"])}
-    return {"primary": _sha256({**place, "alert_ref": std["zap_alert_ref"], "param": loc["param"]}), "class": _sha256(place)}
+    own = {"finding": finding["id"]} if findings.place_withheld(finding) else {}
+    return {"primary": _sha256({**place, "alert_ref": std["zap_alert_ref"], "param": loc["param"], **own}), "class": _sha256(place)}
 
 
 def _named(sc: dict[str, Any], target: str) -> str | None:
@@ -267,6 +269,8 @@ def _finding_result(sc: dict[str, Any], finding: dict[str, Any], kind: str, verd
     text = (f"Knight verified {std} by replaying it with a second tool." if kind == "fail"
             else f"A retest showed {std} fixed, and a later scan reported it again; it needs review." if finding["status"] == "fixed"
             else f"{std} is a candidate Knight's verifier could not decide; it needs review.")
+    if findings.place_withheld(finding):
+        text += f" Its place: {findings.WITHHELD}."
     d = verdict.get("data") or {}
     sources = finding["sources"]
     prints = fingerprints(finding)

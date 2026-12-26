@@ -103,6 +103,7 @@ from knight.parse import (
     CRAWL_STOPPED,
     scrapling_crawl_summarized_v1,
     api_map_summarized_v1,
+    zap_summarized_v1,
     CALLBACK_METHODS,
     CALLBACK_PROTOS,
     CALLBACK_TOKEN_CHARS,
@@ -1132,6 +1133,12 @@ SUMMARIES: dict[str, tuple[Callable[[bytes], dict[str, Any]], dict[str, Field]]]
                     "passed": Field("int", optional=True), "unloaded": Field("int", optional=True)}),
     # A crawl's says why it stopped early, and holds nothing when it did not.
     "scrapling_crawl_v1": (scrapling_crawl_summarized_v1, {"stopped": _words(CRAWL_STOPPED, nullable=False, optional=True)}),
+    # A ZAP report's knightScan key: empty for a report with none, else whether the passive scan was whole, its
+    # queue's count when ZAP gave one, and whether the spider was cut, so a scan that was not whole keeps its alerts
+    # and is read as not whole (run.note_summary's zap_scan, report._zap_cut).
+    "zap_json_v1": (zap_summarized_v1,
+                    {"passive_whole": Field("bool", optional=True), "passive_left": Field("int", optional=True),
+                     "spider_cut": Field("bool", optional=True)}),
 }
 
 REGISTRY: dict[str, Parser] = {
@@ -1198,6 +1205,14 @@ def check_summary(name: str, summary: object, records: list[dict[str, Any]]) -> 
     if name == "scrapling_crawl_v1":
         if summary.get("stopped", CRAWL_STOPPED[0]) not in CRAWL_STOPPED:
             raise FieldError(f"{name} summary field 'stopped' is no word the crawler writes")
+        return
+    if name == "zap_json_v1":
+        if summary and not {"passive_whole", "spider_cut"} <= set(summary):
+            raise FieldError(f"{name} summary names part of a scan's word, not all of it")
+        if summary.get("passive_left", 0) < 0:
+            raise ParseError(f"{name} summary says fewer than no records left")
+        if summary and summary["passive_whole"] is not (summary.get("passive_left") == 0):
+            raise ParseError(f"{name} summary calls a passive scan whole with records left or no count, or not whole with none left")
         return
     if summary["reason"] not in (None, *API_STOPPED):
         raise FieldError(f"{name} summary field 'reason' is no word the mapper writes")

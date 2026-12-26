@@ -1875,6 +1875,26 @@ def test_the_snapshot_is_read_only_from_a_listener_block_that_holds_a_container_
         assert web.callback_snapshot(block) is None, block
 
 
+def test_a_callback_for_one_blanked_place_never_confirms_the_finding_at_another():
+    # Two places another alert blanked to one text are two findings, told apart by the digest
+    # the record keeps. By the shown place alone each would take the other's token, and one callback would verify both.
+    from knight import findings, loot
+
+    other = "deadbeef-dead-beef-dead-beefdeadbeef"  # gitleaks:allow
+    blank = {"path": "/shop/{loot:secret}", "param": "q"}
+    records = [probe_record(CALL_TOKEN, **blank, **{loot.PLACE_KEY: "a" * 32}), probe_record(other, **blank, **{loot.PLACE_KEY: "b" * 32})]
+    base = callback_finding()
+    found = []
+    for record in records:
+        f = {**base, "engagement": "lab-1", "target": "app.example.test", "location": {**base["location"], **blank}}
+        found.append({**f, "id": findings.finding_id("lab-1", "app.example.test", record)})
+    assert [web.callback_tokens(f, records) for f in found] == [(CALL_TOKEN,), (other,)]
+    # A record from before the digest gives the older finding, which keeps every token of its shown place.
+    old = [probe_record(CALL_TOKEN, **blank), probe_record(other, **blank)]
+    before = {**found[0], "id": findings.finding_id("lab-1", "app.example.test", old[0])}
+    assert web.callback_tokens(before, old) == tuple(sorted((CALL_TOKEN, other))) and web.callback_tokens(found[0], old) == ()
+
+
 def test_the_tokens_are_every_one_the_scans_own_record_holds_at_the_findings_place():
     f = callback_finding()
     other = "deadbeef-dead-beef-dead-beefdeadbeef"  # gitleaks:allow

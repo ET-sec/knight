@@ -28,7 +28,11 @@ JSON summary (the wrapper's own request and its answer, spider progress, the
 history entries by kind, passive scan backlog) goes to stderr, which Knight
 stores as evidence too. ZAP's own log goes to a file in /tmp and only its
 last lines reach stderr, and only when the scan fails. Exit 2 is an argument
-out of range, 3 a scan error, and 4 a scan that reached nothing.
+out of range, 3 a scan error, and 4 a scan that reached nothing. The report
+keeps every alert and carries one key of Knight's own, knightScan: whether the
+passive scanner emptied its queue before PASSIVE_UNTIL, how many records it
+had left when ZAP gave a count, and whether the spider was cut at its limit,
+so a scan that was not whole never reads as whole.
 """
 
 from __future__ import annotations
@@ -58,7 +62,16 @@ MAX_MINUTES = 10
 MAX_DEPTH = 10
 MAX_RATE = 10  # requests a second, whatever the scope allows
 START_SECONDS = 240  # ZAP's start on one CPU
-PASSIVE_SECONDS = 300  # the passive scanner's backlog after the spider stops
+# The passive scanner's queue is waited for until END_SECONDS before the profile's own limit (profiles/web/zap.baseline.yaml
+# timeout_seconds), counted from the wrapper's start; the last END_SECONDS stay for the history, the report and ZAP's end.
+PROFILE_SECONDS = 1500
+END_SECONDS = 240
+PASSIVE_UNTIL = PROFILE_SECONDS - END_SECONDS
+# A spider that ran to within this many seconds of its own time limit is cut, though ZAP, which stops it there, says 100.
+SPIDER_SLACK = 5
+# Knight's own key in ZAP's report: whether the passive scan was whole, how many records it had left when ZAP gave a
+# count, and whether the spider was cut at its limit. Whole numbers and true or false alone (parse.zap_scan_v1 reads it).
+SCAN_KEY = "knightScan"
 MAX_REPORT = 16 * 1024 * 1024
 SKIP_RULES = (10116,)  # passive rules that describe ZAP itself
 HOSTNAME = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
@@ -400,7 +413,7 @@ def wait_up(zap: Zap, proc: subprocess.Popen) -> None:
     raise ScanError(f"ZAP's API did not answer in {START_SECONDS} seconds")
 
 
-def scan(a: argparse.Namespace, zap: Zap, summary: dict[str, object]) -> None:
+def scan(a: argparse.Namespace, zap: Zap, summary: dict[str, object], begun: float | None = None) -> None:
     """The scan, with what it learns written into `summary` as it goes, so a scan that fails still says how far it got."""
     url = origin(a) + "/"
     # Protected mode: ZAP refuses anything that could harm a URL outside the context, and the context is this origin.
@@ -425,21 +438,25 @@ def scan(a: argparse.Namespace, zap: Zap, summary: dict[str, object]) -> None:
     scan_id = started.get("scan") if isinstance(started, dict) else None
     if not isinstance(scan_id, str) or not scan_id.isdigit():
         raise ScanError(f"ZAP did not start the spider: {str(started)[:200]}")
-    deadline = time.monotonic() + a.spider_minutes * 60 + 30
+    spidered = time.monotonic()
+    deadline = spidered + a.spider_minutes * 60 + 30
     progress = 0
     while time.monotonic() < deadline:
         progress = int(zap.view("spider", "status", scanId=scan_id).get("status", 0))
         if progress >= 100:
             break
         time.sleep(2)
-    stopped = progress < 100
-    if stopped:
+    stopped = progress < 100 or time.monotonic() - spidered >= a.spider_minutes * 60 - SPIDER_SLACK
+    if progress < 100:
         zap.action("spider", "stop", scanId=scan_id)
     summary.update(spider_progress=progress, spider_stopped_at_limit=stopped, rate=rate)
-    deadline = time.monotonic() + PASSIVE_SECONDS
+    deadline = (time.monotonic() if begun is None else begun) + PASSIVE_UNTIL
     left = -1
     while time.monotonic() < deadline:
-        left = int(zap.view("pscan", "recordsToScan").get("recordsToScan", 0))
+        said = zap.view("pscan", "recordsToScan").get("recordsToScan")
+        if said is None:
+            break  # no count is never an empty queue: left stays -1, unknown
+        left = int(said)
         if left == 0:
             break
         time.sleep(2)
@@ -464,6 +481,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     # The first positive check comes before ZAP: a target that sends no HTTP response to the wrapper's own GET ends
     # the run here, and ZAP never starts.
+    begun = time.monotonic()
     own = reach(a)
     summary: dict[str, object] = {"kind": "zap_baseline_summary", "own_request": own}
     if "status_line" not in own:
@@ -489,12 +507,18 @@ def main(argv: list[str] | None = None) -> int:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         try:
             wait_up(zap, proc)
-            scan(a, zap, summary)
+            scan(a, zap, summary, begun)
             report = zap.call("other", "core", "jsonreport", timeout=120)
             doc = json.loads(report)
             if not isinstance(doc, dict) or doc.get("@programName") != "ZAP":
                 raise ScanError("ZAP's report is not its traditional JSON report")
-            sys.stdout.buffer.write(report)
+            if SCAN_KEY in doc:
+                raise ScanError(f"ZAP's report already holds {SCAN_KEY}")
+            left = summary["passive_backlog"]
+            said = {"passive_whole": left == 0, **({"passive_left": left} if isinstance(left, int) and left >= 0 else {}),
+                    "spider_cut": summary["spider_stopped_at_limit"] is True}
+            # ZAP's own bytes are kept as they came; Knight's key goes in before the object's last brace.
+            sys.stdout.buffer.write(report.rstrip()[:-1] + b"," + json.dumps(SCAN_KEY).encode() + b":" + json.dumps(said).encode() + b"}")
             sys.stdout.flush()
             print(json.dumps(summary), file=sys.stderr)
             return 0

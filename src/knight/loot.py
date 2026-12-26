@@ -52,7 +52,7 @@ import json
 import re
 import unicodedata
 import urllib.parse
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
 from knight import keystore, parse, records
@@ -999,6 +999,59 @@ def _detect_round(rows: list[dict[str, Any]], fields: Mapping[str, int], handles
                             newly.setdefault(secret, kind)
                         where.found(secret, i)
     return newly
+
+
+# The key a scanner alert's record keeps its place's digest under when the scrub took out of its path or parameter a value
+# only another alert showed. The target picks such a value, so it could blank two places
+# to one text, and one finding would have stood for both.
+PLACE_KEY = "place_digest"
+PLACED = frozenset({"zap_json_v1"})
+
+
+def _own_place(row: dict[str, Any], fields: Mapping[str, int]) -> list[Any]:
+    """An alert's path and parameter as they read with every secret the alert itself shows taken out, in any of its fields, and
+    nothing another alert showed: never a digest of the row's own secret, so a page whose own cookie or link carries a session
+    value reads the same from scan to scan, and two pages read as two."""
+    place = [row.get("path"), row.get("param")]
+    beside = {value for field in fields if field not in ("path", "param") for _at, _name, text in _texts(row, field)
+              for _kind, value in _detect_in(field, WRITTEN.sub(_MASK, text), row)}
+    for _ in range(SCRUB_ROUND_CAP):
+        shown = beside | {value for text in place if isinstance(text, str) for _kind, value in detect(WRITTEN.sub(_MASK, text))}
+        own = _Scanner(shown)
+        left = [own.replace(text, lambda _value: "{loot:own}") if isinstance(text, str) else text for text in place]
+        if left == place:
+            break
+        place = left
+    return place
+
+
+def _told_apart(engagement: str, before: Sequence[dict[str, Any]], after: list[dict[str, Any]], fields: Mapping[str, int]) -> list[dict[str, Any]]:
+    """The scrubbed alerts, each whose place lost a value only another alert showed with a digest of that place under
+    PLACE_KEY. The digest is keyed as a handle is, so nobody without the engagement's key can try a guess against it, and the
+    text itself stays withheld. The input lists are not changed.
+
+    What it costs: a session value that only another alert shows, and that stands bare in this one's path, is in the digest, so
+    this place gets a new finding id with each new session, and a rejection of the older one does not hold for the newer.
+    What it leaves: two pages whose own alerts each show the word that tells them apart still read as one place."""
+    key: bytes | None = None
+    out = []
+    for was, now in zip(before, after, strict=True):
+        place = [now.get("path"), now.get("param")]
+        if place != [was.get("path"), was.get("param")]:
+            own = _own_place(was, fields)
+            if own != [WRITTEN.sub("{loot:own}", text) if isinstance(text, str) else text for text in place]:
+                key = _key(engagement) if key is None else key
+                now = {**now, PLACE_KEY: hmac.new(key, b"place\x00" + json.dumps(own).encode(), hashlib.sha256).hexdigest()[:32]}
+        out.append(now)
+    return out
+
+
+def scrub_written(call: Mapping[str, Any], parser: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What a call's record keeps of its parsed rows: scrubbed by the parser's row of FIELDS, and an alert's place told apart
+    where the scrub blanked it for another alert's sake (_told_apart). Only the write tells places apart. A record from before
+    it holds no digest and is never given one at a read, so no finding id of an older chain moves."""
+    kept, _ = scrub(call["engagement"], call["run_id"], call["tool"], rows, FIELDS[parser], scope=SCOPES.get(parser))
+    return _told_apart(call["engagement"], rows, kept, FIELDS[parser]) if parser in PLACED else kept
 
 
 def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], fields: Mapping[str, int], scope: Callable[[Mapping[str, Any]], object] | None = None) -> tuple[list[dict[str, Any]], int]:

@@ -1888,7 +1888,8 @@ def test_both_replay_parsers_may_read_the_criteria_table_in_the_child(sandbox, m
     for name in ("replay_v1", "replay_burst_v1", "nmap_xml_v1", "zap_json_v1"):
         sandbox.Session.open(parsers.REGISTRY[name])
     assert opened == {"knight.parse:replay_v1": True, "knight.parse:replay_burst_v1": True,
-                      "knight.parse:nmap_xml_v1": False, "knight.parse:zap_json_v1": False}
+                      # A126: zap_json_v1 declares a summary now, so its child runs the summarized function.
+                      "knight.parse:nmap_xml_v1": False, "knight.parse:zap_summarized_v1": False}
 
 
 # The child's ok answer carries a summary for a parser that declares one, and the

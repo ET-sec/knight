@@ -950,6 +950,11 @@ def zap_json_v1(data: bytes) -> list[dict[str, Any]]:
     markup to render. A wrong type, a code out of range or a URL that is not
     plain http or https refuses the whole report, so nothing half-read is used.
     """
+    return _zap_records(_zap_doc(data))
+
+
+def _zap_doc(data: bytes) -> dict[str, Any]:
+    """ZAP's traditional JSON report as a mapping, or ParseError."""
     if len(data) > MAX_INPUT:
         raise ParseError(f"ZAP report is larger than {MAX_INPUT} bytes")
     try:
@@ -964,6 +969,11 @@ def zap_json_v1(data: bytes) -> list[dict[str, Any]]:
         raise ParseError(f"ZAP report is not UTF-8 JSON{why}") from exc
     if not isinstance(doc, dict) or doc.get("@programName") != "ZAP" or not isinstance(doc.get("site", []), list):
         raise ParseError("not a ZAP traditional JSON report")
+    return doc
+
+
+def _zap_records(doc: dict[str, Any]) -> list[dict[str, Any]]:
+    """zap_json_v1's records from a report _zap_doc read."""
     records: list[dict[str, Any]] = []
     for s, site in enumerate(doc.get("site", [])):
         if not isinstance(site, dict) or not isinstance(site.get("alerts", []), list):
@@ -1010,6 +1020,25 @@ def zap_json_v1(data: bytes) -> list[dict[str, Any]]:
     if ZAP_PROBES in doc:
         records += _zap_probes(doc[ZAP_PROBES], len(records))
     return records
+
+
+# What the baseline's wrapper adds to ZAP's report (zap/baseline.py SCAN_KEY): whether the passive scan was whole,
+# how many records its queue still held when ZAP gave a count, and whether the spider was cut at its limit.
+ZAP_SCAN = "knightScan"
+
+
+def zap_summarized_v1(data: bytes) -> dict[str, Any]:
+    """zap_json_v1's records and the scan's summary, read once: the report's knightScan key, checked whole, or an empty
+    summary for a report with none (zap-active's, an older baseline's). Every alert stays whatever the key says; the
+    run loop notes the summary as zap_scan and section 7 names a scan that was not whole (parsers.SUMMARIES)."""
+    doc = _zap_doc(data)
+    records = _zap_records(doc)
+    block = doc.get(ZAP_SCAN)
+    if block is None:
+        return {"records": records, "summary": {}}
+    if not isinstance(block, dict) or not {"passive_whole", "spider_cut"} <= set(block) <= {"passive_whole", "passive_left", "spider_cut"}:
+        raise ParseError(f"ZAP report {ZAP_SCAN} is not a mapping of passive_whole, spider_cut and an optional passive_left")
+    return {"records": records, "summary": dict(block)}
 
 
 REPLAY_SENDS = 3  # payload lines in one replay's output, one per send

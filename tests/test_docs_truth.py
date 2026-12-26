@@ -2234,7 +2234,7 @@ def test_the_zap_rate_rule_pages_say_the_wrappers_own_get_is_sent_outside_it_and
     wrapper = (ROOT / "zap" / "baseline.py").read_text()
     # The own GET runs before ZAP starts, and scan() sets the rate rule on the running ZAP after it.
     main = wrapper.split("\ndef main(", 1)[1]
-    assert main.index("own = reach(a)") < main.index("subprocess.Popen(cmd") < main.index("scan(a, zap, summary)")
+    assert main.index("own = reach(a)") < main.index("subprocess.Popen(cmd") < main.index("scan(a, zap, summary, begun)")
     assert "nothing was scanned" in wrapper.split("\ndef scan(", 1)[1].split("\ndef ", 1)[0]
     safety = (ROOT / "docs" / "SAFETY.md").read_text()
     row = next(line for line in safety.splitlines() if line.startswith("| `zap.baseline` |"))
