@@ -66,6 +66,8 @@ included. A single `knight osint run` has no run credential, as a single
 A call that raises out of its lane is refused, and when it names an
 engagement and a run id it is recorded as a refused `call` or
 `osint_query` entry of class `infra_fatal`, which no run credential counts.
+A call for an engagement the scope does not name is recorded nowhere, as
+`run.execute` records none (keystore.scope_refusal).
 Its reason is fixed words and the exception's type name, never the
 exception's text, which can quote what a tool, a target or a source wrote;
 a `call` keeps that text, cleaned and capped, in its sealed run record
@@ -157,7 +159,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from knight import anchor, audit, authorize, credential, failure, findings, osint, parse, run, records
+from knight import anchor, audit, authorize, credential, failure, findings, keystore, osint, parse, run, records
 
 MAX_WORKERS = 32
 DEFAULT_WORKERS = 4
@@ -209,6 +211,19 @@ def _name_missing(result: run.Result) -> None:
         if result.call.get(part) in (None, ""):
             result.call[part] = word
             result.reasons = [*result.reasons, f"the call names no {part}, so its record and its chain entry name {word} in its place"]
+
+
+def _recorded(result: run.Result, verified_scope: dict[str, Any]) -> run.Result:
+    """Write a raised call's record and its chain entry, a fixed word in the place of each it leaves out, and return it. A call for
+    an engagement the scope does not name is handed back unrecorded, as run.execute refuses a whole one: that engagement's
+    chain is not this scope's to write, and a call with a word missing raises before run.execute asks."""
+    mismatch = keystore.scope_refusal(result.call["engagement"], verified_scope)
+    if mismatch is not None:
+        result.reasons, result.run_wide, result.failure_class = [*result.reasons, mismatch], True, failure.POLICY
+        return result
+    _name_missing(result)
+    result.record = run.write_record(result, {"plan": None})
+    return result
 
 
 def _type_name(exc: BaseException) -> str:
@@ -492,8 +507,7 @@ def execute_many(
             try:
                 if call.get("lane") == osint.LANE:
                     return osint.record_refusal(_lookup(call), verified_scope, [why], failure_class=cls, raised=_said(name, exc))
-                _name_missing(result)
-                result.record = run.write_record(result, {"plan": None})
+                return _recorded(result, verified_scope)
             except Exception:  # noqa: BLE001 - the record is best effort; the call is refused either way
                 pass
         return result

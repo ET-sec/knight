@@ -14,7 +14,7 @@ import dockercli
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import sealed
-from knight import audit, cli, container, dispatch, failure, findings, osint, parse, records, run, scope
+from knight import audit, cli, container, dispatch, failure, findings, keystore, osint, parse, records, run, scope
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
 
@@ -80,14 +80,14 @@ def test_target_limit_ignores_case_and_trailing_dot(tracker):
     assert max(tracker.peak_by_target.values()) == 1
 
 
-def test_one_failing_call_does_not_stop_the_batch(monkeypatch):
+def test_one_failing_call_does_not_stop_the_batch(monkeypatch, home):
     def flaky(c, *a, **k):
         if c["run_id"] == "r1":
             raise run.RunError("bad call")
         return run.Result("done", dict(c))
 
     monkeypatch.setattr(run, "execute", flaky)
-    results = dispatch.execute_many([call("a.lab.test", 0), call("b.lab.test", 1), call("c.lab.test", 2)], {}, Path("x"))
+    results = dispatch.execute_many([call("a.lab.test", 0), call("b.lab.test", 1), call("c.lab.test", 2)], OSINT_SCOPE, Path("x"))
     assert [r.status for r in results] == ["done", "refused", "done"]
     # Row X8: the reason names the exception's type alone, and its text stays in the detail, never the reasons.
     assert results[1].reasons == ["the call raised RunError out of its lane"]
@@ -2667,6 +2667,37 @@ def test_a_target_that_is_no_text_is_kept_as_the_call_gave_it(monkeypatch, home)
     # It read as missing, and what was asked was nowhere any more.
     entry = _raised_without(monkeypatch, {"target": 7})
     assert entry["target"] == 7 and entry["reasons"] == ["the call raised RunError out of its lane"]
+
+
+@pytest.mark.parametrize("missing", [("target",), ("lane",), ("tool",), ("target", "lane", "tool"), ()], ids=lambda m: "-".join(m) or "none")
+def test_a_raised_call_for_an_engagement_the_scope_does_not_name_writes_nothing_in_that_ones_chain(monkeypatch, home, missing):
+    """ run.execute refuses a whole call for another engagement before anything is written, since that
+    engagement's chain is not this scope's to write, but a call with a word missing raises before that is asked. Failed before:
+    the other engagement, whose key this machine holds, gained a sealed record and a chain entry."""
+    from knight import paths
+
+    def raises(c, *a, **k):
+        raise run.RunError("lab-canary")
+
+    monkeypatch.setattr(run, "execute", raises)
+    sealed.key("lab-001")
+    sealed.key("lab-002")
+
+    def theirs() -> tuple[list[str], list[dict]]:
+        """Every file of this home whose path names the other engagement, and its chain."""
+        return sorted(str(p) for p in paths.home().rglob("*") if p.is_file() and "lab-002" in str(p.relative_to(paths.home()))), audit.read("lab-002")
+
+    before = theirs()
+    asked = {k: v for k, v in {**call("juice-shop.lab.test", 1), "engagement": "lab-002"}.items() if k not in missing}
+    (result,) = dispatch.execute_many([asked], OSINT_SCOPE, Path("x"), workers=1)
+    assert before[1] and theirs() == before
+    # Nor is it written into the run's own chain, which holds the run credential's entries as for any run.
+    assert not [e for e in audit.read("lab-001") if e["kind"] == "call"]
+    # The caller is told both, and as run.execute tells it for a whole call: a refusal that stands for the run.
+    assert (result.status, result.record, result.run_wide, result.failure_class) == ("refused", None, True, "policy")
+    assert result.reasons == ["the call raised RunError out of its lane", keystore.scope_refusal("lab-002", OSINT_SCOPE)]
+    # The exception's text stays with the caller, as for a call that is recorded, and is in no reason.
+    assert result.detail == ["RunError: lab-canary"] and result.reason_code == run.LANE_RAISED
 
 
 def test_the_word_for_a_missing_lane_or_tool_is_no_lane_and_no_tool():
