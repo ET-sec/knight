@@ -70,11 +70,11 @@ rows:
       - the same release's image index digest on Docker Hub, docker.io/zaproxy/zap-stable
       - the add-on SHA-256 hashes in ZAP's ZapVersions.xml
     cooldown_days: 7
-  # Checked on 2026-11-09 for the py3-none-any wheels of 0.4.15, 0.5 and 0.5.1: each carries a PyPI attestation
-  # from Trusted Publishing, github.com/D4Vinci/Scrapling, workflow release-and-publish.yml, environment pypi.
-  # The source distributions were not checked; Knight installs wheels only (crawler/Dockerfile). Knight has no
-  # Sigstore verifier to check the attestations, so the row stays pypi_hash with its second source and 7-day
-  # cooldown.
+  # Checked on 2026-11-09 for the py3-none-any wheels of 0.4.15, 0.5 and 0.5.1, and on 2026-12-22 for the 0.5.4 wheel:
+  # each carries a PyPI attestation from Trusted Publishing, github.com/D4Vinci/Scrapling, workflow
+  # release-and-publish.yml, environment pypi. The source distributions were not checked; Knight installs wheels only
+  # (crawler/Dockerfile). Knight has no Sigstore verifier to check the attestations, so the row stays pypi_hash with
+  # its second source and 7-day cooldown.
   - tool: scrapling
     kind: pypi_hash
     identity: ""

@@ -186,7 +186,7 @@ out:
 
 ### Scrapling
 
-**What it does.** Crawls one web origin and records what each page is: status, content type, the Server and X-Powered-By headers, redirect target, title, forms and scripts. Knight runs the HTTP fetcher and spider of Scrapling, a Python web scraping library by D4Vinci under the BSD-3-Clause license, version 0.5.1<!--fact:scrapling_version--> [26][27]. The crawl itself is Knight's own script, [crawler/crawl.py](../../crawler/crawl.py), which drives Scrapling inside an image Knight builds. No browser is installed in that image.
+**What it does.** Crawls one web origin and records what each page is: status, content type, the Server and X-Powered-By headers, redirect target, title, forms and scripts. Knight runs the HTTP fetcher and spider of Scrapling, a Python web scraping library by D4Vinci under the BSD-3-Clause license, version 0.5.4<!--fact:scrapling_version--> [26][27]. The crawl itself is Knight's own script, [crawler/crawl.py](../../crawler/crawl.py), which drives Scrapling inside an image Knight builds. No browser is installed in that image.
 
 **Why this one.** It gives a fetcher, a spider with link following, and backoff on slow or refusing sites in one library, under a permissive license, and the same library has a stealth fetcher for the planned `stealth` profile. ZAP's spider is planned too, but it comes with the ZAP daemon and its API. A small crawl that only maps pages needs neither.
 

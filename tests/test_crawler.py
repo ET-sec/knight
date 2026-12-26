@@ -99,12 +99,12 @@ LXML_UNKNOWN = {"latin-1", "utf8mb4", "binary", "none", "x-user-defined"}
 def charset(headers):
     """The charset curl_cffi reads from Content-Type, as it is written there (its CHARSET_RE), or None."""
     content_type = next((str(v) for k, v in headers.items() if k.lower() == "content-type"), "")
-    found = re.search(r"charset=([\w-]+)", content_type)
+    found = re.search(r"""charset\s*=\s*["']?([\w-]+)["']?""", content_type, re.IGNORECASE)
     return found.group(1) if found else None
 
 
 def requote(url):
-    """The URL as curl_cffi 0.16.3 sends it and reports it back, from requote_uri: an escaped letter, digit or -._~
+    """The URL as curl_cffi 0.17.1 sends it and reports it back, from requote_uri: an escaped letter, digit or -._~
     decoded, then every character outside its safe set percent-encoded, an escape already there kept. A % followed
     by two letters or digits that are not hex makes it quote the URL as given with % out of the safe set instead, so
     every % becomes %25."""
@@ -129,10 +129,11 @@ PATH_SAFE = ":/?[]@!$&'()*+,;=|%"
 
 
 def canonical(url):
-    """The URL the pinned Scrapling's scheduler fingerprints, from w3lib 2.5.0's canonicalize_url: no fragment, scheme and
-    host in lower case, the query arguments sorted, and the path unquoted and quoted again with an escaped %, /, ; or ?
-    kept, then its dot segments resolved. A raw and a percent-encoded form of one path are one URL."""
-    parts = urlsplit(url)
+    """The URL the pinned Scrapling's scheduler fingerprints: the URL as curl_cffi would send it (requote; Scrapling
+    0.5.1 took it as given), then w3lib 2.5.0's canonicalize_url: no fragment, scheme and host in lower case, the query
+    arguments sorted, and the path unquoted and quoted again with an escaped %, /, ; or ? kept, then its dot segments
+    resolved. A raw and a percent-encoded form of one path are one URL."""
+    parts = urlsplit(requote(url))
     path = re.sub(r"%(25|2[fF]|3[bBfF])", lambda m: "%25" + m.group(1).upper(), parts.path)
     path = quote(unquote_to_bytes(path), safe=PATH_SAFE) or "/"
     segments = []
@@ -847,8 +848,10 @@ def test_a_page_whose_body_cannot_be_parsed_is_still_recorded_and_the_summary_co
         ("/latin", "text/html; charset=latin-1", {"title": "Latin", "links": ["/deeper"]}, "/deeper"),
         ("/latin", "text/html; charset=utf8mb4", {"title": "Latin", "links": ["/deeper"]}, "/deeper"),
         ("/robots.txt", "text/plain; charset=Latin-1", {"body": b"Disallow: /deeper\n"}, "/deeper"),
+        # curl_cffi 0.17.1 reads a quoted charset, and the parameter's name in any letter case, where 0.16.3 read neither.
+        ("/latin", 'text/html; Charset="latin-1"', {"title": "Latin", "links": ["/deeper"]}, "/deeper"),
     ],
-    ids=["latin-1", "utf8mb4", "robots"],
+    ids=["latin-1", "utf8mb4", "robots", "quoted"],
 )
 def test_a_page_whose_charset_lxml_does_not_know_is_still_recorded(crawl, capsys, path, content_type, spec, followed):
     # curl_cffi reports the charset of Content-Type as it is written, and Scrapling builds its own Response, a
@@ -909,7 +912,8 @@ def test_a_link_written_raw_and_percent_encoded_takes_one_request_of_the_budget(
 
 
 def test_a_link_with_an_escape_that_is_not_hex_and_its_encoded_form_are_fetched_once(crawl, capsys):
-    # curl_cffi sends both as /x%25zz. Scrapling's scheduler takes them for two URLs, so the crawler has to see one.
+    # curl_cffi sends both as /x%25zz. Scrapling's scheduler drops the second (0.5.1's took them for two URLs),
+    # but only after the crawler queued it at the cost of one of max_pages, so the crawler has to see one itself.
     site = {ORIGIN + "/": {"title": "Home", "links": ["/x%zz", "/x%25zz", "/c"]}, ORIGIN + "/x%zz": {"title": "X"}, ORIGIN + "/c": {"title": "C"}}
     assert crawl(site, max_pages=6) == 0
     assert World.fetched[4:] == [ORIGIN + "/x%zz", ORIGIN + "/c"]
@@ -1048,6 +1052,25 @@ def test_a_seed_that_ends_in_an_error_counts_as_sent_so_the_timeouts_stop_still_
     site.update({ORIGIN + f"/p{i}": NO_ANSWERS["timeout"] for i in range(40)})
     assert crawl(site, max_pages=50) == 0
     assert World.paused == 1 and [u for u in World.fetched if "/p" in u] == [ORIGIN + f"/p{i}" for i in range(3)]
+
+
+# --- Scrapling 0.5.4: what the move keeps -------------------------------------------------------
+
+
+def test_the_image_keeps_private_addresses_reachable_by_name():
+    # Scrapling 0.5.4 refuses every private address when SCRAPLING_INTERNAL_REQUESTS is 0. Its default is 1 today; an
+    # approved internal target must not hang on a default, so the image sets it.
+    text = (ROOT / "crawler" / "Dockerfile").read_text(encoding="utf-8")
+    assert re.findall(r"^ENV .*\bSCRAPLING_INTERNAL_REQUESTS=(\S+)", text, re.M) == ["1"]
+    assert text.count("SCRAPLING_INTERNAL_REQUESTS=") == 2, "one line of the comment and the ENV line, and nothing later resets it"
+
+
+def test_the_crawler_lock_holds_no_orjson():
+    # orjson 3.13.0 has a Critical flaw with no fixed release on 2026-12-22 (CVE-2026-120506). Scrapling 0.5.4
+    # does not need it, and 0.5.1 did.
+    pins = (ROOT / "crawler" / "requirements.txt").read_text(encoding="utf-8")
+    names = re.findall(r"^([a-z0-9._-]+)(?:\[[a-z,]+\])?==", pins, re.M)
+    assert "scrapling" in names and "orjson" not in names
 
 
 # The crawler imports browserforge and patchright through Scrapling at every crawl, and calls neither.

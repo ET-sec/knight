@@ -2366,8 +2366,8 @@ PIN_EDITS = {
                      "naabu/tool.lock: artifact module github.com/projectdiscovery/naabu/v2 v2.7.0 is not a line of naabu/go.sum"),
     "zap image": ("zap", "Dockerfile", "zaproxy:2.17.1@sha256:d0fa", "zaproxy:2.17.1@sha256:c0fa",
                   "zap/tool.lock: artifact image ghcr.io/zaproxy/zaproxy:2.17.1@sha256:d0fa"),
-    "scrapling wheel": ("crawler", "requirements.txt", "sha256:c9eb0ef2", "sha256:d9eb0ef2",
-                        "crawler/tool.lock: artifact scrapling-0.5.1-py3-none-any.whl is not a hash crawler/requirements.txt pins"),
+    "scrapling wheel": ("crawler", "requirements.txt", "sha256:ac0dff81", "sha256:bc0dff81",
+                        "crawler/tool.lock: artifact scrapling-0.5.4-py3-none-any.whl is not a hash crawler/requirements.txt pins"),
 }
 
 

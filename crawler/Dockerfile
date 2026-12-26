@@ -8,7 +8,10 @@
 # every shell are removed after install, and the build fails if pip or
 # ensurepip is left.
 FROM python:3.15-slim-trixie@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
+# SCRAPLING_INTERNAL_REQUESTS=1 keeps private addresses reachable. Scrapling 0.5.4 can refuse them itself (0); 1 is its
+# default today, set here by name so a release that changes the default cannot end crawls of an approved internal
+# host. The gate and the egress guard decide which addresses a crawl may reach.
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp SCRAPLING_INTERNAL_REQUESTS=1
 COPY requirements.txt /opt/knight/requirements.txt
 RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt \
     && std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \

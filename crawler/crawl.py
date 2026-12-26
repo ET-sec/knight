@@ -94,7 +94,7 @@ def cap(value: object) -> str:
 
 
 def requote(path: str) -> str:
-    """A path and query as curl_cffi 0.16.3's requote_uri sends them: an escaped letter, digit or -._~ decoded, then
+    """A path and query as curl_cffi 0.17.1's requote_uri sends them: an escaped letter, digit or -._~ decoded, then
     every character outside URL_SAFE encoded. A % followed by two letters or digits that are not hex makes it encode
     the path as given with % out of URL_SAFE instead, so every % becomes %25."""
     parts = path.split("%")

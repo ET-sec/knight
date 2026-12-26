@@ -180,7 +180,7 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
         assert "Not installed yet" not in found and "License note" not in found
     assert "Not installed yet" not in text
     assert "Artifact image: ghcr.io/zaproxy/zaproxy:2.17.1@sha256:" in block(text, "zap")
-    assert "189762 bytes" in block(text, "scrapling")
+    assert "167876 bytes" in block(text, "scrapling")
     # Playwright's lock names both Linux wheels, and every tool with a trust row now
     # has a build folder with a lock, so the screen names none as not installed.
     playwright = block(text, "playwright")

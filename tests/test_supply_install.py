@@ -214,7 +214,7 @@ def test_a_tool_exempt_by_name_whose_lock_disagrees_with_its_folder_refuses(repo
     # the folder. That tool fails at the verify stage and builds nothing; the others install.
     folder = FOLDERS[tool]
     pinned = {"zap": ("Dockerfile", "d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c"),
-              "scrapling": ("requirements.txt", "c9eb0ef22a05e00e19827a179544fea2bc91b663585f637d428453d3b00ceb17")}
+              "scrapling": ("requirements.txt", "ac0dff81167ad7e901ea7f46dabf47e73103ad6dbf6c6c45c067206ed76a6c1d")}
     name, digest = pinned[tool]
     real = supply.consented
 
