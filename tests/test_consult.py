@@ -90,6 +90,28 @@ def test_the_shipped_configuration_keeps_the_advisor_off():
     assert consult.load_config(Path("/nonexistent/knight.toml")) == {"provider": "off"}
 
 
+# An Ollama cloud model passed every check, though Ollama answers it from its
+# hosted service, so a local_only scope's typed data left this machine through the advisor, and through the model pipe
+# and the reader, which read the same rules, with sent_to null in the chain. Failed before its change: each was taken.
+@pytest.mark.parametrize("model", ["gpt-oss:120b-cloud", "deepseek-v3.1:671b-cloud", "minimax-m2:cloud", "qwen3-coder:480B-Cloud"])
+def test_an_ollama_cloud_model_is_refused_for_the_advisor_and_the_model_pipe(model, tmp_path):
+    from knight import modelpipe
+
+    with pytest.raises(consult.ConsultError, match=r"is an Ollama cloud model, which Ollama answers from its hosted service"):
+        cfg(provider="ollama", model=model)
+    toml = tmp_path / "knight.toml"
+    toml.write_text(f'[model_pipe]\nprovider = "ollama"\nmodel = "{model}"\ndigest = "sha256:{"a" * 64}"\n', encoding="utf-8")
+    with pytest.raises(consult.ConsultError, match=r"\[model_pipe\] model .* is an Ollama cloud model"):
+        modelpipe.load_config(toml)
+
+
+def test_a_local_ollama_model_whose_name_only_holds_the_word_cloud_is_taken():
+    # The control: only the tag Ollama gives its hosted models refuses, never the word elsewhere in a name.
+    assert cfg(provider="ollama", model="cloudy:7b")["model"] == "cloudy:7b"
+    assert cfg(provider="ollama", model="cloud-model:e4b")["model"] == "cloud-model:e4b"
+    assert cfg(provider="ollama", model="gemma4:e4b-cloudless")["model"] == "gemma4:e4b-cloudless"
+
+
 def test_a_full_ollama_configuration_is_read_in_canonical_form():
     got = gemma(base_url="http://127.0.0.1:11435/", timeout_seconds=300, max_tokens=512, digest="sha256:" + "a" * 64)
     assert got == {"provider": "ollama", "model": "gemma4:e4b", "base_url": "http://127.0.0.1:11435", "timeout_seconds": 300, "max_tokens": 512, "digest": "a" * 64}

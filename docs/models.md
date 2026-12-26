@@ -204,7 +204,7 @@ Develop and check the advisor against a local model first.
    max_tokens = 1024
    ```
 
-   `base_url` must be a loopback address written as an address (`127.0.0.1` or `[::1]`), never a name and never another machine. To use Ollama on another machine, forward it to a local port over SSH (`ssh -N -L 11435:127.0.0.1:11434 user@model-host`) and set `base_url = "http://127.0.0.1:11435"`. The data then goes to that machine, which Knight cannot see; choose it as you would any place client data goes.
+   `base_url` must be a loopback address written as an address (`127.0.0.1` or `[::1]`), never a name and never another machine. To use Ollama on another machine, forward it to a local port over SSH (`ssh -N -L 11435:127.0.0.1:11434 user@model-host`) and set `base_url = "http://127.0.0.1:11435"`. The data then goes to that machine, which Knight cannot see; choose it as you would any place client data goes. Knight refuses an Ollama cloud model, one whose tag is `cloud` or ends in `-cloud`, since Ollama answers it from its hosted service; it reads the name alone, so a cloud model copied under another name is not seen.
 4. No scope change is needed: a local runner is allowed under the default `model_policy: local_only`.
 5. Run `knight plan <engagement> --scope <file> --pub <key> --config <your knight.toml>`. The printout names each advisor candidate as `advisor proposal N`, then lists the proposals accepted, each one dropped with its reason, and the tokens used.
 

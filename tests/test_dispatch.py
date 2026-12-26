@@ -1135,19 +1135,15 @@ def test_a_cut_never_ends_inside_a_loot_placeholder_and_keeps_the_whole_ones_bef
     assert "{loot" not in osint.loot.WRITTEN.sub("", kept["error"]) and kept["error"].endswith("a ")
 
 
-@pytest.mark.parametrize("case", ["scope", "no_key", "disk", "lone_surrogate", "foreign_error"])
+@pytest.mark.parametrize("case", ["no_key", "disk", "lone_surrogate", "foreign_error"])
 def test_a_lookups_crash_text_that_cannot_be_kept_changes_nothing_else_and_raises_nothing(monkeypatch, home, case):
-    # Conditions 2, 5 and 8: when the text cannot be sealed the lookup is refused and recorded as it was, nothing
+    # When the text cannot be sealed the lookup is refused and recorded as it was, nothing
     # raises out to the worker (the second lookup of the batch is recorded too), and its query says why in a word of
     # the closed set UNKEPT. No key is ever made.
-    scope = OSINT_SCOPE
+    # A lookup for an engagement its scope does not name is recorded nowhere, so its case is
+    # test_a_lookup_for_an_engagement_the_scope_does_not_name_writes_nothing_in_that_ones_chain's.
     text = "the source wrote this"
-    if case == "scope":
-        # Only for the engagement its scope names: no card is read for another.
-        scope = {**OSINT_SCOPE, "engagement": "lab-002"}
-        sealed.key("lab-001")
-        monkeypatch.setattr(osint.keystore, "ensured", lambda e: pytest.fail("a card was read for an engagement the scope does not name"))
-    elif case == "disk":
+    if case == "disk":
         sealed.key("lab-001")
 
         def full(*a, **k):
@@ -1168,9 +1164,9 @@ def test_a_lookups_crash_text_that_cannot_be_kept_changes_nothing_else_and_raise
     keys = records.home() / "engagements"
     cards = sorted(keys.rglob("*card*")) if keys.exists() else []
     before = evidence_files()
-    results, queries = raised_lookups(monkeypatch, [text, text], scope=scope)
+    results, queries = raised_lookups(monkeypatch, [text, text])
     assert [r.status for r in results] == ["refused", "refused"] and len(queries) == 2
-    want = {"scope": osint.UNKEPT_SCOPE, "no_key": osint.UNKEPT_NO_KEY}.get(case, osint.UNKEPT_WRITE)
+    want = {"no_key": osint.UNKEPT_NO_KEY}.get(case, osint.UNKEPT_WRITE)
     for r, q in zip(results, queries, strict=True):
         assert r.reasons == ["the call raised RuntimeError out of its lane"] == q["reasons"]
         assert q["status"] == "refused" and q["failure_class"] == "infra_fatal" and r.failure_class == "infra_fatal"
@@ -2739,6 +2735,40 @@ def test_a_raised_call_for_an_engagement_the_scope_does_not_name_writes_nothing_
     assert result.reasons == ["the call raised RunError out of its lane", keystore.scope_refusal("lab-002", OSINT_SCOPE)]
     # The exception's text stays with the caller, as for a call that is recorded, and is in no reason.
     assert result.detail == ["RunError: lab-canary"] and result.reason_code == run.LANE_RAISED
+
+
+@pytest.mark.parametrize("road", ["whole", "lane stopped", "raised"])
+def test_a_lookup_for_an_engagement_the_scope_does_not_name_writes_nothing_in_that_ones_chain(monkeypatch, home, halts, road):
+    """The osint twin of the test above: a lookup naming lab-002 under lab-001's scope went
+    into lab-002's chain with a subject lab-001's scope lists, in clear, by three roads: whole, through the lane; refused
+    by the dispatcher once the lane stopped; raised out of the lane. Each is refused now as run.execute refuses a call
+    for another engagement: unrecorded, run-wide, policy, with no lease under lab-002. Failed before its change: lab-002
+    gained a chain entry, and a whole lookup a lease file."""
+    from knight import paths
+
+    sealed.key("lab-001")
+    sealed.key("lab-002")
+
+    def theirs() -> tuple[list[str], list[dict]]:
+        """Every file of this home whose path names the other engagement, and its chain."""
+        return sorted(str(p) for p in paths.home().rglob("*") if p.is_file() and "lab-002" in str(p.relative_to(paths.home()))), audit.read("lab-002")
+
+    before = theirs()
+    asked = {**lookup(1, rank=2), "engagement": "lab-002"}
+    calls = [asked]
+    if road == "lane stopped":
+        monkeypatch.setattr(osint, "execute", decoy_lookup)
+        calls = [lookup(0, tool="rdap", rank=1), asked]
+    elif road == "raised":
+        def broken(c, *a, **k):
+            raise RuntimeError("lab-canary")
+
+        monkeypatch.setattr(osint, "execute", broken)
+    result = dispatch.execute_many(calls, OSINT_SCOPE, Path("x"), workers=1)[-1]
+    assert before[1] and theirs() == before
+    assert not [q for q in osint_queries() if q["run_id"] == "r1"]
+    assert (result.status, result.run_wide, result.failure_class) == ("refused", True, "policy")
+    assert result.reasons[-1] == keystore.scope_refusal("lab-002", OSINT_SCOPE)
 
 
 def test_the_word_for_a_missing_lane_or_tool_is_no_lane_and_no_tool():

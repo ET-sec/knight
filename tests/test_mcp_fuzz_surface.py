@@ -229,8 +229,9 @@ def test_no_mcp_fuzz_profile_or_output_reaches_joust_the_navigator_layer_the_act
     assert states == {word: "skipped" if word in HEADER_CHECKS else "pass" for word in PROTOCOL_CHECKS}, states
     # Every probe got a reply, and each one held the marker in its status reason, a header and its error message.
     probes = len(PROTOCOL_CHECKS) - len(HEADER_CHECKS) + 1
-    assert len(s.requests) == 2 + probes and len(replies) == 1 + probes
-    for reply in replies[1:]:
+    # And the control after them, which the stand-in answers with a result.
+    assert len(s.requests) == 2 + probes + 1 and len(replies) == 1 + probes + 1
+    for reply in replies[1:-1]:
         head, _, body = reply.partition(b"\r\n\r\n")
         assert head.split(b"\r\n", 1)[0].endswith(MARKER.encode()) and f"X-{MARKER}: {MARKER}".encode() in head
         assert json.loads(body)["error"]["message"] == MARKER

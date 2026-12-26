@@ -1298,6 +1298,11 @@ def record_refusal(call: dict[str, Any], verified_scope: dict[str, Any], reasons
     call = _check_call(call)
     kind = call["subject_kind"]
     call["subject"] = canonical_subject(kind, call["subject"]) if recordable(verified_scope, kind, call["subject"]) else WITHHELD
+    mismatch = keystore.scope_refusal(call["engagement"], verified_scope)
+    if mismatch:
+        # That engagement's chain is not this scope's to write, so nothing is recorded, as run.execute refuses such a
+        # call.
+        return Result("refused", call, reasons=[*reasons, mismatch], run_wide=True, failure_class=failure.POLICY)
     set_marks = {k: True for k, v in marks.items() if v}
     cls = failure_class or failure.of(set_marks)
     coded = _keep_raised(call, verified_scope, raised) if raised is not None else {}
@@ -1354,7 +1359,8 @@ def execute(
     elif not isinstance(call_id, str) or not re.fullmatch(r"[0-9a-f]{32}", call_id):
         raise OsintError("call_id must be 32 lowercase hex digits")
     engagement = call.get("engagement") if isinstance(call, dict) else None
-    if not isinstance(engagement, str) or not paths.safe_id(engagement):
+    # A lookup for an engagement the scope does not name takes no lease under it either; _execute refuses it.
+    if not isinstance(engagement, str) or not paths.safe_id(engagement) or keystore.scope_refusal(engagement, verified_scope):
         return _execute(call, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=via, redirects=redirects, public_key=public_key, call_id=call_id,
                         pinned=pinned, held=held, at_decoy=at_decoy)
     with reconcile.lease(engagement, call_id):
@@ -1457,6 +1463,11 @@ def _execute(
     only after its start entry, and runs through the call's broker (broker.Launch), the one place the key is handed.
     """
     call = _check_call(call)
+    mismatch = keystore.scope_refusal(call["engagement"], verified_scope)
+    if mismatch:
+        # As run.execute: a lookup for an engagement its scope does not name is refused before anything is written, for
+        # the gate's reason, run-wide, since that engagement's chain is not this scope's to write.
+        return Result("refused", call, reasons=[mismatch], run_wide=True, failure_class=failure.POLICY)
     kind = call["subject_kind"]
     result = Result("refused", call)
     # What a brokered lookup's queries say of its broker, set once box.run returns or raises a RunError (broker_counts);

@@ -72,6 +72,9 @@ DEFAULT_MAX_TOKENS = 1024
 MIN_MAX_TOKENS, MAX_MAX_TOKENS = 256, 4096
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}")
 DIGEST = re.compile(r"(sha256:)?([0-9a-f]{64})")
+# The tag Ollama gives a model it answers from its hosted service, not from this machine: `cloud`, or one ending in
+# `-cloud`, any case.
+OLLAMA_CLOUD_TAG = re.compile(r"(?:.*-)?cloud", re.IGNORECASE)
 KEY_ENV = "ANTHROPIC_API_KEY"
 # Claude.ai sign-in tokens start this way; Knight never uses one (decision 0017, point 11).
 OAUTH_PREFIX = "sk-ant-oat"
@@ -153,6 +156,8 @@ def validate_config(doc: Any, section: str = "advisor") -> dict[str, Any]:
         raise ConsultError(f"[{section}] model must be the exact model ID, such as gemma4:e4b or claude-sonnet-5")
     if model.endswith(("latest", ":")) or (provider == "ollama" and ":" not in model):
         raise ConsultError(f"[{section}] model {model!r} is a moving name; pin an exact tag or model ID (decision 0017, point 4)")
+    if provider == "ollama" and OLLAMA_CLOUD_TAG.fullmatch(model.rpartition(":")[2]):
+        raise ConsultError(f"[{section}] model {model!r} is an Ollama cloud model, which Ollama answers from its hosted service, so typed data would leave this machine whatever the scope's model_policy says; name a model whose weights this machine holds")
     if provider == "anthropic" and model not in providers.ANTHROPIC_MODELS:
         raise ConsultError(f"[{section}] model {model!r} is not one Knight asks Anthropic for; it asks only {sorted(providers.ANTHROPIC_MODELS)}, each in the request shape that model accepts (src/knight/providers.py ANTHROPIC_MODELS)")
     timeout = table.get("timeout_seconds", DEFAULT_TIMEOUT)

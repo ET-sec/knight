@@ -582,6 +582,46 @@ def test_null_mx_means_no_mail():
     assert posture["accepts_mail"] is False and posture["mx"] == []
 
 
+def empty_reply(name: str, qtype: str, rcode: str) -> bytes:
+    """A well-formed DNS reply to `qtype name` that echoes the question, carries the response code `rcode` and holds no
+    answer."""
+    import dns.message
+    import dns.rcode
+
+    q = dns.message.make_query(name, qtype)
+    q.id = 0
+    r = dns.message.make_response(q)
+    r.set_rcode(dns.rcode.from_text(rcode))
+    return r.to_wire()
+
+
+MAIL_QUESTIONS = ["MX example.com", "TXT example.com", "TXT _dmarc.example.com", "TXT _mta-sts.example.com", "TXT s1._domainkey.example.com"]
+
+
+# Failed before: a server failure or a refusal that echoes the question was read as an empty
+# answer, so `spf`, `dmarc`, `mta_sts` and `dkim` read absent and accepts_mail true, with nothing unanswered, and the lookup was
+# sealed as done. Failed before its change: every posture field was written and unanswered was empty.
+@pytest.mark.parametrize("rcode", ["SERVFAIL", "REFUSED", "NOTIMP", "FORMERR"])
+def test_a_server_failure_or_refusal_leaves_its_question_unanswered_and_claims_nothing(rcode):
+    answers = {q: empty_reply(q.split()[1], q.split()[0], rcode) for q in MAIL_QUESTIONS}
+    out = osint_parse.mail_posture_v1(answers, "example.com", ["s1"], osint_parse.Redactor(KEY, "redact"))
+    posture = out["facts"][0]
+    assert posture["unanswered"] == MAIL_QUESTIONS and posture["unparseable"] == []
+    assert not {"accepts_mail", "mx", "spf", "dmarc", "mta_sts"} & set(posture) and posture["dkim"] == {}
+    assert out["facts"][1:] == [] and out["counts"]["unanswered"] == len(MAIL_QUESTIONS)
+
+
+def test_a_name_that_does_not_exist_reads_as_no_record_and_a_domain_with_no_mx_name_takes_no_mail():
+    # The control: a name that does not exist is the DNS's own answer, so a missing _dmarc name still reads as no `dmarc`
+    # record. A domain whose MX question names nothing that exists accepts no mail. Failed before its change: the
+    # second, accepts_mail true.
+    answers = {**dns_answers(), "TXT _dmarc.example.com": empty_reply("_dmarc.example.com", "TXT", "NXDOMAIN"),
+               "MX example.com": empty_reply("example.com", "MX", "NXDOMAIN")}
+    posture = osint_parse.mail_posture_v1(answers, "example.com", [], osint_parse.Redactor(KEY, "redact"))["facts"][0]
+    assert posture["dmarc"] == {"present": False} and posture["unanswered"] == []
+    assert posture["accepts_mail"] is False and posture["mx"] == []
+
+
 def txt_reply(name: str, *strings: bytes) -> bytes:
     """A DNS reply to TXT `name` holding one TXT record whose strings are the given raw bytes."""
     import dns.message

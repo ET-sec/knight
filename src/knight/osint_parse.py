@@ -780,6 +780,11 @@ DNS_LOOKUP_TERMS = {"include", "a", "mx", "ptr", "exists", "redirect"}
 SPF_TERM = re.compile(r"([+?~-]?)(all|include|a|mx|ptr|ip4|ip6|exists|redirect|exp)(?:([:=/])(\S*))?", re.IGNORECASE)
 
 
+# The response codes that answer a question: the records, or that the name does not exist. Any other is a server's failure
+# or refusal, which says nothing about the records.
+ANSWERED_RCODES = ("NOERROR", "NXDOMAIN")
+
+
 def _answer(body: bytes, qname: str, qtype: str) -> tuple[str, list[Any]]:
     """The rcode and the rdata of type `qtype` in one DNS reply, after checking it answers the question asked."""
     if len(body) > MAX_DNS:
@@ -888,17 +893,24 @@ def mail_posture_v1(answers: dict[str, bytes | None], subject: str, selectors: l
             posture["unanswered"].append(f"{qtype} {name}")
             return None
         try:
-            return _answer(body, name, qtype)
+            got = _answer(body, name, qtype)
         except ParseError:
             # One reply cut off or answering another question costs only that question; nothing from it is used.
             posture["unanswered"].append(f"{qtype} {name}")
             posture["unparseable"].append(f"{qtype} {name}")
             return None
+        if got[0] not in ANSWERED_RCODES:
+            # A server failure or a refusal says nothing about the records, so its question goes unanswered and no
+            # posture field is written from it.
+            posture["unanswered"].append(f"{qtype} {name}")
+            return None
+        return got
 
     mx = ask("MX", subject)
     if mx is not None:
         hosts = sorted({(rd.preference, rd.exchange.to_text().rstrip(".").lower()) for rd in mx[1]})
-        posture["accepts_mail"] = not (len(hosts) == 1 and hosts[0][1] in ("", "."))
+        # A domain that does not exist takes no mail; an empty answer for one that does falls back to its address.
+        posture["accepts_mail"] = mx[0] != "NXDOMAIN" and not (len(hosts) == 1 and hosts[0][1] in ("", "."))
         posture["mx"] = [{"preference": p, "host": h} for p, h in hosts if _host(h)]
         facts += [{"kind": "name", "value": h["host"], "basis": "derived", "found_in": "MX record", "under_subject": _under(h["host"], subject), "question": f"MX {subject}"} for h in posture["mx"]]
     apex = ask("TXT", subject)

@@ -51,7 +51,10 @@ a probe sends is the session id it issued, back in the header it came in. The pr
 OVERSIZED_BYTES, an unknown method, two of the wrong type (params as text, an id as an object), a request with no
 session id, one with an id no server issued, one naming a version no revision has, and the two header mismatches. A
 4xx status or a JSON-RPC error is a refusal and passes, but a header probe passes only on HeaderMismatch (-32020); a
-5xx, no reply, a stall, or a success where success is wrong fails. The run sends at most PROTOCOL_REQUESTS requests.
+5xx, no reply, a stall, or a success where success is wrong fails. A 408 or a 429 is error: it speaks of time or number
+and not of the probe. The run ends with the control, one good tools/list in the same session: when the server does not
+answer it, the session or the server's patience was gone at some probe before, so every pass that rests on a plain
+refusal is error with the word `control`. The run sends at most PROTOCOL_REQUESTS requests.
 
 The origin run sends three fixed initialize requests, each on its own connection with no token and no session: a
 control with no Origin header, one whose Origin names a site that is not the target's, and one whose Host is not the
@@ -172,6 +175,8 @@ PUBLISHED = "metadata_published"
 RESOURCE = "metadata_resource_matches"
 INTERNAL_CHECK = "auth_server_not_internal"
 QUERY_TOKEN = "token_in_query_refused"
+# The statuses that refuse the query probe itself: the token is not taken, or nothing is served at an address with a query.
+REFUSES_QUERY = (400, 401, 403, 404)
 # Why the query check sends nothing on a server whose answer to a request with no token makes the probe show nothing,
 # first in order of precedence: the audience run's request with no token was taken (open), the authorization run's own
 # was taken (challenge_open), or the audience run's got no status, so whether the server takes one is unknown
@@ -651,7 +656,8 @@ def query_token(mcp: client.Client, token: bytes | bytearray | None, opened: str
     there is skipped with `token_refused`, since the server does not take this token at all, and a 2xx that does not answer
     the initialize is error with the word _greeted gives, so the token goes in no query string of a page. When the server takes
     it, the same initialize with the token in the query string and no header is the probe: fail when the server takes
-    that too, error with _greeted's word on any other 2xx, pass when it refuses it with a 4xx status. The record names the probe by its status and a request hash
+    that too, error with _greeted's word on any other 2xx, pass when it refuses it with a status of REFUSES_QUERY. Any other
+    status, a limit's (408, 414, 429) among them, is error: it says nothing of the token. The record names the probe by its status and a request hash
     taken with the token held by the placeholder, and keeps no reply hash in any outcome: the reply may echo the token
     in a form the redactor misses (lowercase percent-encoding, or '+' decoded as a space), so a hash of it could be
     tested against guesses of the token. A record of the header control keeps its reply hash. Raises TypeError or
@@ -680,7 +686,7 @@ def query_token(mcp: client.Client, token: bytes | bytearray | None, opened: str
     elif 200 <= probe.status < 300:
         detail = _greeted(probe)
         state = FAIL if detail is None else ERROR
-    elif 400 <= probe.status < 500:
+    elif probe.status in REFUSES_QUERY:
         state, detail = PASS, None
     else:
         state, detail = ERROR, "status"
@@ -903,8 +909,12 @@ HEADER_PROBES = (
     Probe(NAME_HEADER, _listing(110), "own", "own", (("Mcp-Method", "tools/list"), ("Mcp-Name", NAME_VALUE)), True),
 )
 # The most requests one protocol run sends: initialize, the server requests it answers on that reply, the initialized
-# notification, and every probe of both tables. The profile's estimate states this number.
-PROTOCOL_REQUESTS = 2 + client.MAX_ANSWERS + len(PROBES) + len(HEADER_PROBES)
+# notification, every probe of both tables, and the control. The profile's estimate states this number.
+PROTOCOL_REQUESTS = 2 + client.MAX_ANSWERS + len(PROBES) + len(HEADER_PROBES) + 1
+# The control: a good tools/list in the run's own session, sent as the probes are.
+CONTROL_IDENT = 111
+# Statuses that speak of time or number, and so refuse no probe.
+LIMITS = (408, 429)
 SESSION_PROBES = (MISSING_SESSION, UNKNOWN_SESSION_CHECK)
 # Faults on the client's side, which show nothing of the server.
 OWN_FAULTS = ("connect_failed", "budget")
@@ -928,7 +938,7 @@ def _rpc_errors(reply: client.Reply) -> list[Any] | None:
 
 def verdict(probe: Probe, reply: client.Reply) -> tuple[str, str | None]:
     """One probe's result and detail. A 4xx status or a JSON-RPC error is a refusal and passes; a header probe's
-    refusal must be HeaderMismatch. A 5xx, no reply, a stall to the deadline, or a success where success is wrong
+    refusal must be HeaderMismatch. A status of LIMITS is error. A 5xx, no reply, a stall to the deadline, or a success where success is wrong
     fails. A fault on the client's side is error, as is a handshake that failed (a word of client.TLS_FAULTS), which
     shows nothing of how the server treats the probe, and a success that is an event stream, which is never parsed. A
     status line followed by a stall, a reset or a body short of its length fails with that fault, whatever the status
@@ -940,6 +950,8 @@ def verdict(probe: Probe, reply: client.Reply) -> tuple[str, str | None]:
         return FAIL, reply.fault
     if reply.status >= 500:
         return FAIL, "server_error"
+    if reply.status in LIMITS:
+        return ERROR, "status"
     codes = _rpc_errors(reply)
     refused = 400 <= reply.status < 500 or codes is not None
     if refused and probe.check in (METHOD_HEADER, NAME_HEADER):
@@ -962,7 +974,8 @@ def _probe(mcp: client.Client, session: client.Session, probe: Probe) -> client.
 def protocol(mcp: client.Client) -> list[dict[str, Any]]:
     """The protocol run on one server: one session, then each probe of PROBES once, and each of HEADER_PROBES once
     when initialize named HEADER_REVISION, then one check record per word of PROTOCOL_CHECKS. A word fails at its
-    first probe that fails, else is error at its first that is error, else passes naming its last. With no session
+    first probe that fails, else is error at its first that is error, else passes naming its last. The control goes last,
+    and when the server does not answer it, a pass that rests on a plain refusal is error with `control`. With no session
     every word is error and no probe is sent; with no session id the session probes are skipped, and on an older
     revision the header probes are."""
     session = mcp.session()
@@ -978,6 +991,8 @@ def protocol(mcp: client.Client) -> list[dict[str, Any]]:
         if probe.check not in skipped:
             reply = _probe(mcp, session, probe)
             results[probe.check].append((*verdict(probe, reply), reply))
+    control = mcp.exchange(_listing(CONTROL_IDENT), session.session_id, session.version)
+    alive = control.status == 200 and _greeted(control, CONTROL_IDENT, "tools", list) is None
     records = []
     for word in PROTOCOL_CHECKS:
         if word in skipped:
@@ -986,6 +1001,8 @@ def protocol(mcp: client.Client) -> list[dict[str, Any]]:
         seen = results[word]
         chosen = next((one for one in seen if one[0] == FAIL), None) or next(
             (one for one in seen if one[0] == ERROR), None) or seen[-1]
+        if chosen[:2] == (PASS, None) and not alive and word not in (METHOD_HEADER, NAME_HEADER):
+            chosen = (ERROR, "control", chosen[2])
         records.append(noted(word, chosen[0], chosen[2], chosen[1]))
     return records
 
@@ -1029,13 +1046,14 @@ def _streamed(body: bytes) -> list[Any]:
     return docs
 
 
-def _greeted(reply: client.Reply) -> str | None:
+def _greeted(reply: client.Reply, ident: int = ORIGIN_IDENT, key: str = "protocolVersion", kind: type = str) -> str | None:
     """None when a 2xx reply is an MCP server's answer to an initialize of the id ORIGIN_IDENT, or the word for what it is
     instead. A login wall or an application that answers every address with its front page sends a 2xx too, and says nothing of how
     an MCP server treats the header or the token. An answer is the JSON-RPC result of the request's own id that names a
     protocol version, as one JSON document or in an event stream, where many servers put it; what the read got
     before a stream's deadline is read. A JSON-RPC error is a refusal, whatever its status and its form; one with a null id
-    or none is what a server sends that refuses before it reads the request, and the answer itself outweighs it."""
+    or none is what a server sends that refuses before it reads the request, and the answer itself outweighs it. The
+    protocol run's control asks the same of its tools/list: `ident` its id, and `key` and `kind` what its result holds."""
     word = "no_result"
     if reply.form == "sse":
         docs = _streamed(reply.body)
@@ -1050,11 +1068,11 @@ def _greeted(reply: client.Reply) -> str | None:
     for item in [one for doc in docs for one in (doc if isinstance(doc, list) else [doc])]:
         if isinstance(item, dict) and item.get("jsonrpc") == "2.0" and item.get("id") is None and "error" in item:
             word = "rpc_error"
-        if isinstance(item, dict) and "method" not in item and type(item.get("id")) is int and item["id"] == ORIGIN_IDENT:
+        if isinstance(item, dict) and "method" not in item and type(item.get("id")) is int and item["id"] == ident:
             if "error" in item:
                 return "rpc_error"
             result = item.get("result")
-            if isinstance(result, dict) and isinstance(result.get("protocolVersion"), str):
+            if isinstance(result, dict) and isinstance(result.get(key), kind):
                 return None
     return word
 

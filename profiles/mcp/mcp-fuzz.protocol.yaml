@@ -3,7 +3,8 @@
 # table once: malformed JSON, an oversized body, an unknown method, two of the
 # wrong type, a request with no session id and one with an id no server
 # issued, an unknown protocol version and, on the 2026-07-28 revision, two
-# header mismatches. Every probe body and header value is a constant of the
+# header mismatches, and last one good request that shows the session still
+# worked. Every probe body and header value is a constant of the
 # client. Field reference: docs/tools/mcp.md.
 #
 # Built by Knight from mcpfuzz/ (fuzz.py, client.py and checks.py, standard
@@ -51,15 +52,15 @@ argv_by_profile:
 forbidden_flags: []
 capabilities: []
 parser: mcp_fuzz_v1
-# At most 20 requests (checks.PROTOCOL_REQUESTS), each cut at 30 seconds
+# At most 21 requests (checks.PROTOCOL_REQUESTS), each cut at 30 seconds
 # (client.REQUEST_SECONDS).
 timeout_seconds: 900
 memory: 128m
 pids: 16
 evidence: [stdout_jsonl, stderr_summary]
 # What `knight plan --estimate` counts (decision 0017): initialize, the
-# initialized notification and the six probes of the first table that need no
-# session id, so eight at the least.
+# initialized notification, the six probes of the first table that need no
+# session id and the control after them, so nine at the least.
 estimate:
-  requests_at_least: {protocol: 8}
-  more_when: initialize gives a session id, which adds the two session probes, initialize names the 2026-07-28 revision, which adds two header probes, and each request the server makes of the client on the initialize reply adds one answer, at most eight, so 20 requests in all (checks.PROTOCOL_REQUESTS)
+  requests_at_least: {protocol: 9}
+  more_when: initialize gives a session id, which adds the two session probes, initialize names the 2026-07-28 revision, which adds two header probes, and each request the server makes of the client on the initialize reply adds one answer, at most eight, so 21 requests in all (checks.PROTOCOL_REQUESTS)

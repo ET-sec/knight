@@ -1503,6 +1503,46 @@ class Bearer:
         return http(self.refusal, b'{"error":"invalid_token"}', (("WWW-Authenticate", "Bearer"),))
 
 
+# A reply head's lines as the client reads each: the value without the blanks around it, or None for a line it refuses.
+HEAD_LINES = ((b"X: a", "a"), (b"X:a", "a"), (b"X:\t a b \t ", "a b"), (b"X:", ""), (b"X: \t ", ""), (b"X:: a", ": a"), (b"X: \xe9", "\xe9"), (b"X: \x0ca", "\x0ca"),
+              (b"X : a", None), (b": a", None), (b"X", None), (b"X: a\nb", None), (b"X: a\rb", None), (b" X: a", None))
+
+
+@pytest.mark.parametrize("end", [b"\n", b"\r", b"a\n"], ids=["line-feed", "carriage-return", "text-and-line-feed"])
+def test_a_header_line_of_blanks_that_cannot_match_is_refused_in_linear_time(mods, standin, end):
+    """The value stood between two repeats of blanks, so a line of blanks with one bare line end was tried at
+    every three-way split. 1,200 blanks took seconds and a whole head hours, and no deadline is looked at in between, so a
+    hostile server held the call until Knight killed it, with no result line."""
+    client, _ = mods
+    for line, value in HEAD_LINES:
+        found = client._head(b"HTTP/1.1 200 OK\r\n" + line)
+        assert (found and found[1]) == (None if value is None else {"x": [value]}), line
+    began = time.thread_time()
+    assert client._head(b"HTTP/1.1 200 OK\r\nX:" + b" " * 1200 + end) is None
+    assert time.thread_time() - began < 0.5
+    began = time.thread_time()
+    assert client._head(b"HTTP/1.1 200 OK\r\nX:" + b" " * (client.MAX_HEAD - 32) + end) is None
+    assert time.thread_time() - began < 0.5
+    s = standin(lambda message, raw: b"HTTP/1.1 200 OK\r\nX:" + b" " * (client.MAX_HEAD - 32) + end + b"\r\n\r\n")
+    began = time.thread_time()
+    reply = client.Client("http", "127.0.0.1", s.port, "/mcp", rate=RATE).exchange(b"{}")
+    assert (reply.status, reply.fault) == (None, "not_http")
+    assert time.thread_time() - began < 2
+
+
+@pytest.mark.parametrize(("status", "shape"), [
+    *((s, ("pass", None)) for s in ("400 Bad Request", "401 Unauthorized", "403 Forbidden", "404 Not Found")),
+    *((s, ("error", "status")) for s in ("405 Method Not Allowed", "408 Request Timeout", "413 Content Too Large", "414 URI Too Long",
+                                         "425 Too Early", "429 Too Many Requests", "431 Request Header Fields Too Large"))])
+def test_the_query_token_check_passes_only_on_a_status_that_refuses_the_request_itself(mods, standin, status, shape):
+    """Any 4xx passed, so a rate limit or a limit on the address's length, met by the probe alone, read as a
+    server that takes no token in the query."""
+    client, fuzz = mods
+    server = Bearer(standin, query=False, refusal=status)
+    record = fuzz.checks.query_token(client.Client("http", "127.0.0.1", server.s.port, "/mcp", rate=RATE), TOKEN)
+    assert result(record) == shape and record["http_status"] == int(status[:3]) and len(server.s.requests) == 2
+
+
 def test_the_query_token_check_is_skipped_with_no_token_and_fails_a_stand_in_that_accepts_a_token_in_the_query(
         mods, standin, connects):
     client, fuzz = mods
@@ -1780,7 +1820,7 @@ def test_each_probe_is_built_from_the_closed_table_and_holds_no_text_from_an_inp
         assert type(probe.body) is bytes and 0 < len(probe.body) <= client.MAX_BODY
         for word in NEVER_SENT:
             assert word not in probe.body
-    sent = s.requests[2:]
+    sent = s.requests[2:-1]  # the last is the control
     assert [json.loads(body_of(raw))["method"] for raw in s.requests[:2]] == ["initialize", "notifications/initialized"]
     assert [body_of(raw) for raw in sent] == [p.body for p in table]
     for raw, probe in zip(sent, table, strict=True):
@@ -2039,7 +2079,7 @@ def test_a_session_the_server_does_not_open_or_does_not_issue_gives_no_probe_and
         assert (found[word]["result"], found[word]["detail"], found[word]["request_sha256"]) == (
             "skipped", "no_session_id", None)
     assert all(found[word]["result"] == "pass" for word in PROTOCOL_CHECKS[:4])
-    assert len(s.requests) == 2 + 6
+    assert len(s.requests) == 2 + 6 + 1
 
 
 def test_the_oversized_probe_never_sends_more_than_the_ceiling(mods, standin, connects, capsys, monkeypatch):
@@ -2103,12 +2143,12 @@ def test_the_2026_07_28_header_probes_run_only_when_initialize_names_that_revisi
     assert all(not header(raw, "Mcp-Method") and not header(raw, "Mcp-Name") for raw in older.requests)
     assert {w: (found[w]["result"], found[w]["detail"], found[w]["request_sha256"]) for w in HEADER_CHECKS} == {
         w: ("skipped", "older_revision", None) for w in HEADER_CHECKS}
-    assert len(older.requests) == 2 + len(checks.PROBES)
+    assert len(older.requests) == 2 + len(checks.PROBES) + 1
     # A server that names the revision and refuses each mismatch with HeaderMismatch passes both.
     strict = standin(refusing(revision=REVISION))
     found, _ = probed(fuzz, capsys, strict.port)
     assert all((found[w]["result"], found[w]["detail"]) == ("pass", None) for w in HEADER_CHECKS)
-    method_probe, name_probe = strict.requests[-2:]
+    method_probe, name_probe = strict.requests[-3:-1]
     assert json.loads(body_of(method_probe))["method"] == "tools/list"
     assert header(method_probe, "Mcp-Method") == ["prompts/list"] and header(method_probe, "Mcp-Name") == []
     assert header(name_probe, "Mcp-Method") == ["tools/list"] and header(name_probe, "Mcp-Name") == [checks.NAME_VALUE]
@@ -2140,11 +2180,64 @@ def test_the_2026_07_28_header_probes_run_only_when_initialize_names_that_revisi
     assert client.KNOWN_VERSIONS[-1] == REVISION == checks.HEADER_REVISION
 
 
+@pytest.mark.parametrize("revision", [None, REVISION])
+def test_a_refusal_proves_nothing_when_the_session_takes_no_good_request_after_the_probes(mods, standin, capsys, revision):
+    """One session carries every probe, and nothing showed that it still worked. A server that ended it at the
+    first probe answered 404 to all that followed, and each probe passed, on a server that takes them in a live session."""
+    _, fuzz = mods
+    words = [w for w in PROTOCOL_CHECKS if revision or w not in HEADER_CHECKS]
+    inner = refusing(revision=revision)
+
+    def after(count: int, late: Callable[[Any, bytes], bytes | None]) -> StandIn:
+        sent: list[bytes] = []
+
+        def answer(message: Any, raw: bytes) -> bytes | None:
+            sent.append(raw)
+            return inner(message, raw) if len(sent) <= count else late(message, raw)
+        return standin(answer)
+
+    # The session is gone after the first probe, the malformed one: a request in it gets 404 from then on.
+    gone = after(3, lambda message, raw: http("404 Not Found", rpc_error(None, -32600)))
+    found, _ = probed(fuzz, capsys, gone.port)
+    for word in words:
+        # A header probe passes on HeaderMismatch alone, so it needs no control, and a plain 404 fails it as before.
+        assert result(found[word]) == (("fail", "not_header_mismatch") if word in HEADER_CHECKS else ("error", "control")), word
+    # A limiter, met after a few requests: no probe it answered is a pass, the two session probes included.
+    for status in ("429 Too Many Requests", "408 Request Timeout"):
+        found, _ = probed(fuzz, capsys, after(5, lambda message, raw, status=status: http(status)).port)
+        for word in words:
+            assert found[word]["result"] == "error", (status, word)
+        assert result(found["missing_session_refused"]) == result(found["unknown_session_refused"]) == ("error", "status")
+    # What a control must not take for an answer: a page, an error with 200, another request's answer, a list of no tools key.
+    for body in (b"<html></html>", rpc_error(111, -32600), rpc_result(1, {"tools": []}), rpc_result(111, {})):
+        found, _ = probed(fuzz, capsys, after(2 + len(fuzz.checks.PROBES) + (2 if revision else 0),
+                                              lambda message, raw, body=body: http("200 OK", body)).port)
+        assert all(result(found[w]) == (("pass", None) if w in HEADER_CHECKS else ("error", "control")) for w in words), body
+
+
+def test_the_protocol_run_ends_with_one_good_request_in_its_own_session_and_reads_its_answer_in_an_event_stream(mods, standin, capsys):
+    _, fuzz = mods
+    inner = refusing()
+
+    def streamed(message: Any, raw: bytes) -> bytes | None:
+        if isinstance(message, dict) and message.get("id") == 111:
+            return http("200 OK", b"event: message\ndata: " + rpc_result(111, {"tools": []}) + b"\n\n", content_type="text/event-stream")
+        return inner(message, raw)
+
+    s = standin(streamed)
+    found, records = probed(fuzz, capsys, s.port)
+    assert all(result(found[w]) == ("pass", None) for w in PROTOCOL_CHECKS[:-2])
+    control = s.requests[-1]
+    assert json.loads(body_of(control)) == {"jsonrpc": "2.0", "id": 111, "method": "tools/list"}
+    assert header(control, "Mcp-Session-Id") == [SESSION] and header(control, "MCP-Protocol-Version") == ["2025-11-25"]
+    assert not header(control, "Mcp-Method") and records[-1]["requests"] == len(s.requests) == 2 + len(fuzz.checks.PROBES) + 1
+
+
 def test_the_total_requests_of_a_protocol_call_are_bounded_by_the_constant_the_profile_estimate_states(
         mods, standin, capsys):
     client, fuzz = mods
     checks = fuzz.checks
-    assert checks.PROTOCOL_REQUESTS == 2 + client.MAX_ANSWERS + len(checks.PROBES) + len(checks.HEADER_PROBES)
+    assert checks.PROTOCOL_REQUESTS == 2 + client.MAX_ANSWERS + len(checks.PROBES) + len(checks.HEADER_PROBES) + 1 == 21
     assert checks.PROTOCOL_REQUESTS <= client.MAX_REQUESTS
     inner = refusing(revision=REVISION)
 
@@ -2164,7 +2257,7 @@ def test_the_total_requests_of_a_protocol_call_are_bounded_by_the_constant_the_p
     assert all(found[word]["result"] == "pass" for word in PROTOCOL_CHECKS)
     plain = standin(refusing())
     _, records = probed(fuzz, capsys, plain.port)
-    assert len(plain.requests) == records[-1]["requests"] == 2 + len(checks.PROBES) < checks.PROTOCOL_REQUESTS
+    assert len(plain.requests) == records[-1]["requests"] == 2 + len(checks.PROBES) + 1 < checks.PROTOCOL_REQUESTS
     # The profile's estimate states that constant as the total, so knight plan --estimate prices the worst case.
     assert f"so {checks.PROTOCOL_REQUESTS} requests in all (checks.PROTOCOL_REQUESTS)" in estimate_of("protocol")["more_when"]
 
@@ -2215,7 +2308,7 @@ def test_the_authorization_profiles_estimate_floor_and_total_are_what_the_client
 def test_the_protocol_profiles_estimate_floor_is_the_fewest_requests_a_run_that_opens_a_session_sends(
         mods, standin, capsys):
     # A server that issues no session id gets neither session probe, so the floor knight plan --estimate states is
-    # the two session requests and the six other probes; the more_when text names the session probes too.
+    # the two session requests, the six other probes and the control; the more_when text names the session probes too.
     import yaml
 
     _, fuzz = mods
@@ -2223,7 +2316,7 @@ def test_the_protocol_profiles_estimate_floor_is_the_fewest_requests_a_run_that_
     estimate = yaml.safe_load((ROOT / "profiles" / "mcp" / "mcp-fuzz.protocol.yaml").read_text())["estimate"]
     bare = standin(refusing(sessions=False))
     _, records = probed(fuzz, capsys, bare.port)
-    assert len(bare.requests) == records[-1]["requests"] == 2 + len(checks.PROBES) - len(checks.SESSION_PROBES)
+    assert len(bare.requests) == records[-1]["requests"] == 2 + len(checks.PROBES) - len(checks.SESSION_PROBES) + 1
     assert estimate["requests_at_least"] == {"protocol": records[-1]["requests"]}
     assert "session id" in estimate["more_when"] and "two session probes" in estimate["more_when"]
 

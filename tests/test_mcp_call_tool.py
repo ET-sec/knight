@@ -24,6 +24,7 @@ import ssl
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable
@@ -576,6 +577,32 @@ def test_every_request_accepts_both_media_types_and_an_event_stream_is_still_ref
     for raw in s.requests:
         accepts = [h for h in raw.split(b"\r\n\r\n", 1)[0].split(b"\r\n") if h.lower().startswith(b"accept:")]
         assert accepts == [ACCEPT]
+
+
+# A reply head's lines as the client reads each: the value without the blanks around it, or None for a line it refuses.
+HEAD_LINES = ((b"X: a", "a"), (b"X:a", "a"), (b"X:\t a b \t ", "a b"), (b"X:", ""), (b"X: \t ", ""), (b"X:: a", ": a"), (b"X: \xe9", "\xe9"), (b"X: \x0ca", "\x0ca"),
+              (b"X : a", None), (b": a", None), (b"X", None), (b"X: a\nb", None), (b"X: a\rb", None), (b" X: a", None))
+
+
+@pytest.mark.parametrize("end", [b"\n", b"\r", b"a\n"], ids=["line-feed", "carriage-return", "text-and-line-feed"])
+def test_a_header_line_of_blanks_that_cannot_match_is_refused_in_linear_time(mod, standin, end):
+    """The value stood between two repeats of blanks, so a line of blanks with one bare line end was tried at
+    every three-way split. 1,200 blanks took seconds and a whole head hours, and no deadline is looked at in between, so a
+    hostile server held the call until Knight killed it, with no result line."""
+    for line, value in HEAD_LINES:
+        found = mod._head(b"HTTP/1.1 200 OK\r\n" + line)
+        assert (found and found[1]) == (None if value is None else {"x": [value]}), line
+    began = time.thread_time()
+    assert mod._head(b"HTTP/1.1 200 OK\r\nX:" + b" " * 1200 + end) is None
+    assert time.thread_time() - began < 0.5
+    began = time.thread_time()
+    assert mod._head(b"HTTP/1.1 200 OK\r\nX:" + b" " * (mod.MAX_HEAD - 32) + end) is None
+    assert time.thread_time() - began < 0.5
+    s = standin(lambda message, raw: b"HTTP/1.1 200 OK\r\nX:" + b" " * (mod.MAX_HEAD - 32) + end + b"\r\n\r\n")
+    began = time.thread_time()
+    reply = mod.Client("http", "127.0.0.1", s.port, "/mcp", rate=RATE).exchange(b"{}")
+    assert reply.status is None and reply.fault is not None
+    assert time.thread_time() - began < 2
 
 
 def test_a_reply_past_the_cap_is_refused_before_it_is_read(mod, standin, capsys):

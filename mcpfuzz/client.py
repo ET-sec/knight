@@ -344,7 +344,9 @@ TOOL_NAME = re.compile(r"(?=[^A-Za-z0-9]*[A-Za-z0-9])[A-Za-z0-9_.-]{1,128}")
 SCHEMA_DEPTH = 64
 
 STATUS_LINE = re.compile(rb"HTTP/1\.[01] ([1-5][0-9]{2})(?: [^\r\n]*)?")
-HEADER = re.compile(rb"([!#$%&'*+.^_`|~0-9A-Za-z-]+):[ \t]*([^\r\n]*?)[ \t]*")
+# One repeat for the value, whose blanks _head takes off: with a repeat of blanks on either side of it, a line of blanks
+# that cannot match was tried at every split of them, for hours, with no deadline in between.
+HEADER = re.compile(rb"([!#$%&'*+.^_`|~0-9A-Za-z-]+):([^\r\n]*)")
 LENGTH = re.compile(r"[0-9]{1,15}")
 CHUNK_SIZE = re.compile(rb"[0-9A-Fa-f]{1,8}")
 MAX_CHUNK_LINE = 256
@@ -576,7 +578,7 @@ def _head(raw: bytes) -> tuple[int, dict[str, list[str]]] | None:
         field = HEADER.fullmatch(line)
         if field is None:
             return None
-        headers.setdefault(field.group(1).decode("ascii").lower(), []).append(field.group(2).decode("latin-1"))
+        headers.setdefault(field.group(1).decode("ascii").lower(), []).append(field.group(2).strip(b" \t").decode("latin-1"))
     return int(status.group(1)), headers
 
 
