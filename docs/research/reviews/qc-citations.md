@@ -1,8 +1,10 @@
-# QC: citation check on research reports 01 to 05
+# Citation check on research reports 01 to 05
 
 Checked 2026-10-13. Scope: the claims that drive a ranked gap or a design decision in the five reports. Each claim was checked against the cited source first, and against an independent search when the cited source failed or was silent.
 
 Verdicts: CONFIRMED (source says it), PARTLY (substance right, detail wrong or missing), WRONG (source says otherwise), UNVERIFIABLE (no primary text found).
+
+Where a claim is only partly right (PARTLY), its row says what is right and what is not.
 
 ## Verdict table
 
@@ -20,7 +22,7 @@ Verdicts: CONFIRMED (source says it), PARTLY (substance right, detail wrong or m
 | 5e | Anthropic usage policy effective date 2026-11-12 (04) | CONFIRMED | Page shows effective date November 12, 2026. Security research exemption and the "automated tools designed to compromise multiple systems at scale without authorization" clause both quoted correctly. | https://www.anthropic.com/legal/aup |
 | 6 | Strix quick scan cost about $17 and got an API key suspended (01, 05) | CONFIRMED | 5,716,615 input tokens, about $17, about ten minutes in quick mode, 105 model requests, stopped early by the reviewer to cap cost. Anthropic automatically disabled the key. About 1,350 requests, more than 1,300 were 404s, zero confirmed findings, 10.9 GB sandbox image. The reviewer ran black box without source on purpose. | https://protego.me/blog/strix-ai-pentester-honest-review |
 | 7a | CAI archived 2026-08-28 (01, 05) | CONFIRMED | "This repository was archived by the owner on Aug 28, 2026." Successor is Cybersecurity Superintelligence (CSI). | https://github.com/aliasrobotics/cai |
-| 7b | Caldera moved to the Apache Incubator in May 2026 (01) | PARTLY | The Apache Incubator status page records "2025-12-19 Project enters incubation." MITRE's public announcement came in May 2026 (Industrial Cyber dated 26 May 2026). The MITRE press page returned 403 to the fetch tool. | https://incubator.apache.org/projects/caldera.html ; https://industrialcyber.co/news/mitre-moves-caldera-cybersecurity-platform-to-apache-foundation-for-broader-open-source-collaboration/ |
+| 7b | Caldera moved to the Apache Incubator in May 2026 (01) | PARTLY | The Apache Incubator status page records "2025-12-19 Project enters incubation." MITRE's public announcement came in May 2026 (Industrial Cyber dated 26 May 2026). The MITRE press page could not be opened (status 403). | https://incubator.apache.org/projects/caldera.html ; https://industrialcyber.co/news/mitre-moves-caldera-cybersecurity-platform-to-apache-foundation-for-broader-open-source-collaboration/ |
 | 8a | Verizon DBIR 2026: exploitation 31% of initial access, credentials 13% (02) | CONFIRMED, context missing | 31%, up from 20%; credential abuse 13%, down from 22%; first time in 19 years credentials lost the top spot. Several analyses note the drop is partly a methodology change (pretexting added as a vector), and credential abuse still appears somewhere in 39% of breaches. KEV 26% fully fixed, 43-day median, ransomware 48%: confirmed. | https://www.helpnetsecurity.com/2026/05/20/verizon-2026-dbir-findings/ ; https://watchtowr.com/resources/verizon-dbir-2026-vulnerability-exploitation/ ; https://www.descope.com/blog/post/verizon-dbir-2026 |
 | 8b | Mandiant M-Trends 2026: exploits 32%, top vector sixth year running (02) | CONFIRMED | Exploits 32%, then phishing 11%, prior compromise 10%, stolen credentials 9%. Sixth consecutive year as top vector per the Industrial Cyber and Google summaries. | https://www.securityweek.com/m-trends-2026-initial-access-handoff-shrinks-from-hours-to-22-seconds/ |
 | 8c | Voice phishing 23% of Mandiant cloud cases (02) | CONFIRMED | Voice phishing 23% of cloud cases, ahead of email phishing 15% and stolen credentials 16%. | Same SecurityWeek URL |
@@ -39,7 +41,7 @@ Verdicts: CONFIRMED (source says it), PARTLY (substance right, detail wrong or m
 | 15 | ATT&CK Evaluations Library is Apache 2.0 and includes CL0P, DPRK, LockBit (Enterprise 2024), Mustang Panda and Scattered Spider (Enterprise 2025), ALPHV BlackCat and menuPass (Managed Services 2023) (02) | CONFIRMED | All listed plans present with those rounds; Apache License 2.0. The library also holds APT29, Carbanak, FIN7, Sandworm, Wizard Spider, Turla, OilRig and Blind Eagle. | https://attackevals.github.io/ael/ ; https://github.com/attackevals/ael |
 | 16 | ARTEMIS: 18% invalid findings from the best agent on an 8,000-host network (01, 05) | CONFIRMED | 82% valid submission rate (so 18% invalid), about 8,000 hosts across 12 subnets, outperformed 9 of 10 humans. | https://arxiv.org/abs/2512.09882 |
 
-## Corrections the reports need
+## Corrections to the reports
 
 1. **02, TeamPCP (summary item 3, gap 5).** Add that the Trivy binary and images were poisoned too, not only the GitHub Action: `v0.69.4`, `0.69.5` and `0.69.6`, shipped through GHCR, ECR Public, Docker Hub, deb, rpm and `get.trivy.dev`, plus all 7 `setup-trivy` tags. Date the Trivy compromise 19 March 2026 and LiteLLM 24 March 2026 (about 40 minutes live from 10:39 UTC). Gap 5 should pin the Trivy binary by version and checksum and refuse 0.69.4 to 0.69.6, not only verify a signature. Attribute the Trivy-to-LiteLLM link to LiteLLM's own statement, since Datadog does not make it.
 2. **03, CREST (summary bullet 2, regime table row, gap 2).** Keep the 28 July 2026 opening and 3 September 2026 first cohort. Mark the "people review machine output before it reaches a client report" requirement as UNVERIFIED against the Annex B text: CREST's own pages do not say it, and [26] is a suggested buyer question, not standard text. Only Qualysec states it. Gap 2 still stands on PCI, FedRAMP and DORA alone.
@@ -50,7 +52,7 @@ Verdicts: CONFIRMED (source says it), PARTLY (substance right, detail wrong or m
 7. **03, Anthropic retention (procurement section, gap 3).** Add that trust and safety classification scores are kept up to 7 years when content is flagged. Name the Covered Models that cannot run under ZDR (Claude Fable 5 and 5.1, Claude Mythos 5 and 5.1) and the API features that fall outside ZDR (batch, code execution, programmatic tool calling), since a `model_policy` allowlist has to account for both.
 8. **03 and 04, Red Team Access wording.** "Organizations only" is right. The source's exact wording is "internal and government red teams and security testing firms". Use it so solo consultants know whether a one-person firm qualifies (the source does not say).
 9. **04, CVE-2025-6514.** Drop the UNVERIFIED tag and cite The Hacker News (JFrog finding): CVSS 9.6, versions 0.0.5 to 0.1.15, fixed 0.1.16. Full command control is on Windows; on macOS and Linux the attacker gets limited parameter control.
-10. **02, CrowdStrike figures.** All four figures check out against the Kiteworks summary only. Before any of them goes into a public README or deck, confirm them against the CrowdStrike PDF.
+10. **02, CrowdStrike figures.** All four figures check out against the Kiteworks summary only. They were not confirmed against the CrowdStrike PDF.
 11. **02, VulnCheck host.** The cited host is `wwv.vulncheck.com`. It serves VulnCheck's own content, but `www.vulncheck.com/blog/network-edge-device-report-2026` is the cleaner citation.
 
 No claim in the checked set was WRONG.

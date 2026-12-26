@@ -278,7 +278,7 @@ Every attack from the four rounds, merged where rounds overlap, plus the framewo
 | T-161 | A modified build reports itself as a release; chain growth slows halt | I, A low | AUD-08 | new |
 | T-162 | Stub tests mark controls built, and ids collide | S low | DOC-02 | new |
 | T-163 | A lane MCP server starts its own requests | S low | PLG-07 | new |
-| T-164 | Views mix engagements; Track B shares a kernel with other services (2026-10-27: Track B never runs on a shared host and waits for a separate one) | F low | DATA-01, MODE-05 | new |
+| T-164 | Views mix engagements; Track B shares a kernel with production (2026-10-27: Track B never runs on the production host and waits for the separate Linux host) | F low | DATA-01, MODE-05 | new |
 | T-165 | Unbuilt editions run silently as solo | W | MODE-01 | new |
 | T-166 | Deleting the halt file resumes an engagement | W | AUD-04 | new |
 | T-167 | Profile capabilities reach Docker unchecked | W | PLG-03 | new |

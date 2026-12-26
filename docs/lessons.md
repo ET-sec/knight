@@ -8,10 +8,10 @@ This page explains why Knight looks the way it does. Each entry is a problem fou
 
 ## How problems are found
 
-Build steps since the attack graph get this review before they merge (earlier steps had a five-reviewer pass):
+Build steps since the attack graph get this review before they merge (earlier steps had five review passes):
 
 1. A test fails, in the unit tests or against the practice lab. An attack is tried on purpose, such as a forged record or a look-alike name. A sentence on a page is held against the code. And in mutation testing a guard is broken on purpose, to see whether a test notices.
-2. Every finding is fixed, then a second, smaller round (two reviewers) reviews the fixes. Fixes introduce their own bugs often enough that this round is not optional (see entry G4).
+2. Every finding is fixed, then a second, smaller round (two review passes) reviews the fixes. Fixes introduce their own bugs often enough that this round is not optional (see entry G4).
 3. A security problem outside the step's scope gets a pull request of its own with its own tests, so a gate change is never buried inside a feature.
 
 ## Principles

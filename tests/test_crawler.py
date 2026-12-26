@@ -1283,7 +1283,7 @@ def test_the_spider_never_turns_on_the_fingerprint_shapes_or_the_cache_that_reac
     """The orjson alert (CVE-2026-120506, no fixed release): Scrapling's request fingerprint takes the request's keyword
     arguments and headers, the nested shapes the flaws need, only with fp_include_kwargs or fp_include_headers on, and
     development_mode writes and reads a response cache. crawl.py's one Spider class sets each of the three, once, to
-    False in its body, and no other line of crawl.py names one. Read by AST, since Scrapling is not importable here."""
+    False in its body, and no other line of crawl.py names one. Read as a syntax tree, since Scrapling is not importable here."""
     import ast
 
     tree = ast.parse((ROOT / "crawler" / "crawl.py").read_text(encoding="utf-8"))

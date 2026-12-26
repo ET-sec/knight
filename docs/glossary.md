@@ -10,6 +10,8 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | OAST | Out-of-band application security testing: confirming a blind weakness by a callback the target makes to a listener Knight runs on the lab, rather than by a reply in the same request |
 | BOAST | The name of one public out-of-band callback server the `oast` add-on can point at; Knight's `zap-active` build refuses it, along with any other off-lab callback host, so a scan never reaches an outside server |
 | MITRE | The name of the not-for-profit that publishes ATT&CK and ATLAS |
+| XBOW | The name of a company and of its autonomous penetration testing product, which the research pages cite |
+| YARA | The name of a tool, and of its rule language, that finds files by text and byte patterns |
 | HPKE | Hybrid Public Key Encryption (RFC 9180), the scheme an engagement's evidence is sealed under |
 | RFC | Request for Comments, the Internet Engineering Task Force's numbered standards series |
 | SIIT | Stateless IP/ICMP Translation, which rewrites IPv4 packets as IPv6 and back, with an IPv4 address inside the IPv6 one |
@@ -87,6 +89,7 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | Stale plan | A plan with anything after its head in the audit chain that could change it: other calls, a halt or resume, a revoked credential, a stopped lane. Entries that change no fact, such as plan records, advisor calls, credential issues and renewals, the owner's proof checks and the campaign loop's own entries, never count; claims, plan check and the estimate share that one list (`decision.NO_FACT`). Run `knight plan` again and approve the new plan |
 | Batch approval | One operator signature over chosen ranks of a recorded, current plan, expanded by the harness into one approval per call |
 | Run mode | Solo mode or team mode, the two deployment modes ([decision 0006](decisions/0006-solo-and-team-modes.md)) |
+| Decision | Notes kept while this project was built. The number points to working notes that are not published. A comment may still point to one |
 | `model_policy` | The scope field that limits which model providers an engagement may use |
 | Tester of record | The named, qualified person who validates findings and signs the report |
 | Planner | Code that classifies and scores findings, builds the attack graph and selects the next job; it holds no tools |

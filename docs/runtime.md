@@ -18,9 +18,12 @@ Every call whose input is an artifact (a binary, firmware, a sample) runs in `kn
 
 ## 2. Requirements
 
-- An Apple silicon Mac with FileVault on, Lima 2.2.1 or later (`brew install lima`), and the CyberLab volume open (`cyberlab open`). The VM disk, its images and its Docker data live on that encrypted APFS volume (AES-256), never on the internal disk.
-- 5 GiB of the Mac's 8 GiB go to the VM. Docker Desktop's VM and `knight-re` never run together; the VM wrapper and doctor refuse it. Stop `knight-re` before starting another VM such as the Kali practice VM.
-- The Ubuntu 24.04 arm64 cloud image at `/Volumes/CyberLab/images/ubuntu/`, checked against Ubuntu's `SHA256SUMS`; the template pins its digest.
+- An Apple silicon Mac with FileVault on, and Lima 2.2.1 or later (`brew install lima`).
+- **An encrypted volume of your own for the VMs.** The VM disk, its images and its Docker data live there, never on the internal disk. The scripts look for one named `CyberLab`, and nothing makes it for you. Two ways:
+  - **Use that name, and nothing needs editing.** Make an encrypted APFS volume or disk image called `CyberLab` in Disk Utility, open it, and make the folders `vms` and `images/ubuntu` on it. The maintainer runs it this way.
+  - **Use a place of your own.** Set `LIMA_HOME` to a folder on your encrypted volume for every `vm/` script and every `knight` command, and change `location` in `vm/knight-re.yaml` and `vm/knight-net.yaml` to where you keep the image. Leave the `digest` under it as it is. This second way is not tested.
+- 5 GiB of the Mac's 8 GiB go to the VM. Docker Desktop's VM and `knight-re` never run together; the VM wrapper and doctor refuse it. Stop `knight-re` before you start any other VM.
+- The Ubuntu 24.04 arm64 server cloud image of release 20260926, saved as `/Volumes/CyberLab/images/ubuntu/ubuntu-24.04-server-cloudimg-arm64.img` or where you changed `location` to, checked against Ubuntu's `SHA256SUMS`; the template pins its digest.
 
 ## 3. Use
 
@@ -38,7 +41,7 @@ Doctor's rows run by role. A reverse engineering session runs with Docker Deskto
 
 `build` stops the VM on every exit (success, failure, timeout or Ctrl-C), because the build profile allows the internet, and it refuses an instance that has booted under the run profile since it was created: a disk that ran artifact calls never gets the internet again. The record of that boot lives in `~/.knight/knight-re/`, outside every profile's reach, keyed on the instance's path. `build` also pulls the one test image, `alpine:3.24` pinned by digest, while it still has the internet. `start` refuses when Lima's shared `_config/override.yaml` or `default.yaml` exists (Lima merges them into every instance), or when the instance's config differs from `vm/knight-re.yaml`.
 
-Only the VM wrapper starts the VM inside a profile. `limactl start knight-re` by hand starts it unconfined, and doctor then fails `re_vm` with "its host agent is not sandboxed"; `cyberlab start knight-re` refuses and points here.
+Only the VM wrapper starts the VM inside a profile. `limactl start knight-re` by hand starts it unconfined, and doctor then fails `re_vm` with "its host agent is not sandboxed".
 
 The VM is recreated from the pinned image per engagement, and after any exploit-class call. Nothing the guest reports about itself, its Docker daemon included, counts as proof that it was not changed by an earlier call.
 
@@ -60,14 +63,14 @@ The VM is recreated from the pinned image per engagement, and after any exploit-
 
 | Rule | Closes |
 |---|---|
-| Deny every outbound IP connection except TCP `localhost:60022` (run) | The guest reaching the Mac's loopback services (Ollama, other local gateways), the LAN or the internet through Lima's user-mode network, which dials from the host agent. |
+| Deny every outbound IP connection except TCP `localhost:60022` (run) | The guest reaching the Mac's loopback services (Ollama, other local gateways), the local network or the internet through Lima's user-mode network, which dials from the host agent. |
 | Deny outbound IP to `localhost:*` except TCP 60022 (build) | The guest reaching the Mac's services while packages download. |
 | Deny every listener except TCP `localhost:60022`, and inbound connections on any other port | The host agent opening a Mac listener for a guest port, which would let VM root stand in for a Mac service. Second layer behind the ignore rules; tested alone with the rules removed. The inbound rule covers `listen()` on a socket that was never bound, which picks a port without a bind check. |
 | Deny Unix sockets outside the instance folder, and mDNSResponder's socket explicitly | DNS through macOS (a data leak in names), the SSH agent, Docker Desktop's socket and every other local daemon socket. |
 | Deny reading anything under `HOME` (except `~/.CFUserTextEncoding`) and `/Users/Shared` | SSH keys, the token of a secrets manager, Knight's state, shell history. Lima's own key lives under `LIMA_HOME`. |
-| Deny reading other volumes, except `LIMA_HOME`'s listing, its `_config` and this instance's folder | The rest of the drive the VM lives on, and every other volume. |
+| Deny reading other volumes, except `LIMA_HOME`'s listing, its `_config` and this instance's folder | The rest of the external drive and every other volume, another VM's files included. |
 | Deny reading the Mac's resolver files, `/etc/resolv.conf`, `/private/etc/resolv.conf` and `/private/var/run/resolv.conf` | Lima's Dynamic Host Configuration Protocol (DHCP) server handing the guest the Mac's DNS search domain, which names the operator's network. Found 2026-11-14 on knight-net's first bring-up, and measured passing in both phases there: a full build and start, with no search domain of the Mac's in the guest. |
-| Deny writing anywhere but this instance's folder, and the instance's own `lima.yaml` | LaunchAgents and shell startup files, which run at the next login outside the profile; other programs' sockets in the shared temp folder; Lima's shared `_config`, which Lima merges into every instance (Kali included); and the config the next boot reads. |
+| Deny writing anywhere but this instance's folder, and the instance's own `lima.yaml` | LaunchAgents and shell startup files, which run at the next login outside the profile; other programs' sockets in the shared temp folder; Lima's shared `_config`, which Lima merges into every instance; and the config the next boot reads. |
 | Deny running anything but `limactl`, `ssh`, `sw_vers` and `system_profiler` | A shell or any other program. `limactl` asks `sw_vers` for the macOS version and `system_profiler` for the proxy settings it writes into cloud-init. |
 | Deny preference writes, Apple Events, and the Mach services of `nsurlsessiond`, `trustd`, `ocspd`, `networkserviceproxy`, the clipboard, LaunchServices (`coreservicesd`, `quarantine-resolver`, `lsd.*`), RunningBoard and the window server | Asking something outside the profile to act for the tree: fetch a URL, launch an app under launchd (proven possible under the first profile, refused now), read the clipboard, or set another app's preferences (Terminal's shell runs outside the profile). |
 | Each profile denies reading its own marker file | Doctor names the loaded profile with `sandbox_check`. |
@@ -117,7 +120,7 @@ Every Docker call to `knight-re` runs with only `PATH`, `HOME` and a `DOCKER_CON
 - Start, stop and change `knight-re` only through `vm/knight-re.sh`. Edit `vm/knight-re.yaml`, review the diff, then `update`.
 - Never open an interactive `limactl shell knight-re` and never `limactl copy` from it. Both run outside the profile: guest bytes reach the terminal raw (escape sequences, and an OSC 52 query can read the Mac's clipboard through some terminals), and `copy` recreates guest symlinks on the Mac. Artifacts leave the VM only as framed, hashed output.
 - Never `docker build`, `docker login` or a registry pull against `knight-re`'s socket from a shell that has registry credentials. Knight's own calls carry an empty `DOCKER_CONFIG` and no Docker variables; BuildKit fetches whatever token URL a hostile registry names, so Knight refuses a plain build on `knight-re`, and the bake path below is the only way it will make images there.
-- Stop `knight-re` before unplugging the external drive (`vm/knight-re.sh stop`, then `cyberlab close`).
+- Stop `knight-re` (`vm/knight-re.sh stop`) before unplugging the external drive.
 
 The bake path (`images.bake` in `src/knight/images.py`) is a library function with no caller yet: `images.ensure` does not call it, and it takes a `bound` parameter for the caller a later change wires in. Until then every image build on `knight-re` is refused. Once called, it builds a tool folder on `knight-re` only when its Dockerfile gives the build nothing to run and nothing to fetch. The only instructions allowed are `FROM`, `COPY`, `USER`, `LABEL` and `ENTRYPOINT`; blank lines and comments may sit between them. There is exactly one `FROM`, the first instruction, of the form `FROM <name>@sha256:<64 hexadecimal characters>` with no flag and no stage name. `COPY` takes no flag (so no `--from`, `--chown`, `--chmod` or `--link`), and each source is a relative path to a regular file inside the folder, which the folder hash covers: no `..`, no absolute path, no URL, no glob. `ENTRYPOINT` is in exec form, a JSON array of strings, and `LABEL` never sets `knight.src`. `RUN`, `ADD`, `ARG`, `ENV`, `ONBUILD`, `CMD`, `WORKDIR` and every other instruction are refused, and so are parser directives such as `# syntax=` (which makes BuildKit fetch a frontend image), line continuations and heredocs; each refusal names the line. The base image must already be on `knight-re`'s daemon, and a bake whose base is missing or carries `ONBUILD` triggers is refused before any build; Knight never pulls it. Getting the base there is a later change to the VM wrapper. The build itself runs with `--pull=false`, `--network none` and the same `knight-<folder>:<hash>` tag and `knight.src` label as every other Knight image.
 
@@ -137,7 +140,7 @@ The same day all 44 findings were probed again, live, on the fixed build: 13 clo
 | `--pids-limit` under `runsc` | the whole sandbox ends at the limit (exit 2); gVisor holds about 29 host pids idle, so a limit of 20 never starts |
 | AFL++ persistent mode, `runsc` over `runc` | 25.3% over 4 pairs (3,662 against 14,463 executions per second, toy target): a borderline pass of the 25% bar, to re-measure on Xpdf |
 | Guarded network calls under `runsc` | the egress guard's iptables rules fail ("Protocol not supported"), so guarded calls under `runsc` stay refused. That error came from the guard itself run under `runsc`, which Knight never does, and the refusal is structural whatever the guard runs under: a guard's rules live in the network namespace, and a gVisor tool's frames and loopback never pass through it ([decision 0020](decisions/0020-knight-re-confined-vm.md), point 6 as amended). |
-| Boot under the run profile | 28 s to READY from a stopped instance on the external drive |
+| Boot under the run profile | Ready 28 s after the start of a stopped instance on the external drive |
 
 ### knight-net
 
@@ -162,7 +165,7 @@ Each needs code already running in the limactl tree (a bug in its network stack,
 
 | Risk | Why it stays | What would close it |
 |---|---|---|
-| The tree can read other processes' arguments and environment, as the same macOS user; a long-running process may carry a token there | No sandbox rule stops a same-user `KERN_PROCARGS2` read without breaking `limactl` | Run the limactl tree as its own macOS user; keep tokens out of long-running processes' environments |
+| The tree can read other processes' arguments and environment, as the same macOS user; on 2026-10-23 four processes carried the token of a secrets manager | No sandbox rule stops a same-user `KERN_PROCARGS2` read without breaking `limactl` | Run the limactl tree as its own macOS user; keep tokens out of long-running processes' environments |
 | Apple's VM process (`com.apple.Virtualization.VirtualMachine`) runs outside the profile, with the networking entitlement | launchd starts it; the profile cannot follow it | A virtio device escape lands there; this rests on Apple's hypervisor boundary |
 | TCP to port 60022 on any Mac address is allowed | A sandbox filter cannot name `127.0.0.1` alone | SSH over vsock with no TCP forwarder, then deny every IP connection; until then the VM wrapper and doctor check the port's holders (as the user, so they cannot see another user's or root's sockets) |
 | The markers that name the profile sit in the instance folder, which the tree may write | The tree needs that folder | Markers outside it; today the content probes catch a profile missing the common rules, but not a build profile wearing the run marker |
@@ -171,7 +174,7 @@ Each needs code already running in the limactl tree (a bug in its network stack,
 | VM root can change what dockerd reports about its runtimes, and write UEFI variables that persist in `vz-efi` | Anything the guest says is the guest's | Recreate after every exploit-class call; `delete` removes `vz-efi` with the disk |
 | VM root can answer a halt's `docker ps` and `docker kill` falsely, so a halt reads as complete while a container runs | A halt asks the guest's daemon, which VM root controls; ids from it are checked for shape and passed after `--`, which stops a flag, not a lie | A halt that also force-stops the VM from the Mac's side, which is not planned; until then `vm/knight-re.sh stop` after an incomplete halt |
 | The guest learns the Mac account's name, uid, full name and time zone from cloud-init | Lima's defaults | A fixed user and `UTC` in the template at the next recreate |
-| A Lima start outside the VM wrapper is unconfined | Lima itself has no profile | The VM wrapper, `cyberlab` refusing, and doctor failing an unsandboxed host agent |
+| A Lima start outside the VM wrapper is unconfined | Lima itself has no profile | The VM wrapper, and doctor failing an unsandboxed host agent |
 | A guest vsock flood crashed Apple's VM process once (VM root) | An Apple bug, denial of service only | Doctor's liveness check notices; recreate |
 
 ## 11. Linux hosts

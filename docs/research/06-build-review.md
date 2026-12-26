@@ -9,7 +9,7 @@ This document reviews advice from DeepSeek and Gemini against Knight's code on 2
 ## What changes
 
 - **The RE lane gets its own subject.** A call names a host, an OSINT subject, or an artifact by SHA-256. The gate gets an artifact branch, so a binary never passes as a hostname again.
-- **Hostile code runs in one place: a Knight-only Lima VM on the Mac** (`knight-re`), under gVisor, with no host mounts, recreated per engagement. Never on a server that runs other services, never on Docker Desktop. Firecracker is out because neither host tested has `/dev/kvm`.
+- **Hostile code runs in one place: a Knight-only Lima VM on the Mac** (`knight-re`), under gVisor, with no host mounts, recreated per engagement. Never on a shared production host, never on Docker Desktop. Firecracker is out because neither machine has `/dev/kvm`.
 - **Approvals bind the whole execution.** A hash over image, isolation, limits and capabilities (`exec_sha256`) joins the argv hash in per-call, batch and standing approvals and in plan candidates.
 - **Safety debt goes first:** the OSINT allow and deny disagreement, a chain-first nonce spend, one definition of stale, a Knight-owned OPA binary, and catalog truth (eleven tools marked current with no profile).
 - **Evidence is encrypted per engagement before any third-party binary enters the store.** Container logs are turned off, and tool output is encrypted while it streams.
@@ -19,7 +19,7 @@ This document reviews advice from DeepSeek and Gemini against Knight's code on 2
 
 ## Claim check
 
-Status values: **confirmed** (matches the primary source), **partly true** (the core holds and a named part does not), **wrong**, **fabricated** (no such thing exists), **unverifiable** (no primary source found). Two probes on 2026-10-22 back several rows: an arm64 cloud server (Neoverse N1) has no `/dev/kvm`, and the Mac tested is an Apple M2.
+Status values: **confirmed** (matches the primary source), **partly true** (the core holds and a named part does not), **wrong**, **fabricated** (no such thing exists), **unverifiable** (no primary source found). Two local probes on 2026-10-22 back several rows: the arm64 cloud host has no `/dev/kvm` (Neoverse N1), and the Mac tested is an Apple M2.
 
 | ID | Claim as made | Status | Correct fact |
 |---|---|---|---|
@@ -103,14 +103,14 @@ Count: adopt 4, adapt 15, defer 5, reject 5. P10 counts once in defer and once i
 | Docker Desktop on the Mac | Web, scout and OSINT lanes and the web lab, unchanged through the M3 exit | No artifact call ever runs here: Docker Desktop shares `/Users` into its VM and its daemon is rootful. |
 | `knight-re` Lima VM on the Mac | Every artifact call, and nothing else | A Knight-only VM with no host mounts, rootful `dockerd` with `runsc` registered, recreated per engagement. |
 | `knight-net` Lima VM (M3b) | Exploit-class web work (ZAP active) | Same template as `knight-re`; built only when M3b starts. |
-| A server that also runs other services | No hostile work | A shared production host never runs Knight's hostile work. |
-| A separate Linux server (deferred, owner decision 2) | Linux RE runner, Track B proving ground, ephemeral arm64 CI runner | Its own network, no secrets of other services, no tunnel, an egress allow list. gVisor systrap needs no KVM (C9). |
+| Shared production host | No hostile work | A shared production host never runs Knight's hostile work. |
+| Second cloud host (deferred, owner decision 2) | Linux RE runner, Track B proving ground, ephemeral arm64 CI runner | Own compartment and VCN, no secrets manager token, no tunnel, an egress allow list. gVisor systrap needs no KVM (C9). |
 | CI, ubuntu-latest x86-64 | `runsc` installed; synthesized hostile seeds only | Multi-arch RE images; x86-64 Ghidra natives ship with Ghidra. |
 
 **The `knight-re` template** (ADR 0020, recipe in `docs/runtime.md`):
 
 - Ubuntu 24.04 arm64 under vz. Lima issue #5651 hangs Amazon Linux kernels on this macOS build; Ubuntu is unaffected (C28).
-- `mounts: []`, no guest port forwarded to the host, `ssh.forwardAgent: false`. The only host channel is the Docker socket forward Knight uses. Lima's default template shares the home folder read-only, which would expose `~/.ssh`, any stored token and the signing key file.
+- `mounts: []`, no guest port forwarded to the host, `ssh.forwardAgent: false`. The only host channel is the Docker socket forward Knight uses. Lima's default template shares the home folder read-only, which would expose `~/.ssh` (the production SSH key), the token of a secrets manager and the signing key file.
 - **The guest has no route to the host's loopback services** (Lima maps `host.lima.internal`, 192.168.5.2, to them, which would expose Ollama) and no internet route outside image builds. A guest firewall alone does not meet this, because VM root can remove it. Finding a host-side mechanism is the first question of slice 3.1.
 - **Rootful `dockerd` with `runsc` (systrap).** gVisor issue #12575 breaks `runsc` under rootless Docker, and its only workaround (`--ignore-cgroups`) silently drops the memory, pids and CPU limits Knight passes on every call ([run.py:264-267](../../src/knight/run.py#L264-L267)). The design assumes an escape reaches VM root, so the VM boundary carries the weight, and Lima's default passwordless `sudo` for the guest user changes nothing under that assumption. ADR 0007 gains a `confined_vm` basis: exploit and capture class may run on a rootful daemon only inside a Knight-only VM that passes the confinement checks, and only under `runsc`. The basis is written to the run record the way `rootful_override` is today. Rootless `runsc` stays a spike gated on #12575 closing.
 - **Recreated from a pinned image digest per engagement**, and after any exploit-class call that fails or is killed by its timeout. The VM image digest, the instance id and the Docker daemon id go into every run record.
@@ -242,7 +242,7 @@ The key hierarchy, backends and editions design are in `07-editions-and-security
 ### Windows
 
 - **Now:** static PE triage (Ghidra; capa with FLIRT on the vivisect backend; ASLR, DEP and CFG flags from `re/identify`) and PE patch diffing through ghidriff with PDBs. `intel/winbin` fetches PE files from the Microsoft symbol server, keyed by Winbindex data, and PDBs by globally unique identifier and age, both as catalog sources. Signatures are checked in the sandbox. Lab PE binaries are built with MinGW, so the FLIRT path has no lab fixture until an MSVC-built sample is available.
-- **Dynamic Windows work** is in scope (owner decision 5). User-mode work runs first in a Windows 11 ARM VM, which runs x64 programs through Microsoft's emulation layer; it never runs beside `knight-re` on the same Mac. Kernel drivers, emulation-aware samples and CAPE detonation wait for an x86-64 host.
+- **Dynamic Windows work** is in scope (owner decision 5). User-mode work runs first in a Windows 11 VM built for Arm processors on the external drive, which runs x64 programs through Microsoft's emulation layer; it never runs beside `knight-re` on the same Mac. Kernel drivers, emulation-aware samples and detonation in a Config And Payload Extraction (CAPE) sandbox wait for the separate x86-64 machine.
 - Wine is rejected for verification: divergent behavior makes oracles unreliable.
 
 ### Model roles
@@ -370,7 +370,7 @@ If time runs short, slices 1.5 and 2.2 and the OSINT backfill inside 3.5 can mov
 ### Phase 3: one pipeline RE can use
 
 **3.1 `knight-re` VM spike (M, plus 1 slack day).**
-- Precondition: an encrypted volume for Knight's VM is open (owner decision 3); the VM disk and every tool image live there, not on the Mac's internal disk.
+- Precondition: the CyberLab volume on the external drive is open (owner decision 3); the VM disk and every tool image live there, not on the Mac's internal disk.
 - Scope: the template, the host-side confinement mechanism, rootful `dockerd` with `runsc`, doctor confinement checks (`limactl list --json`: no mounts, no forwards, no agent; host gateway unreachable; no cgroup-ignoring `runsc` flags; Docker Desktop's VM stopped), `runsc` in CI, the fuzzing bar.
 - Files: `docs/runtime.md`, the Lima template under a new `vm/` folder, `src/knight/doctor.py`, `tests/live/test_isolation_live.py`, `.github/workflows/ci.yml`.
 - Exit:
@@ -530,14 +530,14 @@ If time runs short, slices 1.5 and 2.2 and the OSINT backfill inside 3.5 can mov
 
 | Item | Trigger |
 |---|---|
-| M3b: ZAP active, OAST callback server (ADR 0023 ingress), two-account replayer, in `knight-net` | After Phase 6 |
-| A separate Linux server as runner, Track B ground and arm64 CI | A separate Linux host exists (owner decision 2) |
+| M3b: ZAP active, OAST callback server (ADR 0023 ingress), two-account replayer, in `knight-net` | After Phase 6, or sooner if a live ZAP active demo is needed |
+| Second cloud host as Linux runner, Track B ground and arm64 CI | The separate x86-64 machine arrives (owner decision 2) |
 | Benchmark and arm64 CI leg (needs a second lock file compiled for aarch64) | A Linux arm64 runner exists; required only after four green weeks |
 | ADR 0025 harness drafter | Recorded evals in `evals/drafter/` |
 | Firmware and `.deb` unpacking (unblob or binwalk v3, chosen by spike) | After Phase 8 |
 | Witness flows (P12), patch predicates (P13), solver bridge (P10), concolic execution (P19) | After 7.4; P19 needs an x86-64 runner |
-| Windows dynamic analysis, full x64 (kernel drivers, emulation-aware samples) | An x86-64 host exists (owner decision 5) |
-| Malware detonation lane: a CAPE sandbox that reverts to a clean snapshot after every sample, recording the behavior log, packet capture with Suricata alerts, a memory dump read with Volatility 3, Sysmon and Event Tracing for Windows, eBPF and Falco for Linux samples, dropped files and screenshots, each hashed into the audit chain; samples live only on an encrypted volume of their own | An x86-64 host exists; needs its own decision record and a threat-model row |
+| Windows dynamic analysis, full x64 (kernel drivers, emulation-aware samples) | The separate x86-64 machine arrives (owner decision 5) |
+| Malware detonation lane: a CAPE sandbox that reverts to a clean snapshot after every sample, recording the behavior log, packet capture with Suricata alerts, a memory dump read with Volatility 3, Sysmon and Event Tracing for Windows, eBPF and Falco for Linux samples, dropped files and screenshots, each hashed into the audit chain; samples live only on an encrypted volume of their own | The separate x86-64 machine arrives; needs its own decision record and a threat-model row |
 | Rootless `runsc` | gVisor issue #12575 closes |
 | Firecracker or Kata | A host with `/dev/kvm` |
 | FuzzUEr and firmware rehosting | A `vm` class with internal networking |
@@ -552,7 +552,7 @@ If time runs short, slices 1.5 and 2.2 and the OSINT backfill inside 3.5 can mov
 4. **No live channel from a model into a running tool.** One call is one gate decision, one nonce, one claim and one hashed output. The tester shell is a human session. Reason: plan check could never replay it.
 5. **No hostile input parsed in Knight's process except by registry parsers with caps and corpus families.** Ghidra, LIEF, capa, compilers, fuzzers and exploits run only in the sandbox, and no model-chosen command runs anywhere. Reason: the harness holds the keys and writes the chain ([ADR 0001](../decisions/0001-own-harness.md)).
 6. **No sandbox weaker than the catalog minimum, no silent downgrade, and no `runsc` with cgroups ignored.** An unavailable class refuses the call. Reason: limits on every container are an invariant ([test_run.py](../../tests/test_run.py)).
-7. **No hostile RE on a server that runs other services, and no artifact call on Docker Desktop.** Reason: such a server holds secrets that are not Knight's, and Docker Desktop shares the home folder into its VM.
+7. **No hostile RE on a shared production host, and no artifact call on Docker Desktop.** Reason: such a host holds secrets that are not Knight's, and Docker Desktop shares the home folder into its VM.
 8. **No mount into a tool container.** Executable code reaches a sandbox only through the image root, the builder's declared exec scratch, or an emulator path ADR 0020 records. Reason: [threat-model.md](../threat-model.md) line 124.
 9. **No similarity search over the KB for decisions, no exploit code in the KB, and the gate never reads the KB.** Reason: [ADR 0004](../decisions/0004-database.md) and the poisoning results in C24.
 10. **No decision input plan check cannot replay offline.** Fuzzers, solvers, tools and model replies enter only as recorded evidence. Reason: [ADR 0010](../decisions/0010-deterministic-selector.md) point 6.
@@ -570,8 +570,8 @@ If time runs short, slices 1.5 and 2.2 and the OSINT backfill inside 3.5 can mov
 The six open questions were answered the same day.
 
 1. **Order.** Finish every phase in this plan, the M3 exit included, before any full demo. Phase 5 still runs before Phase 6.
-2. **Linux host.** A separate x86-64 host, added later, becomes the Linux and Windows runner and the detonation box. Until then a Mac carries the work.
-3. **Disk.** VMs, tool images, signatures, wordlists and engagements live on one encrypted volume, and malware samples and detonation output on a second one. `knight doctor` refuses artifact calls when the first volume is not open.
+2. **Linux host.** A separate x86-64 machine, added later, becomes the Linux and Windows runner and the detonation box. Until then the Mac and the external drive carry the work.
+3. **Disk.** An encrypted external drive holds the kit: an AES-256 encrypted Apple File System (APFS) disk image, the CyberLab volume, for VMs, tool images, signatures, wordlists and engagements, and a second one for malware samples and detonation output. `knight doctor` refuses artifact calls when the CyberLab volume is not open.
 4. **VM lifetime.** One `knight-re` VM per engagement, rebuilt after any exploit-class call that fails or is killed, with gVisor around every call. Malware detonation, when it arrives, reverts to a clean snapshot after every sample.
 5. **Windows.** Static and dynamic analysis are both in scope. See the Windows section and the Later table.
 6. **Model roles.** Yes: `re_annotator` and `harness_drafter` are in scope, built as scoped agents under the grant model in [07-editions-and-security.md](07-editions-and-security.md) (slice ES7 lands before any new model role), each live only after its recorded eval cases pass. Exploit drafting by a model stays out.

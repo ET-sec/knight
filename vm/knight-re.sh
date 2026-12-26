@@ -13,8 +13,9 @@
 # profile. Lima's user-mode network dials out from the host agent on the guest's
 # behalf, so the profile is the guest's network boundary, and VM root cannot change it.
 # The tree starts with a scrubbed environment and from /, so it carries none of the
-# caller's tokens or agent sockets. The instance lives on the CyberLab volume (owner
-# decision 3); nothing starts when the volume is not open. Recipe and residual risks:
+# caller's tokens or agent sockets. The instance lives on an encrypted volume,
+# /Volumes/CyberLab unless LIMA_HOME names a folder of your own; nothing starts when that
+# volume is not open. What to put there (section 2), recipe and residual risks:
 # docs/runtime.md.
 set -eu
 
@@ -26,7 +27,7 @@ export LIMA_HOME
 die() { echo "knight-re: $*" >&2; exit 1; }
 
 case "$LIMA_HOME" in
-  /Volumes/CyberLab/*) [ -d /Volumes/CyberLab ] || die "the CyberLab volume is not open; run cyberlab open" ;;
+  /Volumes/CyberLab/*) [ -d /Volumes/CyberLab ] || die "the encrypted volume /Volumes/CyberLab is not open; open it, or set LIMA_HOME to a folder on your own (docs/runtime.md, section 2)" ;;
 esac
 [ -d "$LIMA_HOME" ] || die "$LIMA_HOME does not exist"
 # Absolute from here on: boot changes to / before it starts Lima.
