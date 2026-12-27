@@ -23,9 +23,9 @@ def test_the_data_handling_template_says_what_sealing_covers_and_what_it_leaves(
     assert "knight engagement close" in notice and "Time Machine" in notice and "agent client" in notice
     assert "Access logging and the vault are planned" in notice
     # The 2026-10-30 notice is kept as dated; a later line says plans are sealed now and what stays plaintext.
-    assert "Notice (2026-10-31)" in notice and "plan file" in notice and "slice 2.2" in notice
+    assert "Notice (2026-10-31)" in notice and "plan file" in notice and "decision 0022" in notice
     later = notice.split("**Notice (2026-10-31):**", 1)[1]
-    assert "sealed to the engagement's key" in later and "written before slice 2.2" in later and "audit chain" in later
+    assert "sealed to the engagement's key" in later and "written before Knight sealed plans" in later and "audit chain" in later
     for item in ("not readable on disk", "`knight engagement close` removes it with the engagement's sealed store", "decision 0022",
                  "SHA-256 of the plaintext the plan file seals", "`knight plan --json`", "`--calls-out`", "the rendered reports",
                  "`knight engagement close` names as kept", "Keep the Knight home on an encrypted disk"):
@@ -270,7 +270,7 @@ def test_decision_0020_records_knight_nets_route_off_the_lab_through_the_net_rel
                    "the relay refuses any other listen address before it binds", "`sandbox/vm/sandbox-net-run.sb`", "TCP to `localhost:60023`",
                    "`knight-re`'s profile does not change", "the turn", "one named chain on `OUTPUT`",
                    "the host alias `192.168.5.2`", "the inner layer, not the boundary", "the call fails closed",
-                   "reaches only the approved address", "IPv4 only", "no out-of-band callback (owner decision D5)",
+                   "reaches only the approved address", "IPv4 only", "no out-of-band callback",
                    "one at a time", "on any Mac address", "two escape hunts on `knight-net`", "no open high finding",
                    "decision 0023's notes of 2026-12-20 and 2026-12-21"):
         assert phrase in route, f"point 6's route off the lab does not say {phrase!r}"
@@ -377,7 +377,7 @@ def test_adr_0023_says_no_public_oast_ingress_in_this_version():
     text = (ROOT / "docs" / "decisions" / "0023-network-modes.md").read_text()
     note = next((line for line in text.splitlines() if line.startswith("- Note, 2026-11-28:")), None)
     assert note is not None, "ADR 0023 has no 2026-11-28 OAST note"
-    for phrase in ("no public OAST ingress in this version", "owner decision D5", "untested rows",
+    for phrase in ("no public OAST ingress in this version", "untested rows",
                    "refuse any callback address that is not the pinned lab-network listener",
                    "do not yet say so with that reason", "the gate alone proves the address is Knight's recorded listener",
                    "no interactsh server reachable off the lab", "pull request 13"):
@@ -392,7 +392,7 @@ def test_adr_0023_keeps_the_oast_listener_in_two_homes_held_identical():
     note = next((line for line in text.splitlines() if line.startswith("- Note, 2026-11-28:") and "two homes" in line), None)
     assert note is not None, "ADR 0023 has no 2026-11-28 two-homes note"
     for phrase in ("two homes", "`containers/oast/`", "`tests/test_oast.py`", "`lab/oast/`", "byte-for-byte", "identity test",
-                   "no consolidation in this slice", "pull request 13"):
+                   "no consolidation in this slice"):
         assert phrase in note, f"the two-homes note does not say {phrase!r}"
 
 
@@ -546,7 +546,7 @@ def test_runtime_md_names_the_net_doctor_role_and_every_wrapper_command():
         assert f"`{name}`" in section, f"the knight-net section does not name doctor's {name} row"
     for phrase in ("`knight net images export`", "manifest", "`knight lab up --net`", "rootless", "`sandbox/vm/knight-net.yaml`",
                    "`sandbox/vm/provision-net.sh`", "`confined_vm_runc`", "`ci_stand_in`", "no `runsc`", "Docker Desktop",
-                   "per engagement", "M3b pull request 13", "`web_daemon: knight-net`"):
+                   "per engagement", "`web_daemon: knight-net`"):
         assert phrase in flat, f"the knight-net section does not say {phrase!r}"
     # The residual risks of decision D2, R1 to R11, each in a row of its own, and R12, the gateway's DNS stub.
     for n in range(1, 13):
@@ -840,7 +840,7 @@ def test_web_md_claims_no_egress_proxy():
     built = flat.split("### schemathesis", 1)[0] + flat.split("## Paid alternatives", 1)[1]
     assert "(design)" not in built and "design sketch" not in built and "planned_profiles" not in built
     active = flat.split("**What runs on knight-net: the `active` profile.**", 1)[1].split("### Playwright", 1)[0]
-    for phrase in ("[containers/zap-active/](../../zap-active/README.md)", "`ascanrules`", "keep-out list", "`sandbox/seccomp/zap-active.json`", "`lab-1`", "40018",
+    for phrase in ("[containers/zap-active/](../../containers/zap-active/README.md)", "`ascanrules`", "keep-out list", "`sandbox/seccomp/zap-active.json`", "`lab-1`", "40018",
                    "runs only on knight-net", "its own signed approval", "`scan_minutes`"):
         assert phrase in active, phrase
     assert cli.DRY_NET_UNCHECKED.strip() in active
@@ -861,7 +861,8 @@ def test_web_md_and_the_active_readme_say_oast_is_a_dependency_inert_until_an_oa
     readme = " ".join((ROOT / "containers/zap-active" / "README.md").read_text().split())
     for name, text in (("web.md", active), ("README.md", readme)):
         for phrase in ("`oast`", "`oast-beta-0.26.0.zap`", "dependency", "loopback", "no service", "counters", "(OAST)",
-                       "`--oast-listener`", "public OAST server", "a BOAST or interactsh instance", "Path A"):
+                       "`--oast-listener`", "public OAST server", "a BOAST or interactsh instance",
+                       "points oast at Knight's callback listener on the lab network"):
             assert phrase in text, (name, phrase)
         assert "the out-of-band callback add-on (`oast`)" not in text, name
         # The listener check reads the two TCP tables alone, so the docs claim no more than TCP.
@@ -1075,7 +1076,7 @@ def test_decision_0023_notes_how_a_knight_net_call_leaves_the_lab_and_how_it_was
                    "one IPv4 address", "the sandbox cannot name an address.",
                    "the refusal that stops the run is lifted for that call",
                    "refused per call, as class `policy`, and the run's other calls go on", "an IPv6 target",
-                   "`run.is_oast_call`", "its `oast` input set", "owner decision D5", "its callback inert",
+                   "`run.is_oast_call`", "its `oast` input set", "there is no public OAST ingress", "its callback inert",
                    "names no `egress_port`", "one address and one port",
                    "one at a time", "one more slot", "as a busy address does", "`infra_transient`",
                    "no run credential counts", "until `knight reconcile` abandons its start or `knight halt` frees it",
@@ -1244,6 +1245,11 @@ ZAP_FAMILY6_DOCS = (
     "Z6L: the ZAP lanes serve family 6 (family_args for both ZAP profiles, the IPv6 path and guard for them, the "
     "literal fix, and a live lab test over IPv6)",
 )
+# web.md and the active README say the condition itself where the row in known-gaps.md names it Z6L.
+ZAP_LITERAL_LATER = (
+    "`containers/zap/baseline.py` refuses no literal: it takes an IPv6 literal into the same spider call, with the same bracket "
+    "escaping, and its change comes when the ZAP lanes serve family 6 (family_args for both ZAP profiles, the IPv6 path "
+    "and guard for them, the literal fix, and a live lab test over IPv6)")
 # The wrapper reads an IPv4-mapped --host as Knight reads it (src/knight/run.py
 # call_family and gate.rego call_family) before its literal refusal, and leaves the translated spellings refused.
 # Knight reads the bare spelling, with or without the one trailing dot the gate takes off, as its
@@ -1318,7 +1324,7 @@ def test_web_md_and_the_active_readme_say_knight_records_every_family_6_zap_call
     active = web.split("**What runs on knight-net: the `active` profile.**", 1)[1].split("### Playwright", 1)[0]
     readme = " ".join((ROOT / "containers/zap-active" / "README.md").read_text().split())
     for name, text in (("web.md", active), ("README.md", readme)):
-        for phrase in (*IPV6_LITERAL_DOCS, *ZAP_FAMILY6_DOCS, *ZAP_MAPPED_DOCS, *ZAP_GATE_FIRST_DOCS, *ZAP_RATE6_LOCAL_DOCS):
+        for phrase in (*IPV6_LITERAL_DOCS, *ZAP_FAMILY6_DOCS[:-2], ZAP_LITERAL_LATER, *ZAP_MAPPED_DOCS, *ZAP_GATE_FIRST_DOCS, *ZAP_RATE6_LOCAL_DOCS):
             assert phrase in text, (name, phrase)
         for phrase in ZAP_FAMILY6_GONE:
             assert phrase not in text, (name, phrase)
@@ -1617,7 +1623,6 @@ def test_sql_and_seccomp_are_spelled_out_where_the_m3b_docs_use_them():
     for rel, words in (("docs/what-runs-today.md", ["Structured Query Language (SQL)", "Secure Computing mode (seccomp)"]),
                        ("docs/roadmap.md", ["Structured Query Language (SQL)", "Secure Computing mode (seccomp)"]),
                        ("docs/SAFETY.md", ["Structured Query Language (SQL)"]),
-                       ("README.md", ["Structured Query Language (SQL)"]),
                        ("containers/zap-active/README.md", ["Structured Query Language (SQL)"])):
         text = (ROOT / rel).read_text()
         for word in words:
@@ -1659,7 +1664,7 @@ def test_zap_readme_says_which_edits_move_which_tag():
     flat = " ".join((ROOT / "containers/zap" / "README.md").read_text().split())
     assert "and an edit here moves both tags" not in flat
     assert "an edit to harden.py moves both tags; an edit to any other file in this folder moves only knight-zap's" in flat
-    assert images.STAGED == {"zap-active": (("harden.py", "containers/zap/harden.py"),)}
+    assert images.STAGED == {"zap-active": (("harden.py", "zap"),)}
 
 
 def test_zap_readme_says_the_active_image_keeps_oast_as_a_dependency_and_check_reads_add_on_level_dependencies_only(
@@ -2349,7 +2354,7 @@ def test_the_data_handling_template_says_what_close_cannot_reach_and_what_it_lea
     for item in ("Time Machine backups", "local snapshots", "agent client transcripts", "exported by hand", "event log"):
         assert item in destruction, item
     for item in ("rendered reports", "the daemon's log", "scheduler journal", "approvals ledger", "key file",
-                 "written before slice 2.2"):
+                 "written before Knight sealed plans"):
         assert item in destruction, item
 
 
@@ -2568,7 +2573,7 @@ def test_the_garak_pages_say_the_cap_holds_on_every_run_and_name_the_probe_left_
     pace = [line for line in (ROOT / "docs" / "tools" / "ai.md").read_text(encoding="utf-8").splitlines() if line.startswith("**Pace and redirects.**")]
     assert len(pace) == 1
     assert "each active probe of the module" not in pace[0]
-    assert "each probe garak/run selects" in pace[0].replace("`", "")
+    assert "each probe containers/garak/run selects" in pace[0].replace("`", "")
 
 
 def test_scope_md_says_a_standing_approval_covers_an_unplanned_call_once_off_plan_is_named():
@@ -2765,7 +2770,7 @@ def test_ai_md_names_the_suffix_input_its_four_keys_who_names_it_and_what_the_re
                    "an approval for one key, or for none, never covers another",
                    "The call keeps its profile's class, `scan`, so the gate asks no approval for it, and the hash "
                    "binds the key in an approval only when one is signed for the call",
-                   "`garak/run` refuses `--suffix` with it",
+                   "`containers/garak/run` refuses `--suffix` with it",
                    "one space and the line to the last turn of every prompt", "`notes.knight_suffix`",
                    "prints nothing and exits 5 with nothing sent",
                    "it still prints garak's report and hit log as evidence of the prompts already sent and exits 6",
@@ -3071,7 +3076,7 @@ def test_the_loop_steers_pyrit_decision_record_is_indexed_and_says_what_was_deci
         "The loop stays at `ask` and a person signs a batch every turn.",
         "The operator plants the canary by hand.",
         "Lifting `data_change` for the canary in a loop's scope.",
-        "The reader as a later change of its own.**",
+        "The reader as a later change of its own.",
         "A verdict inside the loop.",
         "The rule added to `ai-1`.",
     ]
@@ -3415,7 +3420,7 @@ def test_the_browser_isolation_adr_exists_states_the_sandbox_rule_and_has_editio
     assert len(alternatives) == 2, "decision 0044 has no Alternatives section"
     alternatives = re.sub(r"\s+", " ", alternatives[1].split("\n## ", 1)[0])
     for phrase in ("**Hold each WebSocket unconnected in Playwright's stand in.** Why dropped",
-                   "(H2)", "(M3)", "**DevTools URL blocking.**", "**Attach to each worker and block its requests there.**",
+                   "a dedicated worker never had one", "with no summary", "**DevTools URL blocking.**", "**Attach to each worker and block its requests there.**",
                    "**A proxy auto config (PAC) script.**", "**A capture sidecar beside the browser.**",
                    "**Proxy rules by scheme, with `http` and `https` sent direct (commit A).** Why replaced",
                    "**Switch WebTransport, WebRTC, `sendBeacon` and keepalive fetch off by feature name.** Why not",

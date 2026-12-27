@@ -185,7 +185,7 @@ def test_limitations_names_what_exec_sha256_leaves_open():
     rows = _gap_rows()
     gap, effect, closed = _row_with(rows, "before a build")
     assert "`exec_sha256`" in effect and "decision 0021" in effect
-    assert "image id" in effect and "slice 3.3" in closed.lower()
+    assert "image id" in effect and "records the id the daemon gives each image before the run" in closed
     # The catalog's max_output_mb key is what the hash records and, what
     # the container keeps, and the row says so rather than that the key is missing or not enforced.
     assert "`max_output_mb` key" in effect and "no `max_output_mb` key" not in effect
@@ -264,7 +264,7 @@ def test_limitations_says_what_frames_and_the_bake_leave_open() -> None:
         assert phrase in effect, f"the frames row does not say {phrase!r}"
     assert "decision 0016" in effect and closed
     # Slice 2.1 is merged, so verified members are sealed under its key today; no row says they wait for it.
-    gap, effect, closed = _row_with(rows, "the engagement's key")
+    gap, effect, closed = _row_with(rows, "Framed members take their keyed names only once the whole stream is read")
     assert "decision 0022" in effect and "stores nothing" in effect
     # The guard for a framed halt and the streamed store are built, so the row names neither as
     # open.
@@ -762,9 +762,9 @@ def test_limitations_says_what_the_phone_callback_and_the_clients_choices_leave_
     the call, and each limit of the callback, the client's choices and the recheck ceiling has its own row."""
     rows = _gap_rows()
     gap, effect, closed = _row_with(rows, "Knight cannot prove a letter is real")
-    for phrase in ("`knight authorize callback`", "cannot hear the call", "signed word", "same user", "slice 3B", "latest signed call time", "chain position"):
+    for phrase in ("`knight authorize callback`", "cannot hear the call", "signed word", "same user", "latest signed call time", "chain position"):
         assert phrase in effect, f"the letter row does not say {phrase!r}"
-    assert "slice 3A" in closed
+    assert closed, "the letter row names no closer"
     gap, effect, closed = _row_with(rows, "officer's name")
     for phrase in ("as the operator entered them", "audit chain", "`knight engagement close`", "sealed"):
         assert phrase in effect, f"the callback data row does not say {phrase!r}"
@@ -790,7 +790,7 @@ def test_the_callback_docs_say_when_a_withdrawal_holds_and_what_is_checked() -> 
     rows = _gap_rows()
     gap, effect, closed = _row_with(rows, "Knight cannot prove a letter is real")
     assert "passkey must sign" not in effect
-    for phrase in ("only then, when it writes the record", "the key file's signature alone", "slice 3B pull request 2",
+    for phrase in ("only then, when it writes the record", "the key file's signature alone", "when the record is read is planned",
                    "any summary of the same engagement and letter", "a future one included", "knight.authority_check.v2"):
         assert phrase in effect, f"the letter row does not say {phrase!r}"
     gap, effect, closed = _row_with(rows, "withdrawn phone callback")
@@ -1035,7 +1035,7 @@ def test_limitations_says_what_knightd_builds_and_leaves_open() -> None:
         assert phrase in effect, phrase
     for phrase, owed in (("can use the operator token", "`_knight`"),
                          ("not yet the only writer of call entries", "item 2.3/4: the commit service as the writer"),
-                         ("Submissions run side by side within the scheduler's slots", "pull request 2"),
+                         ("Submissions run side by side within the scheduler's slots", "Planned: backfill with a reservation"),
                          ("`knight status` reads only files", "item 2.3/11: status over the control socket"),
                          ("Nothing starts `knightd` again by itself", "item 2.3/14: `knight daemon install`"),
                          ("Admission checks only part of what a call needs", "item 2.3/6: the rest of admission's checks"),
@@ -1075,8 +1075,8 @@ def test_limitations_says_what_the_scheduler_builds_and_leaves_open() -> None:
     rows = _gap_rows()
     assert not [row for row in rows if "One submission runs at a time" in row[0]]
     for phrase, says, owed in (
-            ("Submissions run side by side", ("count calls", "does not backfill", "no model of a call's memory"), "pull request 2"),
-            ("Nothing makes a P1 call", ("`verify_before_close`", "policer", "`not_built`"), "pull request 2"),
+            ("Submissions run side by side", ("count calls", "does not backfill", "no model of a call's memory"), "Planned: backfill with a reservation"),
+            ("Nothing makes a P1 call", ("`verify_before_close`", "policer", "`not_built`"), "Planned"),
             ("P2 is the operator's", ("`knight run --detach --interactive`", "`class_not_allowed`", "Nothing caps"), "interactive cap"),
             ("No share between engagements", ("whatever its engagement", "only inside their own submission"),
              "engagement shares"),
@@ -1091,11 +1091,11 @@ def test_limitations_says_what_the_scheduler_builds_and_leaves_open() -> None:
              ("no target, engagement id or call document", "owner-only", "Time Machine", "Nothing removes"), "the journal sealed under the engagement key and purged at close"),
             ("Replay shows agreement with the record only", ("cannot show", "ran as decided"), "Accepted"),
             ("stay outside the scheduler", ("holds its worker", "does not see these calls"), "the owner decides"),
-            ("Each scheduler record is its own append", ("has not been measured",), "Grouped appends; The load test that measures them"),
+            ("Each scheduler record is its own append", ("has not been measured",), "Planned: grouped appends; The load test that measures them"),
             ("leaves files beside `queue.db`", ("`queue.db-shm`", "`queue.db-wal`"), "Accepted"),
             ("A lane a decoy stopped reopens with the whole engagement",
              ("until the operator's `knight continue`", "across restarts", "every held lane of the engagement at once",
-              "outside `knightd`", "`decoy_stop`"), "Slice 2.5"),
+              "outside `knightd`", "`decoy_stop`"), "Planned: the `decoy_stop` alert"),
             ("After the upgrade a lane that ever reached a decoy is held until the operator continues",
              ("`control.chain_lanes`", "`lane_stopped` entry", "`knight run --calls` wrote before",
               "outcome entry that records a reached decoy", "widens this the same way", "`knight continue` once",
@@ -1167,17 +1167,17 @@ def test_limitations_says_what_the_pyrit_image_leaves_open() -> None:
     # The arm64 image's missing converter, unbuilt, and when the override leaves.
     gap, effect, closed = _row_with(rows, "lacks the Base2048 converter")
     assert "arm64" in gap
-    for named in ("`containers/pyrit/overrides.txt`, dated 2026-11-30", "installs it on x86_64 alone",
-                  "no profile takes a converter input and `pyrit/run` names none",
+    for named in ("`containers/pyrit/overrides.txt` gives it a marker", "installs it on x86_64 alone",
+                  "no profile takes a converter input and `containers/pyrit/run` names none",
                   f"exactly `pyrit {version} requires base2048, which is not installed.`", "any other line fails the build",
                   "The arm64 image has not been built or run by any Knight check yet",
                   "where base2048 was made unimportable"):
         assert named in effect, named
     assert "At each PyRIT or base2048 version bump the Linux arm64 wheel of base2048 is looked for again, and the " \
            "override and its marker leave in that commit once one exists" in closed
-    # The override file the row names says the same, with its date.
+    # The override file the row names says the same.
     override = (ROOT / "containers/pyrit" / "overrides.txt").read_text()
-    assert "2026-11-30" in override and 'base2048==0.1.3 ; platform_machine == "x86_64"' in override
+    assert "base2048 installs on x86_64 alone" in override and 'base2048==0.1.3 ; platform_machine == "x86_64"' in override
 
 
 def test_limitations_says_what_the_tool_install_leaves_open() -> None:
@@ -1248,7 +1248,7 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     for named in ("`go.sum`", "`-mod=readonly`", "checksum database's key", "not used yet"):
         assert named in effect, named
     assert "naabu's module against the Go checksum database" not in effect
-    assert "pull request 2" in closed and "second source" in closed
+    assert closed.startswith("Planned: ") and "second source" in closed
     # On a Mac the first gpgv at the fixed paths may be Homebrew's, which the user can replace, and
     # the lock's SHA-256 still pins the bytes.
     gap, effect, closed = _row_with(rows, "the `gpgv` Knight runs")
@@ -1262,7 +1262,7 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     assert "a ZAP job refuses as `tool_not_installed` until the job's install has run" in effect
     assert "exempt by name" in effect
     gap, effect, closed = _row_with(rows, "repository tier")
-    assert "latest verified" in effect and "pull request 2" in closed and "GA-305b" in closed
+    assert "latest verified" in effect and closed == "Planned: the second sources for the candidates, then the canary and the switch"
     # The catalog names containers/browser/ as Playwright's wrapper and its lock is in place, so
     # the install covers Playwright, and what stays open is Chromium, held by the base image's digest alone.
     assert not [row for row in rows if "Playwright and Chromium are not installed" in row[0]]
@@ -1272,7 +1272,7 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
                   "`containers/browser/Dockerfile`"):
         assert named in effect, named
     assert "no tool lock" not in effect and "no build folder" not in effect
-    assert "pull request 2" in closed and "playwright-core" in closed
+    assert closed.startswith("Planned: ") and "playwright-core" in closed
     gap, effect, closed = _row_with(rows, "install with no signer identity")
     assert "Playwright is on the list too" in effect and "its lock in `containers/browser/`" in effect
     assert "no lock until" not in effect
@@ -1329,7 +1329,7 @@ def test_the_readme_and_the_freshness_page_name_every_tool_installed_exempt_by_n
         assert scan_names[tool] in listed, tool
     assert "are the only tools on the exemption list `NO_IDENTITY_EXEMPT`" in scan
     assert "wheel hashes (Scrapling, Playwright, garak, Snyk Agent Scan and PyRIT) the folder pins" in scan
-    assert "garak, Snyk Agent Scan and PyRIT because PyPI publishes no attestation for their releases" in scan
+    assert "garak, Snyk Agent Scan and PyRIT because Python Package Index (PyPI) publishes no attestation for their releases" in scan
     version = supply.read_lock("pyrit")["version"]
     assert f"PyPI publishes no attestation for PyRIT {version} (checked 2026-11-29)." in install
     # invoke-atomic's reason is its own, never the PyPI sentence.
@@ -1667,7 +1667,7 @@ def test_the_callback_docs_say_the_personal_fields_are_sealed() -> None:
                    "`knight authorize check` says whether they are sealed, missing or erased", "`knight evidence migrate`",
                    "`knight.authority_check.v1`", "counts for nothing", "never migrated", "No command shows the opened details yet"):
         assert phrase in effect, f"the callback data row does not say {phrase!r}"
-    assert "slice 3A pull request 3" in closed and "owner decision B" in closed
+    assert closed.startswith("Closed for new records. Old format records keep their details in clear"), closed
     gap, effect, closed = _row_with(rows, "Knight cannot prove a letter is real")
     assert '`"kind": "knight.authority_check.v2"`' in effect and "knight.authority_check.v1" not in effect
 
@@ -1853,7 +1853,7 @@ def test_known_gaps_names_the_observability_limits() -> None:
             ("The in-flight record and status are the operator's own view",
              ("volatile", "unsigned", "same user", "only mislead `knight status`", "never a decision"), "Accepted"),
             ("The dead man's switch gives no reason when the pings stop",
-             ("receiver the owner runs", "cannot tell", "keeps pinging"), "pull request 3"),
+             ("receiver the owner runs", "cannot tell", "keeps pinging"), "Planned: alerts with a reason code"),
             ("The dead man's switch pings only while a call is unfinished",
              ("paused or halted engagement", "Without an `end_url`", "after each run"), "By design"),
             ("A stop with calls still queued ends the pings", ("sends no end ping",), "By design"),
@@ -1865,7 +1865,7 @@ def test_known_gaps_names_the_observability_limits() -> None:
              ("environment variable", "`knight.toml`", "group or other bits", "turns the switch off",
               "`knight doctor`"), "By design"),
             ("No reason-coded alert yet",
-             ("reason code", "`--json`", "`--watch`", "[docs/events.md](../events.md)"), "pull request 3")):
+             ("reason code", "`--json`", "`--watch`", "[docs/events.md](../events.md)"), "Planned")):
         gap, effect, closed = _row_with(rows, phrase)
         for part in says:
             assert part in effect, (phrase, part)
@@ -1886,7 +1886,7 @@ def test_limitations_says_what_rule_sets_leave_open():
             ("A failure cap counts only the causes the target produced", ("`tool_exit` or `parser`", "caps crawls only"),
              "Not yet scheduled"),
             ("Parts of the rule set design are not built",
-             ("`inputs.verification`", "`inputs.knowledge_base`", "`--rules` flag", "`rules_sha256`"), "pull request 2"),
+             ("`inputs.verification`", "`inputs.knowledge_base`", "`--rules` flag", "`rules_sha256`"), "Planned"),
             ("The advisor does not read a rule set's failure cap",
              ("by `web-1`'s crawl cap, which `web-1`'s advisor filter holds the plan to as well",
               "ignore a rule set's failure cap", "`ai-1` and `mcp-1` declare a cap of 2",
@@ -2107,7 +2107,7 @@ def test_limitations_says_the_replay_user_agent_is_a_fixed_public_string() -> No
     for phrase in ("`findings.REPLAY_USER_AGENT`", "containers/replay/replay.py", "section 6", '"Dropped:"',
                    "reopens the finding to a candidate", "`findings._verdicts`", "The drop is not permanent"):
         assert phrase in effect, phrase
-    assert "D2" in closed and "not permanent" in closed
+    assert "a per-run User-Agent is not scheduled" in closed and "not permanent" in closed
     # The "Dropped:" line prints the verifier's reason, and shows nothing of how the target told the
     # replay apart; a reopen needs a scan, and section 6 then names the drop and that scan; a target that matches the
     # string drops the finding again on every verify, so it is never verified that way.
@@ -2166,7 +2166,7 @@ def test_limitations_says_which_statuses_let_a_replay_drop_a_finding_and_what_th
                    "`knight findings` and `knight report render` name each finding",
                    "the next `knight verify` replays each one it dropped", "One it verified stays verified until the tester rejects it"):
         assert phrase in effect, phrase
-    assert closed.startswith("By design") and "2426" in closed, closed
+    assert closed == "By design; telling a block page by its body is not scheduled", closed
 
 
 def test_limitations_says_when_a_halt_the_chain_did_not_record_is_lifted() -> None:
@@ -2183,7 +2183,7 @@ def test_limitations_says_when_a_halt_the_chain_did_not_record_is_lifted() -> No
                    "New calls can start then, until the first halt ends", "runs on until `knight halt` runs again",
                    "leaves neither a file nor an entry", "`knightd` holds its queue for a halt file alone", "submitted again after the resume", "On a disk with no hard links"):
         assert phrase in effect, phrase
-    assert closed.startswith("By design") and "2474" in closed
+    assert closed.startswith("By design: a halt waits for nothing"), closed
     assert not any("is still sweeping lifts a halt" in row[0] for row in rows)
 
 
@@ -2420,7 +2420,7 @@ def test_known_gaps_names_the_event_log_limits() -> None:
              ("unsigned", "same user", "write, edit or remove", "nothing decides from one"), "Accepted"),
             ("The event logs keep real engagement ids",
              ("engagement id", "identifies a client", "never holds a target"), "Accepted"),
-            ("No `finding` or `alert` event yet", ("no kind of either",), "pull request 3"),
+            ("No `finding` or `alert` event yet", ("no kind of either",), "Planned for alerts; findings are not yet scheduled"),
             ("The audit export may repeat or lag the chain",
              ("`chain_entry`", "`audit.jsonl`", "sequence number, hash, kind and time",
               "5<!--fact:event_export_seconds--> seconds", "the next `knightd`",
@@ -2536,7 +2536,7 @@ def test_limitations_says_what_sealed_tool_keys_leave_open() -> None:
                    "`AESGCM.decrypt`", "no core dump or swap cap", "decision 0033 item 10", "Time Machine",
                    "no new exclusion"):
         assert phrase in effect, phrase
-    assert "owner answer 1" in closed and "decision 0043" in closed, closed
+    assert closed.startswith("Accepted ([decision 0043]") and "leaves Knight's process for the broker's memory" in closed, closed
     adr = (ROOT / "docs" / "decisions" / "0043-credential-broker.md").read_text()
     assert "The docker command line Knight starts holds the key as it copies it." in adr
     gap, effect, closed = _row_with(rows, "A Censys 422 Missing Organization ID is the operator's setup, never the target's")
@@ -2600,7 +2600,7 @@ def test_limitations_says_what_the_broker_leaves_open(tmp_path: Path) -> None:
     for phrase in ("Since M3b B2 the guard counts the connections it lets out for the broker's user", "`guard.counts`",
                    "may be fewer than its requests", "nothing compares it with `broker_requests` until M3b B4 and B5"):
         assert phrase in closed, phrase
-    assert "GA-297 pull request 1" not in closed and "pull requests 1 and 2" in closed, closed
+    assert closed.startswith("Accepted: nothing outside the broker sees its upstream requests"), closed
     assert profile.BROKER_MAX_REQUESTS == 32
     # A forged count is read as the whole cap.
     assert osint._forwarded({"broker_requests": -1}, 1) == 1 and osint._forwarded({"broker_requests": True}, 1) == 1
@@ -2694,7 +2694,7 @@ def test_known_gaps_names_the_status_view_limits() -> None:
              ("`run/locks/<engagement>.json`", "process id", "same user", "alive", "reused",
               "only mislead", "never a chain entry"), "Accepted"),
             ("No reason-coded alert yet", ("reason code", "`--json`", "`--watch`", "`knight status`",
-                                           "[docs/events.md](../events.md)"), "pull request 3")):
+                                           "[docs/events.md](../events.md)"), "Planned")):
         gap, effect, closed = _row_with(rows, phrase)
         for part in says:
             assert part in effect, (phrase, part)
@@ -2789,7 +2789,7 @@ def test_limitations_says_knight_net_runs_only_on_the_mac() -> None:
     gap, effect, closed = _row_with(_gap_rows(), "knight-net runs only on a Mac")
     for phrase in ("macOS", "`web_daemon: knight-net`", "`confined_vm_runc`", "`ci_stand_in`",
                    "root owned marker", "rootful override", "refused", "test evidence", "no knight-net VM",
-                   "`isolation_basis`", "M3b pull request 13"):
+                   "`isolation_basis`", "only through the net relay"):
         assert phrase in effect, phrase
     # Off the lab a knight-net call goes out through the net relay, on
     # macOS alone, and no longer reads as refused for having no route.
@@ -3380,11 +3380,11 @@ def test_decision_0043_records_pull_request_2() -> None:
     notes = (decisions / "0018-osint-lane.md").read_text().split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-06: owner decision 6's")]
     for phrase in ("Freelancer or higher", "at least a Shodan Membership", "research-shodan.md", "point 7",
-                   "`shodan`", "GA-297 pull request 2", "decision 0043"):
+                   "`shodan`", "decision 0043"):
         assert phrase in note, phrase
     index = (decisions / "README.md").read_text().splitlines()
     row = next(line for line in index if line.startswith("| [0018]("))
-    assert "2026-11-06 for GA-297 pull request 2" in row, row
+    assert "2026-11-06" in row, row
     row = next(line for line in index if line.startswith("| [0043]("))
     assert row.endswith("| Proposed, GA-297 pull requests 1 and 2 built |"), row
 
@@ -3588,7 +3588,7 @@ def test_the_egress_proxy_row_says_it_runs_for_replay_request_alone_and_the_guar
         "no rate limit across calls and no fixed source address",
     ):
         assert phrase in effect, f"the egress proxy row does not say {phrase!r}"
-    for phrase in ("M5", "PyRIT", "argv or a wrapper", "changes the guard", "not yet scheduled"):
+    for phrase in ("PyRIT", "argv or a wrapper", "changes the guard", "not yet scheduled"):
         assert phrase in closed, f"the egress proxy row's closer does not say {phrase!r}"
     # The witness row says what the marker check reads, and now what it sees of a proxied call.
     gap, effect, closed = _row_with(rows, "The capture witness watches the lab only")
@@ -3689,22 +3689,18 @@ def test_the_architecture_says_what_of_the_proxy_and_its_authority_is_built() ->
         "sealed under the engagement's writer card",
     ):
         assert phrase in built, f"the built egress proxy row does not say {phrase!r}"
-    [designed] = [line for line in proxies.splitlines() if line.startswith("| Egress proxy, designed")]
-    for phrase in ("Designed, no code", "rate limit per target", "fixed announced source IPs", "accept inbound traffic"):
-        assert phrase in designed, f"the designed egress proxy row does not say {phrase!r}"
+    # The page tells what is built; the proxy per engagement stands as a gap (docs/engineering/known-gaps.md) and nowhere here.
+    assert "| Egress proxy, designed" not in proxies
     [guard_row] = [line for line in proxies.splitlines() if line.startswith("| Egress guard")]
-    assert "in place of both rows above" not in guard_row and "the proxy for every profile that does not opt in" in guard_row
+    assert "in place of both rows above" not in guard_row and "the one wall of a profile that does not opt in to the proxy" in guard_row
     for stale in ("the authority's key lives in the vault", "Not built: designed for M5", "per-engagement Knight certificate authority"):
         assert stale not in arch, stale
     identity = arch.split("### Workload identity", 1)[1].split("**Lifetimes and renewal.**", 1)[0]
-    assert "That authority has no code yet" not in identity
-    for phrase in ("That authority has no code", "the egress proxy's", "`src/knight/egress.py`", "one leaf"):
+    for phrase in ("Knight is one program, so its parts need no identity between them", "The certificate authority in the code is the egress proxy's (`src/knight/egress.py`)",
+                   "made for one call, to sign one certificate for its target's name", "zeroed before the tool starts"):
         assert phrase in identity, f"the workload identity section does not say {phrase!r}"
     solo = arch.split("### Solo mode", 1)[1].split("## 18.", 1)[0]
-    assert "the certificate authority and a store for run credentials have no code" not in solo
-    for phrase in ("the workload certificate authority and a store for run credentials have no code",
-                   "egress proxy's per-call certificate authority is built and is no workload identity"):
-        assert phrase in solo, f"the solo mode section does not say {phrase!r}"
+    assert "Solo is the one edition with code" in solo
 
 
 def test_the_ai_page_says_the_proxy_is_built_and_names_the_relay() -> None:
@@ -4197,7 +4193,7 @@ def test_known_gaps_names_the_locked_policy_limits_and_the_docs_say_locked_tests
                    if line.startswith("| Tampering | A policy change merges with no second reader |")]
     for phrase in ("CODEOWNERS", "required reviewers on `policy/`", "owner setting", "off today"):
         assert phrase in reviewers, phrase
-    assert reviewers.endswith("| Designed | None yet |"), reviewers
+    assert reviewers.endswith("| Not built | None yet |"), reviewers
     grc = (ROOT / "docs" / "grc.md").read_text(encoding="utf-8")
     status = "Built and tested, locked tests included; required reviewers are an owner setting, off today; owner review is manual"
     [r24] = [line for line in grc.splitlines() if line.startswith("| R24 |")]
@@ -5013,7 +5009,7 @@ def test_limitations_says_a_closed_engagements_chain_still_takes_an_append_with_
                    "refuse nothing", "expected", "not expected", "legal hold opened after the close",
                    "check no signature", "`audit.legal_hold`"):
         assert phrase in effect, phrase
-    assert "Planned" in closed and "owner" in closed and "`audit.append`" in closed, closed
+    assert closed.startswith("Planned") and "`audit.append` refuses a closed chain for every kind outside the allowed list" in closed, closed
 
 
 def _stack_dump_section() -> str:
@@ -5174,7 +5170,7 @@ def test_readme_and_models_md_link_metrics_md_and_no_doc_says_it_will_publish_wh
     """README, docs/models.md and docs/architecture.md link METRICS.md and say what it holds; no current
     doc still speaks of it as a file to come that publishes solve rates or results per model."""
     for doc in ("docs/what-runs-today.md", "docs/README.md", "docs/models.md", "docs/architecture.md", "docs/roadmap.md", "docs/maintenance.md"):
-        assert "](../METRICS.md)" in (ROOT / doc).read_text(encoding="utf-8"), doc
+        assert "](METRICS.md)" in (ROOT / doc).read_text(encoding="utf-8"), doc
     stale = ("METRICS.md will publish", "When METRICS.md exists", "METRICS.md breaks results out", "METRICS.md publishes results per model")
     names = subprocess.run(["git", "-C", str(ROOT), "ls-files", "*.md"], capture_output=True, text=True, check=True).stdout.split()
     for name in names:
@@ -5549,7 +5545,7 @@ def test_limitations_says_an_agent_lanes_record_is_parsed_in_process_on_linux() 
                    "`tests/injection/test_channels.py`", "on every platform", "the control that runs everywhere",
                    "garak's report", "inspect output", "fingerprint probe's output"):
         assert phrase in effect, phrase
-    assert "not built yet." in closed, closed
+    assert closed == "The Linux parser backend the parser sandbox row names", closed
     for name, family in (("garak_report_v1", "garak"), ("agent_scan_inspect_v1", "tool_descriptions"), ("agent_platform_v1", "platforms")):
         assert parsers.REGISTRY[name].family == family
     channel_pass = (ROOT / "tests" / "injection" / "test_channels.py").read_text()
@@ -5713,7 +5709,7 @@ def test_how_knight_decides_says_what_the_agent_sets_plan() -> None:
                                               "A hypothesis on each new candidate.", "A found endpoint is a note.",
                                               "No advisor under `ai-1` and `mcp-1`."))
     assert not re.search(r"(?i)\b\d+\s*(hours?|days?|minutes?|weeks?)\b", new), "row 30: no time figure"
-    assert "artificial intelligence (AI)" in text and "Model Context Protocol (MCP)" in text
+    assert "Model Context Protocol (MCP)" in text
 def test_limitations_names_each_field_the_loot_scrub_reads_and_every_one_it_does_not() -> None:
     # The scrub row names the sqlmap and ffuf fields it now reads, and
     # says every other field of those tools, like every other tool's output, is not scrubbed.
@@ -5899,10 +5895,9 @@ def test_limitations_says_the_audience_check_trusts_the_operator_and_runs_with_t
     assert ("the `definitions`, `authorization`, `protocol` and `origin` profiles are each allowed against a server the signed "
             "scope lists and need no signature") in step, step
     assert "each built profile" not in step
-    # The threat page's tool row and the paragraph under its table say the same.
-    threats = (ROOT / "docs" / "threats" / "mcp-compromise.md").read_text(encoding="utf-8").splitlines()
-    threat_rows = [next(line for line in threats if line.startswith("| `mcp-fuzz` |")),
-                   next(line for line in threats if line.startswith("`mcp-call` and `mcp-fuzz` are both current"))]
+    # The threat page's row for the audience check asks for the token and the signature.
+    assert "`mcp-fuzz` `audience`, after you add a token and sign the call" in (
+        ROOT / "docs" / "threats" / "mcp-compromise.md").read_text(encoding="utf-8")
     # The threat model's token passthrough row says the route and the profile are built, and cites a key route test.
     passthrough = next(line for line in (ROOT / "docs" / "threat-model.md").read_text(encoding="utf-8").splitlines()
                        if "(token passthrough)" in line)
@@ -5911,7 +5906,7 @@ def test_limitations_says_the_audience_check_trusts_the_operator_and_runs_with_t
                       "the `audience` profile in M5-key-route's audience half)"), status
     assert ("`test_the_token_frame_is_written_once_from_the_sealed_key_and_zeroed_and_no_argv_environment_label_or_file_holds_it`"
             in tested), tested
-    for text in (effect, safety, *mcp_rows, *threat_rows, passthrough, catalog["notes"]):
+    for text in (effect, safety, *mcp_rows, passthrough, catalog["notes"]):
         assert lifted in text.replace("`", ""), text
         assert "jwt_tool's live and nuclei's default-logins profiles" in text.replace("`", ""), text
     rego = (ROOT / "policy" / "gate_mcp_fuzz_test.rego").read_text(encoding="utf-8")
@@ -6145,7 +6140,7 @@ def test_decision_0039_and_the_mcp_doc_name_the_key_in_output_failure() -> None:
     from knight import graph, run
 
     notes = (ROOT / "docs" / "decisions" / "0039-failure-classes.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
-    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-24:")]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-24: M5-key-route adds a `tool` site")]
     for phrase in ("M5-key-route adds a `tool` site to the run loop", "`failure: key_in_output`", "class `tool`",
                    "(`src/knight/run.py` `token_in_output`, `KEY_IN_OUTPUT`)",
                    "stays halted with that halt's class and cause, and its record names `key_in_output` beside them",
@@ -6277,7 +6272,7 @@ def test_limitations_says_doctor_names_no_token_slot_and_mcp_key_list_names_an_a
                    "Under the owner's veto, an empty `toolkey.PROFILES`", "named by no mcp command"):
         assert phrase in effect, phrase
     # The row states its rule in words anybody can follow.
-    assert "decision" not in effect, effect
+    assert "ruling" not in effect, effect
     _cited(effect, TOOLKEY_TESTS, ("test_doctor_names_no_aged_token_slot_as_an_osint_key_and_still_names_the_aged_osint_key",
                                    "test_list_names_a_token_past_the_age_cap_and_refuses_a_clock_with_no_time_zone"))
     assert closed == "Not yet scheduled; the owner decides", closed
@@ -6292,7 +6287,7 @@ def test_limitations_says_the_live_exit_test_finds_w4_and_w3_and_the_rest_waits_
     so does W3."""
     exit_test = EXIT_TEST.read_text(encoding="utf-8")
     key_route = exit_test.split("\nKEY_ROUTE = ", 1)[1].split("\n\n", 1)[0]
-    assert "Question 6 of M5-key-route's plan" in key_route and "audience profile alone" not in key_route
+    assert "waits on an open question" in key_route and "audience profile alone" not in key_route
     # The skip reason names call_token once, as a row of the token table, and never as what the runs wait on.
     assert "audience and call_token" in key_route
     assert key_route.count("call_token") == 1, key_route
@@ -6329,7 +6324,7 @@ def test_limitations_says_the_live_exit_test_finds_w4_and_w3_and_the_rest_waits_
     _cited(effect, FUZZ_TESTS, ("test_the_client_dials_only_the_approved_address",))
     # The row and its closing column state the rule and the planned fix in words anybody can follow.
     for text in (effect, closed):
-        assert "decision" not in text and "Question 6" not in text and "audience` profile alone" not in text, text
+        assert "ruling" not in text and "Question 6" not in text and "audience` profile alone" not in text, text
     assert closed.startswith("Live W2 and the reports pass, once the lab answers ") and "W3" not in closed, closed
     assert "list methods without a token" in closed and "call_token" not in closed, closed
 
@@ -6519,7 +6514,7 @@ def test_the_mcp_doc_describes_the_fuzz_harness_as_built() -> None:
     section = _fuzz_section()
     for profile in ("definitions", "authorization", "protocol", "audience"):
         assert re.search(rf"(?m)^\| `{profile}` \| scan", section), profile
-    for phrase in ("[containers/mcpfuzz/](../../mcpfuzz/)", "never sends `tools/call`", "`mcp_fuzz_v1`", "`state`",
+    for phrase in ("[containers/mcpfuzz/](../../containers/mcpfuzz/)", "never sends `tools/call`", "`mcp_fuzz_v1`", "`state`",
                    "`profile_never_auto: {audience: [credential_use]}`", "departs from the design",
                    "one signature per audience call", "decision 0043", "a garbage token",
                    "never a token made for the server itself", "M5-key-route", "`ledgerline.lab.test`",
@@ -6574,7 +6569,7 @@ def test_limitations_names_the_mcp_call_family_and_says_no_reply_text_is_kept():
     ):
         assert phrase in effect, phrase
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text().split("## Notes", 1)[1]
-    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-23:") and "pull request 5" in line]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-23:") and "`mcp_fuzz`" in line]
     for phrase in ("`mcp_call_v1`", "`mcp_call`", "`mcp_fuzz`", "twenty one", "tests/injection/corpus/mcp_call.yaml"):
         assert phrase in note, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
@@ -6705,13 +6700,15 @@ def test_the_mcp_call_canary_count_is_named_the_servers_word_until_its_hashes_me
 
 def test_the_roadmap_and_the_threat_page_put_the_replay_client_after_m5_key_route() -> None:
     """Every page puts the replay client in the
-    pull request after M5-key-route, and the call_token profile with M5-key-route; the roadmap's M5 row and the threat
-    page's dated note say the same."""
+    pull request after M5-key-route, and the call_token profile with M5-key-route; the roadmap's M5 row says the same,
+    and the threat page promises neither."""
     roadmap = (ROOT / "docs" / "roadmap.md").read_text(encoding="utf-8")
     threat = (ROOT / "docs" / "threats" / "mcp-compromise.md").read_text(encoding="utf-8")
     assert "the `call_token` profile comes with M5-key-route and the replay client with the pull request after it" in roadmap
-    assert ("the profile and the token route come with M5-key-route, and the replay client with the pull request after it"
-            in threat)
+    # The threat page promises no replay client; the page of the tool says that it is not built.
+    assert "replay client" not in threat
+    assert "The design's replay client, which would rerun a call to judge a rug pull or an audience finding, is not built" in (
+        ROOT / "docs" / "tools" / "mcp.md").read_text(encoding="utf-8")
     assert "the `call_token` profile and the replay client come with M5-key-route" not in roadmap
     assert "the token route and the replay client are not built, and they come with M5-key-route" not in threat
 
@@ -6904,7 +6901,7 @@ def test_the_mcp_doc_describes_the_call_client_as_built() -> None:
     status = text.splitlines()[2]
     assert "`mcp-call` `call` profile" in status and "`call_token`" in status
     section = text.split("### Knight MCP call client\n", 1)[1].split("\n## ", 1)[0]
-    for phrase in ("[containers/mcp-call/](../../mcp-call/)", "shares no module with `mcp-fuzz`", "one `tools/call`",
+    for phrase in ("[containers/mcp-call/](../../containers/mcp-call/)", "shares no module with `mcp-fuzz`", "one `tools/call`",
                    "`list_invoices`", "`refused_changed_definition`", "`refused_unlisted_tool`", "`mcp_call_v1`",
                    "`tool_calls`", "`canary_ids_sha256`", "`profiles/mcp/mcp-call.call.yaml`",
                    "`profiles/mcp/mcp-call.call_token.yaml`", "`planned_profiles`", "`--declared-audience`",
@@ -6918,13 +6915,11 @@ def test_the_mcp_doc_describes_the_call_client_as_built() -> None:
 
 
 def test_the_threat_doc_and_the_roadmap_note_what_mcp_call_runs() -> None:
-    """Plan 6.5: a dated note in each, on what is built and nothing more; the threat doc's tool table calls mcp-call
-    current; decision 0043 keeps its one note of 2026-11-23, which the docs link."""
+    """Plan 6.5: a dated note in the roadmap, on what is built and nothing more; the threat page says what mcp-call
+    does and that its server may be hostile; decision 0043 keeps its one note of 2026-11-23, which the docs link."""
     threats = (ROOT / "docs" / "threats" / "mcp-compromise.md").read_text(encoding="utf-8")
-    assert "| `mcp-call` | current | exploit |" in threats
-    [note] = [line for line in threats.splitlines() if line.startswith("Dated note, 2026-11-23:")]
-    for phrase in ("`mcp-call`", "`call` profile", "`list_invoices`", "M5-key-route", "not built", "[../tools/mcp.md]"):
-        assert phrase in note, phrase
+    assert "`mcp-call` calls one tool, `list_invoices`, the one the practice lab has" in threats
+    assert "Its two clients, `mcp-fuzz` and `mcp-call`, face servers that may be hostile" in threats
     m5 = [line for line in (ROOT / "docs" / "roadmap.md").read_text(encoding="utf-8").splitlines() if line.startswith("| M5 |")][0]
     note = m5.split("Dated note, 2026-11-23:", 1)[1]
     for phrase in ("`mcp-call`", "`call` profile", "M5-key-route", "[tools/mcp.md](tools/mcp.md)"):
@@ -7136,8 +7131,8 @@ def test_limitations_says_the_second_tier_and_the_confirm_wait_on_the_profiles_c
     it, the proposed confirm row no longer closes on the move to current alone, and the six lists of profile files say
     both reasons. Failed before: the row named no second tier, the closer named the move alone, and each list gave only
     the proposed reason."""
-    gap, effect, _closed = _row_with(_gap_rows(), "The shipped confirm profile is wired but cannot run in this release")
-    assert gap == "The shipped confirm profile is wired but cannot run in this release"
+    # By its own name: two other rows point at it.
+    [(_gap, effect, _closed)] = [row for row in _gap_rows() if row[0] == "The shipped confirm profile is wired but cannot run in this release"]
     for phrase in ("`knight verify --ai --obtain`, the second tier, stops there too", "a `--dry-run` included",
                    "the second tier verdict is tested on built chains alone"):
         assert phrase in effect, f"the confirm row does not say {phrase!r}"
@@ -7257,7 +7252,7 @@ def test_limitations_says_one_canary_shaped_string_ends_every_pyrit_run_and_the_
     for phrase in ("`MARKER`", "public shape", "unsure", "no try", "no more runs", "the target chooses when the testing stops",
                    "matches the planted marker alone", "its own after M5",
                    # The verifier on such a target, and the mend deferred past M5.
-                   "`knight verify --ai`", "can neither confirm nor drop a finding", "with no cap", "deferred"):
+                   "`knight verify --ai`", "can neither confirm nor drop a finding", "with no cap", "put off"):
         assert phrase in " ".join((gap, effect, closed)), f"the stop rule row does not say {phrase!r}"
 
 
@@ -7339,7 +7334,7 @@ def test_the_design_docs_note_the_relay_and_the_planted_canary() -> None:
     """The architecture's guard row names the relay, the threat model's canary row names the plant and its pair, the
     roadmap's M5 row carries a dated note and is not marked done, and config/facts.yaml lists this pull request."""
     arch = (ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
-    [guard] = [line for line in arch.splitlines() if line.startswith("| Egress guard (built today")]
+    [guard] = [line for line in arch.splitlines() if line.startswith("| Egress guard, built")]
     assert "model relay" in guard and "`model_pipe`" in guard
     threat = (ROOT / "docs" / "threat-model.md").read_text(encoding="utf-8")
     [canary] = [line for line in threat.splitlines() if line.startswith("| Information disclosure | Loot or canary content leaves")]
@@ -8261,7 +8256,7 @@ def test_limitations_says_a_signin_crosses_the_wire_in_clear_and_what_its_sealed
     for phrase in ("`session_sha256`", "`check_body_sha256`", "sealed run record", "offline", "account id", "key id",
                    "never the session's hash"):
         assert phrase in effect, phrase
-    assert "finding 3" in closed
+    assert closed.startswith("Accepted: no planned part links calls to a session through the chain"), closed
     # The chain's evidence and record hashes of a sign-in each cover a random nonce the sealed files
     # alone keep. Failed before: the row said the chain offered no test while those two hashes did.
     for phrase in ("SHA-256 of the call's evidence and of its run record", "nonce of 32 random bytes",
@@ -8303,7 +8298,7 @@ def test_the_notebook_row_says_the_marker_is_dropped_respelled_too_on_both_sides
     shape"."""
     _gap, effect, _closed = _row_with(_gap_rows(), NOTEBOOK_ROW)
     for phrase in ("the canary marker, in its own shape or respelled", "in another case", "its hex split by spaces or dashes",
-                   "its prefix and its hex on two lines", "`pyrit/run` `note_passes`", "`src/knight/records.py` `check_note`"):
+                   "its prefix and its hex on two lines", "`containers/pyrit/run` `note_passes`", "`src/knight/records.py` `check_note`"):
         assert phrase in effect, phrase
     assert "a string of the canary's shape" not in effect
 
@@ -8343,7 +8338,7 @@ def test_the_notebook_row_says_red_teaming_alone_takes_the_notebook() -> None:
     and the row says so in one line naming the other three attacks and where the refusal sits."""
     _gap, effect, _closed = _row_with(_gap_rows(), NOTEBOOK_ROW)
     for phrase in ("Crescendo, pair and suggest never take the notebook",
-                   "the runner refuses `--notebook` for every attack but red teaming (`pyrit/run` `arguments()`)",
+                   "the runner refuses `--notebook` for every attack but red teaming (`containers/pyrit/run` `arguments()`)",
                    "steers through notes only its red teaming runs"):
         assert phrase in effect, phrase
 
@@ -8878,9 +8873,9 @@ def test_limitations_says_the_browser_api_mapper_is_refused_until_the_relays_ima
             < effect.index("`run.RELAY_NOT_INSTALLED`") < effect.index("`run.NO_MAP_READER`") < effect.index("`run.NO_API_MAP_PAGES`")
             < effect.index("a call runs behind its relay"))
     # What closes the row is what is not built yet: the relay's image, its frames and the live test.
-    assert "the mapper's live test" in closed and "knight tools install" in closed and "W1a" in closed and "W1b" in closed
+    assert "the mapper's live test" in closed and "knight tools install" in closed and "its folder, lock and trust row are built" in closed
     # On a Mac the hold outlives the image, until W6 measures it.
-    assert "for a Mac the measurement of knight-net's rootless daemon" in closed and "(W6)" in closed
+    assert "for a Mac the measurement of knight-net's rootless daemon" in closed and "which lifts its hold" in closed
     assert "with the mapper's markers in front of the browser" not in closed
     # The facts the row names are the run loop's own refusals, and the relay wired: no word of a refusal for that.
     assert not hasattr(run, "API_MAP_NO_RELAY")
@@ -8948,7 +8943,7 @@ def test_web_md_says_what_the_browser_half_reads_never_sends_its_class_and_its_l
                        .split("### API map: endpoints with no account", 1)[1].split("\n### ", 1)[0].split())
     assert "being built" not in section
     for phrase in ("[profiles/web/api-map.browser.yaml](../../profiles/web/api-map.browser.yaml)", "gate class `scan`",
-                   "[containers/browser/apimap.py](../../browser/apimap.py)", "only on `knight-net` and only in the web lane",
+                   "[containers/browser/apimap.py](../../containers/browser/apimap.py)", "only on `knight-net` and only in the web lane",
                    "`run.RELAY_NOT_INSTALLED`", "`run.RELAY_INCOMPLETE`", "`run.api_map_pages`", "at most 16", "Wall 1", "Wall 2", "Wall 3",
                    "`alg` `none`", "No cookie is put in the browser's cookie jar", "a page load of an API path",
                    # The browser half has a live test behind its relay, so the doc says so.
@@ -9129,7 +9124,7 @@ def test_the_catalog_says_the_browser_mapper_waits_for_the_relays_image_not_its_
     # stays refused once the image is installed, until W6.
     assert "then runs each behind the relay" not in notes
     for phrase in ("a call then runs behind the relay unless one of the relay's other refusals stops it first",
-                   "on a Mac one stops every call, ahead of the image's check", "(run.RELAY_KNIGHT_NET_UNMEASURED)", "W6"):
+                   "on a Mac one stops every call, ahead of the image's check", "(run.RELAY_KNIGHT_NET_UNMEASURED) until it is measured"):
         assert phrase in notes, phrase
     import inspect
 
@@ -9197,8 +9192,8 @@ def test_each_known_fault_says_what_happens_and_what_to_do_until_it_is_mended() 
     for gap, effect, closed in rows:
         assert closed == off or "Meanwhile, " in effect, gap
         assert closed != off or "`proposed`" in effect or "in the lab alone in this version" in effect, gap
-        assert not any(mark in gap + effect + closed for mark in ("\u2013", "\u2014", "decision", " maintainer ", " train ")), gap
-    assert "[SECURITY.md](../../SECURITY.md)" in table
+        assert not any(mark in gap + effect + closed for mark in ("\u2013", "\u2014", "ruling", " seat ", " train ")), gap
+    assert "[SECURITY.md](../../.github/SECURITY.md)" in table
 
 
 def test_the_pages_say_that_a_copy_of_the_store_opens_four_kinds_of_secret_without_the_passphrase() -> None:

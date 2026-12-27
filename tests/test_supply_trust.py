@@ -198,7 +198,7 @@ def test_a_cache_scanner_trust_row_is_gosumdb_as_naabus_and_off_the_exempt_list(
         start -= 1
     comment = " ".join(line.removeprefix("# ") for line in lines[start:at])
     for named in ("The Web Cache Vulnerability Scanner was on this set from 2026-12-10", "it is held by go.sum, not by name",
-                  "builds it from source", "gosumdb"):
+                  "built it from source", "gosumdb"):
         assert named in comment, named
 
 
@@ -209,7 +209,7 @@ def test_an_invoke_atomic_trust_row_is_kind_none_with_its_dated_comment_and_exem
     [row] = [row for row in supply.trust_rows() if row.tool == "invoke-atomic"]
     assert (row.kind, row.identity, row.key_file, row.file_sha256, row.cooldown_days) == ("none", "", "", "", 7)
     text = (REPO / "config" / "supply" / "trust.yaml").read_text(encoding="utf-8")
-    raw = text[text.index("# Checked 2026-12-05 (M6 pull request 1"):text.index("  - tool: invoke-atomic")]
+    raw = text[text.index("# Checked 2026-12-05: no upstream of invoke-atomic"):text.index("  - tool: invoke-atomic")]
     block = " ".join(line.strip().removeprefix("#").strip() for line in raw.splitlines())
     for named in ("hashes.sha256 and no .asc or .sig", "only the PowerShell Gallery's SHA-512 package hash",
                   "no releases and is pinned by commit", "The Atomic Red Team test file has none beyond its commit",
