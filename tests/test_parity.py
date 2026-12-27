@@ -73,6 +73,8 @@ READ_ONLY = {f"tests/fixtures/report/{name}" for name in (*MAIN_RENDERS, "hostil
 READ_ONLY |= {f"tests/fixtures/demo/golden-demo-8-{tier}.md" for tier in ("full", "sanitized")}
 # The knight.report/9 render of it on the same hashes, which no writer writes either.
 READ_ONLY |= {f"tests/fixtures/demo/golden-demo-9-{tier}.md" for tier in ("full", "sanitized")}
+# The knight.report/10 render of it from before version 11's renderer, on the same hashes, which no writer writes either.
+READ_ONLY |= {f"tests/fixtures/demo/golden-demo-10-{tier}.md" for tier in ("full", "sanitized")}
 # Tests that call a writer with the write switch's helper pointed at a temporary folder, so they write no committed file.
 TEMPORARY_ONLY = {
     "tests/test_report.py::test_the_knight_report_1_fixtures_are_never_rewritten",

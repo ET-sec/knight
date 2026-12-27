@@ -1558,7 +1558,7 @@ def test_the_golden_demo_reports_hold_the_joust_section_in_both_tiers():
     fidelities = list(dict.fromkeys(e["data"]["fidelity"] for e in recorded))
     claims = {}
     for tier, raw in _golden_tiers().items():
-        assert b"Renderer\\: `knight.report/10`" in raw, tier
+        assert b"Renderer\\: `knight.report/11`" in raw, tier
         text = text_of(section(raw, 5).encode())
         assert "Detection scoring comes in milestone M4" not in text and "Falco alerts Knight read from a file" in text, tier
         rows = index_rows(raw)
@@ -2045,3 +2045,20 @@ def test_the_demo_renders_at_knight_report_9_to_the_recorded_bytes_on_the_relays
     made = render_sign_lint(demo_build.ENGAGEMENT, path, private, pub, tmp_path / "out", notes=DEMO / "notes.yaml", renderer="knight.report/9")
     for tier, raw in zip(("full", "sanitized"), made, strict=True):
         assert raw.read_bytes() == (GOLDENS / f"golden-demo-9-{tier}.md").read_bytes(), f"the {tier} tier knight.report/9 renders differs from the recorded one"
+
+
+# The same again: version 11 is what new reports are written in, so /10 is pinned as /8 and /9 are. The pair is the demo's own
+# golden from before the first tree that held version 11's renderer, with each time and hash changed as the re-record of the newest
+# pair changed it, since a call reads the clock more often now; scripts/make_demo.py never writes it.
+def test_the_demo_renders_at_knight_report_10_to_the_words_it_had_before_version_11(home, tmp_path):  # noqa: F811 - a fixture
+    from test_report import render_sign_lint
+
+    demo_build.install(DEMO, home)
+    private, pub = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, pub)
+    path = tmp_path / "scope.yaml"
+    shutil.copyfile(DEMO / "scope.yaml", path)
+    scope.sign(path, private)
+    made = render_sign_lint(demo_build.ENGAGEMENT, path, private, pub, tmp_path / "out", notes=DEMO / "notes.yaml", renderer="knight.report/10")
+    for tier, raw in zip(("full", "sanitized"), made, strict=True):
+        assert raw.read_bytes() == (GOLDENS / f"golden-demo-10-{tier}.md").read_bytes(), f"the {tier} tier knight.report/10 renders differs from the kept pair"
