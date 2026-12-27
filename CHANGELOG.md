@@ -19,6 +19,7 @@ Each line is one merged pull request, with its merge date and a link to its last
 
 ### Fixed
 
+- A stop signal now always ends the relay and Knight's background service. In rare cases it went unheard and the process had to be killed, which could lose its last record.
 - A scope that excludes a system by name must list its addresses, and Knight refuses those too.
 - When a refused call holds a secret of a kind Knight knows, the secret stays out of the audit log, the report and the bundle.
 - The shareable report hides more of a client's host names. Some can still appear.
