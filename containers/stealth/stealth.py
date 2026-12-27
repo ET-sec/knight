@@ -499,6 +499,9 @@ class Crawl(browse.Job):
         self.unanswered = False
         # The given up tabs whose close gave no answer: the browser may list them still, and none is asked again.
         self.left_open: list[Any] = []
+        # Set just before the pages' requests are counted for the last time: no request leaves after it, since a tab left
+        # open would send one no line counts, and the harness refuses a crawl whose relay counted more than its lines say.
+        self.over = False
         # The job's exit code once its output is written whole (_say), or None: from then on the watchdog ends it with that.
         self.said: int | None = None
 
@@ -545,7 +548,7 @@ class Crawl(browse.Job):
         self.ledger_count += 1
         if self.ledger_count > browse.MAX_REQUESTS and self.stopped is None:
             self.stopped = REQUEST_CAP
-        if self.ledger_count > browse.MAX_REQUESTS or not self.origin.allows(url) or self.stopped is not None:
+        if self.ledger_count > browse.MAX_REQUESTS or not self.origin.allows(url) or self.stopped is not None or self.over:
             _fail(session, params)
             return
         if self.goes_untyped(params, url):
@@ -606,9 +609,9 @@ class Crawl(browse.Job):
                 return
             if self.left_count == left:
                 break
-        if self.stopped is not None:
+        if self.stopped is not None or self.over:
             # Another request run inside a waiting call above set the stop word (the cap, the deadline or the relay's
-            # refusal): no request leaves once the job has stopped.
+            # refusal), or the pages were counted meanwhile: no request leaves once the job has stopped or is over.
             _fail(session, params)
             return
         # The page it belongs to is read before the send, so a crawl that moves on while the send waits never counts it
@@ -620,18 +623,24 @@ class Crawl(browse.Job):
         self.left_count += 1
         self.last_left = browse.clock()
         self.next_slot = max(self.next_slot or self.last_left, self.last_left + self.interval)
+        # Counted before the send, so one still on its way as the pages are counted is in its page's count, and taken back
+        # when the send fails: a request a page drops while the pacer holds it is never counted for a load that did not
+        # leave; what stays open is in LIMITATIONS.
+        self._count(page, 1)
         try:
             session.send("Fetch.continueRequest", {"requestId": params["requestId"]})
         except Exception:  # a request the page dropped while the pacer held it never left: it is not counted
+            self._count(page, -1)
             return
         self.last_left = browse.clock()
         self.next_slot = max(self.next_slot, self.last_left + self.interval)
-        # Counted only once it is continued, so a request a page drops while the pacer holds it is never counted for a
-        # load that did not leave; what stays open is in LIMITATIONS.
+
+    def _count(self, page: str | None, n: int) -> None:
+        """Adds `n` to the requests of `page`, or to those made with no page open."""
         if page is None:
-            self.unattributed += 1
+            self.unattributed += n
         else:
-            self.sent[page] = self.sent.get(page, 0) + 1
+            self.sent[page] = self.sent.get(page, 0) + n
 
     def response(self, response: Any) -> None:
         """browse.Job's mark of a reply from the target, which one of the relay's own fixed answers is not, as
@@ -1035,6 +1044,7 @@ def _run(job: Crawl, seed: int, pages: list[str], job_tmp: str, out: Any, err: A
                         context.close()
                 except Exception:
                     pass
+                job.over = True
                 lines = job.counted(lines)
             # Before the browser closes and the driver ends: neither has a limit that holds (the driver waits for its
             # browser for up to 30 seconds more), and nothing after this line can take the output away.

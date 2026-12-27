@@ -1547,6 +1547,53 @@ def test_the_watchdog_still_ends_a_job_that_has_written_nothing_as_an_overrun(st
     assert ends == [st.browse.REFUSED] and json.loads(err.getvalue())["summary"]["refusal"] == "deadline_overrun"
 
 
+def test_no_request_leaves_once_the_pages_are_counted(st, monkeypatch):
+    """A tab whose close never answered may ask for more while the browser closes. Failed before: the request left, the
+    relay counted one more than the lines say, and the harness refused the finished crawl."""
+    job, clock, session = crawl(st, monkeypatch)
+    job.current = "/"
+    job.paused(session, paused(1))
+    job.over = True
+    before = dict(job.sent)
+    job.paused(session, paused(2))
+    assert job.sent == before == {"/": 1} and job.stopped is None
+    assert [m for m, _, _ in session.sent if m.startswith("Fetch.")] == ["Fetch.continueRequest", "Fetch.failRequest"]
+
+
+def test_a_request_held_by_the_pacer_as_the_pages_are_counted_never_leaves(st, monkeypatch):
+    job, clock, _ = crawl(st, monkeypatch)
+    job.current = "/"
+
+    class EndsWhileClearing(Session):
+        def send(self, method, params):
+            super().send(method, params)
+            if method == "Storage.clearCookies":
+                job.over = True
+
+    session = EndsWhileClearing(clock)
+    job.paused(session, paused(1))
+    assert job.sent == {} and [m for m, _, _ in session.sent if m.startswith("Fetch.")] == ["Fetch.failRequest"]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_request_on_its_way_out_as_the_pages_are_counted_is_in_its_pages_count(st, monkeypatch, fails):
+    """Failed before: it was counted once its send had returned, so a count read meanwhile was one under the relay's."""
+    job, clock, _ = crawl(st, monkeypatch)
+    job.current, read = "/", []
+
+    class ReadsMeanwhile(Session):
+        def send(self, method, params):
+            super().send(method, params)
+            if method == "Fetch.continueRequest":
+                read.append(job.counted([{"path": "/"}])[0]["requests"])
+                if fails:
+                    raise RuntimeError("Invalid InterceptionId.")
+
+    job.paused(ReadsMeanwhile(clock), paused(1))
+    # One that never left is taken back.
+    assert read == [1] and job.sent == {"/": 0 if fails else 1}
+
+
 class Gone:
     """A dialog, a download and a popup of a page already closed: each call on it raises."""
 
