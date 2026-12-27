@@ -20,8 +20,9 @@ This module reads records alone and runs nothing.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NamedTuple
 
 from knight import parse
 
@@ -211,6 +212,40 @@ def answered(data: dict[str, Any], body: dict[str, Any]) -> bool:
     if state(data, body) in ("whole", "partial") or _came_back(body):
         return True
     return (data.get("lane"), data.get("tool"), data.get("profile")) in FAILS_WHEN_DEAD and not any(_gateways(row) for _field, row in _rows(body))
+
+
+# Knight's own parameter finder, by lane and tool, and the form of a name on its list, to which the run loop holds each one.
+FINDER = ("web", "param-finder")
+PARAM_NAME = re.compile(r"[A-Za-z0-9._~-]{1,40}")
+
+
+class Finder(NamedTuple):
+    """What a finished parameter finder call says: the page and port it asked, how many names it tried, each name that changed
+    the page, how many times a guess did and no single name did so again, and whether random names alone change it (`hidden`)."""
+
+    page: str
+    port: int
+    names: int
+    found: tuple[str, ...]
+    unresolved: int
+    hidden: bool
+
+
+def finder(data: dict[str, Any], body: dict[str, Any]) -> Finder | None:
+    """A finder call's record as `Finder`; None for another tool's and for one off the form parse.param_finder_v1 writes. The
+    record names no page, so the call's own input stands here."""
+    call, rows = body.get("call"), body.get("web_checks")
+    inputs = call.get("inputs") if isinstance(call, dict) else None
+    if (data.get("lane"), data.get("tool")) != FINDER or not isinstance(inputs, dict) or not isinstance(rows, list) or not rows \
+            or not all(isinstance(row, dict) for row in rows):
+        return None
+    page, port, own, names = inputs.get("page"), rows[0].get("port"), rows[0], [row.get("name") for row in rows[1:]]
+    tried, unresolved, changed = own.get("names"), own.get("unresolved"), own.get("changed")
+    if (not isinstance(page, str) or not page or type(port) is not int or type(tried) is not int or type(unresolved) is not int or tried < 1 or unresolved < 0
+            or own.get("record") != "page" or not isinstance(changed, list) or any(row.get("record") != "name" for row in rows[1:])
+            or not all(isinstance(name, str) and PARAM_NAME.fullmatch(name) for name in names) or len(set(names)) != len(names)):
+        return None
+    return Finder(page, port, tried, tuple(map(str, names)), unresolved, any(word in changed for word in ("length", "body")))
 
 
 def job(data: dict[str, Any], body: dict[str, Any]) -> tuple[str, ...]:

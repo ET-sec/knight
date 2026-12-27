@@ -973,6 +973,7 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
     candidates = [f for f in shown if f["status"] == "candidate"]
     seven = _not_tested(chain, verified_scope, calls, failed, notes, renderer)
     six, criteria = _not_verified(chain, shown, life, renderer, probes, _results_missing(chain, seven, renderer))
+    six = replace(six, lines=(*six.lines, *_finder_lines(chain, calls, renderer)))
     nine, classes = _cleanup(chain, calls, {entry["seq"]: body.get("failure") for entry, _data, body in failed}, renderer, confirm_records)
     sections: tuple[Section, ...] = (
         _summary(chain, calls, verified, candidates, [f for f in shown if f["status"] == "fixed" and findings.standing_no(f, entries, chain.aside) is None],
@@ -994,7 +995,8 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
         sections = _knights_words(sections, paths.machine_places())
     named = frozenset(str(name).lower() for name in (verified_scope.get("operator"), notes.data["tester"]["name"]))
     hidden = (*_hidden(entries, verified_scope, found, renderer, named), *_record_values([*calls, *failed], osint, found, _kept_in(sections), renderer),
-              *refused_inputs, *_unsaid(typed, _record_words(osint, found) | _kept_in(sections)))
+              *refused_inputs, *_unsaid(typed, _record_words(osint, found) | _kept_in(sections)),
+              *_finder_queries(calls, osint, found, renderer))
     # From knight.report/12 on, a disguise's fingerprint SHA-256 and seed join the hashes of guessable public text.
     public = (*_public_hashes(entries, found, renderer), *_disguise_hashes(chain, renderer))
     return Model(engagement, dict(head), str(entries[-1].get("time", "")), scope_sha, notes.sha256, sections,
@@ -1062,6 +1064,14 @@ FINDING_SIDE: tuple[tuple[tuple[str, ...], str], ...] = (
     (("evidence_excerpt",), "excerpt"),
     (("attack",), "excerpt"),
 )
+
+
+def _finder_queries(calls: list[Ran], osint_records: list[dict[str, Any]], found: list[dict[str, Any]], renderer: str) -> list[Value]:
+    """Each name and value in the query of a page the parameter finder asked, learned as a finding's are (`_query_values`), from
+    knight.report/14 on, which is the first to print that page (`_finder_lines`)."""
+    pages = [seen.page for _entry, data, body in calls if (seen := asked.finder(data, body)) is not None] if renderer not in NO_COUNTS else []
+    words = _record_words(osint_records, found) if pages else set()
+    return [value for page in pages for value in _query_values(page.partition("?")[2], words)]
 
 
 def _finding_values(found: list[dict[str, Any]]) -> list[Value]:
@@ -4064,6 +4074,37 @@ def _results_missing(chain: _Chain, not_tested: Section, renderer: str) -> int:
             if not opening.startswith(NO_OUTCOME) or (d.get("lane"), d.get("tool")) in scans:
                 seqs.add(seq)
     return len(seqs)
+
+
+def _finder_lines(chain: _Chain, calls: list[Ran], renderer: str) -> list[Line]:
+    """Section 6's lines on Knight's own parameter finder, from knight.report/14 on: one for each page and answer, with
+    the names that changed the page, each of the kind a finding's parameter is. A name is a place to test and no finding, and a
+    run that found none says what its silence cannot tell. A record off its form (asked.finder) is said, and none of it prints."""
+    groups: dict[tuple[str, asked.Finder | None], list[Ran]] = {}
+    for c in calls if renderer not in NO_COUNTS else []:
+        if (c[1].get("lane"), c[1].get("tool")) == asked.FINDER:
+            groups.setdefault((str(c[1].get("target")), asked.finder(c[1], c[2])), []).append(c)
+    lines: list[Line] = []
+    for (target, seen), group in groups.items():
+        said: list[Part] = ["Parameter names looked for: target ", _v(target, "host")]
+        if seen is None:
+            said.append(f", {_plural(len(group), 'call', 'calls')}: its record is not one the parameter finder writes, so nothing is said of what it found.")
+        else:
+            path, _mark, query = seen.page.partition("?")
+            said += [f", port {seen.port}, page ", _v(path, "path")]
+            if query:
+                said += [", query ", _v(query, "param")]
+            said.append(f", {_plural(len(group), 'call', 'calls')}: {seen.names} names tried, and ")
+            said.append(f"{len(seen.found)} {'changes' if len(seen.found) == 1 else 'change'} the page: " if seen.found else "none changes the page")
+            for i, name in enumerate(seen.found):
+                said += [", " if i else "", _v(name, "param")]
+            said.append("." + (" Random names change it too, so a name may be hidden behind that." if seen.hidden else "")
+                        + (f" {_plural(seen.unresolved, 'time', 'times')} a guess changed it and no single name did so again, so a name may be hidden there."
+                           if seen.unresolved else "")
+                        + (" A name that changes a page is a place to test and no finding." if seen.found else
+                           " Knight cannot tell a page with no such name from a filter or a sign-in form that answers every request alike."))
+        lines.append(_fact(chain.claim("call", _done(group), _call_hashes(group)), *said))
+    return lines
 
 
 def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str,

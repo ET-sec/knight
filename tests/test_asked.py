@@ -410,3 +410,34 @@ def test_report_11_keeps_the_line_of_every_cut_crawl():
     assert crawl_lines(crawl(3), renderer="knight.report/10") == []
     # What version 12 did not say of a crawl it goes on not saying.
     assert crawl_lines(crawl(0, refused_requests=40), renderer="knight.report/12") == []
+
+
+# --- the parameter finder's records: what the report's section 6 says of a run comes from here --------------------
+
+
+def finder_body(found=(), page="/search", port=3000, **more):
+    """A finished finder call's record, as parse.param_finder_v1 writes its rows: the page's own, then one for each name."""
+    run = {"scheme": "http", "host": "juice-shop", "port": port, "names": 6453, "requests": 230, "unresolved": 0, **more}
+    own = {"record": "page", "name": None, "changed": run.pop("random", []), "status": 200, "control_status": None, "length": 900, "control_length": 900}
+    rows = [{"record": "name", "name": name, "changed": ["body"], "status": 200, "control_status": 200, "length": 950, "control_length": 900} for name in found]
+    return {"call": {"inputs": {"scheme": "http", "port": port, "page": page}}, "web_checks": [{**run, **row} for row in (own, *rows)]}
+
+
+FINDER = {"lane": "web", "tool": "param-finder", "profile": "guess"}
+
+
+def test_a_finder_runs_page_names_and_counts_are_read_from_its_own_record():
+    finder = importlib.import_module("knight.asked").finder
+    assert finder(FINDER, finder_body(("debug", "q"))) == ("/search", 3000, 6453, ("debug", "q"), 0, False)
+    assert finder(FINDER, finder_body(unresolved=2)) == ("/search", 3000, 6453, (), 2, False)
+    # Random names alone change the page's length or body, so a real one may be hidden. A page that only repeats the values hides none.
+    assert finder(FINDER, finder_body(random=["length", "body"])).hidden is True and finder(FINDER, finder_body(random=["reflected"])).hidden is False
+
+
+@pytest.mark.parametrize("body", [
+    {}, {"web_checks": None}, {"web_checks": []}, {**finder_body(), "call": None}, finder_body(page=None), finder_body(page=""), finder_body(port=True),
+    {**finder_body(), "web_checks": finder_body(("q",))["web_checks"][1:]}, finder_body(("a name with blanks",)), finder_body(("x" * 41,)), finder_body(("q", "q")),
+    finder_body((7,)), finder_body(names="many"), finder_body(unresolved=-1), finder_body(names=True), finder_body(names=0), finder_body(random="body"),
+], ids=["empty", "none", "no-rows", "no-call", "no-page", "empty-page", "odd-port", "no-page-row", "blanks", "long", "twice", "no-text", "odd-names", "below-0", "a-word", "no-name-tried", "odd-changes"])
+def test_a_finder_record_off_its_form_is_read_as_nothing(body):
+    assert importlib.import_module("knight.asked").finder(FINDER, body) is None

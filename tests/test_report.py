@@ -14775,3 +14775,98 @@ def test_a_platform_whose_login_is_unknown_is_named_in_section_7(home, signed, m
     assert " on port 7860: the probe names langflow, and " in row[0]
     probed(monkeypatch, "p4", ("langflow", "yes"), port=7860)
     assert rows_with(rendered(signed), 7, "Login not known: ") == []
+
+
+# --- the parameter finder's line in section 6: its names reached the screen and the run record, and no report ------
+
+LOOKED = "Parameter names looked for: "
+NO_FINDING = " A name that changes a page is a place to test and no finding."
+READS_ALIKE = " Knight cannot tell a page with no such name from a filter or a sign-in form that answers every request alike."
+
+
+def looked_for(run_id, found=(), profile="guess", tool="param-finder", **more):
+    from test_asked import finder_body
+
+    body = finder_body(found, **more)
+    asked_of(run_id, tool=tool, lane="web", profile=profile, inputs=body["call"]["inputs"], web_checks=body["web_checks"])
+
+
+def test_the_names_the_parameter_finder_found_stand_in_section_6_of_both_tiers(home, signed):
+    report = importlib.import_module("knight.report")
+    looked_for("f1", ("debug", "q"))
+    full, clean = both_tiers(signed)
+    ((said, claim),) = rows_with(full, 6, LOOKED)
+    assert said == f"{LOOKED}target {SCAN['target']}, port 3000, page /search, 1 call: 6453 names tried, and 2 change the page: debug, q.{NO_FINDING}"
+    assert index_rows(full)[claim][1] == "`call`"
+    # The client's copy says how many, and names each by a handle, as it names a finding's parameter.
+    handles = report._Handles(ENGAGEMENT)
+    ((hidden, same),) = rows_with(clean, 6, LOOKED)
+    assert same == claim and "6453 names tried, and 2 change the page: " in hidden and hidden.endswith(NO_FINDING)
+    assert all(handles.of("path", value) in hidden and value not in hidden.replace("page:", "").split() for value in ("/search", "debug", "q"))
+    bare = clean.decode().replace("\\", "")
+    assert SCAN["target"] not in bare and "/search" not in bare and SCAN["target"] in full.decode().replace("\\", "")
+    # It is no finding: the counts and section 4 stay as they were.
+    assert rows_with(full, 4, "") == [] and "Verified findings: 0." in section(full, 1).replace("\\", "")
+
+
+def test_a_finder_run_that_found_no_name_never_reads_as_a_clean_page(home, signed):
+    looked_for("f1")
+    ((said, _claim),) = rows_with(both_tiers(signed)[0], 6, LOOKED)
+    assert said.endswith(f", 1 call: 6453 names tried, and none changes the page.{READS_ALIKE}") and "clean" not in said
+
+
+def test_a_finder_run_says_where_a_name_may_still_be_hidden(home, signed):
+    looked_for("f1", ("q",), unresolved=1, random=["body"])
+    looked_for("f2", page="/two", unresolved=3)
+    one, two = (said for said, _claim in rows_with(both_tiers(signed)[0], 6, LOOKED))
+    assert "and 1 changes the page: q. Random names change it too, so a name may be hidden behind that. 1 time a guess changed it and no single name " \
+           f"did so again, so a name may be hidden there.{NO_FINDING}" in one
+    assert "and none changes the page. 3 times a guess changed it and no single name did so again, so a name may be hidden there." in two
+
+
+def test_a_page_given_with_a_query_hides_its_path_in_every_line_of_the_clients_copy(home, signed):
+    # The whole text alone was learned, so a sentence that quotes the path kept it raw.
+    looked_for("f1", ("q",), page="/hidden-shelf?view=1&ref=hidden-drawer")
+    refused_call(reasons=("the page /hidden-shelf is not on the list, nor is hidden-drawer, and 1 is no reason",))
+    full, clean = both_tiers(signed)
+    ((said, _claim),) = rows_with(full, 6, LOOKED)
+    assert "page /hidden-shelf, query view=1&ref=hidden-drawer, 1 call: " in said and "/hidden-shelf is not" in full.decode().replace("\\", "")
+    assert "hidden-shelf" not in clean.decode().replace("\\", "") and "view=1" not in clean.decode().replace("\\", "")
+    # A value of the query alone, too; one as short as 1 is left, or every 1 of the copy would go.
+    assert "hidden-drawer" not in clean.decode().replace("\\", "") and "and 1 is no reason" in clean.decode().replace("\\", "")
+
+
+def test_everyday_words_as_names_leave_both_copies_lintable(home, signed):
+    # Each of these is on the finder's list.
+    looked_for("f1", ("a", "call", "error", "page", "status"))
+    full, clean, problems = tiers_linted(signed)
+    assert len(rows_with(full.encode(), 6, LOOKED)) == len(rows_with(clean.encode(), 6, LOOKED)) == 1 and problems == {"full": [], "sanitized": []}
+
+
+def test_finder_runs_that_say_the_same_of_one_page_are_one_line_and_others_are_not(home, signed):
+    looked_for("f1", ("q",))
+    looked_for("f2", ("q",))
+    looked_for("f3")
+    looked_for("f4", ("q",), port=3001)
+    said = [line for line, _claim in rows_with(both_tiers(signed)[0], 6, LOOKED)]
+    assert [re.search(r"port ([0-9]+), page /search, ([0-9]) call", line).groups() for line in said] == [("3000", "2"), ("3000", "1"), ("3001", "1")]
+
+
+def test_a_finder_record_nobody_can_read_is_said_and_none_of_it_is_printed(home, signed):
+    looked_for("f1", ("no name of the list",))
+    for raw in both_tiers(signed):
+        ((said, _claim),) = rows_with(raw, 6, LOOKED)
+        assert said.endswith(", 1 call: its record is not one the parameter finder writes, so nothing is said of what it found.")
+        assert "no name of the list" not in raw.decode()
+
+
+def test_no_other_tools_checks_and_no_older_report_get_the_finders_line(home, signed):
+    report = importlib.import_module("knight.report")
+    looked_for("s1", ("q",), tool="smugglex", profile="scan")
+    assert [rows_with(raw, 6, LOOKED) for raw in both_tiers(signed)] == [[], []]
+    looked_for("f1", ("q",))
+    assert [len(rows_with(raw, 6, LOOKED)) for raw in both_tiers(signed)] == [1, 1]
+    verified = scope.verify(*signed)
+    for renderer in report.NO_COUNTS:
+        model = report.build(ENGAGEMENT, verified, None, report.load_notes(NOTES), renderer)
+        assert LOOKED not in "".join(p for s in model.sections for line in s.lines for p in line.parts if isinstance(p, str)), renderer
