@@ -540,6 +540,21 @@ def test_in_use_names_each_engagement_with_open_work_or_a_live_run_credential():
     assert any(line.startswith("engagement eng-old: its audit chain does not verify") for line in supply.in_use())
 
 
+def test_work_from_before_a_close_leaves_nothing_in_use():
+    # An older halt closed this start by its daemon's id alone, on another socket, and the engagement was closed on it.
+    # The start reads as open now (audit.reached_by), and it would have held up every install under this Knight home.
+    daemon = {"name": "copy", "host": "unix:///tmp/copy.sock", "id": "test-daemon"}
+    for engagement in ("eng-shut", "eng-halted"):
+        start = audit.append(engagement, "call_started", {"run_id": "r1", "daemon": daemon})
+        audit.append(engagement, "halt", {"halted": True, "daemons": [
+            {"name": "copy", "host": daemon["host"], "reached": False, "id": None},
+            {"name": "lanes", "host": "unix:///tmp/test.sock", "reached": True, "id": "test-daemon"},
+        ]})
+        assert [e["seq"] for e in audit.open_starts(audit.read(engagement))] == [start["seq"]]
+    audit.append("eng-shut", audit.CLOSED, {"operator": "operator-1"})
+    assert supply.in_use() == ["engagement eng-halted has open work: entry 0"]
+
+
 # --- --accept-lock, owner answers of 2026-11-03, third set: each limit below is held by its own test ---------------
 
 
