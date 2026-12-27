@@ -11,6 +11,7 @@ exits non-zero when the screen cannot be read; CI's lab job writes the CI runner
 """
 
 import builtins
+import io
 import dataclasses
 import json
 import os
@@ -71,7 +72,7 @@ def stand_in_install(monkeypatch, *results):
     """supply.install as a stand-in that keeps each consent it is given and returns `results`; tests/test_supply_install.py
     tests the install itself."""
     given = []
-    monkeypatch.setattr(supply, "install", lambda entry, root=None, *, docker, today=None: given.append(entry) or list(results))
+    monkeypatch.setattr(supply, "install", lambda entry, root=None, *, docker, today=None, step=None: given.append(entry) or list(results))
     return given
 
 
@@ -80,14 +81,15 @@ def nothing_installed() -> None:
     assert not (supply.machine_lock_path().parent / supply.ARTIFACTS).exists()
 
 
-@pytest.mark.parametrize("reply", ["no", "", "n", "yes please", EOFError])
+@pytest.mark.parametrize("reply", ["no", "", "n", "y", "yes please", EOFError])
 def test_install_without_a_yes_fetches_and_builds_nothing(monkeypatch, capsys, terminal, no_install, reply):
     asked = answer(monkeypatch, reply)
     assert cli.main(["tools", "install"]) == 1
     out, err = capsys.readouterr()
     shown = supply.screen()
     assert shown.text in out
-    assert len(asked) == 1 and "Install" in asked[0]
+    # It asks for one word and takes that word alone: it asked for yes, showed [y/N], and took y as well.
+    assert len(asked) == 1 and "Install" in asked[0] and asked[0].endswith("? Type yes to allow it: ") and "y/N" not in asked[0]
     assert "nothing was installed" in out
     nothing_installed()
 
@@ -289,6 +291,43 @@ def test_tools_scan_names_a_tool_whose_checkout_lock_moved_under_its_machine_loc
     supply.write_machine_lock({"nmap": entry})
     assert cli.main(["tools", "scan"]) == 0
     assert capsys.readouterr().out.splitlines() == ["nmap: the checkout's lock for nmap moved; run knight tools install"]
+
+
+class Terminal(io.StringIO):
+    """Standard output that keeps what has been flushed apart from what waits, and breaks while `broken` is set."""
+
+    def __init__(self):
+        super().__init__()
+        self.seen, self.broken = "", False
+
+    def write(self, text):
+        if self.broken:
+            raise BrokenPipeError
+        return super().write(text)
+
+    def flush(self):
+        self.seen = self.getvalue()
+
+
+def test_the_install_prints_each_step_at_once_and_a_line_nobody_can_read_stops_nothing(monkeypatch, terminal, no_install):
+    """The command said nothing from the yes until every tool was done, 35 minutes on one machine, and looked hung. Each
+    step is flushed as it comes, the results still stand at the end, and an output that breaks in between ends no install."""
+    screen = Terminal()
+    monkeypatch.setattr("sys.stdout", screen)
+    answer(monkeypatch, "yes")
+
+    def install(entry, root=None, *, docker, today=None, step=None):
+        step("1 of 1: nmap 7.993 begins")
+        assert screen.seen.endswith("\n1 of 1: nmap 7.993 begins\n") and "consent recorded in " in screen.seen
+        screen.broken = True
+        step("1 of 1: nmap 7.993 ends, installed")
+        screen.broken = False
+        return [INSTALLED]
+
+    monkeypatch.setattr(supply, "install", install)
+    assert cli.main(["tools", "install"]) == 0
+    after = screen.getvalue().split("1 of 1: nmap 7.993 begins\n")[1]
+    assert after.startswith(f"nmap 7.993: installed as knight-nmap:{'a' * 16}, image ") and "the image ids are recorded in" in after
 
 
 def test_a_pending_tool_fails_the_command(monkeypatch, capsys, terminal, no_install):

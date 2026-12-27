@@ -137,6 +137,8 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
     for tool, folder, license, source in SHOWN:
         entry = supply.read_lock(folder)
         found = block(text, tool)
+        if tool in shown.refused:
+            continue
         own = supply.IN_HOUSE.get(tool)
         assert found.startswith(f"{tool}, {own['what']}, with its one package, {own['package']} {entry['version']}; "
                                 "repository tier" if own else f"{tool} {entry['version']}, repository tier")
@@ -260,9 +262,11 @@ def test_invoke_atomic_shows_its_own_words_and_never_the_pypi_sentence(no_instal
     # exempt line, which comes back with the yes.
     assert "  Not installed yet: invoke-atomic is proposed in the catalog and Knight's maintainer has not agreed yet to install it, so this install refuses invoke-atomic and fetches nothing for it" in found
     assert "Exempt by name" not in found
+    # That sentence stands alone: the block listed some twenty files of a tool the install takes none of.
+    assert found.split("\n") == [f"invoke-atomic {supply.read_lock('invoke-atomic')['version']}", f"  Not installed yet: {supply.screen().refused['invoke-atomic']}"]
     monkeypatch.setattr(supply, "PROPOSED_AGREED", supply.PROPOSED_AGREED | {"invoke-atomic": ("2026-12-22", "a yes in a test", "a test")})
     found = block(supply.screen().text, "invoke-atomic")
-    assert "Not installed yet" not in found
+    assert "Not installed yet" not in found and "Build folder: containers/invoke-atomic/" in found and found.count("  Artifact ") > 10
     assert "invoke-atomic installs by pinned hash only: its upstreams publish no signature Knight can check; the " \
            "install checks this lock against the pins its build folder builds from" in found
     assert "PyPI" not in found and "nobody has yet confirmed" not in found

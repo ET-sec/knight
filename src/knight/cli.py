@@ -39,6 +39,7 @@ that still needs that state (`scope_unrecorded`) until `knight scope verify` rec
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import functools
 import hashlib
@@ -3312,20 +3313,28 @@ def _tools_lock_hash(args: argparse.Namespace) -> int:
     return 0
 
 
+def _step(line: str) -> None:
+    """Print one step of a long command at once. A line that cannot be written, as when the reader of a pipe has gone,
+    must not stop the work between two tools, so that error is dropped here."""
+    with contextlib.suppress(OSError):
+        print(t(line), flush=True)
+
+
 def _tools_install(args: argparse.Namespace) -> int:
-    """Show the consent screen, record the answer in the tools chain, and on a yes install each tool (supply.install).
+    """Show the consent screen, record the answer in the tools chain, and on a yes install each tool (supply.install),
+    with a line as each begins and ends and every result at the end.
 
     Exits 1 on a decline, when a tool the screen did not already name as not installable failed, or when one is
     pending (its record could not be taken back); each is printed with its stage and reason, and a failure leaves that
     tool's previous install as it was. Each tool installed is logged as a `tool_installed` notice (eventlog.py) once
     the install has returned; a log that cannot be written changes no exit code."""
     try:
-        entry = supply.consent(at_terminal=_at_a_terminal(), confirm=_confirm, accept_lock=args.accept_lock, show=print)
+        entry = supply.consent(at_terminal=_at_a_terminal(), confirm=_typed_yes, accept_lock=args.accept_lock, show=print)
         if entry["kind"] != supply.CONSENT:
             print(f"you did not type yes, so nothing was installed; the answer is recorded in {t(supply.tools_chain())}, entry {entry['seq']}")
             return 1
         print(f"consent recorded in {t(supply.tools_chain())}, entry {entry['seq']}, for lock hash {entry['data']['lock_sha256']}")
-        results = supply.install(entry, docker=daemons.lanes())
+        results = supply.install(entry, docker=daemons.lanes(), step=_step)
     except (supply.ConsentError, supply.TrustRootError, supply.LockError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2

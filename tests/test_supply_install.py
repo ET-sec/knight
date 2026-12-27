@@ -17,6 +17,7 @@ import warnings
 from pathlib import Path
 
 import pytest
+import yaml
 
 import dockerargv
 from knight import credential, daemons, images, layout, paths, supply
@@ -675,6 +676,42 @@ def _wrong_key(entry, row, *, today=None):
                              f"{row.identity}: the good signature's primary key is another key")
 
 
+@pytest.mark.parametrize("moved", ["status", "license"])
+def test_a_yes_holds_what_the_screen_said_and_not_the_lock_alone(repo, store, moved):
+    """The screen says of a refused tool only why it is refused, and the install reads the catalog again. A status that turned
+    to current while the question stood open, as a git pull in another window does, let a yes to "fetches nothing for it"
+    install it, with its source, license and files never shown. No lock moves, so the lock hash did not hold it."""
+    given = consent(repo)
+    path = repo / "catalog" / "tools.yaml"
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if moved == "status":
+        doc["catalog"]["tools"]["invoke-atomic"]["status"] = "current"
+    else:
+        doc["catalog"]["tools"]["naabu"]["license"] = "another license"
+    path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    now = supply.screen(repo)
+    assert now.lock_sha256 == given["data"]["lock_sha256"] and now.screen_sha256 != given["data"]["screen_sha256"]
+    with pytest.raises(supply.ConsentError, match="what the screen says of these tools moved after the yes, so nothing is installed"):
+        supply.install(given, repo, docker=daemons.lanes())
+    assert store.built() == [] and supply.manifest() == {} and install_entries() == []
+    # A yes to the screen as it stands now installs.
+    assert {r["status"] for r in supply.install(consent(repo), repo, docker=daemons.lanes()) if r["tool"] not in REFUSED or moved == "status"} == {"installed"}
+
+
+def test_the_install_says_as_each_tool_it_takes_begins_and_ends(repo, store):
+    """It said nothing until the last tool was done. The tools the screen already refused are not counted and get no line."""
+    given = consent(repo)
+    listed = [(tool["tool"], tool["version"]) for tool in given["data"]["tools"]]
+    taken = [(tool, version) for tool, version in listed if tool not in REFUSED]
+    said: list[tuple[str, int]] = []
+    results = supply.install(given, repo, docker=daemons.lanes(), step=lambda line: said.append((line, len(store.built()))))
+    assert [line for line, _ in said] == [
+        f"{at} of {len(taken)}: {tool} {version} {what}" for at, (tool, version) in enumerate(taken, 1) for what in ("begins", "ends, installed")]
+    assert len(listed) == len(taken) + len(REFUSED) == len(results)
+    # Each pair stands around that tool's own build, neither before nor after all of them.
+    assert all(end[1] > begin[1] for begin, end in zip(said[::2], said[1::2], strict=True)) and said[0][1] == 0, said
+
+
 @pytest.mark.parametrize("refusal", ["wrong_key", "sha256"])
 def test_a_release_that_fails_its_check_keeps_the_previous_install_and_the_command_exits_1(repo, store, monkeypatch,
                                                                                           capsys, refusal):
@@ -691,13 +728,17 @@ def test_a_release_that_fails_its_check_keeps_the_previous_install_and_the_comma
     monkeypatch.setattr(supply, "fetch", _wrong_key if refusal == "wrong_key" else keep(b"another tarball\n"))
     real_consent, real_install = supply.consent, supply.install
     monkeypatch.setattr(supply, "consent", lambda **kw: real_consent(**kw, root=repo))
-    monkeypatch.setattr(supply, "install", lambda entry, root=None, *, docker, today=None: real_install(
-        entry, repo, docker=docker, today=today))
+    monkeypatch.setattr(supply, "install", lambda entry, root=None, *, docker, today=None, step=None: real_install(
+        entry, repo, docker=docker, today=today, step=step))
     monkeypatch.setattr(cli, "_at_a_terminal", lambda: True)
-    monkeypatch.setattr(cli, "_confirm", lambda question: True)
+    monkeypatch.setattr(cli, "_typed_yes", lambda question: True)
     entries = len(install_entries())
     assert cli.main(["tools", "install"]) == 1
     lines = capsys.readouterr().out.splitlines()
+    # The steps come before every result, and the one of a tool that failed says so.
+    steps = [line for line in lines if re.match(r"\d+ of \d+: ", line)]
+    assert steps[:2] == [f"1 of {len(FOLDERS)}: nmap 7.993 begins", f"1 of {len(FOLDERS)}: nmap 7.993 ends, not installed"], steps
+    assert len(steps) == 2 * len(FOLDERS) and lines.index(steps[-1]) < min(i for i, line in enumerate(lines) if ": installed as " in line)
     shown = {"wrong_key": "does not verify against the pinned key", "sha256": f"artifact {TARBALL}: SHA-256 is "}
     [line] = [line for line in lines if line.startswith("nmap 7.993: ")]
     assert line.startswith("nmap 7.993: not installed, at the verify stage: ") and shown[refusal] in line, line

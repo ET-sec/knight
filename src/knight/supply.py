@@ -2127,7 +2127,7 @@ TOOLS_CHAIN_ID = "knight:tools"
 CONSENT, DECLINED = "tool_consent", "tool_declined"
 INSTALLED, INSTALL_FAILED = "tool_installed", "tool_install_failed"
 ANSWERS = (CONSENT, DECLINED)
-QUESTION = "Install these tools from their official sources and build their images on this machine? Type yes to agree"
+QUESTION = "Install these tools from their official sources and build their images on this machine?"
 # Tools whose catalog notes line is about their license, so the screen shows it (plan, Stop and ask 13).
 LICENSE_NOTED = frozenset({"nmap"})
 # What the hash in the lock pins, for a row whose upstream signs nothing Knight checks.
@@ -2201,8 +2201,10 @@ def screen(root: Path | None = None) -> Screen:
 
 
 def _block(tool: str, entry: dict[str, Any], row: TrustRow, listed: dict[str, Any], refused: str | None) -> list[str]:
-    """The screen's lines for one tool. `refused` is why the install refuses it, or None. `listed` is its catalog entry, or for one of Knight's own builds its IN_HOUSE
+    """The screen's lines for one tool. `refused` is why the install refuses it, or None; that sentence is then all the screen says of it, since nothing of it is fetched. `listed` is its catalog entry, or for one of Knight's own builds its IN_HOUSE
     entry, whose first line says what it is and names its one package, since the lock's version is that package's."""
+    if refused is not None:
+        return [f"{tool} {entry['version']}", f"  Not installed yet: {refused}"]
     source = str(listed.get("upstream", ""))
     license_line = f"  License: {listed.get('license', 'not named in the catalog')}"
     if tool in LICENSE_NOTED:
@@ -2219,9 +2221,7 @@ def _block(tool: str, entry: dict[str, Any], row: TrustRow, listed: dict[str, An
     if tool in LICENSE_NOTED and listed.get("license_terms"):
         lines.append(f"  License terms: {listed['license_terms']}")
     lines.append(f"  Upstream signs: {_signs(row)}")
-    if refused is not None:
-        lines.append(f"  Not installed yet: {refused}")
-    elif exempt(row):
+    if exempt(row):
         named = f"{tool}, {listed['what']}," if own else tool
         lines.append(f"  Exempt by name: no signer identity, pinned hash only. {named} {EXEMPT_WORDS[tool]}; the install "
                      "checks this lock against the pins its build folder builds from")
@@ -2403,10 +2403,10 @@ def consent(*, at_terminal: bool, confirm: Callable[[str], bool], accept_lock: s
 
 
 def consented(entry: dict[str, Any], root: Path | None = None) -> dict[str, Any]:
-    """`entry`, once it is the tools chain's newest answer, a consent, and for the lock hash the checkout holds now.
+    """`entry`, once it is the tools chain's newest answer, a consent, and for the lock hash and the screen the checkout holds now.
 
-    An install calls it before anything else. Raises ConsentError otherwise, so a lock that moved between the screen
-    and the install, an older consent, a decline or an entry the chain does not hold installs nothing.
+    An install calls it before anything else. Raises ConsentError otherwise, so a lock, or anything else the screen says
+    of a tool, such as whether the install refuses it, that moved between the screen and the install, an older consent, a decline or an entry the chain does not hold installs nothing.
     """
     chain = tools_entries()
     if entry not in chain:
@@ -2417,12 +2417,15 @@ def consented(entry: dict[str, Any], root: Path | None = None) -> dict[str, Any]
                            "nothing; run knight tools install again")
     if entry.get("kind") != CONSENT:
         raise ConsentError(f"the newest answer in the tools chain is {entry.get('kind')}, so nothing is installed")
-    now = screen(root).lock_sha256
-    given = entry["data"].get("lock_sha256")
+    shown = screen(root)
+    now, given = shown.lock_sha256, entry["data"].get("lock_sha256")
     if given != now:
         raise ConsentError(f"the consent covers lock hash {given}, and the locks in this checkout now hash to {now}: a "
                            "lock moved after the screen was shown, so nothing is installed; run knight tools install "
                            "again to read the new screen")
+    if entry["data"].get("screen_sha256") != shown.screen_sha256:
+        raise ConsentError("what the screen says of these tools moved after the yes, so nothing is installed; run knight tools "
+                           "install again to read the new screen")
     return entry
 
 
@@ -2857,10 +2860,11 @@ def _failed(tool: str, version: str, stage: str, reason: str, not_installable: b
 
 
 def install(entry: dict[str, Any], root: Path | None = None, *, docker: Daemon,
-            today: datetime.date | None = None) -> list[dict[str, Any]]:
+            today: datetime.date | None = None, step: Callable[[str], None] | None = None) -> list[dict[str, Any]]:
     """Install each tool consent `entry` lists, in its order, on the Docker daemon `docker`; returns one result per
     tool, after a "failed" result at "chain" for each tool whose row settling an earlier install's record rolled back
-    (`_settle`).
+    (`_settle`). `step`, when given, is handed one line as each tool begins and one as it ends, with its place among
+    the tools the install takes; a tool the screen already said it refuses is not counted and has no line.
 
     A result is the manifest row with "status": "installed", or the tool, version, stage (one of STAGES) and reason
     with "status": "failed" and "not_installable": True when the consent screen already said the install refuses it,
@@ -2889,7 +2893,18 @@ def install(entry: dict[str, Any], root: Path | None = None, *, docker: Daemon,
             catalog = _catalog_tools(repo)
         except (TrustRootError, LockError) as exc:
             raise ConsentError(f"the checkout's tools cannot be read, so nothing is installed: {exc}") from exc
-        return dropped + [_install_one(tool, folder_of, rows, repo, docker, today, catalog) for tool in entry["data"]["tools"]]
+        listed = entry["data"]["tools"]
+        taken = [tool["tool"] for tool in listed if (row := rows.get(tool["tool"])) is None or refusal(row, catalog) is None]
+        results = []
+        for tool in listed:
+            line = f"{taken.index(tool['tool']) + 1} of {len(taken)}: {tool['tool']} {tool['version']}" if tool["tool"] in taken else ""
+            if step and line:
+                step(f"{line} begins")
+            done = _install_one(tool, folder_of, rows, repo, docker, today, catalog)
+            if step and line:
+                step(f"{line} ends, {'not installed' if done['status'] == 'failed' else done['status']}")
+            results.append(done)
+        return dropped + results
     finally:
         os.close(fd)
 

@@ -103,10 +103,12 @@ def test_a_clean_runner_installs_every_debut_tool_on_consent_and_a_scout_call_ru
     out, err = capsys.readouterr()
     assert "no terminal" in err and "--accept-lock" in err, err
     for tool, folder, license_name, source in SHOWN:
+        if tool in REFUSED:
+            continue
         assert f"Official source: {source}" in out and f"License: {license_name}" in out, tool
         assert f"Build folder: {layout.place(folder)}/" in out, tool
     assert "You install nmap from nmap.org yourself" in out
-    assert out.count("  Upstream signs: ") == len(SHOWN)
+    assert out.count("  Upstream signs: ") == len(SHOWN) - len(REFUSED) and out.count("  Not installed yet: ") == len(REFUSED)
     found = LOCK_HASH.findall(out)
     assert len(found) == 1, out
     lock_hash = found[0]

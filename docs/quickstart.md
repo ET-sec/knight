@@ -113,7 +113,7 @@ With admin mode off, the default, every approval and plan batch needs a signatur
 knight tools install
 ```
 
-It shows a consent screen with each tool's version, official source, license, what its upstream signs and its build folder, and the hash of the tool locks. Type yes and it fetches each artifact from its official source, verifies it against the trust root Knight pins in `config/supply/trust.yaml`, and builds each image on your Docker daemon; nmap is built here from its own source. The first install takes a while. A call to a tool that is not installed refuses as `tool_not_installed`.
+It shows a consent screen with each tool's version, official source, license, what its upstream signs and its build folder, and the hash of the tool locks. For a tool it does not install yet, the screen says only why. Type yes and it fetches each artifact from its official source, verifies it against the trust root Knight pins in `config/supply/trust.yaml`, and builds each image on your Docker daemon; nmap is built here from its own source. The first install took 7 to 40 minutes on our machines. A line says as each tool begins and as it ends, with its place in the count, such as `3 of 11`, and the results stand at the end. A call to a tool that is not installed refuses as `tool_not_installed`.
 
 A CI job runs this in its place:
 
