@@ -137,6 +137,7 @@ COVERAGE: tuple[tuple[str, str, str, bool], ...] = (
     ("Not fully tested: ", "not_whole", "open", True),
     ("Not mapped whole: ", "not_whole", "open", True),
     ("Not crawled whole: ", "not_whole", "open", True),
+    ("Not looked at: ", "not_looked_at", "open", True),
     ("Login not known: ", "login_not_known", "open", True),
     ("Skipped by the planner", "planner_skipped", "notApplicable", True),
 )
@@ -155,6 +156,7 @@ COVERAGE_TEXT = {
     "target_refused": "The site refused a crawl, so finding nothing there does not mean that it is clean; section 7 says more.",
     "ai_not_judged": "An artificial intelligence (AI) endpoint's garak probes or PyRIT conversations were not judged; section 7 says why.",
     "not_whole": "A call here is not shown to have tested its target in full; section 7 of the report says why.",
+    "not_looked_at": "A target or a port here gave Knight's scans nothing to go on, so no rule looked further; section 7 of the report says which.",
     "login_not_known": "An agent platform is there, and whether it asks for credentials is not known.",
     "planner_skipped": "The planner skipped this area.",
     "by_design": "Knight does not test this area by design.",

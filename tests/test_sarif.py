@@ -1411,6 +1411,20 @@ def test_a_map_or_crawl_not_whole_names_its_target_in_a_result_of_its_own(prefix
     assert len({r["partialFingerprints"][sarif().PRIMARY] for r in got}) == 2
 
 
+def test_a_silent_target_and_a_port_no_rule_took_are_open_results_of_one_rule_at_their_target(home, signed):
+    # Failed before: no such lines, and with the lines alone they would have been not_tested with no place.
+    from test_report import unseen
+
+    # Two plans, since a target one of whose services answered is not silent in the same one.
+    unseen("web-1", silent=("juice-shop.lab.test",))
+    unseen("ai-1", ("juice-shop.lab.test", [3000]))
+    got = [r for r in coverage_results(document(signed)) if r["ruleId"] == "knight/coverage/not_looked_at"]
+    assert [r["kind"] for r in got] == ["open"] * 2
+    assert {r["locations"][0]["logicalLocations"][0]["fullyQualifiedName"] for r in got} == {"juice-shop.lab.test"}
+    # Two alerts and not one, each the same whichever ports are named.
+    assert len({r["partialFingerprints"][sarif().PRIMARY] for r in got}) == 2
+
+
 def test_a_target_no_call_shows_an_answer_of_is_an_open_result_of_its_own_rule(home, signed):
     from test_report import asked_of
 

@@ -5121,8 +5121,9 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
     """Section 7: every scope target no call finished on, every call and OSINT query that did not finish, from
     knight.report/7 on every started call with no outcome at the head, what the planner skipped (`_newest_plans`), the
     tester's own rows, and what Knight does not test by design, from the table of `renderer`. From knight.report/14 on a
-    call that shows no answer takes no target off, one that does leaves a line on the target's other addresses from knight.report/15 on (`_called_part`), and `_not_whole` names each
-    call not answered in full."""
+    call that shows no answer takes no target off, one that does leaves a line on the target's other addresses from
+    knight.report/15 on (`_called_part`), `_not_whole` names each call not answered in full, and `_not_looked_at` the targets and
+    ports a plan names that no rule looked further at."""
     lines: list[Line] = [_text("What the scope covered that was not tested, and why, from the audit chain at this head.")]
     shown = calls if renderer in NO_COUNTS else [c for c in calls if asked.answered(c[1], c[2])]
     calls_at = [e for e in chain.entries if e.get("kind") == "call" and isinstance(e.get("data"), dict)]
@@ -5211,6 +5212,8 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
             if isinstance(note, dict):
                 lines.append(_fact(chain.claim("plan", [last["seq"]]), f"Skipped by the planner at audit chain entry {last['seq']}: ", _v(note.get("entry"), "host"),
                                    ": ", _v(note.get("why"), "text"), "."))
+    if renderer not in NO_COUNTS:
+        lines += _not_looked_at(chain, renderer)
     for row in notes.data.get("not_tested") or []:
         lines.append(_prose(f"Area: {row['area']}\nReason: {row['reason']}"))
     table, table_sha256 = by_design(renderer)
@@ -5221,6 +5224,37 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
     if renderer not in BEFORE_THE_BASIS:
         lines += _stand_in_calls(chain, calls_at)
     return Section(7, "Not tested and why", tuple(lines))
+
+
+# What _not_looked_at says of a port no rule took.
+OVER_SAID = ("a finished service scan found no web service there, so no rule looked further; a site can answer under another "
+             "name, or late, so one there may have been missed.")
+
+
+def _not_looked_at(chain: _Chain, renderer: str) -> list[Line]:
+    """What the newest plans name that no rule looked further at, from `knight.report/14` on: first one line for each target
+    under `silent`, on which a finished port sweep found nothing open (decision.silent_targets), then one for each target with
+    ports under `passed_over`, on which a finished service scan ended and which no rule took (decision.passed_over): a port
+    nmap could not name, and one it named and no rule tests, such as SSH. A line rests on every plan entry that names its
+    target, and holds each port once. The words are decision.PASSED_OVER_WORDS' without the order to look by hand, since a
+    report the client reads gives none."""
+    silent: dict[str, list[int]] = {}
+    named: dict[str, list[int]] = {}
+    ports: dict[str, set[int]] = {}
+    for last in _newest_plans(chain, renderer):
+        for target in last["data"].get("silent") or []:
+            if isinstance(target, str):
+                silent.setdefault(target, []).append(last["seq"])
+        for row in last["data"].get("passed_over") or []:
+            if isinstance(row, dict) and isinstance(row.get("target"), str) and (held := [p for p in row.get("ports") or [] if type(p) is int]):
+                named.setdefault(row["target"], []).append(last["seq"])
+                ports.setdefault(row["target"], set()).update(held)
+    return [_fact(chain.claim("plan", seqs), "Not looked at: target ", _v(target, "host"),
+                  ": a finished port sweep found no open port, so it may be down, filtered or have nothing open there, and no rule looked further.")
+            for target, seqs in sorted(silent.items())] + [
+        _fact(chain.claim("plan", seqs), "Not looked at: ports of target ", _v(target, "host"),
+              f": TCP {', '.join(str(p) for p in sorted(ports[target]))}: {OVER_SAID}")
+        for target, seqs in sorted(named.items())]
 
 
 def _newest_plans(chain: _Chain, renderer: str) -> list[dict[str, Any]]:

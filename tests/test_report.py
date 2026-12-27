@@ -2329,6 +2329,52 @@ def test_section_7_lists_the_skipped_rows_of_a_rule_set_that_did_not_plan_last(h
     assert UNSURE in row[0] and seqs_of(raws["sanitized"], row[1]) == {a["seq"]}
 
 
+def unseen(rules: str, *rows: tuple[str, list[int]], silent: tuple[str, ...] = ()) -> dict:
+    """The entry decision.record_plan itself writes for a plan whose service scan ended on the ports of each row, one of them SSH, and
+    whose sweep heard nothing of each target of `silent`. The scope it plans on is made here."""
+    sealed.key(ENGAGEMENT)
+    head = audit.entries(ENGAGEMENT)[-1]
+    nodes = [{"id": f"service:{target}@{APPROVED}:{port}/tcp", "kind": "service", "host": f"host:{target}", "address": APPROVED, "port": port, "protocol": "tcp",
+              "state": "open", "service": "ssh" if port == 22 else None, "basis": {"state": "observed", "service": "derived"}} for target, ports in rows for port in ports]
+    done = [{"lane": "scout", "tool": "nmap", "target": target, "inputs": {"port_profile": "listed", "ports": ports}} for target, ports in rows]
+    done += [{"lane": "scout", "tool": "naabu", "target": target, "inputs": {}} for target in silent]
+    recorded = {"chain_head": {"seq": head["seq"], "hash": head["hash"]}, "scope": {"targets": sorted({*silent, *(target for target, _ports in rows)})},
+                "done": done, "graph": {"nodes": nodes, "edges": [{"kind": "exposes", "from": n["host"], "to": n["id"]} for n in nodes]}}
+    doc = {"engagement": ENGAGEMENT, "sha256": hashlib.sha256(json.dumps([rules, recorded]).encode()).hexdigest(), "format": 1, "rules": rules, "advisor": None,
+           "recorded": recorded, "inputs": {"scope_sha256": "0" * 64}, "selected": [], "candidates": [], "skipped": []}
+    return decision.record_plan(doc, "made.json")
+
+
+def test_what_no_rule_looked_at_is_in_section_7_of_both_tiers(home, signed):
+    # Failed before: the plan named a silent target and a port no rule took, and the report the client reads did not.
+    report = importlib.import_module("knight.report")
+    unseen("web-1", (SCAN["target"], [23]))
+    one = unseen("web-1", (SCAN["target"], [8443, 22]), silent=("down.lab.test",))
+    two = unseen("ai-1", (SCAN["target"], [22]), ("other.lab.test", [80]), silent=("down.lab.test",))
+    assert one["data"]["passed_over"] == [{"target": SCAN["target"], "ports": [22, 8443]}] and one["data"]["silent"] == ["down.lab.test"]
+    raws = render_and_lint(signed, report.RENDERER)
+    port = ("a finished service scan found no web service there, so no rule looked further; a site can answer under another name, or late, so one there "
+            "may have been missed.")
+    assert decision.PASSED_OVER_WORDS.startswith("a finished service scan found no web service there, so no rule look")
+    none = "a finished port sweep found no open port, so it may be down, filtered or have nothing open there, and no rule looked further."
+    # Each rule set's newest plan counts, a target has one line of each kind, and it rests on every plan that names it.
+    rows = rows_with(raws["full"], 7, "Not looked at: ")
+    assert [(shown, seqs_of(raws["full"], cid)) for shown, cid in rows] == [
+        (f"Not looked at: target down.lab.test: {none}", {one["seq"], two["seq"]}),
+        (f"Not looked at: ports of target {SCAN['target']}: TCP 22, 8443: {port}", {one["seq"], two["seq"]}),
+        (f"Not looked at: ports of target other.lab.test: TCP 80: {port}", {two["seq"]})]
+    clean = rows_with(raws["sanitized"], 7, "Not looked at: ")
+    assert [shown.endswith(words) for (shown, _cid), words in zip(clean, (none, port, port), strict=True)] == [True] * 3
+    assert not any(name in raws["sanitized"].decode() for name in (SCAN["target"], "other.lab.test", "down.lab.test"))
+
+
+def test_an_older_report_and_a_plan_that_missed_nothing_print_no_such_line(home, signed):
+    unseen("web-1", (SCAN["target"], [3000]), silent=("down.lab.test",))
+    assert rows_with(render_and_lint(signed, "knight.report/12")["full"], 7, "Not looked at: ") == []
+    planned("web-1")
+    assert rows_with(render_and_lint(signed, "knight.report/14")["full"], 7, "Not looked at: ") == []
+
+
 def test_report_6_still_prints_the_skipped_rows_of_the_newest_plan_alone(home, signed):
     # knight.report/6 was written with the old rule, plans[-1] alone: on the same chain its section 7 names no skipped
     # row, the one it gave at the head before either plan, so a report it wrote renders and lints as before.
