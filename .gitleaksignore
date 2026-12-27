@@ -1,4 +1,5 @@
-# tests/fixtures/binding/exec_sha256.json, row web/zap/api: the value is the public SHA-256 of the profile's members, which tests/test_binding.py recomputes, not a credential. The row stands on line 42 today, and stood on lines 32, 33 and 41 in earlier commits, which the scan of the whole history still reads
+# tests/fixtures/binding/exec_sha256.json, row web/zap/api: the value is the public SHA-256 of the profile's members, which tests/test_binding.py recomputes, not a credential. The row stands on line 48 today, and stood on lines 32, 33, 41 and 42 in earlier commits, which the scan of the whole history still reads
+tests/fixtures/binding/exec_sha256.json:generic-api-key:48
 tests/fixtures/binding/exec_sha256.json:generic-api-key:42
 tests/fixtures/binding/exec_sha256.json:generic-api-key:41
 tests/fixtures/binding/exec_sha256.json:generic-api-key:33
