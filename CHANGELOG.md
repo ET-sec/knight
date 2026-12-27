@@ -6,6 +6,8 @@ Each line is one merged pull request, with its merge date and a link to its last
 
 ### Added
 
+- `knight campaign watch` shows a running engagement on one screen, and `knight pause` holds a campaign loop until you continue it.
+- On Linux, Knight reads a tool's output in a separate process with limits, and the kernel refuses all but 19 system calls for it.
 - Reports show the request behind each confirmed web attack, what the check compared, and the cleanup still owed.
 - The approval screen shows the whole command before you sign it, and names a large input file by its size and hash.
 
@@ -19,6 +21,7 @@ Each line is one merged pull request, with its merge date and a link to its last
 
 ### Fixed
 
+- Twenty three fixes to refusals, records and tool handling. Among them: an excluded organization, network or account now refuses a public lookup, no tool container leaves a core file, and a second look settles a web finding only at an address it was seen at.
 - A stop signal now always ends the relay and Knight's background service. In rare cases it went unheard and the process had to be killed, which could lose its last record.
 - A scope that excludes a system by name must list its addresses, and Knight refuses those too.
 - When a refused call holds a secret of a kind Knight knows, the secret stays out of the audit log, the report and the bundle.
