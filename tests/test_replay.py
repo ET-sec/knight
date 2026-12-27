@@ -1823,11 +1823,13 @@ def test_a_burst_reads_the_actions_uses_one_second_before_it_and_one_second_afte
 def test_the_read_after_the_burst_waits_one_second_from_its_last_reply_not_from_its_release(uses_target):
     # Every copy's reply comes half a second after its request, so a read
     # timed from the release would come half a second after the last reply.
+    # The stand-in stamps a reply once it has written it, a moment after the tool may have read it, so a wait of one
+    # second can read a few milliseconds short here: 0.05 s are allowed for that.
     uses_target.delay = 0.5
     proc = run(race_args(uses_target.port, copies=3, uses=USES_READ))
     assert proc.returncode == 0, proc.stderr
     assert [(m, p) for _, m, p, _ in uses_target.seen][-1] == ("GET", "/api/redeem/uses") and len(uses_target.replied) == 3
-    assert uses_target.seen[-1][0] - max(uses_target.replied) >= 1.0, (uses_target.seen[-1][0], uses_target.replied)
+    assert uses_target.seen[-1][0] - max(uses_target.replied) >= 0.95, (uses_target.seen[-1][0], uses_target.replied)
 
 
 def test_a_burst_named_uses_none_reads_nothing_and_its_lines_carry_no_count(uses_target):
