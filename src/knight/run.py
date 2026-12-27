@@ -9780,7 +9780,7 @@ def _execute(
         # (guard.start, container.Isolation); no call is handed one.
         isolation = call_isolation(prof, container.Isolation(
             guarded_to["network"], call["run_id"], call["engagement"], call["lane"], allowed=guarded_to["allowed"], port=guarded_to["port"], call_id=call_id, attempt=attempt,
-            deadline=hard, isolation=isolation_class, max_output=output_cap, holder_image=holder_image, seccomp_sha256=seccomp_sha256, **road,
+            deadline=hard, isolation=isolation_class, max_output=output_cap, holder_image=holder_image, seccomp_sha256=seccomp_sha256, daemon_id=ident["id"], **road,
         ))
         guarded_to = record_egress(prof, guarded_to)
         if cut_by is not None:

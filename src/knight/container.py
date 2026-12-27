@@ -100,7 +100,10 @@ catches a memory kill Docker's State may miss. Docker.run then removes the
 tool container, and the holder last, with docker rm -f in a `finally`, on
 every path out of the run: a timeout, a read that failed and an interrupt
 included. A removal the daemon does not confirm marks the call unstopped,
-as a guard's does. What acts on the record is the caller's, which weighs
+as a guard's does. So does a daemon that, asked after the last removal,
+does not give the id the call's start records (Isolation.daemon_id): docker rm
+-f of a container the daemon does not have exits 0, so another daemon behind
+the same socket would confirm every removal. What acts on the record is the caller's, which weighs
 the two sources in one place (run.memory_verdict): run.py fails a tool
 call a memory kill either source names, whatever the tool exited, and fails
 closed one that neither source can settle unless docker run's own exit (125
@@ -449,6 +452,10 @@ class Isolation:
     callback: str | None = None
     callback_port: int | None = None
     oast: bool = False
+    # The id of the daemon the call's start records, which Docker._run asks for once more after the last removal
+    # (_changed). None for a spec whose call has no start yet, a name lookup's, which is then not asked. Last, so every
+    # spec built by position reads as before.
+    daemon_id: str | None = None
 
 
 # Why a gVisor tool never runs behind a guard (decision 0020, as amended): the reason is structural, so no fix to the
@@ -2280,7 +2287,7 @@ class Docker:
             raise daemons.DaemonError(f"{where} answered docker info with more than {MAX_INFO} bytes")
         try:
             info = json.loads(proc.stdout) if proc.stdout.strip() else None
-        except ValueError:
+        except (ValueError, RecursionError):  # a reply nested past the parser's depth is one Knight cannot read
             info = None
         # With a format, docker info prints what it has and names an unreachable daemon in ServerErrors, maybe with exit 0.
         errors = info.get("ServerErrors") if isinstance(info, dict) else None
@@ -2350,6 +2357,27 @@ class Docker:
         if why is None or "No such container" in why:
             return None
         return RunError(f"container {name} may not have been removed: {why}")
+
+    def _changed(self, started_on: str | None) -> Exception | None:
+        """None when the daemon still gives the id `started_on`, else why the call's containers may still stand on another.
+
+        Asked once the call's removals are over. Each removal takes a container the daemon does not have for gone, and
+        docker rm -f exits 0 for it, so a daemon that took over the socket during the call confirms them all while the
+        call's own containers run on behind it. A daemon that gave no answer is asked a second time, since one slow answer
+        after a heavy tool would spend a whole VM (run.mark_vm_spent, mark_knight_net_spent); one that gave another id is
+        not. The words name no id: the start holds the one that counts."""
+        if started_on is None:
+            return None
+        where = f"the Docker daemon {self.daemon.name} at {self.daemon.host}"
+        for last in (False, True):
+            try:
+                found = self.identity()["id"]
+            except (daemons.DaemonError, OSError) as exc:
+                if last:
+                    return RunError(f"the call's containers may not have been removed: Knight could not ask which daemon answered their removal: {exc}")
+            else:
+                break
+        return None if found == started_on else RunError(f"the call's containers may not have been removed: {where} is no longer the daemon the call started on")
 
     def _source(self, guard_name: str, isolation: Isolation, step: Callable[[float], float] | None) -> dict[str, str | None]:
         """What the commit is handed as its source: the guard's address as its daemon reports it, or None and fixed
@@ -2790,6 +2818,8 @@ class Docker:
         # Every container that may still stand is folded into `left`: the broker or proxy's, the tool's own (discarded),
         # the guard's, and the holder's, so a leftover of either feature reaches reconcile and halt.
         left = both_left(holder_left, relay_left(relay_report, name, egress_left(proxy_report, name, broker_left(report, name, both_left(discarded, left)))))
+        # Asked only when every removal was confirmed: one that was not has marked the call already.
+        left = left or self._changed(isolation.daemon_id)
         broker_unstarted(failed, left)
         try:
             outcome = ended(why, proc, failed, left, round(time.monotonic() - started, 3))

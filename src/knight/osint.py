@@ -2126,7 +2126,7 @@ def _execute(
         until = commit.guard_until(hard, window_end)
         isolation = container.Isolation(
             guard.EGRESS_NETWORK, call["run_id"], call["engagement"], LANE, allowed=call["destination_address"], port=call["egress_port"], guard_image=guard_image,
-            call_id=call_id, attempt=ATTEMPT, deadline=hard, until=until, holder_image=holder_image,
+            call_id=call_id, attempt=ATTEMPT, deadline=hard, until=until, holder_image=holder_image, daemon_id=ident["id"],
         )
         launch = None
         if prof.broker is not None:

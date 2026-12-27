@@ -8557,7 +8557,7 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
         # Its spec carries the call's output cap, the harness cap for a catalog entry that names none.
         ("nmap", "img-nmap", container.Isolation(
             "knight-lab", "r1", "lab-001", "scout", allowed="172.18.0.2", guard_image="guard-img", call_id=call_id, attempt=1,
-            deadline=hard, until=hard + timedelta(seconds=120), max_output=container.MAX_OUTPUT, holder_image="holder-img",
+            deadline=hard, until=hard + timedelta(seconds=120), max_output=container.MAX_OUTPUT, holder_image="holder-img", daemon_id="test-daemon",
         ), profile.load("scout", "nmap").timeout_seconds),
     ]
     assert json.loads(sealed.text(result.record))["egress"] == {"network": "knight-lab", "allowed": "172.18.0.2", "port": None}
@@ -8774,8 +8774,8 @@ def test_the_rootless_check_asks_the_daemon_the_call_runs_on(verified, home, doc
     assert over.status == "done", over.reasons
     # The call runs, so the holder reads the daemon's default runtime (_default_runtime) then its cgroup driver
     # (_driver), both once (cached on the call's backend), after the identity read; a refused call above
-    # does not, so its argvs stay the one identity read.
-    assert rootless.argvs == [dockerinfo.ARGV, [*dockerinfo.ARGV[:-1], "{{.DefaultRuntime}}"], [*dockerinfo.ARGV[:-1], "{{.CgroupDriver}}"]]
+    # does not, so its argvs stay the one identity read. The last read asks the id once more after the removals.
+    assert rootless.argvs == [dockerinfo.ARGV, [*dockerinfo.ARGV[:-1], "{{.DefaultRuntime}}"], [*dockerinfo.ARGV[:-1], "{{.CgroupDriver}}"], dockerinfo.ARGV]
     assert json.loads(sealed.text(over.record))["daemon"] == {**DAEMON, "id": dockerinfo.ENGINE_ID}
 
 
@@ -9698,6 +9698,23 @@ def _held(seq):
 
 def _starts():
     return [e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
+
+
+@needs_opa
+def test_a_call_whose_daemon_was_replaced_while_it_ran_keeps_its_start_open(verified, home, docker, monkeypatch):
+    # Another daemon behind the same socket has none of the call's containers, and Docker answers each removal as done,
+    # so the outcome closed the start while the tool may have run on behind the socket, and no halt ever told it.
+    real = container.Docker.identity
+    ran = lambda: any("-sL" not in argv for argv in docker.argvs)  # noqa: E731 - the tool, not the name lookup before it
+    monkeypatch.setattr(container.Docker, "identity", lambda self: {**real(self), "id": "another-1"} if ran() else real(self))
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    (start,) = _starts()
+    entry = _calls()[-1]
+    assert start["data"]["daemon"]["id"] == "test-daemon" and entry["daemon"]["id"] == "test-daemon"
+    assert entry["unstopped"] is True and "is no longer the daemon the call started on" in json.loads(sealed.text(result.record))["cleanup"]
+    # The run's own second check asks the same socket and gets the other id, so it releases nothing.
+    assert _open_starts() == [start["seq"]]
 
 
 @needs_opa

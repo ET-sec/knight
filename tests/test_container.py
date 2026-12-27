@@ -516,6 +516,7 @@ def test_a_daemon_that_does_not_answer_is_refused_in_the_docker_command_lines_wo
     (b"x" * (2 * 1024 * 1024), "answered docker info with more than 1048576 bytes"),
     (b"not json", "answered docker info with something other than a JSON object"),
     (b"[1, 2]", "answered docker info with something other than a JSON object"),
+    (b"[" * 500_000, "answered docker info with something other than a JSON object"),
 ])
 def test_a_reply_knight_cannot_read_is_refused_and_read_only_to_its_cap(real_identity, monkeypatch, out, why):
     # VM root can send an endless reply (decision 0020's residual list), so Knight keeps at most 1 MiB and stops the
@@ -1600,6 +1601,78 @@ def test_a_guard_that_cannot_be_removed_after_a_finished_tool_keeps_its_output(m
     assert outcome.proc is not None and outcome.proc.returncode == 0 and outcome.stopped is None
     assert outcome.guarded and outcome.unstopped and outcome.seconds is not None
     assert outcome.cleanup == f"egress guard {NAME}-guard may not have been removed: docker rm did not finish in 60 seconds"
+
+
+def _answering(monkeypatch, *said):
+    """The daemon's id each time Docker.identity asks for it, in order: an id, or an exception it raises."""
+    asked, answers = [], iter(said)
+
+    def identity(self):
+        asked.append(self.daemon.host)
+        found = next(answers)
+        if isinstance(found, Exception):
+            raise found
+        return {"id": found}
+
+    monkeypatch.setattr(container.Docker, "identity", identity)
+    return asked
+
+
+@pytest.mark.parametrize("rm", ["ok", "gone"])
+def test_a_removal_answered_by_another_daemon_confirms_nothing(monkeypatch, rm):
+    # Docker answers docker rm -f of a container it does not have with exit 0, and "No such container" counted as gone
+    # too, so a daemon that took over the socket during the call confirmed the removal of a tool it never had.
+    box, _ = other_daemon(monkeypatch, rm=rm)
+    asked = _answering(monkeypatch, "another-1")
+    outcome = box.run(PROF, ARGV, "knight-nmap:test", replace(GUARDED, daemon_id="test-daemon"), name=NAME, timeout=7)
+    assert outcome.unstopped and outcome.proc is not None and outcome.proc.returncode == 0
+    assert outcome.cleanup == f"the call's containers may not have been removed: the Docker daemon other at {OTHER.host} is no longer the daemon the call started on"
+    assert asked == [OTHER.host]
+
+
+def test_a_daemon_that_gives_the_starts_id_again_confirms_its_removals(monkeypatch):
+    # A pin: the same id leaves the outcome as it was, and it is asked once, after the last removal.
+    box, log = other_daemon(monkeypatch)
+    asked = _answering(monkeypatch, "test-daemon")
+    outcome = box.run(PROF, ARGV, "knight-nmap:test", replace(GUARDED, daemon_id="test-daemon"), name=NAME, timeout=7)
+    assert not outcome.unstopped and outcome.cleanup is None and asked == [OTHER.host]
+    assert log[-1] == ("remove", f"{NAME}-guard", OTHER.host)
+
+
+def test_a_daemon_that_does_not_say_who_removed_the_containers_confirms_nothing(monkeypatch):
+    box, _ = other_daemon(monkeypatch)
+    asked = _answering(monkeypatch, OSError("no docker"), daemons.DaemonError("docker info did not finish"))
+    outcome = box.run(PROF, ARGV, "knight-nmap:test", replace(GUARDED, daemon_id="test-daemon"), name=NAME, timeout=7)
+    assert outcome.unstopped
+    assert outcome.cleanup == "the call's containers may not have been removed: Knight could not ask which daemon answered their removal: docker info did not finish"
+    assert len(asked) == 2
+
+
+@pytest.mark.parametrize(("second", "unstopped"), [("test-daemon", False), ("another-1", True)])
+def test_a_daemon_that_gave_no_answer_is_asked_a_second_time(monkeypatch, second, unstopped):
+    # One slow answer after a heavy tool would spend a whole VM, and the second answer still has to be the start's id.
+    box, _ = other_daemon(monkeypatch)
+    asked = _answering(monkeypatch, daemons.DaemonError("docker info did not finish"), second)
+    outcome = box.run(PROF, ARGV, "knight-nmap:test", replace(GUARDED, daemon_id="test-daemon"), name=NAME, timeout=7)
+    assert outcome.unstopped is unstopped and (outcome.cleanup is not None) is unstopped and len(asked) == 2
+
+
+def test_a_tool_cut_at_its_timeout_on_a_replaced_daemon_is_unstopped(monkeypatch):
+    box, _ = other_daemon(monkeypatch, hang=True)
+    _answering(monkeypatch, "another-1")
+    with pytest.raises(container.UnstoppedError, match="did not finish in 7 seconds and was killed; .* no longer the daemon the call started on"):
+        box.run(UNWRAPPED, ARGV, "knight-nmap:test", replace(GUARDED, daemon_id="test-daemon"), name=NAME, timeout=7)
+
+
+def test_the_id_is_not_asked_when_a_removal_was_refused_or_the_spec_names_none(monkeypatch):
+    # Pins: a removal not confirmed has marked the call already, and a name lookup's spec names no daemon id.
+    box, _ = other_daemon(monkeypatch, rm="refused")
+    asked = _answering(monkeypatch)
+    outcome = box.run(PROF, ARGV, "knight-nmap:test", replace(GUARDED, daemon_id="test-daemon"), name=NAME, timeout=7)
+    assert outcome.unstopped and outcome.cleanup.startswith(f"container {NAME} may not have been removed: ")
+    box, _ = other_daemon(monkeypatch)
+    outcome = box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
+    assert not outcome.unstopped and asked == []
 
 
 # --- A kill or a removal Knight could not confirm is never recorded as done ---------

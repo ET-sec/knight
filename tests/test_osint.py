@@ -5793,6 +5793,18 @@ def test_a_lookup_whose_daemon_does_not_answer_fails_before_the_wait_with_its_qu
     assert len(box.cmds) == 1 and len(box.guards) == 2 and box.sleeps == [] and lock.read_text() == stamped
 
 
+@needs_opa
+def test_a_lookup_whose_daemon_was_replaced_while_it_ran_keeps_its_start_open(signed, box, monkeypatch):
+    # The removals are answered by a daemon that never had the fetcher, so they confirm nothing about it.
+    real = osint.container.Docker.identity
+    monkeypatch.setattr(osint.container.Docker, "identity", lambda self: {**real(self), "id": "another-1"} if box.cmds else real(self))
+    box.outputs = [crtsh_reply()]
+    assert go(box, call(), verified(signed)).status == "done"
+    q = entries(osint.QUERY)[-1]
+    assert q["unstopped"] is True and "is no longer the daemon the call started on" in q["cleanup"]
+    assert len(audit.open_starts(audit.read("lab-001"))) == 1
+
+
 def test_exploit_class_osint_work_needs_a_rootless_runtime(signed, box, exploit_source, monkeypatch):
     # osint never asked the runtime, so a source that became exploit class would run on a rootful daemon with no
     # refusal and no override on record (decision 0007). It follows run's rule, with no override for a lookup.
