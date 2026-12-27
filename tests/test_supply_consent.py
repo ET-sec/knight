@@ -171,14 +171,15 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
     # 2e's limit c: the screen says "no signer identity, pinned hash only"). Why, for each, is the test below's.
     # smugglex joined them, so no block on the screen says the install refuses its tool. The Web Cache Vulnerability
     # Scanner is none of them; its block is naabu's kind, below.
-    for tool in ("zap", "scrapling", "garak", "mcp-scan", "pyrit", "smugglex", "invoke-atomic", "playwright", "proxy"):
+    for tool in ("zap", "scrapling", "garak", "mcp-scan", "pyrit", "smugglex", "playwright", "proxy"):
         found = block(text, tool)
         named = f"{tool}, {supply.IN_HOUSE[tool]['what']}," if tool in supply.IN_HOUSE else tool
         assert "Upstream signs: nothing Knight checks; Knight checks the hash in the lock" in found
         assert f"Exempt by name: no signer identity, pinned hash only. {named} {supply.EXEMPT_WORDS[tool]}; the install " \
                "checks this lock against the pins its build folder builds from" in found
         assert "Not installed yet" not in found and "License note" not in found
-    assert "Not installed yet" not in text
+    # invoke-atomic is proposed and nobody agreed to its install; no other block says the install refuses its tool.
+    assert [b.split(" ", 1)[0] for b in text.split("\n\n") if "Not installed yet" in b] == ["invoke-atomic"]
     assert "Artifact image: ghcr.io/zaproxy/zaproxy:2.17.1@sha256:" in block(text, "zap")
     assert "167876 bytes" in block(text, "scrapling")
     # Playwright's lock names both Linux wheels, and every tool with a trust row now
@@ -203,7 +204,9 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
 # The screen says why each tool exempt by name has no signer identity, in words its trust
 # row gives. garak, mcp-scan and pyrit have none to check, as PyPI publishes no attestation for their releases; ZAP and
 # Scrapling keep the spike P3 words. The test below failed before its fix: one sentence named spike P3 for all four.
-def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_install):
+def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_install, monkeypatch):
+    # invoke-atomic's words come back with a yes to its install, so the test stands one in.
+    monkeypatch.setattr(supply, "PROPOSED_AGREED", supply.PROPOSED_AGREED | {"invoke-atomic": ("2026-12-22", "a yes in a test", "a test")})
     text = supply.screen().text
     rows = {row.tool: row for row in supply.trust_rows()}
     lines = (supply.folder() / "trust.yaml").read_text(encoding="utf-8").splitlines()
@@ -246,10 +249,17 @@ def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_i
             assert other not in found
 
 
-def test_invoke_atomic_shows_its_own_words_and_never_the_pypi_sentence(no_install):
+def test_invoke_atomic_shows_its_own_words_and_never_the_pypi_sentence(no_install, monkeypatch):
     # The garak sentence names PyPI and would be false for invoke-atomic, whose upstreams are
     # a GitHub release, the PowerShell Gallery, a git commit and the Ubuntu archive.
     found = block(supply.screen().text, "invoke-atomic")
+    # The catalog calls it proposed and nobody agreed to its install, so its block says that in place of the
+    # exempt line, which comes back with the yes.
+    assert "  Not installed yet: invoke-atomic is proposed in the catalog and Knight's maintainer has not agreed yet to install it, so this install refuses invoke-atomic and fetches nothing for it" in found
+    assert "Exempt by name" not in found
+    monkeypatch.setattr(supply, "PROPOSED_AGREED", supply.PROPOSED_AGREED | {"invoke-atomic": ("2026-12-22", "a yes in a test", "a test")})
+    found = block(supply.screen().text, "invoke-atomic")
+    assert "Not installed yet" not in found
     assert "invoke-atomic installs by pinned hash only: its upstreams publish no signature Knight can check; the " \
            "install checks this lock against the pins its build folder builds from" in found
     assert "PyPI" not in found and "nobody has yet confirmed" not in found

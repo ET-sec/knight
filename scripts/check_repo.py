@@ -2188,9 +2188,14 @@ def check_tool_locks(errors: list[str]) -> None:
     each lock as the run time does, and a lock git does not track would be covered by a local build's hash and by no
     one else's. A lock that came out inside its trust row's cooldown is reported in fetch's words: an exempt tool's, as
     its install refuses it, and every other lock's too,
-    a Go build's from source among them.
+    a Go build's from source among them. Each proposed tool the install takes all the same carries
+    the day and the words of the yes behind it (supply.agreed_problems).
     """
     found = supply.lock_problems(ROOT, today=utc_today())
+    try:
+        found.extend(supply.agreed_problems(ROOT))
+    except supply.LockError as exc:
+        found.append(str(exc))
     names = set(tracked.files(ROOT))
     for path in ROOT.glob(f"*/{supply.LOCK}"):
         name = f"{path.parent.name}/{supply.LOCK}"

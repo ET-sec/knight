@@ -390,7 +390,8 @@ def installed_tools(tmp_path_factory: pytest.TempPathFactory) -> dict[str, bytes
         mp.setattr(supply, "_install_one", install_one)
         with redirect_stdout(out), redirect_stderr(err):
             code = cli.main(["tools", "install", "--accept-lock", shown.lock_sha256])
-        wanted = {row["tool"] for row in shown.tools}
+        # A tool the screen says the install refuses is left out by design, in words (supply.refusal).
+        wanted = {row["tool"] for row in shown.tools} - set(shown.refused)
         missing = wanted - set(supply.manifest()) if code == 0 else wanted
         folder = supply.machine_lock_path().parent
         if not missing:

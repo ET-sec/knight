@@ -35,7 +35,7 @@ def check(tmp_path, monkeypatch):
         mod.check_trust_roots(errors)
         return errors
 
-    run.root = tmp_path
+    run.root, run.mod = tmp_path, mod
     return run
 
 
@@ -106,6 +106,18 @@ def test_supply_starts_no_timer_thread_or_sudo():
     names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
     assert not (attributes | names | from_signal) & {"setitimer", "alarm", "Timer", "Thread", "Popen", "fork", "daemon"}
     assert "sudo" not in source.lower()
+
+
+def test_a_proposed_tools_install_without_a_day_or_the_words_of_its_yes_fails(check, monkeypatch):
+    """The checker asks supply.agreed_problems. Failed before: nothing held a yes to its day and its words."""
+    def said() -> list[str]:
+        errors: list[str] = []
+        check.mod.check_tool_locks(errors)
+        return [e for e in errors if "PROPOSED_AGREED" in e]
+
+    assert said() == []
+    monkeypatch.setattr(check.mod.supply, "PROPOSED_AGREED", {"invoke-atomic": ("", "", ""), "nmap": ("2026-12-22", "the owner said yes", "a test")})
+    assert len(said()) == 2 and [sum(tool in e for e in said()) for tool in ("nmap", "invoke-atomic")] == [1, 1]
 
 
 def test_a_row_for_one_of_knights_own_builds_passes_and_the_catalog_may_not_name_it(check):

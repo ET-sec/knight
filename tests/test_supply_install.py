@@ -30,7 +30,6 @@ TARBALL = "nmap-7.993.tar.bz2"
 # The tools the consent screen lists, in catalog order, with each one's build folder.
 FOLDERS = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "playwright": "browser", "scrapling": "crawler", "garak": "garak",
            "pyrit": "pyrit", "mcp-scan": "agent-scan", "smugglex": "smugglex", "web-cache-vulnerability-scanner": "wcvs",
-           "invoke-atomic": "invoke-atomic",
            # Knight's own recording relay, after the catalog's tools (17B's W1a, supply.IN_HOUSE).
            "proxy": "proxy"}
 ROW_KEYS = {"tool", "version", "lock_entry_sha256", "context_sha256", "tag", "image_id", "daemon", "built"}
@@ -137,8 +136,20 @@ def consent(repo: Path) -> dict:
                           root=repo)
 
 
+# The tools the screen lists and every install refuses: the catalog calls invoke-atomic proposed, and supply.PROPOSED_AGREED holds
+# no yes to it. The helpers below hold it to that refusal and hand the tests the rest.
+REFUSED = {"invoke-atomic": "invoke-atomic is proposed in the catalog and Knight's maintainer has not agreed yet to install it, so this install refuses invoke-atomic and fetches nothing for it"}
+
+
+def taken(results: list[dict]) -> list[dict]:
+    """The install's results less the tools in REFUSED, each of which is refused at the fetch stage, not installable."""
+    refused = {r["tool"]: (r["status"], r["stage"], r["not_installable"]) for r in results if r["tool"] in REFUSED}
+    assert refused == dict.fromkeys(REFUSED, ("failed", "fetch", True)), refused
+    return [r for r in results if r["tool"] not in REFUSED]
+
+
 def install(repo: Path) -> dict[str, dict]:
-    return {r["tool"]: r for r in supply.install(consent(repo), repo, docker=daemons.lanes())}
+    return {r["tool"]: r for r in taken(supply.install(consent(repo), repo, docker=daemons.lanes()))}
 
 
 def context_of(repo: Path, folder: str) -> str:
@@ -146,7 +157,73 @@ def context_of(repo: Path, folder: str) -> str:
 
 
 def install_entries() -> list[dict]:
-    return [e for e in supply.tools_entries() if e["kind"] in (supply.INSTALLED, supply.INSTALL_FAILED)]
+    """The install entries of the tools chain, less the refusals of the tools in REFUSED."""
+    return [e for e in supply.tools_entries() if e["kind"] in (supply.INSTALLED, supply.INSTALL_FAILED) and e["data"]["tool"] not in REFUSED]
+
+
+def test_a_proposed_tool_nobody_agreed_to_is_refused_and_builds_nothing(repo, store, monkeypatch):
+    """Failed before: the install never asked for the status, so a live switch alone fetched and built a tool
+    the gate still refuses. Shut unless its name stands on the list with a yes, whatever the status says."""
+    results = {r["tool"]: r for r in supply.install(consent(repo), repo, docker=daemons.lanes())}
+    assert (results["invoke-atomic"]["status"], results["invoke-atomic"]["not_installable"], results["invoke-atomic"]["reason"]) == ("failed", True, REFUSED["invoke-atomic"])
+    assert not [t for t in store.built() if t.startswith("knight-invoke-atomic:")] and "invoke-atomic" not in supply.manifest()
+    catalog = supply._catalog_tools(repo)
+    assert catalog["invoke-atomic"]["status"] == "proposed" and supply.PROPOSED_AGREED == {}
+    rows = {row.tool: row for row in supply.trust_rows(repo)}
+    for status in ("proposed", "retired", "refused", "withdrawn", "Current", "", None):
+        listed = catalog | {"nmap": catalog["nmap"] | {"status": status}}
+        assert "Knight's maintainer has not agreed yet to install it, so this install refuses nmap" in supply.refusal(rows["nmap"], listed), status
+    # The gate runs a deprecated tool, so it installs as well; a line opens a proposed tool and no other.
+    assert supply.refusal(rows["nmap"], catalog | {"nmap": catalog["nmap"] | {"status": "deprecated"}}) is None
+    assert "refuses nmap" in supply.refusal(rows["nmap"], {}) and supply.refusal(rows["nmap"], catalog) is None
+    # Knight's own relay is no catalog tool; a whole line opens a proposed tool, and neither a retired one nor a missing signer.
+    assert supply.refusal(rows["proxy"], catalog) is None
+    monkeypatch.setattr(supply, "PROPOSED_AGREED", {"invoke-atomic": ("2026-12-22", "a yes in a test", "a test")})
+    assert supply.refusal(rows["invoke-atomic"], catalog) is None
+    assert "refuses invoke-atomic" in supply.refusal(rows["invoke-atomic"], catalog | {"invoke-atomic": catalog["invoke-atomic"] | {"status": "retired"}})
+    monkeypatch.setattr(supply, "NO_IDENTITY_EXEMPT", frozenset())
+    assert supply.refusal(rows["invoke-atomic"], catalog) == "Knight pins no identity for invoke-atomic's upstream, so this install refuses invoke-atomic and fetches nothing for it"
+
+
+def test_a_proposed_tool_with_a_whole_yes_installs(repo, store, monkeypatch):
+    """The other way round: the line, and nothing else, is what lets a proposed tool in."""
+    monkeypatch.setattr(supply, "PROPOSED_AGREED", {"invoke-atomic": ("2026-12-22", "a yes in a test", "a test")})
+    results = {r["tool"]: r for r in supply.install(consent(repo), repo, docker=daemons.lanes())}
+    assert results["invoke-atomic"]["status"] == "installed" and "invoke-atomic" in supply.manifest()
+
+
+DAY, WORDS, WHERE = "2026-12-22", "the owner said yes", "a test"
+NO_YES = [None, "yes", (), (DAY, WORDS), (DAY, WORDS, WHERE, "more"), [DAY, WORDS, WHERE], ("", "", ""), (None, None, None), ("", WORDS, WHERE), ("2026-13-40", WORDS, WHERE),
+          ("20261222", WORDS, WHERE), ("2099-01-01", WORDS, WHERE), (DAY, "", WHERE), (DAY, "yes", WHERE), (DAY, "- - -", WHERE), (DAY, WORDS, ""), (DAY, WORDS, "- -")]
+
+
+@pytest.mark.parametrize("line", NO_YES, ids=repr)
+def test_a_line_that_is_no_whole_yes_opens_nothing_and_fails_the_checker(repo, monkeypatch, line):
+    """The install asked for the name alone, and a line with no day and no words installed, in lab jobs
+    that run beside check_repo and do not wait for it. One function reads a line for both."""
+    monkeypatch.setattr(supply, "PROPOSED_AGREED", {"invoke-atomic": line})
+    (row,) = [row for row in supply.trust_rows(repo) if row.tool == "invoke-atomic"]
+    assert "Knight's maintainer has not agreed yet to install it, so this install refuses invoke-atomic" in supply.refusal(row, supply._catalog_tools(repo))
+    assert supply.screen(repo).refused.keys() == {"invoke-atomic"}
+    (problem,) = supply.agreed_problems(repo)
+    assert problem.startswith("supply.PROPOSED_AGREED: invoke-atomic ")
+
+
+def test_every_line_the_install_goes_by_is_whole_and_its_tool_is_still_proposed(repo, monkeypatch):
+    assert supply.agreed_problems(repo) == [] and supply.PROPOSED_AGREED == {}
+    monkeypatch.setattr(supply, "PROPOSED_AGREED", {"invoke-atomic": (DAY, WORDS, WHERE)})
+    day = datetime.date.fromisoformat(DAY)
+    assert supply.agreed_problems(repo) == [] and supply.agreed_problem("invoke-atomic", today=day) is None
+    assert supply.agreed_problem("invoke-atomic", today=day - datetime.timedelta(days=1)) == "invoke-atomic names a day to come, 2026-12-22"
+    for tool in ("nmap", "nobody"):
+        monkeypatch.setattr(supply, "PROPOSED_AGREED", {tool: (DAY, WORDS, WHERE)})
+        assert supply.agreed_problems(repo) == [f"supply.PROPOSED_AGREED: the catalog does not call {tool} proposed, so its line goes out"]
+
+
+def test_the_statuses_that_install_are_the_gates_own():
+    gate = (Path(__file__).resolve().parents[1] / "policy" / "gate.rego").read_text(encoding="utf-8")
+    (said,) = re.findall(r"(?m)^runnable := \{([^}]*)\}$", gate)
+    assert set(re.findall(r'"([a-z]+)"', said)) == supply.RUNNABLE
 
 
 def test_a_consented_install_records_each_image_id_in_the_manifest(repo, store):
@@ -178,7 +255,7 @@ def test_a_consented_install_records_each_image_id_in_the_manifest(repo, store):
     # naabu is built.
     for e in entries:
         tool = e["data"]["tool"]
-        if tool in ("zap", "scrapling", "garak", "mcp-scan", "pyrit", "smugglex", "invoke-atomic", "playwright", "proxy"):
+        if tool in ("zap", "scrapling", "garak", "mcp-scan", "pyrit", "smugglex", "playwright", "proxy"):
             assert e["data"] == rows[tool].as_dict() | {"exempt": supply.EXEMPT_BY_NAME}, e["data"]
         else:
             assert set(e["data"]) == ROW_KEYS and e["data"] == rows[tool].as_dict()
@@ -462,16 +539,16 @@ COOLDOWN_DAY = datetime.date(2026, 12, 7)
 
 
 def _released(repo: Path, released: datetime.date) -> dict[str, dict]:
-    """Each exempt tool's lock dated `released`, installed on COOLDOWN_DAY."""
-    for tool in supply.NO_IDENTITY_EXEMPT:
+    """Each exempt tool's lock dated `released`, installed on COOLDOWN_DAY; one refused before its lock is read (REFUSED) aside."""
+    for tool in supply.NO_IDENTITY_EXEMPT - set(REFUSED):
         edit_lock(repo, FOLDERS[tool], lambda entry: entry.update(released=released.isoformat()))
-    return {r["tool"]: r for r in supply.install(consent(repo), repo, docker=daemons.lanes(), today=COOLDOWN_DAY)}
+    return {r["tool"]: r for r in taken(supply.install(consent(repo), repo, docker=daemons.lanes(), today=COOLDOWN_DAY))}
 
 
 def test_a_tool_exempt_by_name_released_inside_its_cooldown_refuses_in_fetchs_words(repo, store):
     rows = {row.tool: row for row in supply.trust_rows(repo)}
     found = _released(repo, COOLDOWN_DAY)
-    for tool in sorted(supply.NO_IDENTITY_EXEMPT):
+    for tool in sorted(supply.NO_IDENTITY_EXEMPT - set(REFUSED)):
         refused, days = found[tool], rows[tool].cooldown_days
         assert days >= 1
         words = (f"{tool} {lock(repo, FOLDERS[tool])['version']} came out on {COOLDOWN_DAY}, under the {days}-day "
@@ -873,7 +950,7 @@ def test_an_install_refuses_while_another_install_or_a_call_holds_the_install_lo
         os.close(fd)
     assert store.built() == [] and supply.manifest() == {} and install_entries() == []
     # Once it is let go, the same consent installs.
-    assert {r["status"] for r in supply.install(given, repo, docker=daemons.lanes())} == {"installed"}
+    assert {r["status"] for r in taken(supply.install(given, repo, docker=daemons.lanes()))} == {"installed"}
 
 
 def test_call_hold_bounds_the_wait_and_refuses_infra_transient_when_an_install_holds_the_lock(monkeypatch):
@@ -1162,7 +1239,7 @@ def test_a_row_settling_rolls_back_is_reported_failed_at_chain(repo, store, monk
         return real(kind, data)
 
     monkeypatch.setattr(supply, "_tools_append", refusing_once)
-    results = supply.install(consent(repo), repo, docker=daemons.lanes())
+    results = taken(supply.install(consent(repo), repo, docker=daemons.lanes()))
     first = results[0]
     assert (first["tool"], first["status"], first["stage"], first["not_installable"]) == ("nmap", "failed", "chain",
                                                                                          False), results

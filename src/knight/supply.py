@@ -128,6 +128,14 @@ NO_IDENTITY = frozenset({"registry_digest", "pypi_hash", "none"})
 # pins an h11 release PyPI attests, once Knight has a verifier for that attestation, as for garak and playwright.
 NO_IDENTITY_EXEMPT = frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic", "playwright", "smugglex",
                                 "proxy"})
+# The statuses the gate lets run (policy/gate.rego `runnable`, held equal by a test); a tool of either installs.
+RUNNABLE = frozenset({"current", "deprecated"})
+# The proposed tools the install takes all the same, each with the day of the maintainer's yes, the maintainer's own words, and where
+# they stand. Nobody else's word puts a name here. The install and the daily freshness scan look at
+# the whole line and not at the name alone (`agreed_problem`), so a proposed tool with no line, or with one that lacks a
+# part, is refused; scripts/check_repo.py refuses such a line too, and one for a tool that is proposed no longer. The gate
+# refuses every call of a proposed tool all the same. No proposed tool has a yes today, so the list is empty.
+PROPOSED_AGREED: dict[str, tuple[str, str, str]] = {}
 # What the tools chain's tool_installed entry for such a tool says, under "exempt".
 EXEMPT_BY_NAME = "no signer identity, exempt by name"
 # What the consent screen says after the tool's name of why it installs with no signer identity, as its trust row
@@ -2121,12 +2129,15 @@ class ConsentError(Exception):
 
 @dataclass(frozen=True)
 class Screen:
-    """The consent screen as shown, the lock hash it names, its own SHA-256, and each tool's version and lock entry."""
+    """The consent screen as shown, the lock hash it names, its own SHA-256, each tool's version and lock entry, and why the
+    install refuses each tool it refuses."""
 
     text: str
     lock_sha256: str
     screen_sha256: str
     tools: tuple[dict[str, str], ...]
+    # Why the install refuses a tool of `tools`, by tool (`refusal`).
+    refused: dict[str, str]
 
 
 def tools_chain() -> Path:
@@ -2160,8 +2171,9 @@ def screen(root: Path | None = None) -> Screen:
              "the artifacts its official source publishes. On your yes it fetches each artifact from that source,",
              "checks it against the trust root this checkout pins, and builds the image here. Knight never ships",
              "the tools themselves.", ""]
+    refused = {tool: why for tool in order if (why := refusal(rows[tool], catalog)) is not None}
     for tool in order:
-        lines.extend(_block(tool, entries[tool], rows[tool], IN_HOUSE[tool] if tool in IN_HOUSE else catalog[tool]))
+        lines.extend(_block(tool, entries[tool], rows[tool], IN_HOUSE[tool] if tool in IN_HOUSE else catalog[tool], refused.get(tool)))
         lines.append("")
     unbuilt = [row.tool for row in rows.values() if row.tool not in folder_of]
     if unbuilt:
@@ -2173,11 +2185,11 @@ def screen(root: Path | None = None) -> Screen:
     digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
     tools = tuple({"tool": tool, "version": entries[tool]["version"], "lock_entry_sha256": lock_sha256(entries[tool])}
                   for tool in order)
-    return Screen(text=body + f"Screen SHA-256: {digest}\n", lock_sha256=lock_hash, screen_sha256=digest, tools=tools)
+    return Screen(text=body + f"Screen SHA-256: {digest}\n", lock_sha256=lock_hash, screen_sha256=digest, tools=tools, refused=refused)
 
 
-def _block(tool: str, entry: dict[str, Any], row: TrustRow, listed: dict[str, Any]) -> list[str]:
-    """The screen's lines for one tool. `listed` is its catalog entry, or for one of Knight's own builds its IN_HOUSE
+def _block(tool: str, entry: dict[str, Any], row: TrustRow, listed: dict[str, Any], refused: str | None) -> list[str]:
+    """The screen's lines for one tool. `refused` is why the install refuses it, or None. `listed` is its catalog entry, or for one of Knight's own builds its IN_HOUSE
     entry, whose first line says what it is and names its one package, since the lock's version is that package's."""
     source = str(listed.get("upstream", ""))
     license_line = f"  License: {listed.get('license', 'not named in the catalog')}"
@@ -2195,9 +2207,8 @@ def _block(tool: str, entry: dict[str, Any], row: TrustRow, listed: dict[str, An
     if tool in LICENSE_NOTED and listed.get("license_terms"):
         lines.append(f"  License terms: {listed['license_terms']}")
     lines.append(f"  Upstream signs: {_signs(row)}")
-    refusal = unfetchable(row)
-    if refusal is not None:
-        lines.append(f"  Not installed yet: {refusal}")
+    if refused is not None:
+        lines.append(f"  Not installed yet: {refused}")
     elif exempt(row):
         named = f"{tool}, {listed['what']}," if own else tool
         lines.append(f"  Exempt by name: no signer identity, pinned hash only. {named} {EXEMPT_WORDS[tool]}; the install "
@@ -2247,6 +2258,67 @@ def unfetchable(row: TrustRow) -> str | None:
         return (f"Knight has no verifier for kind {row.kind}, so this install refuses {row.tool} and fetches nothing "
                 "for it")
     return None
+
+
+def refusal(row: TrustRow, catalog: Any) -> str | None:
+    """Why the install refuses `row`'s tool, or None: `unfetchable`'s reason, or a status in `catalog` the gate does not let
+    run. A proposed tool passes only with a whole line in PROPOSED_AGREED. Knight's own builds (IN_HOUSE) have no status."""
+    why = unfetchable(row)
+    if why is not None or row.tool in IN_HOUSE:
+        return why
+    listed = catalog.get(row.tool) if isinstance(catalog, dict) else None
+    status = listed.get("status") if isinstance(listed, dict) else None
+    if status in RUNNABLE or (status == "proposed" and agreed_problem(row.tool) is None):
+        return None
+    return (f"{row.tool} is {status or 'not listed'} in the catalog and Knight's maintainer has not agreed yet to install it, so this install "
+            f"refuses {row.tool} and fetches nothing for it")
+
+
+def agreed_problem(tool: str, today: datetime.date | None = None) -> str | None:
+    """What is wrong with `tool`'s line in PROPOSED_AGREED, or None when it holds a real day that is not ahead of `today` (by
+    default the date in Coordinated Universal Time), words, and where they stand. Whether the words are a yes, a person reads."""
+    line = PROPOSED_AGREED.get(tool)
+    if not (isinstance(line, tuple) and len(line) == 3 and all(isinstance(part, str) for part in line)):
+        return f"{tool} has no line of a day, the maintainer's words and where they stand"
+    day, words, where = line
+    try:
+        dated = datetime.date.fromisoformat(day)
+    except ValueError:
+        dated = None
+    if dated is None or dated.isoformat() != day:
+        return f"{tool} names no day, written YYYY-MM-DD, of the maintainer's yes"
+    if dated > (today or datetime.datetime.now(datetime.UTC).date()):
+        return f"{tool} names a day to come, {day}"
+    if len(re.findall(r"[A-Za-z]+", words)) < 3 or len(re.findall(r"[A-Za-z]+", where)) < 1:
+        return f"{tool} carries no words of the maintainer's, or not where they stand"
+    return None
+
+
+def agreed_problems(root: Path | None = None) -> list[str]:
+    """What is wrong with PROPOSED_AGREED, for scripts/check_repo.py: each line's own problem (`agreed_problem`), and a line for
+    a tool the catalog does not call proposed, which has to go. Raises LockError when the catalog cannot be read."""
+    catalog, found = _catalog_tools(_repo(root)), []
+    for tool in sorted(PROPOSED_AGREED):
+        if (problem := agreed_problem(tool)) is not None:
+            found.append(f"supply.PROPOSED_AGREED: {problem}")
+        listed = catalog.get(tool) if isinstance(catalog, dict) else None
+        if not isinstance(listed, dict) or listed.get("status") != "proposed":
+            found.append(f"supply.PROPOSED_AGREED: the catalog does not call {tool} proposed, so its line goes out")
+    return found
+
+
+def status_refusal(row: TrustRow, root: Path | None = None) -> str | None:
+    """`refusal`'s reason when the catalog's status stands in the way: the daily freshness scan asks it before it builds. A
+    proposed tool with no whole line in PROPOSED_AGREED is one nobody may use yet, so it is named here even when its trust row
+    refuses it too, and the scan calls it no error; a retired tool is named when its row would take it. Every other status,
+    current and a misspelt one and none at all, gives None: that tool is built and scanned, or the scan's own check names it,
+    loudly. Raises LockError when the catalog cannot be read."""
+    catalog = _catalog_tools(_repo(root))
+    listed = catalog.get(row.tool) if isinstance(catalog, dict) else None
+    status = listed.get("status") if isinstance(listed, dict) else None
+    waits = status == "proposed" and agreed_problem(row.tool) is not None
+    gone = status == "retired" and unfetchable(row) is None
+    return refusal(row, catalog) if waits or gone else None
 
 
 def _artifact_line(artifact: dict[str, Any]) -> str:
@@ -2802,9 +2874,10 @@ def install(entry: dict[str, Any], root: Path | None = None, *, docker: Daemon,
         try:
             folder_of = {tool: name for name, tool in locked_folders(repo).items()}
             rows = {row.tool: row for row in trust_rows(repo)}
+            catalog = _catalog_tools(repo)
         except (TrustRootError, LockError) as exc:
             raise ConsentError(f"the checkout's tools cannot be read, so nothing is installed: {exc}") from exc
-        return dropped + [_install_one(tool, folder_of, rows, repo, docker, today) for tool in entry["data"]["tools"]]
+        return dropped + [_install_one(tool, folder_of, rows, repo, docker, today, catalog) for tool in entry["data"]["tools"]]
     finally:
         os.close(fd)
 
@@ -2849,7 +2922,7 @@ def _open_install_lock(error: type[Exception]) -> int:
 
 
 def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[str, TrustRow], repo: Path,
-                 docker: Daemon, today: datetime.date | None) -> dict[str, Any]:
+                 docker: Daemon, today: datetime.date | None, catalog: Any) -> dict[str, Any]:
     """Install one tool the consent lists; any failure is returned, recorded in the tools chain when the chain takes
     it, and leaves its install as it was: its manifest row, its machine lock row and the images on the daemon are what
     they were before.
@@ -2888,9 +2961,9 @@ def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[s
     row, name = rows.get(tool), folder_of.get(tool)
     if row is None or name is None:
         return failed("fetch", f"{tool} has no trust row or build folder in this checkout now, so nothing is fetched")
-    refusal = unfetchable(row)
-    if refusal is not None:
-        return failed("fetch", refusal, True)
+    refused = refusal(row, catalog)
+    if refused is not None:
+        return failed("fetch", refused, True)
     try:
         lock_entry = read_lock(name, repo)
     except LockError as exc:

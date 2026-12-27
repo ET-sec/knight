@@ -949,7 +949,8 @@ def tools_installed(root: Path | None = None, daemon: daemons.Daemon | None = No
     tool_state_untrusted. A tool not installed is a warning, as are an installed tag the daemon holds no image under
     (after a prune or a Docker reset; its calls refuse tool_not_installed, uncounted), a daemon that does not answer, an install record left behind (supply.install_record_path), which names a pending
     install, and a machine lock row the checkout's lock moved past (supply.moved_locks); a tool whose trust row pins
-    no identity and that is not exempt by name (supply.exempt) is named as not installable yet.
+    no identity and that is not exempt by name (supply.exempt), or whose status in the catalog keeps it
+    out (supply.refusal), is named as not installable yet.
     """
     failing, warning, notes = [], [], []
     record = supply.install_record_path()
@@ -969,10 +970,11 @@ def tools_installed(root: Path | None = None, daemon: daemons.Daemon | None = No
         failing.append(f"gpgv is not at any of {', '.join(supply.GPGV_PATHS)}, where knight tools install looks for it, "
                        "so it cannot check a release's signature; install GnuPG's gpgv")
     try:
-        listed = [tool["tool"] for tool in supply.screen(root).tools]
+        shown = supply.screen(root)
+        listed = [tool["tool"] for tool in shown.tools]
         rows = {row.tool: row for row in supply.trust_rows(root)}
         held = supply.manifest()
-        later = [tool for tool in listed if tool not in rows or supply.unfetchable(rows[tool]) is not None]
+        later = [tool for tool in listed if tool not in rows or tool in shown.refused]
         wanted = [tool for tool in listed if tool not in later]
         # Each wanted tool's row at the context its folder hashes to now, as a call names its image (binding).
         installed: dict[str, supply.ManifestRow] = {}
@@ -1021,8 +1023,10 @@ def tools_installed(root: Path | None = None, daemon: daemons.Daemon | None = No
                        "install to build it here")
     if here:
         notes.append(f"{', '.join(here)} installed")
-    if later:
-        notes.append(f"not installable yet: {', '.join(later)}, whose trust row pins no identity Knight verifies")
+    if unpinned := [tool for tool in later if tool not in rows or supply.unfetchable(rows[tool]) is not None]:
+        notes.append(f"not installable yet: {', '.join(unpinned)}, whose trust row pins no identity Knight verifies")
+    if asked := [tool for tool in later if tool not in unpinned]:
+        notes.append(f"not installable yet: {', '.join(asked)}, whose install Knight's maintainer has not agreed to yet")
     detail = "; ".join([*failing, *warning, *notes])
     return Check("tools", FAIL if failing else WARN if warning else OK, detail or "no third-party tool to install")
 

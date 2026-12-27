@@ -16,12 +16,12 @@ with KNIGHT_LAB_TESTS=1 and Docker, in CI's `lab` job, and never on a workstatio
    checked with gpgv against the pinned key), naabu (Go checksum database) and the Web Cache Vulnerability Scanner
    (built from source as naabu is, its modules checked against go.sum by the Go checksum database)
    are fetched, verified, built and written to the manifest with the id the Docker daemon gives each image. ZAP,
-   Playwright, Scrapling, garak, mcp-scan, PyRIT, smugglex and invoke-atomic have no pinned signer identity yet and
-   install exempt by name (supply.NO_IDENTITY_EXEMPT; invoke-atomic, smugglex): each
+   Playwright, Scrapling, garak, mcp-scan, PyRIT and smugglex have no pinned signer identity yet and
+   install exempt by name (supply.NO_IDENTITY_EXEMPT; smugglex): each
    lock is held to its build folder's pins, the builds pull ZAP's and Playwright's bases by digest, install the wheels
-   of Playwright, Scrapling, garak, mcp-scan and PyRIT by hash, and fetch the two release tarballs of smugglex and
-   invoke-atomic's PowerShell tarball, modules, technique file and Ubuntu packages each by its SHA-256, and
-   each `tool_installed` entry says "exempt". The command exits 0.
+   of Playwright, Scrapling, garak, mcp-scan and PyRIT by hash, and fetch the two release tarballs of smugglex each by
+   its SHA-256, and each `tool_installed` entry says "exempt". invoke-atomic is on the screen and is refused in words,
+   with nothing fetched or built, since the catalog calls it proposed. The command exits 0.
 3. A scout call (nmap) against the bundled lab, under an engagement of the test's own, runs on the installed image, and
    its chain holds a `tool_set` entry naming the lock hash before the call starts.
 
@@ -72,7 +72,10 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("proxy", "proxy", "MIT", "https://github.com/python-hyper/h11"))
 # The tools this install verifies against a pinned signer, and the ones it takes exempt by name with no identity.
 VERIFIED, EXEMPT = ("nmap", "naabu", "web-cache-vulnerability-scanner"), ("zap", "playwright", "scrapling", "garak", "mcp-scan",
-                                                                         "pyrit", "smugglex", "invoke-atomic", "proxy")
+                                                                         "pyrit", "smugglex", "proxy")
+# The screen's tools the install refuses in words, fetching and building nothing: the catalog calls invoke-atomic proposed and
+# supply.PROPOSED_AGREED holds no yes to it.
+REFUSED = ("invoke-atomic",)
 LOCK_HASH = re.compile(r"^Lock hash: ([0-9a-f]{64})$", re.MULTILINE)
 
 
@@ -124,6 +127,8 @@ def test_a_clean_runner_installs_every_debut_tool_on_consent_and_a_scout_call_ru
     assert len(chain) == 1 + len(SHOWN) and set(results) == {tool for tool, *_ in SHOWN}, chain
     for tool in (*VERIFIED, *EXEMPT):
         assert results[tool]["kind"] == supply.INSTALLED, results[tool]
+    for tool in REFUSED:
+        assert results[tool]["kind"] == supply.INSTALL_FAILED and results[tool]["data"]["reason"] == supply.screen().refused[tool], results[tool]
     installed = supply.manifest()
     assert set(installed) == {*VERIFIED, *EXEMPT}
     for tool in (*VERIFIED, *EXEMPT):

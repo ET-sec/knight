@@ -2121,9 +2121,13 @@ def test_the_live_install_test_holds_the_screens_tools_exempt_by_name_and_verifi
                and ast.unparse(node.targets[0]) == "(VERIFIED, EXEMPT)"]
     verified, exempt = ast.literal_eval(value)
     screened = [t["tool"] for t in supply.screen(REPO).tools]
-    assert set(exempt) == {tool for tool in screened if tool in supply.NO_IDENTITY_EXEMPT}, exempt
-    assert set(verified) == {tool for tool in screened if tool not in supply.NO_IDENTITY_EXEMPT}, verified
-    assert len(exempt) + len(verified) == len(set(exempt) | set(verified)) == len(screened)
+    # A screen tool the install refuses is in `REFUSED`, so the live test holds it to its refusal.
+    [value] = [node.value for node in ast.parse(source).body if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "REFUSED"]
+    refused = ast.literal_eval(value)
+    assert set(refused) == set(supply.screen(REPO).refused), refused
+    assert set(exempt) == {tool for tool in screened if tool in supply.NO_IDENTITY_EXEMPT} - set(refused), exempt
+    assert set(verified) == {tool for tool in screened if tool not in supply.NO_IDENTITY_EXEMPT} - set(refused), verified
+    assert len(exempt) + len(verified) + len(refused) == len(set(exempt) | set(verified) | set(refused)) == len(screened)
 
 
 AGENT_SCAN = REPO / "agent-scan"

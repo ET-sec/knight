@@ -25,7 +25,9 @@ python scripts/tool_freshness.py scan --grype ./grype --out freshness
     once their lock agrees with its pins. A folder whose
     artifacts do not verify, or whose tool pins no identity and is not on that
     list, is not built; its row and the errors say the fetch was refused, and
-    the run fails. Writes freshness/report.json and
+    the run fails. A proposed tool whose install Knight's maintainer has not agreed to is
+    not built either; its row says not scanned and why, and the run does not
+    fail for it. Writes freshness/report.json and
     freshness/issue.md, and nothing in the Knight home.
 
 python scripts/tool_freshness.py check --grype ./grype --out freshness
@@ -572,6 +574,11 @@ class FetchRefused(RuntimeError):
     supply.NO_IDENTITY_EXEMPT, or its lock disagrees with its folder's pins. It is reported and never built."""
 
 
+class NotAgreed(RuntimeError):
+    """A locked folder of a tool nobody may install yet: its status in the catalog and supply.PROPOSED_AGREED say so
+    (supply.status_refusal). It is never built, its row says not scanned and why, and it is no error: nothing broke."""
+
+
 def _supply():
     """Knight's supply module. It is imported only here, so the lookups and issue steps run without Knight."""
     if str(SRC) not in sys.path:
@@ -597,7 +604,7 @@ def build_image(folder: str, file: str, docker: str) -> str:
     folder with each artifact its committed lock names, fetched and verified. A tool supply.exempt names (no identity,
     on supply.NO_IDENTITY_EXEMPT) builds from the checkout folder once its lock agrees with the folder's pins. When the lock
     cannot be read, a tool off that list pins no identity, or the fetch refuses, nothing is built and FetchRefused says
-    why.
+    why. A tool the install refuses for its status is not built either, and NotAgreed says why.
 
     A folder with no tool.lock that takes files from elsewhere (images.stages: zap-active takes zap's harden.py) builds
     from a copy in a temporary folder that images.stage_wrapper fills, as Knight's own build does; any other builds
@@ -621,8 +628,15 @@ def build_image(folder: str, file: str, docker: str) -> str:
     try:
         entry = supply.read_lock(folder, ROOT)
         row = {r.tool: r for r in supply.trust_rows(ROOT)}.get(entry["tool"])
+        held = supply.status_refusal(row, ROOT) if row is not None else None
+        # Quiet only for the tool the catalog builds from this folder: a lock that names another would hide the folder's own.
+        owner = supply.locked_folders(ROOT).get(folder) if held is not None else None
     except (supply.LockError, supply.TrustRootError) as exc:
         raise FetchRefused(str(exc)) from exc
+    if held is not None and owner != row.tool:
+        raise FetchRefused(f"{folder}/tool.lock names {row.tool}, and the catalog builds {owner or 'no tool'} from {folder}/")
+    if held is not None:
+        raise NotAgreed(held)
     if row is not None and not row.identity:
         if not supply.exempt(row):
             raise FetchRefused(f"{row.tool}: the trust row pins no identity, and {row.tool} is not one of the tools the "
@@ -771,6 +785,9 @@ def _scan_rows(report: dict, grype: str, docker: str, budget: float, home: Path)
             if isinstance(target, dict):
                 try:
                     tag = build_image(*target["build"], docker)
+                except NotAgreed as exc:
+                    row["not_scanned"] = f"not built: {exc}"
+                    continue
                 except FetchRefused as exc:
                     # Reported in the row and as an error, so the issue never closes over a folder left unbuilt.
                     row["not_scanned"] = f"fetch refused, not built: {exc}"
