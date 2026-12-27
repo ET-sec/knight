@@ -1020,7 +1020,7 @@ def test_a_profile_naming_seccomp_runs_with_its_file_and_no_other_word_moves(mon
         container.container_argv(named, ARGV, f"container:{NAME}-guard", NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=daemons.lanes())
     # A file that is missing when the copy is made is refused, never run with Docker's own default in its place.
     monkeypatch.setattr(profile, "repo_root", lambda: tmp_path)
-    why = f"profile {PROF.data['id']!r} names seccomp 'zap-active', and {tmp_path / 'seccomp' / 'zap-active.json'} is not a file"
+    why = f"profile {PROF.data['id']!r} names seccomp 'zap-active', and {tmp_path / 'sandbox' / 'seccomp' / 'zap-active.json'} is not a file"
     with pytest.raises(container.SeccompError, match=rf"^{re.escape(why)}$"):
         container._seccomp_copy(named, bound)
 

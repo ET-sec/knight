@@ -1186,13 +1186,13 @@ def test_doctor_warns_without_disk_encryption(home, monkeypatch, platform, verdi
                       "writer cards", "configuration", "any plan an older Knight wrote", "key encryption key of file custody",
                       "signed scope", "catalog", "writer cards and configuration", "the catalog and the planner configuration",
                       "an engagement's evidence, run records and loot (an older engagement's once `knight evidence migrate` has sealed them)",
-                      "the plans written since slice 2.2 are sealed to the engagement's key",
+                      "the plans this version writes are sealed to the engagement's key",
                       "which is wrapped on the same disk"):
             assert named in row.detail, (named, row)
         # The old wording read as if older evidence was not sealed.
         assert "loot and plans written since" not in row.detail, row
         assert "chains, plans and reports" not in row.detail, row
-        assert "slice 2.1" not in row.detail and "evidence under" not in row.detail, row
+        assert "slice" not in row.detail and "evidence under" not in row.detail, row
     # The row sits in the machine group, so every role runs it.
     for _, name, function in doctor.ROWS:
         if function != "disk_encryption":
