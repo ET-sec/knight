@@ -286,6 +286,14 @@ def check_spa(data: dict[str, Any], record: dict[str, Any]) -> None:
     assert LAB_PAGES <= paths, f"the lab's pages {sorted(LAB_PAGES - paths)} are not among the exchanges"
 
 
+def check_every_step_ran(summary: dict[str, Any], steps: list[dict[str, str]]) -> None:
+    """Every one of `steps` ran whole; a failure names the step that did not, its error and how many ran before it."""
+    failed, ran = summary["failed_step"], summary["steps_run"]
+    at = steps[failed["step"] - 1] if failed is not None else None
+    assert failed is None, f"step {failed['step']} of {len(steps)} failed with {failed['error']} after {ran} steps ran: {at}; the summary: {summary}"
+    assert summary["stopped"] is None and ran == summary["steps"] == len(steps), f"{ran} of {len(steps)} steps ran; the summary: {summary}"
+
+
 def check_off_scope_link(data: dict[str, Any], record: dict[str, Any]) -> None:
     address = check_ran_on_the_origin(data, record)
     hops = [e for e in record["exchanges"] if e["path"] == "/redirect" and e["status"] == 302]
@@ -323,7 +331,10 @@ def test_an_off_scope_link_is_refused_and_the_guard_saw_only_the_approved_addres
     start_ns = time.time_ns()
     code, data = browse(tmp_path, engagement, "browse-off-scope", steps, web_daemon="knight-net")
     assert code == 0, data["reasons"]
-    check_off_scope_link(data, record_of(engagement, data))
+    record = record_of(engagement, data)
+    # Asked first: a step that runs out of its 30 seconds ends the job at exit 0, and only the summary says so.
+    check_every_step_ran(summary_of(engagement, record), steps)
+    check_off_scope_link(data, record)
     test_m3b_exit.witnessed(engagement, "browse-off-scope", start_ns, PORT, lanes)
 
 
