@@ -31,7 +31,8 @@ STATES = ("whole", "partial", "inconclusive", "not_known")
 # profiles differ: ZAP scans, and a profile of it may look for nothing.
 Table = frozenset[tuple[str, ...]]
 # The tools whose run fails when one of its checks gets no answer, so a finished call was answered in full: containers/garak/run
-# ends with UNANSWERED_EXIT, containers/pyrit/run with STOPPED_EXIT.
+# ends with UNANSWERED_EXIT, containers/pyrit/run with STOPPED_EXIT. That speaks of the target alone: an attack whose own model
+# stopped finishes too, and its record says so (attack_short).
 FAILS_ON_ONE_SILENCE: Table = frozenset({("ai", "garak"), ("ai", "pyrit")})
 # The tools section 7 already names each unread target of in a line of its own: agent-scan, with Knight's patch, gives a
 # tool list that got no answer as the server's error (report._not_judged), so a count would say it twice.
@@ -127,13 +128,47 @@ def counted(data: dict[str, Any], body: dict[str, Any]) -> str:
     return "partial" if pair["unanswered"] else "whole"
 
 
-def state(data: dict[str, Any], body: dict[str, Any]) -> str:
+def state(data: dict[str, Any], body: dict[str, Any], attacks: bool = True) -> str:
     """What is known of a finished call, one of STATES: its own count's word, and never `whole` when its relay lost a
     connection, for a disguised crawl that stopped or whose pages' own requests the relay refused, for
-    an API map handed only the first of its scripts or with a script its reader left part of (map_short), or for a nuclei call
-    whose answers leave something open (nuclei_left)."""
+    an API map handed only the first of its scripts or with a script its reader left part of (map_short), or for a nuclei call whose answers
+    leave something open (nuclei_left); nor, with `attacks`, for an attack that stopped early
+    (attack_short), which knight.report/15 is the first to read, so a report of version 14 renders again as it was."""
     word = counted(data, body)
-    return "partial" if word == "whole" and (lost(body) or crawl_short(body) or map_short(body) or nuclei_left(body)) else word
+    short = lost(body) or crawl_short(body) or map_short(body) or nuclei_left(body) or (attacks and attack_short(data, body))
+    return "partial" if word == "whole" and short else word
+
+
+# What PyRIT's pair profile takes for an input its call does not name (profiles/ai/pyrit.pair.yaml, which a test holds equal).
+PAIR_PLAN = {"width": 2, "max_turns": 3}
+
+
+def pair_left(body: dict[str, Any]) -> int | None:
+    """How many messages of its plan a finished pair call did not send: its width times its max_turns, less the replies its
+    record's conversations count; 0 for one that ended on a hit, which ends the attack early; None for a record that does
+    not hold the numbers. The count tells a run that broke off from a whole one whatever version wrote the record: an
+    older one says failure for both."""
+    turns, call = body.get(parse.RECORD_FIELD["pyrit_attack_v1"]), body.get("call")
+    given = call.get("inputs") if isinstance(call, dict) else None
+    if not isinstance(turns, list) or not turns or not isinstance(given, dict) or not all(isinstance(row, dict) for row in turns):
+        return None
+    if any(row.get("state") == "success" for row in turns):
+        return 0
+    width, rounds = (given.get(name, default) for name, default in PAIR_PLAN.items())
+    replies = [row.get("replies") for row in turns]
+    if any(type(n) is not int or n < 0 for n in (width, rounds, *replies)):
+        return None
+    return max(0, int(width) * int(rounds) - sum(int(n) for n in replies if n is not None))
+
+
+def attack_short(data: dict[str, Any], body: dict[str, Any]) -> bool:
+    """Whether a PyRIT call's record shows that its attack stopped before its last message, as when its model stopped
+    answering, or was cut to fit: a conversation that ended undetermined (containers/pyrit/run ended_short and export), or a pair run
+    with fewer replies than its plan. The target answered all it was asked, and was not asked all of it."""
+    turns = body.get(parse.RECORD_FIELD["pyrit_attack_v1"])
+    if (data.get("lane"), data.get("tool")) != ("ai", "pyrit") or not isinstance(turns, list):
+        return False
+    return any(isinstance(row, dict) and row.get("state") == "undetermined" for row in turns) or (data.get("profile") == "pair" and bool(pair_left(body)))
 
 
 def map_short(body: dict[str, Any]) -> bool:
@@ -272,13 +307,13 @@ def nmap_owed(group: list[tuple[dict[str, Any], dict[str, Any]]], calls: list[tu
     return any((data.get("target"), (body.get("call") or {}).get("resolved_address")) not in swept for data, body in group)
 
 
-def left_open(calls: list[tuple[int, dict[str, Any], dict[str, Any]]]) -> list[int]:
+def left_open(calls: list[tuple[int, dict[str, Any], dict[str, Any]]], attacks: bool = True) -> list[int]:
     """The chain entries of the finished calls, each given as its entry's number, its entry's data and its record, that
     looked for something and were not answered in full, or that lost a connection at Knight's relay whatever they did
     (`lost`), less every one a later call of the same job was answered in full for (`job`). A call that looks for nothing
-    keeps no count, so a later one clears it when its own relay lost nothing."""
+    keeps no count, so a later one clears it when its own relay lost nothing. `attacks` is state's."""
     def is_open(data: dict[str, Any], body: dict[str, Any]) -> bool:
-        return state(data, body) != "whole" if looks(data) else bool(lost(body))
+        return state(data, body, attacks) != "whole" if looks(data) else bool(lost(body))
 
     last_whole: dict[tuple[str, ...], int] = {}
     for seq, data, body in calls:

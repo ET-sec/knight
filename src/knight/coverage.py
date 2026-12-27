@@ -20,7 +20,7 @@ Calls that only find out what is there leave an address `scanned`, or `scanned_i
 a port `found_not_tested`; `tested_in_part` wants a call that looks for a weakness and ran (`_in_part`). What the scope signs
 is on the map from the start: a target, each address it lists for a name (`resolved`), and each AI endpoint, MCP server and
 API definition (SIGNED). A scope target's word is folded from its places (`_folded`), and it is never `tested` while an
-address or an endpoint signed there was not called, or the planner's line names it, though section 7 may be silent.
+address (report.address_counts) or an endpoint signed there was not called, or the planner's line names it, though section 7 may be silent.
 
 The client's version keeps back what the sanitized report keeps back: addresses, ports, what stands at
 them, how many addresses a target holds, how much a test asked and where each finding is. So it holds one box for each scope
@@ -65,7 +65,7 @@ KEPT_BACK = ("This is the client's version. Like the client's report it leaves o
 TESTERS_OWN = "What the tester wrote of areas they did not test is in the report's section 7 alone."
 # Section 7's lines that speak of a scope target and not of the calls their claim happens to rest on, and those that speak
 # of neither, by sarif.COVERAGE's rule names.
-OF_A_TARGET = ("target_not_finished", "target_unanswered")
+OF_A_TARGET = ("target_not_finished", "target_unanswered", "called_in_part")
 PLANNERS = "planner_skipped"
 OF_NO_CALL = ("osint_unfinished", PLANNERS)
 # The tools that look for a weakness, by lane, tool and, where its profiles differ, catalog profile, as asked.py's tables name
@@ -264,13 +264,6 @@ def _size(entry: str) -> int:
         return 1
 
 
-def _signed_addresses(sc: dict[str, Any], entry: str) -> set[str]:
-    """The addresses the scope lists for the name `entry` under `resolved`, without one it excludes or flags as a decoy."""
-    out = [e for key in ("excluded", "flagged_decoys") for e in sc.get(key) or [] if isinstance(e, str)]
-    listed = [a for name, held in (sc.get("resolved") or {}).items() if _canonical(name) == _canonical(entry) for a in held or [] if isinstance(a, str)]
-    return {_canonical(a) for a in listed if not any(report._covers(e, a) for e in out)}
-
-
 def _rule(line: report.Line) -> str:
     """The name sarif.COVERAGE gives a section 7 line by the words it opens with; `not_tested` for one it does not name."""
     first = line.parts[0] if line.parts and isinstance(line.parts[0], str) else ""
@@ -389,7 +382,7 @@ def make(model: report.Model, verified_scope: dict[str, Any]) -> Map:
     entries = [e for e in verified_scope.get("targets") or [] if isinstance(e, str)]
     (seven,) = [s for s in model.sections if s.number == 7]
     for line in seven.lines:
-        if line.style != "fact" or line.claim is None:
+        if line.style != "fact" or line.claim is None or line.sanitized_only:
             continue
         n, rule = len(gaps), _rule(line)
         gaps.append((ids[line.claim], labels.add(*line.parts)))
@@ -424,12 +417,8 @@ def make(model: report.Model, verified_scope: dict[str, Any]) -> Map:
     targets = []
     for entry in dict.fromkeys(entries):
         mine = [place for place in boxes if report._covers(entry, place[0])]
-        size, named = _size(entry), {place[0] for place in mine if held[place]}
-        called = None if size == 1 else (len(named), size)
-        whole = size == 1 or _canonical(entry) in named or len(named) >= size
-        if size == 1 and (listed := _signed_addresses(verified_scope, entry)):
-            called = (len(listed & {str(place[1]) for place in mine if held[place]}), len(listed))
-            whole = called[0] == called[1]
+        called = report.address_counts(verified_scope, entry, [report.called_at(c.data) for p in mine for c in held[p]])
+        whole = called is None or called[0] >= called[1]
         targets.append(Target(labels.add(report._v(entry, "host")), _folded([c for p in mine for c in held[p]], [boxes[p].word for p in mine],
                                                                                          whole and entry not in of_target),
                               called, tuple(of_target.get(entry, ())),
@@ -483,7 +472,11 @@ def sanitize(made: Map, model: report.Model) -> Map:
     if made.tier != "full" or made.head != model.head or made.engagement != model.engagement:
         raise CoverageError("the client's version is made from the full map and the model it was made from")
     made = _kept_back(made)
-    lines = tuple(report.Line("text", parts, None, n in made.excluded) for n, parts in enumerate(made.labels))
+    # A gap whose line the client's report words in its own way, right after the full tier's, is said in those words.
+    (seven,) = [s.lines for s in model.sections if s.number == 7]
+    facts = [n for n, line in enumerate(seven) if line.style == "fact" and line.claim is not None and not line.sanitized_only]
+    said = {label: seven[at + 1].parts for (_claim, label), at in zip(made.gaps, facts, strict=True) if seven[at].full_only}
+    lines = tuple(report.Line("text", said.get(n, parts), None, n in made.excluded) for n, parts in enumerate(made.labels))
     joined = dataclasses.replace(model, sections=(*model.sections, report.Section(0, "Coverage map", lines)))
     clean = report.sanitize(joined, model.engagement).sections[-1].lines
     return dataclasses.replace(made, tier="sanitized", labels=tuple(line.parts for line in clean))

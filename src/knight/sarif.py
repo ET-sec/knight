@@ -123,6 +123,7 @@ INCONCLUSIVE = "finding_replay_inconclusive"
 COVERAGE: tuple[tuple[str, str, str, bool], ...] = (
     ("Target ", "target_not_finished", "open", True),
     ("No answer shown: ", "target_unanswered", "open", True),
+    ("Called in part: ", "called_in_part", "open", True),
     ("Refused: ", "refused", "open", True),
     ("Cut short by a stop: ", "halted", "open", True),
     ("Failed: ", "failed", "open", True),
@@ -142,6 +143,7 @@ COVERAGE: tuple[tuple[str, str, str, bool], ...] = (
 COVERAGE_TEXT = {
     "target_not_finished": "No call ran to completion on this scope target.",
     "target_unanswered": "Calls finished on this scope target, and none of them shows that it answered.",
+    "called_in_part": "Some addresses of this scope target are shown to have answered, and not all; section 7 of the report says how many.",
     "refused": "A call was refused, so it tested nothing.",
     "halted": "A call was cut short by a stop.",
     "failed": "A call failed before it finished.",
@@ -351,7 +353,8 @@ def _coverage(sc: dict[str, Any], line: report.Line, chain: dict[int, Any], desi
                                                 CLASS: _sha256({"rule": "knight/coverage/by_design"})},
                         "properties": {"by_design_sha256": table}}
         return None
-    if line.style != "fact" or line.claim is None:
+    # A sanitized_only line is the client's wording of the line before it, so it is no gap of its own.
+    if line.style != "fact" or line.claim is None or line.sanitized_only:
         return None
     name, kind, places = "not_tested", "open", False
     for prefix, rule, how, names in COVERAGE:

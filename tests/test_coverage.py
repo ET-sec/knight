@@ -403,11 +403,21 @@ def test_a_later_whole_run_of_the_same_job_makes_the_place_read_as_tested(home, 
 def test_one_address_of_a_range_never_makes_the_range_read_as_tested(home, tmp_path, keys):
     signed = signed_for(tmp_path, keys, targets=["192.0.2.0/24"])
     on("192.0.2.7", "n1", lane="web", tool="smugglex", profile="scan", inputs={"port": 80}, requests=FULL)
-    # Section 7 is silent here: one address that answered takes the whole range off its list.
-    assert [line for line in section_7(signed) if str(line.parts[0]).startswith(("Target ", "No answer shown: "))] == []
-    one = the_target(doc_of(signed), "192.0.2.0/24")
+    doc = doc_of(signed)
+    one = the_target(doc, "192.0.2.0/24")
+    # The range's own line of section 7 stands at the range, and the client's map says it as the client's report does.
+    assert [doc["gaps"][n]["says"].partition(" in scope")[0] for n in one["gaps"]] == ["Called in part: target 192.0.2.0/24: of its 256 addresses"]
+    (hidden,) = coverage().document(clean_of(signed))["gaps"]
+    assert hidden["says"].endswith(": not every address in scope is shown to have answered, so nothing is shown of the others.")
     assert one["word"] == "tested_in_part" and one["addresses"] == {"called": 1, "of": 256}
     assert [b["word"] for b in one["places"]] == ["tested"]
+
+
+def test_a_range_reads_as_tested_once_every_address_the_scope_leaves_in_it_was(home, tmp_path, keys):
+    signed = signed_for(tmp_path, keys, targets=["192.0.2.0/31"], excluded=["192.0.2.1"])
+    on("192.0.2.0", "n1", lane="web", tool="smugglex", profile="scan", inputs={"port": 80}, requests=FULL)
+    one = the_target(doc_of(signed), "192.0.2.0/31")
+    assert (one["word"], one["addresses"], one["gaps"]) == ("tested", {"called": 1, "of": 1}, [])
 
 
 def test_a_place_two_scope_entries_cover_stands_under_the_narrower_and_counts_for_both(home, tmp_path, keys):

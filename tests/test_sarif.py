@@ -292,14 +292,14 @@ def test_sarif_reads_the_by_design_table_of_the_models_renderer(home, signed):
     # table /1 to /4 printed for a model of one of them.
     scan()
     for renderer in ("knight.report/3", "knight.report/5", "knight.report/6", "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10",
-                     "knight.report/11", "knight.report/12", "knight.report/13", "knight.report/14"):
+                     "knight.report/11", "knight.report/12", "knight.report/13", "knight.report/14", "knight.report/15"):
         model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=renderer)
         rows, sha = report.by_design(renderer)
         design = [r for r in coverage_results(sarif().document(model, scope.verify(*signed))) if r["kind"] == "notApplicable"]
         assert [r["message"]["text"] for r in design] == [f"Not tested by design: {area}: {reason}" for area, reason in rows], renderer
         assert all(r["properties"] == {"by_design_sha256": sha} for r in design), renderer
     assert len(report.by_design("knight.report/6")[0]) == len(report.BY_DESIGN) + 2
-    assert report.by_design("knight.report/7") == report.by_design("knight.report/8") == report.by_design("knight.report/9") == report.by_design("knight.report/10") == report.by_design("knight.report/11") == report.by_design("knight.report/6") != report.by_design("knight.report/12") == report.by_design("knight.report/14")
+    assert report.by_design("knight.report/7") == report.by_design("knight.report/8") == report.by_design("knight.report/9") == report.by_design("knight.report/10") == report.by_design("knight.report/11") == report.by_design("knight.report/6") != report.by_design("knight.report/12") == report.by_design("knight.report/14") == report.by_design("knight.report/15")
 
 
 def coverage_prints(signed, rule="knight/coverage/refused"):
@@ -1417,6 +1417,20 @@ def test_a_target_no_call_shows_an_answer_of_is_an_open_result_of_its_own_rule(h
     asked_of("n1", tool="naabu")
     rules = [r["ruleId"] for r in coverage_results(document(signed))]
     assert "knight/coverage/target_unanswered" in rules and "knight/coverage/target_not_finished" not in rules
+
+
+def test_a_range_called_in_part_is_one_open_result_whose_fingerprint_no_later_count_moves(home, tmp_path, keys):
+    from test_report import FULL_COUNT, asked_of, ranged
+
+    ranged_scope = ranged(tmp_path, keys, ["192.0.2.0/24"])
+    seen = []
+    for run_id, target in (("n1", "192.0.2.7"), ("n2", "192.0.2.8")):
+        asked_of(run_id, target=target, address=target, requests=FULL_COUNT)
+        (one,) = [r for r in coverage_results(document(ranged_scope)) if r["ruleId"] == "knight/coverage/called_in_part"]
+        assert one["kind"] == "open" and one["locations"][0]["logicalLocations"][0]["fullyQualifiedName"] == "192.0.2.0/24"
+        seen.append(one["partialFingerprints"])
+    # A dashboard keeps one alert for the range while its addresses are called one after another.
+    assert seen[0] == seen[1]
 
 
 def test_a_platform_whose_login_is_unknown_is_an_open_result_of_its_own_rule(home, signed, monkeypatch):

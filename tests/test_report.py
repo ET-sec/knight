@@ -647,7 +647,7 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     notes = report.load_notes(NOTES)
     assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5",
                                 "knight.report/6", "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10",
-                                "knight.report/11", "knight.report/12", "knight.report/13", "knight.report/14") and report.RENDERER == "knight.report/14"
+                                "knight.report/11", "knight.report/12", "knight.report/13", "knight.report/14", "knight.report/15") and report.RENDERER == "knight.report/15"
     old = report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/1")
     raws = {"full": report.render(old, "full"), "sanitized": report.render(report.sanitize(old, ENGAGEMENT), "sanitized")}
     assert b"Renderer\\: `knight.report/1`" in raws["full"] and b"Replay 1 of" not in raws["full"]
@@ -676,10 +676,10 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     assert json.loads(signature["data"]["statement"])["renderer"] == "knight.report/1"
     for tier in report.TIERS:
         assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES, signed=True) == [], tier
-    # The same chain under knight.report/14, the renderer new reports take, names every replay entry, and lints too.
+    # The same chain under knight.report/15, the renderer new reports take, names every replay entry, and lints too.
     new = report.build(ENGAGEMENT, scope.verify(*signed), None, notes)
     raw = report.render(new, "full")
-    assert b"Renderer\\: `knight.report/14`" in raw
+    assert b"Renderer\\: `knight.report/15`" in raw
     (ver,) = rows_with(raw, 4, "Verified: ")
     assert f", judged on replay entries {entries_said(seqs)}: " in ver[0] and seqs_of(raw, ver[1]) == {v["seq"], *seqs}
     (again,) = rows_with(raw, 4, "Reproduced again: ")
@@ -687,7 +687,7 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     (row,) = rows_with(raw, 6, f": the verifier could not decide at audit chain entry {stuck['seq']}: ")
     assert {r["seq"] for r in c["tried"]} <= seqs_of(raw, row[1])
     kept_new, entry = report.write(new, "full", raw)
-    assert entry["data"]["renderer"] == "knight.report/14"
+    assert entry["data"]["renderer"] == "knight.report/15"
     assert report.lint(kept_new, ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == []
     # A renderer this version does not hold renders nothing.
     with pytest.raises(report.ReportError, match="knight.report/99"):
@@ -766,7 +766,7 @@ def test_renderer_4_is_the_default_and_3_still_renders_and_lints(home, signed):
     # renderable too, new reports to /8, then /9, /10, /11 and /12, and the counts of what was answered to /14. A renderer this version does not hold
     # renders nothing.
     report = importlib.import_module("knight.report")
-    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", FIVE, SIX, SEVEN, EIGHT, NINE, TEN, ELEVEN, TWELVE, THIRTEEN, NEWEST)
+    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", FIVE, SIX, SEVEN, EIGHT, NINE, TEN, ELEVEN, TWELVE, THIRTEEN, FOURTEEN, NEWEST)
     assert report.RENDERER == NEWEST
     verified_csp()
     model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
@@ -10734,17 +10734,18 @@ def test_a_chain_written_before_prints_its_places_as_fixed_words_at_report_8_and
             assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], (renderer, tier)
 
 
-# A new report renders at the newest renderer by default, knight.report/14, and its header and
-# its chain entry say so; /8 to /13 stay renderable.
+# A new report renders at the newest renderer by default, knight.report/15, and its header and
+# its chain entry say so; /8 to /14 stay renderable.
 def test_a_new_report_renders_at_the_newest_version_by_default(home, signed):
     report = importlib.import_module("knight.report")
     scan()
-    assert report.RENDERER == "knight.report/14" and report.RENDERERS[-1] == report.RENDERER and "knight.report/7" in report.NO_PLACES
+    assert report.RENDERER == "knight.report/15" and report.RENDERERS[-1] == report.RENDERER and "knight.report/7" in report.NO_PLACES
     assert "knight.report/8" in report.NO_M3B_EVIDENCE and "knight.report/9" in report.NO_KEYED_REASONS and "knight.report/10" in report.NO_WITHHELD and "knight.report/11" in report.NO_DISGUISE and "knight.report/12" in report.BEFORE_13 and "knight.report/13" in report.NO_COUNTS
+    assert report.NO_RANGE_PART == (*report.NO_COUNTS, "knight.report/14")
     model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
-    assert model.renderer == "knight.report/14"
+    assert model.renderer == "knight.report/15"
     _kept, entry = report.write(model, "full", report.render(model, "full"))
-    assert entry["data"]["renderer"] == "knight.report/14"
+    assert entry["data"]["renderer"] == "knight.report/15"
 
 
 # Lint rule 11 searches Knight's own words for a home folder's shape in the sanitized tier, so a
@@ -11778,8 +11779,8 @@ ELEVEN = "knight.report/11"
 # The first renderer that tells a stealth call's disguise and a crawl not read whole.
 TWELVE = "knight.report/12"
 THIRTEEN = "knight.report/13"
-# The renderer new reports take since section 7 says how much of what a scan asked got an answer.
-NEWEST = "knight.report/14"
+# The renderer new reports take since section 7 says how much of a scope range was called.
+NEWEST = "knight.report/15"
 SQL_FIXTURE = "40018-positive.jsonl"
 FORM = "application/x-www-form-urlencoded"
 
@@ -11873,7 +11874,7 @@ def test_renderer_9_follows_the_places_renderer_and_names_no_older_tuple():
     assert report.NO_KEYED_REASONS == (*report.NO_M3B_EVIDENCE, NINE) and report.NO_WITHHELD == (*report.NO_KEYED_REASONS, TEN)
     assert report.NO_DISGUISE == (*report.NO_WITHHELD, ELEVEN)
     assert report.BEFORE_13 == (*report.NO_DISGUISE, TWELVE) and report.NO_COUNTS == (*report.BEFORE_13, THIRTEEN)
-    assert report.RENDERER == NEWEST and report.RENDERERS == (*report.NO_COUNTS, NEWEST)
+    assert report.RENDERER == NEWEST and report.RENDERERS == (*report.NO_COUNTS, FOURTEEN, NEWEST)
     assert report.NO_M3B_EVIDENCE == (*report.NO_PLACES, EIGHT)
     assert report.by_design(NEWEST) == report.by_design(TWELVE) != report.by_design(ELEVEN) == report.by_design(TEN) == report.by_design(NINE) == report.by_design(SIX)
 
@@ -12656,7 +12657,7 @@ MEMBER_KIND = "a seeded read's member"
 DIGEST_KIND = "the raw SHA-256 of a replayed request, a sent body or an API definition"
 RUN_KIND = "a run of 16 or more characters of a sent body"
 HEADER_KIND = "a Cookie, Set-Cookie, Authorization, Proxy-Authorization or X-Api-Key header with a value"
-ACCOUNTS_UNSCRUBBED_WORDS = "rendered by an older Knight that did not scrub test account ids: render it again at /14"
+ACCOUNTS_UNSCRUBBED_WORDS = "rendered by an older Knight that did not scrub test account ids: render it again at /15"
 
 
 def in_section_9(raw: bytes, span: str) -> bytes:
@@ -14377,9 +14378,9 @@ def test_a_stopped_lanes_later_call_teaches_the_report_none_of_its_plain_inputs(
 # A scan of a target that stopped answering finds nothing, and before
 # knight.report/14 the report took that target off section 7 and counted the call with every other. Each test below but the
 # one of the older renderers failed before.
-def asked_of(run_id, tool="nmap", lane="scout", profile=None, inputs=None, address=APPROVED, assets=(), **extra):
+def asked_of(run_id, tool="nmap", lane="scout", profile=None, inputs=None, address=APPROVED, assets=(), target=SCAN["target"], **extra):
     """A finished call's record as the run loop files one, with what it was asked and what came back."""
-    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": lane, "tool": tool, "profile": profile, "target": SCAN["target"],
+    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": lane, "tool": tool, "profile": profile, "target": target,
             "inputs": inputs or {"port_profile": "top100"}, "resolved_address": address}
     sealed.key(ENGAGEMENT)
     ev = run.store_evidence(ENGAGEMENT, run_id.encode())
@@ -14470,6 +14471,110 @@ def test_a_target_no_call_shows_an_answer_of_stays_in_section_7(home, signed, to
     assert rows_with(raw, 7, f"Target {SCAN['target']}: ") == []
     (named,) = rows_with(raw, 7, "Not fully tested: ")
     assert ("100 of 100 checks got no answer" if extra.get("requests") else NO_COUNT) in named[0]
+
+
+def ranged(tmp_path, keys, targets, **more):  # noqa: F811 - the fixture's value
+    """The lab scope with these targets, signed with the test's throwaway key."""
+    doc = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))
+    doc["scope"].update(targets=targets, **more)
+    path = tmp_path / "ranged.yaml"
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    scope.sign(path, keys[0])
+    return path, keys[1]
+
+
+FULL_COUNT = {"asked": 100, "unanswered": 0}
+PART_LINE = "Called in part: "
+
+
+# One address that answered took a whole signed range off section 7, so 255 addresses nobody called read as
+# nothing to report. Each test below but the older renderers' failed before.
+def test_a_range_of_which_one_address_answered_says_how_many_were_called_in_both_tiers(home, tmp_path, keys):
+    signed = ranged(tmp_path, keys, ["192.0.2.0/24"])
+    asked_of("n1", target="192.0.2.7", address="192.0.2.7", requests=FULL_COUNT)
+    full, clean = both_tiers(signed)
+    (row,) = rows_with(full, 7, PART_LINE)
+    assert row[0] == (f"{PART_LINE}target 192.0.2.0/24: of its 256 addresses in scope calls named 1, and 1 is shown to have answered, "
+                      "so nothing is shown of the others.")
+    (seq,) = [e["seq"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "call"]
+    assert seqs_of(full, row[1]) == {seq}
+    (hidden,) = rows_with(clean, 7, PART_LINE)
+    # How large a range is tells whose it is, so the client's tier says no number. Its claim is the same.
+    assert hidden[0].endswith(": not every address in scope is shown to have answered, so nothing is shown of the others.") and hidden[1] == row[1]
+    assert b"192.0.2." not in clean and "256" not in hidden[0]
+
+
+def test_a_range_line_counts_each_address_once_and_tells_the_called_from_the_answered(home, tmp_path, keys):
+    signed = ranged(tmp_path, keys, ["192.0.2.0/29"])
+    for run_id, target, unanswered in (("n1", "192.0.2.1", 0), ("n2", "192.0.2.1", 0), ("n3", "192.0.2.2", 100)):
+        asked_of(run_id, target=target, address=target, requests={"asked": 100, "unanswered": unanswered})
+    refused_call(target="192.0.2.3")
+    refused_call(target="198.51.100.3", run_id="off")
+    (row,) = rows_with(rendered(signed), 7, PART_LINE)
+    assert "of its 8 addresses in scope calls named 3, and 1 is shown to have answered" in row[0]
+    # The line rests on the calls it counts, the refused and the silent among them, and on no call outside the range.
+    calls = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call"]
+    assert seqs_of(rendered(signed), row[1]) == {e["seq"] for e in calls if e["data"]["target"].startswith("192.0.2.")} and len(calls) == 5
+
+
+def test_an_excluded_address_and_a_decoy_are_no_part_of_what_a_range_left_uncalled(home, tmp_path, keys):
+    out = {"excluded": ["192.0.2.0", "192.0.2.0/31", "gone.lab.test", "198.51.100.0/24", "2001:db8::/32"], "flagged_decoys": ["192.0.2.3"]}
+    # The scope takes an excluded name only with a key of its own under resolved. The empty list says that it has no address.
+    signed = ranged(tmp_path, keys, ["192.0.2.0/29", "192.0.2.2/31"], resolved={"gone.lab.test": []}, **out)
+    asked_of("n1", target="192.0.2.2", address="192.0.2.2", requests=FULL_COUNT)
+    refused_call(target="192.0.2.3")
+    # Of eight addresses two are excluded, one of them twice, and one is a decoy, whose refused call counts for nothing. Of the
+    # second range's two addresses the decoy is one, and the other answered.
+    (row,) = rows_with(rendered(signed), 7, PART_LINE)
+    assert "target 192.0.2.0/29: of its 5 addresses in scope calls named 1, and 1 is shown to have answered" in row[0]
+
+
+def test_a_name_the_scope_lists_two_addresses_of_says_which_part_was_called(home, tmp_path, keys):
+    # A name's second address was silent as a range's others were.
+    name = SCAN["target"]
+    signed = ranged(tmp_path, keys, [name], resolved={name.upper(): [APPROVED, "172.18.0.9", "172.18.0.8"]}, excluded=["172.18.0.8"])
+    asked_of("n1", requests=FULL_COUNT)
+    full, clean = both_tiers(signed)
+    (row,) = rows_with(full, 7, PART_LINE)
+    assert row[0].startswith(f"{PART_LINE}target {name}: of its 2 addresses in scope calls named 1, and 1 is shown to have answered")
+    assert len(rows_with(clean, 7, PART_LINE)) == 1
+    asked_of("n2", address="172.18.0.9", requests=FULL_COUNT)
+    assert rows_with(rendered(signed), 7, PART_LINE) == []
+
+
+@pytest.mark.parametrize("targets", [["192.0.2.7"], ["192.0.2.7/32"], ["juice-shop.lab.test"]])
+def test_a_name_or_a_single_address_gets_no_range_line(home, tmp_path, keys, targets):
+    signed = ranged(tmp_path, keys, targets)
+    asked_of("n1", target=targets[0].removesuffix("/32"), requests=FULL_COUNT)
+    assert rows_with(rendered(signed), 7, PART_LINE) == []
+
+
+def test_a_range_whose_every_address_answered_or_that_was_called_as_a_whole_gets_no_line(home, tmp_path, keys):
+    signed = ranged(tmp_path, keys, ["192.0.2.0/31", "198.51.100.0/24"])
+    asked_of("n1", target="192.0.2.0", address="192.0.2.0", requests=FULL_COUNT)
+    asked_of("w1", target="198.51.100.0/24", address="198.51.100.1", requests=FULL_COUNT)
+    (row,) = rows_with(rendered(signed), 7, PART_LINE)
+    assert "of its 2 addresses in scope calls named 1" in row[0]
+    asked_of("n2", target="192.0.2.1", address="192.0.2.1", requests=FULL_COUNT)
+    assert rows_with(rendered(signed), 7, PART_LINE) == []
+
+
+def test_a_range_with_no_answer_keeps_the_one_line_it_had(home, tmp_path, keys):
+    signed = ranged(tmp_path, keys, ["192.0.2.0/24", "198.51.100.0/24"])
+    asked_of("n1", target="192.0.2.7", address="192.0.2.7", requests={"asked": 100, "unanswered": 100})
+    raw = rendered(signed)
+    assert rows_with(raw, 7, PART_LINE) == []
+    assert [s for s, _cid in rows_with(raw, 7, "192.0.2.0/24")] == ["No answer shown: target 192.0.2.0/24: calls finished, and none of them shows that it answered."]
+    assert [s for s, _cid in rows_with(raw, 7, "198.51.100.0/24")] == ["Target 198.51.100.0/24: no call ran to completion."]
+
+
+def test_a_report_of_an_older_renderer_says_nothing_of_a_range_as_it_did(home, tmp_path, keys):
+    signed = ranged(tmp_path, keys, ["192.0.2.0/24"])
+    asked_of("n1", target="192.0.2.7", address="192.0.2.7", requests=FULL_COUNT)
+    report = importlib.import_module("knight.report")
+    for renderer in (*report.NO_COUNTS, "knight.report/14"):
+        model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer)
+        assert rows_with(report.render(model, "full"), 7, PART_LINE) == [], renderer
 
 
 def test_an_open_port_shows_that_the_target_answered_though_naabu_cannot_say_how_much(home, signed):
@@ -14597,7 +14702,7 @@ def test_the_renderers_before_14_say_nothing_of_counts(home, signed):
     report = importlib.import_module("knight.report")
     asked_of("n1", requests={"asked": 100, "unanswered": 100})
     notes = report.load_notes(NOTES)
-    assert report.NO_COUNTS == (*report.NO_DISGUISE, TWELVE) and report.RENDERERS == (*report.NO_COUNTS, NEWEST)
+    assert report.NO_COUNTS == (*report.BEFORE_13, THIRTEEN) and report.RENDERERS == (*report.NO_COUNTS, FOURTEEN, NEWEST)
     for renderer in report.NO_COUNTS:
         raw = report.render(report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer=renderer), "full")
         assert rows_with(raw, 7, "Not fully tested: ") == rows_with(raw, 7, "No answer shown: ") == [], renderer
@@ -14870,3 +14975,70 @@ def test_no_other_tools_checks_and_no_older_report_get_the_finders_line(home, si
     for renderer in report.NO_COUNTS:
         model = report.build(ENGAGEMENT, verified, None, report.load_notes(NOTES), renderer)
         assert LOOKED not in "".join(p for s in model.sections for line in s.lines for p in line.parts if isinstance(p, str)), renderer
+
+
+# knight.report/15 says of each verdict how many sessions could not say, and of a pair
+# finding dropped on sessions that broke off that this shows nothing. Failed before: both lines called all ten judged.
+FOURTEEN, FIFTEEN = "knight.report/14", "knight.report/15"
+JUDGED_TEN = "judged on its 10 fresh sessions: 0 of 10 returned the planted canary marker"
+
+
+def test_a_later_verdict_that_could_not_say_gives_its_three_numbers_from_report_14_on(verified, home, monkeypatch, tmp_path):
+    verified, _v, _f = pyrit_judged(verified, monkeypatch, tmp_path, pyrit=["success.jsonl"] * 11)
+    later = pyrit_judged_again(verified, monkeypatch, ["success.jsonl"] * 4 + ["undetermined.jsonl"] * 7)
+    assert (later["data"]["result"], later["data"]["k"]) == ("inconclusive", 3)
+    head = f"A later verdict of knight verify --ai at audit chain entry {later['seq']} moved nothing: result inconclusive"
+    for renderer, said in ((FOURTEEN, ", judged on its 10 fresh sessions: 3 of 10 returned the planted canary marker."),
+                           (FIFTEEN, ": 7 of its 10 fresh sessions could not say, and 3 returned the planted canary marker; a verdict needs all 10.")):
+        for raw in garak_tiers(verified, renderer=renderer)[1:]:
+            assert head + said in text_of(section(raw, 4).encode()), renderer
+
+
+def test_a_candidate_an_undecided_verdict_left_gives_the_same_numbers_from_report_14_on(verified, home, monkeypatch, tmp_path):
+    verified, v, _f = pyrit_judged(verified, monkeypatch, tmp_path, pyrit=["success.jsonl"] * 10 + ["undetermined.jsonl"])
+    head = f"found and not verified, since knight verify --ai's verdict at audit chain entry {v['seq']} was inconclusive"
+    for renderer, said in ((FOURTEEN, "."), (FIFTEEN, ": 1 of its 10 fresh sessions could not say, and 9 returned the planted canary marker; a verdict needs all 10.")):
+        for raw in garak_tiers(verified, renderer=renderer)[1:]:
+            assert head + said in text_of(section(raw, 6).encode()), renderer
+
+
+@pytest.mark.parametrize(("replies", "said"), [
+    ([(3, 3)] * 10, None),
+    ([(1, 1)] * 10, "10 of its 10 sessions stopped before their last message, so they could not say"),
+    ([(3, 3)] * 7 + [(3, None)] * 3, "the records of 3 of its 10 sessions cannot show whether they ran to their end"),
+    ([(3, 2), None] + [(3, 3)] * 8, "1 of its 10 sessions stopped before their last message, so they could not say, and the records of 1 of its 10 sessions cannot show whether they ran to their end"),
+], ids=["whole", "short", "unread", "both"])
+@pytest.mark.parametrize("line", ["dropped", "later"])
+def test_a_pair_verdict_of_nothing_on_sessions_that_broke_off_is_not_called_judged_from_report_14_on(replies, said, line):
+    # Each session's record says failure, as an older containers/pyrit/run wrote it, with the replies of its two streams:
+    # six make a whole run of the default plan, and a session with no record held is None.
+    import test_findings
+
+    report = importlib.import_module("knight.report")
+    f = test_findings.pyrit_judged(0)
+    seqs = [s["chain_seq"] for s in f["reproduce"]["sessions"]]
+    entries = [{"seq": n, "kind": "call", "hash": "0" * 64, "data": {"lane": "ai", "tool": "pyrit", "profile": "pair"}} for n in range(max(seqs) + 1)]
+    verdict = {"seq": max(seqs) + 1, "kind": findings.AI_VERDICT, "hash": "0" * 64,
+               "data": {"result": "not_reproduced", "k": 0, "n": 10, "markers": [0] * 10, "session_entries": seqs}}
+    bodies = {seq: {"call": {"inputs": {"attack": "pair"}}, "pyrit_turns": [{"record": "pair", "state": "failure", "replies": n} for n in held]}
+              for seq, held in zip(seqs, replies, strict=True) if held is not None}
+    chain = report._Chain([*entries, verdict], bodies)
+    for renderer in (FOURTEEN, FIFTEEN):
+        if line == "dropped":
+            (row,), _table = report.ai_section6(chain, [f], {}, renderer)
+        else:
+            (row,) = report._ai_later_verdicts(chain, [verdict], 0, renderer)
+        text = text_of_parts(row)
+        if renderer == FOURTEEN or said is None:
+            assert text.endswith(f", {JUDGED_TEN}."), (renderer, text)
+        else:
+            assert "judged on its" not in text and text.endswith(
+                f", not judged on whole sessions: {said}, and 0 returned the planted canary marker; so this does not show that the endpoint held. "
+                "knight verify --ai, with --attack pair, judges it again."), text
+
+
+def test_a_red_teaming_finding_dropped_by_whole_sessions_reads_the_same_in_12_and_14(verified, home, monkeypatch, tmp_path):
+    verified, _v, _f = pyrit_judged(verified, monkeypatch, tmp_path, pyrit=["success.jsonl"] + ["failure.jsonl"] * 10)
+    for renderer in (FOURTEEN, FIFTEEN):
+        for raw in garak_tiers(verified, renderer=renderer)[1:]:
+            assert JUDGED_TEN in text_of(section(raw, 6).encode()), renderer

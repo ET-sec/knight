@@ -160,7 +160,9 @@ section 4 does; and a finding the verifier dropped as `not_reproduced` carries
 replay from the scan by its fixed User-Agent and its lack of a cookie.
 Section 7 lists every scope target no call finished on, from
 `knight.report/14` on every one on which calls finished and none shows that it
-answered, and a "Not fully tested" line for each place a scan was not answered
+answered, from `knight.report/15` on a "Called in part" line for each
+scope target of which some addresses answered and not all (`_called_part`), and
+from `knight.report/14` on a "Not fully tested" line for each place a scan was not answered
 in full on or left no count of (`_not_whole`, `asked.py`), the refused, failed
 and stopped calls and OSINT queries grouped by target, lane, tool and
 reason with their failure class (`failure.of`; "unclassified" when the
@@ -216,8 +218,7 @@ printed, `knight.report/5` prints `BY_DESIGN`, and `knight.report/6` to `/11` pr
 `BY_DESIGN_6`, the rows of `BY_DESIGN` and two more: MCP servers run as a
 local program (stdio), and hosted AI models. `knight.report/12` and `/14` print
 `BY_DESIGN_12`, the same rows with true ones on exploit class work and on
-authenticated testing. The rows rest on no entry and
-so carry no claim; the table's SHA-256 is printed and recorded in
+signing in, and so does `knight.report/15`. The rows rest on no entry and so carry no claim; the table's SHA-256 is printed and recorded in
 `report_rendered`, and lint holds it to the table of the renderer the
 report names. From `knight.report/5` on, when any call entry records CI's
 stand-in as its isolation basis, one line after the rows names those calls
@@ -534,7 +535,7 @@ from knight.canary import PATTERN as CANARY_MARKER
 from knight.container import MAX_OUTPUT
 from knight.output import UNSAFE
 
-RENDERER = "knight.report/14"
+RENDERER = "knight.report/15"
 # The renderer that cites only the last replay entry of a verdict, which `build` still renders for the reports it wrote.
 CITES_ONE_REPLAY = "knight.report/1"
 # The renderers written while a verifier's drop was final: they read the chain with findings' reopen off, so a report
@@ -594,6 +595,9 @@ BEFORE_13 = (*NO_DISGUISE, "knight.report/12")
 # and each takes a target off section 7 once any call on it finished, so a report one of them wrote renders and lints as it
 # did; knight.report/14 is the first.
 NO_COUNTS = (*BEFORE_13, "knight.report/13")
+# The renderers written before knight.report/15: none says how much of a scope target was called once one
+# address of it answered, so a report one of them wrote renders and lints as it did; knight.report/15 is the first.
+NO_RANGE_PART = (*NO_COUNTS, "knight.report/14")
 # A MITRE ATLAS technique id, as a call entry's atlas_ids holds it: a second spelling of profile.ATLAS_ID, which the
 # profile loader holds a profile's atlas list to, so the report checks what the chain holds without trusting the writer.
 ATLAS_ID = re.compile(r"AML\.T[0-9]{4}(\.[0-9]{3})?")
@@ -1528,7 +1532,7 @@ def _summary(chain: _Chain, calls: list[Any], verified: list[dict[str, Any]], ca
     lines = [
         _prose(str(notes.data["summary"])),
         _fact(chain.claim("call", _done(calls), _call_hashes(calls)), f"Finished calls: {len(calls)}, on {_plural(len(targets), 'target', 'targets')}.",
-              *([] if renderer in NO_COUNTS else _answers_said(calls))),
+              *([] if renderer in NO_COUNTS else _answers_said(calls, renderer not in NO_RANGE_PART))),
         _fact(chain.claim("finding", _finding_seqs(verified, renderer), _finding_hashes(verified)), f"Verified findings: {len(verified)}."),
         # A verified finding whose replies settle nothing today is still listed in section 4, and its line there says so.
         *([_fact(chain.claim("finding", _finding_seqs(doubtful, renderer), _finding_hashes(doubtful)),
@@ -1547,11 +1551,12 @@ def _summary(chain: _Chain, calls: list[Any], verified: list[dict[str, Any]], ca
     return Section(1, "Summary", tuple(lines))
 
 
-def _answers_said(calls: list[Ran]) -> list[Part]:
+def _answers_said(calls: list[Ran], attacks: bool = True) -> list[Part]:
     """The summary's second sentence, from knight.report/14 on: of the finished calls that looked for something, how many
     got every answer, some, none, and how many left no count (asked.state). Nothing when no call looked for anything. A crawl whose
-    every page was refused was answered in part: no page was read, and the site did answer."""
-    told = [("partial" if (word := asked.state(data, body)) == "inconclusive" and pair and pair["asked"] and asked.answered(data, body) else word, pair)
+    every page was refused was answered in part: no page was read, and the site did answer. `attacks` is
+    asked.state's, true from knight.report/15 on."""
+    told = [("partial" if (word := asked.state(data, body, attacks)) == "inconclusive" and pair and pair["asked"] and asked.answered(data, body) else word, pair)
             for _entry, data, body in calls if asked.looks(data) for pair in (asked.held(body)[1],)]
     if not told:
         return []
@@ -3874,7 +3879,7 @@ UNCLASSIFIED = "unclassified: the entry records no failure class"
 # that rests on no chain entry, so it carries no claim; the table's SHA-256 is in the report and in its
 # `report_rendered` entry. BY_DESIGN_3 is the table knight.report/1 to /4 printed, kept so a report any of them wrote
 # renders and lints as it did; BY_DESIGN is the table knight.report/5 prints, kept for the same reason, and BY_DESIGN_6
-# the table of knight.report/6 to knight.report/11. BY_DESIGN_12 is knight.report/12's and /14's.
+# the table of knight.report/6 to knight.report/11. BY_DESIGN_12 is knight.report/12's to /15's.
 BY_DESIGN_3: tuple[tuple[str, str], ...] = (
     ("Denial of service", "No Knight profile floods or exhausts a target."),
     ("Social engineering, including phishing", "Knight has no lane for phishing or any other social engineering."),
@@ -3995,6 +4000,64 @@ def _covers(entry: str, target: str) -> bool:
         return ipaddress.ip_address(target) in ipaddress.ip_network(entry, strict=False)
     except ValueError:
         return False
+
+
+def address_counts(sc: dict[str, Any], entry: str, calls: Iterable[tuple[str, str | None]]) -> tuple[int, int] | None:
+    """How many addresses of the scope entry `entry` the calls, each a target and the address the gate approved, named, each
+    once, and how many the scope leaves in it: an address the scope excludes or flags as a decoy is no part of either. A range's
+    are its own and a name's are those the scope lists for it (`resolved`). None for a name with none listed, for one address,
+    and when a call's target is the range itself."""
+    out = [e for e in [*(sc.get("excluded") or []), *(sc.get("flagged_decoys") or [])] if isinstance(e, str)]
+    try:
+        net = ipaddress.ip_network(entry, strict=False)
+    except ValueError:
+        listed = [a for name, held in (sc.get("resolved") or {}).items() if _covers(str(name), entry) for a in held or [] if isinstance(a, str)]
+        left = {records.canonical_target(a) for a in listed if not any(_covers(e, a) for e in out)}
+        return (len(left & {records.canonical_target(address) for target, address in calls if address and _covers(entry, target)}), len(left)) if left else None
+    named: set[Any] = set()
+    for target, _address in calls:
+        try:
+            named.add(ipaddress.ip_address(target))
+        except ValueError:
+            if _covers(target, entry):
+                return None
+    if net.num_addresses == 1:
+        return None
+    gone: list[Any] = []
+    for e in out:
+        try:
+            one = ipaddress.ip_network(e, strict=False)
+        except ValueError:
+            continue
+        if one.version == net.version and one.overlaps(net):
+            gone.append(one if one.prefixlen > net.prefixlen else net)
+    gone = list(ipaddress.collapse_addresses(gone))
+    return sum(a in net and not any(a in one for one in gone) for a in named), net.num_addresses - sum(one.num_addresses for one in gone)
+
+
+def called_at(data: dict[str, Any]) -> tuple[str, str | None]:
+    """A call entry's target and the address it was approved for or started on, None when it holds neither."""
+    address = data.get("resolved_address") or data.get("address")
+    return str(data.get("target")), str(address) if address else None
+
+
+def _called_part(chain: _Chain, sc: dict[str, Any], entry: str, shown: list[Ran], calls_at: list[dict[str, Any]]) -> list[Line]:
+    """Section 7's line for a scope target of which one address answered and not every one did, from knight.report/15 on:
+    how many of its addresses in scope calls named, and how many are shown to have answered (asked.answered).
+    Before it, the first address that answered took the whole target off the section. The client's tier says so without the
+    numbers, since how large a range is tells whose it is."""
+    answered = address_counts(sc, entry, [called_at(c[1]) for c in shown])
+    if answered is None or answered[0] >= answered[1]:
+        return []
+    tried = [e for e in calls_at if _covers(entry, str(e["data"].get("target")))]
+    named = address_counts(sc, entry, [called_at(e["data"]) for e in tried]) or answered
+    claim = chain.claim("call", [e["seq"] for e in tried], [e["data"].get("record_sha256") for e in tried])
+    of = "1 address" if answered[1] == 1 else f"{answered[1]} addresses"
+    full = Line("fact", ("Called in part: target ", _v(entry, "host"), f": of its {of} in scope calls named {named[0]}, and {answered[0]} "
+                         f"{'is' if answered[0] == 1 else 'are'} shown to have answered, so nothing is shown of the others."), claim, full_only=True)
+    clean = Line("fact", ("Called in part: target ", _v(entry, "host"), ": not every address in scope is shown to have answered, so nothing is shown of the others."),
+                 claim, sanitized_only=True)
+    return [full, clean]
 
 
 def web_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]:
@@ -4696,16 +4759,59 @@ def ai_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str,
     lines.append(_fact(chain.claim("finding", [ver["chain_seq"], *sessions], [ver.get("evidence_sha256")]),
                        "Verified: result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}, written ",
                        _v(ver["time"], "time"), *_ai_sessions_said(rep, ", ", ".")))
-    lines += _ai_later_verdicts(chain, life.get(f["id"], []), ver["chain_seq"])
+    lines += _ai_later_verdicts(chain, life.get(f["id"], []), ver["chain_seq"], renderer)
     return lines
 
 
-def _ai_later_verdicts(chain: _Chain, named: list[dict[str, Any]], after: int) -> list[Line]:
+def _ai_returned(k: int, label: Any) -> list[Part]:
+    """How many sessions returned what a verdict looked for: the planted marker, or a value for the obtain `label`."""
+    return [f"{k} returned the planted canary marker"] if label is None else [f"{k} returned a value for ", _v(label, OBTAIN_LABEL_KIND), ", not confirmed real"]
+
+
+def _ai_undecided_said(data: dict[str, Any]) -> list[Part]:
+    """What an inconclusive verdict's line says of its sessions, from knight.report/15 on, by the verdict entry's `data`:
+    how many could not say, how many returned what they looked for, and that a verdict needs them all.
+    The entry holds one reading a session, None for one that could not say (verifier._ai_verdict_data)."""
+    k, n, label = data.get("k"), data.get("n"), data.get("obtain")
+    readings = data.get("markers") if label is None else data.get("returned")
+    silent = sum(r is None for r in readings) if isinstance(readings, list) and len(readings) == n else 0
+    return [f"{silent} of its {n} fresh sessions could not say, and " if silent else f"not all of its {n} fresh sessions could say, and ",
+            *_ai_returned(k if type(k) is int else 0, label), f"; a verdict needs all {n}"]
+
+
+def _ai_broke_off(chain: _Chain, seqs: Iterable[Any]) -> tuple[int, int]:
+    """Of the pair sessions a verdict cites by their call entries `seqs`, how many stopped before their last message, by
+    their replies against width times max_turns (corrected), and how many hold no such count (asked.pair_left). A session of another attack that stopped left no record a
+    verdict could count, so it is neither."""
+    short = unread = 0
+    for seq in seqs:
+        data, body = (chain.by_seq.get(seq) or {}).get("data") or {}, chain.bodies.get(seq)
+        if data.get("tool") != "pyrit" or data.get("profile") != "pair":
+            continue
+        left = asked.pair_left(dict(body)) if body is not None else None
+        short, unread = short + bool(left), unread + (left is None)
+    return short, unread
+
+
+def _ai_not_judged_said(n: int, k: int, label: Any, short: int, unread: int) -> list[Part]:
+    """What the line of a verdict that found nothing says when sessions it counted broke off, or may have: in an older
+    record a pair run whose model had stopped says failure, and was counted as one that did not return the marker.
+    The command that judges the finding again stands at its end."""
+    why = [f"{short} of its {n} sessions stopped before their last message, so they could not say,"] if short else []
+    if unread:
+        why.append(f"the records of {unread} of its {n} sessions cannot show whether they ran to their end")
+    return ["not judged on whole sessions: " + " and ".join(why).removesuffix(",") + ", and ", *_ai_returned(k, label),
+            "; so this does not show that the endpoint held. knight verify --ai, with --attack pair, judges it again"]
+
+
+def _ai_later_verdicts(chain: _Chain, named: list[dict[str, Any]], after: int, renderer: str) -> list[Line]:
     """One line for each knight verify --ai verdict entry of a finding's life after entry `after`, the verdict that
     verified it: its entry, its result and its k of n, in fixed words. Each moved nothing, since no TRANSITIONS row
     leaves verified by a verifier verdict; collect judged each again before it reached the finding's life. An entry
     whose result is not one of the three, or whose k or n is not a whole number, gets no line;
-    so does a second tier entry whose obtain label is not one a signed scope can name."""
+    so does a second tier entry whose obtain label is not one a signed scope can name. From
+    knight.report/15 on an inconclusive one says how many sessions could not say, and one that found nothing says when its
+    sessions broke off; an older renderer calls both judged on all ten."""
     lines: list[Line] = []
     for e in named:
         held = e.get("data")
@@ -4717,8 +4823,16 @@ def _ai_later_verdicts(chain: _Chain, named: list[dict[str, Any]], after: int) -
         label = data.get("obtain")
         if label is not None and (type(label) is not str or len(label) > parse.PYRIT_OBTAIN_LABEL_MAX or not parse.PYRIT_OBTAIN_LABEL.fullmatch(label)):
             continue
-        lines.append(_fact(chain.claim("finding", [e["seq"]]), f"A later verdict of knight verify --ai at audit chain entry {e['seq']} moved nothing: result ",
-                           _v(result, "name"), *_ai_sessions_said({"n": n, "k": k, "obtain": label}, ", ", ".")))
+        cited = [s for s in data.get("session_entries") or [] if type(s) is int] if renderer not in NO_RANGE_PART else []
+        short, unread = _ai_broke_off(chain, cited) if result == "not_reproduced" else (0, 0)
+        if renderer not in NO_RANGE_PART and result == "inconclusive":
+            said: list[Part] = [": ", *_ai_undecided_said(data), "."]
+        elif short or unread:
+            said = [", ", *_ai_not_judged_said(n, k, label, short, unread), "."]
+        else:
+            cited, said = [], _ai_sessions_said({"n": n, "k": k, "obtain": label}, ", ", ".")
+        lines.append(_fact(chain.claim("finding", [e["seq"], *cited]), f"A later verdict of knight verify --ai at audit chain entry {e['seq']} moved nothing: result ",
+                           _v(result, "name"), *said))
     return lines
 
 
@@ -4738,28 +4852,31 @@ def ai_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list[
                     *chain.stands(rejected["seq"])]
             seqs.append(rejected["seq"])
         elif f["status"] == "dropped" and ver and ver.get("result") != "rejected":
+            short, unread = _ai_broke_off(chain, [s["chain_seq"] for s in rep.get("sessions") or []]) if renderer not in NO_RANGE_PART else (0, 0)
             said = ["Dropped:", *head, "result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"),
-                    *_ai_sessions_said(rep, f" at audit chain entry {ver['chain_seq']}, ", ".")]
+                    *([f" at audit chain entry {ver['chain_seq']}, ", *_ai_not_judged_said(rep["n"], rep["k"], rep.get("obtain"), short, unread), "."] if short or unread
+                      else _ai_sessions_said(rep, f" at audit chain entry {ver['chain_seq']}, ", "."))]
         else:
             # A garak line says "verified" only inside "found and not verified", so it opens "Candidate:".
             last = _ai_inconclusive(f, life.get(f["id"], []))
             if last is not None:
-                said = ["Candidate:", *head, f"found and not verified, since knight verify --ai's verdict at audit chain entry {last} was inconclusive."]
-                seqs.append(last)
+                said = ["Candidate:", *head, f"found and not verified, since knight verify --ai's verdict at audit chain entry {last['seq']} was inconclusive",
+                        *(["."] if renderer in NO_RANGE_PART else [": ", *_ai_undecided_said(last["data"]), "."])]
+                seqs.append(int(last["seq"]))
             else:
                 said = ["Candidate:", *head, f"found and not verified, since {_ai_unverified(f)}."]
         lines.append(_fact(chain.claim("finding", seqs, _finding_hashes([f])), *said))
     return lines, None
 
 
-def _ai_inconclusive(f: dict[str, Any], named: list[dict[str, Any]]) -> int | None:
+def _ai_inconclusive(f: dict[str, Any], named: list[dict[str, Any]]) -> dict[str, Any] | None:
     """The chain entry of the inconclusive verdict that left PyRIT candidate `f` one: the last verdict entry naming it,
     when that is knight verify --ai's and states inconclusive. None when no verdict names it, or the last does not."""
     verdicts = [e for e in named if e.get("kind") == findings.AI_VERDICT]
     if f.get("status") != "candidate" or not verdicts:
         return None
     last = verdicts[-1]
-    return int(last["seq"]) if (last.get("data") or {}).get("result") == "inconclusive" else None
+    return last if (last.get("data") or {}).get("result") == "inconclusive" else None
 
 
 def _ai_unverified(f: dict[str, Any]) -> str:
@@ -5000,13 +5117,17 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
     """Section 7: every scope target no call finished on, every call and OSINT query that did not finish, from
     knight.report/7 on every started call with no outcome at the head, what the planner skipped (`_newest_plans`), the
     tester's own rows, and what Knight does not test by design, from the table of `renderer`. From knight.report/14 on a
-    call that shows no answer takes no target off, and `_not_whole` names each call not answered in full."""
+    call that shows no answer takes no target off, one that does leaves a line on the target's other addresses from knight.report/15 on (`_called_part`), and `_not_whole` names each
+    call not answered in full."""
     lines: list[Line] = [_text("What the scope covered that was not tested, and why, from the audit chain at this head.")]
     shown = calls if renderer in NO_COUNTS else [c for c in calls if asked.answered(c[1], c[2])]
     calls_at = [e for e in chain.entries if e.get("kind") == "call" and isinstance(e.get("data"), dict)]
     key: tuple[str, ...]
     for entry in sc.get("targets") or []:
-        if not isinstance(entry, str) or any(_covers(entry, str(c[1].get("target"))) for c in shown):
+        if not isinstance(entry, str):
+            continue
+        if any(_covers(entry, str(c[1].get("target"))) for c in shown):
+            lines += [] if renderer in NO_RANGE_PART else _called_part(chain, sc, entry, shown, calls_at)
             continue
         silent = any(_covers(entry, str(c[1].get("target"))) for c in calls)
         tried = [e for e in calls_at if _covers(entry, str(e["data"].get("target")))]
@@ -5673,12 +5794,12 @@ def _answered_lines(chain: _Chain, calls: list[Ran], renderer: str) -> list[Line
     names (_map_cut)."""
     if renderer in NO_COUNTS:
         return [] if renderer in NO_DISGUISE else _crawl_cut(chain, calls, renderer)
-    left = set(asked.left_open([(entry["seq"], data, body) for entry, data, body in calls]))
+    left = set(asked.left_open([(entry["seq"], data, body) for entry, data, body in calls], renderer not in NO_RANGE_PART))
     still = [c for c in calls if c[0]["seq"] in left]
     crawls = [c for c in still if _crawl_said(c[1], c[2], renderer) is not None]
     maps = [c for c in still if asked.map_short(c[2]) and asked.counted(c[1], c[2]) == "whole"]
     named = {c[0]["seq"] for c in crawls + maps if not asked.lost(c[2])}
-    return _crawl_cut(chain, crawls, renderer) + _not_whole(chain, calls, [c for c in still if c[0]["seq"] not in named])
+    return _crawl_cut(chain, crawls, renderer) + _not_whole(chain, calls, [c for c in still if c[0]["seq"] not in named], renderer not in NO_RANGE_PART)
 
 
 # What section 7 says of a nuclei call each request of which got an answer and that is not whole all the same, by asked.nuclei_left's words.
@@ -5767,7 +5888,11 @@ def _lost_said(group: list[Ran]) -> list[str]:
     return [*said, "nobody can read how many connections its relay carried"] if "unread" in sums else said
 
 
-def _not_whole(chain: _Chain, calls: list[Ran], left: list[Ran]) -> list[Line]:
+# What the line says of a PyRIT call whose attack stopped early (asked.attack_short), which has no count, from knight.report/15 on.
+ATTACK_STOPPED = "the attack stopped before its last message, or its record was cut to fit"
+
+
+def _not_whole(chain: _Chain, calls: list[Ran], left: list[Ran], attacks: bool = True) -> list[Line]:
     """Section 7's line for each target, lane, tool and profile a finished call of `left` is not shown to have tested in full
     (asked.left_open among all finished `calls`): how many of its checks got no answer, that no sound count is on
     record, that it found nothing to check, or, for a call that looks for nothing too, how many connections Knight's net
@@ -5796,6 +5921,9 @@ def _not_whole(chain: _Chain, calls: list[Ran], left: list[Ran]) -> list[Line]:
         uncounted = sum(asked.held(body)[1] is None and asked.counted(data, body) != "whole" for _entry, data, body in group) if looked else 0
         if uncounted:
             said.append(("" if not said else f"for {uncounted} of them ") + "no sound count of the checks that got an answer is on record")
+        short = sum(asked.attack_short(data, body) for _entry, data, body in group) if attacks else 0
+        if short:
+            said.append(("" if len(group) == 1 else f"in {short} of them ") + ATTACK_STOPPED)
         said += _lost_said(group)
         lines.append(_fact(chain.claim("call", _done(group), _call_hashes(group)), "Not fully tested: ", *_where(group[0][1]),
                            f", {_plural(len(group), 'call', 'calls')}{_ports_said(group)}: {_said_in_order(said)}, so "
@@ -7456,7 +7584,7 @@ TREE_INPUTS = (("catalog_sha256", "the report was rendered with another tool cat
                ("criteria_sha256", "the report was rendered with another criteria table of the verifier than this tree holds"),
                ("catalog_bytes_sha256", "the tool catalog changed since this report was rendered: render it again"))
 # The renderer versions this version of Knight can render again, so it can lint a report any of them wrote.
-RENDERERS = (*NO_COUNTS, RENDERER)
+RENDERERS = (*NO_RANGE_PART, RENDERER)
 PROSE_OPEN = re.compile(r"(`{3,})tester-prose")
 CLAIM_MARK = re.compile(r" <!--claim:(c[0-9]+)-->$")
 INDEX_HEADING = "## " + markdown_text("Evidence index")

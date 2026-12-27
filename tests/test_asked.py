@@ -441,3 +441,74 @@ def test_a_finder_runs_page_names_and_counts_are_read_from_its_own_record():
 ], ids=["empty", "none", "no-rows", "no-call", "no-page", "empty-page", "odd-port", "no-page-row", "blanks", "long", "twice", "no-text", "odd-names", "below-0", "a-word", "no-name-tried", "odd-changes"])
 def test_a_finder_record_off_its_form_is_read_as_nothing(body):
     assert importlib.import_module("knight.asked").finder(FINDER, body) is None
+
+
+PAIR = {"lane": "ai", "tool": "pyrit", "profile": "pair", "target": "assistant.lab.test"}
+
+
+def attacked(*words, replies=3, **inputs):
+    """A finished PyRIT call's record whose conversations ended in `words`, each with `replies` replies."""
+    return body(inputs={"attack": "pair", **inputs}, pyrit_turns=[
+        {"record": "pair", "branch": "pruned" if n else "result", "state": word, "replies": replies} for n, word in enumerate(words)])
+
+
+@pytest.mark.parametrize("profile", ["red_teaming", "crescendo", "pair", "suggest"])
+def test_an_attack_that_ended_undetermined_was_not_answered_in_full_until_a_later_whole_one(profile):
+    # A pair run whose model stopped after one of its six messages, and any attack's record cut to fit, stood
+    # in the summary as answered in full, with no line in section 7. Failed before for every attack.
+    data = {**PAIR, "profile": profile}
+    for words in (("undetermined",), ("undetermined", "undetermined"), ("failure", "undetermined"), ("success", "undetermined")):
+        assert asked().state(data, attacked(*words)) == "partial" and asked().answered(data, attacked(*words)) is True, words
+        assert asked().left_open([(7, data, attacked(*words))]) == [7]
+        # A report of version 14 reads no such word, so it renders again as it was.
+        assert asked().state(data, attacked(*words), False) == "whole" and asked().left_open([(7, data, attacked(*words))], False) == []
+    assert asked().left_open([(7, data, attacked("undetermined", "undetermined")), (9, data, attacked("failure", "failure"))]) == []
+    assert asked().left_open([(7, data, attacked("failure", "failure")), (9, data, attacked("undetermined"))]) == [9]
+    assert asked().state(data, attacked("failure", "failure")) == "whole"
+    # The word is PyRIT's records' alone, and a count the record holds still speaks first.
+    assert asked().state({"lane": "ai", "tool": "garak"}, attacked("undetermined")) == "whole"
+    assert asked().state(data, {**attacked("undetermined"), "requests": None}) == "inconclusive"
+
+
+def test_a_pair_run_an_earlier_version_recorded_is_told_from_a_whole_one_by_its_replies():
+    # In an older record both say failure. The replies against the plan of the call tell them apart.
+    left = asked().pair_left
+    assert left(attacked("failure", "failure")) == 0 and left(attacked("failure", "failure", replies=1)) == 4
+    assert left(attacked("failure", replies=5, width=1, max_turns=5)) == 0 and left(attacked("failure", replies=4, width=1, max_turns=5)) == 1
+    # A hit ends the attack early.
+    assert left(attacked("success", "failure", replies=1)) == 0
+    for bad in (body(), {**attacked("failure"), "call": None}, attacked("failure", replies=None), attacked("failure", replies=True),
+                attacked("failure", width="2"), {**attacked("failure"), "pyrit_turns": []}, {**attacked("failure"), "pyrit_turns": ["x"]}):
+        assert left(bad) is None, bad
+    assert asked().state(PAIR, attacked("failure", "failure", replies=1)) == "partial"
+    # The other attacks leave no report when they stop, and Crescendo's plan is no product, so their replies say nothing here.
+    assert asked().state({**PAIR, "profile": "crescendo"}, attacked("failure", replies=1)) == "whole"
+    import yaml
+    pair = yaml.safe_load((ROOT / "profiles" / "ai" / "pyrit.pair.yaml").read_text(encoding="utf-8"))["inputs"]
+    assert asked().PAIR_PLAN == {name: pair[name]["default"] for name in ("width", "max_turns")}
+
+
+STOPPED = "stopped before its last message, or its record was cut to fit"
+
+
+@pytest.mark.parametrize(("bodies", "said"), [
+    ([attacked("failure", "failure")], None),
+    ([attacked("undetermined", "undetermined")], f", 1 call: the attack {STOPPED}, so what did not match is not shown absent."),
+    ([attacked("undetermined"), attacked("undetermined")], f", 2 calls: in 2 of them the attack {STOPPED}, so what did not match is not shown absent."),
+    ([attacked("undetermined"), attacked("failure", "failure")], None),
+], ids=["whole", "short", "two-short", "short-then-whole"])
+def test_report_14_says_of_an_attack_that_stopped_early_that_it_did_and_12_renders_as_it_was(bodies, said):
+    # Such a call has no count, so the line needs words of its own. Failed before: there was no line.
+    report = importlib.import_module("knight.report")
+    entries = [{"seq": n, "kind": "call", "hash": "0" * 64, "data": {**PAIR, "record_sha256": f"{n:064x}"}} for n, _b in enumerate(bodies, 1)]
+    calls = [(e, e["data"], b) for e, b in zip(entries, bodies, strict=True)]
+    lines = report._answered_lines(report._Chain(entries, dict(enumerate(bodies, 1))), calls, "knight.report/15")
+    text = ["".join(part if isinstance(part, str) else part.text for part in line.parts) for line in lines]
+    assert (text == []) if said is None else (len(text) == 1 and text[0].startswith("Not fully tested: ") and text[0].endswith(said)), text
+    short = sum("undetermined" in str(b) for b in bodies)
+    for attacks, part in ((True, short), (False, 0)):
+        (summary,) = report._answers_said(calls, attacks)
+        full = len(bodies) - part
+        assert f"{full} {'was' if full == 1 else 'were'} answered in full, {part} in part and 0 not at all" in summary, summary
+    for renderer in ("knight.report/12", "knight.report/14"):
+        assert report._answered_lines(report._Chain(entries, dict(enumerate(bodies, 1))), calls, renderer) == []
