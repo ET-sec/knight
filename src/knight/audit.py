@@ -2003,8 +2003,8 @@ def relay_gaps(rows: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
-# Who a halt names: never the user name the operating system gives, since a halt's entry goes into both tiers of the report
-# and, with the whole chain, to the client.
+# Who a halt names: never the user name the operating system gives, since a halt's entry goes into the full tier of the report,
+# into both tiers up to knight.report/10, and, with the whole chain, to the client.
 HALTED_BY = "the operator's account on this machine"
 
 

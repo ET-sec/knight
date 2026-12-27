@@ -1442,8 +1442,9 @@ def test_report_md_describes_knight_report_4():
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
     # New reports moved to knight.report/6, and the started call line of section 7 to /7; the /5 sentences
     # below still hold for both, for knight.report/8, which writes the machine's places as fixed words, and for
-    # knight.report/9, which adds the Request line of an exploit class finding, and for knight.report/10 (row X14).
-    assert report.RENDERER == "knight.report/10"
+    # knight.report/9, which adds the Request line of an exploit class finding, for knight.report/10 (row X14)
+    # and for knight.report/11, which withholds what a person typed.
+    assert report.RENDERER == "knight.report/11"
     assert "`knight.report/3`, the renderer new reports take" not in flat
     sections = flat.split("## What each section holds", 1)[1].split("## The notes file", 1)[0]
     section4 = sections.split("**Section 4, findings.**", 1)[1].split("**Section 6,", 1)[0]
@@ -1510,7 +1511,7 @@ def test_report_md_describes_knight_report_7():
     from knight import audit, defender, report
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
-    assert report.RENDERER == "knight.report/10" and report.NO_PLACES[-1] == "knight.report/7" and report.NO_OPEN_STARTS[-1] == "knight.report/6"
+    assert report.RENDERER == "knight.report/11" and report.NO_PLACES[-1] == "knight.report/7" and report.NO_OPEN_STARTS[-1] == "knight.report/6"
     section7 = flat.split("**Section 7,", 1)[1].split("**Section 8,", 1)[0]
     assert "from `knight.report/7` on, a \"Started, no outcome recorded at this head\" line" in section7
     assert "may have reached the target" in audit.NO_OUTCOME_WORDS and "`audit.no_outcome_starts`" in section7
@@ -3275,11 +3276,61 @@ def test_report_md_describes_knight_report_10():
     from knight import report
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
-    assert report.NO_KEYED_REASONS == (*report.NO_M3B_EVIDENCE, "knight.report/9") and report.RENDERER == "knight.report/10"
-    assert "`knight.report/10` (2026-12-22, row X14) prints a keyed `P-` handle" in flat and "A new report renders at `knight.report/10`." in flat
+    assert report.NO_KEYED_REASONS == (*report.NO_M3B_EVIDENCE, "knight.report/9") and report.NO_WITHHELD == (*report.NO_KEYED_REASONS, "knight.report/10")
+    assert "`knight.report/10` (2026-12-22, row X14) prints a keyed `P-` handle" in flat
     assert "a report `knight.report/1` to `knight.report/9` wrote renders and lints as before" in flat
     assert "From `knight.report/10` on, no line of the sanitized tier's sections, a heading, a table and plain words included, holds a SHA-256" in flat
     assert "from `knight.report/10` on, a SHA-256 that stands in free text" in flat and "That takes in a SHA-256 Knight made of a file of its own" in flat
+
+
+
+def test_report_md_describes_knight_report_11():
+    """What a person types and a refused target's odd spelling leave the sanitized tier from knight.report/11
+    on, the page says so where each rule stands, and the two rows of LIMITATIONS that named them open are gone."""
+    from knight import report
+
+    flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
+    assert report.RENDERERS == (*report.NO_WITHHELD, "knight.report/11") and report.NO_SPELLED == report.NO_WITHHELD
+    assert "`knight.report/11` (2026-12-26) learns a refused call's target, profile, lane and tool as its reasons spell them" in flat
+    assert "a report `knight.report/1` to `knight.report/10` wrote renders and lints as before. A new report renders at `knight.report/11`." in flat
+    assert "From `knight.report/11` on the reason a person typed for a finding's rejection or for a halt is withheld" in flat
+    # The page quotes what lint says of an older report, which names the version to render it at.
+    assert f'"{report.ACCOUNTS_UNSCRUBBED}"' in flat
+    limits = (ROOT / "LIMITATIONS.md").read_text()
+    assert "One odd character in a mistyped target" not in limits and "stands in the shareable copy as it was typed" not in limits
+
+
+
+def test_the_halt_commands_help_and_the_row_on_older_chains_say_which_tier_prints_a_halt():
+    """ Failed before: both said that both tiers print a halt's reason and its login."""
+    from knight import cli, report
+
+    assert report.RENDERER not in report.NO_WITHHELD
+    source = " ".join(Path(cli.__file__).read_text().split())
+    assert "printed in both tiers" not in source and "printed in the full tier of the report" in source
+    limits = (ROOT / "LIMITATIONS.md").read_text()
+    assert "section 8 of both tiers" not in limits
+    assert "section 8 of the report prints it, up to `knight.report/10` in both tiers and from `knight.report/11` on in the full tier alone" in limits
+
+
+def test_the_pages_say_how_a_clients_name_must_be_written_to_be_hidden():
+    """What report version 11 closes, and what it leaves."""
+    scope_page, limits = (ROOT / "docs" / "scope.md").read_text(), (ROOT / "LIMITATIONS.md").read_text()
+    assert "write an organization there once for each way you will write it" in scope_page
+    assert "A client's name of three letters stands as written too, so leave it out of the notes" in limits
+    assert "a name with two blanks in a row between its words" in limits
+    assert "list the client's name under `osint.subjects.organizations` as well, and it is hidden everywhere" in limits
+
+
+def test_the_pages_say_that_the_sanitized_tier_prints_the_engagements_id():
+    """The id stands in the heading of both tiers, so docs/scope.md, where a person picks it, and docs/report.md
+    say to name no client in it."""
+    from knight import report
+
+    model = report.Model("client-name-1", {"seq": 1, "hash": "0" * 64}, "", "", "", (), renderer=report.RENDERER, sanitized=True)
+    assert b"# Findings report for engagement `client-name-1`" in report.render(model, "sanitized")
+    for page in ("scope.md", "report.md"):
+        assert "so name no client in an engagement's id." in (ROOT / "docs" / page).read_text(), page
 
 
 def _browser_isolation_adr() -> str:

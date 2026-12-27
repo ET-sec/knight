@@ -8,6 +8,8 @@ marker starts another. The `Ledger` hands each one out with its class:
 - S, target side: a target, a tool or a registry wrote it. The sanitized tier must hold none.
 - O, operator words, and T, tester words: channels, not secrets. Both tiers must hold each one, which proves the
   channel rendered.
+- W, withheld words: a reason a person typed for a rejection or a halt, and the login name a halt recorded. The full
+  tier must hold each one and the sanitized tier none (knight.report/11).
 
 A value can carry an excuse instead, a named reason it is judged by (`Issued.excuse`), one of `EXCUSES` by name. A
 garak probe is a target value that cannot hold a marker, so it carries the `probe` excuse and is judged as S.
@@ -23,8 +25,8 @@ is a whole value; the sanitized tier learns values whole, and LIMITATIONS says a
 
 `build` records what `report.build` was handed through spies on its readers (`SPIED`) and its own arguments, so a
 reader it starts calling later is walked too once it is spied on. The quoting step then writes every S marker, each
-path both with and without its leading slash, into three free text channels: a halt reason (O), the notes (T) and a
-signed rejection reason (T). A value only a record holds reaches the sanitized tier the one way it can, and the tier
+path both with and without its leading slash, into four free text channels: a refused call's reason (O), the notes (T),
+and a halt reason and a signed rejection reason (W), which the sanitized tier withholds whole. A value only a record holds reaches the sanitized tier the one way it can, and the tier
 must replace it.
 """
 
@@ -228,7 +230,7 @@ def own() -> frozenset[str]:
     lab = walk(yaml.safe_load((ROOT / "examples" / "scope" / "lab.yaml").read_text(encoding="utf-8")))
     return frozenset({*(s for _at, s in lab), ENGAGEMENT, "tester", TARGET, APPROVED, RANGE, "proof_stale", "0a1b2c3d", "{}", "max_depth",
                       "spider_minutes", "port_profile", "max_pages", *(f"{p}{n}" for p in "zvrtuoncfx" for n in range(1, 10)),
-                      *(f"{p}{n}" for p in "mgs" for n in range(10)), "sq1", "ff1", "ap1", "ap2",
+                      *(f"{p}{n}" for p in "mgsq" for n in range(10)), "sq1", "ff1", "ap1", "ap2",
                       findings.scout_title(SCOUT_PLATFORM), f"http://{TARGET}:3000/", MCP_SERVER, MCP_PATH,
                       f"http://{TARGET}:{MCP_PORT}{MCP_PATH}", AI_ENDPOINT["id"], MCP_FOREIGN, CONFIRM_CALL_ID})
 
@@ -1031,7 +1033,7 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
     audit.append(ENGAGEMENT, "authorization_revoked", {"entry": RANGE, "reason": reason, "containers_killed": [], "kill_error": None})
     audit.append(ENGAGEMENT, "lane_stopped", {"lane": "web", "call": 2, "run_id": "z1", "target": host, "reasons": [f"{host} is a flagged decoy"],
                                               "containers_killed": [], "kill_error": None})
-    halt = audit.append(ENGAGEMENT, "halt", {"by": ledger.issue("O", "operator", "name"), "reason": ledger.issue("O", "operator", "text")})
+    halt = audit.append(ENGAGEMENT, "halt", {"by": ledger.issue("W", "halt", "name"), "reason": ledger.issue("W", "halt", "text")})
     audit.append(ENGAGEMENT, "resume", {"operator": ledger.issue("O", "operator", "name"), "halt_entry": halt["seq"]})
     pause = audit.append(ENGAGEMENT, "injection_suspected", {"refusals": [1, 2, 3], "threshold": 3, "run_ids": ["z1"]})
     audit.append(ENGAGEMENT, "pause_acknowledged", {"pause_entry": pause["seq"], "run_id": "z1", "operator": ledger.issue("O", "operator", "name")})
@@ -1056,28 +1058,30 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
     seen: list[tuple[str, Any]] = []
     walked = spied_build(report, monkeypatch, verified, notes, tmp_path / "unquoted.yaml", seen, public_key=pub)
 
-    # The quoting step: every S marker into a halt reason, the notes and a signed rejection reason.
-    rejected = [(f["vrej"], ledger.issue("T", "rejection", "text")), (f["crej"], ledger.issue("T", "rejection", "text"))]
+    # The quoting step: every S marker into a refused call's reason, a halt reason, the notes and a signed rejection reason.
+    rejected = [(f["vrej"], ledger.issue("W", "rejection", "text")), (f["crej"], ledger.issue("W", "rejection", "text"))]
     if quote:
         # A garak probe holds no marker, so it carries the `probe` excuse, and it is quoted as any target value is.
         quoted = [i for i in ledger.of() if i.excuse in (None, PROBE)]
         words = [w for i in quoted for w in i.written()]
         # Lint reads a dotted name in the tester's prose as a host no claim holds, so a garak plugin name stays out of it
-        # as a host does; the halt and rejection channels still quote it. So does a key whose slash follows no word character,
+        # as a host does; the other channels still quote it. So does a key whose slash follows no word character,
         # as in `+/`: lint reads a path from there on. The number a key is made from moves with every marker before it.
         prose = [w for i in quoted if i.kind not in ("host", "address", "dotted_name") for w in i.written()
                  if not w.startswith("/") and not (i.kind == "token" and report.PATH_TEXT.search(w))]
         lines = chunks(words, 480)
         assert len(lines) <= len(channels), f"the canary needs {len(lines)} rejection channels and has {len(channels)}"
         for channel, line in zip(channels, lines, strict=False):
-            rejected.append((by_path[channel["path"]], f"{ledger.issue('T', 'rejection', 'text')} {line}"))
+            rejected.append((by_path[channel["path"]], f"{ledger.issue('W', 'rejection', 'text')} {line}"))
         for line in chunks(prose, 3900):
             notes["not_tested"].append({"area": ledger.issue("T", "notes", "prose"), "reason": line})
     for g, why in rejected:
         findings.reject(ENGAGEMENT, g["id"], why, "operator-1", keys[0], pub, verified_scope=verified)
     if quote:
-        for line in chunks(words, 2000):
-            audit.append(ENGAGEMENT, "halt", {"by": "tester", "reason": f"{ledger.issue('O', 'operator', 'text')} {line}"})
+        for n, line in enumerate(chunks(words, 2000)):
+            audit.append(ENGAGEMENT, "halt", {"by": "tester", "reason": f"{ledger.issue('W', 'halt', 'text')} {line}"})
+            # The one channel of a reason that prints in both tiers: Knight's own words over what a target wrote.
+            run.write_record(run.Result("refused", {**SCAN, "run_id": f"q{n}"}, reasons=[f"{ledger.issue('O', 'refusal', 'text')} {line}"]), {})
     notes_path = tmp_path / "notes.yaml"
 
     seen = []
@@ -1139,7 +1143,8 @@ def named(i: Issued, ledger: Ledger) -> str:
 
 def judge(c: Canary, issued: list[Issued], slashless: bool = False) -> list[str]:
     """What is wrong with each value: an S value the walk never met, the full tier does not hold or the sanitized tier
-    holds; an O or T value whose channel did not render in both tiers; a dropped one that reached anything. With
+    holds; an O or T value whose channel did not render in both tiers; a W value the full tier does not hold or the
+    sanitized tier holds; a dropped one that reached anything. With
     `slashless`, only an S path's form without its leading slash is searched for in the sanitized tier."""
     met = "\n".join(leaf for _r, _a, leaf in c.walked).lower()
     channels = "\n".join(leaf for _r, _a, leaf in c.read).lower()
@@ -1177,6 +1182,11 @@ def judge(c: Canary, issued: list[Issued], slashless: bool = False) -> list[str]
                 out.append(f"{name}: the full tier does not hold it, so no channel quoted it")
             if any(re.search(rf"(?<!/){re.escape(c)}", clean) if slashless else c in clean for c in cores(i.value)):
                 out.append(f"{name}: the sanitized tier holds it" + (" written without its leading slash" if slashless else ""))
+        elif i.cls == "W":
+            if k not in full:
+                out.append(f"{name}: the full tier does not hold it, so its channel did not render")
+            if k in clean:
+                out.append(f"{name}: the sanitized tier holds what a person typed")
         elif k not in full or k not in clean:
             out.append(f"{name}: its channel did not render in both tiers")
     return out

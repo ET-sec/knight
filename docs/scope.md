@@ -42,7 +42,7 @@ Write timestamps in quotes so YAML keeps them as strings. Write each key once: a
 
 | Field | Type | Required | Meaning |
 |-------|------|----------|---------|
-| `engagement` | string | yes | Engagement id. A call naming any other engagement is refused. |
+| `engagement` | string | yes | Engagement id. A call naming any other engagement is refused. Both tiers of the report print the id as it stands, the sanitized one too, so name no client in an engagement's id. |
 | `operator` | string | yes | The identity whose signature the gate accepts on a per-call approval (`signed_by`). |
 | `halted` | boolean | yes | Kill switch. Calls run only when it is the boolean `false`; `true`, a string, a number, null or a missing key all halt. See "Where the halt flag lives". |
 | `window.start`, `window.end` | RFC 3339 timestamp strings | yes | The engagement window. Write both in UTC with a `Z`. A time Knight cannot read, such as one with an offset of 24 hours, which the gate's own reader may take, is refused when the scope is signed and at every read (`scope.time_problem`), a standing approval's `expires` too. The gate compares them with its own clock, never with a time the caller sends. A tool, or a fetch in the `osint` lane, gets at most the seconds left before `window.end` as its timeout, measured on the harness's wall clock once the tool's egress guard is up, and one killed there is recorded `halted` with the cause `window_closed`. A tool that would start after `window.end` never starts, and the call is recorded `halted` with the same cause. The tool's timer runs on its own clock, so a sleep and wake of the machine while a tool runs can shift its kill away from the window end; that has not been measured on a Mac. |
@@ -270,7 +270,7 @@ The gate enforces the level's shape today. The planner (`knight plan`) does not 
 
 ### OSINT subjects and sources
 
-The `osint` lane asks third parties what an organization exposes ([osint.md](osint.md), [decision 0018](decisions/0018-osint-lane.md), [tools/osint.md](tools/osint.md)). A call names a subject, never a target, and the gate refuses it unless the subject and the source are both listed here. The block is signed with the rest of the scope, so nothing a source returns can add a subject or a source.
+The `osint` lane asks third parties what an organization exposes ([osint.md](osint.md), [decision 0018](decisions/0018-osint-lane.md), [tools/osint.md](tools/osint.md)). A call names a subject, never a target, and the gate refuses it unless the subject and the source are both listed here. The block is signed with the rest of the scope, so nothing a source returns can add a subject or a source. The sanitized tier of the report hides the names listed here, each as a whole: write an organization there once for each way you will write it, such as `Example Corp` beside `Example Corp, Inc.`.
 
 ```yaml
 osint:

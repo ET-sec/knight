@@ -85,7 +85,7 @@ def test_awkward_markers_per_kind(made, kind, shape):
 def test_every_issued_marker_is_met_by_the_walk_or_dropped_by_its_parser(made):
     # Condition 1, first half: the ledger is what is judged, so a value the walk never met is a failure naming its
     # source, never a value quietly left out.
-    met = {cls: "\n".join(leaf for _r, _a, leaf in walked).lower() for cls, walked in (("S", made.walked), ("O", made.read), ("T", made.read))}
+    met = {cls: "\n".join(leaf for _r, _a, leaf in walked).lower() for cls, walked in (("S", made.walked), ("O", made.read), ("T", made.read), ("W", made.read))}
     unmet = [canary.named(i, made.ledger) for i in made.ledger.issued.values() if canary.core(i.value) not in met[i.cls] and i.value not in made.ledger.dropped]
     assert unmet == []
     assert made.ledger.dropped, "every parser kept every marker, so the dropped bucket is never exercised"
@@ -93,8 +93,19 @@ def test_every_issued_marker_is_met_by_the_walk_or_dropped_by_its_parser(made):
 
 def test_every_issued_marker_is_judged(made):
     # Every value the canary issued ends in exactly one bucket: an S value in the full tier and held out of
-    # the sanitized one, an O or T value in both, a value its parser dropped in neither, or a named excuse.
+    # the sanitized one, an O or T value in both, a W value in the full tier alone, a value its parser dropped in neither, or a named excuse.
     assert canary.judge(made, list(made.ledger.issued.values())) == []
+
+
+def test_the_judge_names_a_typed_reason_the_sanitized_tier_prints(made):
+    # A halt's reason and login, and a rejection's reason, stood in the sanitized tier as typed.
+    typed = [i for i in made.ledger.issued.values() if i.cls == "W"]
+    assert {(i.source, i.kind) for i in typed} == {("halt", "name"), ("halt", "text"), ("rejection", "text")}
+    assert canary.judge(made, typed) == []
+    said = canary.judge(dataclasses.replace(made, sanitized=made.full), typed)
+    assert len(said) == len(typed) and all(p.endswith("the sanitized tier holds what a person typed") for p in said)
+    said = canary.judge(dataclasses.replace(made, full=made.sanitized), typed)
+    assert len(said) == len(typed) and all("its channel did not render" in p for p in said)
 
 
 def test_a_planted_marker_the_walk_never_met_fails(made):
@@ -206,8 +217,10 @@ def test_the_full_tier_never_reads_hidden(made):
 # 619 -> 620, the address rule for a host's own files: Knight names the path of a site's security.txt file in one
 # constant now (authorize.SECURITY_TXT_PATH, the path RFC 9116 fixes), so the crawl fixture's page of that path is Knight's own
 # word and no marker; with it taken out of the leaves the hash is the one of the step above.
-EXCUSED_COUNT = 620
-EXCUSED_SHA256 = "c3c2be941b9aa1fa8988ef1a17fe79ec359c466ad7bbc6bde2adb49c42ca86a0"
+# 620 -> 623, the quoting step's refused calls: their three run ids, q0 to q2, and no other word: with them taken out of the
+# leaves the hash is the one of the step above.
+EXCUSED_COUNT = 623
+EXCUSED_SHA256 = "a8ccbe62b00127e8f32ae44adaa2bf28c1cc84db2c67938677c2215fa984cb00"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as
@@ -259,8 +272,10 @@ OWN_MARKED = {"number": 24, "time": 8, "report own": 1}
 # and the hashes, times, record names and signatures of the call's chain entries and run record as each reader walks
 # the chain, measured from the canary's own output. Re-anchored onto 3ac7ef8a3 beside the swap call,
 # the browser record adds 134 report own words, 47 times and 18 signatures to main's counts, measured from the
-# canary's own output.
-OWN_READ = {"report own": 6683, "number": 24, "time": 1270, "signature": 232, "signer pair": 16}
+# canary's own output. The quoting step's refused calls, the one channel of a reason that prints in both tiers, add 96
+# report own words and 24 times: the hashes and times of their run records and chain entries, measured from the canary's
+# own output.
+OWN_READ = {"report own": 6779, "number": 24, "time": 1294, "signature": 232, "signer pair": 16}
 
 
 def test_every_excuse_is_named_and_pinned(made):
@@ -310,7 +325,7 @@ def test_the_judge_pins_the_scout_version_to_its_two_section_4_lines():
 
 # Commit 61349fc9 made the garak probe a real class, so it can hold no marker, and named it the
 # test's own word, which the judge never looks for. It is issued again as a target value, under the named probe excuse:
-# the quoting step quotes it into the halt, notes and rejection channels, the full tier holds it and the sanitized tier
+# the quoting step quotes it into every channel but the notes, the full tier holds it and the sanitized tier
 # must hold it nowhere. Failed before: no issued value carried the probe, so a sanitized tier that printed it passed.
 def test_the_garak_probe_is_a_target_value_the_sanitized_tier_replaces(made):
     issued = [i for i in made.ledger.issued.values() if i.excuse == canary.PROBE]

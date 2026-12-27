@@ -1256,7 +1256,7 @@ def test_a_verified_upgrade_findings_block_naming_another_entry_or_the_swaps_bre
                for p in findings.problems(dict(f, reproduce=swap)))
 
 
-def test_a_rejection_that_quotes_an_upgrade_findings_account_prints_it_as_a_handle_in_the_sanitized_tier(home, verified):
+def test_a_rejection_that_quotes_an_upgrade_findings_account_is_withheld_whole_in_the_sanitized_tier(home, verified):
     upgrade_scan(account="sockzzq")
     (f,) = findings.collect(ENGAGEMENT)
     findings.reject(ENGAGEMENT, f["id"], "the account sockzzq is a shared lab account", "operator-1", verified[1], verified[2],
@@ -1264,7 +1264,8 @@ def test_a_rejection_that_quotes_an_upgrade_findings_account_prints_it_as_a_hand
     said = tiers(verified)
     assert said["full"][1] == [] and said["sanitized"][1] == []
     assert "the account sockzzq is a shared lab account" in section_6(said["full"][0])
-    assert re.search(r"the account P-[0-9a-f]{12} is a shared lab account", section_6(said["sanitized"][0]))
+    # A typed reason leaves the client's copy whole, so neither its words nor a handle for the account stand there.
+    assert "is a shared lab account" not in said["sanitized"][0]
     assert "sockzzq" not in said["sanitized"][0]
 
 

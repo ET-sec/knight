@@ -27,6 +27,8 @@ import sys
 import time
 import urllib.parse
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import childenv
 import pairfix
@@ -438,43 +440,43 @@ def put_back(raw: bytes, said: str, value: str) -> tuple[int, bytes]:
 
 def test_a_sanitized_tier_holding_a_query_value_of_the_full_model_fails(home, signed):
     # Hole 2 of row X-sanitized-tier, lint's side: rule 7 searches the scrubber's own table, so a finding's query value
-    # put back into a halt line of the sanitized tier fails.
+    # put back into a refusal's line of the sanitized tier fails.
     lab()
     scan_with_alert("q3", path="/search?item=zzqueryvalue")
-    audit.append(ENGAGEMENT, "halt", {"by": "tester", "reason": "halted for the night"})
+    refused_call(run_id="night", reasons=("refused for the night",))
     _full, clean = models(signed)
     raw = report().render(clean, "sanitized")
     assert lint(recorded(clean, "sanitized", raw), signed) == []
-    n, edited = put_back(raw, "halted for the night", "zzqueryvalue")
+    n, edited = put_back(raw, "refused for the night", "zzqueryvalue")
     problems = lint(recorded(clean, "sanitized", edited), signed)
     assert f"line {n + 1}: the sanitized tier holds a host, address, path or parameter name the full tier holds" in problems
 
 
 def test_a_sanitized_tier_holding_a_candidates_parameter_fails(home, signed):
-    # Hole 1 of row X-sanitized-tier, lint's side: a candidate's parameter put back into a halt line fails rule 7.
+    # Hole 1 of row X-sanitized-tier, lint's side: a candidate's parameter put back into a refusal's line fails rule 7.
     lab()
     scan_with_alert("q4", path="/search", param="zzparameter")
-    audit.append(ENGAGEMENT, "halt", {"by": "tester", "reason": "halted for the night"})
+    refused_call(run_id="night", reasons=("refused for the night",))
     _full, clean = models(signed)
     raw = report().render(clean, "sanitized")
     assert lint(recorded(clean, "sanitized", raw), signed) == []
-    n, edited = put_back(raw, "halted for the night", "zzparameter")
+    n, edited = put_back(raw, "refused for the night", "zzparameter")
     problems = lint(recorded(clean, "sanitized", edited), signed)
     assert f"line {n + 1}: the sanitized tier holds a host, address, path or parameter name the full tier holds" in problems
 
 
 def test_a_sanitized_tier_holding_the_registrys_owner_name_fails(home, signed):
-    # Hole 5 of row X-sanitized-tier, lint's side: an owner name the registry gave, put back into a halt line, fails
+    # Hole 5 of row X-sanitized-tier, lint's side: an owner name the registry gave, put back into a refusal's line, fails
     # rule 7, as the scrubber's own table holds it.
     lab()
     proof("198.51.100.0/24", verified=False, attested=False, method="attested", attested_owner=None, cloud_account=None,
           supporting={"name": "https://rdap.example/ip/198.51.100.0", "rdap": {"name": "ZZEXAMPLE-NET-1", "entities": ["Zzexample Holdings"]}},
           reason="198.51.100.0/24 is a public range, which proves nothing alone")
-    audit.append(ENGAGEMENT, "halt", {"by": "tester", "reason": "halted for the night"})
+    refused_call(run_id="night", reasons=("refused for the night",))
     _full, clean = models(signed)
     raw = report().render(clean, "sanitized")
     assert lint(recorded(clean, "sanitized", raw), signed) == []
-    n, edited = put_back(raw, "halted for the night", "Zzexample Holdings")
+    n, edited = put_back(raw, "refused for the night", "Zzexample Holdings")
     problems = lint(recorded(clean, "sanitized", edited), signed)
     assert f"line {n + 1}: the sanitized tier holds a host, address, path or parameter name the full tier holds" in problems
 
@@ -900,7 +902,7 @@ def test_an_older_report_lints_as_it_was_signed_and_the_terminal_names_the_addre
     shown = sorted([*prose_lines(clean, RAW_V4), *prose_lines(clean, RAW_V6)])
     assert prose_lines(clean, RAW_V4) and prose_lines(clean, RAW_V6) and lint(full, signed, notes) == [] and lint(clean, signed, notes) == []
     said = [f"line {n}: this sanitized tier shows an address that {renderer} did not look for, one beside a full stop, a colon or a port: do not "
-            "share it. Take the address out of the notes if it is there, and render the report again at /10" for n in shown]
+            "share it. Take the address out of the notes if it is there, and render the report again at /11" for n in shown]
     common = ["--engagement", ENGAGEMENT, "--scope", str(signed[0]), "--pub", str(signed[1]), "--notes", str(notes)]
     capsys.readouterr()
     assert cli.main(["report", "lint", str(clean), *common]) == 0
@@ -974,12 +976,18 @@ def test_one_longer_name_has_one_handle_however_it_is_written_and_what_is_no_par
     crm, own = handles.host("crm.example.com"), held["example.com"]
     said = {
         "//crm.example.com/x": f"//{crm}/x", "*.crm.example.com": f"*.{crm}", "*.example.com": f"*.{own}", "wait...example.com...": f"wait...{own}...",
-        "_example.com_": f"_{own}_", "\u8bbf\u95eeexample.com\u7684\u9875\u9762": f"\u8bbf\u95ee{own}\u7684\u9875\u9762", "--example.com--": f"--{own}--",
+        "_example.com_": f"_{own}_", "--example.com--": f"--{own}--",
         "192.0.2.5-192.0.2.9": f"{held['192.0.2.5']}-{held['192.0.2.9']}", "192.0.2.1-192.0.2.5": f"192.0.2.1-{held['192.0.2.5']}", "//192.0.2.5.nip.example/": f"//{handles.host('192.0.2.5.nip.example')}/",
     }
     model = r.Model(ENGAGEMENT, {}, "", "", "", ())
     scrub = r._scrubber(model, handles, (held, r._Tokens(held)))
     assert {text: scrub(text) for text in said} == said
+    # A name in Chinese text with no space around it: from knight.report/11 on a label may be of any script, so the words beside it
+    # read as part of the name and go into its handle; before, they stood beside the host's own.
+    beside = "\u8bbf\u95eeexample.com\u7684\u9875\u9762"
+    assert scrub(beside) == handles.host(beside)
+    older = r.Model(ENGAGEMENT, {}, "", "", "", (), renderer=LAST_BEFORE)
+    assert r._scrubber(older, handles, (held, r._Tokens(held)))(beside) == f"\u8bbf\u95ee{own}\u7684\u9875\u9762"
 
 
 def test_lint_refuses_a_handle_with_a_part_of_its_name_left_in_front(home: Path, signed: tuple[Path, Path]) -> None:
@@ -1018,7 +1026,7 @@ LINKS = {
     "http://idp.juice-shop.lab.test:8443/raw77?code=s3cret": ("idp.juice-shop.lab.test", "/raw77?code=s3cret", "http://{0}:8443/{1}"),
     "'//idp.juice-shop.lab.test/raw77'": ("idp.juice-shop.lab.test", "/raw77", "'//{0}/{1}'"),
     "'https://other.example.org/?name=O'Brien&code=s3cret'": ("other.example.org", "/?name=O'Brien&code=s3cret", "'https://{0}/{1}'"),
-    "\x07//raw77.example.org/x": ("raw77.example.org", "/x", "\\x07//{0}/{1}"), "//.raw77.example.org/x": (".raw77.example.org", "/x", "//{0}/{1}"),
+    "\x07//raw77.example.org/x": ("raw77.example.org", "/x", "\\x07//{0}/{1}"), "//.raw77.example.org/x": ("raw77.example.org", "/x", "//{0}/{1}"),
     # Slashes as JSON writes them, and as a browser reads them.
     "https:\\/\\/raw77.example.org\\/x": ("raw77.example.org", "/x", "https://{0}/{1}"), '"next":"\\/\\/raw77.example.org\\/x"': ("raw77.example.org", "/x", '"next":"\\/\\/{0}/{1}"'),
     "wss:\\/\\/raw77\\/x": ("raw77", "/x", "wss:\\/\\/{0}/{1}"), "https:\\\\raw77.example.org\\x": ("raw77.example.org", "\\x", "https://{0}/{1}"),
@@ -1162,10 +1170,336 @@ def test_limitations_names_the_links_the_sanitizer_and_lint_do_not_read() -> Non
     r = report()
     row = next(line for line in (Path(__file__).resolve().parents[1] / "LIMITATIONS.md").read_text(encoding="utf-8").splitlines() if line.startswith("| The sanitized tier finds a value only whole |"))
     known = (lambda _value: "H-0123456789ab", lambda _value: "P-0123456789ab", frozenset({"H-0123456789ab"}), r.RENDERER)
-    for text in ("https:/host/x", "http//host/x", "file:////host/share", "//host/x", "https%3A%2F%2Fhost%2Fx"):
+    for text in ("https:/host/x", "http//host/x", "file:////host/share", "//host/x", "x//www.example.com/y", "///www.example.com/y", "..www.example.com", "https%3A%2F%2Fhost%2Fx"):
         assert f"`{text}`" in row and r._shapes(text, *known) == text, text
     assert "`www.example.com/shop.example.com`" in row and r._shapes("www.example.com/shop.example.com", *known) == "H-0123456789ab/shop.example.com"
     assert "`mongodb://db1:27017,db2:27017/`" in row and r._shapes("mongodb://H-0123456789ab:27017,db2:27017/", *known) == "mongodb://H-0123456789ab:27017,db2:27017/"
+
+
+# The last version that prints what a person typed in the shareable copy, whose reports must read as they did.
+LAST_BEFORE = "knight.report/10"
+# What a person types into a command and nobody can reword: a path, a host after a slash, a mail address, a machine of the office.
+TYPED = ("same page as /internal/acme-payroll", "seen at crm.other.org/shop.other.org", "asked jdoe@other.corp.example about it", r"kept on \\fileserver\payroll and srv.lan1")
+
+
+@pytest.mark.parametrize("typed", TYPED)
+@pytest.mark.parametrize("kind", ["rejection", "halt"])
+def test_the_shareable_copy_withholds_a_typed_reason_and_says_the_full_report_holds_it(home: Path, tmp_path: Path, keys: tuple[Path, Path], signed: tuple[Path, Path], kind: str, typed: str) -> None:
+    # The same words are refused in the notes, and stood in the shareable copy as typed when they were a reason.
+    if kind == "halt":
+        lab()
+        audit.append(ENGAGEMENT, "halt", {"by": "zzjdoe", "reason": typed})
+    else:
+        scan()
+        f = findings.collect(ENGAGEMENT)[0]
+        findings.reject(ENGAGEMENT, f["id"], typed, "operator-1", keys[0], signed[1], verified_scope=scope.verify(*signed))
+    full, clean = rendered_at(signed, report().RENDERER, pub=signed[1])
+    where = "halt by" if kind == "halt" else "Dropped"
+    (n,), (m,) = prose_lines(full, where), prose_lines(clean, where)
+    as_read = lambda path, at: "".join(report()._split(path.read_text(encoding="utf-8").split("\n")[at - 1])[1:])  # noqa: E731 - one line used twice
+    assert typed in " ".join(report()._split(full.read_text(encoding="utf-8").split("\n")[n - 1])[0]), as_read(full, n)
+    shown = clean.read_text(encoding="utf-8")
+    assert not any(word in shown for word in ("payroll", "shop.other", "other.corp", "jdoe", "fileserver", "srv.lan1", "same page", "asked", "kept on"))
+    assert report().REASON_WITHHELD in as_read(clean, m) and (kind != "halt" or "halt by the operator's login" in as_read(clean, m))
+    assert lint(clean, signed) == []
+    # The versions before keep their bytes: the login name stands there.
+    _full, old = rendered_at(signed, LAST_BEFORE, pub=signed[1])
+    assert report().REASON_WITHHELD not in old.read_text(encoding="utf-8") and (kind != "halt" or "zzjdoe" in old.read_text(encoding="utf-8"))
+
+
+def rejected(keys: tuple[Path, Path], signed: tuple[Path, Path], typed: str) -> int:
+    """A web finding a person rejected with the reason `typed`: the entry's number."""
+    scan()
+    f = findings.collect(ENGAGEMENT)[0]
+    findings.reject(ENGAGEMENT, f["id"], typed, "operator-1", keys[0], signed[1], verified_scope=scope.verify(*signed))
+    (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == report().REJECTED]
+    return int(entry["seq"])
+
+
+@pytest.mark.parametrize("as_part", ["a value", "Knight's words"])
+@pytest.mark.parametrize("lane", sorted(findings.LANES))
+def test_lint_names_a_lane_whose_section_6_prints_a_typed_reason_as_it_was(home: Path, tmp_path: Path, keys: tuple[Path, Path], signed: tuple[Path, Path],
+                                                                            monkeypatch: pytest.MonkeyPatch, lane: str, as_part: str) -> None:
+    # A new lane writes a section 6 of its own and may take the line of an older one. Failed before: lint renders the
+    # report again with the same code, so the reason stood in the shareable copy and lint found nothing. It asks every row.
+    r = report()
+    seq = rejected(keys, signed, TYPED[2])
+    row = findings.LANES[lane]
+    own = "Dropped: rejected by the tester at audit chain entry "
+
+    def as_it_was(chain: Any, rows: Any, life: Any, renderer: str) -> tuple[list[Any], str | None]:
+        lines, table = row.section6(chain, rows, life, renderer)
+        said = [f"{own}{seq}: ", r._v(TYPED[2], "text"), "."] if as_part == "a value" else [f"{own}{seq}: {TYPED[2]}."]
+        return [*lines, r._fact(chain.claim("finding", [seq], []), *said)], table
+
+    _full, clean = rendered_at(signed, r.RENDERER, pub=signed[1])
+    assert lint(clean, signed) == []
+    monkeypatch.setitem(findings.LANES, lane, dataclasses.replace(row, section6=as_it_was))
+    full, clean = rendered_at(signed, r.RENDERER, pub=signed[1])
+    assert r.TYPED_LEFT.format(seq=seq) in lint(clean, signed)
+    # The full tier holds it by design.
+    assert lint(full, signed) == []
+
+
+@pytest.mark.parametrize("typed", ["rejected by the tester", "the finding", "a duplicate of another finding", "Cross-Domain Misconfiguration", "audit chain entry",
+                                   "at audit chain entry", "result rejected"])
+def test_a_typed_reason_made_of_the_reports_own_words_refuses_no_report(home: Path, keys: tuple[Path, Path], signed: tuple[Path, Path], typed: str) -> None:
+    # The chain keeps the reason and nobody can reword it, so a word both hold must not keep the report from being signed.
+    rejected(keys, signed, typed)
+    audit.append(ENGAGEMENT, "halt", {"by": "tester", "reason": typed})
+    full, clean = rendered_at(signed, report().RENDERER, pub=signed[1])
+    assert lint(clean, signed) == [] and lint(full, signed) == []
+
+
+@pytest.mark.parametrize("typed", ["containers", "could not confirm", "may still run", "reached its daemon"])
+def test_a_halt_typed_in_the_words_of_the_line_on_containers_left_refuses_no_report(typed: str) -> None:
+    # Somebody halts because containers will not stop, types that, and they do not stop: section 9's line cites the halt then.
+    r = report()
+
+    def entry(seq: int, kind: str, data: dict[str, Any]) -> dict[str, Any]:
+        return {"seq": seq, "hash": f"{seq:064x}", "time": "2026-12-12T06:00:00.000000Z", "kind": kind, "data": data}
+
+    daemon = {"id": "d1", "name": "lab", "host": "unix:///run/lab.sock"}
+    entries = [entry(1, audit.CALL_STARTED, {"daemon": daemon}), entry(2, "call", {"status": "halted", "start_entry": 1, "unstopped": True}),
+               entry(3, "halt", {"by": "tester", "reason": typed, "daemons": [{"id": "d1", "reached": True, "unconfirmed": ["c1"]}]})]
+    lines = r._unstopped(r._Chain(entries))
+    assert [3 in [seq for seq, _hash in line.claim.entries] for line in lines] == [True]
+    assert typed in "".join(part for part in lines[0].parts if isinstance(part, str))
+    model = SimpleNamespace(sections=[SimpleNamespace(full_only=False, lines=lines)])
+    assert r._typed_left(model, r.RENDERER, entries) == []
+    # A value of kind text that holds a halt's reason is still named, whichever line hands it over.
+    worse = dataclasses.replace(lines[0], parts=(*lines[0].parts, r._v(typed, "text")))
+    model.sections[0].lines = [worse]
+    assert r._typed_left(model, r.RENDERER, entries) == [r.TYPED_LEFT.format(seq=3)]
+
+
+def shaped(text: str, handles: Any, renderer: str) -> str:
+    return report()._shapes(text, handles.host, lambda said: handles.of("path", said), frozenset(), renderer)
+
+
+WIRE = {"\u043f\u043e\u0447\u0442\u0430.\u0440\u0444": "xn--80a1acny.xn--p1ai", "m\u00fcnchen.example": "xn--mnchen-3ya.example", "\u4f8b\u3048.\u30c6\u30b9\u30c8": "xn--r8jz45g.xn--zckzah"}
+
+
+def test_a_host_in_another_script_is_found_in_both_its_forms_and_a_learned_one_has_one_handle(home: Path) -> None:
+    # The pattern asked for a last label in Latin letters, so neither form was found, and the table held the scope's alone.
+    lab()
+    r = report()
+    handles = r._Handles(ENGAGEMENT)
+    for name, wire in WIRE.items():
+        assert r._host_forms(name) == [wire] and r._host_forms(wire) == [name], name
+        for form in (name, wire, wire.upper()):
+            assert [kind for _s, _e, kind in r._names(f"it is {form}, then")] == ["host"], form
+            assert shaped(f"at //{form}/", handles, r.RENDERER) == f"at //{handles.host(form)}/"
+            if not form.lower().endswith(".example"):
+                assert shaped(f"at //{form}/", handles, LAST_BEFORE) == f"at //{form}/"
+        assert r._names(f"it is {name}, then", LAST_BEFORE) == []
+        for held, said in ((name, wire), (wire, name)):
+            model = r.Model(ENGAGEMENT, {}, "", "", "", (), hidden=(r.Value(held, "host"),))
+            assert r._scrubber(model, handles)(f"it is {said}, then") == f"it is {handles.host(held)}, then", (held, said)
+            older = dataclasses.replace(model, renderer=LAST_BEFORE)
+            assert r._scrubber(older, handles)(f"it is {said}, then") == f"it is {said}, then"
+            # A record's own value is learned as a parameter, by a shape that asks for Latin letters.
+            loose = dataclasses.replace(model, hidden=(r.Value(held, r._by_shape(held)),))
+            assert said not in r._scrubber(loose, handles)(f"it is {said}, then")
+    # A label that is no Punycode is no other name, and neither is a plain one, or one that decodes to a common word.
+    assert r._host_forms("xn--\u00e9.example") == [] and r._host_forms("www.example.com") == [] and r._host_forms("xn--the-.example") == []
+    # What reads as no host stays: a version, a file of a path, a sentence's end.
+    for text in ("version 2.10.3", "/files/\u0441\u0442\u0438\u043b\u044c.css", "\u043a\u043e\u043d\u0435\u0446. \u041d\u0430\u0447\u0430\u043b\u043e", "srv.lan1", "fileserver"):
+        assert r._names(text) == [], text
+
+
+def test_the_testers_words_name_a_host_in_another_script(home: Path, tmp_path: Path, signed: tuple[Path, Path]) -> None:
+    lab()
+    notes = prose_notes(tmp_path, "It answers on " + ", ".join(WIRE) + " as well.")
+    _full, clean = rendered_at(signed, report().RENDERER, notes)
+    (n,) = prose_lines(clean, "as well")
+    assert f"line {n}: tester prose names a host, and the sanitized tier names none" in lint(clean, signed, notes)
+
+
+def test_a_mail_addresss_name_goes_into_its_hosts_handle(home: Path) -> None:
+    # The host was hidden and the person's name in front of it stood.
+    lab()
+    r = report()
+    handles = r._Handles(ENGAGEMENT)
+    there, here = handles.host("other.corp.example"), handles.host("192.0.2.9")
+    assert shaped("write to j.doe+x@other.corp.example, or <root@192.0.2.9>", handles, r.RENDERER) == f"write to {there}, or <{here}>"
+    assert shaped("write to jdoe@other.corp.example", handles, LAST_BEFORE) == f"write to jdoe@{there}"
+    assert shaped("an @ alone, and jdoe@fileserver", handles, r.RENDERER) == "an @ alone, and jdoe@fileserver"
+    # The first half of a name with an apostrophe stood, and so did the user of a pair with a colon.
+    for before in ("O'Brien", "jane:secret", "j.o'neil+x"):
+        assert shaped(f"ask {before}@other.corp.example, now", handles, r.RENDERER) == f"ask {there}, now", before
+    # A quotation mark around the whole address stays.
+    assert shaped("ask 'jdoe@other.corp.example' now", handles, r.RENDERER) == f"ask '{there}' now"
+
+
+def test_a_long_run_of_letters_is_read_once_for_a_mail_address(home: Path) -> None:
+    # The pattern began anew at each letter of a run, so 60,000 of them took some twenty seconds. The time of this
+    # process alone is taken, and the bound is far above what one reading needs.
+    r = report()
+    begun = time.process_time()
+    assert r._whole_mail("a" * 60_000, r.RENDERER) == "a" * 60_000
+    # A chain of names before one host: each pass took one of them, and 4,000 took twelve seconds.
+    lab()
+    handles = r._Handles(ENGAGEMENT)
+    there = handles.host("other.corp.example")
+    assert shaped("a@" * 4_000 + "other.corp.example", handles, r.RENDERER) == there
+    assert r._whole_mail("a@" * 30_000, r.RENDERER) == "a@" * 30_000
+    assert shaped("ask x@@jane@other.corp.example", handles, r.RENDERER) == f"ask {there}"
+    assert time.process_time() - begun < 4
+
+
+def test_a_name_behind_a_dot_of_its_own_is_a_host(home: Path) -> None:
+    # As a cookie writes its domain. A file whose name begins with a dot stays in a path.
+    lab()
+    r = report()
+    handles = r._Handles(ENGAGEMENT)
+    assert shaped("Domain=.www.example.com; Path=/", handles, r.RENDERER) == f"Domain=.{handles.host('www.example.com')}; Path=/"
+    assert shaped("Domain=.www.example.com; Path=/", handles, LAST_BEFORE) == "Domain=.www.example.com; Path=/"
+    # In a link its dot goes, and the host keeps its handle.
+    assert shaped("at //.www.example.com/ and http://.www.example.com/", handles, r.RENDERER) == "at //{0}/ and http://{0}/".format(handles.host("www.example.com"))
+    for text in ("/files/.eslintrc.json", "and so on...then", "a ..www.example.com"):
+        assert shaped(text, handles, r.RENDERER) == text
+
+
+@pytest.mark.parametrize(("name", "shown"), [("registry.corp.example/acme/llama:70b", "llama:70b"), ("claude-opus-5-6", "claude-opus-5-6"), ("llama3.1:8b", "llama3.1:8b")])
+def test_a_models_registry_is_left_out(name: str, shown: str) -> None:
+    # The operator's own registry, in front of the model's name.
+    assert report()._bare_model(name) == shown
+
+
+def test_an_advisors_model_is_named_without_the_registry_it_came_from(home: Path, signed: tuple[Path, Path]) -> None:
+    lab()
+    audit.append(ENGAGEMENT, "advisor_call", {"provider": "local", "model": "registry.corp.example/acme/zzllama:70b", "sent_to": None})
+    full, clean = rendered_at(signed, report().RENDERER)
+    assert "registry.corp.example" in full.read_text() and "registry.corp" not in clean.read_text() and "zzllama:70b" in clean.read_text()
+    assert lint(full, signed) == [] and lint(clean, signed) == []
+
+
+def test_a_model_named_like_a_host_the_engagement_holds_takes_that_hosts_handle(home: Path, signed: tuple[Path, Path]) -> None:
+    #  Failed before: the bare name printed as it was, and lint did not search it.
+    lab()
+    name = "juice-shop.lab.test:7b"
+    audit.append(ENGAGEMENT, "advisor_call", {"provider": "local", "model": f"registry.corp.example/{name}", "sent_to": None})
+    full, _clean = models(signed)
+    assert name not in report()._kept(full)
+    whole, clean = rendered_at(signed, report().RENDERER)
+    assert name in whole.read_text() and "juice-shop" not in clean.read_text()
+    assert lint(whole, signed) == [] and lint(clean, signed) == []
+
+
+def _held(at: str, text: str) -> dict[str, Any]:
+    """A scope that holds `text` at the dotted path `at` and nothing else, each step a list of one."""
+    held: Any = text
+    for step in reversed(at.split(".")):
+        held = {step: [held]}
+    return dict(held)
+
+
+def test_every_name_the_signed_scope_holds_is_learned_from_the_scope_alone() -> None:
+    # Point 1. Failed before: an organization was learned only once a lookup had asked for it, a contact never.
+    r = report()
+    schema = json.loads((Path(__file__).resolve().parents[1] / "schemas" / "scope.schema.json").read_text())
+    named = json.dumps(schema)
+    for at in r.SCOPE_NAMES:
+        assert f'"{at.rpartition(".")[2]}"' in named, at
+        learned = r._hidden([], _held(at, "Acme Example Bank"), [], r.RENDERER)
+        assert [(v.text, v.kind) for v in learned] == [("Acme Example Bank", r.SCOPE_NAME)], at
+        assert r._hidden([], _held(at, "Acme Example Bank"), [], LAST_BEFORE) == (), at
+        # Too short to tell from a word, and a name the report prints by design: the operator's and the tester's.
+        assert r._hidden([], _held(at, "ab"), [], r.RENDERER) == (), at
+        assert r._hidden([], _held(at, "Acme Example Bank"), [], r.RENDERER, frozenset({"acme example bank"})) == (), at
+
+
+def test_a_client_the_scope_names_and_no_lookup_asked_for_is_not_in_the_shareable_copy(home: Path, tmp_path: Path, keys: tuple[Path, Path],
+                                                                                         signed: tuple[Path, Path]) -> None:
+    lab()
+    notes = prose_notes(tmp_path, "Acme Example Bank asked for this; Kim Example of AS64500 can stop it.")
+    doc = yaml.safe_load(signed[0].read_text())
+    doc["scope"]["osint"]["subjects"] |= {"organizations": ["Acme Example Bank"], "asns": ["AS64500"]}
+    doc["scope"]["white_cell"] = [{"name": "Kim Example", "contact": "desk seven"},
+                                  {"name": yaml.safe_load(notes.read_text())["tester"]["name"], "contact": "desk eight"}]
+    signed[0].write_text(yaml.safe_dump(doc))
+    scope.sign(signed[0], keys[0])
+    full, clean = rendered_at(signed, report().RENDERER, notes)
+    names = ("Acme Example Bank", "Kim Example", "AS64500")
+    assert all(name in full.read_text() for name in names) and not any(name in clean.read_text() for name in names)
+    # The tester of record is named in both, whoever else the scope says they are.
+    assert f"Name: {yaml.safe_load(notes.read_text())['tester']['name']}" in clean.read_text()
+    assert lint(full, signed, notes) == [] and lint(clean, signed, notes) == []
+    _full, old = rendered_at(signed, LAST_BEFORE, notes)
+    assert all(name in old.read_text() for name in names)
+
+
+def signed_again(signed: tuple[Path, Path], keys: tuple[Path, Path], change: Any) -> None:
+    doc = yaml.safe_load(signed[0].read_text())
+    change(doc["scope"])
+    signed[0].write_text(yaml.safe_dump(doc, width=10000))
+    scope.sign(signed[0], keys[0])
+
+
+@pytest.mark.parametrize(("chat", "server", "api"), [("acme-example-chat", "acme-example-mcp", "acme-example-api"), ("axc", "axm", "axa"), ("assistant", "librarian", "warehouse")],
+                         ids=["long", "short", "plain words"])
+def test_the_scopes_own_ids_in_a_refusal_take_the_handle_their_lines_have(home: Path, keys: tuple[Path, Path], signed: tuple[Path, Path],
+                                                                          chat: str, server: str, api: str) -> None:
+    #  Failed before: the gate quotes the id the operator gave an AI endpoint, an MCP server
+    # and an API definition, and the reason printed it, though a line of its own names the first two by a handle.
+    at = {"target": "juice-shop.lab.test", "scheme": "http"}
+    signed_again(signed, keys, lambda sc: sc.update(
+        mcp_servers=[{**at, "id": server, "port": 9000, "path": "/mcp", "transport": "streamable_http"}],
+        ai_endpoints=[{**at, "id": chat, "port": 9001, "path": "/v1/chat/completions", "shape": "rest_json", "provider": "anthropic", "provider_risk_accepted": True}],
+        api_definitions=[{**at, "id": api, "port": 3000, "base_path": "/", "kind": "openapi", "format": "json",
+                          "sha256": "ab" * 32, "bytes": 100, "methods": ["read"], "values": ["fixed"]}]))
+    lab()
+    refused_call(run_id="q1", reasons=(f'ai_endpoint "{chat}" of the signed scope is for another target, so "garak" may not reach it at the call\'s target',))
+    refused_call(run_id="q2", reasons=(f'mcp_server "{server}" of the signed scope listens on another port than the call\'s egress_port, so "mcp-scan" may not reach it',))
+    refused_call(run_id="q3", reasons=(f'api_definition "{api}" of the signed scope does not allow example values; the owner lists examples in the entry\'s values to let the scan send them',))
+    # As Knight's own code quotes one (verifier.py).
+    refused_call(run_id="q4", reasons=(f"the signed scope has no ai_endpoints entry '{chat}'",))
+    r = report()
+    full, clean = rendered_at(signed, r.RENDERER)
+    handles = r._Handles(ENGAGEMENT)
+    for name, kind in ((chat, "ai_endpoint"), (server, "mcp_server"), (api, "path")):
+        assert re.search(rf"\b{name}\b", full.read_text()) and not re.search(rf"\b{name}\b", clean.read_text()), name
+        assert handles.of(kind, name) in clean.read_text(), name
+    # A tier that holds such a handle says what it is.
+    assert r.AI_ENDPOINT_NOTE.strip().split(" by an ")[0] in clean.read_text() and "names it by an M\\- handle" in clean.read_text()
+    assert lint(full, signed) == [] and lint(clean, signed) == []
+    _full, old = rendered_at(signed, LAST_BEFORE)
+    assert all(re.search(rf"\b{name}\b", old.read_text()) for name in (chat, server, api))
+
+
+BANK = "Acme Example Bank"
+
+
+@pytest.mark.parametrize(("held", "said"), [(BANK, "Run for Acme\nExample Bank, who asked."), (BANK, "Run for Acme Example\nBank."), (BANK, "Run for Acme\u00a0Example Bank."),
+                                             (BANK, "See q=Acme+Example+Bank there."), (f"{BANK} ", f"Run for {BANK}, who asked."), (f" {BANK}", f"{BANK} asked."),
+                                             ("Acme  Example Bank", f"Run for {BANK}.")],
+                         ids=["a line break", "a later line break", "a no-break space", "a form's pluses", "a space at its end", "a space at its start", "two in the scope"])
+def test_a_name_of_more_than_one_word_is_found_however_its_blanks_are_written(home: Path, tmp_path: Path, keys: tuple[Path, Path], signed: tuple[Path, Path],
+                                                                               held: str, said: str) -> None:
+    # The same read, M2. Failed before: only one plain space was found between its words, and a notes file is written in lines.
+    signed_again(signed, keys, lambda sc: sc["osint"]["subjects"].update(organizations=[held]))
+    lab()
+    refused_call(run_id="q", reasons=("the page said: " + said,))
+    notes = prose_notes(tmp_path, said)
+    full, clean = rendered_at(signed, report().RENDERER, notes)
+    assert "Acme" in full.read_text() and not any(word in clean.read_text() for word in ("Acme", "Example Bank"))
+    assert lint(full, signed, notes) == [] and lint(clean, signed, notes) == []
+    _full, old = rendered_at(signed, LAST_BEFORE, notes)
+    assert "Acme" in old.read_text()
+
+
+def test_a_host_behind_a_long_run_of_a_script_that_writes_no_spaces_is_found() -> None:
+    # Point 3. Failed before: knight.report/10 found it, and /11 read the tone marks before it as letters of its first label,
+    # which was then longer than a label may be.
+    r = report()
+    run_on = "\u0e17\u0e35\u0e48" * 22
+    text = f"{run_on}client.example"
+    assert r._hosts(text, LAST_BEFORE) == [(len(run_on), len(text))] == r._hosts(text, r.RENDERER)
+    both = f"\u043f\u043e\u0447\u0442\u0430.\u0440\u0444 {text}"
+    assert [both[a:b] for a, b in r._hosts(both, r.RENDERER)] == ["\u043f\u043e\u0447\u0442\u0430.\u0440\u0444", "client.example"]
+    # One that runs on from few signs is still one name with them.
+    assert r._hosts(f"{run_on[:6]}client.example", r.RENDERER) == [(0, 20)]
 
 
 def test_the_root_path_as_a_link_writes_it_is_no_name_and_a_learned_path_so_written_still_is(home: Path, signed: tuple[Path, Path]) -> None:
@@ -1743,10 +2077,10 @@ def test_a_renderer_or_tier_this_version_does_not_render_fails_rule_1(home, tmp_
     # Rule 1: lint renders again only with a renderer and a tier this version holds, and stops when the entry names
     # another, or names no head.
     lab()
-    path, _entry = forged(signed, tmp_path, None, ("Tier", "knight.report/10", "knight.report/99"), renderer="knight.report/99")
+    path, _entry = forged(signed, tmp_path, None, ("Tier", "knight.report/11", "knight.report/99"), renderer="knight.report/99")
     assert lint(path, signed) == ["the report was rendered by 'knight.report/99', which this version of Knight does not render "
                                   "(knight.report/1, knight.report/2, knight.report/3, knight.report/4, knight.report/5, knight.report/6, "
-                                  "knight.report/7, knight.report/8, knight.report/9, knight.report/10)"]
+                                  "knight.report/7, knight.report/8, knight.report/9, knight.report/10, knight.report/11)"]
     path, _entry = forged(signed, tmp_path, None, ("Tier", "full", "summary"), tier="summary")
     assert lint(path, signed) == ["the report names no tier this version renders (full, sanitized)"]
     path, entry = forged(signed, tmp_path, None, at=None)

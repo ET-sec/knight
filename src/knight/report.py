@@ -201,7 +201,7 @@ plan of each rule set skipped, `_newest_plans`), the tester's
 own rows from the notes, and what Knight does not test by design. The
 by-design rows come from the table of the report's renderer (`by_design`):
 `knight.report/1` to `knight.report/4` keep `BY_DESIGN_3`, the table they
-printed, `knight.report/5` prints `BY_DESIGN`, and `knight.report/6` to `/10` print
+printed, `knight.report/5` prints `BY_DESIGN`, and `knight.report/6` to `/11` print
 `BY_DESIGN_6`, the rows of `BY_DESIGN` and two more: MCP servers run as a
 local program (stdio), and hosted AI models. The rows rest on no entry and
 so carry no claim; the table's SHA-256 is printed and recorded in
@@ -451,6 +451,8 @@ the scope cannot be read. The rules:
    span, a heading, a table or plain words, that no line of the tier prints as
    a hash of its own (`_kept_hashes`), which a reader could check a guess
    against.
+   From `knight.report/11` on, no line that rests on a rejection or a halt
+   prints the reason a person typed there (`_typed_left`).
 
 A problem under rule 6, 7, 10, 11 or 12 names the line and the kind of value it
 found, never the value.
@@ -507,7 +509,7 @@ from knight.canary import PATTERN as CANARY_MARKER
 from knight.container import MAX_OUTPUT
 from knight.output import UNSAFE
 
-RENDERER = "knight.report/10"
+RENDERER = "knight.report/11"
 # The renderer that cites only the last replay entry of a verdict, which `build` still renders for the reports it wrote.
 CITES_ONE_REPLAY = "knight.report/1"
 # The renderers written while a verifier's drop was final: they read the chain with findings' reopen off, so a report
@@ -547,6 +549,12 @@ NO_SEEN_AGAIN = NO_KEYED_REASONS
 # What section 6 adds to such a finding's line, the newest scan that reported it named by its chain entry.
 SEEN_AGAIN = (" A scan at audit chain entry {seq} reported it again after that retest, so it may be back: only another retest "
               "can show which.")
+# The renderers written before knight.report/11: each prints, in the sanitized tier too, what a person typed as the reason of a
+# finding's rejection and of a halt, the login name `knight halt` recorded and an operator's model by its whole name, and knows a
+# host name by Latin letters alone; a report one of them wrote renders and lints as it did.
+NO_WITHHELD = (*NO_KEYED_REASONS, "knight.report/10")
+# None of them learned a refused call's target, profile, lane and tool as its reasons spell them either (_odd_names).
+NO_SPELLED = NO_WITHHELD
 # A MITRE ATLAS technique id, as a call entry's atlas_ids holds it: a second spelling of profile.ATLAS_ID, which the
 # profile loader holds a profile's atlas list to, so the report checks what the chain holds without trusting the writer.
 ATLAS_ID = re.compile(r"AML\.T[0-9]{4}(\.[0-9]{3})?")
@@ -918,7 +926,8 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
         sections = _as_before(sections)
     if renderer not in NO_PLACES:
         sections = _knights_words(sections, paths.machine_places())
-    hidden = (*_hidden(entries, verified_scope, found, renderer), *_record_values([*calls, *failed], osint, found, _kept_in(sections), renderer),
+    named = frozenset(str(name).lower() for name in (verified_scope.get("operator"), notes.data["tester"]["name"]))
+    hidden = (*_hidden(entries, verified_scope, found, renderer, named), *_record_values([*calls, *failed], osint, found, _kept_in(sections), renderer),
               *refused_inputs)
     return Model(engagement, dict(head), str(entries[-1].get("time", "")), scope_sha, notes.sha256, sections,
                  catalog_sha256=_canonical_sha256(classes), criteria_sha256=criteria,
@@ -961,6 +970,18 @@ SCOPE_SIDE: tuple[tuple[str, str], ...] = (
 # The rows of SCOPE_SIDE a renderer of NO_M3B_EVIDENCE does not learn, so a report one of those wrote renders the same
 # bytes again: a test account's id and credential handle, which the gate's refusal names in section 7.
 ACCOUNT_SIDE = ("accounts.id", "accounts.credential_ref")
+# The scope's own names of the client and of its people, learned as parameters from knight.report/11 on: a lookup's entry holds an
+# organization only once a lookup asked for it, and no entry holds the others, so the tester's notes showed them as written.
+SCOPE_NAMES = ("osint.subjects.organizations", "osint.subjects.code_orgs", "osint.subjects.cloud_accounts", "osint.subjects.asns",
+               "briefs.organization", "white_cell.name", "white_cell.contact", "authorization.approver", "approvers.name", "authorization.ticket",
+               "capture_consent.owner_consent_ref")
+# The ids the operator gives the scope's own entries, which a refusal quotes, each with the kind whose handle a line that names the
+# entry prints (HANDLE_PREFIX), learned from knight.report/11 on (`_id_forms`).
+SCOPE_IDS = {"ai_endpoints.id": "ai_endpoint", "mcp_servers.id": "mcp_server", "api_definitions.id": "path", "objectives.id": "path"}
+SCOPE_ID_KINDS = {f"scope_{kind}": kind for kind in SCOPE_IDS.values()}
+# The kind of a name of SCOPE_NAMES, a parameter that is also known with a plus for each space, as a form a web page sends writes it. No
+# other value is: a target chooses how many it sends, and one it sent with a plus is learned decoded already.
+SCOPE_NAME = "scope_name"
 # The fields of a finding that hold a target side value, with the kind the sanitized tier gives each, read from every
 # finding `findings.collect` lists, whatever its state. A path's query is split into its names and values, each a
 # parameter. A lane whose findings carry another such field adds its row here.
@@ -1041,11 +1062,26 @@ def _values_at(doc: Any, at: str) -> list[str]:
     return [h for h in held if isinstance(h, str) and h]
 
 
-def _hidden(entries: list[dict[str, Any]], sc: dict[str, Any], found: list[dict[str, Any]], renderer: str) -> tuple[Value, ...]:
+def _id_forms(held: str) -> list[str]:
+    """How a text may write the id `held` of a scope's entry: in double quotes, as the gate does, and in single quotes, as Knight's
+    own code does, whatever the id is; and bare when it is neither short (`_short`) nor letters alone, since an id such as
+    `assistant` is a word the tester's own sentences use."""
+    bare = [] if _short(held) or held.isalpha() or held[0] in "\"'" else [held]
+    return [json.dumps(held, ensure_ascii=False), *([f"'{held}'"] if repr(held) == f"'{held}'" else []), *bare]
+
+
+def _id_held(form: str) -> str:
+    """The id a form of `_id_forms` writes."""
+    return str(json.loads(form)) if form[0] == '"' else form[1:-1] if form[0] == "'" else form
+
+
+def _hidden(entries: list[dict[str, Any]], sc: dict[str, Any], found: list[dict[str, Any]], renderer: str,
+            shown: frozenset[str] = frozenset()) -> tuple[Value, ...]:
     """Every target side value the entries, the scope and the findings hold: each call's target and resolved address,
     each proof's entry and name, the registry's owner names and the attested owner and cloud account a proof or a
     revoked proof holds, each OSINT query's subject, each lane stop's target, the scope's entries with the addresses
-    it lists and the owners it attests, and each finding's path, URL, query names and values, parameter, and the
+    it lists, the owners it attests and the names of SCOPE_NAMES but those in `shown`, which the report prints by design
+    (the operator's and the tester's, in lower case), and each finding's path, URL, query names and values, parameter, and the
     scanner's evidence excerpt and attack (`_finding_values`). A name or a value too short to replace safely is left
     out (`_short`); a host never is.
 
@@ -1061,6 +1097,12 @@ def _hidden(entries: list[dict[str, Any]], sc: dict[str, Any], found: list[dict[
                     if kind == "host" or not _short(text)]
     out += [Value(text, kind) for at, kind in SCOPE_SIDE if renderer not in NO_M3B_EVIDENCE or at not in ACCOUNT_SIDE
             for text in _values_at(sc, at) if kind == "host" or not _short(text)]
+    if renderer not in NO_WITHHELD:
+        # With one space for each run of blanks and none at its ends: the gate and the OSINT lane trim an entry, so nobody notices one.
+        named = [" ".join(text.split()) for at in (*SCOPE_NAMES, "authorization.attested.owner", "authorization.attested.cloud_account") for text in _values_at(sc, at)]
+        out += [Value(text, SCOPE_NAME) for text in dict.fromkeys(named) if not _short(text) and text.lower() not in shown]
+        for at, kind in SCOPE_IDS.items():
+            out += [Value(form, f"scope_{kind}") for text in _values_at(sc, at) for form in _id_forms(text)]
     resolved = sc.get("resolved")
     if isinstance(resolved, dict):
         for name, addresses in resolved.items():
@@ -1078,6 +1120,16 @@ def _keys_and_strings(doc: Any) -> list[str]:
     return [doc] if isinstance(doc, str) else []
 
 
+def _odd_names(call: dict[str, Any], said: list[str]) -> list[Value]:
+    """A refused call's target, profile, lane and tool as its reasons `said` spell them, for one that holds a character a quoting
+    writes as an escape, such as a tab or a no-break space: the entry's own text is learned as typed (TARGET_SIDE), so the sentence
+    held another one and kept the host. A text with no such character is learned already, or is a plain word. A target is a host
+    however short it is; another too short to replace safely is left out (`_short`)."""
+    texts = [(at, call[at]) for at in ("target", "profile", "lane", "tool") if isinstance(call.get(at), str) and not loot.PLAIN_TEXT.fullmatch(call[at])]
+    return [Value(s, UNCATALOGUED_KIND) for at, text in texts if at == "target" or not _short("".join(loot.PLAIN_TEXT.findall(text)))
+            for r in said for s in loot.spelled_in(text, r)]
+
+
 def _refused_inputs(reader: records.Reader, entries: list[dict[str, Any]], renderer: str) -> list[Value]:
     """From knight.report/8 on, each input name and string value of a refused call that its reasons quote, as values of
     UNCATALOGUED_KIND, so the sanitized tier prints each by its handle and lint rule 7 searches it; the full tier prints
@@ -1090,7 +1142,8 @@ def _refused_inputs(reader: records.Reader, entries: list[dict[str, Any]], rende
     off, and as the call gave it, when the reason holds that quoting, written then or with the places as fixed words; one
     too short to replace safely is left out (`_short`). An input that holds a secret is no longer in the reason, which has
     loot.TYPED in its place (loot.withhold): it is learned from the call all the same, so any other text that repeats it
-    is scrubbed. A record that cannot be read refuses the report, as for any other call."""
+    is scrubbed. The call's target, profile, lane and tool are learned as the reasons spell them too (_odd_names). A record that cannot be
+    read refuses the report, as for any other call."""
     if renderer in NO_PLACES:
         return []
     out: list[Value] = []
@@ -1100,6 +1153,8 @@ def _refused_inputs(reader: records.Reader, entries: list[dict[str, Any]], rende
             continue
         said = [r for r in d.get("reasons") or [] if isinstance(r, str)]
         call = reader.read_record(d).get("call") if said else None
+        if isinstance(call, dict) and renderer not in NO_SPELLED:
+            out += _odd_names(call, said)
         inputs = call.get("inputs") if isinstance(call, dict) else None
         if not isinstance(inputs, dict):
             continue
@@ -1510,13 +1565,13 @@ def _methodology(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any]
         lines.append(_fact(chain.claim("plan", []), "No advisor model was called."))
     for e in advisor:
         d = e["data"]
-        lines.append(_fact(chain.claim("plan", [e["seq"]]), "Advisor call to provider ", _v(d.get("provider"), "name"), ", model ", _v(d.get("model"), "name"),
+        lines.append(_fact(chain.claim("plan", [e["seq"]]), "Advisor call to provider ", _v(d.get("provider"), "name"), ", model ", _v(d.get("model"), "name" if renderer in NO_WITHHELD else MODEL_KIND),
                            ", sent to ", _v(d.get("sent_to") or "this machine", "name"), "."))
     # From knight.report/6 on, one line for each provider, model and digest the model relay called for a tool.
     if renderer not in NO_AI:
         for (provider, model, digest), seqs in sorted(_relay_models(chain).items()):
             lines.append(_fact(chain.claim("plan", seqs), "Model relay calls for a tool to provider ", _v(provider, "name"), ", model ",
-                               _v(model, "name"), ", digest ", _v(digest, "hash"), f": {_plural(len(seqs), 'call', 'calls')}."))
+                               _v(model, "name" if renderer in NO_WITHHELD else MODEL_KIND), ", digest ", _v(digest, "hash"), f": {_plural(len(seqs), 'call', 'calls')}."))
     lines.append(_text("No knowledge base release (ATT&CK, ATLAS, CVE, KEV, EPSS) was pinned for this run; Knight does not pin one yet."))
     return Section(3, "Methodology", tuple(lines))
 
@@ -2030,6 +2085,12 @@ def _judged_reason(f: dict[str, Any], result: Any, reason: Any) -> Part:
             and reason in verify_upgrade.REASONS.get(result, ()):
         return reason
     return _v(reason, "text")
+
+
+def _typed(reason: Any, renderer: str) -> Value:
+    """The reason a person typed for a finding's rejection or for a halt: whole in the full tier, and from knight.report/11 on
+    fixed words in the sanitized tier, since it is in the chain and nobody can reword it."""
+    return _v(reason, "text" if renderer in NO_WITHHELD else REASON)
 
 
 def upgrade_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
@@ -3411,7 +3472,7 @@ UNCLASSIFIED = "unclassified: the entry records no failure class"
 # that rests on no chain entry, so it carries no claim; the table's SHA-256 is in the report and in its
 # `report_rendered` entry. BY_DESIGN_3 is the table knight.report/1 to /4 printed, kept so a report any of them wrote
 # renders and lints as it did; BY_DESIGN is the table knight.report/5 prints, kept for the same reason, and BY_DESIGN_6
-# the table of knight.report/6 to knight.report/10, RENDERER, none of the later ones adding a row.
+# the table of knight.report/6 to knight.report/11, RENDERER, none of the later ones adding a row.
 BY_DESIGN_3: tuple[tuple[str, str], ...] = (
     ("Denial of service", "No Knight profile floods or exhausts a target."),
     ("Social engineering, including phishing", "Knight has no lane for phishing or any other social engineering."),
@@ -3447,7 +3508,7 @@ BY_DESIGN_6_SHA256 = hashlib.sha256(json.dumps(BY_DESIGN_6, sort_keys=True, sepa
 
 def by_design(renderer: str) -> tuple[tuple[tuple[str, str], ...], str]:
     """The by-design table `renderer` prints and its SHA-256: BY_DESIGN_3 for the renderers of BEFORE_THE_BASIS,
-    BY_DESIGN for knight.report/5, and BY_DESIGN_6 for any other (knight.report/6 to /10), so lint compares a report
+    BY_DESIGN for knight.report/5, and BY_DESIGN_6 for any other (knight.report/6 to /11), so lint compares a report
     naming a renderer this version does not hold with the newest."""
     if renderer in BEFORE_THE_BASIS:
         return BY_DESIGN_3, BY_DESIGN_3_SHA256
@@ -3600,10 +3661,11 @@ def web_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list
         ver = f.get("verification")
         if f["status"] == "dropped" and ver:
             said: list[Part] = ["Dropped:", *head, "result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"),
-                                f" at audit chain entry {ver['chain_seq']}: ", _judged_reason(f, ver["result"], ver["reason"]), "."]
+                                f" at audit chain entry {ver['chain_seq']}: ",
+                                _typed(ver["reason"], renderer) if ver["result"] == "rejected" else _judged_reason(f, ver["result"], ver["reason"]), "."]
             seqs.append(ver["chain_seq"])
         elif rejected is not None:
-            said = ["Dropped:", *head, f"rejected by the tester at audit chain entry {rejected['seq']}: ", _v(rejected["data"].get("reason"), "text"), "."]
+            said = ["Dropped:", *head, f"rejected by the tester at audit chain entry {rejected['seq']}: ", _typed(rejected["data"].get("reason"), renderer), "."]
             seqs.append(rejected["seq"])
         elif f["status"] == "fixed" and ver:
             # A verified finding a retest showed fixed: the retest's entry and its reason, never a candidate's.
@@ -3873,7 +3935,7 @@ def mcp_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list
             seqs.append(ver["chain_seq"])
             seqs += [rep["chain_seq"]] if type(rep.get("chain_seq")) is int else []
         elif rejected is not None:
-            said = ["Dropped:", *head, f"rejected by the tester at audit chain entry {rejected['seq']}: ", _v(rejected["data"].get("reason"), "text"), "."]
+            said = ["Dropped:", *head, f"rejected by the tester at audit chain entry {rejected['seq']}: ", _typed(rejected["data"].get("reason"), renderer), "."]
             seqs.append(rejected["seq"])
         else:
             why, cited = _mcp_why_candidate(f, life.get(f["id"], []), renderer)
@@ -4144,7 +4206,7 @@ def ai_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list[
         rejected = _rejection(f["id"], chain.entries)
         ver, rep = f.get("verification"), f.get("reproduce") or {}
         if rejected is not None:
-            said: list[Part] = ["Dropped:", *head, f"rejected by the tester at audit chain entry {rejected['seq']}: ", _v(rejected["data"].get("reason"), "text"), "."]
+            said: list[Part] = ["Dropped:", *head, f"rejected by the tester at audit chain entry {rejected['seq']}: ", _typed(rejected["data"].get("reason"), renderer), "."]
             seqs.append(rejected["seq"])
         elif f["status"] == "dropped" and ver and ver.get("result") != "rejected":
             said = ["Dropped:", *head, "result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"),
@@ -4252,7 +4314,7 @@ def scout_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, li
             seqs.append(ver["chain_seq"])
             seqs += [rep["chain_seq"]] if type(rep.get("chain_seq")) is int else []
         elif rejected is not None:
-            said = ["Dropped:", *head, f"rejected by the tester at audit chain entry {rejected['seq']}: ", _v(rejected["data"].get("reason"), "text"), "."]
+            said = ["Dropped:", *head, f"rejected by the tester at audit chain entry {rejected['seq']}: ", _typed(rejected["data"].get("reason"), renderer), "."]
             seqs.append(rejected["seq"])
         else:
             why, cited = _scout_why_candidate(f, life.get(f["id"], []), renderer)
@@ -4994,7 +5056,7 @@ def _stop_parts(kind: str, d: dict[str, Any], renderer: str = RENDERER) -> list[
         return ["the halt at entry ", _v(d.get("halt_entry"), "text"), " did not confirm every container stopped",
                 "".join(f", {c}" for c in causes), "; the reason gives every cause: ", _v(d.get("reason"), REASON), "."]
     if kind == "halt":
-        return ["halt by ", _v(d.get("by"), "name"), ": ", _v(d.get("reason"), "text"), "."]
+        return ["halt by ", _v(d.get("by"), "name" if renderer in NO_WITHHELD else LOGIN), ": ", _typed(d.get("reason"), renderer), "."]
     if kind == "resume":
         return ["resume by ", _v(d.get("operator"), "name"), ", lifting the halt at entry ", _v(d.get("halt_entry"), "text"), "."]
     if kind == "lane_stopped":
@@ -5074,8 +5136,32 @@ HANDLE_PREFIX = {"host": "H-", "address": "A-", "path": "P-", "garak_probe": "G-
 # Knight's own strings is not enough: a registry name made of such words, such as "Cloud Security Services Inc", passes.)
 REASON = "reason"
 # Plain, naming no value, and true for every entry it stands for: a failed proof of any kind, and a revocation that ran
-# no ownership check (a re-signed scope, Knight's own pinned data changed, a stale proof).
+# no ownership check (a re-signed scope, Knight's own pinned data changed, a stale proof). From knight.report/11 on it stands
+# for the reason a person typed for a rejection or a halt as well (`_typed`).
 REASON_WITHHELD = "The reason is left out of this report. The full report has it."
+# The login name of whoever ran `knight halt` (getpass.getuser), and what the sanitized tier prints for it: a person's name, as
+# one in /home/<name>/ is, which it hides too.
+LOGIN = "login"
+LOGIN_WITHHELD = "the operator's login"
+# The name an operator gives a model, which may begin with the registry it came from; the sanitized tier prints what follows the
+# last slash.
+MODEL_KIND = "model_name"
+
+
+def _bare_model(text: str) -> str:
+    return text.rstrip("/").rpartition("/")[2]
+
+
+def _shareable(part: Value) -> Part:
+    """What the sanitized tier prints for a reason, a login name or an operator's model."""
+    if part.kind == MODEL_KIND:
+        return Value(_bare_model(part.text), "name")
+    # Returned as plain text, not a Value, so the fixed sentence is no code span rule 7 searches: a learned
+    # parameter named like one of its words (reason, report, full, left) would otherwise match inside the span
+    # and fail lint, as it did for VERSION_WITHHELD before its fix. The full tier prints the reason whole.
+    return LOGIN_WITHHELD if part.kind == LOGIN else REASON_WITHHELD
+
+
 # A scout finding's version, the one value an agent platform wrote about itself that the parser keeps. The parser admits
 # digits and dots up to 32 characters (parse.AGENT_VERSION_TEXT), among them shapes that read as or pack into an address:
 # a dotted quad such as "10.11.12.13", a spelling with a leading zero in an octet or more than four parts such as
@@ -5229,7 +5315,7 @@ BY_FIELD = ("host", "address", "path", "param", "url")
 # prints them by must stand in the reason as well, and lint rule 7 searches them. Under the renderers of
 # NO_OPEN_STARTS neither kind is built (_as_before), so what those learn is what they learned. The MCP server's kind
 # is written by its value, MCP_SERVER_KIND, which this module defines further down; a test holds the two equal.
-LEARNED = (*BY_FIELD, "excerpt", "mcp_server", UNCATALOGUED_KIND)
+LEARNED = (*BY_FIELD, "excerpt", "mcp_server", UNCATALOGUED_KIND, SCOPE_NAME, *SCOPE_ID_KINDS)
 # A run or OSINT record's file name as Knight makes it: the time stamp, then a tool or source part with no dot.
 OWN_RECORD = re.compile(r"[0-9]{8}T[0-9]+Z-[A-Za-z0-9_-]+\.json")
 OWN_SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -5398,6 +5484,11 @@ class _Handles:
             return [(text, self.of("mcp_server", text))]
         if value.kind == UNCATALOGUED_KIND:
             return [(text, self.of("path", text))]
+        if value.kind == SCOPE_NAME:
+            made = self.of("path", text)
+            return [(form, made) for form in dict.fromkeys((text, text.replace(" ", "+"), urllib.parse.quote_plus(text)))]
+        if value.kind in SCOPE_ID_KINDS:
+            return [(text, self.of(SCOPE_ID_KINDS[value.kind], _id_held(text)))]
         out = [(text, self.url(text))]
         u = _split_url(text)
         if u is not None and u.scheme and u.netloc:
@@ -5526,7 +5617,7 @@ def _short(text: str) -> bool:
 
 # The most entries the sanitized tier's token table may hold. A target chooses how many pages, headers and frames its
 # replies hold, so it chooses how large the table grows. One ZAP report at parse.MAX_ALERTS instances, each at its own
-# URL, and one crawl at parse.MAX_PAGES pages need 99021 entries (tests/test_report.py,
+# URL, and one crawl at parse.MAX_PAGES pages need 114012 entries (tests/test_report.py,
 # `zap_and_crawl_at_their_caps`), and the bound stands over twice that. Measured on a laptop, that engagement's
 # sanitized tier takes about 7 seconds in 35 MiB, and the same padded to the bound about 25 to 31 seconds in 54 MiB.
 # Past the bound the sanitized tier is refused (`TableTooLarge`), never written with part of the table left out.
@@ -5562,6 +5653,15 @@ def _fold(text: str) -> str:
     return text.lower() if text.isascii() else "".join(map(_fold_char, text))
 
 
+BLANK = re.compile(r"\s")
+
+
+def _folding(renderer: str) -> Callable[[str], str]:
+    """How `renderer` compares a text with the token table: `_fold`, and from knight.report/11 on with every blank, a line's end and a
+    no-break space too, as a space, one character for one, so a name of more than one word is found where a line breaks inside it."""
+    return _fold if renderer in NO_WITHHELD else lambda text: _fold(BLANK.sub(" ", text))
+
+
 WORD_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 
 
@@ -5573,8 +5673,8 @@ class _Tokens:
 
     HEAD = 3
 
-    def __init__(self, table: dict[str, str]) -> None:
-        self.table = table
+    def __init__(self, table: dict[str, str], fold: Callable[[str], str] = _fold) -> None:
+        self.table, self.fold = table, fold
         lengths: dict[str, set[int]] = {}
         for token in table:
             lengths.setdefault(token[:self.HEAD], set()).add(len(token))
@@ -5603,7 +5703,7 @@ class _Tokens:
         """Each run of tokens found in `text`, leftmost first: its start, its end and its token's handle. A token that
         starts inside another and runs on past its end, such as a query value that starts one character into a path,
         takes the run on, so no tail of it is left; such a run has no one token's handle, and its handle is None."""
-        low = _fold(text)
+        low = self.fold(text)
         out: list[tuple[int, int, str | None]] = []
         at = 0
         while at < len(low):
@@ -5624,7 +5724,7 @@ class _Tokens:
 
     def search(self, text: str) -> bool:
         """True when `text` holds a token whole."""
-        low = _fold(text)
+        low = self.fold(text)
         return any(self._at(low, at) is not None for at in range(len(low)))
 
 
@@ -5649,6 +5749,7 @@ def _token_table(model: Model, handles: _Handles, tools: bool = True) -> tuple[d
     handle, in the same forms; a tool named like a host, address, path or parameter name keeps that one's handle, since
     those come first."""
     table: dict[str, str] = {}
+    fold = _folding(model.renderer)
     shown = [p for sec in model.sections for line in sec.lines for p in line.parts if isinstance(p, Value)]
     pairs = [pair for p in [*shown, *model.hidden] if p.kind in LEARNED for pair in handles.tokens(p, model.words)]
     pairs += _tool_pairs(model, handles) if tools else []
@@ -5662,20 +5763,24 @@ def _token_table(model: Model, handles: _Handles, tools: bool = True) -> tuple[d
         # A value a target sent percent encoded is also written decoded, as a reason or the tester quotes it; a query
         # value's plus is a space there too.
         texts += [d for t in list(texts) for d in (urllib.parse.unquote(t), urllib.parse.unquote_plus(t)) if d != t and not _short(d)]
+        # A host in another script, as it goes over the wire and as people read it, whichever the scope or a target wrote.
+        # A record's own is learned as a parameter (`_by_shape`), so its shape is asked too.
+        if model.renderer not in NO_WITHHELD and (made[:2] == "H-" or _is_host(text, model.renderer)):
+            texts += _host_forms(text)
         # Each in both Unicode forms, composed and decomposed, as text copied from another program can be (fix round,
         # candidate 3); _fold keeps one character for one, so a form's place in a text is still its place.
         texts += [n for t in list(texts) if not t.isascii() for n in (unicodedata.normalize("NFC", t), unicodedata.normalize("NFD", t)) if n != t]
         for form in (f for t in texts for f in (t, urllib.parse.quote(t, safe=""), urllib.parse.quote(t, safe="/"))):
             # A token with no letter or digit, such as the root path, names nothing and would only break Knight's sentences.
             if _names_something(form, model.renderer):
-                table.setdefault(_fold(form), made)
+                table.setdefault(fold(form), made)
                 # A letter whose lower case is longer, such as U+0130, folds to one letter as written and to two in its
                 # lower case, so a form written in lower case is held too.
                 if not form.isascii():
-                    table.setdefault(_fold(form.lower()), made)
+                    table.setdefault(fold(form.lower()), made)
     if len(table) > TABLE_MAX:
         raise TableTooLarge(len(table))
-    return table, _Tokens(table) if table else None
+    return table, _Tokens(table, fold) if table else None
 
 
 def _scrubber(model: Model, handles: _Handles, built: tuple[dict[str, str], _Tokens | None] | None = None) -> Callable[[str], str]:
@@ -5690,7 +5795,7 @@ def _scrubber(model: Model, handles: _Handles, built: tuple[dict[str, str], _Tok
             return text
         out, last = [], 0
         spans = found.spans(text)
-        for start, end, made in spans if model.renderer in NO_KEYED_REASONS else _whole_names(text, spans, handles):
+        for start, end, made in spans if model.renderer in NO_KEYED_REASONS else _whole_names(text, spans, handles, model.renderer):
             out += [text[last:start], made if made is not None else handles.of("path", text[start:end])]
             last = end
         return "".join([*out, text[last:]])
@@ -5706,14 +5811,14 @@ def _scrubber(model: Model, handles: _Handles, built: tuple[dict[str, str], _Tok
     return scrub
 
 
-def _whole_names(text: str, spans: list[tuple[int, int, str | None]], handles: _Handles) -> list[tuple[int, int, str | None]]:
+def _whole_names(text: str, spans: list[tuple[int, int, str | None]], handles: _Handles, renderer: str = RENDERER) -> list[tuple[int, int, str | None]]:
     """The token `spans` of `text` with each host name or address that holds one of them, and runs on past it, taken whole, as
     the handle of the whole name (from knight.report/10 on). A token alone in its place would leave the rest of the name to
     read: crm.example.com, where the engagement holds example.com, showed `crm.` beside a handle, and lint said nothing. A
     learned host or address grows over what is stuck to it (`_stuck_before`, `_stuck_after`) up to the next token or address, so
     a range keeps both its ends, whatever stands before the name, such as a link's slashes, since HOST_TEXT finds none there.
     A name a token runs on past, such as one inside a learned path, stays with the token."""
-    names = _names(text)
+    names = _names(text, renderer)
     held = [span[:2] for span in spans] + [(start, end) for start, end, kind in names if kind == "address"]
     ends, starts = sorted([0, *(end for _start, end in held)]), sorted([*(start for start, _end in held), len(text)])
     out: list[tuple[int, int, str | None]] = []
@@ -5802,7 +5907,7 @@ HELD_HOST = re.compile(r"[HA]-[0-9a-f]{12}(?![.!*]*[\w-])(?::[0-9]*(?![\w:-]))?(
 PATH_ON_HOST = re.compile(r"(?:[^\s/?#\"'<>`\\@]*@)*[HA]-[0-9a-f]{12}(?::[0-9]{1,5})?(?=P-[0-9a-f]{12})")
 
 
-def _link_host(text: str, dotted: bool) -> tuple[str, str]:
+def _link_host(text: str, dotted: bool, renderer: str) -> tuple[str, str]:
     """The host a link writes at the start of `text` and what follows it, or no host, and with `dotted` when it is no
     dotted name and begins with no handle of one."""
     host = re.split(r"[,;|(){}]", text, maxsplit=1)[0]
@@ -5813,7 +5918,11 @@ def _link_host(text: str, dotted: bool) -> tuple[str, str]:
         rest = host[len(name):]
     if rest[:1].isalnum():
         name, rest = host, ""
-    if not any(map(_lettered, name)) or dotted and not HOST_TEXT.fullmatch(name.lstrip(".")) and not (name[:1] in "HA" and HANDLE.match(name)):
+    bare = name.lstrip(".")
+    if renderer not in NO_WITHHELD and HANDLE.match(bare):
+        # A name behind a dot of its own is a handle by now, and the dot shows nothing.
+        name = bare
+    if not any(map(_lettered, name)) or dotted and not _is_host(bare, renderer) and not (name[:1] in "HA" and HANDLE.match(name)):
         return "", text
     return name, rest + text[len(host):]
 
@@ -5830,7 +5939,7 @@ def _held_hosts(table: dict[str, str]) -> frozenset[str]:
     return frozenset(handle for made in set(table.values()) for handle in HANDLE.findall(made) if handle[0] in "HA")
 
 
-def _whole_links(text: str, made: Callable[[str], str], path: Callable[[str], str], held: frozenset[str]) -> str:
+def _whole_links(text: str, made: Callable[[str], str], path: Callable[[str], str], held: frozenset[str], renderer: str = RENDERER) -> str:
     """`text` with `made` of the host of each link in its place, whatever the scheme and the host, and `path` of all that
     follows it but a port (from knight.report/10 on). HOST_TEXT finds no name after a slash, so a link to a host the
     engagement never held stood as written: lint refused one whose scheme is http or https, which nobody can reword in a
@@ -5867,7 +5976,7 @@ def _whole_links(text: str, made: Callable[[str], str], path: Callable[[str], st
         if HELD_HOST.match(host) and host[:14] in held:
             shown = lead + host
         else:
-            name, rest = _link_host(_one_handle(_with_names(host, made), made), dotted=not scheme)
+            name, rest = _link_host(_one_handle(_with_names(host, made, renderer), made), not scheme, renderer)
             if not name and not web:
                 continue
             found = LINK_END.search(text, end)
@@ -5883,6 +5992,19 @@ def _whole_links(text: str, made: Callable[[str], str], path: Callable[[str], st
         out += [text[last:begin], shown, " " if shown[-1:].isalnum() and text[end:end + 1].isalnum() else ""]
         last = pos = end
     return "".join([*out, text[last:]])
+
+
+# What stands before an @ and a host's or an address's handle: a mail address's name, a person's as often as not.
+# A quote mark in front stays, and one inside a name, as in O'Brien, does not end it; what stands before a colon goes with it, since
+# `name:password@` is written so, and so does each name of a chain, `a@b@`. It starts at the start of a run alone and takes the
+# chain at once, so a long run is read once.
+MAIL_RUN = r"[^\s@/\\<>()\[\]{},;\"`|=]"
+MAIL_NAME = re.compile(rf"(?<!@)(?<!{MAIL_RUN})('?)(?:{MAIL_RUN}*@)+(?=[HA]-[0-9a-f]{{12}})")
+
+
+def _whole_mail(text: str, renderer: str) -> str:
+    """`text` with the name of each mail address whose host is a handle taken into that handle, from knight.report/11 on."""
+    return text if renderer in NO_WITHHELD else MAIL_NAME.sub(r"\1", text)
 
 
 def _address(text: str) -> bool:
@@ -5931,7 +6053,49 @@ def _old_addresses(text: str) -> list[tuple[int, int]]:
     return [m.span() for m in ADDRESS_TEXT.finditer(text) if _address(m.group(0))]
 
 
-def _names(text: str) -> list[tuple[int, int, str]]:
+def _host_reader(text: str, renderer: str) -> tuple[re.Pattern[str], str]:
+    """The pattern `renderer` knows a dotted host name by, and `text` as it reads it, character for character: Latin letters up to
+    knight.report/10, and any script after it. There a sign that makes a letter with the one beside it, as Hindi and Thai
+    write, reads as a letter."""
+    if renderer in NO_WITHHELD:
+        return HOST_TEXT, text
+    return HOST_ANY, text if text.isascii() else "".join("\u0430" if not c.isalnum() and _lettered(c) else c for c in text)
+
+
+def _hosts(text: str, renderer: str) -> list[tuple[int, int]]:
+    """Where each dotted host name of `text` stands. In a script that writes no spaces, as Thai does, the words before a name join its
+    first label, which is then longer than a label may be: what HOST_TEXT finds there is taken as well, so no renderer finds less
+    than the one before it."""
+    pattern, read = _host_reader(text, renderer)
+    found = [m.span() for m in pattern.finditer(read)]
+    if pattern is HOST_ANY and not text.isascii():
+        found += [span for span in (m.span() for m in HOST_TEXT.finditer(text)) if all(span[1] <= a or b <= span[0] for a, b in found)]
+    return sorted(found)
+
+
+def _is_host(text: str, renderer: str) -> bool:
+    """True when all of `text` is one dotted host name."""
+    pattern, read = _host_reader(text, renderer)
+    return pattern.fullmatch(read) is not None
+
+
+def _host_forms(text: str) -> list[str]:
+    """The other ways the host name `text` is written: a label in another script as it goes over the wire (`xn--` and its
+    Punycode), and one that stands so as people read it. The scope holds one form, and a target or the tester may write the
+    other. Empty for a name in plain Latin letters."""
+    wire, read = [], []
+    for label in text.split("."):
+        try:
+            wire.append(label if label.isascii() else "xn--" + unicodedata.normalize("NFKC", label).lower().encode("punycode").decode("ascii"))
+            plain = label[4:].encode("ascii").decode("punycode") if label.lower().startswith("xn--") else label
+            # Punycode for plain Latin letters is no real label, and would teach the table a common word.
+            read.append(label if plain.isascii() else plain)
+        except (UnicodeError, ValueError):
+            return []
+    return [form for form in dict.fromkeys((".".join(wire), ".".join(read))) if form != text]
+
+
+def _names(text: str, renderer: str = RENDERER) -> list[tuple[int, int, str]]:
     """Where each dotted host name and each address or range of `text` stands from knight.report/10 on, in order, with its
     kind; the numbers inside a host name are the name's, and an address that runs on into one is a single name with it.
 
@@ -5943,7 +6107,7 @@ def _names(text: str) -> list[tuple[int, int, str]]:
     while unread:
         low, high = unread.pop()
         part, pos = text[low:high], 0
-        held = [(m.start(), m.end(), "host") for m in HOST_TEXT.finditer(part)]
+        held = [(start, end, "host") for start, end in _hosts(part, renderer)]
         while (at := _first_address(part, pos)) is not None:
             held.append((*at, "address"))
             pos = at[1]
@@ -5967,10 +6131,10 @@ def _between(spans: list[tuple[int, int]], low: int, high: int) -> list[tuple[in
     return [(a, b) for a, b in [*out, (low, high)] if b > a]
 
 
-def _with_names(text: str, made: Callable[[str], str]) -> str:
+def _with_names(text: str, made: Callable[[str], str], renderer: str = RENDERER) -> str:
     """`text` with `made` of each host name, address and range `_names` finds in its place."""
     out, last = [], 0
-    for start, end, kind in _names(text):
+    for start, end, kind in _names(text, renderer):
         out += [text[last:start], made(_written_plain(text[start:end]) if kind == "address" else text[start:end])]
         last = end
     return "".join([*out, text[last:]])
@@ -5982,7 +6146,7 @@ def _shapes(text: str, made: Callable[[str], str], path: Callable[[str], str], h
     makes the handle of what follows a host in a link that is not one of `held`."""
     if renderer not in NO_KEYED_REASONS:
         # In turn until neither finds more: what is left beside a name taken out can read as an address of its own.
-        while (now := _one_handle(_with_names(_whole_links(text, made, path, held), made), made)) != text:
+        while (now := _whole_mail(_one_handle(_with_names(_whole_links(text, made, path, held, renderer), made, renderer), made), renderer)) != text:
             text = now
         return text
     text = ADDRESS_TEXT.sub(lambda m: made(m.group(0)) if _address(m.group(0)) else m.group(0), text)
@@ -5994,7 +6158,7 @@ def _shaped(text: str, renderer: str) -> bool:
     a handle. From knight.report/10 on it is read as it stands, by the function that wrote it, so a port `_unkept` takes
     out with its link leaves nothing that reads as an address to lint alone."""
     if renderer not in NO_KEYED_REASONS:
-        return bool(_names(text))
+        return bool(_names(text, renderer))
     text = _unkept(text)
     return bool(_old_addresses(text)) or HOST_TEXT.search(text) is not None
 
@@ -6144,7 +6308,7 @@ def sanitize(model: Model, engagement: str) -> Model:
         # and otherwise the tool's own `P-` handle (`_tool_pairs`).
         if ANY_FINDING_ID.fullmatch(text):
             return handles.finding(text)
-        return built[0].get(_fold(text)) or handles.of("path", text)
+        return built[0].get(_folding(model.renderer)(text)) or handles.of("path", text)
 
     def clean(part: Part) -> Part:
         if isinstance(part, Value) and part.kind == "hash" and part.text in public:
@@ -6192,11 +6356,10 @@ def sanitize(model: Model, engagement: str) -> Model:
             return Value(handles.of("path", part.text), part.kind)
         if part.kind == "url":
             return Value(handles.url(part.text), part.kind)
-        if part.kind == REASON:
-            # Returned as plain text, not a Value, so the fixed sentence is no code span rule 7 searches: a learned
-            # parameter named like one of its words (reason, report, full, left) would otherwise match inside the span
-            # and fail lint, as it did for VERSION_WITHHELD before its fix. The full tier prints the reason whole.
-            return REASON_WITHHELD
+        if part.kind in (REASON, LOGIN, MODEL_KIND):
+            made = _shareable(part)
+            # A model may be named like a host the engagement holds.
+            return Value(hidden(made.text), made.kind) if isinstance(made, Value) else made
         return Value(hidden(part.text, homeless if part.kind == "text" else None), part.kind)
 
     def cleaned(parts: tuple[Part, ...]) -> tuple[Part, ...]:
@@ -6317,13 +6480,12 @@ def _names_garak_probe(model: Model) -> bool:
 
 
 def _names_kind(model: Model, kind: str) -> bool:
-    """True when a line of `model` holds a value of `kind`."""
-    return any(isinstance(p, Value) and p.kind == kind for sec in model.sections for line in sec.lines for p in line.parts)
-
-
-def _names_ai_endpoint(model: Model) -> bool:
-    """True when a line of `model` names an AI endpoint by its scope id (AI_ENDPOINT_KIND)."""
-    return any(isinstance(p, Value) and p.kind == AI_ENDPOINT_KIND for sec in model.sections for line in sec.lines for p in line.parts)
+    """True when a line of `model` holds a value of `kind`, or, from knight.report/11 on, a handle of it: a refusal's reason holds one."""
+    parts = [p for sec in model.sections for line in sec.lines for p in line.parts]
+    if any(isinstance(p, Value) and p.kind == kind for p in parts):
+        return True
+    held = re.compile(HANDLE_PREFIX[kind] + "[0-9a-f]{12}")
+    return model.renderer not in NO_WITHHELD and any(held.search(p.text if isinstance(p, Value) else p) for p in parts)
 
 
 def render(model: Model, tier: str) -> bytes:
@@ -6339,7 +6501,7 @@ def render(model: Model, tier: str) -> bytes:
         "",
         markdown_text(f"Tier: {tier}. Renderer: ") + markdown_code(model.renderer) + markdown_text("."),
         "",
-        *([markdown_text(SANITIZED_NOTE + (AI_ENDPOINT_NOTE if _names_ai_endpoint(model) else "")
+        *([markdown_text(SANITIZED_NOTE + (AI_ENDPOINT_NOTE if _names_kind(model, AI_ENDPOINT_KIND) else "")
                          + (MCP_SERVER_NOTE if _names_kind(model, MCP_SERVER_KIND) else "")
                          + (GARAK_PROBE_NOTE if _names_garak_probe(model) else "")), ""] if tier == "sanitized" else []),
         markdown_text(f"As of audit chain entry {model.head['seq']}, hash ") + markdown_code(model.head["hash"])
@@ -6436,7 +6598,7 @@ TREE_INPUTS = (("catalog_sha256", "the report was rendered with another tool cat
                ("criteria_sha256", "the report was rendered with another criteria table of the verifier than this tree holds"),
                ("catalog_bytes_sha256", "the tool catalog changed since this report was rendered: render it again"))
 # The renderer versions this version of Knight can render again, so it can lint a report any of them wrote.
-RENDERERS = (*NO_KEYED_REASONS, RENDERER)
+RENDERERS = (*NO_WITHHELD, RENDERER)
 PROSE_OPEN = re.compile(r"(`{3,})tester-prose")
 CLAIM_MARK = re.compile(r" <!--claim:(c[0-9]+)-->$")
 INDEX_HEADING = "## " + markdown_text("Evidence index")
@@ -6473,6 +6635,10 @@ IPV6_TEXT = (rf"(?:{_AFTER_ESCAPE}(?<!%3[Aa])|(?<![0-9A-Za-z:])(?<![0-9A-Za-z]\.
 ANY_ADDRESS = re.compile(f"{IPV6_TEXT}|{IPV4_TEXT}")
 # A host name in prose, never the last segment of a path such as /styles.css: no letter, dot, dash or slash before it.
 HOST_TEXT = re.compile(r"(?<![\w./-])(?:[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}\.?(?![\w-])")
+# The same from knight.report/11 on, with its labels in any script, as `почта.рф` is written and as `xn--80a1acny.xn--p1ai` goes over the
+# wire, and behind one dot of its own, as a cookie writes its domain, `.example.com`. A last label that ends in a digit,
+# such as `srv.lan1`, is still none: it reads as a version as often.
+HOST_ANY = re.compile(r"(?<![\w/-])(?<![\w./-]\.)(?:\w(?:[\w-]{0,61}\w)?\.)+(?:[xX][nN]--[A-Za-z0-9-]{0,58}[A-Za-z0-9]|[^\W\d_]{2,63})\.?(?![\w-])")
 PATH_TEXT = re.compile(r"(?<![\w/.:%-])/[A-Za-z0-9._~%!$&'()*+,;=:@/-]*[A-Za-z0-9_~%$&*+=@-]")
 HEADER = {
     "engagement": re.compile(r"# Findings report for engagement (.+)"),
@@ -6603,9 +6769,9 @@ def _named_in_prose(text: str, renderer: str) -> list[tuple[str, str]]:
         out.append(("URL", m.group(0).rstrip(".,;:!?)]}")))
     rest = URL_TEXT.sub(" ", text)
     if renderer not in NO_KEYED_REASONS:
-        out += sorted(((kind, _written_plain(rest[start:end]) if kind == "address" else rest[start:end]) for start, end, kind in _names(rest)),
+        out += sorted(((kind, _written_plain(rest[start:end]) if kind == "address" else rest[start:end]) for start, end, kind in _names(rest, renderer)),
                       key=lambda found: found[0] != "address")
-        return out + [("path", m.group(0)) for m in PATH_TEXT.finditer(_with_names(rest, lambda _name: " "))]
+        return out + [("path", m.group(0)) for m in PATH_TEXT.finditer(_with_names(rest, lambda _name: " ", renderer))]
     out += [("address", rest[start:end]) for start, end in _old_addresses(rest)]
     rest = ADDRESS_TEXT.sub(" ", rest)
     out += [("host", m.group(0)) for m in HOST_TEXT.finditer(rest)]
@@ -7049,10 +7215,12 @@ def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], fi
         if marks[i] != PROSE and any(t not in kept and not _own(t) and _shaped(t, model.renderer) for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds an address or host name that is not a handle")
         # Any other scheme, and none: what the sanitizer would still replace.
-        if model.renderer not in NO_KEYED_REASONS and not linked and any(t not in kept and not _own(t) and _whole_links(t, lambda _name: "H-" + "0" * 12, lambda _said: "P-" + "0" * 12, holds) != t for t in held):
+        if model.renderer not in NO_KEYED_REASONS and not linked and any(t not in kept and not _own(t) and _whole_links(t, lambda _name: "H-" + "0" * 12, lambda _said: "P-" + "0" * 12, holds, model.renderer) != t for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds a link with a host that is not a handle, or with words behind one the engagement never held")
         if model.renderer not in NO_KEYED_REASONS and any(t not in kept and not _own(t) and _part_before(t) is not None for t in held):
             problems.append(f"line {i + 1}: the sanitized tier shows a part of a host name in front of its handle")
+        if any(t not in kept and not _own(t) and _whole_mail(t, model.renderer) != t for t in held):
+            problems.append(f"line {i + 1}: the sanitized tier shows the name of a mail address in front of its host's handle")
         if any(_holds_excerpt(t, x) for x in excerpts for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds text from a scanner's evidence excerpt or attack")
     return problems
@@ -7060,7 +7228,7 @@ def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], fi
 
 def _kept(model: Model) -> set[str]:
     """The values of the full model the sanitized tier shows as they are, because sanitize never replaces their kind."""
-    return _kept_in(model.sections)
+    return _kept_in(model.sections, KEPT_KINDS)
 
 
 def _kept_hashes(model: Model) -> set[str]:
@@ -7069,12 +7237,14 @@ def _kept_hashes(model: Model) -> set[str]:
     return {t for t in _kept(model) if OWN_SHA256.fullmatch(t)} - {p.text for p in model.hidden if p.kind == PUBLIC_HASH_KIND}
 
 
-def _kept_in(sections: Iterable[Section]) -> set[str]:
+def _kept_in(sections: Iterable[Section], kinds: tuple[str, ...] = (*KEPT_KINDS, MODEL_KIND)) -> set[str]:
+    # A model's name is no value a record teaches (_record_values), and lint searches it all the same (`_kept`), as the
+    # sanitizer replaces what it holds of the engagement's.
     # A version the sanitized tier withholds (not _version_shown) is not kept, so if its withholding were ever lost rule 7
     # would still search its span: the one predicate `clean` uses decides what is in `kept` too. A withheld version is
     # learned as a parameter in `_finding_values`, so it is scrubbed wherever free text quotes it.
-    return {p.text for sec in sections if not sec.full_only for line in sec.lines if not line.full_only
-            for p in line.parts if isinstance(p, Value) and p.kind in KEPT_KINDS
+    return {_bare_model(p.text) if p.kind == MODEL_KIND else p.text for sec in sections if not sec.full_only for line in sec.lines if not line.full_only
+            for p in line.parts if isinstance(p, Value) and p.kind in kinds
             and (p.kind != VERSION_KIND or _version_shown(p.text))}
 
 
@@ -7154,13 +7324,48 @@ def _knights_words(sections: tuple[Section, ...], places: list[tuple[str, str]])
                  for s in sections)
 
 
+# What lint says of a line that would print, in the shareable copy, what a person typed for a rejection or a halt.
+TYPED_LEFT = ("the line for audit chain entry {seq} prints the reason a person typed there, and the sanitized tier leaves it out: the code that "
+              "writes the line must hand the reason to report._typed")
+# A shorter one says too little to tell from the words around it.
+TYPED_LEAST = 8
+# Knight's own words for the entry a line rests on, which a reason may repeat.
+TYPED_BESIDE = re.compile(r"(?:(?:result )?rejected by the tester )?(?:at )?audit chain entry [0-9]+", re.I)
+
+
+def _typed_left(model: Model | None, renderer: str, entries: list[dict[str, Any]]) -> list[str]:
+    """From knight.report/11 on, one TYPED_LEFT problem for each rejection and halt whose typed reason stands in a line that rests
+    on that entry anywhere but in a value of kind REASON (`_typed`), the one the sanitizer replaces. Rendering the report again
+    cannot see it, since the same code writes the same line, and a lane that writes its own section 6 may write the line of an
+    older one. Only a line that cites the entry is asked, and of its values only those of kind text. Its plain words
+    are asked only when it hands over no value of kind REASON, and without TYPED_BESIDE: a line that withholds the reason
+    already may say in Knight's words what a person typed as well. For a halt they are never asked: its reason is printed at one
+    place, `_stop_parts`, and other lines cite a halt in words of their own, such as one on containers left. The chain keeps a reason and nobody can reword it, so one
+    made of a finding's title or of Knight's own words must refuse no report."""
+    if model is None or renderer in NO_WITHHELD:
+        return []
+    typed = {e["seq"]: e["data"]["reason"].strip() for e in entries if e.get("kind") in (REJECTED, "halt") and isinstance(e.get("data"), dict)
+             and isinstance(e["data"].get("reason"), str) and len(e["data"]["reason"].strip()) >= TYPED_LEAST}
+    turned_down = {e["seq"] for e in entries if e.get("kind") == REJECTED}
+    left: set[int] = set()
+    for line in (one for section in model.sections if not section.full_only for one in section.lines if not one.full_only and one.claim):
+        cited = {seq for seq, _hash in line.claim.entries if seq in typed} if line.claim else set()
+        said = [p.text for p in line.parts if isinstance(p, Value) and p.kind == "text"]
+        left |= {seq for seq in cited if any(typed[seq] in text for text in said)}
+        if not any(isinstance(p, Value) and p.kind == REASON for p in line.parts):
+            plain = [TYPED_BESIDE.sub("", p) for p in line.parts if isinstance(p, str)]
+            left |= {seq for seq in cited & turned_down if any(typed[seq] in text for text in plain)}
+    return [TYPED_LEFT.format(seq=seq) for seq in sorted(left)]
+
+
 def _rules_11_and_12(model: Model | None, engagement: str, renderer: str, tier: str, lines: list[str], marks: list[int], first: int,
                      body_end: int, verified_scope: dict[str, Any], entries: list[dict[str, Any]], notices: list[str] | None = None) -> list[str]:
-    """Rules 11 and 12 for lint, in that order (`_rule_11`, `_rule_12`); rule 12's notices go to `notices`, and so do
+    """`_typed_left`, then rules 11 and 12 for lint, in that order (`_rule_11`, `_rule_12`); rule 12's notices go to `notices`, and so do
     `_addresses_left`'s; then, for a renderer of NO_M3B_EVIDENCE, `_unscrubbed_accounts`."""
     if notices is not None and tier == "sanitized":
         notices += _addresses_left(renderer, lines)
-    return [*_rule_11(model, engagement, renderer, tier, lines, marks),
+    return [*(_typed_left(model, renderer, entries) if tier == "sanitized" else []),
+            *_rule_11(model, engagement, renderer, tier, lines, marks),
             *_rule_12(model, renderer, tier, lines, marks, first, body_end, verified_scope, entries, notices),
             *_unscrubbed_accounts(renderer, tier, lines, marks, first, body_end, verified_scope, engagement, entries)]
 
@@ -7267,7 +7472,7 @@ def _addresses_left(renderer: str, lines: list[str]) -> list[str]:
     marks, first, body_end = _body(lines)
     for i in range(first, body_end):
         texts = [lines[i]] if marks[i] == PROSE else [_unkept(t) for t in _split(lines[i])[0] if not _own(t)] if marks[i] == BODY else []
-        if any({start for start, _end, kind in _names(t) if kind == "address"} - {start for start, _end in _old_addresses(t)} for t in texts):
+        if any({start for start, _end, kind in _names(t, NO_WITHHELD[-1]) if kind == "address"} - {start for start, _end in _old_addresses(t)} for t in texts):
             out.append(f"line {i + 1}: {ADDRESS_LEFT.format(renderer=renderer)}")
     return out
 

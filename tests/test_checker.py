@@ -2489,12 +2489,12 @@ def test_the_goldens_cover_six_renderers_and_the_checker_reads_each_as_knight_do
     for path in GOLDENS:
         seen.setdefault(_agrees_with_knight(path.read_bytes()), []).append(path.name)
     # The repository holds a golden for these eight renderers and none for knight.report/2 or /7; the next test renders
-    # all ten.
+    # all eleven.
     assert sorted(seen) == ["knight.report/1", "knight.report/10", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6", "knight.report/8", "knight.report/9"], seen
 
 
 @pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6",
-                                      "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10"])
+                                      "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10", "knight.report/11"])
 def test_the_checker_reads_the_header_and_the_index_of_every_renderer_as_knight_does(home, signed, renderer):
     import importlib
 
@@ -2502,7 +2502,7 @@ def test_the_checker_reads_the_header_and_the_index_of_every_renderer_as_knight_
 
     report = importlib.import_module("knight.report")
     assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6",
-                                "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10")
+                                "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10", "knight.report/11")
     # A chain Knight's own run path wrote: a scan, three replays of one finding and the verdict that verifies it.
     scan()
     finding = csp_at_root()

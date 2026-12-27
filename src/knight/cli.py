@@ -5083,7 +5083,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     halt_cmd = sub.add_parser("halt", help="stop an engagement now: no new calls, running containers killed on every daemon that may run them; exit 1 when a daemon holding its work could not be reached")
     halt_cmd.add_argument("engagement")
-    halt_cmd.add_argument("--reason", required=True, help="why the engagement stops; it is kept in the audit chain, printed in both tiers of the report and "
+    halt_cmd.add_argument("--reason", required=True, help="why the engagement stops; it is kept in the audit chain, printed in the full tier of the report and "
                           "handed to the client with the bundle, so name no other client and nobody in it")
     halt_cmd.set_defaults(func=_halt)
 
