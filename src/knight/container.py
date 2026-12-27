@@ -1320,6 +1320,13 @@ def bundle_mount(bundle: bytes) -> tuple[str, str]:
 PROXY_CLEARED = tuple(word for name in ("HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "NO_PROXY", "ALL_PROXY")
                       for case in (name, name.lower()) for word in ("--env", f"{case}="))
 
+# The tools that run with no swap beyond their memory in every call, by profile id: each one's most needed memory is measured
+# (tests/test_container.py PEAKS). One that is not measured keeps the swap Docker gives, since a tool that lives on swap would
+# be killed at its limit. naabu waits for a measured scan of 1,000 ports, the most its profile allows. ZAP is not among them:
+# its heap, its in-memory /tmp and what Java holds beside them can pass its memory on a target that answers much.
+# docs/engineering/known-gaps.md names both kinds.
+NO_SWAP = frozenset({"garak.harmful-content", "nmap.service_scan"})
+
 
 def container_argv(
     prof: profile.Profile, argv: list[str], network: str, name: str, run_id: str, engagement: str, lane: str = "", image: str | None = None, *, daemon: daemons.Daemon,
@@ -1359,7 +1366,13 @@ def container_argv(
         "--read-only", "--tmpfs", f"/tmp:rw,noexec,nosuid,size={prof.tmp_mb}m",
         "--user", "65534:65534",
         "--memory", memory,
+        # No swap beyond it. A tool that needs more is killed at its limit, and the call fails by that name
+        # (run.memory_verdict); nothing it read from a target and no key it was handed reaches a disk as swap.
+        *(("--memory-swap", memory) if stdin or prof.data.get("id") in NO_SWAP else ()),
         "--pids-limit", str(prof.data.get("pids", 128)),
+        # A tool that crashes on a target's bytes leaves no core file of them. A host that pipes its cores to a collector
+        # may keep one all the same (core(5), docs/engineering/known-gaps.md).
+        "--ulimit", "core=0",
         "--cpus", "1",
         # The tool joins the call's own Knight-owned parent cgroup (OOM-FC): the holder keeps that parent alive and its
         # memory.events counts a kill Docker's own watcher may miss. Docker.run sets it for a call that carries an id
@@ -1393,13 +1406,13 @@ def container_argv(
         return cmd + ["--init=false", "-i", "--entrypoint", WRAPPER, image]
     # The binary is the entrypoint and argv[1:] its arguments: no shell parses them. A tool fed on its standard input,
     # its key (key_feed) or its model pipe's token and replies (modelpipe.Pipe.feed), runs with it open, and, as the
-    # broker does for its key, with no swap beyond its memory and no core file, so neither host swap nor a core dump
-    # writes the key or the token to the host's disk. It also passes
+    # broker does for its key, with no swap beyond its memory (above) beside the core limit every tool has, so neither host
+    # swap nor a core dump writes the key or the token to the host's disk. It also passes
     # --init=false, as the wrapped branch does: a daemon whose daemon.json turns init on would otherwise put an init
     # at process 1 and make the tool its child, and Knight's token rule reads the exit the container reports, so the
     # tool is process 1 on every daemon and no init between it and the daemon can pass that exit on differently (a
     # custom init-path could exit 0 after its child died by a signal). Every call with neither keeps its words.
-    held = ("--init=false", "--memory-swap", memory, "--ulimit", "core=0", "-i")
+    held = ("--init=false", "-i")
     return cmd + [*(held if stdin else ()), "--entrypoint", prof.binary, image, *argv[1:]]
 
 

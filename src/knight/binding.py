@@ -54,7 +54,10 @@ edit to a profile's memory, its image or its capabilities leaves it alone.
   so the call is refused before the gate. The key lives in `limits` only,
   never in `catalog` too. The container keeps no more stdout than the key
   (`output_cap` below gives it in bytes), so the cap a call runs under is
-  the cap its hash records;
+  the cap its hash records. Swap is not in it: a tool of container.NO_SWAP
+  and one fed on its standard input have none, and any other may use as
+  much again as its memory, so taking a tool out of that set doubles what it
+  may use and moves no hash;
 - `capabilities`: the ones the profile adds;
 - `holder_image`: the OOM-FC holder's image,
   `build:holder@<hash of every file in the folder>`, read as the egress

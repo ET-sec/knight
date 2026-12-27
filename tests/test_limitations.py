@@ -4478,6 +4478,50 @@ def test_decisions_0016_notes_the_har_and_websocket_families() -> None:
         assert phrase in note, phrase
 
 
+
+def _limits_by_start() -> dict[str, tuple[bool, bool]]:
+    """Whether each way to start a tool names a swap limit, and whether it names core=0, in the code's own words."""
+    import dockerargv
+    from knight import container, daemons, profile
+
+    nmap, small = profile.load("scout", "nmap"), profile.load("mcp", "mcp-fuzz", catalog_profile="origin")
+    starts = {"plain": (small, {}), "wrapped": (nmap, {"wrapped": True}), "fed": (small, {"stdin": True})}
+    words = {how: dockerargv.args(container.container_argv(prof, [prof.binary], "none", "knight-0-1", "r1", "lab-001", "scout", "knight-tool:test",
+                                                           daemon=daemons.lanes(), **kw)) for how, (prof, kw) in starts.items()}
+    return {how: ("--memory-swap" in w, "core=0" in w) for how, w in words.items()}
+
+
+def test_limitations_says_which_tools_may_swap_and_what_a_crash_leaves():
+    """The row says what each way to start a tool passes, held to the code's own words."""
+    _gap, effect, closed = _row_with(_gap_rows(), "Most tools' memory may reach the host's swap")
+    assert _limits_by_start() == {"plain": (False, True), "wrapped": (True, True), "fed": (True, True)}
+    for phrase in ("Every tool runs with `--ulimit core=0`", "`core_pattern`", "as much again as its memory", "Every other tool", "killed at its limit",
+                   "gVisor's own process on the host", "a heap of 1 GiB",
+                   "`naabu.port_discovery` has 256 MiB and keeps its swap until a scan of 1,000 ports, the most its profile allows, has been measured"):
+        assert phrase in effect, phrase
+    # What to do meanwhile stands in the table of faults alone, for a reader who reads no further.
+    faults = (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8").split("## Known faults in this version", 1)[1].split("## Known gaps", 1)[0]
+    (fault,) = [line for line in faults.splitlines() if line.startswith("| Several tools may write memory to swap |")]
+    assert "Meanwhile, run Knight on a machine whose disk and swap are encrypted" in fault and "No tool leaves a core file" in fault
+    # Every tool that lost its swap stands before "Every other tool", and every heavy one that kept it behind: a new one of
+    # more than 256 MiB is on one side or the other, or this fails.
+    from knight import container
+
+    lost, kept = effect.split("Every other tool", 1)
+    assert set(re.findall(r"`([a-z-]+[.][a-z_-]+)`", lost)) == container.NO_SWAP
+    heavy = set()
+    for path in (ROOT / "profiles").rglob("*.yaml"):
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        size = str(data.get("memory", "512m"))
+        # A model pipe with `when` opens only on a call that sets that input (Profile.as_called).
+        fed = "when" not in data.get("model_pipe", {"when": ""}) or data.get("credential_delivery") == "stdin"
+        if int(size[:-1]) * {"m": 1, "g": 1024}[size[-1]] > 256 and not fed and data["id"] not in container.NO_SWAP:
+            heavy.add(data["id"])
+    # naabu is small and named all the same: its scan of 1,000 ports is not measured yet.
+    assert set(re.findall(r"`([a-z-]+[.][a-z_-]+)`", kept)) == heavy | {"naabu.port_discovery"}
+    assert "measured" in closed
+
+
 def test_limitations_says_zap_active_is_built_outside_the_install_consent():
     """containers/zap-active/ holds no tool.lock, so Knight builds ZAP's code into
     it with no consent screen, and the README said no third-party image is built outside knight tools install. The row

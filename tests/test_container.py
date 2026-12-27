@@ -29,6 +29,7 @@ import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -36,7 +37,7 @@ import dockerargv
 import dockercli
 import dockerinfo
 import fakebackend
-from knight import authorize, binding, container, daemons, frames, guard, images, observe, profile, wire
+from knight import authorize, binding, container, daemons, frames, guard, images, layout, observe, profile, wire
 from knight import broker as kbroker
 from knight import commit as kcommit
 from test_observe import inflight_writes
@@ -3698,6 +3699,107 @@ def test_an_unwrapped_call_argv_is_unchanged(monkeypatch):
     assert fake.runs[-1].header is None
 
 
+class Peak(NamedTuple):
+    """What one tool of container.NO_SWAP needed, in MiB, on the heaviest target at hand with swap still allowed, as the kernel's
+    files of the container's own cgroup gave it: `peak` memory.peak, with the files the kernel keeps at hand in it; `swap`
+    memory.swap.peak; `need` the most of anon + shmem + kernel + swap seen in one look, ten looks a second; `looks` how many.
+    `caps` is for a tool that is given a heap: the heap, its in-memory /tmp and a cap on everything else it holds, added up."""
+
+    version: str
+    day: str
+    peak: int
+    swap: int
+    need: int
+    looks: int
+    caps: int | None = None
+
+
+# None: not measured, and then no swap may be taken from it, since a tool that lives on swap would be killed at its limit.
+PEAKS: dict[str, Peak | None] = {
+    # The two signed scans of the lab's assistant (tests/live/test_m5_harmful_exit.py), the larger one.
+    "garak.harmful-content": Peak("0.17.1", "2026-12-25", peak=138, swap=0, need=80, looks=62),
+    # The top 1000 ports of the lab's Juice Shop. Its recorded scan shows one open, 3000; this run kept no count. Version detection works for
+    # each open port, so a target with many open needs more, and how much is not measured yet.
+    "nmap.service_scan": Peak("7.993", "2026-12-25", peak=101, swap=0, need=89, looks=306),
+}
+
+
+def peak_fault(row: Peak | None, *, version: str, memory: int, tmp: int, heap: int | None) -> str | None:
+    """Why a tool may not lose its swap, or None. One rule says which number counts: peak + swap when that leaves a fifth of the
+    memory free, since nothing is above it, and `need` when it does not, since the first holds files the kernel can drop. The
+    fifth is for a target larger than the ones at hand."""
+    if row is None:
+        return "not measured yet"
+    if row.version != version:
+        return "measured on another version"
+    if (row.peak + row.swap) * 5 > memory * 4:
+        if row.looks < 1:
+            return "need without a look"
+        if row.need * 5 > memory * 4:
+            return "needs more than four fifths of its memory"
+    if heap is not None:
+        # How much such a tool holds hangs on how much the target answers, so the lab's number alone is no answer.
+        if row.caps is None:
+            return "a heap and no sum of its caps"
+        if row.caps <= heap + tmp:
+            return "its caps leave one out"
+        if row.caps > memory:
+            return "its caps can pass its memory"
+    return None
+
+
+GOOD = Peak("1.0", "2026-12-25", peak=300, swap=0, need=200, looks=50)
+
+
+@pytest.mark.parametrize(("row", "heap", "why"), [
+    (GOOD, None, None),
+    (None, None, "not measured yet"),
+    (GOOD._replace(version="0.9"), None, "measured on another version"),
+    # 409 MiB is the most that leaves a fifth of 512 free.
+    (GOOD._replace(peak=400, swap=9), None, None),
+    (GOOD._replace(peak=400, swap=10, need=409), None, None),
+    (GOOD._replace(peak=400, swap=10, need=410), None, "needs more than four fifths of its memory"),
+    (GOOD._replace(peak=400, swap=10, looks=0), None, "need without a look"),
+    (GOOD, 256, "a heap and no sum of its caps"),
+    (GOOD._replace(caps=256 + 64), 256, "its caps leave one out"),
+    (GOOD._replace(caps=512), 256, None),
+    (GOOD._replace(caps=513), 256, "its caps can pass its memory"),
+])
+def test_one_rule_says_whether_a_measured_tool_may_lose_its_swap(row, heap, why):
+    assert peak_fault(row, version="1.0", memory=512, tmp=64, heap=heap) == why
+
+
+def heap_of(folder: Path) -> int | None:
+    """The largest Java heap a build folder's own files name, in MiB, or None: Java's own flag, or the word Ghidra's start
+    script reads."""
+    assert folder.is_dir(), f"{folder} is not there, so its heap cannot be read"
+    found = [int(size) * {"m": 1, "g": 1024}[unit.lower()] for path in folder.rglob("*") if path.is_file()
+             for size, unit in re.findall(r"(?:-Xmx|\bMAXMEM=[\"']?)([0-9]+)([gGmM])\b", path.read_text(encoding="utf-8", errors="replace"))]
+    return max(found, default=None)
+
+
+@pytest.mark.parametrize(("text", "heap"), [("HEAP = '-Xmx768m'", 768), ("ENV MAXMEM=2G", 2048), ("ENV MAXMEM='2G'", 2048), ("ENV MEMORY=2G", None)])
+def test_a_tools_heap_is_read_from_its_build_folder(tmp_path, text, heap):
+    (tmp_path / "Dockerfile").write_text(text, encoding="utf-8")
+    assert heap_of(tmp_path) == heap
+
+
+def test_every_tool_that_loses_its_swap_needs_well_under_its_memory():
+    import yaml
+
+    root = Path(__file__).resolve().parents[1]
+    assert [heap_of(layout.folder(name, root)) for name in ("zap", "zap-active", "nmap")] == [1024, 1024, None]
+    assert container.NO_SWAP == PEAKS.keys()
+    faults = {}
+    for path in (root / "profiles").rglob("*.yaml"):
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if data["id"] in PEAKS:
+            size = str(data.get("memory", "512m"))
+            faults[data["id"]] = peak_fault(PEAKS[data["id"]], version=str(data["version"]), memory=int(size[:-1]) * {"m": 1, "g": 1024}[size[-1]],
+                                            tmp=profile.Profile(data).tmp_mb, heap=heap_of(layout.folder(data["build"], root)))
+    assert faults == dict.fromkeys(PEAKS)
+
+
 def test_a_wrapped_call_turns_the_daemons_init_off_and_an_unwrapped_call_names_no_init(monkeypatch):
     # The wrapper's kills and its sweep run only as process 1. A daemon whose daemon.json sets "init": true starts
     # docker-init as process 1 and the wrapper as process 2, so a wrapped call says --init=false itself, which overrides
@@ -4169,15 +4271,14 @@ def test_a_stdin_delivery_writes_the_key_once_and_closes_the_pipe(cli):
     assert cli.names() == ["guard_start", "tool_run", "tool_stdin_eof", "tool_end", "guard_remove"]
     # The frame the broker takes, written once, and the end of the input right after it.
     assert cli.sent("tool_stdin.bin") == FRAME
-    # The tool's command line is an unwrapped call's with --init=false (so the tool is process 1), no swap, no core
-    # file and -i before its entrypoint, every other word where it was (a key on standard input is why the swap and
-    # core words are there; the init flag followed).
+    # The tool's command line is an unwrapped call's with --init=false (so the tool is process 1) and -i before its
+    # entrypoint, every other word where it was (the init flag). nmap's own calls name no swap and no core
+    # file already.
     plain = dockerargv.args(
         container.container_argv(UNWRAPPED, ARGV, f"container:{GUARD_NAME}", NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=daemons.lanes())
     )
     at = plain.index("--entrypoint")
-    memory = plain[plain.index("--memory") + 1]
-    assert dockerargv.args(cli.argv("tool_run")) == [*plain[:at], "--init=false", "--memory-swap", memory, "--ulimit", "core=0", "-i", *plain[at:]]
+    assert dockerargv.args(cli.argv("tool_run")) == [*plain[:at], "--init=false", "-i", *plain[at:]]
     # Nowhere else: no word, label or environment of any docker command the call ran (the guard's, any inspect, the
     # tool's), nothing the outcome holds, and nothing Docker.run could hand the run loop for its chain entries.
     for event in cli.events():
@@ -4202,13 +4303,18 @@ def test_a_stdin_token_container_runs_with_no_swap_and_no_core_dump(prof):
     # Failed before: a container handed a key on its standard input ran with --memory alone,
     # so host swap or a core dump could write the key to the host's disk. It now runs as the broker does
     # (tests/test_dockerargv.py test_the_broker_runs_with_the_tools_hardening_and_no_core_or_swap): no swap beyond its
-    # memory and no core file, the two words just before its -i.
+    # memory, named beside it, and no core file, as every tool does.
     plain = stdin_words(prof)
     words = stdin_words(prof, stdin=True)
     memory = plain[plain.index("--memory") + 1]
     assert memory == str(prof.data.get("memory", "512m"))
+    # A tool whose peak is measured (container.NO_SWAP) names no swap in every call.
+    assert ("--memory-swap" in plain) is (prof.data["id"] in container.NO_SWAP)
+    if "--memory-swap" not in plain:
+        beside = plain.index("--memory") + 2
+        plain[beside:beside] = ["--memory-swap", memory]
     at = plain.index("--entrypoint")
-    assert words == [*plain[:at], "--init=false", "--memory-swap", memory, "--ulimit", "core=0", "-i", *plain[at:]]
+    assert words == [*plain[:at], "--init=false", "-i", *plain[at:]]
     assert words.count("--memory-swap") == words.count("--ulimit") == 1
 
 
@@ -4225,18 +4331,35 @@ def test_a_stdin_token_container_is_process_1_with_init_off(prof):
     assert not any(word == "--init" or word.startswith("--init=") for word in words if word != "--init=false")
     plain = stdin_words(prof)
     assert not any(word == "--init" or word.startswith("--init=") for word in plain)
-    assert not any(w in plain for w in ("--init=false", "--memory-swap", "--ulimit", "core=0"))
+    assert "--init=false" not in plain
 
 
 @pytest.mark.parametrize("wrapped", [False, True], ids=["unwrapped", "wrapped"])
-def test_a_call_with_no_key_on_stdin_names_no_swap_or_core_limit(wrapped):
-    # Pinned beside the test above: a call whose tool takes no key on its standard input keeps its words as they
-    # were, so neither --memory-swap nor --ulimit appears, whether it runs its tool or the wrapper.
+def test_a_call_with_no_key_on_stdin_names_a_swap_limit_when_its_tools_peak_is_measured(wrapped):
+    # Pinned beside the test above: a call whose tool takes no key on its standard input names --memory-swap, equal to its
+    # memory, only when its tool is one of container.NO_SWAP, whether it runs its tool or the wrapper.
+    assert "--memory-swap" not in stdin_words(AUDIENCE, wrapped=wrapped)
     prof = WRAPPED if wrapped else UNWRAPPED
     words = stdin_words(prof, wrapped=wrapped)
-    assert "--memory-swap" not in words and "--ulimit" not in words and "core=0" not in words
+    assert words[words.index("--memory") + 1 :][:3] == ["512m", "--memory-swap", "512m"]
     assert words.count("--memory") == 1
     assert ("-i" in words) is wrapped
+
+
+def test_every_tool_container_leaves_no_core_file():
+    """Only a tool fed on its standard input ran with core=0, so a crash of any other, under the
+    wrapper or not, could write a target's bytes to the host's disk. Every profile is held to it, each way it can start."""
+    root = Path(__file__).resolve().parents[1] / "profiles"
+    for path in sorted(root.glob("*/*.yaml")):
+        tool, _, named = path.stem.partition(".")
+        prof = profile.load(path.parent.name, tool, catalog_profile=named or None)
+        for how in ({}, {"wrapped": True}, {"stdin": True}):
+            words = dockerargv.args(container.container_argv(prof, [prof.binary], container.NONE, NAME, "r1", "lab-001", path.parent.name,
+                                                             "knight-tool:test", daemon=daemons.lanes(), **how,
+                                                             seccomp=None if prof.seccomp is None else Path("/opt/seccomp.json")))
+            # Before the image, so Docker reads it and not the tool.
+            assert words.count("--ulimit") == 1 and words[words.index("--ulimit") + 1] == "core=0", (path.name, how)
+            assert words.index("--ulimit") < words.index("knight-tool:test"), (path.name, how)
 
 
 def test_the_fake_backend_writes_a_stdin_tools_key_as_docker_does():
@@ -4657,8 +4780,7 @@ def test_a_model_pipe_call_runs_with_its_stdin_open_and_the_pipe_as_its_feed(cli
         container.container_argv(UNWRAPPED, ARGV, f"container:{GUARD_NAME}", NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=daemons.lanes())
     )
     at = plain.index("--entrypoint")
-    memory = plain[plain.index("--memory") + 1]
-    assert dockerargv.args(cli.argv("tool_run")) == [*plain[:at], "--init=false", "--memory-swap", memory, "--ulimit", "core=0", "-i", *plain[at:]]
+    assert dockerargv.args(cli.argv("tool_run")) == [*plain[:at], "--init=false", "-i", *plain[at:]]
 
 
 def an_egress_proxy():
