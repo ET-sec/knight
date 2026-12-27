@@ -24,6 +24,9 @@ import dockerargv
 from knight import container
 
 REAL_POPEN = subprocess.Popen
+# Kept at the first import. Imported late, inside a test that has replaced Popen, it kept the stand-in for good, and every later
+# git of that process got one (ten tests of test_authorize.py, after test_audit.py).
+assert getattr(REAL_POPEN, "__module__", "") == "subprocess", "dockerinfo was first imported while a test had replaced subprocess.Popen; import it at the top"
 HOST = "unix:///knight-test/docker.sock"
 ARGV = ["/usr/bin/docker", "--host", HOST, "info", "--format", "{{json .}}"]
 # Docker 26 and later name their engine with a UUID; older engines with colon-separated base32 groups.

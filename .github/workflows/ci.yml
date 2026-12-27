@@ -328,6 +328,7 @@ jobs:
           tests/test_doh_live.py
           tests/test_egress_authority.py
           tests/test_estimate.py
+          tests/test_every_profile_runs.py
           tests/test_frames_exit.py
           tests/test_gate_oast.py
           tests/test_grype_environment.py

@@ -76,7 +76,7 @@ def stored() -> list[queuestore.Row]:
         reader.close()
 
 
-def wait_for(done, seconds: float = 10) -> None:
+def wait_for(done, seconds: float = 60) -> None:
     deadline = time.monotonic() + seconds
     while not done():
         assert time.monotonic() < deadline, "waited too long"

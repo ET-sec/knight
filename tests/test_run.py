@@ -15660,7 +15660,7 @@ def _unmarked_call(net, folder, sc, public, per_target=1, **kw):
 def _spent_nothing(before, result, net, ran):
     """A call refused before its claim: no tool ran and the chain gained only its `call` entry, so it spent no plan
     rank, no approval and no address slot."""
-    assert result.status == "refused" and len(net.tools) == ran
+    assert result.status == "refused" and len(net.tools) == ran, (result.status, result.reasons, result.detail)
     assert [e["kind"] for e in audit.read("lab-001")[before:]] == ["call"]
     record = json.loads(sealed.text(result.record))
     assert record["start_entry"] is None and "isolation_basis" not in record
@@ -21289,12 +21289,13 @@ def _har(*exchanges):
 
 
 def _browse(net_scope, monkeypatch, tmp_path, har):
-    """A browse call on knight-net, the real gate asked, the fake browser answering `har`."""
+    """A browse call on knight-net, the real gate asked, the fake browser answering `har`. When the browser did not run, the
+    assert prints what the call said: 42 failures on a Mac once gave no reason."""
     lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
     _net_rows(monkeypatch)
     net.answers["playwright.browse"] = lambda r: har
     result = run.execute(dict(BROWSE), *net_scope)
-    assert [r.profile_id for r in net.tools] == ["playwright.browse"] and lanes.runs == []
+    assert [r.profile_id for r in net.tools] == ["playwright.browse"] and lanes.runs == [], (result.status, result.reasons, result.detail)
     return result
 
 
@@ -21353,7 +21354,7 @@ def test_a_browse_that_never_reached_its_target_fails_and_its_capture_is_sealed_
     _net_rows(monkeypatch)
     net.answers["playwright.browse"] = lambda r: (code, out, err)
     result = run.execute(dict(BROWSE), *net_scope)
-    assert [r.profile_id for r in net.tools] == ["playwright.browse"] and lanes.runs == []
+    assert [r.profile_id for r in net.tools] == ["playwright.browse"] and lanes.runs == [], (result.status, result.reasons, result.detail)
     assert result.status == "failed" and result.exit_code == 4 and result.failure_class == failure.TOOL, result.reasons
     assert result.reasons == ["tool exited with 4"]
     assert result.evidence_sha256 == hashlib.sha256(out).hexdigest() and sealed.evidence_bytes("lab-001", result.evidence_sha256) == out
@@ -25581,13 +25582,16 @@ def _expired_routes(monkeypatch):
 def test_a_password_call_on_an_expired_route_stores_no_evidence(home, tmp_path, monkeypatch):
     import test_run_signin as signin
 
+    # A generation of its own, or on a Mac the wall refuses the call
+    # before the sign-in tool runs; and the tool's own runs are counted, not the name lookup's, so that case is red.
+    _a_generation(monkeypatch)
     world = signin.make_world(tmp_path, monkeypatch)
     _expired_routes(monkeypatch)
     out = signin.signin_line(world.session)
     world.fake.answers["signin.account"] = lambda r: out
     result = world.run()
     assert result.status != "done", result.reasons
-    assert world.fake.runs, "the sign-in tool never ran, so this proves nothing"
+    assert world.fake.tools, "the sign-in tool never ran, so this proves nothing"
     assert not [data for data in world.stored if out[:16] in data], "a password call's output was kept"
 
 

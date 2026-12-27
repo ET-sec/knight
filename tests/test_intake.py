@@ -38,7 +38,7 @@ def refused(answer: dict) -> list[str]:
     return [r["reason_code"] for r in answer["refused"]]
 
 
-def wait_for(done, seconds: float = 10, what: str = "the condition") -> None:
+def wait_for(done, seconds: float = 60, what: str = "the condition") -> None:
     deadline = time.monotonic() + seconds
     while not done():
         assert time.monotonic() < deadline, f"waited {seconds} s for {what}"

@@ -297,13 +297,24 @@ def test_the_gate_keeps_every_property_over_5000_seeded_cases() -> None:
 Patch = Callable[[list[str]], list[str]]
 
 
-def drop_lines(first: int, expected: list[str]) -> Callable[[list[str]], list[str]]:
-    """Remove the lines starting at `first` (1-based), after checking each one's text."""
+# The rule every allow path but the OSINT one passes through, whose checks the first stand-ins drop one at a time.
+ALLOW_CHECKS = "checks_but_approval if {"
+
+
+def drop_in_rule(rule: str, line: str) -> Callable[[list[str]], list[str]]:
+    """Remove `line` from the rule that opens with `rule`, found by their text, never by a line number: every rule a
+    later change adds above it moves the gate's numbers. The rule must open exactly once
+    and `line` must stand in its body, before the first line that is a bare closing brace, exactly once; anything else
+    stops the patch with the count it found."""
 
     def patch(lines: list[str]) -> list[str]:
-        here = lines[first - 1 : first - 1 + len(expected)]
-        assert here == expected, f"gate.rego:{first} reads {here}, not {expected}"
-        return lines[: first - 1] + lines[first - 1 + len(expected) :]
+        opens = [i for i, text in enumerate(lines) if text == rule]
+        assert len(opens) == 1, f"gate.rego opens {rule!r} {len(opens)} times, not once"
+        end = next((i for i in range(opens[0] + 1, len(lines)) if lines[i] == "}"), None)
+        assert end is not None, f"gate.rego never closes {rule!r}"
+        hits = [i for i in range(opens[0] + 1, end) if lines[i] == line]
+        assert len(hits) == 1, f"{line!r} stands {len(hits)} times in gate.rego's {rule!r}, not once"
+        return lines[: hits[0]] + lines[hits[0] + 1 :]
 
     return patch
 
@@ -328,8 +339,8 @@ def drop_between(before: list[str], drop: list[str], after: list[str]) -> Callab
 
 # Each stand-in, the patch that makes it, and the properties it breaks (the first is the one it is named for).
 STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
-    "allow while halted": (drop_lines(41, ["\tnot halted"]), ("allow_means_no_reason", "allow_means_not_halted")),
-    "allow outside the window": (drop_lines(53, ["\tin_window"]), ("run_wide_means_no_allow", "allow_means_in_window")),
+    "allow while halted": (drop_in_rule(ALLOW_CHECKS, "\tnot halted"), ("allow_means_no_reason", "allow_means_not_halted")),
+    "allow outside the window": (drop_in_rule(ALLOW_CHECKS, "\tin_window"), ("run_wide_means_no_allow", "allow_means_in_window")),
     "no reason for a call outside the window": (
         drop_once(['deny contains "call is outside the engagement window" if not in_window']),
         ("no_reason_means_allow",),
@@ -338,9 +349,9 @@ STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
         drop_between(["needs_signature if {"], ["\tnot allow"], ["", "\t# A signed approval names the scope's operator, so a scope with none can never be signed for."]),
         ("signature_means_no_allow",),
     ),
-    "allow out of scope": (drop_lines(46, ["\ttarget_in_scope"]), ("allow_means_in_scope",)),
-    "allow on an excluded target": (drop_lines(47, ["\tnot target_excluded"]), ("allow_means_not_excluded",)),
-    "allow on a decoy": (drop_lines(48, ["\tnot target_is_decoy"]), ("lane_stop_means_no_allow", "allow_means_not_decoy")),
+    "allow out of scope": (drop_in_rule(ALLOW_CHECKS, "\ttarget_in_scope"), ("allow_means_in_scope",)),
+    "allow on an excluded target": (drop_in_rule(ALLOW_CHECKS, "\tnot target_excluded"), ("allow_means_not_excluded",)),
+    "allow on a decoy": (drop_in_rule(ALLOW_CHECKS, "\tnot target_is_decoy"), ("lane_stop_means_no_allow", "allow_means_not_decoy")),
     "no resolved branch in matching": (
         drop_once(
             [
@@ -516,6 +527,41 @@ def patched_gate(tmp: Path, patch: Callable[[list[str]], list[str]]) -> Path:
     out = tmp / "gate.rego"
     out.write_text("\n".join(patch(lines)), encoding="utf-8")
     return out
+
+
+# Five stand-ins named their gate line by number, and every rule a later change adds above them moved it. Each is found by its text and the rule it
+# stands in now. Failed before its change: with one line added at the top of the gate, a stand-in found by number read
+# the line above its own and stopped.
+ALL_STAND_INS = {f"{table}: {name}": patch for table, stand_ins in (
+    ("gate", STAND_INS), ("osint", OSINT_STAND_INS), ("osint check or guard", OSINT_GUARD_STAND_INS),
+    ("special", SPECIAL_STAND_INS), ("authority", AUTHORITY_STAND_INS)) for name, (patch, _) in stand_ins.items()}
+ADDED_ABOVE = "# a line a later change adds above every rule"
+
+
+@pytest.mark.parametrize("name", sorted(ALL_STAND_INS))
+def test_each_stand_in_drops_the_same_line_when_a_line_is_added_above_the_gate(name: str) -> None:
+    lines = GATE.read_text(encoding="utf-8").split("\n")
+    patch = ALL_STAND_INS[name]
+    dropped = patch(lines)
+    assert len(dropped) < len(lines)
+    assert patch([ADDED_ABOVE, *lines]) == [ADDED_ABOVE, *dropped]
+
+
+def test_a_line_found_by_its_text_stops_loudly_unless_it_stands_once_in_its_rule() -> None:
+    lines = ["a if {", "\tx", "\ty", "}", "", "b if {", "\tx", "\tw", "}"]
+    # The same text in two rules: each rule drops its own.
+    assert drop_in_rule("a if {", "\tx")(lines) == ["a if {", "\ty", "}", "", "b if {", "\tx", "\tw", "}"]
+    assert drop_in_rule("b if {", "\tx")(lines) == ["a if {", "\tx", "\ty", "}", "", "b if {", "\tw", "}"]
+    stops = [
+        (lines, "c if {", "\tx", "gate.rego opens 'c if {' 0 times, not once"),
+        ([*lines, "a if {", "\tx", "}"], "a if {", "\tx", "gate.rego opens 'a if {' 2 times, not once"),
+        (lines, "a if {", "\tw", "'\\tw' stands 0 times in gate.rego's 'a if {', not once"),
+        (["a if {", "\tx", "\tx", "}"], "a if {", "\tx", "'\\tx' stands 2 times in gate.rego's 'a if {', not once"),
+        (["a if {", "\tx"], "a if {", "\tx", "gate.rego never closes 'a if {'"),
+    ]
+    for text, rule, line, said in stops:
+        with pytest.raises(AssertionError, match=f"^{re.escape(said)}"):
+            drop_in_rule(rule, line)(text)
 
 
 # Each stand-in runs over the first cases only, which reach every property. With 50 Hypothesis examples below, the

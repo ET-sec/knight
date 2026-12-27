@@ -18,6 +18,7 @@ import shutil
 import sys
 import types
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 from livelab import lab_tools  # noqa: F401 (the debut tools in each live lab test's home, as every live module has them)
@@ -834,3 +835,102 @@ def test_in_the_image_a_replys_cookie_never_rides_a_load_and_the_cookie_store_ra
     assert load().FAKE_TOKEN not in json.dumps(page_two)
     rode = sum(1 for item in page_one if item["cookie"] and load().FAKE_TOKEN in item["cookie"])
     print(f"cookie store race: {rode} of page 1's {len(page_one)} requests carried the token with no relay in front")
+
+
+# The mapper's own answer as the browser gives it back. The unit tests hand stub_answered STUB_SAID; only a browser can say
+# that it shows an answer of the mapper's in that shape, with no header of its own beside it. The page at argv 1 holds one
+# part of the fake token in its path, so the mapper must answer its load itself. Three runs in one container, against a
+# stand-in at the relay's address: "/" and that page; that page alone; and the first again with stub_answered always
+# saying no, which shows that the null of the first run is the mapper knowing its own answer, not a load that failed.
+STUB_PROBE = r"""
+import importlib.util, io, json, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+spec = importlib.util.spec_from_file_location("apimap", "/opt/knight/apimap.py")
+apimap = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(apimap)
+stubbed = sys.argv[1]
+seen, shown, running = [], [], [None]
+real = apimap.stub_answered
+
+
+def told(response):
+    said = real(response)
+    shown.append({"run": running[0], "path": urlsplit(response.url).path, "status": response.status, "headers": dict(response.headers), "stub": said})
+    return said
+
+
+# It answers every path with a page, so a load that got past the mapper would read as 200 and stand in `seen`, with its
+# method and its headers.
+class Stand(BaseHTTPRequestHandler):
+    def do_GET(self):
+        seen.append({"method": self.command, "url": self.path, "headers": dict(self.headers)})
+        body = b"<!doctype html><title>stand</title>"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_GET
+
+    def log_message(self, *a):
+        pass
+
+
+host, port = apimap.RELAY.rpartition(":")[::2]
+server = ThreadingHTTPServer((host, int(port)), Stand)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+origin = apimap.browse.Origin(scheme="http", host="localhost", address="127.0.0.1", port=8080)
+
+
+def mapped(run, pages, knows):
+    running[0], apimap.stub_answered = run, knows
+    out, err = io.StringIO(), io.StringIO()
+    code = apimap.run(origin, 90, pages, out, err)
+    return {"code": code, "lines": [json.loads(line) for line in out.getvalue().splitlines()], "said": json.loads(err.getvalue().splitlines()[-1])}
+
+
+found = {"both": mapped("both", ["/", stubbed], told), "alone": mapped("alone", [stubbed], told),
+         "blind": mapped("blind", ["/", stubbed], lambda response: False)}
+server.shutdown()
+print(json.dumps({**found, "seen": seen, "shown": shown}))
+"""
+
+
+@live
+def test_in_the_image_the_browser_shows_the_mappers_own_answer_as_the_mapper_knows_it():
+    # stub_answered knows the mapper's own answer by its status and its one header. A browser that showed one header
+    # more would have a page the target never sent read as opened with 200, and its run as having reached the target.
+    from knight import daemons, images
+
+    import livelab
+
+    stubbed = "/t/" + load().TOKEN_PARTS[1]
+    tag = images.ensure("browser", daemon=daemons.lanes())
+    probe = livelab.docker(*HARDENED, tag, "-c", STUB_PROBE, stubbed, timeout=300)
+    assert probe.returncode == 0, probe.stderr[-2000:]
+    found = json.loads(probe.stdout.strip().splitlines()[-1])
+    assert any(urlsplit(item["url"]).path == "/" for item in found["seen"]), found
+    assert [item for item in found["seen"] if load()._token_in(json.dumps(item))] == [], found["seen"]
+
+    # What the browser showed of each answer: the mapper's own in the unit tests' shape, the stand-in's as no answer of it.
+    # Each run that asks for a null has one of its own, so a load that failed in one of them is not taken for it.
+    own = [item for item in found["shown"] if item["path"] == stubbed]
+    assert {item["run"] for item in own} == {"both", "alone"}, found["shown"]
+    assert all((item["status"], item["headers"], item["stub"]) == (200, STUB_SAID, True) for item in own), found["shown"]
+    others = [item for item in found["shown"] if item["path"] != stubbed]
+    assert others and not any(item["stub"] for item in others), found["shown"]
+
+    def pages(which):
+        return {line["path"]: line["status"] for line in found[which]["lines"] if line["kind"] == "page"}
+
+    assert pages("both") == {"/": 200, stubbed: None}, found["both"]
+    assert found["both"]["code"] == 0 and found["both"]["lines"][-1]["opened"] == 1, found["both"]
+    # With no other page the target was never reached, and the run says so.
+    assert pages("alone") == {stubbed: None} and found["alone"]["lines"][-1]["opened"] == 0, found["alone"]
+    assert found["alone"]["code"] == load().browse.REFUSED and found["alone"]["said"]["summary"]["refusal"] == "target_unreached", found["alone"]
+    # Not knowing its own answer, the mapper says 200: the answer did reach the browser, and it was the mapper's.
+    assert pages("blind") == {"/": 200, stubbed: 200} and found["blind"]["lines"][-1]["opened"] == 2, found["blind"]
+    assert [(line["page"], line["method"]) for line in found["blind"]["lines"] if line["kind"] == "request" and line["path"] == stubbed] == [
+        (stubbed, "GET")], found["blind"]

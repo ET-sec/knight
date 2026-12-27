@@ -41,6 +41,8 @@ import dockerargv
 REAL_RUN = subprocess.run
 REAL_POPEN = subprocess.Popen
 REAL_WHICH = shutil.which
+# The same trap as dockerinfo.REAL_POPEN: a first import under a stand-in, a class or a function, would keep it for good.
+assert getattr(REAL_POPEN, "__module__", "") == "subprocess", "dockercli was first imported while a test had replaced subprocess.Popen; import it at the top"
 DOCKER = "/usr/bin/docker"
 _ids = itertools.count(0xC0FFEE000000)
 # The docker ps format daemons.labelled reads: each container's id and its knight.call label.

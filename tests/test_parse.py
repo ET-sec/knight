@@ -420,10 +420,10 @@ def test_a_doctype_naming_an_external_dtd_is_refused(doctype):
 def test_a_run_of_doctype_openings_is_refused_at_once():
     # The old pattern <!DOCTYPE[^>]*\[ scanned to the end from every opening, so its time grew with the square of the size.
     data = b"<!DOCTYPE" * (512 * 1024 // 9)
-    start = time.monotonic()
+    start = time.thread_time()
     with pytest.raises(parse.ParseError, match="well-formed"):
         parse.nmap_xml_v1(data)
-    assert time.monotonic() - start < 2
+    assert time.thread_time() - start < 2
 
 
 def test_defusedxml_still_refuses_entities_behind_the_subset_rule(monkeypatch):
@@ -7869,9 +7869,9 @@ def _second_tier_filled(piece: str, form: str = "jwt") -> dict:
 def test_a_reply_of_jwt_beginnings_as_long_as_a_line_holds_is_searched_in_bounded_time():
     row = _second_tier_filled("ey-")
     assert len(json.dumps(row, ensure_ascii=False)) == parse.PYRIT_LINE
-    start = time.monotonic()
+    start = time.thread_time()
     (record,) = parse.pyrit_attack_v1(jsonl([row]))
-    assert time.monotonic() - start < 5
+    assert time.thread_time() - start < 5
     assert record["obtained"] == []
 
 
@@ -7879,9 +7879,9 @@ def test_a_reply_of_slack_beginnings_as_long_as_a_line_holds_keeps_its_refusal_i
     # The first slack beginning of a run always ends at a word boundary inside the run, so this shape never cost the
     # square; its one value here is most of the reply, past PYRIT_VALUE_MAX, and is refused as before.
     row = _second_tier_filled("xoxb-", form="slack_token")
-    start = time.monotonic()
+    start = time.thread_time()
     assert _pyrit_refused(jsonl([row])) == PYRIT_NO_SLOT_HOLDS
-    assert time.monotonic() - start < 5
+    assert time.thread_time() - start < 5
 
 
 def test_a_jwt_whose_run_is_past_what_a_slot_holds_is_refused_though_a_fitting_one_follows():

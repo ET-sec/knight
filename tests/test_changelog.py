@@ -274,7 +274,7 @@ def test_one_approval_spent_is_one_change_and_its_second_use_logs_none(net_scope
     reader = loop.replay_reader([call], "lab-001")
     assert loop.execute(dict(call), *net_scope, approval_doc=signed, allow_rootful=True, reader=reader).status == "done"
     second = loop.execute(dict(call), *net_scope, approval_doc=signed, allow_rootful=True, reader=reader)
-    assert second.status == "refused" and len(starts()) == 1 and len(net.tools) == 1
+    assert second.status == "refused" and len(starts()) == 1 and len(net.tools) == 1, (second.status, second.reasons, second.detail)
     assert "change_outcome" not in calls()[-1]["data"]
 
 
@@ -292,7 +292,7 @@ def test_change_outcome_is_false_when_the_tool_never_started_and_null_when_nothi
     # The tool ran and printed nothing Knight keeps: whether it wrote the request is not known, so it is null.
     net.answers["replay.send"] = lambda r: b""
     empty = loop.execute(dict(call), *net_scope, approval_doc=signed_send(net_scope, tmp_path, call), allow_rootful=True, reader=reader)
-    assert empty.status == "failed" and len(net.tools) == 1
+    assert empty.status == "failed" and len(net.tools) == 1, (empty.status, empty.reasons, empty.detail)
     assert calls()[-1]["data"]["change_outcome"] == {"sent": None, "status": None, "replied": False}
 
 

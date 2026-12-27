@@ -21,7 +21,9 @@ import os
 import subprocess
 from pathlib import Path, PurePosixPath
 
-GIT_SECONDS = 60
+# A hang guard and no measure of git: a busy disk outran 60 seconds in a test's tree, with nothing wrong.
+# The gate asks here too, two git calls each time (gate._tracked): a git that hangs holds a call up to six minutes, and then it is refused.
+GIT_SECONDS = 180
 # A git hook or the shell may set these; any of them would point git at another repository or index.
 CLEARED = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
 

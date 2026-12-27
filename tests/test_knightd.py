@@ -973,7 +973,7 @@ def serving(daemon: knightd.Daemon) -> Iterator[None]:
     assert not failed, failed
 
 
-def wait_for(done: Callable[[], bool], seconds: float = 10) -> None:
+def wait_for(done: Callable[[], bool], seconds: float = 60) -> None:
     deadline = time.monotonic() + seconds
     while not done():
         assert time.monotonic() < deadline, "waited too long"

@@ -1087,9 +1087,9 @@ def test_the_request_header_parser_is_linear_on_a_long_whitespace_value(serve):
     # The request head takes no 8 KiB line cap, so parse reads a 64 KiB value in well under a second.
     import time
     head = b"GET / HTTP/1.1\r\nHost: tls.lab.test\r\nX-Pad: a" + b" " * (64 * 1024) + b"b"
-    began = time.monotonic()
+    began = time.thread_time()
     method, target, lines, headers = serve.Proxy.parse(None, head)
-    took = time.monotonic() - began
+    took = time.thread_time() - began
     assert method == b"GET" and (b"x-pad", b"a" + b" " * (64 * 1024) + b"b") in headers, headers[:1]
     assert took < 2.0, took
 
@@ -1113,16 +1113,18 @@ def test_the_upstream_dial_and_tls_handshake_share_one_open_timeout(start, serve
     # handshake is then refused in well under dial + OPEN_SECONDS. Before the fix the handshake got a fresh
     # OPEN_SECONDS and the two could total twice the bound, past the parent's kill window.
     assert serve.OPEN_SECONDS < egress.CLOSE_SECONDS
-    # The close of the stalled socket takes its bound from what the open left, so it adds nothing here: the
-    # real UPSTREAM_CLOSE_SECONDS stays.
-    monkeypatch.setattr(serve, "OPEN_SECONDS", 1.0)
+    # The close of the stalled socket takes its bound from what the open left, so it adds nothing here.
+    # Its own bound is made four times longer with the open's, so a close that took it whole would
+    # end past the limit below too, at 8 s.
+    monkeypatch.setattr(serve, "OPEN_SECONDS", 4.0)
+    monkeypatch.setattr(serve, "UPSTREAM_CLOSE_SECONDS", 4.0)
     proxy = start()
     up_port = proxy.upstream.port
     real_connect = socket.create_connection
 
     def slow(address, timeout=None, *a, **k):
         if address[1] == up_port:
-            time.sleep(0.8)  # the dial answers the SYN late, consuming most of OPEN_SECONDS
+            time.sleep(3.2)  # the dial answers the SYN late, consuming most of OPEN_SECONDS
         return real_connect(address, timeout, *a, **k)
 
     monkeypatch.setattr(socket, "create_connection", slow)
@@ -1132,10 +1134,10 @@ def test_the_upstream_dial_and_tls_handshake_share_one_open_timeout(start, serve
         answer = through(proxy, get())
         took = time.monotonic() - began
         refused_with(answer, "upstream")
-        # The shared deadline makes the total about OPEN_SECONDS (dial 0.8 + handshake 0.2); a fresh handshake timeout
-        # would make it about dial + OPEN_SECONDS (0.8 + 1.0 = 1.8). 1.5 s lies between the two with room for about
-        # half a second of scheduler delay on a loaded runner.
-        assert took < 1.5, took
+        # The shared deadline makes the total about OPEN_SECONDS (dial 3.2 + handshake 0.8); a fresh handshake timeout
+        # would make it about dial + OPEN_SECONDS (3.2 + 4.0 = 7.2). 6 s lies between the two with room for
+        # two seconds of scheduler delay on a loaded runner.
+        assert took < 6, took
     finally:
         proxy.upstream.stall.set()
 

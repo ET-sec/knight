@@ -5,9 +5,10 @@ workstation by an agent. Eleven of them run a wrapped call of a small test tool 
 Docker.run with a `none` spec, so the call gets the hardening every call gets (a read-only root, user 65534, every
 capability dropped, no-new-privileges, no network at all, no host mount, no shared process or interprocess communication namespace) under the
 runtime its spec names, and its control stream goes through container.control_feed and daemons.bounded. One more
-runs a scout nmap call against the bundled lab through run.execute. Two tests here are not live: one reads the
-probe's source and holds it to the attempts listed below, and one drives the probe_image fixture with Docker stubbed
-and holds it to a private home and anchor seams of its own.
+runs a scout nmap call against the bundled lab through run.execute. The tests with no live marker reach no Docker: one
+reads the probe's source and holds it to the attempts listed below, one drives the probe_image fixture with Docker stubbed
+and holds it to a private home and anchor seams of its own, and the others give left_nowhere a stand-in `docker info` and
+folders of their own, and hold it to where Docker keeps a container's layer.
 
 The test tool's image is built here from tests/live/images/wrapper-probe/: the wrapper stage of containers/nmap/Dockerfile, with
 sandbox/wrapper/ staged into the context by images.stage_wrapper, beside a POSIX sh probe. The probe acts only inside its own
@@ -74,8 +75,10 @@ discards what the capture sealed, as run.execute's exit stack does. The probe wr
 random seed, each turned thirteen places along the alphabet. The seed goes to the container only in the control header
 on stdin, so the canary exists only in the probe's output, and the test writes it nowhere. After the call the test reads
 every file under KNIGHT_HOME, every file in the temporary folder and every file in the daemon's data root whose status
-changed since the call started, on that folder's own file system, and finds the canary in none. The data root is read
-last. The test skips, naming why, once KNIGHT_HOME and the temporary folder are clean, when the daemon's data root is
+changed since the call started, on that folder's own file system, and finds the canary in none. On Docker's containerd
+store a container's own layer lies in containerd's root, /var/lib/containerd when dockerd runs on the system's containerd,
+so that folder is read too; before, a pass there had not read it. The daemon's folders are read
+last. The test skips, naming why, once every folder it can read is clean, when it cannot tell where the layers lie, when the daemon's data root is
 not this host's own (the daemon names itself other than this host, or this host is not Linux: Docker Desktop and
 knight-re keep theirs inside a virtual machine), or when this process cannot read every folder in it, as a root owned
 data root refuses a user who is not root. It never reads one with sudo. Run from the Mac against knight-re, it skips
@@ -116,6 +119,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import types
 from pathlib import Path
 from typing import Any
@@ -166,6 +170,16 @@ LETTERS = string.ascii_lowercase
 TURN = str.maketrans(LETTERS, LETTERS[13:] + LETTERS[:13])
 # How much of one file the plaintext walk reads at a time.
 READ = 1 << 20
+# Docker's containerd store, as `docker info` names it, the socket of the system's containerd, its configuration file and
+# the folder it keeps its data in when that file names none (containerd's own defaults).
+SNAPSHOTTER = "io.containerd.snapshotter.v1"
+CONTAINERD_SOCKET = "/run/containerd/containerd.sock"
+CONTAINERD_CONFIG = Path("/etc/containerd/config.toml")
+CONTAINERD_ROOT = Path("/var/lib/containerd")
+# How the socket of a containerd dockerd started itself ends under dockerd's own run folder (moby's supervisor), and the drivers, of either store, that
+# keep every layer in plain folders of one file system, which is all the search reads.
+OWN_SOCKET = "/docker/containerd/containerd.sock"
+WALKED = frozenset({"overlay2", "vfs", "overlayfs", "native", "fuse-overlayfs"})
 # How long the halt test waits for the probe's container to show, in tenths of a second, and then for the probe to
 # have written its canary, in seconds, before it sends the kill.
 SHOW_POLLS = 300
@@ -465,43 +479,234 @@ def _holds(path: Path, mark: bytes) -> bool:
     return False
 
 
-def data_root() -> tuple[Path | None, str]:
-    """The lanes daemon's data root, when it is on this host's own file system and this process can read it; otherwise
-    None and why not, for the skip (docstring, items 10 to 12)."""
+def _readable(root: Path, where: str) -> str:
+    """Why this process cannot list `root`, or nothing."""
+    try:
+        next(os.scandir(root), None)
+    except OSError as exc:
+        return f"{where}, which user id {os.getuid()} cannot read ({exc.strerror}), and this test never reads it with sudo"
+    return ""
+
+
+def _unwalked(root: Path, kept: str, driver: object) -> str:
+    """Why a walk of `root` (holding) would leave out the layers in `kept`, a folder below it, or nothing: it follows no
+    link, stays on root's own file system, and so passes over every layer of a driver that gives each its own."""
+    if driver not in WALKED:
+        return f"the layers there are the {driver!r} driver's, which this search does not know how to read"
+    device, folder = root.stat().st_dev, root
+    for part in Path(kept).parts:
+        folder = folder / part
+        if _device(folder) != device:
+            return f"{folder} is not a folder on {root}'s own file system, so the search would leave the layers out"
+    return ""
+
+
+def _named_elsewhere(config: dict[str, Any], kept: str, driver: object) -> bool:
+    """Whether containerd's configuration gives the snapshotter a folder of its own, or a table this cannot read."""
+    plugins = config.get("plugins", {})
+    tables = [plugins.get(name, {}) for name in (kept, driver)] if isinstance(plugins, dict) else [None]
+    return any(not isinstance(table, dict) or table.get("root_path") for table in tables)
+
+
+def layers_root(info: dict[str, Any]) -> tuple[Path | None, str]:
+    """The folder outside the data root that holds a container's own layer, as `docker info` describes the daemon; None
+    and nothing when the layers lie under the data root, and None and why when this cannot tell, or when a walk of the
+    folder would leave them out.
+
+    On Docker's containerd store (the driver type SNAPSHOTTER) containerd keeps the layers, not dockerd. dockerd takes
+    the system's containerd when its socket is there, and that one keeps them under its own root; with none, dockerd
+    starts one of its own under the data root (moby's initializeContainerd and supervisor.Start, read at 29.1.0). A
+    system containerd started with --root or --config of its own is not seen here: its command line is not read."""
+    data, driver, kept = Path(info["DockerRootDir"]), info.get("Driver"), f"{SNAPSHOTTER}.{info.get('Driver')}"
+    if ["driver-type", SNAPSHOTTER] not in (info.get("DriverStatus") or []):
+        return None, _unwalked(data, str(driver), driver)
+    address = (info.get("Containerd") or {}).get("Address")
+    where = "the lanes daemon keeps its containers' layers in containerd's store"
+    if address != CONTAINERD_SOCKET:
+        own = f"containerd/daemon/{kept}"
+        if str(address).endswith(OWN_SOCKET) and (data / own).is_dir():
+            return None, _unwalked(data, f"{own}/snapshots", driver)
+        return None, f"{where}, whose containerd at {address!r} is neither the system's nor one under the data root, so its folder is not known"
+    try:
+        config = tomllib.loads(CONTAINERD_CONFIG.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        config = {}
+    except (OSError, ValueError) as exc:
+        return None, f"{where}, and {CONTAINERD_CONFIG}, which may name another folder, cannot be read ({type(exc).__name__})"
+    if config.get("imports"):
+        return None, f"{where}, and {CONTAINERD_CONFIG} imports other files, any of which may name another folder"
+    if _named_elsewhere(config, kept, driver):
+        return None, f"{where}, and {CONTAINERD_CONFIG} gives the {driver!r} snapshotter a folder of its own (root_path)"
+    root = Path(config.get("root") or CONTAINERD_ROOT)
+    why = _readable(root, f"{where} at {root}") or _unwalked(root, f"{kept}/snapshots", driver)
+    return (None, why) if why else (root, "")
+
+
+def data_roots() -> tuple[list[Path], str]:
+    """The folders the lanes daemon keeps its containers in that this test can search: its data root, when it is on this
+    host's own file system and this process can read it, and containerd's root where the layers lie there (layers_root).
+    Beside them, why one of the two is not among them, for the skip (docstring, items 10 to 12)."""
     shown = livelab.docker("info", "--format", "{{json .}}")
     assert shown.returncode == 0, shown.stderr[-2000:]
     info = json.loads(shown.stdout)
     root, name = Path(info["DockerRootDir"]), info["Name"]
     where = f"the lanes daemon {name!r} keeps its data root at {root}"
     if not sys.platform.startswith("linux") or name != socket.gethostname():
-        return None, f"{where} on a machine other than this {sys.platform} host, such as Docker Desktop's or knight-re's virtual machine, which this test never reads into"
-    try:
-        next(os.scandir(root), None)
-    except OSError as exc:
-        return None, f"{where}, which user id {os.getuid()} cannot read ({exc.strerror}), and this test never reads it with sudo"
-    return root, ""
+        return [], f"{where} on a machine other than this {sys.platform} host, such as Docker Desktop's or knight-re's virtual machine, which this test never reads into"
+    if why := _readable(root, where):
+        return [], why
+    layers, why = layers_root(info)
+    return [root, *([layers] if layers else [])], why
 
 
 def left_nowhere(mark: bytes, since: float) -> None:
-    """No file under KNIGHT_HOME, in the temporary folder or in the lanes daemon's data root holds `mark`. The data
-    root comes last, and where this process cannot read it the test skips, naming why, once the other two are clean."""
+    """No file under KNIGHT_HOME, in the temporary folder or in a folder the lanes daemon keeps its containers in holds
+    `mark`. The daemon's folders come last, and where one of them is not read the test skips, naming why, once every
+    other is clean: a pass says all of them were read."""
     assert holding(paths.home(), mark) == [], f"plaintext of the call under KNIGHT_HOME ({RUNTIME})"
     assert holding(Path(tempfile.gettempdir()), mark, since, strict=False) == [], f"plaintext of the call in the temporary folder ({RUNTIME})"
-    clean = "KNIGHT_HOME and the temporary folder hold no plaintext of the call, and the data root was not read:"
-    root, why = data_root()
-    if root is None:
-        pytest.skip(f"{clean} {why}")
-    try:
-        held = holding(root, mark, since)
-    except PermissionError as exc:
-        pytest.skip(f"{clean} user id {os.getuid()} cannot read {exc.filename} in the lanes daemon's data root {root}, and this test never reads it with sudo")
-    assert held == [], (held, RUNTIME)
+    roots, why = data_roots()
+    read = ["KNIGHT_HOME", "the temporary folder"]
+    for root in roots:
+        try:
+            held = holding(root, mark, since)
+        except PermissionError as exc:
+            pytest.skip(f"{', '.join(read[:-1])} and {read[-1]} hold no plaintext of the call, and {root} was not read whole: user id {os.getuid()} cannot read {exc.filename} "
+                        "there, and this test never reads it with sudo")
+        assert held == [], (held, RUNTIME)
+        read.append(str(root))
+    if why:
+        pytest.skip(f"{', '.join(read[:-1])} and {read[-1]} hold no plaintext of the call, and {'not every folder the lanes daemon keeps layers in' if roots else 'the data root'} was {'' if roots else 'not '}read: {why}")
 
 
 def capture_for(engagement: str) -> run.FramedCapture:
     """The capture run.execute hands box.run for a framed call of the probe, in `engagement`, its evidence key made."""
     sealed.key(engagement)
     return run.FramedCapture(engagement, container.member_caps(PROBE_PROFILE.output_manifest or {}, container.MAX_OUTPUT), PROBE_PROFILE.may_be_empty)
+
+
+def stand_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **changed: Any) -> dict[str, Path]:
+    """A lanes daemon on Docker's containerd store that runs on the system's containerd, by a stand-in `docker info` and
+    folders of its own, with `changed` in place of what it says; the folder a container's layer would lie in, by whose it is."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
+    kept = f"{SNAPSHOTTER}.overlayfs"
+    layers = {"system": tmp_path / "containerd" / kept / "snapshots", "own": tmp_path / "docker" / "containerd" / "daemon" / kept / "snapshots", "classic": tmp_path / "docker" / "overlay2"}
+    for folder in (tmp_path / "tmp", tmp_path / "docker", tmp_path / "containerd"):
+        folder.mkdir()
+    monkeypatch.setattr(sys.modules[__name__], "CONTAINERD_CONFIG", tmp_path / "config.toml")
+    monkeypatch.setattr(sys.modules[__name__], "CONTAINERD_ROOT", tmp_path / "containerd")
+    info = {"DockerRootDir": str(tmp_path / "docker"), "Name": socket.gethostname(), "Driver": "overlayfs", "DriverStatus": [["driver-type", SNAPSHOTTER]],
+            "Containerd": {"Address": CONTAINERD_SOCKET}} | changed
+    monkeypatch.setattr(livelab, "docker", lambda *args, **kwargs: types.SimpleNamespace(returncode=0, stdout=json.dumps(info), stderr=""))
+    return layers
+
+
+def leave(folder: Path, mark: bytes) -> Path:
+    """A file in a container's own layer under `folder` that holds `mark`."""
+    left = folder / "7" / "fs" / "tmp" / "left"
+    left.parent.mkdir(parents=True)
+    left.write_bytes(b"before " + mark + b" after")
+    return left
+
+
+@pytest.mark.parametrize(("whose", "changed"), [
+    ("system", {}),
+    ("own", {"Containerd": {"Address": "/var/run/docker/containerd/containerd.sock"}}),
+    ("classic", {"Driver": "overlay2", "DriverStatus": [["Backing Filesystem", "extfs"]], "Containerd": None}),
+], ids=["the system's containerd", "dockerd's own containerd", "the classic store"])
+def test_plaintext_left_in_a_containers_layer_is_found_wherever_docker_keeps_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, whose: str, changed: dict[str, Any]) -> None:
+    # On Docker's containerd store the search read the data root alone, which holds no layer there, so it passed over
+    # whatever a call had left. The first case failed before.
+    layers, (_seed, mark) = stand_in(tmp_path, monkeypatch, **changed), canary()
+    since = time.time() - 1
+    layers[whose].mkdir(parents=True)
+    left_nowhere(mark, since)
+    left = leave(layers[whose], mark)
+    with pytest.raises(AssertionError, match=re.escape(str(left))):
+        left_nowhere(mark, since)
+
+
+def test_the_folder_containerds_own_configuration_names_is_the_one_searched(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _layers, (_seed, mark) = stand_in(tmp_path, monkeypatch), canary()
+    CONTAINERD_CONFIG.write_text(f'version = 3\nroot = "{tmp_path / "moved"}"\n', encoding="utf-8")
+    left = leave(tmp_path / "moved" / f"{SNAPSHOTTER}.overlayfs" / "snapshots", mark)
+    with pytest.raises(AssertionError, match=re.escape(str(left))):
+        left_nowhere(mark, time.time() - 1)
+
+
+@pytest.mark.parametrize(("config", "changed", "why"), [
+    (None, {"Containerd": {"Address": "/srv/other/containerd.sock"}}, "is neither the system's nor one under the data root"),
+    (None, {"Containerd": None}, "is neither the system's nor one under the data root"),
+    ('imports = ["/etc/containerd/conf.d/*.toml"]\n', {}, "imports other files"),
+    ("root = \n", {}, "cannot be read (TOMLDecodeError)"),
+    ('[plugins."io.containerd.snapshotter.v1.overlayfs"]\nroot_path = "/srv/layers"\n', {}, "a folder of its own (root_path)"),
+    ('[plugins.overlayfs]\nroot_path = "/srv/layers"\n', {}, "a folder of its own (root_path)"),
+    ("plugins = 3\n", {}, "a folder of its own (root_path)"),
+    (None, {"Driver": "btrfs"}, "the 'btrfs' driver's"),
+    (None, {"Driver": "zfs", "DriverStatus": [["Zpool", "tank"]]}, "the 'zfs' driver's"),
+    (None, {"Driver": "native"}, "is not a folder on"),
+], ids=["another containerd", "none named", "imports", "broken configuration", "a root_path", "a root_path by its short name", "plugins not a table",
+        "btrfs layers", "the classic store's zfs", "no such snapshotter"])
+def test_a_layer_folder_this_cannot_name_skips_and_never_passes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: str | None, changed: dict[str, Any], why: str) -> None:
+    layers, (_seed, mark) = stand_in(tmp_path, monkeypatch, **changed), canary()
+    layers["system"].mkdir(parents=True)
+    if changed.get("Driver") == "btrfs":  # its folder is there, and each layer in it is a subvolume the walk passes over
+        (tmp_path / "containerd" / f"{SNAPSHOTTER}.btrfs").mkdir()
+    if config is not None:
+        CONTAINERD_CONFIG.write_text(config, encoding="utf-8")
+    since = time.time() - 1
+    with pytest.raises(pytest.skip.Exception) as skipped:
+        left_nowhere(mark, since)
+    assert why in str(skipped.value) and "not every folder the lanes daemon keeps layers in was read" in str(skipped.value), skipped.value
+    # The data root is searched first all the same, so what is left there still fails.
+    left = leave(tmp_path / "docker" / "containers", mark)
+    with pytest.raises(AssertionError, match=re.escape(str(left))):
+        left_nowhere(mark, since)
+
+
+@pytest.mark.parametrize(("whose", "link", "changed"), [
+    ("system", "containerd/io.containerd.snapshotter.v1.overlayfs", {}),
+    ("system", "containerd/io.containerd.snapshotter.v1.overlayfs/snapshots", {}),
+    ("own", "docker/containerd", {"Containerd": {"Address": "/var/run/docker/containerd/containerd.sock"}}),
+    ("classic", "docker/overlay2", {"Driver": "overlay2", "DriverStatus": [["Backing Filesystem", "extfs"]], "Containerd": None}),
+], ids=["the system's containerd", "its snapshots alone", "dockerd's own containerd", "the classic store"])
+def test_layers_behind_a_link_skip_since_the_search_follows_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, whose: str, link: str, changed: dict[str, Any]) -> None:
+    # The folder was asked for with is_dir, which follows a link, and the walk follows none, so it passed unread.
+    layers, (_seed, mark) = stand_in(tmp_path, monkeypatch, **changed), canary()
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / link).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / link).symlink_to(tmp_path / "elsewhere")
+    leave(layers[whose], mark)
+    with pytest.raises(pytest.skip.Exception, match="the search would leave the layers out"):
+        left_nowhere(mark, time.time() - 1)
+
+
+@pytest.mark.parametrize("address", ["/srv/other.sock", "/run/user/1000/containerd/containerd.sock", "/var/run/containerd/containerd.sock"])
+def test_an_old_folder_under_the_data_root_does_not_stand_in_for_a_containerd_elsewhere(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, address: str) -> None:
+    # A dockerd that once ran its own containerd and is now given another keeps the old folder.
+    layers, (_seed, mark) = stand_in(tmp_path, monkeypatch, Containerd={"Address": address}), canary()
+    layers["own"].mkdir(parents=True)
+    with pytest.raises(pytest.skip.Exception, match="its folder is not known"):
+        left_nowhere(mark, time.time() - 1)
+
+
+def test_a_folder_that_cannot_be_read_half_way_is_named_in_the_skip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The skip said the data root was clean and, in the same sentence, not read.
+    layers, (_seed, mark) = stand_in(tmp_path, monkeypatch), canary()
+    layers["system"].mkdir(parents=True)
+    real = holding
+
+    def half_way(root: Path, *args: Any, **kwargs: Any) -> list[str]:
+        if root == tmp_path / "containerd":
+            raise PermissionError(13, "Permission denied", str(layers["system"]))
+        return real(root, *args, **kwargs)
+
+    monkeypatch.setattr(sys.modules[__name__], "holding", half_way)
+    with pytest.raises(pytest.skip.Exception) as skipped:
+        left_nowhere(mark, time.time() - 1)
+    said = str(skipped.value)
+    assert f"{tmp_path / 'docker'} hold no plaintext" in said and f"{tmp_path / 'containerd'} was not read whole" in said and "the data root was not" not in said, said
 
 
 @live

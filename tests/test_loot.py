@@ -1747,9 +1747,9 @@ def test_emit_union_does_not_resolve_many_adjacent_placeholders_cubically():
     # A straddler at each placeholder's last `}` crossing into the next; its tail lies in the adjacent run, so it is
     # dropped, but the move must still be resolved for every one.
     best = {1 + i * ph + (ph - 1): 2 for i in range(k - 1)}
-    start = time.perf_counter()
+    start = time.thread_time()
     out = loot._emit_union(text, best, lambda _s: "<R>")
-    elapsed = time.perf_counter() - start
+    elapsed = time.thread_time() - start
     assert out == text, out[:40]
     assert elapsed < 2.0, elapsed
 
@@ -1881,9 +1881,9 @@ def test_emit_union_resolves_the_clamp_branches_without_quadratic_cost():
         best[start] = 2            # plain occurrence at the gap `X`
         if j < k - 1:
             best[start + u - 1] = 3  # straddler at this placeholder's `}`, reaching the next placeholder
-    began = time.perf_counter()
+    began = time.thread_time()
     out = loot._emit_union(text, best, lambda _s: "<R>")
-    elapsed = time.perf_counter() - began
+    elapsed = time.thread_time() - began
     assert out.count("{loot:secret}") == k, out[:60]
     assert elapsed < 2.0, elapsed
 

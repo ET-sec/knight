@@ -1302,7 +1302,7 @@ def test_a_send_whose_tool_wrote_another_request_fails_the_call(net_scope, home,
     net.answers["replay.send"] = lambda r: run_lab.replies(built(f), sends=1)
     signed = approval.sign(loop.execute(dict(call), *net_scope, dry_run=True).call, "operator-1", tmp_path / "net.key")
     result = loop.execute(dict(call), *net_scope, approval_doc=signed, allow_rootful=True, reader=loop.replay_reader([call], "lab-001"))
-    assert result.status == "failed" and [r.profile_id for r in net.tools] == ["replay.send"]
+    assert result.status == "failed" and [r.profile_id for r in net.tools] == ["replay.send"], (result.status, result.reasons, result.detail)
     assert result.reasons == ["the replay tool wrote a request other than the one built for this call (send 1); nothing from it is used"]
     assert built(f) != built(f, "application/json", body)
 

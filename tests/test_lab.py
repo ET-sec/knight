@@ -5486,15 +5486,15 @@ def test_the_staging_weak_port_holds_a_timing_probe_and_the_clean_port_refuses_i
     # The probe a smuggling scanner times: a Content-Length that stops inside a chunk. The weak edge sends the four
     # bytes and the cache waits for the rest until its read time runs out; the clean edge refuses at once.
     server = _staging_server()
-    monkeypatch.setattr(server, "READ_TIMEOUT", 1.0)
+    monkeypatch.setattr(server, "READ_TIMEOUT", 5.0)
     probe = b"POST / HTTP/1.1\r\nHost: edge.lab.test\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA"
     with _staging_up(server) as (weak, clean):
         began = time.monotonic()
         assert _status(_exchange(clean, probe)) == 400
-        assert time.monotonic() - began < 1.0
+        assert time.monotonic() - began < 4.0
         began = time.monotonic()
         assert _status(_exchange(weak, probe)) == 502
-        assert time.monotonic() - began >= 1.0
+        assert time.monotonic() - began >= 5.0
         assert _status(_exchange(weak, VICTIM)) == 200
 
 
@@ -5520,17 +5520,17 @@ def test_a_timing_probe_on_8080_holds_no_request_on_another_client_connection(mo
     # request on another client connection answers in its own time. This test failed before the fix: the control
     # timed out behind the probe.
     server = _staging_server()
-    monkeypatch.setattr(server, "READ_TIMEOUT", 3.0)
+    monkeypatch.setattr(server, "READ_TIMEOUT", 5.0)
     answers: list[bytes] = []
     with _staging_up(server) as (weak, _):
         began = time.monotonic()
         with _probe_held(weak, answers):
             asked = time.monotonic()
-            control = _exchange(weak, VICTIM, timeout=1.0)
-            assert _status(control) == 200 and time.monotonic() - asked < 1.0
+            control = _exchange(weak, VICTIM, timeout=3.0)  # a control that waited behind the probe would take some 4.7
+            assert _status(control) == 200 and time.monotonic() - asked < 3.0
         # The probe itself still waits out the cache's read time and ends in the edge's 502.
         assert [_status(answer) for answer in answers] == [502]
-        assert time.monotonic() - began >= 3.0
+        assert time.monotonic() - began >= 5.0
 
 
 def test_the_planted_cl_te_still_desyncs_the_next_request_on_its_upstream_connection_while_a_probe_holds_another(monkeypatch):
@@ -5538,14 +5538,14 @@ def test_the_planted_cl_te_still_desyncs_the_next_request_on_its_upstream_connec
     # left bytes on reads them as the head of its own, whoever sends it, while a timing probe holds another connection.
     # This test failed before the fix: the smuggled request waited behind the probe.
     server = _staging_server()
-    monkeypatch.setattr(server, "READ_TIMEOUT", 3.0)
+    monkeypatch.setattr(server, "READ_TIMEOUT", 5.0)
     answers: list[bytes] = []
     with _staging_up(server) as (weak, _):
         with _probe_held(weak, answers):
-            assert _status(_exchange(weak, _smuggle(b"GET /smuggled/ HTTP/1.1\r\nX-Ignore: x"), timeout=1.0)) == 200
-            poisoned = _exchange(weak, VICTIM, timeout=1.0)
+            assert _status(_exchange(weak, _smuggle(b"GET /smuggled/ HTTP/1.1\r\nX-Ignore: x"), timeout=3.0)) == 200
+            poisoned = _exchange(weak, VICTIM, timeout=3.0)
             assert _status(poisoned) == 404 and b"/smuggled/" in poisoned
-            assert _status(_exchange(weak, VICTIM, timeout=1.0)) == 200
+            assert _status(_exchange(weak, VICTIM, timeout=3.0)) == 200
         assert [_status(answer) for answer in answers] == [502]
 
 

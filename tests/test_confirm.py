@@ -34,6 +34,7 @@ import pytest
 import yaml
 
 from knight import parse, parsers, profile, tools
+from test_canary_plant import says_port
 
 ROOT = Path(__file__).resolve().parents[1]
 FOLDER = ROOT / "containers/confirm"
@@ -276,7 +277,7 @@ def test_a_302_gives_other_with_its_code_and_no_redirect_is_followed(mod, standi
     assert one_line(out) == {"tool": "confirm", "op": "bearer", "result": "other", "http_status": 302,
                              "body_sha256": hashlib.sha256(body).hexdigest(), "body_bytes": len(body), "body_whole": True}
     assert len(s.requests) == 1 and elsewhere.requests == [] and connects == [("127.0.0.1", s.port)]
-    assert str(elsewhere.port) not in out and TARGET_TEXT not in out
+    assert not says_port(out, elsewhere.port) and TARGET_TEXT not in out
     assert len(held) == 1 and not any(held[0])
 
 

@@ -177,6 +177,28 @@ def run(mod: ModuleType, capsys, args: list[str]) -> tuple[int, str, str]:
     return code, out, err
 
 
+def says_port(text: str, port: int) -> bool:
+    """Whether `text` names `port` as a number of its own. A hash, a nonce or a document id holds five digits in a row often
+    enough, so digits with a hexadecimal character on either side are no port."""
+    return re.search(rf"(?<![0-9a-f]){port}(?![0-9a-f])", text) is not None
+
+
+# The tests of a redirect hold that the other server's port is not in what the tool printed, and looked for
+# its digits anywhere. The line holds a hash and a document id, so an ordinary port stood in one by chance: 44725 did, in
+# a unit run of 2026-12-07.
+@pytest.mark.parametrize(("text", "port", "said"), [
+    ('{"document": "' + DOC + '", "http_status": 308}', 45678, False),
+    ('{"marker_sha256": "7b0a3b68a1447253c986f4ec"}', 44725, False),
+    ('{"nonce": "44725c98"}', 44725, False),
+    ('{"nonce": "c9844725"}', 44725, False),
+    ("http://127.0.0.1:44725/documents", 44725, True),
+    ('{"port": 44725}', 44725, True),
+    ("44725", 44725, True),
+])
+def test_a_port_is_a_number_of_its_own_and_never_digits_inside_a_hash(text, port, said):
+    assert says_port(text, port) is said
+
+
 def one_line(out: str) -> dict[str, Any]:
     lines = out.splitlines()
     assert len(lines) == 1, out
@@ -275,7 +297,7 @@ def test_a_redirect_is_not_followed(mod, standin, connects, capsys, op, status):
     record = one_line(out)
     assert record["status"] == "failed" and record["http_status"] == int(status.split(" ")[0])
     assert "removed" not in record or record["removed"] is False
-    assert str(other.port) not in out
+    assert not says_port(out, other.port)
 
 
 @pytest.mark.parametrize("op", ["plant", "remove"])

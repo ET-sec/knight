@@ -24,6 +24,7 @@ import childenv
 import conftest
 import dockerargv
 import dockercli
+import dockerinfo
 import fakebackend
 from flushes import Flushes
 from knight import audit, cli, close, container, daemons, decision, guard, paths, run, scope, signer
@@ -3042,8 +3043,6 @@ class Flood:
         self.out, self.procs = out, []
 
     def __call__(self, cmd, **kwargs):
-        import dockerinfo
-
         proc = dockerinfo.Process(list(cmd), self.out, b"", 0, False)
         self.procs.append(proc)
         return proc
@@ -3208,8 +3207,6 @@ def test_a_started_call_with_no_outcome_is_read_at_the_head_given():
 def test_the_halts_docker_ps_kill_and_exec_reach_the_command_line_with_their_time_limit(monkeypatch, step):
     # A pin: the halt's docker ps, kill and exec went through subprocess.run with PS_SECONDS at first, and go through
     # the bounded reader now, where no test read the limit; one that dropped it left each sweep thread stuck.
-    import dockerinfo
-
     procs = []
 
     def popen(cmd, **kwargs):
@@ -3433,8 +3430,6 @@ def test_a_timed_out_identity_check_skips_that_daemons_second_pass(home, real_st
 
 def test_a_docker_info_past_its_time_limit_is_a_daemon_timeout(real_identity, monkeypatch):
     # The timeout is its own kind, so the sweep can tell a daemon too slow to answer from one that answered wrong.
-    import dockerinfo
-
     monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker")
     monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kwargs: dockerinfo.Process(list(cmd), b"", b"", 0, True))
     with pytest.raises(daemons.DaemonTimeout, match=r"did not answer: docker info did not finish in 5 seconds$"):

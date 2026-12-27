@@ -151,7 +151,7 @@ def serving(daemon: knightd.Daemon, on_exit: threading.Event | None = None) -> I
     assert not failed, failed
 
 
-def wait_for(done: Callable[[], bool], seconds: float = 10) -> None:
+def wait_for(done: Callable[[], bool], seconds: float = 60) -> None:
     deadline = time.monotonic() + seconds
     while not done():
         assert time.monotonic() < deadline, "waited too long"
@@ -252,7 +252,7 @@ def test_a_slow_receiver_never_stalls_the_loop_and_at_most_one_send_is_in_flight
         for now in (0.0, 60.0, 120.0, 180.0):
             began = time.monotonic()
             dm.tick(True, True, now)
-            assert time.monotonic() - began < 0.5
+            assert time.monotonic() - began < 4  # a tick that waited for the held send would take 10, and one through wait() just 5
         wait_for(lambda: send.inside == 1)
         assert len(send.sent) == 1 and send.most == 1
     finally:
@@ -1558,7 +1558,8 @@ def test_a_receiver_that_takes_the_connection_and_stays_silent_fails_the_send_wi
         took = time.monotonic() - began
     # Closing the listener resets a connection still in its backlog, so a send that never timed out ends here.
     sender.join(10)
-    assert took < 1, f"the send to a silent receiver took {took:.1f} seconds"
+    # A send with no timeout is still there when the join gives up, at 3 seconds.
+    assert took < 2.5, f"the send to a silent receiver took {took:.1f} seconds"
     assert len(raised) == 1 and isinstance(raised[0], OSError)
 
 

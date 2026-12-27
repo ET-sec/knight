@@ -902,9 +902,9 @@ def test_the_reply_parser_is_linear_on_a_long_whitespace_value():
     # refused (over the cap) in well under a second.
     import time
     raw = b"HTTP/1.1 200 OK\r\nX: a" + b" " * (4 * 1024 * 1024) + b"b\r\nContent-Length: 0\r\n\r\n"
-    began = time.monotonic()
+    began = time.thread_time()
     assert egress.parse_reply(raw) is None
-    assert time.monotonic() - began < 1.0, time.monotonic() - began
+    assert time.thread_time() - began < 1.0, time.thread_time() - began
 
 
 def test_the_reply_parser_caps_each_line_and_reads_a_whitespace_value_under_the_cap():
@@ -916,9 +916,9 @@ def test_the_reply_parser_caps_each_line_and_reads_a_whitespace_value_under_the_
     over = b"HTTP/1.1 200 OK\r\nX-Pad: " + b" " * (8 * 1024) + b"b\r\nContent-Length: 0\r\n\r\n"  # the X-Pad line is over 8 KiB
     assert egress.parse_reply(over) is None
     under = b"HTTP/1.1 200 OK\r\nX-Pad: a" + b" " * 8000 + b"b\r\nContent-Length: 2\r\n\r\nok"  # the X-Pad line is under 8 KiB
-    began = time.monotonic()
+    began = time.thread_time()
     parsed = egress.parse_reply(under)
-    took = time.monotonic() - began
+    took = time.thread_time() - began
     assert parsed is not None and parsed[0] == 200 and parsed[2] == b"ok", parsed
     assert ["X-Pad", "a" + " " * 8000 + "b"] in parsed[1], parsed[1][0][0]  # split and stripped, the inner run kept
     assert took < 1.0, took

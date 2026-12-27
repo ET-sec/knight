@@ -498,9 +498,9 @@ def test_a_reply_that_is_not_text_or_too_long_is_refused():
 @pytest.mark.parametrize("unit", ["{", '{"a":', '{"a":[', '{"', "{}", '{"a":"x', "{\n", "<think>", "```"])
 def test_a_hostile_reply_is_read_in_bounded_time(unit):
     reply = (unit * (advisor.MAX_REPLY // len(unit) + 1))[: advisor.MAX_REPLY]
-    start = time.perf_counter()
+    start = time.thread_time()
     doc, said = advisor.read_reply(reply)
-    assert time.perf_counter() - start < 2.0
+    assert time.thread_time() - start < 2.0
     assert doc is None and said[-1].split(":", 1)[0] in ("json", "framing")
 
 

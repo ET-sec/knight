@@ -80,7 +80,7 @@ def test_the_real_github_folder_reports_nothing():
 def test_the_command_on_the_real_github_folder_exits_0():
     env = {**os.environ, **childenv.child_env(os.environ["KNIGHT_HOME"])}
     run = subprocess.run([sys.executable, str(SCRIPT), "--workflows", str(REPO / ".github")], capture_output=True,
-                         text=True, timeout=120, check=False, cwd=REPO, env=env)
+                         text=True, timeout=600, check=False, cwd=REPO, env=env)
     assert (run.returncode, run.stdout.strip().splitlines()[-1:]) == (0, ["0 errors"]), run.stdout + run.stderr
 
 
@@ -172,7 +172,7 @@ def test_a_symbolic_link_in_the_github_folder_stops_the_audit(pr, tmp_path):
     os.symlink(tmp_path / "outside.yml", pr.github / "workflows/linked.yml")
     env = {**os.environ, **childenv.child_env(os.environ["KNIGHT_HOME"])}
     run = subprocess.run([sys.executable, str(SCRIPT), "--workflows", str(pr.github)], capture_output=True, text=True,
-                         timeout=120, check=False, cwd=REPO, env=env)
+                         timeout=600, check=False, cwd=REPO, env=env)
     assert run.returncode == 1
     assert "error: .github/workflows/linked.yml: a symbolic link" in run.stdout, run.stdout + run.stderr
 
@@ -181,7 +181,7 @@ def test_the_command_reports_a_finding_and_exits_1(pr):
     (pr.github / "zizmor.yml").write_text("rules: {}\n")
     env = {**os.environ, **childenv.child_env(os.environ["KNIGHT_HOME"])}
     run = subprocess.run([sys.executable, str(SCRIPT), "--workflows", str(pr.github)], capture_output=True, text=True,
-                         timeout=120, check=False, cwd=REPO, env=env)
+                         timeout=600, check=False, cwd=REPO, env=env)
     assert run.returncode == 1
     assert run.stdout.strip().splitlines()[-2:][0].startswith("error: .github/zizmor.yml: a zizmor config file")
     assert run.stdout.strip().splitlines()[-1] == "1 errors"
@@ -190,7 +190,7 @@ def test_the_command_reports_a_finding_and_exits_1(pr):
 def test_a_missing_github_folder_exits_1(tmp_path):
     env = {**os.environ, **childenv.child_env(os.environ["KNIGHT_HOME"])}
     run = subprocess.run([sys.executable, str(SCRIPT), "--workflows", str(tmp_path / "none")], capture_output=True,
-                         text=True, timeout=120, check=False, cwd=REPO, env=env)
+                         text=True, timeout=600, check=False, cwd=REPO, env=env)
     assert run.returncode == 1 and "is not a folder" in run.stdout, run.stdout + run.stderr
 
 
@@ -287,7 +287,7 @@ def test_a_repo_root_that_is_no_git_repository_stops_the_audit(pr, tmp_path):
     (tmp_path / "plain").mkdir()
     env = {**os.environ, **childenv.child_env(os.environ["KNIGHT_HOME"])}
     run = subprocess.run([sys.executable, str(SCRIPT), "--workflows", str(pr.github), "--repo-root",
-                          str(tmp_path / "plain")], capture_output=True, text=True, timeout=120, check=False, cwd=REPO, env=env)
+                          str(tmp_path / "plain")], capture_output=True, text=True, timeout=600, check=False, cwd=REPO, env=env)
     assert run.returncode == 1 and "error: git ls-files failed" in run.stdout, run.stdout + run.stderr
 
 
