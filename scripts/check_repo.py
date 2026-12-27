@@ -300,7 +300,8 @@ GRANDFATHER_CEILING = frozenset({"garak", "pyrit", "mcp-scan", "jwt_tool", "nucl
 # when the catalog lists data_change or credential_use for it, in the tool's never_auto or the profile's
 # profile_never_auto row. A runnable web exploit profile that lists neither would run unsigned at the autonomous
 # level, so check_catalog refuses it unless this list names it, as tool/profile (the tool alone
-# when it has no profiles map), with a line saying why it may. Empty today: zap/active lists data_change.
+# when it has no profiles map), with a line saying why it may. Empty today: zap/active lists data_change. A profile the
+# catalog lists under disguised_profiles is not asked: the gate holds it to its own signature by that mark.
 WEB_EXPLOIT_UNSIGNED: dict[str, str] = {}
 
 
@@ -812,8 +813,13 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
                     errors.append(f"catalog: {name} {where} has unknown effect {effect}")
         # Decision D9 holds a runnable web exploit profile to its own signed approval only through the effects the
         # catalog lists for it, read as the gate's call_effects reads them: the tool's never_auto and the profile's row.
+        # A profile under a well-formed disguised_profiles mark is signed-only by that mark alone, whatever its effects (the
+        # gate's signed_only and disguised_call), and no plan or batch runs it, so it needs no effect it does not have. The gate's
+        # own tests hold that (policy/gate_stealth_test.rego test_a_disguised_call_is_signed_only_at_every_level and
+        # test_a_disguised_profile_of_any_class_is_signed_only_at_every_level); without them this check may not take the mark.
         if t["status"] in RUNNABLE and "web" in t["lanes"]:
-            for profile in _web_exploit_profiles(t):
+            held = disguised if isinstance(disguised, list) else []
+            for profile in [p for p in _web_exploit_profiles(t) if p not in held]:
                 listed = [e for effects in (t.get("never_auto", []), per_profile.get(profile, []))
                           if isinstance(effects, list) for e in effects]
                 key = f"{name}/{profile}" if profile else name

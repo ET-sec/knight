@@ -73,7 +73,7 @@ def test_every_third_party_build_folder_has_a_trust_row():
     catalog = tools.rows()
     built = {r["tool"] for r in catalog if r["origin"] == "third_party" and r["status"] == "current" and r["builds"]}
     assert built == {"nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan", "pyrit", "playwright", "smugglex",
-                     "web-cache-vulnerability-scanner"}
+                     "stealth", "web-cache-vulnerability-scanner"}
     assert built <= set(rows)
     assert not {r["tool"] for r in catalog if r["origin"] != "third_party"} & set(rows)
     # The defaults spike P3 confirms or replaces (plan, Stop and ask 3).
@@ -82,12 +82,12 @@ def test_every_third_party_build_folder_has_a_trust_row():
         "mcp-scan": "pypi_hash", "pyrit": "pypi_hash", "invoke-atomic": "none", "smugglex": "none",
         "web-cache-vulnerability-scanner": "gosumdb",
         "playwright": "pypi_hash",
-        # The disguised crawl's image, proposed, with its lock and row ahead of its profile.
+        # The disguised crawl's image.
         "stealth": "pypi_hash",
         # Knight's own recording relay, no catalog tool (supply.IN_HOUSE, 17B's W1a), for h11, its one package.
         "proxy": "pypi_hash"}
-    # invoke-atomic and stealth are proposed tools whose images are locked ahead of their profiles.
-    assert set(rows) - built - {"invoke-atomic", "stealth"} == set(supply.IN_HOUSE)
+    # invoke-atomic is a proposed tool whose image is locked ahead of its profiles.
+    assert set(rows) - built - {"invoke-atomic"} == set(supply.IN_HOUSE)
     assert rows["nmap"].hosts == ("nmap.org",)
     assert rows["naabu"].hosts == ("proxy.golang.org", "sum.golang.org")
     assert rows["zap"].hosts == ("ghcr.io",)

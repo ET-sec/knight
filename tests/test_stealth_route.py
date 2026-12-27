@@ -23,7 +23,7 @@ import yaml
 
 import fakebackend
 import sealed
-from knight import broker, container, parse, parsers, profile, relaycall, run, tools
+from knight import audit, broker, container, keystore, parse, parsers, profile, relaycall, run, tools
 from test_container import GUARDED
 from test_run import home, net_scope, verified  # noqa: F401 (fixtures)
 from test_run_api_map import RELAY_IMAGE, RELAY_REPORT, call_entry  # noqa: F401
@@ -156,14 +156,8 @@ def stealth_output(pages=PAGES):
     return "".join(json.dumps(line) + "\n" for line in lines).encode()
 
 
-def behind(monkeypatch, output=None, chain=True):
-    """The stand-in daemon and relay for a stealth call. With `chain`, the engagement's audit chain is started first, as
-    a real engagement's is before its first call: a stealth call reads that chain for the engagement's own callback
-    tokens and refuses without one."""
-    if chain:
-        from knight import audit
-
-        audit.append(ENGAGEMENT, "chain_started", {"why": "a real engagement has its chain before its first call"})
+def behind(monkeypatch, output=None):
+    """The stand-in daemon and relay for a stealth call, in an engagement that has made no call yet."""
     # A daemon off a Mac, as this stand in plays one: on a Mac the disguised crawl is held (run.relay_held).
     monkeypatch.setattr(run, "on_macos", lambda: False)
     monkeypatch.setattr(run, "relay_installed", lambda: True)
@@ -177,17 +171,16 @@ def behind(monkeypatch, output=None, chain=True):
     return fake
 
 
-def test_a_stealth_call_on_an_engagement_with_no_audit_chain_is_refused_in_its_words(home, verified, monkeypatch):
-    # A missing chain is no proof that no callback token was sent, so the crawl is refused, never run.
-    behind(monkeypatch, chain=False)
+def test_a_crawl_can_be_an_engagements_first_call(home, verified, monkeypatch):
+    # An engagement that has made no call has no audit chain and has sent no callback token.
+    fake = behind(monkeypatch)
+    assert not audit.chain_path(ENGAGEMENT).exists() and run.stealth_live_tokens(dict(CRAWL), None) == set()
     result = run.execute(dict(CRAWL), verified[0], verified[2], allow_rootful=True)
-    assert result.status == "refused"
-    assert "the records the engagement's callback tokens are read from cannot be vouched for: no audit chain for 'lab-001'" in result.reasons
+    assert result.status == "done", result.reasons
+    assert [r.profile_id for r in fake.runs].count("stealth.crawl") == 1 and stealth_entry()["status"] == "done"
 
 
 def stealth_entry(run_id="s1") -> dict:
-    from knight import audit
-
     return [e["data"] for e in audit.read(ENGAGEMENT) if e["kind"] == "call" and e["data"]["run_id"] == run_id][-1]
 
 
@@ -521,6 +514,43 @@ def test_a_typed_page_that_holds_a_live_callback_token_is_refused_as_written_or_
     other = dict(CRAWL, inputs={**CRAWL["inputs"], "pages": ["/x/11111111-2222-4333-8444-555555555555"]})
     assert run.stealth_slots(stealth_prof(), other, 30, 1, None, {})[0]
     assert run.stealth_slots(stealth_prof(), dict(CRAWL, inputs={**CRAWL["inputs"], "pages": [f"/{SENT}"]}), 30, 1, False, {})[0]
+
+
+@pytest.mark.parametrize("keys", [True, False], ids=["key files left", "key files gone"])
+@pytest.mark.parametrize("chain", ["gone", "empty"])
+def test_a_chain_lost_beside_what_the_engagement_stored_refuses_the_crawl(home, verified, monkeypatch, chain, keys):
+    # The record of the scan that sent the token still stands, and nothing vouches for it.
+    zap_scan()
+    fake, path = behind(monkeypatch), audit.chain_path(ENGAGEMENT)
+    path.unlink()
+    if chain == "empty":
+        path.touch(mode=0o600)
+    if not keys:
+        for file in run.records.keys_dir(ENGAGEMENT).iterdir():
+            file.unlink()
+    with pytest.raises(profile.ProfileError, match="cannot be vouched for: the audit chain of 'lab-001' is gone or empty, yet its store is not"):
+        run.stealth_live_tokens(dict(CRAWL), None)
+    # A refusal writes no chain that would let the next try pass.
+    for run_id in ("s1", "s2"):
+        assert run.execute(dict(CRAWL, run_id=run_id), verified[0], verified[2], allow_rootful=True).status == "refused"
+    assert not [r for r in fake.runs if r.profile_id == "stealth.crawl"]
+
+
+def test_a_chain_or_a_store_that_cannot_be_read_refuses_the_crawl(home, monkeypatch):
+    zap_scan()
+    path = audit.chain_path(ENGAGEMENT)
+    whole = path.read_bytes()
+    path.write_bytes(whole.replace(b'"status"', b'"statuz"', 1))
+    with pytest.raises(profile.ProfileError, match="cannot be vouched for"):
+        run.stealth_live_tokens(dict(CRAWL), None)
+    path.unlink()
+
+    def unread(engagement):
+        raise keystore.KeystoreError("the store cannot be read")
+
+    monkeypatch.setattr(keystore, "_stored", unread)
+    with pytest.raises(profile.ProfileError, match="cannot be vouched for: the store cannot be read"):
+        run.stealth_live_tokens(dict(CRAWL), None)
 
 
 def test_a_zap_record_that_cannot_be_read_refuses_the_crawl(home, monkeypatch):

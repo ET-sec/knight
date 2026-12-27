@@ -711,6 +711,13 @@ def _safety_rate(data: dict, entry: dict) -> str:
             assert match, f"{path.name} no longer caps the rate where this test reads it"
             text += f", capped at {float(match.group(1)):g}"
         return text
+    if "{stealth.rate}" in argv:
+        # The run loop hands the crawl its share of the scope's rate, and the job stops at the browser driver's own cap.
+        code = (ROOT / "src" / "knight" / "run.py").read_text(encoding="utf-8")
+        assert "share = rate // per_target" in code.split("def stealth_slots(", 1)[1].split("\ndef ", 1)[0], "run.stealth_slots no longer divides the rate"
+        most = re.search(r"\nMAX_REQUESTS = ([0-9]+)", (ROOT / "containers/browser" / "browse.py").read_text(encoding="utf-8"))
+        assert most, "containers/browser/browse.py no longer sets MAX_REQUESTS where this test reads it"
+        return f"the call's share of {profile.DEFAULT_RATE} a second per target, at most {most.group(1)} requests in one job"
     if "{osint.interval_seconds}" in argv:
         rate = entry["osint"]["rate"]
         text = f"{rate['requests']} a second" if rate["per_seconds"] == 1 else f"{rate['requests']} every {rate['per_seconds']} seconds"

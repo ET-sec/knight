@@ -226,7 +226,7 @@ def test_the_tools_index_says_which_tools_and_lanes_run_today_as_the_catalog_has
         return held if on_net else "yes"
 
     runs = {r["tool"]: says(r) for r in rows}
-    assert runs["nmap"] == runs["zap"] == runs["signin"] == "yes" and runs["smugglex"] == runs["playwright"] == held and runs["nuclei"] == runs["tshark"] == runs["stealth"] == "no"
+    assert runs["nmap"] == runs["zap"] == runs["signin"] == "yes" and runs["smugglex"] == runs["playwright"] == held and runs["nuclei"] == runs["tshark"] == "no" and runs["stealth"] == "yes, on the practice lab only"
 
     def cells(head):
         assert page.count(head) == 1, head
@@ -240,15 +240,15 @@ def test_the_tools_index_says_which_tools_and_lanes_run_today_as_the_catalog_has
     assert said == {lane: "yes" if any(lane in r["lanes"] and runs[r["tool"]] == "yes" for r in rows) else "no" for lane in lanes}
 
 
-def test_the_stealth_row_enters_proposed_at_exploit_class_its_one_profile_marked_a_browser_and_disguised():
+def test_the_stealth_row_is_current_at_exploit_class_its_one_profile_marked_a_browser_and_disguised():
     """Knight's own disguised browser driver on patchright enters
-    the catalog as a tool of its own, never as a Scrapling profile. It is proposed, so the gate refuses
-    every call to it; once it is current, a rule of the gate holds a disguised call to its own signed approval. Its one profile, crawl, is exploit class, runs on one port, is marked a browser, so the gate
+    the catalog as a tool of its own, never as a Scrapling profile. It is current, and a rule of the
+    gate holds a disguised call to its own signed approval. Its one profile, crawl, is exploit class, runs on one port, is marked a browser, so the gate
     runs it only on knight-net in the web lane, and is marked disguised. Scrapling keeps its one fetch profile."""
     t = tools.catalog()["stealth"]
     assert t["lanes"] == ["web"]
     assert t["class"] == "exploit" and t["profiles"] == {"crawl": "exploit"}
-    assert t["status"] == "proposed"
+    assert t["status"] == "current"
     assert t["origin"] == "third_party" and t["license"] == "Apache-2.0"
     assert t["upstream"] == "https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-python"
     assert t["single_port"] == ["crawl"]

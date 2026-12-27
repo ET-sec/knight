@@ -6359,16 +6359,21 @@ STEALTH_LIVE_TOKEN = ("a typed page holds one of this engagement's own live call
 def stealth_live_tokens(call: dict[str, Any], reader: records.Reader | None) -> set[str]:
     """Every callback token the call's engagement has sent, in lower case: each `attack` of a ZAP alert record, in the
     token's one shape (parse.CALLBACK_TOKEN, by a full match), of every finished zap call the audit chain vouches for,
-    read through `reader` as _vouched_crawl_pages reads crawls. A record the chain names that cannot
-    be read as it was written, or a reader of another engagement, refuses the call (ProfileError), so a damaged record
-    never lets a token through."""
+    read through `reader` as _vouched_crawl_pages reads crawls. An engagement whose chain holds no entry and whose store
+    holds nothing (keystore.missing_chain_refusal) has made no call, so it has sent none and its first call may be a crawl.
+    A chain that is gone or empty beside a store that holds something, a chain, a store or a record that cannot be read as
+    it was written, or a reader of another engagement refuses the call (ProfileError), so what is lost or damaged never lets
+    a token through."""
     engagement = call.get("engagement")
     if reader is not None and reader.engagement != engagement:
         raise profile.ProfileError("the reader given for the engagement's callback tokens is for another engagement than the call's")
     found: set[str] = set()
     try:
         reader = reader or records.open(engagement)
-        _, entries = records.counted(engagement)
+        entries = audit.entries(reader.engagement)
+        if keystore.missing_chain_refusal(reader.engagement, entries) is not None:
+            raise records.RecordError(f"the audit chain of {engagement!r} is gone or empty, yet its store is not, so what the engagement sent is not "
+                                      "known; restore the chain from a backup, or go on under a new engagement id")
         for entry in entries:
             data = entry.get("data")
             if entry.get("kind") != "call" or not isinstance(data, dict) or data.get("status") != "done" or data.get("tool") != "zap":
@@ -6379,7 +6384,7 @@ def stealth_live_tokens(call: dict[str, Any], reader: records.Reader | None) -> 
                 attack = alert.get("attack") if isinstance(alert, dict) else None
                 if isinstance(attack, str) and parse.CALLBACK_TOKEN.fullmatch(attack.lower()):
                     found.add(attack.lower())
-    except records.RecordError as exc:
+    except (OSError, UnicodeDecodeError, audit.AuditError, keystore.KeystoreError, records.RecordError) as exc:
         raise profile.ProfileError(f"the records the engagement's callback tokens are read from cannot be vouched for: {exc}") from exc
     return found
 

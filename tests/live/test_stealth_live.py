@@ -17,8 +17,7 @@ daemon by the path the gate allows: the M3b exit test's knight_net fixture and a
 knight-net. On macOS they skip while the run loop holds a relay call on knight-net. The fetch
 case runs on the lanes daemon anywhere.
 
-The catalog keeps stealth at status proposed, which the gate refuses, so the test reads a copy with stealth current,
-as the account test does for signin (current_signin). Opt in with KNIGHT_LAB_TESTS=1, in CI's lab-5 job.
+Opt in with KNIGHT_LAB_TESTS=1, in CI's lab-5 job.
 """
 
 from __future__ import annotations
@@ -40,7 +39,7 @@ import yaml
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 from test_m3b_exit import knight_net  # noqa: F401 - fixture: knight-net's daemon, as the gate allows a browser call
-from knight import approval, audit, container, daemons, images, lab, run, tools
+from knight import approval, audit, container, daemons, images, lab, run
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
@@ -90,18 +89,6 @@ def botcheck(daemon: daemons.Daemon) -> Iterator[None]:
         _compose(daemon, "rm", "--stop", "--force", "botcheck")
 
 
-@pytest.fixture
-def current_stealth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every catalog read with no root of its own reads a copy of the checkout's catalog with stealth set to current."""
-    real = tools.catalog_path
-    doc = yaml.safe_load(real().read_text(encoding="utf-8"))
-    doc["catalog"]["tools"]["stealth"]["status"] = "current"
-    path = tmp_path / "catalog" / "tools.yaml"
-    path.parent.mkdir()
-    path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
-    monkeypatch.setattr(tools, "catalog_path", lambda root=None: path if root is None else real(root))
-
-
 def _world(tmp_path: Path, daemon: daemons.Daemon, rootful: bool, **scope: Any) -> dict[str, Any]:
     eng = livelab.engagement("stealth")
     _, public, verified = livelab.signed(tmp_path, eng, targets=[TARGET], limits={"requests_per_second_per_target": RATE}, **scope)
@@ -110,7 +97,7 @@ def _world(tmp_path: Path, daemon: daemons.Daemon, rootful: bool, **scope: Any) 
 
 
 @pytest.fixture
-def lanes_world(current_stealth, tmp_path):
+def lanes_world(tmp_path):
     """The page on the lanes daemon, for the fetch case, which needs no browser."""
     daemon = daemons.lanes()
     with botcheck(daemon):
@@ -130,7 +117,7 @@ def botcheck_net(daemon: daemons.Daemon) -> Iterator[None]:
 
 
 @pytest.fixture
-def world(knight_net, current_stealth, tmp_path):
+def world(knight_net, tmp_path):
     """The page on knight-net's daemon and a scope signed to run its web calls there (web_daemon knight-net)."""
     if sys.platform == "darwin":
         pytest.skip(MAC_RELAY_HOLD)
