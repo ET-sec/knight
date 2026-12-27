@@ -810,12 +810,13 @@ class Client:
         return self._send(request, request_sha256(bytes(request)), MAX_METADATA, ())
 
     def _pace(self) -> None:
-        """Wait until 1/rate seconds have passed since the last request started, so the server sees no more than the
-        signed scope's per-target rate; time a request took counts toward that wait."""
+        """Wait until 1/rate seconds have passed since the last request started, so the client starts no more than the
+        signed scope's per-target rate; time a request took counts toward that wait. After a wait the clock is read
+        again, so a late wake brings no request nearer the one before it."""
         now = _rate_clock()
         if self._next_start is not None and now < self._next_start:
             _sleep(self._next_start - now)
-            now = self._next_start
+            now = _rate_clock()
         self._next_start = now + 1 / self.rate
 
     def _send(self, request: bytearray, digest: str, limit: int, secrets: tuple[bytearray, ...],

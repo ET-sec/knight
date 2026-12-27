@@ -661,6 +661,32 @@ def test_requests_are_spaced_by_the_scopes_rate_on_the_clients_own_clock(mod, st
     assert sleeps == pytest.approx([0.3, 0.5])
 
 
+@pytest.mark.parametrize("late", [0.225, 0.3])
+def test_a_late_wake_brings_no_request_nearer_the_one_before_it(mod, standin, capsys, monkeypatch, late):
+    # The machine wakes the client late once, before the second request, by less than a gap and by more than one. Failed
+    # before: the next gap ran from the moment planned and not from the one that came, so the third request started a
+    # tenth of a gap after the second, or at once.
+    now, overshoot, starts = [100.0], [late], []
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds + (overshoot.pop() if overshoot else 0.0)
+
+    real = socket.socket.connect
+
+    def connect(self, address):
+        starts.append(now[0])
+        return real(self, address)
+
+    monkeypatch.setattr(mod, "_rate_clock", lambda: now[0])
+    monkeypatch.setattr(mod, "_sleep", sleep)
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    s = standin()
+    record = call(mod, capsys, s, rate="4")
+    assert record["outcome"] == "ok" and s.methods() == WIRE and len(starts) == 4 and overshoot == []
+    gaps = [b - a for a, b in zip(starts, starts[1:], strict=False)]
+    assert gaps == pytest.approx([0.25 + late, 0.25, 0.25])
+
+
 @pytest.mark.parametrize("rate", [0, 10001, -1, True, 1.5, "50", None])
 def test_the_client_refuses_a_rate_outside_the_scope_schemas_range(mod, rate):
     with pytest.raises(ValueError, match="^the rate must be a whole number from 1 to 10000$"):
