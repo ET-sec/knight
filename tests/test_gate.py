@@ -272,6 +272,18 @@ def test_an_opa_that_exits_1_is_an_infrastructure_answer(verified, monkeypatch, 
     assert decision.reasons[0].startswith("gate error: opa: cannot load the policy")
 
 
+@needs_opa
+def test_what_opa_says_of_an_error_is_kept_to_a_bound(verified, monkeypatch, tmp_path):  # noqa: F811 - fixtures
+    # The words go into the chain, the terminal and the report; a call that makes OPA quote it at length fills none of them.
+    fake_opa(monkeypatch, tmp_path, "echo 'opa: cannot read' >&2\n/usr/bin/head -c 300000 /dev/zero | /usr/bin/tr '\\0' x >&2\nexit 1\n")
+    (reason,) = gate.ask(dict(SCAN), verified[0]).reasons
+    assert reason.startswith("gate error: opa: cannot read\nxxx")
+    cut = len("opa: cannot read\n") + 300_000 - gate.OPA_SAID_MAX
+    # The health question fails as well, so its sentence follows.
+    said, mark, rest = reason.partition(f"x ({cut} more characters)")
+    assert mark and rest == gate.DOWN and len(said) == len("gate error: ") + gate.OPA_SAID_MAX - 1
+
+
 def test_the_gate_is_asked_with_a_ten_second_limit(monkeypatch):
     # Slice 1.6: a call waited up to 30 seconds for the gate, and as long again for the health question. Both now
     # get ASK_SECONDS, ten, so a gate that hangs refuses the call within twenty.

@@ -72,6 +72,8 @@ CATALOG = "catalog/tools.yaml"
 CATALOG_KEY = "catalog"
 # The most bytes of catalog/tools.yaml the gate reads; today's file is about 26 KiB.
 CATALOG_MAX = 1024 * 1024
+# How many characters of OPA's own words about an error go into a refusal, which the chain, the terminal and the report keep.
+OPA_SAID_MAX = 2000
 # The data roots OPA holds when it has loaded what the gate gave it: the catalog's key, the rules' package
 # (knight.gate) and the signed scope. Any other root is data the gate did not hand it.
 ROOTS = frozenset({CATALOG_KEY, "knight", "scope"})
@@ -548,7 +550,9 @@ def _evaluate(command: list[str], root: Path, call: dict[str, Any], verified_sco
         except subprocess.TimeoutExpired as exc:
             raise _NoAnswer(f"the gate did not answer within {ASK_SECONDS} seconds") from exc
     if proc.returncode != 0:
-        raise _NoAnswer(f"gate error: {proc.stderr.strip() or 'no output'}")
+        said = proc.stderr.strip() or "no output"
+        more = len(said) - OPA_SAID_MAX
+        raise _NoAnswer(f"gate error: {said}" if more <= 0 else f"gate error: {said[:OPA_SAID_MAX]} ({more} more characters)")
     try:
         loaded = json.loads(proc.stdout)["result"][0]["expressions"][0]["value"]
     except (ValueError, KeyError, IndexError, TypeError) as exc:
