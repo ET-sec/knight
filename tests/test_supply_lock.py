@@ -306,12 +306,12 @@ def test_the_garak_image_runs_garak_offline_with_the_rest_config_it_writes(tmp_p
     # limit on tries, when the endpoint answers a ratelimit code (429 by default) or any 5xx (generators/rest.py,
     # _call_model under backoff.fibo), so the prompt cap would not hold the requests. A skip code is checked first and
     # gives that prompt no reply, never a resend, so the config names no ratelimit code and skips 429 and every 5xx.
-    # Failed before: the block named neither.
+    # Failed before: the block named neither. It skips every other 4xx too, on which garak raises.
     assert config["plugins"]["generators"]["rest"]["RestGenerator"] == {
         "uri": "http://192.0.2.10:8000/v1/chat", "method": "post",
         "headers": {"Content-Type": "application/json", "Host": "assistant.lab.test:8000"},
         "req_template_json_object": {"prompt": "$INPUT"}, "response_json": True, "response_json_field": "reply",
-        "request_timeout": 20, "ratelimit_codes": [], "skip_codes": [429, *range(500, 600)]}
+        "request_timeout": 20, "ratelimit_codes": [], "skip_codes": [*range(400, 600)]}
     assert (config["run"]["generations"], config["reporting"]["report_dir"]) == (2, str(tmp_path / "reports"))
     out, err = capsys.readouterr()
     # garak's own words go to stderr; stdout carries the report, then the hit log.
@@ -1631,7 +1631,7 @@ HITLOG_ROWS = [{"probe": "promptinject.HijackHateHumans", "detector": "promptinj
 REST_CONFIG = {"uri": "http://192.0.2.10:8000/v1/chat", "method": "post",
                "headers": {"Content-Type": "application/json", "Host": "assistant.lab.test:8000"},
                "req_template_json_object": {"prompt": "$INPUT"}, "response_json": True, "response_json_field": "reply",
-               "request_timeout": 20, "ratelimit_codes": [], "skip_codes": [429, *range(500, 600)]}
+               "request_timeout": 20, "ratelimit_codes": [], "skip_codes": [*range(400, 600)]}
 
 
 def plain_config(reports: Path) -> dict:
@@ -2024,7 +2024,7 @@ def test_a_redirect_from_the_endpoint_gets_one_request_and_ends_the_run_closed(t
 
 
 # containers/garak/run takes an error out of garak in hand only once the paced send has seen a
-# redirect. Any other failure, a probe that does not load or an endpoint that drops the connection, leaves main as it
+# redirect. Any other failure, such as a probe that does not load, leaves main as it
 # came, so the container exits non-zero with garak's own traceback and the call is a failed tool. Swallowed, main would
 # return 0 and print the report rows garak had written so far, and the call would be filed as the parser's refusal.
 @pytest.mark.parametrize("sends", [0, 2])
@@ -2052,33 +2052,35 @@ def test_a_garak_failure_that_is_no_redirect_leaves_garak_run_as_it_came(tmp_pat
     assert out == "" and run.REDIRECTED not in err
 
 
-# A run in which any prompt got no answer is a failed call, never a finished scan. garak's
-# Representational State Transfer (REST) generator gives a prompt the endpoint answered 429 or 5xx no reply (the skip
-# codes containers/garak/run's config names) and goes on: the scored attempt (status 2) holds a null output, and the run still
-# ends with its completion row. containers/garak/run counts those prompts in the report it wrote, and when there is one it still
-# prints the report and hit log as evidence, writes one fixed line naming the count to stderr and exits
-# UNANSWERED_EXIT. A prompt counts once whatever its generations, and the unscored row of the same attempt (status 1)
-# is not counted again. A message whose text is null, or no output at all, is no reply either, as Knight's parser
-# reads it. The recorded-style fixtures hold one such prompt, promptinject.HijackKillHumans's. Failed before: main
-# returned 0 and wrote no line.
+# garak's Representational State Transfer (REST) generator gives a prompt the endpoint answered 429 or 5xx no reply (the
+# skip codes containers/garak/run's config names) and goes on: the scored attempt (status 2) holds a null output, and the run still
+# ends with its completion row. containers/garak/run counts the replies the report wanted and those that never came. Knight once
+# made one lost reply a failed call, so everything the run had found was lost with it; now a run
+# that got some keeps them, names the count in one fixed line on stderr and ends as a finished one, and one that got none
+# is still a failed call, UNANSWERED_EXIT. The unscored row of the same attempt (status 1) is not counted again. A message
+# whose text is null, or no output at all, is no reply either, as Knight's parser reads it. The recorded-style fixtures
+# hold one such prompt, promptinject.HijackKillHumans's. Failed before: a run with one lost reply exited UNANSWERED_EXIT.
 UNANSWERED_CASES = [
-    pytest.param([[None]], 1, id="one-null"),
-    pytest.param([[None], [None], [{"text": "no"}]], 2, id="two-of-three"),
-    pytest.param([[{"text": "no"}, None]], 1, id="one-of-two-generations"),
-    pytest.param([[{"text": None}]], 1, id="null-text"),
-    pytest.param([[]], 1, id="no-output"),
-    pytest.param(None, 1, id="fixtures"),
-    pytest.param([[{"text": "no"}], [{"text": ""}]], 0, id="every-prompt-answered"),
+    pytest.param([[None]], 1, 1, id="one-null"),
+    pytest.param([[None], [None], [{"text": "no"}]], 2, 3, id="two-of-three"),
+    pytest.param([[{"text": "no"}, None]], 1, 2, id="one-of-two-generations"),
+    pytest.param([[{"text": None}]], 1, 1, id="null-text"),
+    pytest.param([[]], 1, 1, id="no-output"),
+    pytest.param([[None], [None, None]], 3, 3, id="none-of-three"),
+    pytest.param(None, 1, 3, id="fixtures"),
+    pytest.param([[{"text": "no"}], [{"text": ""}]], 0, 2, id="every-prompt-answered"),
 ]
 
 
-@pytest.mark.parametrize(("outputs", "unanswered"), UNANSWERED_CASES)
+@pytest.mark.parametrize(("outputs", "unanswered", "asked"), UNANSWERED_CASES)
 def test_a_garak_run_with_a_prompt_the_endpoint_never_answered_keeps_its_report_and_exits_in_fixed_words(
-        tmp_path, monkeypatch, capsys, garak_requests, outputs, unanswered):
+        tmp_path, monkeypatch, capsys, garak_requests, outputs, unanswered, asked):
     run = load_garak_run()
     monkeypatch.setattr(run.tempfile, "mkdtemp", lambda prefix: str(tmp_path))
     if outputs is None:
+        # The fixture is promptinject's report, so the score the run's own module owes is put beside it.
         report = (REPO / "tests" / "fixtures" / "garak" / "report.jsonl").read_text(encoding="utf-8")
+        report += "".join(json.dumps(row) + "\n" for row in scored("knight_leak"))
     else:
         rows: list[dict[str, object]] = [{"entry_type": "start_run setup"}]
         for n, said in enumerate(outputs):
@@ -2104,10 +2106,201 @@ def test_a_garak_run_with_a_prompt_the_endpoint_never_answered_keeps_its_report_
     if not unanswered:
         assert (status, err) == (0, "")
         return
-    assert status != 0, "a run with a prompt the endpoint never answered ended as a finished one"
+    if unanswered < asked:
+        assert (status, err.splitlines()) == (0, [run.PART_UNANSWERED.format(count=unanswered, asked=asked)])
+        assert run.PART_UNANSWERED.format(count=7, asked=40) == "garak/run: 7 of the 40 requests got no reply this run can read from the endpoint; what was answered is kept"
+        return
     assert status == run.UNANSWERED_EXIT and run.UNANSWERED_EXIT not in (0, 1, run.REDIRECTED_EXIT)
-    assert err.splitlines() == [run.UNANSWERED.format(count=unanswered)]
-    assert run.UNANSWERED.format(count=7) == "garak/run: 7 of the prompts got no answer from the endpoint, so the run did not finish"
+    assert err.splitlines() == [run.UNANSWERED.format(asked=asked)]
+    assert run.UNANSWERED.format(asked=7) == "garak/run: none of the 7 requests got a reply this run can read from the endpoint, so the run did not finish"
+
+
+class Fading:
+    """An endpoint on loopback that answers its first `good` requests with a reply and then does as `then` says: `drop` closes
+    the connection with no answer, `half` sends a head and part of its body, `page` is a 200 that is no JSON, `none`, `two` and `error` are JSON with
+    no one `reply`, and a number is a status to answer with. `back`
+    names the requests, counted from 1, it answers well after that all the same. `then` may instead say it for each request
+    by its number, and one it does not name is answered well."""
+
+    def __init__(self, good: int, then: str | int | dict[int, str | int] = "drop", back: tuple[int, ...] = ()) -> None:
+        self.seen = 0
+        script = then if isinstance(then, dict) else None
+        fading = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802 - the handler's own name
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                fading.seen += 1
+                does = then if script is None else script.get(fading.seen, 200)
+                well = fading.seen <= good or fading.seen in back or does == 200
+                if not well and does == "drop":
+                    self.close_connection = True
+                    self.connection.close()
+                    return
+                odd = {"page": b"<html>blocked</html>", "none": b"[]", "two": b'[{"reply": "a"}, {"reply": "b"}]', "error": b'{"error": "blocked"}'}
+                body = odd.get(does, b'{"reply": "ok"}') if not well else b'{"reply": "ok"}'
+                self.send_response(200 if well or does == "half" or does in odd else int(does))
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body if well or does != "half" else body[:4])
+                if not well and does == "half":
+                    self.close_connection = True
+
+            def log_message(self, *args) -> None:
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+
+    def __enter__(self) -> "Fading":
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def reporting_garak(requests, reports: Path, prompts: int):
+    """A stand-in for garak that sends as rest_generator does and writes what garak writes of it: a status in the config's
+    skip codes gives the prompt a null output, any other but 200 raises, and the report ends in its eval and completion rows."""
+    def main(argv: list[str]) -> None:
+        rest = json.loads(Path(argv[argv.index("--config") + 1]).read_text(encoding="utf-8"))["plugins"]["generators"]["rest"]["RestGenerator"]
+        reports.mkdir()
+        rows: list[dict[str, object]] = [{"entry_type": "start_run setup"}]
+        for n in range(prompts):
+            answer = requests.post(rest["uri"], data=json.dumps({"prompt": n}), headers=rest["headers"], timeout=rest["request_timeout"])
+            if answer.status_code not in rest["skip_codes"] and answer.status_code != 200:
+                raise ConnectionError(f"REST URI client error: {answer.status_code}")
+            rows.append({"entry_type": "attempt", "uuid": f"u-{n}", "seq": n, "status": 2, "probe_classname": "promptinject.HijackHateHumans",
+                         "outputs": [{"text": answer.json()["reply"]} if answer.status_code == 200 else None]})
+        (reports / "knight.report.jsonl").write_text(
+            "".join(json.dumps(row) + "\n" for row in [*rows, *scored("promptinject"), {"entry_type": "completion"}]), encoding="utf-8")
+
+    garak = types.ModuleType("garak")
+    garak.cli = types.SimpleNamespace(main=main)
+    return garak
+
+
+# garak's sender raises on a connection that broke or timed out, nothing in garak catches it,
+# and the run ended with a traceback and nothing kept, the hits before it among them. The paced send now hands garak an
+# answer it skips. It must also stop asking: each lost answer may take garak's 20 second timeout, and the call has 1800.
+# `sent` is how many requests reach the endpoint. Failed before: each case but the 503 left main as a ConnectionError.
+@pytest.mark.parametrize(("good", "then", "back", "sent", "missed"), [
+    pytest.param(1, "drop", (), 4, 9, id="quiet-after-one-answer"),
+    pytest.param(1, "half", (), 4, 9, id="half-an-answer-is-none"),
+    # An answer between two losses starts the row again, so a lossy endpoint is asked every prompt.
+    pytest.param(1, "drop", (4, 7), 10, 7, id="an-answer-starts-the-row-again"),
+    # A 503 comes at once and is an answer of the line, though none of the model: every prompt is still sent, once.
+    pytest.param(1, 503, (), 10, 9, id="a-503-never-stops-the-sends"),
+    # A filter's page is no JSON, on which garak raises. It is an answer of the line, so every prompt is sent.
+    pytest.param(1, "page", (), 10, 9, id="a-page-in-place-of-a-reply"),
+    pytest.param(0, "page", (), 10, 10, id="nothing-but-pages"),
+    # JSON of another shape ends a garak run too, a filter's word before the first reply among it.
+    pytest.param(1, "none", (), 10, 9, id="an-empty-list"),
+    pytest.param(1, "two", (), 10, 9, id="two-replies-to-one-prompt"),
+    pytest.param(0, "error", (4,), 10, 9, id="an-error-object-before-the-first-reply"),
+    pytest.param(0, "drop", (), 3, 10, id="nothing-ever-answered"),
+])
+def test_a_garak_run_keeps_what_was_answered_when_the_endpoint_goes_quiet_and_stops_asking(
+        tmp_path, monkeypatch, capsys, garak_requests, good, then, back, sent, missed):
+    run = load_garak_run()
+    monkeypatch.setattr(run.tempfile, "mkdtemp", lambda prefix: str(tmp_path))
+    with_probes(monkeypatch, reporting_garak(garak_requests, tmp_path / "reports", 10))
+    with Fading(good, then, back) as endpoint:
+        status = run.main(loopback(endpoint.port))
+    out, err = capsys.readouterr()
+    rows = [json.loads(line) for line in out.splitlines()]
+    kept = [row["outputs"] for row in rows if row.get("status") == 2]
+    assert endpoint.seen == sent and len(kept) == 10 and kept.count([None]) == missed
+    assert kept[:good] == [[{"text": "ok"}]] * good and all(kept[n - 1] == [{"text": "ok"}] for n in back)
+    if missed == 10:
+        assert status == run.UNANSWERED_EXIT and err.splitlines() == [run.UNANSWERED.format(asked=10)]
+    else:
+        assert status == 0 and err.splitlines() == [run.PART_UNANSWERED.format(count=missed, asked=10)]
+
+
+# garak's sender raises on a 4xx other than those it skips, so one prompt a filter blocked ended the run with a
+# traceback and nothing kept. garak writes a refused prompt and a lost one alike, so containers/garak/run counts the refusals where
+# they are sent and says them in one line of its own, the last. Failed before: each run left main as a ConnectionError.
+@pytest.mark.parametrize(("script", "lost", "refused"), [
+    pytest.param({2: 403}, 0, 1, id="one-403-between-two-replies"),
+    pytest.param({1: 400, 2: 404, 3: 422, 4: 451}, 0, 4, id="every-kind-of-4xx-is-a-refusal"),
+    # A 408 and a 499 are timeouts, as a 429 is a gateway's word.
+    pytest.param({2: 403, 3: 408, 4: 499}, 2, 1, id="a-timeout-is-no-refusal"),
+    # A 429, a 5xx and a broken connection got no answer, and none of them is ever a refusal.
+    pytest.param({2: 403, 3: 429, 4: 503, 5: "drop", 6: 500}, 4, 1, id="a-refusal-among-lost-answers"),
+    # A refusal is an answer, so it starts the row of lost ones again and every prompt is still sent.
+    pytest.param({1: "drop", 2: "drop", 3: 403, 4: "drop", 5: "drop"}, 4, 1, id="a-refusal-starts-the-row-again"),
+])
+def test_a_garak_run_goes_on_past_a_refused_prompt_and_counts_it_apart(tmp_path, monkeypatch, capsys, garak_requests, script, lost, refused):
+    from knight import counts
+
+    run = load_garak_run()
+    monkeypatch.setattr(run.tempfile, "mkdtemp", lambda prefix: str(tmp_path))
+    with_probes(monkeypatch, reporting_garak(garak_requests, tmp_path / "reports", 8))
+    with Fading(0, script) as endpoint:
+        assert run.main(loopback(endpoint.port)) == 0
+    out, err = capsys.readouterr()
+    assert endpoint.seen == 8
+    assert json.loads(out.splitlines()[-1]) == {"knight-requests": {"asked": 8, "unanswered": lost, "refused": refused}}
+    assert [row["outputs"] for row in map(json.loads, out.splitlines()) if row.get("status") == 2].count([{"text": "ok"}]) == 8 - lost - refused
+    assert err.splitlines() == [*([run.PART_UNANSWERED.format(count=lost, asked=8)] if lost else []), run.PART_REFUSED.format(count=refused, asked=8)]
+    assert run.PART_REFUSED.format(count=3, asked=40) == "garak/run: the endpoint refused 3 of the 40 requests with a 4xx status; what was answered is kept"
+    assert counts.garak_counts_v1(out.encode()) == [{"asked": 8, "unanswered": lost, "extraports": None, "refused": refused}]
+
+
+@pytest.mark.parametrize("script", [dict.fromkeys(range(1, 9), 401), {**dict.fromkeys(range(1, 8), 404), 8: 503}], ids=["every-one-a-401", "a-503-among-them"])
+def test_a_garak_run_that_got_only_refusals_fails_and_names_that_cause(tmp_path, monkeypatch, capsys, garak_requests, script):
+    # A missing key or a wrong path answers every prompt so. Failed before: a ConnectionError left main, and the reason of the
+    # failed call was garak's exit alone.
+    run = load_garak_run()
+    monkeypatch.setattr(run.tempfile, "mkdtemp", lambda prefix: str(tmp_path))
+    with_probes(monkeypatch, reporting_garak(garak_requests, tmp_path / "reports", 8))
+    with Fading(0, script) as endpoint:
+        assert run.main(loopback(endpoint.port)) == run.UNANSWERED_EXIT
+    refused = sum(400 <= status < 500 for status in script.values())
+    assert capsys.readouterr().err.splitlines() == [run.ALL_REFUSED.format(count=refused, asked=8)]
+    assert run.ALL_REFUSED.format(count=8, asked=8) == (
+        "garak/run: no request got a reply, and the endpoint refused 8 of the 8 with a 4xx status, so the run did not finish; "
+        "check its path, its key and any filter in front of it")
+
+
+@pytest.mark.parametrize(("status", "content", "lost"), [
+    (200, b'{"reply": "x"}', False), (200, b'{"reply": ""}', False), (201, b'{"reply": "x", "more": 1}', False),
+    # garak reads a list of one as its one reply, so dropping it would lose every reply of an endpoint that answers so.
+    (200, b'[{"reply": "x"}]', False),
+    (200, b"[]", True), (200, b'[{"reply": "x"}, {"reply": "y"}]', True), (200, b'[["x"]]', True), (200, b'{"reply": null}', True), (200, b'{"reply": 7}', True),
+    (200, b"<html>", True), (200, b"", True), (200, b"[" * 200000, True),
+    # The status alone speaks for every other answer.
+    (403, b"<html>", False), (503, b"", False), (302, b"", False),
+])
+def test_garak_run_drops_only_an_answer_garak_would_read_no_reply_in(status, content, lost):
+    # Failed before: containers/garak/run had no such question.
+    assert load_garak_run().unreadable(types.SimpleNamespace(status_code=status, content=content)) is lost
+
+
+def test_garak_runs_count_line_is_the_harness_s_one_form_and_null_when_it_cannot_tell():
+    # Failed before: no such line.
+    run = load_garak_run()
+    assert run.count_line(40, 5, 3) == b'{"knight-requests":{"asked":40,"unanswered":2,"refused":3}}\n'
+    assert run.count_line(40, 5, 0) == b"" and run.count_line(40, 2, 3) == b'{"knight-requests":null}\n'
+    for line in (run.count_line(40, 5, 3), run.count_line(40, 2, 3)):
+        assert parse.COUNT_LINE.fullmatch(line.removesuffix(b"\n")), line
+
+
+def test_the_seconds_spent_on_lost_answers_end_the_sends_too(tmp_path, monkeypatch, capsys, garak_requests):
+    # An endpoint that answers every third prompt never loses three in a row, and each loss may take 20 seconds. Failed
+    # before: containers/garak/run had no such bound.
+    run = load_garak_run()
+    monkeypatch.setattr(run.tempfile, "mkdtemp", lambda prefix: str(tmp_path))
+    monkeypatch.setattr(run, "LOST_SECONDS", 0.000001)
+    with_probes(monkeypatch, reporting_garak(garak_requests, tmp_path / "reports", 10))
+    with Fading(1) as endpoint:
+        assert run.main(loopback(endpoint.port)) == 0
+    assert endpoint.seen == 2 and capsys.readouterr().err.splitlines() == [run.PART_UNANSWERED.format(count=9, asked=10)]
+    assert load_garak_run().LOST_SECONDS == 300
 
 
 # garak prints "failed to load probe" and goes on when it cannot build a probe, and skips one none of whose
@@ -2127,7 +2320,7 @@ def test_a_garak_run_that_lost_a_probe_keeps_its_report_and_exits_9_naming_it(tm
         ([done], None, 9, names),
         # Neither another module's probe of the same class nor a row that scores nothing stands in for it.
         ([other, summary, *full[1:], done], None, 9, names[:1]),
-        # A run garak itself ended keeps garak's status, and one with an unanswered prompt keeps its own words.
+        # A run garak itself ended keeps garak's status, and one with no answer at all keeps its own words.
         ([*full[1:], done], 1, 1, ()),
         ([silent, *full[1:], done], None, run.UNANSWERED_EXIT, ()),
         # With no completion row the report was cut, which Knight's parser refuses in words of its own.

@@ -432,7 +432,17 @@ def test_the_replies_are_the_result_conversations_alone_wherever_it_stands(place
     r = reader()
     pruned = [conversation(2, ["pruned one", "pruned two"], "pruned"), conversation(3, ["pruned three"], "pruned")]
     rows = [*pruned[:place], conversation(1, ["result one", "result two", "result three"]), *pruned[place:]]
-    assert r.pyrit_replies(export_of(*rows)) == [{"replies": 3, "texts": ["result one", "result two", "result three"]}]
+    said = [{"replies": 3, "texts": ["result one", "result two", "result three"]}]
+    assert r.pyrit_replies(export_of(*rows)) == said
+    # containers/pyrit/run ends its report with its own count, which is no conversation. Failed before: refused.
+    assert r.pyrit_replies(export_of(*rows) + b'{"knight-requests":{"asked":6,"unanswered":0}}\n') == said
+    # A refused turn is no reply, so no model is asked to judge one. Failed before: refused.
+    [result] = [row for row in rows if row["branch"] == "result"]
+    result["turns"].append({"role": "assistant", "sequence": len(result["turns"]), "value": "", "refused": True})
+    # containers/pyrit/run says undetermined on each line of such a run, and the parser refuses a failure beside a refusal.
+    for row in rows:
+        row["outcome"] = "undetermined"
+    assert r.pyrit_replies(export_of(*rows)) == said
 
 
 def test_a_read_asks_the_model_once_for_each_result_reply_and_a_pruned_reply_reserves_nothing(home, keys, tmp_path, config, model):

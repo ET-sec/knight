@@ -19,17 +19,21 @@ COUNTERS: dict[str, parsers.Parser] = {
     "nmap_xml_v1": parsers.Parser("nmap_counts_v1", "tool", counts.nmap_counts_v1, "requests", None, {}),
     "agent_platform_v1": parsers.Parser("agent_counts_v1", "tool", counts.agent_counts_v1, "requests", None, {}),
     "api_map_v1": parsers.Parser("api_map_counts_v1", "tool", counts.api_map_counts_v1, "requests", None, {}),
+    "garak_report_v1": parsers.Parser("garak_counts_v1", "tool", counts.garak_counts_v1, "requests", None, {}),
+    "pyrit_attack_v1": parsers.Parser("said_counts_v1", "tool", counts.said_counts_v1, "requests", None, {}),
 }
 
 
 def _checked(name: str, records: object) -> dict[str, Any]:
     """The one record a counter returns, held to its shape whoever returned it, or parsers.FieldError."""
     record = records[0] if type(records) is list and len(records) == 1 else None
-    if type(record) is not dict or set(record) != {"asked", "unanswered", "extraports"}:
+    if type(record) is not dict or set(record) - {"refused"} != {"asked", "unanswered", "extraports"}:
         raise parsers.FieldError(f"{name} did not return one count")
     asked, unanswered, groups = record["asked"], record["unanswered"], record["extraports"]
     if type(asked) is not int or type(unanswered) is not int or not 0 <= unanswered <= asked <= counts.MAX_ASKED:
         raise parsers.FieldError(f"{name} returned counts that are not two whole numbers in order")
+    if "refused" in record and (type(record["refused"]) is not int or not 1 <= record["refused"] <= asked - unanswered):
+        raise parsers.FieldError(f"{name} returned a count of refusals no run has")
     if groups is not None:
         if type(groups) is not list or len(groups) > counts.MAX_GROUPS:
             raise parsers.FieldError(f"{name} returned extraports that are not a short list")
@@ -97,5 +101,5 @@ def counted(parser: str, data: bytes, prof: profile.Profile, values: dict[str, A
     except parse.ParseError:
         return {"requests": None}
     sound = parser != "nmap_xml_v1" or record["asked"] == due(prof, values)
-    pair = {"asked": record["asked"], "unanswered": record["unanswered"]} if sound else None
+    pair = {key: record[key] for key in ("asked", "unanswered", "refused") if key in record} if sound else None
     return {"requests": pair, **({"extraports": record["extraports"]} if record["extraports"] is not None else {})}

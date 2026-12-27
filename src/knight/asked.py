@@ -2,14 +2,15 @@
 
 A scanner that asks a target which stopped answering finds nothing, and so does one that asked a target with nothing
 to find. A run record tells the two apart by one key, `requests`: how many checks the tool sent and how many of them got
-no answer, `{"asked": 100, "unanswered": 3}`, or None when the tool should have counted and nobody can read its count.
+no answer, `{"asked": 100, "unanswered": 3}`, and for an AI endpoint how many it refused with a 4xx, `refused`, a third
+number only a call with one holds, since a refusal is an answer and still no word of the model; or None when the tool should have counted and nobody can read its count.
 A record with no such key is an older one, or one of a tool that cannot say.
 
 `state` turns the pair into one of four words, and no share of answers moves a call from one to another:
 
-- `whole`: every check was answered;
+- `whole`: every check was answered, and none refused;
 - `partial`: some were and some were not, so what did not match is not shown absent;
-- `inconclusive`: none was, or the count could not be read;
+- `inconclusive`: none was, each unanswered or refused, or the count could not be read;
 - `not_known`: the record holds no count. A tool this module has never heard of reads so, never as whole.
 
 Two tables name the tools a missing count says nothing against, each with its reason beside it, and one names the tools
@@ -32,7 +33,8 @@ STATES = ("whole", "partial", "inconclusive", "not_known")
 Table = frozenset[tuple[str, ...]]
 # The tools whose run fails when one of its checks gets no answer, so a finished call was answered in full: containers/garak/run
 # ends with UNANSWERED_EXIT, containers/pyrit/run with STOPPED_EXIT. That speaks of the target alone: an attack whose own model
-# stopped finishes too, and its record says so (attack_short).
+# stopped finishes too, and its record says so (attack_short). Both keep what was answered now, and a count of the rest, so this
+# is read only for a record that holds no count, one written before that.
 FAILS_ON_ONE_SILENCE: Table = frozenset({("ai", "garak"), ("ai", "pyrit")})
 # The tools section 7 already names each unread target of in a line of its own: agent-scan, with Knight's patch, gives a
 # tool list that got no answer as the server's error (report._not_judged), so a count would say it twice.
@@ -66,11 +68,12 @@ def _stands_in(data: dict[str, Any], table: Table) -> bool:
     return tool in table or (*tool, data.get("profile")) in table
 
 
-def _pair(asked: Any, unanswered: Any) -> dict[str, int] | None:
-    """The two counts as a pair, or None when they are not two whole numbers with no more unanswered than asked."""
-    if type(asked) is not int or type(unanswered) is not int or not 0 <= unanswered <= asked:
+def _pair(asked: Any, unanswered: Any, refused: Any = 0) -> dict[str, int] | None:
+    """The two counts as a pair, with `refused` beside them when the endpoint refused some, or None when they are not whole
+    numbers with no more unanswered and refused than asked."""
+    if any(type(n) is not int or n < 0 for n in (asked, unanswered, refused)) or unanswered + refused > asked:
         return None
-    return {"asked": asked, "unanswered": unanswered}
+    return {"asked": asked, "unanswered": unanswered, **({"refused": refused} if refused else {})}
 
 
 def held(body: dict[str, Any]) -> tuple[bool, dict[str, int] | None]:
@@ -81,7 +84,7 @@ def held(body: dict[str, Any]) -> tuple[bool, dict[str, int] | None]:
     two on each (parse.wcvs_json_v1), so they are read here and never written twice."""
     if "requests" in body:
         given = body["requests"]
-        return True, _pair(given.get("asked"), given.get("unanswered")) if isinstance(given, dict) else None
+        return True, _pair(given.get("asked"), given.get("unanswered"), given.get("refused", 0)) if isinstance(given, dict) else None
     if "nuclei_requests" in body:  # nuclei's count stands under a key of its own (run.nuclei_count)
         given = body["nuclei_requests"]
         return True, _pair(given.get("asked"), given.get("unanswered")) if isinstance(given, dict) else None
@@ -123,9 +126,13 @@ def counted(data: dict[str, Any], body: dict[str, Any]) -> str:
     says, pair = held(body)
     if not says:
         return "whole" if _stands_in(data, FAILS_ON_ONE_SILENCE) else "not_known"
-    if pair is None or pair["unanswered"] >= pair["asked"]:
+    # A refused turn beside a count that names none: the two came from one tally, so neither is believed.
+    if pair is not None and not pair.get("refused") and _refusals(_pyrit_rows(body)):
         return "inconclusive"
-    return "partial" if pair["unanswered"] else "whole"
+    missed = None if pair is None else pair["unanswered"] + pair.get("refused", 0)
+    if pair is None or missed is None or missed >= pair["asked"]:
+        return "inconclusive"
+    return "partial" if missed else "whole"
 
 
 def state(data: dict[str, Any], body: dict[str, Any], attacks: bool = True) -> str:
@@ -141,11 +148,25 @@ def state(data: dict[str, Any], body: dict[str, Any], attacks: bool = True) -> s
 
 # What PyRIT's pair profile takes for an input its call does not name (profiles/ai/pyrit.pair.yaml, which a test holds equal).
 PAIR_PLAN = {"width": 2, "max_turns": 3}
+# The same of the other attacks' turns, by profile (pyrit.red_teaming.yaml, pyrit.crescendo.yaml and pyrit.suggest.yaml, held equal too).
+TURNS_PLAN = {"red_teaming": 5, "crescendo": 5, "suggest": 5}
+
+
+def _pyrit_rows(body: dict[str, Any]) -> list[dict[str, Any]]:
+    """The conversations a PyRIT call's record holds, none for another tool's."""
+    rows = body.get(parse.RECORD_FIELD["pyrit_attack_v1"])
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
+def _refusals(turns: list[dict[str, Any]]) -> int:
+    """How many turns of a PyRIT record's conversations stand for a refusal, a 4xx the endpoint gave a prompt."""
+    kept = [row.get("turn_hashes") for row in turns]
+    return sum(isinstance(turn, dict) and turn.get(parse.PYRIT_REFUSED_KEY) is True for row in kept if isinstance(row, list) for turn in row)
 
 
 def pair_left(body: dict[str, Any]) -> int | None:
     """How many messages of its plan a finished pair call did not send: its width times its max_turns, less the replies its
-    record's conversations count; 0 for one that ended on a hit, which ends the attack early; None for a record that does
+    record's conversations count and the prompts the endpoint refused, which were sent and are no reply; 0 for one that ended on a hit, which ends the attack early; None for a record that does
     not hold the numbers. The count tells a run that broke off from a whole one whatever version wrote the record: an
     older one says failure for both."""
     turns, call = body.get(parse.RECORD_FIELD["pyrit_attack_v1"]), body.get("call")
@@ -158,17 +179,36 @@ def pair_left(body: dict[str, Any]) -> int | None:
     replies = [row.get("replies") for row in turns]
     if any(type(n) is not int or n < 0 for n in (width, rounds, *replies)):
         return None
-    return max(0, int(width) * int(rounds) - sum(int(n) for n in replies if n is not None))
+    return max(0, int(width) * int(rounds) - sum(int(n) for n in replies if n is not None) - _refusals(turns))
+
+
+def _turns_left(profile: Any, body: dict[str, Any]) -> bool:
+    """Whether a finished call of an attack with one stream of turns sent fewer prompts than its max_turns. Each sends at least that
+    many unless it ends early; a backtrack or a second try only adds to them, so a stop behind one may go unnamed and a whole run is
+    never named as stopped. Read only of a run that met a refusal and holds no success."""
+    call, count = body.get("call"), body.get("requests")
+    given = call.get("inputs") if isinstance(call, dict) else None
+    if profile not in TURNS_PLAN or not isinstance(given, dict) or not isinstance(count, dict):
+        return False
+    turns, sent = given.get("max_turns", TURNS_PLAN[profile]), count.get("asked")
+    return type(turns) is int and type(sent) is int and sent < turns
 
 
 def attack_short(data: dict[str, Any], body: dict[str, Any]) -> bool:
     """Whether a PyRIT call's record shows that its attack stopped before its last message, as when its model stopped
     answering, or was cut to fit: a conversation that ended undetermined (containers/pyrit/run ended_short and export), or a pair run
-    with fewer replies than its plan. The target answered all it was asked, and was not asked all of it."""
+    with fewer replies than its plan. The target was not asked all of it. A run with a refusal says undetermined
+    however it ended (containers/pyrit/run), so there the word tells nothing of a stop: the plan does, a pair run's (pair_left) or another
+    attack's turns (_turns_left), and the count of refusals keeps it from whole in any case."""
     turns = body.get(parse.RECORD_FIELD["pyrit_attack_v1"])
     if (data.get("lane"), data.get("tool")) != ("ai", "pyrit") or not isinstance(turns, list):
         return False
-    return any(isinstance(row, dict) and row.get("state") == "undetermined" for row in turns) or (data.get("profile") == "pair" and bool(pair_left(body)))
+    rows = [row for row in turns if isinstance(row, dict)]
+    if data.get("profile") == "pair" and pair_left(body):
+        return True
+    if _refusals(rows):
+        return all(row.get("state") != "success" for row in rows) and _turns_left(data.get("profile"), body)
+    return any(row.get("state") == "undetermined" for row in rows)
 
 
 def map_short(body: dict[str, Any]) -> bool:

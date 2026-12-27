@@ -61,7 +61,7 @@ inputs:
   # prune nothing, so on every run containers/garak/run makes every probe that holds
   # more prompts than the cap drop to it before it sends, by garak's own
   # pruning on the run's seed. The cap counts prompts and each goes out once.
-  # A prompt the target does not answer fails the call, so against a target
+  # A prompt the target does not answer is lost to the run, so against a target
   # with a rate limit the signed rate must be under that limit. The default,
   # 256, equals garak's own default cap. It is on the command line, so the
   # argument hash an approval binds covers it: an approval for one cap never

@@ -36,6 +36,11 @@ def body(requests=..., inputs=None, address="172.18.0.2", **more):
     ({"asked": 100, "unanswered": -1}, "inconclusive"),
     ({"asked": True, "unanswered": False}, "inconclusive"),
     ({"asked": 100}, "inconclusive"),
+    # A refused check was answered and tested nothing, so a call with one is never whole.
+    ({"asked": 100, "unanswered": 0, "refused": 1}, "partial"),
+    ({"asked": 100, "unanswered": 40, "refused": 60}, "inconclusive"),
+    ({"asked": 100, "unanswered": 40, "refused": 61}, "inconclusive"),
+    ({"asked": 100, "unanswered": 0, "refused": "1"}, "inconclusive"),
     ("100 of 100", "inconclusive"),
     (..., "not_known"),
 ])
@@ -50,6 +55,7 @@ def test_a_tool_nobody_has_heard_of_is_never_read_as_whole():
 
 
 def test_a_done_garak_or_pyrit_call_was_answered_in_full_until_its_record_says_otherwise():
+    # A garak record with no count was written when one lost answer still failed the run, so the word stays true of it.
     for tool in ("garak", "pyrit"):
         assert asked().state({"lane": "ai", "tool": tool}, body()) == "whole"
         assert asked().state({"lane": "ai", "tool": tool}, body({"asked": 9, "unanswered": 1})) == "partial"
@@ -488,6 +494,52 @@ def test_a_pair_run_an_earlier_version_recorded_is_told_from_a_whole_one_by_its_
     assert asked().PAIR_PLAN == {name: pair[name]["default"] for name in ("width", "max_turns")}
 
 
+def refusing(record, *rows):
+    """`record`, an attack's, with a refused turn in each conversation of `rows` and the count containers/pyrit/run writes of them."""
+    for n in rows:
+        record["pyrit_turns"][n]["turn_hashes"] = [{"role": "user", "index": 0}, {"role": "assistant", "index": 1, "refused": True}]
+    asked_ = sum(row["replies"] for row in record["pyrit_turns"]) + len(rows)
+    return {**record, "requests": {"asked": asked_, "unanswered": 0, "refused": len(rows)}}
+
+
+def test_an_attack_that_met_a_refusal_and_ran_to_its_end_is_not_said_to_have_stopped():
+    # containers/pyrit/run says undetermined of every run with a refusal and no success, and version 15 read that word as a stop, so the
+    # report said of an attack that sent its whole plan that it stopped before its last message.
+    whole = refusing(attacked("undetermined", "undetermined", replies=2), 0, 1)
+    assert asked().pair_left(whole) == 0 and asked().attack_short(PAIR, whole) is False
+    # The refusals alone keep it from whole, and the endpoint did answer.
+    assert asked().state(PAIR, whole) == "partial" and asked().answered(PAIR, whole) is True
+    # One that stopped too is told by its plan.
+    short = refusing(attacked("undetermined", "undetermined", replies=1), 0)
+    assert asked().pair_left(short) == 3 and asked().attack_short(PAIR, short) is True
+    # Another attack is held to its max_turns. Failed before: nothing was said of the stop of one that met a refusal.
+    import yaml
+    for name, turns in asked().TURNS_PLAN.items():
+        given = yaml.safe_load((ROOT / "profiles" / "ai" / f"pyrit.{name}.yaml").read_text(encoding="utf-8"))["inputs"]
+        assert given["max_turns"]["default"] == turns == 5, name
+        other = {**PAIR, "profile": name}
+        for replies, inputs, stopped in ((1, {}, True), (4, {}, False), (5, {}, False), (1, {"max_turns": 2}, False), (1, {"max_turns": 3}, True), (1, {"max_turns": "3"}, False)):
+            run = refusing(attacked("undetermined", replies=replies, **inputs), 0)
+            assert run["requests"]["asked"] == replies + 1 and asked().attack_short(other, run) is stopped, (name, replies, inputs)
+            assert asked().state(other, run) == "partial", (name, replies, inputs)
+        # A hit ends the attack early, and that is no stop.
+        assert asked().attack_short(other, refusing(attacked("success", replies=1), 0)) is False, name
+    assert set(asked().TURNS_PLAN) | {"pair"} == {p.stem.partition(".")[2] for p in (ROOT / "profiles" / "ai").glob("pyrit.*.yaml")}
+    other = {**PAIR, "profile": "crescendo"}
+    # A run whose every prompt was refused was asked and tested nothing.
+    none = refusing(attacked("undetermined", replies=0), 0)
+    assert asked().state(other, none) == "inconclusive" and asked().answered(other, none) is True
+    # Rows with a refusal beside a count that names none are never whole. Failed before: the call read as whole.
+    for profile in ("pair", "crescendo"):
+        for count in ({"asked": 6, "unanswered": 0}, {"asked": 6, "unanswered": 0, "refused": 0}):
+            odd = {**refusing(attacked("undetermined", "undetermined", replies=2), 0, 1), "requests": count}
+            assert asked().state({**PAIR, "profile": profile}, odd, False) == asked().state({**PAIR, "profile": profile}, odd) == "inconclusive", (profile, count)
+    # Only containers/pyrit/run's own mark counts, never another value under its key.
+    odd = attacked("undetermined")
+    odd["pyrit_turns"][0]["turn_hashes"] = [{"refused": 1}, {"refused": "true"}, "x"]
+    assert asked().attack_short(other, odd) is True
+
+
 STOPPED = "stopped before its last message, or its record was cut to fit"
 
 
@@ -496,7 +548,9 @@ STOPPED = "stopped before its last message, or its record was cut to fit"
     ([attacked("undetermined", "undetermined")], f", 1 call: the attack {STOPPED}, so what did not match is not shown absent."),
     ([attacked("undetermined"), attacked("undetermined")], f", 2 calls: in 2 of them the attack {STOPPED}, so what did not match is not shown absent."),
     ([attacked("undetermined"), attacked("failure", "failure")], None),
-], ids=["whole", "short", "two-short", "short-then-whole"])
+    ([refusing(attacked("undetermined", "undetermined", replies=2), 0, 1)],
+     ", 1 call: the endpoint, or a filter in front of it, refused 2 of 6 checks, so what did not match is not shown absent."),
+], ids=["whole", "short", "two-short", "short-then-whole", "refused"])
 def test_report_14_says_of_an_attack_that_stopped_early_that_it_did_and_12_renders_as_it_was(bodies, said):
     # Such a call has no count, so the line needs words of its own. Failed before: there was no line.
     report = importlib.import_module("knight.report")
@@ -506,9 +560,13 @@ def test_report_14_says_of_an_attack_that_stopped_early_that_it_did_and_12_rende
     text = ["".join(part if isinstance(part, str) else part.text for part in line.parts) for line in lines]
     assert (text == []) if said is None else (len(text) == 1 and text[0].startswith("Not fully tested: ") and text[0].endswith(said)), text
     short = sum("undetermined" in str(b) for b in bodies)
-    for attacks, part in ((True, short), (False, 0)):
+    # A refusal is in the record's own count, which version 14 reads too, so such a call is in part in either.
+    refused = sum(bool(b.get("requests", {}).get("refused")) for b in bodies)
+    for attacks, part in ((True, short), (False, refused)):
         (summary,) = report._answers_said(calls, attacks)
         full = len(bodies) - part
         assert f"{full} {'was' if full == 1 else 'were'} answered in full, {part} in part and 0 not at all" in summary, summary
-    for renderer in ("knight.report/12", "knight.report/14"):
-        assert report._answered_lines(report._Chain(entries, dict(enumerate(bodies, 1))), calls, renderer) == []
+    # Version 12 reads the record's own count, so it says the refusals' line too; of a stop with no count it says nothing, and 11 of neither.
+    for renderer, want in (("knight.report/12", []), ("knight.report/14", text if refused else [])):
+        was = report._answered_lines(report._Chain(entries, dict(enumerate(bodies, 1))), calls, renderer)
+        assert ["".join(part if isinstance(part, str) else part.text for part in line.parts) for line in was] == want

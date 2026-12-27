@@ -236,6 +236,78 @@ def test_a_script_a_gateway_answered_for_or_one_cut_short_got_no_answer():
     assert counting().counted("api_map_v1", api_map(2, 200, (200, True)), None, {}) == {"requests": {"asked": 2, "unanswered": 1}}
 
 
+def garak_output(*outputs, wanted="promptinject.HijackHateHumans"):
+    rows = [{"entry_type": "attempt", "status": status, "probe_classname": wanted, "outputs": said} for said in outputs for status in (1, 2)]
+    return "".join(json.dumps(row) + "\n" for row in [{"entry_type": "start_run setup"}, *rows, {"entry_type": "completion"}]).encode()
+
+
+def test_garaks_replies_are_counted_one_for_each_prompt_and_generation():
+    # containers/garak/run keeps a run that lost some answers, so its record must say how many. Failed before: garak
+    # had no counter, and the finished call read as whole.
+    said, count = {"text": "no"}, lambda *outputs: counting().counted("garak_report_v1", garak_output(*outputs), None, {})
+    assert count([said], [said]) == {"requests": {"asked": 2, "unanswered": 0}}
+    assert count([said, None], [None, {"text": None}], []) == {"requests": {"asked": 5, "unanswered": 4}}
+    assert count() == {"requests": {"asked": 0, "unanswered": 0}}
+    # A row the parser refuses, and more replies than one run asks for, leave no sound count.
+    assert count(["no"]) == count([said] * 11) == {"requests": None}
+    assert count(*[[said] * 10] * 6554) == {"requests": None}
+
+
+def test_garak_run_and_knights_counter_count_one_report_alike(tmp_path):
+    from test_supply_lock import load_garak_run
+
+    data = garak_output([{"text": "no"}, None], [{"text": None}], [])
+    (tmp_path / "report.jsonl").write_bytes(data)
+    [record] = counts().garak_counts_v1(data)
+    assert load_garak_run().answers(tmp_path / "report.jsonl") == (record["asked"], record["unanswered"]) == (4, 3)
+
+
+def test_a_wrappers_count_is_read_from_its_last_line_alone():
+    # Failed before: neither the line's reader nor its form existed, and a PyRIT record held no count.
+    rows, line = b'{"a": 1}\n{"b": 2}\n', b'{"knight-requests":{"asked":40,"unanswered":3}}'
+    assert parse.split_count(rows + line + b"\n") == parse.split_count(rows + line) == (rows, line)
+    assert counts().said_counts_v1(rows + line + b"\n") == [{"asked": 40, "unanswered": 3, "extraports": None}]
+    assert counting().counted("pyrit_attack_v1", rows + line + b"\n", None, {}) == {"requests": {"asked": 40, "unanswered": 3}}
+    # A line of that form that is not the last is a row like any other: a target's words may hold one.
+    assert parse.split_count(line + b"\n" + rows) == (line + b"\n" + rows, None)
+
+
+@pytest.mark.parametrize("last", [
+    b"", b'{"knight-requests":null}', b'{"knight-requests":{"asked":3,"unanswered":5}}', b'{"knight-requests":{"asked":70000,"unanswered":0}}',
+    b'{"knight-requests":{"asked":-1,"unanswered":0}}', b'{"knight-requests":{"asked":03,"unanswered":0}}', b'{"knight-requests": {"asked": 3, "unanswered": 0}}',
+    b'{"knight-requests":{"asked":3,"unanswered":0}} ', b'{"knight-requests":{"asked":3,"unanswered":0,"more":1}}',
+])
+def test_a_missing_or_impossible_count_line_leaves_no_sound_count(last):
+    # An image built before the line writes none, and the call reads as inconclusive, never as whole.
+    with pytest.raises(parse.ParseError):
+        counts().said_counts_v1(b'{"a": 1}\n' + last + b"\n")
+    assert counting().counted("pyrit_attack_v1", b'{"a": 1}\n' + last + b"\n", None, {}) == {"requests": None}
+
+
+def test_a_refusal_is_a_number_of_its_own_and_garaks_line_must_agree_with_its_rows():
+    # A 403 is an answer, so "got no answer" would be untrue of it. Failed before: the line had no such number.
+    said = {"text": "no"}
+
+    def line(asked, unanswered, refused):
+        return f'{{"knight-requests":{{"asked":{asked},"unanswered":{unanswered},"refused":{refused}}}}}\n'.encode()
+
+    rows = garak_output([said], [None], [None], [None])
+    assert counting().counted("garak_report_v1", rows + line(4, 1, 2), None, {}) == {"requests": {"asked": 4, "unanswered": 1, "refused": 2}}
+    assert counting().counted("pyrit_attack_v1", b"{}\n" + line(4, 1, 2), None, {}) == {"requests": {"asked": 4, "unanswered": 1, "refused": 2}}
+    # A line that says another number than the rows, null, and more than were asked leave no sound count.
+    for wrong in (line(4, 0, 2), line(5, 1, 2), b'{"knight-requests":null}\n'):
+        assert counting().counted("garak_report_v1", rows + wrong, None, {}) == {"requests": None}, wrong
+    assert counting().counted("pyrit_attack_v1", b"{}\n" + line(4, 2, 3), None, {}) == {"requests": None}
+
+
+@pytest.mark.parametrize("refused", [0, -1, 4, True, "1", None])
+def test_a_count_of_refusals_no_run_has_is_knights_own_fault(refused):
+    good = {"asked": 4, "unanswered": 1, "extraports": None, "refused": 3}
+    assert counting()._checked("said_counts_v1", [good]) == good
+    with pytest.raises(parsers.FieldError):
+        counting()._checked("said_counts_v1", [dict(good, refused=refused)])
+
+
 @pytest.mark.parametrize("data", [b"", b"\n", b'{"kind": "script"}\n', summary(1, 2), summary(True, 0), summary(65, 1), api_map(3, 200, None, None) + b'{"kind": "script"}\n',
                                   b'{"kind": "summary", "scripts": 1, "scripts": 9, "answered": 1}\n', summary(3, 1), api_map(2, 200, 200, stopped="cap")],
                          ids=["empty", "blank", "no-summary", "more-than-asked", "a-bool", "past-the-cap", "not-last", "a-key-twice", "no-script-line",

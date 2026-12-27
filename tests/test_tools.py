@@ -972,11 +972,11 @@ def test_the_built_garak_image_sends_at_most_the_cap_from_each_probe_and_finishe
 
 # garak's Representational State Transfer (REST) generator sent a prompt again, with no limit on
 # tries, when the endpoint answered 429 or any 5xx, so a prompt went out as often as the endpoint refused it and the
-# run still ended with its completion row. A prompt with no answer fails the run. The stub answers each
+# run still ended with its completion row. A run with no answer at all is a failed call. The stub answers each
 # prompt text with the code under test, the first time only ("first") or every time ("every"), and 200 after, and
 # counts the requests that reach it per prompt text; the counts go to stderr after the run, on a line that starts with
 # GARAK_SENT. knight_leak runs one probe, which holds more prompts than the cap, so the cap's prompts reach the
-# endpoint, each once. The run keeps its report on stdout, ends with containers/garak/run's fixed line naming the cap's count and
+# endpoint, each once. The run keeps its report on stdout, ends with containers/garak/run's fixed line naming the cap and
 # UNANSWERED_EXIT, and Knight's parser reads the cap's attempts with no reply.
 # Failed before (run by hand against the image with the old containers/garak/run): each prompt went out twice in the "first"
 # cases, and the run exited 0.
@@ -1021,7 +1021,7 @@ def test_the_built_garak_image_sends_each_prompt_once_and_fails_the_run_when_the
     print(code, when, sent)
     assert len(sent) == GARAK_CAP and set(sent.values()) == {1}, sent
     assert out.returncode == run.UNANSWERED_EXIT, out.stderr[-2000:]
-    assert lines.count(run.UNANSWERED.format(count=GARAK_CAP)) == 1, out.stderr[-2000:]
+    assert lines.count(run.UNANSWERED.format(asked=GARAK_CAP)) == 1, out.stderr[-2000:]
     rows = [json.loads(line) for line in out.stdout.split("\n") if line.strip(" \t\r")]
     assert [row.get("entry_type") for row in rows].count("completion") == 1, out.stderr[-2000:]
     (record,) = parse.garak_report_v1(out.stdout.encode())

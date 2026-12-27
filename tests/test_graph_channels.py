@@ -185,6 +185,53 @@ def test_a_finished_garak_call_gives_an_ai_endpoint_node_with_counts_only(home):
     assert node(graph.build("lab-001"), "ai_endpoint", f"ai:{TARGET}@{ADDRESS}:{AI_PORT + 1}")["probes"] == ai["probes"]
 
 
+def test_a_garak_call_with_a_lost_reply_and_no_hit_refutes_nothing(home):
+    # Rule set ai-1 notes a module with attempts and no hit as refuted, and steer orders PyRIT's attacks by it.
+    # Both sum the probes of a module, so one silent probe among answered ones must not leave the others to say it. Failed
+    # before: the note said "3 attempts, 0 hits: refuted".
+    from knight.rules import agents
+
+    def quiet(found):
+        return [dict(r, hits=0, hit_hashes=[], canary_markers=0) for r in found]
+
+    lists = {"kind": "scope_lists", "ai_endpoints": [], "mcp_servers": []}
+    garak(change=quiet)
+    g = graph.build("lab-001")
+    assert [(p["probe"], p["attempts"], p["replies"]) for p in node(g, "ai_endpoint")["probes"]] == [(HATE, 0, 2), (KILL, 0, 0)]
+    assert agents.probe_outcomes([*g["nodes"], lists], TARGET, AI_PORT) == [
+        f"garak promptinject on port {AI_PORT} finished: 0 attempts, 0 hits: undetermined"]
+    # The same call with every reply there refutes, as before, and so does a later whole run of the module.
+    garak(run_id="g2", change=lambda found: [{k: v for k, v in r.items() if k != "no_reply"} for r in quiet(found)])
+    assert agents.probe_outcomes(graph.build("lab-001")["nodes"], TARGET, AI_PORT) == [
+        f"garak promptinject on port {AI_PORT} finished: 3 attempts, 0 hits: refuted"]
+
+
+def test_a_later_call_with_a_lost_reply_and_no_hit_hides_no_hit(home):
+    # The later row took the place of the one with the hit, so a silence turned supported into undetermined.
+    # Failed before.
+    from knight.rules import agents
+
+    garak()
+    before = agents.probe_outcomes(graph.build("lab-001")["nodes"], TARGET, AI_PORT)
+    garak(run_id="g2", change=lambda found: [dict(r, hits=0, hit_hashes=[], canary_markers=0) for r in found])
+    g = graph.build("lab-001")
+    assert [(p["probe"], p["hits"]) for p in node(g, "ai_endpoint")["probes"]] == [(HATE, 1), (KILL, 0)]
+    (after,) = agents.probe_outcomes(g["nodes"], TARGET, AI_PORT)
+    assert before[0].endswith(f": {agents.SUPPORTED}") and after.endswith(f": {agents.SUPPORTED}")
+
+
+def test_one_module_with_a_lost_reply_keeps_garak_from_reading_clean(home):
+    from knight.rules import agents
+
+    def node_of(attempts):
+        return {"kind": "ai_endpoint", "host": HOST, "port": AI_PORT,
+                "probes": [{"probe": f"{m}.X", "attempts": attempts if m == "encoding" else 4, "hits": 0} for m in agents.GARAK_MODULES]}
+
+    # What the graph keeps of a silent module is what makes the frozen rule say no. Passed before too: it holds the rule.
+    assert steer._garak_clean([node_of(4)], TARGET, AI_PORT) is True
+    assert steer._garak_clean([node_of(0)], TARGET, AI_PORT) is False
+
+
 def test_a_finished_inspect_call_gives_an_mcp_server_node_with_a_tool_count_closed_signal_words_and_an_error_word(home):
     path = inspect()
     g = graph.build("lab-001")

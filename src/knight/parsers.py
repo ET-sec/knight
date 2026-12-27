@@ -492,6 +492,8 @@ FIELDS["garak_report_v1"] = {
     ),
     "attempts": INT,
     "replies": INT,
+    # The attempts that lack a reply they wanted: only a probe with one holds the key, so a record written before it reads as it did.
+    "no_reply": Field("int", optional=True),
     "canary_markers": INT,
     "hits": INT,
     "hit_hashes": _list(
@@ -698,6 +700,8 @@ FIELDS["pyrit_attack_v1"] = {
                 "bytes": INT,
                 "sha256": _hex64(),
                 "canary_markers": INT,
+                # True on a turn that stands for a refusal, a 4xx, and on no other: it holds no text and is no reply.
+                "refused": Field("bool", optional=True),
             }
         ),
         PYRIT_TURNS,

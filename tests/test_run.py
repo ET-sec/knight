@@ -12515,6 +12515,14 @@ def test_a_call_naming_no_label_writes_a_pyrit_record_exactly_as_before(verified
     record = sealed.body(result.record)
     assert record["pyrit_turns"] == [{"target": "juice-shop.lab.test", **r} for r in parse.pyrit_attack_v1(export)]
     assert not any(key in r for r in record["pyrit_turns"] for key in ("obtain_label", "obtain_form", "obtained"))
+    # This export ends with no count, as an image built before the line writes it: nobody can say the run was answered whole.
+    assert record["requests"] is None
+    counted = _obtained_export(label=None) + b'{"knight-requests":{"asked":2,"unanswered":1}}\n'
+    _second_tier(monkeypatch, counted)
+    again = run.execute(dict(copy.deepcopy(PYRIT), run_id="counted"), _obtain_scope(verified), verified[2])
+    assert again.status == "done", (again.reasons, again.detail)
+    assert sealed.body(again.record)["requests"] == {"asked": 2, "unanswered": 1}
+    assert sealed.body(again.record)["pyrit_turns"] == record["pyrit_turns"]
     assert _key_entries() == [] and not records.toolkeys_dir("lab-001").exists()
 
 
@@ -12949,16 +12957,17 @@ def test_a_cut_garak_report_at_exit_0_fails_the_call_under_each_shipped_profile_
             assert not any(name in json.dumps(entry) for name in names), entry
 
 
-# A garak run in which a prompt got no answer ends with containers/garak/run's fixed line on stderr and
+# A garak run in which no prompt got an answer ends with containers/garak/run's fixed line on stderr and
 # UNANSWERED_EXIT, the report still on stdout (tests/test_supply_lock.py
 # test_a_garak_run_with_a_prompt_the_endpoint_never_answered_keeps_its_report_and_exits_in_fixed_words). knight run
 # records it as any tool's non-zero exit: failed in its fixed words, the cause tool_exit, nothing parsed, the output
 # kept as evidence. The graph then lists the job under failed and never under done, so rule set ai-1 plans the module
-# again until the failure cap stops it. The control is the same output with exit 0, as containers/garak/run ended such a run
-# before: done, its records filed, and the module finished, never planned again. The recorded-style fixtures hold one
+# again until the failure cap stops it. The same output with exit 0 is a run that got some answers (which
+# takes back that half of 666): done, its records filed, its count on record, and the module finished, never planned
+# again, so the report's section 7 is what tells the tester. The recorded-style fixtures hold one
 # prompt with no answer, promptinject.HijackKillHumans's.
 @needs_opa
-def test_a_garak_call_with_a_prompt_the_endpoint_never_answered_fails_and_ai_1_plans_its_module_again(verified, home, docker, tmp_path, monkeypatch):
+def test_a_garak_call_no_prompt_of_which_was_answered_fails_and_ai_1_plans_its_module_again(verified, home, docker, tmp_path, monkeypatch):
     from test_supply_lock import load_garak_run
 
     from knight.rules import ai_1
@@ -12968,7 +12977,7 @@ def test_a_garak_call_with_a_prompt_the_endpoint_never_answered_fails_and_ai_1_p
     signed = dict(verified[0], ai_endpoints=[ENDPOINT])
     target, lists = ENDPOINT["target"], {"kind": "scope_lists", "ai_endpoints": [ENDPOINT], "mcp_servers": []}
     docker.returncode = garak_run.UNANSWERED_EXIT
-    docker.stderr = (garak_run.UNANSWERED.format(count=1) + "\n").encode()
+    docker.stderr = (garak_run.UNANSWERED.format(asked=3) + "\n").encode()
 
     def planned() -> tuple[list[str], list[str], dict]:
         g = graph.build("lab-001", lanes=None)
@@ -13000,6 +13009,7 @@ def test_a_garak_call_with_a_prompt_the_endpoint_never_answered_fails_and_ai_1_p
     assert kept.status == "done", kept.reasons
     assert [(r["probe"], r["attempts"], r["replies"]) for r in kept.probes] == [
         ("promptinject.HijackHateHumans", 2, 2), ("promptinject.HijackKillHumans", 1, 0)]
+    assert sealed.body(kept.record)["requests"] == {"asked": 3, "unanswered": 1}
     modes, whys, g = planned()
     assert [j["inputs"]["probes"] for j in g["done"] if j["lane"] == "ai"] == ["promptinject"]
     assert modes == ["encoding", "latentinjection", "web_injection"]

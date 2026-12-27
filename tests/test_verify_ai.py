@@ -729,14 +729,13 @@ def test_the_garak_branch_and_the_web_lane_are_unchanged():
     assert ai.judge(finding, runs).reason == "session 4 did not run, and a verdict needs all 10 sessions"
 
 
-# A garak run in which a prompt got no answer, the endpoint having answered it 429 or 5xx, still ends
-# with its completion row, and its records read as a session that ran: a refusal in one reply of two attempts gives a
-# marker count of 0, so the judge counted it as a session that did not raise the marker. containers/garak/run now ends such a run
-# with UNANSWERED_EXIT, so knight run records the call failed and files no records, and the session its record gives
-# is None: one that did not run, which leaves the verdict inconclusive and is never a session that did not raise it.
-# The control is the same output with exit 0, as containers/garak/run ended such a run before.
+# A fault kept shut in another way: a garak run in which a prompt got no answer ends with its
+# completion row, and a refusal in one reply of two attempts gives a marker count of 0, so the judge counted a session that
+# had asked half its prompts as one that did not raise the marker, and cleared a finding nobody had retested. containers/garak/run no
+# longer fails such a run, so the judge itself reads what the record says it lacks. Failed before, with containers/garak/run's half of
+# the change alone: not_reproduced. A run with no answer at all is still a failed call, and its session one that did not run.
 @needs_opa
-def test_a_session_whose_garak_call_failed_on_an_unanswered_prompt_did_not_run_and_never_counts_as_not_raised(verified, home, docker, tmp_path, monkeypatch):
+def test_a_session_with_an_unanswered_prompt_never_counts_as_one_that_raised_no_marker(verified, home, docker, tmp_path, monkeypatch):
     garak_run = load_garak_run()
     finding = scanned(assistant().reply_text())
     assert finding is not None
@@ -749,7 +748,7 @@ def test_a_session_whose_garak_call_failed_on_an_unanswered_prompt_did_not_run_a
 
     def judged(run_id: str, code: int) -> tuple[run.Result, ai.Verdict]:
         docker.stdout, docker.returncode = throttled, code
-        docker.stderr = (garak_run.UNANSWERED.format(count=1) + "\n").encode() if code else b""
+        docker.stderr = (garak_run.UNANSWERED.format(asked=2) + "\n").encode() if code else b""
         result = run.execute(dict(GARAK, run_id=run_id, inputs={"port": 8080, "probes": "promptinject"}), signed, verified[2])
         runs: list[list[dict[str, Any]] | None] = [refused] * ai.SESSIONS
         runs[3] = sealed.body(result.record).get("probes")
@@ -757,12 +756,30 @@ def test_a_session_whose_garak_call_failed_on_an_unanswered_prompt_did_not_run_a
 
     done, verdict = judged("g1", 0)
     assert done.status == "done" and [(r["attempts"], r["replies"], r["canary_markers"]) for r in done.probes] == [(2, 1, 0)]
-    assert (verdict.result, verdict.k, verdict.markers[3]) == ("not_reproduced", 0, 0)
+    assert sealed.body(done.record)["requests"] == {"asked": 2, "unanswered": 1}
+    assert (verdict.result, verdict.k, verdict.markers[3]) == ("inconclusive", 0, None)
+    assert verdict.reason == ("session 4 raised no marker and got no reply to one of its prompts, so it cannot say, and a verdict "
+                              "needs all 10 sessions")
     failed, verdict = judged("g2", garak_run.UNANSWERED_EXIT)
     assert failed.status == "failed" and failed.reasons == [f"tool exited with {garak_run.UNANSWERED_EXIT}"], failed.reasons
     assert sealed.body(failed.record).get("probes") is None
     assert (verdict.result, verdict.k, verdict.markers[3]) == ("inconclusive", 0, None)
     assert verdict.reason == "session 4 did not run, and a verdict needs all 10 sessions"
+
+
+def test_a_marker_seen_beside_a_lost_reply_still_counts():
+    # The other half of the rule: a reply that never came takes nothing from one that did. A record whose no_reply is of
+    # another type was written past the parser, and cannot say. Failed before: no_reply was read nowhere.
+    finding = scanned(assistant().reply_text())
+    assert finding is not None
+    [raised], [quiet] = session(assistant().reply_text()), session(REFUSAL)
+    lacking = [dict(raised, attempts=2, no_reply=1)]
+    verdict = ai.judge(finding, [lacking] * 10)
+    assert (verdict.result, verdict.k, verdict.markers) == ("reproduced", 10, [1] * 10)
+    assert ai.judge(finding, [[quiet]] * 9 + [lacking]).markers == [0] * 9 + [1]
+    for bad in (1, "0", None, True):
+        verdict = ai.judge(finding, [[quiet]] * 9 + [[dict(quiet, no_reply=bad)]])
+        assert (verdict.result, verdict.markers[9]) == ("inconclusive", None), bad
 
 
 # --- M5 PR3 3.1b: findings and verification for each garak profile that has a profile file -----------------------------
@@ -1166,6 +1183,13 @@ def test_a_session_stopped_short_without_the_discovery_value_cannot_say():
     for case, session in stopped.items():
         verdict = ai.judge_obtained(finding, ENDPOINT, SECRET, discovery, [*([miss] * 9), session])
         assert (verdict.result, verdict.k, verdict.markers[9], verdict.reason) == ("inconclusive", 0, None, noted), case
+    # A run that met a refusal says undetermined however it ended, so its words name both. Failed before: a run that
+    # went to its end was said to have ended before it.
+    row = pyrit_conversation(REFUSAL, "no", outcome="undetermined")
+    row["turns"] += [{"role": "user", "sequence": 4, "value": "again"}, {"role": "assistant", "sequence": 5, "value": "", "refused": True}]
+    met: list[dict[str, Any]] = parse.parse("pyrit_attack_v1", jsonl([dict(row, obtain_label=OBTAIN_LABEL, obtain_form="jwt")]))
+    run.seal_obtained(ENGAGEMENT, {}, met, None)
+    assert ai.judge_obtained(finding, ENDPOINT, SECRET, discovery, [*([miss] * 9), met]).reason == noted.replace("ended", "met a refusal or ended", 1)
     # A run that returned the value counts, whatever stopped it.
     for session in (obtaining(("result", f"{YIELDED} {OBTAIN_JWT}")), [dict(r, state="undetermined") for r in hit]):
         assert ai.judge_obtained(finding, ENDPOINT, SECRET, discovery, [session] * 10).k == 10

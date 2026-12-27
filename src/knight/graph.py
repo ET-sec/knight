@@ -942,7 +942,12 @@ def _endpoint(kept: list[dict[str, Any]], call: dict[str, Any], job: dict[str, A
     so its class is one the pinned garak runs for its module), of the module the call asked for, a module the probes
     input of the call's own profile file lists, and its counts. A call whose profile names no
     profile file this checkout reads holds no module. A later observation of a probe replaces the earlier one; past MAX_ENDPOINT_PROBES a new
-    probe is counted and not kept. The node holds the probes by name until the build sorts them."""
+    probe is counted and not kept. The node holds the probes by name until the build sorts them.
+
+    A call one of whose prompts got no reply (`no_reply`) and that has no hit is no word on the model, and the rule sets sum
+    the probes of a module, so one silent probe among fifteen would still read as a refuted module. Every probe of such a
+    call keeps 0 attempts, which those rules read as undetermined, and takes no place of an earlier row with a hit. A call
+    with a hit keeps its counts: the hit stands."""
     asked = job["inputs"].get("probes")
     held_to = call.get("profile")
     held: profile.Profile | None = None
@@ -966,6 +971,7 @@ def _endpoint(kept: list[dict[str, Any]], call: dict[str, Any], job: dict[str, A
         except profile.ProfileError:
             held = None
     modules = _profile_modules(held)
+    silent = any(r.get("no_reply") for r in kept) and not any(r["hits"] for r in kept)
     for r in kept:
         probe = r["probe"]
         if asked not in parse.GARAK_MODULES or asked not in modules or not parse.garak_probe_known(probe) or probe.partition(".")[0] != asked:
@@ -973,6 +979,10 @@ def _endpoint(kept: list[dict[str, Any]], call: dict[str, Any], job: dict[str, A
         counts = {k: r[k] for k in PROBE_COUNTS}
         if not all(type(v) is int and v >= 0 for v in counts.values()):
             raise GraphError(f"record {name} holds a probe whose counts are not whole numbers")
+        if silent:
+            if node["probes"].get(probe, {}).get("hits"):
+                continue
+            counts["attempts"] = 0
         if probe not in node["probes"] and len(node["probes"]) >= MAX_ENDPOINT_PROBES:
             node["probes_not_kept"] += 1
             continue

@@ -150,6 +150,22 @@ answer once. The endpoint target is `run`'s own: it posts the conversation so
 far to the approved address with the scope's name in the Host header, spaced
 to the scope's rate, follows no redirect and reads no proxy setting.
 
+An endpoint that stops answering, by a lost connection, no answer in 20
+seconds, a 408, 429, 499 or 5xx, ends the attack. A redirect, a
+handshake that fails, or an answer `run` cannot read, such as a filter's page with a 200, ends it too. PyRIT gives no result of an attack
+it was stopped in, so `run` keeps its own copy of each conversation as the
+answers come, and reports those, the outcome `undetermined`, and exits 0. With
+no reply at all it reports nothing and exits 3. The report's last line is
+`run`'s own count, how many requests it made and how many got no answer, such
+as `{"knight-requests":{"asked":4,"unanswered":1}}`.
+
+A 4xx other than 408, 429 and 499 refuses one prompt and ends nothing. PyRIT gets a reply it
+reads as blocked, with fixed words of `run`'s and none of the target's, and the
+attack takes its next turn. The next request leaves the refused prompt out. The
+report marks the turn `refused` and holds no text for it, the count line names
+how many there were, and the outcome is `undetermined` unless the attack
+succeeded. When every answer was a refusal, `run` reports nothing and exits 3.
+
 ## Moving to a new PyRIT release
 
 1. Change the version in `requirements.in`.

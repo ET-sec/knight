@@ -6022,7 +6022,8 @@ def _not_whole(chain: _Chain, calls: list[Ran], left: list[Ran], attacks: bool =
     """Section 7's line for each target, lane, tool and profile a finished call of `left` is not shown to have tested in full
     (asked.left_open among all finished `calls`): how many of its checks got no answer, that no sound count is on
     record, that it found nothing to check, or, for a call that looks for nothing too, how many connections Knight's net
-    relay did not carry and whose side lost them. So the target never reads as clean. One line holds every such call of
+    relay did not carry and whose side lost them. A check an AI endpoint refused with a 4xx was answered and tested nothing,
+    so it has words of its own. So the target never reads as clean. One line holds every such call of
     one place, each different count listed once and the ports they name, so a SARIF file gives the place one result.
     A later call of the same job that was answered in full takes the earlier one out of the
     line; its record stays, and the summary still counts it. The line of a naabu
@@ -6036,6 +6037,10 @@ def _not_whole(chain: _Chain, calls: list[Ran], left: list[Ran], attacks: bool =
         counts = list(dict.fromkeys(f"{pair['unanswered']} of {pair['asked']}" for pair in pairs if pair["unanswered"]))
         more = f" ({len(counts) - COUNTS_LISTED} more such counts are not listed)" if len(counts) > COUNTS_LISTED else ""
         said = [f"{_said_in_order(counts[:COUNTS_LISTED])} checks got no answer{more}"] if counts else []
+        refusals = list(dict.fromkeys(f"{pair['refused']} of {pair['asked']}" for pair in pairs if "refused" in pair))
+        if refusals:
+            rest = f" ({len(refusals) - COUNTS_LISTED} more such counts are not listed)" if len(refusals) > COUNTS_LISTED else ""
+            said.append(f"the endpoint, or a filter in front of it, refused {_said_in_order(refusals[:COUNTS_LISTED])} checks{rest}")
         idle = sum(not pair["asked"] for pair in pairs)
         if idle:
             said.append("it found nothing to check" if len(group) == 1 else f"{idle} of them found nothing to check")

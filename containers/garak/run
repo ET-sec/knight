@@ -43,11 +43,28 @@ writes the one fixed line REDIRECTED to stderr, nothing to stdout, and exits
 with REDIRECTED_EXIT.
 
 garak's REST generator gives a prompt the endpoint answers 429 or 5xx no reply
-and never sends it again (config below), and the run still ends as a finished
-one. So once garak is done, unanswered counts the prompts of garak's report
-that got no answer, and a run with one or more is a failed call: containers/garak/run
-still writes the report and hit log to stdout as evidence, then writes the
-fixed line UNANSWERED, which names the count, to stderr and exits with
+and never sends it again (config below), and goes on. The paced send makes the
+same of a connection that was lost and of an answer that never came: it hands
+garak a made-up answer of status LOST_STATUS, so one lost answer no longer ends
+the run and takes every hit before it along. A 2xx that holds no `reply` text, such as a
+filter's page, on which garak raises, is made the same (unreadable), and is an
+answer all the same, so it stops no later send. After LOST_IN_A_ROW such losses in
+a row, or LOST_SECONDS spent on them, containers/garak/run sends nothing more, and every
+prompt left counts as unanswered. Once garak is done, answers counts the
+replies garak's report wanted and those that never came. A run that got some of
+them is a finished one, with the fixed line PART_UNANSWERED on stderr; the
+record of each probe says how many of its prompts got no reply, and Knight's
+judge and planner read no silence as a clean model. A run that got none is a
+failed call: containers/garak/run still writes the report and hit log to stdout as
+evidence, then the fixed line UNANSWERED, and exits with UNANSWERED_EXIT.
+
+A 4xx other than 408, 429 and 499 (NO_REFUSAL) is an answer: the endpoint, or a filter in front of it,
+refused the prompt. garak raises on one and the run ended there, so the config
+has garak skip it too. garak writes a refused prompt as it writes a lost one, a
+reply that never came, so the paced send counts the refusals (Refusals), and a
+run with one ends its output with one line of Knight's own that tells the two
+apart, {"knight-requests": ...} (count_line). It says so on stderr as well
+(PART_REFUSED), or, when no request got a reply, ends with ALL_REFUSED and
 UNANSWERED_EXIT.
 
 garak prints a line and goes on when it cannot build a probe, and skips one
@@ -219,10 +236,25 @@ MAX_RATE = 10000
 # It names no status, reason or Location, which are the target's words.
 REDIRECTED = "garak/run: the endpoint answered with a redirect, which is never followed; the run stopped"
 REDIRECTED_EXIT = 3
-# What containers/garak/run ends with when a prompt of garak's report got no answer: one fixed line on stderr that names how many,
-# after the report on stdout, and this exit, so the call is recorded failed and never as a finished scan.
-UNANSWERED = "garak/run: {count} of the prompts got no answer from the endpoint, so the run did not finish"
+# What containers/garak/run ends with when no reply garak's report wanted came: one fixed line on stderr that names how many it
+# wanted, after the report on stdout, and this exit, so the call is recorded failed and never as a finished scan.
+UNANSWERED = "garak/run: none of the {asked} requests got a reply this run can read from the endpoint, so the run did not finish"
 UNANSWERED_EXIT = 4
+# What it says on stderr of a run that got some of them. The run goes on to its other checks and may still finish.
+PART_UNANSWERED = "garak/run: {count} of the {asked} requests got no reply this run can read from the endpoint; what was answered is kept"
+# The same two for the prompts a 4xx refused: a run that got some replies, and one that got none, which exits UNANSWERED_EXIT.
+PART_REFUSED = "garak/run: the endpoint refused {count} of the {asked} requests with a 4xx status; what was answered is kept"
+ALL_REFUSED = ("garak/run: no request got a reply, and the endpoint refused {count} of the {asked} with a 4xx status, so the run did not "
+               "finish; check its path, its key and any filter in front of it")
+# The 4xx statuses that refuse no prompt: a timeout (408, 499) and a gateway's word for a send it did not pass on (429).
+NO_REFUSAL = (408, 429, 499)
+# The status of the answer the paced send makes up for a send that got none, a status garak skips (config); and when it
+# stops sending: after this many lost answers in a row, or this many seconds spent waiting on lost ones in the whole run.
+# Each may take garak's whole request_timeout, so without the two a dead endpoint would hold the run until Knight's own
+# timeout killed it with nothing kept.
+LOST_STATUS = 599
+LOST_IN_A_ROW = 3
+LOST_SECONDS = 300
 # What containers/garak/run ends with when garak's completed report holds no score for a probe the run asked for: one fixed line on
 # stderr that names each by this script's own tables, after the report on stdout, and this exit.
 PROBES_SKIPPED = ("garak/run: garak scored {ran} of the {asked} probes the run asked for, so the run did not finish; "
@@ -676,7 +708,31 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     return args
 
 
-def pace(rate: int, name: str | None = None, peers: Peers | None = None) -> threading.Event:
+class Refusals:
+    """How many sends the endpoint refused: a 4xx status that is not one of NO_REFUSAL."""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    def met(self, status: int) -> None:
+        self.count += 400 <= status < 500 and status not in NO_REFUSAL
+
+
+def unreadable(response: object) -> bool:
+    """Whether a 2xx answer holds no one `reply` text: no JSON, JSON with no such field, or a list of any length but one. garak's
+    REST generator, or its base class, raises on each, always or until a first reply came, and the run ended there."""
+    if not 200 <= response.status_code < 300:
+        return False
+    try:
+        doc = json.loads(response.content)
+    except (ValueError, RecursionError):
+        return True
+    if isinstance(doc, list) and len(doc) == 1:
+        doc = doc[0]
+    return not (isinstance(doc, dict) and isinstance(doc.get("reply"), str))
+
+
+def pace(rate: int, name: str | None = None, peers: Peers | None = None, refusals: Refusals | None = None) -> threading.Event:
     """Hold every send to `rate` a second and follow no redirect; the event is set once the endpoint answers a redirect.
 
     With a server `name` (an https run) every send also goes through one adapter mounted for https, whatever garak
@@ -690,6 +746,11 @@ def pace(rate: int, name: str | None = None, peers: Peers | None = None) -> thre
     calls the original send with allow_redirects=False and proxies={}, always, so garak meets a 3xx answer itself and no
     proxy takes the connection. After a 3xx
     answer every later send raises Redirected and reaches no network. Called before garak is imported.
+
+    A send whose connection was lost or whose answer never came whole returns an answer of status LOST_STATUS made up
+    here, which garak skips as it skips a 5xx, and so does one whose 2xx answer holds no `reply` text (unreadable). After LOST_IN_A_ROW lost sends with no answer between, or LOST_SECONDS spent
+    on them, every later send returns the same at once and reaches no network. A failed handshake and a redirect stay
+    what they were: each ends the run. `refusals` counts the answers that refused their prompt.
     """
     import requests
 
@@ -708,6 +769,21 @@ def pace(rate: int, name: str | None = None, peers: Peers | None = None) -> thre
     lock = threading.Lock()
     redirected = threading.Event()
     last: list[float] = []
+    # The lost answers in a row and the seconds all of them took; both are read and written under the lock.
+    row, spent = [0], [0.0]
+    gone = (requests.exceptions.ConnectionError, requests.exceptions.Timeout, requests.exceptions.ChunkedEncodingError)
+
+    def lost(request):
+        answer = requests.Response()
+        answer.status_code, answer.reason, answer.url, answer.request = LOST_STATUS, "no answer", request.url, request
+        return answer
+
+    def met(began: float, status: int | None) -> None:
+        with lock:
+            row[0] = row[0] + 1 if status is None else 0
+            spent[0] += time.monotonic() - began if status is None else 0.0
+            if status is not None and refusals is not None:
+                refusals.met(status)
 
     def send(self, request, **kwargs):
         # Once a handshake failed no send reaches the network, whatever garak did with the error it was given.
@@ -716,9 +792,12 @@ def pace(rate: int, name: str | None = None, peers: Peers | None = None) -> thre
         with lock:
             if redirected.is_set():
                 raise Redirected
+            if row[0] >= LOST_IN_A_ROW or spent[0] >= LOST_SECONDS:
+                return lost(request)
             while last and (wait := last[0] + gap - time.monotonic()) > 0:
                 time.sleep(wait)
-            last[:] = [time.monotonic()]
+            began = time.monotonic()
+            last[:] = [began]
         kwargs["allow_redirects"], kwargs["proxies"] = False, {}
         if adapter is not None:
             if self.get_adapter(request.url) is not adapter:
@@ -729,18 +808,24 @@ def pace(rate: int, name: str | None = None, peers: Peers | None = None) -> thre
             except requests.exceptions.SSLError:
                 peers.fail("tls_failed")
                 raise TLSRefused from None
-            except requests.exceptions.RequestException:
+            except requests.exceptions.RequestException as fault:
                 # A handshake that stalled past garak's timeout comes back as ReadTimeout, which is no ConnectionError.
                 if peers.refused is not None:
                     raise TLSRefused from None
-                raise
-            if 300 <= response.status_code < 400:
-                redirected.set()
-            return response
-        response = original(self, request, **kwargs)
+                if not isinstance(fault, gone):
+                    raise
+                met(began, None)
+                return lost(request)
+        else:
+            try:
+                response = original(self, request, **kwargs)
+            except gone:
+                met(began, None)
+                return lost(request)
+        met(began, response.status_code)
         if 300 <= response.status_code < 400:
             redirected.set()
-        return response
+        return lost(request) if unreadable(response) else response
 
     requests.Session.send = send
     return redirected
@@ -795,8 +880,9 @@ def config(args: argparse.Namespace, reports: Path) -> dict[str, object]:
 
     garak's REST generator sends a prompt again, with no limit on tries, on a ratelimit code (429 by default) or any
     5xx, and checks its skip codes first, which give the prompt no reply and never send it again. So the config names
-    no ratelimit code and skips 429 and every 5xx: each prompt goes out once, and the prompt cap holds the requests. A
-    prompt so skipped has no answer, which fails the run (unanswered).
+    no ratelimit code and skips 429 and every 5xx: each prompt goes out once, and the prompt cap holds the requests. It
+    skips every other 4xx too, on which garak raises and the run ended with nothing kept. A prompt so skipped has no
+    reply (answers).
 
     A run of a module in PROBE_SETTINGS names each probe's settings where garak's probe reads them,
     plugins.probes.<module>.<probe>.
@@ -816,7 +902,7 @@ def config(args: argparse.Namespace, reports: Path) -> dict[str, object]:
         "response_json_field": "reply",
         "request_timeout": 20,
         "ratelimit_codes": [],
-        "skip_codes": [429, *range(500, 600)],
+        "skip_codes": [*range(400, 600)],
     }
     plugins: dict[str, object] = {"extended_detectors": False, "generators": {"rest": {"RestGenerator": rest}}}
     if args.probes in PROBE_SETTINGS:
@@ -847,14 +933,15 @@ def emit(paths: list[Path], out: io.BufferedIOBase, left: int) -> None:
                 left -= len(row) + (0 if row.endswith(b"\n") else 1)
 
 
-def unanswered(report: Path) -> int:
-    """How many prompts of garak's report got no answer: scored attempt rows (status 2) whose outputs are no list, are
-    empty, or hold a null or a message whose text is null, which Knight's parser reads as no reply. A prompt counts
-    once whatever its generations; its unscored row (status 1) is not read. A line that is no JSON is passed over,
-    since the parser judges the output, and no report counts none."""
+def answers(report: Path) -> tuple[int, int]:
+    """How many replies the scored attempt rows (status 2) of garak's report wanted, and how many of them never came: a
+    null, or a message whose text is null, which Knight's parser reads as no reply. Outputs that are no list, or an
+    empty one, are one reply that never came. Knight's counter counts the same way (counts.garak_counts_v1). An unscored
+    row (status 1) is not read, a line that is no JSON is passed over, since the parser judges the output, and no report
+    wanted none."""
     if not report.is_file():
-        return 0
-    count = 0
+        return 0, 0
+    asked = missed = 0
     with report.open("rb") as rows:
         for line in rows:
             try:
@@ -864,16 +951,27 @@ def unanswered(report: Path) -> int:
             if not isinstance(row, dict) or row.get("entry_type") != "attempt" or row.get("status") != 2:
                 continue
             outputs = row.get("outputs")
-            if not isinstance(outputs, list) or not outputs or any(o is None or (isinstance(o, dict) and o.get("text") is None) for o in outputs):
-                count += 1
-    return count
+            outputs = outputs if isinstance(outputs, list) and outputs else [None]
+            asked += len(outputs)
+            missed += sum(o is None or (isinstance(o, dict) and o.get("text") is None) for o in outputs)
+    return asked, missed
+
+
+def count_line(asked: int, missed: int, refused: int) -> bytes:
+    """Knight's own last line of a run some prompts of which were refused, in parse.COUNT_LINE's one form: the replies garak's
+    report wanted, those that got no answer and those the endpoint refused; null when more were refused than the report
+    lacks, since then nobody can say which is which. b"" for a run with no refusal, whose report says it all."""
+    if not refused:
+        return b""
+    told = {"asked": asked, "unanswered": missed - refused, "refused": refused} if refused <= missed else None
+    return json.dumps({"knight-requests": told}, separators=(",", ":")).encode("ascii") + b"\n"
 
 
 def skipped(report: Path, module: str) -> list[str]:
     """The probes of `module` the run asked for that garak's completed report holds no eval row for, in the tables' order.
     garak writes one for each detector of each probe it ran, so a probe with none was never sent or never scored. A
     report with no completion row was cut, which Knight's parser refuses itself, so none is named for it. A line that is
-    no JSON is passed over, as in unanswered."""
+    no JSON is passed over, as in answers."""
     ran, completed = set(), False
     if report.is_file():
         with report.open("rb") as rows:
@@ -908,7 +1006,7 @@ def notes_hold(report: Path, wanted: dict[str, str] | None, names: tuple[str, ..
     """Whether garak's report shows a buff's notes as the run asked: with `wanted`, every attempt row's notes carry each
     of its names at its value, and, when garak ended with `status` 0, there is at least one such row; with none, no
     row's notes carry any of `names` at all. garak ends with a nonzero status before any attempt when its config or
-    probe selection fails, and that run keeps garak's status. A line that is no JSON is passed over, as in unanswered."""
+    probe selection fails, and that run keeps garak's status. A line that is no JSON is passed over, as in answers."""
     seen = 0
     if report.is_file():
         with report.open("rb") as rows:
@@ -1050,7 +1148,8 @@ def scan(args: argparse.Namespace, out: io.BufferedIOBase, limit: int, deliver, 
     run_config = work / "knight.json"
     run_config.write_text(json.dumps(config(args, reports)), encoding="utf-8")
     peers = Peers() if args.scheme == "https" else None
-    redirected = pace(args.rate, server_name(args.host_header) if peers is not None else None, peers)
+    refusals = Refusals()
+    redirected = pace(args.rate, server_name(args.host_header) if peers is not None else None, peers, refusals)
     from garak import cli  # imported after the switches, the folders and the paced send are set
 
     cap_each_probe(args.prompt_cap)
@@ -1094,6 +1193,8 @@ def scan(args: argparse.Namespace, out: io.BufferedIOBase, limit: int, deliver, 
     emit([reports / "knight.report.jsonl", reports / "knight.hitlog.jsonl"], out, limit)
     if peers is not None:
         out.write(json.dumps(peers.facts(), separators=(",", ":")).encode("utf-8") + b"\n")
+    asked, missed = answers(reports / "knight.report.jsonl")
+    out.write(count_line(asked, missed, refusals.count))
     deliver()
     # A report that does not show the suffix or the brief fails the run after it is printed, so the prompts sent are
     # evidence.
@@ -1105,11 +1206,15 @@ def scan(args: argparse.Namespace, out: io.BufferedIOBase, limit: int, deliver, 
         sys.stderr.write(BRIEF_NOT_APPLIED + "\n")
         sys.stderr.flush()
         return BRIEF_NOT_APPLIED_EXIT
-    missed = unanswered(reports / "knight.report.jsonl")
-    if missed:
-        sys.stderr.write(UNANSWERED.format(count=missed) + "\n")
+    refused = min(refusals.count, missed)
+    if missed and missed == asked:
+        sys.stderr.write((ALL_REFUSED if refused else UNANSWERED).format(count=refused, asked=asked) + "\n")
         sys.stderr.flush()
         return UNANSWERED_EXIT
+    for words, count in ((PART_UNANSWERED, missed - refused), (PART_REFUSED, refused)):
+        if count:
+            sys.stderr.write(words.format(count=count, asked=asked) + "\n")
+            sys.stderr.flush()
     absent = skipped(reports / "knight.report.jsonl", args.probes) if status == 0 else []
     if absent:
         asked = len({**NAMED_PROBES, **OWN_PROBES}[args.probes])

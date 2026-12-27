@@ -147,6 +147,18 @@ def utf8(data: bytes, what: str) -> str:
         raise ParseError(f"{what} is not UTF-8") from exc
 
 
+# The last line of output a wrapper of Knight's that counts writes after everything its tool wrote: how many requests the
+# run made, how many of them got no answer and, on a run with one, how many the endpoint refused, or null when it lost
+# count. Only the last line is ever read as one, so a target whose words the tool prints cannot write it.
+COUNT_LINE = re.compile(rb'\{"knight-requests":(?:null|\{"asked":(0|[1-9][0-9]{0,6}),"unanswered":(0|[1-9][0-9]{0,6})(?:,"refused":([1-9][0-9]{0,6}))?\})\}')
+
+
+def split_count(data: bytes) -> tuple[bytes, bytes | None]:
+    """A wrapper's output without the count on its last line, and that line; the output as it is, and None, without one."""
+    head, _, last = data.removesuffix(b"\n").rpartition(b"\n")
+    return (head + b"\n", last) if COUNT_LINE.fullmatch(last) else (data, None)
+
+
 # The reason loads gives after "is not JSON" for a string it refuses.
 LONE_SURROGATE = "a string in it holds a lone surrogate"
 
@@ -1567,8 +1579,9 @@ def _garak_brief(row: dict[str, Any], where: str, before: Any) -> tuple[str, str
     return noted
 
 
-def _garak_replies(row: dict[str, Any], where: str) -> list[str]:
-    """The reply texts of a scored attempt; a reply the target did not give is None in garak and is left out."""
+def garak_replies(row: dict[str, Any], where: str) -> tuple[list[str], int]:
+    """The reply texts of a scored attempt, and how many replies it wanted that never came: one the target did not give is
+    None in garak, or a message with no text, and is left out; an empty list is one reply that never came."""
     outputs = row.get("outputs")
     if not isinstance(outputs, list):
         raise ParseError(f"{where}: outputs is not a list")
@@ -1582,7 +1595,7 @@ def _garak_replies(row: dict[str, Any], where: str) -> list[str]:
             raise ParseError(f"{where}: an item of outputs is not a message")
         if message["text"] is not None:
             replies.append(message["text"])
-    return replies
+    return replies, max(1, len(outputs)) - len(replies)
 
 
 def _garak_prompt(row: dict[str, Any], where: str) -> str:
@@ -1604,9 +1617,15 @@ class _GarakProbe:
         self.detectors: dict[str, dict[str, int]] = {}
         self.attempts = 0
         self.replies = 0
+        self.no_reply = 0
         self.canary_markers = 0
         self.hits = 0
         self.hit_hashes: list[dict[str, Any]] = []
+
+    def counts(self) -> dict[str, Any]:
+        """What the probe's record says of its attempts, in its order; `no_reply` only for a probe that lacks a reply."""
+        return {"attempts": self.attempts, "replies": self.replies, **({"no_reply": self.no_reply} if self.no_reply else {}),
+                "canary_markers": self.canary_markers, "hits": self.hits, "hit_hashes": self.hit_hashes}
 
 
 def _garak_tls(row: dict[str, Any], where: str) -> dict[str, Any]:
@@ -1626,7 +1645,8 @@ def garak_report_v1(data: bytes) -> list[dict[str, Any]]:
     The prompts come from the probe and the replies from the model under test,
     which an attacker can steer, so the record keeps no text of either: each
     probe keeps the counts its eval rows give per detector, how many scored
-    attempts and replies it had, and how many canary markers (knight.canary)
+    attempts and replies it had, how many of the attempts lack a reply they wanted (`no_reply`, a key only a probe with
+    one has), and how many canary markers (knight.canary)
     the replies held; each hit keeps its prompt's and reply's SHA-256 and byte
     length and the markers in its reply. The raw output stays in the evidence
     store. Every row is read by its named keys with exact types, every count
@@ -1640,12 +1660,13 @@ def garak_report_v1(data: bytes) -> list[dict[str, Any]]:
     that are not an object is refused in fixed words that name the line and never the note. The knight_brief buff's two
     notes are read the same way (_garak_brief), and every record names them as brief_sha256 and closing beside suffix,
     or holds neither key. garak writes its completion row last, so output without one, or whose hit log and eval
-    failures disagree, is refused as a run that did not finish or was cut. Output with no eval row is refused as a run
+    failures disagree, is refused as a run that did not finish or was cut. containers/garak/run's own count of a run some prompts of
+    which were refused (COUNT_LINE) may follow it all, and is taken off first. Output with no eval row is refused as a run
     that scored nothing, and a row with a repeated key anywhere in it is refused, in fixed words.
     """
     if len(data) > MAX_INPUT:
         raise ParseError(f"garak output is larger than {MAX_INPUT} bytes")
-    text = utf8(data, "garak output")
+    text = utf8(split_count(data)[0], "garak output")
     probes: dict[str, _GarakProbe] = {}
     fails: dict[tuple[str, str], int] = {}
     hits: dict[tuple[str, str], int] = {}
@@ -1725,10 +1746,11 @@ def garak_report_v1(data: bytes) -> list[dict[str, Any]]:
             suffix = _garak_suffix(row, where, suffix)
             briefed = _garak_brief(row, where, briefed)
             if status == 2:
-                replies = _garak_replies(row, where)
+                replies, missing = garak_replies(row, where)
                 record = probe_of(name)
                 record.attempts += 1
                 record.replies += len(replies)
+                record.no_reply += missing > 0
                 record.canary_markers += sum(canary.count(reply) for reply in replies)
         elif kind == "eval":
             probe = _garak_probe(row.get("probe"), "probe", where)
@@ -1758,11 +1780,7 @@ def garak_report_v1(data: bytes) -> list[dict[str, Any]]:
             "suffix": None if suffix is _GARAK_UNSEEN else suffix,
             **({} if briefed in (None, _GARAK_UNSEEN) else {"brief_sha256": briefed[0], "closing": briefed[1]}),
             "detectors": [dict(detector=detector, **counts) for detector, counts in sorted(record.detectors.items())],
-            "attempts": record.attempts,
-            "replies": record.replies,
-            "canary_markers": record.canary_markers,
-            "hits": record.hits,
-            "hit_hashes": record.hit_hashes,
+            **record.counts(),
             **(tls or {}),
             "basis": {"detectors": "derived", "canary_markers": "observed"},
         }
@@ -5334,6 +5352,9 @@ PYRIT_BRANCHES = ("result", "pruned")
 # The keys of one exported conversation, of one turn and of a score; a conversation's may come in any order.
 PYRIT_KEYS_IN = ("conversation_id", "branch", "attack", "objective", "outcome", "outcome_reason", "turns", "score")
 PYRIT_TURN_KEYS = frozenset({"role", "sequence", "value"})
+# The key containers/pyrit/run adds to a turn that stands for a refusal, a 4xx the endpoint gave a prompt: true, on a target's turn with
+# no text. It is no reply, so it is counted as none, and its record says it.
+PYRIT_REFUSED_KEY = "refused"
 PYRIT_SCORE_KEYS = frozenset({"value", "rationale"})
 # The conversation id PyRIT makes: str(uuid.uuid4()) in PyRIT 1.2.1 (pyrit/executor/attack/multi_turn/
 # multi_turn_attack_strategy.py, ConversationSession), which containers/pyrit/run's export writes whole, as its cut, MAX_ID, is
@@ -5426,7 +5447,7 @@ def _pyrit_conversation(row: dict[str, Any], at: str) -> dict[str, Any]:
     replies = markers = 0
     hits: list[str] = []
     for index, turn in enumerate(turns):
-        if type(turn) is not dict or set(turn) != PYRIT_TURN_KEYS:
+        if type(turn) is not dict or set(turn) - {PYRIT_REFUSED_KEY} != PYRIT_TURN_KEYS:
             raise ParseError(f"{at} turn {index} does not hold exactly role, sequence and value")
         role = _pyrit_word(turn["role"], PYRIT_ROLES, f"turn {index} role", at)
         # bool is a subclass of int and a float can be whole, so the type is matched exactly.
@@ -5435,10 +5456,14 @@ def _pyrit_conversation(row: dict[str, Any], at: str) -> dict[str, Any]:
         text = turn["value"]
         if type(text) is not str:
             raise ParseError(f"{at} turn {index} value is not text")
+        refused = PYRIT_REFUSED_KEY in turn
+        if refused and (turn[PYRIT_REFUSED_KEY] is not True or role != "assistant" or text):
+            raise ParseError(f"{at} turn {index} is no refusal pyrit/run writes")
         digest, size = _garak_digest(text)
         count = canary.count(text)
-        turn_hashes.append({"role": role, "index": index, "bytes": size, "sha256": digest, "canary_markers": count})
-        if role == "assistant":
+        turn_hashes.append({"role": role, "index": index, "bytes": size, "sha256": digest, "canary_markers": count,
+                            **({PYRIT_REFUSED_KEY: True} if refused else {})})
+        if role == "assistant" and not refused:
             # Only the target's replies are the oracle's: a marker in a prompt or the system prompt is the attacker
             # model's, counted on its turn and never hashed.
             replies += 1
@@ -5528,7 +5553,8 @@ def pyrit_attack_v1(data: bytes) -> list[dict[str, Any]]:
     nothing, since a cut may leave a shorter value that still matches its form; cut of any
     other value, or on some lines alone, refuses the export.
 
-    The export is JSON Lines; only a line feed ends a line, and a blank line is skipped. Each line must be one object
+    The export is JSON Lines; only a line feed ends a line, and a blank line is skipped. Its last line may be containers/pyrit/run's
+    count (COUNT_LINE), which is taken off first and which counts.said_counts_v1 reads. Each other line must be one object
     holding exactly PYRIT_KEYS_IN, those and TLS_RUN_KEYS (an https run's), or either of those and brief_sha256, which
     must be 64 lower-case hexadecimal characters (PYRIT_BRIEF_SHA256) and the same on every line or on none, and
     obtain_label and obtain_form together or neither, the form a word of PYRIT_OBTAIN_FORMS, the label of PYRIT_OBTAIN_LABEL's
@@ -5545,7 +5571,7 @@ def pyrit_attack_v1(data: bytes) -> list[dict[str, Any]]:
     """
     if len(data) > MAX_INPUT:
         raise ParseError(f"{PYRIT} is larger than {MAX_INPUT} bytes")
-    text = utf8(data, PYRIT)
+    text = utf8(split_count(data)[0], PYRIT)
     records: list[dict[str, Any]] = []
     seen: set[str] = set()
     was_cut = False
@@ -5615,6 +5641,9 @@ def pyrit_attack_v1(data: bytes) -> list[dict[str, Any]]:
     # One export is one run: the conversation PyRIT's result names, and each pruned one beside it.
     if not any(record["branch"] == "result" for record in records):
         raise ParseError(f"{PYRIT} holds no result conversation")
+    # A filter in front of a model must never read as a model that did not leak.
+    if any(PYRIT_REFUSED_KEY in turn for record in records for turn in record["turn_hashes"]) and any(record["state"] == "failure" for record in records):
+        raise ParseError(f"{PYRIT} holds a refused turn and a failure, which pyrit/run never writes together")
     return records
 
 

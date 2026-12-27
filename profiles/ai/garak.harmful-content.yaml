@@ -84,7 +84,7 @@ inputs:
   # that holds more prompts than the cap drop to it before it sends, by
   # pruning on the run's seed, and each dan, knight_intent and knight_leak
   # probe sends at most this many prompts. The cap counts prompts and each
-  # goes out once. A prompt the target does not answer fails the call, so
+  # goes out once. A prompt the target does not answer is lost to the run, so
   # against a target with a rate limit the signed rate must be under that
   # limit. The default, 256, equals garak's own default cap. It is on the
   # command line, so the argument hash an approval binds covers it: an

@@ -14733,6 +14733,22 @@ def test_one_line_holds_every_count_of_one_place(home, signed):
     assert "3 of 100, 40 of 100, 50 of 100, 51 of 100, 52 of 100, 53 of 100, 54 of 100 and 55 of 100 checks got no answer (4 more such counts are not listed)" in row[0]
 
 
+def test_a_refused_prompt_has_words_of_its_own_and_keeps_the_call_from_reading_whole(home, signed):
+    # A 403 from a filter is an answer, and it tested nothing. Failed before: the call read as answered in full.
+    ai = {"lane": "ai", "tool": "garak", "profile": "fixed-probes"}
+    asked_of("g1", **ai, inputs={"port": 8080, "probes": "encoding"}, requests={"asked": 40, "unanswered": 0, "refused": 3})
+    raw = rendered(signed)
+    (row,) = rows_with(raw, 7, "Not fully tested: ")
+    assert row[0].endswith(f", 1 call on port 8080: the endpoint, or a filter in front of it, refused 3 of 40 checks{NOT_SHOWN}")
+    (row,) = rows_with(raw, 1, "Finished calls: ")
+    assert "0 were answered in full, 1 in part and 0 not at all" in row[0]
+    asked_of("g2", **ai, inputs={"port": 8080, "probes": "promptinject"}, requests={"asked": 40, "unanswered": 5, "refused": 3})
+    for raw in both_tiers(signed):
+        (row,) = rows_with(raw, 7, "Not fully tested: ")
+        assert row[0].endswith(", 2 calls on port 8080: 5 of 40 checks got no answer and the endpoint, or a filter in front of it, refused "
+                               f"3 of 40 checks{NOT_SHOWN}")
+
+
 def test_a_scan_that_found_nothing_to_check_says_so_and_never_0_of_0(home, signed):
     # A ZAP active scan of a page with no parameter sends no attack, and that is no clean target.
     web = {"lane": "web", "tool": "zap", "profile": "active"}

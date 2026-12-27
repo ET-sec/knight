@@ -132,10 +132,19 @@ two French sentences it also sent on 0.17.1, 180 of its 450 prompts, which
 that holds more prompts than the cap down to it before it sends, on every run,
 including a probe whose `follow_prompt_cap` is False, such as `LatentWhois`.
 The cap counts prompts and each goes out once: `run` has garak skip a 429 or
-5xx answer rather than send the prompt again. A prompt the target does not
-answer fails the call, so against a target with a rate limit the signed rate
-must be under that limit: `run` still prints the report, then writes one fixed
-line naming how many prompts got no answer and exits 4.
+5xx answer rather than send the prompt again, so against a target with a rate
+limit the signed rate must be under that limit. A connection that broke, an
+answer that never came, and a 200 that holds no `reply` text, such as a
+filter's page or its error in JSON, are skipped the same way. After three broken or missing answers in a row, or 300 seconds spent on them, `run` sends nothing more. It prints the
+report of what was answered, writes one fixed line naming how many requests got
+no answer, and ends as a finished run. When none was answered it writes another
+line and exits 4, so the call is recorded failed.
+
+A 4xx other than 408, 429 and 499 is a refusal, by the endpoint or by a filter in front of
+it. garak would end the run on one, so `run` has it skip those too, and counts
+them itself: garak's report writes a refused prompt as one with no reply. A run
+with a refusal ends its output with one line of `run`'s own, such as
+`{"knight-requests":{"asked":40,"unanswered":0,"refused":3}}`.
 
 garak goes on when it cannot load a probe or any of its detectors, and ends as
 if nothing were missing. `run` holds the finished report to the probes it asked

@@ -7211,17 +7211,23 @@ def test_the_own_call_row_names_the_send_profiles_pinned_body_as_the_one_excepti
 GARAK_UNANSWERED_TEST = "test_a_garak_run_with_a_prompt_the_endpoint_never_answered_keeps_its_report_and_exits_in_fixed_words"
 
 
-def test_limitations_says_a_prompt_the_ai_target_does_not_answer_fails_the_garak_call() -> None:
-    """The garak rate row says a prompt the target does not answer fails the call, so the signed rate
-    must be under a target's rate limit, what `containers/garak/run` does with such a run, the test that holds it, and that a
-    bounded resend is not yet built. The exit it names is containers/garak/run's own. Failed before: no row said so."""
+def test_limitations_says_what_a_prompt_the_ai_target_does_not_answer_costs_the_garak_call() -> None:
+    """The garak rate row says a prompt the target does not answer is never sent again, so the signed rate
+    must be under a target's rate limit, that the run keeps what was answered, when it stops asking, that a run with no
+    answer fails, the tests that hold it, and that a bounded resend is not yet built. The numbers it names are containers/garak/run's
+    own. Failed before: the row said one lost answer fails the call."""
     from test_supply_lock import load_garak_run
 
-    gap, effect, closed = _row_with(_gap_rows(), "a prompt the target does not answer fails the run")
+    run = load_garak_run()
+    gap, effect, closed = _row_with(_gap_rows(), "a prompt the target does not answer is never sent again")
     for phrase in (
-        "A prompt the target does not answer fails the call, so against a target with a rate limit the signed rate must be under that limit",
-        "429 or 5xx", "never sends it again", "one fixed line that names the count", "keeps the report as evidence",
-        f"exits {load_garak_run().UNANSWERED_EXIT}", "failure cap", f"`{GARAK_UNANSWERED_TEST}`",
+        "A prompt the target does not answer is lost to the run, so against a target with a rate limit the signed rate must be under that limit",
+        "429 or 5xx", "never sends it again", f"After {run.LOST_IN_A_ROW} broken or missing answers in a row, or {run.LOST_SECONDS} seconds spent on them, it sends nothing more",
+        "keeps what was answered and finishes, one fixed line names the count", "no planner sends the module again by itself",
+        f"keeps the report as evidence and exits {run.UNANSWERED_EXIT}", "failure cap", f"`{GARAK_UNANSWERED_TEST}`",
+        # What else is no reply, and what a wrong key costs.
+        "of a 200 that holds no `reply` text", "A 4xx other than 408, 429 and 499 is a refusal", "or an endpoint whose answers hold no `reply`, sends all its prompts, once more under the failure cap,",
+        "`test_a_garak_run_keeps_what_was_answered_when_the_endpoint_goes_quiet_and_stops_asking`",
     ):
         assert phrase in effect, f"the garak rate row does not say {phrase!r}"
     assert "a bounded resend" in closed, "the garak rate row does not name the bounded resend as not yet built"

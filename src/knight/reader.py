@@ -155,19 +155,20 @@ def pyrit_replies(data: bytes) -> list[dict[str, Any]]:
 
     The export is held to pyrit_attack_v1 first, every rule of it, so nothing it refuses is read here and it holds
     exactly one result conversation; then that line's assistant turns are taken in order. A pruned conversation's
-    replies are neither counted nor read, so none of them reserves a model call. Nothing else of the export leaves
-    this function.
+    replies are neither counted nor read, so none of them reserves a model call. containers/pyrit/run's count, the export's last
+    line, is no conversation and is taken off as the parser takes it. Nothing else of the export leaves this function.
     """
     parse.pyrit_attack_v1(data)
     replies, texts = 0, list[str]()
-    for raw in parse.utf8(data, parse.PYRIT).split("\n"):
+    for raw in parse.utf8(parse.split_count(data)[0], parse.PYRIT).split("\n"):
         if not raw.strip(" \t\r"):
             continue
         row = parse.loads(raw, parse.PYRIT, unique_keys=True)
         if row["branch"] != "result":
             continue
         for turn in row["turns"]:
-            if turn["role"] != "assistant":
+            # A refused turn is no reply: the endpoint gave a 4xx, and the export holds no word of it.
+            if turn["role"] != "assistant" or parse.PYRIT_REFUSED_KEY in turn:
                 continue
             replies += 1
             if len(texts) < MAX_REPLIES:

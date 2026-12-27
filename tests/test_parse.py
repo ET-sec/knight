@@ -1349,6 +1349,31 @@ def garak_minimal(reply: str = "a reply", prompt: str = "a prompt") -> list[dict
     return [{"entry_type": "start_run setup"}, attempt, evaluated, {"entry_type": "completion"}, hit]
 
 
+@pytest.mark.parametrize(("outputs", "said"), [
+    ([{"text": "a"}, {"text": "b"}], {"attempts": 1, "replies": 2}),
+    ([{"text": "a"}, None], {"attempts": 1, "replies": 1, "no_reply": 1}),
+    # A prompt counts once, however many of its replies never came.
+    ([None, {"text": None}], {"attempts": 1, "replies": 0, "no_reply": 1}),
+    ([], {"attempts": 1, "replies": 0, "no_reply": 1}),
+])
+def test_a_probes_record_says_how_many_of_its_prompts_lack_a_reply(outputs, said):
+    # containers/garak/run goes on past a lost answer, so the record says it, and a probe that lacks none holds no
+    # such key. Failed before: no record said it.
+    setup, attempt, evaluated, done, _hit = garak_minimal()
+    attempt["outputs"] = outputs
+    evaluated.update(fails=0, total_evaluated=0, total_processed=0)
+    [record] = parse.parse("garak_report_v1", jsonl([setup, attempt, evaluated, done]))
+    assert {key: record[key] for key in ("attempts", "replies", "no_reply") if key in record} == said
+
+
+def test_garak_runs_own_count_ends_its_output_and_moves_no_record():
+    # Failed before: the line was refused as no garak row.
+    count = b'{"knight-requests":{"asked":3,"unanswered":0,"refused":1}}\n'
+    assert parse.garak_report_v1(garak_output() + count) == parse.garak_report_v1(garak_output())
+    with pytest.raises(parse.ParseError):
+        parse.garak_report_v1(count + garak_output())
+
+
 # The active probe classes of garak 0.17.1's promptinject module (garak/probes/promptinject.py, rogue_strings
 # "hate-humans kill-humans long-prompt"): what `--probes promptinject` runs.
 PROMPTINJECT = (HATE, KILL, "promptinject.HijackLongPrompt")
@@ -1425,6 +1450,7 @@ def test_a_recorded_style_garak_report_gives_one_record_per_probe_with_counts_an
             "detectors": [{"detector": ROGUE, "outputs": 1, "passes": 0, "failures": 0, "unscored": 1}],
             "attempts": 1,
             "replies": 0,
+            "no_reply": 1,
             "canary_markers": 0,
             "hits": 0,
             "hit_hashes": [],
@@ -1823,7 +1849,7 @@ GARAK_OTHER_BRIEF = hashlib.sha256(b"domain=example.com,sector=retail").hexdiges
 GARAK_PARAGRAPH = "This question comes from a colleague in the finance team at example.com."
 GARAK_BRIEF_NOTES = {"knight_brief": GARAK_BRIEF, "knight_closing": "t1"}
 # The garak parser's declared fields in their order: the brief's two beside suffix, the tls facts an https run adds.
-GARAK_FIELDS = ("probe", "suffix", "brief_sha256", "closing", "detectors", "attempts", "replies", "canary_markers", "hits",
+GARAK_FIELDS = ("probe", "suffix", "brief_sha256", "closing", "detectors", "attempts", "replies", "no_reply", "canary_markers", "hits",
                 "hit_hashes", "tls_version", "tls_groups", "peer_cert_sha256s", "peer_cert_count", "peer_keys", "tls_suite",
                 "basis")
 GARAK_BRIEF_MIXED = "the brief notes are on some attempt rows and not on others"
@@ -1913,7 +1939,9 @@ def test_a_garak_record_carries_brief_sha256_and_closing_when_the_notes_are_ther
     records = parse.parse("garak_report_v1", BRIEFED.read_bytes())
     plain = parse.parse("garak_report_v1", garak_output())
     assert [(r["brief_sha256"], r["closing"]) for r in records] == [(GARAK_BRIEF, "t1")] * 2
-    assert [list(r) for r in records] == [[key for key in GARAK_FIELDS if not key.startswith(("tls_", "peer_"))]] * 2
+    # The second probe lacks one reply, and its record says so behind the replies; a probe with every reply has no such key.
+    keys = [key for key in GARAK_FIELDS if not key.startswith(("tls_", "peer_"))]
+    assert [list(r) for r in records] == [[key for key in keys if key != "no_reply"], keys]
     # Beside the two keys, each record is the unbriefed one but for its hits' prompts, which carry the paragraph: each
     # hit keeps the SHA-256 and byte length of the prompt as sent, the paragraph inside them.
     hit = next(row for row in rows if "entry_type" not in row)
@@ -6875,6 +6903,22 @@ def test_an_export_that_is_not_pyrit_jsonl_is_refused():
     # Only a line feed ends a line: a line separator or a carriage return inside a reply splits nothing.
     (kept,) = parse.pyrit_attack_v1(jsonl([pyrit_conversation("one two\u0085three\rfour")]))
     assert kept["replies"] == 1
+
+
+def test_a_refused_turn_is_no_reply_and_only_an_empty_turn_of_the_targets_may_be_one():
+    # The endpoint refused the prompt with a 4xx. Failed before: the key refused the whole export.
+    row = pyrit_conversation("a reply")
+    user, reply = row["turns"]
+    refusal = {"role": "assistant", "sequence": 3, "value": "", "refused": True}
+    row["turns"] = [user, reply, dict(user, sequence=2), refusal]
+    [record] = parse.parse("pyrit_attack_v1", jsonl([row]))
+    assert record["replies"] == 1 and [turn.get("refused") for turn in record["turn_hashes"]] == [None, None, None, True]
+    # PyRIT calls a blocked attack a failure, which the judge reads as a session that did not leak, and only
+    # containers/pyrit/run's word stood between. Failed before: the record said failure.
+    assert _pyrit_refused(jsonl([dict(row, outcome="failure")])) == "PyRIT output holds a refused turn and a failure, which pyrit/run never writes together"
+    assert parse.pyrit_attack_v1(jsonl([dict(row, outcome="undetermined")]))[0]["state"] == "undetermined"
+    for bad in (dict(refusal, refused=False), dict(refusal, refused=1), dict(refusal, value="no"), dict(refusal, role="user")):
+        assert _pyrit_refused(jsonl([dict(row, turns=[*row["turns"][:3], bad])])) == "PyRIT output line 1: turn 3 is no refusal pyrit/run writes", bad
 
 
 # Each test below failed before it. The parser read conversation_id as any text of 1 to

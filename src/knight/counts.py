@@ -1,6 +1,7 @@
 """The counters: how many of a finished call's checks got an answer, read from the tool's own output.
 
-Each function takes the bytes a call's parser read and returns one record, `asked`, `unanswered` and `extraports`, or
+Each function takes the bytes a call's parser read and returns one record, `asked`, `unanswered` and `extraports`, and
+`refused` when the endpoint refused some of what it was asked, or
 raises parse.ParseError when the output holds no sound count. It holds numbers and closed words alone, never a text a
 target sent. The run loop calls none of them itself: counting.py runs each in the parser sandbox, whose child imports
 this module by its name, so it imports knight.parse and nothing else of Knight.
@@ -32,8 +33,8 @@ MAX_GROUPS = 64
 MAX_ASKED = 65535
 
 
-def _record(asked: int, unanswered: int, extraports: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    return [{"asked": asked, "unanswered": unanswered, "extraports": extraports}]
+def _record(asked: int, unanswered: int, extraports: list[dict[str, Any]] | None = None, refused: int = 0) -> list[dict[str, Any]]:
+    return [{"asked": asked, "unanswered": unanswered, "extraports": extraports, **({"refused": refused} if refused else {})}]
 
 
 def _nmap_state(value: str | None) -> str:
@@ -105,6 +106,47 @@ def agent_counts_v1(data: bytes) -> list[dict[str, Any]]:
             if line["status"] != 0 and line["status"] not in parse.GATEWAY:
                 answered.add(line["index"])
     return _record(len(parse.AGENT_PATHS), len(parse.AGENT_PATHS) - len(answered))
+
+
+def _told(line: bytes | None) -> tuple[int, int, int]:
+    """What a wrapper's count line says: the requests asked, those that got no answer and those refused."""
+    told = parse.COUNT_LINE.fullmatch(line) if line is not None else None
+    if told is None or told[1] is None:
+        raise parse.ParseError("the output ends with no count of its requests")
+    asked, unanswered, refused = int(told[1]), int(told[2]), int(told[3] or 0)
+    if unanswered + refused > asked or asked > MAX_ASKED:
+        raise parse.ParseError("the output ends with a count no run has")
+    return asked, unanswered, refused
+
+
+def said_counts_v1(data: bytes) -> list[dict[str, Any]]:
+    """The count a wrapper of Knight's wrote on its output's last line (parse.COUNT_LINE). An output with no such line, as an
+    image built before it writes, one that lost count, and numbers no run has leave no sound count."""
+    asked, unanswered, refused = _told(parse.split_count(data)[1])
+    return _record(asked, unanswered, refused=refused)
+
+
+def garak_counts_v1(data: bytes) -> list[dict[str, Any]]:
+    """The replies garak's scored attempts wanted, one for each prompt and generation, and those that never came, as
+    containers/garak/run's answers counts them. garak writes a prompt the endpoint refused as one it never answered, so a run with a
+    refusal ends in containers/garak/run's own count, which must agree with the rows; with no such line none was refused."""
+    if len(data) > parse.MAX_INPUT:
+        raise parse.ParseError(f"garak output is larger than {parse.MAX_INPUT} bytes")
+    data, line = parse.split_count(data)
+    asked = missing = refused = 0
+    # Only a line feed ends a line, as parse.garak_report_v1 reads them.
+    for n, raw in enumerate(parse.utf8(data, "garak output").split("\n"), 1):
+        row = parse.loads(raw, f"garak line {n}", unique_keys=True) if raw.strip(" \t\r") else None
+        if isinstance(row, dict) and row.get("entry_type") == "attempt" and row.get("status") == 2:
+            replies, lost = parse.garak_replies(row, f"garak line {n}")
+            asked, missing = asked + len(replies) + lost, missing + lost
+    if asked > MAX_ASKED:
+        raise parse.ParseError("garak output wants more replies than one run asks for")
+    if line is not None:
+        told, unanswered, refused = _told(line)
+        if (told, unanswered + refused) != (asked, missing):
+            raise parse.ParseError("garak output's own count is not that of its rows")
+    return _record(asked, missing - refused, refused=refused)
 
 
 def api_map_counts_v1(data: bytes) -> list[dict[str, Any]]:

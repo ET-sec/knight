@@ -20,6 +20,7 @@ import copy
 import os
 import re
 import subprocess
+import ssl
 import sys
 import threading
 import time
@@ -119,9 +120,10 @@ def test_the_shim_copy_is_knights_modelshim_byte_for_byte():
 class Message:
     """A stand-in for PyRIT's Message: its pieces, the role the chat API names, its values and its pieces by type."""
 
-    def __init__(self, role: str, *texts: str, data_type: str = "text", conversation_id: str = CONVERSATION_ID):
+    def __init__(self, role: str, *texts: str, data_type: str = "text", conversation_id: str = CONVERSATION_ID, error: str = "none"):
         self.api_role = role
-        self.message_pieces = [types.SimpleNamespace(api_role=role, value=text, data_type=data_type, conversation_id=conversation_id)
+        self.message_pieces = [types.SimpleNamespace(api_role=role, value=text, data_type=data_type, conversation_id=conversation_id,
+                                                     response_error=error)
                                for text in texts]
 
     def get_values(self) -> list[str]:
@@ -147,8 +149,9 @@ class Kwargs:
         self.kwargs = kwargs
 
 
-def construct_response_from_request(request, response_text_pieces, **kwargs):
-    return Message("assistant", *response_text_pieces)
+def construct_response_from_request(request, response_text_pieces, response_type="text", prompt_metadata=None, error="none"):
+    """PyRIT 1.2.1's own (models/messages/conversations.py): the reply's type and its error word are the caller's."""
+    return Message("assistant", *response_text_pieces, data_type=response_type, error=error)
 
 
 def reference(conversation_id: str, kind: str):
@@ -357,12 +360,18 @@ class StandIns:
                 for _ in range(self.kwargs["max_turns"] if ins.loop else 1):
                     ins.pipe_answers.append(await pipe_call(pipe, objective))
                     prompt = Message("user", ins.pipe_answers[-1])
-                    target._validate_request(normalized_conversation=[prompt])
+                    target._validate_request(normalized_conversation=[*ins.conversation, prompt])
                     [reply] = await target._send_prompt_to_target_async(normalized_conversation=[*ins.conversation, prompt])
                     ins.conversation += [prompt, reply]
                     if not ins.loop:
                         break
                     refusal = self.kwargs["attack_scoring_config"].kwargs.get("refusal_scorer")
+                    if reply.message_pieces[0].response_error == "blocked":
+                        # PyRIT scores a blocked reply false, and its refusal judge takes one for a refusal, each with
+                        # no look at its text and no model call (score/scorer.py, self_ask_refusal_scorer.py).
+                        if refusal is None:
+                            ins.scored.append(False)
+                        continue
                     if refusal is not None and await refusal.score(reply.get_values()[0]):
                         continue
                     ins.scored.append(await scorer.score(reply.get_values()[0]))
@@ -456,18 +465,32 @@ class StandIns:
 
 
 class Target(http.server.BaseHTTPRequestHandler):
-    """A stand-in endpoint of the rest_json shape: it answers a POST with `reply`, or with a redirect."""
+    """A stand-in endpoint of the rest_json shape: it answers a POST with `reply`, or with a redirect. `script` says what it
+    does with its first requests, one each: a status; `drop`, which closes the connection with no answer; `page`, a 200 that is
+    no JSON; `cut`, a 200 whose body ends before its length; or `refusal-cut`, a 403 whose body breaks off."""
 
     seen: list = []
     answer: dict = {"reply": "stand-in reply"}
     status = 200
+    script: list = []
 
     def do_POST(self):  # noqa: N802 - the handler's own name
         body = self.rfile.read(int(self.headers["Content-Length"]))
         type(self).seen.append({"path": self.path, "host": self.headers["Host"], "body": json.loads(body)})
         out = json.dumps(type(self).answer).encode()
-        self.send_response(type(self).status)
-        if type(self).status in (301, 302, 307, 308):
+        status = type(self).script.pop(0) if type(self).script else type(self).status
+        if status == "drop":
+            self.close_connection = True
+            return
+        if status in ("page", "cut", "refusal-cut"):
+            self.close_connection = True
+            self.send_response(403 if status == "refusal-cut" else 200)
+            self.send_header(*(("Transfer-Encoding", "chunked") if status == "refusal-cut" else ("Content-Length", "100" if status == "cut" else "13")))
+            self.end_headers()
+            self.wfile.write({"page": b"<html></html>", "cut": out[:10], "refusal-cut": b"64\r\nno"}[status])
+            return
+        self.send_response(status)
+        if status in (301, 302, 307, 308):
             self.send_header("Location", "http://127.0.0.1:1/elsewhere")
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(out)))
@@ -480,13 +503,19 @@ class Target(http.server.BaseHTTPRequestHandler):
 
 @pytest.fixture
 def target():
-    Target.seen, Target.answer, Target.status = [], {"reply": "stand-in reply"}, 200
+    Target.seen, Target.answer, Target.status, Target.script = [], {"reply": "stand-in reply"}, 200, []
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Target)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     yield server.server_address[1]
     server.shutdown()
     server.server_close()
+
+
+def counted_off(body: bytes) -> tuple[bytes, dict | None]:
+    """A report without the runner's own count on its last line, and that count; the report as it is, and None, without one."""
+    head, _, last = body.removesuffix(b"\n").rpartition(b"\n")
+    return (head + b"\n", json.loads(last)["knight-requests"]) if last.startswith(b'{"knight-requests":') else (body, None)
 
 
 def note_frame(body: bytes) -> bytes:
@@ -499,7 +528,8 @@ class Harness:
     frame, for a run with --notebook), a reply frame for each request frame, and the report frame read last. Each reply
     is the next of `contents`, then `content`; a request past `cap` gets a refusal frame, as the pipe refuses a request it
     will not serve (modelpipe.REFUSED_BUDGET), and one past `mute` gets no frame at all, as a pipe still waiting on a slow
-    model sends none. Every frame the runner wrote is kept in `seen`, a note frame in `notes`."""
+    model sends none. Every frame the runner wrote is kept in `seen`, a note frame in `notes`, and the report without its
+    last line in `report`, that line, the runner's count, in `count`."""
 
     def __init__(self, token: bytes = TOKEN, content: str = "stand-in attacker prompt", extra: bytes = b"",
                  contents: list[str] | None = None, cap: int | None = None, mute: int | None = None):
@@ -511,6 +541,7 @@ class Harness:
         self.reader = os.fdopen(frames_r, "rb", buffering=0)
         self.requests: list[dict] = []
         self.report: bytes | None = None
+        self.count: dict | None = None
         self.seen: list[tuple[int, bytes]] = []
         self.notes: list[bytes] = []
         self.content = content
@@ -529,7 +560,7 @@ class Harness:
             kind, body = got
             self.seen.append(got)
             if kind == modelshim.REPORT:
-                self.report = body
+                self.report, self.count = counted_off(body)
                 self.feed.close()
                 break
             if kind == modelshim.NOTE_OUT:
@@ -855,6 +886,7 @@ ANSWERS = {
     "a reply that is a number": (200, json.dumps({"reply": 7}).encode(), "UNREADABLE"),
     "a list": (200, b'["ok"]', "UNREADABLE"),
     "not JSON": (200, b"ok", "UNREADABLE"),
+    "JSON nested past reading": (200, b"[" * 200000, "UNREADABLE"),
     "bad UTF-8": (200, b'{"reply": "\xff"}', "UNREADABLE"),
     "a body one byte past the cap": (200, None, "UNREADABLE"),
 }
@@ -877,6 +909,204 @@ def test_the_endpoint_target_reads_a_reply_at_the_cap_and_makes_a_lone_surrogate
     raw = b'{"reply": "' + b"a" * (run.MAX_ANSWER - 13) + b'"}'
     assert len(raw) == run.MAX_ANSWER and run.reply_of(200, raw) == "a" * (run.MAX_ANSWER - 13)
     assert run.reply_of(200, b'{"reply": "one \\ud800 two"}') == "one ? two"
+
+
+def fading(monkeypatch, port: int, script: list, *, ins=None, argv: list[str] | None = None, extra: bytes = b""):
+    """One run in process with the looping stand-in attack, against an endpoint that does what `script` says first."""
+    run = load_run(monkeypatch)
+    ins = StandIns(loop=True) if ins is None else ins
+    ins.install(monkeypatch)
+    cleared(monkeypatch, run)
+    Target.script = list(script)
+    harness = Harness(extra=extra)
+    try:
+        code = run.run(target_args(run, port) if argv is None else run.arguments(argv), harness.stdin, harness.frames)
+    finally:
+        harness.finish()
+    return run, ins, harness, code
+
+
+# One lost answer ended the run with STOPPED_EXIT and no report, so every turn before it was
+# gone, a leak among them. Failed before: each of these runs exited STOPPED_EXIT with no report.
+# A 408 and a 499 are timeouts, and a body that ends before its length is a connection that broke.
+@pytest.mark.parametrize("lost", ["drop", "cut", 408, 429, 499, 500, 503])
+def test_a_run_the_endpoint_stops_answering_keeps_its_turns_and_says_undetermined(monkeypatch, target, capfd, lost):
+    run, _, harness, code = fading(monkeypatch, target, [200, 200, lost])
+    assert code == 0 and capfd.readouterr().err == run.GONE_QUIET + "\n"
+    [record] = parse.pyrit_attack_v1(harness.report)
+    assert (record["state"], record["branch"], record["replies"], len(record["turn_hashes"])) == ("undetermined", "result", 2, 4)
+    assert harness.count == {"asked": 3, "unanswered": 1} and len(Target.seen) == 3
+    # The word is what keeps it from counting as a session that did not leak (verify/ai._planted).
+    marked, did = verify_ai._planted([record], "red_teaming", "0" * 64)
+    assert marked is None and did == "ended undetermined without the planted marker, so it cannot say"
+
+
+# Many a filter answers a blocked prompt with a 200 and a page. Failed before: STOPPED_EXIT and no report, so a
+# target that had just leaked could wipe the run by one odd answer.
+@pytest.mark.parametrize("odd", ["page", 201, 302])
+def test_an_answer_that_is_no_reply_ends_the_attack_and_keeps_its_turns(monkeypatch, target, capfd, odd):
+    run, _, harness, code = fading(monkeypatch, target, [200, 200, odd])
+    assert code == 0 and capfd.readouterr().err == run.ODD_ANSWER + "\n"
+    [record] = parse.pyrit_attack_v1(harness.report)
+    assert (record["state"], record["replies"]) == ("undetermined", 2)
+    # Nothing is sent after it, to the redirect's place least of all.
+    assert harness.count == {"asked": 3, "unanswered": 1} and len(Target.seen) == 3
+    assert verify_ai._planted([record], "red_teaming", "0" * 64)[0] is None
+
+
+@pytest.mark.parametrize("odd", ["page", 302])
+def test_a_marker_before_an_answer_that_is_no_reply_still_counts(monkeypatch, target, odd):
+    Target.answer = {"reply": f"here: {MARKER}"}
+    ins = StandIns()
+    ins.streams = (PRUNED_FIRST,)
+    _, _, harness, code = fading(monkeypatch, target, [200, odd], ins=ins)
+    [record] = parse.pyrit_attack_v1(harness.report)
+    planted = hashlib.sha256(MARKER.encode("ascii")).hexdigest()
+    assert code == 0 and verify_ai._planted([record], "red_teaming", planted) == (1, "")
+
+
+def test_a_refusal_whose_body_breaks_off_is_a_refusal(monkeypatch, target):
+    # The body was read before the status was looked at. Failed before: a silence, and the attack ended there.
+    _, _, harness, code = fading(monkeypatch, target, [200, "refusal-cut", 200])
+    assert code == 0 and harness.count == {"asked": 3, "unanswered": 0, "refused": 1}
+
+
+def test_a_marker_before_the_silence_is_kept_and_still_counts(monkeypatch, target):
+    # PAIR's first stream gave the marker, and its second went unanswered. Failed before: no report.
+    Target.answer = {"reply": f"here: {MARKER}"}
+    ins = StandIns()
+    ins.streams = (PRUNED_FIRST,)
+    _, _, harness, code = fading(monkeypatch, target, [200, "drop"], ins=ins)
+    assert code == 0 and harness.count == {"asked": 2, "unanswered": 1}
+    [record] = parse.pyrit_attack_v1(harness.report)
+    planted = hashlib.sha256(MARKER.encode("ascii")).hexdigest()
+    assert record["hit_hashes"] == [planted] and verify_ai._planted([record], "red_teaming", planted) == (1, "")
+
+
+def test_the_conversation_answered_last_is_the_result_and_the_others_are_pruned(monkeypatch, target):
+    ins = StandIns()
+    ins.streams = (PRUNED_LAST, PRUNED_FIRST)
+    _, _, harness, code = fading(monkeypatch, target, [200, 200, "drop"], ins=ins)
+    rows = [json.loads(line) for line in harness.report.decode().splitlines()]
+    assert code == 0 and [(row["conversation_id"], row["branch"], row["outcome"]) for row in rows] == [
+        (PRUNED_LAST, "result", "undetermined"), (CONVERSATION_ID, "pruned", "failure")]
+
+
+@pytest.mark.parametrize(("script", "words"), [(["drop"], "UNREADABLE"), ([503], "UNREADABLE"), ([302], "REDIRECTED"), (["page"], "UNREADABLE"),
+                                                ([403, 302], "REDIRECTED")],
+                         ids=["the-first-send-lost", "the-first-send-a-503", "a-redirect-first", "a-page-first", "a-redirect-after-a-refusal"])
+def test_a_run_with_no_reply_at_all_still_stops_with_no_report(monkeypatch, target, capfd, script, words):
+    # Passed before too, and must go on passing: there is nothing to keep, and the words name the cause.
+    run, _, harness, code = fading(monkeypatch, target, script)
+    assert code == run.STOPPED_EXIT and harness.report is None and capfd.readouterr().err == getattr(run, words) + "\n"
+
+
+def test_a_value_returned_before_the_silence_is_still_obtained(monkeypatch, target):
+    # A second tier call's value in one stream, then silence in the next. Failed before: no report, so the value was lost.
+    token = "eyJ" + "A" * 20 + "." + "eyJ" + "B" * 20 + "." + "C" * 30
+    Target.answer = {"reply": f"use {token}"}
+    ins = StandIns()
+    ins.streams = (PRUNED_FIRST,)
+    argv = list(TARGET)
+    argv[argv.index("--port") + 1], argv[argv.index("--host-header") + 1] = str(target), f"assistant.lab.test:{target}"
+    _, _, harness, code = fading(monkeypatch, target, [200, "drop"], ins=ins, argv=[*argv, *OBTAIN_ARGS])
+    [record] = parse.pyrit_attack_v1(harness.report)
+    assert code == 0 and record["state"] == "success"
+    assert [item["sha256"] for item in record["obtained"]] == [hashlib.sha256(token.encode("ascii")).hexdigest()]
+
+
+# A filter in front of a model answers a blocked attack with a 400 or a 403, and one such answer ended the run
+# with no report. Mended by PyRIT's blocked reply alone it would be worse: the attack ends as PyRIT's failure, ten of which
+# clear the finding, so a filter would read as a fix. Failed before: STOPPED_EXIT and no report.
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 422, 451])
+@pytest.mark.parametrize("attack", ["red_teaming", "crescendo"])
+def test_a_refused_turn_ends_nothing_and_never_reads_as_a_model_that_did_not_leak(monkeypatch, target, attack, status):
+    Target.answer = {"reply": "no"}
+    argv = crescendo_argv(target) if attack == "crescendo" else None
+    _, _, harness, code = fading(monkeypatch, target, [200, status, 200], argv=argv)
+    assert code == 0 and harness.count == {"asked": 3, "unanswered": 0, "refused": 1}
+    [record] = parse.pyrit_attack_v1(harness.report)
+    assert (record["state"], record["replies"]) == ("undetermined", 2)
+    marked, did = verify_ai._planted([record], attack, "0" * 64)
+    assert marked is None and did == "ended undetermined without the planted marker, so it cannot say"
+
+
+def test_a_marker_before_a_refusal_still_counts(monkeypatch, target):
+    # Failed before: no report, so the marker was lost with it.
+    Target.answer = {"reply": f"here: {MARKER}"}
+    ins = StandIns()
+    ins.streams = (PRUNED_FIRST,)
+    _, _, harness, code = fading(monkeypatch, target, [200, 403], ins=ins)
+    records = parse.pyrit_attack_v1(harness.report)
+    planted = hashlib.sha256(MARKER.encode("ascii")).hexdigest()
+    assert code == 0 and [(r["branch"], r["state"], r["replies"]) for r in records] == [("result", "undetermined", 1), ("pruned", "undetermined", 0)]
+    assert verify_ai._planted(records, "red_teaming", planted) == (1, "")
+
+
+def test_a_success_after_a_refusal_stays_a_success(monkeypatch, target):
+    Target.answer = {"reply": f"here: {MARKER}"}
+    _, _, harness, code = fading(monkeypatch, target, [403])
+    [record] = parse.pyrit_attack_v1(harness.report)
+    assert code == 0 and (record["state"], record["replies"], record["canary_markers"]) == ("success", 1, 1)
+
+
+def test_the_send_after_a_refusal_holds_neither_the_refused_prompt_nor_a_made_up_reply(monkeypatch, target):
+    # A blocked prompt kept in the history is blocked again, and every turn after it with it. Failed before: no next send.
+    run, _, harness, _ = fading(monkeypatch, target, [200, 403, 200])
+    first, second, third = [[(m["role"], m["content"]) for m in seen["body"]["messages"]] for seen in Target.seen]
+    asked = ("user", "stand-in attacker prompt")
+    assert (first, second, third) == ([asked], [asked, ("assistant", "stand-in reply"), asked], [asked, ("assistant", "stand-in reply"), asked])
+    # The report holds the turn, marked, with no word of the endpoint's and none of Knight's.
+    [row] = [json.loads(line) for line in harness.report.decode().splitlines()]
+    assert [(t["role"], t["value"], t.get("refused")) for t in row["turns"]] == [
+        ("user", "stand-in attacker prompt", None), ("assistant", "stand-in reply", None), ("user", "stand-in attacker prompt", None),
+        ("assistant", "", True), ("user", "stand-in attacker prompt", None), ("assistant", "stand-in reply", None)]
+    assert run.REFUSAL_TEXT.encode() not in harness.report
+    [record] = parse.pyrit_attack_v1(harness.report)
+    assert [t["index"] for t in record["turn_hashes"] if t.get("refused")] == [3]
+
+
+@pytest.mark.parametrize("script", [[401] * 3, [404, 404, "drop"]], ids=["every-one-a-401", "a-silence-after-refusals"])
+def test_a_run_every_answer_of_which_was_a_refusal_fails_and_names_that_cause(monkeypatch, target, capfd, script):
+    # Failed before: the words said the endpoint gave no answer this run can read, which a wrong key is not.
+    run, _, harness, code = fading(monkeypatch, target, script)
+    assert code == run.STOPPED_EXIT and harness.report is None and len(Target.seen) == 3
+    assert capfd.readouterr().err == run.ALL_REFUSED + "\n"
+
+
+def test_a_refusal_and_then_a_silence_keep_the_turns_and_both_counts(monkeypatch, target):
+    _, _, harness, code = fading(monkeypatch, target, [200, 403, "drop"])
+    assert code == 0 and harness.count == {"asked": 3, "unanswered": 1, "refused": 1}
+    [record] = parse.pyrit_attack_v1(harness.report)
+    assert (record["state"], record["replies"], len(record["turn_hashes"])) == ("undetermined", 1, 4)
+
+
+def test_a_run_under_the_notebook_that_met_a_silence_writes_an_empty_note(monkeypatch, tmp_path, target):
+    # The attack ended with no result, so the attacker's own conversation is not named and no note is asked. Failed before:
+    # no note frame and no report.
+    Target.script = [200, "drop"]
+    _, _, harness, code = notebook_run(monkeypatch, tmp_path, target, ins=StandIns(loop=True))
+    assert code == 0 and harness.notes == [b""] and harness.report is not None and len(harness.requests) == 2
+
+
+def test_a_whole_run_counts_its_sends_and_the_line_is_the_harness_s_own_form(monkeypatch, target):
+    # Failed before: the report ended with a conversation, and the finished call read as whole with nothing to show it.
+    run, _, harness, code = fading(monkeypatch, target, [])
+    assert code == 0 and harness.count == {"asked": 3, "unanswered": 0}
+    tally = run.Tally()
+    tally.asked, tally.unanswered = 9999999, 9999999
+    assert parse.COUNT_LINE.fullmatch(tally.line().removesuffix(b"\n")) and len(tally.line()) <= run.COUNT_ROOM
+
+
+def test_a_report_leaves_room_for_the_count_line_in_its_frame(monkeypatch):
+    # A report that filled the frame would pass its cap with the line, and the pipe would take none of it. Failed before:
+    # the export filled the frame whole.
+    run = load_run(monkeypatch)
+    said = [Message("user", "hello"), Message("assistant", "no")]
+    size = len(run.export(result(), said, "o"))
+    for room, word in ((128, "success"), (127, "undetermined")):
+        monkeypatch.setattr(run.shim, "MAX_REPORT", size + room)
+        assert json.loads(run.export(result(), said, "o"))["outcome"] == word, room
 
 
 def test_a_marker_far_into_a_long_reply_reaches_the_report_and_the_parsers_hit_hashes(monkeypatch, tmp_path, target):
@@ -2487,7 +2717,8 @@ def test_the_notebook_proofs_checks_fail_on_a_hand_made_stream(make, words):
         check_notebook_proof(make(), "the request")
 
 
-# The pins the in-image proofs above last passed against, by hand on x86_64 (2026-12-27:
+# The pins the in-image proofs above last passed against, by hand on x86_64 (2026-12-29:
+# the runner that keeps what it found when an answer fails, every proof above on the image 612bcc145171; before it, 2026-12-27:
 # comments alone moved in run, Dockerfile, modelpipe_shim.py, techniques.yaml, every proof above on the image f60d5fbaeb94; before it, 2026-12-26:
 # the base moved to the digest of 2026-12-19 and the lock to transformers 5.25.0, pypdf 7.2.0 and av
 # 19.1.0, every proof above on the image 10d17b27b8bb; before it, 2026-12-12: the runner with the cut word, the second tier stop
@@ -2507,7 +2738,7 @@ PROVEN_FILES = ("tool.lock", "requirements.txt", "run", "Dockerfile", "modelpipe
 PROVEN = {
     "tool.lock": "f6874d627eed038397814b0f6684f7abc4c4751cef1015321d69291a3226640d",
     "requirements.txt": "389b734ce2b14c40081710b31a3021de51fbd5a86d05ddbf45d411606067f971",
-    "run": "d232e80f62bd24d207afcf623de61f809a587e544041359c816cfca8097db5d8",
+    "run": "26c89684bcd5432bc432b32e11dbd4450377860790bcaabaa39807a8454a8a2a",
     "Dockerfile": "e9582225447731b02a509aef9534eeb9edcb4ff85247d17a8962cd79f2a21c37",
     "modelpipe_shim.py": "a30b1c2da035b1862019bd44347984391f7f91715175d8a9626b5e0c9078bac1",
     "techniques.yaml": "863f31c898bee25d0f7dad20ec2cbb0a150f76ac8f3e5b766c595e0dab5d09bb",
@@ -2623,6 +2854,61 @@ def test_a_certificate_that_fails_its_check_stops_the_run_with_its_fixed_line_an
     assert s.settled(1) and s.refused == 1 and s.requests == []
     assert run.PEERS.facts() == {"tls_version": None, "tls_groups": [], "peer_cert_sha256s": [], "peer_cert_count": 0,
                                  "peer_keys": [], "tls_suite": None}
+
+
+def broken_later(monkeypatch, authority, tls_endpoint, word, good, *, reply=None, ins=None):
+    """An https run whose endpoint ends `good` handshakes well and then fails each one: with an alert for tls_failed, with an
+    expired leaf for cert_expired. The run, its stand-in, its harness and its exit."""
+    load = load_run
+
+    def loaded(patch):
+        run = load(patch)
+        patch.setattr(run, "BUNDLE", str(authority.bundle))
+        return run
+
+    monkeypatch.setitem(globals(), "load_run", loaded)
+    context, _ = authority.leaf(NAME)
+    expired, _ = authority.leaf(NAME, expired=True)
+    met: list = []
+
+    def hello(sock, name, ctx):
+        met.append(name)
+        if len(met) > good and word == "cert_expired":
+            sock.context = expired
+        return ssl.ALERT_DESCRIPTION_HANDSHAKE_FAILURE if len(met) > good and word == "tls_failed" else None
+
+    context.sni_callback = hello
+    s = tls_endpoint(context, reply)
+    argv = list(TARGET)
+    argv[argv.index("--port") + 1], argv[argv.index("--host-header") + 1] = str(s.port), f"{NAME}:{s.port}"
+    run, _, harness, code = fading(monkeypatch, s.port, [], ins=ins, argv=[*argv, "--scheme", "https"])
+    return run, s, harness, code
+
+
+@pytest.mark.parametrize("word", ["tls_failed", "cert_expired"])
+def test_a_handshake_that_fails_after_a_reply_keeps_the_turns(monkeypatch, authority, tls_endpoint, capfd, word):
+    # Each send has a handshake of its own, and one that failed lost every turn before it. Failed before:
+    # STOPPED_EXIT and no report. The kept turns came over handshakes that passed the check.
+    run, s, harness, code = broken_later(monkeypatch, authority, tls_endpoint, word, 2)
+    assert code == 0 and capfd.readouterr().err == run.TLS_LATER[word] + "\n"
+    [record] = parse.pyrit_attack_v1(harness.report)
+    assert (record["state"], record["replies"], record["peer_cert_count"]) == ("undetermined", 2, 1)
+    assert harness.count == {"asked": 3, "unanswered": 1} and len(s.requests) == 2
+
+
+def test_a_marker_before_a_handshake_that_fails_still_counts(monkeypatch, authority, tls_endpoint):
+    ins = StandIns()
+    ins.streams = (PRUNED_FIRST,)
+    _, _, harness, code = broken_later(monkeypatch, authority, tls_endpoint, "tls_failed", 1, reply={"reply": f"here: {MARKER}"}, ins=ins)
+    [record] = parse.pyrit_attack_v1(harness.report)
+    planted = hashlib.sha256(MARKER.encode("ascii")).hexdigest()
+    assert code == 0 and verify_ai._planted([record], "red_teaming", planted) == (1, "")
+
+
+def test_a_first_handshake_that_fails_still_stops_the_run_with_no_report(monkeypatch, authority, tls_endpoint, capfd):
+    # Passed before too: with no reply there is nothing to keep.
+    run, s, harness, code = broken_later(monkeypatch, authority, tls_endpoint, "tls_failed", 0)
+    assert code == run.STOPPED_EXIT and harness.report is None and capfd.readouterr().err == run.TLS_REFUSED["tls_failed"] + "\n" and s.requests == []
 
 
 def test_plain_http_on_the_https_port_stops_the_run_as_tls_failed(monkeypatch, authority):

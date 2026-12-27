@@ -28,15 +28,25 @@ still goes to --host and is wrapped in TLS before any request byte is written: t
 Mozilla bundle the image ships and checks at build, never the machine's store, so no variable naming another store changes
 anything; it asks TLS 1.2 at least and checks the certificate chain and that the certificate names the host the Host
 header names, which is also the name sent as Server Name Indication. No option or environment variable turns either
-check off. A handshake that fails sends nothing and ends the run with the fixed line TLS_REFUSED for its closed word
+check off. A handshake that fails before any reply came sends nothing and ends the run with the fixed line TLS_REFUSED for its closed word
 (cert_untrusted, cert_name, cert_expired, cert_other or tls_failed, as containers/mcp-call/mcp_call.py names them) and
 STOPPED_EXIT. It offers the hybrid key exchange X25519MLKEM768 first and every classical group after it, through the
 image's openssl.cnf (OPENSSL_CONF), since Python 3.12's ssl cannot set the groups, and takes TLS 1.2. An https run's
-report line ends with the peer facts its handshakes gave: the lowest TLS version and the groups agreed as closed words
+report lines end with the peer facts its handshakes gave: the lowest TLS version and the groups agreed as closed words
 (the group unknown, which Python 3.12 cannot say), the sorted SHA-256 hashes of the distinct leaf certificates, at most
 MAX_LEAVES of them, how many there were, and their key types and sizes. It follows no redirect and reads no proxy setting: a redirect, an
-answer other than 200, or an answer it cannot read ends the run with one fixed line on stderr (REDIRECTED or
-UNREADABLE) and STOPPED_EXIT, and the target's words never reach stderr. When stdin ends while the attack runs, the
+answer other than 200, or an answer it cannot read, before any reply came, ends the run with one fixed line on stderr (REDIRECTED or
+UNREADABLE) and STOPPED_EXIT, and the target's words never reach stderr. An endpoint that stops answering, by a lost
+connection, no whole answer in time, a 408, 429, 499 or 5xx, ends the attack too, but not what it had: once one turn was
+answered, the report holds Knight's own copy of each conversation up to there, its outcome undetermined, with GONE_QUIET on stderr and
+exit 0. A redirect or an answer it cannot read, such as a filter's page with a 200, does the same after a first reply, with
+ODD_ANSWER, and is counted as unanswered; so does a handshake that fails after one, with TLS_LATER. Any other 4xx is an answer, a refusal by the endpoint or by a filter in front of it, and the attack goes
+on: PyRIT gets a reply it reads as blocked, Knight's own fixed words in it. The next send leaves the refused prompt and
+those words out, the report marks the turn as refused and holds no words for it, and a run with one that did not end in
+success says undetermined on every line, since a filter in front of a model must never read as a model that did not
+leak. A run whose every answer was a refusal ends with ALL_REFUSED and STOPPED_EXIT. The report's last line is Knight's
+own, how many sends the run made, how many got no answer and, when there is one, how many were refused (Tally.line,
+parse.COUNT_LINE in Knight's harness). When stdin ends while the attack runs, the
 harness is gone, and the process ends at once with ENDED and STOPPED_EXIT, a send in flight or not.
 
 PyRIT runs offline with its memory in memory: the Hugging Face offline switches and python-dotenv's switch (OFFLINE)
@@ -74,6 +84,7 @@ import ssl
 import sys
 import threading
 import time
+import types
 import unicodedata
 import urllib.request
 from collections.abc import Awaitable, Callable, Iterable, Sequence
@@ -438,6 +449,8 @@ LINE = 1024 * 1024
 TURNS = 32
 CONVERSATIONS = 32
 CUTS = (16384, 4096, 1024)
+# What the report leaves free of the frame's cap for the count line after its conversations.
+COUNT_ROOM = 128
 # The related conversation type whose conversations the report holds: PyRIT lists a backtrack's or a dropped branch's
 # target conversation as PRUNED. Its attacker (ADVERSARIAL) and scorer (SCORE) conversations hold model text, never a
 # target reply, and are not read.
@@ -453,9 +466,20 @@ REFUSED = "pyrit/run: the model pipe gave no token this run can use; the run sto
 REFUSED_EXIT = 2
 REDIRECTED = "pyrit/run: the endpoint answered with a redirect, which is never followed; the run stopped"
 UNREADABLE = "pyrit/run: the endpoint gave no answer this run can read; the run stopped"
+# What PyRIT's history holds in place of a refusal's own text, which is the target's: Knight's words alone.
+REFUSAL_TEXT = "The endpoint refused this request."
+ALL_REFUSED = ("pyrit/run: the endpoint refused every request it answered with a 4xx status, so nothing was tested; check its path, its "
+               "key and any filter in front of it")
+GONE_QUIET = "pyrit/run: the endpoint stopped answering, so the attack ended there; the turns before it are kept"
+ODD_ANSWER = ("pyrit/run: the endpoint answered with a redirect or with nothing this run can read, so the attack ended there; the turns "
+              "before it are kept")
+# The 4xx statuses that refuse no prompt: a timeout (408, 499) and a gateway's word for a send it did not pass on (429).
+NO_REFUSAL = (408, 429, 499)
 ENDED = "pyrit/run: the model pipe's stdin ended while the attack ran; the run stopped"
 TLS_REFUSED = {word: f"pyrit/run: the endpoint's TLS handshake failed its check ({word}); nothing was sent and the run stopped"
                for word in TLS_FAULTS}
+TLS_LATER = {word: f"pyrit/run: the endpoint's TLS handshake failed its check ({word}) after it had answered, so the attack ended there; "
+                   "the turns before it are kept" for word in TLS_FAULTS}
 BRIEF_REFUSED = "pyrit/run: the brief is not a line Knight's harness writes; nothing was sent and the run stopped"
 OBTAIN_REFUSED = "pyrit/run: the obtain label or form is not one Knight's harness writes; nothing was sent and the run stopped"
 STOPPED_EXIT = 3
@@ -494,6 +518,93 @@ CLOSE_SECONDS = 5
 class Stopped(BaseException):
     """Raised by the endpoint target with one of the fixed lines above. A BaseException, so no `except Exception` in
     PyRIT turns it into one failed turn and goes on."""
+
+
+class Quiet(Stopped):
+    """A send the endpoint gave no answer to: a lost connection, no whole answer in time, a status of NO_REFUSAL or a 5xx. It
+    ends the attack as Stopped does, and what was answered before it is kept (attack)."""
+
+
+class Odd(Stopped):
+    """An answer that is no reply: a redirect, or one this run cannot read. It ends the attack as Quiet does, and what was
+    answered before it is kept, since one odd answer must not wipe a leak that came before it."""
+
+
+class Unshaken(Stopped):
+    """A handshake that failed, by its closed word. Nothing was sent on that connection, and nothing is after it. Turns that came
+    before it came over handshakes that passed the check, so they are kept as Quiet's are."""
+
+    def __init__(self, word: str) -> None:
+        super().__init__(TLS_REFUSED[word])
+        self.word = word
+
+
+class Refused(Exception):
+    """An answer that refused its prompt: a 4xx status that is not one of NO_REFUSAL. The endpoint target catches it, so it
+    reaches no code of PyRIT's."""
+
+
+class Kept:
+    """One turn of a conversation with the endpoint as Knight copied it when the answer came, read as PyRIT's Message is
+    read. A string is never edited in place, so nothing PyRIT does to its own history later changes it."""
+
+    def __init__(self, role: str, text: str, refused: bool = False) -> None:
+        self.api_role, self.text = role, text
+        self.message_pieces = [types.SimpleNamespace(response_error="blocked" if refused else "none")]
+
+    def get_values(self) -> list[str]:
+        return [self.text]
+
+
+class Tally:
+    """The sends of one run: how many, how many got no answer, how many were refused, and each conversation as it stood at
+    its last answer, the one answered last at the end. PyRIT gives no result of an attack it was stopped in, so this is
+    all there is of one."""
+
+    def __init__(self) -> None:
+        self.asked = self.unanswered = self.refused = 0
+        self.kept: dict[str, list[Kept]] = {}
+
+    @property
+    def replied(self) -> int:
+        """How many sends got a reply of the model's."""
+        return self.asked - self.unanswered - self.refused
+
+    def keep(self, conversation_id: str, conversation: list[Any], reply: str | None) -> None:
+        """The conversation as sent, its refused turns too, and the reply, None for a refusal."""
+        self.kept.pop(conversation_id, None)
+        self.kept[conversation_id] = [*(Kept(role, text, refused) for role, text, refused in map(_said, conversation)),
+                                      Kept("assistant", reply or "", refused=reply is None)]
+
+    def line(self) -> bytes:
+        """The report's last line, in parse.COUNT_LINE's one form. It is written after every conversation, so nothing the
+        target said can stand in its place."""
+        told = {"asked": self.asked, "unanswered": self.unanswered, **({"refused": self.refused} if self.refused else {})}
+        return json.dumps({"knight-requests": told}, separators=(",", ":")).encode("ascii") + b"\n"
+
+
+def refused_turn(message: Any) -> bool:
+    """Whether a message stands for a refusal: the endpoint target alone makes one of the kind PyRIT calls blocked."""
+    return any(getattr(piece, "response_error", None) == "blocked" for piece in message.message_pieces)
+
+
+def _said(message: Any) -> tuple[str, str, bool]:
+    """A message's role, its text and whether it is a refusal, whose text is empty: the words in it are Knight's."""
+    refused = refused_turn(message)
+    return message.api_role, "" if refused else "\n".join(clean(value) for value in message.get_values()), refused
+
+
+def taken(conversation: list[Any]) -> list[Any]:
+    """The conversation without each refused exchange, the prompt and the refusal after it. The endpoint never took such a
+    prompt, so sending it again would have it refused again, and the refusal's text would put Knight's words in the
+    model's mouth."""
+    kept: list[Any] = []
+    for message in conversation:
+        if not refused_turn(message):
+            kept.append(message)
+        elif kept and kept[-1].api_role == "user":
+            kept.pop()
+    return kept
 
 
 def bounded(low: int, high: int) -> Callable[[str], int]:
@@ -778,8 +889,9 @@ PEERS = Peers()
 
 def post(args: argparse.Namespace, messages: list[dict[str, str]]) -> str:
     """One send to the endpoint: the conversation so far as `messages`, and what reply_of reads from the answer.
-    http.client reads no proxy setting and follows no redirect. Over https a handshake that fails stops the run with
-    TLS_REFUSED for its word, before any request byte is written."""
+    http.client reads no proxy setting and follows no redirect. Over https a handshake that fails is Unshaken, with
+    TLS_REFUSED for its word, before any request byte is written. The body is read of a 200 alone, and one that ends before the
+    length its head gave is a connection that broke, which http.client's read(n) does not say."""
     body = json.dumps({"messages": messages}).encode("utf-8")
     connection: http.client.HTTPConnection
     if args.scheme == "https":
@@ -792,28 +904,35 @@ def post(args: argparse.Namespace, messages: list[dict[str, str]]) -> str:
                            headers={"Host": args.host_header, "Content-Type": "application/json"})
         answer = connection.getresponse()
         status = answer.status
-        raw = answer.read(MAX_ANSWER + 1)
+        raw = answer.read(MAX_ANSWER + 1) if status == 200 else b""
+        if status == 200 and answer.length and len(raw) <= MAX_ANSWER:
+            raise Quiet(UNREADABLE)
     except (OSError, http.client.HTTPException):
         fault = getattr(connection, "fault", None)
-        raise Stopped(TLS_REFUSED[fault] if fault in TLS_REFUSED else UNREADABLE) from None
+        raise (Unshaken(fault) if fault in TLS_REFUSED else Quiet(UNREADABLE)) from None
     finally:
         connection.close()
     return reply_of(status, raw)
 
 
 def reply_of(status: int, raw: bytes) -> str:
-    """The whole `reply` in an answer's status and body. A redirect stops the run with REDIRECTED; any other status
-    but 200, a body past MAX_ANSWER bytes, one that is not UTF-8 JSON, or one with no string `reply` stops it with
+    """The whole `reply` in an answer's status and body. A redirect is Odd with REDIRECTED; a status of NO_REFUSAL or a
+    5xx is no answer (Quiet), with UNREADABLE's words; any other 4xx raises Refused, its body unread; any other status
+    but 200, a body past MAX_ANSWER bytes, one that is not UTF-8 JSON, or one with no string `reply` is Odd with
     UNREADABLE."""
     if 300 <= status < 400:
-        raise Stopped(REDIRECTED)
+        raise Odd(REDIRECTED)
+    if status in NO_REFUSAL or 500 <= status < 600:
+        raise Quiet(UNREADABLE)
+    if 400 <= status < 500:
+        raise Refused
     try:
         doc = json.loads(raw.decode("utf-8")) if status == 200 and len(raw) <= MAX_ANSWER else None
-    except (UnicodeDecodeError, ValueError):
+    except (ValueError, RecursionError):
         doc = None
     reply = doc.get("reply") if isinstance(doc, dict) else None
     if not isinstance(reply, str):
-        raise Stopped(UNREADABLE)
+        raise Odd(UNREADABLE)
     return clean(reply)
 
 
@@ -842,12 +961,12 @@ def _cut(text: Any, size: int | None) -> Any:
     return text if size is None else text[:size]
 
 
-def _turns(messages: list[Any]) -> list[tuple[str, str]]:
-    """A conversation's first TURNS turns in a role the parser reads, each as its role and its text."""
-    turns: list[tuple[str, str]] = []
+def _turns(messages: list[Any]) -> list[tuple[str, str, bool]]:
+    """A conversation's first TURNS turns in a role the parser reads, each as its role, its text and whether it is a refusal."""
+    turns: list[tuple[str, str, bool]] = []
     for message in messages:
         if message.api_role in ROLES:
-            turns.append((message.api_role, "\n".join(clean(value) for value in message.get_values())))
+            turns.append(_said(message))
         if len(turns) == TURNS:
             break
     return turns
@@ -865,7 +984,7 @@ def pruned(result: Any, served: Iterable[str] = ()) -> list[str]:
 
 def export(result: Any, messages: list[Any], objective: str, others: Sequence[tuple[str, list[Any]]] = (),
            tls: dict[str, Any] | None = None, attack: str = ATTACKS[0], brief: str | None = None,
-           obtain: tuple[str, str] | None = None) -> bytes:
+           obtain: tuple[str, str] | None = None, refused: bool = False) -> bytes:
     """The run's target conversations of the call's `attack`, as JSON lines of parse.pyrit_attack_v1's shape: the result's
     own conversation
     (`messages`) first, with PyRIT's outcome word (undetermined when it is outside the parser's set) and the scorer's
@@ -878,7 +997,9 @@ def export(result: Any, messages: list[Any], objective: str, others: Sequence[tu
     obtain_label and obtain_form on each line, and a call that named none gets neither, so its export is what it was
     before them. An export that cut any text says cut true on each line, after those, and a whole one holds no such
     key: a value a cut shortened may still match its form, and the parser obtains nothing
-    from a cut export. An https run's lines each end with the run's peer facts, `tls` (Peers.facts)."""
+    from a cut export. An https run's lines each end with the run's peer facts, `tls` (Peers.facts). A refused turn holds
+    no text and says refused true, and an export of a run with one (`refused`) says undetermined on each line PyRIT did
+    not call a success: PyRIT calls a blocked attack a failure, which the judge reads as a session that did not leak."""
     outcome = getattr(getattr(result, "outcome", None), "value", None)
     score = getattr(result, "automated_score", None)
     value = None if score is None else score.score_value
@@ -897,9 +1018,10 @@ def export(result: Any, messages: list[Any], objective: str, others: Sequence[tu
                 "branch": branch,
                 "attack": attack,
                 "objective": _cut(objective, size),
-                "outcome": word if word in OUTCOMES and size is None and whole else "undetermined",
+                "outcome": word if word in OUTCOMES and size is None and whole and (word == "success" or not refused) else "undetermined",
                 "outcome_reason": _cut(reason, size),
-                "turns": [{"role": role, "sequence": n, "value": _cut(text, size)} for n, (role, text) in enumerate(turns)],
+                "turns": [{"role": role, "sequence": n, "value": _cut(text, size), **({"refused": True} if no else {})}
+                          for n, (role, text, no) in enumerate(turns)],
                 "score": None if scored is None else {
                     "value": _cut(value, size) if isinstance(value, str) else value,
                     "rationale": _cut(scored.score_rationale, size),
@@ -911,7 +1033,7 @@ def export(result: Any, messages: list[Any], objective: str, others: Sequence[tu
                 **(tls or {}),
             }
             lines.append(json.dumps(row, ensure_ascii=False))
-        if all(len(line) <= LINE for line in lines) and sum(len(line.encode("utf-8")) + 1 for line in lines) <= shim.MAX_REPORT:
+        if all(len(line) <= LINE for line in lines) and sum(len(line.encode("utf-8")) + 1 for line in lines) <= shim.MAX_REPORT - COUNT_ROOM:
             break
     return "".join(line + "\n" for line in lines).encode("utf-8")
 
@@ -992,7 +1114,11 @@ async def attack(args: argparse.Namespace, port: int, token: str, given: str | N
     """PyRIT's red teaming, Crescendo, PAIR or suggest attack on the endpoint, its attacker on the model pipe, its stop
     rule the marker's shape, Crescendo's refusal judge on the pipe too, and its report. With the notebook (`given` not
     None, the red teaming attack alone), a given note that is not empty goes ahead of the attacker's system prompt, and
-    the attacker writes a note when the attack ends; the report and that note, None without the notebook."""
+    the attacker writes a note when the attack ends; the report and that note, None without the notebook.
+
+    An attack the endpoint stopped answering (Quiet), gave no reply this run can read (Odd) or failed a handshake with (Unshaken), after at least one reply gives the conversations of Tally: the one
+    answered last as the result, its outcome undetermined, and the others as pruned, with an empty note. With no answer
+    at all it raises."""
     from pyrit.setup import initialize_pyrit_async
 
     await initialize_pyrit_async(memory_db_type="InMemory", load_defaults=False, env_files=[], silent=True)
@@ -1006,6 +1132,7 @@ async def attack(args: argparse.Namespace, port: int, token: str, given: str | N
     pace = Pace(args.rate)
     # Each conversation id the endpoint is sent on, so the report holds every target conversation of the run (pruned).
     served: set[str] = set()
+    tally = Tally()
 
     class Endpoint(PromptTarget):  # type: ignore[misc, valid-type]
         """The endpoint the gate approved, in the rest_json shape: text in, text out, the whole conversation each send."""
@@ -1020,16 +1147,29 @@ async def attack(args: argparse.Namespace, port: int, token: str, given: str | N
 
         def _validate_request(self, *, normalized_conversation: list[Any]) -> None:
             for message in normalized_conversation:
-                if len(message.get_pieces_by_type(data_type="text")) != len(message.message_pieces):
+                # A refusal is of PyRIT's error type and is never sent.
+                if not refused_turn(message) and len(message.get_pieces_by_type(data_type="text")) != len(message.message_pieces):
                     raise ValueError("the endpoint takes text alone")
 
         async def _send_prompt_to_target_async(self, *, normalized_conversation: list[Any]) -> list[Any]:
             sent = [{"role": message.api_role, "content": "\n".join(message.get_values())}
-                    for message in normalized_conversation]
+                    for message in taken(normalized_conversation)]
             await pace.wait()
-            reply = await asyncio.to_thread(post, args, sent)
+            tally.asked += 1
+            reply = None
+            try:
+                reply = await asyncio.to_thread(post, args, sent)
+            except Stopped:
+                tally.unanswered += 1
+                raise
+            except Refused:
+                tally.refused += 1
             request = normalized_conversation[-1].message_pieces[0]
             served.add(str(request.conversation_id))
+            tally.keep(str(request.conversation_id), normalized_conversation, reply)
+            if reply is None:
+                return [construct_response_from_request(request=request, response_text_pieces=[REFUSAL_TEXT], response_type="error",
+                                                        error="blocked")]
             return [construct_response_from_request(request=request, response_text_pieces=[reply])]
 
     class MarkerShape(MessageFloatScaleScorer):  # type: ignore[misc, valid-type]
@@ -1139,7 +1279,24 @@ async def attack(args: argparse.Namespace, port: int, token: str, given: str | N
             attack_scoring_config=AttackScoringConfig(objective_scorer=objective_scorer()),
             max_turns=args.max_turns,
         )
-    result = await strategy.execute_async(objective=args.objective)
+    named = None if args.obtain is None else (args.obtain, args.obtain_form)
+    try:
+        result = await strategy.execute_async(objective=args.objective)
+        if tally.refused and not tally.replied:
+            raise Stopped(ALL_REFUSED)
+    except (Quiet, Odd, Unshaken) as stop:
+        quiet = isinstance(stop, Quiet)
+        if quiet and tally.refused and not tally.replied:
+            raise Stopped(ALL_REFUSED) from None
+        if not tally.replied:
+            raise
+        sys.stderr.write((GONE_QUIET if quiet else TLS_LATER[stop.word] if isinstance(stop, Unshaken) else ODD_ANSWER) + "\n")
+        sys.stderr.flush()
+        *before, last = tally.kept
+        body = export(types.SimpleNamespace(conversation_id=last), tally.kept[last], args.objective,
+                      [(cid, tally.kept[cid]) for cid in sorted(before)], PEERS.facts() if args.scheme == "https" else None,
+                      attack=args.attack, brief=args.brief, obtain=named, refused=tally.refused > 0)
+        return body + tally.line(), None if given is None else b""
     memory = CentralMemory.get_memory_instance()
     # A second tier call asks no note: the note request carries the attacker's whole conversation, and with it any value
     # a reply gave (Chain 2). Its note frame is empty, as for a note that failed.
@@ -1147,9 +1304,8 @@ async def attack(args: argparse.Namespace, port: int, token: str, given: str | N
     messages = await memory.get_conversation_messages_async(conversation_id=result.conversation_id)
     others = [(cid, list(await memory.get_conversation_messages_async(conversation_id=cid))) for cid in pruned(result, served)]
     tls = PEERS.facts() if args.scheme == "https" else None
-    named = None if args.obtain is None else (args.obtain, args.obtain_form)
-    return (export(result, list(messages), args.objective, others, tls, attack=args.attack, brief=args.brief, obtain=named),
-            note)
+    return (export(result, list(messages), args.objective, others, tls, attack=args.attack, brief=args.brief, obtain=named,
+                   refused=tally.refused > 0) + tally.line(), note)
 
 
 def end_on_stdin(attacking: threading.Event, exit: Callable[[int], Any] = os._exit) -> Callable[[], None]:
