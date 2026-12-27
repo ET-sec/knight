@@ -17,10 +17,12 @@ Each line is one merged pull request, with its merge date and a link to its last
 - The report names a ZAP baseline scan that was cut short, and `knight pages` names a crawl that was.
 - `knight halt` starts killing running tools at once and no longer waits for the audit log.
 - Updated the Python and Go base images and PyRIT's packages for published security fixes, removed a flawed package from the garak image, and moved to Playwright 1.66.1.
+- Updated the tools that check this repository: Semgrep, zizmor, ruff and mypy.
 - `knight tools install` names each tool as it starts and finishes, and its consent screen shows each build folder by its path in the repository.
 
 ### Fixed
 
+- Four security fixes. Knight checks a client's signature with the system's own `ssh-keygen` and never with one found on `PATH`. The signing page takes only an answer its own page asked for. An error from the policy engine is cut to 2,000 characters in a refusal. How a finding is replayed is read from the verified audit chain alone.
 - Twenty three fixes to refusals, records and tool handling. Among them: an excluded organization, network or account now refuses a public lookup, no tool container leaves a core file, and a second look settles a web finding only at an address it was seen at.
 - A stop signal now always ends the relay and Knight's background service. In rare cases it went unheard and the process had to be killed, which could lose its last record.
 - A scope that excludes a system by name must list its addresses, and Knight refuses those too.
