@@ -20394,8 +20394,9 @@ def test_a_remove_whose_target_resolves_to_another_address_or_names_a_plant_of_a
     assert result.status == "refused", (result.status, result.reasons)
     assert result.reasons == [run.PLANT_ELSEWHERE] and result.failure_class == failure.POLICY
     assert _calls()[-1]["start_entry"] is None and "removes" not in _calls()[-1]
-    # The gate's first question and the lookup ran; no remove started or ran, and the gate was not asked of the address.
-    assert (len(fake.tools), len(_starts()), list(fake.asked)) == (before[0], before[1], [*before[2], "canary-plant.remove"])
+    # The lookup ran, and the gate was asked before it and again of the address, which may be a decoy; no remove started or ran.
+    twice = [*before[2], *["canary-plant.remove"] * 2]
+    assert (len(fake.tools), len(_starts()), list(fake.asked)) == (before[0], before[1], twice)
     entries = audit.entries("lab-001")
     assert [p.removed for p in report.plants(entries)] == [None]
     assert close._plant_refusal("lab-001", entries, ()) is not None
@@ -20404,10 +20405,30 @@ def test_a_remove_whose_target_resolves_to_another_address_or_names_a_plant_of_a
     moved = dict(signed, canary=[dict(CANARY, endpoint="elsewhere")])
     result = run.execute(dict(_remove(PLANT_ID), target="other.lab.test"), moved, verified[2])
     assert result.status == "refused" and result.reasons == [run.PLANT_ELSEWHERE], (result.status, result.reasons)
-    assert len(_starts()) == before[1] and list(fake.asked) == [*before[2], "canary-plant.remove"]
+    assert len(_starts()) == before[1] and list(fake.asked) == twice
     # Back at the plant's address, the remove runs and pairs.
     fake.names["juice-shop.lab.test"] = "172.18.0.2"
     _removable(verified, PLANT_ID, run.plant_document("lab-001", "note-1", PLANT_ID))
+
+
+def test_a_remove_whose_target_moved_to_a_decoy_still_stops_its_lane(verified, home, monkeypatch):
+    # Only the gate's second look, at the address, knows a decoy of the lab, and the remove was refused as
+    # its plant's elsewhere before that look, so the lane went on. Failed before.
+    fake = _planting(monkeypatch)
+    signed = _canary_scope(verified)
+    assert run.execute(dict(PLANT), signed, verified[2], call_id=PLANT_ID).status == "done"
+    fake.names["juice-shop.lab.test"] = "172.18.0.3"
+    before, starts = run.gate.ask, len(_starts())
+
+    def ask(call, s, **k):
+        if call.get("resolved_address") == "172.18.0.3":
+            return run.gate.Decision(False, ["the address is a flagged decoy"], stop_lane=True)
+        return before(call, s, **k)
+
+    monkeypatch.setattr(run.gate, "ask", ask)
+    result = run.execute(_remove(PLANT_ID), signed, verified[2])
+    assert (result.status, result.failure_class, result.stop_lane) == ("refused", failure.DECOY, True), result.reasons
+    assert _calls()[-1]["decoy"] is True and "removes" not in _calls()[-1] and len(_starts()) == starts
 
 
 def test_a_remove_at_another_port_than_its_plants_is_refused_before_it_starts(verified, home, monkeypatch):

@@ -6732,10 +6732,6 @@ def _execute(
                 return held_back()
             return refuse([guard.words_with_left(exc)], stop_class() if stop_said else failure.INFRA_TRANSIENT)
         call["resolved_address"] = address
-        if removes is not None and address != plant_address:
-            # A remove whose target now resolves to another address than its plant's would delete nothing of the
-            # plant's: refused before the gate, any claim and any start, so it never reads as the plant's remove.
-            return refuse([PLANT_ELSEWHERE], failure.POLICY)
         # An OAST call plants the address of Knight's recorded callback listener: the harness reads the started
         # listener from the daemon and sets the harness-only fields the gate proves that address against, exactly as
         # resolved_address above is set and admission drops from a caller. A call that is not one (the catalog does not
@@ -6777,6 +6773,10 @@ def _execute(
             verdict = gate.ask({**call, **gate_class, "daemon": daemons.role(daemons.Daemon(ident["name"], ident["host"]))}, verified_scope, catalog=catalog_raw)
         if not verdict.allow:
             return refuse_gate(verdict)
+        if removes is not None and address != plant_address:
+            # A remove whose target now resolves to another address than its plant's would delete nothing of the
+            # plant's: refused behind the gate, which alone knows a decoy, and before any claim and start, so it never reads as the plant's remove.
+            return refuse([PLANT_ELSEWHERE], failure.POLICY)
         if family == 6 and network != lab.NETWORK:
             # Judged by the gate in its own family, and with no IPv6 path or no family 6 arguments refused here, before
             # the claim: no plan rank, approval or slot is spent, and the run credential does not count it.
