@@ -226,7 +226,7 @@ def test_the_tools_index_says_which_tools_and_lanes_run_today_as_the_catalog_has
         return held if on_net else "yes"
 
     runs = {r["tool"]: says(r) for r in rows}
-    assert runs["nmap"] == runs["zap"] == "yes" and runs["smugglex"] == runs["playwright"] == held and runs["nuclei"] == runs["tshark"] == runs["signin"] == "no"
+    assert runs["nmap"] == runs["zap"] == runs["signin"] == "yes" and runs["smugglex"] == runs["playwright"] == held and runs["nuclei"] == runs["tshark"] == runs["stealth"] == "no"
 
     def cells(head):
         assert page.count(head) == 1, head
@@ -238,6 +238,25 @@ def test_the_tools_index_says_which_tools_and_lanes_run_today_as_the_catalog_has
     lanes = {lane for r in rows for lane in r["lanes"]}
     said = {row[0]: row[1] for row in cells("| Lane | Runs today | What it looks at | Page |")}
     assert said == {lane: "yes" if any(lane in r["lanes"] and runs[r["tool"]] == "yes" for r in rows) else "no" for lane in lanes}
+
+
+def test_the_stealth_row_enters_proposed_at_exploit_class_its_one_profile_marked_a_browser_and_disguised():
+    """Knight's own disguised browser driver on patchright enters
+    the catalog as a tool of its own, never as a Scrapling profile. It is proposed, so the gate refuses
+    every call to it; once it is current, a rule of the gate holds a disguised call to its own signed approval. Its one profile, crawl, is exploit class, runs on one port, is marked a browser, so the gate
+    runs it only on knight-net in the web lane, and is marked disguised. Scrapling keeps its one fetch profile."""
+    t = tools.catalog()["stealth"]
+    assert t["lanes"] == ["web"]
+    assert t["class"] == "exploit" and t["profiles"] == {"crawl": "exploit"}
+    assert t["status"] == "proposed"
+    assert t["origin"] == "third_party" and t["license"] == "Apache-2.0"
+    assert t["upstream"] == "https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-python"
+    assert t["single_port"] == ["crawl"]
+    assert t["browser_profiles"] == ["crawl"]
+    assert t["disguised_profiles"] == ["crawl"]
+    # Its wrapper folder, containers/stealth/, came with its image.
+    assert t["wrapper"] == "stealth/" and "planned_profiles" not in t and "grandfathered" not in t
+    assert tools.catalog()["scrapling"]["profiles"] == {"fetch": "recon"}
 
 
 def test_tools_list_shows_origin_and_runnable_profiles(capsys):
@@ -299,7 +318,8 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     assert classes and {name for name, klass in classes.items() if klass in ("exploit", "capture")} == {
         "mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active", "web/replay/send", "ai/canary-plant/plant", "ai/canary-plant/remove",
         "ai/pyrit/red_teaming", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/suggest", "ai/garak/harmful-content", "web/zap/api",
-        "web/confirm/bearer", "web/replay/race", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/signin/seed"}
+        "web/confirm/bearer", "web/replay/race", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/signin/seed",
+        "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant"}
     scope_md = (ROOT / "docs" / "scope.md").read_text(encoding="utf-8")
     assert "<a placeholder until nuclei kev-verify has a profile file and knight tools list prints its hash>" in scope_md
     example = scope_md.split("\nstanding_approvals:\n", 1)[1].split("```", 1)[0]
@@ -315,7 +335,8 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     # harmful-content joined later, and so did confirm's bearer, smugglex's and the cache scanner's scans, and the sign-in tool's seed.
     owners = {"mcp-call": "mcp-call's", "zap": "ZAP's", "replay": "replay's", "canary-plant": "canary-plant's", "pyrit": "PyRIT's",
               "garak": "garak's", "confirm": "confirm's", "smugglex": "smugglex's",
-              "web-cache-vulnerability-scanner": "the Web Cache Vulnerability Scanner's", "signin": "the sign-in tool's"}
+              "web-cache-vulnerability-scanner": "the Web Cache Vulnerability Scanner's", "signin": "the sign-in tool's",
+                  "stealth": "the disguised crawl's", "playwright": "Playwright's"}
     for name in exploit:
         lane_tool_profile = name.split("/")
         assert owners[lane_tool_profile[1]] in readme and f"`{lane_tool_profile[2]}`" in readme, name
@@ -425,14 +446,29 @@ def test_tools_build_builds_each_folder_once(capsys, monkeypatch):
     assert cli.main(["tools", "build"]) == 0
     # The three osint sources share one folder, built once; the holder, the mcpfuzz folder, the egress proxy and the
     # agent probe and the canary tool are harness images too, and zap-active carries no tool.lock of its
-    # own (it builds from the line containers/zap/tool.lock locks), so it is built here; the third-party folders are left to
-    # knight tools install.
-    assert built == ["agent-probe", "broker", "canary", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "replay", "zap-active"]
-    assert "osint: knight-osint:x" in capsys.readouterr().out
+    # own (it builds from the line containers/zap/tool.lock locks), so it is built here, and so is the sign-in tool since it is current;
+    # the third-party folders are left to knight tools install, and browser-signin waits for the operator's yes to Playwright, which this home never gave.
+    assert built == ["agent-probe", "broker", "canary", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "replay", "signin", "zap-active"]
+    out = capsys.readouterr().out
+    assert "osint: knight-osint:x" in out and "browser-signin: not built here: tool_not_installed: " in out
     monkeypatch.setattr(tools, "HARNESS_IMAGES", ())
     monkeypatch.setattr(tools, "rows", lambda root=None: [])
     assert cli.main(["tools", "build"]) == 0
     assert "no tool builds" in capsys.readouterr().out
+
+
+def test_tools_build_says_why_a_second_image_is_not_built_and_builds_the_rest(capsys, monkeypatch):
+    # This home was never asked about Playwright, so its second image is left out, by name.
+    built = []
+    monkeypatch.setattr(tools.images, "ready", lambda f, root=None, **_: built.append(f) or f"knight-{f}:x")
+    monkeypatch.setattr(tools, "folders", lambda root=None: ["browser-signin", "guard"])
+    assert cli.main(["tools", "build"]) == 0
+    assert built == ["guard"]
+    out = capsys.readouterr().out
+    assert "browser-signin: not built here: tool_not_installed: build folder browser-signin, playwright's second image, " in out
+    monkeypatch.setattr(tools, "folders", lambda root=None: ["browser-signin"])
+    assert cli.main(["tools", "build"]) == 0
+    assert "no tool builds an image from this repository" not in capsys.readouterr().out
 
 
 def test_tools_build_refuses_a_locked_folder_and_still_builds_in_house_ones(tmp_path, capsys, monkeypatch):
@@ -440,7 +476,7 @@ def test_tools_build_refuses_a_locked_folder_and_still_builds_in_house_ones(tmp_
     built = []
     monkeypatch.setattr(tools.images, "ready", lambda f, root=None, **_: built.append(f) or f"knight-{f}:x")
     assert cli.main(["tools", "build"]) == 0
-    assert built == ["agent-probe", "broker", "canary", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "replay", "zap-active"]
+    assert built == ["agent-probe", "broker", "canary", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "replay", "signin", "zap-active"]
     out = capsys.readouterr().out
     assert "guard: knight-guard:x" in out
     for folder in ("crawler", "naabu", "nmap", "zap"):
@@ -617,17 +653,18 @@ PROBE = (
 CLEAN = {"shells": [], "pip": False, "ensurepip": False, "commands": [], "wheels": [], "infos": []}
 # The Python images, the list test_check_python_cleanup.py holds equal to what check_python_cleanup finds.
 PYTHON_IMAGES = test_check_python_cleanup.PYTHON_IMAGES
-# The browser image is probed by tests/live/test_browser_egress_live.py, which runs in lab-5, so
-# its build is not one more of lab-2's.
-LAB_5_IMAGES = ("browser",)
+# The browser images are probed by tests/live/test_browser_egress_live.py, which runs in lab-5, so
+# their builds are not three more of lab-2's. The disguised crawl's image
+# is built on the same Playwright base and cleaned word for word as containers/browser/, so it is probed there too.
+LAB_5_IMAGES = ("browser", "browser-signin", "stealth")
 # The images whose cleanup compiles the standard library first (the lab's ten do not).
 COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "oast", "osint",
             "proxy", "pyrit", "replay", "signin", "smugglex", "wcvs"}
 
 
 def probed(tag: str) -> dict:
-    # The browser image is built on Playwright's Ubuntu image, whose Python is the distribution's /usr/bin/python3.
-    python = "/usr/bin/python3" if tag.startswith("knight-browser") else "/usr/local/bin/python"
+    # The browser images are built on Playwright's Ubuntu image, whose Python is the distribution's /usr/bin/python3.
+    python = "/usr/bin/python3" if tag.startswith(("knight-browser", "knight-stealth")) else "/usr/local/bin/python"
     out = livelab.docker("run", "--rm", "--network", "none", "--user", "0:0", "--entrypoint", python, tag,
                          "-B", "-c", PROBE)
     assert out.returncode == 0, out.stderr[-1500:]
@@ -635,7 +672,7 @@ def probed(tag: str) -> dict:
 
 
 def python_image(name: str) -> str:
-    """The tag of one of the Python images other than the browser's (LAB_5_IMAGES), built as it is built for real: the
+    """The tag of one of the Python images other than the browsers' (LAB_5_IMAGES), built as it is built for real: the
     crawler, garak, PyRIT and Snyk Agent Scan as the debut install's images and smugglex and wcvs as installed third-party
     ones (images.ensure), Knight's own by images.ready, and the lab's by the lab's compose file, as the lab job builds
     them (Q-B), under compose's own tags. The recording relay's image (proxy) is the install's too, as
@@ -644,6 +681,10 @@ def python_image(name: str) -> str:
         return images.ensure(name, daemon=daemons.lanes())
     if name in ("agent-probe", "api-map", "broker", "canary", "confirm", "egress", "mcp-call", "mcpfuzz", "oast", "osint", "replay", "signin"):
         return images.ready(name, daemon=daemons.lanes())
+    if name == "lab/botcheck":
+        # The bot check page is no compose service: it is built with plain docker build, as the knight-net export builds
+        # it, under the tag compose would give it.
+        return images.build_lab_image("botcheck", daemon=daemons.lanes())
     from knight import lab
     service, tag = {"lab/lure": ("sink", "knight-lab-lure:local"), "lab/counter": ("counter", "knight-lab-counter:local"),
                     "lab/accounts": ("accounts", "knight-lab-accounts:local"),
@@ -669,8 +710,9 @@ def test_every_python_image_the_live_probe_builds_has_a_road_and_its_compiled_se
     monkeypatch.setattr(images, "ensure", lambda name, **_: f"knight-{name}:installed")
     monkeypatch.setattr(images, "ready", lambda name, **_: f"knight-{name}:ready")
     monkeypatch.setattr(lab, "_compose", lambda *a, **k: types.SimpleNamespace(returncode=0, stderr=""))
+    monkeypatch.setattr(images, "build_lab_image", lambda name, **_: f"knight-lab-{name}:built")  # part 9's lab/botcheck
     roads = {name: python_image(name) for name in PYTHON_IMAGES if name not in LAB_5_IMAGES}
-    assert roads["proxy"] == "knight-proxy:installed" and all(roads.values())
+    assert roads["proxy"] == "knight-proxy:installed" and roads["lab/botcheck"] == "knight-lab-botcheck:built" and all(roads.values())
     assert COMPILED == test_check_python_cleanup.COMPILED
 
 

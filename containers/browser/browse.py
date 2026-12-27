@@ -130,6 +130,7 @@ MAX_REQUESTS = 512  # requests the handler sees in one job; past it every reques
 MAX_HAR = 16 * 1024 * 1024  # bytes of HAR written to stdout; a bigger one refuses the capture as har_over_max
 MAX_PATH = 2048
 MAX_NAME = 256
+MAX_VALUE = 256  # characters of a fill step's value (knight.profile.STEPS_MAX_VALUE)
 # Characters of a request body's media type the HAR keeps, the one string _bodies keeps that the page chose. RFC 6838
 # caps a type and a subtype at 127 characters each, so 255 holds any type and subtype with the slash, and a form's
 # boundary of up to 70 (RFC 2046) with room left for the rest of a usual value. A longer one is dropped whole, since a
@@ -163,6 +164,12 @@ REFUSED = 4  # the exit code of a refused capture or an overrun
 TYPES = ("open", "click", "capture")
 # The roles a click takes: controls a user clicks. A name is matched exactly, never as a selector.
 ROLES = frozenset({"button", "checkbox", "link", "menuitem", "option", "radio", "switch", "tab"})
+# A workflow's step list adds sign_in, which signs the test account in before any
+# page opens, first and once, and fill, which types the step's own value into a field found by its role and its
+# accessible name. read_steps takes them only when the caller asks for a workflow list; the browse mode never does, so
+# a browse job, which changes no data, types nothing and signs nothing in.
+WORKFLOW_TYPES = ("sign_in", "open", "click", "fill", "capture")
+FILL_ROLES = frozenset({"combobox", "searchbox", "spinbutton", "textbox"})
 HOST = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*")
 DEFAULT_PORT = {"http": 80, "https": 443}
 clock = time.monotonic
@@ -261,8 +268,17 @@ def _name_ok(name: Any) -> bool:
             and not any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in name))
 
 
-def read_steps(raw: bytes) -> list[dict[str, str]]:
-    """The checked step list `raw` holds; raises Refused naming the first thing wrong with it."""
+def _value_ok(value: Any) -> bool:
+    return (isinstance(value, str) and 1 <= len(value) <= MAX_VALUE
+            and not any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in value))
+
+
+def read_steps(raw: bytes, workflow: bool = False) -> list[dict[str, str]]:
+    """The checked step list `raw` holds; raises Refused naming the first thing wrong with it. A workflow list takes
+    WORKFLOW_TYPES, starts with its one sign_in step and opens a page next; any other takes TYPES and starts with an
+    open. A fill's value is held here to its length and to no control character: its other rules (no token's shape,
+    no payment card's) are the harness's, which signs the value into the call (knight.profile.steps_refusal)."""
+    types = WORKFLOW_TYPES if workflow else TYPES
     if len(raw) > MAX_INPUT:
         raise Refused(f"the step list is over {MAX_INPUT} bytes")
     try:
@@ -275,8 +291,8 @@ def read_steps(raw: bytes) -> list[dict[str, str]]:
         if not isinstance(step, dict):
             raise Refused(f"step {n}: each step must be a JSON object")
         kind = step.get("type")
-        if kind not in TYPES:
-            raise Refused(f"step {n}: type {kind!r} is not one of {', '.join(TYPES)}")
+        if kind not in types:
+            raise Refused(f"step {n}: type {kind!r} is not one of {', '.join(types)}")
         if kind == "open":
             if set(step) != {"type", "path"}:
                 raise Refused(f"step {n}: an open step holds type and path and nothing else")
@@ -289,9 +305,25 @@ def read_steps(raw: bytes) -> list[dict[str, str]]:
                 raise Refused(f"step {n}: role {step['role']!r} is not one a click takes")
             if not _name_ok(step["name"]):
                 raise Refused(f"step {n}: name must be 1 to {MAX_NAME} characters with no control character")
+        elif kind == "fill":
+            if set(step) != {"type", "role", "name", "value"}:
+                raise Refused(f"step {n}: a fill step holds type, role, name and value and nothing else")
+            if not isinstance(step["role"], str) or step["role"] not in FILL_ROLES:
+                raise Refused(f"step {n}: role {step['role']!r} is not one a fill takes")
+            if not _name_ok(step["name"]):
+                raise Refused(f"step {n}: name must be 1 to {MAX_NAME} characters with no control character")
+            if not _value_ok(step["value"]):
+                raise Refused(f"step {n}: value must be 1 to {MAX_VALUE} characters with no control character")
         elif set(step) != {"type"}:
-            raise Refused(f"step {n}: a capture step holds type and nothing else")
-    if steps[0]["type"] != "open":
+            raise Refused(f"step {n}: a {kind} step holds type and nothing else")
+    if workflow:
+        if steps[0]["type"] != "sign_in":
+            raise Refused("the first step must be sign_in")
+        if sum(s["type"] == "sign_in" for s in steps) > 1:
+            raise Refused("the step list signs in more than once")
+        if len(steps) < 2 or steps[1]["type"] != "open":
+            raise Refused("the second step must be open")
+    elif steps[0]["type"] != "open":
         raise Refused("the first step must be open")
     if sum(s["type"] == "open" for s in steps) > MAX_PAGES:
         raise Refused(f"the step list opens more than {MAX_PAGES} pages")

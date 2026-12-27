@@ -736,11 +736,11 @@ The check reads the Python modules under `src/knight` and nothing else:
 
 ### broker-key-frame
 
-- Where: `not a file: the standard input pipe of the broker or a tool`
-- Holds: one API key in one frame, zeroed after
+- Where: `not a file: the standard input pipe of the broker, the workflow relay or a tool`
+- Holds: one API key, or a signed-in workflow call's own key for its relay, in one frame, zeroed after
 - Cap: nothing kept
 - Lifetime: nothing kept
-- Written by: `src/knight/broker.py` `write_frame`
+- Written by: `src/knight/broker.py` `write_frame`, `src/knight/relaycall.py` `_write_key`
 
 ## F. Leaves the machine
 

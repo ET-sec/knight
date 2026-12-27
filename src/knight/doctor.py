@@ -884,7 +884,10 @@ def _net_images_check() -> Check:
         return Check(name, FAIL, f"knight-net's Docker socket {daemons.knight_net_socket()} is not there")
     try:
         rows = images.read_net_manifest()
-        refs = images.net_refs()
+        # The lab page's image is mapped whether or not the lab tests' switch is set, and never required: an export made
+        # under the switch carries it and one made without does not, and the row reads the same either way.
+        refs = images.net_refs(lab=True)
+        optional = {file for file, ref in refs.items() if ref == images.lab_ref(images.NET_LAB_PAGE)}
     except images.ImageError as exc:
         return Check(name, FAIL, str(exc))
     reload = "; run knight net images export, then sandbox/vm/knight-net.sh build"
@@ -902,7 +905,7 @@ def _net_images_check() -> Check:
             problems.append(f"{ref} is not on knight-net{reload}")
         elif found != recorded:
             problems.append(f"{ref} is {found[:19]} on knight-net, and knight net images export recorded {recorded[:19]}{reload}")
-    problems += [f"{ref} is not in knight-net's manifest{reload}" for ref in refs.values()]
+    problems += [f"{ref} is not in knight-net's manifest{reload}" for file, ref in refs.items() if file not in optional]
     if problems:
         return Check(name, FAIL, "; ".join(problems))
     return Check(name, OK, f"{len(rows)} images, each under the name a call runs it by with the id knight net images export recorded")

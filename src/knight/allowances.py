@@ -99,11 +99,11 @@ ROWS: tuple[Allowance, ...] = (
          "an OpenSSH post-quantum key type, which the checker then verifies as it does ssh-ed25519"),
     _row("t1-23-signer-format-1",
          _in("src/knight/signer.py", "verify_classical") + _in("src/knight/audit.py", "statement_signed")
-         + _in("src/knight/plan.py", "_scope_signature_problem") + _in("src/knight/report.py", "_signed_value")
+         + _in("src/knight/plan.py", "_scope_signature_problem") + _in("src/knight/audit.py", "signed_value")
          + _in("checker/knight_check.py", "history_signed"), ("ed25519",),
          "every operator signature Knight makes is the pair's format 2 document, and verify_classical reads format 1 "
          "(Ed25519 alone) as history only: chain entries before the signer_pair entry of their chain, and only when that "
-         "entry says history true (audit.statement_signed, report._signed_value), and a plan's recorded scope signature "
+         "entry says history true (audit.statement_signed, audit.signed_value), and a plan's recorded scope signature "
          "under knight plan --check (plan._scope_signature_problem); format 1 binds no kind, since it signs the bare bytes. "
          "scope.upgrade_key loads the lone Ed25519 key once, to keep it as the pair's Ed25519 half, and signs nothing with it; "
          "audit.hold_under, the upgrade's own check before it marks a chain with no signer_pair entry, reads that whole chain "
@@ -200,7 +200,7 @@ NOT_ALLOWANCES: Mapping[str, str] = types.MappingProxyType({
     # Closed: the key file's signer record is the pair's, its digest over the whole
     # document; a record made before the chain's signer_pair entry, when that entry says history true, still holds as it
     # was written then.
-    "t1-13": "closed: _signer_holds hashes the pair's whole document",
+    "t1-13": "closed: audit.signer_holds hashes the pair's whole document",
     "t2-02": "the broker's tool side is plain HTTP inside the call's network namespace; no public key cryptography",
     "t2-03": "the model relay is HTTP on 127.0.0.1 and frames over a pipe; no public key cryptography",
     "t2-04": "the callback listener is plain HTTP, and its far end is a target",

@@ -29,7 +29,7 @@ reasons(i, s) := r if r := gate.deny with input as i with data.scope as s with t
 
 not_a_string := "the account this call names for target \"juice-shop\" is not an id of 1 to 64 lower-case letters, digits, hyphens or underscores, so it names no test account of the signed scope"
 
-unlisted(id, t) := sprintf("test account %q is not listed in the signed scope for target %q", [id, t])
+unlisted(_, t) := sprintf("the test account this call names is not listed in the signed scope for target %q", [t])
 
 # --- what passes this check ------------------------------------------------
 
@@ -128,6 +128,8 @@ test_a_reason_names_no_role_and_no_credential_handle if {
 	every v in [7, null, "", "ops", "ghost"] {
 		every m in reasons(naming(v), with_accounts) {
 			not contains(m, "lab-")
+			not contains(m, "ghost")
+			not contains(m, "\"ops\"")
 			not contains(m, "customer")
 			not contains(m, "admin")
 		}

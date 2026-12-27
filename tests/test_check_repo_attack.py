@@ -86,18 +86,20 @@ def test_the_checker_names_a_profile_with_a_duplicate(tree):
 def test_the_shipped_profiles_pass():
     mod = load()
     assert errors_of(mod) == []
-    # Forty-one profiles, each held to the rule: none is skipped for a shape the checker does not read. The ai and
+    # Forty-five profiles, each held to the rule: none is skipped for a shape the checker does not read. The ai and
     # mcp lanes' sixteen (garak's fixed-probes and harmful-content, Snyk Agent Scan, mcp-fuzz's authorization,
     # definitions, protocol, audience and origin, mcp-call's call and call_token, canary-plant's plant and remove, and
     # PyRIT's red_teaming, crescendo, pair and suggest) name ATLAS ids under atlas, which the checker reads as well.
     # The agent probe's is a scout profile with ATT&CK ids; zap.active and replay.active
     # are the web lane's exploit profiles, replay.send the replay that changes state, replay.race its burst,
-    # zap.api ZAP's API scan, and playwright.browse the browser job. The proposed sign-in profile, its swap and its
+    # zap.api ZAP's API scan, and playwright.browse the browser job. The sign-in profile, its swap and its
     # upgrade name replay's ATT&CK id, and the proposed confirm bearer attempt names T1550.001, and the proposed static API map
     # profile the crawl's. The smugglex scan and the Web Cache Vulnerability Scanner scan are
     # the web lane's staging-only exploit profiles, each naming T1190. The seeded read names
-    # replay's, as the swap does, and the proposed browser API map profile the crawl's too.
-    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 42
+    # replay's, as the swap does, and the proposed browser API map profile the crawl's too. The
+    # disguised crawl is the web lane's exploit profile marked disguised, naming the crawl's id as well.
+    # The signed-in workflow map and its variant name the crawl's and T1078.001, and the swap's list what the swap names.
+    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 46
 
 
 def test_the_checker_and_the_loader_hold_one_pattern_and_one_cap():

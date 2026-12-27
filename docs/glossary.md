@@ -92,7 +92,7 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | Selector | The part of the planner that takes the top-ranked candidate job, with ties broken in a fixed order, so the same inputs always give the same plan |
 | Advisor | An optional model that proposes candidate jobs by reference and writes Skeptic and Defender notes. It never chooses which job runs |
 | Verifier | The component that reproduces each finding with a second tool against fixed criteria. Today `knight verify` does this for the findings of ZAP's baseline and active scans with Knight's replay tool and the criteria table in `catalog/verification.yaml`, and replays an active scan's finding only under a signed approval for each replay call ([tools/web.md](tools/web.md#free-verification-replay)) |
-| Verified | A finding whose replay reproduced it: every reply met every criterion of its rule's row. Recorded as a `finding_replayed` entry in the audit chain |
+| Verified | A finding whose replay reproduced it: every reply met every criterion of its rule's row. Recorded as a `finding_replayed` entry in the audit chain. A business logic finding is verified by a person instead, in a signed `finding_confirmed` entry |
 | Dropped | A finding whose replay did not reproduce it: every reply arrived with a 2xx, a 404 or a 410, or the status the criteria ask for, and none met them; a rule that reads the page also needs a normal answer to the request without the attack value. Recorded as a `finding_dropped` entry with the reason and the replay evidence; it stays in the record for the tester of record |
 | Inconclusive | A replay that cannot decide: a reply missing or cut short, replies that disagree, or a call refused, failed or halted. Recorded as a `finding_replay_inconclusive` entry and leaves the finding where it was |
 | Attempt log | Every step tried, including failures and findings the verifier could not reproduce: the `call` entries and the verdict entries, shown by `knight audit attempts` |
@@ -129,6 +129,7 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | STUN | Session Traversal Utilities for network address translation: the UDP requests a WebRTC page sends to learn its public address |
 | TURN | Traversal Using Relays around network address translation: a WebRTC relay server a page can send its media through |
 | WCVS | Web Cache Vulnerability Scanner, the cache poisoning and cache deception scanner Knight runs through `containers/wcvs/cache.py` |
+| XHR | XMLHttpRequest: the way a page's own script asks its server for something while the page stays open; Chromium names such a request XHR |
 | net relay | Knight's process on the Mac (`src/knight/netrelay.py`) that carries one off-lab knight-net call: it listens on 127.0.0.1:60023 under its own sandbox profile and dials only the call's approved IPv4 address and port |
 | turn (knight-net) | One off-lab call's rewrite in knight-net's guest (`sandbox/vm/net-turn.sh`): a chain on the nat table's `OUTPUT` that sends TCP to the approved address and port to Lima's host alias at the net relay's port; the inner layer, which guest root can remove and the call then fails closed |
 | CIDR | Classless Inter-Domain Routing, the way to write a block of addresses, such as 192.0.2.0/24 |

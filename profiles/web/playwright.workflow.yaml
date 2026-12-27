@@ -1,0 +1,85 @@
+# The signed-in workflow map's profile for the web lane:
+# a lab test account's typed steps through one flow, signed in, recorded from
+# an allow-list. Field reference: docs/tools/web.md.
+#
+# Built by Knight from containers/browser-signin/, Playwright's second image (the
+# catalog's extra_builds): the client that carries a password
+# ships the pinned trust bundle and names no switch that ignores a certificate
+# error, and the browse profile's containers/browser/ has one for its https targets. It runs
+# containers/browser-signin/workflow.py, which loads its copies of browse.py's and
+# apimap.py's parts for the same walls: Chromium's own sandbox on by name,
+# the one-origin launch switches and dead proxy rule, the target tripwire,
+# the request cap and the watchdog, in a fresh context, with no trace. The
+# catalog marks the profile as a browser (browser_profiles), so the gate runs
+# it only on knight-net, in the web lane, under sandbox/seccomp/browser.json and runc.
+#
+# The account: the signed scope's accounts entry the call's top-level account
+# names (run.account_slots), its sign-in step's slots filled by the harness.
+# Its sealed password reaches the browser as the first standard input frame,
+# `<user name>:<password>`, as the sign-in tool takes it (decision 0043 item
+# 11); the second frame is the call's key, 32 random bytes the harness makes
+# for this call alone and feeds the call's relay too (run.workflow_key). Both
+# are zeroed once written. No argument, environment variable, file, record or
+# chain entry holds either. The browser signs in through a request context of
+# its own before anything records, one POST of the sign-in step and one GET of
+# its check path, neither following a redirect and both held to a 2xx, takes the
+# cookie jar in memory and opens the recorded context with it. The run loop
+# refuses a bearer session, a cookie the tool would have to write itself and a
+# target off the lab before the password is opened (run.workflow_step). src/knight/accounts.py
+# PROFILES is this profile's row; it is not a two-account row, so no owner
+# account is taken.
+#
+# It runs only behind the recording relay's workflow mode (sandbox/proxy/relay.py
+# --pass-credentials --workflow --signin-path), which keys every digest its
+# capture keeps with the call's key, cuts each path to its path alone and
+# keeps a null length for the sign-in POST's body. The run loop refuses it
+# before the gate as it refuses a browser map: https (run.RELAY_HTTPS), a
+# target the relay cannot name, a Mac's knight-net and no relay image.
+#
+# The steps are the operator's: a workflow_steps input, sign_in first and
+# once, then open, click, fill and capture steps, each fill's value the
+# operator's own text, signed into the argument hash (profile.steps_word).
+# The marker is required: a word the flow's final page holds, read on that
+# page alone and kept as one flag, marker_seen, so a judge never reads a page
+# that only answered as one that confirmed.
+id: playwright.workflow
+tool: playwright
+lane: web
+catalog_profile: workflow
+class: exploit
+build: browser-signin
+binary: /opt/knight/workflow.py
+upstream: https://playwright.dev
+license: Apache-2.0
+attack: [T1594, T1078.001]
+mode_input: scheme
+# The egress guard opens the approved address on this one port and nothing else; the gate checks the
+# call carries it (catalog single_port).
+egress_port: port
+seccomp: browser
+# The account's password and the call's key reach the browser on its standard input, once each, and on no
+# other way (scripts/check_repo.py STDIN_KEY_PROFILES allows this profile).
+credential_delivery: stdin
+reads_key_once: true
+inputs:
+  scheme: {type: enum, values: [http], default: http}
+  port: {type: port, default: 80}
+  steps: {type: workflow_steps}
+  marker: {type: marker}
+argv_by_profile:
+  http: [playwright, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, http, --timeout, "{timeout_seconds}", --steps, "{inputs.steps}", --signin-kind, "{account.kind}", --signin-path, "{account.path}", --check-path, "{account.check_path}", --username-field, "{account.username_field}", --password-field, "{account.pass_field}", --session-kind, "{account.session_kind}", --session-name, "{account.session_name}", --marker, "{inputs.marker}"]
+# Chromium's switches that turn its sandbox or its setuid layer off, written without their dashes, as the
+# browse profile writes them.
+forbidden_flags: [no-sandbox, disable-setuid-sandbox]
+capabilities: []
+# workflow.py stops its job 30 seconds before this (--timeout), writes the record it has, and exits.
+timeout_seconds: 600
+# What `knight plan --estimate` counts (decision 0017): the sign-in POST, its check and the first open step's page.
+estimate:
+  requests_at_least: {http: 3}
+  more_when: each open or click step loads a page and the files it asks for from the one origin, at most 512 requests in one job
+memory: 2g
+pids: 512
+tmp_mb: 256
+parser: workflow_v1
+evidence: [stdout_json, stderr_summary]

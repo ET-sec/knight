@@ -762,12 +762,13 @@ def test_a_canary_change_settles_by_the_path_every_change_but_a_replay_takes():
 def test_every_catalog_profile_with_data_change_has_a_kind_or_is_refused_and_the_table_names_four_kinds():
     # The guard stands: a profile whose catalog row carries data_change and that KINDS does not name is refused, so a
     # canary row is no exemption. The catalog's proposed sqlmap profiles are the ones refused today.
-    # The seeded read's kind is a fifth; the test keeps its name.
+    # The seeded read's kind is a fifth, and the workflow map's, a sixth; the
+    # test keeps its name.
     assert changelog.KINDS == {("replay", "send"): "replay", ("replay", "race"): "replay", ("zap", "active"): "scan", ("zap", "api"): "scan", ("smugglex", "scan"): "scan",
                                ("web-cache-vulnerability-scanner", "scan"): "scan", ("mcp-call", "call"): "call",
                                ("mcp-call", "call_token"): "call", ("canary-plant", "plant"): "canary", ("canary-plant", "remove"): "canary",
-                               ("signin", "seed"): "seed"}
-    assert sorted(set(changelog.KINDS.values())) == ["call", "canary", "replay", "scan", "seed"]
+                               ("signin", "seed"): "seed", ("playwright", "workflow"): "workflow", ("playwright", "variant"): "workflow"}
+    assert sorted(set(changelog.KINDS.values())) == ["call", "canary", "replay", "scan", "seed", "workflow"]
     refused = []
     for tool in tools.catalog():
         entry = tools.catalog()[tool]
@@ -961,3 +962,38 @@ def test_a_seeded_reads_outcome_is_the_write_status_its_record_names():
     # A tool that never started sent nothing; a replay's reply records are never the seed's.
     assert changelog.outcome({**state, "started": False}, None, None) == {"sent": False, "status": None, "replied": False}
     assert changelog.outcome(state, [{"status": 204, "request_sha256": None}], None)["sent"] is None
+
+
+def test_a_signed_in_workflow_calls_outcome_is_counted_from_the_browsers_own_record():
+    """Failed before: every one of its values was null whatever the call did."""
+    state = changelog.pending({"kind": "workflow", "request_sha256": None})
+
+    def rows(*statuses, runs=("full",), changing=True):
+        return [{"kind": "variant", "skip": 3}, *({"kind": "run", "run": r} for r in runs),
+                *({"kind": "request", "run": runs[-1], "status": s, "state_changing": changing} for s in statuses)]
+
+    def settled(got, **state_):
+        return changelog.outcome({**state, **state_}, None, None, got)
+
+    assert list(settled(None)) == [*changelog.OUTCOME_KEYS, *changelog.WORKFLOW_OUTCOME_KEYS]
+    assert settled(rows(303, 200, 402, 500, None, runs=("full", "skipped"))) == {
+        "sent": True, "status": None, "replied": True, "second_run": True, "changes_taken": 2, "sessions_left": 2}
+    assert settled(rows(409)) == {"sent": True, "status": None, "replied": True, "second_run": False, "changes_taken": 0, "sessions_left": 1}
+    # A map's rows name no run. No change in the record is no proof of none, since a page can keep one out of it.
+    for got in ([{"kind": "step", "step": 1}], rows(200, changing=False), rows(None)):
+        assert settled(got) == {"sent": None, "status": None, "replied": None, "second_run": False, "changes_taken": 0, "sessions_left": 1}
+    assert settled(None) == dict.fromkeys([*changelog.OUTCOME_KEYS, *changelog.WORKFLOW_OUTCOME_KEYS])
+    assert settled(None, started=False) == {"sent": False, "status": None, "replied": None, "second_run": False, "changes_taken": 0, "sessions_left": 0}
+    done = settled(rows(303))
+    assert changelog.outcome(done, None) is done
+
+
+@pytest.mark.parametrize("field", ["workflows", "workflow_variants"])
+def test_the_run_loop_settles_a_workflow_calls_outcome_from_the_rows_it_files(home, field):
+    import sealed
+
+    sealed.key("lab-001")
+    row = {"kind": "request", "step": 3, "status": 303, "state_changing": True, "target": "juice-shop.lab.test"}
+    call = {"engagement": "lab-001", "run_id": "w1", "lane": "web", "tool": "playwright", "profile": "variant", "target": "juice-shop.lab.test", "inputs": {}}
+    loop.write_record(loop.Result("done", call, **{field: [row]}), {"change_outcome": changelog.pending({"kind": "workflow", "request_sha256": None})})
+    assert calls()[-1]["data"]["change_outcome"] == {"sent": True, "status": None, "replied": True, "second_run": False, "changes_taken": 1, "sessions_left": 1}

@@ -794,7 +794,12 @@ def test_a_finished_job_of_a_tool_with_its_own_profile_file_still_hides_its_repe
 SAMPLE = {"port": 8000, "int": None, "enum": None, "mcp_server_ref": "other-server", "port_list": [8000], "finding": "F-" + "0" * 24, "sha256": "0" * 64,
           "plant_ref": "0" * 32, "objective_ref": "lab-objective",
           "brief_ref": "acme", "obtain_ref": "billing-api-key", "object_path": "/api/notes/1",
-          "marker": "knight-lab-note-of-owner", "seed_field": "knight_seed"}
+          "marker": "knight-lab-note-of-owner", "seed_field": "knight_seed",
+          "object_list": [{"object": "/api/notes/1", "marker": "knight-lab-note-of-owner"}],
+          # A person's typed steps: Playwright has more than one runnable profile
+          "steps": [{"type": "open", "path": "/"}],
+          "workflow_steps": [{"type": "sign_in"}, {"type": "open", "path": "/"}, {"type": "click", "role": "button", "name": "Pay"},
+                             {"type": "click", "role": "button", "name": "Confirm order"}]}
 
 
 def _required(p) -> dict:
@@ -883,6 +888,20 @@ def test_every_not_on_menu_name_is_a_catalog_entry():
         assert not [m for m in advisor.menu() if m["tool"] == name], name
 
 
+# The signin move: the sign-in tool is current, and still no planner surface offers a sign-in, since
+# each of its profiles takes the account's password on standard input (credential_delivery), which menu() skips. It
+# failed before the move, while the catalog listed signin as proposed.
+def test_the_current_signin_tool_is_never_on_the_menu():
+    from knight import tools
+
+    entry = tools.catalog()["signin"]
+    assert entry["status"] == "current"
+    runnable = list(tools.runnable("signin", entry, None))
+    assert sorted(p.data["catalog_profile"] for p in runnable) == ["account", "seed", "swap", "swaplist", "upgrade"]
+    assert all(p.data["credential_delivery"] == "stdin" for p in runnable)
+    assert not [m for m in advisor.menu() if m["tool"] == "signin"]
+
+
 # --- M5 PR3 3.1: garak's exploit-class profiles are never on the advisor menu --------------------------------------
 # garak stays on the menu for fixed-probes, so the whole tool cannot go in NOT_ON_MENU: PROFILES_NOT_ON_MENU names a
 # (tool, catalog profile) pair. harmful-content has its file and runs; adaptive has none yet, and is listed so its file,
@@ -940,6 +959,32 @@ def test_a_finished_harmful_content_job_never_makes_a_fixed_probes_proposal_a_do
     # The control: a done fixed-probes job of that port makes the proposal a done duplicate.
     v = advisor.view(recorded(["a.lab.test"], done=[{"lane": "ai", "tool": "garak", "profile": "fixed-probes", "target": "a.lab.test", "inputs": {"port": 8080}}]))
     assert advisor.duplicates(proposal, v)["done"] == [1]
+
+
+def test_the_menu_never_offers_a_profile_the_catalog_marks_disguised(tmp_path, monkeypatch):
+    """A disguised profile is never on the menu and a proposal for one is refused, keyed on the
+    catalog's disguised_profiles mark. The mark is held to exploit class (scripts/check_repo.py), which MENU_NEVER keeps
+    off already, so the test lifts that and marks Playwright's scan class browse profile: the mark alone keeps it off.
+    Failed before the fix: the menu read no disguised mark."""
+    monkeypatch.setattr(advisor, "MENU_NEVER", frozenset())
+    shutil.copytree(ROOT / "catalog", tmp_path / "catalog")
+    shutil.copytree(ROOT / "profiles", tmp_path / "profiles")
+    path = tmp_path / "catalog" / "tools.yaml"
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    # The control: unmarked, browse is offered.
+    assert ("web", "playwright", "browse") in [(m["lane"], m["tool"], m["profile"]) for m in advisor.menu(tmp_path)]
+    doc["catalog"]["tools"]["playwright"]["disguised_profiles"] = ["browse"]
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    assert not [m for m in advisor.menu(tmp_path) if m["tool"] == "playwright"]
+    # A mark that is no list of names keeps every profile of the tool off, as the gate reads it.
+    doc["catalog"]["tools"]["playwright"]["disguised_profiles"] = "browse"
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    assert not [m for m in advisor.menu(tmp_path) if m["tool"] == "playwright"]
+    # The real catalog's disguised tool is on no menu, and a proposal naming it is refused as off the menu.
+    v = advisor.view(recorded(["a.lab.test"]))
+    assert not [m for m in v["shown"]["menu"] if m["tool"] == "stealth"]
+    job = {"lane": "web", "tool": "stealth", "profile": "crawl", "target": "target#1", "inputs": {}, "why": "look like a person"}
+    assert "menu" in kinds(advisor.check(answer(job), v))
 
 
 def test_every_profile_off_the_menu_is_a_catalog_profile_of_a_current_tool():

@@ -153,7 +153,7 @@ def test_the_relay_starts_after_the_guard_and_the_commit_and_before_the_tool_and
         ("asked", False), ("start", GUARD_NAME), ("asked", True), ("commit",), ("asked", True), ("start", RELAY_NAME), ("asked", True),
         *middle, ("ran",), ("close", RELAY_NAME), ("counts", GUARD_NAME), ("remove", GUARD_NAME),
     ]
-    assert seen() == launch
+    assert (seen().spec, seen().image, seen().key) == (launch.spec, launch.image, None)  # a launch is never compared whole (its key)
 
 
 @pytest.mark.parametrize("guard_stays", [False, True])
@@ -404,8 +404,8 @@ def test_a_relay_calls_guard_gets_the_relays_user_as_owner(guard_words, monkeypa
 
 
 CHECKS = {
-    "pages with no relay": (PAGES, RELAYED, None, {}, "maps pages, and the call was handed no relay"),
-    "a relay for no pages": (UNWRAPPED, RELAYED, "launch", {}, "maps no pages, so the call takes no relay"),
+    "pages with no relay": (PAGES, RELAYED, None, {}, "runs behind its recording relay, and the call was handed no relay"),
+    "a relay for no pages": (UNWRAPPED, RELAYED, "launch", {}, "runs behind no relay, so the call takes no relay"),
     "no launch": (PAGES, RELAYED, object(), {}, "a call's relay is a relaycall.Launch"),
     "no image": (PAGES, RELAYED, relaycall.Launch(SPEC, ""), {}, "a call's relay is a relaycall.Launch"),
     "no spec": (PAGES, RELAYED, relaycall.Launch("spec", IMAGE), {}, "a call's relay is a relaycall.Launch"),
@@ -440,8 +440,8 @@ def test_check_relay_takes_a_page_map_with_its_relay_and_any_other_profile_with_
 
 
 @pytest.mark.parametrize("prof, relay, said", [
-    (PAGES, None, "maps pages, and the call was handed no relay"),
-    (UNWRAPPED, "launch", "maps no pages, so the call takes no relay"),
+    (PAGES, None, "runs behind its recording relay, and the call was handed no relay"),
+    (UNWRAPPED, "launch", "runs behind no relay, so the call takes no relay"),
 ])
 def test_every_backend_refuses_a_relay_the_profile_does_not_take_before_anything_starts(backend, monkeypatch, prof, relay, said):
     box, log, _ = backend
@@ -453,16 +453,19 @@ def test_every_backend_refuses_a_relay_the_profile_does_not_take_before_anything
 
 def test_the_backends_page_rule_reads_every_shipped_profile_as_the_run_loop_does():
     """profile.maps_pages, which every backend asks, and run.maps_pages, which the run loop asks, agree on every
-    shipped profile; the browser map is the one that maps pages, and the stand-in above maps them too."""
+    shipped profile; the browser map is the one that maps pages, and the stand-in above maps them too. A relay is taken
+    by the map, by the disguised crawl and by the signed-in workflow map, which map none."""
     root = ROOT / "profiles"
-    mapping = []
+    mapping, relayed = [], []
     for path in sorted(root.glob("*/*.yaml")):
         tool, _, named = path.stem.partition(".")
         prof = profile.load(path.parent.name, tool, catalog_profile=named or None)
         assert profile.maps_pages(prof) is krun.maps_pages(prof), path.name
         if profile.maps_pages(prof):
             mapping.append(path.name)
-    assert mapping == ["api-map.browser.yaml"]
+        if profile.behind_relay(prof):
+            relayed.append(path.name)
+    assert mapping == ["api-map.browser.yaml"] and relayed == ["api-map.browser.yaml", "playwright.variant.yaml", "playwright.workflow.yaml", "stealth.crawl.yaml"]
     assert profile.maps_pages(PAGES) and not profile.maps_pages(UNWRAPPED)
 
 

@@ -74,6 +74,11 @@ FIELDS: dict[str, dict[str, int]] = {
     # browser candidate's header names are a page's own text too, and a page can send a token as a name: each gets the
     # kind alone at its own cap.
     "api_map_v1": {"path_template": parse.MAX_FIELD, "source.path": parse.MAX_FIELD, "header_names[]": parse.MAX_HEADER_NAME},
+    # The signed-in workflow browser's request templates: a path the signed-in app sent, which a value
+    # api_folded's shapes cannot see (a word, a short identifier) can still carry, gets the kind alone at the parser's
+    # cap, as the API mapper's template does.
+    "workflow_v1": {"path_template": parse.MAX_FIELD},
+    "workflow_variant_v1": {"path_template": parse.MAX_FIELD},
 }
 # The fields that get the kind alone: the ones findings.finding_id hashes (path, param), so the id holds across session
 # values, a crawl page's links (its redirect target, form actions and script URLs), which the graph reads as URLs, and

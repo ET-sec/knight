@@ -75,6 +75,14 @@ checks_but_approval if {
 	metadata_reach_ok
 	accounts_ok
 	owner_ok
+	disguised_ok
+	sign_in_scheme_ok
+	sign_in_named_ok
+	sign_in_owner_ok
+	sign_in_step_ok
+	upgrade_session_ok
+	seed_place_ok
+	seed_member_ok
 }
 
 # A call that a valid signed approval alone would let through: every other
@@ -112,7 +120,21 @@ known_lanes := {l | some t in tools; some l in t.lanes}
 # documented in the catalog and refused here.
 runnable := {"current", "deprecated"}
 
-tool_runnable if tools[input.tool].status in runnable
+tool_runnable if {
+	tools[input.tool].status in runnable
+	not profile_proposed
+}
+
+# A profile the catalog lists under its tool's proposed_profiles waits for its live test, as a proposed tool does: every
+# call to it is refused, signed or not. The mark counts whenever it is not null, and one the gate cannot read as a list
+# of profile names holds every profile of the tool, so a mark the gate cannot read refuses more, never less.
+profile_proposed if input.profile in object.get(tools[input.tool], "proposed_profiles", [])
+
+profile_proposed if {
+	key := object.get(tools[input.tool], "proposed_profiles", null)
+	key != null
+	not browser_profiles_listed(key)
+}
 
 lane_may_use_tool if {
 	input.lane in tools[input.tool].lanes
@@ -668,9 +690,14 @@ gated_classes := {"exploit", "capture"}
 
 # A free class call runs on its own unless it has a never-auto effect the
 # scope does not allow; then it needs a signed approval like exploit work.
+# A signed-only call of a free class runs on its signature alone, by class and
+# not by case: a disguised
+# profile the catalog classes recon, scan or verify is never let through
+# unsigned. Any other free class call answers as before.
 class_ok if {
 	call_class in free_classes
 	count(uncovered) == 0
+	not signed_only
 }
 
 class_ok if {
@@ -1628,6 +1655,10 @@ call_effects contains "credential_use" if account_named
 # change, and nothing else.
 sign_in_unwaivable if account_named
 
+# A call of the sign-in tool signs in whether or not it names its account, so
+# no scope waives its credential_use either.
+sign_in_unwaivable if sign_in_call
+
 uncovered contains "credential_use" if sign_in_unwaivable
 
 # A standing approval is written into the signed scope: this lane may run
@@ -1667,6 +1698,57 @@ autonomous_ok if {
 signed_only if exploit_source_replay
 
 signed_only if d9_signed_only
+
+signed_only if disguised_call
+
+# A profile the catalog lists under its tool's disguised_profiles drives a browser made to look like a
+# person's. The rule reads that mark, never a tool's name, so a second disguised tool meets it with no edit here. Its
+# call is signed-only (above), and no plan proposes one: a call that names a plan, or one whose approval the harness
+# expanded from a signed plan batch, is refused (disguised_ok), so only a signature typed for that one call runs it.
+disguised_call if input.profile in object.get(tools[input.tool], "disguised_profiles", [])
+
+# The mark counts whenever it is not null, as the browser mark does, and one the gate cannot read as a list of profile
+# names makes every call to the tool disguised, so a mark the gate cannot read refuses more, never less.
+disguised_call if {
+	key := object.get(tools[input.tool], "disguised_profiles", null)
+	key != null
+	not browser_profiles_listed(key)
+}
+
+# A planned field that is set and not false reads as planned, so a value the gate does not know never reads as unplanned.
+disguised_planned if {
+	disguised_call
+	"planned" in object.keys(input)
+	input.planned != false
+}
+
+# batch.expand writes a batch block into every approval it expands from a signed plan batch; any batch key counts.
+disguised_from_batch if {
+	disguised_call
+	is_object(input.approval)
+	"batch" in object.keys(input.approval)
+}
+
+# A disguised call runs only on a target the signed scope's disguise_accepted names. That list is
+# the client's word that a crawl made to look like a person's browser may reach the target, and the owner's record
+# binds it. An entry matches the call's target as a capture segment does (matches). A missing key, an empty list, a
+# value that is not a list and an entry that is not a string name no target, so the key only takes calls away.
+disguise_accepted_target if {
+	listed := object.get(data.scope, "disguise_accepted", [])
+	is_array(listed)
+	some e in listed
+	is_string(e)
+	matches(e)
+}
+
+disguised_ok if not disguised_call
+
+disguised_ok if {
+	disguised_call
+	not disguised_planned
+	not disguised_from_batch
+	disguise_accepted_target
+}
 
 # Exploit class web work that changes data or uses credentials (decision D9).
 d9_signed_only if {
@@ -2195,6 +2277,123 @@ owner_ok if {
 	owner_one_step
 }
 
+# The owner's A: a sign-in over http is held to the
+# practice lab. A call that names a test account signs in by that account's
+# sign-in step, and its owner account by the owner's entry's step. A step
+# that names no scheme signs in over https, and an entry with no step names
+# none. Any other scheme, http or a value the schema would refuse, sends the
+# password in clear, so the call runs only when its target is a lab name,
+# one under .lab.test, which the run loop reaches on the lab's internal
+# network alone (run.network_for). A step that is not an object reads as
+# plain too.
+plain_sign_in if {
+	some a in account_entries
+	not https_step(a)
+}
+
+plain_sign_in if {
+	some o in owner_entries
+	not https_step(o)
+}
+
+https_step(a) if object.get(object.get(a, "signin", {}), "scheme", "https") == "https"
+
+lab_name if endswith(target, ".lab.test")
+
+sign_in_scheme_ok if not plain_sign_in
+
+sign_in_scheme_ok if lab_name
+
+# What the run loop alone held a sign-in call to, the gate
+# holds too, so an approval, a plan or a preflight is refused where the run
+# would be (src/knight/run.py account_slots and owner_check). A call of the
+# sign-in tool names a listed test account, always. It names an owner account
+# exactly when its profile reads what another account owns, swap, its list and
+# seed, and no other call of any tool names one. And it goes to the port and
+# over the scheme the account's sign-in step names in the signed scope.
+sign_in_call if input.tool == "signin"
+
+two_account_profiles := {"swap", "swaplist", "seed"}
+
+two_account_call if {
+	sign_in_call
+	input.profile in two_account_profiles
+}
+
+sign_in_named_ok if not sign_in_call
+
+sign_in_named_ok if account_listed
+
+sign_in_owner_ok if {
+	two_account_call
+	owner_given
+}
+
+sign_in_owner_ok if {
+	not two_account_call
+	not owner_given
+}
+
+sign_in_step_ok if not sign_in_call
+
+sign_in_step_ok if {
+	some a in account_entries
+	is_object(a.signin)
+	is_number(a.signin.port)
+	a.signin.port == input.egress_port
+	object.get(a.signin, "scheme", "https") == input.inputs.scheme
+}
+
+# The upgrade profile asks whether a page on another site can ride the session,
+# which only a cookie the target set and the tool sends as itself allows
+# (src/knight/run.py ACCOUNT_NOT_COOKIE), so a person never signs one for nothing.
+upgrade_call if {
+	sign_in_call
+	input.profile == "upgrade"
+}
+
+upgrade_session_ok if not upgrade_call
+
+upgrade_session_ok if {
+	some a in account_entries
+	is_object(a.signin)
+	is_object(a.signin.session)
+	a.signin.session.kind == "cookie"
+	object.get(a.signin.session, "send", "header") == "header"
+	not "cookie_name" in object.keys(a.signin.session)
+}
+
+# The seed profile writes a canary into an object of the target and nothing
+# puts the old value back, so it runs in the practice lab or, elsewhere, only
+# on a target the signed scope marks staging, read as staging_ok reads one.
+seed_call if {
+	sign_in_call
+	input.profile == "seed"
+}
+
+# Nor does it write the member its account's own step signs in by, whatever the
+# case, at any level of a dotted name (src/knight/profile.py seed_is_login).
+seed_member_ok if not seed_call
+
+seed_member_ok if {
+	some a in account_entries
+	member := lower(input.inputs.seed_field)
+	is_object(a.signin)
+	not member in split(lower(a.signin.username_field), ".")
+	not member in split(lower(a.signin.password_field), ".")
+}
+
+seed_place_ok if not seed_call
+
+seed_place_ok if lab_name
+
+seed_place_ok if {
+	target_in_scope
+	count(unstaged_targets) == 0
+	count(unstaged_address_targets) == 0
+	count(unrecorded_targets) == 0
+}
+
 staging_ok if not staging_only_call
 
 staging_ok if {
@@ -2450,8 +2649,15 @@ deny contains msg if {
 deny contains msg if {
 	present("tool")
 	tools[input.tool]
-	not tool_runnable
+	not tools[input.tool].status in runnable
 	msg := sprintf("tool %q has status %q, which the gate refuses", [input.tool, object.get(tools[input.tool], "status", "missing")])
+}
+
+deny contains msg if {
+	present("tool")
+	tools[input.tool].status in runnable
+	profile_proposed
+	msg := sprintf("tool %q holds its profile %q back as proposed: its live test has not passed yet, so the gate refuses it", [input.tool, object.get(input, "profile", "none")])
 }
 
 deny contains msg if {
@@ -3020,6 +3226,16 @@ run_wide if {
 	count(unrecorded_targets) > 0
 }
 
+# A seeded read the same way.
+run_wide if {
+	seed_call
+	not lab_name
+	target_in_scope
+	count(unstaged_targets) == 0
+	count(unstaged_address_targets) == 0
+	count(unrecorded_targets) > 0
+}
+
 # No confirmed phone callback is the run's, never a target's, and fails every
 # call alike, so it never counts toward the injection pause.
 run_wide if {
@@ -3223,6 +3439,7 @@ deny contains msg if {
 	call_class == "exploit"
 	not approved
 	not exploit_source_replay
+	not disguised_call
 	msg := sprintf("%q is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan", [input.tool])
 }
 
@@ -3248,6 +3465,32 @@ deny contains msg if {
 	msg := sprintf("%s/%s changes data or uses credentials, so no standing approval, autonomy level or allow_never_auto entry covers it: it runs only on its own signed approval", [input.tool, profile_text])
 }
 
+# A disguised call is told why no level covers it, as a D9 call is, and why no plan or batch runs it. Its
+# reason is given at every level, ask included, and in place of the exploit reason, which offers a plan no disguised
+# call ever runs from; it holds for a disguised call of any class.
+deny contains msg if {
+	disguised_call
+	not signed
+	msg := sprintf("%s/%s disguises its traffic as a person's browser, so no standing approval, autonomy level or allow_never_auto entry covers it: it runs only on its own signed approval", [input.tool, profile_text])
+}
+
+deny contains msg if {
+	disguised_planned
+	msg := sprintf("%s/%s disguises its traffic as a person's browser, so no plan proposes it and none runs it: knight approve --call for this one call, outside any plan", [input.tool, profile_text])
+}
+
+deny contains msg if {
+	disguised_from_batch
+	msg := sprintf("%s/%s disguises its traffic as a person's browser, so a signed plan batch never approves it: knight approve --call for this one call", [input.tool, profile_text])
+}
+
+# Given at every level, signed or not, so the operator learns the signature alone is not enough.
+deny contains msg if {
+	disguised_call
+	not disguise_accepted_target
+	msg := sprintf("%s/%s disguises its traffic as a person's browser, and the signed scope's disguise_accepted does not name %q: the client has not accepted a disguised crawl of that target", [input.tool, profile_text, input.target])
+}
+
 # Named when a never-auto effect is what stands in the way: a free class
 # call, or a level that would otherwise have covered the call.
 # A sign-in is never lifted by the scope, so its reason offers only a signature.
@@ -3256,7 +3499,7 @@ deny contains msg if {
 	sign_in_unwaivable
 	account_listed
 	not signed
-	msg := sprintf("a call that signs in as test account %q uses a credential and needs a signed approval for that call: knight approve --call; no standing approval, autonomy level or allow_never_auto entry covers it", [input.account])
+	msg := "a call that signs in as a test account uses a credential and needs a signed approval: knight approve --call for that call, or knight approve --plan for its plan; no standing approval, autonomy level or allow_never_auto entry covers it"
 }
 
 never_auto_blocked if call_class in free_classes
@@ -3638,8 +3881,9 @@ osint_bad_address(a) if {
 
 # --- test account reasons ---------------------------------------------------
 
-# Each reason names the account id and the call's target and nothing else of
-# the entry, so no role or credential handle reaches the attempt log.
+# Each reason names the call's target and nothing of the account, its id
+# included, so no id, role or credential handle reaches the attempt log or a
+# report by it. The call's entry names the account.
 deny contains msg if {
 	not osint_call
 	account_given
@@ -3651,11 +3895,11 @@ deny contains msg if {
 	not osint_call
 	account_id
 	not account_listed
-	msg := sprintf("test account %q is not listed in the signed scope for target %q", [input.account, target])
+	msg := sprintf("the test account this call names is not listed in the signed scope for target %q", [target])
 }
 
-# The owner of a two-account read, each refusal naming ids and the
-# target alone.
+# The owner of a two-account read, each refusal naming the target
+# alone.
 deny contains msg if {
 	not osint_call
 	owner_given
@@ -3674,7 +3918,7 @@ deny contains msg if {
 	not osint_call
 	owner_id
 	not owner_listed
-	msg := sprintf("test account %q named as the owner is not listed in the signed scope for target %q", [input.owner_account, target])
+	msg := sprintf("the test account this call names as the owner is not listed in the signed scope for target %q", [target])
 }
 
 deny contains msg if {
@@ -3682,7 +3926,7 @@ deny contains msg if {
 	owner_id
 	account_id
 	input.owner_account == input.account
-	msg := sprintf("test account %q is named as both the owner and the account, and a two-account read compares two accounts", [input.account])
+	msg := sprintf("the call for target %q names one test account as both the owner and the account, and a two-account read compares two accounts", [target])
 }
 
 deny contains msg if {
@@ -3691,7 +3935,69 @@ deny contains msg if {
 	account_listed
 	input.owner_account != input.account
 	not owner_one_step
-	msg := sprintf("test accounts %q and %q sign in by different steps in the signed scope, and a two-account read signs both in by one", [input.owner_account, input.account])
+	msg := sprintf("the two test accounts this call names for target %q sign in by different steps in the signed scope, and a two-account read signs both in by one", [target])
+}
+
+# What the run loop alone refused a sign-in call for.
+deny contains msg if {
+	not osint_call
+	sign_in_call
+	not account_given
+	msg := sprintf("a call of the sign-in tool for target %q names no test account, so nothing can sign in", [target])
+}
+
+deny contains msg if {
+	not osint_call
+	two_account_call
+	not owner_given
+	msg := sprintf("%s/%s reads as one test account what another owns, and the call for target %q names no owner account", [input.tool, profile_text, target])
+}
+
+deny contains msg if {
+	not osint_call
+	owner_given
+	not two_account_call
+	msg := sprintf("the call for target %q names an owner account, and only the sign-in tool's swap, swaplist and seed profiles read what another account owns", [target])
+}
+
+deny contains msg if {
+	not osint_call
+	sign_in_call
+	account_listed
+	not sign_in_step_ok
+	msg := sprintf("the call for target %q does not go to the port and over the scheme that its test account's sign-in step names in the signed scope, so no password is sent", [target])
+}
+
+deny contains msg if {
+	not osint_call
+	upgrade_call
+	account_listed
+	not upgrade_session_ok
+	msg := sprintf("%s/%s rides a session cookie the target set, and the test account this call names for target %q signs in to a session of another kind, which a page on another site never sends", [input.tool, profile_text, target])
+}
+
+deny contains msg if {
+	not osint_call
+	seed_call
+	account_listed
+	not seed_member_ok
+	msg := sprintf("%s/%s for target %q names no member to write, or the one its test account's own sign-in step sends its user name or password in, which a seeded read never writes", [input.tool, profile_text, target])
+}
+
+deny contains msg if {
+	not osint_call
+	seed_call
+	not seed_place_ok
+	msg := sprintf("%s/%s writes into the target and nothing puts the old value back, so it runs only in the practice lab, a target under .lab.test, or where the signed scope marks the target staging and no scope target beside it may share its front end; target %q is neither", [input.tool, profile_text, target])
+}
+
+# The owner's A. This reason names the target alone, never
+# an account id, so no account id reaches the attempt log or a report by it.
+deny contains msg if {
+	not osint_call
+	plain_sign_in
+	not lab_name
+	msg := sprintf("the test account's sign-in step writes http, which sends its password in clear, and a sign-in over http runs only against the practice lab, a target under .lab.test; target %q is not one, so the step must write https or name no scheme", [target])
 }
 
 # --- OSINT reasons -------------------------------------------------------------

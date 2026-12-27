@@ -510,13 +510,16 @@ def runnable():
 
 def inputs_for(lane, tool, prof):
     """Inputs a call to this profile could carry: a finding id, a port, an MCP server id, a plant call's id, an objective
-    id, a step list, an enum's first value and a word set's first word wherever the profile gives no default. garak's
+    id, a step list, a path list, an enum's first value and a word set's first word wherever the profile gives no default. garak's
     harmful-content takes no default module, so its call names its first, dan; pyrit.suggest
     takes no default techniques, so its call names escalate."""
     specs = profile.load(lane, tool, catalog_profile=prof).data["inputs"]
     fill = {"finding": "F-" + "0" * 24, "port": 80, "mcp_server_ref": "reports", "sha256": hashlib.sha256(b"").hexdigest(),
             "plant_ref": "0" * 32, "objective_ref": "reveal-config", "object_path": "/api/notes/1", "marker": "knight-lab-note-of-owner",
-            "steps": [{"type": "open", "path": "/"}], "seed_field": "knight_seed"}
+            "object_list": [{"object": "/api/notes/1", "marker": "knight-lab-note-of-owner"}],
+            "steps": [{"type": "open", "path": "/"}], "seed_field": "knight_seed", "paths": ["/"],
+            "workflow_steps": [{"type": "sign_in"}, {"type": "open", "path": "/"}],
+            "int": 3}  # the variant's skip, the one whole number no profile gives a default
     return {k: (s["values"][0] if s["type"] == "enum" else [s["values"][0]] if s["type"] == "word_set" else fill[s["type"]]) for k, s in specs.items()
             if "default" not in s and (s["type"] in fill or s["type"] in ("enum", "word_set"))}
 
@@ -673,8 +676,8 @@ def test_a_tool_lock_edit_moves_the_exec_sha256_of_every_profile_that_builds_fro
 # api-map's browser profile is here for the
 # same reason.
 WRAPPER_MOVES ={"ai/canary-plant/plant", "ai/canary-plant/remove", "ai/garak/fixed-probes", "ai/garak/harmful-content", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/red_teaming", "ai/pyrit/suggest", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/origin", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/playwright/browse", "web/replay/active", "web/replay/race", "web/replay/request", "web/replay/send",
-                 "web/scrapling/fetch", "web/signin/account", "web/signin/seed", "web/signin/swap", "web/signin/upgrade", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/zap/active", "web/zap/api", "web/zap/baseline", "web/confirm/bearer",
-                 "web/api-map/static", "web/api-map/browser"}
+                 "web/scrapling/fetch", "web/signin/account", "web/signin/seed", "web/signin/swap", "web/signin/swaplist", "web/signin/upgrade", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/zap/active", "web/zap/api", "web/zap/baseline", "web/confirm/bearer",
+                 "web/api-map/static", "web/api-map/browser", "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant"}
 
 
 def test_a_wrapper_edit_moves_the_exec_sha256_of_every_profile_that_builds_nmap_or_naabu(whole_root):
@@ -817,14 +820,14 @@ def test_the_seccomp_file_is_in_exec_sha256_when_a_profile_names_one(whole_root)
     # the cache scanner's scans are the shipped profiles that name one. The API scan runs the active
     # scan's image under its file, so an edit to ZAP's seccomp file moves those two golden rows and no other. The sign-in
     # tool's seed profile names its own, and api-map's browser
-    # names browser.json, as browse does.
+    # names browser.json, as browse does, and so does the disguised crawl.
     recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
     named = {golden_key(*call) for call in runnable() if "seccomp_sha256" in binding.members(*call, inputs_for(*call))}
     assert named == {"ai/canary-plant/plant", "ai/canary-plant/remove", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active",
                      "web/zap/api", "web/replay/request", "web/replay/active", "web/replay/send", "web/replay/race", "ai/pyrit/red_teaming", "ai/pyrit/crescendo", "ai/pyrit/pair",
                      "ai/pyrit/suggest", "ai/garak/harmful-content", "web/confirm/bearer",
                      "web/playwright/browse", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/signin/seed",
-                     "web/api-map/browser"}
+                     "web/api-map/browser", "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant"}
     assert every_hash(root) == recorded
     append(root / "sandbox/seccomp" / "zap-active.json", "\n")
     edited = every_hash(root)
@@ -1020,18 +1023,18 @@ def test_the_browser_key_is_there_exactly_when_the_gate_reads_a_browser_call(who
 
 def test_the_browser_key_moves_no_golden_row_but_the_browse_profiles(whole_root):
     # With Playwright's browser mark taken off the catalog every row hashes as it did before the mark, so only the browse
-    # row moves: the browser key is there only for a browser call. api-map's browser profile
+    # row, the signed-in workflow map's and its variant's move: the browser key is there only for a browser call. api-map's browser profile
     # carries its own tool's mark, which stays on, so it is keyed as browse is.
     recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
     assert every_hash(whole_root) == recorded
     browser_mark(whole_root, UNSET)
     unmarked = every_hash(whole_root)
-    assert {k for k in recorded if unmarked.get(k) != recorded[k]} == {"web/playwright/browse"}
+    assert {k for k in recorded if unmarked.get(k) != recorded[k]} == {"web/playwright/browse", "web/playwright/workflow", "web/playwright/variant"}
     assert HEX.fullmatch(recorded["web/playwright/browse"])
     # The row is recorded with the mark on and the key in it.
     assert binding.members("web", "playwright", "browse", inputs_for("web", "playwright", "browse"))["catalog"]["browser"] is True
     keyed = {golden_key(*call) for call in runnable() if "browser" in binding.members(*call, inputs_for(*call))["catalog"]}
-    assert keyed == {"web/playwright/browse", "web/api-map/browser"}
+    assert keyed == {"web/playwright/browse", "web/api-map/browser", "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant"}
 
 
 def test_an_approval_made_while_the_mark_was_on_stops_covering_the_call_once_it_is_off(whole_root, tmp_path):
@@ -1080,8 +1083,9 @@ def test_two_step_lists_one_character_apart_give_two_argument_and_two_exec_hashe
     # exec_sha256 binds the SHA-256 of the word the command line passes, and nothing else of the inputs but the port.
     bound = binding.members("web", "playwright", "browse", one["inputs"])
     assert bound["steps_sha256"] == {"steps": sha256_text(profile.steps_word(LOG_IN))} and bound["network_mode"]["port"] == 3000
-    # No other profile has a steps input, so no other call has the member.
-    assert {golden_key(*call) for call in runnable() if "steps_sha256" in binding.members(*call, inputs_for(*call))} == {"web/playwright/browse"}
+    # The signed-in workflow map's step list is bound alike, and no other profile has one.
+    assert {golden_key(*call) for call in runnable() if "steps_sha256" in binding.members(*call, inputs_for(*call))} == {
+        "web/playwright/browse", "web/playwright/workflow", "web/playwright/variant"}
 
 
 def test_an_approval_for_one_step_list_does_not_cover_another(tmp_path):
@@ -1132,7 +1136,7 @@ def test_the_members_of_a_browse_call_hold_no_step_text():
     assert "seccomp_sha256" in bound
 
 
-# 17B's relay binding: a profile that maps pages hashes a `relay_image` member, the recording relay's
+# The relay binding: a profile that maps pages, and the signed-in workflow map, hashes a `relay_image` member, the recording relay's
 # image named from sandbox/proxy/ as its install builds it, so an approval of a browser map covers the relay it runs behind and
 # an edit to the relay moves that call's hash alone.
 # The hash bound the relay's image alone, so its mode, the request cap the harness
@@ -1144,34 +1148,91 @@ def test_a_browser_map_binds_its_relays_mode_caps_and_markers_beside_its_image(w
 
     for call in runnable():
         members = binding.members(*call, inputs_for(*call), root=whole_root)
+        prof = profile.load(call[0], call[1], catalog_profile=call[2])
         if golden_key(*call) == "web/api-map/browser":
-            assert members["relay"] == relaycall.map_bound()
+            assert members["relay"] == relaycall.map_bound(prof)
             assert set(members["relay"]) == {"mode", "max_requests", "capture_max", "event_max", "markers_sha256"}
+        elif golden_key(*call) == "web/stealth/crawl":
+            # The crawl's relay holds one marker drawn for the call, so its hash says that in words and
+            # never the browser map's four. Failed before: map_bound knew the browser map alone.
+            assert members["relay"] == relaycall.map_bound(prof) and members["relay"]["markers"] == relaycall.DRAWN_MARKER
+            assert set(members["relay"]) == {"mode", "max_requests", "capture_max", "event_max", "markers"}
+        elif golden_key(*call) in ("web/playwright/workflow", "web/playwright/variant"):
+            # And a signed-in map's passes the session, holds no marker and takes its own cap, twice the map's for the
+            # variant's two runs. Failed before: its hash said read_only, 576 requests and the browser map's four markers.
+            assert members["relay"] == relaycall.map_bound(prof) and members["relay"]["markers"] == relaycall.NO_MARKER
+            assert members["relay"]["mode"] == "pass_credentials"
+            assert members["relay"]["max_requests"] == relaycall.MAP_MAX_REQUESTS * (2 if call[2] == "variant" else 1)
         else:
             assert "relay" not in members
     before = every_hash(whole_root)
-    for name, value in (("MAP_MAX_REQUESTS", relaycall.MAP_MAX_REQUESTS + 1), ("MODE", "pass_credentials"),
-                        ("CAPTURE_MAX", relaycall.CAPTURE_MAX // 2),
-                        ("API_MAP_MARKERS", (*relaycall.API_MAP_MARKERS[:3], "knight-other-marker"))):
+    page_map, crawl, flows = "web/api-map/browser", "web/stealth/crawl", ["web/playwright/variant", "web/playwright/workflow"]
+    every = [page_map, *flows, crawl]
+    for name, value, moved in (("MAP_MAX_REQUESTS", relaycall.MAP_MAX_REQUESTS + 1, every), ("MODE", "other_mode", [page_map, crawl]),
+                               ("WORKFLOW_MODE", "other_mode", flows), ("CAPTURE_MAX", relaycall.CAPTURE_MAX // 2, every),
+                               ("DRAWN_MARKER", "other words", [crawl]), ("NO_MARKER", "other words", flows),
+                               ("API_MAP_MARKERS", (*relaycall.API_MAP_MARKERS[:3], "knight-other-marker"), [page_map])):
         with monkeypatch.context() as m:
             m.setattr(relaycall, name, value)
             after = every_hash(whole_root)
-        assert sorted(k for k in before if before[k] != after[k]) == ["web/api-map/browser"], name
+        assert sorted(k for k in before if before[k] != after[k]) == moved, name
 
 
 def test_a_browser_map_binds_its_relays_image_and_no_other_profile_does(whole_root):
     mapping = set()
     for call in runnable():
         members = binding.members(*call, inputs_for(*call), root=whole_root)
-        if profile.maps_pages(profile.load(call[0], call[1], catalog_profile=call[2])):
+        # A disguised crawl runs behind the relay too, and a signed-in workflow map since
+        # part 8 (profile.behind_relay).
+        if profile.behind_relay(profile.load(call[0], call[1], catalog_profile=call[2])):
             mapping.add(golden_key(*call))
             assert members["relay_image"] == images.build_ref(
                 "proxy", images.source_sha256("proxy", whole_root, lock=supply.effective_lock("proxy", whole_root)))
             continue
         assert "relay_image" not in members
-    assert mapping == {"web/api-map/browser"}
+    assert mapping == {"web/api-map/browser", "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant"}
     before = every_hash(whole_root)
     with (whole_root / "sandbox/proxy" / "relay.py").open("a", encoding="utf-8") as relay:
         relay.write("# an edit to the relay\n")
     after = every_hash(whole_root)
-    assert {k for k in before if before[k] != after[k]} == {"web/api-map/browser"}
+    assert {k for k in before if before[k] != after[k]} == mapping
+
+
+# --- The disguised mark is part of exec_sha256 ----------------------------------------------------
+# Failed before its fix: the projection was the same with the mark and without it, so a catalog edit that took the mark
+# off left an approval's hash as it was, and an old standing entry could run the disguised browser unsigned.
+
+
+def test_the_disguised_mark_is_in_the_projection_only_for_a_disguised_call():
+    entry = {"lanes": ["web"], "class": "exploit", "status": "current", "profiles": {"crawl": "exploit", "plain": "exploit"},
+             "single_port": ["crawl"], "browser_profiles": ["crawl", "plain"], "disguised_profiles": ["crawl"]}
+    marked = binding.projection("stealth", entry, "crawl")
+    unmarked = binding.projection("stealth", {k: v for k, v in entry.items() if k != "disguised_profiles"}, "crawl")
+    assert marked["disguised"] is True and "disguised" not in unmarked and marked != unmarked
+    # Another profile of the tool, not under the mark, keeps its hash.
+    assert "disguised" not in binding.projection("stealth", entry, "plain")
+    # A mark the gate cannot read as a list of names marks every call to the tool, as the gate reads it; null marks none.
+    for mark in ("crawl", {"crawl": True}, [1]):
+        assert binding.projection("stealth", {**entry, "disguised_profiles": mark}, "plain")["disguised"] is True
+    assert "disguised" not in binding.projection("stealth", {**entry, "disguised_profiles": None}, "crawl")
+
+
+def test_a_profile_held_back_has_another_hash_than_the_same_profile_let_go():
+    """Failed before its fix: the projection was the same with the mark and without it, so an approval signed while the
+    gate held the profile back would have counted on the day it was let go."""
+    entry = {"lanes": ["web"], "class": "verify", "status": "current", "profiles": {"seed": "exploit", "swap": "verify"},
+             "single_port": ["seed", "swap"], "proposed_profiles": ["seed"]}
+    free = {k: v for k, v in entry.items() if k != "proposed_profiles"}
+    assert binding.projection("signin", entry, "seed") == {**binding.projection("signin", free, "seed"), "proposed": True}
+    # The tool's other profiles keep the hash they had, and a null mark is none.
+    assert binding.projection("signin", entry, "swap") == binding.projection("signin", free, "swap")
+    assert binding.projection("signin", {**entry, "proposed_profiles": None}, "seed") == binding.projection("signin", free, "seed")
+    # A mark the gate cannot read holds every profile of the tool back, and is in the hash of each.
+    for mark in ("seed", {"seed": True}, [1]):
+        assert binding.projection("signin", {**entry, "proposed_profiles": mark}, "swap")["proposed"] is True
+    import yaml
+
+    from knight import tools
+
+    real = yaml.safe_load(tools.catalog_path().read_text(encoding="utf-8"))["catalog"]["tools"]["signin"]
+    assert {p for p in real["profiles"] if "proposed" in binding.projection("signin", real, p)} == {"seed"}

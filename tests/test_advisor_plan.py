@@ -224,7 +224,7 @@ def test_a_crawl_proposal_is_accepted_gated_and_replayed(tmp_path, keys, monkeyp
     sweep()
     asked = []
     real_ask = gate.ask
-    monkeypatch.setattr(gate, "ask", lambda call, sc, root=None: asked.append(call) or real_ask(call, sc, root))
+    monkeypatch.setattr(gate, "ask", lambda call, sc, root=None, **k: asked.append(call) or real_ask(call, sc, root, **k))
     doc = make(tmp_path, keys, gemma_says(job(lane="web", tool="scrapling", profile="fetch", inputs={"scheme": "https", "port": 8080}, why="8080 may serve a web app")))
     (adv,) = advisor_candidates(doc)
     assert (adv["lane"], adv["tool"], adv["profile"], adv["inputs"], adv["cost"]) == ("web", "scrapling", "fetch", {"scheme": "https", "port": 8080}, 4)
@@ -651,10 +651,10 @@ def test_a_proposal_the_gate_refuses_is_dropped_alone_and_the_plan_is_made(tmp_p
     sweep()
     real = gate.ask
 
-    def ask(call, sc):
+    def ask(call, sc, **k):
         if call["tool"] == "nmap" and call["inputs"].get("port_profile") == "top1000":
             return gate.Decision(allow=False, reasons=["test refusal: no top1000 service scan here"])
-        return real(call, sc)
+        return real(call, sc, **k)
 
     monkeypatch.setattr(plan.gate, "ask", ask)
     doc = make(tmp_path, keys, gemma_says(job(), job(inputs={"port_profile": "listed", "ports": [22]})))

@@ -1065,6 +1065,78 @@ def test_an_approver_change_is_named_and_needs_the_flag(tmp_path, keys, owner):
     assert f"APPROVER CHANGE: adds 'desk' ('{passkey.b64url(thief.credential_id)[:12]}'); removes none" in shown[0]
 
 
+def answered(auth, *kinds):
+    """Answers on findings as the chain records them of the passkey `auth`, or of the key file alone with None."""
+    from knight import audit
+
+    signer = {"kind": "pair"} if auth is None else {"kind": "webauthn", "credential_id": passkey.b64url(auth.credential_id)}
+    for kind in kinds:
+        audit.append("lab-001", kind, {"finding": "F-" + "1" * 24, "signer": signer})
+
+
+def lapses(path, keys, by):
+    """The parts of the signing summary that say whose answers lapse, for a change `by` signs."""
+    shown = []
+    scope.sign(path, keys[0], lambda document, _approvers, summary: (shown.append(summary), by.assertion(document))[1], change_approvers=True)
+    return [part for part in shown[0].split(scope.SEPARATOR) if part.startswith("LAPSES")]
+
+
+def test_a_scope_that_takes_an_approver_off_says_how_many_of_their_answers_lapse(tmp_path, keys, owner):
+    """The default. Failed before: the signer read that a passkey goes and nothing of the findings that lose their answer."""
+    path = enrolled(tmp_path, keys, owner)
+    desk = SoftAuthenticator()
+    scope.add_approver(path, desk.approver("desk"))
+    answered(owner, "finding_confirmed", "finding_confirmed", "finding_rejected")
+    answered(desk, "finding_rejected")
+    # Nobody goes, so nothing lapses.
+    assert lapses(path, keys, owner) == []
+    edit(path, lambda s: s.update(approvers=[a for a in s["approvers"] if a["name"] == "desk"]))
+    assert lapses(path, keys, desk) == [f"LAPSES: 2 yes and 1 no on findings by 'laptop' ('{passkey.b64url(owner.credential_id)[:12]}'), "
+                                        "which count no more under this scope until said again"]
+    # It is said once, by the signature that does it.
+    assert lapses(path, keys, desk) == []
+
+
+def test_a_passkey_that_answered_nothing_goes_with_no_word_on_answers(tmp_path, keys, owner):
+    path = enrolled(tmp_path, keys, owner)
+    desk = SoftAuthenticator()
+    scope.add_approver(path, desk.approver("desk"))
+    assert lapses(path, keys, owner) == []
+    answered(desk, "finding_confirmed")
+    edit(path, lambda s: s.update(approvers=[a for a in s["approvers"] if a["name"] == "desk"]))
+    assert lapses(path, keys, desk) == []
+
+
+@pytest.mark.parametrize("signers, said", [(None, 1), (["webauthn", "pair"], 0)], ids=["the passkey takes its place", "the key file still counts"])
+def test_the_first_passkey_ends_the_key_files_own_answers_and_the_summary_says_so(tmp_path, keys, owner, signers, said):
+    """Failed before: every yes and no of an engagement's first weeks lapsed the day a passkey was enrolled, and nothing said so."""
+    answered(None, "finding_confirmed", "finding_rejected")
+    path = tmp_path / "scope.yaml"
+    shutil.copy(EXAMPLE, path)
+    scope.add_approver(path, owner.approver("laptop"))
+    if signers is not None:
+        edit(path, lambda s: s.update(approval_signers=signers))
+    want = ["LAPSES: 1 yes and 1 no on findings by the operator's key file alone, which count no more under this scope until said again"]
+    assert lapses(path, keys, owner) == want * said
+
+
+def test_a_chain_that_does_not_read_is_said_where_somebody_goes(tmp_path, keys, owner, monkeypatch):
+    from knight import audit
+
+    path = enrolled(tmp_path, keys, owner)
+    desk = SoftAuthenticator()
+    scope.add_approver(path, desk.approver("desk"))
+
+    def torn(_engagement):
+        raise audit.AuditError("entry 1 does not verify")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(audit, "entries", torn)
+        assert lapses(path, keys, owner) == []
+        edit(path, lambda s: s.update(approvers=[a for a in s["approvers"] if a["name"] == "desk"]))
+        assert lapses(path, keys, desk) == ["LAPSES: the audit chain does not read, so nothing here says how many answers on findings lapse with this change"]
+
+
 def test_an_authority_change_shows_in_the_summary(tmp_path, keys, owner):
     path = enrolled(tmp_path, keys, owner)
     seen = []
@@ -1208,7 +1280,10 @@ def test_a_new_engagement_pinned_by_signing_is_recorded(tmp_path, keys, owner, c
     other = tmp_path / "other"
     other.mkdir()
     enrolled(other, keys, SoftAuthenticator(), engagement="lab-002")
-    assert [e["kind"] for e in audit.read("lab-002")] == ["passkey_fresh_engagement"]
+    # The note first, then the pin the signing set.
+    noted, moved = audit.read("lab-002")
+    assert (noted["kind"], moved["kind"]) == ("passkey_fresh_engagement", "passkey_pin_moved")
+    assert moved["data"]["first"] is True and len(moved["data"]["added"]) == 1 and moved["data"]["removed"] == []
     assert "engagement lab-002 starts without the passkey pin that lab-001" in capsys.readouterr().err
 
 
@@ -1431,3 +1506,14 @@ def test_the_unrecorded_refusal_names_what_is_missing_and_the_command_that_recor
         scope.verify(path, pub, read_only=True)
     assert f"run knight scope verify {path} --pub" in str(caught.value)
     assert passkey.pinned("lab-001") is None and audit.read_text("lab-001") == chain
+
+
+def test_a_chain_that_is_no_text_is_said_and_never_a_crash_at_the_signature(tmp_path, keys, owner):
+    """Failed before: UnicodeDecodeError left scope.sign, where the same signature was given before the summary read the chain."""
+    from knight import audit
+
+    path = enrolled(tmp_path, keys, owner)
+    audit.append("lab-001", "note", {})
+    with audit.chain_path("lab-001").open("ab") as fh:
+        fh.write(b"\xff\n")
+    assert lapses(path, keys, owner) == []

@@ -66,10 +66,16 @@ def reply(status: int = 200, headers: tuple[tuple[str, str], ...] = (), body: by
 
 
 class Lab:
-    """A loopback HTTP server that keeps every request's head and body and answers by method and path."""
+    """A loopback HTTP server that keeps every request's head and body and answers by method and path.
 
-    def __init__(self, replies: dict[tuple[str, str], bytes]) -> None:
+    A GET of CHECK_PATH with no session header is the sign-in's control: it is kept in `strangers` and
+    not in `requests` or `connections`, and answered 401, or with `stranger` when that is given. With `counted` it is
+    answered and kept as every other request, for the swap and seed modes, whose own checks ask it."""
+
+    def __init__(self, replies: dict[tuple[str, str], bytes], stranger: bytes | None = None, counted: bool = False) -> None:
         self.replies = replies
+        self.stranger = reply(401, (), b"", "Unauthorized") if stranger is None else stranger
+        self.strangers: list[bytes] = []
         self.requests: list[tuple[bytes, bytes]] = []
         self.connections = 0
         outer = self
@@ -87,9 +93,14 @@ class Lab:
                     if name.strip().lower() == b"content-length":
                         length = int(value.strip())
                 body = self.rfile.read(length) if length else b""
-                outer.requests.append((head, body))
                 words = head.split(b" ")
                 key = (words[0].decode(), words[1].decode()) if len(words) >= 3 else ("", "")
+                if not counted and key == ("GET", CHECK_PATH) and b"\r\nCookie: " not in head and b"\r\nAuthorization: " not in head:
+                    outer.connections -= 1
+                    outer.strangers.append(head)
+                    self.wfile.write(outer.stranger)
+                    return
+                outer.requests.append((head, body))
                 try:
                     answer = outer.replies.get(key, reply(404, body=b"no such path", reason="Not Found"))
                     # A reply may be a function of the request's head and body, so two accounts can get two sessions.
@@ -241,7 +252,7 @@ def _closed_port() -> int:
 PATHS = {
     "signed in": (lambda a: a.replies(), {}, None, None),
     "no session": (lambda a: {("POST", SIGNIN_PATH): reply(401, (("X-Echo", a.leak),), a.leak.encode(), "Unauthorized")},
-                   {}, None, "no_session"),
+                   {}, None, "login_refused"),
     "redirect": (lambda a: {("POST", SIGNIN_PATH): reply(302, (("Location", f"http://192.0.2.9/{a.leak}"),
                                                                 ("Set-Cookie", f"token={a.session}")), a.leak.encode(), "Found")},
                  {}, None, "redirect"),
@@ -309,7 +320,7 @@ def test_the_session_is_taken_by_the_named_cookie_and_by_the_named_json_field(la
 @pytest.mark.parametrize("kind, signin", [
     ("cookie", lambda a: reply(200, (("Set-Cookie", f"session={a.session}"),), b"{}")),
     ("cookie", lambda a: reply(200, (("Set-Cookie", "token=; Max-Age=0"),), b"{}")),
-    ("cookie", lambda a: reply(401, (("Set-Cookie", f"token={a.session}"),), b"{}", "Unauthorized")),
+    ("cookie", lambda a: reply(404, (("Set-Cookie", f"token={a.session}"),), b"{}", "Not Found")),
     ("bearer", lambda a: reply(200, (), json.dumps({"authentication": {"token": a.session}}).encode())),
     ("bearer", lambda a: reply(200, (), json.dumps({"token": ""}).encode())),
     ("bearer", lambda a: reply(200, (), f"<html>token={a.session}</html>".encode())),
@@ -321,7 +332,7 @@ def test_a_reply_with_no_session_records_null_and_no_session(lab, kind, signin):
         proc, record = run(argv(server.port, session_kind=kind), acct.stdin())
         methods = [head.split(b" ", 1)[0] for head, _ in server.requests]
     assert proc.returncode == 0
-    assert record["signin_status"] in (200, 401)
+    assert record["signin_status"] in (200, 404)
     assert {k: v for k, v in record.items() if k != "signin_status"} == {**dict.fromkeys(KEYS[1:]), "error": "no_session"}
     # No session, no check.
     assert methods == [b"POST"]
@@ -524,7 +535,6 @@ BAD_FRAMES = {
     "bytes after the frame": frame(b"user:pass") + b"x",
     "empty user": frame(b":lab-canary-0123456789abcdef"),
     "empty password": frame(b"user:"),
-    "a space": frame(b"user:pass word"),
     "a line feed": frame(b"user:pass\nHost: other"),
     "past ascii": frame("user:pässword".encode()),
 }
@@ -910,8 +920,15 @@ def test_signin_v1_refuses_an_output_that_is_not_one_line_of_one_object(data):
 
 @pytest.fixture
 def tool():
-    """signin.py, fresh for each test. No __pycache__ lands in the build folder: the image hash would leave it out,
-    so a build refuses it."""
+    """signin.py, fresh for each test, with `harden` replaced: it cannot be undone, and the process here is pytest's own."""
+    mod = load_tool()
+    mod.harden = lambda: None
+    return mod
+
+
+def load_tool():
+    """signin.py as it is written. No __pycache__ lands in the build folder: the image hash would leave it out, so a
+    build refuses it."""
     before = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
     try:
@@ -923,6 +940,71 @@ def tool():
         sys.dont_write_bytecode = before
     assert not (SCRIPT.parent / "__pycache__").exists()
     return mod
+
+
+# The kernel pipes a dump to a collector whatever the core
+# limit says, so each mode turns off its dumpable flag before it reads an argument or a byte of a password, as the key
+# broker does. Each test below failed before: the tool had no harden.
+@pytest.mark.parametrize("mode", ["--signin", "--swap", "--seed", "--upgrade"])
+def test_a_mode_that_cannot_turn_off_its_dumps_ends_in_fault_with_nothing_read(tool, capsys, monkeypatch, mode):
+    def fail() -> None:
+        raise OSError("prctl failed")
+    monkeypatch.setattr(tool, "harden", fail)
+    reads: list[str] = []
+
+    class Unread:
+        def __getattr__(self, name: str) -> object:
+            reads.append(name)
+            raise AttributeError(name)
+    monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(buffer=types.SimpleNamespace(raw=Unread())))
+    # No flag after the mode, which ends as bad_argument once the arguments are read: fault shows they were not.
+    assert tool.main([mode]) == 0
+    line = json.loads(capsys.readouterr().out)
+    nonce = line.pop("nonce")
+    assert NONCE.fullmatch(nonce) and line.pop("error") == "fault" and set(line.values()) == {None} and reads == []
+
+
+def test_harden_turns_off_the_core_limit_then_the_dumpable_flag_and_raises_when_it_cannot(monkeypatch):
+    mod = load_tool()
+    seen: list[tuple] = []
+
+    class Libc:
+        answer = 0
+
+        def prctl(self, *args: int) -> int:
+            seen.append(("prctl", *args))
+            return self.answer
+    monkeypatch.setattr(mod, "sys", types.SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(mod, "resource", types.SimpleNamespace(RLIMIT_CORE="core", setrlimit=lambda *args: seen.append(("rlimit", *args))))
+    monkeypatch.setattr(mod, "ctypes", types.SimpleNamespace(CDLL=lambda name, use_errno=False: Libc()))
+    mod.harden()
+    assert seen == [("rlimit", "core", (0, 0)), ("prctl", 4, 0, 0, 0, 0)]
+    # A call that fails, and a C library without one, each raise, which a mode prints as fault.
+    monkeypatch.setattr(Libc, "answer", -1)
+    with pytest.raises(OSError, match="PR_SET_DUMPABLE"):
+        mod.harden()
+    monkeypatch.setattr(mod, "ctypes", types.SimpleNamespace(CDLL=lambda name, use_errno=False: object()))
+    with pytest.raises(OSError, match="PR_SET_DUMPABLE"):
+        mod.harden()
+    # Off Linux, where no image runs and only these tests start the tool, the limit alone is set.
+    seen.clear()
+    monkeypatch.setattr(mod, "sys", types.SimpleNamespace(platform="darwin"))
+    mod.harden()
+    assert seen == [("rlimit", "core", (0, 0))]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="prctl is Linux's, as the image is")
+def test_harden_leaves_its_own_process_with_no_core_dump_and_not_dumpable(tmp_path):
+    # In a child, since harden cannot be undone here.
+    child = ("import ctypes, importlib.util, resource, sys\n"
+             "spec = importlib.util.spec_from_file_location('signin_tool', sys.argv[1])\n"
+             "mod = importlib.util.module_from_spec(spec)\n"
+             "spec.loader.exec_module(mod)\n"
+             "mod.harden()\n"
+             "print(resource.getrlimit(resource.RLIMIT_CORE), ctypes.CDLL(None).prctl(3, 0, 0, 0, 0))\n")  # 3 is PR_GET_DUMPABLE
+    done = subprocess.run([sys.executable, "-B", "-c", child, str(SCRIPT)], env=childenv.child_env(tmp_path / "home"),
+                          capture_output=True, text=True, timeout=60, check=False)
+    assert (done.returncode, done.stdout) == (0, "(0, 0) 0\n"), done.stderr
 
 
 @pytest.fixture
@@ -950,6 +1032,8 @@ def answers(acct: Account):
 
     def answer(message, raw: bytes) -> bytes | None:
         words = raw.split(b" ", 2)
+        if raw.startswith(f"GET {CHECK_PATH} ".encode()) and b"\r\nCookie: " not in raw and b"\r\nAuthorization: " not in raw:
+            return reply(401, (), b"", "Unauthorized")
         return replies.get((words[0].decode(), words[1].decode())) if len(words) == 3 else None
     return answer
 
@@ -969,9 +1053,11 @@ def test_https_signs_in_once_the_certificate_checks_against_the_bundle_for_the_a
         s.close()
     assert record["signin_status"] == 200 and record["check_status"] == 200 and record["error"] is None
     assert record["session_sha256"] == sha(acct.session)
-    assert s.handshakes == 2 and sni == [TARGET, TARGET] and s.versions[0] in ("TLSv1.2", "TLSv1.3")
+    assert s.handshakes == 3 and sni == [TARGET] * 3 and s.versions[0] in ("TLSv1.2", "TLSv1.3")
     assert [r.split(b"\r\n", 1)[0] for r in s.requests] == [f"POST {SIGNIN_PATH} HTTP/1.1".encode(),
+                                                            f"GET {CHECK_PATH} HTTP/1.1".encode(),
                                                             f"GET {CHECK_PATH} HTTP/1.1".encode()]
+    assert [acct.session.encode() in r for r in s.requests] == [False, True, False]
     assert all(f"\r\nHost: {TARGET}:{s.port}\r\n".encode() in r for r in s.requests)
 
 
@@ -1586,7 +1672,7 @@ def test_a_seed_whose_actor_cannot_sign_in_makes_no_canary_and_writes_nothing(la
         _, line = run_seed(seed_argv(server.port), owner.stdin() + actor.stdin())
         requests = unchecked(server)
     assert line == {"owner_signin_status": 200, "actor_signin_status": 401, "checks": None, "seed_status": None, "canary_sha256": None,
-                    "rounds": None, "error": "no_session"}
+                    "rounds": None, "error": "login_refused"}
     assert [r[0].split(b" ", 1)[0] for r in requests] == [b"POST", b"POST"]
 
 
@@ -1742,7 +1828,7 @@ def test_a_seed_whose_write_or_read_reply_fails_still_zeroes_that_reply(tool, la
     routes = Seeded(owner, actor, write=big if where == "write" else None).replies()
     if where == "read":
         routes[("GET", OBJECT)] = lambda head, body: big
-    with lab(routes) as server:
+    with lab(routes, counted=True) as server:
         monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(buffer=types.SimpleNamespace(raw=io.BytesIO(owner.stdin() + actor.stdin()))))
         assert tool.main(seed_argv(server.port)) == 0
         methods = [r[0].split(b" ", 1)[0] for r in unchecked(server)]
@@ -2066,7 +2152,7 @@ def test_a_seed_against_apishop_plants_its_canary_and_is_judged_as_the_access_ke
 def test_each_session_and_a_request_with_none_ask_the_check_path_before_the_reads_and_after(lab, mode):
     owner, actor = Account(), Account()
     replies = two_accounts(owner, actor) if mode == "swap" else Seeded(owner, actor).replies()
-    with lab(replies) as server:
+    with lab(replies, counted=True) as server:
         port = server.port
         proc, line = (run_swap(swap_argv(port), owner.stdin() + actor.stdin()) if mode == "swap"
                       else run_seed(seed_argv(port), owner.stdin() + actor.stdin()))
@@ -2095,7 +2181,7 @@ def test_an_account_that_never_signed_in_ends_the_run_with_no_read_and_no_write(
     replies = two_accounts(owner, actor) if mode == "swap" else Seeded(owner, actor, leaks=False).replies()
     good = signed_in_only(*(one for one in (owner, actor) if not isinstance(one, Visitor)))
     replies[("GET", CHECK_PATH)] = lambda head, body: good(head, body) if b"token=" in head and good(head, body).startswith(b"HTTP/1.1 200") else page
-    with lab(replies) as server:
+    with lab(replies, counted=True) as server:
         _, line = (run_swap(swap_argv(server.port), owner.stdin() + actor.stdin()) if mode == "swap"
                    else run_seed(seed_argv(server.port), owner.stdin() + actor.stdin()))
         requests = unchecked(server)
@@ -2128,7 +2214,7 @@ ANYONES = reply(200, (), b'{"user":{}}')
 
 def test_a_seed_on_a_check_page_that_anyone_gets_writes_nothing(lab):
     owner, actor = Account(), Account()
-    with lab({**Seeded(owner, actor).replies(), ("GET", CHECK_PATH): ANYONES}) as server:
+    with lab({**Seeded(owner, actor).replies(), ("GET", CHECK_PATH): ANYONES}, counted=True) as server:
         _, line = run_seed(seed_argv(server.port), owner.stdin() + actor.stdin())
         requests, asked = unchecked(server), len(checks(server))
     assert line == {**dict.fromkeys(SEED_LINE_KEYS[:-1]), "owner_signin_status": 200, "actor_signin_status": 200,
@@ -2141,7 +2227,7 @@ def test_a_swap_on_a_check_page_that_anyone_gets_keeps_what_the_actor_read_and_c
     from knight.verify import access
 
     owner, actor = Account(), Account()
-    with lab({**two_accounts(owner, actor, its_object(owner, actor, reads)), ("GET", CHECK_PATH): ANYONES}) as server:
+    with lab({**two_accounts(owner, actor, its_object(owner, actor, reads)), ("GET", CHECK_PATH): ANYONES}, counted=True) as server:
         _, line = run_swap(swap_argv(server.port), owner.stdin() + actor.stdin())
     assert line["error"] is None and line["checks"] == [{**SHOWN, "none": 200}] * 2 and len(line["rounds"]) == 3
     assert judged("swap", line) == (("reproduced", access.ACTOR_READS) if reads else ("inconclusive", access.UNCHECKED))
@@ -2165,7 +2251,7 @@ def test_a_last_check_that_fails_keeps_what_the_actor_read_and_counts_no_refusal
         state["checks"] += 1
         return page if state["checks"] > 3 and actor.session.encode() in head else known(head, body)
     replies = two_accounts(owner, actor, its_object(owner, actor, reads)) if mode == "swap" else Seeded(owner, actor, leaks=reads).replies()
-    with lab({**replies, ("GET", CHECK_PATH): failing}) as server:
+    with lab({**replies, ("GET", CHECK_PATH): failing}, counted=True) as server:
         _, line = (run_swap(swap_argv(server.port), owner.stdin() + actor.stdin()) if mode == "swap"
                    else run_seed(seed_argv(server.port), owner.stdin() + actor.stdin()))
         asked = len(checks(server))
@@ -2269,7 +2355,7 @@ def test_the_parsers_hold_the_checks_to_the_word_the_run_ended_with(make, name):
 
 UPGRADE_LINE_KEYS = ["signin_status", "samesite", "secure", "partitioned", "path", "kept", "rounds", "error", "nonce"]
 HANDSHAKE_KEYS = ["status", "upgrade_ok", "accept_ok", "head_sha256", "head_bytes", "request_sha256"]
-UPGRADE_WORDS = {*(w for w in parse.SIGNIN_ERRORS if w != "check_refused"), "not_cookie_session", "head_too_large"}
+UPGRADE_WORDS = {*(w for w in parse.SIGNIN_ERRORS if w not in ("check_refused", "check_open")), "not_cookie_session", "head_too_large"}
 SOCKET_PATH = "/ws"
 FOREIGN = "https://knight-foreign.invalid"
 WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -2889,7 +2975,8 @@ def test_the_upgrade_profile_names_the_socket_once_and_the_catalog_row_holds_it(
     text = (ROOT / "profiles" / "web" / "signin.upgrade.yaml").read_text(encoding="utf-8")
     assert "on-open" in text and "changes nothing" not in text and "change nothing" not in text
     entry = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["signin"]
-    assert entry["status"] == "proposed" and entry["profiles"]["upgrade"] == "verify"
+    # Current since the signin move, which kept every never-auto effect.
+    assert entry["status"] == "current" and entry["profiles"]["upgrade"] == "verify"
     assert "upgrade" in entry["single_port"] and entry["profile_never_auto"]["upgrade"] == ["credential_use"]
     assert toolkey.Row("web", "signin", "upgrade") in accounts.PROFILES
     assert toolkey.row("web", "signin", "upgrade") is None
@@ -3276,3 +3363,89 @@ def test_a_sign_in_body_that_cannot_be_built_leaves_the_upgrade_modes_frame_zero
     assert all(secret not in out for secret in acct.all())
     (frame,) = frames
     assert len(frame) > 0 and not any(frame)
+
+
+# --- a sign-in over http only where the signed scope writes it -------------------------------------------------------
+# Each test below failed before c4: a refused password and a missing session were one word, a check page anyone may read
+# passed for a login that worked, a space in a password was a bad frame, and a bearer session in a reply of several chunks
+# was no session.
+
+
+@pytest.mark.parametrize("status, reason", [(401, "Unauthorized"), (403, "Forbidden")])
+@pytest.mark.parametrize("kind", ["cookie", "bearer"])
+def test_a_refused_password_is_a_word_of_its_own(lab, status, reason, kind):
+    acct = Account()
+    with lab({("POST", SIGNIN_PATH): reply(status, (("X-Echo", acct.leak),), acct.leak.encode(), reason), ("GET", CHECK_PATH): acct.checked()}) as server:
+        proc, record = run(argv(server.port, session_kind=kind), acct.stdin())
+        methods = [head.split(b" ", 1)[0] for head, _ in server.requests]
+    assert record == {**dict.fromkeys(KEYS), "signin_status": status, "error": "login_refused"}
+    assert methods == [b"POST"] and leaked(proc, acct.all()) == []
+
+
+def test_a_check_page_that_anyone_may_read_shows_no_login(lab):
+    acct = Account()
+    with lab(acct.replies(), stranger=reply(200, (), b'{"user":{}}')) as server:
+        proc, record = run(argv(server.port), acct.stdin())
+        strangers = list(server.strangers)
+    assert record["error"] == "check_open" and (record["signin_status"], record["check_status"]) == (200, 200)
+    # The control is the check's own request with no session in it, sent once.
+    assert len(strangers) == 1 and strangers[0].startswith(f"GET {CHECK_PATH} HTTP/1.1\r\n".encode())
+    assert acct.session.encode() not in strangers[0] and leaked(proc, acct.all()) == []
+
+
+@pytest.mark.parametrize("status, reason", [(401, "Unauthorized"), (403, "Forbidden"), (302, "Found"), (404, "Not Found"), (500, "Internal Server Error")])
+def test_a_check_page_that_refuses_a_stranger_shows_the_login(lab, status, reason):
+    acct = Account()
+    with lab(acct.replies(), stranger=reply(status, (), b"", reason)) as server:
+        _, record = run(argv(server.port), acct.stdin())
+        assert len(server.strangers) == 1
+    assert record["error"] is None
+
+
+def test_no_control_is_sent_when_the_check_itself_failed(lab):
+    acct = Account()
+    with lab({("POST", SIGNIN_PATH): acct.signed_in(), ("GET", CHECK_PATH): reply(401, (), b"", "Unauthorized")}) as server:
+        _, record = run(argv(server.port), acct.stdin())
+        assert record["error"] == "check_refused" and server.strangers == []
+
+
+@pytest.mark.parametrize("kind", ["json", "form"])
+def test_a_password_with_every_character_a_keyboard_types_reaches_the_target_whole(lab, kind):
+    acct = Account()
+    user, password = "o'brien+test @lab", bytes(range(0x20, 0x7F)).decode()
+    with lab(acct.replies()) as server:
+        proc, record = run(argv(server.port, kind=kind), frame(f"{user}:{password}".encode()))
+        (_, body), _ = server.requests
+    assert record["error"] is None, record
+    sent = json.loads(body) if kind == "json" else {k: v for k, (v,) in __import__("urllib.parse", fromlist=["parse_qs"]).parse_qs(body.decode(), strict_parsing=True).items()}
+    assert sorted(sent.values()) == sorted([user, password])
+    assert password.encode() not in proc.stdout
+
+
+@pytest.mark.parametrize("sizes", [[1], [7, 1, 30], [3] * 40])
+def test_a_bearer_session_in_a_reply_of_several_chunks_is_read(lab, sizes):
+    acct = Account()
+    raw, chunks, at = json.dumps({"echo": acct.leak, "authentication": {"token": acct.session}, "last": [1, 2]}).encode(), [], 0
+    for size in [*sizes, len(raw)]:
+        if at < len(raw):
+            chunks.append(raw[at:at + size])
+            at += size
+    assert b"".join(chunks) == raw and len(chunks) > 1
+    body = b"".join(f"{len(c):x}\r\n".encode() + c + b"\r\n" for c in chunks) + b"0\r\n\r\n"
+    signed = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" + body
+    with lab({("POST", SIGNIN_PATH): signed, ("GET", CHECK_PATH): acct.checked()}) as server:
+        proc, record = run(argv(server.port, session_kind="bearer", session_name="authentication.token"), acct.stdin())
+    assert record["session_sha256"] == sha(acct.session) and record["error"] is None
+    assert leaked(proc, acct.all()) == []
+
+
+@pytest.mark.parametrize("change, why", [
+    ({"error": "check_open", "check_status": 401}, "check_status"), ({"error": "check_open", "check_status": None, "check_body_sha256": None, "check_body_bytes": None}, "check_status"),
+    ({"error": "login_refused", "signin_status": 404, "check_status": None, "session_sha256": None, "check_body_sha256": None, "check_body_bytes": None}, "signin_status"),
+])
+def test_a_line_whose_new_word_does_not_agree_with_its_statuses_is_refused(change, why):
+    line = {"signin_status": 200, "check_status": 200, "session_sha256": "a" * 64, "check_body_sha256": "b" * 64, "check_body_bytes": 3, "error": None,
+            "nonce": "c" * 64}
+    assert parse.signin_v1(json.dumps({**line, "error": "check_open"}).encode() + b"\n")
+    with pytest.raises(parse.ParseError, match=f"error does not agree with {why}"):
+        parse.signin_v1(json.dumps({**line, **change}).encode() + b"\n")

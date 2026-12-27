@@ -258,18 +258,19 @@ import shlex
 import subprocess
 import sys
 import threading
+import urllib.parse
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from collections.abc import Callable, Sequence
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 import ipaddress
 
 import yaml
 
-from knight import accounts, addresses, anchor, approval, audit, authorize, batch, binding, brief, broker, changelog, commit, confine, container, credential, daemons, decision, egress, evidence, failure, findings, gate, guard, images, lab, layout, loot, mac_ranges, modelpipe, observe, parse, parsers, passkey, paths, profile, reconcile, records, relaycall, scope, supply, tools, keystore, frames, sandbox, toolkey, wire
+from knight import accounts, accountsource, addresses, anchor, approval, audit, authorize, batch, binding, brief, broker, changelog, commit, confine, container, credential, daemons, decision, egress, evidence, failure, findings, gate, guard, images, lab, layout, loot, mac_ranges, modelpipe, observe, parse, parsers, passkey, paths, profile, reconcile, records, relaycall, scope, supply, tools, keystore, frames, sandbox, toolkey, wire
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.verify import VerifyError, access, web
@@ -309,9 +310,11 @@ GATED_CLASSES = {"exploit", "capture"}
 # output_held (OUTPUT_HELD) is a tool that exited while a pipe of its stayed open past daemons.READER_END_SECONDS, held by
 # a process the docker command line left, or whose output's reader ran past its time: class
 # infra_transient, the exit code kept, what was read kept unparsed and marked incomplete, and never counted.
+# relay_socket is a signed-in workflow call whose relay carried a WebSocket (relay_socket()): class target_caused, and never
+# counted, as relay_cap and relay_framing are not: the parser refused nothing.
 OUTPUT_HELD = "output_held"
 FAILURES = ("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "harness", "output_manifest", "sandbox_violation", "secrets_capped", "key_in_output", "egress_proxy", OUTPUT_HELD,
-            "relay_cap", "relay_framing")
+            "relay_cap", "relay_framing", "relay_socket")
 # docker run's own exit codes: the daemon failed (125), or the command could not be run (126) or found (127).
 DOCKER_EXITS = (125, 126, 127)
 # Why a call fails when the in-image wrapper refused an input member: its tool never started (joust.WRAPPER_REFUSED).
@@ -530,6 +533,30 @@ OWNER_NOT_SWAP = "this profile signs in as one test account, so its call names n
 ACCOUNT_NOT_COOKIE = ("an upgrade call rides a session cookie the target set, and this call's test account signs in to a "
                       "bearer or a cookie the sign-in tool sets itself, which a page on another site never sends; "
                       "nothing signs in")
+SEED_IS_LOGIN = ("the seed_field input names the member the test account's own sign-in step sends its user name or its password "
+                 "in, which a seeded read never writes: name one nothing signs in by")
+# A signed-in workflow map (accounts.WORKFLOW_ROW) carries its session in a real browser, which
+# sends a cookie the target set and nothing the sign-in tool would write itself, over http alone, since the relay it runs
+# behind ends no TLS: so on the lab alone, as the gate holds every http sign-in. And its steps' text is signed into
+# the call and kept in the chain, so no step may hold the account's own password. These words quote nothing.
+WORKFLOW_NOT_COOKIE = ("a signed-in workflow map rides a session cookie the target set, and this call's test account signs in "
+                       "to a bearer or a cookie the sign-in tool sets itself, which a browser does not carry; nothing signs in")
+WORKFLOW_OFF_LAB = ("a signed-in workflow map goes over http, which sends the test account's password in clear, so it runs only "
+                    "on the lab, and this call's target is off it; nothing signs in")
+WORKFLOW_SKIP = ("a variant call leaves out one step of its own list, from the third to the one before the last, and this call's "
+                 "skip names none of them; nothing signs in")
+WORKFLOW_STEP_PASSWORD = ("a step or the marker of this call holds the test account's own password, which either keeps as text in the "
+                          "call, the chain and the container's command line; sign a call that holds it nowhere, and change that password")
+# A two-account read the signed scope's access_control list does not name: the
+# list binds the run loop as it binds the planner, so an approved swap reads no other object, under no other marker,
+# with no other pair of accounts, and a scope that lists none allows no swap. These words quote nothing of the call.
+ACCESS_UNLISTED = ("the signed scope's access_control lists no one object with this call's target, scheme, port, object, "
+                   "marker, account and owner_account, so a two-account read reads nothing; list it and sign the scope again")
+# A two-account read over http off the lab: a sign-in sends two passwords over http only on the
+# lab, which the planner held alone before; the run loop holds it too, whatever the list names, and
+# scope.access_control_problem refuses such an item at sign. These words quote nothing of the call.
+ACCESS_HTTP_OFF_LAB = ("a two-account read goes over http only on the lab, and this call's target is off it, so neither "
+                       "password is sent; list the object over https and sign the scope again")
 # Two account ids sealed with one user's credentials (open_passwords): the swap would sign
 # one user in twice and the actor would read its own object. These words quote neither frame.
 OWNER_SAME_USER = ("the call's account and its owner are sealed with one user name, so a two-account read would sign one "
@@ -546,7 +573,8 @@ MARKER_IN_REQUEST = ("the call's marker is in the text its own read sends (its o
 # The keys only a sign-in call's chain entry carries (_record_call) from `extra`. The session's hash stays in the sealed
 # run record alone, since the chain reads with no key and a guess could be checked against it.
 # A two-account read's entry names its owner and the key id of the owner's sealed password too.
-ACCOUNT_ENTRY = ("account", "credential_key_id", "owner_account", "owner_credential_key_id")
+# `sign_ins` says by key id how each password fared (accounts.outcomes), which accounts.failed_in_a_row counts.
+ACCOUNT_ENTRY = ("account", "credential_key_id", "owner_account", "owner_credential_key_id", "sign_ins")
 # A sign-in call's output that holds its password, whole or as a cut stream's tail (token_in_output), is withheld in
 # these words, never in the token's (KEY_IN_OUTPUT, KEY_TAIL_IN_OUTPUT); leak_words picks the pair.
 PASSWORD_IN_OUTPUT = ("the tool's output holds the password it was handed, so neither its standard output nor its "
@@ -569,15 +597,17 @@ SIGNIN_SENTENCES = {
     "timeout": "a send of the sign-in tool ran past its deadline",
     "bad_reply": "the target sent a reply the sign-in tool does not read as one HTTP/1.x reply",
     "reply_too_large": "the target sent a reply longer than the sign-in tool reads",
-    "redirect": "the target answered the sign-in or its check with a redirect, which the sign-in tool never follows",
     "check_refused": "the target answered the sign-in's check with a status outside 2xx, so the session is not shown to work",
-    "no_session": "the target's sign-in reply carries no session by the account's rule",
+    "redirect": ("the target answered the sign-in or its check with a redirect, which the sign-in tool never follows; a site may "
+                 "answer a good password so, and Knight counts it as a failed try"),
+    "check_open": ("the target answered the sign-in's check path 2xx with no session too, so the check does not show that the "
+                   "login worked: name a check_path that refuses a request with no session"),
+    "login_refused": ("the target answered the sign-in 401 or 403, so it refused the account's user name or password; another "
+                         "try with the same password may lock the account"),
+    "no_session": "the target's sign-in reply carries no session by the account's rule, and is no 401 or 403",
     "second_cookie": "the target's sign-in reply sets the session cookie more than once",
     "bad_session": "the target's sign-in reply gives a session out of form, or names its field twice",
     "fault": "the sign-in tool failed in its own code",
-    # The seed mode's word of its own (parse.SEED_ERRORS).
-    "check_open": ("the target answered the check path 2xx with no session too, so it cannot show that either account signed in, and "
-                   "nothing was written; name a check_path in the signed scope that only a signed-in account gets"),
     # The upgrade mode's two words of its own (parse.UPGRADE_ERRORS). The run loop refuses an account that
     # is not a cookie sent as itself first (ACCOUNT_NOT_COOKIE), so not_cookie_session means the two disagree.
     "not_cookie_session": "the sign-in tool refused a session that is not a cookie sent as itself and made no connection",
@@ -593,8 +623,6 @@ SIGNIN_FAILURES = {word: (SIGNIN_SENTENCES[word], *(("harness", failure.INFRA_FA
 # sign-in's own closed list.
 UPGRADE_FAILURES = {word: (SIGNIN_SENTENCES[word], *(("harness", failure.INFRA_FATAL) if word in SIGNIN_OWN else ("tool_exit", failure.TOOL)))
                     for word in parse.UPGRADE_ERRORS if word not in parse.SIGNIN_ERRORS}
-# The seed mode's own word, the same way.
-SEED_FAILURES = {word: (SIGNIN_SENTENCES[word], "tool_exit", failure.TOOL) for word in parse.SEED_ERRORS if word not in parse.SIGNIN_ERRORS}
 # The values the harness fills a proxied profile's two proxy slots with (profile.PROXY_SLOTS): the proxy's loopback
 # address and the path of the call's trust file inside the tool's container. No input can name either slot.
 PROXY_SLOTS = {profile.PROXY_URL_SLOT: profile.PROXY_URL, profile.PROXY_TRUST_SLOT: profile.PROXY_TRUST}
@@ -797,14 +825,17 @@ UNASKED_FUZZ_REASON = ("the fuzz report holds a record or a check the profile th
 # the scheme, host and port WCVS echoed of its one URL, and is held the same way.
 ROUTED_FIELDS = ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms",
                  "canary_documents", "pyrit_turns", "atomic_runs", "signins", "swaps", "upgrades", "confirm_results", "api_endpoints",
-                 "exchanges", "web_checks")
+                 "exchanges", "web_checks", "disguised_pages", "workflows", "workflow_variants")
+# disguised_pages hold the disguised crawl's pages (parse.stealth_crawl_v1), routed since its run arm came,
+# which runs the call behind its recording relay; its records name no address, and stealth_check holds them to the
+# pages the operator typed, in order.
 REFUSED_FIELDS = ("frames",)
 # The fields execute's branch chain has an arm of its own for, the one list it reads to route a parse (never
 # ROUTED_FIELDS): a field joins it in the same edit as its arm. One here with no arm would reach the assets arm, so
 # tests/test_run.py test_every_routed_field_has_a_branch_of_its_own runs every field here as well as ROUTED_FIELDS.
 _BRANCHED = ("pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms", "canary_documents",
              "pyrit_turns", "atomic_runs", "signins", "swaps", "upgrades", "confirm_results", "api_endpoints", "exchanges", "web_checks",
-             "assets")
+             "disguised_pages", "workflows", "workflow_variants", "assets")
 # A frame violation: the reader's message can quote a member name or bytes the tool wrote, so the chain keeps only the
 # reader's reason code (frames.REASONS, or the harness's own `status`).
 OUTPUT_MANIFEST = "output_manifest"
@@ -1001,12 +1032,19 @@ class Result:
     # The static API mapper's candidates (parse.api_map_v1): a method word, a path template of the origin, the script's
     # path and digest, an offset and fixed words, kept apart from `assets` too.
     api_endpoints: list[dict[str, Any]] | None = None
+    # The disguised crawl's pages (parse.stealth_crawl_v1): a typed path, a status, a title's hash and
+    # counts, with the job's user agent and fingerprint hash; no planner reads them.
+    disguised_pages: list[dict[str, Any]] | None = None
     # A browser's traffic on the call's origin, one record per request (parse.playwright_har_v1).
     exchanges: list[dict[str, Any]] | None = None
     # The four request smuggling checks smugglex ran on the call's origin (parse.smugglex_json_v1): kept apart from
     # `assets` too, and holding no payload, header or other text the target sent, only words, numbers and a hash; or
     # the technique results of a WCVS run (parse.wcvs_json_v1), holding words, two flags and counts.
     web_checks: list[dict[str, Any]] | None = None
+    # A signed-in workflow map's records (parse.workflow_v1): a record per step, then one per request.
+    workflows: list[dict[str, Any]] | None = None
+    # A variant call's (parse.workflow_variant_v1): the step left out, then each run's records, each naming its run.
+    workflow_variants: list[dict[str, Any]] | None = None
     # A failure whose full text quotes the tool's output: that text, kept only in the sealed run record, and its code
     # (FOREIGN_ADDRESSES and the rest), which the chain entry carries beside the fixed reason in `reasons`.
     detail: list[str] | None = None
@@ -1587,7 +1625,8 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
     """
     if "change_outcome" in extra:
         # A committed change's outcome, settled from what the call kept (changelog.outcome), in the record and the entry.
-        extra["change_outcome"] = changelog.outcome(extra["change_outcome"], result.responses, result.swaps)
+        extra["change_outcome"] = changelog.outcome(extra["change_outcome"], result.responses, result.swaps,
+                                                    result.workflow_variants if result.workflows is None else result.workflows)
     daemon = extra.get("daemon")
     unmarked = None
     if extra.get("unstopped") and isinstance(daemon, dict) and isinstance(daemon.get("name"), str) and isinstance(daemon.get("host"), str) \
@@ -1658,9 +1697,12 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         # Only a confirm call adds what its one request got back, likewise.
         **({"confirm_results": result.confirm_results} if result.confirm_results is not None else {}),
         **({"api_endpoints": result.api_endpoints} if result.api_endpoints is not None else {}),
+        **({"disguised_pages": result.disguised_pages} if result.disguised_pages is not None else {}),
         # Only a browser call adds its exchanges, likewise.
         **({"exchanges": result.exchanges} if result.exchanges is not None else {}),
         **({"web_checks": result.web_checks} if result.web_checks is not None else {}),
+        **({"workflows": result.workflows} if result.workflows is not None else {}),
+        **({"workflow_variants": result.workflow_variants} if result.workflow_variants is not None else {}),
         # Only a failure whose full text quotes the tool's output keeps that text, here and never in the chain.
         **({"detail": result.detail} if result.detail else {}),
         # The daemon the call asked before its claim, or None for a call refused before that.
@@ -1989,6 +2031,14 @@ def contact_possible(record: dict[str, Any]) -> bool:
     return not no_contact
 
 
+def _file_pages(result: Result, extra: dict[str, Any], records: Sequence[dict[str, Any]], named: Any, field: str) -> None:
+    """File a map's, a disguised crawl's or a signed-in workflow map's records under their own field of the result, the
+    others none, with how each sign-in of the call fared noted for its closing entry (noted_sign_ins)."""
+    noted_sign_ins(extra, records)
+    result.api_endpoints, result.disguised_pages, result.workflows, result.workflow_variants = (
+        named if field == f else None for f in ("api_endpoints", "disguised_pages", "workflows", "workflow_variants"))
+
+
 def _file_exchanges(result: Result, extra: dict[str, Any], records: list[dict[str, Any]], named: list[dict[str, Any]], values: dict[str, Any],
                     call: dict[str, Any], address: str) -> None:
     """The exchanges arm of _execute, which files a browser capture's records (playwright_har_v1) into `result` and
@@ -2268,7 +2318,7 @@ def send_body(prof: profile.Profile, values: dict[str, Any]) -> bytes:
 
 
 def replay_request(call: dict[str, Any], prof: profile.Profile, values: dict[str, Any], port: int | None,
-                   reader: records.Reader | None = None, *, public_key: Path | None = None,
+                   reader: records.Reader | None = None, *, public_key: Path | None = None, verified_scope: dict[str, Any] | None = None,
                    statuses: tuple[str, ...] = findings.CANDIDATE) -> tuple[dict[str, str], dict[str, Any]] | None:
     """The replay slots and the call's `replay_of` for a profile with a finding input; None for every other profile.
 
@@ -2280,7 +2330,8 @@ def replay_request(call: dict[str, Any], prof: profile.Profile, values: dict[str
     for (findings.request), read through `reader`, so its method and path fill
     the slots before the argument hash is taken and the hash binds them. The
     chain is read with `public_key`, the key the call's scope was verified
-    with, so a finding the operator rejected is not replayed. The
+    with, and `verified_scope`, that scope, so a finding the operator
+    rejected is not replayed. The
     address the gate will approve is not known yet, so only a finding on the
     call's own target is replayed here; findings.FindingError says why a
     finding is not.
@@ -2305,7 +2356,7 @@ def replay_request(call: dict[str, Any], prof: profile.Profile, values: dict[str
         raise findings.FindingError(NO_HTTPS_SEND)
     # The finding must be of the call's own lane, so a replay call never builds a request from another lane's finding.
     req = findings.request(call["engagement"], values[names[0]], call["target"], None, values["scheme"], port, reader=reader, lane=call["lane"],
-                           public_key=public_key, methods=findings.REPLAY_STATE_METHODS if state else findings.REPLAY_METHODS,
+                           public_key=public_key, verified_scope=verified_scope, methods=findings.REPLAY_STATE_METHODS if state else findings.REPLAY_METHODS,
                            statuses=findings.CANDIDATE if state else statuses)
     # Plan decision 4: the send profile resends only a finding from ZAP's active scan, refused before its body is read.
     # The staging rule rests on this line too: the gate holds a destructive API scan
@@ -2552,10 +2603,21 @@ NET_OFF_LAB_UNSHOWN = ("no call on knight-net leaves the lab in this version: th
 # table, and a page may write as it opens. With the road open nothing else would hold them there: a browse needs no signature,
 # and the hold on a Mac (relay_refusal, relay_held) is for the browser map alone. The refusal falls with those limits on main
 # and never before.
-NET_OFF_LAB_WAITING = frozenset({("zap", "active"), ("zap", "api"), ("playwright", "browse")})
+NET_OFF_LAB_WAITING = frozenset({("zap", "active"), ("zap", "api"), ("playwright", "browse"), ("stealth", "crawl")})
 NET_OFF_LAB_WAITS = ("ZAP's active and API scans and a Playwright browse are refused off the lab in this version: one request of ZAP's SQL "
                      "injection test can change every row of a weak target's table, and a page may write as it opens; they run in the bundled "
                      "lab, and off it not until a limit on what each may change is built")
+# The disguised crawl waits in the lab by a wall of its own, so that opening the road does not open it.
+# Its browser is STEALTH_CHROMIUM, the one build the pinned patchright drives, and a page off the lab is a stranger's.
+# STEALTH_CHROMIUM_MENDED is Chrome's stable build on the day; tests/test_run.py holds the crawl in
+# NET_OFF_LAB_WAITING while its browser is older. A build at least that new lets the crawl out only when the daily look
+# finds no known Critical flaw, and none used in real attacks, open in it. It leaves the list by the maintainer's
+# word, or by a disguise tool that drives a mended Chromium, and by nothing else.
+STEALTH_CHROMIUM = "156.0.8078.4"
+STEALTH_CHROMIUM_MENDED = "159.0.8154.112"
+NET_OFF_LAB_OLD_BROWSER = ("the disguised crawl is refused off the lab in this version: its browser is Chromium 156, the one build its pinned "
+                           "patchright drives, and many flaws Chrome has mended since are open in it, one of them used in real attacks, while "
+                           "a page off the lab is a stranger's; it runs in the bundled lab")
 NET_OFF_LAB_NO_GENERATION = ("knight-net has no generation, so an off-lab call's spend could not be kept where the guest cannot reach it; "
                              "sandbox/vm/knight-net.sh delete, then create, build and start, before any call off the lab")
 
@@ -2564,7 +2626,7 @@ NET_OFF_LAB_NO_GENERATION = ("knight-net has no generation, so an off-lab call's
 # wrote it. No target causes one, so no run credential counts a refusal for one (the mark off_lab_refused, failure.MARKS) and
 # the run's other calls go on. A generation stamp nobody can read is none of them: somebody may have changed it, so it counts.
 NET_OFF_LAB_OWN = frozenset({NET_OFF_LAB_STAND_IN, NET_OFF_LAB_UNSHOWN, NET_OFF_LAB_WAITS, NET_OFF_LAB_NO_GENERATION, NET_OFF_LAB_IPV6,
-                             NET_OFF_LAB_OAST, NET_OFF_LAB_NO_PORT})
+                             NET_OFF_LAB_OAST, NET_OFF_LAB_NO_PORT, NET_OFF_LAB_OLD_BROWSER})
 
 
 def net_off_lab_refusal(call: dict[str, Any], values: dict[str, Any], catalog_raw: bytes, family: int, target: str, egress_port: object) -> str | None:
@@ -2572,17 +2634,18 @@ def net_off_lab_refusal(call: dict[str, Any], values: dict[str, Any], catalog_ra
 
     Off macOS there is no relay; an IPv6 call, by its family or its literal, cannot be turned to Lima's IPv4 alias; an
     OAST scan (is_oast_call) would need a callback off the lab, which there is none of (D5); and a profile with no
-    `egress_port` is not one address and one port. On a Mac the road ships shut (NET_OFF_LAB_SHOWN), and behind it three
-    profiles wait in the lab (NET_OFF_LAB_WAITING). Both are said before the rest, so nobody makes knight-net new for a
-    call that would still be refused. Each refuses the one call, as policy, and the run goes on (NET_OFF_LAB_OWN); a
-    generation stamp nobody can read refuses it too, and counts.
+    `egress_port` is not one address and one port. On a Mac the road ships shut (NET_OFF_LAB_SHOWN), and behind it four
+    profiles wait in the lab (NET_OFF_LAB_WAITING), the disguised crawl in words of its own (NET_OFF_LAB_OLD_BROWSER).
+    Both are said before the rest, so nobody makes knight-net new for a call that would still be refused. Each refuses
+    the one call, as policy, and the run goes on (NET_OFF_LAB_OWN); a generation stamp nobody can read refuses it too, and
+    counts.
     """
     if not on_macos():
         return NET_OFF_LAB_STAND_IN
     if not NET_OFF_LAB_SHOWN:
         return NET_OFF_LAB_UNSHOWN
     if (call.get("tool"), call.get("profile")) in NET_OFF_LAB_WAITING:
-        return NET_OFF_LAB_WAITS
+        return NET_OFF_LAB_OLD_BROWSER if (call.get("tool"), call.get("profile")) == ("stealth", "crawl") else NET_OFF_LAB_WAITS
     try:
         if net_generation() is None:
             return NET_OFF_LAB_NO_GENERATION
@@ -4146,7 +4209,8 @@ def _lab_bundle(prof: profile.Profile, network: str, extra: dict[str, Any], sche
 
 
 def _hold_to_call(field: str, records: list[dict[str, Any]], call: dict[str, Any], prof: profile.Profile, values: dict[str, Any],
-                  slots: dict[str, Any], late: dict[str, Any], extra: dict[str, Any], signed_scope: dict[str, Any]) -> None:
+                  slots: dict[str, Any], late: dict[str, Any], extra: dict[str, Any], signed_scope: dict[str, Any],
+                  summary: tuple[dict[str, Any] | None, str] = (None, "")) -> None:
     """Refuse (parse.ParseError) the records of a field whose parser holds them to the call that ran, as the parser's
     in fixed words: a canary-plant record of another op or document, a PyRIT export of another objective, brief,
     attack, bound, obtain label or form, an Atomic row of another test, an api map candidate of a script the call did not
@@ -4165,18 +4229,30 @@ def _hold_to_call(field: str, records: list[dict[str, Any]], call: dict[str, Any
     elif field == "atomic_runs":
         # The one row of the test the call named, exit code 0; any other is the image's word alone (parse.atomic_check).
         parse.atomic_check(records, {**slots, **late}.get(parse.ATOMIC_TECHNIQUE_SLOT), {**slots, **late}.get(parse.ATOMIC_GUID_SLOT))
+    elif field == "disguised_pages":
+        # One record per page the operator typed, in the order typed (parse.stealth_check); a page of the tool's own
+        # choosing is refused as the parser's.
+        parse.stealth_check(records, json.loads(values["pages"]) if isinstance(values.get("pages"), str) else None)
+        stealth_relay_check(records, extra.get("relay"))
     elif field == "api_endpoints":
         # Each candidate's source is one the harness listed for this call, a page for a browser map and a script for
         # any other; a source the tool names on its own word is refused (parse.api_map_check).
         mapped = prof is not None and maps_pages(prof)
-        listed, note = call.get("api_map_pages" if mapped else "api_map_scripts"), extra.get("api_map")
+        # the relay's hold to the call's list and the crawl's order, settled together: the
+        # note is written only after this hold, so the hold reads the summary it was handed beside the note so far.
+        listed = call.get("api_map_pages" if mapped else "api_map_scripts")
+        noted = extra.get("api_map")
+        note = {**(noted if isinstance(noted, dict) else {}), **(summary[0] if isinstance(summary[0], dict) else {})}
         parse.api_map_check(records, listed, pages=mapped)
         # Every api map parser hands its summary on (parsers.SUMMARIES), so a note with no count refuses,
         # after the candidates' own hold to the call's list, which names the source the harness never listed.
-        if not isinstance(note, dict) or "listed" not in note:
+        if "listed" not in note:
             raise parse.ParseError(API_MAP_NO_SUMMARY)
         if not isinstance(listed, list) or note["listed"] != len(listed):
             raise parse.ParseError(API_MAP_LISTED)
+    # The summary a parser declares joins the record's note only once its records are held to the call:
+    # a refused crawl or map files no done count from the tool's word.
+    note_summary(extra, records, *summary)
 
 
 def _hold_tls_to_signed_scheme(field: str, records: list[dict[str, Any]], lane: Any, mcp: dict[str, str], ai: dict[str, str]) -> None:
@@ -4315,8 +4391,12 @@ def account_slots(prof: profile.Profile, call: dict[str, Any], port: int | None,
     ACCOUNT_SCHEME for one under another scheme, and ACCOUNT_HOST for a target that gives no header. A swap call
     (accounts.SWAP_ROW) and a seeded read (accounts.SEED_ROW) have their
     owner_account held by owner_check too, and any other call that names one is
-    refused in OWNER_NOT_SWAP or ACCOUNT_NOT_SIGNIN. An upgrade call (accounts.UPGRADE_ROW) whose entry's
-    session is not a cookie sent as itself is refused in ACCOUNT_NOT_COOKIE, before any password is opened."""
+    refused in OWNER_NOT_SWAP or ACCOUNT_NOT_SIGNIN. A signed-in workflow map's session and target are held by
+    workflow_step. An upgrade call (accounts.UPGRADE_ROW) whose entry's
+    session is not a cookie sent as itself is refused in ACCOUNT_NOT_COOKIE, before any password is opened. A swap and a
+    seeded read are held last to the signed access_control list (access_check,
+    ACCESS_UNLISTED), and each object of a list call (accounts.LIST_ROW) is held as a swap's own is, so one that is not listed refuses the
+    call."""
     row = toolkey.Row(call["lane"], call["tool"], prof.data.get("catalog_profile"))
     if row not in accounts.PROFILES:
         if "account" in call or "owner_account" in call:
@@ -4337,8 +4417,14 @@ def account_slots(prof: profile.Profile, call: dict[str, Any], port: int | None,
         raise profile.ProfileError(NO_SIGNIN_STEP)
     if row == accounts.UPGRADE_ROW and (session.get("kind") != "cookie" or session_send(session) != "header"):
         raise profile.ProfileError(ACCOUNT_NOT_COOKIE)
+    if row in accounts.WORKFLOW_ROWS:
+        workflow_step(call, session)
+    if row == accounts.VARIANT_ROW:
+        variant_skip(call)
     if row in accounts.TWO_ACCOUNTS:
         owner_check(call, account, step, entries, signed_scope)
+    if row == accounts.SEED_ROW and profile.seed_is_login((call.get("inputs") or {}).get("seed_field"), step):
+        raise profile.ProfileError(SEED_IS_LOGIN)
     out = {"account.kind": step.get("kind"), "account.path": step.get("path"), "account.username_field": step.get("username_field"),
            "account.pass_field": step.get("password_field"), "account.session_kind": session.get("kind"),
            "account.session_name": session.get("name"), "account.check_path": step.get("check_path"),
@@ -4356,15 +4442,85 @@ def account_slots(prof: profile.Profile, call: dict[str, Any], port: int | None,
         raise profile.ProfileError(ACCOUNT_HOST) from None
     if not AI_HOST_HEADER.fullmatch(header):
         raise profile.ProfileError(ACCOUNT_HOST)
-    marker = (call.get("inputs") or {}).get("marker")
-    if row == accounts.SWAP_ROW and isinstance(marker, str):
-        inputs = call["inputs"]
+    reads = accountsource.single_reads(call.get("inputs")) if row == accounts.LIST_ROW else [call.get("inputs") or {}]
+    for inputs in reads if row in accounts.MARKED else ():
+        marker = inputs.get("marker")
+        if not isinstance(marker, str):
+            continue
         # The session goes as `Cookie: <name>=` by its name, or by the scope's cookie_name for a cookie send,
         # so both names are read.
         cookie = out["account.session_send"].partition(":")[2]
         if access.echoed(marker, str(inputs.get("method", "GET")), str(inputs.get("object", "")), header, out["account.session_name"], cookie):
             raise profile.ProfileError(MARKER_IN_REQUEST)
+    if row in accounts.TWO_ACCOUNTS:
+        if not reads:
+            raise profile.ProfileError(ACCESS_UNLISTED)
+        # Each object of a list is one the signed list names, as a swap's own is.
+        for inputs in reads:
+            access_check({**call, "inputs": inputs}, signed_scope, marked=row in accounts.MARKED)
     return {**out, "account.host_header": header}
+
+
+def workflow_step(call: dict[str, Any], session: dict[str, Any]) -> None:
+    """A signed-in workflow map's account: its step gives a session cookie the target set, sent as
+    itself, the one kind a browser carries (WORKFLOW_NOT_COOKIE), and its target is on the lab, as scope matching folds
+    it (WORKFLOW_OFF_LAB), since the mode takes http alone and the sign-in would send the password in clear. Raises
+    ProfileError, before any password is opened."""
+    if session.get("kind") != "cookie" or session_send(session) != "header":
+        raise profile.ProfileError(WORKFLOW_NOT_COOKIE)
+    try:
+        target = records.canonical_target(call["target"])
+    except (records.RecordError, TypeError, ValueError):
+        raise profile.ProfileError(ACCOUNT_HOST) from None
+    if not target.rstrip(".").endswith(scope.LAB_SUFFIX):
+        raise profile.ProfileError(WORKFLOW_OFF_LAB)
+
+
+def variant_skip(call: dict[str, Any]) -> None:
+    """A variant call's skip names a step of the call's own list that may be left out: from
+    parse.FIRST_SKIP, so never the sign-in or the open after it, to one below the last, which holds the marker. The
+    profile holds it to a range alone, and containers/browser-signin/workflow.py checks it again. Raises ProfileError in WORKFLOW_SKIP,
+    before any password is opened."""
+    inputs = call.get("inputs") if isinstance(call.get("inputs"), dict) else {}
+    steps, skip = inputs.get("steps"), inputs.get("skip")
+    if not isinstance(steps, list) or type(skip) is not int or not parse.FIRST_SKIP <= skip < len(steps):
+        raise profile.ProfileError(WORKFLOW_SKIP)
+
+
+def access_check(call: dict[str, Any], signed_scope: dict[str, Any], marked: bool = True) -> None:
+    """A two-account read is one the signed scope's access_control list names: exactly one item whose
+    target, folded as scope matching folds it, is the call's, and whose scheme, port, path (the call's object), marker,
+    account and owner_account are the call's own, each compared exactly. Raises ProfileError in ACCESS_UNLISTED
+    otherwise, a scope with no list or an empty one included. scope.access_control_problem held each item when the
+    scope was signed and verified, so the list's own shape is not judged here; an item that is not a mapping matches
+    nothing. A read over http whose target is off the lab (not under scope.LAB_SUFFIX) is refused first, in
+    ACCESS_HTTP_OFF_LAB, whatever the list names. A seeded read (`marked` False) brings its own
+    canary and names no marker, so its item is matched on the other six: it writes into the
+    object, and the list names the objects two accounts may touch at all."""
+    inputs = call.get("inputs") if isinstance(call.get("inputs"), dict) else {}
+    try:
+        target = records.canonical_target(call["target"])
+    except (records.RecordError, TypeError, ValueError):
+        raise profile.ProfileError(ACCESS_UNLISTED) from None
+    if inputs.get("scheme") != "https" and not target.rstrip(".").endswith(scope.LAB_SUFFIX):
+        raise profile.ProfileError(ACCESS_HTTP_OFF_LAB)
+    wanted = (target, inputs.get("scheme"), inputs.get("port"), inputs.get("object"), inputs.get("marker") if marked else None,
+              call.get("account"), call.get("owner_account"))
+    listed = signed_scope.get("access_control")
+    matches = 0
+    for item in listed if isinstance(listed, list) else []:
+        if not isinstance(item, dict) or not isinstance(item.get("target"), str):
+            continue
+        try:
+            folded = records.canonical_target(item["target"])
+        except (records.RecordError, TypeError, ValueError):
+            continue
+        held = (folded, item.get("scheme"), item.get("port"), item.get("path"), item.get("marker") if marked else None,
+                item.get("account"), item.get("owner_account"))
+        if held == wanted and type(item.get("port")) is int and type(inputs.get("port")) is int:
+            matches += 1
+    if matches != 1:
+        raise profile.ProfileError(ACCESS_UNLISTED)
 
 
 def owner_check(call: dict[str, Any], account: str, step: dict[str, Any], entries: Any, signed_scope: dict[str, Any]) -> None:
@@ -4568,11 +4724,11 @@ def open_password(call: dict[str, Any], signed_scope: dict[str, Any], kept: cont
     watch. The password is never spent: the commit spends a token alone, so the file stays for the account's next
     call, and checks under the chain's lock that the chain still names its key id live (accounts.gone_at_commit)."""
     try:
-        password = accounts.resolve(call["engagement"], call["account"], signed_scope)
+        password = accounts.resolve(call["engagement"], call["account"], signed_scope, accounts.tries(call))
     except accounts.AccountError as exc:
-        return None, None, ([str(exc)], failure.POLICY)
+        return None, None, ([accounts.unnamed(str(exc), call)], failure.POLICY)
     except audit.LockTimeout as exc:
-        return None, None, ([str(exc)], exc.failure_class)
+        return None, None, ([accounts.unnamed(str(exc), call)], exc.failure_class)
     kept.callback(password.zero)
     extra["credential_key_id"] = password.key_id
     watch = account_watch(password)
@@ -4601,14 +4757,40 @@ def open_passwords(call: dict[str, Any], signed_scope: dict[str, Any], kept: con
     """A sign-in call's password and watch (open_password), then a two-account read's owner's (open_owner_password),
     the owner's opened only once the account's was: both of them, and the first refusal or None. Two frames that name
     one user (same_user) are refused in OWNER_SAME_USER once both are open, before any container starts; both buffers
-    and both watches are still zeroed when `kept` closes."""
+    and both watches are still zeroed when `kept` closes. A swap, a seed, an upgrade or a signed-in workflow
+    map opens neither until a done account call has shown each to work (accounts.unshown). A call whose steps hold the
+    account's own password (step_holds_password) is refused once it is open, in WORKFLOW_STEP_PASSWORD."""
+    try:
+        unshown = accounts.unshown(call, signed_scope)
+    except audit.LockTimeout as exc:
+        return None, None, None, None, ([accounts.unnamed(str(exc), call)], exc.failure_class)
+    if unshown is not None:
+        return None, None, None, None, ([unshown], failure.POLICY)
     password, watch, unopened = open_password(call, signed_scope, kept, extra)
     if unopened is not None:
         return password, watch, None, None, unopened
+    if password is not None and step_holds_password(call, password):
+        return password, watch, None, None, ([WORKFLOW_STEP_PASSWORD], failure.POLICY)
     owner_password, owner_watch, unopened = open_owner_password(call, signed_scope, kept, extra)
     if unopened is None and password is not None and owner_password is not None and same_user(password, owner_password):
         unopened = ([OWNER_SAME_USER], failure.POLICY)
     return password, watch, owner_password, owner_watch, unopened
+
+
+def step_holds_password(call: dict[str, Any], password: broker.Credential) -> bool:
+    """Whether a step of the call's own step list, in its path, name or value, or the call's marker holds the
+    account's password, the bytes after the first `:` of its frame, as written or percent-decoded. The one copy made of it is zeroed."""
+    inputs = call.get("inputs")
+    steps = inputs.get("steps") if isinstance(inputs, dict) else None
+    if not isinstance(steps, list):
+        return False
+    secret = password.key[password.key.find(b":") + 1:]
+    try:
+        texts = [str(step[key]) for step in steps if isinstance(step, dict) for key in ("path", "name", "value") if key in step]
+        texts.append(str(inputs.get("marker", "")))
+        return bool(secret) and any(secret in form.encode("utf-8", "surrogatepass") for text in texts for form in (text, unquote(text)))
+    finally:
+        zero_token(secret)
 
 
 def same_user(one: broker.Credential, other: broker.Credential) -> bool:
@@ -4622,29 +4804,117 @@ def same_user(one: broker.Credential, other: broker.Credential) -> bool:
         return a[:ends[0]] == b[:ends[1]]
 
 
+# How an encoder writes the bytes it does not write as they are: JSON (and with / escaped, or with the three HTML signs as
+# Go writes them), a quoted literal, HTML in its two spellings of the quotes, a percent-encoded path and a form value.
+_BACK = bytes((0x5C,))
+_JSON = {0x22: _BACK + b'"', 0x5C: _BACK * 2}
+_HTML = {0x26: b"&amp;", 0x3C: b"&lt;", 0x3E: b"&gt;"}
+_PERCENT = {byte: b"%%%02X" % byte for byte in range(0x20, 0x7F) if not (chr(byte).isalnum() or chr(byte) in "-._~")}
+ESCAPES: tuple[dict[int, bytes], ...] = (
+    _JSON, _JSON | {0x2F: _BACK + b"/"}, _JSON | {0x26: _BACK + b"u0026", 0x3C: _BACK + b"u003c", 0x3E: _BACK + b"u003e"},
+    {0x27: _BACK + b"'", 0x5C: _BACK * 2}, _HTML | {0x22: b"&quot;", 0x27: b"&#x27;"}, _HTML | {0x22: b"&#34;", 0x27: b"&#39;"},
+    _PERCENT, _PERCENT | {0x20: b"+"},
+)
+
+
 def passwords_in_output(watches: Sequence[bytearray | None], proc: subprocess.CompletedProcess[bytes], cut: tuple[bool, bool]) -> str | None:
     """token_in_output for each watch a call holds, the account's and a two-account read's owner's: a whole
-    password found in either outranks a tail found in either, and None when neither is found."""
-    hits = [token_in_output(watch, proc, cut=cut) for watch in watches if watch is not None]
+    password found in either outranks a tail found in either, and None when neither is found. Each is searched for as it is
+    and in every form of ESCAPES that changes it, since a test account's password may hold what an encoder rewrites; each
+    form is zeroed once searched."""
+    hits: list[str | None] = []
+    for watch in watches:
+        if watch is None:
+            continue
+        hits.append(token_in_output(watch, proc, cut=cut))
+        for table in ESCAPES:
+            if not any(byte in table for byte in watch):
+                continue
+            form = bytearray()
+            for byte in watch:
+                form += table.get(byte) or byte.to_bytes(1, "big")
+            hits.append(token_in_output(form, proc, cut=cut))
+            zero_token(form)
     return TOKEN_WHOLE if TOKEN_WHOLE in hits else next((hit for hit in hits if hit is not None), None)
 
 
 def passwords_gone(call: dict[str, Any], signed_scope: dict[str, Any], extra: dict[str, Any], entries: Sequence[dict[str, Any]]) -> str | None:
     """accounts.gone_at_commit for the account's password, then for a two-account read's owner's, under the
     commit's lock: the first refusal, or None when the chain still names both key ids live."""
-    gone = accounts.gone_at_commit(call["engagement"], call["account"], signed_scope, extra["credential_key_id"], entries)
+    gone = accounts.gone_at_commit(call["engagement"], call["account"], signed_scope, extra["credential_key_id"], entries, accounts.tries(call))
     if gone is None and "owner_credential_key_id" in extra:
         gone = accounts.gone_at_commit(call["engagement"], call["owner_account"], signed_scope, extra["owner_credential_key_id"], entries)
-    return gone
+    # And the password shown to work is the one this commit sends: a key replaced since it was opened starts unshown.
+    return accounts.unnamed(gone, call) if gone is not None else accounts.unshown(call, signed_scope, list(entries))
+
+
+def noted_sign_ins(extra: dict[str, Any], records: Sequence[dict[str, Any]]) -> Sequence[dict[str, Any]]:
+    """`records` as they are, with how each password of the call fared put in `extra` for the chain's closing entry
+    (accounts.outcomes, or accounts.flow_outcomes for a signed-in workflow map's records, which name their `kind`), whether
+    the call ends done or failed. A call whose line Knight never read says nothing there, and its start is counted as a try."""
+    if records and "credential_key_id" in extra:
+        extra["sign_ins"] = (accounts.flow_outcomes(extra["credential_key_id"]) if "kind" in records[0]
+                             else accounts.outcomes(records[0], extra["credential_key_id"], extra.get("owner_credential_key_id")))
+    return records
+
+
+def passwords_unsent(extra: dict[str, Any]) -> dict[str, Any]:
+    """What a started sign-in call's closing entry says of its passwords when it is proven that its tool never started: a
+    `sign_ins` that names none, so accounts._fared counts nothing for it. Nothing for any other call.
+    Asked only where the proof stands, never of a call whose tool or guard may still run: any doubt counts as a try."""
+    return {"sign_ins": {}} if "credential_key_id" in extra and type(extra.get("start_entry")) is int else {}
+
+
+def tool_not_started(extra: dict[str, Any], unstopped: bool) -> None:
+    """What the entries say of a call whose tool provably never started, on each road that proves it: a stop before the tool
+    (container.Outcome.stopped; a closed window sets it too), a relay or proxy that was not ready, and a container Docker's
+    own record says never ran. A committed change was not sent, and neither was a password; but where a container
+    of the call may still stand (`unstopped`), the call is marked so and its passwords count as tries."""
+    if "change_outcome" in extra:
+        extra["change_outcome"]["started"] = False
+    extra.update({"unstopped": True} if unstopped else passwords_unsent(extra))
+
+
+# The exit of a browser that refused what it had made (containers/browser-signin/browse.py REFUSED, held equal by a test). Of the
+# refusals only target_unreached prints its record.
+FLOW_REFUSED = 4
+
+
+def exit_sign_ins(prof: profile.Profile, extra: dict[str, Any], code: int, started: bool | None, output: bytes) -> None:
+    """How a sign-in call's passwords fared, where its tool's exit still proves it; else nothing is said, and
+    each sign-in its start names counts as a try.
+
+    A docker run exit whose container's State says it never ran sent no password; a State Knight could not read proves
+    nothing. A signed-in map or variant that reached no page prints its record all the same (target_unreached), and the
+    browser prints one only after each of its sign-ins passed the check path, so a record its parser takes says each signed in, as
+    after a clean exit. Nothing else of that record is used."""
+    if code in DOCKER_EXITS and started is False:
+        tool_not_started(extra, extra.get("unstopped") is True)
+    elif code == FLOW_REFUSED and profile.workflow_mode(prof):
+        with contextlib.suppress(parse.ParseError, parsers.FieldError, sandbox.SandboxViolation, sandbox.SandboxError):
+            noted_sign_ins(extra, sandbox.parse(parsers.get(prof.data["parser"]), output))
+
+
+# A list call's output that does not answer the objects the call names, one for one.
+OBJECTS_UNANSWERED = "the sign-in tool's output does not hold one answer for each object this call names, in their order; nothing from it is used"
+
+
+def objects_refused(call: dict[str, Any], records: Sequence[dict[str, Any]]) -> str | None:
+    """Why a finished list call's `records` are not used, or None: one for each object the call names, in the call's order, since
+    a record says which object it is of by its place alone. None for any other call."""
+    if toolkey.Row(call["lane"], call["tool"], call.get("profile")) != accounts.LIST_ROW:
+        return None
+    wanted = len(accountsource.single_reads(call.get("inputs")))
+    return None if wanted and [r.get("object") for r in records] == list(range(1, wanted + 1)) else OBJECTS_UNANSWERED
 
 
 def signin_failure(records: Sequence[dict[str, Any]]) -> tuple[str, str, str] | None:
-    """The fixed sentence, failure word and class (SIGNIN_FAILURES, UPGRADE_FAILURES, SEED_FAILURES) a sign-in call fails in when its
+    """The fixed sentence, failure word and class (SIGNIN_FAILURES, UPGRADE_FAILURES) a sign-in call fails in when its
     record carries an error word, or None for a record with none. The call fails once and files no sign-in record;
     nothing retries it. Each parser gives an error only from its own word list, so the fault entry it falls back on is
     never reached."""
     word = next((r.get("error") for r in records if r.get("error") is not None), None)
-    return None if word is None else (SIGNIN_FAILURES | UPGRADE_FAILURES | SEED_FAILURES).get(word, SIGNIN_FAILURES["fault"])
+    return None if word is None else (SIGNIN_FAILURES | UPGRADE_FAILURES).get(word, SIGNIN_FAILURES["fault"])
 
 
 def signin_failed(result: Result, extra: dict[str, Any], records: Sequence[dict[str, Any]], failed: tuple[str, str, str]) -> None:
@@ -4859,21 +5129,47 @@ NO_API_MAP_PAGES = ("this profile reads the page paths of the call's origin from
                     "vouches for, and no finished scrapling fetch of this target, port and scheme lists one, or every page it "
                     "lists was left off for its shape; run the crawl first if none has run")
 # A browser map's fixed-words refusals before the gate, in their order: relay_refusal
-# gives the first four, before any sealed
-# record is read and before any docker command, and the page list's (NO_API_MAP_PAGES) comes after them. Past the gate,
-# relay_held holds a knight-net daemon that does not say it runs rootful with no user namespace remap, and the call
-# then runs behind its relay (the launch _execute hands the backend).
-RELAY_HTTPS = ("the browser API mapper runs over http alone: the recording relay it runs behind ends no TLS, so an https "
-               "map is refused; nothing of this call was started")
+# gives the first three, before any sealed record is read and before any docker command, and the page list's (NO_API_MAP_PAGES)
+# comes after them. Past the gate, relay_held holds a daemon of no listed shape (off
+# a Mac, one that says rootful with no remap; on a Mac, knight-net's
+# rootless daemon with no remap under a guard folder listed in RELAY_LISTED_GUARDS, a signed-in workflow map aside, 2015, 2138 and
+# 2153), and the call then runs behind its relay (the launch _execute hands the backend).
+# The words name any call behind the relay, a browser map, a disguised crawl or a signed-in flow.
+RELAY_HTTPS = ("a call behind the recording relay runs over http alone: the relay ends no TLS, so an https call behind "
+               "it is refused; nothing of this call was started")
 RELAY_NAME_REFUSED = ("the recording relay serves one origin by a name of letters, digits, hyphens and dots, or by an IPv4 "
                       "address, and this target is neither (an IPv6 address, a name with another character, or one that ends "
-                      "in a dot), so a browser "
-                      "map of it cannot run behind the relay; nothing of this call was started")
-RELAY_KNIGHT_NET_UNMEASURED = ("knight-net's daemon is not yet measured for the recording relay's owner rule, which is measured on "
-                               "a rootful daemon with no user namespace remap alone, and a Mac's knight-net is rootless, so a "
-                               "browser map does not run there until it is; nothing of this call was started")
-RELAY_NOT_INSTALLED = ("the recording relay's image is not installed on this host, and a browser map runs only behind the "
+                      "in a dot), so a call "
+                      "behind the relay cannot reach it; nothing of this call was started")
+RELAY_KNIGHT_NET_UNMEASURED = ("the call runs behind the recording relay, and its Docker daemon is not of a shape listed for the relay's owner rule: off a "
+                               "Mac, a daemon that says rootful with no user namespace remap; on a Mac, knight-net's rootless "
+                               "daemon with no remap under a guard folder listed in run.RELAY_LISTED_GUARDS "
+                               "(docs/relay-guards.md); nothing of this call was started")
+# The profiles the lift does not let onto a Mac's knight-net, the signed-in workflow map and its
+# variant (profile.WORKFLOW_PROFILES), held there until a run has shown them. Part
+# 9's disguised crawl, stealth.crawl, too, since no one has run one on a Mac's knight-net.
+RELAY_WORKFLOW_UNSHOWN = ("a signed-in workflow map is not yet shown on a Mac's knight-net, so it stays held there behind "
+                          "the recording relay; nothing of this call was started")
+RELAY_CRAWL_UNSHOWN = ("a disguised crawl is not yet shown on a Mac's knight-net, so it stays held there behind the recording "
                        "relay; nothing of this call was started")
+MAC_UNSHOWN = {**dict.fromkeys(profile.WORKFLOW_PROFILES, RELAY_WORKFLOW_UNSHOWN), "stealth.crawl": RELAY_CRAWL_UNSHOWN}
+MAC_UNSHOWN_PROFILES = tuple(MAC_UNSHOWN)
+# The guard folder hashes (images.tag's sixteen hex) a rootless knight-net daemon runs a call behind the relay under, each with
+# the date and the words of its record in RELAY_GUARD_RECORDS, a file that names the hash too.
+# 4e7442a11c78149c is the guard W6 measured on knight-net's rootless daemon on 2026-12-22.
+# 6e16f22d9fd2a96d, an older folder than this tree's, was read as unchanged from it by the diff (the
+# --owner parse, its port check, and the owner-matched accept and `ESTABLISHED` rules), not measured. This tree's guard
+# folder, 4a7fb433bc7efdd4, is on no list, so on a Mac every call behind the relay is still refused until N1 (a Mac's knight-net
+# with the real relay image) has run under it and its row is recorded. A
+# guard folder of any other hash holds a rootless daemon; a new hash joins only with a recorded run of its own, never
+# to make a test pass.
+RELAY_GUARD_RECORDS = "docs/relay-guards.md"
+RELAY_LISTED_GUARDS = {
+    "4e7442a11c78149c": ("2026-12-22", "measured: W6, the owner rule against a user namespace on knight-net's rootless daemon"),
+    "6e16f22d9fd2a96d": ("2026-12-22", "read as unchanged from 4e7442a11c78149c, not measured: its live run never came"),
+}
+RELAY_NOT_INSTALLED = ("the recording relay's image is not installed on this host, and a browser map, a disguised "
+                       "crawl or a signed-in workflow map runs only behind the relay; nothing of this call was started")
 
 
 def _relay_row() -> supply.ManifestRow | None:
@@ -4914,25 +5210,55 @@ def early_refusal(prof: profile.Profile, values: dict[str, Any], call: dict[str,
     return None
 
 
+DISGUISE_MISMATCH = ("the catalog's disguised mark and the profile's parser disagree on whether this call is a disguised "
+                     "crawl, so neither the relay nor the gate's signed-only rail can be trusted to hold it; nothing of this "
+                     "call was started")
+
+
+def disguised_marked(row: dict[str, Any]) -> bool:
+    """Whether the catalog marks the call disguised, read from the catalog row binding.members bound for it
+    (binding.projection's `disguised`, the gate's disguised_call rule over the same bytes): the bytes _execute read once
+    for the hash and the gate, never a second read of the file."""
+    return row.get("disguised") is True
+
+
+def bound_refusal(prof: profile.Profile, bound: dict[str, Any]) -> str | None:
+    """The refusals the members bound for a call decide, before the gate and any docker command; None when there is
+    none. A state profile runs only while its bound catalog row names data_change, the
+    effect the gate's signed-only rule reads (STATE_WITHOUT_DATA_CHANGE). The relay is chosen by
+    the parser (profile.behind_relay) and the gate's signed-only rail by the catalog's disguised mark, so a profile on
+    which the two disagree is refused (DISGUISE_MISMATCH). The mark is read from the bound row, so a
+    catalog that breaks after the run's first read is refused at the hash's read, as every other call's is, and a
+    catalog that changes is judged on the bytes the gate is asked about."""
+    row = bound["catalog"]
+    if prof.replay_methods == "state" and "data_change" not in [*row["never_auto"], *row["profile_never_auto"]]:
+        return STATE_WITHOUT_DATA_CHANGE
+    if disguised_marked(row) != (prof.data.get("parser") in parsers.DISGUISED_PARSERS):
+        return DISGUISE_MISMATCH
+    return None
+
+
 def relay_refusal(prof: profile.Profile, values: dict[str, Any], lane: str, scope: dict[str, Any],
                   target: str | None = None) -> tuple[str, str] | None:
-    """The first refusal a browser map meets of the four the harness can judge before the gate, with its failure class:
-    None for a profile that maps no pages, and for a browser map that meets none of them.
+    """The first refusal a browser map meets of the three the harness can judge before the gate, with its failure class:
+    None for a profile that runs behind no relay, and for one behind it that meets none of them.
 
     https first, since the relay ends no TLS. Then a `target` the relay cannot serve, one its name rule
     (relaycall.NAME, as relay_for gives it the name) takes not: an IPv6 address, or a name with another character,
-    which the relay would refuse at its start, past the gate. Then, on macOS
-    (on_macos, the one platform check), a call bound for knight-net (daemons.planned_role, from the signed scope and the
-    lane alone, with no daemon asked), whose rootless daemon is not yet measured for the relay's owner rule. Then the
-    relay's image not installed. Each counts as a policy refusal (the safe side), as the page list's
+    which the relay would refuse at its start, past the gate. Then the relay's image
+    not installed. A Mac's hold of a knight-net call before the gate is lifted: knight-net's
+    daemon is judged on its own word past the gate on every host (relay_held), against its listed shapes. Each counts as a policy refusal (the safe side), as the page list's
     refusal does (NO_API_MAP_PAGES, a profile error): a planner steered to send browser maps meets refusals that count
     against the run's credential, not an install problem. The reader's refusal (NO_MAP_READER), which a call handed no
-    reader meets after these once a host has the relay's image, stays infra_fatal and uncounted, as for a static map,
-    since a reader is the operator's command wiring
-    and no target or planner can cause its absence.
+    reader meets after these once a host has the relay's image, stays infra_fatal and uncounted, as for a static map, since
+    a reader is the operator's command wiring and no target or planner can cause its absence.
     Off macOS, knight-net's daemon can be judged only on its own word, which a call reads past the gate, and no browser
-    map gets past the gate while the relay's image is not installed."""
-    if not maps_pages(prof):
+    map gets past the gate while the relay's image is not installed. A signed-in workflow map runs behind
+    the relay too, so it meets the same four (profile.behind_relay).
+
+    A profile whose parser and the catalog's disguised mark disagree is refused past the hash's catalog read
+    (bound_refusal), since none of these four reads the catalog."""
+    if not profile.behind_relay(prof):
         return None
     if values.get("scheme") == "https":
         return RELAY_HTTPS, failure.POLICY
@@ -4940,27 +5266,43 @@ def relay_refusal(prof: profile.Profile, values: dict[str, Any], lane: str, scop
     # authority while the relay is handed the name without it, so every request would be refused.
     if target is not None and not relaycall.NAME.fullmatch(target.lower()):
         return RELAY_NAME_REFUSED, failure.POLICY
-    if on_macos() and daemons.planned_role(lane, scope) == daemons.KNIGHT_NET:
-        return RELAY_KNIGHT_NET_UNMEASURED, failure.POLICY
     if not relay_installed():
         return RELAY_NOT_INSTALLED, failure.POLICY
     return None
 
 
 def relay_held(prof: profile.Profile, ident: dict[str, Any]) -> str | None:
-    """RELAY_KNIGHT_NET_UNMEASURED for a browser map on a knight-net daemon whose own word, read once per call where the
-    gVisor check reads it (box.identity), is not that it runs rootful with no user namespace remap: the owner rule the
-    relay's guard writes is measured on a rootful daemon alone (the half off macOS, and its
-    notes). A reply that says nothing is held too. _execute refuses it as a policy refusal, as the Mac's hold before
-    the gate is (the safe side). None for any other call. knight-net's daemon is the one asked, since
-    no browser map runs on another: the gate refuses a browser profile on any daemon but knight-net
-    (policy/gate.rego, browser_call), and the call's daemon is the one its signed scope plans (daemons.for_call), the
-    one the gate was told of."""
-    if not maps_pages(prof):
+    """Why a call that runs behind the recording relay (profile.behind_relay, the one predicate) is held
+    past the gate on its daemon's own word, read once per call where the gVisor check reads it (box.identity), or None.
+    Off a Mac, a daemon that says rootful with no user namespace remap runs it, whatever its name (the
+    half off macOS). On a Mac, exactly the shape W6 measured runs it and nothing
+    beside it: knight-net's rootless daemon with no remap, under a guard folder listed in RELAY_LISTED_GUARDS.
+    Every other shape, and a reply that says nothing, is held (RELAY_KNIGHT_NET_UNMEASURED). A signed-in workflow map stays held on a Mac's knight-net until it has been shown
+    (RELAY_WORKFLOW_UNSHOWN), and so does a disguised crawl (RELAY_CRAWL_UNSHOWN). _execute refuses either as a policy refusal, as the relay's refusals
+    before the gate are (the safe side). None for a call that runs behind no relay."""
+    if not profile.behind_relay(prof):
         return None
-    # Every daemon is held unless it plainly says rootful with no remap, not knight-net
-    # by its name alone, so a daemon that is knight-net by another name is never let through on its name.
-    return None if ident.get("rootless") is False and ident.get("userns") is False else RELAY_KNIGHT_NET_UNMEASURED
+    if ident.get("userns") is not False:
+        return RELAY_KNIGHT_NET_UNMEASURED
+    # Off a Mac, a daemon that plainly says rootful with no remap, on its own word whatever its name. Every
+    # other shape off a Mac is held: a rootless daemon there is no shape anyone measured.
+    if not on_macos():
+        return None if ident.get("rootless") is False else RELAY_KNIGHT_NET_UNMEASURED
+    # On a Mac, the measured shape alone: a rootful daemon there, a rootless word of None, another daemon or an
+    # unlisted guard folder is held.
+    measured = ident.get("rootless") is True and daemons.Daemon(ident["name"], ident["host"]).on_knight_net and _guard_measured()
+    if not measured:
+        return RELAY_KNIGHT_NET_UNMEASURED
+    return MAC_UNSHOWN.get(prof.data.get("id"))
+
+
+def _guard_measured() -> bool:
+    """Whether this checkout's guard folder is listed in RELAY_LISTED_GUARDS; a folder that cannot be hashed is not,
+    so it holds."""
+    try:
+        return images.tag("guard").split(":")[1] in RELAY_LISTED_GUARDS
+    except (images.ImageError, OSError):
+        return False
 
 
 def relay_image(box: container.Backend, engagement: str, bound: str) -> str:
@@ -5004,11 +5346,13 @@ API_MAP_LISTED = "the mapper's summary counts another number of pages or scripts
 # Why a map whose record holds no summary of what the mapper was given is refused: every api map
 # parser hands one on, so its absence is never read as a whole map.
 API_MAP_NO_SUMMARY = "the mapper's output gave no summary of the pages or scripts it was handed, so its map cannot be held to the call's list"
+RELAY_SOCKET = ("the call's recording relay carried a WebSocket, whose bytes the browser's record does not hold, though the signed-in browser "
+                "sends every socket to a dead end; nothing from the map is used")
 RELAY_INCOMPLETE = ("the call's recording relay did not say it was done whole, so its capture cannot say what the browser "
                     "sent; nothing from the map is used")
 
 
-def relay_facts(engagement: str, report: relaycall.Report, counted: object) -> dict[str, Any]:
+def relay_facts(engagement: str, report: relaycall.Report, counted: object, markers: int = len(API_MAP_MARKERS)) -> dict[str, Any]:
     """What a browser map's run record and call entry say of its relay: its mode, how many markers it took, its
     refusals by word (a read-only one by word and shape), its counts, how it ended, and its capture sealed under the
     engagement's writer card as the tool's output is, by its plaintext hash alone: never a byte the pages chose.
@@ -5017,20 +5361,21 @@ def relay_facts(engagement: str, report: relaycall.Report, counted: object) -> d
     A garbled report's refusals and counts are not believed, so they are None. `guard_disagrees` is set when the guard's
     count of connections let out is not the relay's own count of the connections it dialled (upstream_connections),
     which the read-only relay makes one per request, so the two are held to each other:
-    a dial that failed, or a connection the guard let out that the relay did not make, says so in the record."""
+    a dial that failed, or a connection the guard let out that the relay did not make, says so in the record.
+    A signed-in workflow map's relay passed credentials and took no marker, and the entry says so."""
     capture = report.capture
     sealed = records.store_stream(engagement, (capture[at:at + evidence.CHUNK] for at in range(0, len(capture), evidence.CHUNK))) if capture else None
     guard_said = {"connections": counted.v4 + counted.v6} if isinstance(counted, guard.Counts) else {"unread": str(counted or "the backend read no count")}
     dialled = None if report.garbled else report.counts.get("upstream_connections")
     differs = isinstance(counted, guard.Counts) and type(dialled) is int and counted.v4 + counted.v6 != dialled
-    return {"read_only": True, "markers": len(API_MAP_MARKERS), "refused": None if report.garbled else dict(report.refused),
+    return {"read_only": not report.workflow, "markers": 0 if report.workflow else markers, "refused": None if report.garbled else dict(report.refused),
             "counts": None if report.garbled else dict(report.counts), "error": report.error, "complete": report.complete,
             "garbled": report.garbled, "unstopped": report.unstopped, "capture_sha256": sealed, "guard": guard_said,
             **({"guard_disagrees": True} if differs else {})}
 
 
 def note_summary(extra: dict[str, Any], records: list[dict[str, Any]], summary: dict[str, Any] | None,
-                 parser: str = "api_map_v1") -> list[dict[str, Any]]:
+                 parser: str) -> list[dict[str, Any]]:
     """`records`, after the summary a parser declares beside them (parsers.SUMMARIES), checked by the sandbox's parent,
     joins the record's `api_map` note: whether the mapper stopped early, why, and how many of its pages or scripts it
     did of those it was given. The map stays done and keeps every record; the
@@ -5039,21 +5384,38 @@ def note_summary(extra: dict[str, Any], records: list[dict[str, Any]], summary: 
     A browser map's note also gets `past_wall` when its relay forwarded more requests than the mapper let through
     (api_map_past_wall), so the record says that requests left that the mapper's wall never saw.
 
+    A disguised crawl's summary (parse.stealth_crawl_summarized_v1, a Low) joins the record's
+    `stealth` note instead, in the same keys: whether the crawl stopped, its word of parse.STEALTH_STOPPED, the pages
+    that answered and the pages typed. The key is chosen by `parser`, the entry's name, so an empty crawl's summary never
+    lands in the api_map note. The crawl's note also keeps the pair, `requests`,
+    the pages asked and the pages not read, so a crawl stopped at its cap keeps the pages it read and reads not whole.
+    It also totals the pages' `refused_requests` and `untyped_refused`.
+
     A crawl's summary, which holds something only when the crawl stopped early, becomes the record's `crawl_stopped`.
 
     A ZAP report's summary joins the record's `zap_scan` note instead: whether its passive scan was whole, its
     queue's count, whether its spider was cut. The scan stays done with every alert; the report names it not scanned
     whole (report._zap_cut)."""
-    if summary is not None and extra.get("parser") == "scrapling_crawl_v1":
+    if summary is not None and parser == "scrapling_crawl_v1":
         extra["crawl_stopped"] = [{"reason": summary["stopped"]}]
     elif summary is not None and parser == "zap_json_v1":
         extra["zap_scan"] = dict(summary)
     elif summary is not None:
-        noted = extra.get("api_map")
-        extra["api_map"] = {**(noted if isinstance(noted, dict) else {}), **summary}
-        past = api_map_past_wall(extra)
-        if past:
-            extra["api_map"]["past_wall"] = past
+        key = "stealth" if parser in parsers.DISGUISED_PARSERS else "api_map"  # by the parser's name
+        noted = extra.get(key)
+        extra[key] = {**(noted if isinstance(noted, dict) else {}), **summary}
+        if key == "stealth":
+            extra[key]["requests"] = stealth_requests(summary)
+            # The pages' own requests the relay answered itself, all told, so a crawl whose data calls the wall refused
+            # never reads whole in silence.
+            extra[key]["refused_requests"] = sum(r.get("refused_requests", 0) for r in records)
+            # The requests to a path other than their page's own that the driver failed before they were sent, all told,
+            # so a crawl whose pages tried to lead it elsewhere on the site says so in its note too.
+            extra[key]["untyped_refused"] = sum(r.get("untyped_refused", 0) for r in records)
+        else:
+            past = api_map_past_wall(extra)
+            if past:
+                extra[key]["past_wall"] = past
     return records
 
 
@@ -5075,8 +5437,17 @@ def api_map_past_wall(extra: dict[str, Any]) -> int:
     return max(0, forwarded - passed)
 
 
+def stealth_requests(summary: dict[str, Any]) -> dict[str, int]:
+    """The pair of counts for a disguised crawl: the typed pages asked, and those not
+    read, the pages no answer came for, an error answer, a page that did not load and those past a stop included.
+    Nothing unanswered is whole, and a crawl that stopped is never whole: it gives one unanswered at least,
+    since its stop came inside a page or before one."""
+    unanswered = summary["listed"] - summary["done"]
+    return {"asked": summary["listed"], "unanswered": max(unanswered, 1) if summary["stopped"] else unanswered}
+
+
 def relay_capped(call: dict[str, Any], report: relaycall.Report | None, argv: list[str], exit_code: int,
-                 extra: dict[str, Any], may_run: list[str] | None) -> Result | None:
+                 extra: dict[str, Any], may_run: list[str] | None, leaked: str | None = None) -> Result | None:
     """A browser map whose relay ended at its request or capture cap, or with thread_refused (RELAY_TARGET_ERRORS), or
     with call_failed after a request the browser framed two ways (relay_framing), failed as the target's doing, its
     record written; None for any other end. The pages chose how many requests they made and
@@ -5089,7 +5460,7 @@ def relay_capped(call: dict[str, Any], report: relaycall.Report | None, argv: li
     if report.error not in RELAY_TARGET_ERRORS and not framed:
         return None
     said = "the browser framed a request two ways" if framed else f"the relay ended at its {report.error}"
-    result = Result("failed", call, reasons=[f"{RELAY_INCOMPLETE}: {said}"], argv=argv, exit_code=exit_code,
+    result = Result("failed", call, reasons=[f"{RELAY_INCOMPLETE}: {said}", *([leaked] if leaked else [])], argv=argv, exit_code=exit_code,
                     failure_class=failure.TARGET_CAUSED)
     # A relay that ended on a request the browser framed two ways was filed as the
     # harness's passing fault, which nothing counts; the pages steer what the browser sends, so it counts as the
@@ -5099,10 +5470,38 @@ def relay_capped(call: dict[str, Any], report: relaycall.Report | None, argv: li
     return result
 
 
-def relay_record(engagement: str, report: relaycall.Report | None, counted: object) -> dict[str, Any]:
+def relay_socket(call: dict[str, Any], report: relaycall.Report | None, argv: list[str], exit_code: int,
+                 extra: dict[str, Any], may_run: list[str] | None, leaked: str | None = None) -> Result | None:
+    """A signed-in workflow call whose relay counted a WebSocket it carried, failed as the target's doing, its record written;
+    None for any other. The browser refuses a capture that shows one (containers/browser-signin/workflow.py), and this is the relay's own
+    count of the same, which nothing read. Its word is its own, not the
+    parser's, which web-3 counts toward its cap."""
+    if report is None or not report.workflow or report.counts.get("socket_channels", 0) == 0:
+        return None
+    result = Result("failed", call, reasons=[RELAY_SOCKET, *([leaked] if leaked else [])], argv=argv, exit_code=exit_code, failure_class=failure.TARGET_CAUSED)
+    extra["failure"] = "relay_socket"
+    result.record = write_record(result, extra, may_run)
+    return result
+
+
+def relay_ended(call: dict[str, Any], report: relaycall.Report | None, argv: list[str], exit_code: int, extra: dict[str, Any],
+                may_run: list[str] | None, failed: Callable[[RunError, list[str]], Result], leaked: str | None = None) -> Result | None:
+    """How a call whose relay ran beside its tool ends on what the relay said: failed when it did not say it was done whole, by a
+    cap of its own (relay_capped) or by `failed`, and when it carried a socket it may not (relay_socket); None when the call goes on.
+    `leaked` is what to say when the tool's output held the password it was handed (leak_words), and stands in each of these ends,
+    so a person is told to change it whatever else went wrong."""
+    if report is None or not report.complete:
+        said = f"{RELAY_INCOMPLETE}; {leaked}" if leaked else RELAY_INCOMPLETE
+        return relay_capped(call, report, argv, exit_code, extra, may_run, leaked) or failed(RunError(said), argv)
+    return relay_socket(call, report, argv, exit_code, extra, may_run, leaked)
+
+
+def relay_record(engagement: str, report: relaycall.Report | None, counted: object,
+                 markers: int = len(API_MAP_MARKERS)) -> dict[str, Any]:
     """The run record's and the call entry's `relay`, relay_facts, for a call whose relay ran beside its tool and said
-    what it did, on every way out from the run; nothing for any other call, so its entries keep their shape."""
-    return {} if report is None else {"relay": relay_facts(engagement, report, counted)}
+    what it did, on every way out from the run; nothing for any other call, so its entries keep their shape. `markers`
+    is how many the relay took: a browser map's fixed ones, or a disguised crawl's one."""
+    return {} if report is None else {"relay": relay_facts(engagement, report, counted, markers)}
 
 
 def relay_entry(facts: dict[str, Any]) -> dict[str, Any]:
@@ -5113,12 +5512,51 @@ def relay_entry(facts: dict[str, Any]) -> dict[str, Any]:
     return {**facts, "guard": {"unread": True}} if isinstance(said, dict) and "unread" in said else facts
 
 
-def relay_for(image: str, address: str, port: int, target: str) -> relaycall.Launch:
-    """The relay a browser map runs behind: the call's one address and port, for the target's one name as the gate
-    approved it, in lower case and with no trailing dot, refusing on sight what the browser plants (API_MAP_MARKERS).
-    A spec the relay would refuse raises relaycall.RelayError, so the call is refused with nothing started."""
-    return relaycall.Launch(relaycall.Spec(address, port, target.lower().rstrip("."), API_MAP_MARKERS,
-                                           max_requests=relaycall.MAP_MAX_REQUESTS), image)
+def relay_for(prof: profile.Profile, image: str, address: str, port: int, target: str, markers: tuple[str, ...] = API_MAP_MARKERS,
+              signin_path: str | None = None, key: bytearray | None = None) -> relaycall.Launch:
+    """The relay a call to `prof` runs behind: the call's one address and port, for the target's one name as the gate
+    approved it, in lower case and with no trailing dot, refusing on sight `markers`: what a browser map plants
+    (API_MAP_MARKERS), or a disguised crawl's one random marker of its own. Its request cap is the one the call's exec
+    hash binds, read from relaycall.map_bound, the one place both ask. A spec the
+    relay would refuse raises relaycall.RelayError, so the call is refused with nothing started.
+
+    A signed-in workflow map's relay (`key` from workflow_key) runs in the workflow mode for the
+    scope's sign-in path, the account's `account.path` slot, with no marker, and its launch holds the call's key, which
+    relaycall.start writes as the relay's one frame and zeroes; the browser's copy is stdin_frames'."""
+    name, cap = target.lower().rstrip("."), relaycall.map_bound(prof)["max_requests"]
+    if key is not None:
+        return relaycall.Launch(relaycall.Spec(address, port, name, (), signin_path=signin_path, max_requests=cap), image, key)
+    return relaycall.Launch(relaycall.Spec(address, port, name, markers, max_requests=cap), image)
+
+
+# The key id of the call's key as its tool's second frame: broker.Credential asks for one, and the key is no stored key,
+# so it names none. No record, chain entry or message names a Credential's key, and none names this id.
+WORKFLOW_KEY_ID = "0" * 16
+
+
+def workflow_key(prof: profile.Profile, kept: contextlib.ExitStack) -> bytearray | None:
+    """A signed-in workflow map's per-call key: relaycall.KEY_BYTES
+    random bytes made for this call alone, in a bytearray `kept` zeroes when the call ends, whichever way it ends. The
+    relay takes it as its one frame (relay_for) and the browser as its second (stdin_frames), so both key their records'
+    digests alike; it is never in an argument, the environment, a file, a record or a chain entry. None for every other
+    profile."""
+    if not profile.workflow_mode(prof):
+        return None
+    key = bytearray(secrets.token_bytes(relaycall.KEY_BYTES))
+    kept.callback(zero_token, key)
+    return key
+
+
+def stdin_frames(password: broker.Credential | None, owner_password: broker.Credential | None, key: bytearray | None,
+                 kept: contextlib.ExitStack) -> broker.Credential | tuple[broker.Credential, broker.Credential] | None:
+    """What an account call's tool takes on its standard input, in its order (container.key_feed): a two-account read's
+    owner's frame then the actor's; a signed-in workflow map's account frame then a copy of the call's key (workflow_key),
+    the copy zeroed by key_feed once written and by `kept` on every other way out; else the account's one frame."""
+    if key is not None and password is not None:
+        copy = broker.Credential(WORKFLOW_KEY_ID, bytearray(key))
+        kept.callback(copy.zero)
+        return password, copy
+    return (owner_password, password) if owner_password is not None and password is not None else password
 
 
 # A path segment that is a one time value by its shape: a whole UUID, an
@@ -5851,6 +6289,201 @@ def started_plant(engagement: str, prof: profile.Profile, values: dict[str, Any]
     raise profile.ProfileError(NO_PLANT)
 
 
+# A disguised crawl whose per_target leaves it no share of the signed rate: fixed words, quoting no value of the call.
+STEALTH_NO_SHARE = ("the disguised crawl's share of the signed scope's rate (limits.requests_per_second_per_target divided by "
+                    "per_target) is under one request a second, so there is no share for it; run with a lower per_target")
+
+
+def stealth_paths_refusal(prof: profile.Profile, call: dict[str, Any]) -> None:
+    """Refuse (profile.ProfileError, in fixed words that quote nothing typed) a call whose typed paths input holds an
+    address other than the call's own origin, as written or percent-encoded. Only the call knows
+    its origin, the target and the scheme and port it reaches, so the check is here and not in profile.paths_word: an
+    address of the origin itself passes (reach 4). Every profile with a paths input meets it."""
+    specs = prof.data.get("inputs") or {}
+    inputs = call.get("inputs") if isinstance(call.get("inputs"), dict) else {}
+    scheme = inputs.get("scheme", (specs.get("scheme") or {}).get("default"))
+    port = inputs.get("port", (specs.get("port") or {}).get("default"))
+    origin = (scheme, call.get("target"), port)
+    for name, spec in specs.items():
+        typed = inputs.get(name) if isinstance(spec, dict) and spec.get("type") == "paths" else None
+        for n, path in enumerate(typed if isinstance(typed, list) else [], 1):
+            if isinstance(path, str) and profile.embeds_address(path, origin):
+                raise profile.ProfileError(f"{name} path {n} {profile.PATH_EMBEDS_ADDRESS}")
+
+
+def stealth_slots(prof: profile.Profile, call: dict[str, Any], rate: int, per_target: int,
+                  reader: records.Reader | None | bool, noted: dict[str, Any]) -> tuple[dict[str, str], dict[str, str]]:
+    """A disguised crawl's two slots, as two maps: those filled before args_sha256 is
+    taken and those filled beside the address after it. {stealth.seed} is the SHA-256 of the engagement, the run id and
+    the target, joined by NUL, so the fingerprint is the call's own and an approval binds it. {stealth.rate} is
+    the call's share of the signed scope's rate, the rate divided by per_target, as a race call's burst takes it
+    (burst_refusal, D1 A), filled after the hash so the argument hash stays that of per_target 1; a share under
+    one refuses the call (STEALTH_NO_SHARE). A profile whose template names neither slot gets none.
+
+    Given a `reader` (None opens the engagement's own, as on a dry run), the typed pages are first held to the
+    engagement's live callback tokens (stealth_live_tokens): a page that carries one, as written or
+    percent-decoded, refuses the call in fixed words (STEALTH_LIVE_TOKEN), since a crawl that sent it could make Knight
+    count evidence it planted itself. `reader` False skips that read, for the argv's second pass alone; it has no
+    default, so no new caller can leave the check out by forgetting it.
+
+    `noted` gains `stealth`, which every record of the call written after this holds: that the
+    call is disguised, and the seed its fingerprint is drawn from, so a crawl that fails still says it was disguised.
+    The user agent comes only from the crawl's own summary line, which a failed crawl's record may not hold."""
+    stealth_paths_refusal(prof, call)
+    template = [arg for argv in (prof.data.get("argv_by_profile") or {}).values() for arg in argv]
+    if "{" + profile.STEALTH_SEED_SLOT + "}" not in template and "{" + profile.STEALTH_RATE_SLOT + "}" not in template:
+        return {}, {}
+    share = rate // per_target
+    if share < 1:
+        raise profile.ProfileError(STEALTH_NO_SHARE)
+    if reader is not False:
+        typed = ((call.get("inputs") or {}).get("pages") if isinstance(call.get("inputs"), dict) else None) or []
+        tokens = stealth_live_tokens(call, None if reader is True else reader)
+        for path in typed if isinstance(typed, list) else []:
+            text = str(path)
+            for _ in range(4):
+                if any(token in text.lower() for token in tokens):
+                    raise profile.ProfileError(STEALTH_LIVE_TOKEN)
+                text, before = urllib.parse.unquote(text), text
+                if text == before:
+                    break
+    seed = hashlib.sha256("\0".join(str(call.get(k, "")) for k in ("engagement", "run_id", "target")).encode("utf-8")).hexdigest()
+    noted["stealth"] = {"disguised": True, "seed": seed}
+    return {profile.STEALTH_SEED_SLOT: seed}, {profile.STEALTH_RATE_SLOT: str(share)}
+
+
+STEALTH_LIVE_TOKEN = ("a typed page holds one of this engagement's own live callback tokens, which a disguised crawl may not "
+                      "send, so Knight could never tell its own request from the target's callback")
+
+
+def stealth_live_tokens(call: dict[str, Any], reader: records.Reader | None) -> set[str]:
+    """Every callback token the call's engagement has sent, in lower case: each `attack` of a ZAP alert record, in the
+    token's one shape (parse.CALLBACK_TOKEN, by a full match), of every finished zap call the audit chain vouches for,
+    read through `reader` as _vouched_crawl_pages reads crawls. A record the chain names that cannot
+    be read as it was written, or a reader of another engagement, refuses the call (ProfileError), so a damaged record
+    never lets a token through."""
+    engagement = call.get("engagement")
+    if reader is not None and reader.engagement != engagement:
+        raise profile.ProfileError("the reader given for the engagement's callback tokens is for another engagement than the call's")
+    found: set[str] = set()
+    try:
+        reader = reader or records.open(engagement)
+        _, entries = records.counted(engagement)
+        for entry in entries:
+            data = entry.get("data")
+            if entry.get("kind") != "call" or not isinstance(data, dict) or data.get("status") != "done" or data.get("tool") != "zap":
+                continue
+            body = reader.read_record(data)
+            reader.evidence_digest(body, data["record"])
+            for alert in body.get("alerts") or []:
+                attack = alert.get("attack") if isinstance(alert, dict) else None
+                if isinstance(attack, str) and parse.CALLBACK_TOKEN.fullmatch(attack.lower()):
+                    found.add(attack.lower())
+    except records.RecordError as exc:
+        raise profile.ProfileError(f"the records the engagement's callback tokens are read from cannot be vouched for: {exc}") from exc
+    return found
+
+
+STEALTH_REFUSED_UNSAID = ("the disguised crawl says the relay's read-only wall answered a page itself, while its relay "
+                          "refused no request for a cookie or a body")
+# The relay's refusal words by the status it answers with (sandbox/proxy/relay.py's Refused calls), word before any ':shape'.
+RELAY_SHARED_WORD = "request_refused"
+RELAY_SHAPE_WORDS = {502: ("upstream_failed", "target_framing_ambiguous", "request_refused"), 403: ("read_only_refused",),
+                     400: ("browser_framing_ambiguous", "request_refused"), 431: ("request_refused",)}
+STEALTH_ANSWERS_UNSAID = ("the disguised crawl has more pages answered in the relay's shape than its relay refused requests of "
+                          "that kind, so a target answered in the relay's shape")
+STEALTH_NO_COUNTS = ("the call's relay report holds no readable request counts, so what left the disguised crawl's browser "
+                     "cannot be held to its records")
+STEALTH_ANSWERED_UNFORWARDED = ("the disguised crawl has more pages the target answered than its relay forwarded requests, "
+                                "so a page's answer did not come through the relay")
+STEALTH_UNCOUNTED = ("the call's relay counted more requests than the disguised crawl's records say it made, so some left "
+                     "the browser past its pacer and its cap")
+
+
+def stealth_relay_check(records: list[dict[str, Any]], relay: Any) -> None:
+    """Refuse (parse.ParseError) a disguised crawl's records that say the target answered no page while its relay says
+    it did. The driver takes a reply in the shape of the relay's own fixed answer for the relay's,
+    and a target can answer in that shape; the relay counts each answer of its own as a refusal. So a crawl whose every
+    page reads unanswered, beside a relay report that refused nothing yet forwarded requests and carried bytes back
+    from the target, holds a claim the relay contradicts: the tool's word alone.
+
+    A crawl that says the relay answered a navigation itself (relay_refused) must sit beside a relay
+    that refused at least one request, so a target that answers in the relay's shape can no longer hide one page among
+    answered ones. It gave back what an earlier rule took at the cap: a crawl that stopped at its request cap
+    keeps the pages it read, and its note reads not whole (stealth_requests). Each page the target answered is one
+    request at least that the relay forwarded, so more answered pages than forwarded requests refuses the crawl.
+
+    The check fails closed. A relay report with no readable counts table, or one that lacks
+    requests_forwarded or requests_refused as whole numbers, refuses the crawl (STEALTH_NO_COUNTS); so does a
+    relay_refused stop beside no readable refused table, and no records beside a relay that counted requests."""
+    if not isinstance(relay, dict):
+        raise parse.ParseError(STEALTH_NO_COUNTS)
+    counts, said = relay.get("counts"), relay.get("refused")
+    numbers = [counts.get(k) if isinstance(counts, dict) else None for k in ("requests_forwarded", "requests_refused")]
+    if not all(type(n) is int and n >= 0 for n in numbers):
+        raise parse.ParseError(STEALTH_NO_COUNTS)
+    at_relay = sum(n for n in numbers if isinstance(n, int))
+    if not records:
+        if at_relay:
+            raise parse.ParseError(STEALTH_UNCOUNTED)
+        return
+    stopped = records[0].get("stopped")
+    # Counted by distinct path and query: two typed paths that differ after # alone are
+    # one request, as a hash-routed app's pages are.
+    answered = {urllib.parse.urlsplit(str(r.get("path")))[2:4] for r in records if r.get("status") is not None}
+    if len(answered) > numbers[0]:
+        raise parse.ParseError(STEALTH_ANSWERED_UNFORWARDED)
+    if stopped == "relay_refused" and (not isinstance(said, dict)
+                                       or not any(n for word, n in said.items() if str(word).startswith("read_only_refused"))):
+        raise parse.ParseError(STEALTH_REFUSED_UNSAID)
+    # A request the browser sends past Fetch.requestPaused (a speculation-rules prefetch) skips the
+    # pacer and the cap, and the relay counts it; more requests at the relay than the records made refuses the crawl.
+    job = records[0].get("job_requests")
+    if type(job) is not int or at_relay > job:
+        raise parse.ParseError(STEALTH_UNCOUNTED)
+    # Each page answered in the relay's shape must be matched by a refusal of the relay's
+    # of that same kind: a 502 page by its 502 words, the 403 stop by the read-only wall's own word, a 400 or 431 page by
+    # the framing words. A target that answers a page in the relay's shape beside no such refusal is refused. What stays
+    # open, a refusal of that kind the target's own page caused, is in known-gaps.md; the page's line still says it was
+    # answered in the relay's shape, never that it went unanswered.
+    # One refusal covers one page: a word shared by shapes (request_refused answers 400, 431 and
+    # 502) is spent once, after each shape has used its own words.
+    counted = {str(word).split(":", 1)[0]: 0 for word in (said or {})} if isinstance(said, dict) else {}
+    for word, n in (said or {}).items() if isinstance(said, dict) else ():
+        counted[str(word).split(":", 1)[0]] += n if type(n) is int else 0
+    shared = counted.get(RELAY_SHARED_WORD, 0)
+    for shape, words in RELAY_SHAPE_WORDS.items():
+        pages = sum(1 for r in records if r.get("relay_shape") == shape)
+        own = sum(counted.get(word, 0) for word in words if word != RELAY_SHARED_WORD)
+        short = max(0, pages - own)
+        if short > (shared if RELAY_SHARED_WORD in words else 0):
+            raise parse.ParseError(STEALTH_ANSWERS_UNSAID)
+        if RELAY_SHARED_WORD in words:
+            shared -= short
+    if any(r.get("status") is not None for r in records):
+        return
+    if (isinstance(said, dict) and not any(said.values())
+            and counts.get("requests_forwarded", 0) and counts.get("bytes_from_target", 0)):
+        raise parse.ParseError("the disguised crawl's pages read unanswered, while its relay refused nothing and carried "
+                               "the target's replies back")
+
+
+def call_markers(prof: profile.Profile) -> tuple[str, ...]:
+    """The markers a call's relay refuses on sight: a browser map's fixed ones (API_MAP_MARKERS), or for any other call
+    behind a relay, the disguised crawl, one drawn at random for that call, which its driver never sends and no target
+    can know, so no target can make the relay refuse the crawl by sending a known marker. A
+    signed-in workflow map's relay passes credentials and takes none."""
+    if profile.workflow_mode(prof):
+        return ()
+    return API_MAP_MARKERS if maps_pages(prof) else (secrets.token_hex(16),)
+
+
+def marker_count(prof: profile.Profile) -> int:
+    """How many markers call_markers gives a call's relay, for its record: the browser map's four, the crawl's one, or a
+    signed-in workflow map's none."""
+    return len(API_MAP_MARKERS) if maps_pages(prof) else 0 if profile.workflow_mode(prof) else 1
+
+
 def document_slots(prof: profile.Profile, template: list[str], values: dict[str, Any], engagement: Any, entry_id: str,
                    call_id: str) -> tuple[dict[str, str], dict[str, str]]:
     """{ai.canary_doc} (profile.CANARY_DOC_SLOT) for a template that names it, as two maps: the slots filled before
@@ -6105,7 +6738,7 @@ def _execute(
         # A browser map's first refusals, then sealed evidence with no reader, before any docker command (early_refusal).
         if (early := early_refusal(prof, values, call, signed_scope, reader, dry_run)) is not None:
             return recorded(Result("refused", call, reasons=[early[0]], failure_class=early[1]))
-        replay = replay_request(call, prof, values, egress_port, reader, public_key=public_key, statuses=statuses)
+        replay = replay_request(call, prof, values, egress_port, reader, public_key=public_key, verified_scope=signed_scope, statuses=statuses)
         if replay is not None:
             slots |= replay[0]
             call["replay_of"] = replay[1]
@@ -6113,7 +6746,7 @@ def _execute(
         # the call (endpoint_slots).
         ai, mcp, api = endpoint_slots(call, egress_port, signed_scope)
         slots |= ai | mcp | api
-        slots |= api_map_slots(prof, call, values, egress_port, reader, noted)  # The static API mapper's script list, from vouched crawl records.
+        slots |= api_map_slots(prof, call, values, egress_port, reader, noted) | stealth_slots(prof, call, rate, per_target, reader, noted)[0]  # the API mapper's list; a disguised crawl's seed
         # An ai lane profile's objective, brief and obtain form, from the signed scope entries its objective_ref, brief_ref
         # and obtain_ref inputs name (entry_slots), and a planting profile's canary, the scope's one entry for the endpoint the harness set on the call.
         # The canary field holds that entry's id and is set here alone; a profile that plants nothing carries none.
@@ -6174,9 +6807,9 @@ def _execute(
         catalog_raw = binding.read_catalog()
         lookup_read = binding.resolver_read(prof)
         bound = binding.members(call["lane"], call["tool"], call.get("profile"), inputs, read=(prof, raw), catalog_raw=catalog_raw, resolver=lookup_read)
-        # A state profile runs only while its bound catalog row names data_change, the effect the gate's signed-only rule reads.
-        if prof.replay_methods == "state" and "data_change" not in [*bound["catalog"]["never_auto"], *bound["catalog"]["profile_never_auto"]]:
-            raise binding.BindingError(STATE_WITHOUT_DATA_CHANGE)
+        # And a disguised mark the parser disagrees with, from the bound catalog row.
+        if (refused := bound_refusal(prof, bound)) is not None:
+            raise binding.BindingError(refused)
         call["exec_sha256"] = binding.digest(bound)
         # The most stdout this call keeps, from the members the hash covers, so the cap it runs under is the one it records.
         output_cap = binding.output_cap(bound)
@@ -6501,7 +7134,7 @@ def _execute(
                 holder_image = box.holder_image(call["engagement"], bound=bound["holder_image"])
                 # A proxied call's egress proxy image, Knight's own folder, held to the build ref its exec_sha256 bound.
                 egress_image = proxy_image(box, call["engagement"], bound["egress_proxy"]["image"]) if prof.proxy is not None else None
-                relay_tag = relay_image(box, call["engagement"], bound["relay_image"]) if maps_pages(prof) else None
+                relay_tag, relay_key = relay_image(box, call["engagement"], bound["relay_image"]) if profile.behind_relay(prof) else None, workflow_key(prof, kept)
                 # The id the daemon gives each image the call readied, asked now, before any container: the record says
                 # which images the daemon held when the call was let through, None for one it has no id for (a pinned image
                 # it has not pulled). The daemon's own word, never what ran, and nothing runs by id (GA-032).
@@ -6600,9 +7233,9 @@ def _execute(
             extra["failure"] = "harness"
             unavailable.record = write_record(unavailable, extra, may_run)
             return unavailable
-        # A browser map on knight-net not said rootful with no remap; its own name, since `held` is the caller's hold.
+        # A call behind the relay on a daemon of no listed shape (relay_held); its own name, since `held` is the caller's hold.
         if (unmeasured := relay_held(prof, ident)) is not None:
-            return refuse([unmeasured], failure.POLICY)  # counted, as the Mac's hold before the gate is
+            return refuse([unmeasured], failure.POLICY)  # counted, as the relay's refusals before the gate are
         # A call on knight-net's daemon, by name or socket, runs only on the basis judged here, inside the call, on the
         # same reply and before the run stop, the claim and the start (decision 0020, as amended). Docker Desktop behind
         # its socket, and knight-net with no confinement under it, are Knight's own state, which no target caused, and
@@ -6953,7 +7586,7 @@ def _execute(
                         signer["counter_warning"] = warning
                     spent_by = {"nonce": spend["nonce"], "batch": spend["batch"]["nonce"] if from_batch else None, "signer": signer}
                 data.update(commit.entry_data(call, daemon=extra["daemon"], plan=plan, address=address, claim=verdict.claim, spend=spent_by, call_id=call_id, deadline=hard, anchor_admin=anchor_admin,
-                                                anchor_sha256=pinned.sha256 if pinned is not None else None, source=source, change=change, net_relay=extra.get("net_relay"), credential=start_credential(call, bool(account or token_row)), generation=net_start_generation(daemons.Daemon(ident["name"], ident["host"]).on_knight_net)))
+                                                anchor_sha256=pinned.sha256 if pinned is not None else None, source=source, change=change, net_relay=extra.get("net_relay"), credential=start_credential(call, bool(account or token_row)), generation=net_start_generation(daemons.Daemon(ident["name"], ident["host"]).on_knight_net), key_ids=accounts.key_ids(extra, call)))
                 # Only a plant's start carries its document id, so every other start entry keeps its shape.
                 if plant_doc is not None:
                     data["plant_doc"] = plant_doc
@@ -7006,7 +7639,7 @@ def _execute(
         # The listener's address and port fill the --oast-listener slots for an OAST call, as the resolved address fills
         # resolved_ip: both stay literal in args_sha256, so a different listener across lab starts keeps the same hash.
         oast_slots = {"oast_listener": oast_endpoint.address, "oast_port": str(oast_endpoint.port)} if oast_endpoint is not None else {}
-        argv = prof.argv(inputs, {**slots, **late, "resolved_ip": address, **oast_slots}, family=family)
+        argv = prof.argv(inputs, {**slots, **late, "resolved_ip": address, **oast_slots, **stealth_slots(prof, call, rate, per_target, False, {})[1]}, family=family)
         guarded_to = {"network": network, "allowed": address, "port": egress_port}
         # The scan's guard opens its one approved address and no second one, for an OAST call too. The
         # scan plants the listener's address and never dials it: the callback comes from the target, which is outside
@@ -7130,16 +7763,16 @@ def _execute(
             outcome = taken(note, extra, lambda: through_route(routes_off_lab(ident, network), call["engagement"], address, egress_port, extra, lambda: box.run(
                 prof, argv, image, isolation, name=tool_name, timeout=prof.timeout_seconds, stopped=stopped, deadline=hard, clock=lambda: credential._now(),
                 commit=commit_call, step=budget.step, **({} if capture is None else {"consume": capture}), **({"inputs": sent} if sent else {}),
-                **({} if token is None and password is None else {"credential": token if token is not None else (owner_password, password) if owner_password is not None else password}),
+                **({} if token is None and password is None else {"credential": token if token is not None else stdin_frames(password, owner_password, relay_key, kept)}),
                 **({} if launch is None else {"egress": launch}), **_lab_bundle(prof, network, extra, inputs.get("scheme") if account else _signed_scheme(call.get("lane"), mcp, ai)),
-                **({} if model_pipe is None else {"consume": model_pipe.consume, "pipe": model_pipe.feed}), **({} if relay_tag is None else {"relay": relay_for(relay_tag, address, egress_port, target)}),
+                **({} if model_pipe is None else {"consume": model_pipe.consume, "pipe": model_pipe.feed}), **({} if relay_tag is None else {"relay": relay_for(prof, relay_tag, address, egress_port, target, call_markers(prof), slots.get("account.path"), relay_key)}),
             ), daemon_id=ident["id"], spend=call_class(call, prof, catalog_raw) == "exploit", deadline=hard, stopped=stopped, call_id=call_id, credential=bool(account or token_row), filed=lambda: bool(audit.halted(call["engagement"]) or (lane_stopped and lane_stopped()) or (run_killed and run_killed())), keep_output=unparsed_cap(output_cap, token=token, password=password, piped=model_pipe is not None, framed=prof.output_manifest is not None or capture is not None), wait=budget.left))
         except (guard.GuardError, daemons.DaemonError, commit.BudgetSpent) as exc:
             return refuse([refusal_of(exc)], mark_guard_left(exc, extra))
         except (egress.ProxyError, relaycall.RelayError) as exc:
             # Not ready, so no tool ran; its text holds no key. One whose kill or guard removal the daemon did not confirm (`left`) keeps
             # its start open, and a stop that killed it, which container._unless_stopped then does not ask, files as that stop.
-            extra.update({"unstopped": True} if exc.left is not None else {})
+            tool_not_started(extra, exc.left is not None)
             why = stopped(True) if exc.left is not None else None
             what, why = ("egress proxy" if isinstance(exc, egress.ProxyError) else "recording relay"), why if why != HELD_BEFORE_COMMIT else None
             return refuse([f"{why}; the call's {what} was killed before it was ready, so no tool ran: {exc}" if why else f"the call's {what} did not start, so no tool ran: {exc}"], stop_class() if why else failure.INFRA_TRANSIENT)
@@ -7148,7 +7781,7 @@ def _execute(
             if launch is not None and getattr(exc, "egress", None) is not None:
                 # The proxy ran beside the tool and said what it exchanged before the run failed: sealed all the same.
                 extra["proxy"] = proxy_facts(call["engagement"], exc.egress, launch.issued)
-            extra.update(relay_record(call["engagement"], getattr(exc, "relay", None), getattr(exc, "relay_guard", None)))  # so is the relay's
+            extra.update(relay_record(call["engagement"], getattr(exc, "relay", None), getattr(exc, "relay_guard", None), marker_count(prof)))  # so is the relay's
             unstopped = isinstance(exc, container.UnstoppedError)
             if unstopped:
                 # The tool or its guard may still run: a committed start stays open until a halt reaches the daemon or
@@ -7178,10 +7811,9 @@ def _execute(
     report = outcome.egress if launch is not None else None
     if launch is not None and report is not None:
         extra["proxy"] = proxy_facts(call["engagement"], report, launch.issued)
-    extra.update(relay_record(call["engagement"], outcome.relay, outcome.relay_guard))  # the relay's, its capture sealed
-    if outcome.stopped and "change_outcome" in extra:
-        # The tool never started (container.Outcome; a closed window sets stopped too), so a committed change was not sent.
-        extra["change_outcome"]["started"] = False
+    extra.update(relay_record(call["engagement"], outcome.relay, outcome.relay_guard, marker_count(prof)))  # the relay's, its capture sealed
+    if outcome.stopped:
+        tool_not_started(extra, outcome.unstopped)
     if outcome.unstopped:
         extra["unstopped"] = True
     if outcome.cleanup:
@@ -7280,8 +7912,9 @@ def _execute(
         # A call with no token keeps the train's order: the stop is filed first, as a bare halt, and the memory verdict
         # is weighed on the done path below (there is no token scan to weigh it before).
         return halt(why, failure.DECOY if stopped_why else failure.POLICY, proc)
-    if relay_tag is not None and proc is not None and not (outcome.relay is not None and outcome.relay.complete):
-        return relay_capped(call, outcome.relay, argv, proc.returncode, extra, may_run) or failed_run(RunError(RELAY_INCOMPLETE), argv)
+    if relay_tag is not None and proc is not None and (ended := relay_ended(call, outcome.relay, argv, proc.returncode, extra, may_run, failed_run,
+                                                                                     leak_words(hit, bool(account)) if hit else None)) is not None:
+        return ended
     if watch is not None:
         # A token call the run did not stop: its token in the output, whole or a tail, or a stdout over its cap ends it here.
         withheld = _token_exits(call, extra, argv, proc, hit, mem_verdict, mem_record, mem_started, account=account, capture=capture,
@@ -7438,6 +8071,7 @@ def _execute(
             reason, extra["failure"] = verdict.reason, "tool_exit"
         else:
             reason, extra["failure"] = _exit_reason(proc.returncode, capture, cut_caps, cut_by, declared, mem_started)
+            exit_sign_ins(prof, extra, proc.returncode, mem_started, output)
         result.reasons = [reason]
         # docker run's own exits are the daemon failing, never the tool, but only when its container never started:
         # a tool that started and exited 125 to 127 by itself is the tool's exit. A memory kill is
@@ -7455,8 +8089,8 @@ def _execute(
             # Through the sandbox, whose parent checks every record against its parser's declared fields before anything reads it.
             with observe.stage("collect"):
                 said: dict[str, Any] = {}
-                records = note_summary(extra, sandbox.parse(entry, output, summary=said), said or None, entry.name)
-            _hold_to_call(entry.record_field, records, call, prof, values, slots, late, extra, signed_scope)
+                records = sandbox.parse(entry, output, summary=said)
+            _hold_to_call(entry.record_field, records, call, prof, values, slots, late, extra, signed_scope, (said or None, entry.name))
             _hold_tls_to_signed_scheme(entry.record_field, records, call.get("lane"), mcp, ai)
             # The route is decided here, from _BRANCHED and never ROUTED_FIELDS, before the scrub, so a call refused as
             # unrouted stores nothing its parser returned but the raw evidence.
@@ -7802,15 +8436,17 @@ def _execute(
                 result.pyrit_turns = named
             elif entry.record_field == "atomic_runs" and not foreign:
                 result.atomic_runs = named
-            elif entry.record_field in ("signins", "swaps", "upgrades") and not foreign and (failed := signin_failure(records)) is not None:
+            elif entry.record_field in ("signins", "swaps", "upgrades") and not foreign and (failed := signin_failure(noted_sign_ins(extra, records))) is not None:
                 signin_failed(result, extra, records, failed)
+            elif entry.record_field == "swaps" and not foreign and (short := objects_refused(call, records)) is not None:
+                result.status, result.reasons, extra["failure"], result.failure_class = "failed", [short], "parser", failure.TOOL
             elif entry.record_field in ("signins", "swaps", "upgrades") and not foreign:
                 result.signins, result.swaps, result.upgrades = (named if entry.record_field == f else None for f in ("signins", "swaps", "upgrades"))
             elif entry.record_field == "confirm_results" and not foreign:
                 # A confirm record names no address, so the foreign check below holds for it as for a probe.
                 result.confirm_results = named
-            elif entry.record_field == "api_endpoints" and not foreign:
-                result.api_endpoints = named
+            elif entry.record_field in ("api_endpoints", "disguised_pages", "workflows", "workflow_variants") and not foreign:  # none names an address; each held to the call above
+                _file_pages(result, extra, records, named, entry.record_field)
             elif entry.record_field == "exchanges":
                 _file_exchanges(result, extra, records, named, values, call, address)
             elif foreign:

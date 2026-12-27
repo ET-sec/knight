@@ -202,12 +202,28 @@ def account_refused(call: dict[str, Any]) -> bool:
                for key in ("account", "owner_account"))
 
 
-def summary(approval: dict[str, Any]) -> str:
-    """What a person sees before touching an authenticator for one call, the test account it signs in as included."""
+def mismatch(document: str, field: str, held: Any, asked: Any) -> str:
+    """Why a signed document whose bound `field` is not the call's does not cover it. A test account's id is not repeated,
+    since a refusal's words reach the attempt log and the sanitized report; the sealed record names it."""
+    if field in ("account", "owner_account"):
+        return f"{document} {field} is not the one the call names"
+    if field == "engagement":  # the reason goes into this engagement's chain, and the other may be another client's
+        return f"{document} engagement does not match the call's"
+    return f"{document} {field} {held!r} does not match the call's {asked!r}"
+
+
+def summary(approval: dict[str, Any], call: dict[str, Any] | None = None) -> str:
+    """What a person sees before touching an authenticator for one call, the test account it signs in as included, and for
+    a seeded read that it writes, into which member of which object of `call` (profile.seed_words)."""
+    from knight.profile import seed_words
+
+    writes = seed_words({**(call or {}), **{k: approval.get(k) for k in ("tool", "profile")}})
     profile = f"/{approval['profile']}" if approval.get("profile") else ""
     account = f" as account {approval['account']}" if "account" in approval else ""
     if "owner_account" in approval:
         account += f", reading what account {approval['owner_account']} owns,"
+    if writes is not None:
+        account += f" THIS CALL {writes},"
     return (
         f"approve {approval['lane']}/{approval['tool']}{profile} on {approval['target']}{account} "
         f"for run {approval['run_id']} of {approval['engagement']}, args {approval['args_sha256'][:12]}, "
@@ -250,7 +266,8 @@ def sign(
     if approvers:
         if passkey_signer is None:
             raise ApprovalError("the scope lists passkey approvers, so this approval needs a passkey signature")
-        approval["passkey"] = passkey_signer(document, approvers, summary(approval) if argv is None else [summary(approval), *command(argv, family, members)])
+        said = summary(approval, call)
+        approval["passkey"] = passkey_signer(document, approvers, said if argv is None else [said, *command(argv, family, members)])
     return approval
 
 
@@ -284,9 +301,7 @@ def verify(approval: dict[str, Any], call: dict[str, Any], operator: str, public
         raise ApprovalError(f"approval is signed by {approval.get('signed_by')!r}, the scope operator is {operator!r}")
     for field in BOUND:
         if approval.get(field) != call.get(field):
-            if field == "engagement":  # the reason goes into this engagement's chain, and the other may be another client's
-                raise ApprovalError("approval engagement does not match the call's")
-            raise ApprovalError(f"approval {field} {approval.get(field)!r} does not match the call's {call.get(field)!r}")
+            raise ApprovalError(mismatch("approval", field, approval.get(field), call.get(field)))
     try:
         expires = datetime.strptime(str(approval.get("expires")), STAMP).replace(tzinfo=UTC)
     except ValueError as exc:

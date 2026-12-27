@@ -29,7 +29,7 @@ No flag, input or setting turns the check off or names another trust list.
 
 It reads exactly one frame from standard input, a 4-byte big-endian length
 and then at most 4096 bytes of <user name>:<password>, split at the first
-colon, every byte printable ASCII with no space. It sends one POST of --path
+colon, every byte printable ASCII, a space among them. It sends one POST of --path
 to --address and --port, with exactly these headers in this order:
 
     Host: <--host-header>
@@ -47,7 +47,9 @@ object reply that --session-name names: a top-level field, or a path of at
 most four object keys joined by dots, such as authentication.token. With a
 session it sends one GET of --check-path to the same address and port, with
 the Host, User-Agent and Accept headers above, then one session header, then
-Connection: close. With --session-send header that header is
+Connection: close; and when that is answered 2xx, one more GET of the same
+path with no session header, which must not be answered 2xx, or the run ends
+check_open. With --session-send header that header is
 `Cookie: <--session-name>=<session>` for cookie and
 `Authorization: Bearer <session>` for bearer. With --session-send
 cookie:<name> it is `Cookie: <name>=<session>` whatever the session's kind,
@@ -98,6 +100,24 @@ owner, actor and none, each of those status, body_sha256, body_bytes and
 marker_seen (whether the body holds the marker, null with no --marker). The
 same rules hold: no header value, body, user name, password or session is
 printed, and every buffer that held a frame, a session or a reply is zeroed.
+
+With --swaplist as its first argument the tool does the swap mode's read for
+a list of objects with one pair of sign-ins. It takes the swap mode's flags but
+--request-method, --request-path and --marker, and --objects, one compact JSON
+word: 1 to 25 objects of {"marker", "object"}, each held to the swap mode's rules, no
+object twice, the word spelled exactly as this tool would spell it. It signs in and
+checks both sessions as the swap mode does. Then for each object in turn it makes
+the swap mode's three rounds of reads with GET, and after them asks the check path
+as the owner, as the actor and with no session again, so each object has a check
+before it and one after it. A read with no whole reply ends that object alone, and
+the next is read. The list ends early in one of three words: session once a check
+does not show both accounts signed in, replies once two objects in a row ended in a
+word, and time once less than OBJECT_SECONDS of LIST_SECONDS is left. Each object it
+did not start is named not_read. It prints one JSON line, owner_signin_status,
+actor_signin_status, check (the first check), objects, stopped, error and nonce, with
+one entry of objects for each given, in the order given: rounds as the swap mode's,
+check (the one after it) and ended, a word or null. A list that finished no object
+ends in the first one's word. No path and no marker is printed.
 
 With --seed as its first argument the tool plants a
 canary in an object the owner holds and reads whether the actor is served it.
@@ -164,18 +184,25 @@ the session replaced by a fixed placeholder). The same rules hold: no header val
 attribute, body, user name, password or session is printed, and every buffer
 that held the frame, the session, a request or a reply is zeroed.
 
+Before it reads an argument or a byte of standard input, each mode turns off
+core dumps and its own dumpable flag (harden), so a crash leaves no dump of
+the password, not even for a collector the kernel pipes dumps to. A run that
+cannot ends as fault, with nothing read.
+
 Standard library only, so nothing is installed in the image.
 """
 
 from __future__ import annotations
 
 import base64
+import ctypes
 import datetime
 import email.utils
 import hashlib
 import ipaddress
 import json
 import re
+import resource
 import secrets
 import socket
 import ssl
@@ -186,7 +213,7 @@ from typing import Any
 # Copies of the replay tool's rules (containers/replay/replay.py), held to them by tests/test_signin.py: the tool imports nothing
 # of Knight's, so the two images each keep their own.
 USER_AGENT = "knight-replay (authorized security test)"
-DEADLINE_SECONDS = 20  # one send, however slowly the target answers; the sign-in profile gives the container 60
+DEADLINE_SECONDS = 20  # one send, however slowly the target answers; the sign-in profile gives the container 90
 SOCKET_SECONDS = 10  # one socket operation
 NAME = re.compile(r"(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*")
 HOST_HEADER = re.compile(r"(\[[0-9a-f:.]+\]|[^:\[\]]+)(?::([1-9][0-9]{0,4}))?")
@@ -195,6 +222,21 @@ HOST_HEADER = re.compile(r"(\[[0-9a-f:.]+\]|[^:\[\]]+)(?::([1-9][0-9]{0,4}))?")
 # scripts/check_repo.py check_tool_trust). On the lab network alone the harness mounts the lab's bundle in its place
 # (run._lab_bundle). No flag, input or setting names another.
 BUNDLE = "/opt/knight/cacert.pem"
+
+# prctl's PR_SET_DUMPABLE, as the key broker and the egress proxy set it (sandbox/broker/serve.py, sandbox/egress/serve.py).
+PR_SET_DUMPABLE = 4
+
+
+def harden() -> None:
+    """No core dump, and no dumpable process: the kernel writes no dump of one, piped to a collector or not. Raises
+    when either cannot be set, which ends a mode as fault. The image is Linux; elsewhere, where only Knight's own
+    tests run this file, there is no such flag and the core limit alone is set."""
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    if sys.platform != "linux":
+        return
+    prctl = getattr(ctypes.CDLL(None, use_errno=True), "prctl", None)
+    if prctl is None or prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+        raise OSError("prctl(PR_SET_DUMPABLE) failed")
 
 
 def gate_spelling(target: str) -> str:
@@ -233,12 +275,15 @@ NONCE_BYTES = 32
 #   reply_too_large  a reply ran past MAX_REPLY
 #   redirect         the sign-in or the check was answered with a redirect, which is never followed
 #   check_refused    the check was answered with a status outside 2xx, so the session is not shown to work
-#   no_session       the sign-in reply carries no session by the account's rule
+#   check_open       the check path answered 2xx to the same request with no session too, so the check shows nothing
+#   login_refused the sign-in was answered 401 or 403: the target refused the user name or the password
+#   no_session       the sign-in reply carries no session by the account's rule, and is no 401 or 403
 #   second_cookie    the sign-in reply sets the named cookie more than once
 #   bad_session      the session is out of form, or the JSON reply names the field twice
 #   fault            the tool failed
 SIGNIN_ERRORS = ("bad_argument", "proxy_refused", "bad_frame", "refused", "tls_failed", "timeout", "bad_reply",
-                 "reply_too_large", "redirect", "check_refused", "no_session", "second_cookie", "bad_session", "fault")
+                 "reply_too_large", "redirect", "check_refused", "check_open", "login_refused", "no_session",
+                 "second_cookie", "bad_session", "fault")
 SIGNIN_FLAGS = ("--address", "--host-header", "--target", "--scheme", "--port", "--kind", "--path", "--username-field",
                 "--password-field", "--session-kind", "--session-name", "--check-path", "--session-send")
 FRAME_HEADER = 4  # the frame's big-endian length, decision 0043 item 11
@@ -357,7 +402,7 @@ def signin_arguments(argv: list[str], mode: str = "--signin", flags: tuple[str, 
 def read_frame(stream: Any, last: bool = True) -> bytearray:
     """The next frame of `stream`, <user name>:<password>, in a buffer the caller zeroes. Raises Stop("bad_frame") for
     a short header, a length of 0 or past MAX_FRAME (refused before any byte of it is read), fewer bytes than the
-    length, any byte after them when it is the `last` frame, a byte outside printable ASCII with no space, or no `:`
+    length, any byte after them when it is the `last` frame, a byte outside printable ASCII (0x20 to 0x7E), or no `:`
     with a byte on each side. Every byte read past the header is zeroed before the refusal. The swap mode reads the
     owner's frame with `last` False, then the actor's, the last."""
     header = bytearray(FRAME_HEADER)
@@ -370,7 +415,7 @@ def read_frame(stream: Any, last: bool = True) -> bytearray:
     try:
         if _fill(stream, data) != length or (last and _fill(stream, after)):
             raise Stop("bad_frame")
-        if any(not 0x21 <= byte <= 0x7E for byte in data) or not 0 < data.find(b":") < length - 1:
+        if any(not 0x20 <= byte <= 0x7E for byte in data) or not 0 < data.find(b":") < length - 1:
             raise Stop("bad_frame")
     except BaseException:
         zero(data)
@@ -617,10 +662,12 @@ def request_head(a: dict[str, str], method: str, path: str) -> bytes:
 
 def take_session(a: dict[str, str], reply: Reply, attributes: list[tuple[int, int, int]] | None = None) -> bytearray:
     """The session in the sign-in reply by the account's rule, in a buffer the caller zeroes. Raises Stop: redirect
-    for a 3xx, no_session for any other status outside 2xx or no session, second_cookie, bad_session. With
+    for a 3xx, login_refused for a 401 or 403, no_session for any other status outside 2xx or no session, second_cookie, bad_session. With
     `attributes`, a cookie session's Set-Cookie spans go in it (_cookie)."""
     if 300 <= reply.status < 400:
         raise Stop("redirect")
+    if reply.status in (401, 403):
+        raise Stop("login_refused")
     if not 200 <= reply.status < 300:
         raise Stop("no_session")
     span = _cookie(a, reply, attributes) if a["session_kind"] == "cookie" else _bearer(a, reply)
@@ -778,14 +825,27 @@ def _member(buf: bytearray, at: int, end: int, name: bytes, last: bool) -> tuple
     return found
 
 
+def _one_span(reply: Reply) -> None:
+    """The body's chunks moved together inside the reply's own buffer, so a session that arrived in several is read as
+    one. Nothing is copied out of the buffer, which the caller zeroes whole."""
+    start = at = reply.body[0][0]
+    with memoryview(reply.buffer) as view:
+        for first, last in reply.body:
+            if first != at:
+                view[at:at + last - first] = view[first:last]
+            at += last - first
+    reply.body = [(start, at)]
+
+
 def _bearer(a: dict[str, str], reply: Reply) -> tuple[int, int]:
     """The span of the string field the session name gives in the JSON object the body holds. The name is a path of
     one to MAX_SESSION_DEPTH object keys joined by dots, the lab shop's being authentication.token: each key but the
     last names an object, read in turn, and the last a string. A body that is not one object, a step through anything
     but an object, a key the reply does not hold, an empty field, an empty step or a longer path is no_session; a key
     on the path given twice, or a last value that is anything but a string with no escape, is bad_session."""
-    if len(reply.body) != 1:
+    if not reply.body:
         raise Stop("no_session")
+    _one_span(reply)
     path = a["session_name"].encode().split(b".")
     if len(path) > MAX_SESSION_DEPTH or b"" in path:
         raise Stop("no_session")
@@ -861,6 +921,15 @@ def session_header(a: dict[str, str], session: bytearray) -> bytes:
     return b"Cookie: " + a["session_send"].partition(":")[2].encode() + b"="
 
 
+def open_to_anyone(a: dict[str, str], held: list[bytearray]) -> bool:
+    """Whether the check path answers the check's request 2xx with no session header at all, which a page anyone may read
+    does, so a 2xx there says nothing of the login. A failure of this request ends the run in its own word."""
+    third = Reply()
+    held.append(third.buffer)
+    exchange(a, _joined([request_head(a, "GET", a["check_path"]), b"Connection: close\r\n\r\n"]), third)
+    return 200 <= third.status < 300
+
+
 def signin(argv: list[str]) -> int:
     """The sign-in mode: print one line of SIGNIN_KEYS and return 0, whatever its word.
 
@@ -873,6 +942,7 @@ def signin(argv: list[str]) -> int:
     out: dict[str, Any] = {**dict.fromkeys(SIGNIN_KEYS), "nonce": nonce}
     held: list[bytearray] = []
     try:
+        harden()
         a = signin_arguments(argv)
         frame = read_frame(sys.stdin.buffer.raw)
         held.append(frame)
@@ -899,6 +969,8 @@ def signin(argv: list[str]) -> int:
             out["error"] = "redirect"
         elif not 200 <= second.status < 300:
             out["error"] = "check_refused"
+        elif open_to_anyone(a, held):
+            out["error"] = "check_open"
     except Stop as stop:
         out["error"] = stop.word
     except Exception:
@@ -1020,6 +1092,7 @@ def swap(argv: list[str]) -> int:
     out: dict[str, Any] = {**dict.fromkeys(SWAP_KEYS), "nonce": nonce}
     held: list[bytearray] = []
     try:
+        harden()
         a = swap_arguments(argv)
         frames = [read_frame(sys.stdin.buffer.raw, last=False)]
         held.append(frames[0])
@@ -1042,6 +1115,127 @@ def swap(argv: list[str]) -> int:
         out["error"] = stop.word
     except Exception:
         out = {**dict.fromkeys(SWAP_KEYS), "error": "fault", "nonce": nonce}
+    finally:
+        for buffer in held:
+            zero(buffer)
+    sys.stdout.write(json.dumps(out, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+# --- list mode (--swaplist) -------------------------------------------------------------------------------------------
+# the swap mode's read of up to OBJECTS_MOST objects with one pair of sign-ins. Each
+# object has a check of both sessions before it and one after it, so what it shows rests on nothing another object got.
+
+SWAPLIST_KEYS = ("owner_signin_status", "actor_signin_status", "check", "objects", "stopped", "error", "nonce")
+SWAPLIST_ROW_KEYS = ("rounds", "check", "ended")
+SWAPLIST_FLAGS = (*SIGNIN_FLAGS, "--objects")
+OBJECTS_MOST = 25
+OBJECTS_WORD_MAX = OBJECTS_MOST * (REQUEST_PATH_MAX + 128)  # no longer word is parsed
+# The words one object can end in, exchange's own, and the word of one that was not started.
+OBJECT_WORDS = ("refused", "tls_failed", "timeout", "bad_reply", "reply_too_large")
+NOT_READ = "not_read"
+LIST_STOPPED = ("time", "session", "replies")  # why a list ended before its last object
+ODD_IN_A_ROW = 2
+# One object at the slowest: its rounds and the check after it, each send at its deadline, and the waits between rounds.
+OBJECT_SECONDS = (ROUNDS + 1) * len(SWAP_WHO) * DEADLINE_SECONDS + (ROUNDS - 1) * GAP_SECONDS
+LIST_SECONDS = 870  # the list's own bound, inside the 900 its profile gives the container
+
+
+def list_clock() -> float:
+    return time.monotonic()
+
+
+def swaplist_arguments(argv: list[str]) -> tuple[dict[str, str], list[dict[str, str]]]:
+    """--swaplist, the sign-in step's flags and --objects, each once, checked as signin_arguments checks them; and the
+    objects, each a path and a marker the swap mode takes. Raises Stop as signin_arguments does."""
+    a = signin_arguments(argv, "--swaplist", SWAPLIST_FLAGS)
+    if len(a["objects"]) > OBJECTS_WORD_MAX:
+        raise Stop("bad_argument")
+    try:
+        objects = json.loads(a["objects"])
+    except (ValueError, RecursionError):
+        raise Stop("bad_argument") from None
+    if type(objects) is not list or not 1 <= len(objects) <= OBJECTS_MOST:
+        raise Stop("bad_argument")
+    for one in objects:
+        if type(one) is not dict or sorted(one) != ["marker", "object"] or not all(type(value) is str for value in one.values()):
+            raise Stop("bad_argument")
+        if len(one["object"]) > REQUEST_PATH_MAX or REQUEST_PATH.fullmatch(one["object"]) is None or MARKER.fullmatch(one["marker"]) is None:
+            raise Stop("bad_argument")
+    if len({one["object"] for one in objects}) != len(objects) \
+            or json.dumps(objects, separators=(",", ":"), sort_keys=True, ensure_ascii=True) != a["objects"]:
+        raise Stop("bad_argument")
+    return a, objects
+
+
+def read_objects(a: dict[str, str], objects: list[dict[str, str]], owner: bytearray, actor: bytearray, held: list[bytearray],
+                 begun: float, out: dict[str, Any]) -> None:
+    """Read each object, put one row for each given in out["objects"], and say in out["stopped"] why the rest were not read."""
+    rows: list[dict[str, Any]] = [{"rounds": None, "check": None, "ended": NOT_READ} for _one in objects]
+    out["objects"] = rows
+    odd = 0
+    kept = len(held)
+    for row, one in zip(rows, objects, strict=True):
+        # What the last object held is zeroed and let go, so a long list holds one object's replies at a time.
+        for buffer in held[kept:]:
+            zero(buffer)
+        del held[kept:]
+        if LIST_SECONDS - (list_clock() - begun) < OBJECT_SECONDS:
+            out["stopped"] = "time"
+            break
+        row.update(rounds=[], ended=None)
+        wanted = {**a, "request_method": "GET", "request_path": one["object"], "marker": one["marker"]}
+        try:
+            for count in range(ROUNDS):
+                if count:
+                    time.sleep(GAP_SECONDS)
+                row["rounds"].append(dict(zip(SWAP_WHO, (swap_read(wanted, owner, held), swap_read(wanted, actor, held),
+                                                         swap_read(wanted, None, held)), strict=True)))
+        except Stop as stop:
+            row["ended"] = stop.word
+        checks: list[dict[str, int | None]] = []
+        check_sessions(a, owner, actor, held, checks, last=True)
+        row["check"] = checks[0]
+        odd = odd + 1 if row["ended"] is not None else 0
+        if one is objects[-1]:
+            break
+        if not (answered(row["check"]["owner"]) and answered(row["check"]["actor"])):
+            out["stopped"] = "session"
+            break
+        if odd == ODD_IN_A_ROW:
+            out["stopped"] = "replies"
+            break
+    if all(row["ended"] is not None for row in rows):
+        raise Stop(rows[0]["ended"])
+
+
+def swaplist(argv: list[str]) -> int:
+    """The list mode: print one line of SWAPLIST_KEYS and return 0, whatever its word, as swap does. `objects` is null when
+    the run ended before both sessions got a 2xx on the check path."""
+    begun = list_clock()
+    nonce = secrets.token_hex(NONCE_BYTES)
+    out: dict[str, Any] = {**dict.fromkeys(SWAPLIST_KEYS), "nonce": nonce}
+    held: list[bytearray] = []
+    try:
+        harden()
+        a, objects = swaplist_arguments(argv)
+        frames = [read_frame(sys.stdin.buffer.raw, last=False)]
+        held.append(frames[0])
+        frames.append(read_frame(sys.stdin.buffer.raw))
+        held.append(frames[1])
+        owner = signed_session(a, frames[0], held, out, "owner_signin_status")
+        actor = signed_session(a, frames[1], held, out, "actor_signin_status")
+        checks: list[dict[str, int | None]] = []
+        try:
+            check_sessions(a, owner, actor, held, checks)
+        finally:
+            out["check"] = checks[0] if checks else None
+        read_objects(a, objects, owner, actor, held, begun, out)
+    except Stop as stop:
+        out["error"] = stop.word
+    except Exception:
+        out = {**dict.fromkeys(SWAPLIST_KEYS), "error": "fault", "nonce": nonce}
     finally:
         for buffer in held:
             zero(buffer)
@@ -1148,6 +1342,7 @@ def seed(argv: list[str]) -> int:
     out: dict[str, Any] = {**dict.fromkeys(SEED_KEYS), "nonce": nonce}
     held: list[bytearray] = []
     try:
+        harden()
         a = seed_arguments(argv)
         frames = [read_frame(sys.stdin.buffer.raw, last=False)]
         held.append(frames[0])
@@ -1159,7 +1354,7 @@ def seed(argv: list[str]) -> int:
         out["checks"] = checks
         check_sessions(a, owner, actor, held, checks)
         if answered(checks[0]["none"]):
-            raise Stop("check_open")  # the seed mode's one word of its own: nothing is written on a page that shows no session
+            raise Stop("check_open")  # nothing is written on a page that shows no session
         canary = new_canary(held)
         out["canary_sha256"] = hashlib.sha256(canary).hexdigest()
         seed_write(a, owner, canary, held, out)
@@ -1199,13 +1394,13 @@ HANDSHAKE_KEYS = ("status", "upgrade_ok", "accept_ok", "head_sha256", "head_byte
 # shape alone: the judge reads the marked shape open alone as inconclusive, since no control of that shape is
 # sent.
 UPGRADE_WHO = ("own", "foreign_plain", "foreign_fetch", "none")
-# The mode's error words: SIGNIN_ERRORS but check_refused, as the mode sends no check, and two of its own:
+# The mode's error words: SIGNIN_ERRORS but check_refused and check_open, as the mode sends no check, and two of its own:
 #   not_cookie_session  the step's session is not a cookie sent as itself (--session-kind cookie with --session-send
 #                       header), refused before any connection: a browser on another site rides a cookie the server
 #                       set, never a bearer, nor a bearer sent as a cookie the server never set
 #   head_too_large      a handshake's reply head ran past UPGRADE_HEAD_MAX; that handshake records no hash
 # SIGNIN_ERRORS stays the sign-in mode's own list, which knight.parse holds equal to it.
-UPGRADE_ERRORS = (*(word for word in SIGNIN_ERRORS if word != "check_refused"), "not_cookie_session", "head_too_large")
+UPGRADE_ERRORS = (*(word for word in SIGNIN_ERRORS if word not in ("check_refused", "check_open")), "not_cookie_session", "head_too_large")
 # The sign-in step's flags but the check path, then the socket's path, each once.
 UPGRADE_FLAGS = (*(flag for flag in SIGNIN_FLAGS if flag != "--check-path"), "--socket-path")
 # The Origin of the foreign and no-session handshakes: a name under .invalid (RFC 2606), which no flag can change.
@@ -1459,6 +1654,7 @@ def upgrade(argv: list[str]) -> int:
     out: dict[str, Any] = {**dict.fromkeys(UPGRADE_KEYS), "nonce": nonce}
     held: list[bytearray] = []
     try:
+        harden()
         a = upgrade_arguments(argv)
         frame = read_frame(sys.stdin.buffer.raw)
         held.append(frame)
@@ -1498,6 +1694,8 @@ def main(argv: list[str]) -> int:
         return seed(argv)
     if argv[:1] == ["--upgrade"]:
         return upgrade(argv)
+    if argv[:1] == ["--swaplist"]:
+        return swaplist(argv)
     return swap(argv) if argv[:1] == ["--swap"] else signin(argv)
 
 

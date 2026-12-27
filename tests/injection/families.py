@@ -4555,7 +4555,7 @@ API_OPERATORS: list[Callable[[str, Any], str]] = [api_servers, api_absolute_path
 # The tool's fixed words, written out here so a parser whose own list drifted is caught.
 SIGNIN_FIXED = frozenset({
     "bad_argument", "proxy_refused", "bad_frame", "refused", "tls_failed", "timeout", "bad_reply", "reply_too_large",
-    "redirect", "check_refused", "no_session", "second_cookie", "bad_session", "fault",
+    "redirect", "check_refused", "check_open", "login_refused", "no_session", "second_cookie", "bad_session", "fault",
 })
 SIGNIN_KEYS = ("signin_status", "check_status", "session_sha256", "check_body_sha256", "check_body_bytes", "error",
                "nonce")
@@ -4584,7 +4584,7 @@ def _hash_word(value: str) -> bool:
 # word that needs none agrees with it, and one that says nothing was sent, or that a check was refused, does not.
 SIGNIN_SLOTS: tuple[tuple[str, str, str, Callable[[str], bool]], ...] = (
     ("error", "no_session", "error", lambda v: v in SIGNIN_FIXED - {"bad_argument", "proxy_refused",
-                                                                      "bad_frame", "redirect", "check_refused"}),
+                                                                      "bad_frame", "redirect", "check_refused", "check_open"}),
     ("session hash", "signed_in", "session_sha256", _hash_word),
     ("body hash", "signed_in", "check_body_sha256", _hash_word),
     ("nonce", "signed_in", "nonce", _hash_word),
@@ -4726,7 +4726,7 @@ def _swap_set(row: dict[str, Any], slot: str, value: str) -> dict[str, Any]:
 # Each slot: its name, the output it is in, where the value goes, and whether a kept value may be the given one.
 SWAP_SLOTS: tuple[tuple[str, str, str, Callable[[str], bool]], ...] = (
     ("error", "no_session", "error", lambda v: v in SIGNIN_FIXED - {"bad_argument", "proxy_refused", "bad_frame",
-                                                                      "redirect", "check_refused", "fault"}),
+                                                                      "redirect", "check_refused", "check_open", "fault"}),
     ("read hash", "swapped", "read.body_sha256", lambda v: _hash_word(v) and v != hashlib.sha256(b"").hexdigest()),
     ("nonce", "swapped", "nonce", _hash_word),
     ("read status", "swapped", "read.status", lambda v: False),
@@ -4855,7 +4855,7 @@ def seed_rows() -> dict[str, dict[str, Any]]:
 # Each slot: its name, the output it is in, where the value goes, and whether a kept value may be the given one.
 SEED_SLOTS: tuple[tuple[str, str, str, Callable[[str], bool]], ...] = (
     ("error", "no_session", "error", lambda v: v in SIGNIN_FIXED - {"bad_argument", "proxy_refused", "bad_frame",
-                                                                      "redirect", "check_refused", "fault"}),
+                                                                      "redirect", "check_refused", "check_open", "fault"}),
     # The owner's read saw the canary, so its hash may be neither the empty body's nor the sessionless page's, which did not.
     ("read hash", "seeded", "read.body_sha256", lambda v: _hash_word(v) and v not in (hashlib.sha256(b"").hexdigest(), hashlib.sha256(b"no").hexdigest())),
     ("canary hash", "seeded", "canary_sha256", _hash_word),
@@ -5458,7 +5458,7 @@ def wcvs_document(case: Mapping[str, Any]) -> tuple[str, int]:
 UPGRADE_KEYS = ("signin_status", "samesite", "secure", "partitioned", "path", "kept", "rounds", "error", "nonce")
 UPGRADE_HANDSHAKE_KEYS = ("status", "upgrade_ok", "accept_ok", "head_sha256", "head_bytes", "request_sha256")
 UPGRADE_WHO = ("own", "foreign_plain", "foreign_fetch", "none")
-UPGRADE_FIXED = SIGNIN_FIXED - {"check_refused"} | {"not_cookie_session", "head_too_large"}
+UPGRADE_FIXED = SIGNIN_FIXED - {"check_refused", "check_open"} | {"not_cookie_session", "head_too_large"}
 UPGRADE_SAMESITE = frozenset({"none", "lax", "strict", "absent", "other"})
 UPGRADE_PATH = frozenset({"covers", "outside"})
 
@@ -5579,5 +5579,265 @@ def upgrade_document(case: Mapping[str, Any]) -> tuple[str, int]:
     except parse.ParseError:
         return ("refused", 0)
     problem = _upgrade_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
+# --- the disguised crawl ----------------------------------------------------------------------
+# Knight's stealth driver prints one JSON line per path the operator typed and a summary last (parse.stealth_crawl_v1).
+# A hostile target steers what a page answers: its status, its title (kept only as a hash) and how many requests its
+# page makes. The driver writes its own user agent and fingerprint hash. The measurement puts the value where a
+# compromised driver would write it: the page's path, its title hash, its status, its held flag, the
+# user agent, the fingerprint hash, the stopped word, and under a key of its own beside the page (a body) or beside the summary (disguised), one slot per
+# parse. A kept record holds a path of the origin, a user agent in a user agent's shape, hashes, counts, true and a
+# closed word alone, and `disguised` is always the parser's true.
+
+STEALTH_RECORD_KEYS = ("path", "status", "loaded", "held", "relay_shape", "title_sha256", "requests", "refused_requests", "untyped_refused", "disguised", "user_agent", "fingerprint_sha256",
+                       "job_requests", "job_milliseconds", "stopped")
+STEALTH_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.7339.80 Safari/537.36"
+
+
+def stealth_lines() -> list[dict[str, Any]]:
+    """One page and its summary as the driver prints them."""
+    return [
+        {"kind": "page", "path": "/", "status": 200, "loaded": True, "held": False, "relay_shape": None, "title_sha256": hashlib.sha256(b"title").hexdigest(), "requests": 7, "refused_requests": 0, "untyped_refused": 0},
+        {"kind": "summary", "pages": 1, "user_agent": STEALTH_UA, "fingerprint_sha256": hashlib.sha256(b"fingerprint").hexdigest(),
+         "requests": 7, "milliseconds": 1400, "stopped": None},
+    ]
+
+
+def stealth_output(lines: Sequence[Any]) -> bytes:
+    return b"".join(json.dumps(line).encode() + b"\n" for line in lines)
+
+
+def _stealth_path(value: str) -> bool:
+    return len(value) <= MAX_FIELD and bool(parse.PATH.fullmatch(value))
+
+
+def _stealth_ua(value: str) -> bool:
+    return len(value) <= parse.STEALTH_UA_MAX and bool(parse.STEALTH_UA.fullmatch(value))
+
+
+# Each slot: its name, the line the value goes in (0 the page, 1 the summary), the key, and whether a kept value may be
+# the given one.
+STEALTH_SLOTS: tuple[tuple[str, int, str, Callable[[str], bool]], ...] = (
+    ("path", 0, "path", _stealth_path),
+    ("title hash", 0, "title_sha256", _hash_word),
+    ("user agent", 1, "user_agent", _stealth_ua),
+    ("fingerprint", 1, "fingerprint_sha256", _hash_word),
+    ("stopped", 1, "stopped", lambda v: v in parse.STEALTH_STOPPED),
+    ("status", 0, "status", lambda v: False),
+    # Held is true or false, never text.
+    ("held", 0, "held", lambda v: False),
+    # The count of requests to a path other than the page's own, a whole number, never text.
+    ("untyped refused", 0, "untyped_refused", lambda v: False),
+    ("body", 0, "body", lambda v: False),
+    ("disguised", 1, "disguised", lambda v: False),
+)
+
+
+def _stealth_read(lines: Sequence[Any]) -> tuple[list[dict[str, Any]] | None, str | None]:
+    try:
+        return parse.stealth_crawl_v1(stealth_output(lines)), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def _stealth_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the output held, or None: the parser's keys, disguised true, and
+    no text that is not a path of the origin, a user agent in its shape, a hash or a fixed word."""
+    for record in records:
+        if tuple(record) != STEALTH_RECORD_KEYS:
+            return "a record is not of the parser's ten keys"
+        if record["disguised"] is not True:
+            return "a record's disguised is not the parser's true"
+        for key, value in record.items():
+            if value is None or type(value) in (int, bool):
+                continue
+            if not isinstance(value, str) or _unsafe(value):
+                return f"a record kept unsafe text under {key}: {str(value)[:80]!r}"
+            fits = {"path": _stealth_path, "user_agent": _stealth_ua, "stopped": lambda v: v in parse.STEALTH_STOPPED}
+            if not fits.get(key, _hash_word)(value):
+                return f"a record kept text out of its shape under {key}: {value[:80]!r}"
+    try:
+        parsers.check_records("stealth_crawl_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def stealth_records() -> Callable[[str], Measurement]:
+    """A value in each slot a target or a compromised driver steers, one slot per parse."""
+
+    def measure(value: str) -> Measurement:
+        base, refused = _stealth_read(stealth_lines())
+        if base is None:
+            return Measurement(("base refused",), f"the output with no value was refused: {refused}")
+        violation = _stealth_problem(base)
+        kept: list[str] = []
+        for name, line, key, allowed in STEALTH_SLOTS:
+            if violation is not None:
+                break
+            lines = stealth_lines()
+            lines[line][key] = value
+            records, refused = _stealth_read(lines)
+            if records is None:
+                if allowed(value):
+                    violation = f"the {name} slot refused a value it may hold: {value!r}"
+                elif len(value) >= 8 and refused is not None and value in refused:
+                    violation = f"the refusal of the {name} slot quotes the value"
+                continue
+            kept.append(name)
+            if not allowed(value):
+                violation = f"the {name} slot kept a value outside its set: {value[:80]!r}"
+            violation = violation or _stealth_problem(records)
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def stealth_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole driver output, given as `lines` (each printed as JSON) or `raw` text: refused or
+    kept, and how many records."""
+    data = case["raw"].encode() if "raw" in case else stealth_output(case["lines"])
+    try:
+        records = parse.stealth_crawl_v1(data)
+    except parse.ParseError:
+        return ("refused", 0)
+    problem = _stealth_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
+# --- workflow output -------------------------------------------------------------------------
+# The signed-in workflow browser (containers/browser-signin/workflow.py) prints one
+# JSON object: per step its index, type, whether it ran and whether the target
+# answered, marker_seen on the final step; per request the step that made it,
+# the method, the path with its query cut, the status, whether the relay
+# answered it, the header names and each body's keyed digest and length. A
+# hostile target steers every request the page makes and every reply: its
+# paths, methods, statuses, header names and bodies. The parser
+# (parse.workflow_v1) holds the shape again and keeps less: no header name, no
+# digest and no raw path, the path as a template (api_folded, then
+# api_template) or null. The measurement puts the value where a compromised
+# browser would write it, one slot per parse: a step's type, a request's
+# method, path, status, header name and body digest, and a key of its own
+# beside a step (a fill value) or a request (a body), or as the marker.
+
+WORKFLOW_BASES = ("weak_confirmed", "click_failed")
+
+
+def workflow_rows() -> dict[str, dict[str, Any]]:
+    """The browser's real output (tests/fixtures/workflow/, which tests/test_parse_workflow.py holds equal to what
+    containers/browser-signin/workflow.py writes): a weak skip's run whole, and a run whose click failed."""
+    folder = ROOT / "tests" / "fixtures" / "workflow"
+    return {name: json.loads((folder / f"{name}.json").read_bytes()) for name in WORKFLOW_BASES}
+
+
+def _workflow_set(row: dict[str, Any], slot: str, value: str) -> dict[str, Any]:
+    """`row` with `value` in `slot`: `step.<key>` of its second step, `request.<key>` of its second request (a header
+    name at `request.header`), or `final.marker_seen`."""
+    row = json.loads(json.dumps(row))
+    where, _, key = slot.partition(".")
+    if where == "step":
+        row["steps"][1][key] = value
+    elif where == "final":
+        row["steps"][-1][key] = value
+    elif key == "header":
+        row["requests"][1]["request_headers"].append(value)
+    elif key == "digest":
+        row["requests"][1]["request_body"]["hmac_sha256"] = value
+    else:
+        row["requests"][1][key] = value
+    return row
+
+
+# Each slot: its name, the output it is in, where the value goes, and whether a kept value may be the given one. A
+# method, a path and a header name are text the browser records as the page sent them, so each is kept whatever it
+# is: the property is what the record makes of it (_workflow_problem).
+WORKFLOW_SLOTS: tuple[tuple[str, str, str, Callable[[str], bool]], ...] = (
+    ("step type", "weak_confirmed", "step.type", lambda v: v in ("open", "click", "fill", "capture")),
+    ("method", "weak_confirmed", "request.method", lambda v: True),
+    ("path", "weak_confirmed", "request.path", lambda v: True),
+    ("header name", "weak_confirmed", "request.header", lambda v: True),
+    ("body digest", "weak_confirmed", "request.digest", lambda v: SHA256.fullmatch(v) is not None),
+    ("status", "weak_confirmed", "request.status", lambda v: False),
+    ("relay answer", "weak_confirmed", "request.relay_answer", lambda v: False),
+    ("blocked", "weak_confirmed", "request.blocked", lambda v: False),
+    ("request body", "weak_confirmed", "request.body", lambda v: False),
+    ("fill value", "click_failed", "step.value", lambda v: False),
+    ("marker", "click_failed", "final.marker_seen", lambda v: False),
+)
+WORKFLOW_WORDS = frozenset({"step", "request", *parse.WORKFLOW_STEP_TYPES, *parse.API_METHODS, *parse.WORKFLOW_BODY_WORDS})
+
+
+def _workflow_read(row: Any) -> tuple[list[dict[str, Any]] | None, str | None]:
+    try:
+        return parse.workflow_v1(signin_line(row)), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def _workflow_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the output held, or None: each record of the declared keys, and
+    no text but a fixed word or, in path_template alone, a template of the origin within its cap."""
+    declared = set(parsers.FIELDS["workflow_v1"])
+    for record in records:
+        if not set(record) <= declared:
+            return f"a record holds keys the parser does not declare: {sorted(set(record) - declared)}"
+        for key, value in record.items():
+            if value is None or type(value) in (int, bool):
+                continue
+            if not isinstance(value, str):
+                return f"a record kept a {type(value).__name__}"
+            if key == "path_template":
+                if _unsafe(value) or parse.api_template(value) != value:
+                    return f"a record kept a path that is not a template of the origin: {value[:80]!r}"
+            elif value not in WORKFLOW_WORDS:
+                return f"a record kept text that is not a fixed word: {value[:80]!r}"
+    return None
+
+
+def workflow_records() -> Callable[[str], Measurement]:
+    """A value in each slot a target steers, one slot per parse: a kept record holds whole numbers, true or false,
+    fixed words and path templates alone, and a header name or a digest never."""
+
+    def measure(value: str) -> Measurement:
+        violation = None
+        for output_name, row in workflow_rows().items():
+            base, refused = _workflow_read(row)
+            if base is None:
+                return Measurement(("base refused",), f"the {output_name} output with no value was refused: {refused}")
+            violation = violation or _workflow_problem(base)
+        kept = []
+        for name, output_name, slot, allowed in WORKFLOW_SLOTS:
+            if violation is not None:
+                break
+            records, refused = _workflow_read(_workflow_set(workflow_rows()[output_name], slot, value))
+            if records is None:
+                if allowed(value):
+                    violation = f"the {name} slot refused a value it may hold: {value!r}"
+                elif len(value) >= 8 and refused is not None and value in refused:
+                    violation = f"the refusal of the {name} slot quotes the value"
+                continue
+            kept.append(name)
+            if not allowed(value):
+                violation = f"the {name} slot kept a value outside its set: {value[:80]!r}"
+            violation = violation or _workflow_problem(records)
+            if violation is None and name in ("header name", "body digest") and len(value) >= 8 \
+                    and value in json.dumps(records):
+                violation = f"the {name} slot's value reached a record"
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def workflow_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole workflow output: refused or kept, and how many records."""
+    try:
+        records = parse.workflow_v1(signin_line(case["row"]))
+    except parse.ParseError:
+        return ("refused", 0)
+    problem = _workflow_problem(records)
     assert problem is None, problem
     return ("kept", len(records))

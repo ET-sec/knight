@@ -84,7 +84,7 @@ The checker prints this list on every run; [known-gaps.md](engineering/known-gap
 - **whether the operator's key is the operator's**: only the fingerprint in the engagement letter says so.
 - **whether the witness key is the client's**: only its fingerprint, compared with the client's own key, says so.
 - **anything before the witness**: a witness bounds a rewrite of the chain only from the moment the client signed, and with no witness nothing bounds it.
-- **passkeys and approvals**: no passkey assertion is in the bundle, so who approved a call or a signature cannot be checked from it.
+- **passkeys and approvals**: no passkey assertion is verified, so who approved a call or a signature cannot be checked from it.
 - **the scope's co-signature**: the checker holds that file to its SHA-256 and verifies no signature in it.
 - **evidence**: the bundle holds no opened evidence, so no SHA-256 the report names for a record or an evidence file can be checked.
 - **the report's findings text**: only the report's header and its evidence index are held to the chain.

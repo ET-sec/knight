@@ -289,6 +289,9 @@
               },
               "upgrade": {
                 "type": "null"
+              },
+              "variant": {
+                "type": "null"
               }
             }
           }
@@ -349,6 +352,15 @@
         "properties": {
           "status": {
             "const": "verified"
+          },
+          "standards": {
+            "properties": {
+              "type": {
+                "not": {
+                  "const": "web.business_logic"
+                }
+              }
+            }
           }
         }
       },
@@ -369,6 +381,54 @@
                 "properties": {
                   "kind": {
                     "const": "verifier"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "standards"
+        ],
+        "properties": {
+          "status": {
+            "const": "verified"
+          },
+          "standards": {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "web.business_logic"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "verification": {
+            "type": "object",
+            "properties": {
+              "result": {
+                "const": "confirmed"
+              },
+              "evidence_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "by": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "tester"
                   }
                 }
               }
@@ -541,6 +601,9 @@
               },
               "upgrade": {
                 "type": "null"
+              },
+              "variant": {
+                "type": "null"
               }
             }
           }
@@ -616,7 +679,8 @@
                 "not": {
                   "enum": [
                     "web.access_control",
-                    "web.websocket_origin"
+                    "web.websocket_origin",
+                    "web.business_logic"
                   ]
                 }
               }
@@ -725,6 +789,63 @@
           },
           "severity": {
             "$ref": "#/$defs/severity_upgrade"
+          },
+          "evidence_excerpt": {
+            "type": "null"
+          },
+          "attack": {
+            "type": "null"
+          },
+          "basis": {
+            "const": "observed"
+          },
+          "location": {
+            "properties": {
+              "path_truncated": {
+                "type": "boolean",
+                "const": false
+              },
+              "method": {
+                "const": "GET"
+              },
+              "param": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "standards"
+        ],
+        "properties": {
+          "lane": {
+            "const": "web"
+          },
+          "standards": {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "web.business_logic"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "standards": {
+            "$ref": "#/$defs/standards_workflow"
+          },
+          "severity": {
+            "$ref": "#/$defs/severity_workflow"
           },
           "evidence_excerpt": {
             "type": "null"
@@ -1076,7 +1197,8 @@
                 "not": {
                   "enum": [
                     "web.access_control",
-                    "web.websocket_origin"
+                    "web.websocket_origin",
+                    "web.business_logic"
                   ]
                 }
               }
@@ -1692,6 +1814,65 @@
         },
         "opened_by": {
           "const": "foreign_origin"
+        }
+      }
+    },
+    "standards_workflow": {
+      "description": "The business logic finding, a web finding a variant call of playwright files: its type, CWE 841, its OWASP Top 10 2021 category, the id the call named for the account it signed in as, the SHA-256 of the signed step list as knight signs it, and the number of the step left out, from 3. It names no step, fill value, marker or session.",
+      "type": "object",
+      "required": [
+        "type",
+        "cwe",
+        "owasp_top10_2021",
+        "account",
+        "flow_sha256",
+        "skip"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "web.business_logic"
+        },
+        "cwe": {
+          "const": 841
+        },
+        "owasp_top10_2021": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {
+            "const": "A04:2021"
+          }
+        },
+        "account": {
+          "type": "string",
+          "pattern": "^(?!acct-)[a-z0-9_-]{1,64}$"
+        },
+        "flow_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "skip": {
+          "type": "integer",
+          "minimum": 3,
+          "maximum": 31
+        }
+      }
+    },
+    "severity_workflow": {
+      "description": "The business logic finding has no scanner risk. Its measure is how the flow's end was reached: with one of its steps left out.",
+      "type": "object",
+      "required": [
+        "scale",
+        "reached_by"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scale": {
+          "const": "business_logic"
+        },
+        "reached_by": {
+          "const": "step_left_out"
         }
       }
     },
@@ -2593,7 +2774,7 @@
       }
     },
     "reproduce_web": {
-      "description": "The reproduce block of a knight.finding/2 web finding: the eight fields of reproduce, each held to its rule there, and replays, the replay call entries the verdict rests on. Empty while the finding is a candidate, and when the tester of record rejected it before any replay; a finding the tester rejected after it was verified keeps the verifier's block. run_id, chain_seq and evidence_sha256 are the last replay entry's, which findings.problems() holds, as the schema cannot state it. A block a callback verdict filled holds callback, run_id, chain_seq and evidence_sha256 instead: the read of Knight's callback listener the verdict was judged on, and no replay field, which findings.problems() holds. A block a verdict on the two-account read's or the WebSocket Origin finding filled holds swap or upgrade, run_id, chain_seq and evidence_sha256 instead: the entry of the call whose own record knight verify judged it on, and no replay field, which findings.problems() holds.",
+      "description": "The reproduce block of a knight.finding/2 web finding: the eight fields of reproduce, each held to its rule there, and replays, the replay call entries the verdict rests on. Empty while the finding is a candidate, and when the tester of record rejected it before any replay; a finding the tester rejected after it was verified keeps the verifier's block. run_id, chain_seq and evidence_sha256 are the last replay entry's, which findings.problems() holds, as the schema cannot state it. A block a callback verdict filled holds callback, run_id, chain_seq and evidence_sha256 instead: the read of Knight's callback listener the verdict was judged on, and no replay field, which findings.problems() holds. A block a verdict on the two-account read's, the WebSocket Origin or the business logic finding filled holds swap, upgrade or variant, run_id, chain_seq and evidence_sha256 instead: the entry of the call whose own record knight verify judged it on, and no replay field, which findings.problems() holds.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -2684,6 +2865,20 @@
             }
           }
         },
+        "variant": {
+          "description": "Set only in a block a verdict on the business logic finding filled: the entry of the variant call whose own record knight verify judged it on, with no replay. run_id, chain_seq and evidence_sha256 are that call's, which findings.problems() holds.",
+          "type": "object",
+          "required": [
+            "source_entry"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "source_entry": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
         "callback": {
           "description": "Set only in a block a callback verdict filled, for a blind rule no reply can confirm: the scan's own call entry, which holds the token it sent and the snapshot of the listener's log taken just before it began; the callback_read entry of the read of the listener's log; and the index and the SHA-256 of the interaction that carried the token, both null when none did. It names no address.",
           "type": "object",
@@ -2722,7 +2917,7 @@
       }
     },
     "verification": {
-      "description": "Null while the finding is a candidate. Who or what moved the finding, when, on what evidence, and why. Only the verifier reports a replay (reproduced or not_reproduced) or a retest (reproduced or fixed); only the tester of record rejects.",
+      "description": "Null while the finding is a candidate. Who or what moved the finding, when, on what evidence, and why. Only the verifier reports a replay (reproduced or not_reproduced) or a retest (reproduced or fixed); only the tester of record rejects, or confirms a business logic finding whose two runs they were shown, which no verdict verifies.",
       "type": [
         "object",
         "null"
@@ -2742,7 +2937,8 @@
             "reproduced",
             "not_reproduced",
             "rejected",
-            "fixed"
+            "fixed",
+            "confirmed"
           ]
         },
         "by": {
@@ -2794,7 +2990,10 @@
           "if": {
             "properties": {
               "result": {
-                "const": "rejected"
+                "enum": [
+                  "rejected",
+                  "confirmed"
+                ]
               }
             }
           },

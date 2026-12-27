@@ -8,8 +8,7 @@ recorder ran, and the recorder's sealed log, the one independent word on what le
 before the fix (no `relay` in the record or the chain entry) and passes after it (run._route_error).
 
 The call is a browser map of an address off the lab on knight-net, on the stand-ins for the route
-(tests/test_run.py _two_daemons, _net_rows, _route), and those for the relay (tests/test_run_api_map.py). The Mac's hold
-before the gate (run.relay_refusal), which the hold lift removes, is stood in as passed.
+(tests/test_run.py _two_daemons, _net_rows, _route), and those for the relay (tests/test_run_api_map.py).
 """
 
 from __future__ import annotations
@@ -40,13 +39,14 @@ def _browser_through_the_route(monkeypatch, tmp_path, close):
     tr._route(monkeypatch, net)
     monkeypatch.setattr(daemons, "close_route", lambda route, deadline=None: (close(route), []))
     allow(monkeypatch)
-    # Stand-ins for the relay, as its own tests give them, and for the Mac's hold before the gate, which the hold lift
-    # removes: every other refusal of relay_refusal stands.
-    real = run.relay_refusal
-    monkeypatch.setattr(run, "relay_refusal", lambda *a, **k: None if (said := real(*a, **k)) and said[0] == run.RELAY_KNIGHT_NET_UNMEASURED else said)
+    # Stand-ins for the relay, as the relay's own tests give them. The Mac's old hold before the gate is gone with the lift, so
+    # relay_refusal runs as it is: a hold that came back there would turn these red.
     monkeypatch.setattr(run, "relay_installed", lambda: True)
     monkeypatch.setattr(run, "relay_image", lambda box, engagement, bound: tm.RELAY_IMAGE)
-    net.rootless, net.userns = False, False
+    # The one shape a Mac runs a relay call on: knight-net's rootless daemon with no remap, under a listed guard folder;
+    # the listing is stood in, so no case hangs on this checkout's guard folder.
+    net.rootless, net.userns = True, False
+    monkeypatch.setattr(run, "_guard_measured", lambda: True)
     net.relay_guard = COUNTS
     net.relay_report = tm.RELAY_REPORT
     net.answers["api-map.browser"] = lambda r: tm.MAPPED

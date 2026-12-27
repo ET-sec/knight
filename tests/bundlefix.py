@@ -94,7 +94,7 @@ OPERATOR_PAIR = Pair(OPERATOR, OPERATOR_MLDSA)
 # The signer kind Knight signs each chain entry kind under, and so the label of its document.
 SIGNER_KIND: dict[Any, str] = {"resume": "resume", "pause_acknowledged": "acknowledge", "chain_repair": "repair",
                                 "legal_hold_released": "release_hold", "authority_check": "callback", "engagement_closed": "close",
-                                "finding_rejected": "reject", "report_signed": "report", "signer_pair": "signer_pair",
+                                "finding_rejected": "reject", "finding_confirmed": "confirm", "report_signed": "report", "signer_pair": "signer_pair",
                                 # A sched entry of a signed continue after a crash (B-L6), by its kind, op and presence.
                                 ("sched", "continue", "signed"): "continue"}
 

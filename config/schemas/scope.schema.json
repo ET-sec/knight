@@ -66,6 +66,7 @@
         "excluded": { "$ref": "#/$defs/entries" },
         "flagged_decoys": { "$ref": "#/$defs/entries" },
         "capture": { "$ref": "#/$defs/entries", "description": "Segments where capture class tools may run." },
+        "disguise_accepted": { "$ref": "#/$defs/entries", "description": "Targets whose client accepted that Knight's disguised crawl looks like a person's browser, each a hostname, address or range written as in targets. The gate refuses a disguised call to any target no entry matches, as a capture segment matches, and a missing or empty list matches none. Shown in the signing summary and bound into the owner's record, so a change needs a new one." },
         "techniques": {
           "description": "The lane/class pairs the client's rules of engagement allow, such as scout/recon or web/exploit (decision 0030). Required in letter mode, where a call whose pair is not listed is refused; in other modes, leaving it out leaves every class to the other checks. Bound into the owner's record, so a change needs a new one.",
           "type": "array",
@@ -175,6 +176,24 @@
             }
           }
         },
+        "access_control": {
+          "description": "The objects a two-account read (lane web, tool signin, profile swap or swaplist) may read, each with the account that reads it, the account that owns it and the marker only the owner's copy holds. Only a gray_box scope lists one. Each item's target is one of the scope's targets and one host; its account and owner_account are two ids the scope's accounts list for that target, signing in by one step whose scheme and port the item names; its path is absolute; and its marker is not in the text the read itself sends. verify, knight scope sign and scope.sign refuse an item that breaks any of these.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["target", "scheme", "port", "path", "account", "owner_account", "marker"],
+            "additionalProperties": false,
+            "properties": {
+              "target": { "$ref": "#/$defs/entry", "description": "The host the object is on: one of the scope's targets, as scope matching folds a target." },
+              "scheme": { "type": "string", "enum": ["http", "https"], "description": "The scheme of the accounts' sign-in step, which the read goes by." },
+              "port": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "The port of the accounts' sign-in step." },
+              "path": { "type": "string", "pattern": "^/[!-~]{0,2047}$", "description": "The object's path, with its query if it has one: a / and then up to 2047 characters from ! to ~." },
+              "account": { "type": "string", "pattern": "^[a-z0-9_-]{1,64}$", "description": "The id of the test account that reads the object, as a call names it." },
+              "owner_account": { "type": "string", "pattern": "^[a-z0-9_-]{1,64}$", "description": "The id of the test account that owns the object, another id than account." },
+              "marker": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$", "description": "A fixed word only the owner's copy of the object holds, no secret: the swap and swaplist profiles' marker, 8 to 64 letters, digits, _ and -, and not in the path, the query, the Host header, the session's names or the read's fixed headers." }
+            }
+          }
+        },
         "accounts": {
           "description": "Test accounts the web and identity lanes sign in as, each with an id, the target it belongs to, a role, a handle naming its sealed credential and an optional typed sign-in step. No field holds a secret. A scope with two entries with one id, or two with one credential_ref, is refused when it is verified and when knight scope sign signs it.",
           "type": "array",
@@ -203,6 +222,12 @@
                 "pattern": "^[a-z0-9_-]{1,59}$",
                 "description": "A handle that names the sealed file holding the account's credential in the engagement's key store, never the credential. With the acct- prefix it is a sealed source name, so it is 1 to 59 characters from a-z, 0-9, _ and -."
               },
+              "lockout_after": {
+                "type": "integer",
+                "minimum": 2,
+                "maximum": 10,
+                "description": "The client's own number: how many failed sign-ins lock this account. Knight stops one before it, so at 3 it makes at most two that show no login. 3 when it is left out. An account that locks at 1 is never signed in to. Knight counts in the engagement's audit chain, so a count does not span engagements."
+              },
               "signin": {
                 "description": "How Knight signs in as the account: a POST of the username and password fields to path on the target's port, as a JSON body or a form, and a session read from a cookie or from a JSON field holding a bearer token, checked at check_path. It names fields alone and holds no secret.",
                 "type": "object",
@@ -211,7 +236,7 @@
                 "properties": {
                   "kind": { "type": "string", "enum": ["json", "form"] },
                   "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-                  "scheme": { "description": "The scheme the account's password goes over: https when the step names none, which the sign-in tool sends only after the target's certificate checks against the pinned bundle, and http only where the signed scope writes it, which the signing summary names as unencrypted.", "type": "string", "enum": ["http", "https"] },
+                  "scheme": { "description": "The scheme the account's password goes over: https when the step names none, which the sign-in tool sends only after the target's certificate checks against the pinned bundle, and http only where the signed scope writes it, which the signing summary names as unencrypted, and which the gate allows only against the practice lab, a target under .lab.test.", "type": "string", "enum": ["http", "https"] },
                   "path": {
                     "type": "string",
                     "minLength": 1,

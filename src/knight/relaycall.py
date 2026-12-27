@@ -8,7 +8,10 @@ is given, takes requests for the one origin it is named for, refuses in read-onl
 cookie, an Authorization header, a body, an upgrade or one of the call's fixed markers, and keeps a capture of what it
 did that holds hashes and lengths, never bodies.
 
-It runs read-only unless its command line names the other mode, and this module never names it. It says on its
+It runs read-only unless its command line names the other mode, and this module names it for one call alone: a
+signed-in workflow map, whose Spec names the scope's sign-in path. That relay runs with
+--pass-credentials, --workflow and --signin-path and no marker, and its first standard input frame is the call's key
+(Launch.key), written once and zeroed before the relay is awaited; with it every digest its capture keeps is keyed. It says on its
 standard output, in the egress proxy's frames (a four byte length, a kind byte and the body; egress.py): first a ready
 event that names its mode and how many markers it took, which this module holds to its own launch, killing a relay that
 names any other; then a refusal event for each request it refused, naming its word and its shape, the first rule broken;
@@ -28,6 +31,7 @@ import base64
 import hashlib
 import ipaddress
 import json
+import os
 import re
 import subprocess
 import threading
@@ -37,7 +41,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from knight import daemons, guard
+from knight import daemons, guard, profile
 
 UID = "65531:65531"  # the user sandbox/proxy/Dockerfile names: not egress's 65532, the broker's 65533 or a tool image's 65534
 # The relay's build folder, which knight tools install builds from its consented lock (supply.IN_HOUSE).
@@ -76,18 +80,47 @@ _TOKEN_PARTS = (_token_part({"alg": "none", "typ": "JWT"}), _token_part({"sub": 
 API_MAP_MARKERS = (".".join(_TOKEN_PARTS), *_TOKEN_PARTS)
 
 
-def map_bound() -> dict[str, Any]:
-    """What the exec hash binds of a browser map's relay beside its image (binding's
-    `relay`): its mode, the request cap the harness hands it, its own caps on the capture and its events, and the SHA-256
-    of the markers it refuses, one per line, so an approval covers the relay as it runs and a change to any of them moves
-    the hash of every browser map."""
-    return {"mode": MODE, "max_requests": MAP_MAX_REQUESTS, "capture_max": CAPTURE_MAX, "event_max": EVENT_MAX,
-            "markers_sha256": hashlib.sha256("\n".join(API_MAP_MARKERS).encode("ascii")).hexdigest()}
+# What the exec hash says of a disguised crawl's marker (map_bound): the hash is made before the marker is drawn, so it
+# holds these words and never a value. MARKER_DRAWN is the shape run.call_markers draws.
+DRAWN_MARKER = "one marker drawn at random for the call"
+MARKER_DRAWN = re.compile(r"[0-9a-f]{32}")
+# And of a signed-in workflow map's relay, which passes the account's session and refuses no marker.
+NO_MARKER = "no marker, since the relay passes the account's session"
+
+
+def request_cap(prof: profile.Profile) -> int:
+    """The request cap the harness hands the relay of a call to `prof` (--max-requests): MAP_MAX_REQUESTS, whose room beside
+    the browser's own cap holds a signed-in workflow map's sign-in, its check and the read after it too, and twice that
+    for the variant, whose one relay carries two runs of a browser that is held to the browser's cap in each."""
+    return MAP_MAX_REQUESTS * (2 if prof.data.get("id") == profile.VARIANT_PROFILE else 1)
+
+
+def map_bound(prof: profile.Profile) -> dict[str, Any]:
+    """What the exec hash binds of the relay a call to `prof` runs behind (profile.behind_relay), beside the relay's image
+    (binding's `relay`): its mode, the request cap the harness hands it, its own caps on
+    the capture and its events, and what it refuses on sight, so an approval covers the relay as it runs and a change to
+    any of them moves the call's hash. container.check_relay holds a launch to the same words (launch_refusal). A browser
+    map's fixed markers are bound by their SHA-256, one per line; a disguised crawl's one marker is drawn for each call,
+    so the hash says so in words, and never the browser map's four, which its relay does not hold. A
+    signed-in workflow map and its variant bind the workflow mode, their own cap and that no marker is held, so no
+    approval of one reads as a read-only relay's."""
+    bound: dict[str, Any] = {"mode": MODE, "max_requests": request_cap(prof), "capture_max": CAPTURE_MAX, "event_max": EVENT_MAX}
+    if profile.workflow_mode(prof):
+        return {**bound, "mode": WORKFLOW_MODE, "markers": NO_MARKER}
+    if prof.data.get("parser") in profile.DISGUISED_PARSERS:
+        return {**bound, "markers": DRAWN_MARKER}
+    return {**bound, "markers_sha256": hashlib.sha256("\n".join(API_MAP_MARKERS).encode("ascii")).hexdigest()}
 CAPTURE_MAX = 4 * 1024 * 1024  # the most bytes of capture the harness keeps
 # sandbox/proxy/relay.py NAME_RE and MARKER_RE; tests/test_relaycall.py holds them equal to the relay's own.
 NAME = re.compile(r"(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*")
 MARKER = re.compile(r"[A-Za-z0-9._~-]{8,512}")
 MODE = "read_only"
+# The workflow mode's ready event names this mode (sandbox/proxy/relay.py MODES), and no marker.
+WORKFLOW_MODE = "pass_credentials"
+KEY_BYTES = 32  # sandbox/proxy/relay.py KEY_BYTES, containers/browser-signin/workflow.py KEY_BYTES: the call's key
+# sandbox/proxy/relay.py SIGNIN_PATH and SIGNIN_PATH_MAX; tests/test_relaycall.py holds them equal to the relay's own.
+SIGNIN_PATH = re.compile(r"/(\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*/?)?")
+SIGNIN_PATH_MAX = 256
 # Each word the relay refuses a request with: sandbox/proxy/relay.py's Refused words, held equal by tests/test_relaycall.py.
 REFUSALS = ("authority_refused", "browser_framing_ambiguous", "connect_in_tunnel", "not_http", "read_only_refused",
             "request_refused", "target_framing_ambiguous", "tunnel_refused", "upgrade_refused", "upstream_failed")
@@ -134,7 +167,10 @@ def _address(text: object) -> bool:
 class Spec:
     """What one call's relay serves and dials, as the gate approved it: the address and port it dials, the one name its
     requests must be for, and the call's fixed markers, which it refuses on sight. Held at its make to the rules the
-    relay holds its arguments to, and stricter on the address; its scheme is http alone, since the relay ends no TLS."""
+    relay holds its arguments to, and stricter on the address; its scheme is http alone, since the relay ends no TLS.
+
+    A Spec that names `signin_path` is a signed-in workflow map's: its relay runs in the workflow
+    mode, takes no marker (the relay refuses one with --pass-credentials) and keys its capture with the call's key."""
 
     address: str
     port: int
@@ -142,6 +178,16 @@ class Spec:
     markers: tuple[str, ...]
     scheme: str = "http"
     max_requests: int = MAX_REQUESTS
+    signin_path: str | None = None
+
+    @property
+    def workflow(self) -> bool:
+        return self.signin_path is not None
+
+    @property
+    def mode(self) -> str:
+        """The mode the relay's ready event must name for this spec."""
+        return WORKFLOW_MODE if self.workflow else MODE
 
     def __post_init__(self) -> None:
         why = self._refusal()
@@ -160,6 +206,13 @@ class Spec:
         if not _whole(self.max_requests, 1, MAX_REQUESTS):
             return f"its request cap is not a whole number from 1 to {MAX_REQUESTS}"
         markers = self.markers
+        if self.signin_path is not None:
+            path = self.signin_path
+            if not isinstance(path, str) or len(path) > SIGNIN_PATH_MAX or not SIGNIN_PATH.fullmatch(path):
+                return "its sign-in path is not the scope's: one / and then letters, digits and . _ ~ -"
+            if markers != ():
+                return "a workflow relay passes credentials and takes no marker"
+            return None
         if not isinstance(markers, tuple) or not 1 <= len(markers) <= MAX_MARKERS:
             return f"it names no markers, or more than {MAX_MARKERS}"
         if not all(isinstance(m, str) and MARKER.fullmatch(m) for m in markers) or len(set(markers)) != len(markers):
@@ -167,12 +220,37 @@ class Spec:
         return None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Launch:
-    """What a caller hands container.Docker.run to have the call's relay started beside its tool: its spec and its image."""
+    """What a caller hands container.Docker.run to have the call's relay started beside its tool: its spec and its image,
+    and for a workflow spec the call's key, KEY_BYTES in a bytearray start() writes as the relay's one frame and zeroes.
+    The key is left out of the repr, and a Launch is never compared, so no key is read but by start()."""
 
     spec: Spec
     image: str
+    key: bytearray | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.spec, Spec) and self.spec.workflow != (self.key is not None):
+            raise RelayError("a workflow relay's launch holds the call's key, and no other launch holds one")
+        if self.key is not None and (not isinstance(self.key, bytearray) or len(self.key) != KEY_BYTES):
+            raise RelayError(f"a workflow relay's key is {KEY_BYTES} bytes in a bytearray Knight can zero")
+
+
+def launch_refusal(prof: profile.Profile, spec: Spec) -> str | None:
+    """Why `spec` is not the relay the exec hash of a call to `prof` binds (map_bound), or None: its mode, its request cap,
+    and its markers, a browser map's four by their hash, a disguised crawl's one by its shape and a signed-in workflow
+    map's none."""
+    bound = map_bound(prof)
+    if bound.get("markers") == NO_MARKER:
+        held = spec.markers == ()
+    elif "markers" in bound:
+        held = len(spec.markers) == 1 and bool(MARKER_DRAWN.fullmatch(spec.markers[0]))
+    else:
+        held = hashlib.sha256("\n".join(spec.markers).encode("ascii", "replace")).hexdigest() == bound["markers_sha256"]
+    if held and spec.mode == bound["mode"] and spec.max_requests == bound["max_requests"]:
+        return None
+    return "the relay's mode, request cap or markers are not the ones the call's exec hash binds (relaycall.map_bound)"
 
 
 @dataclass(frozen=True)
@@ -182,7 +260,8 @@ class Report:
     never writes; `error` the relay's fixed word when it ended with one. `refused` counts its refusals by word, a
     read-only refusal by word and shape (`read_only_refused:cookie`); `counts` holds its done event's counts, empty
     unless complete. `capture` holds its capture's bytes as they came, for the call's sealed evidence, empty for a
-    garbled report, and is left out of the repr."""
+    garbled report, and is left out of the repr. `workflow` is whether it ran in the workflow mode, passing credentials and
+    taking no marker, as its launch named it (Spec.workflow)."""
 
     refused: dict[str, int]
     complete: bool
@@ -191,13 +270,17 @@ class Report:
     error: str | None = None
     counts: dict[str, int] = field(default_factory=dict)
     capture: bytes = field(default=b"", repr=False)
+    workflow: bool = False
 
 
 def relay_args(spec: Spec) -> list[str]:
     """The words after the image, as sandbox/proxy/relay.py takes them since W1b: each option once, each value its own word,
-    each marker after its own --marker. No word names a mode, so the relay runs read-only, its default."""
+    each marker after its own --marker. No word names a mode, so the relay runs read-only, its default, but for a
+    workflow spec, whose words name --pass-credentials, --workflow and its sign-in path, and no marker."""
     words = ["--listen-port", str(PORT), "--address", spec.address, "--port", str(spec.port), "--name", spec.name,
              "--scheme", spec.scheme, "--max-requests", str(spec.max_requests)]
+    if spec.signin_path is not None:
+        return [*words, "--pass-credentials", "--workflow", "--signin-path", spec.signin_path]
     for marker in spec.markers:
         words += ["--marker", marker]
     return words
@@ -403,7 +486,7 @@ class Handle:
             # names any other runs as no call asked, and is killed before the tool starts.
             # The ready event names the relay's request cap too, held to the spec's: the exec hash
             # binds the cap, so the relay that runs takes the bound one.
-            if keys == ["ready", "mode", "markers", "max_requests"] and said["ready"] is True and said["mode"] == MODE \
+            if keys == ["ready", "mode", "markers", "max_requests"] and said["ready"] is True and said["mode"] == self._spec.mode \
                     and _whole(said["markers"], len(self._spec.markers), len(self._spec.markers)) \
                     and _whole(said["max_requests"], self._spec.max_requests, self._spec.max_requests):
                 self._ready = True
@@ -516,6 +599,7 @@ class Handle:
                 error=self._error,
                 counts=dict(self._counts) if complete else {},
                 capture=b"" if self._garbled else bytes(self._capture),
+                workflow=self._spec.workflow,
             )
             self._capture.clear()
         return self._report
@@ -554,6 +638,8 @@ def start(
     handle = Handle(proc, f"{name}-relay", daemon, launch.spec)
     handle._begin()
     try:
+        if launch.key is not None:
+            _write_key(handle, launch.key, shown)
         _await_ready(handle, shown)
     except RelayError:
         raise
@@ -565,6 +651,29 @@ def start(
             raise RelayError(f"{shown} failed as it started ({type(exc).__name__}) and was killed{_still(left, handle.name)}", left=left) from exc
         raise
     return handle
+
+
+def _write_key(handle: Handle, key: bytearray, shown: str) -> None:
+    """Write the workflow relay's one frame, a four byte big-endian length and the call's key, straight to its standard
+    input's descriptor, and zero both the frame and the key whatever happens; a relay whose pipe refused it is stopped,
+    killed by name, and RelayError raised (sandbox/proxy/relay.py read_key, which ends with call_failed on a short frame)."""
+    frame = bytearray(4 + len(key))
+    try:
+        frame[:4] = len(key).to_bytes(4, "big")
+        frame[4:] = key
+        stdin = handle._proc.stdin
+        if stdin is None:
+            raise OSError("no standard input")
+        fd, sent = stdin.fileno(), 0
+        with memoryview(frame) as view:
+            while sent < len(frame):
+                sent += os.write(fd, view[sent:])
+    except OSError as exc:
+        left = handle._finish(0)
+        raise RelayError(f"{shown} did not take the call's key ({exc.strerror or type(exc).__name__}) and was killed{_still(left, handle.name)}", left=left) from None
+    finally:
+        frame[:] = bytes(len(frame))
+        key[:] = bytes(len(key))
 
 
 def _await_ready(handle: Handle, shown: str) -> None:

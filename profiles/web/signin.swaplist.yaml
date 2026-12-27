@@ -1,0 +1,49 @@
+# The two-account read of a list: Knight's own sign-in tool, in its list mode
+# (containers/signin/signin.py --swaplist), signs in once as each of two test accounts and does the swap profile's read for up to 25
+# objects, one after another: three rounds in turn as the owner, as the actor and with no session. It asks the account's
+# check path as both and with no session before the first object and after each, so each object stands on a check of its own
+# before it and after it, and a session that ends costs the object it ended at and those after it.
+#
+# One call signs in twice whatever its length, where a swap call signs in twice for each object. Off the lab that matters
+# twice over: a sign-in can lock a client's account, and knight-net's machine takes no second call that carries a password.
+# Each password must still have been shown to work by an account call first (accounts.unshown).
+#
+# A call names its objects, each a path and the marker its owner's copy holds, by an object_list input, all in the argument
+# hash, so the signer is shown every one, and each must be one the signed scope's access_control list names
+# (run.access_check). The method is GET alone. The list ends early when a check does not show both accounts signed in, when
+# two objects in a row ended in an error, or when less time is left than one object may take; an object it did not start
+# is recorded as not read, never as refused. The passwords and the trust are the swap profile's.
+#
+# Every argument is a fixed word, a typed input or a slot only the harness fills.
+id: signin.swaplist
+tool: signin
+lane: web
+catalog_profile: swaplist
+class: verify
+build: signin
+binary: /opt/knight/signin.py
+license: Apache-2.0
+upstream: https://github.com/ET-sec/knight
+attack: [T1595.002]
+mode_input: scheme
+egress_port: port
+credential_delivery: stdin
+reads_key_once: true
+inputs:
+  scheme: {type: enum, values: [http, https]}
+  port: {type: port}
+  objects: {type: object_list}
+argv_by_profile:
+  http: [signin, --swaplist, --address, "{resolved_ip}", --host-header, "{account.host_header}", --target, "{target}", --scheme, http, --port, "{inputs.port}", --kind, "{account.kind}", --path, "{account.path}", --username-field, "{account.username_field}", --password-field, "{account.pass_field}", --session-kind, "{account.session_kind}", --session-name, "{account.session_name}", --check-path, "{account.check_path}", --session-send, "{account.session_send}", --objects, "{inputs.objects}"]
+  https: [signin, --swaplist, --address, "{resolved_ip}", --host-header, "{account.host_header}", --target, "{target}", --scheme, https, --port, "{inputs.port}", --kind, "{account.kind}", --path, "{account.path}", --username-field, "{account.username_field}", --password-field, "{account.pass_field}", --session-kind, "{account.session_kind}", --session-name, "{account.session_name}", --check-path, "{account.check_path}", --session-send, "{account.session_send}", --objects, "{inputs.objects}"]
+forbidden_flags: []
+capabilities: []
+# The tool's own bound is LIST_SECONDS, 870 s: it starts no object with less than the 242 s one may take at the slowest.
+timeout_seconds: 900
+memory: 128m
+pids: 16
+evidence: [stdout_jsonl]
+parser: swaplist_v1
+estimate:
+  requests_at_least: {http: 17, https: 17}
+  more_when: the call names more than one object, 12 for each

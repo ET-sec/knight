@@ -91,7 +91,7 @@ def test_upgrade_v1_keeps_the_tools_own_line(tool, capsys, monkeypatch):
         assert list(parse.upgrade_v1(out.encode())[0]) == list(tool.UPGRADE_KEYS)
         errors.append(record["error"])
         statuses.append(record["signin_status"])
-    assert errors == [None, "no_session", "not_cookie_session", "head_too_large", "bad_reply", "bad_reply"]
+    assert errors == [None, "login_refused", "not_cookie_session", "head_too_large", "bad_reply", "bad_reply"]
     assert statuses[-1] is None
 
 
@@ -190,11 +190,13 @@ def test_upgrade_v1_keeps_each_error_where_the_tool_can_print_it():
     kept = [
         *(line(**before, error=word) for word in (*parse.SIGNIN_BEFORE, "not_cookie_session", "fault")),
         *(line(**before, error=word) for word in ("refused", "tls_failed", "timeout", "bad_reply")),
-        *(line(signin_status=200, rounds=None, **NULL_WORDS, error=word) for word in (*parse.SIGNIN_SESSION_ERRORS, "reply_too_large")),
+        *(line(signin_status=200, rounds=None, **NULL_WORDS, error=word) for word in (*parse.SIGNIN_SESSION_ERRORS[1:], "reply_too_large")),
+        *(line(signin_status=status, rounds=None, **NULL_WORDS, error="login_refused") for status in (401, 403)),
         line(signin_status=302, rounds=None, **NULL_WORDS, error="redirect"),
         *(line(rounds=[one_round()] * n, error=word) for n in (0, 1, 2)
           for word in ("refused", "tls_failed", "timeout", "bad_reply", "head_too_large")),
     ]
+    assert parse.SIGNIN_SESSION_ERRORS[0] == "login_refused"
     for row in kept:
         assert parse.upgrade_v1(data(row)) == [row], row
 
@@ -285,8 +287,8 @@ def test_the_tool_and_the_parser_hold_one_word_list_and_one_key_list(tool):
     assert parse.UPGRADE_WHO == WHO
     assert tool.UPGRADE_ERRORS == parse.UPGRADE_ERRORS
     assert (tool.ROUNDS, tool.UPGRADE_HEAD_MAX) == (parse.UPGRADE_ROUNDS, parse.UPGRADE_HEAD_MAX)
-    # The upgrade sends no check, so it ends with every word of the sign-in's but check_refused, which the swap can end with.
-    assert parse.UPGRADE_ERRORS == (*(w for w in parse.SIGNIN_ERRORS if w != "check_refused"), "not_cookie_session", "head_too_large")
+    # The upgrade sends no check, so it ends with every word of the sign-in's but check_refused and check_open, which the seed can end with.
+    assert parse.UPGRADE_ERRORS == (*(w for w in parse.SIGNIN_ERRORS if w not in ("check_refused", "check_open")), "not_cookie_session", "head_too_large")
     assert parse.UPGRADE_BEFORE == (*parse.SIGNIN_BEFORE, "not_cookie_session")
     assert tuple(w.decode() for w in tool.SAMESITE_WORDS) == parse.UPGRADE_SAMESITE[:3]
     assert parse.UPGRADE_SAMESITE == ("none", "lax", "strict", "absent", "other") and parse.UPGRADE_PATH == ("covers", "outside")
@@ -643,18 +645,20 @@ def upgrade_scan(row: dict | None = None, upgrades: Any = "parsed", status: str 
 
 
 def test_the_table_holds_the_swap_then_the_upgrade_and_the_swaps_row_is_todays():
+    # Knight adds the workflow variant's row after them, held by tests/test_findings_workflow.py.
     assert findings.RecordJudged._fields == ("type", "field", "source", "parser", "judge", "block", "unread", "candidate", "place")
-    assert findings.RECORD_JUDGED == (findings.SWAP_KIND, findings.UPGRADE_KIND)
+    assert findings.RECORD_JUDGED == (findings.SWAP_KIND, findings.UPGRADE_KIND, findings.WORKFLOW_KIND)
     assert tuple(findings.SWAP_KIND) == (findings.ACCESS_TYPE, "swaps", findings.ACCESS_SOURCE, findings.ACCESS_PARSER, findings._judge_swap,
                                          "swap", findings.access_unread, findings.candidate_access, findings.access_place)
     assert (findings.ACCESS_TYPE, findings.ACCESS_SOURCE, findings.ACCESS_PARSER) == ("web.access_control", ("signin", "swap"), "swap_v1")
     assert tuple(findings.UPGRADE_KIND) == ("web.websocket_origin", "upgrades", ("signin", "upgrade"), "upgrade_v1", findings._judge_upgrade,
                                             "upgrade", findings.upgrade_unread, findings.candidate_upgrade, findings.upgrade_place)
     # One reading per row, the swap's first and as it was.
-    swap, sock = findings.EXTRA_READINGS["web"]
+    swap, sock, flow = findings.EXTRA_READINGS["web"]
     assert (swap.field, dict(swap.parsers), swap.build) == ("swaps", {"signin": "swap_v1"}, findings._web_swap_candidates)
     assert (sock.field, dict(sock.parsers)) == ("upgrades", {"signin": "upgrade_v1"})
-    assert "upgrades" in run.ROUTED_FIELDS
+    assert (flow.field, dict(flow.parsers)) == ("workflow_variants", {"playwright": "workflow_variant_v1"})
+    assert "upgrades" in run.ROUTED_FIELDS and "workflow_variants" in run.ROUTED_FIELDS
     assert findings.swap_blocks is not None and findings.swap_source_problem is not None and findings.is_access is not None
 
 

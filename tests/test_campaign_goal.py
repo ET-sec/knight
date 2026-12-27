@@ -4,6 +4,7 @@ the loop's rule sets. `verified_finding` takes the child's word only as a list o
 the supervisor read must itself hold each one as the verdict that verified that finding after the loop started. Most
 tests build a chain by hand; the last ones hold the checks to a real plan entry, a real verdict and the real child."""
 
+import itertools
 import json
 
 import pytest
@@ -582,17 +583,19 @@ def test_a_retest_that_reproduces_a_verified_finding_moves_nothing_and_one_of_a_
 # --- a finding rejection is a move only when the operator's pair signed it ------------------
 
 
-def rejected(chain, finding, private=None):
-    """A `finding_rejected` entry for `finding`, its statement signed as a reject document by the pair in `private`, as
+def rejected(chain, finding, private=None, kind="finding_rejected", said="reject"):
+    """A `finding_rejected` entry, or one of the other `kind` a person signs as `said`, for `finding`, its statement signed as a reject document by the pair in `private`, as
     findings.reject signs one, or carrying no signature with None. These chains hold no signer_pair entry, so the
     pair's format 2 document is the one that verifies."""
-    from knight import scope, signer
+    from knight import passkey, scope, signer
 
-    body = {"engagement": "lab-001", "reject": "finding", "finding": finding, "reason": "a false positive", "operator": "operator-1"}
+    body = {"engagement": "lab-001", said: "finding", "finding": finding, "reason": "a false positive", "operator": "operator-1",
+            "scope_sha256": "0" * 64, "signer_policy": {"approval_signers": ["pair"], "approvers": []}}
+    body["head"] = {"seq": chain[-1]["seq"], "hash": chain[-1].get("hash")}
     text = json.dumps(body, sort_keys=True)
-    signature = signer.sign("reject", text.encode(), scope.private_pair(private)) if private is not None else None
-    return chain.add("finding_rejected", finding=finding, reason="a false positive", operator="operator-1", statement=text,
-                     signature=signature, signer={"kind": "pair"})
+    signature = signer.sign(said, text.encode(), scope.private_pair(private)) if private is not None else None
+    return chain.add(kind, finding=finding, reason="a false positive", operator="operator-1", statement=text,
+                     signature=signature, signer={"kind": "pair", "signature_sha256": passkey.digest_json({"pair": signature})})
 
 
 def stranger(tmp_path):
@@ -660,11 +663,20 @@ def test_the_supervisors_test_of_a_rejection_is_the_goal_childs(keys, tmp_path):
     # campaign may not import findings, so it holds its own copy of findings._operator_signed; the two agree.
     other = stranger(tmp_path)
     chain = loop_of()
-    made = [rejected(chain, FIRST, keys[0]), rejected(chain, FIRST, other[0]), rejected(chain, FIRST)]
-    for key in (keys[1], other[1], None, tmp_path / "missing.pub"):
-        ours, theirs = campaign._rejection_signed(chain, key), findings._operator_signed(chain, key)
-        assert [ours(e) for e in made] == [theirs(e) for e in made], key
-    assert [campaign._rejection_signed(chain, keys[1])(e) for e in made] == [True, False, False]
+    yes = {"kind": "finding_confirmed", "said": "confirm"}
+    made = [rejected(chain, FIRST, keys[0]), rejected(chain, FIRST, other[0]), rejected(chain, FIRST), rejected(chain, FIRST, keys[0], **yes),
+            rejected(chain, FIRST, other[0], **yes), rejected(chain, FIRST, keys[0], kind="finding_confirmed"), rejected(chain, FIRST, keys[0], said="confirm")]
+    pinned = {"approvers": [{"name": "laptop", "credential_id": "c", "public_key": "x"}]}
+    for key, held_to in itertools.product((keys[1], other[1], None, tmp_path / "missing.pub"), (None, {}, pinned)):
+        ours, theirs = campaign._rejection_signed(chain, key, held_to), findings._operator_signed(chain, key, held_to)
+        assert [ours(e) for e in made] == [theirs(e) for e in made], (key, held_to)
+    # Each is a move only when its own kind of document was signed: a rejection's signature confirms nothing. The supervisor
+    # holds the scope, whose signer policy it is held to; with none a yes counts for nothing.
+    # A scope that takes passkeys alone leaves no yes and no no of the key file's.
+    one = [True] + [False] * 6
+    for held_to, want in (({}, [True, False, False, True, False, False, False]), (None, one), (pinned, [False] * 7)):
+        signed = campaign._rejection_signed(chain, keys[1], held_to)
+        assert [signed(e) for e in made] == [campaign._moves(e, signed) for e in made] == want, held_to
 
 
 def test_a_signer_pair_entry_that_does_not_hold_leaves_every_rejection_unsigned_for_the_supervisor(keys, tmp_path):  # noqa: F811
@@ -749,11 +761,13 @@ def test_a_child_that_says_met_reaches_nothing_with_no_loop_in_the_chain():
 def test_the_goal_checks_copies_equal_their_sources():
     # The ledger may not import findings (it reads a target's text); this test may.
     assert campaign.FINDING_MOVES == tuple(dict.fromkeys(kind for _from, kind, _to, _who in findings.TRANSITIONS))
-    assert campaign.FINDING_MOVES == ("finding_replayed", "finding_dropped", "finding_rejected", "finding_retest_fixed",
+    assert campaign.FINDING_MOVES == ("finding_replayed", "finding_dropped", "finding_rejected", "finding_confirmed", "finding_retest_fixed",
                                       "finding_retest_reproduced")
-    # The move that verifies a candidate; a retest that reproduces a fixed finding verifies it again, and is not one.
-    [verifies] = [kind for from_, kind, to, _who in findings.TRANSITIONS if (from_, to) == ("candidate", "verified")]
-    assert campaign.VERIFIED == verifies == "finding_replayed"
+    assert campaign.SIGNED_AS == findings.SIGNED_AS
+    # The verifier's move that verifies a candidate; a retest that reproduces a fixed finding verifies it again, and is not
+    # one. A person's yes verifies a business logic finding, which carries no risk a goal is held to.
+    verifies = [(kind, who) for from_, kind, to, who in findings.TRANSITIONS if (from_, to) == ("candidate", "verified")]
+    assert verifies == [("finding_replayed", "verifier"), ("finding_confirmed", "tester")] and campaign.VERIFIED == "finding_replayed"
     # The two goal kinds a scope may sign are the two the checks answer for; the third reason is the pass with gaps.
     from knight import scope
 

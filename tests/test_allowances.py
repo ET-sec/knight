@@ -155,8 +155,8 @@ def test_the_rows_w2_closed_say_so_and_what_reads_format_1_is_t1_23():
 
 
 def test_the_row_w3_closed_says_so_and_its_door_is_shut():
-    # Failing before W3: t1-13-report stood open while _signer_holds matched a digest of the Ed25519 value alone.
-    assert allowances.NOT_ALLOWANCES["t1-13"] == "closed: _signer_holds hashes the pair's whole document"
+    # Failing before W3: t1-13-report stood open while signer_holds matched a digest of the Ed25519 value alone.
+    assert allowances.NOT_ALLOWANCES["t1-13"] == "closed: audit.signer_holds hashes the pair's whole document"
     assert not allowances.is_open("t1-13-report")
     with pytest.raises(allowances.AllowanceClosed):
         allowances.require("t1-13-report")
@@ -188,7 +188,7 @@ PLACES = {
     "t1-22-bundle-witness": ({("src/knight/bundle.py", "witness"), ("checker/knight_check.py", "check_witness")}, OPERATOR),
     # Every place that reads format 1 history is named, as well as the verifier itself; K2 adds the checker's.
     "t1-23-signer-format-1": ({("src/knight/signer.py", "verify_classical"), ("src/knight/audit.py", "statement_signed"),
-                               ("src/knight/plan.py", "_scope_signature_problem"), ("src/knight/report.py", "_signed_value"),
+                               ("src/knight/plan.py", "_scope_signature_problem"), ("src/knight/audit.py", "signed_value"),
                                ("checker/knight_check.py", "history_signed")}, OPERATOR),
     # The TLS 1.3 floor closed TLS 1.2 on Knight's own link to the proxy and to the hosts it chooses.
     "t2-01-egress-tool-side": ({("sandbox/egress/serve.py", "server_context"), ("src/knight/egress.py", "Authority.make"), ("src/knight/egress.py", "Authority._sign")}, ("classical-tls-group", "ecdsa-p256", "classical-certificate")),

@@ -626,7 +626,7 @@ def test_the_attempt_log_records_the_profile(home, tmp_path, keys, capsys, docke
 def test_preflight_asks_the_gate_about_candidates_as_planned(home, tmp_path, keys, capsys, monkeypatch):
     seen = []
     real = gate.ask
-    monkeypatch.setattr(plan_module().gate, "ask", lambda call, s: seen.append(call) or real(call, s))
+    monkeypatch.setattr(plan_module().gate, "ask", lambda call, s, **k: seen.append(call) or real(call, s, **k))
     planned(tmp_path, keys, capsys)
     assert seen and all(c.get("planned") is True for c in seen)
 
@@ -721,6 +721,50 @@ def test_a_rule_that_names_a_profile_carries_it_into_calls_preflight_and_the_rec
     full["candidates"] = [dict(doc["candidates"][0], priority="1", cost=1, origin="rule", rule="x", factors={}, exec_sha256="e" * 64)]
     decision.record_plan(full, "plan.json")
     assert written[0]["candidates"][0]["profile"] == "baseline"
+
+
+ACCOUNTS = {"account": "other", "owner_account": "owner"}
+
+
+def test_a_candidates_accounts_reach_calls_and_preflight_and_a_candidate_without_gets_none(home, tmp_path, keys, monkeypatch):
+    # A rule that names the call's two test accounts (common_v2) puts them on its candidate, and every
+    # copy of the planned call carries them as the run loop will, so the gate is asked about the call that will run.
+    from knight import plan
+
+    row = {"lane": "web", "tool": "zap", "profile": "baseline", "target": "juice-shop.lab.test", "inputs": {}, "key": "web/zap"}
+    doc = {"engagement": "lab-001", "sha256": "a" * 64, "candidates": [dict(row, rank=1, **ACCOUNTS), dict(row, rank=2, key="web/zap/2")]}
+    first, second = plan.calls(doc, "r9")
+    assert {k: first[k] for k in ACCOUNTS} == ACCOUNTS and not set(ACCOUNTS) & set(second)
+    seen = []
+    monkeypatch.setattr(plan.gate, "ask", lambda call, s, **k: seen.append(call) or gate.Decision(True, []))
+    plan.preflight(doc, {})
+    assert {k: seen[0][k] for k in ACCOUNTS} == ACCOUNTS and not set(ACCOUNTS) & set(seen[1])
+    assert plan._accounts({"account": "a"}) == {"account": "a"} and plan._accounts({"why": "x"}) == {}
+
+
+@needs_opa
+def test_batch_sign_dry_runs_each_planned_call_with_its_candidates_accounts(home, tmp_path, keys, capsys, monkeypatch):
+    from types import SimpleNamespace
+
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    real = batch._ranks
+    monkeypatch.setattr(batch, "_ranks", lambda d, r: [dict(c, **ACCOUNTS) if c["rank"] == 1 else c for c in real(d, r)])
+    seen = []
+    monkeypatch.setattr(run, "execute", lambda call, *a, **k: seen.append(dict(call)) or SimpleNamespace(status="refused", reasons=["stop"], call=call))
+    with pytest.raises(batch.BatchError, match="^rank 1: stop; nothing was signed$"):
+        batch.sign(doc, verified(path, keys), keys[1], keys[0], "r9")
+    assert {k: seen[0][k] for k in ACCOUNTS} == ACCOUNTS
+
+
+def test_plan_dry_run_asks_about_each_planned_call_with_its_candidates_accounts(home, tmp_path, keys, capsys, monkeypatch):
+    from types import SimpleNamespace
+
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    doc = dict(doc, candidates=[dict(c, **ACCOUNTS) if c["rank"] == 1 else c for c in doc["candidates"]])
+    seen = []
+    monkeypatch.setattr(cli, "_dry_result", lambda call, *a, **k: seen.append(dict(call)) or SimpleNamespace(status="refused", reasons=["stop"]))
+    cli._dry_candidates(doc, verified(path, keys), keys[1])
+    assert {k: seen[0][k] for k in ACCOUNTS} == ACCOUNTS and all(not set(ACCOUNTS) & set(c) for c in seen[1:])
 
 
 def test_an_empty_profile_means_no_profile_everywhere(home, tmp_path, keys, capsys, docker):
@@ -852,12 +896,12 @@ def expand_for(doc, keys, **call):
 
 
 def test_a_batch_item_for_account_deploy_is_not_expanded_for_the_same_call_as_admin(keys):
-    with pytest.raises(batch.BatchError, match="batch rank 1 account 'deploy' does not match the call's 'admin'"):
+    with pytest.raises(batch.BatchError, match="batch rank 1 account is not the one the call names"):
         expand_for(account_batch(keys, account="deploy"), keys, account="admin")
 
 
 def test_a_batch_item_with_no_account_is_not_expanded_for_the_same_call_as_deploy(keys):
-    with pytest.raises(batch.BatchError, match="batch rank 1 account None does not match the call's 'deploy'"):
+    with pytest.raises(batch.BatchError, match="batch rank 1 account is not the one the call names"):
         expand_for(account_batch(keys), keys, account="deploy")
 
 
@@ -869,7 +913,7 @@ def test_a_batch_item_for_account_deploy_expands_for_that_call_with_the_account(
 
 
 def test_a_batch_item_for_account_deploy_is_not_expanded_for_the_call_with_no_account(keys):
-    with pytest.raises(batch.BatchError, match="batch rank 1 account 'deploy' does not match the call's None"):
+    with pytest.raises(batch.BatchError, match="batch rank 1 account is not the one the call names"):
         expand_for(account_batch(keys, account="deploy"), keys)
 
 
@@ -919,6 +963,38 @@ def test_the_batch_page_has_a_block_for_each_rank_and_a_line_for_each_argument()
     job = "infra/metasploit/check on juice-shop.lab.test:"
     assert said == [batch.summary(one), "", f"rank 1 {job}", "it runs this command line over IPv4, one argument on each line:", '  "check"', '  "a b"',
                     "", f"rank 2 {job}", "it runs this command line over IPv6, one argument on each line:", '  "check"', '  "c"']
+
+
+def test_the_batch_page_says_what_a_seeded_read_writes_and_no_other_rank_does():
+    # Two rules joined: the page's first line names the write, and the rank's own block follows it.
+    seed = dict(SUMMARY_ITEM, lane="web", tool="signin", profile="seed")
+    calls = {1: {"inputs": {"object": "/api/notes/1", "seed_field": "title"}}, 2: {"inputs": {}}}
+    said = batch.page(dict(BATCH_SUMMARY, items=[seed, dict(SUMMARY_ITEM, rank=2)]), {1: ["one"], 2: ["two"]}, calls)
+    assert said[0].count("THIS CALL WRITES a random canary into member title of /api/notes/1 with one PATCH") == 1
+    assert said[1:] == ["", "rank 1 web/signin/seed on juice-shop.lab.test:", "one", "", "rank 2 infra/metasploit/check on juice-shop.lab.test:", "two"]
+
+
+def test_approve_plan_shows_what_a_read_reads_before_the_signature_and_not_again_after(home, tmp_path, keys, capsys, monkeypatch):
+    # Failed before: the object and the marker came after the batch was signed.
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    item = {"rank": 1, "lane": "web", "tool": "signin", "profile": "swap", "target": "juice-shop.lab.test", "args_sha256": "a" * 64, "exec_sha256": "e" * 64, **ACCOUNTS}
+    candidate = dict(item, inputs={"object": "/api/notes/1", "marker": "knight-lab-note-of-owner"})
+    monkeypatch.setattr(cli, "_read_plan", lambda _path: dict(doc, candidates=[candidate]))
+
+    def sign(*args, before_signing, on_item, **kwargs):
+        on_item(item, ["the command line"])
+        before_signing([1])
+        print("SIGNED")
+        return {"items": [item], "plan_sha256": "b" * 64, "plan_entry": 1, "expires": "2026-01-01T00:00:00Z"}
+
+    monkeypatch.setattr(batch, "sign", sign)
+    capsys.readouterr()
+    code, *_ = sign_batch(tmp_path, keys, capsys, path=path, doc=doc)
+    assert code == 0
+    lines = capsys.readouterr().out.splitlines()
+    at = lines.index("rank 1 signin on juice-shop.lab.test as account other, reading what account owner owns:")
+    assert lines[at + 1:at + 5] == ["  the command line", "  object /api/notes/1", "  marker knight-lab-note-of-owner", "SIGNED"]
+    assert sum("knight-lab-note-of-owner" in line or "/api/notes/1" in line for line in lines) == 2
 
 
 def test_the_batch_summary_names_each_item_account():

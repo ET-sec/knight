@@ -33,7 +33,10 @@ def _checker(tmp_path, monkeypatch, dirs):
     (tmp_path / "containers/crawler").mkdir(parents=True)
     (tmp_path / "containers/browser").mkdir(parents=True)
     # The browse profile builds from containers/browser/, which is a browser folder by the image its Dockerfile names.
-    shutil.copy(REPO / "containers/browser" / "Dockerfile", tmp_path / "containers/browser" / "Dockerfile")
+    # Playwright's second image, containers/browser-signin/, is one too, held to the first's base and packages.
+    (tmp_path / "containers/browser-signin").mkdir(parents=True)
+    for name in ("containers/browser/Dockerfile", "containers/browser/requirements.txt", "containers/browser/tool.lock", "containers/browser-signin/Dockerfile", "containers/browser-signin/requirements.txt"):
+        shutil.copy(REPO / name, tmp_path / name)
     (tmp_path / "containers/zap").mkdir(parents=True)
     (tmp_path / "containers/zap-active").mkdir(parents=True)
     (tmp_path / "containers/osint").mkdir(parents=True)
@@ -54,6 +57,10 @@ def _checker(tmp_path, monkeypatch, dirs):
     (tmp_path / "containers/confirm").mkdir(parents=True)
     (tmp_path / "containers/smugglex").mkdir(parents=True)
     (tmp_path / "containers/wcvs").mkdir(parents=True)
+    # The disguised crawl's wrapper folder, which its catalog entry names; and since its run arm came its
+    # profile builds from it, a browser folder by the image its Dockerfile names.
+    (tmp_path / "containers/stealth").mkdir(parents=True)
+    shutil.copy(REPO / "containers/stealth" / "Dockerfile", tmp_path / "containers/stealth" / "Dockerfile")
     gitrepo.init(tmp_path)
     gitrepo.stage(tmp_path, ".")
     spec = importlib.util.spec_from_file_location("check_repo_under_test", REPO / "scripts" / "check_repo.py")
@@ -519,7 +526,8 @@ def test_zap_active_base_must_equal_zaps_locked_base(check):
 
     assert run() == []
     # The checker reads images.STAGED from its source, since the repo-checks job does not install what knight.images imports.
-    assert check.mod._staged_table() == {"zap-active": (("harden.py", "zap"),)}
+    assert check.mod._staged_table() == {"zap-active": (("harden.py", "zap"),),
+                                         "stealth": (("browse.py", "browser"),)}
     locked = json.loads((REPO / "containers/zap" / "tool.lock").read_text())["artifacts"][0]["ref"]
     assert f"FROM {locked}\n" in real
     # A base bumped in containers/zap-active/Dockerfile alone, or in containers/zap/tool.lock alone, fails: both FROM lines move together.
@@ -562,6 +570,56 @@ def test_zap_active_base_must_equal_zaps_locked_base(check):
     profile.write_text(profile.read_text().replace("build: zap\n", "build: zap-active\n"))
     assert check() == []
     assert "catalog: profiles/web/zap.baseline.yaml builds containers/zap-active/, which is not zap's wrapper folder" in check(lambda t: t["zap"].pop("extra_builds"))
+
+
+def test_an_extra_build_beside_a_lock_of_wheels_takes_the_wrappers_own_base_and_its_packages_by_hash(check):
+    """containers/browser/tool.lock names wheels and no base image, so check_extra_builds holds containers/browser-signin/ to
+    the base containers/browser/Dockerfile builds from and to containers/browser/requirements.txt byte for byte, installed by hash alone.
+    Failed before it: any extra build of Playwright was refused as a lock whose base cannot be read."""
+    tools = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]
+    assert tools["playwright"]["wrapper"] == "browser/" and tools["playwright"]["extra_builds"] == ["browser-signin"]
+    root, folder = check.root, check.root / "containers/browser-signin"
+    real, pinned = (folder / "Dockerfile").read_text(), (folder / "requirements.txt").read_bytes()
+
+    def run():
+        errors = []
+        check.mod.check_extra_builds(errors)
+        return [e for e in errors if e.startswith("containers/browser")]
+
+    assert run() == []
+    base = next(line for line in (REPO / "containers/browser" / "Dockerfile").read_text().splitlines() if line.startswith("FROM ")).split()[1]
+    other = base.split("@")[0] + "@sha256:" + "0" * 64
+    # A base bumped in one of the two files alone fails, whichever it is.
+    moved = f"its base {other} is not {base}, the base containers/browser/Dockerfile builds from; playwright's images move to a new base together"
+    (folder / "Dockerfile").write_text(real.replace(f"FROM {base}\n", f"FROM {other}\n"))
+    assert run() == [f"containers/browser-signin/Dockerfile: {moved}"]
+    (folder / "Dockerfile").write_text(real)
+    first = (root / "containers/browser" / "Dockerfile").read_text()
+    (root / "containers/browser" / "Dockerfile").write_text(first.replace(f"FROM {base}\n", f"FROM {other}\n"))
+    assert run() == [f"containers/browser-signin/Dockerfile: its base {base} is not {other}, the base containers/browser/Dockerfile builds from; "
+                     "playwright's images move to a new base together"]
+    # A wrapper folder with no FROM line gives no base to hold it to, which is refused and never passed over.
+    (root / "containers/browser" / "Dockerfile").write_text("# nothing\n")
+    [error] = run()
+    assert error.startswith("containers/browser-signin/Dockerfile: cannot read containers/browser/tool.lock to compare its base: ") and "no FROM line" in error
+    (root / "containers/browser" / "Dockerfile").write_text(first)
+    # Its packages: another hash, a missing file, a link, and an install that does not check the hashes.
+    (folder / "requirements.txt").write_bytes(pinned + b"# one more line\n")
+    assert run() == ["containers/browser-signin/requirements.txt: differs from containers/browser/requirements.txt, whose wheels containers/browser/tool.lock locks; copy it"]
+    (folder / "requirements.txt").unlink()
+    missing = ["containers/browser-signin/requirements.txt: missing, or a link; browser-signin installs the packages containers/browser/requirements.txt pins"]
+    assert run() == missing
+    (folder / "requirements.txt").symlink_to(root / "containers/browser" / "requirements.txt")
+    assert run() == missing
+    (folder / "requirements.txt").unlink()
+    (folder / "requirements.txt").write_bytes(pinned)
+    (folder / "Dockerfile").write_text(real.replace(" --require-hashes", ""))
+    [error] = run()
+    assert error.startswith("containers/browser-signin/Dockerfile: pip installs without --require-hashes -r requirements.txt")
+    (folder / "Dockerfile").write_text(real)
+    # And no lock of its own: containers/browser/tool.lock is the tool's one lock.
+    (folder / "tool.lock").write_text("{}")
+    assert run() == ["containers/browser-signin/tool.lock: browser-signin holds its own tool lock; playwright's image is locked once, in containers/browser/tool.lock, so delete it"]
 
 
 def test_an_in_house_tool_builds_from_its_code_folder(check):
@@ -1572,7 +1630,8 @@ def test_mcp_call_is_in_house_with_a_code_folder_two_profiles_and_a_profile_file
 # takes a lab test account's sealed password the same way.
 STDIN_KEY_PROFILES = ("profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml",
                       "profiles/web/signin.account.yaml", "profiles/web/signin.swap.yaml", "profiles/web/signin.seed.yaml",
-                      "profiles/web/signin.upgrade.yaml")
+                      "profiles/web/signin.swaplist.yaml", "profiles/web/signin.upgrade.yaml", "profiles/web/playwright.workflow.yaml",
+                      "profiles/web/playwright.variant.yaml")
 
 
 def _stdin_key(data):
@@ -1670,22 +1729,26 @@ def test_canary_plant_is_in_house_with_a_code_folder_and_its_profile_files_match
             "profile from the catalog") in check()
 
 
-# The signin tool enters the catalog as proposed, which the gate refuses, with its one profile,
+# The signin tool entered the catalog as proposed, which the gate refuses, with its one profile,
 # account, reaching one port of the target and carrying credential_use, so a call that signs in never runs as an
-# automatic step. Failed before the fix: the catalog had no signin entry.
-def test_the_signin_entry_is_proposed_and_names_its_account_profile_one_port_and_credential_use(check):
+# automatic step. Failed before the fix: the catalog had no signin entry. The signin move made it
+# current, reviewed that day, with every never-auto effect kept and a profile file for each catalog profile; this
+# failed before the move, while the entry was proposed.
+def test_the_signin_entry_is_current_and_names_its_account_profile_one_port_and_credential_use(check):
     entry = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["signin"]
-    assert entry["status"] == "proposed"
+    assert entry["status"] == "current" and str(entry["last_reviewed"]) == "2026-12-22"
+    assert "signed approval" in entry["notes"] and ".lab.test" in entry["notes"]
     assert (entry["lanes"], entry["class"], entry["origin"], entry["code"]) == (["web"], "verify", "in_house", "signin/")
     # The two-account read, swap, comes with the same class, port rule and effect. The seeded read, seed, changes
     # the owner's object: exploit class, with data_change beside credential_use.
     # The WebSocket upgrade check, upgrade, comes with the account's class, port rule and effect.
-    assert entry["profiles"] == {"account": "verify", "swap": "verify", "seed": "exploit", "upgrade": "verify"}
-    assert entry["single_port"] == ["account", "swap", "seed", "upgrade"]
-    assert entry["profile_never_auto"] == {"account": ["credential_use"], "swap": ["credential_use"],
+    assert entry["profiles"] == {"account": "verify", "swap": "verify", "swaplist": "verify", "seed": "exploit", "upgrade": "verify"}
+    assert entry["single_port"] == ["account", "swap", "swaplist", "seed", "upgrade"]
+    assert entry["profile_never_auto"] == {"account": ["credential_use"], "swap": ["credential_use"], "swaplist": ["credential_use"],
                                            "seed": ["credential_use", "data_change"], "upgrade": ["credential_use"]}
     assert "never_auto" not in entry
-    assert (REPO / "profiles" / "web" / "signin.account.yaml").is_file()
+    for name in entry["profiles"]:
+        assert (REPO / "profiles" / "web" / f"signin.{name}.yaml").is_file(), name
     assert check() == []
 
 

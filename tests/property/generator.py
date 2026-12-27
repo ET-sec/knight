@@ -156,11 +156,15 @@ SINGLE_PORT = {
     ("api-map", "static"),
     # The two-account read and the seeded read, reaching the same one port.
     ("signin", "swap"),
+    ("signin", "swaplist"),
     ("signin", "seed"),
     # The race profile, reaching the one port of the request it sends again, as replay send does.
     ("replay", "race"),
     # The browser job, reaching the one port of the lab origin.
     ("playwright", "browse"),
+    # The signed-in workflow map, reaching the one port of the lab origin its account signs in to.
+    ("playwright", "workflow"),
+    ("playwright", "variant"),
     # The request smuggling scan, reaching the one port of its staging target.
     ("smugglex", "scan"),
     # The cache poisoning scan, reaching the one port of its staging target.
@@ -169,6 +173,8 @@ SINGLE_PORT = {
     ("signin", "upgrade"),
     # The browser map profile, reaching the one port of the origin whose pages it maps, as the static map does.
     ("api-map", "browser"),
+    # The disguised crawl, reaching the one port of the origin whose typed pages it opens.
+    ("stealth", "crawl"),
 }
 # The lane/class pairs the catalog's tools reach, the list a letter scope signs when the client's rules of engagement
 # allow every technique. A letter scope needs a list; the cases that are not about it carry this one.

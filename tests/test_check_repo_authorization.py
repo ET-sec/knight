@@ -139,7 +139,7 @@ def test_doh_never_calls_create_default_context(check, call):
 # Each test below failed before scripts/check_repo.py check_tool_trust: no tool folder held cacert.pem, and nothing read
 # a tool folder for a check turned off.
 
-TOOL_FOLDERS = ("agent-scan", "canary", "garak", "mcp-call", "mcpfuzz", "pyrit", "signin")
+TOOL_FOLDERS = ("agent-scan", "browser-signin", "canary", "garak", "mcp-call", "mcpfuzz", "pyrit", "signin")
 
 
 @pytest.fixture
@@ -318,7 +318,9 @@ def test_a_client_context_and_a_literal_import_pass(tools, planted):
     assert _errors(tools, "check_tool_trust") == []
 
 
-@pytest.mark.parametrize("word", ["--ignore-certificate-errors", "ignoreHTTPSErrors"])
+# ignore_https_errors is Playwright's Python name for the switch, the one containers/browser/browse.py uses. Failed before: the check
+# knew the JavaScript name and Chromium's flag alone (pool row R26).
+@pytest.mark.parametrize("word", ["--ignore-certificate-errors", "ignoreHTTPSErrors", "ignore_https_errors"])
 def test_a_browser_switch_that_ignores_certificate_errors_is_refused_in_a_tool_folder(tools, word):
     path = tools.root / "containers/garak" / "README.md"
     path.write_text(path.read_text(encoding="utf-8") + f"\nstart the browser with {word}\n", encoding="utf-8")

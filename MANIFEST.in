@@ -5,6 +5,7 @@ graft sandbox/guard
 graft sandbox/broker
 graft sandbox/egress
 graft containers/browser
+graft containers/browser-signin
 graft containers/crawler
 graft containers/zap
 graft containers/zap-active

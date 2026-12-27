@@ -12,7 +12,7 @@
 # the jobs before the real timeout bites, and holds timeout-minutes at 45 or less and runs-on to ubuntu-24.04.
 #
 # Every number below is measured on run 51794078655 (2026-12-25, the pull request run of fef6068d, lab to lab-5 all
-# green), but the install: setup_seconds is the job's wall clock less its live step's, both from the run's step times;
+# green), but the install and where a row's comment says projected: setup_seconds is the job's wall clock less its live step's, both from the run's step times;
 # each module row is its knight-shard seconds, the first module's less that job's install. A module that moved keeps the
 # seconds it took in the job that ran it: the agents, the crash points and ZAP's API scan came from lab, and ZAP's
 # callback scan from lab-2, to lab-4. That scan, the guard's live counts from lab-2 and the staging smuggle and cache tests
@@ -59,7 +59,9 @@ install_seconds = 630.32
 "tests/live/test_m5_exit.py" = 452.679
 "tests/live/test_memory_record_live.py" = 12.932
 "tests/live/test_accounts_live.py" = 17.17
-"tests/live/test_swap_live.py" = 38.399
+# 38.399 s measured on the run above, plus 25 s, projected, for the list calls: one more call in each of its two tests, two
+# sign-ins and three objects each. Replaced by the measured number after lab-2's first run with them.
+"tests/live/test_swap_live.py" = 63.399
 "tests/live/test_m5_proxy_exit.py" = 85.954
 
 [lab-3]
@@ -99,8 +101,21 @@ setup_seconds = 31
 install_seconds = 630.32
 
 [lab-5.modules]
-"tests/live/test_browser_egress_live.py" = 236.795
+# Plus 60 s, projected: the clean-image probe builds and reads the signed-in browser's own image too,
+# its base already pulled, one install step and the probe. Replaced with the measured number after lab-5's first run with it.
+"tests/live/test_browser_egress_live.py" = 296.795
 "tests/live/test_relay_live.py" = 29.072
+# A projection, not a CI measurement: the bot check page's compose
+# start with its build, 20 s, seven crawl and browse calls behind the relay at 25.3 s each, 30 s more for the hung page's
+# step, and 10 percent. Replaced with the measured number after lab-5's first run with this module.
+"tests/live/test_stealth_live.py" = 249.8
+# A projection, never run: thirteen browser runs behind the relay at 10.3 s each, five waits of 5 s
+# for a marker that never comes, 10 percent more, and the lab's start with apishop and its accounts at 60 s. Replaced with
+# the measured number after lab-5's first run with this module.
+"tests/live/test_workflow_live.py" = 234.8
+# A projection, never run: three calls of the sign-in tool at 12 s each and the lab's start with apishop and its accounts
+# at 60 s, 10 percent more. Replaced with the measured number after lab-5's first run with this module.
+"tests/live/test_seed_live.py" = 105.6
 "tests/live/test_oast_live.py" = 122.968
 
 # The sixth lab job. Its set-up is a projection, the largest of lab-2 to lab-5 (lab alone runs the

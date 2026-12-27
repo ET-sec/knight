@@ -9,6 +9,7 @@ dropped before anything reads it. Each test here failed before the fix: no api-m
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -573,7 +574,7 @@ def test_a_crawl_whose_every_page_is_left_off_for_its_shape_is_refused_in_words_
 def test_note_summary_writes_past_wall_beside_the_summary():
     extra = {"api_map": {"found": 2, "cut": False}, "relay": {"counts": {"requests_forwarded": 4}}}
     summary = {"stopped": False, "reason": None, "done": 2, "listed": 2, "passed": 1}
-    assert run.note_summary(extra, [], summary) == []
+    assert run.note_summary(extra, [], summary, "api_map_v1") == []
     assert extra["api_map"]["past_wall"] == 3 and extra["api_map"]["passed"] == 1
 
 
@@ -629,9 +630,9 @@ def test_a_browser_map_call_needs_the_commands_reader_as_the_static_one_does(hom
 
 # W3a of 17B's relay wiring: a browser map
 # meets its fixed-words refusals in this order, the first three before the gate, before any sealed record is read and
-# before any docker command: https, since the relay ends no TLS; on a Mac, a call bound for knight-net, whose rootless
-# daemon is not yet measured for the relay's owner rule, with no daemon asked; the relay's image not installed; and
-# then its page list, from the sealed crawl records. Failed before W3a: every call was refused after its page list.
+# before any docker command: https, since the relay ends no TLS; the relay's image not installed; and then its page
+# list, from the sealed crawl records. Failed before W3a: every call was refused after its page list. The Mac's own
+# hold of a knight-net call before the gate was lifted, once W6 measured its daemon.
 def test_a_browser_map_meets_its_refusals_in_order_before_the_gate_with_no_docker_command(home, net_scope, docker, monkeypatch):
     monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
     monkeypatch.setattr(run, "on_macos", lambda: True)
@@ -640,9 +641,9 @@ def test_a_browser_map_meets_its_refusals_in_order_before_the_gate_with_no_docke
     scope, public = net_scope
     https = run.execute(dict(BROWSER, inputs={"scheme": "https", "port": 3000}), scope, public, dry_run=True)
     assert (https.reasons, https.failure_class) == ([run.RELAY_HTTPS], run.failure.POLICY)
-    held = run.execute(dict(BROWSER), scope, public, dry_run=True)
-    assert (held.reasons, held.failure_class) == ([run.RELAY_KNIGHT_NET_UNMEASURED], run.failure.POLICY)
-    # Off a Mac the daemon's own word decides, once it is asked after the gate (relay_held); the image's refusal is next.
+    # A Mac no longer holds a knight-net call before the gate; there, as off a Mac, the daemon's own
+    # word decides once it is asked after the gate (relay_held), and the image's refusal is next.
+    assert run.execute(dict(BROWSER), scope, public, dry_run=True).reasons == [run.RELAY_NOT_INSTALLED]
     monkeypatch.setattr(run, "on_macos", lambda: False)
     assert run.execute(dict(BROWSER), scope, public, dry_run=True).reasons == [run.RELAY_NOT_INSTALLED]
     monkeypatch.setattr(run, "relay_installed", lambda: True)
@@ -651,9 +652,9 @@ def test_a_browser_map_meets_its_refusals_in_order_before_the_gate_with_no_docke
     assert docker.calls == []
 
 
-def test_a_mac_holds_only_a_browser_map_bound_for_knight_net(home, verified, monkeypatch):
-    """The Mac's hold is knight-net's alone: a browser map whose scope names the lanes daemon meets the image's refusal
-    next, and a call of another profile meets none of the relay's refusals."""
+def test_on_a_mac_a_browser_map_meets_the_images_refusal_before_the_gate_and_no_other_profile_meets_any(home, verified, monkeypatch):
+    """A Mac holds no browser map before the gate any more; one whose image is not
+    installed meets the image's refusal, and a call of another profile meets none of the relay's refusals."""
     monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
     monkeypatch.setattr(run, "on_macos", lambda: True)
     assert run.execute(dict(BROWSER), verified[0], verified[2], dry_run=True).reasons == [run.RELAY_NOT_INSTALLED]
@@ -679,8 +680,8 @@ def test_no_shipped_profile_maps_pages_behind_the_egress_proxy_so_its_knight_net
 def test_a_real_run_with_no_reader_meets_the_relays_refusal_before_the_reader_check_and_counts_it_as_policy(home, verified, monkeypatch):
     """The order holds on a real run, which the reader check is not skipped on, so
     a call with no reader and no relay image is refused as the image's, never as the reader's; and both of the relay's
-    harness refusals count as policy refusals, the safe side, as the page list's refusal does. The Mac's hold reads
-    the one tested platform check, run.on_macos."""
+    harness refusals count as policy refusals, the safe side, as the page list's refusal does. The one tested
+    platform check is run.on_macos, which relay_held reads past the gate."""
     monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
     crawl([page("/"), page("/shop")])
     result = run.execute(dict(BROWSER), verified[0], verified[2])
@@ -709,9 +710,12 @@ MAPPED = map_output(browser_page("/p0"), browser_page("/p1"), browser_request(pa
                     browser_summary(pages=2, opened=2, passed=2, answered=1))
 
 
-def behind_relay(verified, monkeypatch, report=RELAY_REPORT, **fake_set):
+def behind_relay(verified, monkeypatch, report=RELAY_REPORT, mac=False, **fake_set):
     """A browser map call past its refusals, behind the fake backend, whose relay says `report` at its close; `fake_set`
-    sets attributes of the fake (its daemon, rootless, userns). Returns the fake and the command's reader."""
+    sets attributes of the fake (its daemon, rootless, userns). `mac` is the machine the call runs on, said here for every
+    call: the fake's daemon is rootful unless told, which runs behind the relay off a Mac and never on one.
+    Returns the fake and the command's reader."""
+    monkeypatch.setattr(run, "on_macos", lambda: mac)
     crawl([page("/p0"), page("/p1")])
     monkeypatch.setattr(run, "relay_installed", lambda: True)
     monkeypatch.setattr(run, "relay_image", lambda box, engagement, bound: RELAY_IMAGE)
@@ -796,13 +800,16 @@ def test_a_browser_map_whose_relay_did_not_start_is_refused_with_nothing_sent(ho
     assert bool(call_entry().get("unstopped")) is (left is not None)
 
 
-@pytest.mark.parametrize("rootless, userns", [(True, False), (False, True), (None, False), (False, None)])
-def test_off_a_mac_a_knight_net_daemon_that_is_not_rootful_holds_a_browser_map_before_any_guard(home, verified, monkeypatch, rootless, userns):
+# The listed rootless shape (True, False) runs under a listed guard; every shape here is
+# held, whatever the guard (stood in as listed, so the hold is the daemon's word's alone).
+@pytest.mark.parametrize("rootless, userns", [(True, True), (False, True), (None, False), (False, None), (True, None)])
+def test_a_knight_net_daemon_of_no_listed_shape_holds_a_browser_map_before_any_guard(home, verified, monkeypatch, rootless, userns):
     """The half off macOS: the daemon's own word, read where the gVisor check reads it, after the
     gate and before any holder, guard or claim; a userns-remapped daemon is held too (its notes), and so is one that
     says nothing of a remap, as Docker's reply with no options says it. The hold counts as a
-    policy refusal, as the Mac's does before the gate (the safe side)."""
+    policy refusal, as the relay's refusals before the gate do (the safe side)."""
     monkeypatch.setattr(run, "on_macos", lambda: False)
+    monkeypatch.setattr(run, "_guard_measured", lambda: True)
     fake, reader = behind_relay(verified, monkeypatch, rootless=rootless, userns=userns,
                                 daemon=run.daemons.Daemon(run.daemons.KNIGHT_NET, conftest.TEST_DAEMON.host))
     result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
@@ -826,19 +833,180 @@ def test_past_the_gate_a_relay_image_not_installed_is_refused_in_the_relays_word
     assert asked and run.failure.counted(call_entry()) and not [r for r in fake.runs if r.profile_id == "api-map.browser"]
 
 
-def test_relay_held_reads_the_daemons_own_word_on_every_daemon():
+@pytest.mark.parametrize("mac", [False, True])
+def test_relay_held_reads_the_daemons_own_word_on_every_daemon(monkeypatch, mac):
+    # Every daemon is held on its own word, never let through on its name. Off
+    # a Mac, a daemon that says rootful with no remap runs a call behind the relay, whatever its name, and nothing else
+    # does: a rootless daemon there is no shape anyone measured. On a Mac, exactly the shape W6 measured runs it:
+    # knight-net's rootless daemon with no remap under a listed guard folder (stood in here, so no case hangs on this
+    # checkout's guard folder). Failed before (lift r3): a rootless knight-net under a listed guard
+    # ran off a Mac too, and a daemon of another name was never held.
     browser = profile.load("web", "api-map", catalog_profile="browser")
     static = profile.load("web", "api-map", catalog_profile="static")
     net = {"name": run.daemons.KNIGHT_NET, "host": "unix:///knight-net.sock", "rootless": False, "userns": False}
-    assert run.relay_held(browser, net) is None and run.relay_held(static, {**net, "rootless": True}) is None
-    for word in ({"rootless": True}, {"userns": True}, {"rootless": None}, {"userns": None}):
-        assert run.relay_held(browser, {**net, **word}) == run.RELAY_KNIGHT_NET_UNMEASURED, word
-    # knight-net was known by its name alone, so a daemon of another name that is not
-    # plainly rootful with no remap was let through. Every daemon is held on its own word now. Failed before: None.
     lanes = {**net, "name": "lanes", "host": "unix:///var/run/docker.sock"}
-    assert run.relay_held(browser, {**lanes, "rootless": True}) == run.RELAY_KNIGHT_NET_UNMEASURED
-    assert run.relay_held(browser, {**lanes, "userns": None}) == run.RELAY_KNIGHT_NET_UNMEASURED
-    assert run.relay_held(browser, lanes) is None
+    held = run.RELAY_KNIGHT_NET_UNMEASURED
+    monkeypatch.setattr(run, "on_macos", lambda: mac)
+    monkeypatch.setattr(run, "_guard_measured", lambda: True)
+    # A call that runs behind no relay is never held.
+    assert run.relay_held(static, {**net, "rootless": True}) is None and run.relay_held(static, {**lanes, "userns": None}) is None
+    # Rootful with no remap: off a Mac on any daemon; never on a Mac.
+    assert run.relay_held(browser, net) == (held if mac else None)
+    assert run.relay_held(browser, lanes) == (held if mac else None)
+    # Rootless with no remap under a listed guard: on a Mac's knight-net alone.
+    assert run.relay_held(browser, {**net, "rootless": True}) == (None if mac else held)
+    assert run.relay_held(browser, {**lanes, "rootless": True}) == held
+    for word in ({"userns": True}, {"rootless": None}, {"userns": None}, {"rootless": True, "userns": True},
+                 {"rootless": True, "userns": None}):
+        assert run.relay_held(browser, {**net, **word}) == held, word
+        assert run.relay_held(browser, {**lanes, **word}) == held, word
+    # An unlisted guard folder holds the measured shape too.
+    monkeypatch.setattr(run, "_guard_measured", lambda: False)
+    assert run.relay_held(browser, {**net, "rootless": True}) == held
+
+
+@pytest.mark.parametrize("mac", [False, True])
+def test_the_lift_lets_no_signed_in_workflow_onto_a_macs_knight_net(monkeypatch, mac):
+    # A signed-in workflow map (playwright.workflow and playwright.variant) stays held on a
+    # Mac's knight-net, in the measured shape too, until a run has shown it; off a Mac the hold is the plain one.
+    browser = profile.load("web", "api-map", catalog_profile="browser")
+    net = {"name": run.daemons.KNIGHT_NET, "host": "unix:///knight-net.sock", "rootless": True, "userns": False}
+    monkeypatch.setattr(run, "on_macos", lambda: mac)
+    monkeypatch.setattr(run, "_guard_measured", lambda: True)
+    assert run.MAC_UNSHOWN_PROFILES == (*profile.WORKFLOW_PROFILES, "stealth.crawl") and "playwright.workflow" in run.MAC_UNSHOWN_PROFILES
+    for workflow_id in profile.WORKFLOW_PROFILES:
+        workflow = profile.load("web", "playwright", catalog_profile=workflow_id.partition(".")[2])
+        assert profile.behind_relay(workflow)
+        assert run.relay_held(workflow, net) == (run.RELAY_WORKFLOW_UNSHOWN if mac else run.RELAY_KNIGHT_NET_UNMEASURED)
+        assert run.relay_held(workflow, {**net, "rootless": False}) == (run.RELAY_KNIGHT_NET_UNMEASURED if mac else None)
+    # The browser map itself runs in the measured shape on a Mac.
+    assert run.relay_held(browser, net) == (None if mac else run.RELAY_KNIGHT_NET_UNMEASURED)
+
+
+def test_relay_held_asks_the_one_predicate_that_covers_every_profile_behind_the_relay(monkeypatch):
+    # Two names for "runs behind the relay" survive the join of parts 8 and 9, and one
+    # covers all four profiles (the browser map, the disguised crawl, the workflow and its variant). The hold asks that
+    # one, profile.behind_relay, never maps_pages: a profile it names is held though it maps no pages. Failed before:
+    # relay_held asked maps_pages.
+    static = profile.load("web", "api-map", catalog_profile="static")
+    monkeypatch.setattr(run, "on_macos", lambda: True)
+    monkeypatch.setattr(run, "_guard_measured", lambda: True)
+    monkeypatch.setattr(run.profile, "behind_relay", lambda prof: True)
+    net = {"name": run.daemons.KNIGHT_NET, "host": "unix:///knight-net.sock", "rootless": False, "userns": False}
+    assert not run.maps_pages(static) and run.relay_held(static, net) == run.RELAY_KNIGHT_NET_UNMEASURED
+    assert "maps_pages" not in inspect.getsource(run.relay_held) and "profile.behind_relay(prof)" in inspect.getsource(run.relay_held)
+
+
+def test_each_listed_guard_names_its_record_in_a_file_that_names_it():
+    # A listed hash carries the date and the words of its record, and the record file names the
+    # hash on the row with that date. The list is never what a red test asks to grow: no test here asks for this
+    # checkout's guard folder to be listed.
+    records = (Path(run.__file__).resolve().parents[2] / run.RELAY_GUARD_RECORDS).read_text(encoding="utf-8")
+    assert run.RELAY_LISTED_GUARDS and "4e7442a11c78149c" in run.RELAY_LISTED_GUARDS
+    for guard_hash, (date, said) in run.RELAY_LISTED_GUARDS.items():
+        rows = [line for line in records.splitlines() if line.startswith(f"| {guard_hash} | {date} |")]
+        assert len(rows) == 1, guard_hash
+        assert ("**Measured.**" in rows[0]) is said.startswith("measured:"), guard_hash
+    # An older folder is read, not measured. The entries not begun
+    # "measured:" are exactly it.
+    assert run.RELAY_LISTED_GUARDS["6e16f22d9fd2a96d"][1].startswith("read as unchanged")
+    assert {h for h, (_, said) in run.RELAY_LISTED_GUARDS.items() if not said.startswith("measured:")} == {"6e16f22d9fd2a96d"}
+
+
+@pytest.mark.parametrize("mac", [False, True])
+def test_the_lift_lets_no_disguised_crawl_onto_a_macs_knight_net(monkeypatch, mac):
+    """Part 9's disguised crawl, stealth.crawl, runs behind the relay too, and no one
+    has run one on a Mac's knight-net, so it stays held there in the measured shape until a run has shown it, as the
+    signed-in workflow maps do. Asked of the crawl's own profile, part 9's. Failed before: the measured shape
+    on a Mac let it through (None)."""
+    net = {"name": run.daemons.KNIGHT_NET, "host": "unix:///knight-net.sock", "rootless": True, "userns": False}
+    monkeypatch.setattr(run, "on_macos", lambda: mac)
+    monkeypatch.setattr(run, "_guard_measured", lambda: True)
+    crawl = profile.load("web", "stealth", catalog_profile="crawl")
+    assert crawl.data["id"] == "stealth.crawl"
+    assert profile.behind_relay(crawl) and "stealth.crawl" in run.MAC_UNSHOWN_PROFILES
+    assert run.relay_held(crawl, net) == (run.RELAY_CRAWL_UNSHOWN if mac else run.RELAY_KNIGHT_NET_UNMEASURED)
+    assert "disguised crawl is not yet shown on a Mac's knight-net" in run.RELAY_CRAWL_UNSHOWN
+
+
+def test_this_trees_guard_folder_is_held_on_a_macs_knight_net(monkeypatch):
+    """The lift rides with the Mac still held. This tree's guard folder,
+    4a7fb433bc7efdd4, is on no list, so a browser map on a Mac's knight-net in the measured shape is refused, and the
+    record file says so. It goes red if the folder joins RELAY_LISTED_GUARDS with no row of its own, and asks again if
+    sandbox/guard/ changes, since then this is no longer the folder it holds."""
+    today = run.images.tag("guard").split(":")[1]
+    assert today == "4a7fb433bc7efdd4", today
+    assert today not in run.RELAY_LISTED_GUARDS and run._guard_measured() is False
+    monkeypatch.setattr(run, "on_macos", lambda: True)
+    browser = profile.load("web", "api-map", catalog_profile="browser")
+    net = {"name": run.daemons.KNIGHT_NET, "host": "unix:///knight-net.sock", "rootless": True, "userns": False}
+    assert run.relay_held(browser, net) == run.RELAY_KNIGHT_NET_UNMEASURED
+    records = (Path(run.__file__).resolve().parents[2] / run.RELAY_GUARD_RECORDS).read_text(encoding="utf-8")
+    assert "**Today, on a Mac, every browser map is still refused.** This tree's guard folder, 4a7fb433bc7efdd4, has no row" in records
+    assert not [line for line in records.splitlines() if line.startswith(f"| {today} |")]
+
+
+def test_guard_measured_holds_a_folder_whose_hash_cannot_be_read_or_is_not_listed(monkeypatch):
+    # _guard_measured is True for a listed hash alone; an unlisted one and one that cannot be read
+    # are a hold.
+    monkeypatch.setattr(run.images, "tag", lambda folder, root=None: "knight-guard:4e7442a11c78149c")
+    assert run._guard_measured() is True
+    monkeypatch.setattr(run.images, "tag", lambda folder, root=None: "knight-guard:0000000000000000")
+    assert run._guard_measured() is False
+
+    def unreadable(folder, root=None):
+        raise run.images.ImageError("build folder guard holds a symbolic link")
+
+    monkeypatch.setattr(run.images, "tag", unreadable)
+    assert run._guard_measured() is False
+
+    def unreachable(folder, root=None):
+        raise OSError("sandbox/guard/ could not be read")
+
+    monkeypatch.setattr(run.images, "tag", unreachable)
+    assert run._guard_measured() is False
+
+
+# The run loop itself, off a Mac, on knight-net's rootless daemon with no remap under a listed guard:
+# no one measured that shape off a Mac, so the call is held before any guard, counted (lift r3 let it through).
+def test_off_a_mac_a_rootless_knight_net_is_held_under_a_listed_guard_too(home, verified, monkeypatch):
+    monkeypatch.setattr(run, "on_macos", lambda: False)
+    monkeypatch.setattr(run, "_guard_measured", lambda: True)
+    fake, reader = behind_relay(verified, monkeypatch, rootless=True, userns=False,
+                                daemon=run.daemons.Daemon(run.daemons.KNIGHT_NET, conftest.TEST_DAEMON.host))
+    result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
+    assert (result.reasons, result.failure_class) == ([run.RELAY_KNIGHT_NET_UNMEASURED], run.failure.POLICY)
+    assert run.failure.counted(call_entry()) and not fake.runs and not fake.events
+
+
+# The Mac arm, through the run loop. On a Mac, with knight-net's confinement rows stood in as
+# clean and a listed guard, a rootless daemon with no remap is not held: the call starts its guard, whose owner is the
+# relay's user (65531), and its relay beside the tool.
+def test_on_a_mac_a_rootless_knight_net_runs_a_browser_map_behind_its_relay_under_a_listed_guard(home, verified, monkeypatch):
+    monkeypatch.setattr(run.confine, "net_problems", lambda *a, **k: [])
+    monkeypatch.setattr(run, "_guard_measured", lambda: True)
+    said, real = [], run.relay_held
+    monkeypatch.setattr(run, "relay_held", lambda prof, ident: said.append(real(prof, ident)) or said[-1])
+    fake, reader = behind_relay(verified, monkeypatch, mac=True, rootless=True, userns=False,
+                                daemon=run.daemons.Daemon(run.daemons.KNIGHT_NET, conftest.TEST_DAEMON.host))
+    result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
+    assert said == [None], said
+    [ran] = [r for r in fake.runs if r.profile_id == "api-map.browser"]
+    assert ran.relay_spec is not None and ("start", f"{ran.name}-guard") in fake.events, fake.events
+    assert ("start", f"{ran.name}-relay") in fake.events, fake.events
+    # The guard Docker starts beside a relay opens the target to the relay's user alone (container._guard_owner).
+    assert run.container._guard_owner(None, None, object()) == {"owner": 65531}
+    assert run.RELAY_KNIGHT_NET_UNMEASURED not in result.reasons, result.reasons
+
+
+def test_on_a_mac_a_rootless_knight_net_holds_a_browser_map_under_an_unlisted_guard(home, verified, monkeypatch):
+    monkeypatch.setattr(run.confine, "net_problems", lambda *a, **k: [])
+    monkeypatch.setattr(run, "_guard_measured", lambda: False)
+    fake, reader = behind_relay(verified, monkeypatch, mac=True, rootless=True, userns=False,
+                                daemon=run.daemons.Daemon(run.daemons.KNIGHT_NET, conftest.TEST_DAEMON.host))
+    result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
+    assert (result.reasons, result.failure_class) == ([run.RELAY_KNIGHT_NET_UNMEASURED], run.failure.POLICY)
+    assert run.failure.counted(call_entry()) and not fake.runs and not fake.events
 
 
 def test_the_harness_markers_are_the_browser_mappers_own():
@@ -1065,9 +1233,10 @@ def test_the_containers_a_browser_map_may_leave_name_its_relay(home, verified, m
 
 def test_relay_for_names_the_target_in_lower_case_with_no_trailing_dot():
     """The relay serves the name the gate approved as the browser sends it in a Host header."""
-    launch = run.relay_for(RELAY_IMAGE, "172.18.0.2", 3000, "Juice-Shop.Lab.Test.")
-    assert launch == relaycall.Launch(relaycall.Spec("172.18.0.2", 3000, "juice-shop.lab.test", run.API_MAP_MARKERS,
-                                                     max_requests=relaycall.MAP_MAX_REQUESTS), RELAY_IMAGE)
+    launch = run.relay_for(profile.load("web", "api-map", catalog_profile="browser"), RELAY_IMAGE, "172.18.0.2", 3000, "Juice-Shop.Lab.Test.")
+    assert launch.spec == relaycall.Spec("172.18.0.2", 3000, "juice-shop.lab.test", run.API_MAP_MARKERS,
+                                         max_requests=relaycall.MAP_MAX_REQUESTS)
+    assert launch.image == RELAY_IMAGE and launch.key is None  # a Launch is never compared
 
 
 def test_a_browser_map_of_a_target_the_relay_cannot_name_is_refused_before_the_gate(home, net_scope, docker, monkeypatch):

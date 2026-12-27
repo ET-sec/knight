@@ -241,8 +241,9 @@ def test_a_verified_finding_the_goal_child_names_and_the_chain_holds_reaches_the
     sup, stopped, _ = run_loop(path, keys, children)
     goal = [a for a in children.started if a[0] == "findings"]
     started = loop_entries("loop_started")[0]["seq"]
-    # The child is given the operator's key, so a rejection counts toward the goal only when its signature holds (B-L1).
-    assert goal[0] == ["findings", ENGAGEMENT, "--goal-check", "high", "--since", str(started), "--pub", str(keys[1])]
+    # The child is given the operator's key, so a rejection counts toward the goal only when its signature holds, and the scope
+    # the loop started under, whose signer policy it is held to.
+    assert goal[0] == ["findings", ENGAGEMENT, "--goal-check", "high", "--since", str(started), "--scope", str(path), "--pub", str(keys[1])]
     assert stopped["reason"] == "verified_finding" and stopped["goal"] == children.said["entries"] and len(loop_entries("loop_turn")) == 1
     assert stopped["rules_open"] == 1
 
@@ -256,6 +257,8 @@ def test_a_goal_the_chain_no_longer_shows_is_withdrawn_and_never_the_reason(tmp_
     path = loop_scope(tmp_path, keys, block=block)
     word = block["goal"]["kind"]
     if word == "rules_exhausted":
+        # A rejection of this older form, whose statement carries no signer policy, counts only after a call has finished.
+        audit.append(ENGAGEMENT, "call", {"status": "done"})
         children = Turns(script=({"ranks": ()},))
     else:
         children = Turns()
@@ -271,14 +274,15 @@ def test_a_goal_the_chain_no_longer_shows_is_withdrawn_and_never_the_reason(tmp_
             if len(met) == at:
                 # Signed by the operator's pair as findings.reject signs one: the supervisor counts only
                 # a rejection that verifies, and an unsigned one moves nothing.
-                from knight import scope, signer
+                from knight import passkey, scope, signer
 
                 body = {"engagement": ENGAGEMENT, "reject": "finding", "finding": "F-1", "reason": "a false positive",
                         "operator": "operator-1"}
                 text = json.dumps(body, sort_keys=True)
+                signature = signer.sign("reject", text.encode(), scope.private_pair(keys[0]))
                 audit.append(ENGAGEMENT, "finding_rejected", {
                     "finding": "F-1", "reason": "a false positive", "operator": "operator-1", "statement": text,
-                    "signature": signer.sign("reject", text.encode(), scope.private_pair(keys[0])), "signer": {"kind": "pair"}})
+                    "signature": signature, "signer": {"kind": "pair", "signature_sha256": passkey.digest_json({"pair": signature})}})
         return found
 
     sup.stops = stops

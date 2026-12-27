@@ -29,7 +29,9 @@
 #         around the same third-party tool, beside its wrapper (zap-active/
 #         beside zap/). A profile may build from one. Each holds no tool.lock,
 #         and its Dockerfile builds from the base the wrapper folder's
-#         tool.lock locks, so the images move to a new base together.
+#         tool.lock locks, so the images move to a new base together. A lock
+#         that names wheels (browser/) names no base: the folder then takes
+#         the wrapper's own base and its requirements.txt byte for byte.
 # single_port: optional list of profiles that reach one port of the target.
 #         Their profile file names the port input under egress_port; the gate
 #         refuses a call to one without the port the harness read from it
@@ -53,9 +55,17 @@
 #         here, and a listed profile whose file builds from any other folder.
 #         The mark is part of exec_sha256 (binding.projection's browser key),
 #         so taking it off ends every approval of a browser call it covered.
+# disguised_profiles: optional list of the tool's browser profiles whose
+#         browser is made to look like a person's. Each is also
+#         listed under browser_profiles and is exploit class;
+#         scripts/check_repo.py fails the key otherwise, and a key present
+#         with no list.
 # planned_profiles: optional list of catalog profiles that are classed but
 #         have no profile file yet, so knight run refuses them. Every other
 #         profile of a current or deprecated tool needs its file.
+# proposed_profiles: optional list of catalog profiles that wait for their
+#         live test. The gate refuses every call to one, signed or not,
+#         while the tool's other profiles answer by its status.
 # staging_only: optional mapping for a tool that may run only against a
 #         target the scope marks staging. The gate reads the marks from the
 #         signed scope's environments list, where a target with no row is
@@ -168,14 +178,35 @@ catalog:
       status: current
       origin: third_party
       wrapper: browser/
+      extra_builds: [browser-signin]
       license: Apache-2.0
       upstream: https://playwright.dev
       profiles:
         browse: scan
-      single_port: [browse]
-      browser_profiles: [browse]
+        workflow: exploit
+        variant: exploit
+      single_port: [browse, workflow, variant]
+      browser_profiles: [browse, workflow, variant]
+      profile_never_auto:
+        workflow: [credential_use, data_change]
+        variant: [credential_use, data_change]
       last_reviewed: 2026-10-13
-      notes: Knight runs Playwright's headless Chromium from its own image (containers/browser/browse.py) with Chromium's own sandbox on. The browse profile drives one origin and port, aborts every request to another, and runs only on knight-net in the web lane. The ai and identity lanes, where it is to walk OAuth, OpenID Connect and SAML sign-in flows, come back with profiles of their own in later parts
+      notes: Knight runs Playwright's headless Chromium from its own image (containers/browser/browse.py) with Chromium's own sandbox on. The browse profile drives one origin and port, aborts every request to another, and runs only on knight-net in the web lane. The workflow profile (exploit class, never-auto credential_use and data_change), built from containers/browser-signin/, an image of its own that ships the pinned trust bundle, signs in as one test account of the signed scope through its own request context, then runs the operator's typed steps through one flow behind the recording relay's workflow mode, and records each request from an allow-list with digests keyed per call. The variant profile, of the same class and effects, runs one signed step list in full and then with one step left out. The ai and identity lanes, where it is to walk OAuth, OpenID Connect and SAML sign-in flows, come back with profiles of their own in later parts
+    stealth:
+      lanes: [web]
+      class: exploit
+      status: proposed
+      origin: third_party
+      wrapper: stealth/
+      license: Apache-2.0
+      upstream: https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-python
+      profiles:
+        crawl: exploit
+      single_port: [crawl]
+      browser_profiles: [crawl]
+      disguised_profiles: [crawl]
+      last_reviewed: 2026-12-20
+      notes: The disguised browser crawl of an in-scope target. Knight's own driver on patchright, with Chromium's own sandbox on, a fresh context per job and no script of Knight's in the page, opens only the paths the operator types on one origin, spaced at its share of the signed scope's rate, and records through the recording relay. Proposed, so the gate refuses every call to it. Its image (containers/stealth/) builds from containers/browser/'s Playwright base by digest and installs patchright, browserforge and the fingerprint data by hash. Its one profile, profiles/web/stealth.crawl.yaml, is exploit class, runs only on knight-net in the web lane, and is marked disguised. Scrapling's browser fetcher stays out (decision 0044, item 5).
     scrapling:
       lanes: [web]
       class: recon
@@ -401,7 +432,7 @@ catalog:
     signin:
       lanes: [web]
       class: verify
-      status: proposed
+      status: current
       origin: in_house
       code: signin/
       license: Apache-2.0
@@ -409,16 +440,19 @@ catalog:
       profiles:
         account: verify
         swap: verify
+        swaplist: verify
         seed: exploit
         upgrade: verify
-      single_port: [account, swap, seed, upgrade]
+      single_port: [account, swap, swaplist, seed, upgrade]
+      proposed_profiles: [seed]
       profile_never_auto:
         account: [credential_use]
         swap: [credential_use]
+        swaplist: [credential_use]
         seed: [credential_use, data_change]
         upgrade: [credential_use]
-      last_reviewed: 2026-12-01
-      notes: Knight's own sign-in step, built from containers/signin/ (in an image of its own, so the client that carries a password trusts the pinned bundle alone), which signs in as one test account of the practice lab that the signed scope lists, takes that account's sealed password once on its standard input and records only digests. Its seed profile (exploit class, never-auto credential_use and data_change) writes a canary of 128 random bits into one object through the owner's session with one PATCH, then reads the object as the owner, the actor and with no session, so an access finding rests on a witness the target did not choose
+      last_reviewed: 2026-12-22
+      notes: Knight's own sign-in step, built from containers/signin/ (in an image of its own, so the client that carries a password trusts the pinned bundle alone), which signs in as one test account the signed scope lists, takes that account's sealed password once on its standard input and records only digests. Its seed profile (exploit class, never-auto credential_use and data_change) writes a canary of 128 random bits into one object through the owner's session with one PATCH, then reads the object as the owner, the actor and with no session, so an access finding rests on a witness the target did not choose. Its swaplist profile (verify class, never-auto credential_use) does the swap's read for up to 25 listed objects with one pair of sign-ins. The seed profile waits for its live test, so the gate refuses it until that has passed (proposed_profiles). It is made for the practice lab or a target the signed scope marks staging alone, and never writes a member whose name says it may hold a password, a login, an email address or a role. The tool is current, so the gate may allow its other profiles, and each call still needs a signed approval of its own, since no scope lifts a sign-in's credential_use, and a sign-in over http runs only against the practice lab, a target under .lab.test
     api-map:
       lanes: [web]
       class: recon
@@ -433,7 +467,7 @@ catalog:
       single_port: [static, browser]
       browser_profiles: [browser]
       last_reviewed: 2026-12-12
-      notes: Knight's own static API mapper, built from containers/api-map/ (standard library only), which lists the endpoint paths an application's own scripts name, with no account. Its static profile sends GET alone, with no cookie and no Authorization header, to the one address and port the gate approved, for script paths the harness lists and no one else can, the same-origin script paths of crawl records the audit chain vouches for, at most 64 of them, and reads each script with a tokenizer that never runs it. Each path it finds becomes a typed candidate (api_map_v1), a record and never an action, and sending a mapped request is not built. Its browser profile is built from containers/browser/, the one extra folder an in_house tool may name (scripts/check_repo.py IN_HOUSE_EXTRA_BUILDS), and runs containers/browser/apimap.py, which opens the same-origin page paths of those crawl records, at most 16, in Chromium with a fixed fake sign-in planted and answers every API request the app tries that its handler sees itself, so those attempts become candidates and none of them is sent, while a request no handler sees (a keepalive fetch as a page closes, or one the browser makes on its own) can still pass the relay as a plain GET, which the record counts (past_wall); a browser profile, it runs only on knight-net in the web lane, and the run loop refuses every call to it until the recording relay's image is installed (run.RELAY_NOT_INSTALLED); a call then runs behind the relay unless one of the relay's other refusals stops it first, and on a Mac one stops every call, ahead of the image's check, since knight-net's daemon there is not yet measured for the relay (run.RELAY_KNIGHT_NET_UNMEASURED) until it is measured
+      notes: Knight's own static API mapper, built from containers/api-map/ (standard library only), which lists the endpoint paths an application's own scripts name, with no account. Its static profile sends GET alone, with no cookie and no Authorization header, to the one address and port the gate approved, for script paths the harness lists and no one else can, the same-origin script paths of crawl records the audit chain vouches for, at most 64 of them, and reads each script with a tokenizer that never runs it. Each path it finds becomes a typed candidate (api_map_v1), a record and never an action, and sending a mapped request is not built. Its browser profile is built from containers/browser/, the one extra folder an in_house tool may name (scripts/check_repo.py IN_HOUSE_EXTRA_BUILDS), and runs containers/browser/apimap.py, which opens the same-origin page paths of those crawl records, at most 16, in Chromium with a fixed fake sign-in planted and answers every API request the app tries that its handler sees itself, so those attempts become candidates and none of them is sent, while a request no handler sees (a keepalive fetch as a page closes, or one the browser makes on its own) can still pass the relay as a plain GET, which the record counts (past_wall); a browser profile, it runs only on knight-net in the web lane, and the run loop refuses every call to it until the recording relay's image is installed (run.RELAY_NOT_INSTALLED); a call then runs behind the relay unless one of the relay's other refusals stops it first, and past the gate a daemon of no listed shape holds it on its own word, by run.relay_held (run.RELAY_KNIGHT_NET_UNMEASURED). Off a Mac, one that says rootful with no remap runs it, and on a Mac only knight-net's rootless daemon with no remap under a guard folder listed in run.RELAY_LISTED_GUARDS, where this tree's guard folder is on no list, so a Mac still refuses every call until the live run has passed there under it, and never a signed-in workflow map until one is shown
     schemathesis:
       lanes: [web]
       class: scan

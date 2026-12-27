@@ -65,7 +65,7 @@ from typing import Any, NoReturn
 
 import getpass
 
-from knight import __version__, accounts, anchor, approval, audit, authorize, batch, binding, callback, campaign, ci, commit, commitsvc, control, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, layout, loot, notes, observe, onekey, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, screen, supply, tokens, toolkey, tools, verifier
+from knight import __version__, accounts, accountsource, anchor, approval, audit, authorize, batch, binding, callback, campaign, ci, commit, commitsvc, control, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, layout, loot, notes, observe, onekey, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, screen, supply, tokens, toolkey, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -330,8 +330,9 @@ def _anchor_init(args: argparse.Namespace) -> int:
 
 
 def _steps_shown(job: Any) -> str:
-    """`  steps <word>` for each step list a call or a plan candidate carries, in the one ASCII form its argv passes and
-    its hashes bind (profile.steps_word), or "" for a job with none or one its profile refuses, which never runs."""
+    """`  steps <word>` for each step list a call or a plan candidate carries, and `  pages <word>` for each typed page
+    list a disguised crawl carries, in the one ASCII form its argv passes and its hashes bind
+    (profile.steps_word, profile.paths_word), or "" for a job with none or one its profile refuses, which never runs."""
     if not isinstance(job, dict) or not isinstance(job.get("inputs"), dict):
         return ""
     try:
@@ -339,7 +340,8 @@ def _steps_shown(job: Any) -> str:
         values = prof.values(job["inputs"])
     except (profile.ProfileError, TypeError, ValueError):
         return ""
-    return "".join(f"  {name} {values[name]}" for name, spec in sorted(prof.data["inputs"].items()) if spec["type"] == "steps")
+    # A workflow's step list is shown as a browse job's is (profile.STEPS_TYPES).
+    return "".join(f"  {name} {values[name]}" for name, spec in sorted(prof.data["inputs"].items()) if spec["type"] in (*profile.STEPS_TYPES, "paths"))
 
 
 def _accounts_shown(job: dict[str, Any]) -> str:
@@ -434,8 +436,8 @@ def _sign_checked(path: Path, key: Path, signer: Callable[[], Any], change_appro
                 listed = "; ".join(problems[:5]) + (f"; and {len(problems) - 5} more" if len(problems) > 5 else "")
                 raise scope.ScopeError(f"{copy} does not match the scope schema: {listed}")
             duplicate = (scope.ai_endpoint_problem(doc) or scope.mcp_server_problem(doc) or scope.api_definition_problem(doc)
-                         or scope.account_problem(doc) or scope.campaign_problem(doc) or scope.brief_problem(doc)
-                         or scope.obtain_problem(doc) or scope.separator_problem(doc))
+                         or scope.account_problem(doc) or scope.access_control_problem(doc) or scope.campaign_problem(doc)
+                         or scope.brief_problem(doc) or scope.obtain_problem(doc) or scope.separator_problem(doc))
             if duplicate is not None:
                 raise scope.ScopeError(f"{copy}: {duplicate}")
             if before is not None:
@@ -681,11 +683,17 @@ def _approve(args: argparse.Namespace) -> int:
             for c in doc.get("candidates") or []:
                 if isinstance(c, dict) and c.get("rank") in ranks and _steps_shown(c):
                     print(f"  rank {c['rank']}:{t(_steps_shown(c))}")
+                # So is what a seeded read writes.
+                if isinstance(c, dict) and c.get("rank") in ranks and (writes := profile.seed_words(c)):
+                    print(f"  rank {c['rank']}: this call {t(writes)}")
             # So is each command line, with the accounts it uses: the batch binds it by its hash.
+            planned = {c.get("rank"): c for c in doc.get("candidates") or [] if isinstance(c, dict)}
             for rank, (item, lines) in bound.items():
                 print(f"rank {rank} {t(item['tool'])} on {t(item['target'])}{t(_accounts_shown(item))}:")
                 for line in lines:
                     print(f"  {t(line)}")
+                for line in _read_lines(planned.get(rank), "  "):
+                    print(line)
 
         signed = batch.sign(doc, verified, Path(args.pub), Path(args.key), args.run_id, _ranks(args.ranks) if args.ranks else None, args.ttl, signer, before_signing=show,
                             on_item=lambda item, lines: bound.__setitem__(item["rank"], (item, lines)))
@@ -736,12 +744,17 @@ def _approve(args: argparse.Namespace) -> int:
     steps = _steps_shown(call)
     if steps:
         print(f"{t(call['tool'])} on {t(call['target'])}:{t(steps)}")
+    # So is what a seeded read writes, on every route that signs, the key file alone among them.
+    if writes := profile.seed_words(call):
+        print(f"{t(call['tool'])}/{t(call['profile'])} on {t(call['target'])}: this call {t(writes)}")
     # The whole command line, before anything is signed, with the accounts and the seeds: the approval binds each by hash or by
     # id, and a hash tells a person nothing.
     family, members = run.call_family(dry.call)[0], approval.member_lines(call)
     print(f"{t(call['tool'])} on {t(call['target'])}{t(_accounts_shown(call))}:")
     for line in approval.command(dry.argv, family, members):
         print(f"  {t(line)}")
+    for line in _read_lines(call, "  "):
+        print(line)
     seeds = (call.get("inputs") or {}).get("seeds") if isinstance(call.get("inputs"), dict) else None
     for seed in sorted(seeds) if isinstance(seeds, list) else []:
         print(f"  seed {t(str(seed))}")
@@ -757,6 +770,38 @@ def _approve(args: argparse.Namespace) -> int:
     if "owner_account" in signed:
         print(f"  owner account {t(str(signed['owner_account']))}")
     return 0
+
+
+def _read_lines(job: Any, indent: str) -> list[str]:
+    """What a two-account read or a signed-in flow reads (_swap_lines; _flow_lines), for a call or a plan's candidate:
+    printed before the signature that lets it read, and never again after."""
+    if not isinstance(job, dict):
+        return []
+    return [*_swap_lines(job.get("inputs"), "owner_account" in job, indent), *_flow_lines(job, indent)]
+
+
+def _swap_lines(inputs: Any, swap: bool, indent: str) -> list[str]:
+    """knight approve's lines for a two-account read (a call naming an owner_account): its object, then its marker, each
+    on its own line as the terminal shows text, and the same for each object of a list; none for any other call."""
+    if not swap or not isinstance(inputs, dict):
+        return []
+    reads = accountsource.single_reads(inputs) if accountsource.LIST_INPUT in inputs else [inputs]
+    return [f"{indent}{word} {t(str(one.get(word)))}" for one in reads for word in ("object", "marker")]
+
+
+def _flow_lines(job: Any, indent: str) -> list[str]:
+    """knight approve's lines for a signed-in flow, beside its step list (_steps_shown): the step a variant
+    call leaves out in its second run, by number, type and name or path, and the marker its last page is read for; none
+    for any other call."""
+    inputs = job.get("inputs") if isinstance(job, dict) else None
+    if not isinstance(inputs, dict) or (job.get("lane"), job.get("tool"), job.get("profile")) not in [(r.lane, r.tool, r.profile) for r in accounts.WORKFLOW_ROWS]:
+        return []
+    lines = []
+    steps, skip = inputs.get("steps"), inputs.get("skip")
+    if isinstance(steps, list) and type(skip) is int and 0 < skip <= len(steps) and isinstance(steps[skip - 1], dict):
+        step = steps[skip - 1]
+        lines.append(f"{indent}runs the steps twice, the second time without step {skip}: {t(str(step.get('type')))} {t(str(step.get('name', step.get('path', ''))))}".rstrip())
+    return [*lines, f"{indent}marker {t(str(inputs.get('marker')))}"]
 
 
 def _check(args: argparse.Namespace) -> int:
@@ -1457,6 +1502,10 @@ def _authorize_record(args: argparse.Namespace) -> int:
     print(f"  autonomy: {bound('autonomy', 'left out, so every exploit and capture call needs a signed approval')}")
     print(f"  standing_approvals: {bound('standing_approvals', 'none')}")
     print(f"  capture: {bound('capture', 'none')}")
+    if "disguise_accepted" in roe:
+        # The targets whose client accepted a disguised crawl, which the gate reads, printed only
+        # for a scope that has the key, so the output for every other scope is unchanged.
+        print(f"  disguise_accepted, targets that accept a disguised crawl: {bound('disguise_accepted', '')}")
     print(f"  techniques: {bound('techniques', 'not listed, so letter mode refuses every call' if mode == 'letter' else 'not listed')}")
     print(f"  authorization.recheck_minutes: {bound('recheck_minutes', f'{authorize.DEFAULT_RECHECK_MINUTES} by default')}")
     if "campaign" in roe:
@@ -3374,7 +3423,10 @@ def _tools_build(args: argparse.Namespace) -> int:
     for folder in third:
         print(f"{folder}: not built here: a third-party tool's image is built only by knight tools install, from the "
               "artifacts its verified fetch keeps")
-    if not built and not third:
+    held = tools.refused()
+    for folder, why in held:
+        print(f"{folder}: not built here: {t(why)}")
+    if not built and not third and not held:
         print("no tool builds an image from this repository")
     return 0
 
@@ -3599,8 +3651,11 @@ OLDER_NEXT = {"dropped": "run knight verify, which replays it again",
 
 def _older_lines(rows: list[dict[str, Any]], older: list[str]) -> list[str]:
     """One line for standard error per finding of `rows` whose state rests on replies that do not settle it today (findings.collect's
-    `older`): the verdict stands as it was written, and the operator is told it shows nothing and what to do."""
-    return [f"finding {f['id']} is {f['status']} on replies that do not settle it today, by a rule Knight no longer uses: {OLDER_NEXT[f['status']]}"
+    `older`): the verdict stands as it was written, and the operator is told it shows nothing and what to do. A blind finding
+    rests on no reply and gets no replay, so its line says silence and asks for the listener."""
+    return [f"finding {f['id']} is {f['status']} on silence, by a rule Knight no longer uses: run knight verify with the callback listener up, which judges it again"
+            if "callback" in f["reproduce"] else
+            f"finding {f['id']} is {f['status']} on replies that do not settle it today, by a rule Knight no longer uses: {OLDER_NEXT[f['status']]}"
             for f in rows if f["id"] in older]
 
 
@@ -3617,7 +3672,16 @@ def _findings(args: argparse.Namespace) -> int:
     unverified: list[int] = []
     older: list[str] = []
     public_key = Path(args.pub) if args.pub else None
-    rows = findings.collect(args.engagement, args.at, capped=capped, public_key=public_key, unverified=unverified, older=older)
+    if args.scope and public_key is None:
+        raise findings.FindingError("--scope needs --pub: a scope says who may sign only once its own signature holds")
+    held_to = scope.verify(Path(args.scope), public_key) if args.scope else None
+    if held_to is not None and held_to.get("engagement") != args.engagement:
+        raise findings.FindingError(f"{args.scope} is for {held_to.get('engagement')!r}, not {args.engagement!r}")
+    rows = findings.collect(args.engagement, args.at, capped=capped, public_key=public_key, unverified=unverified, older=older, verified_scope=held_to)
+    chain = audit.entries(args.engagement)
+    newer = findings.newer_kind(rows)
+    stands, aside = findings.not_by_scope(chain, public_key, held_to, newer), findings.set_aside(chain, public_key, held_to, newer)
+    ids = {f["id"] for f in rows}
     if args.status:
         rows = [f for f in rows if f["status"] == args.status]
     # Every finding's lane row is asked before either mode prints, so a finding no row holds prints nothing in either.
@@ -3634,12 +3698,23 @@ def _findings(args: argparse.Namespace) -> int:
     # --json they go to stderr, so stdout stays the finding records alone.
     unjudged = [f"not judged: record {t(name)}: {UNJUDGED[kind]}: {_unjudged_why(kind, key)}" for name, kind, key in findings.unjudged(args.engagement, args.at)]
     unjudged += [f"not judged: record {t(name)}: secrets capped" for name in capped]
+    # And one per finding rejection that hides nothing, whatever its finding's state. The finding is named
+    # only when it is one the chain reported.
+    for e in chain:
+        if e["seq"] in aside and (args.at is None or e["seq"] <= args.at):
+            fid = e["data"].get("finding")
+            whose = f" of finding {t(fid)}" if isinstance(fid, str) and fid in ids else ""
+            unjudged.append(f"not counted: the rejection{whose} at audit chain entry {e['seq']}: {findings.STANDS_WORDS[aside[e['seq']]]}")
     # One line on stderr per finding rejection the listing did not count (findings.collect's unverified): with no --pub
     # none is checked, and with it each one whose statement does not verify with the operator's pair.
     uncounted = [f"audit chain entry {n} is a finding rejection this listing did not count: give --pub to check its signature" if public_key is None
                  else f"audit chain entry {n} is a finding rejection this listing did not count, whose signature does not hold with the operator's key"
                  for n in unverified]
     uncounted += _older_lines(rows, older)
+    # With a key and no scope a rejection is held to the operator's pair alone, so the listing says what it did not ask.
+    if public_key is not None and held_to is None:
+        uncounted += [f"audit chain entry {f['verification']['chain_seq']} is a finding rejection held to the operator's key alone: give --scope to check who signed it"
+                      for f in rows if f["verification"] is not None and f["verification"]["result"] == "rejected"]
     if args.json:
         print(json.dumps(rows, indent=2, sort_keys=True))
         for line in [*unjudged, *uncounted]:
@@ -3654,8 +3729,15 @@ def _findings(args: argparse.Namespace) -> int:
         return 1
     # Each finding's lane row gives its lines, and a verified or fixed finding a retest named its latest retest's line;
     # every line is printed before any.
-    life = findings.lifecycle(args.engagement, args.at) if any(f["status"] in findings.RETESTED for f in rows) else {}
-    lines = [line for f, row in zip(rows, held, strict=True) for line in [*row.listing(f), *_retest_line(f, life.get(f["id"], []))]]
+    told = any(f["status"] in findings.RETESTED or findings.judged_kind(f) is findings.WORKFLOW_KIND for f in rows)
+    life = findings.lifecycle(args.engagement, args.at) if told else {}
+    lines = []
+    for f, row in zip(rows, held, strict=True):
+        named = life.get(f["id"], [])
+        waits = findings.waiting(f, named)
+        lines += [*row.listing(f), *_retest_line(f, named), *([f"{'':<28}{t(waits)}"] if waits is not None else []),
+                  *([f"{'':<28}rejected in entry {f['verification']['chain_seq']}: {findings.STANDS_WORDS[stands[f['verification']['chain_seq']]]}"]
+                    if f["verification"] is not None and f["verification"]["chain_seq"] in stands else [])]
     for line in [*lines, *unjudged]:
         print(line)
     for line in uncounted:
@@ -3678,6 +3760,60 @@ def _findings_reject(args: argparse.Namespace) -> int:
     if signer.get("counter_warning"):
         print(f"warning: {t(signer['counter_warning'])}", file=sys.stderr)
     return 0
+
+
+def _findings_confirm(args: argparse.Namespace) -> int:
+    """knight findings confirm: show the two runs a business logic finding rests on side by side, and, given the hash
+    printed beneath them, sign the tester's yes to it. With no --seen it shows them, signs nothing and exits 1."""
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    if verified.get("engagement") != args.engagement:
+        raise findings.FindingError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
+    f, last, body, _chain, why = findings.to_show(args.engagement, args.finding, Path(args.pub), verified)
+    print(f"finding {t(f['id'])}: {t(f['title'])}")
+    for line in findings.runs_shown(body):
+        print(line)
+    print(f"\nknight verify said, at audit chain entry {last['seq']}: {t(last['data'].get('reason'))}.\n")
+    if why is not None:
+        # The runs are shown all the same: a person who rejects the finding, or maps the flow again, reads them too.
+        raise findings.FindingError(f"{why}; nothing is signed")
+    print(findings.CONFIRM_ASKS)
+    if args.seen is None:
+        print(f"nothing is signed. To confirm it, run this again with --reason and --seen {findings.runs_sha256(body)}; "
+              "to drop it, use knight findings reject")
+        return 1
+    if args.reason is None:
+        raise findings.FindingError("--seen needs --reason: what you checked at the target")
+    if args.no_passkey and passkey.PAIR not in passkey.approval_signers(verified):
+        raise findings.FindingError("this scope does not accept the key file alone; drop --no-passkey")
+    if args.key is None:
+        raise findings.FindingError("--seen needs --key, the operator's private key")
+    listed = [] if args.no_passkey else passkey.approvers(verified)
+    entry = findings.confirm(args.engagement, args.finding, args.seen, args.reason, verified.get("operator"), Path(args.key), Path(args.pub),
+                             verified_scope=verified, passkey_signer=_signer(args) if listed else None)
+    signer = entry["data"]["signer"]
+    by = f"passkey {t(str(signer.get('name')))}" if signer["kind"] == passkey.WEBAUTHN else "the key file"
+    print(f"confirmed finding {t(args.finding)}, signed with {by}; recorded as audit chain entry {entry['seq']}, and the finding is verified")
+    if signer.get("counter_warning"):
+        print(f"warning: {t(signer['counter_warning'])}", file=sys.stderr)
+    return 0
+
+
+def _findings_confirm_parser() -> argparse.ArgumentParser:
+    """`knight findings confirm`, parsed on its own as `knight findings reject` is."""
+    p = argparse.ArgumentParser(prog="knight findings confirm", description="show the two runs a business logic finding rests on side by side and, with --seen, "
+                                "confirm it as the tester of record in a signed audit chain entry; no verdict verifies such a finding")
+    p.add_argument("engagement")
+    p.add_argument("finding", metavar="FINDING_ID")
+    p.add_argument("--seen", metavar="SHA256", help="the hash printed beneath the two runs, which says these are the runs you were shown; without it nothing is signed")
+    p.add_argument("--reason", help=f"what you checked at the target, 1 to {findings.REASON_MAX} characters; needed with --seen")
+    p.add_argument("--scope", required=True)
+    p.add_argument("--key", help="the operator's private key; needed with --seen")
+    p.add_argument("--pub", required=True, help="the operator's public key")
+    p.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
+    p.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes pair")
+    _passphrase_option(p)
+    p.set_defaults(command="findings", func=_findings_confirm)
+    return p
 
 
 def _findings_reject_parser() -> argparse.ArgumentParser:
@@ -3747,7 +3883,7 @@ def _report_render(args: argparse.Namespace) -> int:
         print(f"warning: {t(warning)}", file=sys.stderr)
     # Said beside the report and never in it, so no byte of a report moves: a client's reader sees such a finding as settled.
     older: list[str] = []
-    for line in _older_lines(findings.collect(args.engagement, model.head["seq"], public_key=Path(args.pub), older=older), older):
+    for line in _older_lines(findings.collect(args.engagement, model.head["seq"], public_key=Path(args.pub), older=older, verified_scope=verified), older):
         print(line, file=sys.stderr)
     if refused is not None:
         print(f"the sanitized tier was not written: {t(str(refused))}", file=sys.stderr)
@@ -3847,8 +3983,9 @@ def _ci(args: argparse.Namespace) -> int:
 def _report_lint(args: argparse.Namespace) -> int:
     history: list[int] = []
     notices: list[str] = []
+    unborne: dict[int, str] = {}
     problems = report.lint(Path(args.file), args.engagement, pub=Path(args.pub), scope=Path(args.scope), notes=Path(args.notes), signed=args.signed,
-                           history=history, notices=notices)
+                           history=history, notices=notices, unborne=unborne)
     for problem in problems:
         print(f"{t(args.file)}: {t(problem)}")
     if not problems:
@@ -3859,6 +3996,8 @@ def _report_lint(args: argparse.Namespace) -> int:
     # What lint could not check is said on lines of its own, a notice and no problem, so the exit stays 0.
     for notice in notices:
         print(f"{t(args.file)}: notice: {t(notice)}")
+    for _seq, said in sorted(unborne.items()):  # no problem of the report's: it is named and stops nothing
+        print(f"{t(args.file)}: note: {said}")
     return 1 if problems else 0
 
 
@@ -4224,7 +4363,7 @@ def _dry_candidates(doc: dict[str, Any], verified: dict[str, Any], pub: Path) ->
     as there. Returns the counts allowed, waiting for a signature, refused and not checked.
     """
     engagement = doc["engagement"]
-    calls = [{"engagement": engagement, "run_id": "plan-dry-run", "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"]} | ({"profile": c["profile"]} if c.get("profile") else {}) for c in doc["candidates"]]
+    calls = [{"engagement": engagement, "run_id": "plan-dry-run", "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"]} | ({"profile": c["profile"]} if c.get("profile") else {}) | plan._accounts(c) for c in doc["candidates"]]
     halted = audit.apply_halt(verified)
     prover = authorize.Prover(public_key=pub)
     allowed = needs = refused = unchecked = 0
@@ -5105,7 +5244,8 @@ def build_parser() -> argparse.ArgumentParser:
     _read_parser(sub)
 
     findings_cmd = sub.add_parser("findings", help="list the findings from an engagement's chain-verified scanner records; "
-                                  "knight findings reject ENGAGEMENT FINDING_ID drops one as the tester of record")
+                                  "knight findings reject ENGAGEMENT FINDING_ID drops one as the tester of record, and knight findings confirm ENGAGEMENT "
+                                  "FINDING_ID shows the two runs of a business logic finding and confirms it")
     findings_cmd.add_argument("engagement")
     findings_cmd.add_argument("--status", choices=findings.STATUSES, help="only findings in this state")
     findings_cmd.add_argument("--json", action="store_true", help="print the finding records")
@@ -5114,6 +5254,9 @@ def build_parser() -> argparse.ArgumentParser:
                               help="with --since: print one JSON object saying whether a finding is verified at or above this ZAP risk "
                                    f"({', '.join(findings.GOAL_SEVERITIES)}), as finding ids and verdict entry numbers alone; exit 0 when one is, 1 when none")
     findings_cmd.add_argument("--since", type=int, metavar="SEQ", help="with --goal-check: count only a verdict entry after this chain entry")
+    findings_cmd.add_argument("--scope", help="the signed scope, with --pub: a confirmation counts only when that scope takes "
+                              "the one who signed, and so does a rejection that carries a signer policy, which is named when it does not count; "
+                              "without it no confirmation is counted and a rejection is held to the key alone")
     findings_cmd.add_argument("--pub", help="the operator's public key: a finding rejection counts only when its signature holds with it, "
                               "and without it none counts and each is named on stderr")
     _passphrase_option(findings_cmd)
@@ -5714,9 +5857,12 @@ REFUSALS: tuple[type[Exception], ...] = (anchor.AnchorError, scope.ScopeError, a
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
-    # `knight findings ENGAGEMENT` lists; `knight findings reject ...` rejects, and `knight findings -- reject` lists an engagement named reject.
+    # `knight findings ENGAGEMENT` lists; `knight findings reject ...` rejects, `knight findings confirm ...` confirms, and
+    # `knight findings -- reject` lists an engagement named reject.
     if argv[:2] == ["findings", "reject"]:
         args = _findings_reject_parser().parse_args(argv[2:])
+    elif argv[:2] == ["findings", "confirm"]:
+        args = _findings_confirm_parser().parse_args(argv[2:])
     else:
         try:
             args = build_parser().parse_args(argv)

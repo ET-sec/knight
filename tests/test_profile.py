@@ -1182,8 +1182,14 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
     swap_inputs = {f"{swap}:object": "object_path", f"{swap}:marker": "marker"}
     # The fifth named exception: the browse profile's steps, a step list a person writes for each call,
     # whose open paths and click names the browser sends. It rests on the grammar held below, the call's own origin
-    # (browse.py aborts every other one), and a refusal of any step that holds a callback token's shape.
-    steps = {"profiles/web/playwright.browse.yaml:steps": "steps"}
+    # (browse.py aborts every other one), and a refusal of any step that holds a callback token's shape. Since then
+    # a workflow_steps input also takes fill steps, whose values a page receives as typed text;
+    # the workflow profile alone takes one, with the marker its final page is read for, of the swap's type, and
+    # what a fill value rests on is held below too.
+    steps = {"profiles/web/playwright.browse.yaml:steps": "steps", "profiles/web/playwright.workflow.yaml:steps": "workflow_steps",
+             "profiles/web/playwright.workflow.yaml:marker": "marker",
+             # Its variant takes the same two.
+             "profiles/web/playwright.variant.yaml:steps": "workflow_steps", "profiles/web/playwright.variant.yaml:marker": "marker"}
     # The sixth: the seeded read's object, as the
     # swap's, and the one JSON member its write sets, a name of the tool's own closed pattern. What they rest on is held
     # at the end of this test.
@@ -1193,7 +1199,15 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
     # open, of the same type as the swap's object. What it rests on is held at the end of this test.
     upgrade = "profiles/web/signin.upgrade.yaml"
     upgrade_inputs = {f"{upgrade}:socket": "object_path"}
-    named = {**send_body, **race_body, **seeds, **definition, **swap_inputs, **steps, **seed_inputs, **upgrade_inputs}
+    # The eighth: the disguised crawl's pages, paths of the call's own origin a person
+    # types for each call, each held to browse.py's path rule here and by the driver again, and sent by a browser that
+    # reaches the target only through its read-only relay.
+    pages = {"profiles/web/stealth.crawl.yaml:pages": "paths"}
+    # The ninth: the list read's objects, 1 to 25 of the swap's object and marker in one word. What
+    # it rests on is held at the end of this test.
+    several = "profiles/web/signin.swaplist.yaml"
+    listed = {f"{several}:objects": "object_list"}
+    named = {**send_body, **race_body, **seeds, **definition, **swap_inputs, **steps, **seed_inputs, **upgrade_inputs, **pages, **listed}
     free_text, replay_finding = {}, {}
     for f in sorted((ROOT / "profiles").glob("*/*.yaml")):
         data = yaml.safe_load(f.read_text(encoding="utf-8"))
@@ -1225,6 +1239,17 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
                     [{"type": "open", "path": "/?t=0a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5d"}]):
         assert profile.steps_refusal(refused) is not None, refused
     assert profile.steps_refusal([{"type": "open", "path": "/rest/products?q=apple"}, {"type": "capture"}]) is None
+    # A fill value: 1 to 256 characters with no control character, into a field of four roles,
+    # with neither a callback token's shape nor a payment card's; and only in a list marked workflow.
+    assert (profile.STEPS_MAX_VALUE, profile.STEP_FILL_ROLES) == (256, {"combobox", "searchbox", "spinbutton", "textbox"})
+    fill = {"type": "fill", "role": "textbox", "name": "Note", "value": "x"}
+    assert profile.steps_refusal([{"type": "sign_in"}, {"type": "open", "path": "/"}, fill], workflow=True) is None
+    assert profile.steps_refusal([{"type": "open", "path": "/"}, fill]) is not None
+    for value in ("", "v" * 257, "a\nb", UUID_SAMPLE, grouped(VISA, " ")):
+        assert profile.steps_refusal([{"type": "sign_in"}, {"type": "open", "path": "/"}, dict(fill, value=value)], workflow=True) is not None, value
+    # The type that takes a fill is the signed-in profiles' alone: each call of theirs is signed by itself.
+    assert [f.name for f in sorted((ROOT / "profiles").glob("*/*.yaml"))
+            if any(spec["type"] == "workflow_steps" for spec in (yaml.safe_load(f.read_text(encoding="utf-8")).get("inputs") or {}).values())] == ["playwright.variant.yaml", "playwright.workflow.yaml"]
     # The two id types are constrained on what they refuse, held on the loaded profiles that take them: the
     # shared refusals, plus each id's own upper case and a value one past its length cap.
     ids = ((profile.load("ai", "pyrit", catalog_profile="red_teaming"), "objective", "objective id", ("A" * 64, "a" * 65)),
@@ -1308,6 +1333,20 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
     for argv in held["argv_by_profile"].values():
         assert [argv[i - 1] for i, a in enumerate(argv) if a == "{inputs.object}"] == ["--request-path"], argv
         assert [argv[i - 1] for i, a in enumerate(argv) if a == "{inputs.marker}"] == ["--marker"], argv
+    # The list exception stands on the swap's four, each held here for its one word. It signs in as two accounts, so
+    # every call is signed for; its inputs are the scheme, the port and the list; each item is held to the swap's own two
+    # patterns, an object once and at most 25; and the word reaches the command line once, as the value of its own flag.
+    many = yaml.safe_load((ROOT / several).read_text(encoding="utf-8"))
+    assert tools.parse_catalog((ROOT / "catalog" / "tools.yaml").read_bytes())["signin"]["profile_never_auto"]["swaplist"] == ["credential_use"]
+    assert set(many["inputs"]) == {"scheme", "port", "objects"} and many["inputs"]["objects"] == {"type": "object_list"}
+    one = {"object": "/api/notes/1", "marker": "knight-lab-note"}
+    assert profile.OBJECTS_MAX == 25 and profile.objects_word([one]) == '[{"marker":"knight-lab-note","object":"/api/notes/1"}]'
+    for refused in ([], [one] * 2, [{**one, "object": f"/{n}"} for n in range(26)], [{**one, "object": "//other.test/x"}],
+                    [{**one, "object": "/a b"}], [{**one, "marker": "short"}], [{**one, "more": "x"}], [{"object": "/1"}], one, None):
+        with pytest.raises(profile.ProfileError):
+            profile.objects_word(refused)
+    for argv in many["argv_by_profile"].values():
+        assert [argv[i - 1] for i, a in enumerate(argv) if a == "{inputs.objects}"] == ["--objects"], argv
     # The seed exception stands on four things, each held here. One: it changes the owner's object, so it is exploit
     # class with the never-auto effects credential_use and data_change in the catalog's row: knight-net alone, every
     # call signed for, the object and the member inside the argument hash that signature binds.
@@ -1718,12 +1757,14 @@ OBJECTIVE_REFUSED = "the objective input is not an objective id: a lower-case le
 
 
 def test_an_objective_ref_input_takes_an_id_and_no_text():
-    # The one new type names an id. plant_ref, canary-plant's remove input, names a plant call's id. seed_list,
-    # main's, is the one type that takes text, and it is a named exception of the free text pin above
+    # The one new type names an id. plant_ref, canary-plant's remove input, names a plant call's id. seed_list, main's,
+    # is the one type that takes text, and it is a named exception of the free text pin above
     # (test_no_profile_input_lets_a_caller_place_free_text_in_a_request). steps, the browser's step list, writes
-    # text too, and is the pin's fifth named exception.
+    # text too, and is the pin's fifth named exception. workflow_steps, the workflow map's,
+    # is a step list as steps is, read by the same readers (profile.STEPS_TYPES); no profile takes it yet.
     assert profile.INPUT_TYPES == {"enum", "port", "int", "port_list", "finding", "sha256", "mcp_server_ref", "objective_ref", "plant_ref", "brief_ref",
-                                   "obtain_ref", "seed_list", "word_set", "object_path", "marker", "steps", "seed_field"}
+                                   "obtain_ref", "seed_list", "word_set", "object_path", "marker", "steps", "seed_field", "paths", "workflow_steps",
+                                   "object_list"}
     data = _objective_data()
     profile.validate(data, "ai", "garak")
     prof = profile.Profile(data)
@@ -2426,15 +2467,20 @@ def test_no_profile_file_under_profiles_names_credential_delivery_stdin_outside_
     shipped = _shipped()
     assert len(shipped) >= 16
     named = [(rel, data) for rel, data in shipped if "credential_delivery" in data]
-    # The files of the two tables name it: the audience file, the call_token file, the sign-in file, the swap file, the
-    # seed file and the upgrade file
+    # The files of the two tables name it: the audience file since K3, the call_token file since K4 and the sign-in
+    # file, the swap file, the seed file, the upgrade
+    # file since part 10 and the workflow map's
     assert [rel for rel, _ in named] == ["profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml",
+                                         "profiles/web/playwright.variant.yaml", "profiles/web/playwright.workflow.yaml",
                                          "profiles/web/signin.account.yaml", "profiles/web/signin.seed.yaml", "profiles/web/signin.swap.yaml",
+                                         "profiles/web/signin.swaplist.yaml",
                                          "profiles/web/signin.upgrade.yaml"]
     for rel, data in named:
         assert rel in table, rel
         if rel in ("profiles/web/signin.account.yaml", "profiles/web/signin.swap.yaml", "profiles/web/signin.seed.yaml",
-                   "profiles/web/signin.upgrade.yaml"):
+                   "profiles/web/signin.swaplist.yaml",
+                   "profiles/web/signin.upgrade.yaml", "profiles/web/playwright.workflow.yaml",
+                   "profiles/web/playwright.variant.yaml"):
             # The account route's row: no row of the token table, so the token route refuses it, and the run loop
             # takes it on the account route instead (run.account_slots).
             assert toolkey.row(data["lane"], data["tool"], data["catalog_profile"]) is None
@@ -2475,10 +2521,11 @@ def test_every_other_profile_that_names_credential_delivery_stdin_is_refused_by_
 
 
 # --- The sign-in profile file ------------------------------------------------------------------
-# The proposed signin tool's one profile takes a lab test account's sealed password once on its standard input, the
-# route the two token profiles take: it names credential_delivery: stdin and reads_key_once, and no proxy, no output,
-# no broker and no capability, so validate's refusals of a key beside any of them never fire. Its row is the account
-# route's table, accounts.PROFILES. Failed before the fix: no profile file and no accounts.PROFILES existed.
+# The signin tool's account profile, current, takes a lab test account's sealed password once
+# on its standard input, the route the two token profiles take: it names credential_delivery: stdin and reads_key_once,
+# and no proxy, no output, no broker and no capability, so validate's refusals of a key beside any of them never fire.
+# Its row is the account route's table, accounts.PROFILES. Failed before the fix: no profile file and no
+# accounts.PROFILES existed.
 
 
 def test_the_signin_profile_loads_and_takes_its_password_on_standard_input_with_no_proxy_output_broker_or_capability():
@@ -2515,10 +2562,15 @@ def test_the_signin_profile_loads_and_takes_its_password_on_standard_input_with_
         "--password-field"]
     # Commit 4b registers the tool's parser and names it here.
     assert (data["evidence"], data["parser"]) == (["stdout_jsonl"], "signin_v1")
-    # The upgrade profile is here too, which takes one frame as the account profile does.
+    # The upgrade profile is here too, which takes one frame as the account profile does, and the workflow map its
+    # signed-in workflow map, the browser's row, one account and the call's key, in no two-account row.
     assert accounts.PROFILES == (toolkey.Row("web", "signin", "account"), toolkey.Row("web", "signin", "swap"),
-                                 toolkey.Row("web", "signin", "seed"), toolkey.Row("web", "signin", "upgrade"))
-    assert accounts.PROFILES == (accounts.PROFILES[0], accounts.SWAP_ROW, accounts.SEED_ROW, accounts.UPGRADE_ROW)
+                                 toolkey.Row("web", "signin", "seed"), toolkey.Row("web", "signin", "swaplist"),
+                                 toolkey.Row("web", "signin", "upgrade"),
+                                 toolkey.Row("web", "playwright", "workflow"), toolkey.Row("web", "playwright", "variant"))
+    assert accounts.PROFILES == (accounts.PROFILES[0], accounts.SWAP_ROW, accounts.SEED_ROW, accounts.LIST_ROW, accounts.UPGRADE_ROW,
+                                 accounts.WORKFLOW_ROW, accounts.VARIANT_ROW)
+    assert accounts.WORKFLOW_ROW not in accounts.TWO_ACCOUNTS and accounts.WORKFLOW_ROW != accounts.SWAP_ROW
 
 
 # --- The account slots ------------------------------------------------------------------------
@@ -3265,7 +3317,9 @@ MODE_INPUT_EXCEPTIONS: dict[str, tuple[str, ...]] = {
     # a seed_field input no other profile takes, and it carries credential_use and data_change, signed for alone.
     # The upgrade profile has the same scheme input: it takes the socket input the others refuse as unknown
     # and names no owner_account, and it carries credential_use as well.
+    # The list profile is the swap's, with an objects input no other profile takes.
     "signin": ("signin/swap shares the value 'http' with account", "signin/swap shares the value 'https' with account",
+               "signin/swaplist shares the value 'http' with account", "signin/swaplist shares the value 'https' with account",
                "signin/seed shares the value 'http' with account", "signin/seed shares the value 'https' with account",
                "signin/upgrade shares the value 'http' with account",
                "signin/upgrade shares the value 'https' with account"),
@@ -3275,6 +3329,12 @@ MODE_INPUT_EXCEPTIONS: dict[str, tuple[str, ...]] = {
     # its own profile, as zap's and replay's do.
     "api-map": ("api-map/browser has a default 'http'", "api-map/browser shares the value 'http' with static",
                 "api-map/browser shares the value 'https' with static"),
+    # Playwright's signed-in workflow map, and its variant, which takes the skip input the map refuses, has the browse job's scheme input, http alone. Its call names an
+    # account, which run.account_slots refuses on a browse call, and takes the marker input browse refuses as unknown, so no
+    # call is read as the other's. It carries the never-auto effects credential_use and data_change, so it is off the menu
+    # and runs only on its own signed approval, and its done job carries its own profile (graph._entry_profile).
+    "playwright": ("playwright/workflow has a default 'http'", "playwright/workflow shares the value 'http' with browse",
+                   "playwright/variant has a default 'http'", "playwright/variant shares the value 'http' with browse"),
 }
 
 
@@ -3913,3 +3973,162 @@ def test_a_profile_that_names_the_page_slot_only_where_an_input_adds_it_maps_pag
     assert not profile.maps_pages(profile.Profile(data)) and profile.maps_pages(profile.Profile(added))
     with pytest.raises(profile.ProfileError, match="through the recording relay adds no capability"):
         profile._refuse_capabilities({**added, "capabilities": ["SETUID"]})
+
+
+# --- A workflow's typed steps -------------------------------------
+# A workflow_steps input, a new input type, takes sign_in, first and once, an open next, and fill steps; a steps input
+# does not, so the browse profile, which changes no data, never types into a field or signs in. Both are a step list a
+# person writes (profile.STEPS_TYPES), and each reader of one reads the other alike. Each test below failed before:
+# profile.py had no workflow_steps type, steps_refusal took no workflow flag, and sign_in and fill were unknown types.
+WF_OPEN = {"type": "open", "path": "/shop/weak/cart"}
+WF_FILL = {"type": "fill", "role": "textbox", "name": "Note", "value": "leave at the door"}
+# Well-known test card numbers, each built from pieces so no card-shaped text stands in this file: the repository's own
+# leak guard (.gitleaks.toml, payment-card) refuses a commit that adds one, as it should.
+VISA, AMEX, DISCOVER = "4" + "1" * 15, "3782" + "8224" + "6310005", "6011" + "0009" + "9013" + "9424"
+
+
+def grouped(digits: str, sep: str) -> str:
+    return sep.join(digits[at:at + 4] for at in range(0, len(digits), 4))
+
+
+def workflow_profile_data():
+    data = browse_profile()
+    data["inputs"]["steps"]["type"] = "workflow_steps"
+    return data
+
+
+def test_a_workflow_steps_input_takes_the_workflow_grammar_and_a_steps_input_never_does():
+    steps = [{"type": "sign_in"}, WF_OPEN, WF_FILL, {"type": "click", "role": "button", "name": "Pay"}]
+    data = workflow_profile_data()
+    profile.validate(data, "web", "playwright")
+    assert profile.Profile(data).values({"steps": steps})["steps"] == profile.steps_word(steps, workflow=True)
+    # A browse job's list, with no sign_in, is no workflow's.
+    with pytest.raises(profile.ProfileError, match=re.escape("steps: the first step must be sign_in")):
+        profile.Profile(data).values({"steps": [{"type": "open", "path": "/"}, {"type": "capture"}]})
+    with pytest.raises(profile.ProfileError, match=re.escape("steps: step 1: type 'sign_in' is not one of open, click, capture")):
+        profile.Profile(browse_profile()).values({"steps": steps})
+    with pytest.raises(profile.ProfileError, match=re.escape("steps: step 2: type 'fill' is not one of open, click, capture")):
+        profile.Profile(browse_profile()).values({"steps": [{"type": "open", "path": "/"}, WF_FILL]})
+    assert profile.STEPS_TYPES == ("steps", "workflow_steps") and set(profile.STEPS_TYPES) <= profile.INPUT_TYPES
+    # The browse profile on disk keeps its steps type.
+    assert profile.load("web", "playwright", catalog_profile="browse").data["inputs"]["steps"]["type"] == "steps"
+
+
+def test_a_workflow_steps_input_takes_no_default_and_is_passed_in_every_template():
+    data = workflow_profile_data()
+    data["inputs"]["steps"]["default"] = [{"type": "sign_in"}, WF_OPEN]
+    with pytest.raises(profile.ProfileError, match="workflow_steps input steps takes no default; a person writes the step list for each call"):
+        profile.validate(data, "web", "playwright")
+    data = workflow_profile_data()
+    data["argv_by_profile"]["https"] = [w for w in data["argv_by_profile"]["https"] if w not in ("--steps", "{inputs.steps}")]
+    with pytest.raises(profile.ProfileError, match="workflow_steps input steps must be passed in every argument template, so args_sha256 binds it"):
+        profile.validate(data, "web", "playwright")
+
+
+def test_the_profiles_behind_the_recording_relay_are_these_and_every_site_asks_the_one_predicate():
+    """Failed before: the crawl asks behind_relay, which did not exist here, and a join that
+    kept both names left a workflow out at the sites that ask the other. A profile that joins the relay joins this table."""
+    import knight.run as run
+
+    behind = {"api-map.browser", "playwright.workflow", "playwright.variant", "stealth.crawl"}
+    held = {}
+    for path in sorted((ROOT / "profiles").glob("*/*.yaml")):
+        tool, _, name = path.stem.partition(".")
+        prof = profile.load(path.parent.name, tool, catalog_profile=name or None)
+        held[path.stem] = profile.behind_relay(prof)
+        # An unmeasured knight-net daemon holds each of them, and nothing else.
+        unmeasured = {"name": run.daemons.KNIGHT_NET, "host": "unix:///run/knight-net/docker.sock", "rootless": True, "userns": False}
+        assert (run.relay_held(prof, unmeasured) == run.RELAY_KNIGHT_NET_UNMEASURED) is held[path.stem], path
+        assert (run.relay_refusal(prof, {"scheme": "https"}, "web", {}) is not None) is held[path.stem], path
+    assert {name for name, is_behind in held.items() if is_behind} == behind
+    assert not hasattr(profile, "takes_relay")
+
+
+def test_no_module_of_knights_binds_one_function_name_twice():
+    """Parts 8 and 9 each brought a behind_relay, git kept both and Python used the last, so a
+    signed-in map had no relay and no hold, and no check said so. A name bound twice in one scope is allowed for typing's
+    overloads alone. Failed before the join was settled: src/knight/profile.py named behind_relay twice."""
+    import ast
+
+    def named(node, name):
+        return any(getattr(d, "id", getattr(d, "attr", None)) == name for d in node.decorator_list)
+
+    twice, read = [], 0
+    folders = ("src/knight", "sandbox/proxy", "containers/browser", "containers/browser-signin", "containers/stealth", "containers/signin")
+    assert all(any((ROOT / folder).rglob("*.py")) for folder in folders)
+    for path in sorted(p for folder in folders for p in (ROOT / folder).rglob("*.py")):
+        read += 1
+        for scope in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(scope, (ast.Module, ast.ClassDef)):
+                continue
+            seen = set()
+            for node in scope.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    if named(node, "overload") or any(isinstance(d, ast.Attribute) and d.attr in ("setter", "deleter") for d in node.decorator_list):
+                        continue
+                    if node.name in seen:
+                        twice.append(f"{path.relative_to(ROOT)}:{node.lineno} {node.name}")
+                    seen.add(node.name)
+    assert read > 100 and twice == []
+
+
+def test_every_reader_of_a_step_list_reads_a_workflows_alike(monkeypatch):
+    # The advisor never writes one; exec_sha256 binds its word's SHA-256 (binding.members); knight approve prints it.
+    from knight import advisor, binding, cli
+
+    # Every kind of step list is in the advisor's set, which a later kind may widen, and so is each input a person alone writes
+    # that this tree knows: a browse job's steps, a workflow's, and a disguised crawl's paths.
+    assert frozenset(profile.STEPS_TYPES) <= advisor.PERSON_WRITTEN <= profile.INPUT_TYPES
+    assert {"steps", "workflow_steps", "paths"} & profile.INPUT_TYPES <= advisor.PERSON_WRITTEN
+    steps = [{"type": "sign_in"}, WF_OPEN, {"type": "click", "role": "button", "name": "Pay"}]
+    word = profile.steps_word(steps, workflow=True)
+    data = workflow_profile_data()
+    raw = (ROOT / "profiles" / "web" / "playwright.browse.yaml").read_bytes()
+    bound = binding.members("web", "playwright", "browse", {"steps": steps}, read=(profile.Profile(copy.deepcopy(data)), raw))
+    assert bound["steps_sha256"] == {"steps": hashlib.sha256(word.encode("utf-8")).hexdigest()}
+    monkeypatch.setattr(profile, "load", lambda *a, **k: profile.Profile(copy.deepcopy(data)))
+    assert cli._steps_shown({"lane": "web", "tool": "playwright", "profile": "browse", "inputs": {"steps": steps}}) == f"  steps {word}"
+    # Each reader names the shared types, never the one word "steps" alone.
+    for module in (binding, cli):
+        source = Path(module.__file__).read_text(encoding="utf-8")
+        assert 'spec["type"] == "steps"' not in source and "profile.STEPS_TYPES" in source, module.__name__
+
+
+@pytest.mark.parametrize("value", [
+    grouped(VISA, " "), grouped(VISA, "-"), VISA, f"card {VISA} please", AMEX, grouped(DISCOVER, " "), VISA + "1", VISA + " 1",
+    "x" + VISA, grouped(VISA, " ") + " 111",
+    # A card with its expiry after it, one run of 18 digits whose Luhn sum fails whole: read window by window.
+    grouped(VISA, " ") + " 12/26",
+    # Whatever stands between two digits is dropped, and a digit of any width or script is one.
+    # Each passed before: one space or dash alone was read as nothing, and [0-9] took ASCII digits alone.
+    grouped(VISA, " ").replace(" ", "  ", 1), grouped(VISA, "-").replace("-", "--", 1), grouped(VISA, "."), grouped(VISA, "/"),
+    grouped(VISA, " x "), grouped(VISA, "\u00a0"), grouped(VISA, "\u200b"),
+    "".join(chr(0xFF10 + int(d)) for d in VISA), "".join(chr(0x0660 + int(d)) for d in VISA),
+])
+def test_a_fill_value_with_a_payment_cards_shape_is_refused(value):
+    assert profile.steps_refusal([{"type": "sign_in"}, WF_OPEN, dict(WF_FILL, value=value)], workflow=True) == (
+        "step 3: value has a payment card number's shape, which a step may not carry")
+
+
+@pytest.mark.parametrize("value", [
+    # A 16-digit number with no window of 13 to 19 digits that passes the Luhn check; many another one has such a window
+    # and is refused, which the operator sees.
+    "1" + "0" * 12 + "100", grouped(VISA[:12], " "), VISA[:12], "+1 " + "-".join(("555", "123", "4567")), "order 12345",
+    "two 41 11",
+])
+def test_a_fill_value_without_a_cards_shape_passes(value):
+    assert profile.steps_refusal([{"type": "sign_in"}, WF_OPEN, dict(WF_FILL, value=value)], workflow=True) is None
+
+
+@pytest.mark.parametrize("field", ["name", "value"])
+def test_a_fill_name_or_value_with_a_callback_tokens_shape_is_refused(field):
+    steps = [{"type": "sign_in"}, WF_OPEN, dict(WF_FILL, **{field: "ref " + UUID_SAMPLE.upper()})]
+    assert profile.steps_refusal(steps, workflow=True) == f"step 3: {field} holds a callback token's shape, which a step may not carry"
+
+
+def test_the_lab_checkouts_steps_take_the_workflow_grammar():
+    # The answer key's flows are a workflow's step lists as written, and no browse job's.
+    key = yaml.safe_load((ROOT / "lab" / "answers" / "workflow.yaml").read_text())
+    for flow in key["flows"]:
+        assert profile.steps_refusal(flow["steps"], workflow=True) is None, flow["name"]
+        assert profile.steps_refusal(flow["steps"]) is not None, flow["name"]

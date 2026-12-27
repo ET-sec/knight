@@ -850,10 +850,14 @@ def test_the_shared_weights_equal_web_1s():
     }
     # ai-2 prices ai-1's jobs as ai-1 does, and adds the three the steering rule plans.
     new_costs["ai-2"] = new_costs["ai-1"] | set(STEER_COSTS)
+    # web-2 prices web-1's jobs as web-1 does, and adds its swap over each scheme (rules/web_2.py).
+    new_costs["web-2"] = {"web/signin/http", "web/signin/https"}
+    # web-3 adds its one call alone, a flow run twice in a browser (rules/web_3.py).
+    new_costs["web-3"] = {"web/playwright/http"}
     # verify-ai-1 has a table too, and it holds nothing: its step costs are fixed (rules/verify_ai_1.py).
-    assert set(shipped["rules"]) == {*NEW, "ai-2", "verify-ai-1"} and shipped["rules"]["verify-ai-1"] == {"planner": {}}
+    assert set(shipped["rules"]) == {*NEW, "ai-2", "verify-ai-1", "web-2", "web-3"} and shipped["rules"]["verify-ai-1"] == {"planner": {}}
     assert {k: v for k, v in plan.load_weights(None, "ai-2")["cost"].items() if k not in STEER_COSTS} == plan.load_weights(None, "ai-1")["cost"]
-    for id in (*NEW, "ai-2"):
+    for id in (*NEW, "ai-2", "web-2", "web-3"):
         theirs = plan.load_weights(None, id)
         # One source per shared value: every key but cost, every tier and every web-1 cost is web-1's.
         assert {k: v for k, v in theirs.items() if k != "cost"} == {k: v for k, v in web.items() if k != "cost"}
@@ -867,7 +871,7 @@ def test_the_shared_weights_equal_web_1s():
 def test_a_rules_table_for_an_unregistered_id_is_still_refused(tmp_path):
     text = (ROOT / "config" / "knight.toml").read_text(encoding="utf-8")
     for table, expected in (
-        ('[rules."ai-9".planner]\nunreached_hops = 2\n', '[rules."ai-9"] names a rule set this version does not hold; it holds ai-1, ai-2, mcp-1, verify-ai-1, web-1'),
+        ('[rules."ai-9".planner]\nunreached_hops = 2\n', '[rules."ai-9"] names a rule set this version does not hold; it holds ai-1, ai-2, mcp-1, verify-ai-1, web-1, web-2, web-3'),
         ('[rules."web-1".planner]\nunreached_hops = 2\n', 'web-1 reads its weights from [planner], so a [rules."web-1"] table is refused'),
         ('[rules."ai-1".other]\nx = 1\n', "[rules.\"ai-1\"] may hold only a planner table, found ['other', 'planner']"),
     ):
@@ -895,7 +899,7 @@ def test_knight_plan_rules_flag_names_a_set_and_the_default_is_web_1(home, tmp_p
     out = capsys.readouterr().out
     assert "rules mcp-1;" in out and f"rank 1: {PROBE}" in out
     assert cli.main([*base, "--rules", "nope-1"]) != 0
-    assert "no rule set 'nope-1' is registered; this version holds ai-1, ai-2, mcp-1, verify-ai-1, web-1" in capsys.readouterr().err
+    assert "no rule set 'nope-1' is registered; this version holds ai-1, ai-2, mcp-1, verify-ai-1, web-1, web-2, web-3" in capsys.readouterr().err
     assert cli.main([*base, "--rules", "ai-1"]) == 0
     out = capsys.readouterr().out
     assert re.search(r"^plan lab-001  sha256 [0-9a-f]{64}  rules ai-1  advisor off$", out, re.M)
@@ -921,7 +925,7 @@ def test_an_empty_rules_id_is_refused_in_the_registrys_words_and_never_planned_a
     for extra in ([], ["--dry-run"]):
         assert cli.main([*base, *extra]) != 0
         captured = capsys.readouterr()
-        assert "no rule set '' is registered; this version holds ai-1, ai-2, mcp-1, verify-ai-1, web-1" in captured.err, extra
+        assert "no rule set '' is registered; this version holds ai-1, ai-2, mcp-1, verify-ai-1, web-1, web-2, web-3" in captured.err, extra
         assert "rules web-1" not in captured.out, extra
     assert audit.read("lab-001") == before
 

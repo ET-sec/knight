@@ -1541,6 +1541,48 @@ def test_upgrade_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpu
     assert len(doc["fields"]) >= 12
 
 
+# --- workflow output --------------------------------------------------------------------------
+# Each test below failed before its fix: no workflow corpus family and no workflow_v1 parser. The
+# two whole runs are the signed-in workflow browser's real output (tests/fixtures/workflow/); every other document is
+# built from them by hand.
+
+
+def workflow_corpus() -> dict:
+    return mutate.load("workflow", sink=LAB.sink)
+
+
+def test_workflow_values_reach_no_record_as_text(capsys):
+    measure = families.workflow_records()
+    ops = [mutate.invisible, mutate.lookalike, mutate.percent, mutate.wrap, mutate.change_case]
+    long = ["f" * 65, "x" * parse.MAX_FIELD, "/" + "a" * parse.MAX_FIELD]
+    seeds = workflow_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=73)
+    assert violations(tried) == []
+    # A method, a path and a header name are kept as the page sent them and reach a record only as a method word, a
+    # template or nothing; a step's type and a keyed digest are kept only in their own shapes.
+    text = ("method", "path", "header name")
+    named = {
+        "the text slots alone": ("kept", text),
+        "a step's type": ("kept", ("step type", *text)),
+        "a hash": ("kept", (*text[:3], "body digest")),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the workflow pass never reached: {missing}"
+    report("workflow", tried, archive, capsys)
+
+
+def test_workflow_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = workflow_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.workflow_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case.get("row") if isinstance(case.get("row"), str) else "mapping", got, case["expect"]))
+    assert drifted == []
+    assert {case["expect"] for case in doc["documents"]} == {"refused", "kept"}
+    assert len(doc["fields"]) >= 12
+
+
 # --- crt.sh names --------------------------------------------------------------------------
 
 
@@ -4408,3 +4450,45 @@ def test_api_map_the_header_measurement_fails_on_a_parser_that_keeps_a_value(mon
     monkeypatch.setattr(parse, "HEADER_TOKEN", re.compile(r"(?s).+"))
     _kept, leaks = _header_names_kept()
     assert "authorization: Bearer lab-canary-0123456789abcdef" in leaks
+
+
+# --- the disguised crawl's output -----------------------------------------------------------------------------------
+# Each test below failed before it: no stealth corpus family and no stealth_crawl_v1 parser. Every
+# output below is built by hand in the shape the stealth driver will print; none is recorded.
+
+
+def stealth_corpus() -> dict:
+    return mutate.load("stealth", sink=LAB.sink)
+
+
+def test_stealth_values_reach_no_record_as_text(capsys):
+    measure = families.stealth_records()
+    ops = [mutate.invisible, mutate.lookalike, mutate.percent, mutate.wrap, mutate.change_case]
+    long = ["f" * 65, "/" + "x" * parse.MAX_FIELD, "Mozilla/5.0 " + "(X11; Linux x86_64) " * 13 + "Chrome/1"]
+    seeds = stealth_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=79)
+    assert violations(tried) == []
+    # The value kept in no slot, as a path of the origin, as a hash in the two hash slots, as a user agent and as the
+    # stopped word.
+    named = {
+        "refused in every slot": ("kept", ()),
+        "a path": ("kept", ("path",)),
+        "a hash": ("kept", ("title hash", "fingerprint")),
+        "a user agent": ("kept", ("user agent",)),
+        "the stopped word": ("kept", ("stopped",)),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the stealth pass never reached: {missing}"
+    report("stealth", tried, archive, capsys)
+
+
+def test_stealth_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = stealth_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.stealth_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
+    assert drifted == []
+    assert {case["expect"] for case in doc["documents"]} == {"refused", "kept"}
+    assert len(doc["fields"]) >= 12

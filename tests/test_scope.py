@@ -3433,6 +3433,7 @@ PLAIN_CUSTOMER = {k: v for k, v in CUSTOMER.items() if k != "signin"}
 CUSTOMER_SHOWN = ("'customer' ('customer') on 'juice-shop.lab.test' with handle 'juice-customer', signs in by json POST '/rest/user/login' "
                   "on port 3000 over https, user name field 'email', password field 'password', session bearer 'token', "
                   "checked at '/rest/user/whoami'")
+NO_LOCKOUT = ", no lockout given, so Knight takes 3 and stops one before that"
 ADMIN_SHOWN = "'admin' ('administrator') on 'juice-shop.lab.test' with handle 'juice-admin'"
 
 
@@ -3591,9 +3592,9 @@ def test_the_summary_says_when_the_session_is_sent_as_a_cookie_and_nothing_new_f
         return "test accounts " + CUSTOMER_SHOWN.replace("session bearer 'token'", "session bearer '" + name + "'")
 
     cookie = dict(CUSTOMER, signin=session_signin(send="cookie", cookie_name="token"))
-    assert f"; {head('authentication.token')}, the session sent as cookie 'token'; " in scope.summary(SUMMARY_BASE | {"accounts": [cookie]})
+    assert f"; {head('authentication.token')}, the session sent as cookie 'token'{NO_LOCKOUT}; " in scope.summary(SUMMARY_BASE | {"accounts": [cookie]})
     for same, name in ((CUSTOMER, "token"), (dict(CUSTOMER, signin=session_signin(send="header")), "authentication.token")):
-        assert f"; {head(name)}; " in scope.summary(SUMMARY_BASE | {"accounts": [same]})
+        assert f"; {head(name)}{NO_LOCKOUT}; " in scope.summary(SUMMARY_BASE | {"accounts": [same]})
         assert "the session sent as" not in scope.summary(SUMMARY_BASE | {"accounts": [same]})
 
 
@@ -3677,7 +3678,7 @@ def test_a_credential_ref_that_cannot_name_a_sealed_source_is_refused(handle):
 
 
 def test_the_summary_names_each_account_its_role_target_and_signin_step():
-    fragment = f"test accounts {CUSTOMER_SHOWN}, {ADMIN_SHOWN}"
+    fragment = f"test accounts {CUSTOMER_SHOWN}{NO_LOCKOUT}, {ADMIN_SHOWN}"
     text = scope.summary(SUMMARY_BASE | {"accounts": [CUSTOMER, ADMIN]})
     assert f"; {fragment}; " in text
     assert text.replace(f"; {fragment}", "") == SUMMARY_BEFORE
@@ -3791,7 +3792,7 @@ def test_a_role_outside_the_role_pattern_is_refused(lab, keys, role):
 
 def test_the_summary_line_names_each_accounts_handle():
     text = scope.summary(SUMMARY_BASE | {"accounts": [CUSTOMER, ADMIN]})
-    assert f"; test accounts {CUSTOMER_SHOWN}, {ADMIN_SHOWN}; " in text
+    assert f"; test accounts {CUSTOMER_SHOWN}{NO_LOCKOUT}, {ADMIN_SHOWN}; " in text
 
 
 ACCOUNT_TARGET_REASON = ('<scope>: accounts entry "admin" names a target that is not one of the scope\'s targets as '
@@ -3894,10 +3895,33 @@ def test_a_signin_step_with_no_scheme_reads_as_https_and_an_http_one_warns_in_pl
     assert "on port 3443 over https, user name field" in scope.summary(SUMMARY_BASE | {"accounts": [dict(CUSTOMER, signin=HTTPS_SIGNIN)]})
     plain = scope.summary(SUMMARY_BASE | {"accounts": [dict(CUSTOMER, signin=HTTP_SIGNIN)]})
     assert f"signs in by json POST '/rest/user/login' on port 3000 {PLAIN_WORDS}, user name field 'email'," in plain and "https" not in plain
+    # The practice lab's own http sign-in is one Knight runs, so nothing of a refusal stands beside it.
+    assert "refuses" not in plain
     held = dict(CUSTOMER, signin=dict(HTTPS_SIGNIN, scheme="https; x"))
     assert scope.separator_problem(SUMMARY_BASE | {"accounts": [held]}).startswith("accounts.signin.scheme holds a semicolon")
     for fine in (CUSTOMER, dict(CUSTOMER, signin=HTTPS_SIGNIN), dict(CUSTOMER, signin=HTTP_SIGNIN)):
         assert scope.separator_problem(SUMMARY_BASE | {"accounts": [fine]}) is None
+
+
+# The gate refuses an http sign-in off the lab, and the
+# signer read only that the password crosses the network, as if the call would run. Failed before: no such words.
+@pytest.mark.parametrize("target, refused", [("juice-shop.lab.test", False), ("Juice-Shop.LAB.test.", False), ("shop.example.com", True),
+                                             ("lab.test", True), ("juice-shop.lab.test.example.com", True), ("evil-lab.test", True),
+                                             ("192.0.2.10", True), (None, True)])
+def test_the_summary_says_knight_refuses_an_http_signin_whose_target_is_not_the_labs(target, refused):
+    words = scope.summary(SUMMARY_BASE | {"accounts": [dict(CUSTOMER, target=target, signin=HTTP_SIGNIN)]})
+    assert PLAIN_WORDS in words
+    said = f"{PLAIN_WORDS}, and Knight refuses this sign-in, since one over http runs only against the practice lab, a target under .lab.test, user name field"
+    assert (said in words) is refused and ("refuses" in words) is refused
+    # A step over https is one Knight runs wherever the scope puts it.
+    assert "refuses" not in scope.summary(SUMMARY_BASE | {"accounts": [dict(CUSTOMER, target=target, signin=HTTPS_SIGNIN)]})
+
+
+def test_the_summary_reads_the_lab_as_the_gates_http_rule_does():
+    # The two are held together by the gate's own line, so a rule that moves takes these words with it.
+    gate = (Path(__file__).resolve().parents[1] / "policy" / "gate.rego").read_text(encoding="utf-8")
+    assert "a sign-in over http runs only against the practice lab, a target under .lab.test" in gate
+    assert scope.PLAIN_OFF_LAB.endswith("over http runs only against the practice lab, a target under .lab.test")
 
 
 # --- briefs: typed facts about the organization, with no free text field -------------------------
@@ -4454,6 +4478,24 @@ def test_the_signing_summary_shows_each_signed_field_that_was_left_out_before(fi
     assert held is not None and held.startswith(f"{field} holds a semicolon followed by a space"), held
 
 
+def test_the_signing_summary_shows_the_targets_that_accept_a_disguised_crawl():
+    # The gate runs a disguised call only on a target disguise_accepted names, so the signer reads
+    # the list before signing, and the separator check reads each entry. It failed before M2: the summary left the key
+    # out. A scope without the key keeps its summary.
+    shown = scope.summary(SUMMARY_BASE | {"disguise_accepted": ["juice-shop.lab.test"]})
+    assert shown == SUMMARY_BEFORE.replace("; authorization none", "; disguise accepted 'juice-shop.lab.test'; authorization none")
+    assert "; disguise accepted none; authorization none" in scope.summary(SUMMARY_BASE | {"disguise_accepted": []})
+    # A value that is no list of names accepts no target at the gate, so the summary
+    # never shows it as accepted.
+    for malformed in ("juice-shop.lab.test", {"target": "juice-shop.lab.test"}, [7]):
+        shown = scope.summary(SUMMARY_BASE | {"disguise_accepted": malformed})
+        assert "; disguise accepted none (the value is not a list of targets, so the gate accepts no target)" in shown, malformed
+        assert "disguise accepted 'juice-shop.lab.test'" not in shown
+    assert scope.summary(SUMMARY_BASE) == SUMMARY_BEFORE
+    held = scope.separator_problem(SUMMARY_BASE | {"disguise_accepted": ["juice-shop.lab.test", "a; b"]})
+    assert held is not None and held.startswith("disguise_accepted holds a semicolon followed by a space"), held
+
+
 def test_the_five_parts_read_every_change_that_matters():
     resolved, _part = L1_FIVE["resolved"]
     assert scope.summary(SUMMARY_BASE | {"resolved": resolved}) != scope.summary(SUMMARY_BASE | {"resolved": {"a.test": resolved["a.test"]}})
@@ -4473,7 +4515,10 @@ L1_PAIRS = {"require_attestation": (True, False), "halted": (True, False), "stan
             "approvers": ([], [{"name": "alice", "credential_id": "AAAA", "public_key": "x"}]),
             "approval_signers": (["pair"], ["passkey"]), "techniques": ([], ["web/active"]),
             "authorization": ({"mode": "letter"}, {"mode": "internal"}), "autonomy": ({"level": "ask"}, {"level": "zz"}),
-            "window": ({"start": "s", "end": "x"}, {"start": "s", "end": "y"})}
+            "window": ({"start": "s", "end": "x"}, {"start": "s", "end": "y"}),
+            # The targets that accepted a disguised crawl: two lists, since any value
+            # that is not a list prints as none in both.
+            "disguise_accepted": (["one.lab.test"], ["two.lab.test"])}
 
 
 def test_every_top_level_field_of_the_schema_is_printed_or_named_as_granting_nothing():
@@ -4811,6 +4856,34 @@ def test_every_tracked_scope_still_loads_under_the_one_reading(tmp_path):
         path = tmp_path / "one.yaml"
         path.write_text(text, encoding="utf-8")
         assert scope.load(path) == yaml.safe_load(text)["scope"], name
+
+
+# An accounts entry may say after how many failed sign-ins in a row Knight stops. Failed before: the
+# schema refused the key, and nothing read or printed it.
+def test_an_account_may_name_its_lockout_and_the_signer_reads_it():
+    from knight import accountsource, authorize
+
+    held = json.loads((REPO / "config/schemas" / "scope.schema.json").read_text())["$defs"]["scope"]["properties"]["accounts"]["items"]["properties"]["lockout_after"]
+    assert (held["type"], held["minimum"], held["maximum"]) == ("integer", accountsource.LOCKOUT_MIN, accountsource.LOCKOUT_MAX)
+    assert f"{accountsource.LOCKOUT_DEFAULT} when it is left out" in held["description"]
+    plain, named = dict(PLAIN_CUSTOMER), dict(PLAIN_CUSTOMER, lockout_after=5)
+    assert "The client's own number" in held["description"] and "Knight stops one before it" in held["description"]
+    assert accountsource.lockout_after(plain) == 3 and accountsource.lockout_after(named) == 5
+    assert ", locked by the client at 5 failed sign-ins, and Knight stops one before that" in scope.summary(SUMMARY_BASE | {"accounts": [named]})
+    # An entry that signs in and names none says which number stands; one with no sign-in step says nothing of it.
+    silent = dict(CUSTOMER)
+    assert f", no lockout given, so Knight takes {accountsource.LOCKOUT_DEFAULT} and stops one before that" in scope.summary(SUMMARY_BASE | {"accounts": [silent]})
+    assert "lockout given" not in scope.summary(SUMMARY_BASE | {"accounts": [plain]}) and "lockout given" not in scope.summary(SUMMARY_BASE | {"accounts": [named]})
+    # The words are for the signer's eyes: neither the signed bytes nor the bytes the client's record hashes hold them.
+    for held_bytes in (scope.canonical_bytes({"accounts": [silent]}), authorize.summary_bytes({"accounts": [silent]})):
+        assert b"lockout" not in held_bytes and b"Knight takes" not in held_bytes
+
+
+@pytest.mark.parametrize("value", [0, 1, 11, -1, "2", 2.0, True, None, [2]])
+def test_a_lockout_out_of_its_bounds_is_refused_before_it_is_signed(value):
+    doc = accounts_doc(dict(PLAIN_CUSTOMER, lockout_after=value))["scope"]
+    assert "has a lockout_after that is not a whole number from 2 to 10" in scope.account_problem(doc)
+    assert scope.account_problem(accounts_doc(dict(PLAIN_CUSTOMER, lockout_after=10))["scope"]) is None
 
 
 # --- A time that OPA may read and Python cannot -------------------------------------------------

@@ -19,7 +19,8 @@ newline, holding whole numbers and text only, and null only as the highest
 priority of a Joust count of 0.
 
 Findings are counted as `report.sign` counts the lists it signs: verified is
-a finding with status verified that no `finding_rejected` entry names;
+a finding with status verified that no `finding_rejected` entry that counts
+names (`findings.set_aside`);
 dropped is one with status dropped, or verified and named by a rejection;
 candidates are the rest. One kind of record is left out of all three, where
 `report.sign` still lists it: a blind probe no callback confirmed, which is a
@@ -350,7 +351,8 @@ def score(found: Iterable[dict[str, Any]], services: Iterable[dict[str, Any]], k
     }
 
 
-def compute(engagement: str, key: Key, at: int, renderer: str = report.RENDERER, *, public_key: Path | None = None) -> dict[str, Any]:
+def compute(engagement: str, key: Key, at: int, renderer: str = report.RENDERER, *, public_key: Path | None = None,
+            verified_scope: dict[str, Any] | None = None) -> dict[str, Any]:
     """The metrics of `engagement` at audit chain entry `at` against `key`, read from the chain up to that entry and
     no further; the chain is read only.
 
@@ -363,8 +365,9 @@ def compute(engagement: str, key: Key, at: int, renderer: str = report.RENDERER,
         raise MetricsError("the metrics are read at one audit chain entry, named by its whole sequence number")
     try:
         head, entries = records.counted(engagement, at)
+        _now, whole = records.counted(engagement)
         found = findings.collect_complete(engagement, at, reopen=renderer not in report.DROPS_FINAL, ai=renderer not in report.NO_AI,
-                                          public_key=public_key, resettle=renderer not in report.DROP_STANDS)
+                                          public_key=public_key, verified_scope=verified_scope, resettle=renderer not in report.DROP_STANDS)
         built = graph.build(engagement, upto=at, lanes=None)
     except (records.RecordError, findings.FindingError, GraphError) as exc:
         raise MetricsError(f"the metrics of {engagement} cannot be read at audit chain entry {at}: {exc}") from exc
@@ -376,8 +379,9 @@ def compute(engagement: str, key: Key, at: int, renderer: str = report.RENDERER,
                            f"and the engagement holds findings of lane {', '.join(other)}")
     if head is None or built["chain_head"] != head:
         raise MetricsError(f"the findings and the graph of {engagement} were not read at one chain head")
-    rejected = {e["data"]["finding"] for e in entries
-                if e.get("kind") == REJECTED and isinstance(e.get("data"), dict) and isinstance(e["data"].get("finding"), str)}
+    # A rejection that hides nothing takes no verified finding out of the count (findings.set_aside).
+    aside = findings.set_aside(whole, public_key, verified_scope, findings.newer_kind(found))
+    rejected = {f["id"] for f in found if findings.standing_no(f, entries, aside) is not None}
     services = [node for node in built["nodes"] if node.get("kind") == "service"]
     return {**score(found, services, key, head, rejected, entries), "engagement": engagement}
 

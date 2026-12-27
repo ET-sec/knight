@@ -42,7 +42,7 @@ def made(home, tmp_path, keys, monkeypatch):
 SOURCES = ("zap_path", "zap_query_name", "zap_query_value", "zap_param", "zap_excerpt", "zap_attack", "zap_alert", "zap_title", "channel_path",
            "awkward_other_path", "awkward_other_query_name", "crawl", "browse", "nmap", "naabu", "replay", "detail", "osint", "chain_host", "rdap_owner",
            "rdap_url", "attested_owner", "mcp_tool", "mcp_description", "mcp_server", "garak", "pyrit", "obtain", "sqlmap", "ffuf", "scout_version",
-           "swap_account", "swap_owner", "swap_object")
+           "swap_account", "swap_owner", "swap_object", "stealth")
 
 
 @pytest.mark.parametrize("source", SOURCES)
@@ -212,6 +212,10 @@ def test_the_full_tier_never_reads_hidden(made):
 # run id c3); measured from the canary's own output.
 # 600 -> 618, the browser record re-anchored onto 3ac7ef8a3 beside the swap call: main's 600 and the
 # browser record's eighteen of the step above; the count and hash are measured from the canary's own output.
+# 618 -> 639: the planted disguised crawl, whose 21 words are its record's and its note's field names
+# (asked, disguised, disguised_pages, fingerprint_sha256, held, job_milliseconds, job_requests, listed, loaded, refused_requests,
+# relay_shape, seed, stopped, title_sha256, unanswered, user_agent), its stop word request_cap, and the call's own words (crawl,
+# stealth, stealth_crawl_v1, and run id st1); measured from the canary's own output, and without the crawl the 618 come back.
 # 618 -> 619, the scout judge: the platform record's field path_statuses, a list of whole numbers,
 # and no other word: with it taken out of the leaves the hash is the one of the step above.
 # 619 -> 620, the address rule for a host's own files: Knight names the path of a site's security.txt file in one
@@ -219,8 +223,12 @@ def test_the_full_tier_never_reads_hidden(made):
 # word and no marker; with it taken out of the leaves the hash is the one of the step above.
 # 620 -> 623, the quoting step's refused calls: their three run ids, q0 to q2, and no other word: with them taken out of the
 # leaves the hash is the one of the step above.
-EXCUSED_COUNT = 623
-EXCUSED_SHA256 = "a8ccbe62b00127e8f32ae44adaa2bf28c1cc84db2c67938677c2215fa984cb00"
+# 619 and 639 -> 641, the scout judge and the disguised crawl joined: the 618, the crawl's 21 words, the scout
+# judge's one, path_statuses, and the crawl's later one, untyped_refused; measured from the canary's own output, and with those two taken
+# out of the leaves the hash is the one the crawl had for its 639.
+# Both sides together, 645: 641, the path of security.txt and the quoting step's three run ids; measured from the canary's own output.
+EXCUSED_COUNT = 645
+EXCUSED_SHA256 = "47cee5a5f5ef3a3d92e1f19ef3a1f7c50ef47c99dd8cbbb3e44d2077c2fb6ba1"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as
@@ -275,7 +283,9 @@ OWN_MARKED = {"number": 24, "time": 8, "report own": 1}
 # canary's own output. The quoting step's refused calls, the one channel of a reason that prints in both tiers, add 96
 # report own words and 24 times: the hashes and times of their run records and chain entries, measured from the canary's
 # own output.
-OWN_READ = {"report own": 6779, "number": 24, "time": 1294, "signature": 232, "signer pair": 16}
+# The planted disguised crawl adds 79 report own words and 14 times, the hashes and times of its record and
+# its chain entries, measured from the canary's own output.
+OWN_READ = {"report own": 6858, "number": 24, "time": 1308, "signature": 232, "signer pair": 16}
 
 
 def test_every_excuse_is_named_and_pinned(made):
@@ -405,10 +415,18 @@ CANARY_PARSERS = {"zap_json_v1": "z1", "scrapling_crawl_v1": "c1", "nmap_xml_v1"
                   "mcp_fuzz_v1": "m3", "mcp_call_v1": "m4", "agent_platform_v1": "ap1",
                   # Section 9 reads the confirm field, so the canary keeps a confirm
                   # record of a label a second tier call obtained (canary.confirm_scan).
-                  "confirm_v1": "c2", "playwright_har_v1": "c3"}
+                  "confirm_v1": "c2", "playwright_har_v1": "c3",
+                  # Section 9 reads the first typed page of a disguised crawl from knight.report/12 on.
+                  "stealth_crawl_v1": "st1"}
 # A parser the canary has no record of, with why the report reads nothing it wrote.
 LISTED = {
     "zap_websocket_v1": "its records go to the field frames, which run.REFUSED_FIELDS keeps out of every run record",
+    # No line of report.py names its field, workflows; the check below fails once one does.
+    "workflow_v1": "the signed-in workflow map's parser: its records go to the field workflows, which the report never "
+                   "reads, and hold step numbers, words from closed sets, true or false, statuses and path templates of the origin",
+    # As the upgrade's: the report reads the business logic finding, never the field.
+    "workflow_variant_v1": "the workflow variant's parser: its records go to the field workflow_variants, which the report never "
+                           "reads, and hold what the map's do, for each of its two runs, and the number of the step left out",
     "falco_json_v1": "a sensor parser: knight joust ingest reads it, and no run record the report reads holds its output",
     "callback_v1": "a sensor parser: the web verifier reads its interactions to confirm a blind finding, and no run record the report reads holds its output",
     "crtsh_json_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
@@ -436,6 +454,9 @@ LISTED = {
     # control finding, never the field. The check below fails once report.py names the field.
     "swap_v1": "the swap mode's parser: its records go to the field swaps, which the report never reads, and hold "
                "statuses, digests, byte counts, true or false, a word from a closed set and a random nonce",
+    # The list mode's parser, the same way: one record for each object, in the same field.
+    "swaplist_v1": "the swap list mode's parser: its records go to the field swaps, which the report never reads, and hold what "
+                   "swap_v1's hold, an object's place in the call's list and two words from closed sets",
     # smugglex's checks go to a field no report section reads yet. The check below fails once a
     # module under src/knight other than parse, parsers and run names it, which a report section would.
     "smugglex_json_v1": ("its records go to the field web_checks, which no module under src/knight but parse, parsers and run "
@@ -546,6 +567,8 @@ UNREAD_KIND_SITES = {
     ("credential.py", "f'credential_{kind}'"): ("credential_issue", "credential_renew"),
     ("osint.py", "FACTS"): ("osint_facts",),
     ("passkey.py", "*needed"): ("passkey_policy", "passkey_policy_changed"),
+    # findings._say, the one writer of what a person says of a finding: a rejection or a confirmation (findings.SIGNED_AS).
+    ("findings.py", "kind"): ("finding_rejected", "finding_confirmed"),
     ("reconcile.py", "kind"): ("call", "slot_release", "orphan_killed"),
     ("verifier.py", "KINDS[verdict.result]"): ("finding_replayed", "finding_dropped", "finding_replay_inconclusive"),
     # _append writes a verdict or, for knight verify --retest, a retest entry: RETEST_KINDS[verdict.result] then.
@@ -594,6 +617,10 @@ UNPLANTED = {"report_signed": "build never reads it; lint rule 8 does, and the s
              # Section 6 reads knight verify --ai's verdict entry to cite an inconclusive one, which the
              # canary's own failing output named. The canary runs no ai call; tests/test_report.py's PyRIT cases run
              # knight verify --ai on tests/test_verifier.py's stand-in lab and hold both tiers to no reason the entry holds.
+             # Section 4 prints a person's yes to a business logic finding. The canary makes no
+             # variant call, so it has no such finding; tests/test_findings_workflow.py confirms one through
+             # findings.confirm and holds both tiers to no step text, fill value or marker.
+             "finding_confirmed": "planted by tests/test_findings_workflow.py through findings.confirm, over a variant call's record",
              "finding_sessions_judged": "planted by tests/test_report.py's PyRIT cases through knight verify --ai on test_verifier's stand-in lab",
              # A callback-confirmed finding's line claims its read of Knight's callback listener
              # by this kind, and lint holds the claim to such an entry. The read holds a container id, a start time, a count
@@ -708,11 +735,18 @@ def test_collect_lists_no_callback_confirmed_probe_in_the_canary_yet(made):
     assert "callback" in made.found[-3]["reproduce"] and findings.problems(made.found[-3]) == []
 
 
+# A string property of the finding schema no canary finding fills, with why.
+UNFILLED = {
+    # The canary makes no signed-in workflow call. tests/test_findings_workflow.py files real business logic findings and
+    # holds both tiers to no hash of a step list.
+    ("standards", "flow_sha256"): "the hash of a signed step list, filled by tests/test_findings_workflow.py's real records"}
+
+
 def test_every_string_property_of_the_finding_schema_is_filled(made):
     schema = json.loads((ROOT / "config/schemas" / "finding.schema.json").read_text())
     wanted = sorted(set(_schema_strings(schema, schema)))
     assert wanted
-    assert [at for at in wanted if not any(_filled(f, at) for f in made.found)] == []
+    assert [at for at in wanted if not any(_filled(f, at) for f in made.found)] == sorted(UNFILLED)
 
 
 # --- the hidden list is never serialised -----------------------------------------------------------------

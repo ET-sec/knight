@@ -401,6 +401,9 @@ def test_metrics_reads_the_chain_only_up_to_the_head_it_is_given(home, tmp_path)
     after = metrics.compute(demo_build.ENGAGEMENT, key, head["seq"], public_key=pub)
     assert after["findings"] == {**before["findings"], "verified": before["findings"]["verified"] - 1, "dropped": before["findings"]["dropped"] + 1}
     assert after["chain_head"] == {"seq": head["seq"], "hash": head["hash"]}
+    # Under a scope that takes passkeys alone it hides nothing, so the finding is still counted as verified.
+    pinned = {**verified, "approvers": [{"name": "laptop", "credential_id": "c", "public_key": "x"}]}
+    assert metrics.compute(demo_build.ENGAGEMENT, key, head["seq"], public_key=pub, verified_scope=pinned)["findings"] == before["findings"]
     with pytest.raises(metrics.MetricsError, match="has no entry"):
         metrics.compute(demo_build.ENGAGEMENT, key, head["seq"] + 1)
 
@@ -633,7 +636,7 @@ def test_the_metrics_read_the_chain_only_up_to_the_head_they_are_given_for_verdi
 
 
 @pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6",
-                                      "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10", "knight.report/11"])
+                                      "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10", "knight.report/11", "knight.report/12"])
 def test_compute_reads_a_drop_a_later_scan_reported_again_as_the_renderer_it_is_given_does(home, renderer):  # noqa: F811 - a fixture
     from test_findings import ENGAGEMENT, csp_at_root, replay, scan, verdict
 

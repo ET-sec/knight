@@ -1630,7 +1630,7 @@ def test_the_limits_the_checker_prints_are_the_limits_the_docs_state():
     for first, words in (("A bundle carries the whole audit chain", ("every target, address and refusal reason", "no sanitized bundle")),
                          ("A client's witness bounds a rewrite only from the moment the client signed", ("could have written the whole chain again before the export",)),
                          ("The bundle's checker verifies one client key type itself", ("`ssh-ed25519`", "takes no other key type")),
-                         ("Passkeys and approvals cannot be checked from a bundle", ("No passkey assertion", "kept only when")),
+                         ("Passkeys and approvals cannot be checked from a bundle", ("no approval, resume or report signature keeps one", "the checker does not verify it", "kept only when")),
                          ("Text no signature covers can leave in a bundle", ("text after a `#`", "any top-level key", "nothing verifies it")),
                          ("Three things of an export that are known and left as they are", ("`passkey-counters.json`", "by path", "line feeds alone"))):
         body = _gap_row(first).split(" | ")[1]
@@ -1936,7 +1936,7 @@ def _named_everywhere(start: dict, again: Made, tmp_path, capsys) -> None:
     report = importlib.import_module("knight.report")
     for path in (again.full, again.sanitized):
         raw = path.read_text(encoding="utf-8")
-        assert "Renderer\\: `knight.report/11`" in raw
+        assert "Renderer\\: `knight.report/12`" in raw
         said = [ln for ln in _section7(raw) if STARTED in ln]
         assert len(said) == 1 and STARTED_WORDS in said[0] and "1 call\\:" in said[0] and "`zap`" in said[0], said
     assert "`juice-shop.lab.test`" in [ln for ln in _section7(again.full.read_text(encoding="utf-8")) if STARTED in ln][0]

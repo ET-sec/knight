@@ -43,7 +43,7 @@ records hold no text a target, PyRIT's attacker model or its scorer wrote: the a
 sets, digests, byte lengths, a role word and counts. invoke_atomic_v1's record holds no text a host wrote: an ATT&CK
 technique id and a test guid of fixed shapes, two UTC times, the exit code and process id the host returned as whole
 numbers, the log's digest and the basis word. Nor does signin_v1's: two statuses, two digests, a byte count, a word
-from a closed set and a random nonce, and swap_v1's: statuses, digests, byte counts, true or false, a word from a
+from a closed set and a random nonce, and swap_v1's and swaplist_v1's: statuses, digests, byte counts, true or false, a word from a
 closed set and a random nonce, seed_v1's the same with the write's status and the canary's digest, and upgrade_v1's:
 statuses, digests, byte counts, true or false, words from closed sets and a random nonce. confirm_v1's record holds no
 text a far end wrote and never the value the tool sent:
@@ -54,6 +54,9 @@ confidence word from closed sets, true or false, statuses kept only as the codes
 index, and the payload's digest and byte length. wcvs_json_v1's records hold no text a target or WCVS wrote beyond
 closed words: the scheme, the host and port Knight parsed from WCVS's echo of its own URL, a technique and a cache
 header from closed sets, true or false, and counts, the proxy's refused counts under closed reason words.
+stealth_crawl_v1's records hold no text a target wrote but a path of the origin in printable ASCII: a status, a title's
+digest and counts, beside the driver's own user agent held to a user agent's shape in printable ASCII, a digest, true
+and a closed word.
 
 An OSINT parser returns facts of several kinds and a set of counts, which
 OSINT_FACTS and OSINT_COUNTS declare in the same style, and check_facts holds
@@ -120,14 +123,22 @@ from knight.parse import (
     SWAP_CHECKS,
     SWAP_ERRORS,
     SWAP_ROUNDS,
+    SWAPLIST_ENDED,
+    SWAPLIST_STOPPED,
     SMUGGLEX_CHECKS,
     SMUGGLEX_CONFIDENCE,
     SMUGGLEX_RUN,
+    STEALTH_STOPPED,
+    stealth_crawl_summarized_v1,
+    STEALTH_UA_MAX,
     WCVS_INDICATORS,
     WCVS_REFUSALS,
     WCVS_TECHNIQUES,
     UPGRADE_ERRORS,
     UPGRADE_PATH,
+    WORKFLOW_BODY_WORDS,
+    WORKFLOW_RUNS,
+    WORKFLOW_STEP_TYPES,
     UPGRADE_ROUNDS,
     UPGRADE_SAMESITE,
     UPGRADE_WHO,
@@ -753,6 +764,15 @@ FIELDS["swap_v1"] = {
     "nonce": _SHA256,
 }
 
+# One record for each object of the one line the list mode prints (parse.swaplist_v1): the swap's keys, the object's
+# place in the call's list, and two words of closed lists. No key holds a byte of any reply, a path or a marker.
+FIELDS["swaplist_v1"] = {
+    **FIELDS["swap_v1"],
+    "object": _COUNT,
+    "ended": _words(SWAPLIST_ENDED),
+    "stopped": _words(SWAPLIST_STOPPED),
+}
+
 # One record for the one line the seed mode prints (parse.seed_v1): the swap's statuses and
 # rounds, each read saying true or false whether the body held the canary, the write's status and the canary's
 # digest, never the canary. No key holds a byte of any reply, either session or the canary.
@@ -787,6 +807,41 @@ FIELDS["upgrade_v1"] = {
     "nonce": _SHA256,
 }
 
+
+# The signed-in workflow browser's record (parse.workflow_v1): a record per step, its index, type, whether
+# it ran and whether the target answered, and marker_seen, null but on the final step; then a record per request, the
+# step that made it or None, a method word or None, a path template of the origin or None, a status or None, whether
+# the relay answered it, whether the browser blocked it before it left, the body as a closed word and whether it
+# changed state: a method that does, on a request that reached the origin. No key holds a header, a digest, a body, a
+# query, a fill value, a user name or a raw path.
+FIELDS["workflow_v1"] = {
+    "kind": _words(("step", "request"), nullable=False),
+    "step": _COUNT,
+    "type": _words(WORKFLOW_STEP_TYPES, nullable=False, optional=True),
+    "ran": Field("bool", optional=True),
+    "reached": Field("bool", optional=True),
+    "marker_seen": Field("bool", nullable=True, optional=True),
+    "method": _words(API_METHODS, optional=True),
+    "path_template": _text(nullable=True, optional=True),
+    "status": Field("int", nullable=True, optional=True),
+    "relay_answer": Field("bool", optional=True),
+    "blocked": Field("bool", optional=True),
+    "body": _words(WORKFLOW_BODY_WORDS, nullable=False, optional=True),
+    "state_changing": Field("bool", optional=True),
+}
+# A variant call's (parse.workflow_variant_v1): the step left out, then for each run its name, the last
+# page's status, whether the last step loaded that page, whether the page held the marker before that step and what the check path answered after the run, and that run's records as above, each naming its run. It adds no text.
+FIELDS["workflow_variant_v1"] = {
+    **FIELDS["workflow_v1"],
+    "kind": _words(("variant", "run", "step", "request"), nullable=False),
+    "step": Field("int", nullable=True, optional=True),
+    "skip": Field("int", optional=True),
+    "run": _words(WORKFLOW_RUNS, nullable=False, optional=True),
+    "final_status": Field("int", nullable=True, optional=True),
+    "final_page": Field("bool", optional=True),
+    "marker_before": Field("bool", optional=True),
+    "check_status": Field("int", nullable=True, optional=True),
+}
 
 # One candidate per endpoint the static API mapper found (parse.api_map_v1): a method word of six or None, a path
 # template of the origin in a fixed character set (parse.API_TEMPLATE), the script it came from by path and digest, an
@@ -854,6 +909,32 @@ FIELDS["wcvs_json_v1"] = {
     "proxy_forwarded": INT,
     "proxy_upstream_failed": INT,
     "proxy_refused": Field("map", keys={reason: INT for reason in WCVS_REFUSALS}),
+}
+
+# One record for each page line of the disguised crawl (parse.stealth_crawl_v1): the path of the origin,
+# its status or null, whether it loaded in time, whether the driver gave up its tab, the title's
+# SHA-256 or null, the requests it made and how many of those
+# the relay answered itself, how many requests to a path other than the page's own the driver failed
+# before they were sent, then the job's own: disguised, which the
+# parser writes and no line may, the user agent the driver sent in a user agent's shape, the fingerprint's SHA-256, the
+# job's requests and milliseconds, and null or the word it stopped at. No key holds a body, a header value, a cookie or
+# a title's text.
+FIELDS["stealth_crawl_v1"] = {
+    "path": _text(),
+    "status": _COUNT,
+    "loaded": BOOL,
+    "held": BOOL,
+    "relay_shape": Field("int", nullable=True),
+    "title_sha256": Field("text", 64, True, hex64=True),
+    "requests": INT,
+    "refused_requests": INT,
+    "untyped_refused": INT,
+    "disguised": BOOL,
+    "user_agent": _text(STEALTH_UA_MAX),
+    "fingerprint_sha256": _hex64(),
+    "job_requests": INT,
+    "job_milliseconds": INT,
+    "stopped": _words(STEALTH_STOPPED),
 }
 
 
@@ -1098,10 +1179,16 @@ _FAMILIES = {
     "signin_v1": "signin",
     "api_map_v1": "api_map",
     "swap_v1": "swap",
+    # The list's reads are the swap's, so the swap's family sends its corpora.
+    "swaplist_v1": "swap",
     "smugglex_json_v1": "smugglex",
     "wcvs_json_v1": "wcvs",
     "seed_v1": "seed",
     "upgrade_v1": "upgrade",
+    "stealth_crawl_v1": "stealth",
+    "workflow_v1": "workflow",
+    # The variant's two runs are each read by workflow_v1's own readers, so one corpus holds both.
+    "workflow_variant_v1": "workflow",
 }
 
 # The OSINT parsers, after the tool ones. Each returns facts of several kinds where a tool parser returns records of
@@ -1119,6 +1206,10 @@ _OSINT = (
 # profile in any lane may name one: a tool profile that did would send a tool's output, which a target can shape,
 # through a parser built for a sensor's output and into a run record field.
 SENSORS = ("falco_json_v1", "callback_v1")
+# The parsers whose records say the traffic was disguised: each writes `disguised` itself, and
+# scripts/check_repo.py lets a profile name one only when the catalog lists the profile under its tool's
+# disguised_profiles, and holds a profile so listed to one of these, so the record's word comes from the catalog mark.
+DISGUISED_PARSERS = ("stealth_crawl_v1",)
 # profile.validate refuses a profile naming a sensor parser in these words, and scripts/check_repo.py a tracked one.
 # They quote nothing from the profile.
 SENSOR_REFUSAL = "its parser is a sensor parser, which reads a sensor's output, and no tool profile may name one"
@@ -1141,7 +1232,12 @@ SUMMARIES: dict[str, tuple[Callable[[bytes], dict[str, Any]], dict[str, Field]]]
     "zap_json_v1": (zap_summarized_v1,
                     {"passive_whole": Field("bool", optional=True), "passive_left": Field("int", optional=True),
                      "spider_cut": Field("bool", optional=True)}),
+    # The disguised crawl's stop, handed on the same way (a Low): its word of parse.STEALTH_STOPPED.
+    "stealth_crawl_v1": (stealth_crawl_summarized_v1,
+                         {"stopped": BOOL, "reason": _words(STEALTH_STOPPED), "done": INT, "listed": INT}),
 }
+# The stop words each summary's reason is held to, by parser.
+SUMMARY_WORDS = {"api_map_v1": API_STOPPED, "stealth_crawl_v1": STEALTH_STOPPED}
 
 REGISTRY: dict[str, Parser] = {
     name: Parser(name, "sensor" if name in SENSORS else "tool", function, RECORD_FIELD[name], _FAMILIES.get(name), FIELDS[name],
@@ -1216,8 +1312,8 @@ def check_summary(name: str, summary: object, records: list[dict[str, Any]]) -> 
         if summary and summary["passive_whole"] is not (summary.get("passive_left") == 0):
             raise ParseError(f"{name} summary calls a passive scan whole with records left or no count, or not whole with none left")
         return
-    if summary["reason"] not in (None, *API_STOPPED):
-        raise FieldError(f"{name} summary field 'reason' is no word the mapper writes")
+    if summary["reason"] not in (None, *SUMMARY_WORDS.get(name, ())):
+        raise FieldError(f"{name} summary field 'reason' is no word its tool writes")
     if summary["stopped"] is not (summary["reason"] is not None):
         raise ParseError(f"{name} summary names a reason for a stop it does not say, or a stop with no reason")
     if summary["done"] < 0 or summary["done"] > summary["listed"]:

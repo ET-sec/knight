@@ -12,7 +12,7 @@ An entry leaves the armory only through the normal path: a catalog entry, a tool
 | [CAPTCHA and anti-bot token services](#captcha-and-anti-bot-token-services) | Paid third-party APIs | Shelved | Sends engagement data to a third party; costs money per call |
 | [Crawl checkpoints](#crawl-checkpoints) | Scrapling spider `crawldir` | Shelved | Loads files with Python `pickle` |
 
-Knight has no stealth crawl. Its crawler says who it is in every request.
+Stealth against an in-scope target is Knight's own disguised browser driver, the `stealth` tool's `crawl` profile ([web.md](tools/web.md)), not a Scrapling profile. It is exploit class and signed only: the gate refuses it while the tool is proposed, and once it is current runs it on an approval typed for that one call, never from a plan, a plan batch, a standing entry or the scope's autonomy level, and only on a target the signed scope names under `disguise_accepted`, the client's word that it accepted the disguise. It opens only the paths the operator types, on one origin, through the call's read-only recording relay, at the call's share of the signed rate. The target still sees a browser whose cookie jar is cleared before each request, so no cookie leaves and the crawl goes on past a page that sets one, and that sends no body, from the lab's or the runner's address, at a steady pace. The plain crawler says who it is in every request.
 
 ## Proxy rotation
 

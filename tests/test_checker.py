@@ -35,7 +35,7 @@ CANNOT_CHECK = [
     "- whether the operator's key is the operator's: only the fingerprint in the engagement letter says so",
     "- whether the witness key is the client's: only its fingerprint, compared with the client's own key, says so",
     "- anything before the witness: the witness bounds a rewrite of the chain only from the moment the client signed, and with no witness nothing bounds it",
-    "- passkeys and approvals: no passkey assertion is in the bundle, so who approved a call or a signature cannot be checked from it",
+    "- passkeys and approvals: no passkey assertion is verified, so who approved a call or a signature cannot be checked from it",
     "- the scope's co-signature: when the bundle holds scope/scope.yaml.cosig this tool holds that file to its SHA-256 and verifies no signature in it, so "
     "nothing here shows the client's signature on the scope",
     "- evidence: the bundle holds no opened evidence, so no SHA-256 the report names for a record or an evidence file can be checked",
@@ -2494,7 +2494,7 @@ def test_the_goldens_cover_six_renderers_and_the_checker_reads_each_as_knight_do
 
 
 @pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6",
-                                      "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10", "knight.report/11"])
+                                      "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10", "knight.report/11", "knight.report/12"])
 def test_the_checker_reads_the_header_and_the_index_of_every_renderer_as_knight_does(home, signed, renderer):
     import importlib
 
@@ -2502,7 +2502,7 @@ def test_the_checker_reads_the_header_and_the_index_of_every_renderer_as_knight_
 
     report = importlib.import_module("knight.report")
     assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6",
-                                "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10", "knight.report/11")
+                                "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10", "knight.report/11", "knight.report/12")
     # A chain Knight's own run path wrote: a scan, three replays of one finding and the verdict that verifies it.
     scan()
     finding = csp_at_root()
@@ -2523,7 +2523,7 @@ def test_the_checker_reads_the_header_and_the_index_of_every_renderer_as_knight_
 # --- every signed entry in the chain, and the report's own entries and index ---------------------------------------
 
 ALWAYS_SIGNED = ["resume", "pause_acknowledged", "chain_repair", "legal_hold_released", "authority_check", "engagement_closed", "finding_rejected",
-                 "report_signed", "signer_pair"]
+                 "finding_confirmed", "report_signed", "signer_pair"]
 
 
 def _steps_with(step) -> list:
@@ -3657,6 +3657,8 @@ OF_ITS_KIND = {
     "authority_check": {"kind": "knight.authority_check.v2", "summary_sha256": "ab" * 32, "letter_sha256": "cd" * 32, "authority_check": {}},
     "engagement_closed": {"close": True, "head": None},
     "finding_rejected": {"reject": "finding", "finding": "F-9", "status": "candidate", "head": None, "reason": "no"},
+    "finding_confirmed": {"confirm": "finding", "finding": "F-9", "status": "candidate", "head": None, "reason": "checked", "verdict_entry": 7,
+                          "runs_sha256": "ab" * 32},
     "report_signed": {"at": None, "renderer": "knight.report/5", "tiers": {"full": "ab" * 32, "sanitized": "cd" * 32}},
     "signer_pair": {"signer_pair": bundlefix.pair_fingerprint(), "before": bundlefix.fingerprint(bundlefix.OPERATOR), "history": True,
                     "follows": {"seq": 3, "hash": bundlefix.chain(bundlefix.STEPS[:4])[-1]["hash"]}},
@@ -3719,6 +3721,7 @@ def test_a_signed_entry_whose_statement_is_of_another_kind_fails(tmp_path, kind)
 def test_a_statement_that_bends_its_kinds_mark_is_not_of_that_kind(tmp_path):
     bends = [("resume", {"resume": 1}), ("resume", {"resume": "true"}), ("engagement_closed", {"close": 1}), ("pause_acknowledged", {"acknowledge": "resume"}),
              ("chain_repair", {"repair": True}), ("legal_hold_released", {"release": ["legal_hold"]}), ("finding_rejected", {"reject": "report"}),
+             ("finding_confirmed", {"confirm": "report"}),
              ("authority_check", {"kind": "knight.bundle.v1", "authority_check": {}}), ("authority_check", {"authority_check": {}}),
              ("report_signed", {"tiers": "ab" * 32}), ("report_signed", {"tiers": {"full": "ab" * 32}, "kind": "knight.bundle.v1"})]
     for n, (kind, said) in enumerate(bends):
@@ -3851,7 +3854,7 @@ def test_a_signed_continue_whose_statement_is_of_another_kind_fails(tmp_path):
         assert proc.returncode == 1, said
         assert failures(proc) == wanted, said
     # And the continue's statement is of no other kind: in a resume or a close it fails as theirs does.
-    for kind in ("resume", "engagement_closed", "finding_rejected"):
+    for kind in ("resume", "engagement_closed", "finding_rejected", "finding_confirmed"):
         proc = run_checker(build(tmp_path / kind, steps=_steps_with(bundlefix.signed_step(kind, OF_ITS_SHAPE[SIGNED_CONTINUE]))).root)
         assert failures(proc) == [NOT_OF_ITS_KIND % kind], kind
 

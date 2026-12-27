@@ -78,7 +78,7 @@ Three facts shape the design:
    - **Manifest signature.** The statement of item 4 verifies under `public/operator.pub.pem`, names this engagement, this head and this manifest's SHA-256, and the key's fingerprint is the manifest's `operator_key`.
    - **Scope.** The signature in `scope/scope.yaml.sig` verifies over the bytes of `scope/scope.canonical.json`, which name this engagement. The checker never parses the YAML.
    - **Report.** The report's signature file holds a statement that verifies under the operator's key and names this engagement and this file's SHA-256 as its full tier. The report's header names a head the chain holds with that hash, the SHA-256 of `notes.yaml` and the SHA-256 of the signed scope bytes, and the statement names that same head and notes file.
-   - **Signed entries.** Every chain entry that carries a signature verifies under the operator's key, and an entry of a kind that is always signed (`resume`, `pause_acknowledged`, `chain_repair`, `legal_hold_released`, `authority_check`, `engagement_closed`, `finding_rejected`, `report_signed`) fails when it carries none. A `report_rendered` entry and a `report_signed` entry name the report file, and the signed entry holds the same statement as the signature file.
+   - **Signed entries.** Every chain entry that carries a signature verifies under the operator's key, and an entry of a kind that is always signed (`resume`, `pause_acknowledged`, `chain_repair`, `legal_hold_released`, `authority_check`, `engagement_closed`, `finding_rejected`, `finding_confirmed`, `report_signed`) fails when it carries none. A `report_rendered` entry and a `report_signed` entry name the report file, and the signed entry holds the same statement as the signature file.
    - **Evidence index.** Each row of the report's evidence index names entries the chain holds, with those hashes.
    - **Witness.** When `witness/` holds a signature, it verifies over the bytes of `manifest.json` under the key in `witness/client.pub` and the namespace `knight-bundle`. The checker verifies an `ssh-ed25519` key itself and, only once the signature verified, prints that key's fingerprint for the reader to compare with the key their own client holds. For another key type it still reads the signature file and holds it to that key and that namespace, names the type, names the key inside its not-checked lines as the key the file claims, says that the witness bounds nothing until the signature is checked, and prints the exact `ssh-keygen` command to run by hand. A witness that is present and that the checker did not verify is a check that did not hold: the run exits 1 and ends with the not-held sentence, with `--require-witness` or without it.
 
@@ -87,7 +87,7 @@ Three facts shape the design:
     - whether the operator's key is the operator's: only the fingerprint in the engagement letter says so;
     - whether the witness key is the client's: only its fingerprint, compared with the client's own key, says so;
     - anything before the witness: the witness bounds a rewrite of the chain only from the moment the client signed, and with no witness nothing bounds it;
-    - passkeys and approvals: no passkey assertion is in the bundle, so who approved a call or a signature cannot be checked from it;
+    - passkeys and approvals: no passkey assertion is verified, so who approved a call or a signature cannot be checked from it;
     - the scope's co-signature: when the bundle holds `scope/scope.yaml.cosig` the checker holds that file to its SHA-256 and verifies no signature in it, so nothing it prints shows the client's signature on the scope;
     - evidence: the bundle holds no opened evidence, so no SHA-256 the report names for a record or an evidence file can be checked;
     - the report's findings text: only the report's header and its evidence index are held to the chain, so what the report says of a finding is the operator's signed word and no more;
@@ -107,7 +107,7 @@ Three facts shape the design:
 - **Parsing the YAML scope in the checker.** A plain Python has no YAML reader, and a partial one is a second parser to keep equal to the first. Rejected for `scope/scope.canonical.json`, the bytes the signature covers, which the exporter holds equal to the YAML.
 - **Listing the witness in the manifest.** The witness signs the manifest, so it cannot be in it. Rejected for one folder the manifest does not cover.
 - **Reusing the scope co-signature's namespace.** A client who co-signed a scope would then have signed something that reads as a witness of a chain they never saw. Rejected for a namespace of its own.
-- **Keeping passkey assertions in the chain.** It changes the shape of a chain entry. Left to the passkey slice already planned; the checker lists it under what it cannot check.
+- **Keeping passkey assertions in the chain.** It changes the shape of a chain entry. Left to the passkey slice already planned; the checker lists it under what it cannot check. A finding's confirmation and rejection keep theirs, which Knight verifies and the checker does not.
 - **Export after close.** The lint the export runs needs the key that close destroys. Rejected.
 - **A chain entry for each export.** It would record that the full chain left the machine. Left open for the owner; this version writes none.
 

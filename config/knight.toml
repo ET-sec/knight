@@ -237,6 +237,55 @@ low = "1"
 "ai/pyrit/pair" = 8
 "ai/pyrit/suggest" = 8
 
+# Rule set web-2 (rules/web_2.py): web-1's rules and one two-account read for
+# each object the signed scope's access_control lists. Its values are web-1's,
+# and it adds the cost of a swap: two sign-ins and three reads of one object.
+[rules."web-2".planner]
+exploration_weight = "0.5"
+unreached_hops = 2
+recon_likelihood = "1.0"
+recon_confidence = "1.0"
+
+[rules."web-2".planner.tiers]
+crown_jewel = "3"
+standard = "2"
+low = "1"
+
+[rules."web-2".planner.cost]
+"scout/nmap/top100" = 1
+"scout/nmap/top1000" = 5
+"scout/naabu/top100" = 1
+"scout/naabu/top1000" = 3
+"scout/nmap/listed" = 2
+"web/scrapling/http" = 4
+"web/scrapling/https" = 4
+"web/signin/http" = 2
+"web/signin/https" = 2
+
+# Rule set web-3 (rules/web_3.py): a signed-in flow a map walked to its end,
+# run again with one step left out. Its values are web-1's, and it adds the
+# cost of that call: the whole flow twice, in a browser, signed in each time.
+[rules."web-3".planner]
+exploration_weight = "0.5"
+unreached_hops = 2
+recon_likelihood = "1.0"
+recon_confidence = "1.0"
+
+[rules."web-3".planner.tiers]
+crown_jewel = "3"
+standard = "2"
+low = "1"
+
+[rules."web-3".planner.cost]
+"scout/nmap/top100" = 1
+"scout/nmap/top1000" = 5
+"scout/naabu/top100" = 1
+"scout/naabu/top1000" = 3
+"scout/nmap/listed" = 2
+"web/scrapling/http" = 4
+"web/scrapling/https" = 4
+"web/playwright/http" = 6
+
 # Rule set verify-ai-1 (rules/verify_ai_1.py) plans the calls of one knight
 # verify --ai run in a fixed order, each step at a fixed cost, so no weight
 # here reaches it: its table must stay empty.

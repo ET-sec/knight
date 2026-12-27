@@ -429,21 +429,22 @@ def test_every_pip_install_in_the_real_repository_is_hashed():
     # scripts; the workflow guard's; the browser; the crawler; the dev requirements in each of the milestone Windows workflow's
     # two jobs, x64 and arm64; garak's two, its build backend and then its requirements; Snyk
     # Agent Scan's one; and PyRIT's two, its build backend and then its requirements;
-    # and the recording relay's one, h11 alone.
+    # the recording relay's one, h11 alone; and the disguised crawl's one,
+    # its hashed wheels.
     assert sorted({i.file for i in installs}) == [".github/workflows/ci.yml", ".github/workflows/image-arch.yml",
                                                   ".github/workflows/milestone-macos.yml",
                                                   ".github/workflows/milestone-windows.yml",
                                                   ".github/workflows/tool-freshness.yml",
                                                   ".github/workflows/workflow-guard.yml", "containers/agent-scan/Dockerfile",
-                                                  "containers/browser/Dockerfile", "containers/crawler/Dockerfile", "containers/garak/Dockerfile",
-                                                  "containers/pyrit/Dockerfile", "sandbox/proxy/Dockerfile"]
+                                                  "containers/browser-signin/Dockerfile", "containers/browser/Dockerfile", "containers/crawler/Dockerfile", "containers/garak/Dockerfile",
+                                                  "containers/pyrit/Dockerfile", "containers/stealth/Dockerfile", "sandbox/proxy/Dockerfile"]
     # Twenty-seven: the fourth unit shard brought two, and PyRIT two. Thirty since
     # the fourth lab job, lab-4, brought one, thirty-one with the browser's one,
     # and thirty-two since the fifth lab job, lab-5, brought one,
-    # and thirty-three with the recording relay's one.
-    # The sixth lab job, lab-6, brought one more, 34 in all.
-    # Thirty-six with the milestone macOS workflow's two, the dev requirements and the Semgrep environment.
-    assert len(installs) == 36
+    # thirty-three with the recording relay's one, thirty-four with the disguised crawl's one,
+    # thirty-five with the signed-in browser's one, the browser's own over again, thirty-six with the sixth lab job's one,
+    # and thirty-eight with the milestone macOS workflow's two, the dev requirements and the Semgrep environment.
+    assert len(installs) == 38
 
 
 def apk(root, rel, text):
@@ -659,12 +660,14 @@ def test_the_real_repository_records_a_uv_version_for_its_uv_locks():
     # The exact set, so losing a lock to a regex regression (the crawler lock alone would keep a non-empty list) fails.
     assert {f for f, _, _ in pins.uv_locks(REPO)} == {
         "containers/agent-scan/requirements.txt",
+        "containers/browser-signin/requirements.txt",
         "containers/browser/requirements.txt",
         "containers/crawler/requirements.txt",
         "containers/garak/requirements.txt",
         "containers/pyrit/requirements.txt",
         "requirements-dev.txt",
         "scripts/requirements-semgrep.txt",
+        "containers/stealth/requirements.txt",
     }
     errors: list[str] = []
     check_repo.check_uv_version(errors)

@@ -1045,12 +1045,13 @@ ROWS: tuple[Row, ...] = (
     Row(
         id='broker-key-frame',
         cls='E',
-        where='not a file: the standard input pipe of the broker or a tool',
-        holds='one API key in one frame, zeroed after',
+        where='not a file: the standard input pipe of the broker, the workflow relay or a tool',
+        holds="one API key, or a signed-in workflow call's own key for its relay, in one frame, zeroed after",
         cap='nothing kept',
         lifetime='nothing kept',
         sites=(
             ('src/knight/broker.py', 'write_frame'),
+            ('src/knight/relaycall.py', '_write_key'),
         ),
     ),
     Row(

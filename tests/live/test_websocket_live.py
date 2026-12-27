@@ -16,8 +16,8 @@ The same call with no approval is refused by the gate before the password is ope
 password reaches a record, the chain or an evidence file (the account test's search, tests/live/test_accounts_live.py,
 covers every other place Knight writes; this one reads what the upgrade mode adds).
 
-The catalog keeps signin at status proposed, which the gate refuses, so the test reads a copy with signin current, as
-the account test does (current_signin). Opt in with KNIGHT_LAB_TESTS=1, in CI's lab-3 job, with --tb=short: a long
+The test reads the repository's own catalog, which lists signin as current since the signin move;
+until then it read a copy with signin set to current. Opt in with KNIGHT_LAB_TESTS=1, in CI's lab-3 job, with --tb=short: a long
 traceback prints a fixture's locals, and these hold a seeded account.
 """
 
@@ -35,7 +35,7 @@ import yaml
 import livelab
 import sealed
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
-from test_accounts_live import _evidence_digests, _run_records, approved, current_signin, forms, password  # noqa: F401 - fixture
+from test_accounts_live import _evidence_digests, _run_records, approved, forms, password  # noqa: F401 - fixture
 from knight import accounts, audit, daemons, findings, lab, records, run, verifier
 from knight.verify import upgrade
 
@@ -84,7 +84,7 @@ class World:
 
 
 @pytest.fixture
-def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current_signin: None) -> Iterator[World]:
+def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
     eng = livelab.engagement("sock")
     _, public, verified_scope = livelab.signed(tmp_path, eng, targets=["juice-shop.lab.test", TARGET], accounts=ACCOUNTS,
@@ -103,9 +103,9 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current_signin: None)
         w.argv.append(list(args))
         return real_argv(self, *args)
 
-    def resolve(engagement: str, account_id: str, verified: dict[str, Any]) -> Any:
+    def resolve(engagement: str, account_id: str, verified: dict[str, Any], more: int = 1) -> Any:
         w.opened.append(account_id)
-        return real_resolve(engagement, account_id, verified)
+        return real_resolve(engagement, account_id, verified, more)
 
     monkeypatch.setattr(daemons.Daemon, "argv", argv)
     monkeypatch.setattr(accounts, "resolve", resolve)
@@ -113,6 +113,15 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current_signin: None)
         yield w
     finally:
         kept[:] = bytes(len(kept))
+
+
+def show(w: World) -> None:
+    """One done account call for each test account the scope lists: until then no swap and no upgrade opens a password."""
+    for entry in ACCOUNTS:
+        call = {"engagement": w.eng, "run_id": f"show-{entry['id']}", "lane": "web", "tool": "signin", "profile": "account", "target": TARGET,
+                "account": entry["id"], "inputs": {"scheme": KEY["scheme"], "port": KEY["port"]}}
+        result = run.execute(dict(call), w.verified, w.public, approval_doc=approved(w, call))
+        assert result.status == "done", (entry["id"], result.status, result.reasons)
 
 
 def upgrade_call(w: World, row: dict[str, Any], run_id: str) -> dict[str, Any]:
@@ -126,6 +135,7 @@ def test_the_open_socket_is_inconclusive_over_http_and_the_checked_one_is_droppe
     # the checked socket takes the tool's own handshake.
     assert f"{KEY['scheme']}://{findings.host_header(records.canonical_target(TARGET), KEY['scheme'], KEY['port'])}" == KEY["origin"]
     by_path = {}
+    show(w)
     for n, row in enumerate(KEY["endpoints"]):
         call = upgrade_call(w, row, f"upgrade-{n}")
         result = run.execute(dict(call), w.verified, w.public, approval_doc=approved(w, call))
@@ -169,7 +179,7 @@ def test_an_upgrade_call_without_its_approval_is_refused_and_sends_nothing(world
     sent, opened = len(w.argv), len(w.opened)
     result = run.execute(dict(call), w.verified, w.public)
     assert result.status == "refused" and result.gate_refused, (result.status, result.reasons)
-    assert any(f'signs in as test account "{ROLE}"' in r and "needs a signed approval" in r for r in result.reasons), result.reasons
+    assert any('signs in as a test account' in r and "needs a signed approval" in r for r in result.reasons), result.reasons
     assert w.opened[opened:] == []
     started = [args for args in w.argv[sent:] if args and args[0] in ("run", "create", "start", "exec")]
     assert started == []
@@ -178,6 +188,7 @@ def test_an_upgrade_call_without_its_approval_is_refused_and_sends_nothing(world
 
 def test_no_password_reaches_an_upgrade_record_the_chain_or_the_evidence(world: World) -> None:
     w = world
+    show(w)
     for n, row in enumerate(KEY["endpoints"]):
         call = upgrade_call(w, row, f"leak-{n}")
         assert run.execute(dict(call), w.verified, w.public, approval_doc=approved(w, call)).status == "done"

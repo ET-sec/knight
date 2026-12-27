@@ -421,6 +421,7 @@ def entry_data(
     net_relay: dict[str, Any] | None = None,
     credential: bool | None = None,
     generation: str | None = None,
+    key_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """The commit's `call_started` data. `claim` and `spend` are present only for a planned and an approved call.
 
@@ -441,6 +442,8 @@ def entry_data(
     so its entry keeps its bytes. An off-lab route of any class waits while a call
     that carries one runs. `generation` is knight-net's Mac-side generation for a start on knight-net, written only
     when given, so an unanswered start blocks only the knight-net it ran on.
+    `key_ids` are the key ids of the passwords a sign-in call hands its
+    tool (accounts.key_ids), written only for one, so its tries are counted whether or not it ends (accounts.failed_in_a_row).
     """
     data: dict[str, Any] = {
         "call_id": call_id,
@@ -471,4 +474,6 @@ def entry_data(
         data["credential"] = credential
     if generation is not None:
         data["generation"] = generation
+    if key_ids is not None:
+        data["credential_key_ids"] = key_ids
     return data

@@ -14,7 +14,8 @@ edit to a profile's memory, its image or its capabilities leaves it alone.
   a mark taken off moves the hash. Freshness and provenance keys
   (`last_reviewed`, `notes`, `license`, `upstream`, `origin`,
   `wrapper`, `code`, `planned_profiles`, `grandfathered`) are left out, so a
-  review bump leaves the hash alone. The harness reads catalog/tools.yaml
+  review bump leaves the hash alone. `proposed` is there, and true, only for a
+  profile held back under `proposed_profiles`, so letting it go moves the hash. The harness reads catalog/tools.yaml
   once per call (`read_catalog`), hashes the entry from those bytes and hands
   the same bytes to the gate (gate.ask), so the gate judges the catalog the
   hash covers;
@@ -91,17 +92,18 @@ edit to a profile's memory, its image or its capabilities leaves it alone.
   step list is bound here, as the egress port is in `network_mode`. A
   profile with no steps input has no such member, so its hash is the one it
   had before;
-- `relay_image`: only for a profile that maps pages (profile.maps_pages, the
-  browser API mapper), the recording relay's image,
+- `relay_image`: only for a profile behind its recording relay (profile.behind_relay: a browser map, the
+  browser API mapper, a disguised crawl, or the signed-in workflow
+  map and its variant), the recording relay's image,
   `build:proxy@<hash of every file in the folder>`, read through the machine
   lock's row as its install builds it, so an approval of a browser map
-  covers the relay it runs behind and an edit to the relay moves the hash of
-  every such call, and beside it `relay`
-  (relaycall.map_bound): the relay's mode, the request cap the harness hands
-  it, its capture and event caps and the SHA-256 of its markers, so a change
-  to any of them moves the hash too. A
-  profile that maps no pages has neither member, so its hash is the one it
-  had before.
+  covers the relay it runs behind and an edit to the relay moves the hash of every such call,
+  and beside it `relay` (relaycall.map_bound): the relay's mode, the request cap the harness hands
+  it, its capture and event caps and what it refuses on sight (the SHA-256
+  of a browser map's markers, or the words for a disguised crawl's one drawn
+  marker or a signed-in workflow map's none), so a change to any of them moves the hash too.
+  A profile that runs behind no relay has neither member, so its hash is the
+  one it had before.
 
 The mapping carries `format: knight-exec/1`, so a later shape never hashes
 to the same value, and is hashed as sorted-key compact JSON in UTF-8, the
@@ -200,15 +202,17 @@ def members(
         else:
             prof, raw = read
         values = prof.values(inputs)
-        # The SHA-256 of each browser step list's argv word, by input name; never the text.
-        steps = {k: hashlib.sha256(values[k].encode("utf-8")).hexdigest() for k, spec in prof.data["inputs"].items() if spec["type"] == "steps"}
+        # The SHA-256 of each browser step list's argv word, by input name; never the text. A
+        # workflow's list is one too (profile.STEPS_TYPES).
+        steps = {k: hashlib.sha256(values[k].encode("utf-8")).hexdigest() for k, spec in prof.data["inputs"].items()
+                 if spec["type"] in profile.STEPS_TYPES}
         port = prof.egress_port(inputs)
         image = _image(prof, root)
         guard_image = _build_ref(GUARD_FOLDER, root)
         holder_image = _build_ref(container.HOLDER_FOLDER, root)
         brokered = None if prof.broker is None else {"image": _build_ref(BROKER_FOLDER, root), "map": prof.broker}
         seccomp = None if prof.seccomp is None else _seccomp_sha256(prof, prof.seccomp, root)
-        relay_image = _build_ref(relaycall.FOLDER, root) if profile.maps_pages(prof) else None
+        relay_image = _build_ref(relaycall.FOLDER, root) if profile.behind_relay(prof) else None
         proxied = None if prof.proxy is None else {
             "mode": prof.proxy["mode"],
             "image": _build_ref(EGRESS_FOLDER, root),
@@ -273,7 +277,7 @@ def members(
         bound["steps_sha256"] = steps
     if relay_image is not None:
         bound["relay_image"] = relay_image
-        bound["relay"] = relaycall.map_bound()
+        bound["relay"] = relaycall.map_bound(prof)
     return bound
 
 
@@ -329,8 +333,19 @@ def projection(tool: str, entry: dict[str, Any], catalog_profile: str | None) ->
     # browser call, so a mark taken off after an approval moves the hash, and no other call's hash moves.
     marks = entry.get("browser_profiles")
     browser = marks is not None and (not (isinstance(marks, list) and all(isinstance(m, str) for m in marks)) or catalog_profile in marks)
+    # The gate's disguised_call reads its mark the same way, and so does the key: a
+    # disguised mark taken off after an approval moves the hash, so a standing entry kept from before never runs the
+    # disguised browser unsigned, and no other call's hash moves.
+    hidden = entry.get("disguised_profiles")
+    disguised = hidden is not None and (not (isinstance(hidden, list) and all(isinstance(m, str) for m in hidden)) or catalog_profile in hidden)
+    # A profile the catalog holds back until its live test has passed (proposed_profiles, gate.rego profile_proposed) has the
+    # key too, read the same way: an approval or a standing entry signed while it was held back does not count once it is let go.
+    waiting = entry.get("proposed_profiles")
+    held_back = waiting is not None and (not (isinstance(waiting, list) and all(isinstance(m, str) for m in waiting)) or catalog_profile in waiting)
     projected = {
         **({"browser": True} if browser else {}),
+        **({"disguised": True} if disguised else {}),
+        **({"proposed": True} if held_back else {}),
         "class": profiles[catalog_profile] if catalog_profile is not None else entry.get("class"),
         "status": entry.get("status"),
         "lanes": list(entry.get("lanes") or []),

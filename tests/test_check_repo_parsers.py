@@ -280,3 +280,53 @@ def test_a_profile_or_catalog_entry_naming_a_parser_whose_field_has_no_branch_fa
         "profiles/web/zap.websocket.yaml: parser 'zap_websocket_v1' has the record field frames, which no branch of "
         "src/knight/run.py routes (ROUTED_FIELDS)",
     ]
+
+
+# --- A disguised parser reads only a profile the catalog marks disguised --------------------------
+# Each test below failed before the fix: check_repo.py had no check_disguised_parsers and parsers.py no
+# DISGUISED_PARSERS.
+
+STEALTH_ROW = {"stealth": {"disguised_profiles": ["crawl"]}, "playwright": {"browser_profiles": ["browse"]}}
+
+
+def disguised(tree, files: dict[str, str], tools=None) -> list[str]:
+    mod = tree(files)
+    errors: list[str] = []
+    mod.check_disguised_parsers(errors, parsers.DISGUISED_PARSERS, STEALTH_ROW if tools is None else tools)
+    return errors
+
+
+def test_the_disguised_parsers_are_the_stealth_crawls_alone():
+    assert parsers.DISGUISED_PARSERS == ("stealth_crawl_v1",)
+    assert all(parsers.REGISTRY[name].kind == "tool" for name in parsers.DISGUISED_PARSERS)
+
+
+def test_a_marked_profile_naming_the_disguised_parser_passes(tree):
+    files = {"profiles/web/stealth.crawl.yaml": "tool: stealth\ncatalog_profile: crawl\nparser: stealth_crawl_v1\n"}
+    assert disguised(tree, files) == []
+
+
+def test_a_profile_the_catalog_does_not_mark_may_not_name_the_disguised_parser(tree):
+    files = {"profiles/web/playwright.browse.yaml": "tool: playwright\ncatalog_profile: browse\nparser: stealth_crawl_v1\n"}
+    assert disguised(tree, files) == [
+        "profiles/web/playwright.browse.yaml: parser 'stealth_crawl_v1' writes every record disguised, so it reads only a "
+        "profile the catalog lists under its tool's disguised_profiles"]
+    # A tool the catalog does not hold, or a mark of the wrong shape, marks nothing either.
+    files = {"profiles/web/stray.crawl.yaml": "tool: stray\ncatalog_profile: crawl\nparser: stealth_crawl_v1\n"}
+    errors = disguised(tree, files, {"stray": {"disguised_profiles": "crawl"}})
+    assert [e.split(":", 1)[0] for e in errors] == ["profiles/web/playwright.browse.yaml", "profiles/web/stray.crawl.yaml"]
+
+
+def test_a_marked_profile_must_name_a_disguised_parser(tree):
+    files = {"profiles/web/stealth.crawl.yaml": "tool: stealth\ncatalog_profile: crawl\nparser: playwright_har_v1\n"}
+    assert disguised(tree, files) == [
+        "profiles/web/stealth.crawl.yaml: the catalog lists this profile under its tool's disguised_profiles, so its parser "
+        "is one that writes every record disguised (stealth_crawl_v1)"]
+
+
+def test_check_parsers_runs_the_disguised_check(monkeypatch):
+    mod = load()
+    seen = []
+    monkeypatch.setattr(mod, "check_disguised_parsers", lambda errors, names, tools: seen.append((names, sorted(tools))))
+    assert check(mod) == []
+    assert seen and seen[0][0] == ("stealth_crawl_v1",) and "stealth" in seen[0][1]

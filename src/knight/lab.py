@@ -213,7 +213,7 @@ AUTHORITY_CERT = "authority.pem"
 HTTPS_PAIRS_MAX = 65536
 # The images that ship the pinned bundle at /opt/knight/cacert.pem (scripts/check_repo.py TOOL_TRUST_FOLDERS, held equal
 # by tests/test_lab.py). On the lab network alone a call of one reads bundle() in that file's place.
-BUNDLE_BUILDS = ("agent-scan", "canary", "garak", "mcp-call", "mcpfuzz", "pyrit", "signin")
+BUNDLE_BUILDS = ("agent-scan", "browser-signin", "canary", "garak", "mcp-call", "mcpfuzz", "pyrit", "signin")
 # The lab's two test accounts: the seeder's profile and its one service. Out of PROFILES, as tls-pair is:
 # no CI step starts it, the seeder runs as a one-off container removed when it ends, and down and status name it beside.
 ACCOUNTS = "accounts"
@@ -1257,6 +1257,119 @@ def up_net(daemon: daemons.Daemon, root: Path | None = None) -> str | None:
         raise LabError(f"{NET_CONTAINER} on {daemon.name} is {state} with image {image}, not running {spec.image}; run knight lab down --net first")
     _wait_healthy(daemon, env, spec)
     return why
+
+
+# The bot check page for the disguised crawl's live test: knight-net builds no image and
+# its client has no compose plugin, so its image comes in the knight-net export (images.net_images, kind "lab") and it
+# starts here with plain docker words read from its compose service, as up_net starts Juice Shop.
+BOTCHECK_SERVICE = "botcheck"
+BOTCHECK_IMAGE = "knight-lab-botcheck:local"
+BOTCHECK_CONTAINER = f"{PROJECT}-{BOTCHECK_SERVICE}-1"
+BOTCHECK_KEYS = frozenset({"profiles", "build", "image", "pull_policy", "networks", "read_only", "cap_drop", "security_opt",
+                           "mem_limit", "pids_limit", "restart", "healthcheck"})
+
+
+@dataclass(frozen=True)
+class BotcheckHealth:
+    """The bot check page's healthcheck as its compose service says it: the probe run in its exec form with docker
+    exec, and its pacing (the image holds no shell, so docker run's --health-cmd, which docker
+    always wraps in a shell, would never read healthy, as _probe says for Juice Shop)."""
+
+    probe: tuple[str, ...]
+    interval: int
+    timeout: int
+    retries: int
+    start_period: int
+
+
+def botcheck_health(root: Path | None = None) -> BotcheckHealth:
+    """The page's healthcheck, read from its compose service with every key checked."""
+    where, service = _botcheck_service(root)
+    health = _keys(f"{where}.healthcheck", service["healthcheck"], NET_HEALTH_KEYS)
+    test = _strings(f"{where}.healthcheck.test", health["test"])
+    if test[0] != "CMD" or len(test) < 2:
+        raise LabError(f"{where}.healthcheck.test must be a CMD list, not {test!r}")
+    retries = health["retries"]
+    if not isinstance(retries, int) or isinstance(retries, bool) or retries < 1:
+        raise LabError(f"{where}.healthcheck.retries must be a whole number above zero, not {retries!r}")
+    return BotcheckHealth(probe=tuple(test[1:]), interval=_seconds(f"{where}.healthcheck.interval", health["interval"]),
+                          timeout=_seconds(f"{where}.healthcheck.timeout", health["timeout"]), retries=retries,
+                          start_period=_seconds(f"{where}.healthcheck.start_period", health["start_period"]))
+
+
+def _botcheck_service(root: Path | None) -> tuple[str, dict[str, Any]]:
+    try:
+        doc = yaml.safe_load(compose_file(root).read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise LabError(f"cannot read the lab's compose file: {exc}") from exc
+    where = f"{compose_file(root)} services.{BOTCHECK_SERVICE}"
+    return where, _keys(where, ((doc or {}).get("services") or {}).get(BOTCHECK_SERVICE), BOTCHECK_KEYS)
+
+
+def botcheck_run(root: Path | None = None) -> list[str]:
+    """The docker run words that start the bot check page on knight-net's lab network, from its compose service with
+    every key checked; LabError naming the key for one this does not run. No --health-* word: the probe runs with docker
+    exec in its exec form (botcheck_health, up_botcheck_net)."""
+    where, service = _botcheck_service(root)
+    botcheck_health(root)  # the healthcheck's keys are checked before any docker word
+    if service["image"] != BOTCHECK_IMAGE or service["read_only"] is not True or service["restart"] != "no":
+        raise LabError(f"{where} must be {BOTCHECK_IMAGE}, read_only and restart \"no\"")
+    aliases = _strings(f"{where}.networks.lab.aliases", _keys(f"{where}.networks.lab", _keys(f"{where}.networks", service["networks"], {"lab"})["lab"], {"aliases"})["aliases"])
+    if len(aliases) != 1:
+        raise LabError(f"{where}.networks.lab.aliases must name one alias, not {aliases!r}")
+    mem, pids = service["mem_limit"], service["pids_limit"]
+    if not isinstance(mem, str) or not _LIMIT.fullmatch(mem) or not isinstance(pids, int) or isinstance(pids, bool) or pids < 1:
+        raise LabError(f"{where}.mem_limit and pids_limit must be a size and a whole number above zero")
+    words = ["run", "--detach", "--pull", "never", "--name", BOTCHECK_CONTAINER,
+             "--label", f"com.docker.compose.project={PROJECT}", "--label", f"com.docker.compose.service={BOTCHECK_SERVICE}",
+             "--network", NETWORK, "--network-alias", aliases[0], "--read-only"]
+    for cap in _strings(f"{where}.cap_drop", service["cap_drop"]):
+        words += ["--cap-drop", cap]
+    for opt in _strings(f"{where}.security_opt", service["security_opt"]):
+        words += ["--security-opt", opt]
+    words += ["--memory", mem, "--pids-limit", str(pids), "--restart", "no", BOTCHECK_IMAGE]
+    return words
+
+
+def up_botcheck_net(daemon: daemons.Daemon, root: Path | None = None) -> None:
+    """Start the bot check page on knight-net's `daemon` with plain docker commands, and return once its healthcheck
+    answers, for at most WAIT_SECONDS. Its image must already be there, from the export: nothing is built or pulled
+    (--pull never). The probe runs with docker exec in its exec form at the compose pacing, as _wait_healthy runs
+    Juice Shop's. A page that never answers is removed before the LabError, so the next start
+    never meets its name in use."""
+    env = daemon.env()
+    health = botcheck_health(root)
+    proc = _docker(daemon, env, *botcheck_run(root))
+    if proc.returncode != 0:
+        # docker leaves the created container behind when its start fails, so it goes too.
+        down_botcheck_net(daemon)
+        raise LabError(f"the bot check page did not start on {daemon.name}: {_told(proc)}")
+    started, failed = time.monotonic(), 0
+    try:
+        while True:
+            try:
+                probe = _docker(daemon, env, "exec", BOTCHECK_CONTAINER, *health.probe, timeout=health.timeout)
+                if probe.returncode == 0:
+                    return
+            except LabError:
+                pass
+            elapsed = time.monotonic() - started
+            if elapsed >= health.start_period:
+                failed += 1
+                if failed >= health.retries:
+                    raise LabError(f"the bot check page did not become healthy on {daemon.name}: its healthcheck failed "
+                                   f"{failed} times in a row after its {health.start_period} second start period")
+            if elapsed + health.interval > WAIT_SECONDS:
+                raise LabError(f"the bot check page did not become healthy on {daemon.name} in {WAIT_SECONDS} seconds")
+            time.sleep(health.interval)
+    except LabError:
+        down_botcheck_net(daemon)
+        raise
+
+
+def down_botcheck_net(daemon: daemons.Daemon) -> None:
+    """Remove the bot check page's container from `daemon`; one that is not there is no error."""
+    _docker(daemon, daemon.env(), "rm", "--force", BOTCHECK_CONTAINER)
 
 
 @dataclass(frozen=True)

@@ -172,7 +172,7 @@ def test_e4b_a_recorded_browser_map_through_the_road_keeps_its_recorders_log(net
     opened = daemons.open_route(address, port)
     try:
         outcome = box.run(prof, argv, image, isolation, name=name, timeout=prof.timeout_seconds,
-                          relay=run.relay_for(relay_image, address, port, address))
+                          relay=run.relay_for(prof, relay_image, address, port, address))
     finally:
         livelab.docker("rm", "-f", name, f"{name}-relay", f"{name}-guard", f"{name}-holder", daemon=net)
         carried, problems = daemons.close_route(opened)

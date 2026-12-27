@@ -1,0 +1,99 @@
+# The answer key for the signed-in workflow map on the practice API: `knight lab up --api` with
+# its test accounts, of which the map signs in as one through apishop's checkout sign-in, walks a flow's typed steps in
+# a browser, and the variant call walks them again with one step left out. Version 1, every value tied by
+# tests/test_lab.py to the one place it comes from: the host, port and scheme from lab/answers/api.yaml and
+# lab/apishop/server.py, the sign-in step from the server's checkout sign-in, session path and cookie, the role from its
+# ACCOUNT_ROLES, the marker from its CONFIRMED_MARKER, each flow from its CHECKOUT_FLOWS, and each state-changing step
+# and each skip's verdict by walking the steps against the server's own handler.
+#
+# The cookie is SameSite=Lax on Path=/shop: a browser neither sets nor sends a SameSite=None cookie over http, and the
+# lab is http. Steps count from 1, the sign-in first. A click posts the form of the button it names, which holds no
+# field. `state_changing` lists the steps that post one; the step-skip rule proposes a skip only of such a step before
+# the last. Leaving out an open changes nothing here: each post answers 303 to the next page, so the run still ends on
+# the marker, and a skip of it would read as reached with no weakness behind it.
+#
+# Each skip names the judge's verdict and, as `reason`, which of its fixed sentences (knight.verify.workflow) it gives.
+# The weak flow's confirm places a cart that was never paid, so skipping the pay step still ends on the marker: reached,
+# which leaves the finding a candidate until a person confirms it. The held flow's confirm answers
+# an unpaid cart 200 with a page that holds no marker: no_marker, inconclusive, since a filter that stops a repeated order
+# answers the same. It is the 200 that a judge reading statuses alone would take for a placed order. Skipping the add step leaves the cart
+# empty, so each flow refuses the order 409, by which a shop may also refuse what the full run did already, and the judge reads
+# blocked, inconclusive. `final_status` is the status of the page the run ends on.
+#
+# The script flow checks the payment as the held one does, but its last button sends the order by script and loads no
+# page: an unpaid cart is answered 402, an empty one 409, and the page the run ends on is still the confirm page's own
+# 200. The skip of the pay step reads refused, by the order's own answer, and drops nothing. The page holds no
+# marker then, so this flow does not show what a success text already in the page would do: tests/test_verify_workflow.py
+# holds that case.
+#
+# The kept flow is why a person must. It checks the payment as the held one does and keeps it on the account, so once the
+# full run has paid, the run without the pay step is an order of an account that has paid, and is rightly placed. The
+# shop is sound, and the skip reads reached, word for word as the weak flow's does. Nothing in the two runs tells them
+# apart, and no order of the runs would: the map before them paid as the same account.
+#
+# It is a regression key for this lab. apishop is a script with planted weaknesses; the key makes no claim about any
+# real shop.
+version: 1
+host: apishop.lab.test
+port: 8080
+scheme: http
+signin: {kind: json, path: /shop/login, username_field: name, password_field: password, session: {kind: cookie, name: shop_checkout}, check_path: /shop/session, port: 8080, scheme: http}
+role: owner
+marker: knight-lab-order-confirmed
+flows:
+  - name: weak
+    pay_checked: false
+    steps:
+      - {type: sign_in}
+      - {type: open, path: /shop/weak/cart}
+      - {type: click, role: button, name: Add to cart}
+      - {type: open, path: /shop/weak/pay}
+      - {type: click, role: button, name: Pay}
+      - {type: open, path: /shop/weak/confirm}
+      - {type: click, role: button, name: Confirm order}
+    state_changing: [3, 5, 7]
+    skips:
+      - {skip: 3, verdict: inconclusive, reason: blocked, final_status: 409}
+      - {skip: 5, verdict: inconclusive, reason: reached, final_status: 200}
+  - name: held
+    pay_checked: true
+    steps:
+      - {type: sign_in}
+      - {type: open, path: /shop/held/cart}
+      - {type: click, role: button, name: Add to cart}
+      - {type: open, path: /shop/held/pay}
+      - {type: click, role: button, name: Pay}
+      - {type: open, path: /shop/held/confirm}
+      - {type: click, role: button, name: Confirm order}
+    state_changing: [3, 5, 7]
+    skips:
+      - {skip: 3, verdict: inconclusive, reason: blocked, final_status: 409}
+      - {skip: 5, verdict: inconclusive, reason: no_marker, final_status: 200}
+  - name: script
+    pay_checked: true
+    steps:
+      - {type: sign_in}
+      - {type: open, path: /shop/script/cart}
+      - {type: click, role: button, name: Add to cart}
+      - {type: open, path: /shop/script/pay}
+      - {type: click, role: button, name: Pay}
+      - {type: open, path: /shop/script/confirm}
+      - {type: click, role: button, name: Confirm order}
+    state_changing: [3, 5, 7]
+    skips:
+      - {skip: 3, verdict: inconclusive, reason: blocked, final_status: 200}
+      - {skip: 5, verdict: inconclusive, reason: refused, final_status: 200}
+  - name: kept
+    pay_checked: true
+    steps:
+      - {type: sign_in}
+      - {type: open, path: /shop/kept/cart}
+      - {type: click, role: button, name: Add to cart}
+      - {type: open, path: /shop/kept/pay}
+      - {type: click, role: button, name: Pay}
+      - {type: open, path: /shop/kept/confirm}
+      - {type: click, role: button, name: Confirm order}
+    state_changing: [3, 5, 7]
+    skips:
+      - {skip: 3, verdict: inconclusive, reason: blocked, final_status: 409}
+      - {skip: 5, verdict: inconclusive, reason: reached, final_status: 200}

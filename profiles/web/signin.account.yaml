@@ -1,10 +1,11 @@
-# Sign-in profile for the web lane: sign in as one test account of the
-# practice lab that the signed scope lists, on one port of the target, check
+# Sign-in profile for the web lane: sign in as one test account
+# that the signed scope lists, on one port of the target, check
 # that the session works, and record only digests of what came back. Field
 # reference: docs/tools/web.md.
 #
-# The signin tool is proposed in the catalog, so the gate refuses every call
-# to it until the tool is admitted. The run loop's account route
+# The signin tool is current in the catalog, and the gate
+# runs each call only under a signed approval for that call, since no scope
+# lifts a sign-in's credential_use. The run loop's account route
 # (run.account_slots) fills the account slots and hands the tool its
 # password.
 #
@@ -31,7 +32,9 @@
 # top-level field or a dotted path of at most four object keys such as
 # authentication.token. It then sends one GET of the account's check path
 # carrying that session as the entry's session send says: in a Cookie or an
-# Authorization header by its kind, or as the one cookie it names. Each send is cut at 20 seconds and keeps at most
+# Authorization header by its kind, or as the one cookie it names. When the target answers that 2xx, one
+# more GET of the same path goes out with no session, and a page that answers it 2xx too shows no login
+# (check_open). Each send is cut at 20 seconds and keeps at most
 # 1 MiB of the reply. It prints one JSON line: the two statuses, the SHA-256
 # of the session and of the check reply's body, that body's length and one
 # word of a fixed list, and never a header, a body, the user name, the
@@ -76,7 +79,7 @@ argv_by_profile:
   https: [signin, --signin, --address, "{resolved_ip}", --host-header, "{account.host_header}", --target, "{target}", --scheme, https, --port, "{inputs.port}", --kind, "{account.kind}", --path, "{account.path}", --username-field, "{account.username_field}", --password-field, "{account.pass_field}", --session-kind, "{account.session_kind}", --session-name, "{account.session_name}", --check-path, "{account.check_path}", --session-send, "{account.session_send}"]
 forbidden_flags: []
 capabilities: []
-timeout_seconds: 60
+timeout_seconds: 90
 memory: 128m
 pids: 16
 # The tool's one line of JSON on standard output, read by stdout_jsonl and parsed by signin_v1 (parse.py), whose
@@ -84,6 +87,7 @@ pids: 16
 evidence: [stdout_jsonl]
 parser: signin_v1
 # What `knight plan --estimate` counts (decision 0017); profile.validate asks every profile for one. A sign-in sends
-# the one POST that signs in, and the one GET of the check path only when that gives a session.
+# the one POST that signs in, a GET of the check path only when that gives a session, and a second GET of it with no
+# session only when the first is answered 2xx.
 estimate:
   requests_at_least: {http: 1, https: 1}

@@ -90,6 +90,10 @@ FORMAT_1 = "knight-plan/1"
 FORMAT = "knight-plan/2"
 FORMATS = (FORMAT_1, FORMAT)
 FORMAT_1_RULES = "web-1"
+# The rule sets a Knight could plan with before swap jobs named their accounts (that change). web-2, whose own rule
+# plans swaps, came with those names, and so does every set after it, so a plan of any set but these whose swap jobs
+# name no account was changed after it was made.
+UNNAMED_ACCOUNT_RULES = frozenset({"web-1", "ai-1", "ai-2", "mcp-1", "verify-ai-1"})
 # The rule set a plan is made with when its caller names none (rules/__init__.py).
 RULES = rulesets.DEFAULT
 ADVISOR = "off"
@@ -275,7 +279,9 @@ def compute(recorded: dict[str, Any], rules: str = rulesets.DEFAULT) -> dict[str
                                 f"with rule set {rule_set.id} {'holds' if VERIFICATION in recorded else 'needs'} one")
             if VERIFICATION in recorded:
                 nodes.append(_verification(recorded))
-            ranked = common._rank(recorded["scope"], recorded["done"], recorded["weights"], nodes, recorded.get("advisor_proposals") or [], failed, hashes if isinstance(hashes, dict) else {}, jobs=rule_set.jobs, score=rule_set.score)
+            # A set that names a ranking of its own ranks with it (web-2's carries accounts); every other set with common's.
+            rank = rule_set.rank or common._rank
+            ranked = rank(recorded["scope"], recorded["done"], recorded["weights"], nodes, recorded.get("advisor_proposals") or [], failed, hashes if isinstance(hashes, dict) else {}, jobs=rule_set.jobs, score=rule_set.score)
             # The set's own module holds the advisor's proposals to its checks, such as a failure cap its job rule applies.
             return rule_set.advisor_filter(ranked, failed)
     except graph.GraphError as exc:
@@ -598,6 +604,12 @@ def _profile(candidate: dict[str, Any]) -> dict[str, Any]:
     return {"profile": candidate["profile"]} if candidate.get("profile") else {}
 
 
+def _accounts(candidate: dict[str, Any]) -> dict[str, Any]:
+    """The candidate's test accounts as call fields, each only when its rule named it (common_v2); the claim compares
+    them with the plan's record (decision.ACCOUNT_FIELDS), so every copy of a planned call carries them."""
+    return {f: candidate[f] for f in decision.ACCOUNT_FIELDS if f in candidate}
+
+
 # The reason preflight gives for an advisor's candidate the gate says needs a signature.
 ADVISED_NEEDS_SIGNATURE = "the advisor may not propose work that needs a signature"
 
@@ -627,12 +639,20 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
     mode the harness checks each target's owner proof first, as the run loop
     will, so a target whose owner has not agreed stops planning with that reason.
     The record also names the OPA binary that answered (opa.identity).
+
+    The gate judges every candidate against one read of the catalog, binding.read_catalog(), the bytes the run loop
+    hands the gate and its exec_sha256 covers, so a configured catalog is the one the plan and the run both judge
+    against; a catalog that cannot be read stops planning.
     """
     prover = prover or authorize.Prover()
     needs: list[int] = []
+    try:
+        catalog_raw = binding.read_catalog()
+    except binding.BindingError as exc:
+        raise PlanError(f"the gate could not be asked: {exc}") from exc
     for c in doc["candidates"]:
         # The candidates are the plan, so the gate sees them as planned, as it will when they run.
-        call = {"engagement": doc["engagement"], "run_id": "plan-preflight", "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"], "planned": True} | _profile(c)
+        call = {"engagement": doc["engagement"], "run_id": "plan-preflight", "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"], "planned": True} | _profile(c) | _accounts(c)
         # A one-port profile carries the port its run will open, as the run loop hands it to the gate.
         call |= profile.egress_fields(c["lane"], c["tool"], c.get("profile"), c["inputs"])
         # The model endpoint an ai lane call reaches is the signed scope's, named as the run loop names it.
@@ -652,7 +672,7 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
         call["daemon"] = daemons.planned_role(c["lane"], verified)
         advised = c.get("origin") == "advisor" and refused_advisor is not None
         try:
-            decision = gate.ask(call, prover.attach(verified, c["target"]))
+            decision = gate.ask(call, prover.attach(verified, c["target"]), catalog=catalog_raw)
         except scope.ScopeError as exc:
             if advised:
                 refused_advisor.append({"n": c["proposal"], "key": c["key"], "reasons": [f"the gate could not be asked: {exc}"]})
@@ -953,10 +973,18 @@ def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
         problems.append(f"audit chain entry {head['seq']} is not the one the plan was built from")
     if {"nodes": g["nodes"], "edges": g["edges"]} != recorded["graph"]:
         problems.append("the recorded graph differs from the graph the audit chain gives at the plan's head")
-    if g["done"] != recorded["done"]:
-        problems.append(EARLIER_DONE if _earlier(g["done"], recorded["done"]) else "the recorded jobs done differ from those the audit chain gives at the plan's head")
-    if g["failed"] != recorded["failed"]:
-        problems.append(EARLIER_FAILED if _earlier(g["failed"], recorded["failed"]) else "the recorded failed jobs differ from those the audit chain gives at the plan's head")
+    done, failed = g["done"], g["failed"]
+    # A plan is checked in the shape it was recorded in: one whose swap jobs name no account was
+    # recorded before they did (that change), so the chain's jobs are read as that Knight built them. A plan that
+    # names one is held to the chain's accounts, so a changed account fails. A set that came with the names never
+    # planned without them, so its plan is held to the chain's accounts whatever it names.
+    if (doc.get("rules", FORMAT_1_RULES) in UNNAMED_ACCOUNT_RULES
+            and not graph.names_accounts(recorded["done"]) and not graph.names_accounts(recorded["failed"])):
+        done, failed = graph.without_accounts(done), graph.without_accounts(failed)
+    if done != recorded["done"]:
+        problems.append(EARLIER_DONE if _earlier(done, recorded["done"]) else "the recorded jobs done differ from those the audit chain gives at the plan's head")
+    if failed != recorded["failed"]:
+        problems.append(EARLIER_FAILED if _earlier(failed, recorded["failed"]) else "the recorded failed jobs differ from those the audit chain gives at the plan's head")
     try:
         # The whole chain and the head: moved checks the head against the chain before it counts.
         behind = len(decision.moved(entries, head))
@@ -1045,6 +1073,6 @@ def calls(doc: dict[str, Any], run_id: str) -> list[dict[str, Any]]:
     if not paths.safe_id(run_id):
         raise PlanError(f"run id {run_id!r} must be letters, digits, dot, dash or underscore")
     return [
-        {"engagement": doc["engagement"], "run_id": run_id, "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"], "rank": c["rank"], "plan_sha256": doc["sha256"]} | _profile(c)
+        {"engagement": doc["engagement"], "run_id": run_id, "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"], "rank": c["rank"], "plan_sha256": doc["sha256"]} | _profile(c) | _accounts(c)
         for c in doc["candidates"]
     ]

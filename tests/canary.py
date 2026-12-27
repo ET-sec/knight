@@ -230,7 +230,7 @@ def own() -> frozenset[str]:
     lab = walk(yaml.safe_load((ROOT / "examples" / "scope" / "lab.yaml").read_text(encoding="utf-8")))
     return frozenset({*(s for _at, s in lab), ENGAGEMENT, "tester", TARGET, APPROVED, RANGE, "proof_stale", "0a1b2c3d", "{}", "max_depth",
                       "spider_minutes", "port_profile", "max_pages", *(f"{p}{n}" for p in "zvrtuoncfx" for n in range(1, 10)),
-                      *(f"{p}{n}" for p in "mgsq" for n in range(10)), "sq1", "ff1", "ap1", "ap2",
+                      *(f"{p}{n}" for p in "mgsq" for n in range(10)), "sq1", "ff1", "ap1", "ap2", "st1",
                       findings.scout_title(SCOUT_PLATFORM), f"http://{TARGET}:3000/", MCP_SERVER, MCP_PATH,
                       f"http://{TARGET}:{MCP_PORT}{MCP_PATH}", AI_ENDPOINT["id"], MCP_FOREIGN, CONFIRM_CALL_ID})
 
@@ -778,6 +778,26 @@ def osint_record(ledger: Ledger) -> dict[str, Any]:
         "record_sha256": digest, "evidence_sha256": digest, "facts": 2, "candidates": 1, "people": 1})
 
 
+def stealth_scan(ledger: Ledger) -> None:
+    """A disguised crawl as its driver prints it, stopped at its request cap, kept with the note the run loop
+    writes. Its two typed paths and its user agent are marked: the report prints the user agent of the first typed page in
+    the full tier, and fixed words for it in the sanitized one, from knight.report/12 on."""
+    agent = ledger.issue("S", "stealth", "text", value=f"Mozilla/5.0 (X11; Linux x86_64) {ledger.fresh()}/1.0")
+    raw = b"".join(json.dumps(line).encode() + b"\n" for line in (
+        {"kind": "page", "path": ledger.path("stealth"), "status": 200, "loaded": True, "held": False, "relay_shape": None,
+         "title_sha256": hashlib.sha256(b"a canary title").hexdigest(), "requests": 3, "refused_requests": 0, "untyped_refused": 0},
+        {"kind": "page", "path": ledger.path("stealth"), "status": None, "loaded": False, "held": False, "relay_shape": None, "title_sha256": None,
+         "requests": 0, "refused_requests": 0, "untyped_refused": 0},
+        {"kind": "summary", "pages": 2, "user_agent": agent, "fingerprint_sha256": hashlib.sha256(b"a canary fingerprint").hexdigest(),
+         "requests": 3, "milliseconds": 900, "stopped": "request_cap"}))
+    extra: dict[str, Any] = {"origin": {"scheme": "http", "port": 3000},
+                             "stealth": {"disguised": True, "seed": hashlib.sha256(b"a canary seed").hexdigest()}}
+    said = parse.stealth_crawl_summarized_v1(raw)
+    run.note_summary(extra, said["records"], said["summary"], "stealth_crawl_v1")
+    keep_record(ledger, "stealth_crawl_v1", raw, {"engagement": ENGAGEMENT, "run_id": "st1", "lane": "web", "tool": "stealth", "profile": "crawl",
+                                                  "target": TARGET, "resolved_address": APPROVED, "inputs": {"scheme": "http", "port": 3000}}, extra)
+
+
 def signed_scope(ledger: Ledger, tmp_path: Path, keys: tuple[Path, Path]) -> tuple[Path, Path, dict[str, Any]]:
     """The lab scope, one attested range added with the owner a marker, signed with the throwaway key."""
     doc = yaml.safe_load((ROOT / "examples" / "scope" / "lab.yaml").read_text())
@@ -986,6 +1006,7 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
                 {"engagement": ENGAGEMENT, "run_id": "c3", "lane": "web", "tool": "playwright", "profile": "browse", "target": TARGET,
                  "resolved_address": APPROVED, "inputs": {"scheme": "http", "port": 3000, "steps": [{"type": "open", "path": "/"}]}},
                 {"origin": {"scheme": "http", "port": 3000}}, each={"target": TARGET})
+    stealth_scan(ledger)
     # A failed call whose full text quotes the tool's output, kept only in its record.
     sealed.key(ENGAGEMENT)
     run.write_record(run.Result("failed", {**SCAN, "run_id": "f1", "resolved_address": APPROVED}, reasons=["the tool exited with an error"],

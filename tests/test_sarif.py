@@ -246,14 +246,15 @@ def test_sarif_reads_the_by_design_table_of_the_models_renderer(home, signed):
     # per row of the table the model's own renderer printed, with that table's hash: /6's seven rows, /5's five, and the
     # table /1 to /4 printed for a model of one of them.
     scan()
-    for renderer in ("knight.report/3", "knight.report/5", "knight.report/6", "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10", "knight.report/11"):
+    for renderer in ("knight.report/3", "knight.report/5", "knight.report/6", "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10",
+                     "knight.report/11", "knight.report/12"):
         model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=renderer)
         rows, sha = report.by_design(renderer)
         design = [r for r in coverage_results(sarif().document(model, scope.verify(*signed))) if r["kind"] == "notApplicable"]
         assert [r["message"]["text"] for r in design] == [f"Not tested by design: {area}: {reason}" for area, reason in rows], renderer
         assert all(r["properties"] == {"by_design_sha256": sha} for r in design), renderer
     assert len(report.by_design("knight.report/6")[0]) == len(report.BY_DESIGN) + 2
-    assert report.by_design("knight.report/7") == report.by_design("knight.report/8") == report.by_design("knight.report/9") == report.by_design("knight.report/10") == report.by_design("knight.report/11") == report.by_design("knight.report/6")
+    assert report.by_design("knight.report/7") == report.by_design("knight.report/8") == report.by_design("knight.report/9") == report.by_design("knight.report/10") == report.by_design("knight.report/11") == report.by_design("knight.report/6") != report.by_design("knight.report/12")
 
 
 def coverage_prints(signed, rule="knight/coverage/refused"):
@@ -912,6 +913,9 @@ WEB_ONLY = {"verified_csp": "b0ad89fef397bb6dacfc1c0ac7ca03b4f40ace1066ec6fb1370
             "mixed": "9f1d55723b22506c8e5ccd0a152c0509674b5d6f17dcd30a5e72449d9095397e"}
 WEB_ONLY_6 = {"verified_csp": "24ca0832e885fed30db79e53274661f11f0277c2fffda187a7b2578f32d9108d",
               "mixed": "8f9cd8861bf67b5dc7d5b21c3f9b5adac19db0d98b8bab2197449fa40a2b9230"}
+# Of a knight.report/12 model, whose by-design rows on exploit class work and on signing in say what is true.
+WEB_ONLY_12 = {"verified_csp": "557a51b3383ce3a6a0cea2e584a3596a215e31fc652d260fac7cab38f9f6fcf5",
+               "mixed": "70adf72a49316831ab868cc5bbae1bbcc5ae93189892df3413de179f2f2a9fd6"}
 
 
 def normal_bytes(doc):
@@ -950,8 +954,14 @@ def test_with_no_other_lane_the_web_sarif_is_byte_for_byte_what_it_was(home, sig
     verified_csp() if fixture == "verified_csp" else mixed()
     five = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer="knight.report/5")
     assert hashlib.sha256(normal_bytes(sarif().document(five, scope.verify(*signed)))).hexdigest() == WEB_ONLY[fixture]
+    ten = sarif().document(report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer="knight.report/10"), scope.verify(*signed))
+    assert hashlib.sha256(normal_bytes(ten)).hexdigest() == WEB_ONLY_6[fixture]
     doc = document(signed)
-    assert hashlib.sha256(normal_bytes(doc)).hexdigest() == WEB_ONLY_6[fixture]
+    assert hashlib.sha256(normal_bytes(doc)).hexdigest() == WEB_ONLY_12[fixture]
+    # Two by-design rows are all that knight.report/12 moves.
+    moved = [(old["message"]["text"], new["message"]["text"]) for old, new in zip(results(ten), results(doc), strict=True) if old["message"] != new["message"]]
+    assert [new.split(":")[1].strip() for _old, new in moved] == ["Exploit class web work", "Authenticated testing"]
+    assert [r for r in results(ten) if r["ruleId"] != "knight/coverage/by_design"] == [r for r in results(doc) if r["ruleId"] != "knight/coverage/by_design"]
     assert set(doc["runs"][0]["properties"]) == {"head", "scope_sha256"} and other_lane_results(doc) == []
 
 

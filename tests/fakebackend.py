@@ -252,6 +252,12 @@ def installed(*folders: str, tag: str = FAKE_TAG, image_id: str | None = None) -
     _write_manifest(rows)
 
 
+def answered(yes: bool = True) -> None:
+    """Record the operator's answer to the consent screen for this checkout's locks, a yes or a no, as knight tools
+    install does at a terminal. It installs nothing: `installed` writes the manifest rows."""
+    supply.consent(at_terminal=True, confirm=lambda _: yes, accept_lock=None, show=lambda _: None)
+
+
 def uninstalled(*tools: str) -> None:
     """Remove the manifest rows of `tools`, every row when none is named, as if knight tools install never built them."""
     rows = {tool: row.as_dict() for tool, row in supply.manifest().items() if tools and tool not in tools}

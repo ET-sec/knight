@@ -29,7 +29,7 @@ BODY = b"nmap source tarball, a stand-in\n"
 BODY_SHA = hashlib.sha256(BODY).hexdigest()
 TARBALL = "nmap-7.993.tar.bz2"
 # The tools the consent screen lists, in catalog order, with each one's build folder.
-FOLDERS = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "playwright": "browser", "scrapling": "crawler", "garak": "garak",
+FOLDERS = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "playwright": "browser", "stealth": "stealth", "scrapling": "crawler", "garak": "garak",
            "pyrit": "pyrit", "mcp-scan": "agent-scan", "smugglex": "smugglex", "web-cache-vulnerability-scanner": "wcvs",
            # Knight's own recording relay, after the catalog's tools (17B's W1a, supply.IN_HOUSE).
            "proxy": "proxy"}
@@ -249,14 +249,14 @@ def test_a_consented_install_records_each_image_id_in_the_manifest(repo, store):
     assert supply.machine_lock() == {tool: lock(repo, folder) for tool, folder in FOLDERS.items()}
     entries = install_entries()
     assert [(e["kind"], e["data"]["tool"]) for e in entries] == [(supply.INSTALLED, tool) for tool in FOLDERS]
-    # ZAP, Scrapling, garak, mcp-scan, pyrit, smugglex, invoke-atomic and Playwright pin no signer identity, and install
-    # as the tools exempt by name (default D-A; smugglex; Playwright too): their
+    # ZAP, Scrapling, garak, mcp-scan, pyrit, smugglex, invoke-atomic, Playwright and stealth pin no signer identity, and
+    # install as the tools exempt by name (default D-A; smugglex; Playwright and stealth too): their
     # tools chain entries say so, and the others' carry the manifest row alone. The Web Cache
     # Vulnerability Scanner was exempt and left the list, which builds it from source as
     # naabu is built.
     for e in entries:
         tool = e["data"]["tool"]
-        if tool in ("zap", "scrapling", "garak", "mcp-scan", "pyrit", "smugglex", "playwright", "proxy"):
+        if tool in ("zap", "scrapling", "garak", "mcp-scan", "pyrit", "smugglex", "playwright", "proxy", "stealth"):
             assert e["data"] == rows[tool].as_dict() | {"exempt": supply.EXEMPT_BY_NAME}, e["data"]
         else:
             assert set(e["data"]) == ROW_KEYS and e["data"] == rows[tool].as_dict()
@@ -269,7 +269,7 @@ def test_only_the_tools_exempt_by_name_install_without_a_signer_identity(repo, s
     # ZAP, still on the list, installs with no identity. A listed tool that has an identity, nmap here, is fetched and
     # verified like any other, and its entry says nothing of an exemption.
     assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic",
-                                                   "playwright", "smugglex", "proxy"})
+                                                   "playwright", "smugglex", "proxy", "stealth"})
     assert supply.EXEMPT_WORDS["smugglex"] == supply._NO_SIGNATURE
     monkeypatch.setattr(supply, "NO_IDENTITY_EXEMPT", frozenset({"zap", "nmap"}))
     found = install(repo)
@@ -589,7 +589,7 @@ def test_the_exempt_list_is_one_constant_that_nothing_extends():
                     and getattr(node.func.value, "attr", getattr(node.func.value, "id", None)) == "NO_IDENTITY_EXEMPT":
                 bound.append((path.relative_to(root).as_posix(), ast.unparse(node)))
     assert bound == [("src/knight/supply.py",
-                      "frozenset({'zap', 'scrapling', 'garak', 'mcp-scan', 'pyrit', 'invoke-atomic', 'playwright', 'smugglex', 'proxy'})")], bound
+                      "frozenset({'zap', 'scrapling', 'garak', 'mcp-scan', 'pyrit', 'invoke-atomic', 'playwright', 'smugglex', 'proxy', 'stealth'})")], bound
     assert type(supply.NO_IDENTITY_EXEMPT) is frozenset
     body = inspect.getsource(supply.exempt)
     assert not any(word in body for word in ("environ", "getenv", "open(", "read_", "argv", "config")), body
@@ -1514,3 +1514,348 @@ def test_a_reinstall_of_the_same_image_keeps_its_build_time_and_takes_the_new_li
     second = supply.manifest()["nmap"]
     assert second.built == first.built and second.links == (other,)
     assert second.image_id == first.image_id
+
+
+# --- a tool's second image: only while the operator's yes to the tool stands ----
+# containers/browser-signin/ installs Playwright's packages and holds no tool.lock, so Knight built it as a folder of its own: for an
+# operator who was never asked about Playwright, and for one who said no. Each refusal below built it before the change.
+
+SECOND = "browser-signin"
+
+
+def answer(repo: Path, yes: bool) -> dict:
+    return supply.consent(at_terminal=True, confirm=lambda question: yes, accept_lock=None, show=lambda text: None, root=repo)
+
+
+def second(repo: Path) -> str:
+    return images.ready(SECOND, repo, daemon=daemons.lanes())
+
+
+def refused_second(repo: Path, store, code: str) -> str:
+    """The reason the second image is refused, with nothing asked of Docker and nothing built."""
+    sent, built = len(store.sent), store.built()
+    for call in (images.ready, images.ensure):
+        with pytest.raises(images.NotInstalled) as found:
+            call(SECOND, repo, daemon=daemons.lanes())
+        assert str(found.value).startswith(f"{code}: build folder {SECOND}, playwright's second image, "), str(found.value)
+    assert len(store.sent) == sent and store.built() == built
+    return str(found.value)
+
+
+def test_the_second_image_builds_once_the_operator_said_yes_and_playwright_is_installed(repo, store):
+    install(repo)
+    assert not [t for t in store.built() if t.startswith(f"knight-{SECOND}:")], "an install builds the tool's own image alone"
+    wanted = f"knight-{SECOND}:{images.source_sha256(SECOND, repo)[:16]}"
+    assert second(repo) == wanted and store.built()[-1] == wanted
+    # A second call uses the image that is there, and a later yes for the same lock changes nothing.
+    built = store.built()
+    answer(repo, True)
+    assert second(repo) == wanted and store.built() == built
+
+
+def test_the_second_image_is_refused_to_an_operator_who_was_never_asked(repo, store):
+    why = refused_second(repo, store, supply.NOT_INSTALLED)
+    assert "holds no answer" in why and why.endswith("nothing was built or run, so run knight tools install")
+
+
+def test_the_second_image_is_refused_to_an_operator_who_said_no(repo, store):
+    answer(repo, False)
+    assert "is a no (tool_declined)" in refused_second(repo, store, supply.NOT_INSTALLED)
+
+
+def test_a_later_no_takes_the_yes_back_though_the_image_is_there(repo, store):
+    install(repo)
+    second(repo)
+    answer(repo, False)
+    assert "is a no (tool_declined)" in refused_second(repo, store, supply.NOT_INSTALLED)
+    # And a new yes gives it back, with no new install: Playwright's own row still stands.
+    answer(repo, True)
+    second(repo)
+
+
+def test_a_yes_alone_is_not_enough_when_playwrights_own_install_failed(repo, store, monkeypatch):
+    # The install holds the lock to its folder's pins and to the cooldown; the second image has no such check of its own.
+    monkeypatch.setattr(supply, "NO_IDENTITY_EXEMPT", supply.NO_IDENTITY_EXEMPT - {"playwright"})
+    assert install(repo)["playwright"]["status"] == "failed"
+    assert "is not installed from containers/browser/ as it stands" in refused_second(repo, store, supply.NOT_INSTALLED)
+
+
+def test_a_yes_to_another_lock_of_playwright_does_not_cover_this_one(repo, store):
+    install(repo)
+    held = (repo / "containers/browser" / "tool.lock").read_bytes()
+    edit_lock(repo, "browser", lambda entry: entry.update(released="2026-01-01"))
+    answer(repo, True)
+    (repo / "containers/browser" / "tool.lock").write_bytes(held)
+    assert "covers another lock of playwright" in refused_second(repo, store, supply.NOT_INSTALLED)
+
+
+def test_the_second_image_is_refused_once_playwrights_folder_moved_from_the_installed_one(repo, store):
+    install(repo)
+    path = repo / "containers/browser" / "browse.py"  # a file the comparison of the two folders does not read
+    path.write_text(path.read_text() + "# moved\n")
+    assert "is not installed from containers/browser/ as it stands" in refused_second(repo, store, supply.NOT_INSTALLED)
+
+
+def edited(path: Path, change) -> None:
+    before = path.read_bytes()
+    path.write_bytes(change(before))
+    assert path.read_bytes() != before, f"the edit changed nothing in {path}"
+
+
+OTHER = b"mcr.microsoft.com/playwright/python:v1.64.0-noble@sha256:" + b"0" * 64
+FROM = re.compile(rb"^FROM \S+$", re.MULTILINE)
+READER = b"syntax=docker.io/other/reader:1\n"
+# One edit of containers/browser-signin/ each, by name. Seven come first: Knight's reading of
+# the Dockerfile let the marked ones build. Nothing reads the file now, so none of them is told from another.
+EDITS = {
+    "another_from": ("Dockerfile", lambda b: FROM.sub(b"FROM " + OTHER, b)),
+    "syntax": ("Dockerfile", lambda b: b"# " + READER + b),
+    "syntax_after_two_slashes": ("Dockerfile", lambda b: b"// " + READER + b),  # built
+    "syntax_after_a_form_feed": ("Dockerfile", lambda b: b"#\x0c" + READER + b),  # built
+    "from_after_two_backslashes": ("Dockerfile", lambda b: b + b"RUN true \\\\\nFROM " + OTHER + b"\n"),  # built
+    "split_from_after_two_backslashes": ("Dockerfile", lambda b: b + b"RUN true \\\\\nFR\\\nOM " + OTHER + b"\n"),  # built
+    "from_after_a_heredoc": ("Dockerfile", lambda b: b + b"RUN <<EOF\\\ntrue\nEOF\\\nFROM " + OTHER + b"\n"),  # built
+    # Its first Low, and the pick beside it: an image a COPY or a mount names.
+    "copy_from": ("Dockerfile", lambda b: b + b"COPY --from=" + OTHER + b" /x /x\n"),
+    "mount_from": ("Dockerfile", lambda b: b + b"RUN --mount=type=bind,from=" + OTHER + b",target=/x true\n"),
+    # What no reading of FROM lines would see, and what is no text at all.
+    "another_playwright": ("requirements.txt", lambda b: re.sub(rb"^playwright==\S+", b"playwright==1.63.0", b, flags=re.MULTILINE)),
+    "no_hash_check": ("Dockerfile", lambda b: b.replace(b" --require-hashes", b"")),
+    "one_byte_of_the_script": ("workflow.py", lambda b: b + b"\n"),
+    "a_comment": ("Dockerfile", lambda b: b + b"# a note\n"),
+    "no_text": ("Dockerfile", lambda b: b + b"\xff\n"),
+    "a_byte_order_mark": ("Dockerfile", lambda b: b"\xef\xbb\xbf" + b),
+}
+
+
+@pytest.mark.parametrize("name", EDITS)
+def test_the_second_image_is_refused_once_a_byte_of_its_folder_moved(repo, store, name):
+    """The folder is held by its own source hash, the one its image is tagged and bound by, in a file a
+    person reviews. The yes to Playwright stands in each case."""
+    file, change = EDITS[name]
+    install(repo)
+    path = layout.folder(SECOND, repo) / file
+    held = path.read_bytes()
+    edited(path, change)
+    why = refused_second(repo, store, supply.NOT_INSTALLED)
+    now = images.source_sha256(SECOND, repo)
+    assert f"{SECOND}/ hashes to {now}, and config/supply/second-images.yaml holds " in why
+    assert why.endswith("nothing was built or run, so restore the files from the repository")
+    path.write_bytes(held)
+    second(repo)
+
+
+def test_a_file_added_to_the_second_folder_refuses_it_too(repo, store):
+    install(repo)
+    (layout.folder(SECOND, repo) / "more.py").write_text("")
+    assert f"{SECOND}/ hashes to " in refused_second(repo, store, supply.NOT_INSTALLED)
+
+
+PINNED = ("Dockerfile", "requirements.txt", "tool.lock")
+
+
+@pytest.mark.parametrize("file", PINNED)
+@pytest.mark.parametrize("how", ["moved", "missing", "link"])
+def test_the_second_image_is_refused_once_a_file_that_pins_playwright_moved(repo, store, file, how):
+    """containers/browser/'s base stands in its Dockerfile and its packages in requirements.txt and tool.lock. The second folder is as
+    it was, and so is an image of it that is already there: the check is made at every use, not in a build alone."""
+    install(repo)
+    second(repo)
+    path = repo / "containers/browser" / file
+    if how == "moved" and file == "tool.lock":
+        edit_lock(repo, "browser", lambda entry: entry.update(released="2026-01-01"))
+    elif how == "moved":
+        edited(path, lambda b: b + b"# moved\n")
+    else:
+        held = path.read_bytes()
+        path.unlink()
+        if how == "link":
+            (repo / "elsewhere").write_bytes(held)
+            path.symlink_to(repo / "elsewhere")
+    sent, built = len(store.sent), store.built()
+    with pytest.raises(images.ImageError) as found:
+        second(repo)
+    assert len(store.sent) == sent and store.built() == built
+    if how == "moved" or (file == "requirements.txt" and how == "missing"):
+        assert f"browser/{file} " in str(found.value) and "second-images.yaml" in str(found.value)
+
+
+def test_a_lock_of_playwright_from_the_machine_lock_is_held_to_the_reviewed_one(repo, store, monkeypatch):
+    """The yes covers the lock Knight builds from, which a machine lock's row replaces, so that one is compared."""
+    install(repo)
+    moved = supply.canonical_lock_bytes({**lock(repo, "browser"), "released": "2026-01-01"})
+    monkeypatch.setattr(supply, "effective_lock", lambda folder, root=None: moved if folder == "browser" else None)
+    why = refused_second(repo, store, supply.NOT_INSTALLED)
+    assert "containers/browser/tool.lock is not the one the machine lock " in why
+    # The files are right there and the machine lock is what differs, so the way out is its own.
+    assert why.endswith("nothing was built or run, so remove its playwright row and run knight tools install")
+
+
+def pins(repo: Path) -> Path:
+    return repo / "config" / "supply" / "second-images.yaml"
+
+
+def test_a_person_who_writes_the_new_hash_lets_the_changed_folder_build(repo, store):
+    install(repo)
+    edited(layout.folder(SECOND, repo) / "workflow.py", lambda b: b + b"# reviewed\n")
+    old = supply.second_image_pins(repo)[SECOND]["source_sha256"]
+    edited(pins(repo), lambda b: b.replace(old.encode(), images.source_sha256(SECOND, repo).encode()))
+    assert second(repo).endswith(images.source_sha256(SECOND, repo)[:16])
+
+
+NAMES, HOLDS, PINS = "images must name browser-signin, and nothing else", "must hold source_sha256, beside, which is browser, and pins", "pins must name Dockerfile, "
+BROKEN = {
+    "missing": (None, "cannot read "),
+    "no_text": (lambda b: b"\xff", "cannot read "),
+    "no_yaml": (lambda b: b"a: [\n", "cannot read "),
+    "a_key_twice": (lambda b: re.sub(rb"(?m)^( +source_sha256: \S+\n)", rb"\1\1", b), "cannot read "),
+    "a_list": (lambda b: b"[]\n", "must be a mapping of format, "),
+    "empty": (lambda b: b"", "must be a mapping of format, "),
+    "another_format": (lambda b: b.replace(b"second-images/1", b"second-images/2"), "must be a mapping of format, "),
+    "one_more_key": (lambda b: b + b"more: 1\n", "must be a mapping of format, "),
+    "no_rows": (lambda b: re.sub(rb"(?s)\nimages:.*", b"\nimages: 1\n", b), NAMES),
+    "another_folder": (lambda b: b.replace(b"browser-signin:", b"zap-active:"), NAMES),
+    "a_row_that_is_no_mapping": (lambda b: re.sub(rb"(?s)  browser-signin:.*", b"  browser-signin: 1\n", b), HOLDS),
+    "beside_another_tool": (lambda b: b.replace(b"beside: browser\n", b"beside: zap\n"), HOLDS),
+    "one_more_key_in_the_row": (lambda b: b.replace(b"    beside:", b"    more: 1\n    beside:"), HOLDS),
+    "pins_that_are_no_mapping": (lambda b: re.sub(rb"(?s)    pins:.*", b"    pins: []\n", b), PINS),
+    "another_pin": (lambda b: b.replace(b"      tool.lock:", b"      lock:"), PINS),
+    "a_short_hash": (lambda b: re.sub(rb"(source_sha256: )\S+", rb"\1abc", b), "must be a SHA-256"),
+    "a_pin_that_is_a_number": (lambda b: re.sub(rb"(requirements\.txt: )\S+", rb"\g<1>12", b), "must be a SHA-256"),
+}
+
+
+@pytest.mark.parametrize("name", BROKEN)
+def test_a_reviewed_file_knight_cannot_read_refuses_the_second_image_and_no_other(repo, store, name):
+    change, said = BROKEN[name]
+    install(repo)
+    if change is None:
+        pins(repo).unlink()
+    else:
+        edited(pins(repo), change)
+    why = refused_second(repo, store, supply.NOT_INSTALLED)
+    assert "config/supply/second-images.yaml" in why and said in why
+    assert images.second_refusal("guard", repo) is None
+
+
+def test_a_reviewed_file_that_is_a_link_is_not_read(repo, store):
+    install(repo)
+    held = pins(repo).read_bytes()
+    pins(repo).unlink()
+    (repo / "elsewhere").write_bytes(held)
+    pins(repo).symlink_to(repo / "elsewhere")
+    assert "second-images.yaml" in refused_second(repo, store, supply.NOT_INSTALLED)
+
+
+def test_the_hash_compared_is_the_one_the_image_is_built_from(repo, store, monkeypatch):
+    """A folder that moves after ready() hashed it is not built: the hash held to the reviewed file is the one _build holds
+    its private copy to, so no edit fits between the two."""
+    install(repo)
+    real = images.second_refusal
+
+    # What the caller hashed is what is compared, not the folder as it stands when the gate is asked.
+    assert f"{SECOND}/ hashes to {'0' * 64}, and " in str(real(SECOND, repo, "0" * 64)) and real(SECOND, repo) is None
+
+    def moves(name, root=None, full=None):
+        assert full == images.source_sha256(name, root), "ready() gives the gate the hash it tags and builds by"
+        why = real(name, root, full)
+        if name == SECOND:
+            edited(layout.folder(SECOND, repo) / "Dockerfile", lambda b: FROM.sub(b"FROM " + OTHER, b))
+        return why
+
+    monkeypatch.setattr(images, "second_refusal", moves)
+    built = store.built()
+    with pytest.raises(images.SourceMoved):
+        second(repo)
+    assert store.built() == built
+
+
+def test_a_difference_is_named_before_the_operators_answer_is_read(repo, store):
+    # Never asked: a yes given now would be a yes to packages nobody compared with this folder, so the difference comes first.
+    edited(layout.folder(SECOND, repo) / "requirements.txt", lambda b: b + b"# one more line\n")
+    why = refused_second(repo, store, supply.NOT_INSTALLED)
+    assert "second-images.yaml" in why and "holds no answer" not in why
+
+
+def test_supplys_hash_of_a_folder_is_the_one_images_builds_and_binds(tmp_path, repo):
+    """The checker cannot import knight.images, so supply hashes a plain folder itself (`folder_sha256`): the same number for
+    every folder that takes nothing from elsewhere, and the same refusals."""
+    held = [name for name in layout.holding(repo) if not images.stages(name)]
+    assert SECOND in held and len(held) > 10
+    for name in held:
+        assert supply.folder_sha256(layout.folder(name, repo)) == images.source_sha256(name, repo), name
+    odd = tmp_path / "odd"
+    (odd / "a" / "b").mkdir(parents=True)
+    for path, body in {"Dockerfile": b"FROM x\n", "a/b/c": b"", "a.b": b"1", "a/z": b"2"}.items():
+        (odd / path).write_bytes(body)
+    assert supply.folder_sha256(odd) == images._tree_sha256("odd", odd)
+    for plant in (lambda: (odd / "__pycache__").mkdir(), lambda: (odd / ".dockerignore").write_text(""), lambda: (odd / "l").symlink_to("a.b")):
+        plant()
+        with pytest.raises(images.ImageError):
+            images._tree_sha256("odd", odd)
+        with pytest.raises(supply.SecondImageError):
+            supply.folder_sha256(odd)
+        for name in ("__pycache__", ".dockerignore", "l"):
+            path = odd / name
+            path.rmdir() if path.is_dir() else path.unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("how", ["manifest", "chain", "record", "machine_lock"])
+def test_supply_state_knight_cannot_trust_refuses_the_second_image_as_untrusted(repo, store, monkeypatch, how):
+    install(repo)
+    if how == "manifest":
+        supply.manifest_path().chmod(0o644)
+    elif how == "chain":
+        with open(supply.tools_chain(), "a", encoding="utf-8") as chain:
+            chain.write("{}\n")
+    elif how == "record":
+        monkeypatch.setattr(supply, "unheld", lambda: ["playwright"])
+    else:
+        supply.machine_lock_path().chmod(0o644)
+        # The machine lock names what Playwright's own folder hashes to, so it is read, and refused, first.
+        with pytest.raises(images.NotInstalled, match=rf"^{supply.UNTRUSTED}: the machine lock .* is not owner-only"):
+            second(repo)
+        return
+    refused_second(repo, store, supply.UNTRUSTED)
+
+
+def test_knight_tools_build_leaves_a_refused_second_image_out_and_builds_the_rest(repo, store, monkeypatch):
+    from knight import tools
+
+    monkeypatch.setattr(tools, "folders", lambda root=None: [SECOND, "guard"])
+    [(folder, why)] = tools.refused(repo)
+    assert folder == SECOND and why.startswith(f"{supply.NOT_INSTALLED}: ")
+    assert [f for f, _ in tools.build(repo, daemon=daemons.lanes())] == ["guard"]
+    install(repo)
+    assert tools.refused(repo) == []
+    assert [f for f, _ in tools.build(repo, daemon=daemons.lanes())] == [SECOND, "guard"]
+
+
+@pytest.mark.parametrize("where", ["browser", SECOND])
+def test_a_stray_folder_in_browser_leaves_the_second_image_out_and_not_every_image(repo, store, monkeypatch, where):
+    """Md L1: a cached bytecode folder in containers/browser/ cannot be hashed, and knight tools build stopped on it
+    before it built anything, the egress guard included."""
+    from knight import tools
+
+    monkeypatch.setattr(tools, "folders", lambda root=None: [SECOND, "guard"])
+    install(repo)
+    (layout.folder(where, repo) / "__pycache__").mkdir()
+    [(folder, why)] = tools.refused(repo)
+    assert folder == SECOND and f"build folder {where} " in why and "__pycache__" in why
+    assert [f for f, _ in tools.build(repo, daemon=daemons.lanes())] == ["guard"]
+    # A call is still refused, as before.
+    with pytest.raises(images.ImageError, match="__pycache__"):
+        second(repo)
+
+
+def test_every_second_image_but_zap_actives_waits_for_the_tools_yes():
+    """containers/zap-active/ is the one the owner let stand without the screen (docs/engineering/known-gaps.md). Any other extra build the catalog
+    names must be in supply.SECOND_IMAGES, beside the folder whose lock the operator is asked about."""
+    import yaml
+
+    named = {extra: tool["wrapper"].rstrip("/") for tool in yaml.safe_load((images.repo_root() / "catalog" / "tools.yaml").read_text())
+             ["catalog"]["tools"].values() for extra in tool.get("extra_builds", ())}
+    assert named.pop("zap-active") == "zap" and named == supply.SECOND_IMAGES == {SECOND: "browser"}
+    for name, first in supply.SECOND_IMAGES.items():
+        assert images.third_party(first) and not images.third_party(name)
+    assert images.second_refusal("zap-active") is None and images.second_refusal("guard") is None

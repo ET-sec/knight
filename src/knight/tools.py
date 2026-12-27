@@ -233,13 +233,30 @@ def third_party(root: Path | None = None) -> list[str]:
     return [f for f in folders(root) if (layout.folder(f, base) / supply.LOCK).is_symlink() or (layout.folder(f, base) / supply.LOCK).exists()]
 
 
+def refused(root: Path | None = None) -> list[tuple[str, str]]:
+    """The folders `folders` lists that are a third-party tool's second image and may not be built now, each with the
+    reason: the operator's yes to that tool does not stand, or either folder is not the one a person reviewed
+    (images.second_refusal). A folder of the two that cannot be hashed is the reason for that second image alone, so a
+    stray file in one does not stop the build of every other image."""
+    found = []
+    for folder in folders(root):
+        try:
+            why = images.second_refusal(folder, root)
+        except images.ImageError as exc:
+            why = str(exc)
+        if why is not None:
+            found.append((folder, why))
+    return found
+
+
 def build(root: Path | None = None, *, daemon: daemons.Daemon | None = None) -> list[tuple[str, str]]:
     """Build the egress guard, the broker, the OOM-FC holder, the egress proxy and every image of Knight's own a runnable profile names under `build`, on `daemon` or
-    the lanes daemon; returns (folder, tag) pairs. A third-party folder (`third_party`) is never built here.
+    the lanes daemon; returns (folder, tag) pairs. A third-party folder (`third_party`) is never built here, and a second image that may not
+    be built now (`refused`) is left out.
 
     Images are made ready without the scan check (images.ready): building is how a flagged image is replaced,
     and the refusal belongs to the calls that run it (images.ensure).
     """
-    locked = set(third_party(root))
+    locked = {*third_party(root), *(f for f, _ in refused(root))}
     daemon = daemon or daemons.lanes()
     return [(f, images.ready(f, root, daemon=daemon)) for f in folders(root) if f not in locked]

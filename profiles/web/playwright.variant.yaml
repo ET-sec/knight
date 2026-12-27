@@ -1,0 +1,66 @@
+# The workflow variant's profile for the web lane: one
+# signed step list run twice, in full and then with one step left out, signed in
+# as one lab test account. Field reference: docs/tools/web.md.
+#
+# It is the signed-in workflow map (profiles/web/playwright.workflow.yaml) with
+# one more input, skip: the same image, script, account, two standard input
+# frames, relay mode, seccomp profile and refusals, so what that file says of
+# them holds here. containers/browser-signin/workflow.py --skip runs the whole list
+# first; only when that run's final page held the marker, and its last step and
+# step skip each changed something at the target, does it sign in again,
+# in a second browser with a cookie jar of its own, and run the list without
+# step skip. Both
+# runs share the one timeout, the first held to half of it, and the one relay. A
+# second run whose page lacks the marker is followed by one GET of the check
+# path with that browser's cookies, whose status alone is kept.
+#
+# skip is a whole number from 3 to one below the last step: the sign-in, the
+# open after it and the final step are never left out. The run loop holds it to
+# the call's own list before a password is opened (run.workflow_step).
+#
+# Each run can change data at the target, so a call can change it twice: its
+# change log entry says two runs, and it needs its own signed approval at every
+# autonomy level, as the map does.
+id: playwright.variant
+tool: playwright
+lane: web
+catalog_profile: variant
+class: exploit
+build: browser-signin
+binary: /opt/knight/workflow.py
+upstream: https://playwright.dev
+license: Apache-2.0
+attack: [T1594, T1078.001]
+mode_input: scheme
+# The egress guard opens the approved address on this one port and nothing else; the gate checks the
+# call carries it (catalog single_port).
+egress_port: port
+seccomp: browser
+# The account's password and the call's key reach the browser on its standard input, once each, and on no
+# other way (scripts/check_repo.py STDIN_KEY_PROFILES allows this profile).
+credential_delivery: stdin
+reads_key_once: true
+inputs:
+  scheme: {type: enum, values: [http], default: http}
+  port: {type: port, default: 80}
+  steps: {type: workflow_steps}
+  marker: {type: marker}
+  skip: {type: int, min: 3, max: 31}
+argv_by_profile:
+  http: [playwright, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, http, --timeout, "{timeout_seconds}", --steps, "{inputs.steps}", --signin-kind, "{account.kind}", --signin-path, "{account.path}", --check-path, "{account.check_path}", --username-field, "{account.username_field}", --password-field, "{account.pass_field}", --session-kind, "{account.session_kind}", --session-name, "{account.session_name}", --marker, "{inputs.marker}", --skip, "{inputs.skip}"]
+# Chromium's switches that turn its sandbox or its setuid layer off, written without their dashes, as the
+# browse profile writes them.
+forbidden_flags: [no-sandbox, disable-setuid-sandbox]
+capabilities: []
+# workflow.py stops its job 30 seconds before this (--timeout), writes the record it has, and exits.
+timeout_seconds: 600
+# What `knight plan --estimate` counts (decision 0017): the first run's sign-in POST, its check and its
+# first open step's page; the second run is sent only when the first saw the marker.
+estimate:
+  requests_at_least: {http: 3}
+  more_when: each open or click step loads a page and the files it asks for from the one origin, at most 512 requests in each of its two runs
+memory: 2g
+pids: 512
+tmp_mb: 256
+parser: workflow_variant_v1
+evidence: [stdout_json, stderr_summary]

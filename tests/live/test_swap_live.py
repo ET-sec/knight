@@ -13,8 +13,8 @@ its owner alone, dropped; the news, which answers with no session too, dropped a
 No password of either account reaches a record, the chain or an evidence file (the account test's own search,
 tests/live/test_accounts_live.py, covers every other place Knight writes; this one reads what the swap adds).
 
-The catalog keeps signin at status proposed, which the gate refuses, so the test reads a copy with signin current, as
-the account test does (current_signin). Opt in with KNIGHT_LAB_TESTS=1, in CI's lab-2 job, with --tb=short: a long
+The test reads the repository's own catalog, which lists signin as current since the signin move;
+until then it read a copy with signin set to current. Opt in with KNIGHT_LAB_TESTS=1, in CI's lab-2 job, with --tb=short: a long
 traceback prints a fixture's locals, and these hold the lab's seeded accounts.
 """
 
@@ -32,8 +32,9 @@ import yaml
 import livelab
 import sealed
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
-from test_accounts_live import _evidence_digests, _run_records, approved, current_signin, forms, password  # noqa: F401 - fixture
+from test_accounts_live import _evidence_digests, _run_records, approved, forms, password  # noqa: F401 - fixture
 from knight import accounts, audit, findings, lab, run, verifier
+from knight.verify import access
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
@@ -49,6 +50,10 @@ SIGNIN = {"kind": KEY["signin"]["kind"], "path": KEY["signin"]["path"], "usernam
           "check_path": KEY["signin"]["check_path"], "port": KEY["signin"]["port"], "scheme": KEY["signin"]["scheme"]}
 ACCOUNTS = [{"id": role, "target": TARGET, "role": role, "credential_ref": f"apishop-{role}", "signin": SIGNIN}
             for role in lab.API_ACCOUNT_ROLES]
+# Each object the answer key holds, as the signed scope lists it for the two-account read: the run loop reads only an
+# object the scope's access_control list names.
+ACCESS_CONTROL = [{"target": TARGET, "scheme": KEY["scheme"], "port": KEY["port"], "path": row["path"], "account": KEY["actor"],
+                   "owner_account": KEY["owner"], "marker": row["marker"]} for row in KEY["objects"]]
 
 
 class World:
@@ -65,11 +70,11 @@ class World:
 
 
 @pytest.fixture
-def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current_signin: None) -> Iterator[World]:
+def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
     eng = livelab.engagement("swap")
     _, public, verified_scope = livelab.signed(tmp_path, eng, targets=["juice-shop.lab.test", TARGET], accounts=ACCOUNTS,
-                                               knowledge={"level": "gray_box"})
+                                               knowledge={"level": "gray_box"}, access_control=ACCESS_CONTROL)
     _, made = lab.up(api=True, accounts=True)
     try:
         kept = {role: bytearray(made.secret(role)) for role in lab.API_ACCOUNT_ROLES}
@@ -84,15 +89,32 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current_signin: None)
             secret[:] = bytes(len(secret))
 
 
+def show(w: World) -> None:
+    """One done account call for each test account the scope lists: until then no swap and no upgrade opens a password."""
+    for entry in ACCOUNTS:
+        call = {"engagement": w.eng, "run_id": f"show-{entry['id']}", "lane": "web", "tool": "signin", "profile": "account", "target": TARGET,
+                "account": entry["id"], "inputs": {"scheme": KEY["scheme"], "port": KEY["port"]}}
+        result = run.execute(dict(call), w.verified, w.public, approval_doc=approved(w, call))
+        assert result.status == "done", (entry["id"], result.status, result.reasons)
+
+
 def swap_call(w: World, row: dict[str, Any], run_id: str) -> dict[str, Any]:
     return {"engagement": w.eng, "run_id": run_id, "lane": "web", "tool": "signin", "profile": "swap", "target": TARGET,
             "account": KEY["actor"], "owner_account": KEY["owner"],
             "inputs": {"scheme": KEY["scheme"], "port": KEY["port"], "method": "GET", "object": row["path"], "marker": row["marker"]}}
 
 
+def list_call(w: World, run_id: str) -> dict[str, Any]:
+    """Every object of the answer key in one call (the swaplist profile)."""
+    return {"engagement": w.eng, "run_id": run_id, "lane": "web", "tool": "signin", "profile": "swaplist", "target": TARGET,
+            "account": KEY["actor"], "owner_account": KEY["owner"],
+            "inputs": {"scheme": KEY["scheme"], "port": KEY["port"], "objects": [{"object": row["path"], "marker": row["marker"]} for row in KEY["objects"]]}}
+
+
 def test_the_note_is_verified_and_the_owner_checked_order_and_the_public_news_are_dropped(world: World) -> None:
     w = world
     by_path = {}
+    show(w)
     for n, row in enumerate(KEY["objects"]):
         call = swap_call(w, row, f"swap-{n}")
         result = run.execute(dict(call), w.verified, w.public, approval_doc=approved(w, call))
@@ -113,13 +135,24 @@ def test_the_note_is_verified_and_the_owner_checked_order_and_the_public_news_ar
         assert f["status"] == row["verdict"], (row["path"], f["status"], f["verification"])
         assert findings.problems(f) == []
         assert f["reproduce"]["swap"]["source_entry"] == f["sources"][0]["chain_seq"]
+    # One list call over the same objects reads each as its swap did, on two sign-ins, and files no second finding.
+    call = list_call(w, "list-1")
+    result = run.execute(dict(call), w.verified, w.public, approval_doc=approved(w, call))
+    assert result.status == "done", (result.status, result.reasons)
+    assert [(r["object"], r["ended"], r["stopped"]) for r in result.swaps or []] == [(n, None, None) for n in range(1, len(KEY["objects"]) + 1)]
+    said = [access.judge({**r, "error": r["ended"]}, marked=True, echoed=False) for r in result.swaps or []]
+    assert [{"reproduced": "verified", "not_reproduced": "dropped"}.get(v[0]) for v in said] == [row["verdict"] for row in KEY["objects"]], said
+    assert sorted(f["location"]["path"] for f in findings.collect(w.eng)) == sorted(by_path)
 
 
 def test_no_password_of_either_account_reaches_a_swap_record_the_chain_or_the_evidence(world: World) -> None:
     w = world
+    show(w)
     for n, row in enumerate(KEY["objects"]):
         call = swap_call(w, row, f"leak-{n}")
         assert run.execute(dict(call), w.verified, w.public, approval_doc=approved(w, call)).status == "done"
+    call = list_call(w, "leak-list")
+    assert run.execute(dict(call), w.verified, w.public, approval_doc=approved(w, call)).status == "done"
     texts = {"the chain": audit.chain_path(w.eng).read_bytes()}
     texts |= {f"record {p.name}": sealed.raw(p) for p in _run_records(w.eng)}
     texts |= {f"evidence {d}": sealed.evidence_bytes(w.eng, d) for d in sorted(_evidence_digests(w.eng))}

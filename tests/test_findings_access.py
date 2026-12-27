@@ -160,7 +160,7 @@ def test_a_method_left_to_its_default_is_get():
 def test_the_echo_check_reads_a_call_with_no_marker_or_a_place_out_of_form_as_no_echo():
     import copy
 
-    from test_run_signin import CUSTOMER, OWNER, SWAP, swap_profile
+    from test_run_signin import CUSTOMER, OWNER, SWAP, item_of, swap_profile
 
     # The helper both judge callers take (marked, echoed) from, each arm.
     no_marker = {k: v for k, v in SWAP_CALL["inputs"].items() if k != "marker"}
@@ -169,10 +169,15 @@ def test_the_echo_check_reads_a_call_with_no_marker_or_a_place_out_of_form_as_no
     assert findings.swap_marker(SWAP_CALL) == (True, False)
     assert findings.swap_marker(dict(SWAP_CALL, inputs=dict(SWAP_CALL["inputs"], object="/api/notes/" + MARKER))) == (True, True)
     assert findings.swap_marker(None) == (False, False)
-    # A swap call that names no marker is left to the profile's own check, which refuses it before the run loop.
+    # A swap call that names no marker is not the object the signed list names, so the run loop refuses
+    # it; the profile's own check refuses it too, before the run loop.
+    from knight import profile
+
     call = copy.deepcopy(SWAP)
     del call["inputs"]["marker"]
-    assert run.account_slots(swap_profile(), call, 3000, {"accounts": [CUSTOMER, OWNER]})["account.session_name"] == "token"
+    with pytest.raises(profile.ProfileError) as refused:
+        run.account_slots(swap_profile(), call, 3000, {"accounts": [CUSTOMER, OWNER], "access_control": [item_of(SWAP)]})
+    assert str(refused.value) == run.ACCESS_UNLISTED
 
 
 # --- what gives no candidate ------------------------------------------------------------------------------------------
@@ -652,7 +657,7 @@ def test_a_source_that_is_no_swap_call_gives_no_access_verdict(home):
     zap = zap_scan()
     wrong = dict(f, id="lab-001-not-listed", sources=[dict(f["sources"][0], chain_seq=zap["seq"])])
     (out,) = judge_now([wrong])
-    assert out.result == "unrecorded" and "is no swap record it may be judged on (it is not a call of the sign-in tool's swap or seed profile)" in out.reason
+    assert out.result == "unrecorded" and "is no swap record it may be judged on (it is not a call of the sign-in tool's swap, swaplist or seed profile)" in out.reason
     assert verdicts() == []
 
 
@@ -1029,7 +1034,7 @@ def test_a_marker_the_read_itself_carries_is_refused_before_any_password_and_nev
 
     from knight import profile
     from knight.verify import access
-    from test_run_signin import CUSTOMER, OWNER, SWAP, swap_profile
+    from test_run_signin import CUSTOMER, OWNER, SWAP, item_of, swap_profile
 
     # A record the tool wrote before the call side refused such a call: the actor's 200 page, another body than the
     # owner's, held the marker only because it echoed the path.
@@ -1045,7 +1050,7 @@ def test_a_marker_the_read_itself_carries_is_refused_before_any_password_and_nev
     # The call side: a swap whose marker its read would carry is refused in fixed words before any password is
     # opened, whether the marker is in the path, letter case aside, in its query, in the Host header's name, in the
     # tool's own header words, or the session's name.
-    scope_accounts = {"accounts": [CUSTOMER, OWNER]}
+    scope_accounts = {"accounts": [CUSTOMER, OWNER], "access_control": [item_of(SWAP)]}
     marker = SWAP["inputs"]["marker"]
     for change in ({"object": "/api/notes/" + marker}, {"object": "/api/notes/" + marker.upper()}, {"object": "/api/notes/1?q=" + marker},
                    {"marker": "juice-shop"}, {"marker": "knight-replay"}):
@@ -1053,7 +1058,7 @@ def test_a_marker_the_read_itself_carries_is_refused_before_any_password_and_nev
             run.account_slots(swap_profile(), dict(copy.deepcopy(SWAP), inputs=dict(SWAP["inputs"], **change)), 3000, scope_accounts)
         assert str(refused.value) == run.MARKER_IN_REQUEST, change
     step = dict(CUSTOMER["signin"], session={"kind": "bearer", "name": "session_token"})
-    named = {"accounts": [dict(CUSTOMER, signin=step), dict(OWNER, signin=step)]}
+    named = {"accounts": [dict(CUSTOMER, signin=step), dict(OWNER, signin=step)], "access_control": [item_of(SWAP)]}
     with pytest.raises(profile.ProfileError) as refused:
         run.account_slots(swap_profile(), dict(copy.deepcopy(SWAP), inputs=dict(SWAP["inputs"], marker="session_token")), 3000, named)
     assert str(refused.value) == run.MARKER_IN_REQUEST
@@ -1068,10 +1073,10 @@ def test_a_marker_in_the_cookie_name_a_swap_read_sends_is_refused_before_any_pas
     import copy
 
     from knight import profile
-    from test_run_signin import CUSTOMER, OWNER, SWAP, swap_profile
+    from test_run_signin import CUSTOMER, OWNER, SWAP, item_of, swap_profile
 
     step = dict(CUSTOMER["signin"], session={"kind": "bearer", "name": "token", "send": "cookie", "cookie_name": "shop_session_id"})
-    named = {"accounts": [dict(CUSTOMER, signin=step), dict(OWNER, signin=step)]}
+    named = {"accounts": [dict(CUSTOMER, signin=step), dict(OWNER, signin=step)], "access_control": [item_of(SWAP)]}
     for marker in ("shop_session", "SHOP_SESSION_ID"):
         with pytest.raises(profile.ProfileError) as refused:
             run.account_slots(swap_profile(), dict(copy.deepcopy(SWAP), inputs=dict(SWAP["inputs"], marker=marker)), 3000, named)

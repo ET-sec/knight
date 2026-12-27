@@ -161,7 +161,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from knight import approval, audit, canary, evidence, keystore, naming, paths
+from knight import accountsource, approval, audit, canary, evidence, keystore, naming, paths
 from knight.queuestore import CALL_ID, SEALED_PREFIX
 
 RECORD_NAME = re.compile(r"[A-Za-z0-9_.-]{1,200}\.json")
@@ -823,6 +823,27 @@ def check_key(key: bytes | bytearray) -> None:
                           "could carry the key past the scrub of the broker")
 
 
+def check_password(secret: bytes | bytearray) -> None:
+    """Refuse a test account's `<user name>:<password>` that is empty, longer than TOOL_KEY_MAX bytes or holds any byte
+    outside printable ASCII 0x20 to 0x7E. It takes the characters check_key refuses, a space among them, and fewer bytes:
+    those rules guard a key the broker scrubs from replies, and this secret goes to the sign-in tool alone, which writes it
+    escaped in one body and prints no part of a reply. The refusal holds no byte of the secret."""
+    if not isinstance(secret, (bytes, bytearray)):
+        raise RecordError("the secret is not bytes")
+    if not secret:
+        raise RecordError("the secret is empty")
+    if len(secret) > TOOL_KEY_MAX:
+        raise RecordError(f"the secret is longer than {TOOL_KEY_MAX} bytes")
+    if any(byte < 0x20 or byte > 0x7E for byte in secret):
+        raise RecordError("the secret holds a byte outside printable ASCII 0x20 to 0x7E: a control character or a byte past "
+                          "ASCII, which the sign-in tool does not send")
+
+
+def _check_kept(source: str, key: bytes | bytearray) -> None:
+    """The rule of what `source` keeps: check_password for a test account's (accountsource.PREFIX), check_key for a key."""
+    (check_password if source.startswith(accountsource.PREFIX) else check_key)(key)
+
+
 def toolkeys_dir(engagement: str) -> Path:
     """The folder that holds one engagement's sealed tool keys, which only the tool key functions here write and read."""
     return engagement_dir(engagement) / TOOLKEYS
@@ -852,10 +873,10 @@ def _tool_aad(card: keystore.WriterCard, source: str, key_id: str) -> bytes:
 
 def seal_tool_key(card: keystore.WriterCard, source: str, key_id: str, key: bytes | bytearray) -> bytes:
     """The API key `key` sealed for the source and key id: TOOL_KEY_PREFIX, a random 12-byte nonce, then AES-GCM under
-    the engagement's tool key with the key's associated data. A key check_key refuses is refused here too."""
+    the engagement's tool key with the key's associated data. A key _check_kept refuses is refused here too."""
     aad = _tool_aad(card, source, key_id)
     try:
-        check_key(key)
+        _check_kept(source, key)
     except RecordError as exc:
         raise RecordError(f"{_tool_key_what(card.engagement, source)} is refused: {exc}") from None
     nonce = secrets.token_bytes(_QUEUE_NONCE)
@@ -955,7 +976,7 @@ def write_tool_key(engagement: str, source: str, key: bytes | bytearray) -> str:
     """Keep the source's API key sealed in the engagement's toolkeys folder, owner-only, under a new random key id,
     replacing an earlier key of the source; returns the key id.
 
-    The key is checked (check_key) before anything is made, and the card is read through queue_card, so a closed
+    The key is checked (_check_kept) before anything is made, and the card is read through queue_card, so a closed
     engagement is refused. The file is written to a temporary name in the toolkeys folder, flushed, then moved onto
     `<source>.key` with os.replace, which takes the place of an earlier key in one step; the folder is flushed after.
     The temporary name is removed when any step fails. Every folder is opened relative to an open folder with
@@ -964,7 +985,7 @@ def write_tool_key(engagement: str, source: str, key: bytes | bytearray) -> str:
     _check_source(engagement, source)
     what = _tool_key_what(engagement, source)
     try:
-        check_key(key)
+        _check_kept(source, key)
     except RecordError as exc:
         raise RecordError(f"{what} is refused: {exc}") from None
     with _sealing(engagement, None, lambda e: _tool_card(e, source)) as seal:

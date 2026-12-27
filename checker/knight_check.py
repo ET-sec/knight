@@ -170,7 +170,7 @@ CANNOT_CHECK = (
     "whether the operator's key is the operator's: only the fingerprint in the engagement letter says so",
     "whether the witness key is the client's: only its fingerprint, compared with the client's own key, says so",
     "anything before the witness: the witness bounds a rewrite of the chain only from the moment the client signed, and with no witness nothing bounds it",
-    "passkeys and approvals: no passkey assertion is in the bundle, so who approved a call or a signature cannot be checked from it",
+    "passkeys and approvals: no passkey assertion is verified, so who approved a call or a signature cannot be checked from it",
     "the scope's co-signature: when the bundle holds scope/scope.yaml.cosig this tool holds that file to its SHA-256 and verifies no signature in it, so "
     "nothing here shows the client's signature on the scope",
     "evidence: the bundle holds no opened evidence, so no SHA-256 the report names for a record or an evidence file can be checked",
@@ -223,7 +223,7 @@ HEADER = (
 )
 # The entry kinds Knight always writes with a signed statement (decision 0047, item 9).
 ALWAYS_SIGNED = ("resume", "pause_acknowledged", "chain_repair", "legal_hold_released", "authority_check", "engagement_closed", "finding_rejected",
-                 "report_signed", "signer_pair")
+                 "finding_confirmed", "report_signed", "signer_pair")
 # The one shape Knight always signs inside a kind it does not (B-L6): a sched entry, which is a pause, a crash or a
 # continue, is signed only when it is a continue after a crash with presence signed, which keeps its statement and the
 # pair's document. It is named by its kind, op and presence together, a key no text entry kind can equal, so the tables
@@ -246,6 +246,7 @@ STATEMENT_MARKS = {
     "authority_check": ("kind", ("knight.authority_check.v1", "knight.authority_check.v2")),
     "engagement_closed": ("close", (True,)),
     "finding_rejected": ("reject", ("finding",)),
+    "finding_confirmed": ("confirm", ("finding",)),
     SIGNED_CONTINUE: ("continue", ("after_crash",)),
 }
 # A signer_pair entry's statement, the other kind not in STATEMENT_MARKS, names the pair and the key before it, as text,
@@ -275,12 +276,12 @@ MLDSA65_PREFIX = bytes.fromhex("308207b2300b0609608648016503040312038207a100")
 PAIR_PREFIX = "pair-sha256:"
 # The kinds Knight's signer signs a document of (knight.signer.KINDS): each is the label `knight/<kind>/2` that opens
 # the signed message, and the context of the ML-DSA-65 half, so a document of one kind never verifies as another's.
-LABEL_KINDS = ("acknowledge", "approval", "batch", "bundle", "callback", "close", "continue", "reject", "release_hold", "repair", "report", "resume",
+LABEL_KINDS = ("acknowledge", "approval", "batch", "bundle", "callback", "close", "confirm", "continue", "reject", "release_hold", "repair", "report", "resume",
                "scope", "signer_pair")
 # The kind of document each chain entry kind Knight signs is signed as. An entry kind not here, signed by the pair, is
 # named as one this tool cannot check.
 ENTRY_SIGNER = {"resume": "resume", "pause_acknowledged": "acknowledge", "chain_repair": "repair", "legal_hold_released": "release_hold",
-                "authority_check": "callback", "engagement_closed": "close", "finding_rejected": "reject", "report_signed": "report",
+                "authority_check": "callback", "engagement_closed": "close", "finding_rejected": "reject", "finding_confirmed": "confirm", "report_signed": "report",
                 "signer_pair": "signer_pair", SIGNED_CONTINUE: "continue"}
 # The kind of document each of the bundle's own signature files holds.
 PLACE_SIGNER = {"manifest": "bundle", "scope": "scope", "report": "report"}
