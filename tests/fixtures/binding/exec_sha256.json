@@ -61,7 +61,7 @@
   "web/signin/swaplist": "sha256:429441c57aded094d33e5b8c4afc927348a6dab92dbaff677b4ff5748ae68e92",
   "web/signin/upgrade": "sha256:35de2c1c5a0a37ed1beb3a301b5218d795bf6bd2918f5f1f9ce29f831fa6aa23",
   "web/smugglex/scan": "sha256:262c68368b6e1b2202c958af62038b8cb0a39d5b6c7075982be8f91018f32e4d",
-  "web/stealth/crawl": "sha256:5d9524ad87b6e824fc8fb65d928426af20fb052487b26b1db6b260e53ca47f48",
+  "web/stealth/crawl": "sha256:df692ac2e8b170f6d66e756a400b7e8f526127f1623c3581f9c4b9b83aeca522",
   "web/web-cache-vulnerability-scanner/scan": "sha256:7c5ec8418b44a580c1a4df5ea5dd52bc39d4ce5d21343f6ba78cdefddf59e285",
   "web/zap/active": "sha256:84fb2ba158b4a1aece2fbf132b7851a8fd2293edcd0ed8f77d995532821681c7",
   "web/zap/api": "sha256:f357860671c8255a5451a7ec77a39f29a32fc6fd346dbd5d02b082d88407a13e",
