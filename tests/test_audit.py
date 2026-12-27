@@ -2631,16 +2631,24 @@ def test_a_daemon_whose_id_changed_makes_the_halt_incomplete(home, real_stop_con
     assert audit.open_starts(audit.read("lab-001")) == []
 
 
-def test_a_recorded_id_answering_at_another_endpoint_counts_as_reached(home, real_stop_containers, monkeypatch):
-    # Work is matched to a daemon by the id it reported, never by the socket alone: a daemon whose socket moved
-    # still holds the work, and the halt that reached it there reached the work.
+def test_a_daemon_whose_socket_moved_is_reached_once_its_recorded_socket_answers_again(home, real_stop_containers, monkeypatch):
+    # The halt sees the same here as with two machines copied from one: the recorded socket is silent and another one answers
+    # with the recorded id. It cannot tell them apart, so it does not say it is done. Until then this test held the other
+    # way, that a recorded id answering at another endpoint counts as reached, and a tool on a silent copy ran on.
     desktop, re = two_daemons(monkeypatch)
     moved = "unix:///knight-test/old/docker.sock"
-    started("knight-re", moved, "re-1")
+    start = started("knight-re", moved, "re-1")
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 1
+    halt, gap = audit.read("lab-001")[-2:]
+    rows = {r["host"]: r for r in halt["data"]["daemons"]}
+    assert rows[moved]["reached"] is False and rows[RE]["reached"] is True and rows[RE]["id"] == "re-1"
+    assert gap["kind"] == "halt_incomplete" and [(g["host"], g["entries"]) for g in gap["data"]["daemons"]] == [(moved, [start["seq"]])]
+    assert [e["seq"] for e in audit.open_starts(audit.read("lab-001"))] == [start["seq"]]
+    # The way out by hand (docs/engineering/known-gaps.md): a link at the recorded path, so the same daemon answers there too.
+    linked = fakebackend.FakeBackend(daemon=daemons.Daemon("knight-re", moved), daemon_id="re-1")
+    fakebackend.install(monkeypatch, desktop, re, linked)
     assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 0
-    assert kinds()[-1] == "halt"
-    rows = {r["host"]: r for r in audit.read("lab-001")[-1]["data"].get("daemons", [])}
-    assert rows.get(moved, {}).get("reached") is False and rows[RE]["reached"] is True and rows[RE]["id"] == "re-1"
+    assert kinds()[-1] == "halt" and audit.open_starts(audit.read("lab-001")) == []
 
 
 def test_halt_reads_the_chain_only_after_the_halt_file_exists(home, real_stop_containers, monkeypatch):
