@@ -8,6 +8,7 @@ every test that needs the profile (the `confined` fixture), never skips it; off 
 import ast
 import base64
 import contextlib
+import functools
 import hashlib
 import io
 import json
@@ -56,6 +57,19 @@ def sandbox(real_sandbox):
     """The sandbox module with its real backend: every other test parses through the in-process stand-in (tests/conftest.py)."""
     from knight import sandbox
 
+    return sandbox
+
+
+# The platforms whose tool parsers run in a child: macOS under the seatbelt profile, Linux under limits alone (sandbox.LIMITS).
+childed = pytest.mark.skipif(sys.platform not in ("darwin", "linux"), reason="a tool's parser has a child of its own only on macOS and Linux")
+linux = pytest.mark.skipif(sys.platform != "linux", reason="the child with limits and no sandbox runs only on Linux")
+
+
+@pytest.fixture
+def child(sandbox):
+    """The sandbox module, for a test of the child itself that asks nothing of the profile: a self-test problem fails the test."""
+    if not sandbox.available():
+        pytest.fail(f"the parser's child did not pass its self-test here: {sandbox.selftest()}")
     return sandbox
 
 
@@ -312,6 +326,10 @@ def test_on_a_framework_build_the_child_runs_the_program_inside_python_app(sandb
     monkeypatch.setattr(sandbox.sys, "executable", str(venv / "python"))
     monkeypatch.setattr(sandbox.sys, "base_prefix", str(base))
     monkeypatch.setattr(sysconfig, "get_config_var", lambda name: "Python" if name == "PYTHONFRAMEWORK" else real_config(name))
+    # The child with limits alone is started without sandbox-exec, from the same program.
+    monkeypatch.setattr(sandbox, "backend", lambda: sandbox.LIMITS)
+    assert sandbox._argv("knight.parse:nmap_xml_v1", roots=[], hidden=[], table=False)[0] == os.path.realpath(app)
+    monkeypatch.setattr(sandbox, "backend", lambda: "seatbelt")
     argv = sandbox._argv("knight.parse:nmap_xml_v1", roots=[], hidden=[], table=False)
     assert _exec_target(argv) == (os.path.realpath(app), os.path.realpath(app))
     # The program sits under the base prefix, which the profile already lets the child read.
@@ -343,8 +361,8 @@ def test_run_py_calls_no_parser_directly():
     assert len(through) == 1
 
 
-@darwin
-def test_the_child_environment_holds_no_knight_variable(confined, monkeypatch):
+@childed
+def test_the_child_environment_holds_no_knight_variable(child, monkeypatch):
     monkeypatch.setenv("DOPPLER_PROJECT", "knight-test")
     monkeypatch.setenv("KNIGHT_TEST_MARKER", "1")
     monkeypatch.setenv("HOME", os.environ.get("HOME", "/nonexistent"))
@@ -352,7 +370,7 @@ def test_the_child_environment_holds_no_knight_variable(confined, monkeypatch):
     # The control: this process has each variable the child must not.
     unconfined = probes.probe_env(b"")[0]["names"]
     assert {"DOPPLER_PROJECT", "KNIGHT_TEST_MARKER", "HOME"} <= set(unconfined) and any(n.startswith("KNIGHT_") and n != "KNIGHT_TEST_MARKER" for n in unconfined)
-    names = confined.parse(entry, b"", extra_roots=ROOTS)[0]["names"]
+    names = child.parse(entry, b"", extra_roots=ROOTS)[0]["names"]
     assert "PATH" in names
     assert [n for n in names if n.startswith(("KNIGHT_", "DOPPLER_")) or n == "HOME"] == []
 
@@ -706,34 +724,34 @@ def test_the_real_selftest_passes_under_a_long_temp_folder(sandbox, monkeypatch,
         sandbox._selftest.cache_clear()
 
 
-@darwin
-def test_a_child_that_answers_past_the_cap_is_killed_with_its_group(confined, monkeypatch):
+@childed
+def test_a_child_that_answers_past_the_cap_is_killed_with_its_group(child, monkeypatch):
     entry = probe(monkeypatch, "probe_big")
     count = b"40000 2000"
     # The control: unconfined, the probe's answer is past the cap and within the record cap.
     answer = probes.probe_big(count)
-    assert len(json.dumps(answer)) > confined.MAX_WIRE and len(answer) <= parsers.MAX_RECORDS
-    session = confined.Session.open(entry, extra_roots=ROOTS)
+    assert len(json.dumps(answer)) > child.MAX_WIRE and len(answer) <= parsers.MAX_RECORDS
+    session = child.Session.open(entry, extra_roots=ROOTS)
     pid = session.pid
     session.feed(count)
     # The streamed cap, as the child writes: the wire check that follows its exit says "larger than the cap".
-    with pytest.raises(confined.SandboxError, match="passed the cap") as refused:
+    with pytest.raises(child.SandboxError, match="passed the cap") as refused:
         session.finish()
     assert not isinstance(refused.value, parse.ParseError)
     assert _gone(pid)
 
 
-@darwin
-def test_a_child_that_writes_without_end_is_killed_at_the_cap_before_its_deadline(confined, monkeypatch):
+@childed
+def test_a_child_that_writes_without_end_is_killed_at_the_cap_before_its_deadline(child, monkeypatch):
     # A child that never exits leaves nothing for the wire check after its exit, so only the cap the parent holds
     # on the stream stops it before the deadline, and the parent buffers no more than the cap meanwhile.
     entry = probe(monkeypatch, "probe_flood")
-    monkeypatch.setattr(confined, "DEADLINE", 20.0)
+    monkeypatch.setattr(child, "DEADLINE", 20.0)
     start = time.monotonic()
-    session = confined.Session.open(entry, extra_roots=ROOTS)
+    session = child.Session.open(entry, extra_roots=ROOTS)
     pid = session.pid
     try:
-        with pytest.raises(confined.SandboxError, match="passed the cap"):
+        with pytest.raises(child.SandboxError, match="passed the cap"):
             session.finish()
     finally:
         session.close()
@@ -741,24 +759,24 @@ def test_a_child_that_writes_without_end_is_killed_at_the_cap_before_its_deadlin
     assert _gone(pid)
 
 
-@darwin
-def test_a_child_that_never_answers_is_killed_at_the_deadline(confined, monkeypatch):
+@childed
+def test_a_child_that_never_answers_is_killed_at_the_deadline(child, monkeypatch):
     entry = probe(monkeypatch, "probe_sleep")
     assert probes.probe_sleep(b"0") == []
-    assert confined.parse(entry, b"0", extra_roots=ROOTS) == []
-    monkeypatch.setattr(confined, "DEADLINE", 3.0)
+    assert child.parse(entry, b"0", extra_roots=ROOTS) == []
+    monkeypatch.setattr(child, "DEADLINE", 3.0)
     start = time.monotonic()
-    session = confined.Session.open(entry, extra_roots=ROOTS)
+    session = child.Session.open(entry, extra_roots=ROOTS)
     pid = session.pid
     session.feed(b"600")
-    with pytest.raises(confined.SandboxError, match="deadline"):
+    with pytest.raises(child.SandboxError, match="deadline"):
         session.finish()
     assert time.monotonic() - start < 3.0 + 10
     assert _gone(pid)
 
 
-@darwin
-def test_a_child_that_returns_an_undeclared_field_is_refused_by_the_parent(confined, monkeypatch):
+@childed
+def test_a_child_that_returns_an_undeclared_field_is_refused_by_the_parent(child, monkeypatch):
     entry = probe(monkeypatch, "probe_lie")
     lie = [{"result": "fine", "extra": "undeclared"}]
     assert probes.probe_lie(b"") == lie
@@ -771,20 +789,20 @@ def test_a_child_that_returns_an_undeclared_field_is_refused_by_the_parent(confi
 
     monkeypatch.setattr(parsers, "check_records", witness)
     with pytest.raises(parsers.FieldError, match="has 1 field no declaration names$"):
-        confined.parse(entry, b"", extra_roots=ROOTS)
+        child.parse(entry, b"", extra_roots=ROOTS)
     # The child handed the lie over, and the parent's own check refused it.
     assert checked == [("probe_lie", lie)]
 
 
-@darwin
-def test_a_parser_that_crashes_fails_as_the_sandbox_and_its_text_goes_nowhere(confined, monkeypatch):
+@childed
+def test_a_parser_that_crashes_fails_as_the_sandbox_and_its_text_goes_nowhere(child, monkeypatch):
     entry = probe(monkeypatch, "probe_crash")
     text = b"KNIGHTCANARY the target wrote this"
     # The control: unconfined, the probe fails with an error that quotes its input.
     with pytest.raises(RuntimeError, match="KNIGHTCANARY"):
         probes.probe_crash(text)
-    with pytest.raises(confined.SandboxError) as failed:
-        confined.parse(entry, text, extra_roots=ROOTS)
+    with pytest.raises(child.SandboxError) as failed:
+        child.parse(entry, text, extra_roots=ROOTS)
     # Knight's failure, never the parser's refusal of the output, and nothing the error said comes back.
     assert not isinstance(failed.value, parse.ParseError) and "KNIGHTCANARY" not in str(failed.value)
 
@@ -809,24 +827,24 @@ def test_a_refusal_from_the_child_comes_back_capped_and_clean_on_every_platform(
     assert len(said) <= sandbox.parserchild.MESSAGE_MAX and not output.UNSAFE.search(said)
 
 
-@darwin
-def test_a_child_that_returns_a_tuple_is_refused_as_not_plain_json(confined, monkeypatch):
+@childed
+def test_a_child_that_returns_a_tuple_is_refused_as_not_plain_json(child, monkeypatch):
     entry = probe(monkeypatch, "probe_tuple", {"result": Field("list", 4)})
     # The control: unconfined, the probe answers a tuple, which json.dumps would write as a list without a word.
     records = probes.probe_tuple(b"")
     assert type(records[0]["result"]) is tuple and json.loads(json.dumps(records)) == [{"result": ["a", "b"]}]
     with pytest.raises(parsers.FieldError, match="not plain JSON values"):
-        confined.parse(entry, b"", extra_roots=ROOTS)
+        child.parse(entry, b"", extra_roots=ROOTS)
 
 
-@darwin
-def test_what_the_child_writes_to_standard_error_never_reaches_knights(confined, monkeypatch, capfd):
+@childed
+def test_what_the_child_writes_to_standard_error_never_reaches_knights(child, monkeypatch, capfd):
     entry = probe(monkeypatch, "probe_stderr")
     text = b"KNIGHTCANARY on descriptor 2\n"
     # The control: unconfined, the write shows on this process's standard error.
     assert probes.probe_stderr(text) == [{"result": "written"}]
     assert "KNIGHTCANARY" in capfd.readouterr().err
-    assert confined.parse(entry, text, extra_roots=ROOTS) == [{"result": "written"}]
+    assert child.parse(entry, text, extra_roots=ROOTS) == [{"result": "written"}]
     assert "KNIGHTCANARY" not in capfd.readouterr().err
 
 def test_the_answer_cap_is_the_harness_output_cap(sandbox):
@@ -858,16 +876,16 @@ def _widest_zap():
     return report([room // count + (1 if i < room % count else 0) for i in range(count)])
 
 
-@darwin
-def test_the_widest_zap_report_parses_confined_as_it_does_in_process(confined, monkeypatch):
-    children = _children(monkeypatch, confined)
+@childed
+def test_the_widest_zap_report_parses_confined_as_it_does_in_process(child, monkeypatch):
+    children = _children(monkeypatch, child)
     data = _widest_zap()
     expected = parsers.parse("zap_json_v1", data)
-    answer = len(confined.parserchild._line({"kind": "ok", "records": expected}))
+    answer = len(child.parserchild._line({"kind": "ok", "records": expected}))
     # The control: the report is within the input cap, and its answer is past the 8 MiB the cap once was.
     assert len(data) <= parse.MAX_INPUT and len(expected) == parse.MAX_ALERTS
-    assert 8 * 1024 * 1024 < answer <= confined.MAX_WIRE, answer
-    assert confined.parse(parsers.get("zap_json_v1"), data) == expected
+    assert 8 * 1024 * 1024 < answer <= child.MAX_WIRE, answer
+    assert child.parse(parsers.get("zap_json_v1"), data) == expected
     # It ran in a child of its own.
     assert len(children) == 1 and children[0] not in (None, os.getpid())
 
@@ -892,19 +910,19 @@ def _widest_sqlmap():
     return json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode()
 
 
-@darwin
-def test_the_widest_sqlmap_scan_parses_confined_as_it_does_in_process(confined):
+@childed
+def test_the_widest_sqlmap_scan_parses_confined_as_it_does_in_process(child):
     data = _widest_sqlmap()
     expected = parsers.parse("sqlmap_json_v1", data)
-    answer = len(confined.parserchild._line({"kind": "ok", "records": expected}))
+    answer = len(child.parserchild._line({"kind": "ok", "records": expected}))
     # The control: the replies are within the input cap, every record holds every text field at its cap, and the
     # answer is past half the wire cap, so the cap on injection points is what holds it under.
     assert len(data) <= parse.MAX_INPUT and len(expected) == parse.MAX_INJECTIONS
     for record in expected:
         assert len(record["url"]) == parse.MAX_URL and record["payload_truncated"] is False
         assert {len(record[k]) for k in ("place", "parameter", "technique", "title", "payload", "dbms")} == {parse.MAX_FIELD}
-    assert confined.MAX_WIRE // 2 < answer <= confined.MAX_WIRE, answer
-    assert confined.parse(parsers.get("sqlmap_json_v1"), data) == expected
+    assert child.MAX_WIRE // 2 < answer <= child.MAX_WIRE, answer
+    assert child.parse(parsers.get("sqlmap_json_v1"), data) == expected
 
 
 def _widest_ffuf():
@@ -928,16 +946,16 @@ def _widest_ffuf():
     return output((parse.MAX_INPUT - first) // (len(output(1)) - first))
 
 
-@darwin
-def test_the_widest_ffuf_file_parses_confined_as_it_does_in_process(confined):
+@childed
+def test_the_widest_ffuf_file_parses_confined_as_it_does_in_process(child):
     data = _widest_ffuf()
     expected = parsers.parse("ffuf_json_v1", data)
-    answer = len(confined.parserchild._line({"kind": "ok", "records": expected}))
+    answer = len(child.parserchild._line({"kind": "ok", "records": expected}))
     # The control: the file is at the input cap and holds parse.MAX_PATHS results, and the answer is past half the wire cap.
     assert parse.MAX_INPUT - 64 * 1024 < len(data) <= parse.MAX_INPUT and len(expected) == parse.MAX_PATHS
     assert len(expected[0]["url"]) == len(expected[0]["redirect_location"]) == parse.MAX_URL
-    assert confined.MAX_WIRE // 2 < answer <= confined.MAX_WIRE, answer
-    assert confined.parse(parsers.get("ffuf_json_v1"), data) == expected
+    assert child.MAX_WIRE // 2 < answer <= child.MAX_WIRE, answer
+    assert child.parse(parsers.get("ffuf_json_v1"), data) == expected
 
 
 def _garak_name(module: str, kind: str, n: int) -> str:
@@ -1337,16 +1355,16 @@ def test_the_widest_agent_probe_output_answers_under_the_wire_cap(sandbox):
     assert answer < 64 * 1024 < sandbox.MAX_WIRE, answer
 
 
-@darwin
-def test_a_hostile_nmap_report_that_answers_past_the_cap_fails_as_the_sandbox(confined):
+@childed
+def test_a_hostile_nmap_report_that_answers_past_the_cap_fails_as_the_sandbox(child):
     # The residual docs/engineering/known-gaps.md names: the host's address and state repeat in every port's record.
     data = reports.nmap_over_cap()
     # The control: in process the report parses, its records pass their check, and their answer is past the cap.
     expected = parsers.parse("nmap_xml_v1", data)
     assert len(data) <= parse.MAX_INPUT and len(expected) == reports.OVER_CAP_PORTS
-    assert len(confined.parserchild._line({"kind": "ok", "records": expected})) > confined.MAX_WIRE
-    with pytest.raises(confined.SandboxError, match="cap") as failed:
-        confined.parse(parsers.get("nmap_xml_v1"), data)
+    assert len(child.parserchild._line({"kind": "ok", "records": expected})) > child.MAX_WIRE
+    with pytest.raises(child.SandboxError, match="cap") as failed:
+        child.parse(parsers.get("nmap_xml_v1"), data)
     assert not isinstance(failed.value, parse.ParseError)
 
 
@@ -1625,6 +1643,7 @@ def _api_map_lines():
     return [b"".join(json.dumps(line).encode() + b"\n" for line in lines)]
 
 
+@functools.cache
 def _samples():
     """Each parser's recorded tool output in tests/fixtures (the sign-in tool's built lines, as it has none there), its
     hostile output, and one input each parser refuses."""
@@ -1665,42 +1684,42 @@ def test_the_samples_cover_every_parser_and_parse_or_refuse_in_process():
         assert kept, name
 
 
-@darwin
-def test_the_tool_parsers_confined_return_what_they_return_in_process(confined, monkeypatch):
-    children = _children(monkeypatch, confined)
+@childed
+@pytest.mark.parametrize("name", sorted(parse.PARSERS))
+def test_the_tool_parsers_confined_return_what_they_return_in_process(name, child, monkeypatch):
+    children = _children(monkeypatch, child)
     parses = 0
-    for name, inputs in _samples().items():
-        entry = parsers.get(name)
-        beyond_ascii = False
-        for data in inputs:
-            parses += 1
-            try:
-                expected = parsers.parse(name, data)
-            except parsers.FieldError:
-                raise
-            except parse.ParseError as exc:
-                with pytest.raises(parse.ParseError) as refused:
-                    confined.parse(entry, data)
-                assert type(refused.value) is parse.ParseError and str(refused.value) == str(exc)
-            else:
-                assert confined.parse(entry, data) == expected, name
-                beyond_ascii = beyond_ascii or BEYOND_ASCII in json.dumps(expected, ensure_ascii=False)
-        # A record the parser kept carries text past ASCII, so the answer's escapes were read back. A garak record
-        # keeps no text from the output, only names of garak's ASCII shape, hashes and counts, so it has none, an
-        # inspect record keeps a tool's name only when it is ASCII, a fuzz record and a call record keep hashes, counts
-        # and closed words alone, an agent platform record keeps only closed words, a hash, counts and a version of
-        # digits and dots, a callback record fixed words and hashes (parse.py, callback_v1; it was missing here, the
-        # macOS triage of main 04694f2e, row 9), a canary-plant record closed words, a document id, a status code and a
-        # hash, a PyRIT record closed words, hashes and counts, an invoke-atomic record ids of fixed shapes, times,
-        # whole numbers and a hash, a sign-in record statuses, hashes, a byte count, a closed word and a nonce, a swap
-        # record and an upgrade record the same with true or false, and a confirm record closed words, a status code, a hash and a length, and an api map record a
-        # path template in a fixed ASCII set, a method word, a script path, a hash and an offset, and a smugglex record a
-        # scheme, an IP address, a port, closed words, true or false, counts and a hash (parsers.py, smugglex_json_v1), and
-        # a WCVS record a scheme, a host of [a-z0-9.-] or an IP address, a port, closed words, true or false and counts.
-        assert beyond_ascii or name in ("garak_report_v1", "agent_scan_inspect_v1", "mcp_fuzz_v1", "mcp_call_v1", "agent_platform_v1",
-                                        "callback_v1", "canary_plant_v1", "pyrit_attack_v1", "invoke_atomic_v1", "signin_v1",
-                                        "confirm_v1", "api_map_v1", "swap_v1", "seed_v1", "upgrade_v1", "smugglex_json_v1",
-                                        "wcvs_json_v1"), name
+    entry = parsers.get(name)
+    beyond_ascii = False
+    for data in _samples()[name]:
+        parses += 1
+        try:
+            expected = parsers.parse(name, data)
+        except parsers.FieldError:
+            raise
+        except parse.ParseError as exc:
+            with pytest.raises(parse.ParseError) as refused:
+                child.parse(entry, data)
+            assert type(refused.value) is parse.ParseError and str(refused.value) == str(exc)
+        else:
+            assert child.parse(entry, data) == expected, name
+            beyond_ascii = beyond_ascii or BEYOND_ASCII in json.dumps(expected, ensure_ascii=False)
+    # A record the parser kept carries text past ASCII, so the answer's escapes were read back. A garak record
+    # keeps no text from the output, only names of garak's ASCII shape, hashes and counts, so it has none, an
+    # inspect record keeps a tool's name only when it is ASCII, a fuzz record and a call record keep hashes, counts
+    # and closed words alone, an agent platform record keeps only closed words, a hash, counts and a version of
+    # digits and dots, a callback record fixed words and hashes (parse.py, callback_v1; it was missing here, the
+    # macOS triage of main 04694f2e, row 9), a canary-plant record closed words, a document id, a status code and a
+    # hash, a PyRIT record closed words, hashes and counts, an invoke-atomic record ids of fixed shapes, times,
+    # whole numbers and a hash, a sign-in record statuses, hashes, a byte count, a closed word and a nonce, a swap
+    # record and an upgrade record the same with true or false, and a confirm record closed words, a status code, a hash and a length, and an api map record a
+    # path template in a fixed ASCII set, a method word, a script path, a hash and an offset, and a smugglex record a
+    # scheme, an IP address, a port, closed words, true or false, counts and a hash (parsers.py, smugglex_json_v1), and
+    # a WCVS record a scheme, a host of [a-z0-9.-] or an IP address, a port, closed words, true or false and counts.
+    assert beyond_ascii or name in ("garak_report_v1", "agent_scan_inspect_v1", "mcp_fuzz_v1", "mcp_call_v1", "agent_platform_v1",
+                                    "callback_v1", "canary_plant_v1", "pyrit_attack_v1", "invoke_atomic_v1", "signin_v1",
+                                    "confirm_v1", "api_map_v1", "swap_v1", "seed_v1", "upgrade_v1", "smugglex_json_v1",
+                                    "wcvs_json_v1"), name
     # Every parse, the refused ones too, ran in a child of its own.
     assert len(children) == parses and [pid for pid in children if pid in (None, os.getpid())] == []
 
@@ -1740,6 +1759,129 @@ def test_only_the_replay_parser_may_read_the_criteria_table(confined):
             assert confine._sandbox_denies(session.pid, "file-read-metadata", gate) == (name not in allowed), name
         finally:
             session.close()
+
+# --- the child with limits and no sandbox, on Linux ------------------------------------------------
+
+
+@linux
+def test_an_output_that_fills_the_memory_is_one_failed_call_and_knight_goes_on(child, monkeypatch):
+    # Failed before: on Linux the parser ran in Knight's own process, with no limit, so one such output ended the run.
+    entry = probe(monkeypatch, "probe_memory")
+    start = time.monotonic()
+    with pytest.raises(child.SandboxError) as failed:
+        child.parse(entry, b"", extra_roots=ROOTS)
+    assert str(failed.value) == "the probe_memory parser failed in its child process" and time.monotonic() - start < child.DEADLINE
+    # The next parse is read as if nothing had been.
+    naabu = (FIXTURES / "naabu" / "connect-scan.jsonl").read_bytes()
+    assert child.parse(parsers.get("naabu_json_v1"), naabu) == parsers.parse("naabu_json_v1", naabu)
+
+
+@linux
+def test_the_memory_limit_is_the_lookups_number_and_leaves_room_below_it(child, monkeypatch):
+    from knight import osint
+
+    limit = child.parserchild.AS_BYTES
+    assert limit == osint.OSINT_PARSE_AS_BYTES
+    entry = probe(monkeypatch, "probe_take")
+    assert child.parse(entry, str(limit // 2).encode(), extra_roots=ROOTS) == [{"result": str(limit // 2)}]
+    # The cap is on all the child holds, and Python takes and gives back its own memory by the MiB once the cap is set, so
+    # the room for one take moves by a piece or two from child to child. 16 MiB past the limit is past every such move.
+    with pytest.raises(child.SandboxError, match="failed in its child process"):
+        child.parse(entry, str(limit + 16 * 1024 * 1024).encode(), extra_roots=ROOTS)
+
+
+@linux
+def test_a_child_that_ends_in_the_middle_is_a_failed_parse_and_is_reaped(child, monkeypatch):
+    entry = probe(monkeypatch, "probe_kill")
+    session = child.Session.open(entry, extra_roots=ROOTS)
+    with pytest.raises(child.SandboxError, match="ended with status -9"):
+        session.finish()
+    assert _gone(session.pid)
+
+
+@linux
+def test_a_kernel_that_refuses_a_process_descriptor_costs_no_parse(child, monkeypatch):
+    # Failed before: any error but a missing process left the call's lane as an exception after the tool had run.
+    def refused(pid, flags=0):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "pidfd_open", refused)
+    naabu = (FIXTURES / "naabu" / "connect-scan.jsonl").read_bytes()
+    assert child.parse(parsers.get("naabu_json_v1"), naabu) == parsers.parse("naabu_json_v1", naabu)
+
+
+@linux
+def test_a_canary_that_failed_once_is_asked_again_and_no_parser_runs_till_it_passes(sandbox, monkeypatch):
+    # Failed before: one bad moment was kept for the life of the process, so each later call parsed nothing.
+    naabu = (FIXTURES / "naabu" / "connect-scan.jsonl").read_bytes()
+    real, asked = sandbox._canary, []
+
+    def once(*args, **kwargs):
+        asked.append(args[0])
+        if len(asked) == 1:
+            raise sandbox.SandboxError("the parser child gave no answer by its deadline of 30 seconds")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sandbox, "_canary", once)
+    sandbox._selftest.cache_clear()
+    try:
+        with pytest.raises(sandbox.SandboxError, match="failed its self-test, so no parser runs"):
+            sandbox.parse(parsers.get("naabu_json_v1"), naabu)
+        for _ in range(2):
+            assert sandbox.parse(parsers.get("naabu_json_v1"), naabu) == parsers.parse("naabu_json_v1", naabu)
+        # The good answer is kept.
+        assert asked == ["canary_limits"] * 2
+    finally:
+        sandbox._selftest.cache_clear()
+
+
+@linux
+def test_the_child_starts_fresh_with_none_of_knights_memory_environment_or_descriptors(child):
+    argv = child._argv("knight.parse:naabu_json_v1", roots=[], hidden=[], table=False)
+    # An interpreter of its own, started and not forked, that reads no environment and no user's site folder.
+    assert argv[0] == child._python() and argv[1:4] == ["-I", "-c", child.BOOT] and child.SANDBOX_EXEC not in argv
+
+
+class Denied:
+    """A child whose answer says that the operating system refused it something."""
+
+    def answer(self):
+        return b'{"kind":"denied"}\n'
+
+    def kill(self):
+        pass
+
+
+@linux
+def test_the_record_and_the_reasons_never_call_the_child_with_limits_a_sandbox(child):
+    assert child.backend() == child.LIMITS == "limits, no sandbox" and child.called() == "child process"
+    # Nothing is denied where there is no profile, so `denied` is no violation, which the pause would count, but a failed parse.
+    with pytest.raises(child.SandboxError) as failed:
+        child.Session(parsers.get("nmap_xml_v1"), Denied()).finish()
+    assert str(failed.value) == "the nmap_xml_v1 parser failed in its child process"
+
+
+@linux
+def test_no_parser_runs_where_the_limits_do_not_hold(sandbox, monkeypatch):
+    real = sandbox.BOOT
+    sandbox._selftest.cache_clear()
+    try:
+        assert sandbox.selftest() == []
+        # A child that sets no limit on its memory: the canary is given what the limit should refuse.
+        monkeypatch.setattr(sandbox, "BOOT", real.replace("parserchild.main(", "parserchild._limit=lambda: None;parserchild.main("))
+        sandbox._selftest.cache_clear()
+        [problem] = sandbox.selftest()
+        assert problem == "the canary's memory past the limit was allowed, where the limit should leave it denied"
+        with pytest.raises(sandbox.SandboxError, match="the parser child process failed its self-test, so no parser runs"):
+            sandbox.Session.open(parsers.get("naabu_json_v1"))
+        # And one that cannot start at all.
+        monkeypatch.setattr(sandbox, "BOOT", "raise SystemExit(3)")
+        sandbox._selftest.cache_clear()
+        assert sandbox.selftest() == ["the canary did not run under the limits: the parser child ended with status 3"]
+    finally:
+        monkeypatch.setattr(sandbox, "BOOT", real)
+        sandbox._selftest.cache_clear()
+
 
 @darwin
 def test_a_selftest_answered_under_the_stand_in_does_not_skip_the_enforcement_tests(request):

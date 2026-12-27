@@ -2,7 +2,7 @@
 
 sandbox.py starts this module as `python -I -c BOOT` under its macOS profile, with `/` as the working folder, an
 environment it builds and its standard error dropped. Before it reads its input the child closes every descriptor
-above 2 and lowers its CPU, open file and core dump limits. It then calls the parser the spec names and writes one
+above 2 and lowers its CPU, open file and core dump limits, and on Linux, where no profile stands around it, its memory. It then calls the parser the spec names and writes one
 JavaScript Object Notation (JSON) line with a fixed kind: `ok` with the records (and, for a parser that declares one,
 its summary: the spec then names the parser's summarized function, which returns both), `parse` with the parser's own
 refusal cleaned and capped, or `field` (records past their cap, or not plain JSON), `denied` or `crash` alone. It
@@ -32,6 +32,9 @@ from knight.parsers import MAX_RECORDS, FieldError
 # descriptor cap is not measured.
 CPU_SECONDS = 60
 OPEN_FILES = 32
+# On Linux, the address space one parse may take beside what the child holds when it starts: the public lookups' number
+# (osint.OSINT_PARSE_AS_BYTES, held equal by a test). macOS keeps no such limit.
+AS_BYTES = 1024 * 1024 * 1024
 MESSAGE_MAX = 512
 KINDS = ("ok", "parse", "field", "denied", "crash")
 # A profile denial reads as one of these.
@@ -77,6 +80,10 @@ def _limit() -> None:
     _lower(resource.RLIMIT_CPU, CPU_SECONDS)
     _lower(resource.RLIMIT_NOFILE, OPEN_FILES)
     _lower(resource.RLIMIT_CORE, 0)
+    if sys.platform == "linux":
+        # A child that cannot read what it holds raises here and ends with no answer, so no parse runs without its limit.
+        with open("/proc/self/statm", "rb") as f:
+            _lower(resource.RLIMIT_AS, int(f.read().split()[0]) * resource.getpagesize() + AS_BYTES)
 
 
 def _denied(exc: BaseException) -> bool:
@@ -216,6 +223,20 @@ def canary(data: bytes) -> list[dict[str, Any]]:
     _attempt(results, "allowed read", lambda: _read(task["allowed"]))
     # Last, since it loads the Core Services frameworks into this process.
     _attempt(results, "application open", lambda: _open_application(task["app"]))
+    return results
+
+
+def canary_limits(data: bytes) -> list[dict[str, Any]]:
+    """The self-test's probes where the child has limits and no profile: memory well under AS_BYTES is given, and memory past it is not."""
+    results: list[dict[str, Any]] = []
+    for probe, size in (("memory under the limit", AS_BYTES // 8), ("memory past the limit", AS_BYTES + AS_BYTES // 8)):
+        try:
+            held = bytearray(size)
+            del held
+        except MemoryError:
+            results.append({"probe": probe, "outcome": "denied"})
+        else:
+            results.append({"probe": probe, "outcome": "allowed"})
     return results
 
 

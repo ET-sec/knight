@@ -111,8 +111,8 @@ installed, as every test that runs a call needs.
 The one exception is tests/test_anchor_real.py with KNIGHT_REAL_ANCHOR_TESTS=1,
 which only CI's policy job sets after it installs a real anchor.
 
-A tool parser runs through knight.sandbox, which on macOS starts
-a confined child for every parse. `_inprocess_sandbox` puts the stand-in in
+A tool parser runs through knight.sandbox, which starts a child
+for every parse, confined on macOS and with limits alone on Linux. `_inprocess_sandbox` puts the stand-in in
 tests/inprocess_sandbox.py in place of `sandbox.backend`, so every parse runs
 in the test's own process and a run record says `parser_sandbox: none`. A
 test of the sandbox itself, or of a call parsed in it, asks for

@@ -92,7 +92,7 @@ the step, whose sensor may not see the alerts another counted (`_kept_aside`). I
 nothing from such a pull.
 
 `knight joust ingest` (cli.py) reads one Falco output file, parses it through sandbox.parse (in a confined child on
-macOS, in its own process where no sandbox backend exists), seals its bytes and then
+macOS, in a child with limits and no sandbox on Linux), seals its bytes and then
 calls `ingest` with the threshold `alert_priority` takes from the signed scope. It is allowed while the engagement is
 halted and after its signed window ends: it starts no tool and sends nothing, and a sensor's alerts arrive after the
 work they describe. Only a closed engagement is refused, before the file is read or sealed. It verifies the scope as a
@@ -200,7 +200,7 @@ class JoustError(Exception):
 
 
 # The parser that reads a Falco output file (parse.py), run through sandbox.parse by `knight joust ingest`: in a confined
-# child on macOS, in its own process where no sandbox backend exists. A verdict does not record which.
+# child on macOS, in one with limits and no sandbox on Linux. A verdict does not record which.
 PARSER = "falco_json_v1"
 NO_THRESHOLD = "the signed scope names no joust.alert_priority, so no alert threshold is set; Knight never guesses one"
 

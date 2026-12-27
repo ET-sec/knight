@@ -240,8 +240,7 @@ def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
     A host is read under the root and a port under its host's `ports`, where nmap writes them. One anywhere else
     refuses the output: a host inside a host would have its ports read once for each host around it, under the wrong
     address, and one left out without a word would read as a port that is not open. The ports are counted as they are
-    read, since off macOS this runs in the harness's own process: past parsers.MAX_RECORDS the output is refused before
-    the next record is made.
+    read: past parsers.MAX_RECORDS the output is refused before the next record is made, wherever the parser runs.
     """
     if len(data) > MAX_INPUT:
         raise ParseError(f"nmap output is larger than {MAX_INPUT} bytes")

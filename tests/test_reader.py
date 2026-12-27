@@ -521,7 +521,7 @@ FAILED_AS = {"FIELD": "field", "CRASH": "crash", "SANDBOX": "sandbox"}
 
 def failed_as(err: str) -> str | None:
     """The fixed word of a refusal of exit 4 that names which of the three it was, or None when it names none."""
-    found = re.fullmatch(r"refuse: the strict decode of the call's report failed in its parser sandbox \((field|crash|sandbox): [a-z ,']+\), so no reply is read\n", err)
+    found = re.fullmatch(r"refuse: the strict decode of the call's report failed in its parser's child \((field|crash|sandbox): [a-z ,']+\), so no reply is read\n", err)
     return found.group(1) if found else None
 
 
@@ -543,6 +543,17 @@ def test_a_parser_child_that_answers_no_records_refuses_the_read_in_words_and_an
     assert bytes(child.fed) == r.report_of(stream(["one", "two"])) and child.killed == 1
     # Before any reservation or send.
     assert model.sent == [] and not kinds("reader_call") and not kinds("reader_reply") and not kinds("pyrit_read")
+
+
+def test_a_file_the_system_refused_a_decode_with_limits_alone_is_a_crash_and_no_denial(home, keys, tmp_path, config, model, monkeypatch, capsys):
+    # On Linux no profile stands around the child, so its `denied` is no reach a sandbox stopped, and no line says it was.
+    r = reader()
+    monkeypatch.setattr(sandbox, "backend", lambda: sandbox.LIMITS)
+    monkeypatch.setattr(r._Decode, "open", classmethod(lambda cls, entry, **kwargs: cls(entry, Child(b'{"kind":"denied"}\n'))))
+    pyrit_call(1, stream(["one", "two"]))
+    assert read(signed(tmp_path, keys, limits=BUDGET), keys, cid(1)) == 4
+    assert capsys.readouterr().err == f"refuse: {r.CRASH}\n"
+    assert model.sent == [] and not kinds("reader_call") and not kinds("pyrit_read")
 
 
 def test_a_parser_sandbox_that_cannot_start_refuses_the_read_as_sandbox(home, keys, tmp_path, config, model, monkeypatch, capsys):

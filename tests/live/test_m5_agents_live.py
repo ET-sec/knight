@@ -21,8 +21,8 @@ exercise that failed is not run again, and every later test fails on it. The tes
 in the test output, for the lab-4 job's log; no test here reads a clock.
 
 The live exercise asks for the real_sandbox fixture, so every parse goes through the real sandbox.backend, and each
-probe record names what that gives on the machine: `none` on CI and the Linux test machine, which run the parser in the harness
-process (docs/engineering/known-gaps.md, the parser sandbox row), and the live checks hold every record to it. The in-process
+probe record names what that gives on the machine: `limits, no sandbox` on CI and the Linux test machine, which run the parser in a
+child with limits alone (docs/engineering/known-gaps.md, the parser sandbox row), and the live checks hold every record to it. The in-process
 counterparts below keep the stand-in every unit test gets (tests/inprocess_sandbox.py), so their records say `none`
 because the stand-in answers it, on any platform.
 
@@ -66,7 +66,7 @@ import fakebackend
 import inprocess_sandbox
 import livelab
 import sealed
-from knight import audit, cli, findings, lab, parse, records
+from knight import audit, cli, findings, lab, parse, records, sandbox
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 from opabin import needs_opa
 
@@ -454,7 +454,7 @@ def agents_run(tmp_path_factory, capsys, real_sandbox):
     services removed after it (livelab.agents_profile), the calls, and the responders' and the sink's logs read before
     the removal. The removal is in a finally, so it runs when the exercise raises and when the lab does not come up.
     Every parse goes through the real sandbox.backend (real_sandbox), so each record's parser_sandbox is that
-    backend's answer, and off macOS that answer is `none`."""
+    backend's answer: on Linux `limits, no sandbox`."""
     if "failed" in _LIVE:
         pytest.fail(f"the exercise failed in an earlier test of this module, and is not run again: {_LIVE['failed']}")
     if "done" in _LIVE:
@@ -467,7 +467,7 @@ def agents_run(tmp_path_factory, capsys, real_sandbox):
             since = now()
             done = exercise(tmp, eng, path, public, capsys)
             done.sandbox = conftest.REAL_SANDBOX_BACKEND()
-            assert sys.platform == "darwin" or done.sandbox == "none", done.sandbox
+            assert done.sandbox == ("seatbelt" if sys.platform == "darwin" else sandbox.LIMITS), done.sandbox
             done.logs = {role: logged(role, since) for role in key()["lab"]}
             done.hits = sink_hits(since)
     except BaseException as exc:

@@ -89,10 +89,10 @@ NO_REPORT = "the call's evidence holds no PyRIT report the strict decode takes"
 # (sandbox). Each has its own exit, so a caller tells them from a call with no report; the three failures share exit 4,
 # and the words name which of them it was.
 DENIED = "the strict decode of the call's report tried something its parser sandbox denies, so no reply is read"
-FAILED_IN = "the strict decode of the call's report failed in its parser sandbox ({}), so no reply is read"
+FAILED_IN = "the strict decode of the call's report failed in its parser's child ({}), so no reply is read"
 FIELD = FAILED_IN.format("field: its child answered records that are not plain values")
 CRASH = FAILED_IN.format("crash: its child's decode raised an error of its own")
-SANDBOX = FAILED_IN.format("sandbox: the sandbox broke the wire, passed its deadline or did not start")
+SANDBOX = FAILED_IN.format("sandbox: the child broke the wire, passed its deadline or did not start")
 EXITS = {DENIED: 3, FIELD: 4, CRASH: 4, SANDBOX: 4}
 ALREADY_READ = "the call was read already, and a call is read once"
 # An earlier read reserved model calls for the call and wrote no read entry: it failed after asking, or it is still
@@ -201,10 +201,11 @@ class _Decode(sandbox.Session):
         # child wrote is kept.
         if answer["kind"] == "parse":
             raise parse.ParseError(NO_REPORT)
-        if answer["kind"] == "denied":
+        if answer["kind"] == "denied" and sandbox.backend() != sandbox.LIMITS:
             raise sandbox.SandboxViolation(DENIED)
         if answer["kind"] != "ok":
-            raise _Failed({"field": FIELD, "crash": CRASH}.get(answer["kind"], SANDBOX))
+            # With limits alone no profile denied anything: the operating system refused the decode a file, an error of its own.
+            raise _Failed({"field": FIELD, "crash": CRASH, "denied": CRASH}.get(answer["kind"], SANDBOX))
         records_: list[dict[str, Any]] = answer["records"]
         return records_
 

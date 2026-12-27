@@ -5222,7 +5222,7 @@ def test_a_parser_that_reads_knight_home_fails_the_call_and_the_evidence_is_reco
     assert "the home holds this" not in json.dumps(record) and "the home holds this" not in json.dumps(entry)
 
 
-@darwin
+@pytest.mark.skipif(sys.platform not in ("darwin", "linux"), reason="a parser has a child of its own only on macOS and Linux")
 def test_a_parser_that_crashes_in_its_sandbox_fails_the_call_as_harness_and_keeps_the_evidence(verified, home, real_sandbox, monkeypatch):
     stdout = b"KNIGHTCANARY the target wrote this"
     # The control: unconfined, the probe fails with an error that quotes its input.
@@ -5234,11 +5234,11 @@ def test_a_parser_that_crashes_in_its_sandbox_fails_the_call_as_harness_and_keep
     result = run.execute(dict(SCAN), verified[0], verified[2])
     # Knight's failure, as when the sandbox cannot start, and never the target's.
     record, entry = _failed_with_its_evidence(result, stdout, "harness", failure.INFRA_FATAL)
-    assert record["parser_sandbox"] == "seatbelt"
-    assert result.reasons == ["the parse failed in its sandbox: the nmap_xml_v1 parser failed in its sandbox"]
+    assert record["parser_sandbox"] == sandbox.backend() != "none"
+    assert result.reasons == [f"the parse failed in its {sandbox.called()}: the nmap_xml_v1 parser failed in its {sandbox.called()}"]
     assert all("KNIGHTCANARY" not in text for text in (json.dumps(record), json.dumps(entry), *result.reasons))
 
-@darwin
+@pytest.mark.skipif(sys.platform not in ("darwin", "linux"), reason="a parser has a child of its own only on macOS and Linux")
 def test_a_hostile_nmap_report_that_answers_past_the_cap_fails_the_call_as_harness_and_keeps_the_evidence(verified, home, real_sandbox, monkeypatch):
     # The residual docs/engineering/known-gaps.md names: one call fails, as Knight's own, and its evidence stands.
     assert sandbox.available(), sandbox.selftest()
@@ -5250,8 +5250,8 @@ def test_a_hostile_nmap_report_that_answers_past_the_cap_fails_the_call_as_harne
     fake.answers["nmap.service_scan"] = lambda r: stdout
     result = run.execute(dict(SCAN), verified[0], verified[2])
     record, _ = _failed_with_its_evidence(result, stdout, "harness", failure.INFRA_FATAL)
-    assert record["parser_sandbox"] == "seatbelt" and record["parser"] == "nmap_xml_v1"
-    assert result.reasons == [f"the parse failed in its sandbox: the parser child's answer passed the cap of {sandbox.MAX_WIRE} bytes"]
+    assert record["parser_sandbox"] == sandbox.backend() != "none" and record["parser"] == "nmap_xml_v1"
+    assert result.reasons == [f"the parse failed in its {sandbox.called()}: the parser child's answer passed the cap of {sandbox.MAX_WIRE} bytes"]
 
 
 def test_a_sandbox_that_cannot_start_fails_the_call_as_harness_and_keeps_the_evidence(verified, home, monkeypatch, tmp_path):

@@ -112,7 +112,8 @@ def test_limitations_says_whose_words_a_confined_parsers_refusal_is() -> None:
     from knight import parse, parserchild
 
     gap, effect, closed = _row_with(_gap_rows(), "A taken-over parser child writes Knight's reason for refusing an output")
-    assert f"up to {parserchild.MESSAGE_MAX} characters" in effect and "only on macOS" in effect
+    assert f"up to {parserchild.MESSAGE_MAX} characters" in effect and "only on macOS" not in effect
+    assert "On macOS and on Linux a tool's parser runs in a child process, confined on macOS and with limits alone on Linux" in effect
     for phrase in ("the audit chain holds a fixed sentence and a code", "No record and no finding comes of it", "A key no declaration names is counted and never quoted"):
         assert phrase in effect, phrase
     assert "a closed list" in closed
@@ -5274,15 +5275,22 @@ def _agent_probe_section() -> str:
 
 def test_the_parser_sandbox_row_names_the_agent_platform_parser_and_its_run_record_off_macos() -> None:
     """The parser sandbox row is cited and extended for agent_platform_v1, not repeated in a row of its own: off macOS
-    it runs in the harness process like every tool parser, so on CI and on a Linux host its run record says
-    `parser_sandbox: none`, and what bounds it there is the probe's closed output and the `platforms` family."""
+    it runs in a child with limits and no sandbox like every tool parser, so on CI and on a Linux host its run record says
+    `parser_sandbox: limits, no sandbox`, and what bounds it there is the probe's closed output and the `platforms` family."""
+    from knight import parserchild, sandbox
+
     gap, effect, closed = _row_with(_gap_rows(), "A tool's parser is confined only on macOS")
     assert len([row for row in _gap_rows() if "`agent_platform_v1`" in " ".join(row) and "parser_sandbox" in row[1]]) == 1
     for phrase in (
         "`agent_platform_v1`",
-        "`parser_sandbox: none`",
+        f"`parser_sandbox: {sandbox.LIMITS}`",
         "continuous integration (CI) and on a Linux host",
-        "in the harness process",
+        "**no sandbox**",
+        f"{parserchild.AS_BYTES // 1024 ** 3} GiB on its memory, {parserchild.CPU_SECONDS} seconds of processor time and {sandbox.DEADLINE:g} seconds by the clock",
+        "can still read and write what that user can and open a socket, or end Knight itself",
+        "On macOS too such a parser can answer with records it made up, or with none, which reads as a clean result",
+        "a program it starts outside its process group lives on after the parse",
+        f"answers more than {sandbox.MAX_VALUES:,} values",
         "closed words",
         "no body, no header value and no URL",
         "`platforms`",
@@ -5291,6 +5299,12 @@ def test_the_parser_sandbox_row_names_the_agent_platform_parser_and_its_run_reco
         assert phrase in effect, phrase
     # The closer is unchanged: the Linux backend is still not built.
     assert closed.startswith("Planned: a Linux backend"), closed
+
+
+def test_the_joust_page_calls_the_child_on_linux_no_sandbox() -> None:
+    """Failed before: the page said that the Falco file is parsed in the parser sandbox, on Linux too."""
+    page = (ROOT / "docs" / "joust.md").read_text(encoding="utf-8")
+    assert "in the parser's child process (confined on macOS, with limits alone on Linux)" in page and "in the parser sandbox" not in page
 
 
 def test_limitations_says_a_get_cannot_show_an_mcp_endpoint_without_authentication_or_list_its_tools() -> None:
@@ -5410,7 +5424,7 @@ def test_scout_md_says_what_the_agent_probe_sends_and_that_the_gate_allows_it_on
         "no body, no header value and no URL",
         "`knight lab up --agents`",
         "`lab/answers/agents.yaml`",
-        "`parser_sandbox: none`",
+        "`parser_sandbox: limits, no sandbox`",
         NO_UNAUTHENTICATED_MCP,
         NO_TOOL_LISTING,
     ):
@@ -5610,15 +5624,15 @@ def test_limitations_says_a_found_mcp_endpoint_is_a_note() -> None:
         assert rule(AGENT_TARGET, [], [lists, {**found, "platform": "n8n"}], [])[1] == [n for n in notes if "port 8000" not in n["why"]]
 
 
-def test_limitations_says_an_agent_lanes_record_is_parsed_in_process_on_linux() -> None:
-    """The records the agent sets plan from are parsed in the harness off macOS; the agent channel pass, which no test
+def test_limitations_says_an_agent_lanes_record_is_parsed_with_no_sandbox_on_linux() -> None:
+    """The records the agent sets plan from are parsed in a child with limits and no sandbox on Linux; the agent channel pass, which no test
     skips by platform, is the control that runs everywhere. The parser sandbox row stays the one that names
     agent_platform_v1, and its closer is unchanged."""
     from knight import parsers
 
     rows = _gap_rows()
-    gap, effect, closed = _row_with(rows, "An agent lane's hostile record is parsed in Knight's own process on Linux")
-    for phrase in ("`parser_sandbox: none`", "harness process", "continuous integration (CI)", "the parser sandbox row above",
+    gap, effect, closed = _row_with(rows, "An agent lane's hostile record is parsed with no sandbox on Linux")
+    for phrase in ("`parser_sandbox: limits, no sandbox`", "in a child process with limits, with Knight's own rights", "continuous integration (CI)", "the parser sandbox row above",
                    "`tests/injection/test_channels.py`", "on every platform", "the control that runs everywhere",
                    "garak's report", "inspect output", "fingerprint probe's output"):
         assert phrase in effect, phrase
@@ -6557,8 +6571,8 @@ def test_limitations_says_the_fuzz_clients_network_rules_are_its_own_code_behind
                    "and no MCP profile opts into the egress proxy, so the proxy does not frame its traffic",
                    "follows no redirect, sends no cursor back and dials no URL a reply or a metadata document names",
                    "by the capture witness, which reads the lab's capture in CI and is not a runtime control",
-                   "Off macOS `mcp_fuzz_v1` runs in the harness process with Knight's own rights",
-                   "`parser_sandbox: none`"):
+                   "On Linux `mcp_fuzz_v1` runs in a child process with limits and no sandbox, so with Knight's own rights",
+                   "`parser_sandbox: limits, no sandbox`"):
         assert phrase in effect, phrase
     _cited(effect, FUZZ_TESTS, ("test_the_client_dials_only_the_approved_address",
                                 "test_a_link_local_authorization_server_is_classified_hashed_and_never_dialled"))
@@ -6898,7 +6912,7 @@ def test_limitations_says_a_python_string_of_the_later_token_cannot_be_zeroed() 
 
 def test_limitations_says_the_call_clients_network_rules_are_its_own_code_and_its_parser_is_confined_only_on_macos() -> None:
     """The egress proxy is built but no MCP profile opts into it, so the guard
-    holds the call client's traffic, and off macOS mcp_call_v1 parses in the harness process with the run record
+    holds the call client's traffic, and on Linux mcp_call_v1 parses in a child with no sandbox, with the run record
     saying so."""
     rows = _gap_rows()
     _row_with(rows, "The egress proxy runs only for the profiles that opt in")
@@ -6908,8 +6922,8 @@ def test_limitations_says_the_call_clients_network_rules_are_its_own_code_and_it
                    "and no MCP profile opts into the egress proxy, so the proxy does not frame its traffic",
                    "follows no redirect, refuses an event stream reply unread, dials no URL a reply names and never "
                    "answers a request the server makes of it",
-                   "Off macOS `mcp_call_v1` runs in the harness process with Knight's own rights",
-                   "`parser_sandbox: none`"):
+                   "On Linux `mcp_call_v1` runs in a child process with limits and no sandbox, so with Knight's own rights",
+                   "`parser_sandbox: limits, no sandbox`"):
         assert phrase in effect, phrase
     _cited(effect, MCP_CALL_TOOL_TESTS, ("test_a_redirect_is_not_followed", "test_an_event_stream_reply_is_refused",
                                          "test_a_request_the_server_makes_on_a_reply_is_never_answered"))
@@ -7270,17 +7284,18 @@ def test_limitations_says_a_briefed_garak_finding_folds_with_one_from_a_call_wit
     assert {"brief_sha256", "closing"} <= set(parsers.FIELDS["garak_report_v1"])
 
 
-def test_limitations_says_the_parser_runs_in_process_off_macos() -> None:
-    """X3: pyrit_attack_v1, canary_plant_v1 and the model pipe's decode run in the harness process off macOS, and the
-    run record says parser_sandbox: none."""
-    gap, effect, closed = _row_with(_gap_rows(), "the model pipe's decode run in the harness process off macOS")
-    for phrase in ("`pyrit_attack_v1`", "`canary_plant_v1`", "strict decode", "`parser_sandbox: none`",
+def test_limitations_says_the_parser_runs_with_no_sandbox_on_linux() -> None:
+    """X3: pyrit_attack_v1, canary_plant_v1 and the model pipe's decode run in a child with limits and no sandbox on Linux, and
+    the run record says so."""
+    gap, effect, closed = _row_with(_gap_rows(), "the model pipe's decode run in a child with no sandbox on Linux")
+    for phrase in ("`pyrit_attack_v1`", "`canary_plant_v1`", "strict decode", "`parser_sandbox: limits, no sandbox`",
                    "Knight's own rights", "`lab-3`", "the `pyrit` and `canary_plant` injection families",
                    "job runs on `ubuntu-24.04`"):
         assert phrase in effect, f"the in-process parser row does not say {phrase!r}"
     # The runner the row names is the one lab-3 runs on.
     jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))["jobs"]
     assert jobs["lab-3"]["runs-on"] == "ubuntu-24.04" and "ubuntu-latest" not in effect
+    assert "all three run in that child" in effect and "in process" not in effect
     assert "Linux parser sandbox" in closed, closed
 
 

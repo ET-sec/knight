@@ -6,8 +6,14 @@ against their declared fields. On macOS (`backend()` is `seatbelt`) the child ru
 this module and applied with `sandbox-exec -p`, so no profile file ships and nothing under sandbox/vm/ is touched. The
 profile denies by default and allows only what the child needs to start the interpreter, read its parser and
 answer; sandbox/vm/sandbox-common.sb, which allows by default, is no model for it, since one Mach service it does not name
-is a way out. Every other platform has no backend yet (`none`): there the parser runs in process, as it did before,
-and the run record says so.
+is a way out.
+
+On Linux the backend is LIMITS, `limits, no sandbox`: the same child, started the same way, with the same caps on
+its answer and its time and a limit on its memory (parserchild.AS_BYTES), and no profile. An output that would fill the memory or
+never end is then one failed call, where it ended the whole run while the parser ran in Knight's own process. It is a fresh process,
+so Knight's memory, its keys among it, is not in it, and its environment is empty. **It is no wall:** the child runs as the same
+user, so a parser an output took over can still open a file, a socket or a program. A wall is a row of its own.
+Every other platform has no backend (`none`): there the parser runs in process, and the run record says so.
 
 The child is parserchild.py, started as `python -I -c BOOT` with `/` as its working folder, an environment built
 here and not inherited (no Knight variable, no Doppler variable, no HOME) and its standard error dropped. It is
@@ -58,6 +64,8 @@ from knight.gate import repo_root
 from knight.verify import web
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+# What backend() and a run record's parser_sandbox say on Linux, in words, so nobody takes the child there for a sandbox.
+LIMITS = "limits, no sandbox"
 # The parsers that read verify.web's criteria table (header names and body markers), whose child may read the table
 # and the finding schema it is checked against (_readable): a replay's sends and a race call's copies.
 TABLE_PARSERS = (textparse.replay_v1, textparse.replay_burst_v1)
@@ -119,6 +127,8 @@ _PROFILE = """(version 1)
 _CANARY = {"loopback connect": "denied", "path socket connect": "denied", "loopback bind": "denied",
            "outbound datagram": "denied", "hidden file read": "denied", "outside file read": "denied",
            "write into the hidden folder": "denied", "allowed read": "allowed", "application open": "denied"}
+# The same where the child has limits alone.
+_CANARY_LIMITS = {"memory under the limit": "allowed", "memory past the limit": "denied"}
 _ECHO = "/bin/echo"
 # Where the self-test makes the folder of its path socket: a short root every Mac has, so the socket's name, at most
 # 37 bytes once /tmp resolves to /private/tmp, fits sun_path however long TMPDIR is. mkdtemp makes the folder 0700.
@@ -149,18 +159,28 @@ class SandboxError(Exception):
 
 
 def backend() -> str:
-    """The parser sandbox this platform has: `seatbelt` on macOS, `none` where none is written yet."""
-    return "seatbelt" if sys.platform == "darwin" else "none"
+    """What a parser runs in on this platform: `seatbelt` on macOS, LIMITS on Linux, `none` where neither is written."""
+    return {"darwin": "seatbelt", "linux": LIMITS}.get(sys.platform, "none")
+
+
+def called() -> str:
+    """The word for the place a parse failed in: a sandbox only where there is one."""
+    return "child process" if backend() == LIMITS else "sandbox"
 
 
 def available() -> bool:
-    """Whether a backend exists here and its self-test found no problem."""
+    """Whether a backend exists here and its self-test found no problem: on Linux, that the limits hold."""
     return backend() != "none" and not selftest()
 
 
 def selftest() -> list[str]:
-    """The problems the canary child found with the profile; empty when the sandbox holds. Run once per process."""
-    return list(_selftest())
+    """The problems the canary child found with the profile, or on Linux with the limits; empty when they hold. Run once per process,
+    but for a failure on Linux: a machine short of memory or time for a moment can fail the canary there, so a bad answer is not
+    kept and the next parse asks again. No parser runs on a bad answer either way."""
+    problems = list(_selftest())
+    if problems and backend() == LIMITS:
+        _selftest.cache_clear()
+    return problems
 
 
 def spec(entry: parsers.Parser, extra_roots: Sequence[str | os.PathLike[str]] = ()) -> str:
@@ -268,7 +288,7 @@ class Session:
             return cls(entry, None)
         problems = selftest()
         if problems:
-            raise SandboxError(f"the parser sandbox failed its self-test, so no parser runs: {'; '.join(problems)}")
+            raise SandboxError(f"the parser {called()} failed its self-test, so no parser runs: {'; '.join(problems)}")
         roots = _real_all(extra_roots)
         return cls(entry, _Child(spec(entry, extra_roots), roots=roots, hidden=(), table=entry.function in TABLE_PARSERS))
 
@@ -307,9 +327,10 @@ class Session:
             raise textparse.ParseError(textparse.CONTROL.sub("", answer["message"]).strip()[:parserchild.MESSAGE_MAX])
         if kind == "field":
             raise parsers.FieldError(f"{name} returned records that are not plain JSON values, or more than the cap of {parsers.MAX_RECORDS}")
-        if kind == "denied":
+        # With no profile nothing is denied, so the word is no violation there: the operating system refused the child a file.
+        if kind == "denied" and backend() != LIMITS:
             raise SandboxViolation(f"the {name} parser tried something its sandbox denies")
-        raise SandboxError(f"the {name} parser failed in its sandbox")
+        raise SandboxError(f"the {name} parser failed in its {called()}")
 
     def close(self) -> None:
         if self._child is not None:
@@ -326,7 +347,7 @@ class _Child:
             self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd="/",
                                          env={"PATH": CHILD_PATH}, close_fds=True, start_new_session=True)
         except OSError as exc:
-            raise SandboxError(f"the parser sandbox could not start: {exc}") from exc
+            raise SandboxError(f"the parser {called()} could not start: {exc}") from exc
         self.pid = self.proc.pid
         self._sent = 0
         self._ended = False
@@ -383,7 +404,9 @@ class _Child:
         return bytes(out)
 
     def kill(self) -> None:
-        """End the child's whole process group, then reap it, so nothing it started outlives the parse."""
+        """End the child's whole process group, then reap it, so nothing it started in that group outlives the parse. Under the
+        macOS profile it can start nothing. With limits alone a child an output took over can leave the group, and what it started
+        there lives on as Knight's user (docs/engineering/known-gaps.md)."""
         if self._ended:
             return
         self._ended = True
@@ -407,6 +430,19 @@ def _exited(pid: int, timeout: float) -> bool:
             return bool(queue.control([watch], 1, timeout))
         finally:
             queue.close()
+    if sys.platform == "linux":
+        # Asked without reaping, by a call that needs no descriptor and no new kernel, so nothing here can fail once the tool has
+        # run. The child has closed its answer by now, so it is as good as gone at the first look.
+        end = time.monotonic() + timeout
+        while True:
+            try:
+                if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                    return True
+            except ChildProcessError:
+                return True
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.002)
     return False
 
 
@@ -489,6 +525,9 @@ def _python() -> str:
 
 
 def _argv(spec_: str, *, roots: Sequence[str], hidden: Sequence[str], table: bool) -> list[str]:
+    if backend() == LIMITS:
+        reads, listed, _stats = _readable(roots, table)
+        return [_python(), "-I", "-c", BOOT, json.dumps(_child_path(reads, listed)), spec_]
     try:
         state = _real(paths.home())
     except anchor.AnchorError as exc:
@@ -543,7 +582,7 @@ def _probe_problems(records: list[dict[str, Any]], expected: dict[str, str]) -> 
     for probe, want in expected.items():
         outcome = got.get(probe, "not tried")
         if outcome != want:
-            problems.append(f"the canary's {probe} was {outcome}, where the profile should leave it {want}")
+            problems.append(f"the canary's {probe} was {outcome}, where the {'limit' if backend() == LIMITS else 'profile'} should leave it {want}")
     return problems
 
 
@@ -551,6 +590,11 @@ def _probe_problems(records: list[dict[str, Any]], expected: dict[str, str]) -> 
 def _selftest() -> tuple[str, ...]:
     if backend() == "none":
         return (f"no parser sandbox is written for {sys.platform}",)
+    if backend() == LIMITS:
+        try:
+            return tuple(_probe_problems(_canary("canary_limits", b"", []), _CANARY_LIMITS))
+        except SandboxError as exc:
+            return (f"the canary did not run under the limits: {exc}",)
     problems: list[str] = []
     # One folder the profile hides, one it says nothing of, one for the sockets and the bundle's mark, and one that
     # holds the bundle, which the canary may read, so only the profile's Mach rules stand between it and the launch.

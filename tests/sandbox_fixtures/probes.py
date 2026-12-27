@@ -137,6 +137,24 @@ def probe_stderr(data: bytes) -> list[dict]:
     return [{"result": "written"}]
 
 
+def probe_memory(data: bytes) -> list[dict]:
+    """Take memory without end, a chunk at a time and each byte written, as a parser that multiplies its input does."""
+    held = []
+    while True:
+        held.append(bytearray(b"x") * (16 * 1024 * 1024))
+
+
+def probe_take(data: bytes) -> list[dict]:
+    """Take as many bytes as the input says at once and say that they were given."""
+    return [{"result": str(len(bytearray(int(data))))}]
+
+
+def probe_kill(data: bytes) -> list[dict]:
+    """End this process by a signal in the middle of the parse."""
+    os.kill(os.getpid(), 9)
+    return []
+
+
 def probe_flood(data: bytes) -> list[dict]:
     """Write to standard output, on descriptor 1 itself, without end: a parser that never exits and never stops writing."""
     chunk = b"x" * 65536
