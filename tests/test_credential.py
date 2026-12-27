@@ -6,7 +6,7 @@ from typing import Any, NoReturn
 
 import pytest
 
-from knight import audit, credential, dispatch, osint, run
+from knight import anchor, audit, credential, dispatch, osint, run, scope
 
 SCOPE = {
     "engagement": "lab-001",
@@ -352,6 +352,55 @@ def test_a_call_waiting_to_read_the_scope_is_refused_while_another_read_still_ki
         over.set()
         first.join(30)
     assert done == [False, True]
+
+
+ON_DISK = dict(SCOPE, excluded=["on.disk.test"])
+
+
+@pytest.mark.parametrize(("raised", "asked", "reason"), [
+    (scope.AnotherScope("another scope", ON_DISK), ON_DISK, "another scope"),
+    (scope.AnotherScope("another scope"), SCOPE, "another scope"),
+    (scope.ScopeError("does not match its contents"), SCOPE, "scope no longer verifies: does not match its contents"),
+    (anchor.AnchorError("the anchor changed"), SCOPE, "scope no longer verifies: the check raised "),
+    (audit.AuditError("the chain does not verify"), None, "scope no longer verifies: the chain does not verify"),
+], ids=["another, whole", "another, its passkey half unheld", "unsigned", "the anchor", "no scope's fault"])
+def test_a_scope_that_ends_a_run_revokes_first_then_asks_the_owners_side_and_writes_last(home, raised, asked, reason):
+    # No call starts while the owner's side is asked, which can take minutes, and no kill waits for the
+    # chain. It is asked about a scope that verified, never about a text nobody signed.
+    seen = []
+
+    def recheck():
+        raise raised
+
+    c = credential.RunCredential("lab-001", {"r1"}, recheck, SCOPE)
+    c.owners_side = lambda held, engagement: seen.append((held, engagement, c.revoked_reason, kinds()))
+    with pytest.raises(credential.CredentialError):
+        c.in_force()
+    assert c.revoked_reason.startswith(reason) and kinds() == ["credential_issue", "credential_revoke"]
+    assert seen == ([] if asked is None else [(asked, "lab-001", c.revoked_reason, ["credential_issue"])])
+
+
+@pytest.mark.parametrize("ask", [lambda c: c.in_force(), lambda c: c.renew() or c.check()], ids=["a call", "a renewal"])
+def test_a_scope_that_cannot_be_read_asks_the_owners_side_once_after_the_last_try(home, monkeypatch, ask):
+    # The operator's key file gone, say. Failed before: four tries, and nobody was asked.
+    c = credential.RunCredential("lab-001", {"r1"}, flaky(99), SCOPE)
+    waits, seen = waits_of(c, monkeypatch), []
+    c.owners_side = lambda held, engagement: seen.append((held, len(waits)))
+    with pytest.raises(credential.CredentialError, match="after 4 tries"):
+        ask(c)
+    assert seen == [(SCOPE, len(credential.RENEW_RETRY_SECONDS))]
+
+
+def test_a_read_whose_own_stop_revoked_the_run_asks_the_owners_side_no_second_time(home):
+    def recheck():
+        c.revoke("the owner's proof stopped holding")
+        raise ValueError("the stop's own words")
+
+    c, seen = credential.RunCredential("lab-001", {"r1"}, recheck, SCOPE), []
+    c.owners_side = lambda held, engagement: seen.append(held)
+    with pytest.raises(credential.CredentialError, match="stopped holding"):
+        c.in_force()
+    assert seen == []
 
 
 def test_revoking_twice_records_once(home):

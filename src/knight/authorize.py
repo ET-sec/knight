@@ -168,7 +168,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
@@ -181,6 +181,9 @@ from knight import addresses, audit, callback, container, credential, daemons, d
 from knight import ranges as internal_ranges
 from knight import scope as scope_file
 from knight.gate import repo_root
+
+if TYPE_CHECKING:
+    from knight import signer
 
 # How long a run reuses an owner's answer before asking again, unless the scope signs `authorization.recheck_minutes`.
 # Five minutes matches the common 300 second TXT time to live: resolvers cache to it, so asking sooner learns nothing.
@@ -756,6 +759,8 @@ class Prover:
         # The operator's public key, the one the scope verified with: the only key a phone callback record is checked
         # with (callback.standing). Without it no callback counts, so letter mode refuses every call.
         self.public_key = public_key
+        # The pair a callback of this run was first confirmed under, held to its end (_read_authority).
+        self._pair: signer.PublicPair | None = None
         # Read once, when the run starts; a broken setting stops the run before any call. It only ever shortens the
         # interval the scope signs (after); `recheck` stands in for knight.toml in tests.
         self.recheck_after = timedelta(minutes=recheck if recheck is not None else recheck_minutes())
@@ -1376,6 +1381,26 @@ class Prover:
             raise failed
         return scope
 
+    def ask_behind(self, scope: dict[str, Any], engagement: str) -> None:
+        """recheck for a run of `engagement` whose credential is revoked already, for its scope file: a proof or a callback that no
+        longer holds kills what runs and writes its own entry. Never raises. No later recheck comes, so what could not be asked is
+        said on the screen, beside the one thing that still ends a call."""
+        begun = self._stops_begun
+        try:
+            self.recheck(scope)
+            state, seen = self._read_authority(scope) if self.required(scope) else ({}, {})
+            if seen is not None:
+                return
+            why = str(state.get("reason"))
+        except AuthorizationError:
+            return  # asked and answered: whoever noticed it stopped the run
+        except Exception as exc:  # noqa: BLE001 - the run is over whatever this says, and its revocation must still be written
+            if self._stops_begun != begun:
+                return  # stopped, and what failed is an entry of that stop, which said so itself
+            why = doh._failure(exc)
+        _say(f"warning: this run is over, and its owner's side could not be asked ({why}), so a call that still runs was not stopped for a "
+             f"withdrawal nobody has seen. {halt_ends(engagement)}")
+
     # --- the signed phone callback (decision 0030, OQ6)
 
     def authority(self, scope: dict[str, Any]) -> dict[str, Any]:
@@ -1393,21 +1418,50 @@ class Prover:
             known = self._authority.get(sha)
         if known is not None:
             return dict(known)
-        state, verified = self._read_authority(scope)
+        state, seen = self._read_authority(scope)
         with self._lock:
             self._authority.setdefault(sha, state)
-            if verified and state.get("confirmed") is True:
+            if seen is not None and seen.get("confirmed") is True:
                 self._authority_held.add(sha)
             return dict(self._authority[sha])
 
-    def _read_authority(self, scope: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-        """The callback state from a verified read of the chain, and whether the read verified. Never raises."""
+    def _read_authority(self, scope: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """The callback state from a verified read of the chain, read two ways. Never raises.
+
+        The first is for a call about to start: read with the operator's key as its file and the anchor give it now. The second is
+        for the calls that run: read with the pair a callback was first confirmed under, the only one that can have opened a call,
+        so a key file that is gone, or another's in its place, hides no withdrawal and makes none. It alone says that a
+        confirmation is gone (_recheck_authority), and it never opens a call. While no pair is held it is the first answer, and
+        None when nobody can say: the chain does not verify, or no key can be used."""
         try:
             entries = audit.entries(str(scope.get("engagement", "")))
         except (audit.AuditError, OSError, UnicodeDecodeError, ValueError) as exc:
-            return {"confirmed": False, "reason": f"the audit chain does not verify, so the phone callback cannot be read: {exc}"}, False
-        state = callback.standing(entries, scope, self.public_key)
-        return (state if state is not None else {"confirmed": False, "reason": "Knight did not look for one"}), True
+            return {"confirmed": False, "reason": f"the audit chain does not verify, so the phone callback cannot be read: {exc}"}, None
+        now = self._key_now()
+        # The pair as it was loaded, never its file a second time, so nothing that happens to the file in between is read as a word.
+        state = callback.standing(entries, scope, self.public_key if now is None else now)
+        if state is None:
+            state = {"confirmed": False, "reason": "Knight did not look for one"}
+        if now is None and state.get("confirmed") is True:
+            # standing loaded the file itself, a moment later: no call opens on a pair this run cannot hold.
+            state = {"confirmed": False, "reason": "the operator's public key could not be read a moment ago"}
+        with self._lock:
+            # Never a pair that only loads: a wrong key in the file at the run's first look would be watched to its end.
+            if self._pair is None and state.get("confirmed") is True:
+                self._pair = now
+            pair = self._pair
+        if pair is None:
+            return state, state if now is not None or self.public_key is None else None
+        return state, state if now == pair else callback.standing(entries, scope, pair)
+
+    def _key_now(self) -> signer.PublicPair | None:
+        """The operator's pair as its file and the anchor give it now, or None."""
+        if self.public_key is None:
+            return None
+        try:
+            return scope_file.public_pair(self.public_key)
+        except Exception:  # noqa: BLE001 - loading the key, not a verify: callback.standing says why in its own reason
+            return None
 
     def _recheck_authority(self, scope: dict[str, Any], sha: str) -> None:
         """Read the callback again for every summary this run's calls carried and for `scope`'s; stop the run on a withdrawal or a change.
@@ -1432,20 +1486,20 @@ class Prover:
         states = {s: self._read_authority(sc) for s, sc in reads.items()}
         withdrawn: list[str] = []
         with self._lock:
-            for s, (state, verified) in states.items():
+            for s, (state, seen) in states.items():
                 if s not in self._authority_scopes and s != sha:
                     continue  # set aside by a stop made while this read ran
                 self._authority[s] = state
-                if verified and state.get("confirmed") is True:
+                if seen is not None and seen.get("confirmed") is True:
                     self._authority_held.add(s)
-                elif verified and s in self._authority_held:
+                elif seen is not None and s in self._authority_held:
                     withdrawn.append(s)
             changed = [s for s in self._authority_scopes if s != sha]
             changed_scope = self._authority_scopes[changed[0]] if changed else None
         if not (withdrawn or changed) or self.ended():
             return
         if withdrawn:
-            state = states[withdrawn[0]][0]
+            state = states[withdrawn[0]][1] or {}
             why = f"the signer's authority is no longer confirmed: {state.get('reason')}"
             self._stop(run.get(withdrawn[0], scope), callback.KIND, state, False, why=why)
         else:

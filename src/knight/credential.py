@@ -54,6 +54,7 @@ Lanes never renew their own credentials; only this harness does.
 from __future__ import annotations
 
 import contextlib
+import functools
 import secrets
 import threading
 import time
@@ -172,6 +173,9 @@ class RunCredential:
         self._revocation: dict[str, Any] = {}
         self._revoked_token: str | None = None
         self.owes = False
+        # Asks the owner's side about a scope behind a revocation of this engagement's run, and may kill what runs; it never
+        # raises. The dispatcher points it at the run's prover (authorize.Prover.ask_behind).
+        self.owners_side: Callable[[dict[str, Any], str], None] | None = None
         # Set when the run ends (end); it wakes a renewal waiting to ask about an owner's proof again (wait, ended).
         self._ended = threading.Event()
         self.token = ""
@@ -302,7 +306,7 @@ class RunCredential:
                     return False
                 self._renew_failed(attempt, exc)
                 if pause is None:
-                    self.revoke(f"the run credential could not be renewed after {attempt} tries: {exc.reason}")
+                    self.revoke(f"the run credential could not be renewed after {attempt} tries: {exc.reason}", after=self._asks())
                     return False
                 if self.wait(pause):
                     return False
@@ -330,7 +334,7 @@ class RunCredential:
                     break
                 self._renew_failed(attempt, exc)
                 if pause is None:
-                    self.revoke(f"the scope could not be read for a call after {attempt} tries: {exc.reason}")
+                    self.revoke(f"the scope could not be read for a call after {attempt} tries: {exc.reason}", after=self._asks())
                 elif self.wait(pause):
                     raise CredentialError("the run is over, so no call starts") from exc
                 continue
@@ -400,11 +404,25 @@ class RunCredential:
             raise _transient("the scope could not be checked again", exc) from exc
         except (scope_file.ScopeError, audit.AuditError) as exc:
             # Knight's own words about the operator's scope file, its signatures and the chain, which no target writes.
-            self.revoke(f"scope no longer verifies: {exc}")
+            # Another scope than the run was held to verifies all the same, and says itself what it is.
+            self.revoke(str(exc) if isinstance(exc, scope_file.AnotherScope) else f"scope no longer verifies: {exc}", after=self._asks(exc))
             return None
         except Exception as exc:  # noqa: BLE001 - any other failure to re-verify is a failed check
-            self.revoke(f"scope no longer verifies: the check raised {doh._failure(exc)}")
+            self.revoke(f"scope no longer verifies: the check raised {doh._failure(exc)}", after=self._asks(exc))
             return None
+
+    def _asks(self, exc: Exception | None = None) -> Callable[[], None] | None:
+        """What a revocation for the scope file asks behind itself and before its entry (revoke's `after`), or None: the owner's
+        side, since no later check of this run will, and a call still runs that a withdrawn callback or a proof that is gone must
+        kill (decision 0030, point 20). It is asked about the scope on disk when that verifies whole and is another
+        (scope.AnotherScope.read), else about the last one that verified, which the running calls stand on. A file that is gone, half
+        written or edited and not signed yet is asked about nothing itself, so nobody without the key says a word here. Whatever
+        kept the file from being read is no reason to leave it unasked, a chain that does not verify apart, in which no withdrawal
+        can be read. A run a stop has revoked already was asked just before."""
+        if self.owners_side is None or self.revoked_reason is not None or isinstance(exc, audit.AuditError):
+            return None
+        held = exc.read if isinstance(exc, scope_file.AnotherScope) and exc.read is not None else self.scope
+        return None if held is None else functools.partial(self.owners_side, held, self.engagement)
 
     def _renew_once(self) -> bool:
         """One renewal attempt: True when renewed, False when revoked; raises _Transient for a failure renew retries."""

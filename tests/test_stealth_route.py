@@ -699,7 +699,7 @@ def _said(pages, stopped=None):
     # A 302 to another origin, whose page was never read.
     ("a redirect away", [("/", 200, True, 0), ("/away", 302, False, 0)], None),
 ])
-def test_r355_m2_a_crawl_that_is_not_whole_never_reads_whole(case, pages, stopped):
+def test_a_crawl_that_is_not_whole_never_reads_whole(case, pages, stopped):
     said = _said(pages, stopped)
     assert run.stealth_requests(said)["unanswered"] >= 1, case
 
@@ -731,7 +731,7 @@ AT_SPELLINGS = ("/go?to=http://{own};@evil.example/", "/r/http://{own}&@evil.exa
 
 @pytest.mark.parametrize(("port", "own"), [(3000, f"{TARGET}:3000"), (80, TARGET)])
 @pytest.mark.parametrize("spelling", AT_SPELLINGS)
-def test_r355_m1_an_own_origin_with_a_user_part_after_it_is_another_address(port, own, spelling):
+def test_an_own_origin_with_a_user_part_after_it_is_another_address(port, own, spelling):
     typed = spelling.format(own=own, host=TARGET)
     with pytest.raises(profile.ProfileError, match="another address"):
         run.stealth_paths_refusal(stealth_prof(), {"target": TARGET, "inputs": {"scheme": "http", "port": port, "pages": [typed]}})
@@ -743,7 +743,7 @@ def test_r355_m1_an_own_origin_with_a_user_part_after_it_is_another_address(port
                                                                                         f"/x?next=http://{own}/a&mail=a@b.example"]}})
 
 
-def test_r355_l5_a_call_with_another_address_in_a_typed_path_is_refused_before_any_docker_command(home, verified, monkeypatch):
+def test_a_call_with_another_address_in_a_typed_path_is_refused_before_any_docker_command(home, verified, monkeypatch):
     fake = behind(monkeypatch)
     typed = dict(CRAWL, inputs={**CRAWL["inputs"], "pages": ["/", "/go?to=http://evil.example/"]})
     result = run.execute(typed, verified[0], verified[2], allow_rootful=True)

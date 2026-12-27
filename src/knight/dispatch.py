@@ -613,6 +613,8 @@ def execute_many(
     if cred is not None:
         # A call that sees an owner's proof stop holding revokes the credential, so no worker starts another call.
         prover.on_revoke = cred.revoke
+        # A scope file that ends the run is no reason to leave the owner's side unasked, whatever command runs it.
+        cred.owners_side = prover.ask_behind
         # A renewal's retries of a proof Knight could not check wait on the credential, so the run's end wakes them,
         # and once the run is over no proof goes stale for it.
         prover.wait = cred.wait

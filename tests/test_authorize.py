@@ -42,7 +42,7 @@ import pairfix
 import sealed
 # tests/test_decision.py reads World, R1 and R2 from here too.
 from fakedns import R1, R2, World
-from knight import addresses, audit, authorize, cli, credential, daemons, doh, gate, run, schema, scope, verifier
+from knight import addresses, audit, authorize, cli, credential, daemons, decision, dispatch, doh, gate, run, schema, scope, verifier
 
 LABEL = "engagementlabel0123"
 needs_ssh_keygen = pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="ssh-keygen not installed")
@@ -4533,18 +4533,27 @@ def test_a_scope_signed_again_with_other_techniques_stops_the_run_at_its_next_re
 
 
 @pytest.mark.parametrize("withdrawn", [False, True], ids=["other techniques", "withdrawn before the signing"])
-def test_a_retests_own_recheck_kills_what_runs_when_its_letter_is_signed_again(tmp_path, monkeypatch, withdrawn):
-    # The scope of a retest. Failed before: the retest compared the scope's hash first, so nobody asked the
-    # owner's side: the running call went on, and the chain held the credential's end alone.
+@pytest.mark.parametrize("command", ["retest", "retest --expect-scope", "verify --expect-scope", "run --expect-scope"])
+def test_a_commands_own_recheck_kills_what_runs_when_its_letter_is_signed_again(tmp_path, monkeypatch, command, withdrawn):
+    # The scope of a retest, and --expect-scope, which the campaign loop always gives.
+    # Failed before: the scope's hash was compared first, so nobody asked the owner's side: the running call went on, and the
+    # chain held the credential's end alone.
     path, pub, verified, prover, revoked, killed = _watched(tmp_path, monkeypatch)
     on_the_clock(monkeypatch, lambda: f.NOW)
     handed: dict = {}
     # The command's own recheck, with a prover that reaches no network.
     monkeypatch.setattr(authorize, "Prover", lambda *args, **kwargs: prover)
     monkeypatch.setattr(verifier, "verify", lambda *args, **kwargs: handed.update(kwargs) or verifier.Report([], []))
-    cli.main(["verify", "eng-1", "--scope", str(path), "--pub", str(pub), "--run-id", "r1", "--retest", "F-" + "a" * 16])
+    monkeypatch.setattr(dispatch, "execute_many", lambda *args, **kwargs: handed.update(kwargs) or dispatch.Results())
+    calls = tmp_path / "calls.json"
+    calls.write_text(json.dumps([{"engagement": "eng-1", "run_id": "r1", "lane": "recon", "tool": "nmap", "profile": "tcp-top100", "target": "app.example.test"}]))
+    at = ["--scope", str(path), "--pub", str(pub)]
+    cli.main([*(["run", *at, "--calls", str(calls)] if command.startswith("run") else ["verify", "eng-1", *at, "--run-id", "r1"]),
+              *(["--retest", "F-" + "a" * 16] if command.startswith("retest") else []),
+              *(["--expect-scope", decision.scope_sha256(verified)] if command.endswith("--expect-scope") else [])])
     cred = credential.RunCredential("eng-1", {"r1"}, handed["recheck"], verified)
     prover.on_revoke, prover.ended = cred.revoke, cred.ended
+    cred.owners_side = prover.ask_behind
     assert authorize.summary_sha256(cred.in_force()) == authorize.summary_sha256(verified)
     if withdrawn:
         confirm(pub, verified, outcome="not_confirmed", when="2026-10-13T08:00:00+00:00")
@@ -4557,7 +4566,178 @@ def test_a_retests_own_recheck_kills_what_runs_when_its_letter_is_signed_again(t
     assert killed == ["eng-1"]
     (stop,) = _kinds("authorization_revoked")
     assert stop["entry"] == ("authority_check" if withdrawn else "summary_sha256")
-    assert ("did not confirm the signer's authority" if withdrawn else "the scope was signed again with another summary") in cred.revoked_reason
+    assert ("did not confirm the signer's authority" if withdrawn else "the scope was signed again with another summary") in stop["reason"]
+    # The credential was revoked first, for the scope itself, and once; the stop stands beside it with its own reason.
+    assert "signed again" in cred.revoked_reason or "another than --expect-scope names" in cred.revoked_reason
+    assert "no longer verifies" not in cred.revoked_reason and len(_kinds("credential_revoke")) == 1
+
+
+def _edit(path: Path) -> None:
+    doc = yaml.safe_load(path.read_text())
+    doc["scope"]["targets"] = [*doc["scope"]["targets"], "added.example.test"]
+    path.write_text(yaml.safe_dump(doc))
+
+
+SPOILED = {
+    "edited and not signed": _edit,
+    "half written": lambda path: path.write_text(path.read_text()[:40]),
+    "cut inside a letter": lambda path: path.write_bytes(path.read_bytes()[:40] + "ü".encode()[:1]),
+    "gone": Path.unlink,
+}
+
+
+@pytest.mark.parametrize("withdrawn", [True, False], ids=["withdrawn", "nothing withdrawn"])
+@pytest.mark.parametrize("how", sorted(SPOILED))
+def test_a_scope_file_that_does_not_verify_ends_the_run_and_a_withdrawal_still_kills_what_runs(tmp_path, monkeypatch, how, withdrawn):
+    # Through the dispatcher, so for every command. Failed before: a file edited and not signed
+    # yet ended the run and nobody asked the owner's side: the running call went on, and a revoked run never asks again.
+    path, pub, verified, prover, _revoked, killed = _watched(tmp_path, monkeypatch)
+    on_the_clock(monkeypatch, lambda: f.NOW)
+
+    def ran(call, *args, **kwargs):
+        # The client withdraws while the first call runs, and the operator opens the scope file to write it down.
+        if withdrawn:
+            confirm(pub, verified, outcome="not_confirmed", when="2026-10-13T08:00:00+00:00")
+        SPOILED[how](path)
+        return run.Result("done", dict(call))
+
+    monkeypatch.setattr(run, "execute", ran)
+    call = {"engagement": "eng-1", "run_id": "r1", "lane": "recon", "tool": "nmap", "target": "app.example.test"}
+    first, second = dispatch.execute_many([call, dict(call)], verified, pub, workers=1, prover=prover, recheck=lambda: prover.recheck(scope.verify(path, pub)))
+    assert (first.status, second.status) == ("done", "refused") and "scope no longer verifies: " in second.reasons[0]
+    assert killed == (["eng-1"] if withdrawn else [])
+    assert [e["entry"] for e in _kinds("authorization_revoked")] == (["authority_check"] if withdrawn else [])
+    assert len(_kinds("credential_revoke")) == 1
+
+
+@pytest.mark.parametrize("withdrawn", [True, False], ids=["withdrawn", "nothing withdrawn"])
+@pytest.mark.parametrize("key", ["gone", "another"])
+def test_a_public_key_file_that_is_gone_or_anothers_hides_no_withdrawal_and_makes_none(tmp_path, monkeypatch, capsys, key, withdrawn):
+    # The run holds the pair it began with. Failed before: with the file gone a withdrawal was
+    # not seen, and with another pair in its place the record was not found, which was read as a withdrawal and killed.
+    path, pub, verified, prover, _revoked, killed = _watched(tmp_path, monkeypatch)
+    on_the_clock(monkeypatch, lambda: f.NOW)
+    monkeypatch.setattr(credential, "RENEW_RETRY_SECONDS", (0, 0, 0))
+
+    def ran(call, *args, **kwargs):
+        if withdrawn:
+            confirm(pub, verified, outcome="not_confirmed", when="2026-10-13T08:00:00+00:00")
+        pub.unlink()
+        if key == "another":
+            scope.generate_key(tmp_path / "new.key", tmp_path / "new.pub")
+            pub.write_bytes((tmp_path / "new.pub").read_bytes())
+        return run.Result("done", dict(call))
+
+    monkeypatch.setattr(run, "execute", ran)
+    call = {"engagement": "eng-1", "run_id": "r1", "lane": "recon", "tool": "nmap", "target": "app.example.test"}
+    capsys.readouterr()
+    first, second = dispatch.execute_many([call, dict(call)], verified, pub, workers=1, prover=prover, recheck=lambda: prover.recheck(scope.verify(path, pub)))
+    assert (first.status, second.status, killed) == ("done", "refused", ["eng-1"] if withdrawn else [])
+    # The true reason, never a word about the key; and nothing to warn of, since everybody was asked.
+    assert ["did not confirm the signer's authority" in e["reason"] for e in _kinds("authorization_revoked")] == ([True] if withdrawn else [])
+    assert "could not be asked" not in capsys.readouterr().err
+
+
+def test_the_pair_a_run_holds_takes_a_confirmation_away_and_never_gives_one_to_a_new_call(tmp_path, monkeypatch):
+    path, pub, verified, prover, revoked, killed = _watched(tmp_path, monkeypatch)
+    kept = pub.read_bytes()
+    pub.unlink()
+    prover.recheck(verified)
+    state = prover.attach(verified, "app.example.test")["authorization"]["authority_check"]
+    assert state["confirmed"] is False and state["reason"].startswith("the operator's public key cannot be used")
+    assert revoked == [] and killed == []
+    # The file is back: a new call is opened on it again, as the file and the anchor say then.
+    pub.write_bytes(kept)
+    prover.recheck(verified)
+    assert prover.attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is True
+
+
+def test_the_pair_a_callback_was_confirmed_under_is_the_one_a_run_holds(tmp_path, monkeypatch):
+    # Red when a run holds the first pair that loads: with another key in the file at the run's first look the calls
+    # open under the right one, the run watches under the wrong one, and a withdrawal kills nobody and says nothing.
+    _path, pub, verified, prover, revoked, killed = _letter_run(tmp_path, monkeypatch)
+    kept = pub.read_bytes()
+    scope.generate_key(tmp_path / "new.key", tmp_path / "new.pub")
+    pub.write_bytes((tmp_path / "new.pub").read_bytes())
+    prover.recheck(verified)
+    assert prover.attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is False
+    pub.write_bytes(kept)
+    prover.recheck(verified)
+    assert prover.attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is True
+    assert (revoked, killed) == ([], [])
+    confirm(pub, verified, outcome="not_confirmed", when="2026-10-13T08:00:00+00:00")
+    with pytest.raises(authorize.AuthorizationError, match="did not confirm the signer's authority"):
+        prover.recheck(verified)
+    assert len(revoked) == 1 and killed == ["eng-1"]
+
+
+def test_no_call_opens_on_a_key_the_run_does_not_hold(tmp_path, monkeypatch):
+    # Red when one look may load the key file twice: the first load fails, the second gives the reason and works,
+    # a call opens with no pair in hand, and a withdrawal kills nobody.
+    _path, pub, verified, prover, revoked, killed = _letter_run(tmp_path, monkeypatch)
+    real, failing = scope.public_pair, [OSError("Input/output error")]
+
+    def flaky(path):
+        if failing:
+            raise failing.pop()
+        return real(path)
+
+    monkeypatch.setattr(scope, "public_pair", flaky)
+    state = prover.attach(verified, "app.example.test")["authorization"]["authority_check"]
+    assert state == {"confirmed": False, "reason": "the operator's public key could not be read a moment ago"}
+    # The next look reads it once and holds it: a call opens, and a withdrawal kills it.
+    prover.recheck(verified)
+    assert prover.attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is True
+    confirm(pub, verified, outcome="not_confirmed", when="2026-10-13T08:00:00+00:00")
+    with pytest.raises(authorize.AuthorizationError, match="did not confirm the signer's authority"):
+        prover.recheck(verified)
+    assert len(revoked) == 1 and killed == ["eng-1"]
+
+
+@pytest.mark.parametrize("key", ["another", "gone"])
+def test_a_run_no_callback_confirmed_warns_of_its_key_only_when_none_loads(tmp_path, monkeypatch, capsys, key):
+    # A pair that loads and confirms nothing answers for the run while none is held; without any, nobody can say.
+    _path, pub, verified, prover, revoked, killed = _letter_run(tmp_path, monkeypatch)
+    pub.unlink()
+    if key == "another":
+        scope.generate_key(tmp_path / "new.key", tmp_path / "new.pub")
+        pub.write_bytes((tmp_path / "new.pub").read_bytes())
+    capsys.readouterr()
+    prover.ask_behind(verified, "eng-1")
+    assert ["the operator's public key cannot be used" in line for line in capsys.readouterr().err.splitlines()] == ([True] if key == "gone" else [])
+    assert (revoked, killed) == ([], [])
+
+
+def test_a_chain_that_does_not_verify_is_said_on_the_screen_behind_a_revocation_and_kills_nothing(tmp_path, monkeypatch, capsys):
+    _path, _pub, verified, prover, revoked, killed = _watched(tmp_path, monkeypatch)
+
+    def broken(engagement):
+        raise audit.AuditError("entry 3 does not verify")
+
+    monkeypatch.setattr(audit, "entries", broken)
+    capsys.readouterr()
+    prover.ask_behind(verified, "eng-1")
+    [said] = capsys.readouterr().err.splitlines()
+    assert "the audit chain does not verify" in said and "Run knight halt eng-1 to kill what still runs" in said
+    assert revoked == [] and killed == []
+
+
+def test_an_owners_side_that_cannot_be_asked_behind_a_revocation_is_said_on_the_screen_and_raises_nothing(tmp_path, monkeypatch, capsys):
+    # Failed before: one try, and silence, while a call may still run.
+    _path, _pub, verified, prover, revoked, killed = _watched(tmp_path, monkeypatch)
+    capsys.readouterr()
+    prover.ask_behind(verified, "eng-1")
+    assert capsys.readouterr().err == ""
+
+    def fails(scope):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(prover, "recheck", fails)
+    # The scope on disk may be another engagement's (--expect-scope), and a halt of that one would leave this call running.
+    prover.ask_behind(dict(verified, engagement="eng-2"), "eng-1")
+    [said] = capsys.readouterr().err.splitlines()
+    assert said.startswith("warning: this run is over, and its owner's side could not be asked (") and "Run knight halt eng-1 to kill what still runs" in said
+    assert revoked == [] and killed == []
 
 
 def test_a_withdrawal_whose_revocation_entry_cannot_be_written_still_revokes_the_run_and_sets_the_hold(tmp_path, monkeypatch):
@@ -7513,7 +7693,8 @@ _KNIGHTS_OWN: dict[str, set[tuple[str, str]]] = {
         ("authorize._local", "proc.stderr"),
         # The ids and the errors of the kill a proof's stop makes, which its entry and the screen name.
         ("authorize.Prover._stop_now.kill", "audit.stop_containers(engagement)"),
-        ("authorize.Prover._read_authority", "callback.standing(entries, scope, self.public_key)"),
+        ("authorize.Prover._read_authority", "callback.standing(entries, scope, self.public_key if now is None else now)"),
+        ("authorize.Prover._read_authority", "callback.standing(entries, scope, pair)"),
         ("authorize.Prover.target_address.check", "stopped()"),
     },
     # The dataclasses the lookup and the screen pass along are built from keywords the walk does not

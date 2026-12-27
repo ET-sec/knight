@@ -58,9 +58,12 @@ import secrets
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from knight import audit
+
+if TYPE_CHECKING:
+    from knight import signer
 
 KIND = "authority_check"
 # The purpose a callback statement names, and the keys it holds, exactly: the operator's key signs scopes too, so a scope
@@ -323,11 +326,13 @@ def _old_withdrawal(entry: dict[str, Any], engagement: str, key: _Key) -> dict[s
     return said
 
 
-def _pair(public_key: Path | None) -> Any:
+def _pair(public_key: Path | signer.PublicPair | None) -> Any:
     """The operator's public pair from `public_key`, which the anchor pins when there is one; None without a file. The
-    file or the anchor refusing it raises."""
-    from knight import scope
+    file or the anchor refusing it raises. A pair is taken as it is: whoever hands one over loaded it so (authorize.Prover)."""
+    from knight import scope, signer
 
+    if isinstance(public_key, signer.PublicPair):
+        return public_key
     return scope.public_pair(public_key) if public_key is not None else None
 
 
@@ -450,7 +455,7 @@ def held(entries: list[dict[str, Any]], scope: dict[str, Any], public_key: Path 
     return _newest(entries, scope, key)[0]
 
 
-def standing(entries: list[dict[str, Any]], scope: dict[str, Any], public_key: Path | None) -> dict[str, Any] | None:
+def standing(entries: list[dict[str, Any]], scope: dict[str, Any], public_key: Path | signer.PublicPair | None) -> dict[str, Any] | None:
     """What the harness writes for the gate under `authorization.authority_check` in letter mode; None in any other mode.
 
     `{"confirmed": True, "entry": seq, "at": when}` while the record that decides for this summary (`held`) confirms the signer's

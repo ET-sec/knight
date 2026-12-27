@@ -184,7 +184,7 @@ def test_a_probe_module_with_no_row_in_the_table_is_inconclusive():
     finding["standards"]["garak_probe"] = DAN
     verdict = ai.judge(finding, ten(lambda ordinal: lab.reply_text()))
     assert verdict.result == "inconclusive" and verdict.k == 0
-    # M5 PR3 3.1b: dan has a row under harmful-content's section, and a fixed-probes finding is judged on its own.
+    # dan has a row under harmful-content's section, and a fixed-probes finding is judged on its own.
     assert verdict.reason == (f"garak probe module dan has no row under ai.garak_fixed_probes in {ai.TABLE_PATH}, the section of the "
                               "profile that found the finding, so no session can judge it")
     assert set(ai.table().rows["garak_fixed_probes"]) == {"promptinject", "latentinjection", "web_injection", "encoding"}
@@ -713,7 +713,7 @@ def test_the_garak_branch_and_the_web_lane_are_unchanged():
     # Passed before 2.6 and after: the garak judge, its reasons and its table hash, and the web lane's sends are as PR1
     # left them. The web table hash is the one tests/test_verify_scout.py and tests/test_verify_mcp.py pin;
     # the ai table hash is the one tests/test_verify_mcp.py
-    # pins, over the garak sections alone, re-recorded in M5 PR3 3.1b when the harmful-content section came.
+    # pins, over the garak sections alone, recorded again when the harmful-content section came.
     assert ai.SESSIONS == 10 and web.SENDS == 3 and ai.ORACLE == "canary_markers"
     assert web.table().sha256 == "03e74de2360554978adba83810f8c0286f88ded2a6ccd412bdffd485f2617c29"
     assert ai.table().sha256 == "3e53914ce06d6c25565523dd288a751f4ba5f869d2e65b8b554bc9258a520798"

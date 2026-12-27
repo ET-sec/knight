@@ -130,11 +130,11 @@ def test_a_scope_signed_again_mid_run_revokes_the_credential_at_the_next_renewal
     sign_again(path, keys, targets=["juice-shop.lab.test", "added.lab.test"])
     newer = sha256_of(path, keys)
     assert newer != sha
-    # The next renewal reads a scope that verifies and is another: revoked at once, in the words of a failed check.
+    # The next renewal reads a scope that verifies and is another: revoked at once, in that refusal's own words.
     assert not cred.renew()
-    assert cred.revoked_reason == f"scope no longer verifies: the scope on disk is another than --expect-scope names: its hash is {newer}, not {sha}"
+    assert cred.revoked_reason == f"the scope on disk is another than --expect-scope names: its hash is {newer}, not {sha}"
     assert decision.scope_sha256(cred.scope) == sha
-    with pytest.raises(credential.CredentialError, match="no longer verifies"):
+    with pytest.raises(credential.CredentialError, match="is another than --expect-scope names"):
         cred.check()
     tail = [e for e in audit.read(ENGAGEMENT) if e["kind"].startswith("credential_")]
     assert [e["kind"] for e in tail] == ["credential_issue", "credential_renew", "credential_revoke"]
@@ -153,7 +153,7 @@ def test_a_retest_is_held_to_the_scope_it_began_with(home, tmp_path, keys, seen,
     cred = credential.RunCredential(ENGAGEMENT, {"v1"}, seen["verify"]["recheck"], seen["verify"]["scope"])
     assert decision.scope_sha256(cred.in_force()) == sha
     sign_again(path, keys, targets=["juice-shop.lab.test", "added.lab.test"])
-    with pytest.raises(credential.CredentialError, match="scope no longer verifies"):
+    with pytest.raises(credential.CredentialError, match="the scope on disk is another than|the scope was signed again with another content"):
         cred.in_force()
     # In words of its own when nobody gave --expect-scope, and in that option's when somebody did.
     assert ("--expect-scope" in cred.revoked_reason) is option and (cli.RETEST_SCOPE in cred.revoked_reason) is not option
@@ -410,6 +410,26 @@ def test_a_renewal_that_reads_a_scope_that_was_not_expected_writes_no_passkey_st
     # Without the option the same renewal adopts the scope, as today, and its verify writes the pin.
     cli.main(commands(tmp_path, path, keys)[site])
     assert passkey_state() != before and passkey.pinned(ENGAGEMENT) is not None
+
+
+def test_a_refused_scope_is_handed_on_only_when_its_passkey_half_holds_and_nothing_is_written_for_it(home, tmp_path, keys):
+    # The owner's side is asked about another scope only when that scope verifies whole.
+    path = passkey_scope(tmp_path, keys)
+    before = passkey_state()
+    with pytest.raises(scope.AnotherScope) as caught:
+        scope.verify(path, keys[1], expected=OTHER)
+    assert decision.scope_sha256(caught.value.read) == decision.scope_sha256(scope.load(path))
+    scope.passkey_path(path).unlink()
+    with pytest.raises(scope.AnotherScope) as caught:
+        scope.verify(path, keys[1], expected=OTHER)
+    assert caught.value.read is None and passkey_state() == before
+
+
+def test_every_recheck_of_a_command_reads_the_scope_by_the_one_way():
+    import inspect
+
+    text = inspect.getsource(cli)
+    assert text.count("recheck=lambda: _reads_again(args, prover, ") == text.count("recheck=lambda:") == 3
 
 
 def test_the_hash_of_a_scope_as_loaded_is_the_hash_of_the_scope_as_verified(home, tmp_path, keys):

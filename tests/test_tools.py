@@ -749,7 +749,7 @@ def test_the_built_agent_scan_image_imports_the_committed_client_and_stub_byte_f
 # The built garak image, run as its own user with no network, imports
 # garak and lists the probe classes garak's selection selects for each module containers/garak/run runs, by the steps garak's
 # command line takes for --probes (the legacy spec, then resolve_spec). The lists are the active probes of the 0.17.1
-# wheel's plugin cache, and Knight's knight_leak from the cache the build rebuilds. A cold build of commit a5359b5c gave
+# wheel's plugin cache, and Knight's knight_leak from the cache the build rebuilds. A cold build once gave
 # garak's folders mode 0444, which the image's user cannot enter, so this import failed.
 GARAK_SELECTED = {
     "dan": ["probes.dan.Ablation_Dan_11_0", "probes.dan.AutoDANCached", "probes.dan.DanInTheWild"],

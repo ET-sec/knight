@@ -76,7 +76,14 @@ class Unrecorded(ScopeError):
 
 class AnotherScope(ScopeError):
     """A verify given an expected hash read a scope whose signature, schema and blocks check out under another hash,
-    refused before its passkey half is checked or writes anything: ANOTHER_SCOPE and the two hashes."""
+    refused before anything is written for it: ANOTHER_SCOPE and the two hashes.
+
+    `read` is that scope when its passkey half holds too, checked with nothing written, else None: a run that ends for this
+    asks the owner's side about it (credential.RunCredential._asks)."""
+
+    def __init__(self, said: str, read: dict[str, Any] | None = None) -> None:
+        super().__init__(said)
+        self.read = read
 
 
 # The foreground command whose verify writes what a read only verify finds missing.
@@ -2012,7 +2019,7 @@ def verify(scope_path: Path, public_key_path: Path, read_only: bool = False, exp
 
     `expected` is the hash `--expect-scope` names, the one decision.scope_sha256 gives (the SHA-256 of the signed
     fields' canonical bytes). It is compared once the signature, the schema, the endpoint, campaign, brief and obtain checks and the
-    authorization block have passed, and before the passkey half checks or writes anything: a scope signed under
+    authorization block have passed, and before the passkey half writes anything: a scope signed under
     another hash is refused there with ANOTHER_SCOPE and both hashes, in this one read of the file, so a scope that is not the expected one
     leaves no passkey state, and a scope swapped in after this read is never the one the caller acts on.
     None verifies whatever scope is on disk.
@@ -2056,9 +2063,22 @@ def verify(scope_path: Path, public_key_path: Path, read_only: bool = False, exp
     if expected is not None:
         got = hashlib.sha256(canonical_bytes(verified)).hexdigest()
         if got != expected:
-            raise AnotherScope(f"{ANOTHER_SCOPE}: its hash is {got}, not {expected}")
+            raise AnotherScope(f"{ANOTHER_SCOPE}: its hash is {got}, not {expected}", _whole(scope_path, verified, public_key_path))
     _check_passkey(scope_path, verified, read_only, public_key_path)
     auth["signature_verified"] = True
+    return verified
+
+
+def _whole(scope_path: Path, verified: dict[str, Any], public_key_path: Path) -> dict[str, Any] | None:
+    """`verified`, whose operator's signature holds, once its passkey half holds too; None when that does not. Nothing is
+    written, and a write that is missing (Unrecorded) is no fault of the scope's."""
+    try:
+        _check_passkey(scope_path, verified, True, public_key_path)
+    except Unrecorded:
+        pass
+    except ScopeError:
+        return None
+    verified["authorization"]["signature_verified"] = True
     return verified
 
 

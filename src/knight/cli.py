@@ -1266,19 +1266,19 @@ def _verify_expected(scope_path: Path, pub: Path, expected: str | None, read_onl
     """The scope file verified and held to --expect-scope, with nothing written for a scope that is not the expected one.
 
     The file is read once: scope.verify compares the hash of what it read (decision.scope_sha256, the hash a plan
-    records for its scope) before its passkey half checks or writes anything, and a scope signed under another hash is
-    refused there (scope.AnotherScope, a ScopeError). So a scope swapped in after that read is never the one the
+    records for its scope) before its passkey half writes anything, and a scope signed under another hash is
+    refused there (scope.AnotherScope, a ScopeError), its passkey half checked with nothing written. So a scope swapped in after that read is never the one the
     command acts on, and an ordinary verify, which may write the first pin of its passkey approvers, the note that it
     starts without the pin other engagements here have and the passkey settings in force, writes none of them for a
     scope that is not the expected one.
 
     knight run and knight verify hold the scope to it at the start, so a command started under another scope than
     --expect-scope names makes no call. knight run --calls and knight verify call it again in the recheck they hand the dispatcher,
-    before the owner's proofs are checked again: there the error revokes the run credential at the next call or renewal
+    and there the error revokes the run credential at the next call or renewal
     (credential.py `_verified_again`), as a scope that stopped verifying does, and it is never retried, since ScopeError is
-    none of credential.TRANSIENT. The revocation's reason carries that path's own first words, "scope no longer
-    verifies: ", before this error's: the scope's signature does verify there, under another hash, and the words after say so. A revoked
-    credential starts no further call; a tool already running runs to its end (dispatch.py). Without the option each
+    none of credential.TRANSIENT. The revocation's reason is this error's own words. A revoked
+    credential starts no further call; a tool already running runs to its end (dispatch.py), unless the owner's side, asked behind
+    the revocation, kills it (credential.RunCredential._asks). Without the option each
     call and each renewal takes the scope that verifies as it stands then (dispatch.execute_many). knight plan hands the hash to the planner, which holds its own
     one read of the scope file to it (plan.make), and its dry run checks the second read it makes here.
     """
@@ -1289,18 +1289,18 @@ def _verify_expected(scope_path: Path, pub: Path, expected: str | None, read_onl
 RETEST_SCOPE = "the scope was signed again with another content during this retest, whose entry names the one it began with; run the retest again"
 
 
-def _verify_reads(args: argparse.Namespace, prover: authorize.Prover, expected: str | None, began: dict[str, Any]) -> dict[str, Any]:
-    """The scope file as knight verify's calls and renewals read it again, its owner's side asked (Prover.recheck). The entry
-    --retest writes names the scope the retest began with (verifier.plan_retest), so each of its calls runs under that scope or
-    not at all: another one, however well it verifies, revokes the run credential, and the retest confirms nothing.
+def _reads_again(args: argparse.Namespace, prover: authorize.Prover, expected: str | None, retest_of: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The scope file as a run's calls and renewals read it again, held to --expect-scope, with its owner's side asked
+    (Prover.recheck). `retest_of` is the scope a retest began with, which its entry names (verifier.plan_retest), so each of its
+    calls runs under that scope or not at all, and a retest under another confirms nothing.
 
-    The owner's side is asked first, since in letter mode another summary, a withdrawn callback or a proof that is gone kills
-    the running call too, which this check does not (decision 0030, point 20). A scope signed as halted is handed on, and the
-    credential refuses it as one (RunCredential._read)."""
-    read = prover.recheck(_verify_expected(Path(args.scope), Path(args.pub), expected))
-    if args.retest is not None and read.get("halted") is False and decision.scope_sha256(read) != decision.scope_sha256(began):
-        raise scope.AnotherScope(RETEST_SCOPE)
-    return read
+    Another scope ends the run, however well it verifies: the run credential is revoked in memory at once, so nothing starts,
+    and asks the owner's side behind that and before any entry (credential.RunCredential._asks). A retest's scope signed as halted
+    is handed on, and the credential refuses it as one (RunCredential._read)."""
+    read = _verify_expected(Path(args.scope), Path(args.pub), expected)
+    if retest_of is not None and read.get("halted") is False and decision.scope_sha256(read) != decision.scope_sha256(retest_of):
+        raise scope.AnotherScope(RETEST_SCOPE, read)
+    return prover.recheck(read)
 
 
 # What a call --heed-pause handed back prints, in run and verify alike.
@@ -1357,8 +1357,8 @@ def _run(args: argparse.Namespace) -> int:
                 ledger_path=Path(args.ledger) if args.ledger else None,
                 allow_rootful=args.allow_rootful,
                 # Each renewal re-reads and re-verifies the scope file from disk, and checks again any owner proof that is due.
-                # With --expect-scope a scope that verifies and is another raises first, which revokes the run credential.
-                recheck=lambda: prover.recheck(_verify_expected(Path(args.scope), Path(args.pub), expected)),
+                # With --expect-scope a scope that verifies and is another raises, which revokes the run credential.
+                recheck=lambda: _reads_again(args, prover, expected),
                 batch_doc=batch_doc,
                 prover=prover,
                 # A replay call reads its finding through a reader unlocked here, before the first call: the run never asks.
@@ -4142,7 +4142,7 @@ def _verify_findings(args: argparse.Namespace) -> int:
         workers=args.workers,
         # Each renewal re-reads and re-verifies the scope file from disk, and checks again any owner proof that is due.
         # With --expect-scope or --retest a scope that verifies and is another raises, which revokes the run credential.
-        recheck=lambda: _verify_reads(args, prover, expected, verified),
+        recheck=lambda: _reads_again(args, prover, expected, verified if args.retest is not None else None),
         prover=prover,
         dry_run=args.dry_run,
         approvals=Path(args.approvals) if args.approvals else None,
@@ -4263,7 +4263,7 @@ def _verify_ai(args: argparse.Namespace, verified: dict[str, Any], prover: autho
             approvals=() if batch_doc is not None else approvals,
             batch_doc=batch_doc,
             # As the web replay's recheck: with --expect-scope a scope that verifies and is another revokes the credential.
-            recheck=lambda: prover.recheck(_verify_expected(Path(args.scope), Path(args.pub), _expect_scope(args))),
+            recheck=lambda: _reads_again(args, prover, _expect_scope(args)),
             prover=prover,
             dry_run=args.dry_run,
             into=held,
