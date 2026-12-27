@@ -308,6 +308,17 @@ def test_the_demo_scope_holds_the_example_lab_scope_data_and_the_notes_load():
     report.load_notes(DEMO / "notes.yaml")
 
 
+def test_the_notes_say_why_each_verified_result_matters_and_how_to_mend_it():
+    # The demo is the first report a stranger reads, and nine of its ten results said that the tester had written nothing.
+    said = yaml.safe_load((DEMO / "notes.yaml").read_text(encoding="utf-8"))
+    for tier, raw in _golden_tiers().items():
+        text = section(raw, 4)
+        assert len(re.findall(r"(?m)^### Finding ", text)) == len(said["findings"]) == 10, tier
+        assert text.count("Why it matters: ") == text.count("How to fix it: ") == 10 and "notes hold nothing" not in text.replace("\\", ""), tier
+    # The tester is made up, and the page says so.
+    assert "fictional" in said["tester"]["name"] and "fictional" in said["tester"]["qualifications"]
+
+
 def test_the_notes_summary_names_both_verified_kinds_and_says_the_evidence_key_comes_from_a_public_seed():
     # The demo verifies both the content security policy findings and the cross-domain misconfiguration findings, and
     # its evidence key is made from demo.SEED, which anyone can read, so anyone can open its sealed evidence.
@@ -2014,6 +2025,8 @@ def test_the_demo_refuses_an_output_folder_in_the_knight_home_or_one_others_can_
 # hashes and nothing else; scripts/make_demo.py never writes it. This tree, rendering the installed bundle at
 # knight.report/8, must give those bytes.
 GOLDEN_8_TIERS = {"full": "golden-demo-8-full.md", "sanitized": "golden-demo-8-sanitized.md"}
+# The demo's notes as those older pairs were made with them, kept with the pairs: the demo's own notes say more.
+OLD_NOTES = GOLDENS / "notes-before-11.yaml"
 
 
 def test_the_demo_renders_at_knight_report_8_to_mains_words_on_the_relays_chain(home, tmp_path):  # noqa: F811 - a fixture
@@ -2025,7 +2038,7 @@ def test_the_demo_renders_at_knight_report_8_to_mains_words_on_the_relays_chain(
     path = tmp_path / "scope.yaml"
     shutil.copyfile(DEMO / "scope.yaml", path)
     scope.sign(path, private)
-    full, clean = render_sign_lint(demo_build.ENGAGEMENT, path, private, pub, tmp_path / "out", notes=DEMO / "notes.yaml", renderer="knight.report/8")
+    full, clean = render_sign_lint(demo_build.ENGAGEMENT, path, private, pub, tmp_path / "out", notes=OLD_NOTES, renderer="knight.report/8")
     for tier, made in (("full", full), ("sanitized", clean)):
         assert made.read_bytes() == (GOLDENS / GOLDEN_8_TIERS[tier]).read_bytes(), f"the {tier} tier knight.report/8 renders differs from the kept pair"
 
@@ -2042,7 +2055,7 @@ def test_the_demo_renders_at_knight_report_9_to_the_recorded_bytes_on_the_relays
     path = tmp_path / "scope.yaml"
     shutil.copyfile(DEMO / "scope.yaml", path)
     scope.sign(path, private)
-    made = render_sign_lint(demo_build.ENGAGEMENT, path, private, pub, tmp_path / "out", notes=DEMO / "notes.yaml", renderer="knight.report/9")
+    made = render_sign_lint(demo_build.ENGAGEMENT, path, private, pub, tmp_path / "out", notes=OLD_NOTES, renderer="knight.report/9")
     for tier, raw in zip(("full", "sanitized"), made, strict=True):
         assert raw.read_bytes() == (GOLDENS / f"golden-demo-9-{tier}.md").read_bytes(), f"the {tier} tier knight.report/9 renders differs from the recorded one"
 
@@ -2059,6 +2072,6 @@ def test_the_demo_renders_at_knight_report_10_to_the_words_it_had_before_version
     path = tmp_path / "scope.yaml"
     shutil.copyfile(DEMO / "scope.yaml", path)
     scope.sign(path, private)
-    made = render_sign_lint(demo_build.ENGAGEMENT, path, private, pub, tmp_path / "out", notes=DEMO / "notes.yaml", renderer="knight.report/10")
+    made = render_sign_lint(demo_build.ENGAGEMENT, path, private, pub, tmp_path / "out", notes=OLD_NOTES, renderer="knight.report/10")
     for tier, raw in zip(("full", "sanitized"), made, strict=True):
         assert raw.read_bytes() == (GOLDENS / f"golden-demo-10-{tier}.md").read_bytes(), f"the {tier} tier knight.report/10 renders differs from the kept pair"

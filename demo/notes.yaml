@@ -20,6 +20,40 @@ findings:
     severity:
       level: medium
       reason: The lab application holds no real data, so the tester keeps the scanner's medium.
+  F-9902535f468d328b1bd46f66:
+    why: The header is missing when this file is opened too. A file opened straight in a browser is a page of its own, so the rule has to come with it.
+    fix: Send the header with the files the server hands out, not with the application's pages alone.
+  F-b409519ef0cee141b57b1316:
+    why: >-
+      Few people ever open this address, and the header is missing here as on the start page. That points to a setting
+      of the whole server, not to a slip on one page.
+    fix: Set the header once, in the web server or the framework, so that every reply carries it.
+  F-e119e400e68ea5ba2f9e5388:
+    why: The same gap on another file. If a file with a script in it ever lands here, nothing tells the browser to refuse the script.
+    fix: Send a policy for this folder that allows no script at all, since a file made for download needs none.
+  F-eced6115b05184b3f7b87b18:
+    why: The folder's own page lacks the header as well. A page that is easily forgotten should not be the one with the weakest rules.
+    fix: Send the header here too, with no script allowed. Then ask whether this folder has to be open to visitors at all.
+  F-18a7fa47f61899eb2cb6f20f:
+    why: >-
+      This is an icon that anybody may see, so letting every website read it does no harm by itself. It is worth fixing
+      because the start page gives the same permission.
+    fix: Allow other websites to read a reply only where one of them needs it, and leave the header off everywhere else.
+  F-47426900c8e81143691457d2:
+    why: A style sheet holds no secret. The permission is still wider than it has to be, and a setting made for harmless files is soon used for one that matters.
+    fix: Give the permission to the addresses that need it, one by one, and not to the whole server.
+  F-4a72dcbc505c2eedc6071191:
+    why: This file is meant for everybody, so nothing leaks here. It shows that the permission is sent without anyone asking who needs it.
+    fix: Take the permission off at the server, and add it back only where another website must read the reply.
+  F-f0ceacf0966df9640c87281d:
+    why: A site map is meant to be read, so the risk at this address is small. The same header on a reply with personal data would let any website a user visits read it.
+    fix: Decide for each kind of reply who may read it. Where no other website has to, send no such header.
+  F-fd336b06541a3f8e5663f986:
+    why: >-
+      Any website a person visits may read what this application answers here. The start page holds nothing personal.
+      The danger is an application that trusts everybody inside its own network, because the visitor's browser is
+      inside it too.
+    fix: Take the header off, or name the few websites that need it instead of allowing all of them.
 not_tested:
   - area: Anything outside the bundled lab
     reason: The demo replays one recorded engagement of the bundled lab and reaches no other system.

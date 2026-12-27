@@ -8,7 +8,7 @@ As of audit chain entry 95\, hash `25d3559b347539bb995ba0260d630366cb694f08e0f2a
 
 The head has no outside anchor and this report is self attested\: Knight built it from its own audit chain and records\, and someone who can rewrite that chain on this machine can change what the report says\.
 
-Notes file SHA\-256 `8b454b2100234ea43c23add87958551bd11859796c8931b34b8afb3f06f7d64c`\, scope SHA\-256 `e708e07746744c9f985ec87d387b74b5b4fd83b255fdfb478fc927b04a946769`\.
+Notes file SHA\-256 `1f4b2cb0396e2861fbaa2114ab50a14d00ebd5c3145795fb9ce4f833eba4dc5e`\, scope SHA\-256 `e708e07746744c9f985ec87d387b74b5b4fd83b255fdfb478fc927b04a946769`\.
 
 ## 1\. Summary
 
@@ -69,7 +69,10 @@ Reason: The lab application holds no real data, so the tester keeps the scanner'
 - Source\: run `z1`\, record `20261029T100000024000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
 - Verified\: result `reproduced` by `knight verify` at audit chain entry 60\, written `2026-10-29T10:00:00.711000Z`\, judged on replay entries 12\, 31 and 33\: `all 3 replies met every criterion`\. <!--claim:c22-->
 
-The tester\'s notes hold nothing for this finding\.
+```tester-prose
+Why it matters: This is an icon that anybody may see, so letting every website read it does no harm by itself. It is worth fixing because the start page gives the same permission.
+How to fix it: Allow other websites to read a reply only where one of them needs it, and leave the header off everywhere else.
+```
 
 ### Finding `F-33b957005921535a7243fc50`\: `Cross-Domain Misconfiguration`
 
@@ -80,7 +83,10 @@ The tester\'s notes hold nothing for this finding\.
 - Source\: run `z1`\, record `20261029T100000024000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
 - Verified\: result `reproduced` by `knight verify` at audit chain entry 61\, written `2026-10-29T10:00:00.713000Z`\, judged on replay entries 14\, 35 and 37\: `all 3 replies met every criterion`\. <!--claim:c27-->
 
-The tester\'s notes hold nothing for this finding\.
+```tester-prose
+Why it matters: A style sheet holds no secret. The permission is still wider than it has to be, and a setting made for harmless files is soon used for one that matters.
+How to fix it: Give the permission to the addresses that need it, one by one, and not to the whole server.
+```
 
 ### Finding `F-ebd7ac923bab410e60b2a2c2`\: `Cross-Domain Misconfiguration`
 
@@ -91,7 +97,10 @@ The tester\'s notes hold nothing for this finding\.
 - Source\: run `z1`\, record `20261029T100000024000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
 - Verified\: result `reproduced` by `knight verify` at audit chain entry 62\, written `2026-10-29T10:00:00.715000Z`\, judged on replay entries 16\, 39 and 41\: `all 3 replies met every criterion`\. <!--claim:c32-->
 
-The tester\'s notes hold nothing for this finding\.
+```tester-prose
+Why it matters: This file is meant for everybody, so nothing leaks here. It shows that the permission is sent without anyone asking who needs it.
+How to fix it: Take the permission off at the server, and add it back only where another website must read the reply.
+```
 
 ### Finding `F-806f7736d81e45413c5141a7`\: `Content Security Policy (CSP) Header Not Set`
 
@@ -102,7 +111,10 @@ The tester\'s notes hold nothing for this finding\.
 - Source\: run `z1`\, record `20261029T100000024000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
 - Verified\: result `reproduced` by `knight verify` at audit chain entry 63\, written `2026-10-29T10:00:00.717000Z`\, judged on replay entries 18\, 43 and 45\: `all 3 replies met every criterion`\. <!--claim:c37-->
 
-The tester\'s notes hold nothing for this finding\.
+```tester-prose
+Why it matters: The header is missing when this file is opened too. A file opened straight in a browser is a page of its own, so the rule has to come with it.
+How to fix it: Send the header with the files the server hands out, not with the application's pages alone.
+```
 
 ### Finding `F-b94fcd1693f102ea409cf415`\: `Content Security Policy (CSP) Header Not Set`
 
@@ -113,7 +125,10 @@ The tester\'s notes hold nothing for this finding\.
 - Source\: run `z1`\, record `20261029T100000024000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
 - Verified\: result `reproduced` by `knight verify` at audit chain entry 64\, written `2026-10-29T10:00:00.719000Z`\, judged on replay entries 20\, 47 and 49\: `all 3 replies met every criterion`\. <!--claim:c42-->
 
-The tester\'s notes hold nothing for this finding\.
+```tester-prose
+Why it matters: Few people ever open this address, and the header is missing here as on the start page. That points to a setting of the whole server, not to a slip on one page.
+How to fix it: Set the header once, in the web server or the framework, so that every reply carries it.
+```
 
 ### Finding `F-5e35bb7ce59dbee33a90d471`\: `Content Security Policy (CSP) Header Not Set`
 
@@ -124,7 +139,10 @@ The tester\'s notes hold nothing for this finding\.
 - Source\: run `z1`\, record `20261029T100000024000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
 - Verified\: result `reproduced` by `knight verify` at audit chain entry 66\, written `2026-10-29T10:00:00.723000Z`\, judged on replay entries 22\, 51 and 53\: `all 3 replies met every criterion`\. <!--claim:c47-->
 
-The tester\'s notes hold nothing for this finding\.
+```tester-prose
+Why it matters: The same gap on another file. If a file with a script in it ever lands here, nothing tells the browser to refuse the script.
+How to fix it: Send a policy for this folder that allows no script at all, since a file made for download needs none.
+```
 
 ### Finding `F-f4fbdbcc6e7cfbd013c3eed8`\: `Content Security Policy (CSP) Header Not Set`
 
@@ -135,7 +153,10 @@ The tester\'s notes hold nothing for this finding\.
 - Source\: run `z1`\, record `20261029T100000024000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
 - Verified\: result `reproduced` by `knight verify` at audit chain entry 67\, written `2026-10-29T10:00:00.725000Z`\, judged on replay entries 24\, 55 and 57\: `all 3 replies met every criterion`\. <!--claim:c52-->
 
-The tester\'s notes hold nothing for this finding\.
+```tester-prose
+Why it matters: The folder's own page lacks the header as well. A page that is easily forgotten should not be the one with the weakest rules.
+How to fix it: Send the header here too, with no script allowed. Then ask whether this folder has to be open to visitors at all.
+```
 
 ### Finding `F-b37a1e6bb4301680184ad5b8`\: `Cross-Domain Misconfiguration`
 
@@ -146,7 +167,10 @@ The tester\'s notes hold nothing for this finding\.
 - Source\: run `z1`\, record `20261029T100000024000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
 - Verified\: result `reproduced` by `knight verify` at audit chain entry 65\, written `2026-10-29T10:00:00.721000Z`\, judged on replay entries 20\, 47 and 49\: `all 3 replies met every criterion`\. <!--claim:c53-->
 
-The tester\'s notes hold nothing for this finding\.
+```tester-prose
+Why it matters: A site map is meant to be read, so the risk at this address is small. The same header on a reply with personal data would let any website a user visits read it.
+How to fix it: Decide for each kind of reply who may read it. Where no other website has to, send no such header.
+```
 
 ### Finding `F-f22720c926bbe7e215973a3b`\: `Cross-Domain Misconfiguration`
 
@@ -157,7 +181,10 @@ The tester\'s notes hold nothing for this finding\.
 - Source\: run `z1`\, record `20261029T100000024000Z-zap-done.json`\, evidence `397d07c6930d42cefe04988978a8575591439d14f5e347d605e8e1456a8ddb5a`\. <!--claim:c12-->
 - Verified\: result `reproduced` by `knight verify` at audit chain entry 59\, written `2026-10-29T10:00:00.709000Z`\, judged on replay entries 10\, 27 and 29\: `all 3 replies met every criterion`\. <!--claim:c54-->
 
-The tester\'s notes hold nothing for this finding\.
+```tester-prose
+Why it matters: Any website a person visits may read what this application answers here. The start page holds nothing personal. The danger is an application that trusts everybody inside its own network, because the visitor's browser is inside it too.
+How to fix it: Take the header off, or name the few websites that need it instead of allowing all of them.
+```
 
 ## 5\. Detection results
 
