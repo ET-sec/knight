@@ -206,8 +206,8 @@ def test_a_docker_info_reply_that_is_not_json_fails_the_rootless_row(monkeypatch
 # Each test below failed before its fix.
 
 
-def info(version):
-    return lambda argv, timeout=30, **_: proc(json.dumps({"ServerVersion": version}))
+def info(version, **said):
+    return lambda argv, timeout=30, **_: proc(json.dumps({"ServerVersion": version, "DefaultRuntime": "runc", **said}))
 
 
 @pytest.mark.parametrize(("version", "status"), [("25.0.5", doctor.FAIL), ("24.0.9", doctor.FAIL), ("unknown", doctor.FAIL), ("26.0.0", doctor.WARN), ("28.5.1", doctor.WARN)])
@@ -245,7 +245,8 @@ def test_without_a_docker_table_doctor_warns_and_names_the_daemon_calls_use(monk
 def test_podman_is_not_failed_as_an_old_docker_engine(monkeypatch, home):
     # Podman, decision 0007's rootless default, answers docker info with its own version, so the Moby floor read 5.2.2
     # as Docker Engine 5 and failed doctor with "needs Docker Engine 26", which no upgrade of Podman can satisfy.
-    # Calls by address run there; only lab names are refused, so doctor warns and says why in those words.
+    # Lab names are refused there, and nobody has run a tool on one, so doctor warns and says both. Failed before its
+    # words changed: doctor said that targets given by address run there.
     monkeypatch.setattr(shutil, "which", lambda name: "/bin/docker")
     monkeypatch.setattr(doctor, "_run", info("5.2.2"))
     home.mkdir(parents=True, exist_ok=True)
@@ -253,8 +254,39 @@ def test_podman_is_not_failed_as_an_old_docker_engine(monkeypatch, home):
     check = doctor.docker()
     assert check == doctor.Check("docker", doctor.WARN, (
         "server 5.2.2 on test at unix:///knight-test/docker.sock is not Docker Engine (Podman reports its own version there); Knight "
-        "refuses lab names on it, since it looks them up only through Docker Engine's embedded resolver at 127.0.0.11, and runs targets given by address"
+        "refuses lab names on it, since it looks them up only through Docker Engine's embedded resolver at 127.0.0.11, and no tool has been run on such an engine yet, by address either"
     ))
+
+
+@pytest.mark.parametrize(("version", "runtime", "way_out"), [
+    ("5.2.2", "crun", "use Docker Engine 26 or later"),
+    ("28.5.1", "runsc", "set default-runtime to runc in Docker's daemon.json and restart Docker"),
+    ("28.5.1", "nvidia", "set default-runtime to runc in Docker's daemon.json and restart Docker"),
+    ("28.5.1", None, "set default-runtime to runc in Docker's daemon.json and restart Docker"),  # the reply names none
+    ("5.2.2", None, "use Docker Engine 26 or later"),
+])
+def test_an_engine_whose_default_runtime_is_not_runc_fails_since_no_tool_runs_there(monkeypatch, home, version, runtime, way_out):
+    # Failed before: doctor called such a Docker Engine good, and said that targets given by address run on Podman, whose
+    # usual runtime is crun, while the run loop ended every call there before its tool started.
+    from knight import container
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/docker")
+    monkeypatch.setattr(doctor, "_run", info(version, DefaultRuntime=runtime))
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "knight.toml").write_text('[docker]\ncontext = "test"\n')
+    check = doctor.docker()
+    assert check.status == doctor.FAIL and check.detail.endswith(way_out), check
+    assert "its default runtime is not runc, so Knight runs no tool on it" in check.detail and (runtime is None or runtime not in check.detail)
+    # The run loop's own refusal, before any commit.
+    with pytest.raises(container.RunError, match="default runtime is not runc.*its tool was not run"):
+        container.holder_needed(False, "runc", lambda: runtime or "")
+
+
+def test_an_old_docker_engine_is_named_as_old_whatever_its_default_runtime(monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/docker")
+    monkeypatch.setattr(doctor, "_run", info("25.0.5", DefaultRuntime="runsc"))
+    check = doctor.docker()
+    assert check.status == doctor.FAIL and "Knight needs Docker Engine 26 or later" in check.detail
 
 
 def test_docker_variables_in_the_shell_warn(monkeypatch):
