@@ -423,7 +423,7 @@ def test_a_comment_line_ends_a_continuation_in_a_requirements_file_as_pip_reads_
 def test_every_pip_install_in_the_real_repository_is_hashed():
     installs = pins.pip_installs(REPO)
     assert [(i.file, i.problem) for i in installs if i.problem] == []
-    # ci.yml's policy, lab, lab-2, lab-3, lab-4 and lab-5 jobs, the Semgrep environment, repo-checks and workflow-audit, and in each of the
+    # ci.yml's policy, lab, lab-2, lab-3, lab-4, lab-5 and lab-6 jobs, the Semgrep environment, repo-checks and workflow-audit, and in each of the
     # five unit test shards the dev requirements and a Semgrep environment; the freshness workflow's two (its scripts and,
     # for the verified fetch a locked folder is staged through, Knight's own); the image architecture workflow's
     # scripts; the workflow guard's; the browser; the crawler; the dev requirements in each of the milestone Windows workflow's
@@ -440,7 +440,8 @@ def test_every_pip_install_in_the_real_repository_is_hashed():
     # the fourth lab job, lab-4, brought one, thirty-one with the browser's one,
     # and thirty-two since the fifth lab job, lab-5, brought one,
     # and thirty-three with the recording relay's one.
-    assert len(installs) == 33
+    # The sixth lab job, lab-6, brought one more, 34 in all.
+    assert len(installs) == 34
 
 
 def apk(root, rel, text):

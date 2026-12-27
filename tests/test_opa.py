@@ -579,9 +579,9 @@ def test_ci_checks_the_setup_opa_binary_against_the_linux_amd64_hash_in_opa_py(t
     # setup-opa downloads opa_linux_amd64 on the x64 runner and checks no hash, so the step after it in each job
     # holds the binary on the path to the hash opa.py pins, read from opa.py itself, and fails the job on a mismatch.
     checks = _ci_opa_checks()
-    # The unit test shards run the gate too, so each installs and checks OPA as the policy and lab jobs (lab to lab-5) do.
-    assert sorted(checks) == ["lab", "lab-2", "lab-3", "lab-4", "lab-5", "policy", "unit-1", "unit-2", "unit-3", "unit-4",
-                              "unit-5"]
+    # The unit test shards run the gate too, so each installs and checks OPA as the policy and lab jobs (lab to lab-6) do.
+    assert sorted(checks) == ["lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "policy", "unit-1", "unit-2", "unit-3",
+                              "unit-4", "unit-5"]
     # A name and a run only: an if, a continue-on-error or a shell of its own could skip the check or let it fail.
     assert all(set(step) == {"name", "run"} for step in checks.values()), checks
     runs = {name: step.get("run", "") for name, step in checks.items()}

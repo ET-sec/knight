@@ -17,7 +17,7 @@ The capture witness (tests/witness.py), which only CI's lab job records, must sh
 that window, packets from the guard's address to Juice Shop alone, and some to Juice Shop, so it was watching.
 
 Opt in with KNIGHT_LAB_TESTS=1; the capture test also needs KNIGHT_WITNESS_PCAP, which a workstation does not have, so
-there it skips and CI's lab-4 job runs it.
+there it skips and CI's lab-6 job runs it.
 """
 
 from __future__ import annotations

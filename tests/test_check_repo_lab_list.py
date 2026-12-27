@@ -434,15 +434,24 @@ def test_the_run_loops_live_tests_have_a_module_of_their_own():
     assert not [n for n in _lab_jobs(doc) if "tests/test_run.py" in _lab_modules(doc, n)]
 
 
-def test_the_four_modules_that_left_lab_and_lab_2_run_in_lab_4():
-    # On run 51794078655 lab's live step used 2483 of its 2520 seconds, and lab-4's 1179. These four
-    # moved; what the pages tie to lab stays there. Failed before: three ran in lab and the callback scan in lab-2.
+def test_the_three_modules_that_left_lab_run_in_lab_4():
+    # On run 51794078655 lab's live step used 2483 of its 2520 seconds, and lab-4's 1179. These three
+    # moved; what the pages tie to lab stays there. Failed before: they ran in lab.
     doc = yaml.safe_load((REPO / CI).read_text())
-    for module in ("m5_agents", "crash_points", "zap_api", "zap_oast"):
+    for module in ("m5_agents", "crash_points", "zap_api"):
         holding = [n for n in _lab_jobs(doc) if f"tests/live/test_{module}_live.py" in _lab_modules(doc, n)]
         assert holding == ["lab-4"], (module, holding)
     kept = {"tests/injection/test_m2_exit.py", "tests/live/test_witness_live.py", "tests/live/test_ipv6_live.py", "tests/live/test_joust_live.py"}
     assert kept <= set(_lab_modules(doc, "lab"))
+
+
+def test_the_three_modules_of_the_sixth_job_run_there_alone():
+    # ZAP's callback scan from lab-4, the staging smuggle and cache tests from lab-5 and the guard's live
+    # counts from lab-2. Failed before: ci.yml held no lab-6.
+    doc = yaml.safe_load((REPO / CI).read_text())
+    three = {f"tests/live/test_{m}_live.py" for m in ("zap_oast", "smuggle_cache", "guard_counts")}
+    assert three <= set(_lab_modules(doc, "lab-6"))
+    assert not [(n, m) for n in _lab_jobs(doc) if n != "lab-6" for m in three & set(_lab_modules(doc, n))]
 
 
 # The one live module that runs knight tools install for itself (tests/test_livelab.py INSTALLS_ITSELF).
@@ -687,17 +696,16 @@ def test_a_self_hosted_runner_in_both_lab_jobs_is_refused(lab_list):
     assert sum("not the pinned 'ubuntu-24.04'" in e for e in errors) >= 2, errors
 
 
-# The two sets of lab jobs the rule accepts: lab, lab-2, lab-3 (ZAP's job), lab-4 and
-# lab-5, with or without lab-6. A new lab job widens the rule to two sets first, as the guard
-# judges with main's copy (docs/maintenance.md, The workflow guard), as this one does, and the
-# pull request that adds the job narrows it back to one.
-LAB_JOB_NAME_SETS = (frozenset({"lab", "lab-2", "lab-3", "lab-4", "lab-5"}),
-                     frozenset({"lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6"}))
+# The one set of lab jobs the rule accepts: lab, lab-2, lab-3 (ZAP's job), lab-4, lab-5 and
+# lab-6. A new lab job widens the rule to two sets first, as the guard
+# judges with main's copy (docs/maintenance.md, The workflow guard), and the pull
+# request that adds the job narrows it back to one, as this one does.
+LAB_JOB_NAME_SETS = (frozenset({"lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6"}),)
 
 
 def _names_refused(*names):
     return [f"{CI}: the lab jobs are {tuple(sorted(names))!r}, not one of the pinned sets ('lab', 'lab-2', 'lab-3',"
-            " 'lab-4', 'lab-5') or ('lab', 'lab-2', 'lab-3', 'lab-4', 'lab-5', 'lab-6') (LAB_JOB_NAME_SETS in"
+            " 'lab-4', 'lab-5', 'lab-6') (LAB_JOB_NAME_SETS in"
             " scripts/check_repo.py); a lab-<n> is named there in a pull"
             " request that merges before the ci.yml change that adds it, since the workflow guard judges with main's"
             " copy"]
@@ -720,7 +728,7 @@ def _fold_into(doc, name, into):
     del doc["jobs"][name]
 
 
-def test_the_lab_job_name_sets_are_lab_to_lab_5_with_or_without_lab_6():
+def test_the_lab_job_name_set_is_lab_to_lab_6():
     assert _module(REPO).LAB_JOB_NAME_SETS == LAB_JOB_NAME_SETS
 
 
@@ -730,80 +738,69 @@ def test_the_real_lab_jobs_are_one_of_the_sets():
 
 
 def test_the_lab_jobs_pass_in_any_order(lab_list):
-    # A set, not a sequence: lab-5 written first and lab last passes as the sorted order does.
+    # A set, not a sequence: lab-6 written first and lab last passes as the sorted order does.
     def reorder(doc):
-        lab = {n: doc["jobs"].pop(n) for n in ("lab-5", "lab-4", "lab-3", "lab-2", "lab")}
+        lab = {n: doc["jobs"].pop(n) for n in ("lab-6", "lab-5", "lab-4", "lab-3", "lab-2", "lab")}
         doc["jobs"].update(lab)
     assert lab_list.edit(reorder) == []
 
 
-def test_a_lab_6_beside_lab_to_lab_5_passes(lab_list):
-    # lab-6 is named in LAB_JOB_NAME_SETS before the pull request that adds it, so a ci.yml that adds
-    # it, with a live module moved onto it, passes main's copy of the rule.
-    assert lab_list.edit(_move_to("lab-6")) == []
-
-
-def test_a_lab_7_beside_lab_6_is_refused(lab_list):
-    def seven(doc):
-        _move_to("lab-6")(doc)
-        modules = _lab_modules(doc, "lab-4")
-        _set_live_modules(doc["jobs"]["lab-4"], modules[:-1])
-        _add_lab_job(doc, "lab-7", modules[-1:])
-
-    errors = lab_list.edit(seven)
-    assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "lab-7"), errors
+def test_lab_to_lab_5_alone_are_refused(lab_list):
+    # The set before lab-6, which the rule accepted only while lab-6 landed.
+    errors = lab_list.edit(lambda doc: _fold_into(doc, "lab-6", "lab-5"))
+    assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-4", "lab-5"), errors
 
 
 def test_lab_6_without_lab_5_is_refused(lab_list):
-    # The rule names lab-6 only beside lab-5.
-    errors = lab_list.edit(lambda doc: (_move_to("lab-6")(doc), _fold_into(doc, "lab-5", "lab-6")))
+    # lab-6 is named only beside lab-5: lab-5 folded into lab-6 is a set the rule does not name.
+    errors = lab_list.edit(lambda doc: _fold_into(doc, "lab-5", "lab-6"))
     assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-4", "lab-6"), errors
 
 
 def test_lab_to_lab_4_alone_are_refused(lab_list):
     # The set before lab-5, which the rule accepted only while lab-5 landed.
-    errors = lab_list.edit(lambda doc: _fold_into(doc, "lab-5", "lab-4"))
+    errors = lab_list.edit(lambda doc: [_fold_into(doc, name, "lab-4") for name in ("lab-6", "lab-5")])
     assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-4"), errors
 
 
 def test_lab_5_without_lab_4_is_refused(lab_list):
     # lab-5 is named only beside lab-4: lab-4 folded into lab-5 is a set the rule does not name.
     errors = lab_list.edit(lambda doc: _fold_into(doc, "lab-4", "lab-5"))
-    assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-5"), errors
+    assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-5", "lab-6"), errors
 
 
 def test_lab_to_lab_3_alone_are_refused(lab_list):
     # The set before lab-4, which the rule accepted only while lab-4 landed.
-    errors = lab_list.edit(lambda doc: (_fold_into(doc, "lab-5", "lab-3"), _fold_into(doc, "lab-4", "lab-3")))
+    errors = lab_list.edit(lambda doc: [_fold_into(doc, name, "lab-3") for name in ("lab-6", "lab-5", "lab-4")])
     assert errors == _names_refused("lab", "lab-2", "lab-3"), errors
 
 
 def test_lab_and_lab_2_alone_are_refused(lab_list):
     # The set before lab-3, which the rule accepted only while lab-3 landed.
-    errors = lab_list.edit(lambda doc: [_fold_into(doc, name, "lab-2") for name in ("lab-5", "lab-4", "lab-3")])
+    errors = lab_list.edit(lambda doc: [_fold_into(doc, name, "lab-2") for name in ("lab-6", "lab-5", "lab-4", "lab-3")])
     assert errors == _names_refused("lab", "lab-2"), errors
 
 
 @pytest.mark.parametrize("name", ["lab-7", "lab-30", "lab-06"])
 def test_a_lab_n_off_the_pinned_sets_is_refused(lab_list, name):
-    # M5: a lab-<n> no set names (lab-7 beside lab-5 among them) is refused, so it cannot take a module off lab's
+    # M5: a lab-<n> no set names (lab-7 beside lab-6 among them) is refused, so it cannot take a module off lab's
     # list without being named.
     errors = lab_list.edit(_move_to(name))
-    assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-4", "lab-5", name), errors
+    assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", name), errors
 
 
 def test_lab_4_without_lab_3_is_refused(lab_list):
     errors = lab_list.edit(lambda doc: _fold_into(doc, "lab-3", "lab-4"))
-    assert errors == _names_refused("lab", "lab-2", "lab-4", "lab-5"), errors
+    assert errors == _names_refused("lab", "lab-2", "lab-4", "lab-5", "lab-6"), errors
 
 
 def test_lab_3_without_lab_2_is_refused(lab_list):
     errors = lab_list.edit(lambda doc: _fold_into(doc, "lab-2", "lab-3"))
-    assert errors == _names_refused("lab", "lab-3", "lab-4", "lab-5"), errors
+    assert errors == _names_refused("lab", "lab-3", "lab-4", "lab-5", "lab-6"), errors
 
 
 def test_lab_alone_is_refused(lab_list):
-    errors = lab_list.edit(lambda doc: [_fold_into(doc, name, "lab") for name in ("lab-2", "lab-3", "lab-4", "lab-5")])
+    errors = lab_list.edit(lambda doc: [_fold_into(doc, name, "lab") for name in ("lab-2", "lab-3", "lab-4", "lab-5", "lab-6")])
     assert errors == _names_refused("lab"), errors
 
 
@@ -941,11 +938,11 @@ def test_a_lab_job_with_no_minutes_table_is_an_error(lab_minutes):
 
 
 def test_a_minutes_table_for_a_missing_lab_job_is_an_error(lab_minutes):
-    # A stale [lab-6] table for a lab job ci.yml does not hold is reported, so a deleted job's budget cannot linger. It
-    # named lab-5 until that job was added.
-    extra = '\n[lab-6]\nsetup_seconds = 31\ninstall_seconds = 253\n\n[lab-6.modules]\n"tests/test_zap.py" = 1.0\n'
+    # A stale [lab-7] table for a lab job ci.yml does not hold is reported, so a deleted job's budget cannot linger. It
+    # named lab-6 until that job was added.
+    extra = '\n[lab-7]\nsetup_seconds = 31\ninstall_seconds = 253\n\n[lab-7.modules]\n"tests/test_zap.py" = 1.0\n'
     errors, _ = lab_minutes.toml(lambda t: t + extra)
-    assert any("[lab-6]" in e and "does not hold" in e for e in errors), errors
+    assert any("[lab-7]" in e and "does not hold" in e for e in errors), errors
 
 
 def test_run_wires_in_check_lab_minutes():
