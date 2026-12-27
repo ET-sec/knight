@@ -3,5 +3,5 @@
   "private": true,
   "description": "The browser of the opt-in passkey test (tests/test_passkey_browser.py)",
   "type": "module",
-  "devDependencies": { "playwright": "1.65.0" }
+  "devDependencies": { "playwright": "1.66.1" }
 }
