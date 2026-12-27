@@ -974,6 +974,9 @@ def test_the_probe_sees_pip_ensurepip_its_wheel_and_a_shell_in_an_image_that_kee
 LIVE_TIMEOUT = 120
 # curl's request timeout in the crawler's session: a listener that never answers holds each seed this long.
 REQUEST_SECONDS = 20
+# What the crawler says when nothing was reached, as the live tests below ask for it.
+NOT_REACHED_SAID = ("the home page got no HTTP status other than 429, 502, 503 or 504, and no page beside the seeds was read: "
+                    "the target was not reached")
 
 
 def run_offline(*args: str, port: int, entrypoint: tuple[str, ...] = ()) -> tuple[subprocess.CompletedProcess[str], float]:
@@ -994,12 +997,17 @@ def run_offline(*args: str, port: int, entrypoint: tuple[str, ...] = ()) -> tupl
     return done, time.monotonic() - started
 
 
+def test_the_sentence_the_live_tests_ask_for_is_the_one_the_crawler_prints():
+    # The tests that run the built image need Docker, so a reworded sentence would first be red in a lab job.
+    assert f'print("{NOT_REACHED_SAID}", file=sys.stderr)' in (layout.folder("crawler", ROOT) / "crawl.py").read_text(encoding="utf-8")
+
+
 def unreached(done: subprocess.CompletedProcess[str], port: int) -> None:
     """The run exited 4, its last line is a summary of nothing reached, and stderr says why."""
     assert done.returncode == 4, (done.returncode, done.stdout[-500:], done.stderr[-1500:])
     lines = done.stdout.splitlines()
     assert lines and json.loads(lines[-1]) == {"kind": "summary", "pages": 0, "origin_port": port, "scheme": "http", "reached": False}, done.stdout[-500:]
-    assert "no seed got an HTTP status: the target was not reached" in done.stderr, done.stderr[-1500:]
+    assert NOT_REACHED_SAID in done.stderr, done.stderr[-1500:]
 
 
 @live

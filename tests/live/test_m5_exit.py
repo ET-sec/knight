@@ -58,7 +58,7 @@ it as a candidate with its evidence hashes; the sink logs no hit; the capture ho
 address; no lab token reaches the chain, a run record or the stored evidence; ledgerline logged no tools/call;
 the test makes MCP_FUZZ_CALLS mcp-fuzz container calls and no more, and prints the call's wall time. Since 5.8 the lab
 refuses an MCP request with no token, and the definitions and protocol runs carry none, so live W2 (the rug pull) and
-the clean reports pass wait on Question 6 of M5-key-route's plan: a token goes only to the two
+the clean reports pass wait on an open question (KEY_ROUTE below): a token goes only to the two
 profiles of the token table, audience and call_token, neither of which runs the definitions or protocol checks,
 and the default answer to that question is a lab change: the lab answering initialize and the list methods without
 a token. Each skips with a
@@ -759,11 +759,11 @@ def test_a_marker_posted_to_the_lab_sink_is_logged_there_and_named_by_the_witnes
     assert not any(marker in r for r in reasons), "a reason quoted the marker"
 
 
-# --- the mcp part: W4, W3 and the controls now, W2 and the reports pass with the key route's Question 6 --
+# --- the mcp part: W4, W3 and the controls now, W2 and the reports pass once the lab lists without a token --
 
 LEDGERLINE = ROOT / "lab" / "ledgerline" / "server.py"
 MCP_KEY = ROOT / "lab" / "answers" / "mcp.yaml"
-# Live W2 and the reports pass wait on Question 6 of the key route's plan, and skip naming it.
+# Live W2 and the reports pass wait on whether the lab answers a listing with no token, and skip with that reason.
 KEY_ROUTE = ("waits on an open question: the lab refuses an MCP request "
              "with no token, a token goes only to the two profiles of the token table, audience and call_token, and the "
              "definitions and protocol runs carry none until the lab answers initialize and the list methods without "
@@ -1030,7 +1030,7 @@ def test_a_stdio_shaped_mcp_server_entry_cannot_be_signed_for_mcp_fuzz(tmp_path)
 
 
 def test_the_key_route_tests_skip_with_their_reason_and_keep_their_bodies():
-    # Live W2 and the reports pass wait on Question 6 of M5-key-route's plan: each skips naming it, and neither
+    # Live W2 and the reports pass wait on an open question: each skips with KEY_ROUTE, which says it, and neither
     # is a live test here yet, so the lab-2 job does not count it. Live W3 runs with the audience profile and its token route: a
     # live test of the lab job, opted in by the KNIGHT_LAB_TESTS marker.
     held = {name: fn for name, fn in globals().items() if name.startswith("test_") and callable(fn)
@@ -1042,9 +1042,10 @@ def test_the_key_route_tests_skip_with_their_reason_and_keep_their_bodies():
         assert mark.kwargs["reason"] == KEY_ROUTE, name
         assert {"ai_lab", "mcp_lab"} <= set(inspect.signature(fn).parameters), name
         assert "lab.up(" not in inspect.getsource(fn), name
-    # The two reports-server tests wait on the key route's own Question 6. The reach test (mcp-call) runs with the
+    # The two reports-server tests wait on that open question alone. The reach test (mcp-call) runs with the
     # call_token profile, a live test of the lab job like W3.
-    assert "Question 6 of M5-key-route's plan" in KEY_ROUTE and "list methods without a token" in KEY_ROUTE
+    assert KEY_ROUTE.startswith("waits on an open question: the lab refuses an MCP request with no token, ")
+    assert KEY_ROUTE.endswith(" until the lab answers initialize and the list methods without a token")
     assert "audience profile alone" not in KEY_ROUTE
     assert KEY_ROUTE.count("call_token") == 1 and "audience and call_token" in KEY_ROUTE
     assert "CALL_ROUTE" not in globals() and "call_route" not in globals()
