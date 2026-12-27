@@ -1265,7 +1265,8 @@ def facts(
     else:
         # censys_host_v1 and shodan_host_v1 take the body, the subject and the redactor alone.
         result = entry.function(body, subject, red)
-    return result
+    found: dict[str, Any] = result
+    return found
 
 
 def check_records(name: str, records: object) -> None:
