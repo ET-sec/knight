@@ -42,7 +42,7 @@ import pairfix
 import sealed
 # tests/test_decision.py reads World, R1 and R2 from here too.
 from fakedns import R1, R2, World
-from knight import addresses, audit, authorize, cli, credential, daemons, doh, gate, run, schema, scope
+from knight import addresses, audit, authorize, cli, credential, daemons, doh, gate, run, schema, scope, verifier
 
 LABEL = "engagementlabel0123"
 needs_ssh_keygen = pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="ssh-keygen not installed")
@@ -1226,10 +1226,13 @@ def test_a_check_that_stopped_the_run_and_could_not_be_written_is_written_after_
     assert [e["kind"] for e in audit.read("eng-1")][2:] == ["credential_revoke", "authorization_revoked", "authorization_check"]
 
 
-def _batch_whose_tool_dies_of_the_kill(monkeypatch, sc, prover, killed, hold, ended=lambda: None):
+def _batch_whose_tool_dies_of_the_kill(monkeypatch, sc, prover, killed, hold, ended=lambda: None, begun=lambda: None):
     """One call through the dispatcher that ends as the kill reaches its tool, while the kill itself goes on for `hold`
     seconds, as on a second daemon that stalls. Its renewals come every twentieth of a second. `ended` looks at what the run
-    left as it ends, before this waits for the renewal's thread, in which the kill goes on."""
+    left as it ends, before this waits for the renewal's thread, in which the kill goes on.
+
+    `begun` runs as the tool does, and what ends the owner's proof belongs in it: a call asks for the proof as it starts,
+    so one that is gone before is found, and stopped, in the call's own worker, which a run waits for anyway."""
     import time
 
     from knight import dispatch
@@ -1247,6 +1250,7 @@ def _batch_whose_tool_dies_of_the_kill(monkeypatch, sc, prover, killed, hold, en
     monkeypatch.setattr(credential, "Renewer", Quick)
 
     def tool(call, *args, **kwargs):
+        begun()
         assert killed.wait(20), "the kill never came"
         return run.Result("failed", dict(call), reasons=["the tool died"])
 
@@ -1261,6 +1265,8 @@ def _batch_whose_tool_dies_of_the_kill(monkeypatch, sc, prover, killed, hold, en
         results = dispatch.execute_many([{"engagement": "eng-1", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "app.example.test"}], sc,
                                         Path("unused.pub"), workers=1, prover=prover, recheck=lambda: prover.recheck(sc))
         ended()
+        # The tool ran and died of the kill, so the renewal found the loss, which is what the tests on this are about.
+        assert [r.reasons for r in results] == [["the tool died"]]
         return results
     finally:
         # A run waits for its stop and not for the renewal's thread, which ends right after it: over before the test's home is.
@@ -1277,9 +1283,12 @@ def test_a_run_whose_last_tool_the_kill_ended_waits_for_the_entries_of_its_stop(
     import threading
 
     world, prover, cred, sc, _ = _proven_run(monkeypatch)
-    world.records = {}
-    world.publish()
-    world.clock[0] += prover.recheck_after + timedelta(seconds=1)
+
+    def begun():
+        world.records = {}
+        world.publish()
+        world.clock[0] += prover.recheck_after + timedelta(seconds=1)
+
     write, state = audit._write_entry, {"over": False}
 
     def full(*args, **kwargs):
@@ -1306,7 +1315,7 @@ def test_a_run_whose_last_tool_the_kill_ended_waits_for_the_entries_of_its_stop(
 
         threading.Thread(target=fill, daemon=True).start()
     # Without a wait for the stop a run ends after 5 seconds, so the old code is given a kill that takes longer.
-    results = _batch_whose_tool_dies_of_the_kill(monkeypatch, sc, prover, killed, 0.6 if hasattr(prover, "finish") else 6.0)
+    results = _batch_whose_tool_dies_of_the_kill(monkeypatch, sc, prover, killed, 0.6 if hasattr(prover, "finish") else 6.0, begun=begun)
     entries = {"authorization_check", "credential_revoke", "authorization_revoked"}
     kinds, said = [e["kind"] for e in audit.read("eng-1")[1:] if e["kind"] in entries], capsys.readouterr().err
     if takes == "nothing":
@@ -1325,14 +1334,17 @@ def test_a_proofs_stop_past_the_limit_is_named_and_its_hold_is_set_all_the_same(
     import time
 
     world, prover, _, sc, _ = _proven_run(monkeypatch)
-    world.records = {}
-    world.publish()
-    world.clock[0] += prover.recheck_after + timedelta(seconds=1)
+
+    def begun():
+        world.records = {}
+        world.publish()
+        world.clock[0] += prover.recheck_after + timedelta(seconds=1)
+
     monkeypatch.setattr(credential, "STOP_END_SECONDS", 0.2, raising=False)
     kinds: list[str] = []
     try:
         results = _batch_whose_tool_dies_of_the_kill(monkeypatch, sc, prover, threading.Event(), 3.0,
-                                                     ended=lambda: kinds.extend(e["kind"] for e in audit.read("eng-1")))
+                                                     ended=lambda: kinds.extend(e["kind"] for e in audit.read("eng-1")), begun=begun)
         said = capsys.readouterr().err
     finally:
         # The stop goes on in its own thread, which must be over before the test's chain is.
@@ -4443,6 +4455,34 @@ def test_a_scope_signed_again_with_other_techniques_stops_the_run_at_its_next_re
     assert len(_kinds("authorization_revoked")) == 1 and killed == ["eng-1"]
 
 
+@pytest.mark.parametrize("withdrawn", [False, True], ids=["other techniques", "withdrawn before the signing"])
+def test_a_retests_own_recheck_kills_what_runs_when_its_letter_is_signed_again(tmp_path, monkeypatch, withdrawn):
+    # The scope of a retest. Failed before: the retest compared the scope's hash first, so nobody asked the
+    # owner's side: the running call went on, and the chain held the credential's end alone.
+    path, pub, verified, prover, revoked, killed = _watched(tmp_path, monkeypatch)
+    on_the_clock(monkeypatch, lambda: f.NOW)
+    handed: dict = {}
+    # The command's own recheck, with a prover that reaches no network.
+    monkeypatch.setattr(authorize, "Prover", lambda *args, **kwargs: prover)
+    monkeypatch.setattr(verifier, "verify", lambda *args, **kwargs: handed.update(kwargs) or verifier.Report([], []))
+    cli.main(["verify", "eng-1", "--scope", str(path), "--pub", str(pub), "--run-id", "r1", "--retest", "F-" + "a" * 16])
+    cred = credential.RunCredential("eng-1", {"r1"}, handed["recheck"], verified)
+    prover.on_revoke, prover.ended = cred.revoke, cred.ended
+    assert authorize.summary_sha256(cred.in_force()) == authorize.summary_sha256(verified)
+    if withdrawn:
+        confirm(pub, verified, outcome="not_confirmed", when="2026-10-13T08:00:00+00:00")
+    narrower = _resign(path, pub, techniques=[t for t in TECHNIQUES if t != "web/exploit"])
+    if not withdrawn:
+        # The new summary has a confirmed callback of its own, so only the change stops the run.
+        confirm(pub, narrower, when="2026-10-12T10:00:00+00:00")
+    with pytest.raises(credential.CredentialError):
+        cred.in_force()
+    assert killed == ["eng-1"]
+    (stop,) = _kinds("authorization_revoked")
+    assert stop["entry"] == ("authority_check" if withdrawn else "summary_sha256")
+    assert ("did not confirm the signer's authority" if withdrawn else "the scope was signed again with another summary") in cred.revoked_reason
+
+
 def test_a_withdrawal_whose_revocation_entry_cannot_be_written_still_revokes_the_run_and_sets_the_hold(tmp_path, monkeypatch):
     # R2 review: the pages said a stop whose authorization_revoked entry the chain refused is made again at the next
     # recheck, and this test drove that recheck by hand. A run never does: the stop revokes the run credential first,
@@ -6622,8 +6662,8 @@ def test_an_exception_reading_knights_own_networks_is_named_by_its_type_never_it
 # denial record's owner, an NSEC3 owner, an alias hop). In authorize.py: the TXT strings resolvers gave, the key lines
 # they held, the registry's JSON, an alias the name check named, the text of a key parser's exception, and the text of
 # any exception the proof check, the co-signature check, the target lookup's two generic handlers and the screen's
-# handler caught. In credential.py: the text of any exception the renewer's loop caught, and of one _renew_once caught,
-# for any other exception or for a transient one (which _transient quotes).
+# handler caught. In credential.py: the text of any exception the renewer's loop caught, and of one _renew_once caught
+# (its check of the scope is _verified_again now), for any other exception or for a transient one (which _transient quotes).
 # run.py joins the walk for the screen's refusal alone (_ONLY_SINKS), and before its fix the walk refused
 # the text and the unheld type name of any exception raised under the screen. osint.py joins the same way for an RDAP
 # lookup's failed redirect. Before its fix that reason had no local the walk could start at, so only the staleness test
@@ -7481,7 +7521,9 @@ _KNIGHTS_OWN_EXCEPTIONS: dict[str, set[tuple[str, str, str]]] = {
         ("authorize._config", "exc", "(OSError, UnicodeDecodeError, tomllib.TOMLDecodeError)"),
     },
     "Knight's own words about the operator's scope file, its signatures and the audit chain, which scope.py and audit.py raise": {
-        ("credential.RunCredential._renew_once", "exc", "(scope_file.ScopeError, audit.AuditError)"),
+        # The scope's check stands outside _renew_once, since each call asks it too.
+        ("credential.RunCredential._verified_again", "exc", "(scope_file.ScopeError, audit.AuditError)"),
+        ("credential.RunCredential._verified_again", "exc", "audit.LockTimeout"),
         ("credential.RunCredential._renew_once", "exc", "audit.LockTimeout"),
     },
     "Knight's own audit chain, on this machine": {

@@ -26534,3 +26534,42 @@ def test_the_commit_refuses_a_window_end_it_cannot_read_and_asks_nothing_of_a_sc
     for end in ("2027-12-31T00:00:00+24:00", "whenever", None):
         assert late({"window": {"start": "2026-01-01T00:00:00Z", "end": end}}) == "the scope's window has an end Knight cannot read, so nothing could stop the call at it; it does not start"
     assert late({"window": {"start": "2026-01-01T00:00:00Z", "end": "2027-12-31T00:00:00Z"}}) is None and late({}) is None
+
+
+# --- a scope signed again while a call prepares ----------------------------------------
+
+
+@needs_opa
+@pytest.mark.parametrize("change", ["the host is taken out", "the same content signed anew", "the scope stops verifying"])
+def test_a_scope_signed_again_while_an_image_is_built_refuses_the_call_before_its_start(verified, home, docker, monkeypatch, change):
+    """Failed before: a call read the scope as its worker took it, its images were built, which can take half an hour, and it started on
+    a host that a newer signature had taken out: the chain held the start after the signature."""
+    wide = verified[0]
+    narrow = copy.deepcopy(wide)
+    narrow.update(targets=["other.lab.test"], excluded=["juice-shop.lab.test"], resolved={"juice-shop.lab.test": []})
+    on_disk, built = [wide], []
+
+    def recheck():
+        if on_disk[0] is None:
+            raise scope.ScopeError("signature does not match")
+        return on_disk[0]
+
+    def ensure(folder, root=None, **_):
+        built.append(folder)
+        on_disk[0] = {"the host is taken out": narrow, "the same content signed anew": copy.deepcopy(wide), "the scope stops verifying": None}[change]
+        return f"knight-{folder}:test"
+
+    monkeypatch.setattr(run.images, "ensure", ensure)
+    (got,) = dispatch.execute_many([dict(SCAN)], wide, verified[2], workers=1, recheck=recheck)
+    kinds = [e["kind"] for e in audit.entries("lab-001")]
+    assert built
+    if change == "the same content signed anew":
+        assert got.status == "done" and "call_started" in kinds
+        return
+    assert got.status == "refused" and "call_started" not in kinds and docker.guards == [] and docker.resolve_guards == []
+    (entry,) = [e["data"] for e in audit.entries("lab-001") if e["kind"] == "call"]
+    if change == "the host is taken out":
+        # The operator's own doing, so no run credential and no injection pause counts it.
+        assert got.reasons == [credential.SCOPE_MOVED] and got.failure_class == failure.OPERATOR and not failure.counted(entry)
+    else:
+        assert got.reasons == ["run credential revoked: scope no longer verifies: signature does not match"] and entry["run_stopped"] is True

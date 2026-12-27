@@ -7169,6 +7169,39 @@ def test_a_retest_shows_a_verified_finding_fixed_and_a_later_one_reproduces_it(v
     assert back["verification"]["evidence_sha256"] == retests()[-1]["data"]["evidence_sha256"] != f["reproduce"]["evidence_sha256"]
 
 
+@needs_opa
+def test_a_retest_under_a_scope_signed_again_between_its_calls_never_shows_a_finding_fixed(verified, home, docker, monkeypatch, tmp_path, capsys):
+    # Failed before: the later calls ran under the new scope, and the entry "fixed" named the old.
+    f = sql_verified_by_knight(verified, docker, monkeypatch, tmp_path)
+    approvals = signed_calls(verified, tmp_path, "r1", "--retest", f["id"])
+    sql_replays(verified, monkeypatch, "fixed")
+    replay, passes = dispatch.execute_many, []
+
+    def execute_many(calls, verified_scope, *args, **kwargs):
+        # The operator signs the scope again once the first call is done. Each pass then asks as a call asks when it starts.
+        if passes:
+            doc = yaml.safe_load(verified[3].read_text())
+            doc["scope"]["targets"] = [*doc["scope"]["targets"], "added.lab.test"]
+            verified[3].write_text(yaml.safe_dump(doc))
+            scope.sign(verified[3], verified[1])
+        passes.append(len(calls))
+        try:
+            credential.RunCredential(ENGAGEMENT, {"r1"}, kwargs["recheck"], verified_scope).in_force()
+        except credential.CredentialError as exc:
+            return dispatch.Results(run.Result("refused", dict(c), reasons=[str(exc)]) for c in calls)
+        return replay(calls, verified_scope, *args, **kwargs)
+
+    monkeypatch.setattr(dispatch, "execute_many", execute_many)
+    capsys.readouterr()
+    assert retest_cli(verified, "r1", f["id"], "--workers", "1", "--approvals", str(approvals)) == 1
+    out = capsys.readouterr().out
+    assert passes == [1, 2] and cli.RETEST_SCOPE in out, out
+    # What it may write says it could not confirm, and names the scope its one finished call had.
+    assert [e["kind"] for e in retests()] in ([], ["finding_retest_cannot_confirm"])
+    assert all(e["data"]["scope_sha256"] == decision.scope_sha256(verified[0]) for e in retests())
+    assert {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]["status"] == "verified"
+
+
 @pytest.mark.parametrize("seen_again", [None, "before the retest read it", "after the retest read it"])
 def test_the_writer_takes_a_returned_findings_verdict_on_its_own_replays_and_on_none_older(home, tmp_path, monkeypatch, seen_again):
     # The writer's own check, asked as _append asks it. Failed before the fix: it wanted the first proof's evidence.

@@ -9187,3 +9187,16 @@ def test_the_pages_say_that_a_copy_of_the_store_opens_four_kinds_of_secret_witho
     assert "Nothing in such a copy opens a sealed object" not in model and "`toolkeys/`" in model
     for phrase in ("Four kinds of secret", "test account's password", "access token", "live credential an AI endpoint returned", "without the evidence passphrase"):
         assert phrase in effect, phrase
+
+
+def test_the_rows_on_a_scope_signed_again_and_on_the_key_file_alone_say_what_is_left() -> None:
+    """The row promised every call that had not started, and one still getting ready went on under the old scope; and
+    with the approval screen's row gone nothing said that the key file alone asks nobody."""
+    _gap, effect, _closed = _row_with(_gap_rows(), "A scope signed again reaches a running batch at its next call, never a call already started")
+    for phrase in ("once more when its images are ready", "before its approval is spent", "refused with class `operator`", "in the seconds after"):
+        assert phrase in effect, phrase
+    _gap, effect, closed = _row_with(_gap_rows(), "`knight approve` with the key file alone prints the call and signs it at once")
+    for phrase in ("nobody is asked", "`knight run --dry-run`", "8192 bytes", "`inputs/<hash>`"):
+        assert phrase in effect, phrase
+    _gap, effect, _closed = _row_with(_gap_rows(), "A pause or cancel by the operator writes no failure class, and one class is never written")
+    assert "whose scope was signed again while it got ready" in effect

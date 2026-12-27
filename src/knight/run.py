@@ -3985,12 +3985,15 @@ def execute(
     held: Callable[[], bool] | None = None,
     statuses: tuple[str, ...] = findings.CANDIDATE,
     at_decoy: Callable[[], None] | None = None,
+    scope_moved: Callable[[], tuple[str, bool] | None] | None = None,
 ) -> Result:
     """Check and run one call. `lane_stopped`, when given, returns why the call's lane was stopped, or None.
     `statuses` are the finding statuses a replay call may replay (replay_request): a candidate alone, unless the caller
     passes findings.REPLAYED: knight verify --retest for its own calls, and knight approve --call, whose dry run signs
     a retest's call file; knight run, a loop and every other caller leave it as it is.
 
+    `scope_moved`, when given, says once the call's images are ready, before any claim or approval, why the scope it was judged
+    under no longer stands, and whether the run is over (credential.RunCredential.moved).
     `run_stopped`, when given, returns why the whole run stopped (paused as likely injection, or its run
     credential revoked or expired), or None. `run_stopped` is asked before the run's claim, and both are asked
     before every DNS over HTTPS request that looks a name off the lab up and once more when that lookup and its
@@ -4037,7 +4040,7 @@ def execute(
     engagement = call.get("engagement") if isinstance(call, dict) else None
     if dry_run or not isinstance(engagement, str) or not paths.safe_id(engagement):
         with contextlib.ExitStack() as kept:
-            return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held, kept=kept, statuses=statuses, at_decoy=at_decoy)
+            return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held, kept=kept, statuses=statuses, at_decoy=at_decoy, scope_moved=scope_moved)
     with contextlib.ExitStack() as kept:
         try:
             kept.enter_context(supply.call_hold())
@@ -4051,7 +4054,7 @@ def execute(
             # (findings-C row 16).
             return Result("refused", call, reasons=[str(exc)], failure_class=failure.INFRA_TRANSIENT)
         kept.enter_context(reconcile.lease(engagement, call_id))
-        result = _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held, kept=kept, statuses=statuses, at_decoy=at_decoy)
+        result = _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held, kept=kept, statuses=statuses, at_decoy=at_decoy, scope_moved=scope_moved)
         if result.unstopped and not result.standing:
             # A removal that only passed its bound (a holder's docker rm under load) kept the
             # start, its claim and its address held until a human ran knight reconcile, so the next call at the
@@ -5894,6 +5897,7 @@ def _execute(
     held: Callable[[], bool] | None = None,
     kept: contextlib.ExitStack,
     statuses: tuple[str, ...] = findings.CANDIDATE, at_decoy: Callable[[], None] | None = None,
+    scope_moved: Callable[[], tuple[str, bool] | None] | None = None,
 ) -> Result:
     """execute's body, run under the lease of the call id execute minted. `kept` is execute's stack, which removes a
     framed call's temporary member files on every way out (FramedCapture.discard)."""
@@ -6578,6 +6582,11 @@ def _execute(
                     extra["failure"] = "harness"
                 return refuse([stamp_refused[0]], stamp_refused[1], run_wide=True)
             extra["isolation_basis"] = basis
+        # A scope signed again while this call was checked or its image built: asked first, since the read can take a while.
+        moved = scope_moved() if scope_moved is not None else None
+        if moved is not None:
+            extra.update({"run_stopped": True} if moved[1] else {})
+            return refuse([moved[0]], failure.POLICY if moved[1] else failure.OPERATOR)
         # A run paused or stopped while this call was checked or its image built: no claim, no approval spent.
         halted_why = run_stopped() if run_stopped else None
         if halted_why:

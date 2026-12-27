@@ -74,6 +74,10 @@ UNCOUNTED = tuple(failure.MARKS)
 # The pauses before each retry of a renewal that failed on Knight's own infrastructure (TRANSIENT). The failure after
 # the last pause revokes the credential with its reason.
 RENEW_RETRY_SECONDS = (1, 5, 15)
+# What a call is refused with when the operator signed another scope while it got ready (RunCredential.moved).
+SCOPE_MOVED = "the scope was signed again while this call got ready, so it was not started; run it again"
+# How often a call that waits for another reader of the scope looks whether the run was stopped meanwhile.
+TURN_LOOK_SECONDS = 0.1
 # How long the end of a run waits for a renewal under way.
 RENEWER_END_SECONDS = 5
 # How long the end of a run waits for a kill still under way, a lane's or a proof's stop with its entries.
@@ -113,7 +117,7 @@ class _Transient(Exception):
 def _transient(what: str, exc: BaseException) -> _Transient:
     # Every reason here reaches the audit chain. A scope check reaches the owner's proof and the libraries under it,
     # whose exceptions Knight did not write, so each is named by its type, its number and its hash (doh._failure), never
-    # its text. A chain lock that stayed held is Knight's own error and keeps its words (_renew_once).
+    # its text. A chain lock that stayed held is Knight's own error and keeps its words (_verified_again, _renew_once).
     return _Transient(f"{what}: {doh._failure(exc)}", failure.of_error(exc, failure.INFRA_TRANSIENT))
 
 
@@ -149,10 +153,12 @@ class RunCredential:
         self.run_ids = set(run_ids)
         self.run_id = ",".join(sorted(self.run_ids))
         self._recheck = recheck
+        # One reader of the scope file at a time: the renewal and each call read it through the same checks (_read).
+        self._reading = threading.Lock()
         self.scope = scope
         # Held through a renewal, its wait for the chain's lock included.
         self._lock = threading.Lock()
-        # Held only to read or set the two below, never while anything is written, so a revocation waits for nothing.
+        # Held only to read or set the scope and the two below, never while anything is written, so a revocation waits for nothing.
         self._state = threading.Lock()
         # Held through the write of the revocation's entry, so the renewal and the run's end never both write it.
         self._writing = threading.Lock()
@@ -307,13 +313,84 @@ class RunCredential:
         except Exception:  # noqa: BLE001, S110 - the retry and the revocation never depend on this entry
             pass
 
-    def _renew_once(self) -> bool:
-        """One renewal attempt: True when renewed, False when revoked; raises _Transient for a failure renew retries."""
-        with self._lock:
+    def in_force(self) -> dict[str, Any]:
+        """The signed scope as its file says now, for a call about to start, through every check a renewal makes of it (_read).
+
+        A scope signed again while the run goes on, one that takes a host out among them, reaches the next call this way and
+        not only the credential's window. Raises CredentialError when the read revoked the credential or
+        the run is over. A read that fails on Knight's own infrastructure is tried again as a renewal's is."""
+        for attempt, pause in enumerate((*RENEW_RETRY_SECONDS, None), start=1):
+            try:
+                scope = self._read()
+            except _Transient as exc:
+                if self.revoked_reason is not None:
+                    # As in renew: the check stopped the run, and what failed is an entry of that stop.
+                    break
+                self._renew_failed(attempt, exc)
+                if pause is None:
+                    self.revoke(f"the scope could not be read for a call after {attempt} tries: {exc.reason}")
+                elif self.wait(pause):
+                    raise CredentialError("the run is over, so no call starts") from exc
+                continue
+            if scope is not None:
+                return scope
+            break
+        raise CredentialError(f"run credential revoked: {self.revoked_reason}")
+
+    def moved(self, judged: dict[str, Any]) -> tuple[str, bool] | None:
+        """Why a call judged under the scope `judged` must not start, asked once more when what it needs is ready, since an image can
+        take half an hour to build: its words, and whether the run itself is over. None when the scope file still says the same. A
+        scope signed anew with the same content is the same one. It reads the file as in_force does, so it can write a proof's entry
+        and is never asked under the chain's lock."""
+        try:
+            now = self.in_force()
+        except CredentialError as exc:
+            return str(exc), True
+        return None if scope_file.canonical_bytes(now) == scope_file.canonical_bytes(judged) else (SCOPE_MOVED, False)
+
+    def _read(self) -> dict[str, Any] | None:
+        """The scope file verified again, for this engagement, inside its window and not halted; None when it is not and the
+        credential is revoked for it, or was before; raises _Transient for a failure of Knight's own. The scope it returns is
+        kept as the credential's own before another reader starts, so an older read never takes the place of a newer one."""
+        if not self._turn():
+            return None
+        try:
+            if self.revoked_reason is not None:
+                return None
+            scope = self._verified_again()
+            if scope is None:
+                return None
+            reason = None
+            if scope.get("engagement", self.engagement) != self.engagement:
+                reason = "the scope file is now for another engagement than this run's"
+            elif not _in_window(scope, _now()):
+                reason = "outside the engagement window"
+            elif audit.halted(self.engagement) or scope.get("halted") is not False:
+                reason = "engagement halted"
+            if reason:
+                self.revoke(reason)
+                return None
+            with self._state:
+                if self.revoked_reason is not None:
+                    return None
+                self.scope = scope
+            return scope
+        finally:
+            self._reading.release()
+
+    def _turn(self) -> bool:
+        """Wait for the reader before this one and take its place; False, with nothing taken, once the credential is revoked. A
+        read that stops the run holds its place while it kills, up to STOP_END_SECONDS, and a call waiting here is refused
+        at once meanwhile, never given up on as one still running."""
+        while not self._reading.acquire(timeout=TURN_LOOK_SECONDS):
             if self.revoked_reason is not None:
                 return False
+        return True
+
+    def _verified_again(self) -> dict[str, Any] | None:
+        """What the caller's recheck returns, or None once a scope that does not verify revoked the credential."""
         try:
-            scope = self._recheck()
+            return self._recheck()
         except audit.LockTimeout as exc:
             # The audit chain's own words: which writer held the lock, and for how long.
             raise _Transient(f"the scope could not be checked again: {exc}", exc.failure_class) from exc
@@ -322,18 +399,14 @@ class RunCredential:
         except (scope_file.ScopeError, audit.AuditError) as exc:
             # Knight's own words about the operator's scope file, its signatures and the chain, which no target writes.
             self.revoke(f"scope no longer verifies: {exc}")
-            return False
+            return None
         except Exception as exc:  # noqa: BLE001 - any other failure to re-verify is a failed check
             self.revoke(f"scope no longer verifies: the check raised {doh._failure(exc)}")
-            return False
-        now = _now()
-        reason = None
-        if not _in_window(scope, now):
-            reason = "outside the engagement window"
-        elif audit.halted(self.engagement) or scope.get("halted") is not False:
-            reason = "engagement halted"
-        if reason:
-            self.revoke(reason)
+            return None
+
+    def _renew_once(self) -> bool:
+        """One renewal attempt: True when renewed, False when revoked; raises _Transient for a failure renew retries."""
+        if self._read() is None:
             return False
         counted: list[str] = []
 
@@ -360,7 +433,6 @@ class RunCredential:
                 if self.revoked_reason is not None:
                     return False
                 self._issue("renew", unrefused)
-                self.scope = scope
             with self._state:
                 # A revocation that landed between the renewal's entry and its token names the token before it, and the
                 # chain would then show the new one alive: it is written for the new one too.

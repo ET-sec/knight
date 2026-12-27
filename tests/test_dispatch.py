@@ -70,6 +70,56 @@ def test_workers_run_calls_at_the_same_time(tracker):
     assert [r.call["run_id"] for r in results] == [c["run_id"] for c in calls]  # order kept
 
 
+WINDOW = {"start": "2026-01-01T00:00:00Z", "end": "2099-01-01T00:00:00Z"}
+
+
+@pytest.mark.parametrize("lane", ["scout", "osint"])
+def test_each_call_of_a_batch_runs_under_the_scope_in_force_as_it_starts(tmp_path, monkeypatch, idle_daemons, lane):
+    # Failed before: every call ran under the copy read when the run began, so a host the
+    # client had taken out was reached until the run ended.
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    wide = {"engagement": "lab-001", "halted": False, "window": WINDOW, "excluded": []}
+    on_disk, seen = [wide], []
+
+    def ran(c, held_to, *args, **kwargs):
+        seen.append(held_to)
+        # The client takes a host out while the first call runs, and the operator signs the scope again.
+        on_disk[0] = dict(wide, excluded=["b.lab.test"])
+        return run.Result("done", dict(c))
+
+    monkeypatch.setattr(run, "execute", ran)
+    monkeypatch.setattr(osint, "execute", ran)
+    monkeypatch.setattr(dispatch, "_lookup", lambda c: c)
+    calls = [dict(call("a.lab.test", 0), lane=lane), dict(call("b.lab.test", 0), lane=lane)]
+    dispatch.execute_many(calls, wide, Path("x"), workers=1, recheck=lambda: on_disk[0])
+    assert [s["excluded"] for s in seen] == [[], ["b.lab.test"]]
+
+
+def test_a_scope_that_stops_verifying_starts_no_further_call_of_a_batch(tmp_path, monkeypatch, idle_daemons):
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    good, asked, ran = {"engagement": "lab-001", "halted": False, "window": WINDOW}, [], []
+
+    def recheck():
+        asked.append(1)
+        if len(asked) > 1:
+            raise scope.ScopeError("signature does not match")
+        return good
+
+    monkeypatch.setattr(run, "execute", lambda c, *a, **k: ran.append(c["target"]) or run.Result("done", dict(c)))
+    first, second = dispatch.execute_many([call("a.lab.test", 0), call("b.lab.test", 0)], good, Path("x"), workers=1, recheck=recheck)
+    assert (first.status, second.status, ran) == ("done", "refused", ["a.lab.test"])
+    assert second.reasons == ["run credential revoked: scope no longer verifies: signature does not match"]
+
+
+def test_every_command_hands_the_dispatcher_a_way_to_read_the_scope_again():
+    # With no recheck a batch has no file to read, and only tests may run one so.
+    import ast
+
+    calls = [(path.name, node) for path in sorted((ROOT / "src" / "knight").glob("*.py")) for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+             if isinstance(node, ast.Call) and getattr(node.func, "attr", getattr(node.func, "id", "")) == "execute_many"]
+    assert len(calls) >= 5 and all(any(k.arg == "recheck" for k in node.keywords) for _name, node in calls), [name for name, _ in calls]
+
+
 def test_one_target_never_gets_more_than_its_limit(tracker):
     calls = [call("juice-shop.lab.test", i) for i in range(8)]
     dispatch.execute_many(calls, {}, Path("x"), workers=8, per_target=2)

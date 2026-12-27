@@ -8,7 +8,9 @@ of a turn as a child command and names the scope it began under: with
 `--expect-scope HASH` a child refuses to start under another scope, and its
 recheck raises on another, which revokes the run credential at the next
 renewal through the path a scope that stopped verifying already takes
-(credential.py `_renew_once`). Without the option nothing changes.
+(credential.py `_verified_again`), and each call asks the same. Without the
+option nothing changes, but for `knight verify --retest`, whose calls are held to
+the scope the retest began with.
 """
 
 import json
@@ -140,6 +142,35 @@ def test_a_scope_signed_again_mid_run_revokes_the_credential_at_the_next_renewal
     # Signing the first scope back does not bring a revoked credential back.
     sign_again(path, keys, targets=yaml.safe_load(EXAMPLE.read_text())["scope"]["targets"])
     assert sha256_of(path, keys) == sha and not cred.renew()
+
+
+@pytest.mark.parametrize("option", [False, True], ids=["alone", "with --expect-scope"])
+def test_a_retest_is_held_to_the_scope_it_began_with(home, tmp_path, keys, seen, option):
+    # Its entry names that scope. Failed before: a retest's calls took up the new scope.
+    path = signed(tmp_path, keys)
+    sha = sha256_of(path, keys)
+    cli.main([*commands(tmp_path, path, keys)["verify"], "--retest", "F-" + "a" * 16, *(["--expect-scope", sha] if option else [])])
+    cred = credential.RunCredential(ENGAGEMENT, {"v1"}, seen["verify"]["recheck"], seen["verify"]["scope"])
+    assert decision.scope_sha256(cred.in_force()) == sha
+    sign_again(path, keys, targets=["juice-shop.lab.test", "added.lab.test"])
+    with pytest.raises(credential.CredentialError, match="scope no longer verifies"):
+        cred.in_force()
+    # In words of its own when nobody gave --expect-scope, and in that option's when somebody did.
+    assert ("--expect-scope" in cred.revoked_reason) is option and (cli.RETEST_SCOPE in cred.revoked_reason) is not option
+    assert decision.scope_sha256(cred.scope) == sha
+
+
+def test_a_retest_under_a_scope_signed_as_halted_says_halted_and_the_same_scope_signed_anew_goes_on(home, tmp_path, keys, seen):
+    #  Failed before: a halt was told as "signed again; run the retest again".
+    path = signed(tmp_path, keys)
+    cli.main([*commands(tmp_path, path, keys)["verify"], "--retest", "F-" + "a" * 16])
+    cred = credential.RunCredential(ENGAGEMENT, {"v1"}, seen["verify"]["recheck"], seen["verify"]["scope"])
+    sign_again(path, keys)
+    assert cred.in_force()["halted"] is False
+    sign_again(path, keys, halted=True)
+    with pytest.raises(credential.CredentialError, match="revoked: engagement halted"):
+        cred.in_force()
+    assert cred.revoked_reason == "engagement halted"
 
 
 @pytest.mark.parametrize("site", ["run", "verify"])

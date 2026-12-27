@@ -248,6 +248,112 @@ def test_a_renewal_keeps_the_scope_it_verified(home):
     assert c.renew() and c.scope is newer
 
 
+def test_a_call_gets_the_scope_as_its_file_says_now_and_writes_no_renewal_for_it(home):
+    # Failed before: only a renewal read the file again, and no call was handed it.
+    on_disk = [SCOPE]
+    c = credential.RunCredential("lab-001", {"r1"}, lambda: on_disk[0], SCOPE)
+    assert c.in_force() is SCOPE
+    on_disk[0] = dict(SCOPE, excluded=["juice-shop.lab.test"])
+    assert c.in_force() is on_disk[0] and c.scope is on_disk[0]
+    assert kinds() == ["credential_issue"]
+
+
+@pytest.mark.parametrize(("change", "why"), [
+    ({"engagement": "lab-002"}, "the scope file is now for another engagement than this run's"),
+    ({"halted": True}, "engagement halted"),
+    ({"window": {"start": "2026-01-01T00:00:00Z", "end": "2026-01-02T00:00:00Z"}}, "outside the engagement window"),
+], ids=["another engagement", "halted", "closed"])
+def test_a_scope_no_call_may_run_under_revokes_at_the_next_call_and_at_the_next_renewal(home, change, why):
+    for ask in (lambda c: c.in_force(), lambda c: c.renew() or c.check()):
+        c = credential.RunCredential("lab-001", {"r1"}, lambda: SCOPE | change, SCOPE)
+        with pytest.raises(credential.CredentialError, match=f"revoked: {why}"):
+            ask(c)
+        assert c.revoked_reason == why and c.scope is SCOPE
+
+
+def test_a_read_that_fails_on_knights_own_side_is_tried_again_for_a_call_and_revokes_after_the_last_try(home, monkeypatch):
+    c = credential.RunCredential("lab-001", {"r1"}, flaky(1), SCOPE)
+    waits = waits_of(c, monkeypatch)
+    assert c.in_force()["engagement"] == "lab-001" and waits == [credential.RENEW_RETRY_SECONDS[0]]
+    c = credential.RunCredential("lab-001", {"r2"}, flaky(99), SCOPE)
+    waits = waits_of(c, monkeypatch)
+    with pytest.raises(credential.CredentialError, match="could not be read for a call after 4 tries"):
+        c.in_force()
+    assert waits == list(credential.RENEW_RETRY_SECONDS)
+
+
+def test_an_older_read_never_takes_the_place_of_a_newer_one(home):
+    # One reader reads while another waits, so what the second reads and keeps is the newer.
+    import threading
+
+    older, newer, reading, go = dict(SCOPE, excluded=["older"]), dict(SCOPE, excluded=["newer"]), threading.Event(), threading.Event()
+    on_disk = [older]
+
+    def recheck():
+        got = on_disk[0]
+        if got is older:
+            reading.set()
+            assert go.wait(30)
+        return got
+
+    c = credential.RunCredential("lab-001", {"r1"}, recheck, SCOPE)
+    first = threading.Thread(target=c.in_force)
+    first.start()
+    assert reading.wait(30)
+    on_disk[0] = newer
+    second = threading.Thread(target=c.in_force)
+    second.start()
+    go.set()
+    first.join(30)
+    second.join(30)
+    assert not first.is_alive() and not second.is_alive() and c.scope is newer
+
+
+def test_a_call_whose_read_stopped_the_run_is_refused_at_once_and_reads_no_second_time(home):
+    # What failed is an entry of the stop, which the run's end tries again, so a call neither
+    # waits for the retries nor writes a failed renewal. It would have waited 21 seconds and written three.
+    asked = []
+
+    def recheck():
+        asked.append(1)
+        c.revoke("the owner's proof stopped holding")
+        raise OSError("no space left")
+
+    c = credential.RunCredential("lab-001", {"r1"}, recheck, SCOPE)
+    with pytest.raises(credential.CredentialError, match="revoked: the owner's proof stopped holding"):
+        c.in_force()
+    assert asked == [1] and kinds() == ["credential_issue", "credential_revoke"]
+
+
+def test_a_call_waiting_to_read_the_scope_is_refused_while_another_read_still_kills(home):
+    # A stop revokes in memory, then kills, which can take minutes: a call that waits for its turn learns of it at once.
+    import threading
+
+    killing, over = threading.Event(), threading.Event()
+
+    def recheck():
+        c.revoke("the owner's proof stopped holding", after=lambda: (killing.set(), over.wait(30)))
+        return SCOPE
+
+    def reads():
+        with pytest.raises(credential.CredentialError, match="revoked: the owner's proof stopped holding"):
+            c.in_force()
+        done.append(over.is_set())
+
+    c, done = credential.RunCredential("lab-001", {"r1"}, recheck, SCOPE), []
+    first, second = threading.Thread(target=reads), threading.Thread(target=reads)
+    first.start()
+    try:
+        assert killing.wait(30)
+        second.start()
+        second.join(10)
+        assert done == [False]
+    finally:
+        over.set()
+        first.join(30)
+    assert done == [False, True]
+
+
 def test_revoking_twice_records_once(home):
     c = cred()
     c.revoke("one")

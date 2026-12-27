@@ -151,6 +151,7 @@ machines pull jobs from one Postgres queue ordered by priority
 from __future__ import annotations
 
 import contextlib
+import functools
 import heapq
 import re
 import threading
@@ -485,6 +486,37 @@ def _named_at_decoy(call: dict[str, Any]) -> Any:
         return loot.TYPED
 
 
+def _raised(call: dict[str, Any], exc: Exception, scope: dict[str, Any]) -> run.Result | osint.Result:
+    """A call that raised out of its lane: refused, and recorded under `scope` as infra_fatal (infra_transient for a chain lock wait) when it names an engagement and a run id.
+
+    The reason is fixed words and the exception's type name, Knight's or Python's own word, since its text can
+    quote what a tool, a target or a source wrote and the chain outlives the engagement's evidence. A call keeps
+    the text, cleaned and capped (parse.clean), in its sealed run record alone, under run.LANE_RAISED; a lookup,
+    whose refusal has no sealed record, hands the text to osint.record_refusal, which seals it for the key holder
+    once the call is checked and names the object in its query (osint._keep_raised). A type name without a name's form
+    (_type_name) is written as UNNAMED, in the reason and the detail alike. An exception whose text cannot be read
+    (its __str__ raises) leaves the type name alone as the detail, so the worker lives."""
+    name = _type_name(exc)
+    why = f"the call raised {name} out of its lane"
+    # A chain lock that stayed held carries infra_transient; anything else is infra_fatal.
+    cls = failure.of_error(exc, failure.INFRA_FATAL)
+    result = run.Result("refused", dict(call), reasons=[why], failure_class=cls)
+    if call.get("lane") != osint.LANE:
+        try:
+            detail = parse.clean(f"{name}: {exc}") or name
+        except Exception:  # noqa: BLE001 - a text that cannot be read is no reason to kill the worker
+            detail = name
+        result.detail, result.reason_code = [detail], run.LANE_RAISED
+    if isinstance(call.get("engagement"), str) and isinstance(call.get("run_id"), str):
+        try:
+            if call.get("lane") == osint.LANE:
+                return osint.record_refusal(_lookup(call), scope, [why], failure_class=cls, raised=_said(name, exc))
+            return _recorded(result, scope)
+        except Exception:  # noqa: BLE001 - the record is best effort; the call is refused either way
+            pass
+    return result
+
+
 def execute_many(
     calls: list[dict[str, Any]],
     verified_scope: dict[str, Any],
@@ -514,6 +546,10 @@ def execute_many(
 
     One `prover` serves the whole run, so an owner's proof is checked before the first call to its
     target and reused for `Prover.after(scope)`; `recheck` should check it again (Prover.recheck).
+    `recheck` reads and verifies the scope file again. Each call asks it as it starts, once it holds its target's slot, and
+    runs under the scope it returns, so one signed again during the run reaches every call that has not started,
+    one still getting ready too, which asks once more when its images are ready (RunCredential.moved); a call already
+    started keeps the scope it read. With no `recheck` there is no file to read, and `verified_scope` stands.
     `reader` is the engagement's reader the command unlocked for the run's replay calls (run.replay_reader), and
     `statuses` the finding statuses they may replay, which only knight verify --retest widens (run.execute).
     `call_ids`, when given, holds one id per call, in the calls' order: 32 lowercase hex digits each, no two the
@@ -581,45 +617,22 @@ def execute_many(
 
         return why
 
+    def latest() -> dict[str, Any]:
+        """The scope last read, which a refusal is recorded under."""
+        return cred.scope if cred is not None and cred.scope is not None else verified_scope
+
     def refused(call: dict[str, Any], why: str, **marks: bool) -> run.Result | osint.Result:
         """A call refused before it runs. A lookup is recorded even so, marked with the stop it follows."""
         if call.get("lane") == osint.LANE:
             try:
-                return osint.record_refusal(_lookup(call), verified_scope, [why], **marks)
+                return osint.record_refusal(_lookup(call), latest(), [why], **marks)
             except osint.OsintError:
                 # A call of the wrong shape is recorded nowhere, as osint.execute records none; it is still refused.
                 pass
         return run.Result("refused", dict(call), reasons=[why], failure_class=failure.of(marks))
 
     def raised(call: dict[str, Any], exc: Exception) -> run.Result | osint.Result:
-        """A call that raised out of its lane: refused, and recorded as infra_fatal (infra_transient for a chain lock wait) when it names an engagement and a run id.
-
-        The reason is fixed words and the exception's type name, Knight's or Python's own word, since its text can
-        quote what a tool, a target or a source wrote and the chain outlives the engagement's evidence. A call keeps
-        the text, cleaned and capped (parse.clean), in its sealed run record alone, under run.LANE_RAISED; a lookup,
-        whose refusal has no sealed record, hands the text to osint.record_refusal, which seals it for the key holder
-        once the call is checked and names the object in its query (osint._keep_raised). A type name without a name's form
-        (_type_name) is written as UNNAMED, in the reason and the detail alike. An exception whose text cannot be read
-        (its __str__ raises) leaves the type name alone as the detail, so the worker lives."""
-        name = _type_name(exc)
-        why = f"the call raised {name} out of its lane"
-        # A chain lock that stayed held carries infra_transient; anything else is infra_fatal.
-        cls = failure.of_error(exc, failure.INFRA_FATAL)
-        result = run.Result("refused", dict(call), reasons=[why], failure_class=cls)
-        if call.get("lane") != osint.LANE:
-            try:
-                detail = parse.clean(f"{name}: {exc}") or name
-            except Exception:  # noqa: BLE001 - a text that cannot be read is no reason to kill the worker
-                detail = name
-            result.detail, result.reason_code = [detail], run.LANE_RAISED
-        if isinstance(call.get("engagement"), str) and isinstance(call.get("run_id"), str):
-            try:
-                if call.get("lane") == osint.LANE:
-                    return osint.record_refusal(_lookup(call), verified_scope, [why], failure_class=cls, raised=_said(name, exc))
-                return _recorded(result, verified_scope)
-            except Exception:  # noqa: BLE001 - the record is best effort; the call is refused either way
-                pass
-        return result
+        return _raised(call, exc, latest())
 
     def one(call: dict[str, Any], n: int, call_id: str | None) -> run.Result | osint.Result:
         # An id is passed on only when the caller gave one, so a run without call_ids calls each lane as it always did.
@@ -646,9 +659,13 @@ def execute_many(
             # The lane asks the hold once more at each of its checks up to the call's first chain write, after its own
             # stops, so a hold that lands while the call prepares hands it back too, with nothing written for it.
             held = (lambda: not hold()) if hold is not None else None
+            in_force = verified_scope
             if cred is not None:
                 try:
                     cred.check()
+                    if recheck is not None:
+                        in_force = cred.in_force()
+                        given["scope_moved"] = functools.partial(cred.moved, in_force)
                 except credential.CredentialError as exc:
                     return refused(call, str(exc), run_stopped=True)
             if call.get("lane") == osint.LANE:
@@ -658,7 +675,7 @@ def execute_many(
                     # The lookup is held to this read: under admin mode its start says so, as a call's commit does.
                     pinned = anchor.require("recon")
                     # The run's stops, asked by the lane before it resolves, after its rate wait and around its guard.
-                    looked = osint.execute(_lookup(call), verified_scope, lane_stopped=check, run_stopped=run_stopped, public_key=public_key, pinned=pinned, held=held, **given)
+                    looked = osint.execute(_lookup(call), in_force, lane_stopped=check, run_stopped=run_stopped, public_key=public_key, pinned=pinned, held=held, **given)
                 except Exception as exc:  # noqa: BLE001 - one bad call must not stop the batch
                     return raised(call, exc)
                 return HeldBack("refused", dict(call), reasons=[HELD_BACK], failure_class=failure.OPERATOR) if looked.held_back else looked
@@ -667,7 +684,7 @@ def execute_many(
             try:
                 ran = run.execute(
                     call,
-                    verified_scope,
+                    in_force,
                     public_key,
                     approval_doc=approval_doc if isinstance(approval_doc, dict) else None,
                     batch_doc=batch_doc,

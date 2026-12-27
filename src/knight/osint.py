@@ -1338,6 +1338,7 @@ def execute(
     call_id: str | None = None,
     held: Callable[[], bool] | None = None,
     at_decoy: Callable[[], None] | None = None,
+    scope_moved: Callable[[], tuple[str, bool] | None] | None = None,
 ) -> Result:
     """Check and run one osint call, record every query, and keep what it found as candidate facts.
 
@@ -1353,6 +1354,7 @@ def execute(
     `call_id`, when given, is the id the lookup runs under in place of a new one: knightd hands each lookup the id its
     queue row holds (dispatch.execute_many `call_ids`). It must be 32 lowercase hex digits, else OsintError before any
     entry or lease. The call document never names it.
+    `scope_moved`, when given, is asked once the rate wait ends, as run.execute asks it.
     `held`, when given, is the caller's hold, asked without waiting, as run.execute asks it: after the run and lane
     stops once the gate passes the destination's name, again once the images are ready, before the writer card and
     the tool set, again once the rate wait ends, just before the lookup's start entry, its first chain write of its
@@ -1370,10 +1372,10 @@ def execute(
     # A lookup for an engagement the scope does not name takes no lease under it either; _execute refuses it.
     if not isinstance(engagement, str) or not paths.safe_id(engagement) or keystore.scope_refusal(engagement, verified_scope):
         return _execute(call, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=via, redirects=redirects, public_key=public_key, call_id=call_id,
-                        pinned=pinned, held=held, at_decoy=at_decoy)
+                        pinned=pinned, held=held, at_decoy=at_decoy, scope_moved=scope_moved)
     with reconcile.lease(engagement, call_id):
         return _execute(call, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=via, redirects=redirects, public_key=public_key, call_id=call_id,
-                        pinned=pinned, held=held, at_decoy=at_decoy)
+                        pinned=pinned, held=held, at_decoy=at_decoy, scope_moved=scope_moved)
 
 
 def _refusal(call: dict[str, Any], call_id: str, result: Result, reasons: list[str], status: str, marks: dict[str, bool], absent: dict[str, str],
@@ -1446,6 +1448,7 @@ def _execute(
     pinned: anchor.Anchor | None = None,
     held: Callable[[], bool] | None = None,
     at_decoy: Callable[[], None] | None = None,
+    scope_moved: Callable[[], tuple[str, bool] | None] | None = None,
 ) -> Result:
     """Check and run one osint call under the call id `call_id` (execute), record every query, and keep what it found.
 
@@ -1764,6 +1767,10 @@ def _execute(
             wait = max(wait, interval - (at.timestamp() - last))
         if wait > 0:
             sleep(wait)
+        # A scope signed again while this lookup got ready or waited: asked first, since the read can take a while.
+        signed_again = scope_moved() if scope_moved is not None else None
+        if signed_again is not None:
+            return refuse([signed_again[0]], cls=failure.POLICY if signed_again[1] else failure.OPERATOR, **({"run_stopped": True} if signed_again[1] else {}))
         # The wait can last the source's whole interval, 12 seconds for crt.sh: a run paused or a lane stopped in
         # that time reaches no container, and the lock stamps no send.
         stop = run_or_lane()
@@ -1974,7 +1981,7 @@ def _execute(
         again = {k: call[k] for k in CALL_FIELDS}
         # The next hop is a call of its own, checked like the first, and it follows the same run and lane stops and asks
         # the caller's hold the same way.
-        hop = execute(again, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=nxt, redirects=redirects - 1, public_key=public_key, held=held, at_decoy=at_decoy)
+        hop = execute(again, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=nxt, redirects=redirects - 1, public_key=public_key, held=held, at_decoy=at_decoy, scope_moved=scope_moved)
         if hop.held_back:
             # The first fetch wrote its start and its query, so the lookup cannot go back to queued: the held hop is a
             # refusal of its own, recorded, and the lookup finishes with it.

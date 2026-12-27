@@ -1222,15 +1222,33 @@ def _verify_expected(scope_path: Path, pub: Path, expected: str | None, read_onl
 
     knight run and knight verify hold the scope to it at the start, so a command started under another scope than
     --expect-scope names makes no call. knight run --calls and knight verify call it again in the recheck they hand the dispatcher,
-    before the owner's proofs are checked again: there the error revokes the run credential at its next renewal
-    (credential.py `_renew_once`), as a scope that stopped verifying does, and it is never retried, since ScopeError is
+    before the owner's proofs are checked again: there the error revokes the run credential at the next call or renewal
+    (credential.py `_verified_again`), as a scope that stopped verifying does, and it is never retried, since ScopeError is
     none of credential.TRANSIENT. The revocation's reason carries that path's own first words, "scope no longer
     verifies: ", before this error's: the scope's signature does verify there, under another hash, and the words after say so. A revoked
-    credential starts no further call; a tool already running runs to its end (dispatch.py). Without the option a
-    renewal adopts whatever scope verifies, as before. knight plan hands the hash to the planner, which holds its own
+    credential starts no further call; a tool already running runs to its end (dispatch.py). Without the option each
+    call and each renewal takes the scope that verifies as it stands then (dispatch.execute_many). knight plan hands the hash to the planner, which holds its own
     one read of the scope file to it (plan.make), and its dry run checks the second read it makes here.
     """
     return scope.verify(scope_path, pub, read_only=read_only, expected=expected)
+
+
+# Why a retest's calls end when the scope is signed again under them, with no --expect-scope given.
+RETEST_SCOPE = "the scope was signed again with another content during this retest, whose entry names the one it began with; run the retest again"
+
+
+def _verify_reads(args: argparse.Namespace, prover: authorize.Prover, expected: str | None, began: dict[str, Any]) -> dict[str, Any]:
+    """The scope file as knight verify's calls and renewals read it again, its owner's side asked (Prover.recheck). The entry
+    --retest writes names the scope the retest began with (verifier.plan_retest), so each of its calls runs under that scope or
+    not at all: another one, however well it verifies, revokes the run credential, and the retest confirms nothing.
+
+    The owner's side is asked first, since in letter mode another summary, a withdrawn callback or a proof that is gone kills
+    the running call too, which this check does not (decision 0030, point 20). A scope signed as halted is handed on, and the
+    credential refuses it as one (RunCredential._read)."""
+    read = prover.recheck(_verify_expected(Path(args.scope), Path(args.pub), expected))
+    if args.retest is not None and read.get("halted") is False and decision.scope_sha256(read) != decision.scope_sha256(began):
+        raise scope.AnotherScope(RETEST_SCOPE)
+    return read
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -3858,8 +3876,8 @@ def _verify_findings(args: argparse.Namespace) -> int:
         only=args.finding,
         workers=args.workers,
         # Each renewal re-reads and re-verifies the scope file from disk, and checks again any owner proof that is due.
-        # With --expect-scope a scope that verifies and is another raises first, which revokes the run credential.
-        recheck=lambda: prover.recheck(_verify_expected(Path(args.scope), Path(args.pub), expected)),
+        # With --expect-scope or --retest a scope that verifies and is another raises, which revokes the run credential.
+        recheck=lambda: _verify_reads(args, prover, expected, verified),
         prover=prover,
         dry_run=args.dry_run,
         approvals=Path(args.approvals) if args.approvals else None,
@@ -4900,7 +4918,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument("--ledger", help="spent nonce database (default $KNIGHT_HOME/approvals.db)")
     run_cmd.add_argument("--allow-rootful", action="store_true", help="run exploit or capture work on a rootful runtime; recorded in the run record")
     run_cmd.add_argument("--dry-run", action="store_true", help="print the call with its argument hash and exec_sha256 and the command, run nothing; with --calls, print each call's command, both hashes and the gate's answer before the name lookup, and write nothing")
-    run_cmd.add_argument("--expect-scope", metavar="HASH", help=EXPECT_SCOPE_HELP + "; with --calls, once the run credential's next renewal reads a scope "
+    run_cmd.add_argument("--expect-scope", metavar="HASH", help=EXPECT_SCOPE_HELP + "; with --calls, once the next call or the run credential's next renewal reads a scope "
                          "signed again, no further call starts, and a call whose tool is already running runs to its end")
     run_cmd.add_argument("--detach", action="store_true", help="hand the --calls file to knightd, starting it when none runs, and return once its calls are queued; knight status shows them")
     run_cmd.add_argument("--interactive", action="store_true", help="with --detach: queue the calls in the interactive class, P2, which only the operator sets")
@@ -4984,7 +5002,7 @@ def build_parser() -> argparse.ArgumentParser:
                             help="the signed approvals for those calls, each under its call file's name; without one, such a request is skipped")
     _verify_replay_options(verify_cmd)
     _verify_ai_options(verify_cmd)
-    verify_cmd.add_argument("--expect-scope", metavar="HASH", help=EXPECT_SCOPE_HELP + "; once the run credential's next renewal reads a scope "
+    verify_cmd.add_argument("--expect-scope", metavar="HASH", help=EXPECT_SCOPE_HELP + "; once the next call or the run credential's next renewal reads a scope "
                             "signed again, no further replay call starts, and one whose tool is already running runs to its end")
     _passphrase_option(verify_cmd)
     verify_cmd.set_defaults(func=_verify_findings)

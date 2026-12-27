@@ -4919,6 +4919,21 @@ def test_a_stop_that_comes_during_the_rate_wait_sends_nothing(signed, box, monke
 
 
 @needs_opa
+@pytest.mark.parametrize("moved, cls, marked", [(("signed again", False), failure.OPERATOR, None), (("the run is over", True), failure.POLICY, True)])
+def test_a_scope_signed_again_during_the_rate_wait_sends_nothing(signed, box, monkeypatch, moved, cls, marked):
+    """Failed before: a lookup read the scope as its worker took it, waited out the source's rate and was sent under the old one."""
+    box.outputs = [crtsh_reply()]
+    assert go(box, call(run_id="r0"), verified(signed)).status == "done"
+    lock = run.knight_home() / "osint-locks" / "crtsh.lock"
+    stamped = lock.read_text()
+    result = go(box, call(run_id="r0"), verified(signed), scope_moved=lambda: moved if box.sleeps else None)
+    assert result.status == "refused" and result.reasons == [moved[0]] and result.failure_class == cls
+    assert len(box.sleeps) == 1 and len(box.cmds) == 1 and lock.read_text() == stamped
+    q = entries(osint.QUERY)[-1]
+    assert q["sent"] is False and q.get("run_stopped") is marked
+
+
+@needs_opa
 def test_an_osint_lane_stopped_once_the_guard_is_up_stops_the_fetch(signed, box):
     # Starting a guard can take a while. A lane stopped in that time stops a tool before it starts; the fetch went on.
     box.outputs = [crtsh_reply()]

@@ -73,6 +73,23 @@ def test_a_batch_runs_each_rank_once(home, tmp_path, keys, capsys, docker):
     assert "already used" in capsys.readouterr().out
 
 
+def test_a_planned_run_ends_where_the_scope_is_signed_again(home, tmp_path, keys, capsys, docker):
+    # Each planned call left is refused, since its plan names the scope it was made from, and the
+    # refusal is a plan's bookkeeping, which counts against nobody.
+    import copy
+
+    from knight import dispatch
+
+    _, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
+    first = verified(path, keys)
+    later = copy.deepcopy(first)
+    later["window"]["end"] = "2098-01-01T00:00:00Z"
+    # Signed again once the run has begun and before its call starts.
+    (ran,) = dispatch.execute_many(calls, first, keys[1], workers=1, batch_doc=json.loads(out.read_text()), recheck=lambda: later)
+    assert ran.status == "refused" and "made from another scope; plan again under this one" in ran.reasons[0], ran.reasons
+    assert docker == []
+
+
 def test_a_batch_covers_only_the_ranks_it_lists(home, tmp_path, keys, capsys, docker):
     code, path, doc, calls, out = sign_batch(tmp_path, keys, capsys, "--ranks", "1")
     assert code == 0
