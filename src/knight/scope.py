@@ -476,6 +476,12 @@ LIMIT_KEYS = ("model_usd_max", "model_usd_warn", "tokens_max", "model_requests_p
               "steps_per_job_max", "no_progress_steps", "requests_per_second_per_target", "bytes_out_per_target_max",
               "concurrent_lanes", "cpu_per_lane", "memory_per_lane", "loop_turns_max", "loop_calls_max", "loop_tool_seconds_max",
               "loop_requests_max", "loop_no_progress_turns")
+# What the summary says beside a limit that holds less than its name promises, so nobody signs a number for a rule Knight
+# does not keep. A limit leaves this table in the commit that enforces it: tests/test_scope.py holds each one
+# to what reads it.
+LIMIT_NOTES = {"steps_per_job_max": "not enforced yet", "no_progress_steps": "not enforced yet", "bytes_out_per_target_max": "not enforced yet",
+               "concurrent_lanes": "not enforced yet", "cpu_per_lane": "not enforced yet", "memory_per_lane": "not enforced yet",
+               "wall_clock_max": "model calls only"}
 # What the summary says of a sign-in step that writes http: the password is not encrypted on the way.
 PLAIN_SIGNIN = "over http, so the account's password crosses the network unencrypted"
 
@@ -750,8 +756,9 @@ def _osint(block: Any) -> str:
 
 
 def _limits(scope: dict[str, Any]) -> str:
-    """The limits as the signer should read them, each key and its value, sorted by key: every key of a scope with no
-    campaign block, and with one only the keys _campaign does not print, so no limit shows twice and none is left out.
+    """The limits as the signer should read them, each key and its value, sorted by key, and beside a limit of LIMIT_NOTES
+    what Knight does not hold it to: every key of a scope with no campaign block, and with one only the keys _campaign
+    does not print, so no limit shows twice and none is left out.
     A value that is no mapping shows whole, unless _campaign already shows it; a key outside LIMIT_KEYS as _shown
     writes it."""
     limits = scope["limits"]
@@ -759,7 +766,7 @@ def _limits(scope: dict[str, Any]) -> str:
         return "" if "campaign" in scope else _shown(limits)
     shown = (LOOP_BUDGETS + (LOOP_NO_PROGRESS,)) if "campaign" in scope else ()
     rest = sorted((key for key in limits if key not in shown), key=repr)
-    return ", ".join(f"{_word(key, LIMIT_KEYS)} {_shown(limits[key])}" for key in rest)
+    return ", ".join(f"{_word(key, LIMIT_KEYS)} {_shown(limits[key])}" + (f" ({LIMIT_NOTES[key]})" if key in LIMIT_NOTES else "") for key in rest)
 
 
 def _rows(value: Any, name: str, keys: tuple[str, ...]) -> str:

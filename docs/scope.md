@@ -502,7 +502,7 @@ These are in the schema so a scope written now keeps working, but the gate and h
 
 | Field | Type | Planned use |
 |-------|------|-------------|
-| `limits`, other than `requests_per_second_per_target`, the model budgets and the five loop limits | object | Run budgets and limits: `steps_per_job_max`, `no_progress_steps`, `bytes_out_per_target_max`, `concurrent_lanes`, `cpu_per_lane`, `memory_per_lane`, and `wall_clock_max` for tools ([architecture.md](architecture.md) section 20). `knight plan --estimate` reports `wall_clock_max` and `bytes_out_per_target_max` against its figures. |
+| `limits`, other than `requests_per_second_per_target`, the model budgets and the five loop limits | object | Run budgets and limits: `steps_per_job_max`, `no_progress_steps`, `bytes_out_per_target_max`, `concurrent_lanes`, `cpu_per_lane`, `memory_per_lane`, and `wall_clock_max` for tools ([architecture.md](architecture.md) section 20). `knight plan --estimate` reports `wall_clock_max` and `bytes_out_per_target_max` against its figures. The summary a person reads before signing says so beside each: `(not enforced yet)` beside the first six, and `(model calls only)` beside `wall_clock_max`, which holds the time of Knight's own model calls and no tool's. |
 | `capture_consent` | list of `{segment, owner_consent_ref}` | The network owner's consent for each capture segment. Milestone M6, with the capture lane. |
 | `source_ips` | list of addresses | Source addresses announced to the white cell, so the client can tell Knight's traffic from a real attack. |
 | `white_cell` | list of `{name, contact, role}` | People on the client side who can confirm the test is authorized or stop it. |

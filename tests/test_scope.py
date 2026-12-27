@@ -2,6 +2,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -4515,9 +4516,51 @@ def test_an_empty_list_of_any_of_the_six_shows_none_and_differs_from_no_field(fi
 
 def test_a_limits_value_shows_in_quotes_so_it_cannot_pass_for_another_limit():
     # Every value in the limits part was a whole number, so an unquoted value went unseen.
-    assert "; limits wall_clock_max '4h'; authorization none" in scope.summary(SUMMARY_BASE | {"limits": {"wall_clock_max": "4h"}})
+    assert "; limits wall_clock_max '4h' (model calls only); authorization none" in scope.summary(SUMMARY_BASE | {"limits": {"wall_clock_max": "4h"}})
     shown = scope.summary(SUMMARY_BASE | {"limits": {"wall_clock_max": "1h, tokens_max 1000"}})
-    assert "; limits wall_clock_max '1h, tokens_max 1000'; authorization none" in shown
+    assert "; limits wall_clock_max '1h, tokens_max 1000' (model calls only); authorization none" in shown
+    # Nor can a value write the words that stand beside a limit, or take them away.
+    shown = scope.summary(SUMMARY_BASE | {"limits": {"memory_per_lane": "2GiB (enforced)", "tokens_max": "5 (not enforced yet)"}})
+    assert "; limits memory_per_lane '2GiB (enforced)' (not enforced yet), tokens_max '5 (not enforced yet)'; authorization none" in shown
+
+
+def test_the_signing_summary_says_which_limits_knight_does_not_hold():
+    # The page a person signs from printed "steps_per_job_max 50" as it prints a limit Knight keeps, though nothing
+    # reads it. docs/scope.md and the schema said so; the summary did not.
+    limits = {"steps_per_job_max": 50, "no_progress_steps": 5, "bytes_out_per_target_max": "50MB", "concurrent_lanes": 3, "cpu_per_lane": 2,
+              "memory_per_lane": "2GiB", "wall_clock_max": "8h", "requests_per_second_per_target": 5, "model_calls_max": 100}
+    words = ("; limits bytes_out_per_target_max '50MB' (not enforced yet), concurrent_lanes 3 (not enforced yet), cpu_per_lane 2 (not enforced yet), "
+             "memory_per_lane '2GiB' (not enforced yet), model_calls_max 100, no_progress_steps 5 (not enforced yet), requests_per_second_per_target 5, "
+             "steps_per_job_max 50 (not enforced yet), wall_clock_max '8h' (model calls only); authorization none")
+    assert words in scope.summary(SUMMARY_BASE | {"limits": limits})
+    # Beside a campaign block too, whose own limits are printed in its part and are held.
+    beside = scope.summary(SUMMARY_BASE | {"campaign": {"goal": {"kind": "rules_exhausted"}, "verify": False}, "limits": LOOP_LIMITS | {"concurrent_lanes": 3}})
+    assert "; limits concurrent_lanes 3 (not enforced yet); authorization none" in beside and beside.count("not enforced") == 1
+
+
+def test_each_limit_the_summary_calls_not_enforced_is_read_by_nothing_that_could_enforce_it():
+    # So a car that enforces one takes its words away in the same commit, and a new limit nothing reads cannot stay bare. The
+    # estimate prints two of them against its figures and holds no call to them.
+    told = {REPO / "src" / "knight" / name for name in ("scope.py", "estimate.py")}
+    paths = [*(REPO / "src" / "knight").rglob("*.py"), *(path for path in (REPO / "policy").rglob("*.rego") if not path.name.endswith("_test.rego"))]
+    # By its path, since files share a name: three are __init__.py.
+    texts = {path.relative_to(REPO).as_posix(): path.read_text(encoding="utf-8") for path in paths if path not in told}
+    assert len(texts) == len(set(paths) - told) > 100
+    readers = {key: sorted(name for name, text in texts.items() if re.search(rf"\b{key}\b", text)) for key in scope.LIMIT_KEYS}
+    unread = {key for key, note in scope.LIMIT_NOTES.items() if note == "not enforced yet"}
+    assert {key for key in unread if readers[key]} == set(), readers
+    # The loop's budgets are read in scope.py itself, by the names of LOOP_BUDGETS.
+    assert {key for key in scope.LIMIT_KEYS if not readers[key]} - set((*scope.LOOP_BUDGETS, scope.LOOP_NO_PROGRESS)) == unread, readers
+    assert set(scope.LIMIT_NOTES) - unread == {"wall_clock_max"} and readers["wall_clock_max"] == ["src/knight/consult.py"]
+
+
+def test_the_pages_say_which_limits_knight_does_not_hold():
+    limitations = (REPO / "docs/engineering/known-gaps.md").read_text(encoding="utf-8")
+    [row] = [line for line in limitations.splitlines() if line.startswith("| Some limits a scope can hold are signed and not enforced |")]
+    [planned] = [line for line in (REPO / "docs" / "scope.md").read_text(encoding="utf-8").splitlines() if line.startswith("| `limits`, other than")]
+    for page in (row, planned):
+        for key, note in scope.LIMIT_NOTES.items():
+            assert f"`{key}`" in page and f"`({note})`" in page, (key, page[:60])
 
 
 def test_the_signing_summary_shows_the_addresses_resolved_for_the_excluded_and_decoy_names():
