@@ -2994,8 +2994,7 @@ def _relayed(chain: _Chain) -> list[Line]:
         refused: dict[Any, Any] = said["refused"] if isinstance(said.get("refused"), dict) else {}
         counts: dict[Any, Any] = said["counts"] if isinstance(said.get("counts"), dict) else {}
         words = [f"{k} {n}" for k, n in sorted(refused.items()) if isinstance(k, str) and _whole(n) is not None
-                 and (k in relaycall.REFUSALS or (k.partition(":")[0] == "read_only_refused"
-                                                  and k.partition(":")[2] in relaycall.READ_ONLY_SHAPES))]
+                 and (k in relaycall.REFUSALS or k.partition(":")[2] in relaycall.SHAPED.get(k.partition(":")[0], ()))]
         guard_said = said.get("guard")
         let_out = _whole(guard_said.get("connections")) if isinstance(guard_said, dict) else None
         guard_words = ("its guard's count was not read" if let_out is None
@@ -4934,6 +4933,7 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
     if renderer not in NO_REFUSED:
         lines += _refused_crawls(chain, calls)
     lines += _list_cut(chain, calls)
+    lines += _relay_cut(chain, calls, failed)
     if renderer not in NO_DISGUISE:
         lines += _crawl_cut(chain, calls)
     lost = [e for e in calls_at if e["data"].get("status") == ABANDONED]
@@ -5063,6 +5063,7 @@ INSPECT_FAILED = {
     "relay_cap": "its recording relay ended at its request or capture cap",
     "relay_framing": "its recording relay ended when the browser framed a request two ways",
     "relay_socket": "its recording relay carried a WebSocket, which no signed-in map may open",
+    "relay_over_max": "it read no page, for Knight's own cap on the bytes a reply or a call may bring back",
 }
 INSPECT_FAILED_UNNAMED = "the inspect call failed, and its record names no failure Knight knows"
 
@@ -5366,11 +5367,18 @@ def _map_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
             groups.setdefault((*place, whole, f"the relay refused or cut {thinned} of the requests its pages made, for a "
                                "target that failed or framed a reply two ways, or a request that carried a cookie, so an "
                                "endpoint only what those would have loaded names is not in the map."), []).append(c)
-        if kind == "page" and type(note.get("past_wall")) is int and note["past_wall"] > 0:
-            groups.setdefault((*place, "Sent past the mapper: ", f"the relay forwarded at least {note['past_wall']} more "
+        past, low = (n if type(n) is int and n > 0 else 0 for n in (note.get("past_wall"), note.get("past_wall_low")))
+        unsent = f"the relay refused {_plural(low, 'request', 'requests')} at Knight's own cap on bytes before it sent {'it' if low == 1 else 'them'}"
+        if kind == "page" and past:
+            groups.setdefault((*place, "Sent past the mapper: ", f"the relay forwarded at least {past} more "
                                "requests to the target than the mapper let through, requests the pages sent without "
                                "passing its wall, such as a keepalive fetch as a page closed or one the browser made on "
-                               "its own; the relay's sealed capture holds each."), []).append(c)
+                               "its own; the relay's sealed capture holds each."
+                               + (f" T{unsent[1:]}, so there may be as many more." if low else "")), []).append(c)
+        elif kind == "page" and low:
+            # A count of 0 that the cap may have made: the mapper counts a request it let leave, sent or not.
+            groups.setdefault((*place, "Sent past the mapper: ", "Knight cannot say whether the pages sent requests past the mapper's wall: "
+                               f"the count is 0, but {unsent}, and each may hide one."), []).append(c)
         if note.get("stopped") is False and kind and type(note.get("done")) is int and type(note.get("listed")) is int \
                 and note["done"] < note["listed"]:
             # Fewer done than given with no stop: pages that did not open, or scripts that did
@@ -5514,6 +5522,31 @@ def _list_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
         place = (str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")))
         groups.setdefault((*place, said + ". None of these says that the other account was refused."), []).append(c)
     return [_fact(chain.claim("call", _done(group), _call_hashes(group)), "List not read whole: ", *_where(group[0][1]),
+                  f", {_plural(len(group), 'call', 'calls')}: {key[4]}")
+            for key, group in groups.items()]
+
+
+# Where the relay cut a reply or held back a request, in the words of section 7: Knight's own cap (relaycall.OVER_MAX).
+OWN_CAP = "at Knight's own cap on how many bytes a reply or a call may bring back"
+
+
+def _relay_cut(chain: _Chain, calls: list[Ran], failed: list[Ran]) -> list[Line]:
+    """Section 7's lines for each call behind the recording relay, done or failed, whose relay cut replies, or sent requests not
+    at all, at Knight's own cap on bytes: two numbers, since a request never sent had no reply to cut and what it
+    reaches was not tested. No relay before that row counted the word, so no line is new in a report an older
+    renderer wrote."""
+    groups: dict[tuple[str, ...], list[Ran]] = {}
+    for c in [*calls, *failed]:
+        d, relay = c[1], c[2].get("relay")
+        cut, unsent = relaycall.over(relay.get("refused") if isinstance(relay, dict) else None)
+        if not cut and not unsent:
+            continue
+        kept = f" cut {_plural(cut, 'reply', 'replies')} {OWN_CAP}, so what {'it' if cut == 1 else 'they'} held was not read whole"
+        left = (f" sent {_plural(unsent, 'further request', 'further requests')} not at all, so what {'it reaches' if unsent == 1 else 'they reach'} was not tested")
+        said = (f"the call's relay{kept if cut else f', {OWN_CAP},'}{', and' if cut and unsent else ''}{left if unsent else ''}. "
+                "This says nothing of the target; the relay's sealed capture names each.")
+        groups.setdefault((str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")), said), []).append(c)
+    return [_fact(chain.claim("call", _done(group), _call_hashes(group)), "Not read whole: ", *_where(group[0][1]),
                   f", {_plural(len(group), 'call', 'calls')}: {key[4]}")
             for key, group in groups.items()]
 

@@ -976,16 +976,88 @@ def test_a_signed_in_workflow_calls_outcome_is_counted_from_the_browsers_own_rec
         return changelog.outcome({**state, **state_}, None, None, got)
 
     assert list(settled(None)) == [*changelog.OUTCOME_KEYS, *changelog.WORKFLOW_OUTCOME_KEYS]
-    assert settled(rows(303, 200, 402, 500, None, runs=("full", "skipped"))) == {
+    assert settled(rows(303, 200, 402, 500, runs=("full", "skipped"))) == {
         "sent": True, "status": None, "replied": True, "second_run": True, "changes_taken": 2, "sessions_left": 2}
     assert settled(rows(409)) == {"sent": True, "status": None, "replied": True, "second_run": False, "changes_taken": 0, "sessions_left": 1}
     # A map's rows name no run. No change in the record is no proof of none, since a page can keep one out of it.
-    for got in ([{"kind": "step", "step": 1}], rows(200, changing=False), rows(None)):
+    for got in ([{"kind": "step", "step": 1}], [{"kind": "request", "method": "GET", "status": 200, "state_changing": False}]):
         assert settled(got) == {"sent": None, "status": None, "replied": None, "second_run": False, "changes_taken": 0, "sessions_left": 1}
+    # One with no answer may have been taken, so the count is not known, never none and never the lower number beside others that
+    # answered (which moves two numbers this test held by 2084: 2 and 0); nothing here shows that it was sent.
+    assert settled(rows(None)) == {"sent": None, "status": None, "replied": None, "second_run": False, "changes_taken": None, "sessions_left": 1}
+    assert settled(rows(303, None, runs=("full", "skipped"))) == {
+        "sent": True, "status": None, "replied": True, "second_run": True, "changes_taken": None, "sessions_left": 2}
     assert settled(None) == dict.fromkeys([*changelog.OUTCOME_KEYS, *changelog.WORKFLOW_OUTCOME_KEYS])
     assert settled(None, started=False) == {"sent": False, "status": None, "replied": None, "second_run": False, "changes_taken": 0, "sessions_left": 0}
     done = settled(rows(303))
     assert changelog.outcome(done, None) is done
+
+
+@pytest.mark.parametrize(("refused", "answers", "taken"), [
+    # The reply to a request the target took, refused for its length: the browser holds the relay's own 502, and the change is not known.
+    ({"reply_over_max:length": 1}, [(502, True)], None), ({"reply_over_max:length": 1}, [(303, False), (502, True)], None),
+    # A cut anywhere in the call: a request a page kept out of the browser's record may be the one.
+    ({"reply_over_max:reply": 1}, [(303, False)], None), ({"reply_over_max:call": 1, "reply_over_max:unsent": 3}, [(303, False)], None),
+    # A request never sent changed nothing, and neither did one the relay's own wall refused.
+    ({"reply_over_max:unsent": 1}, [(502, True)], 0), ({"reply_over_max:unsent": 4}, [(303, False), (502, True)], 1), ({"request_refused": 1}, [(502, True)], 0),
+    # The older case: the target takes the request and then breaks the connection, or frames its reply two ways.
+    ({"upstream_failed": 1}, [(502, True)], None), ({"target_framing_ambiguous": 1}, [(303, False), (502, True)], None),
+    # One that failed beside changes that each got the target's own answer, such as a picture's, leaves the count as it was.
+    ({"upstream_failed": 2}, [(303, False)], 1), (None, [(303, False)], 1), ({"upstream_failed": True, "reply_over_max:length": "1"}, [(502, True)], 0)])
+def test_a_change_whose_answer_the_relay_kept_back_is_never_counted_as_none(home, refused, answers, taken):
+    # A site could take an order and answer it with one long Content-Length: the relay refused the answer, the browser read the relay's
+    # own 502, and the page that tells the client what to clean up said that the target took 0 changing requests.
+    import sealed
+
+    sealed.key("lab-001")
+    rows = [{"kind": "request", "step": 3, "method": "POST", "status": status, "relay_answer": own, "blocked": False, "state_changing": not own,
+             "target": "juice-shop.lab.test"} for status, own in answers]
+    rows.append({"kind": "request", "step": 3, "method": "GET", "status": 502, "relay_answer": True, "blocked": False, "state_changing": False, "target": "juice-shop.lab.test"})
+    rows.append({"kind": "request", "step": 3, "method": "POST", "status": None, "relay_answer": True, "blocked": True, "state_changing": False, "target": "juice-shop.lab.test"})
+    call = {"engagement": "lab-001", "run_id": "w1", "lane": "web", "tool": "playwright", "profile": "workflow", "target": "juice-shop.lab.test", "inputs": {}}
+    loop.write_record(loop.Result("done", call, workflows=rows),
+                      {"change_outcome": changelog.pending({"kind": "workflow", "request_sha256": None}), **({} if refused is None else {"relay": {"refused": refused}})})
+    got = calls()[-1]["data"]["change_outcome"]
+    own_answer = any(not own for _status, own in answers) or None
+    assert got == {"sent": own_answer, "status": None, "replied": own_answer, "second_run": False, "changes_taken": taken, "sessions_left": 1}
+
+
+@pytest.mark.parametrize(("refused", "row", "taken"), [
+    # The target takes the request, sends 103 Early Hints and breaks the connection: the relay has passed the 103 on, so it sends no answer
+    # of its own, and the browser holds none at all.
+    ({"upstream_failed": 1}, {}, None), ({"target_framing_ambiguous": 1}, {}, None),
+    # A record that kept the interim status holds no answer either.
+    ({"upstream_failed": 1}, {"status": 103}, None), ({"target_framing_ambiguous": 2}, {"status": 199}, None),
+    # So it does where the relay has no word for it: the request arrived, and nothing says what became of it.
+    (None, {"status": 103}, None), ({"request_refused": 1}, {"status": 100}, None),
+    # A method the parser could not name may change state.
+    ({"upstream_failed": 1}, {"method": None}, None),
+    # The page leaves before the answer comes: the browser holds none, and the relay, which got a whole 200 after that, has no word for it.
+    # So with a status over 599, which the browser's record does not keep.
+    (None, {}, None), ({"request_refused": 1}, {}, None), ({"upstream_failed": 0}, {}, None), ({"reply_over_max:unsent": 1}, {}, None),
+    (None, {"method": None}, None),
+    # What says nothing of a change leaves the count as it was: one that only reads, one the browser stopped, one the target answered,
+    # and one the relay itself refused and never sent, whose answer is the relay's own.
+    ({"upstream_failed": 1}, {"method": "GET", "state_changing": False}, 1), ({"upstream_failed": 1}, {"blocked": True, "state_changing": False}, 1),
+    ({"upstream_failed": 1}, {"status": 200}, 2), ({"upstream_failed": 1}, {"status": 409}, 1),
+    (None, {"method": "GET", "state_changing": False}, 1), (None, {"blocked": True, "state_changing": False}, 1),
+    ({"request_refused": 1}, {"status": 502, "relay_answer": True, "state_changing": False}, 1),
+    ({"reply_over_max:unsent": 1}, {"status": 502, "relay_answer": True, "state_changing": False}, 1)])
+def test_a_change_with_no_final_answer_is_never_counted_as_none(refused, row, taken):
+    # Failed before: the count asked for the relay's own answer alone, so an early reply before the break hid a change the target had taken,
+    # and then for the relay's word, which an answer that comes after the page left does not leave.
+    state = changelog.pending({"kind": "workflow", "request_sha256": None})
+    other = {"kind": "request", "step": 3, "method": "POST", "status": 303, "relay_answer": False, "blocked": False, "state_changing": True}
+    got = changelog.outcome(state, None, None, [other, {**other, "status": None, **row}], refused)
+    assert got == {"sent": True, "status": None, "replied": True, "second_run": False, "changes_taken": taken, "sessions_left": 1}
+
+
+def test_an_interim_status_shows_that_a_request_was_sent_and_never_that_it_was_answered():
+    # The target sent 103 for it, so the request arrived; what it did with it stays unknown.
+    state = changelog.pending({"kind": "workflow", "request_sha256": None})
+    row = {"kind": "request", "step": 3, "method": "POST", "status": 103, "relay_answer": False, "blocked": False, "state_changing": True}
+    assert changelog.outcome(state, None, None, [row], {"upstream_failed": 1}) == {
+        "sent": True, "status": None, "replied": None, "second_run": False, "changes_taken": None, "sessions_left": 1}
 
 
 @pytest.mark.parametrize("field", ["workflows", "workflow_variants"])

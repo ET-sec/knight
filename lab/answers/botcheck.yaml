@@ -15,8 +15,8 @@ port: 8080
 scheme: http
 pages: ["/", "/login"]
 # The live cases' pages, from the server's CASES: past the crawl's request cap, a page that sets a
-# cookie, and one that hangs past a step.
-cases: {cap: "/many", cookie: "/cookie", hung: "/hung"}
+# cookie, and one that hangs past a step. Two more are past the relay's cap on one reply: one says its length, one does not.
+cases: {cap: "/many", cookie: "/cookie", hung: "/hung", long: "/long", endless: "/endless"}
 titles: {unchecked: "botcheck: unchecked", refused: "botcheck: refused", human: "botcheck: human", bot: "botcheck: bot"}
 server_signs: [not_a_browser, headless_agent, headless_hint, no_language]
 client_signs: [webdriver, headless_agent]

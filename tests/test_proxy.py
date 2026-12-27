@@ -1217,7 +1217,7 @@ def test_the_request_cap_counts_refused_requests_and_ends_the_relay_with_request
     finally:
         relay.stop()
     said = events(out.getvalue())
-    assert said[0] == {"ready": True, "mode": "read_only", "markers": 1, "max_requests": 3}
+    assert said[0] == {"ready": True, "mode": "read_only", "markers": 1, "max_requests": 3, "call_max": relay_mod.CALL_MAX}
     assert len([e for e in said if "refused" in e]) == 3 and said[-1] == {"error": "request_cap"}
     assert relay.failed == "request_cap"
 
@@ -1287,7 +1287,7 @@ def test_the_capture_comes_in_chunks_after_every_refusal_and_its_done_event_name
 # Each limit sandbox/proxy/relay.py and src/knight/relaycall.py both hold is written in both files, so each
 # pair is pinned equal by name here, the relay imported by its path (load_relay). A changed copy of any one, on either
 # side, fails its case.
-@pytest.mark.parametrize("name", ["MAX_REQUESTS", "CAPTURE_MAX", "CHUNK", "MAX_MARKERS", "EVENT_MAX", "ERRORS", "COUNTS"])
+@pytest.mark.parametrize("name", ["MAX_REQUESTS", "CAPTURE_MAX", "REPLY_MAX", "CALL_MAX", "CHUNK", "MAX_MARKERS", "EVENT_MAX", "ERRORS", "COUNTS", "CALL_MOST", "OVER_SHAPES"])
 def test_each_limit_the_relay_and_its_reader_both_hold_is_one_value(relay_mod, name):
     from knight import relaycall
 
@@ -1661,7 +1661,7 @@ def test_an_error_is_the_relays_last_frame_and_no_event_passes_its_size(relay_mo
     relay.event({"refused": "read_only_refused", "shape": "cookie"})
     relay.frame(b"C", b"capture")
     relay.end("call_failed")
-    assert events(out.getvalue()) == [{"ready": True, "mode": "read_only", "markers": 0, "max_requests": relay_mod.MAX_REQUESTS},
+    assert events(out.getvalue()) == [{"ready": True, "mode": "read_only", "markers": 0, "max_requests": relay_mod.MAX_REQUESTS, "call_max": relay_mod.CALL_MAX},
                                       {"error": "request_cap"}]
 
 
@@ -2131,6 +2131,50 @@ def test_read_only_an_informational_reply_before_the_final_one_passes_and_the_en
     assert (entry["response"]["status"], entry["_refused"]) == (200, None) and refusals(har) == []
 
 
+def test_a_target_that_breaks_off_after_an_early_reply_leaves_the_browser_no_answer_and_the_relay_a_word(relay_mod, tmp_path):
+    # What changelog._kept_back rests on: once a 103 is passed on, the relay sends no 502 of its own, so its word alone tells of the request.
+    upstream = Upstream([b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n"])
+    try:
+        proxy = start(relay_mod, upstream, tmp_path)
+        host = f"{NAME}:{upstream.port}"
+        try:
+            answer = talk(proxy.port, f"POST http://{host}/order HTTP/1.1\r\nHost: {host}\r\nContent-Length: 2\r\n\r\n{{}}".encode())
+        finally:
+            har = proxy.har()
+    finally:
+        upstream.close()
+    assert answer.startswith(b"HTTP/1.1 103 ") and answer.count(b"HTTP/1.1 ") == 1
+    assert len(upstream.connections) == 1
+    refusal, = refusals(har)
+    assert (refusal["refusal"], refusal["shape"], refusal["direction"]) == ("upstream_failed", "incomplete", "target")
+
+
+@pytest.mark.parametrize("early", [b"", b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n"])
+def test_an_answer_that_comes_after_the_browser_left_leaves_no_word_with_the_relay(relay_mod, tmp_path, early):
+    # Why changelog._kept_back asks for the target's final answer and not for the relay's word: the target took the request and answered it
+    # whole, so the relay refused nothing, and the browser that left holds no answer.
+    staged = Staged(early, reply(b"late"))
+    upstream = Upstream([staged])
+    try:
+        proxy = start(relay_mod, upstream, tmp_path)
+        host = f"{NAME}:{upstream.port}"
+        with connect(proxy.port) as s:
+            s.sendall(f"POST http://{host}/order HTTP/1.1\r\nHost: {host}\r\nContent-Length: 2\r\n\r\n{{}}".encode())
+            deadline = time.monotonic() + WAIT
+            while time.monotonic() < deadline and not upstream.requests:
+                time.sleep(0.01)
+        staged.go.set()
+        while time.monotonic() < deadline and not proxy.relay.entries:
+            time.sleep(0.01)
+        har = proxy.har()
+    finally:
+        staged.go.set()
+        upstream.close()
+    assert len(upstream.requests) == 1 and refusals(har) == []
+    entry, = har["log"]["entries"]
+    assert entry["request"]["method"] == "POST" and entry["_refused"] in (None, "browser_gone")
+
+
 def read_only_cases(port: int) -> list[tuple[str, str, bytes]]:
     host = f"{NAME}:{port}"
     url = f"http://{host}"
@@ -2305,4 +2349,148 @@ def test_the_ready_event_names_the_request_cap(relay_mod, upstream):
         relay.ready()
     finally:
         relay.stop()
-    assert events(out.getvalue())[0] == {"ready": True, "mode": "read_only", "markers": 1, "max_requests": 576}
+    assert events(out.getvalue())[0] == {"ready": True, "mode": "read_only", "markers": 1, "max_requests": 576, "call_max": relay_mod.CALL_MAX}
+
+
+# The relay counted the bytes a target sends and capped none, so a target could send without end to a
+# browser lane. One reply brings back at most REPLY_MAX bytes now and one call CALL_MAX; what is past either is cut or refused
+# as reply_over_max, a word of Knight's own that says nothing of the target. Each test below failed before.
+
+BIG = 200_000
+
+
+def small_caps(relay_mod, monkeypatch, reply_max: int = BIG, call_max: int = 10 * BIG) -> None:
+    monkeypatch.setattr(relay_mod, "REPLY_MAX", reply_max, raising=False)
+    monkeypatch.setattr(relay_mod, "CALL_MAX", call_max, raising=False)
+
+
+def cut(har: dict) -> list[tuple[str, str, str, str]]:
+    return [(r["refusal"], r["who"], r["shape"], r["direction"]) for r in refusals(har)]
+
+
+def test_the_caps_are_the_harnesss_own_and_a_call_holds_more_than_one_reply(relay_mod):
+    from knight import relaycall
+
+    assert (relay_mod.REPLY_MAX, relay_mod.CALL_MAX) == (relaycall.REPLY_MAX, relaycall.CALL_MAX) == (32 * 1024 * 1024, 256 * 1024 * 1024)
+    assert relay_mod.RECV < relay_mod.REPLY_MAX < relay_mod.CALL_MAX
+
+
+@pytest.mark.parametrize("wall", [True, False], ids=["read only", "pass credentials"])
+def test_a_reply_that_says_it_is_too_long_is_refused_before_a_byte_of_it_is_passed_on(relay_mod, tmp_path, monkeypatch, wall):
+    small_caps(relay_mod, monkeypatch)
+    upstream = Upstream([reply(b"x" * (BIG + 1)), reply(b"fine")])
+    proxy = (read_only if wall else start)(relay_mod, upstream, tmp_path)
+    try:
+        answer = talk(proxy.port, get(proxy, upstream, "/big"))
+        after = talk(proxy.port, get(proxy, upstream, "/next"))
+        har = proxy.har()
+    finally:
+        proxy.relay.stop()
+        upstream.close()
+    # The relay's own answer, as for every reply it refuses in its head, and the call goes on.
+    assert answer == relay_mod.ANSWERS[502] and status(after) == 200 and after.endswith(b"fine")
+    assert cut(har) == [("reply_over_max", "knight", "length", "target")]
+    first, second = har["log"]["entries"]
+    assert (first["response"]["status"], first["response"]["bodySize"], first["_refused"]) == (0, 0, "reply_over_max")
+    assert (second["response"]["status"], second["_refused"]) == (200, None) and har["log"]["_proxy"]["failed"] is None
+
+
+@pytest.mark.parametrize("chunked", [True, False], ids=["in chunks", "until it closes"])
+def test_a_reply_with_no_length_is_cut_at_the_cap_and_never_ended_for_the_browser(relay_mod, tmp_path, monkeypatch, chunked):
+    small_caps(relay_mod, monkeypatch)
+    piece = b"#" * 1000
+    body = (b"3e8\r\n" + piece + b"\r\n") * 1000 if chunked else piece * 1000
+    head = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n" + (b"Transfer-Encoding: chunked\r\n" if chunked else b"") + b"\r\n"
+    upstream = Upstream([head + body + (b"0\r\n\r\n" if chunked else b"")])
+    proxy = read_only(relay_mod, upstream, tmp_path)
+    try:
+        answer = talk(proxy.port, get(proxy, upstream, "/endless"))
+        har = proxy.har()
+    finally:
+        proxy.relay.stop()
+        upstream.close()
+    assert answer.startswith(b"HTTP/1.1 200 ") and not answer.endswith(b"0\r\n\r\n") and 0 < answer.count(b"#") <= BIG
+    assert cut(har) == [("reply_over_max", "knight", "reply", "target")]
+    entry, = har["log"]["entries"]
+    # What was passed on is in the entry, as for every reply cut in its body, and the count says what was read.
+    assert (entry["response"]["status"], entry["response"]["bodySize"], entry["_refused"]) == (200, answer.count(b"#"), "reply_over_max")
+    assert BIG < har["log"]["_proxy"]["counts"]["bytes_from_target"] <= BIG + relay_mod.RECV
+
+
+def test_a_reply_at_the_cap_passes_whole_and_a_length_that_brings_no_body_is_no_long_reply(relay_mod, tmp_path, monkeypatch):
+    whole = reply(b"z" * BIG)
+    small_caps(relay_mod, monkeypatch, reply_max=len(whole))
+    long = b"Content-Length: %d\r\n" % (10 * BIG)
+    upstream = Upstream([whole, b"HTTP/1.1 200 OK\r\n" + long + b"Connection: close\r\n\r\n", b"HTTP/1.1 304 Not Modified\r\n" + long + b"Connection: close\r\n\r\n"])
+    proxy = start(relay_mod, upstream, tmp_path)
+    try:
+        full = talk(proxy.port, get(proxy, upstream, "/full"))
+        asked = talk(proxy.port, get(proxy, upstream, "/head").replace(b"GET ", b"HEAD ", 1))
+        same = talk(proxy.port, get(proxy, upstream, "/same"))
+        har = proxy.har()
+    finally:
+        proxy.relay.stop()
+        upstream.close()
+    assert full.count(b"z") == BIG and (status(asked), status(same)) == (200, 304) and refusals(har) == []
+
+
+def test_a_call_past_its_own_cap_is_refused_every_further_request_and_ends_done(relay_mod, upstream, monkeypatch):
+    small_caps(relay_mod, monkeypatch, reply_max=BIG, call_max=int(1.5 * BIG))
+    upstream.replies = [reply(b"#" * (BIG - 500)), reply(b"#" * (BIG - 500))]
+    relay, out = run_frames(relay_mod, upstream, markers=(MARKER,))
+    proxy = Proxy(relay, out)
+    try:
+        first, second, third = (talk(proxy.port, get(proxy, upstream, path)) for path in ("/1", "/2", "/3"))
+    finally:
+        har = proxy.har()
+    assert first.count(b"#") == BIG - 500 and 0 < second.count(b"#") < BIG - 500 and third == relay_mod.ANSWERS[502]
+    assert cut(har) == [("reply_over_max", "knight", "call", "target"), ("reply_over_max", "knight", "unsent", "browser")]
+    # Nothing was dialled for the third, its entry stands, and the relay says it is done: what came back whole is kept.
+    assert len(upstream.requests) == 2 and len(har["log"]["entries"]) == 3 and har["log"]["_proxy"]["failed"] is None
+    said = events(out.getvalue())
+    assert said[-1]["done"] is True and (said[-1]["requests_forwarded"], said[-1]["requests_refused"]) == (2, 1)
+    # A request never sent has a shape of its own: nothing of the target's was cut there.
+    assert [e for e in said if "refused" in e] == [{"refused": "reply_over_max", "shape": "call"}, {"refused": "reply_over_max", "shape": "unsent"}]
+
+
+def test_a_websocket_that_brings_back_too_much_is_cut_too(relay_mod, tmp_path, monkeypatch):
+    small_caps(relay_mod, monkeypatch, reply_max=5000)
+    upstream = Upstream([WEBSOCKET])
+    proxy = start(relay_mod, upstream, tmp_path)
+    try:
+        with connect(proxy.port) as s:
+            s.sendall(b"GET " + proxy.url(upstream, "/ws") + b" HTTP/1.1\r\nHost: " + f"{NAME}:{upstream.port}".encode() + b"\r\nConnection: Upgrade\r\n"
+                      b"Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+            assert status(read_head(s)) == 101
+            s.sendall(b"w" * 20_000)
+            back = read_all(s)
+        har = proxy.har()
+    finally:
+        proxy.relay.stop()
+        upstream.close()
+    assert len(back) <= 5000 and cut(har) == [("reply_over_max", "knight", "reply", "target")]
+    entry, = har["log"]["entries"]
+    assert (entry["response"]["status"], entry["_refused"]) == (101, "reply_over_max") and set(entry["_stream"]) == {"sent", "received"}
+
+
+def test_the_relay_takes_the_calls_own_cap_on_bytes_and_names_it_when_it_is_ready(relay_mod, upstream):
+    # A variant call runs its flow twice behind one relay, so the harness hands it twice the bytes, as it does the requests. Failed
+    # before: one number for every call.
+    words = ["--address", LOOPBACK, "--port", "3000", "--name", NAME, "--scheme", "http"]
+    assert relay_mod.parse_args(words).call_max is None and relay_mod.CALL_MOST == 2 * relay_mod.CALL_MAX
+    assert relay_mod.parse_args([*words, "--call-max", str(relay_mod.CALL_MOST)]).call_max == relay_mod.CALL_MOST
+    for bad in ("0", str(relay_mod.CALL_MOST + 1), "-1", "many"):
+        with pytest.raises(SystemExit):
+            relay_mod.parse_args([*words, "--call-max", bad])
+    for bad in (0, relay_mod.CALL_MOST + 1):
+        with pytest.raises(ValueError, match="the bytes a call may bring back"):
+            relay_mod.Relay(relay_mod.Origin("http", NAME, 3000), LOOPBACK, listen_port=0, call_max=bad)
+    upstream.replies = [reply(b"#" * 3000), reply(b"#" * 3000)]
+    relay, out = run_frames(relay_mod, upstream, markers=(MARKER,), call_max=4000)
+    proxy = Proxy(relay, out)
+    relay.ready()
+    try:
+        first, second = (talk(proxy.port, get(proxy, upstream, path)) for path in ("/1", "/2"))
+    finally:
+        relay.stop()
+    assert events(out.getvalue())[0]["call_max"] == 4000 and first.count(b"#") == 3000 and second.count(b"#") < 3000

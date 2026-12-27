@@ -19033,29 +19033,38 @@ def _names_bound_outside_assign(fn, name, read_target_ids):
     return sorted(out)
 
 
-def _trace_failure_words(expr, fn, functions, kills, index=None, consts=None):
+def _trace_failure_words(expr, fn, functions, kills, index=None, consts=None, given=None):
     # The failure words `expr` gives, or, with `index`, the words at that position of the tuple it gives. A name is
     # followed through its ast.Assign bindings; any other binding form fails the trace, since it could carry a word
     # the trace never reads. `consts` maps a module-level string constant's name to its value: a failure word a function
     # writes through such a constant (the egress proxy's `extra["failure"] = PROXY_FAILURE`) is bound
     # nowhere in the function, so it is read from the module's constants, never from an unreadable binding form.
-    consts = consts or {}
+    # `given` maps a parameter of `fn` to (argument, caller, the caller's own `given`). A function may hand on the reason
+    # and word it was given (over_the_cap), so the argument is read where the caller wrote it.
+    consts, given = consts or {}, given or {}
     if isinstance(expr, ast.Constant) and isinstance(expr.value, str) and index is None:
         return {expr.value}
     if isinstance(expr, ast.IfExp):
-        return _trace_failure_words(expr.body, fn, functions, kills, index, consts) | _trace_failure_words(expr.orelse, fn, functions, kills, index, consts)
+        return (_trace_failure_words(expr.body, fn, functions, kills, index, consts, given)
+                | _trace_failure_words(expr.orelse, fn, functions, kills, index, consts, given))
     if isinstance(expr, ast.Tuple) and index is not None:
-        return _trace_failure_words(expr.elts[index], fn, functions, kills, consts=consts)
+        return _trace_failure_words(expr.elts[index], fn, functions, kills, consts=consts, given=given)
+    if isinstance(expr, ast.Name) and expr.id in given:
+        # A parameter the function also binds elsewhere may no longer hold what its caller passed, so it is refused.
+        bound = _names_bound_outside_assign(fn, expr.id, set())
+        assert len(bound) == 1, f"{expr.id} is a parameter bound again where the trace cannot read it, at line(s) {bound}"
+        argument, caller, theirs = given[expr.id]
+        return _trace_failure_words(argument, caller, functions, kills, index, consts, theirs)
     if isinstance(expr, ast.Name) and index is None and fn is not None:
         found, read = set(), set()
         for node in ast.walk(fn):
             for t in node.targets if isinstance(node, ast.Assign) else ():
                 if isinstance(t, ast.Name) and t.id == expr.id:
-                    found |= _trace_failure_words(node.value, fn, functions, kills, consts=consts)
+                    found |= _trace_failure_words(node.value, fn, functions, kills, consts=consts, given=given)
                     read.add(id(t))
                 for k, e in enumerate(t.elts if isinstance(t, ast.Tuple) else ()):
                     if isinstance(e, ast.Name) and e.id == expr.id:
-                        found |= _trace_failure_words(node.value, fn, functions, kills, k, consts)
+                        found |= _trace_failure_words(node.value, fn, functions, kills, k, consts, given)
                         read.add(id(e))
         elsewhere = _names_bound_outside_assign(fn, expr.id, read)
         assert not elsewhere, f"{expr.id} is also bound where the trace cannot read it, at line(s) {elsewhere}"
@@ -19071,7 +19080,10 @@ def _trace_failure_words(expr, fn, functions, kills, index=None, consts=None):
         called = functions[expr.func.id]
         returned = [n.value for n in ast.walk(called) if isinstance(n, ast.Return) and n.value is not None]
         assert returned, expr.func.id
-        return set().union(*(_trace_failure_words(r, called, functions, kills, index, consts) for r in returned))
+        passed = {} if any(isinstance(a, ast.Starred) for a in expr.args) else dict(zip((a.arg for a in called.args.posonlyargs + called.args.args), expr.args, strict=False))
+        passed |= {k.arg: k.value for k in expr.keywords if k.arg is not None}
+        theirs = {name: (argument, fn, given) for name, argument in passed.items()}
+        return set().union(*(_trace_failure_words(r, called, functions, kills, index, consts, theirs) for r in returned))
     if isinstance(expr, ast.Subscript) and ast.unparse(expr.value) == "WRAPPER_KILLS" and index == 1:
         return kills
     raise AssertionError(f"no failure word read from {ast.unparse(expr)}")
@@ -19212,6 +19224,14 @@ def test_the_failure_word_meta_helpers_refuse_an_unreadable_binding_and_an_out_o
     returned_tuple = next(n.value for n in ast.walk(hint) if isinstance(n, ast.Return))
     with pytest.raises(AssertionError, match="cannot read it"):
         _trace_failure_words(returned_tuple.elts[1], hint, {"_exit_hint": hint}, set())
+    # A function that hands on what it was given gives its caller's word. One that binds that name again is refused.
+    handed = "def held(code, said):\n    return ('over', 'over_word') if code else said\n"
+    call = ast.parse("held(1, ('why', 'bogus_word'))").body[0].value
+    assert _trace_failure_words(call, None, {"held": ast.parse(handed).body[0]}, set(), 1) == {"over_word", "bogus_word"}
+    for again in ("said = ('why', 'other_word')", "for said in ():\n        pass"):
+        rebound = ast.parse(handed.replace("    return", f"    {again}\n    return")).body[0]
+        with pytest.raises(AssertionError, match="bound again"):
+            _trace_failure_words(call, None, {"held": rebound}, set(), 1)
     # A plain assignment the trace reads is not flagged.
     plain = ast.parse("def f():\n    word = 'harness'\n").body[0]
     target = plain.body[0].targets[0]

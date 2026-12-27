@@ -6356,9 +6356,10 @@ def test_the_token_slot_row_and_the_mcp_doc_state_the_partial_tail_rule() -> Non
     # There is also output_held, a held pipe, which has nothing to do with a token's tail, and relay_cap, a browser
     # map's relay at its request or capture cap, and relay_framing, a browser
     # map's relay ended by a request the browser framed two ways, and
-    # relay_socket, a signed-in map whose relay carried a WebSocket.
+    # relay_socket, a signed-in map whose relay carried a WebSocket, and relay_over_max,
+    # a call that read no page for Knight's own cap on bytes.
     # The stealth_cap left again when a crawl at its cap kept its pages (reach 2).
-    assert len(run.FAILURES) == 15 and "output_cap" in run.FAILURES and "key_in_output" not in graph.COUNTED_FAILURES
+    assert len(run.FAILURES) == 16 and "output_cap" in run.FAILURES and "key_in_output" not in graph.COUNTED_FAILURES
 
 
 def test_the_token_slot_row_says_the_stdin_token_container_runs_with_swap_and_core_dumps_off() -> None:
@@ -9581,32 +9582,25 @@ def test_the_osint_design_says_what_knight_does_with_robots_txt():
         assert phrase in design, phrase
 
 
-def test_limitations_says_no_reply_size_is_capped_on_the_disguised_crawls_road():
-    """The relay counts the bytes a target sends and caps none. The row
-    says what the largest reply can cost today, by the relay's own reads and the stealth profile's limits: the relay
-    passes a reply on in pieces and keeps no body, so the cost falls on the browser's container, its 2g of memory and
-    its 256 MB /tmp held in memory, and a reply that never ends costs the call's time. The cap is left for a later row.
-    Failed before: no row said it, and a first wording named the limits but not what each
-    one holds or that the relay keeps no body."""
-    gap, effect, closed = row = _row_with(_gap_rows(), "No reply's size is capped on the disguised crawl's road")
-    for phrase in ("`bytes_from_target`", "caps none of them", "the driver's own handlers cap requests, never bytes",
-                   "in pieces of at most 64 KiB (`sandbox/proxy/relay.py` `RECV`)", "never the body", "held to 4 MiB (`CAPTURE_MAX`)",
-                   "`memory: 2g` and `tmp_mb: 256`", "a `/tmp` of 256 MB held in memory", "counts toward the container's 2g",
-                   "fills the 256 MB before it nears the 2g", "was read in no browser source and tried on no image",
-                   "the page's step of 30 seconds", "the profile's timeout of 600 seconds", "never as a reply too large",
-                   "the browser map"):
+def test_limitations_says_what_the_caps_on_a_replys_and_a_calls_bytes_leave_open():
+    """The relay caps what one reply and one call bring back, and says so with a word of its own. The row names the
+    two caps by the relay's own numbers and what they leave: a page may still cost its time and, under the caps, the
+    browser's memory and its /tmp, and a site whose pages are larger is not read whole. Failed before: the row said that nothing
+    caps a reply."""
+    gap, effect, closed = row = _row_with(_gap_rows(), "A reply over 32 MiB, or a call over 256 MiB, is cut")
+    for phrase in ("`reply_over_max`", "32 MiB (`sandbox/proxy/relay.py` `REPLY_MAX`)", "256 MiB (`CALL_MAX`)", "never as the target's failure", "keeps what it read whole",
+                   "a digest and a byte count and never the body", "`memory: 2g` and `tmp_mb: 256`", "a `/tmp` of 256 MB held in memory", "was tried on no image",
+                   "costs the call's time", "the profile's timeout of 600 seconds", "what the browser sends", "the browser map", "the signed-in workflow map",
+                   # Packed bytes, the variant, a call that read nothing, what no browser has shown.
+                   "packed", "a few MiB", "twice that for the variant", "`relay_over_max`", "no end mark", "A sign-in it held back", "treat the target as changed", "whether the browser still calls such a page loaded"):
         assert phrase in effect, phrase
-    assert "A cap on each reply's bytes" in closed and "a later row" in closed
-    assert not PLAIN_WORDS.search(" ".join(row)), PLAIN_WORDS.search(" ".join(row))
+    assert closed.strip(" |") and not PLAIN_WORDS.search(" ".join(row)), PLAIN_WORDS.search(" ".join(row))
     relay = (ROOT / "sandbox/proxy" / "relay.py").read_text(encoding="utf-8")
-    assert relay.count('self.relay.count("bytes_from_target", len(data))') == 2
-    assert "\nRECV = 65536\n" in relay and "\nCAPTURE_MAX = 4 * 1024 * 1024" in relay and "reply_over_max" not in relay
+    assert relay.count('self.relay.count("bytes_from_target", len(data))') == 2 == relay.count("self.over(len(data))")
+    assert "\nRECV = 65536\n" in relay and "\nREPLY_MAX = 32 * 1024 * 1024" in relay and "\nCALL_MAX = 256 * 1024 * 1024" in relay
     prof = (ROOT / "profiles" / "web" / "stealth.crawl.yaml").read_text(encoding="utf-8")
     for named in ("\nmemory: 2g\n", "\ntmp_mb: 256\n", "\ntimeout_seconds: 600\n"):
         assert named in prof, named
-    assert '"--tmpfs", f"/tmp:rw,noexec,nosuid,size={prof.tmp_mb}m"' in (ROOT / "src" / "knight" / "container.py").read_text()
-    stealth = (ROOT / "containers/stealth" / "stealth.py").read_text(encoding="utf-8")
-    assert 'tempfile.mkdtemp(prefix="stealth-")' in stealth and "STEP_SECONDS = 30" in (ROOT / "containers/browser" / "browse.py").read_text()
 
 
 def test_limitations_says_the_browser_api_mapper_follows_a_pages_own_moves_on_the_site():

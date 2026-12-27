@@ -132,11 +132,15 @@ NO_MARKER = ("the target took the final request of the flow without the step, an
              "the marker; a filter that stops a repeated order with a page of its own reads the same, so the finding is not dropped: " + FOR_GOOD)
 # The reasons that leave a finding for a person, who may confirm it once shown the two runs (findings.confirm).
 WAITS = (REACHED, ELSEWHERE, BROKE, SAME_PAGE)
+# The one reason that is not the judge's own reading of the two runs (findings._judge_workflow): Knight's relay cut or held back
+# a reply of either at Knight's own cap on bytes, so what a run shows may be Knight's doing. No person confirms on it.
+CUT = ("Knight's own cap on how many bytes a reply or a call may bring back cut this call, so its two runs cannot be compared and nothing is "
+       "said of the target; " + FOR_GOOD)
 # Every reason the judge gives, by result, as verify/upgrade.REASONS holds its own.
 REASONS = {
     "inconclusive": (NO_BASELINE, MARKER_BEFORE, FINAL_READS, SKIP_READS, SHARED, STOPPED, NOT_SENT, EARLIER, BLOCKED, UNCLEAR, PARTLY, OTHER,
                      REFUSED,
-                     NO_PAGE, NO_MARKER, SIGNED_OUT, SAME_PAGE, ELSEWHERE, BROKE, REACHED),
+                     NO_PAGE, NO_MARKER, SIGNED_OUT, SAME_PAGE, ELSEWHERE, BROKE, REACHED, CUT),
 }
 
 

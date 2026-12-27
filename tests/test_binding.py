@@ -1155,18 +1155,19 @@ def test_a_browser_map_binds_its_relays_mode_caps_and_markers_beside_its_image(w
         prof = profile.load(call[0], call[1], catalog_profile=call[2])
         if golden_key(*call) == "web/api-map/browser":
             assert members["relay"] == relaycall.map_bound(prof)
-            assert set(members["relay"]) == {"mode", "max_requests", "capture_max", "event_max", "markers_sha256"}
+            assert set(members["relay"]) == {"mode", "max_requests", "capture_max", "event_max", "reply_max", "call_max", "markers_sha256"}
         elif golden_key(*call) == "web/stealth/crawl":
             # The crawl's relay holds one marker drawn for the call, so its hash says that in words and
             # never the browser map's four. Failed before: map_bound knew the browser map alone.
             assert members["relay"] == relaycall.map_bound(prof) and members["relay"]["markers"] == relaycall.DRAWN_MARKER
-            assert set(members["relay"]) == {"mode", "max_requests", "capture_max", "event_max", "markers"}
+            assert set(members["relay"]) == {"mode", "max_requests", "capture_max", "event_max", "reply_max", "call_max", "markers"}
         elif golden_key(*call) in ("web/playwright/workflow", "web/playwright/variant"):
             # And a signed-in map's passes the session, holds no marker and takes its own cap, twice the map's for the
             # variant's two runs. Failed before: its hash said read_only, 576 requests and the browser map's four markers.
             assert members["relay"] == relaycall.map_bound(prof) and members["relay"]["markers"] == relaycall.NO_MARKER
             assert members["relay"]["mode"] == "pass_credentials"
             assert members["relay"]["max_requests"] == relaycall.MAP_MAX_REQUESTS * (2 if call[2] == "variant" else 1)
+            assert members["relay"]["call_max"] == relaycall.CALL_MAX * (2 if call[2] == "variant" else 1)
         else:
             assert "relay" not in members
     before = every_hash(whole_root)
@@ -1174,6 +1175,10 @@ def test_a_browser_map_binds_its_relays_mode_caps_and_markers_beside_its_image(w
     every = [page_map, *flows, crawl]
     for name, value, moved in (("MAP_MAX_REQUESTS", relaycall.MAP_MAX_REQUESTS + 1, every), ("MODE", "other_mode", [page_map, crawl]),
                                ("WORKFLOW_MODE", "other_mode", flows), ("CAPTURE_MAX", relaycall.CAPTURE_MAX // 2, every),
+                               ("REPLY_MAX", relaycall.REPLY_MAX // 2, every),
+                               # The variant's one relay carries two runs, so its call takes the higher cap and no other does (call_cap).
+                               ("CALL_MAX", relaycall.CALL_MAX // 2, [page_map, flows[1], crawl]),
+                               ("CALL_MOST", relaycall.CALL_MOST // 2, [flows[0]]),
                                ("DRAWN_MARKER", "other words", [crawl]), ("NO_MARKER", "other words", flows),
                                ("API_MAP_MARKERS", (*relaycall.API_MAP_MARKERS[:3], "knight-other-marker"), [page_map])):
         with monkeypatch.context() as m:

@@ -230,3 +230,17 @@ def test_a_page_that_hangs_costs_its_own_line_and_the_next_page_still_opens(worl
     stuck, after = result.disguised_pages
     assert (stuck["status"], stuck["loaded"], stuck["title_sha256"]) == (None, False, None), stuck
     assert (after["status"], after["loaded"], after["title_sha256"]) == (200, True, HUMAN), after
+
+
+def test_a_page_the_relay_cut_at_its_cap_is_never_read_as_whole(world):
+    # The relay's cut was read on the wire alone: no browser had shown what it makes of a reply that stops with no end mark. A page that
+    # says it is too long is answered by the relay, and one that says nothing is cut; neither may read as a page that loaded.
+    long, endless, home = KEY["cases"]["long"], KEY["cases"]["endless"], KEY["pages"][0]
+    result = crawled(world, "large-1", [long, endless, home])
+    said, cut, after = result.disguised_pages
+    assert (said["status"], said["relay_shape"], said["title_sha256"]) == (None, 502, None), said
+    assert cut["loaded"] is not True, cut
+    assert (after["status"], after["loaded"], after["title_sha256"]) == (200, True, HUMAN), after
+    entry = [e["data"] for e in audit.read(world["eng"]) if e["kind"] == "call" and e["data"]["run_id"] == "large-1"][-1]
+    refused = entry["relay"]["refused"]
+    assert refused.get("reply_over_max:length", 0) >= 1 and refused.get("reply_over_max:reply", 0) >= 1, refused

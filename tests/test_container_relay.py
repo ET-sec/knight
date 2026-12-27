@@ -573,7 +573,7 @@ def test_a_relay_calls_guard_counts_that_cannot_be_read_say_why_and_never_read_a
 # The backend holds a launch's request cap and markers to the ones the exec hash binds
 # (relaycall.map_bound), so the hash can never say 576 while 4,096 runs. Failed before: both were taken.
 @pytest.mark.parametrize("change", [{"max_requests": relaycall.MAX_REQUESTS}, {"markers": ("knight-canary-a1",)},
-                                    {"markers": relaycall.API_MAP_MARKERS[:3]}])
+                                    {"markers": relaycall.API_MAP_MARKERS[:3]}, {"call_max": relaycall.CALL_MOST}])
 def test_check_relay_refuses_a_launch_whose_cap_or_markers_the_hash_does_not_bind(change):
     with pytest.raises(container.RunError, match="exec hash binds"):
         container.check_relay(PAGES, RELAYED, a_relay(**change))

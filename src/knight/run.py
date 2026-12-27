@@ -312,9 +312,11 @@ GATED_CLASSES = {"exploit", "capture"}
 # infra_transient, the exit code kept, what was read kept unparsed and marked incomplete, and never counted.
 # relay_socket is a signed-in workflow call whose relay carried a WebSocket (relay_socket()): class target_caused, and never
 # counted, as relay_cap and relay_framing are not: the parser refused nothing.
+# relay_over_max is a call behind the relay that read no page while the relay cut or held back what the target sent at Knight's own
+# cap on bytes (over_the_cap()): class tool, as output_cap is, and never counted, since the target was reached.
 OUTPUT_HELD = "output_held"
 FAILURES = ("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "harness", "output_manifest", "sandbox_violation", "secrets_capped", "key_in_output", "egress_proxy", OUTPUT_HELD,
-            "relay_cap", "relay_framing", "relay_socket")
+            "relay_cap", "relay_framing", "relay_socket", "relay_over_max")
 # docker run's own exit codes: the daemon failed (125), or the command could not be run (126) or found (127).
 DOCKER_EXITS = (125, 126, 127)
 # Why a call fails when the in-image wrapper refused an input member: its tool never started (joust.WRAPPER_REFUSED).
@@ -1632,7 +1634,8 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
     if "change_outcome" in extra:
         # A committed change's outcome, settled from what the call kept (changelog.outcome), in the record and the entry.
         extra["change_outcome"] = changelog.outcome(extra["change_outcome"], result.responses, result.swaps,
-                                                    result.workflow_variants if result.workflows is None else result.workflows)
+                                                    result.workflow_variants if result.workflows is None else result.workflows,
+                                                    relay.get("refused") if isinstance(relay := extra.get("relay"), dict) else None)
     daemon = extra.get("daemon")
     unmarked = None
     if extra.get("unstopped") and isinstance(daemon, dict) and isinstance(daemon.get("name"), str) and isinstance(daemon.get("host"), str) \
@@ -4922,6 +4925,19 @@ def tool_not_started(extra: dict[str, Any], unstopped: bool) -> None:
 FLOW_REFUSED = 4
 
 
+RELAY_OVER = ("no page was read, and the call's relay cut or held back what it asked for at Knight's own cap on how many bytes a reply or a call may "
+              "bring back; this does not say that the target was not reached")
+
+
+def over_the_cap(code: int, output: bytes, report: relaycall.Report | None, said: tuple[str, str]) -> tuple[str, str]:
+    """`said`, a non-zero exit's reason and failure word (_exit_reason), or Knight's own for a browser that reached no page
+    (target_unreached, the one refusal of FLOW_REFUSED that prints its record) beside a relay that cut a reply, or sent a
+    request not at all, at the cap on bytes: the relay answers those itself, so the browser takes the target for one that
+    never answered."""
+    held = report is not None and not report.garbled and any(relaycall.over(report.refused))
+    return (RELAY_OVER, "relay_over_max") if held and code == FLOW_REFUSED and output and said[1] == "tool_exit" else said
+
+
 def exit_sign_ins(prof: profile.Profile, extra: dict[str, Any], code: int, started: bool | None, output: bytes) -> None:
     """How a sign-in call's passwords fared, where its tool's exit still proves it; else nothing is said, and
     each sign-in its start names counts as a try.
@@ -5424,7 +5440,8 @@ def note_summary(extra: dict[str, Any], records: list[dict[str, Any]], summary: 
     report names it not mapped whole (report._map_cut). Nothing changes for a parser with no summary.
 
     A browser map's note also gets `past_wall` when its relay forwarded more requests than the mapper let through
-    (api_map_past_wall), so the record says that requests left that the mapper's wall never saw.
+    (api_map_past_wall), so the record says that requests left that the mapper's wall never saw, and `past_wall_low`, by how
+    many that count may be too low (api_map_past_low), also where it is 0 and so left out.
 
     A disguised crawl's summary (parse.stealth_crawl_summarized_v1, a Low) joins the record's
     `stealth` note instead, in the same keys: whether the crawl stopped, its word of parse.STEALTH_STOPPED, the pages
@@ -5458,6 +5475,9 @@ def note_summary(extra: dict[str, Any], records: list[dict[str, Any]], summary: 
             past = api_map_past_wall(extra)
             if past:
                 extra[key]["past_wall"] = past
+            low = api_map_past_low(extra)
+            if low:
+                extra[key]["past_wall_low"] = low
     return records
 
 
@@ -5477,6 +5497,16 @@ def api_map_past_wall(extra: dict[str, Any]) -> int:
     if type(passed) is not int or type(forwarded) is not int:
         return 0
     return max(0, forwarded - passed)
+
+
+def api_map_past_low(extra: dict[str, Any]) -> int:
+    """By how many api_map_past_wall may be too low for the requests the relay never sent at Knight's own cap on bytes: the
+    mapper let each leave and the relay forwarded none, so each hides one request sent past the mapper, and a page that
+    fills the call and asks for more could bring the count to 0. 0 where past_wall is not counted at all."""
+    note, relay = extra.get("api_map"), extra.get("relay")
+    if not isinstance(note, dict) or type(note.get("passed")) is not int or not isinstance(relay, dict):
+        return 0
+    return relaycall.over(relay.get("refused")).unsent
 
 
 def stealth_requests(summary: dict[str, Any]) -> dict[str, int]:
@@ -5558,17 +5588,18 @@ def relay_for(prof: profile.Profile, image: str, address: str, port: int, target
               signin_path: str | None = None, key: bytearray | None = None) -> relaycall.Launch:
     """The relay a call to `prof` runs behind: the call's one address and port, for the target's one name as the gate
     approved it, in lower case and with no trailing dot, refusing on sight `markers`: what a browser map plants
-    (API_MAP_MARKERS), or a disguised crawl's one random marker of its own. Its request cap is the one the call's exec
-    hash binds, read from relaycall.map_bound, the one place both ask. A spec the
+    (API_MAP_MARKERS), or a disguised crawl's one random marker of its own. Its request cap and its cap on the call's
+    bytes are the ones the call's exec hash binds, read from relaycall.map_bound, the one place both ask. A spec the
     relay would refuse raises relaycall.RelayError, so the call is refused with nothing started.
 
     A signed-in workflow map's relay (`key` from workflow_key) runs in the workflow mode for the
     scope's sign-in path, the account's `account.path` slot, with no marker, and its launch holds the call's key, which
     relaycall.start writes as the relay's one frame and zeroes; the browser's copy is stdin_frames'."""
-    name, cap = target.lower().rstrip("."), relaycall.map_bound(prof)["max_requests"]
+    name, bound = target.lower().rstrip("."), relaycall.map_bound(prof)
+    cap, most = bound["max_requests"], bound["call_max"]
     if key is not None:
-        return relaycall.Launch(relaycall.Spec(address, port, name, (), signin_path=signin_path, max_requests=cap), image, key)
-    return relaycall.Launch(relaycall.Spec(address, port, name, markers, max_requests=cap), image)
+        return relaycall.Launch(relaycall.Spec(address, port, name, (), signin_path=signin_path, max_requests=cap, call_max=most), image, key)
+    return relaycall.Launch(relaycall.Spec(address, port, name, markers, max_requests=cap, call_max=most), image)
 
 
 # The key id of the call's key as its tool's second frame: broker.Credential asks for one, and the key is no stored key,
@@ -6434,7 +6465,7 @@ STEALTH_REFUSED_UNSAID = ("the disguised crawl says the relay's read-only wall a
                           "refused no request for a cookie or a body")
 # The relay's refusal words by the status it answers with (sandbox/proxy/relay.py's Refused calls), word before any ':shape'.
 RELAY_SHARED_WORD = "request_refused"
-RELAY_SHAPE_WORDS = {502: ("upstream_failed", "target_framing_ambiguous", "request_refused"), 403: ("read_only_refused",),
+RELAY_SHAPE_WORDS = {502: ("upstream_failed", "target_framing_ambiguous", "reply_over_max", "request_refused"), 403: ("read_only_refused",),
                      400: ("browser_framing_ambiguous", "request_refused"), 431: ("request_refused",)}
 STEALTH_ANSWERS_UNSAID = ("the disguised crawl has more pages answered in the relay's shape than its relay refused requests of "
                           "that kind, so a target answered in the relay's shape")
@@ -6554,7 +6585,7 @@ def _token_exits(
     call: dict[str, Any], extra: dict[str, Any], argv: list[str], proc: subprocess.CompletedProcess[bytes] | None, hit: str | None,
     mem_verdict: MemoryVerdict | None, mem_record: container.MemoryRecord | None, mem_started: bool | None,
     *, account: dict[str, str], capture: FramedCapture | None, output_cap: int,
-    cut_caps: dict[str, int], cut_by: str | None, declared: dict[str, int],
+    cut_caps: dict[str, int], cut_by: str | None, declared: dict[str, int], relay: relaycall.Report | None,
 ) -> Result | None:
     """The exits of a token call the run did not stop, which _execute asks once, after the token scan and the stop's own
     exits: the failed Result, its record written with `extra`, or None for a clean call, which goes on to the shared done
@@ -6619,7 +6650,8 @@ def _token_exits(
             result.reasons = [mem_verdict.reason, *tail_words]
             result.failure_class = failure.INFRA_TRANSIENT
         elif proc.returncode != 0:
-            reason, extra["failure"] = _exit_reason(proc.returncode, capture, cut_caps, cut_by, declared, mem_started)
+            reason, extra["failure"] = over_the_cap(proc.returncode, proc.stdout, relay,
+                                                    _exit_reason(proc.returncode, capture, cut_caps, cut_by, declared, mem_started))
             result.reasons = [reason, *tail_words]
             result.failure_class = failure.INFRA_TRANSIENT if _docker_own(proc.returncode, mem_started) else failure.TOOL
         else:
@@ -7964,7 +7996,7 @@ def _execute(
     if watch is not None:
         # A token call the run did not stop: its token in the output, whole or a tail, or a stdout over its cap ends it here.
         withheld = _token_exits(call, extra, argv, proc, hit, mem_verdict, mem_record, mem_started, account=account, capture=capture,
-                                output_cap=output_cap, cut_caps=cut_caps, cut_by=cut_by, declared=declared)
+                                output_cap=output_cap, cut_caps=cut_caps, cut_by=cut_by, declared=declared, relay=outcome.relay)
         if withheld is not None:
             return withheld
     # The memory verdict is weighed before the proxy branch: a proxied tool the verdict calls killed falls
@@ -8116,7 +8148,8 @@ def _execute(
             # A memory kill is the tool's exit, as today's 137 is: the verdict's fixed reason, whatever the tool exited.
             reason, extra["failure"] = verdict.reason, "tool_exit"
         else:
-            reason, extra["failure"] = _exit_reason(proc.returncode, capture, cut_caps, cut_by, declared, mem_started)
+            reason, extra["failure"] = over_the_cap(proc.returncode, output, outcome.relay,
+                                                    _exit_reason(proc.returncode, capture, cut_caps, cut_by, declared, mem_started))
             exit_sign_ins(prof, extra, proc.returncode, mem_started, output)
         result.reasons = [reason]
         # docker run's own exits are the daemon failing, never the tool, but only when its container never started:

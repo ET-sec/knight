@@ -12,6 +12,7 @@ import json
 import os
 import struct
 import sys
+import types
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
@@ -65,7 +66,7 @@ if flag("before_ready.bin"):
 if not flag("no_ready"):
     markers = args.count("--marker") + (1 if flag("markers_off") else 0)
     cap = int(args[args.index("--max-requests") + 1]) + (1 if flag("cap_off") else 0)
-    event(ready=True, mode=said("mode").decode() if flag("mode") else "read_only", markers=markers, max_requests=cap)
+    event(ready=True, mode=said("mode").decode() if flag("mode") else "read_only", markers=markers, max_requests=cap, call_max=int(args[args.index("--call-max") + 1]))
     while flag("after_ready.bin") and not flag("go"):
         time.sleep(0.01)
     if flag("after_ready.bin"):
@@ -374,7 +375,7 @@ def test_a_relay_that_garbles_errs_or_ends_after_its_ready_is_not_ready(cli, aft
     """Ready holds only while the relay has said nothing since that ended it, so a start
     that wakes after a garble, an error or the end of the output refuses the relay instead of starting the tool."""
     handle = relaycall.Handle(Unstarted(), "knight-abc-relay", conftest.TEST_DAEMON, SPEC)
-    handle._take(b"E", said(ready=True, mode="read_only", markers=2, max_requests=SPEC.max_requests)[5:])
+    handle._take(b"E", said(ready=True, mode="read_only", markers=2, max_requests=SPEC.max_requests, call_max=SPEC.call_max)[5:])
     assert handle.ready
     if after is None:
         with handle._lock:
@@ -459,3 +460,30 @@ def test_a_relay_whose_reader_thread_cannot_start_is_killed_and_refused(cli, mon
     with pytest.raises(relaycall.RelayError, match="could not start a reader thread") as raised:
         start()
     assert "kill" in cli.names() and raised.value.left is None
+
+
+# The harness kept the relay's word and dropped its shape, so a request never sent was told as a reply cut.
+# A variant's two runs share one relay. Each failed before.
+def test_a_cut_is_counted_by_its_shape_and_a_request_never_sent_apart(cli):
+    handle = relaycall.Handle(types.SimpleNamespace(stdout=None, stderr=None), "call-relay", None, SPEC)
+    ready = {"ready": True, "mode": "read_only", "markers": len(SPEC.markers), "max_requests": SPEC.max_requests, "call_max": SPEC.call_max}
+    said = lambda **e: json.dumps(e, separators=(",", ":")).encode()  # noqa: E731
+    assert handle._count(b"E", said(**ready))
+    for shape in ("length", "reply", "call", "unsent", "unsent"):
+        assert handle._count(b"E", said(refused="reply_over_max", shape=shape)), shape
+    assert not handle._count(b"E", said(refused="reply_over_max", shape="bytes"))
+    assert handle._refused == {"reply_over_max:length": 1, "reply_over_max:reply": 1, "reply_over_max:call": 1, "reply_over_max:unsent": 2}
+    assert relaycall.over(dict(handle._refused)) == relaycall.Over(3, 2)
+    for none in ({}, None, "x", {"upstream_failed": 3}, {"reply_over_max": 4}, {"reply_over_max:reply": "3", "reply_over_max:unsent": True, 7: 1}):
+        assert relaycall.over(none) == relaycall.Over(0, 0) and not any(relaycall.over(none)), none
+
+
+def test_the_spec_carries_the_calls_cap_on_bytes_and_a_relay_that_names_another_is_not_ready():
+    assert SPEC.call_max == relaycall.CALL_MAX and ("--call-max", str(relaycall.CALL_MAX)) in pairwise(relaycall.relay_args(SPEC))
+    for bad in (0, relaycall.CALL_MOST + 1, True, "9"):
+        with pytest.raises(relaycall.RelayError, match="cap on bytes"):
+            relaycall.Spec(**{**FIELDS, "call_max": bad})
+    for change in ({"call_max": SPEC.call_max + 1}, {}):
+        handle = relaycall.Handle(types.SimpleNamespace(stdout=None, stderr=None), "call-relay", None, SPEC)
+        event = {"ready": True, "mode": "read_only", "markers": len(SPEC.markers), "max_requests": SPEC.max_requests, **change}
+        assert not handle._count(b"E", json.dumps(event, separators=(",", ":")).encode()), change

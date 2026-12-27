@@ -8,6 +8,7 @@ The records are built by hand in the parser's shape, and one test reads them fro
 
 from __future__ import annotations
 
+import ast
 import copy
 import itertools
 from pathlib import Path
@@ -788,9 +789,22 @@ def test_the_judges_whole_table():
     assert set(result_of.values()) == {"inconclusive"}
 
 
+@pytest.mark.parametrize("status", [None, 103])
+@pytest.mark.parametrize("step", [5, 7])
+def test_a_request_with_no_final_answer_in_the_full_run_never_stands_for_one_the_target_took(step, status):
+    # "not known" never helps a finding. TABLE's row "unanswered" holds the second run to it, this one the full run:
+    # the step left out, or the order itself, with no final answer there leaves nothing to compare, whatever the second run shows.
+    full = {"changes": [(*c[:3], status) if c[0] == step else c for c in CHANGES]}
+    for marker in MARKER_LINES:
+        result, why = workflow.judge(pair(full=full, skipped={"marker": marker}), SKIP)
+        assert result == "inconclusive" and why in (workflow.FINAL_READS, workflow.SKIP_READS) and why not in workflow.WAITS
+
+
 def test_every_reason_is_in_the_closed_table_once_and_no_verdict_is_outside_it():
     reasons = [r for each in workflow.REASONS.values() for r in each]
-    assert tuple(workflow.REASONS) == workflow.RESULTS and len(set(reasons)) == len(reasons) == 20
+    # Twenty of the judge's own, and the one findings gives in its place when Knight's own cap cut the call.
+    assert tuple(workflow.REASONS) == workflow.RESULTS and len(set(reasons)) == len(reasons) == 21
+    assert "CUT" not in {n.id for f in ast.walk(ast.parse(Path(workflow.__file__).read_text(encoding="utf-8"))) if isinstance(f, ast.FunctionDef) for n in ast.walk(f) if isinstance(n, ast.Name)}
     assert workflow.RUNS == parse.WORKFLOW_RUNS and workflow.FIRST_SKIP == parse.FIRST_SKIP
 
 

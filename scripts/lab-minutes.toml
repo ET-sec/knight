@@ -104,7 +104,9 @@ install_seconds = 630.32
 # Plus 60 s, projected: the clean-image probe builds and reads the signed-in browser's own image too,
 # its base already pulled, one install step and the probe. Replaced with the measured number after lab-5's first run with it.
 "tests/live/test_browser_egress_live.py" = 296.795
-"tests/live/test_relay_live.py" = 29.072
+# The map of a page the relay cut is a guess and no measurement, about 50 s more, since the endless page alone may wait
+# out one step of 30 s for its load event and two replies of 33 MiB leave the stand-in.
+"tests/live/test_relay_live.py" = 79.072
 # A projection, not a CI measurement: the bot check page's compose
 # start with its build, 20 s, seven crawl and browse calls behind the relay at 25.3 s each, 30 s more for the hung page's
 # step, and 10 percent. Replaced with the measured number after lab-5's first run with this module.

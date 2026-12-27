@@ -187,7 +187,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from knight import accountsource, loot, parse, profile, records, schema
+from knight import accountsource, loot, parse, profile, records, relaycall, schema
 from knight.output import terminal
 from knight.gate import repo_root
 from knight.profile import OBJECT_PATH as _OBJECT_PATH
@@ -2937,8 +2937,17 @@ def _judge_upgrade(body: dict[str, Any]) -> tuple[str, str]:
 
 
 def _judge_workflow(body: dict[str, Any]) -> tuple[str, str]:
-    """verify/workflow.judge on a variant call's records, with the call's own signed skip."""
-    return workflow.judge(body["workflow_variants"], body["call"]["inputs"]["skip"])
+    """verify/workflow.judge on a variant call's records, with the call's own signed skip; and workflow.CUT in place of what it
+    says, records out of form aside, when the call's relay cut a reply or held back a request at Knight's own cap on bytes:
+    the judge reads the two runs alone, where a page Knight cut is a page of the target's with no marker."""
+    said = workflow.judge(body["workflow_variants"], body["call"]["inputs"]["skip"])
+    return ("inconclusive", workflow.CUT) if run_cut(body) else said
+
+
+def run_cut(body: Mapping[str, Any]) -> bool:
+    """Whether the relay of the call whose record `body` is cut a reply, or sent a request not at all, at Knight's own cap on bytes."""
+    relay = body.get("relay")
+    return isinstance(relay, dict) and any(relaycall.over(relay.get("refused")))
 
 
 def _access_id(engagement: str, target: str, place: dict[str, Any], call: dict[str, Any]) -> str:
@@ -4235,7 +4244,8 @@ def _answered(r: dict[str, Any]) -> str:
 def runs_shown(body: dict[str, Any], width: int = 64) -> list[str]:
     """The two runs of a variant call's record side by side, for the person who confirms or rejects the finding: the full
     run in the left column, the run without the step in the right, step by step under the signed list's own numbers, and
-    beneath them where each run's last changing requests led and which other steps went otherwise. Each
+    beneath them where each run's last changing requests led and which other steps went otherwise, or that Knight's own cap cut
+    the call (RUNS_CUT). Each
     line is a path template, a status or Knight's own word: no typed value, marker, header or body. A line longer than its
     column goes on under itself behind a mark no path holds, so nothing is cut and no path starts a line of its own."""
     rows = body["workflow_variants"]
@@ -4252,8 +4262,14 @@ def runs_shown(body: dict[str, Any], width: int = 64) -> list[str]:
         out += ["", "The two runs led to pages that Knight could not both name, so it cannot say whether they are one page."]
     elif ends[0] != ends[1]:
         out += ["", "The two runs did not end alike: see where each one's last requests led, above."]
+    if run_cut(body):
+        return [*out, "", RUNS_CUT]  # in place of which steps went otherwise, which may be Knight's own doing
     other = otherwise_words(skip, workflow.went_otherwise(rows, skip))
     return [*out, "", other] if other else out
+
+
+RUNS_CUT = ("Knight's own cap on bytes cut this call: a page may lack its marker, and a request its answer, because Knight stopped it and not because the "
+            "target refused it. These two runs cannot be compared, and nobody can confirm the finding on them.")
 
 
 def otherwise_words(skip: int, other: list[int]) -> str | None:

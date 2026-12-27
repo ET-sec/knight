@@ -282,3 +282,18 @@ def test_the_hung_page_waits_past_one_step_of_the_crawl():
     source = (ROOT / "containers/browser" / "browse.py").read_text(encoding="utf-8")
     step = int(source.split("STEP_SECONDS = ", 1)[1].split()[0])
     assert S.HUNG_SECONDS > step and S.answer("GET", S.CASES["hung"], BROWSER)[0] == 200
+
+
+# --- Two pages past the relay's cap, for the live test of what a browser makes of a cut (written unrun) -------
+
+
+@pytest.mark.parametrize(("case", "says"), [("long", True), ("endless", False)])
+def test_each_large_page_is_past_the_relays_cap_and_only_one_says_so(served, monkeypatch, case, says):
+    from knight import relaycall
+
+    assert S.LARGE > relaycall.REPLY_MAX and S.answer("GET", S.CASES[case], BROWSER)[0] == 200
+    monkeypatch.setattr(S, "LARGE", 200_000)
+    status, body, headers = get(served, S.CASES[case], BROWSER)
+    text = body.encode() if isinstance(body, str) else body
+    assert status == 200 and len(text) >= 200_000 and text.startswith(b"<!doctype html>") and S.HUMAN.encode() in text[:400]
+    assert ("content-length" in headers) is says

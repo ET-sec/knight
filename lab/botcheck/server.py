@@ -20,6 +20,7 @@ from loopback are the compose healthcheck and print nothing.
 Three more pages, for the crawl's live cases (CASES), each served as a page is, after the signs:
 /many names MANY_IMAGES images on another origin, past the crawl's request cap; /cookie sets one cookie, so the next
 request shows whether a cookie left; /hung waits HUNG_SECONDS before it answers, longer than one step of the crawl.
+Two pages are LARGE bytes, past the recording relay's cap on one reply: /long says its length, /endless does not.
 
 It is a lab stand-in with fixed rules, not a real bot detector: the key makes no claim about any real site's check.
 Standard library only, no state on disk.
@@ -41,7 +42,9 @@ PORT = 8080
 # The pages the check serves; any other path is 404.
 PAGES = ("/", "/login")
 # The live cases' pages: past the cap, a cookie, a page that hangs.
-CASES = {"cap": "/many", "cookie": "/cookie", "hung": "/hung"}
+CASES = {"cap": "/many", "cookie": "/cookie", "hung": "/hung", "long": "/long", "endless": "/endless"}
+LARGE = 33 * 1024 * 1024  # sandbox/proxy/relay.py REPLY_MAX and 1 MiB more
+FILLER = b"<!-- " + b"." * 65526 + b" -->\n"
 MANY_IMAGES = 600
 # The one origin the images name, which no lab host serves: the crawl fails each one, and each counts toward its cap.
 ELSEWHERE = "http://elsewhere.lab.test"
@@ -92,6 +95,8 @@ def page(title: str, script: bool) -> bytes:
 
 def case_page(path: str) -> bytes:
     """The page of one live case: the many images, or a plain page for the cookie and the hung page."""
+    if path in (CASES["long"], CASES["endless"]):
+        return page(HUMAN, False)  # its human title comes first, then the filler (Handler._serve)
     if path == CASES["cap"]:
         images = "".join(f'<img src="{ELSEWHERE}/i/{n}.png" alt="">' for n in range(MANY_IMAGES))
         return f"<!doctype html><html><head><title>{html.escape(UNCHECKED)}</title></head><body>{images}</body></html>".encode()
@@ -140,11 +145,18 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", COOKIE)
         if body:
             self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
+        filler = LARGE // len(FILLER) + 1 if status == 200 and line["path"] in (CASES["long"], CASES["endless"]) else 0
+        if not filler or line["path"] == CASES["long"]:
+            self.send_header("Content-Length", str(len(body) + filler * len(FILLER)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         if body and self.command != "HEAD":
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+                for _ in range(filler):
+                    self.wfile.write(FILLER)
+            except OSError:
+                self.close_connection = True  # the relay hung up at its cap, as it should
 
     do_GET = do_POST = do_HEAD = do_PUT = do_DELETE = _serve
 

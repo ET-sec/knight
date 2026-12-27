@@ -39,7 +39,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from knight import daemons, guard, profile
 
@@ -95,22 +95,35 @@ def request_cap(prof: profile.Profile) -> int:
     return MAP_MAX_REQUESTS * (2 if prof.data.get("id") == profile.VARIANT_PROFILE else 1)
 
 
+def call_cap(prof: profile.Profile) -> int:
+    """The bytes all replies of a call to `prof` may bring back, which the harness hands its relay (--call-max): CALL_MAX, and
+    twice that for the variant, as its request cap is (request_cap)."""
+    return CALL_MOST if prof.data.get("id") == profile.VARIANT_PROFILE else CALL_MAX
+
+
 def map_bound(prof: profile.Profile) -> dict[str, Any]:
     """What the exec hash binds of the relay a call to `prof` runs behind (profile.behind_relay), beside the relay's image
     (binding's `relay`): its mode, the request cap the harness hands it, its own caps on
-    the capture and its events, and what it refuses on sight, so an approval covers the relay as it runs and a change to
+    the capture, its events and the bytes a reply and a call bring back, and what it refuses on sight, so an approval covers the relay as it runs and a change to
     any of them moves the call's hash. container.check_relay holds a launch to the same words (launch_refusal). A browser
     map's fixed markers are bound by their SHA-256, one per line; a disguised crawl's one marker is drawn for each call,
     so the hash says so in words, and never the browser map's four, which its relay does not hold. A
     signed-in workflow map and its variant bind the workflow mode, their own cap and that no marker is held, so no
     approval of one reads as a read-only relay's."""
-    bound: dict[str, Any] = {"mode": MODE, "max_requests": request_cap(prof), "capture_max": CAPTURE_MAX, "event_max": EVENT_MAX}
+    bound: dict[str, Any] = {"mode": MODE, "max_requests": request_cap(prof), "capture_max": CAPTURE_MAX, "event_max": EVENT_MAX,
+                             "reply_max": REPLY_MAX, "call_max": call_cap(prof)}
     if profile.workflow_mode(prof):
         return {**bound, "mode": WORKFLOW_MODE, "markers": NO_MARKER}
     if prof.data.get("parser") in profile.DISGUISED_PARSERS:
         return {**bound, "markers": DRAWN_MARKER}
     return {**bound, "markers_sha256": hashlib.sha256("\n".join(API_MAP_MARKERS).encode("ascii")).hexdigest()}
 CAPTURE_MAX = 4 * 1024 * 1024  # the most bytes of capture the harness keeps
+# The most bytes one reply, and all replies of one call, may bring back: the relay's own caps, bound by the exec hash
+# (map_bound). It cuts or refuses what is past them with the word reply_over_max.
+REPLY_MAX = 32 * 1024 * 1024
+CALL_MAX = 256 * 1024 * 1024
+# The most a call may be given: twice CALL_MAX, for the variant, whose one relay carries two runs (call_cap).
+CALL_MOST = 2 * CALL_MAX
 # sandbox/proxy/relay.py NAME_RE and MARKER_RE; tests/test_relaycall.py holds them equal to the relay's own.
 NAME = re.compile(r"(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*")
 MARKER = re.compile(r"[A-Za-z0-9._~-]{8,512}")
@@ -123,11 +136,17 @@ SIGNIN_PATH = re.compile(r"/(\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/\.*[A-Za-z0-9_~-
 SIGNIN_PATH_MAX = 256
 # Each word the relay refuses a request with: sandbox/proxy/relay.py's Refused words, held equal by tests/test_relaycall.py.
 REFUSALS = ("authority_refused", "browser_framing_ambiguous", "connect_in_tunnel", "not_http", "read_only_refused",
-            "request_refused", "target_framing_ambiguous", "tunnel_refused", "upgrade_refused", "upstream_failed")
+            "reply_over_max", "request_refused", "target_framing_ambiguous", "tunnel_refused", "upgrade_refused", "upstream_failed")
 # Each refusal names its shape too, the first rule the request or the reply broke. A read-only refusal is counted by its
 # shape, one of sandbox/proxy/relay.py's read_only rules (held equal the same way); any other refusal's shape is one of the
 # relay's own words, or one it takes from h11's errors, read as a word and dropped.
 READ_ONLY_SHAPES = ("method", "upgrade", "body", "cookie", "authorization", "marker")
+# So is reply_over_max, the relay's own cap on bytes: a reply that said it was too long, one cut at the cap on a reply
+# or on the call, and a request never sent since the call was full, where no reply was cut and the target was not asked.
+OVER_MAX = "reply_over_max"
+UNSENT = "unsent"
+OVER_SHAPES = ("length", "reply", "call", UNSENT)
+SHAPED = {"read_only_refused": READ_ONLY_SHAPES, OVER_MAX: OVER_SHAPES}
 SHAPE = re.compile(r"[a-z0-9_]{1,64}")
 # What the relay may end with in place of done: one said before its ready event ends the start, and one
 # said after it leaves the report not complete, which fails the call (run.RELAY_INCOMPLETE).
@@ -135,6 +154,22 @@ ERRORS = ("call_failed", "request_cap", "capture_cap", "thread_refused")
 # sandbox/proxy/relay.py COUNTS: what its done event counts.
 COUNTS = ("upstream_connections", "bytes_to_target", "bytes_from_target", "requests_forwarded", "requests_refused",
           "tunnels", "tunnels_refused", "socket_channels")
+
+
+class Over(NamedTuple):
+    """What a relay did at Knight's own cap on bytes: the replies it cut or refused, and the requests it never sent."""
+
+    cut: int
+    unsent: int
+
+
+def over(refused: object) -> Over:
+    """Over from a relay's `refused` table (Report.refused, or a record's, whose words and numbers are read and never
+    believed): 0 and 0 for a table that holds none, or that is none."""
+    table = refused if isinstance(refused, dict) else {}
+    held = {shape: table.get(f"{OVER_MAX}:{shape}") for shape in OVER_SHAPES}
+    counts = {shape: n if type(n) is int and n > 0 else 0 for shape, n in held.items()}
+    return Over(sum(n for shape, n in counts.items() if shape != UNSENT), counts[UNSENT])
 
 
 class RelayError(Exception):
@@ -179,6 +214,7 @@ class Spec:
     scheme: str = "http"
     max_requests: int = MAX_REQUESTS
     signin_path: str | None = None
+    call_max: int = CALL_MAX
 
     @property
     def workflow(self) -> bool:
@@ -205,6 +241,8 @@ class Spec:
             return "its scheme is not http: the relay ends no TLS"
         if not _whole(self.max_requests, 1, MAX_REQUESTS):
             return f"its request cap is not a whole number from 1 to {MAX_REQUESTS}"
+        if not _whole(self.call_max, 1, CALL_MOST):
+            return f"its cap on bytes is not a whole number from 1 to {CALL_MOST}"
         markers = self.markers
         if self.signin_path is not None:
             path = self.signin_path
@@ -248,9 +286,9 @@ def launch_refusal(prof: profile.Profile, spec: Spec) -> str | None:
         held = len(spec.markers) == 1 and bool(MARKER_DRAWN.fullmatch(spec.markers[0]))
     else:
         held = hashlib.sha256("\n".join(spec.markers).encode("ascii", "replace")).hexdigest() == bound["markers_sha256"]
-    if held and spec.mode == bound["mode"] and spec.max_requests == bound["max_requests"]:
+    if held and spec.mode == bound["mode"] and spec.max_requests == bound["max_requests"] and spec.call_max == bound["call_max"]:
         return None
-    return "the relay's mode, request cap or markers are not the ones the call's exec hash binds (relaycall.map_bound)"
+    return "the relay's mode, request cap, cap on bytes or markers are not the ones the call's exec hash binds (relaycall.map_bound)"
 
 
 @dataclass(frozen=True)
@@ -258,7 +296,7 @@ class Report:
     """What a call's relay said it did. `complete` is True only when it said done and nothing else went wrong;
     `unstopped` when it was killed and the daemon did not confirm the kill; `garbled` when it said something the relay
     never writes; `error` the relay's fixed word when it ended with one. `refused` counts its refusals by word, a
-    read-only refusal by word and shape (`read_only_refused:cookie`); `counts` holds its done event's counts, empty
+    read-only refusal and a cut at the cap on bytes by word and shape (`read_only_refused:cookie`, SHAPED); `counts` holds its done event's counts, empty
     unless complete. `capture` holds its capture's bytes as they came, for the call's sealed evidence, empty for a
     garbled report, and is left out of the repr. `workflow` is whether it ran in the workflow mode, passing credentials and
     taking no marker, as its launch named it (Spec.workflow)."""
@@ -278,7 +316,7 @@ def relay_args(spec: Spec) -> list[str]:
     each marker after its own --marker. No word names a mode, so the relay runs read-only, its default, but for a
     workflow spec, whose words name --pass-credentials, --workflow and its sign-in path, and no marker."""
     words = ["--listen-port", str(PORT), "--address", spec.address, "--port", str(spec.port), "--name", spec.name,
-             "--scheme", spec.scheme, "--max-requests", str(spec.max_requests)]
+             "--scheme", spec.scheme, "--max-requests", str(spec.max_requests), "--call-max", str(spec.call_max)]
     if spec.signin_path is not None:
         return [*words, "--pass-credentials", "--workflow", "--signin-path", spec.signin_path]
     for marker in spec.markers:
@@ -485,10 +523,11 @@ class Handle:
             # The first event is ready, and it names the mode and the markers of this module's own launch: a relay that
             # names any other runs as no call asked, and is killed before the tool starts.
             # The ready event names the relay's request cap too, held to the spec's: the exec hash
-            # binds the cap, so the relay that runs takes the bound one.
-            if keys == ["ready", "mode", "markers", "max_requests"] and said["ready"] is True and said["mode"] == self._spec.mode \
+            # binds the cap, so the relay that runs takes the bound one; and its cap on the call's bytes the same way.
+            if keys == ["ready", "mode", "markers", "max_requests", "call_max"] and said["ready"] is True and said["mode"] == self._spec.mode \
                     and _whole(said["markers"], len(self._spec.markers), len(self._spec.markers)) \
-                    and _whole(said["max_requests"], self._spec.max_requests, self._spec.max_requests):
+                    and _whole(said["max_requests"], self._spec.max_requests, self._spec.max_requests) \
+                    and _whole(said["call_max"], self._spec.call_max, self._spec.call_max):
                 self._ready = True
                 return True
             return False
@@ -497,10 +536,10 @@ class Handle:
             word, shape = said["refused"], said["shape"]
             if not isinstance(word, str) or word not in REFUSALS or not isinstance(shape, str) or not SHAPE.fullmatch(shape):
                 return False
-            if (word == "read_only_refused" and shape not in READ_ONLY_SHAPES) or self._requests >= MAX_REQUESTS or self._capture:
+            if (word in SHAPED and shape not in SHAPED[word]) or self._requests >= MAX_REQUESTS or self._capture:
                 return False
             self._requests += 1
-            self._refused[f"{word}:{shape}" if word == "read_only_refused" else word] += 1
+            self._refused[f"{word}:{shape}" if word in SHAPED else word] += 1
             return True
         if keys == ["done", "capture_bytes", *COUNTS] and said["done"] is True:
             # The relay hands on its capture, an HTTP Archive (HAR) document and never empty, before it says done, so a done after no

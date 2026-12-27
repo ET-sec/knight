@@ -12,7 +12,7 @@ pages try what a page can: page 1 writes the planted token into the real cookie 
 beside image loads, since the two can race, and puts the token in an image's address; page 2's reply sets a cookie
 of its own beside parallel loads, and posts a body by a form's image beacon.
 
-Three tests, as the plan names W5:
+Its tests, the first three as the plan names W5:
 - behind the relay no request the origin received carries a Cookie or Authorization header, a body or the token's
   bytes, and what the relay refused is counted by word and shape;
 - the user namespace probe: in the browser image, as 65534, inside a new user namespace mapped to the
@@ -78,7 +78,12 @@ PAGES = {
     "/unload": b'''<html><body><script>
       addEventListener("pagehide", () => { fetch("/img/unload.png", {keepalive: true}); });
     </script></body></html>''',
+    "/after": b"<html><body>after</body></html>",
 }
+# Two pages past the relay's cap on one reply, a whole page first and then a comment without end: /long says its length,
+# /endless does not.
+LARGE = {"/long": True, "/endless": False}
+HEAD, FILLER, TIMES = b"<html><body><p>first</p><!-- ", b"." * 65536, @TIMES@
 
 
 class Stand(BaseHTTPRequestHandler):
@@ -93,7 +98,23 @@ class Stand(BaseHTTPRequestHandler):
                                 "body": size, "chunked": "chunked" in (self.headers.get("Transfer-Encoding") or ""),
                                 "token": any(m in head for m in MARKERS)}) + "\n")
 
+    def large(self, says):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        if says:
+            self.send_header("Content-Length", str(len(HEAD) + TIMES * len(FILLER)))
+        self.end_headers()
+        try:
+            self.wfile.write(HEAD)
+            for _ in range(TIMES):
+                self.wfile.write(FILLER)
+        except OSError:
+            pass  # the relay hung up at its cap, as it should
+        self.close_connection = True
+
     def answer(self):
+        if self.path in LARGE:
+            return self.large(LARGE[self.path])
         body = PAGES.get(self.path, b"")
         self.send_response(200)
         self.send_header("Content-Type", "text/html" if self.path in PAGES else "image/png")
@@ -212,7 +233,8 @@ def where() -> Lab:
 @pytest.fixture
 def origin(where: Lab) -> Iterator[Origin]:
     name = f"knight-test-relay-origin-{secrets.token_hex(4)}"
-    program = ORIGIN.replace("@MARKERS@", repr(list(TOKEN_PARTS))).replace("@PORT@", str(ORIGIN_PORT))
+    program = ORIGIN.replace("@MARKERS@", repr(list(TOKEN_PARTS))).replace("@PORT@", str(ORIGIN_PORT)).replace(
+        "@TIMES@", str(relaycall.REPLY_MAX // 65536 + 16))
     _docker("run", "-d", "--name", name, "--network", lab.NETWORK, "--cap-drop", "ALL", "--user", "65534:65534",
             "--read-only", "--tmpfs", "/tmp", "--entrypoint", PYTHON, where.image, "-c", program)
     try:
@@ -332,6 +354,24 @@ def test_a_public_looking_name_loads_over_http_through_the_relay_with_no_https_t
     report = outcome.relay
     assert report is not None and report.complete, report
     assert any(item["path"] == "/set" for item in origin.seen())
+
+
+def test_a_page_the_relay_cut_at_its_cap_is_never_mapped_as_whole(where, origin):
+    # On the wire the browser is given no end mark after a cut, and no test had shown what Chromium makes of that. A
+    # page that says it is too long is answered by the relay, so the target never answered it; one that says nothing is cut in
+    # the middle, and may not read as loaded. The page after them is whole, so the cut ended neither the map nor the relay.
+    outcome = behind_relay(where, origin.address, NAME, mapper_argv(where, origin.address, NAME, ["/long", "/endless", "/after"]))
+    assert outcome.proc.returncode == 0, outcome.proc.stderr[-1500:]
+    pages = {line["path"]: line for line in map(json.loads, filter(str.strip, outcome.proc.stdout.splitlines())) if line["kind"] == "page"}
+    # Printed on a pass too, so the run's log keeps which way this browser build went.
+    print(f"CUT-PAGE: {pages['/endless']}")
+    assert (pages["/long"]["status"], pages["/long"]["loaded"]) == (None, False), pages["/long"]
+    assert pages["/endless"]["loaded"] is False, pages["/endless"]
+    assert (pages["/after"]["status"], pages["/after"]["loaded"]) == (200, True), pages["/after"]
+    report = outcome.relay
+    assert report is not None and report.complete and not report.garbled, report
+    assert report.refused.get("reply_over_max:length", 0) >= 1 and report.refused.get("reply_over_max:reply", 0) >= 1, report.refused
+    assert relaycall.over(report.refused).unsent == 0 and {"/long", "/endless", "/after"} <= {item["path"] for item in origin.seen()}
 
 
 # The second wall exercised. A request for a lab page that carries a credential, sent to the relay

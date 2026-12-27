@@ -79,6 +79,17 @@ upstream connection of its own, sent with Connection: close and closed after its
 request alone. The relay adds no Via header, on purpose: it would name the relay to the target, a fingerprint for no
 gain, since the relay dials one fixed address and has no loop to detect.
 
+What a target sends is bounded. One reply brings back at most REPLY_MAX bytes, its head and its
+framing counted: one whose Content-Length already says more is refused before a byte of it is passed on (shape length,
+the browser gets 502), and one that says nothing is cut where it passes the cap (shape reply), with no end marker, so
+the browser is never told that it is whole. One call brings back at most CALL_MAX, or what --call-max says (at most CALL_MOST, for a
+call that runs its flow twice): the reply that passes it is cut (shape call), as is every other then under way, and each
+request after it is refused with nothing dialled (shape unsent: no reply was cut there, and the target was not asked). A
+websocket's bytes from the target count as a reply's. The bytes counted are those on the wire: a packed reply (gzip) far
+under the cap can still unpack to more than the browser's container holds. All of these are reply_over_max, the relay's own word: its limit, never the target's
+failure. The call goes on and ends as any other, so what came back whole is kept. What the browser sends is not capped
+here.
+
 Standard output carries frames alone, the egress proxy's (sandbox/egress/serve.py): a four byte big-endian length, a kind byte
 and the body, read by src/knight/relaycall.py, which holds each to its own table. Once it listens, an E frame with the
 ready event, which names its mode and how many markers it took; then an E frame for each request it refused, naming
@@ -162,6 +173,10 @@ ERRORS = ("call_failed", "request_cap", "capture_cap", "thread_refused")
 MAX_MARKERS = 4  # containers/browser/apimap.py's fixed markers: relaycall.MAX_MARKERS
 MAX_REQUESTS = 4096  # requests taken, forwarded or refused, refused connections counted too: relaycall.MAX_REQUESTS
 CAPTURE_MAX = 4 * 1024 * 1024  # the most bytes of capture handed on: relaycall.CAPTURE_MAX
+REPLY_MAX = 32 * 1024 * 1024  # the most bytes one reply may bring back, head and framing counted: relaycall.REPLY_MAX
+CALL_MAX = 256 * 1024 * 1024  # the most bytes all replies of the call may bring back: relaycall.CALL_MAX
+CALL_MOST = 2 * CALL_MAX  # the most --call-max may say, for a call whose flow runs twice: relaycall.CALL_MOST
+OVER_SHAPES = ("length", "reply", "call", "unsent")  # reply_over_max's shapes: relaycall.OVER_SHAPES
 CHUNK = 64 * 1024  # the most bytes of capture in one C frame: relaycall.CHUNK
 EVENT_MAX = 256  # the most bytes of one event: relaycall.EVENT_MAX
 # The capture's own lines around its entries and refusals: the log's keys, the _proxy block and its counts. An entry or a
@@ -520,6 +535,7 @@ class Session:
         self.exchange: Exchange | None = None
         self.took = False  # the exchange's request was taken: it is recorded whatever ends it, and never taken again
         self.response_raw: bytes | None = None
+        self.came = 0  # bytes of the exchange's reply read from the target
         self.answered = False
 
     def run(self) -> None:
@@ -644,6 +660,7 @@ class Session:
                     return batch
                 data = self.recv(up.sock, reply=True)
                 self.relay.count("bytes_from_target", len(data))
+                self.over(len(data))
                 up.feed(data)
                 continue
             if not isinstance(event, h11.Event):  # `h11.PAUSED`
@@ -716,6 +733,9 @@ class Session:
         assert exchange is not None
         exchange.set_url(self.relay.origin.url + path.decode("latin-1"))
         exchange.signin = self.relay.signin_post(request.method, path)
+        if self.relay.full():
+            # The call brought back all it may: nothing more is dialled, and the request's entry says why.
+            raise Refused("reply_over_max", "knight", "unsent", "browser", 502)
         if not self.relay.take():
             raise Refused("request_refused", "knight", self.relay.failed or "request_cap", "browser", 502)
         self.took = True
@@ -778,6 +798,7 @@ class Session:
     def reply(self, up: Side, exchange: Exchange) -> bool:
         """The target's reply to the browser, each batch checked whole before any of it is passed on."""
         self.response_raw = None
+        self.came = 0
         while True:
             batch = self.target_batch(up)
             if self.relay.read_only and any(isinstance(event, h11.InformationalResponse) and event.status_code == 101
@@ -790,6 +811,8 @@ class Session:
             if any(isinstance(event, h11.Response) and event.status_code == 407 for event, _ in batch):
                 # A target's proxy challenge would be read by Chromium as the relay's.
                 raise Refused("upstream_failed", "knight", "proxy_challenge", "target", 502)
+            if any(isinstance(event, h11.Response) and self.declared(event, exchange) > REPLY_MAX for event, _ in batch):
+                raise Refused("reply_over_max", "knight", "length", "target", 502)
             try:
                 out = self.pass_on(batch, exchange)
             except h11.LocalProtocolError:
@@ -808,6 +831,22 @@ class Session:
                 return False
             if not batch:
                 raise Refused("upstream_failed", "knight", "incomplete", "target", 502)
+
+    def over(self, n: int) -> None:
+        """Count `n` more bytes of the exchange's reply, before any of them is passed on: refused once the reply passes
+        REPLY_MAX, or all the call's replies its own cap."""
+        self.came += n
+        if self.came > REPLY_MAX:
+            raise Refused("reply_over_max", "knight", "reply", "target", 502)
+        if self.relay.full():
+            raise Refused("reply_over_max", "knight", "call", "target", 502)
+
+    def declared(self, event: h11.Response, exchange: Exchange) -> int:
+        """The bytes of body a reply's head says will follow; 0 when it says nothing, and for a reply that brings no body
+        whatever its Content-Length says (RFC 9110 section 8.6): one to HEAD, a 204 or a 304."""
+        if exchange.method == "HEAD" or event.status_code in (204, 304):
+            return 0
+        return next((int(value) for name, value in event.headers if name == b"content-length"), 0)
 
     def pass_on(self, batch: list[tuple[h11.Event, bytes]], exchange: Exchange) -> bytes:
         out = bytearray()
@@ -869,6 +908,7 @@ class Session:
                         self.relay.count("bytes_to_target", len(data))
                     else:
                         self.relay.count("bytes_from_target", len(data))
+                        self.over(len(data))
                     other.sendall(data)
         except (OSError, ValueError):
             return
@@ -1042,7 +1082,7 @@ class Relay:
 
     def __init__(self, origin: Origin, address: str, listen_port: int = DEFAULT_LISTEN_PORT, read_only: bool = True,
                  markers: Iterable[str] = (), out: BinaryIO | None = None, max_requests: int | None = None,
-                 key: bytearray | None = None, signin_path: str | None = None) -> None:
+                 key: bytearray | None = None, signin_path: str | None = None, call_max: int | None = None) -> None:
         self.origin = origin
         # The workflow mode: a key of KEY_BYTES and the sign-in path, together and only with --pass-credentials.
         if (key is None) != (signin_path is None) or (key is not None and (read_only or len(key) != KEY_BYTES)):
@@ -1064,6 +1104,10 @@ class Relay:
         if max_requests is not None and not 1 <= max_requests <= MAX_REQUESTS:
             raise ValueError(f"a request cap is a whole number from 1 to {MAX_REQUESTS}")
         self.max_requests = MAX_REQUESTS if max_requests is None else max_requests
+        # The bytes all its replies may bring back: CALL_MAX, or the harness's own number for the call (--call-max).
+        if call_max is not None and not 1 <= call_max <= CALL_MOST:
+            raise ValueError(f"the bytes a call may bring back are a whole number from 1 to {CALL_MOST}")
+        self.call_max = CALL_MAX if call_max is None else call_max
         ip = ipaddress.ip_address(address)
         self.address = str(ip)
         self.family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
@@ -1177,6 +1221,11 @@ class Relay:
     def count(self, name: str, n: int) -> None:
         with self.lock:
             self.counts[name] += n
+
+    def full(self) -> bool:
+        """Whether the call's replies brought back more than the call may (call_max)."""
+        with self.lock:
+            return self.counts["bytes_from_target"] > self.call_max
 
     def take(self) -> bool:
         """Count one request taken, forwarded or refused: False past MAX_REQUESTS, when the relay fails with
@@ -1301,8 +1350,10 @@ class Relay:
             self.ended = True
 
     def ready(self) -> None:
-        """The first frame: the relay listens, in its mode, with its markers and its request cap."""
-        self.event({"ready": True, "mode": self.mode, "markers": len(self.markers), "max_requests": self.max_requests})
+        """The first frame: the relay listens, in its mode, with its markers, its request cap and its
+        cap on the call's bytes."""
+        self.event({"ready": True, "mode": self.mode, "markers": len(self.markers), "max_requests": self.max_requests,
+                    "call_max": self.call_max})
 
     def hand_on(self) -> None:
         """At the stop: the capture in C frames and the done event, or the error that ended the relay. A failed call's
@@ -1389,6 +1440,12 @@ def cap_arg(value: str) -> int:
     return int(value)
 
 
+def bytes_arg(value: str) -> int:
+    if not value.isdigit() or not 1 <= int(value) <= CALL_MOST:
+        raise argparse.ArgumentTypeError(f"a whole number from 1 to {CALL_MOST}")
+    return int(value)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """The relay's words: each once. No word names read-only, the default; --pass-credentials names the other mode, and
     a --marker is refused with it. No help is printed: standard output carries frames alone."""
@@ -1402,6 +1459,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--pass-credentials", action="store_true")
     parser.add_argument("--marker", action="append", type=marker_arg)
     parser.add_argument("--max-requests", type=cap_arg, default=None)
+    parser.add_argument("--call-max", type=bytes_arg, default=None)
     parser.add_argument("--workflow", action="store_true")
     parser.add_argument("--signin-path", type=signin_path_arg)
     args = parser.parse_args(argv)
@@ -1428,7 +1486,7 @@ def main(argv: list[str] | None = None) -> int:
         Relay(origin, args.address, args.listen_port, read_only=False, out=out).end("call_failed")
         return 1
     relay = Relay(origin, args.address, args.listen_port, read_only=not args.pass_credentials, markers=args.marker,
-                  out=out, max_requests=args.max_requests, key=key, signin_path=args.signin_path)
+                  out=out, max_requests=args.max_requests, key=key, signin_path=args.signin_path, call_max=args.call_max)
     done = threading.Event()
     signalled = False
 

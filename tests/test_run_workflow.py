@@ -21,6 +21,7 @@ import os
 import sys
 import types
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -357,17 +358,22 @@ def test_a_relay_whose_pipe_refuses_the_key_is_killed_and_the_key_still_zeroed()
 
 
 def test_a_workflow_relay_is_ready_only_in_the_mode_it_was_launched_for():
+    # Each event below is the one its launch asked for but for one value, so what refuses it is that value's own check (with a
+    # key left out of all of them, no other check was held).
     proc = types.SimpleNamespace(stdout=None, stderr=None)
-    workflow = relaycall.Handle(proc, "call-relay", None, workflow_spec())
-    assert workflow._count(b"E", b'{"ready":true,"mode":"pass_credentials","markers":0,"max_requests":4096}')
-    # The cap it names is held to the spec's too, and one that names none runs as no call asked.
-    for cap in (b',"max_requests":576', b""):
-        other = relaycall.Handle(proc, "call-relay", None, workflow_spec())
-        assert not other._count(b"E", b'{"ready":true,"mode":"pass_credentials","markers":0' + cap + b"}")
-    read_only = relaycall.Handle(proc, "call-relay", None, workflow_spec())
-    assert not read_only._count(b"E", b'{"ready":true,"mode":"read_only","markers":0,"max_requests":4096}')
-    plain = relaycall.Handle(proc, "call-relay", None, relaycall.Spec("172.18.0.2", 3000, "juice-shop.lab.test", run.API_MAP_MARKERS))
-    assert not plain._count(b"E", b'{"ready":true,"mode":"pass_credentials","markers":4,"max_requests":4096}')
+
+    def ready(spec: relaycall.Spec, mode: str, **change: Any) -> bool:
+        said = {"ready": True, "mode": mode, "markers": len(spec.markers), "max_requests": spec.max_requests, "call_max": spec.call_max, **change}
+        body = json.dumps({k: v for k, v in said.items() if v is not None}, separators=(",", ":")).encode()
+        return relaycall.Handle(proc, "call-relay", None, spec)._count(b"E", body)
+
+    signed_in = workflow_spec()
+    plain = relaycall.Spec("172.18.0.2", 3000, "juice-shop.lab.test", run.API_MAP_MARKERS)
+    assert ready(signed_in, "pass_credentials") and ready(plain, "read_only")
+    assert not ready(signed_in, "read_only") and not ready(plain, "pass_credentials")
+    # The caps it names are held to the spec's too, and one that names none runs as no call asked.
+    for change in ({"max_requests": 576}, {"max_requests": None}, {"call_max": signed_in.call_max - 1}, {"call_max": None}, {"markers": 1}):
+        assert not ready(signed_in, "pass_credentials", **change), change
 
 
 def test_relay_for_gives_a_workflow_launch_for_the_scopes_sign_in_path_and_the_calls_key():

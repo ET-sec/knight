@@ -6391,9 +6391,10 @@ def test_every_failure_word_has_its_own_fixed_words_for_a_failed_inspect_call():
     assert set(report.INSPECT_FAILED) == set(run.FAILURES)
     # Thirteen since relay_cap, a browser map's relay ended at its request or capture cap,
     # and fourteen since relay_framing, one ended by a request the browser framed two ways,
-    # and fifteen since relay_socket, a signed-in map whose relay carried a WebSocket.
+    # and fifteen since relay_socket, a signed-in map whose relay carried a WebSocket, and
+    # sixteen since relay_over_max, a call that read no page for Knight's own cap on bytes.
     # The stealth_cap left again when a crawl at its cap kept its pages (reach 2).
-    assert len(set(report.INSPECT_FAILED.values())) == len(run.FAILURES) == 15 and "key_in_output" in report.INSPECT_FAILED and "egress_proxy" in report.INSPECT_FAILED
+    assert len(set(report.INSPECT_FAILED.values())) == len(run.FAILURES) == 16 and "key_in_output" in report.INSPECT_FAILED and "egress_proxy" in report.INSPECT_FAILED
 
 
 # An inspect output that holds "tools" twice in one signature, a poisoned list and then the server's honest one, is
@@ -6780,6 +6781,7 @@ INSPECT_FAILED_WORDS = {
     "relay_cap": "its recording relay ended at its request or capture cap",
     "relay_framing": "its recording relay ended when the browser framed a request two ways",
     "relay_socket": "its recording relay carried a WebSocket, which no signed-in map may open",
+    "relay_over_max": "it read no page, for Knight's own cap on the bytes a reply or a call may bring back",
 }
 
 
@@ -12282,6 +12284,11 @@ FLOW_UNKNOWN = {"sent": None, "status": None, "replied": None, "second_run": Non
     ("variant", {"steps": 5, "fills": [2, 3], "runs": 2}, {**FLOW_TOOK, "second_run": True, "changes_taken": 2, "sessions_left": 2},
      "; 5 steps, 2 typed values, at most 2 runs, undo see_evidence; sent, no status recorded, the run without one step was made, by the browser's "
      "record the target took 2 changing requests, 2 sessions left open, which Knight does not sign out."),
+    # A change whose answer the relay kept back at Knight's own cap.
+    ("workflow", {"steps": 4, "fills": [], "runs": 1}, {"sent": None, "status": None, "replied": None, "second_run": False, "changes_taken": None, "sessions_left": 1},
+     "; 4 steps, 0 typed values, at most 1 run, undo see_evidence; not known whether it was sent: treat the target as changed, no status "
+     "recorded, how many changing requests the target took is not recorded: treat the target as changed, 1 session left open, which Knight does "
+     "not sign out."),
     ("variant", {"steps": 4, "fills": [], "runs": 2}, FLOW_UNKNOWN,
      "; 4 steps, 0 typed values, at most 2 runs, undo see_evidence; not known whether it was sent: treat the target as changed, no status "
      "recorded, not known whether the run without one step was made, how many changing requests the target took is not recorded: treat the "
@@ -13849,7 +13856,7 @@ def disguised_page(path: str, status: int | None = 200, agent: str = UA) -> dict
             "job_requests": 3, "job_milliseconds": 900, "stopped": None}
 
 
-def stealth_call(run_id: str, status: str = "done", pages: list | None = None, note: dict | None = None, tool: str = "stealth") -> None:
+def stealth_call(run_id: str, status: str = "done", pages: list | None = None, note: dict | None = None, tool: str = "stealth", relay: dict | None = None) -> None:
     """A stealth crawl's run record and call entry, through run.write_record: its typed pages when given, and the
     `stealth` note, `note`'s keys beside `disguised` and `seed`. A failed one fails at its tool's exit."""
     sealed.key(ENGAGEMENT)
@@ -13858,6 +13865,8 @@ def stealth_call(run_id: str, status: str = "done", pages: list | None = None, n
     extra: dict = {"stealth": {"disguised": True, "seed": SEED, **(note or {})}}
     if pages:
         extra["disguised_pages"] = pages
+    if relay is not None:
+        extra["relay"] = relay
     if status == "done":
         result = run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, run_id.encode()))
     else:
@@ -13894,6 +13903,47 @@ def test_report_12_tells_each_stealth_calls_disguise_in_section_9_and_keys_its_h
     assert UA not in raws["sanitized"].decode()
     assert f"its disguise seed is {handles.of('path', SEED)}." in clean and clean.count("Disguised call at") == 2, clean
     assert FINGERPRINT not in raws["sanitized"].decode() and SEED not in raws["sanitized"].decode()
+
+
+def test_section_7_says_what_the_relay_cut_at_knights_own_cap_on_bytes_and_lays_it_on_nobody_else(home, signed):
+    # A reply the relay cut for its size and a request it never sent, once the call had brought back all it
+    # may, are two numbers in section 7, for each lane behind the relay, done or failed, as Knight's own limit. A relay that counted
+    # none gets no line, and neither does one that refused for the target's own fault. Failed before: the relay capped
+    # nothing, and then told a request never sent as a reply that was cut.
+    over = {"read_only": True, "markers": 1, "refused": {"reply_over_max:reply": 2, "reply_over_max:length": 1, "upstream_failed": 1}, "complete": True}
+    stealth_call("o1", note=WHOLE, relay=over)
+    stealth_call("o2", note=WHOLE, relay={**over, "refused": {"upstream_failed": 4}})
+    stealth_call("o3", status="failed", relay={**over, "refused": {"reply_over_max:unsent": 1}})
+    stealth_call("o4", note=WHOLE, relay={**over, "refused": None})
+    stealth_call("o5", note=WHOLE, relay={**over, "refused": {"reply_over_max:call": 1, "reply_over_max:unsent": 40}})
+    cut, end = "at Knight's own cap on how many bytes a reply or a call may bring back", "This says nothing of the target; the relay's sealed capture names each."
+    said = (f"the call's relay cut 3 replies {cut}, so what they held was not read whole. {end}",
+            f"the call's relay, {cut}, sent 1 further request not at all, so what it reaches was not tested. {end}",
+            f"the call's relay cut 1 reply {cut}, so what it held was not read whole, and sent 40 further requests not at all, so what they reach was not tested. {end}")
+    full, clean = both_tiers(signed)
+    for raw, where in ((full, f": target {SCAN['target']}, lane web, tool stealth, profile crawl"), (clean, "")):
+        seven = text_of(section(raw, 7).encode())
+        assert all(f"{where}, 1 call: {words}" in seven for words in said) and seven.count("Not read whole: ") == 3, seven
+        # Section 9 prints the relay's own words, by shape.
+        nine = text_of(section(raw, 9).encode())
+        assert "reply_over_max:call 1, reply_over_max:unsent 40" in nine and "reply_over_max:length 1, reply_over_max:reply 2" in nine, nine
+
+
+def test_section_7_says_when_the_count_of_requests_past_the_mapper_may_be_low(home, signed):
+    # Failed before: a page that asked for more once the call was full brought the count to 0, and the line was gone.
+    sealed.key(ENGAGEMENT)
+    for run_id, more in (("l1", {"past_wall_low": 10}), ("l2", {"past_wall": 3, "past_wall_low": 1}), ("l3", {})):
+        call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "api-map", "profile": "browser", "target": SCAN["target"],
+                "inputs": {"scheme": "http", "port": 3000}, "resolved_address": APPROVED, "api_map_pages": ["/a", "/b"]}
+        note = {"found": 2, "cut": False, "stopped": False, "reason": None, "done": 2, "listed": 2, "passed": 50, **more}
+        run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, run_id.encode()), api_endpoints=[]), {"api_map": note})
+    for tier in both_tiers(signed):
+        seven = text_of(section(tier, 7).encode())
+        assert ("1 call: Knight cannot say whether the pages sent requests past the mapper's wall: the count is 0, but the relay refused 10 requests at "
+                "Knight's own cap on bytes before it sent them, and each may hide one.") in seven, seven
+        assert ("the relay forwarded at least 3 more requests to the target than the mapper let through" in seven
+                and "the relay's sealed capture holds each. The relay refused 1 request at Knight's own cap on bytes before it sent it, so there may be as many more." in seven), seven
+        assert seven.count("Sent past the mapper: ") == 2, seven
 
 
 def test_section_7_names_a_stealth_crawl_not_crawled_whole_from_report_12(home, signed):

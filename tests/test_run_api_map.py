@@ -1413,3 +1413,30 @@ def test_only_a_map_is_held_to_its_crawls_address():
     assert run.crawled_elsewhere({"api_map": {"found": 1, "address": AT}}, ELSEWHERE) is True
     assert run.crawled_elsewhere({"api_map": {"found": 1, "address": AT}}, "::ffff:" + AT) is False
     assert run.crawled_elsewhere({}, ELSEWHERE) is False
+
+
+# A map or a crawl whose every page was over Knight's own cap exits 4 as target_unreached, and the call was
+# filed as the tool's own exit, which counts against the job, though the target was reached and answered. Failed before.
+@pytest.mark.parametrize(("refused", "output", "word"), [
+    ({"reply_over_max:length": 1}, True, "relay_over_max"), ({"reply_over_max:unsent": 4, "upstream_failed": 1}, True, "relay_over_max"),
+    ({"upstream_failed": 1}, True, "tool_exit"), ({"reply_over_max:length": 1}, False, "tool_exit")])
+def test_a_call_that_read_no_page_for_knights_own_cap_fails_in_its_own_word(home, verified, monkeypatch, refused, output, word):
+    from knight import graph
+
+    fake, reader = behind_relay(verified, monkeypatch, report=replace(RELAY_REPORT, refused=refused))
+    # Of the refusals that exit 4 only the unreached target prints its lines, so an empty output is another refusal's.
+    fake.answers["api-map.browser"] = lambda r: (4, MAPPED if output else b"", b"")
+    result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
+    assert (result.status, result.exit_code, result.failure_class) == ("failed", 4, "tool")
+    assert reader.read_record(call_entry())["failure"] == word
+    assert (result.reasons == [run.RELAY_OVER]) is (word == "relay_over_max") and "Knight's own cap" in run.RELAY_OVER
+    assert "relay_over_max" in run.FAILURES and "relay_over_max" not in graph.COUNTED_FAILURES
+
+
+# A request refused at the cap is among those the mapper let through and never among those the relay forwarded, so a page
+# could bring the count of requests past the mapper to 0 by asking for more once the call was full. Failed before: no word of it.
+@pytest.mark.parametrize(("passed", "forwarded", "unsent", "past", "low"), [(50, 45, 10, None, 10), (2, 5, 1, 3, 1), (2, 5, 0, 3, None), (2, 2, 0, None, None)])
+def test_a_request_never_sent_never_hides_one_sent_past_the_mapper(passed, forwarded, unsent, past, low):
+    extra = {"relay": {"counts": {"requests_forwarded": forwarded}, "refused": {"reply_over_max:unsent": unsent} if unsent else {}}}
+    run.note_summary(extra, [], {"passed": passed}, "api_map_browser_v1")
+    assert (extra["api_map"].get("past_wall"), extra["api_map"].get("past_wall_low")) == (past, low)

@@ -57,7 +57,7 @@ def output(skip: int = 5, steps: list[dict] = STEPS, **second: Any) -> bytes:
                        "skipped": one_run([*types[:skip - 1], *types[skip:]], posts, **second)}).encode()
 
 
-def variant_scan(raw: bytes | None = None, rows: Any = "parsed", status: str = "done", **call: Any) -> dict:
+def variant_scan(raw: bytes | None = None, rows: Any = "parsed", status: str = "done", relay: dict | None = None, **call: Any) -> dict:
     """A finished variant call written as the run loop writes one: its output sealed as evidence, its record with the
     parser's records, each naming the call's target, and its call entry."""
     whole = dict(copy.deepcopy(CALL), **call)
@@ -66,7 +66,7 @@ def variant_scan(raw: bytes | None = None, rows: Any = "parsed", status: str = "
     ev = run.store_evidence(ENGAGEMENT, raw)
     if rows == "parsed":
         rows = [{"target": whole["target"], **r} for r in parse.workflow_variant_v1(raw)]
-    run.write_record(run.Result(status, whole, evidence_sha256=ev, workflow_variants=rows), {"account": whole["account"]})
+    run.write_record(run.Result(status, whole, evidence_sha256=ev, workflow_variants=rows), {"account": whole["account"], **({} if relay is None else {"relay": relay})})
     return [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call"][-1]
 
 
@@ -172,6 +172,32 @@ def test_knight_verify_judges_it_on_its_calls_own_record_sends_nothing_and_never
     # The judge's word alone never verifies it. Failed before: the finding was verified here.
     assert v["kind"] == "finding_replay_inconclusive"
     assert (f["status"], f["reproduce"], f["verification"]) == ("candidate", {}, None) and findings.problems(f) == []
+
+
+@pytest.mark.parametrize("shape", ["length", "reply", "call", "unsent"])
+@pytest.mark.parametrize(("second", "was"), [({"marker": False}, "SAME_PAGE"), ({"marker": False, "check": 502}, "SIGNED_OUT"), ({}, "REACHED")])
+def test_a_call_the_relay_cut_at_knights_own_cap_is_never_read_as_the_sites_answer(home, verified, capsys, shape, second, was):
+    # The judge read the two runs alone, so a page Knight itself had cut was the target's page with no marker, and a check
+    # Knight had not sent was a session the target ended. A person decides on that sentence, and a rejection is for good.
+    from knight import cli
+
+    variant_scan(output(**second), relay={"refused": {"upstream_failed": 2, "read_only_refused:cookie": 1}})
+    verify_now(verified)
+    assert verdicts()[-1]["data"]["reason"] == getattr(workflow, was)
+    variant_scan(output(**second), relay={"refused": {f"reply_over_max:{shape}": 1}}, run_id="w2")
+    verify_now(verified)
+    last = verdicts()[-1]["data"]
+    assert (last["result"], last["reason"]) == ("inconclusive", workflow.CUT) and workflow.CUT not in workflow.WAITS
+    assert "Knight's own cap" in workflow.CUT and "nothing is said of the target" in workflow.CUT and workflow.CUT in workflow.REASONS["inconclusive"]
+    # The person who opens the two runs is told so beneath them, and may not say yes to them.
+    f = waiting()
+    capsys.readouterr()
+    cli.main(argv(verified, f))
+    said = " ".join(capsys.readouterr().out.split())
+    assert findings.RUNS_CUT in said and "the target did not take there all it took in the first" not in said
+    with pytest.raises(findings.FindingError, match="does not wait for a person"):
+        say_yes(verified, f)
+    assert workflow.CUT in (findings.waiting(f, verdicts()) or "")
 
 
 def test_a_verdict_that_calls_it_reproduced_stops_the_listing_whatever_the_runs_show(home):

@@ -39,8 +39,11 @@ A workflow call sends what a page's buttons send, so no request hash can name it
 the browser's own record instead: `second_run`, whether a variant's run without the step was made;
 `changes_taken`, how many requests that may change state the target answered 2xx or 3xx, a page's own among them; and
 `sessions_left`, how many times it signed in, since it never signs out. `sent` and `replied` are true once one such
-request was answered. A page can keep a request out of that record, so a count of none never says nothing changed:
-`sent` is then null, as for a call that failed and kept no record.
+request was answered; an interim answer (100 to 199) is none, and shows only that the request was sent. A page can keep
+a request out of that record, so a count of none never says nothing changed: `sent` is then null, as for a call that
+failed and kept no record. `changes_taken` is null too where a request that may change state has no final answer in the
+record, or where the call's relay kept the target's answer back (`_kept_back`): a site could take an order and hide it
+behind an answer that comes after its page left, or behind one long reply.
 
 A seeded read (the sign-in tool's seed profile) writes
 the method PATCH, its object's path, the one member it sets (`member`, its one
@@ -59,7 +62,7 @@ import hashlib
 import json
 from typing import Any
 
-from knight import findings, profile
+from knight import findings, parse, profile, relaycall
 from knight.verify import web
 
 EFFECT = "data_change"
@@ -258,24 +261,53 @@ def _status(reply: dict[str, Any]) -> int | None:
     return status if type(status) is int and 100 <= status <= 599 else None
 
 
-def _workflow_outcome(never: bool, rows: list[dict[str, Any]] | None) -> dict[str, Any]:
+def _final(row: dict[str, Any]) -> int | None:
+    """A request row's status when the target's final answer gave it, else None: 100 to 199 is an interim answer, which says
+    nothing of what the target did."""
+    status = _status(row)
+    return status if status is not None and status >= 200 else None
+
+
+# The relay's words, beside a cut at Knight's own cap on bytes, for a request that may have reached the target though the browser holds the
+# relay's own answer to it: the target broke the connection or never answered, or framed its reply two ways.
+KEPT_BACK = ("upstream_failed", "target_framing_ambiguous")
+
+
+def _kept_back(rows: list[dict[str, Any]], refused: Any) -> bool:
+    """Whether the target may have taken a change that `rows` do not show. True once the relay, by its own count of what it
+    `refused`, cut any reply at Knight's own cap; for a request that may change state, and that the browser did not stop, with
+    no final answer, whatever the relay says, since an answer that comes after the page left leaves it no word; and for
+    one that holds the relay's own answer beside a KEPT_BACK word. A request the relay refused or never sent, whose answer is
+    the relay's own with no such word, changed nothing."""
+    if relaycall.over(refused).cut:
+        return True
+    words = refused if isinstance(refused, dict) else {}
+    kept = any(type(words.get(word)) is int and words[word] > 0 for word in KEPT_BACK)
+    changing = [r for r in rows if r.get("kind") == "request" and r.get("blocked") is not True
+                and str(r.get("method")).upper() not in parse.SAFE_METHODS]
+    return any(_final(r) is None or (kept and r.get("relay_answer") is True) for r in changing)
+
+
+def _workflow_outcome(never: bool, rows: list[dict[str, Any]] | None, refused: Any) -> dict[str, Any]:
     """A signed-in workflow call's outcome from its record's rows (parse.workflow_v1 or workflow_variant_v1), None when it kept
-    none."""
+    none, and from its relay's `refused` table (_kept_back)."""
     if rows is None:
         return {"sent": False if never else None, "status": None, "replied": None, "second_run": False if never else None,
                 "changes_taken": 0 if never else None, "sessions_left": 0 if never else None}
-    answered = [status for r in rows if r.get("kind") == "request" and r.get("state_changing") is True for status in [_status(r)] if status is not None]
+    changing = [r for r in rows if r.get("kind") == "request" and r.get("state_changing") is True]
+    answered = [status for status in map(_final, changing) if status is not None]
     second = any(r.get("run") == "skipped" for r in rows)
-    return {"sent": True if answered else None, "status": None, "replied": True if answered else None, "second_run": second,
-            "changes_taken": sum(200 <= status <= 399 for status in answered), "sessions_left": 1 + second}
+    sent = any(_status(r) is not None for r in changing)
+    return {"sent": True if sent else None, "status": None, "replied": True if answered else None, "second_run": second,
+            "changes_taken": None if _kept_back(rows, refused) else sum(200 <= status <= 399 for status in answered), "sessions_left": 1 + second}
 
 
 def outcome(state: dict[str, Any], responses: list[dict[str, Any]] | None, seeds: list[dict[str, Any]] | None = None,
-            workflow: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+            workflow: list[dict[str, Any]] | None = None, refused: Any = None) -> dict[str, Any]:
     """The `change_outcome` of a committed call: `state` is pending's, its `started` False once the tool is known never
     to have started; `responses` are the reply records the run kept, or None, and `seeds` a seeded read's record (the
     run's swaps, or the parsed line of a seed call that failed: run.signin_failed), or None, and `workflow` a signed-in
-    workflow call's rows, or None. Settled once: a settled
+    workflow call's rows, or None, with `refused`, what the call's relay counts it refused. Settled once: a settled
     outcome is kept.
 
     A burst's outcome (a state that carries `burst`) adds BURST_OUTCOME_KEYS, since `status` is one copy's and each copy
@@ -294,7 +326,7 @@ def outcome(state: dict[str, Any], responses: list[dict[str, Any]] | None, seeds
         answered = True if status is not None else (False if never else None)
         return {"sent": answered, "status": status, "replied": answered}
     if state.get("kind") == "workflow":
-        return _workflow_outcome(never, workflow)
+        return _workflow_outcome(never, workflow, refused)
     if state.get("kind") != "replay":
         return {"sent": False if never else None, "status": None, "replied": None}
     replies = [r for r in responses or [] if isinstance(r, dict) and not r.get("control")]
