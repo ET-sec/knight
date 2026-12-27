@@ -687,16 +687,18 @@ def test_a_self_hosted_runner_in_both_lab_jobs_is_refused(lab_list):
     assert sum("not the pinned 'ubuntu-24.04'" in e for e in errors) >= 2, errors
 
 
-# The one set of lab jobs the rule accepts: lab, lab-2, lab-3 (ZAP's job), lab-4 and
-# lab-5. A new lab job widens the rule to two sets first, as the guard
-# judges with main's copy (docs/maintenance.md, The workflow guard), and the pull
-# request that adds the job narrows it back to one, as this one does.
-LAB_JOB_NAME_SETS = (frozenset({"lab", "lab-2", "lab-3", "lab-4", "lab-5"}),)
+# The two sets of lab jobs the rule accepts: lab, lab-2, lab-3 (ZAP's job), lab-4 and
+# lab-5, with or without lab-6. A new lab job widens the rule to two sets first, as the guard
+# judges with main's copy (docs/maintenance.md, The workflow guard), as this one does, and the
+# pull request that adds the job narrows it back to one.
+LAB_JOB_NAME_SETS = (frozenset({"lab", "lab-2", "lab-3", "lab-4", "lab-5"}),
+                     frozenset({"lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6"}))
 
 
 def _names_refused(*names):
     return [f"{CI}: the lab jobs are {tuple(sorted(names))!r}, not one of the pinned sets ('lab', 'lab-2', 'lab-3',"
-            " 'lab-4', 'lab-5') (LAB_JOB_NAME_SETS in scripts/check_repo.py); a lab-<n> is named there in a pull"
+            " 'lab-4', 'lab-5') or ('lab', 'lab-2', 'lab-3', 'lab-4', 'lab-5', 'lab-6') (LAB_JOB_NAME_SETS in"
+            " scripts/check_repo.py); a lab-<n> is named there in a pull"
             " request that merges before the ci.yml change that adds it, since the workflow guard judges with main's"
             " copy"]
 
@@ -718,7 +720,7 @@ def _fold_into(doc, name, into):
     del doc["jobs"][name]
 
 
-def test_the_lab_job_name_set_is_lab_to_lab_5():
+def test_the_lab_job_name_sets_are_lab_to_lab_5_with_or_without_lab_6():
     assert _module(REPO).LAB_JOB_NAME_SETS == LAB_JOB_NAME_SETS
 
 
@@ -733,6 +735,29 @@ def test_the_lab_jobs_pass_in_any_order(lab_list):
         lab = {n: doc["jobs"].pop(n) for n in ("lab-5", "lab-4", "lab-3", "lab-2", "lab")}
         doc["jobs"].update(lab)
     assert lab_list.edit(reorder) == []
+
+
+def test_a_lab_6_beside_lab_to_lab_5_passes(lab_list):
+    # lab-6 is named in LAB_JOB_NAME_SETS before the pull request that adds it, so a ci.yml that adds
+    # it, with a live module moved onto it, passes main's copy of the rule.
+    assert lab_list.edit(_move_to("lab-6")) == []
+
+
+def test_a_lab_7_beside_lab_6_is_refused(lab_list):
+    def seven(doc):
+        _move_to("lab-6")(doc)
+        modules = _lab_modules(doc, "lab-4")
+        _set_live_modules(doc["jobs"]["lab-4"], modules[:-1])
+        _add_lab_job(doc, "lab-7", modules[-1:])
+
+    errors = lab_list.edit(seven)
+    assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "lab-7"), errors
+
+
+def test_lab_6_without_lab_5_is_refused(lab_list):
+    # The rule names lab-6 only beside lab-5.
+    errors = lab_list.edit(lambda doc: (_move_to("lab-6")(doc), _fold_into(doc, "lab-5", "lab-6")))
+    assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-4", "lab-6"), errors
 
 
 def test_lab_to_lab_4_alone_are_refused(lab_list):
@@ -759,9 +784,9 @@ def test_lab_and_lab_2_alone_are_refused(lab_list):
     assert errors == _names_refused("lab", "lab-2"), errors
 
 
-@pytest.mark.parametrize("name", ["lab-6", "lab-30", "lab-05"])
+@pytest.mark.parametrize("name", ["lab-7", "lab-30", "lab-06"])
 def test_a_lab_n_off_the_pinned_sets_is_refused(lab_list, name):
-    # M5: a lab-<n> no set names (lab-6 beside lab-5 among them) is refused, so it cannot take a module off lab's
+    # M5: a lab-<n> no set names (lab-7 beside lab-5 among them) is refused, so it cannot take a module off lab's
     # list without being named.
     errors = lab_list.edit(_move_to(name))
     assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-4", "lab-5", name), errors
