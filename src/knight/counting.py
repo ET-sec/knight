@@ -21,6 +21,9 @@ COUNTERS: dict[str, parsers.Parser] = {
     "api_map_v1": parsers.Parser("api_map_counts_v1", "tool", counts.api_map_counts_v1, "requests", None, {}),
     "garak_report_v1": parsers.Parser("garak_counts_v1", "tool", counts.garak_counts_v1, "requests", None, {}),
     "pyrit_attack_v1": parsers.Parser("said_counts_v1", "tool", counts.said_counts_v1, "requests", None, {}),
+    # ZAP's two wrappers write their count themselves, as garak's and PyRIT's do. A parser comes here only in the commit that changes its image: before
+    # it, every call of that image would keep None.
+    "zap_json_v1": parsers.Parser("said_counts_v1", "tool", counts.said_counts_v1, "requests", None, {}),
 }
 
 

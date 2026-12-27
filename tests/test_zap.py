@@ -227,6 +227,12 @@ def test_the_baseline_profile_fills_typed_inputs_and_is_built_from_zap():
                     "--spider-minutes", "1", "--max-depth", "3", "--rate", "5"]
     assert prof.data["build"] == "zap" and prof.tool_class == "scan" and prof.data["parser"] == "zap_json_v1"
     assert prof.tmp_mb == 512 and prof.data["capabilities"] == []
+    # The timeout covers the wrapper's own waits at their caps. The wait for the passive scanner ends at PASSIVE_UNTIL,
+    # counted from the wrapper's start, so earlier waits must end sooner, and the count, the report and ZAP's end fit in
+    # what is left.
+    w = load_wrapper()
+    assert w.REACH_SECONDS + w.START_SECONDS + (w.MAX_MINUTES * 60 + 30) < w.PASSIVE_UNTIL
+    assert prof.timeout_seconds > w.PASSIVE_UNTIL + w.COUNT_SECONDS + 120 + 30
 
 
 @pytest.mark.parametrize(
@@ -263,7 +269,7 @@ def test_the_active_profile_fills_typed_inputs_and_is_built_from_zap_active():
     # The timeout covers the wrapper's own waits at their caps: ZAP's start, the spider and the active scan each with
     # their 30 second grace, the passive backlog and the report.
     wrapper = load_active()
-    waits = wrapper.START_SECONDS + (wrapper.MAX_SPIDER_MINUTES * 60 + 30) + (wrapper.MAX_SCAN_MINUTES * 60 + 30) + wrapper.PASSIVE_SECONDS + 120
+    waits = wrapper.START_SECONDS + (wrapper.MAX_SPIDER_MINUTES * 60 + 30) + (wrapper.MAX_SCAN_MINUTES * 60 + 30) + wrapper.PASSIVE_SECONDS + 120 + wrapper.COUNT_SECONDS
     assert prof.timeout_seconds > waits
     inputs = prof.data["inputs"]
     assert inputs["spider_minutes"]["max"] == wrapper.MAX_SPIDER_MINUTES and inputs["scan_minutes"]["max"] == wrapper.MAX_SCAN_MINUTES
@@ -887,11 +893,23 @@ def aargs(w, **changes):
     return w.args([x for k, v in a.items() for x in (f"--{k}", v)])
 
 
-class FakeZap:
-    """ZAP's API as active.py calls it: each call is kept, and each view answers as a finished scan does."""
+def said(out):
+    """The report a wrapper printed, with the count line that must end it taken off (parse.split_count)."""
+    report, line = parse.split_count(out if isinstance(out, bytes) else out.encode())
+    assert line is not None, out[-200:]
+    return json.loads(report)
 
-    def __init__(self, rate=5, enabled=("40018",)):
+
+SEND = "stats.network.send"
+
+
+class FakeZap:
+    """ZAP's API as active.py calls it: each call is kept, and each view answers as a finished scan does. `sends` are the
+    readings of ZAP's send counters in order, answered and failed, the last one kept; `ran` each rule's word and requests."""
+
+    def __init__(self, rate=5, enabled=("40018",), sends=((0, 0), (9, 0), (49, 0)), ran=("Complete", 40)):
         self.calls = []
+        self.sends, self.ran, self.enabled = list(sends), ran, enabled
         self.views = {
             ("network", "getRateLimitRules"): {"getRateLimitRules": [{"matchString": "juice-shop.lab.test", "requestsPerSecond": rate, "enabled": True}]},
             ("spider", "status"): {"status": "100"},
@@ -899,6 +917,8 @@ class FakeZap:
             ("ascan", "scanners"): {"scanners": [{"id": i, "enabled": "true" if i in enabled else "false", "quality": "beta" if i == "40046" else "release"} for i in ("40012", "40018", "40019", "40046", "90019")]},
             ("pscan", "recordsToScan"): {"recordsToScan": "0"},
             ("core", "numberOfMessages"): {"numberOfMessages": "12"},
+            ("core", "messages"): {"messages": []},
+            ("ascan", "messagesIds"): {"messagesIds": []},
         }
 
     def action(self, component, name, /, **params):
@@ -907,6 +927,16 @@ class FakeZap:
 
     def view(self, component, name, /, **params):
         self.calls.append((component, name, params))
+        return self.answer(component, name, params)
+
+    def answer(self, component, name, params):
+        if (component, name) == ("stats", "stats") and params["keyPrefix"] == SEND:
+            answered, failed = self.sends.pop(0) if len(self.sends) > 1 else self.sends[0]
+            return {f"{SEND}.success": str(answered), f"{SEND}.failure": str(failed)}
+        if (component, name) == ("ascan", "scanProgress"):
+            word, asked = self.ran
+            return {"scanProgress": ["http://juice-shop.lab.test:3000", {"HostProcess": [
+                {"Plugin": ["A rule", rule, "release", word, "120", str(asked), "0"]} for rule in self.enabled]}]}
         return self.views[(component, name)]
 
     def named(self, component, name):
@@ -1056,14 +1086,14 @@ def test_the_active_report_holds_only_the_alerts_of_the_policys_rules(tmp_path, 
     monkeypatch.setattr(w.subprocess, "Popen", lambda *a, **k: Proc())
     monkeypatch.setattr(w, "free_port", lambda: 1)
     monkeypatch.setattr(w, "wait_up", lambda zap, proc: None)
-    monkeypatch.setattr(w, "scan", lambda a, zap: {"kind": "zap_active_summary"})
+    monkeypatch.setattr(w, "scan", lambda a, zap: {"kind": "zap_active_summary", "requests": None})
     # The oast checks have tests of their own below; this one reads the report alone.
     monkeypatch.setattr(w, "held_inert", lambda zap, oast=None: None)
     monkeypatch.setattr(w, "no_payload", lambda zap, oast=None: None)
     argv = {k: v for k, v in vars(aargs(w)).items() if v is not None}
     assert w.main([x for k, v in argv.items() for x in (f"--{k.replace('_', '-')}", str(v))]) == 0
     out, err = capsys.readouterr()
-    doc = json.loads(out)
+    doc = said(out)
     assert doc["@programName"] == "ZAP" and [a["pluginid"] for s in doc["site"] for a in s["alerts"]] == ["40018"]
     # The summary says how many alerts of other rules were left out.
     left = len(report["site"][0]["alerts"]) - 1
@@ -1229,7 +1259,7 @@ def test_the_active_wrapper_starts_oast_inert_and_reads_it_back_before_and_after
     rc, cmd = run_active(w, tmp_path, monkeypatch, zap, proc_tables(tmp_path))
     out, err = capsys.readouterr()
     assert rc == 0, err
-    assert json.loads(out)["@programName"] == "ZAP"
+    assert said(out)["@programName"] == "ZAP"
     # ZAP starts with the callback listener's local and remote addresses on loopback and no service for scan rules.
     configs = [cmd[i + 1] for i, x in enumerate(cmd) if x == "-config"]
     assert {"oast.callback.localaddr=127.0.0.1", "oast.callback.remoteaddr=127.0.0.1", "oast.activeScanService=None"} <= set(configs)
@@ -1237,8 +1267,9 @@ def test_the_active_wrapper_starts_oast_inert_and_reads_it_back_before_and_after
     first_target = min(names.index(x) for x in TARGET_CALLS if x in names)
     assert names.index(("oast", "getActiveScanService")) < first_target and names.index(("stats", "optionInMemoryEnabled")) < first_target
     # The counters are read after the active scan and before the report.
-    assert names.index(("ascan", "scan")) < names.index(("stats", "stats")) < names.index(("core", "jsonreport"))
-    assert zap.named("stats", "stats") == [{"keyPrefix": "stats.oast"}]
+    assert max(n for n, name in enumerate(names) if name == ("stats", "stats")) < names.index(("core", "jsonreport"))
+    assert [p for p in zap.named("stats", "stats") if p["keyPrefix"] != SEND] == [{"keyPrefix": "stats.oast"}]
+    assert names.index(("ascan", "scan")) < max(n for n, c in enumerate(zap.calls) if c[2].get("keyPrefix") == "stats.oast")
 
 
 @pytest.mark.parametrize("shape, error", [(["100"], "AttributeError"), ({"status": None}, "TypeError")])
@@ -1363,7 +1394,7 @@ def test_an_oast_call_points_the_callback_service_at_knights_listener(tmp_path, 
     rc, cmd = run_active(w, tmp_path, monkeypatch, zap, proc_tables(tmp_path), **{"oast-listener": listener, "policy": "lab-oast-1"})
     out, err = capsys.readouterr()
     assert rc == 0, err
-    assert json.loads(out)["@programName"] == "ZAP"
+    assert said(out)["@programName"] == "ZAP"
     configs = [cmd[i + 1] for i, x in enumerate(cmd) if x == "-config"]
     assert f"oast.callback.remoteaddr={listener}" in configs
     assert f"oast.activeScanService={w.OAST_SERVICE}" in configs
@@ -1384,7 +1415,7 @@ def test_an_oast_call_records_each_query_value_its_scan_changed_to_the_listeners
     rc, _cmd = run_oast(w, tmp_path, monkeypatch, zap)
     out, err = capsys.readouterr()
     assert rc == 0, err
-    doc = json.loads(out)
+    doc = said(out)
     assert doc[w.PROBES_KEY] == {"pluginid": "40046", "sent": [
         {"method": "GET", "uri": f"{PROBE_ORIGIN}/fetch", "param": "url", "token": PROBE_TOKEN}]}
     # The listener's address is in no record: only the token is kept of the planted value.
@@ -1396,20 +1427,20 @@ def test_an_oast_call_records_each_query_value_its_scan_changed_to_the_listeners
     names = [(c, n) for c, n, _ in zap.calls]
     after = names[names.index(("ascan", "scan")) + 1:]
     assert not set(after) & TARGET_CALLS, after
-    assert zap.named("ascan", "messagesIds") == [{"scanId": "0"}]
-    assert [p["start"] for p in zap.named("core", "messages")] == [1]
+    # Read once for the count (gateway_replies) and once for the records.
+    assert [p["scanId"] for p in zap.named("ascan", "messagesIds")] == ["0", "0"]
+    assert [p["start"] for p in zap.named("core", "messages")] == [1, 1]
 
 
-def test_a_plain_active_run_never_reads_the_history_and_its_report_holds_no_record_of_what_it_sent(tmp_path, monkeypatch, capsys):
-    # For an OAST call only: a plain active scan makes none of the reads and its report and summary gain nothing.
+def test_a_plain_active_runs_report_holds_no_record_of_what_it_sent(tmp_path, monkeypatch, capsys):
+    # For an OAST call only. A plain scan reads the history for its count alone (gateway_replies), and the count is all it keeps.
     w = load_active()
     zap = InertZap()
     rc, _cmd = run_active(w, tmp_path, monkeypatch, zap, proc_tables(tmp_path))
     out, err = capsys.readouterr()
     assert rc == 0, err
-    assert w.PROBES_KEY not in json.loads(out) and "callback_probes" not in json.loads(err.strip().splitlines()[-1])
-    for read in (("ascan", "scans"), ("ascan", "messagesIds"), ("core", "messages")):
-        assert zap.named(*read) == [], read
+    assert w.PROBES_KEY not in said(out) and "callback_probes" not in json.loads(err.strip().splitlines()[-1])
+    assert zap.named("ascan", "scans") == []
 
 
 NOT_A_MATCH = {
@@ -1441,7 +1472,7 @@ def test_a_changed_value_that_is_not_the_whole_address_form_makes_no_record(tmp_
     rc, _cmd = run_oast(w, tmp_path, monkeypatch, HistoryZap(history, sent=("13", "15")))
     out, err = capsys.readouterr()
     assert rc == 0, err
-    assert json.loads(out)[w.PROBES_KEY]["sent"] == [{"method": "GET", "uri": f"{PROBE_ORIGIN}/fetch", "param": "q", "token": PROBE_TOKEN}], case
+    assert said(out)[w.PROBES_KEY]["sent"] == [{"method": "GET", "uri": f"{PROBE_ORIGIN}/fetch", "param": "q", "token": PROBE_TOKEN}], case
 
 
 def test_a_link_the_target_planted_makes_no_record_since_the_scan_did_not_change_it(tmp_path, monkeypatch, capsys):
@@ -1455,7 +1486,7 @@ def test_a_link_the_target_planted_makes_no_record_since_the_scan_did_not_change
     rc, _cmd = run_oast(w, tmp_path, monkeypatch, HistoryZap(history, sent=("13",)))
     out, err = capsys.readouterr()
     assert rc == 0, err
-    assert json.loads(out)[w.PROBES_KEY]["sent"] == [{"method": "GET", "uri": f"{PROBE_ORIGIN}/x", "param": "p", "token": PROBE_TOKEN}]
+    assert said(out)[w.PROBES_KEY]["sent"] == [{"method": "GET", "uri": f"{PROBE_ORIGIN}/x", "param": "p", "token": PROBE_TOKEN}]
     assert THEIRS not in out
 
 
@@ -1475,7 +1506,7 @@ def test_a_seed_that_holds_a_token_makes_no_probe_record_for_it_on_a_callback_sc
     out, err = capsys.readouterr()
     assert rc == 0, err
     assert zap.named("core", "accessUrl") == [{"url": f"{PROBE_ORIGIN}{seed}", "followRedirects": "false"}]
-    assert json.loads(out)[w.PROBES_KEY]["sent"] == [{"method": "GET", "uri": f"{PROBE_ORIGIN}/fetch", "param": "url", "token": ours}]
+    assert said(out)[w.PROBES_KEY]["sent"] == [{"method": "GET", "uri": f"{PROBE_ORIGIN}/fetch", "param": "url", "token": ours}]
 
 
 THEIRS = "0badc0de-0bad-c0de-0bad-c0de0badc0de"  # gitleaks:allow (a token the target chose, which opens nothing)
@@ -1510,7 +1541,7 @@ def test_a_token_any_request_that_is_not_the_scans_own_held_makes_no_record_wher
     rc, _cmd = run_oast(w, tmp_path, monkeypatch, HistoryZap(history, sent=("13",)))
     out, err = capsys.readouterr()
     assert rc == 0, (case, err)
-    assert json.loads(out)[w.PROBES_KEY]["sent"] == [{"method": "GET", "uri": f"{PROBE_ORIGIN}/y", "param": "q", "token": PROBE_TOKEN}], case
+    assert said(out)[w.PROBES_KEY]["sent"] == [{"method": "GET", "uri": f"{PROBE_ORIGIN}/y", "param": "q", "token": PROBE_TOKEN}], case
     assert THEIRS not in out, case
 
 
@@ -1523,7 +1554,7 @@ def test_a_token_only_the_scans_own_requests_hold_is_recorded_at_each_place_it_w
     rc, _cmd = run_oast(w, tmp_path, monkeypatch, HistoryZap(history, sent=("13", "14")))
     out, err = capsys.readouterr()
     assert rc == 0, err
-    assert [(r["uri"], r["param"]) for r in json.loads(out)[w.PROBES_KEY]["sent"]] == [(f"{PROBE_ORIGIN}/x", "v"), (f"{PROBE_ORIGIN}/y", "u")]
+    assert [(r["uri"], r["param"]) for r in said(out)[w.PROBES_KEY]["sent"]] == [(f"{PROBE_ORIGIN}/x", "v"), (f"{PROBE_ORIGIN}/y", "u")]
 
 
 NO_REQUEST_LINE = {
@@ -1552,7 +1583,7 @@ def test_a_request_that_is_not_the_scans_own_with_no_request_line_to_read_fails_
     rc, _cmd = run_oast(w, again, monkeypatch, HistoryZap(history, sent=("9", "13")))
     out, err = capsys.readouterr()
     assert rc == 0, (case, err)
-    assert [r["token"] for r in json.loads(out)[w.PROBES_KEY]["sent"]] == [PROBE_TOKEN], case
+    assert [r["token"] for r in said(out)[w.PROBES_KEY]["sent"]] == [PROBE_TOKEN], case
 
 
 def test_held_tokens_finds_every_token_a_search_of_the_request_line_would():
@@ -1583,7 +1614,7 @@ def test_a_request_to_another_origin_or_one_that_is_no_request_line_makes_no_rec
     out, err = capsys.readouterr()
     assert rc == 0, err
     # Only the last is a request line to this call's origin; its method is kept as ZAP sent it.
-    assert json.loads(out)[w.PROBES_KEY]["sent"] == [{"method": "POST", "uri": f"{PROBE_ORIGIN}/post", "param": "url", "token": PROBE_TOKEN}]
+    assert said(out)[w.PROBES_KEY]["sent"] == [{"method": "POST", "uri": f"{PROBE_ORIGIN}/post", "param": "url", "token": PROBE_TOKEN}]
 
 
 def test_an_oast_call_with_no_port_named_makes_no_record(tmp_path, monkeypatch, capsys):
@@ -1593,7 +1624,7 @@ def test_an_oast_call_with_no_port_named_makes_no_record(tmp_path, monkeypatch, 
     rc, _cmd = run_active(w, tmp_path, monkeypatch, HistoryZap(), proc_tables(tmp_path), **argv)
     out, err = capsys.readouterr()
     assert rc == 0, err
-    assert json.loads(out)[w.PROBES_KEY] == {"pluginid": "40046", "sent": []}
+    assert said(out)[w.PROBES_KEY] == {"pluginid": "40046", "sent": []}
 
 
 def test_the_history_is_read_a_page_at_a_time_from_zaps_first_message(tmp_path, monkeypatch, capsys):
@@ -1603,8 +1634,8 @@ def test_the_history_is_read_a_page_at_a_time_from_zaps_first_message(tmp_path, 
     rc, _cmd = run_oast(w, tmp_path, monkeypatch, zap)
     out, err = capsys.readouterr()
     assert rc == 0, err
-    assert [(p["start"], p["count"]) for p in zap.named("core", "messages")] == [(1, 2), (3, 2), (5, 2)]
-    assert [r["token"] for r in json.loads(out)[w.PROBES_KEY]["sent"]] == [PROBE_TOKEN]
+    assert [(p["start"], p["count"]) for p in zap.named("core", "messages")] == [(1, 2), (3, 2), (5, 2)] * 2  # for the count, then for the records
+    assert [r["token"] for r in said(out)[w.PROBES_KEY]["sent"]] == [PROBE_TOKEN]
 
 
 def _over(w, monkeypatch, name, value):
@@ -1681,7 +1712,7 @@ def test_a_history_exactly_at_a_cap_is_read_whole_and_its_probe_recorded(tmp_pat
     rc, _cmd = run_oast(w, tmp_path, monkeypatch, _over(w, monkeypatch, name, value()))
     out, err = capsys.readouterr()
     assert rc == 0, (case, err)
-    assert [r["token"] for r in json.loads(out)[w.PROBES_KEY]["sent"]] == [PROBE_TOKEN], case
+    assert [r["token"] for r in said(out)[w.PROBES_KEY]["sent"]] == [PROBE_TOKEN], case
 
 
 def test_the_read_of_what_was_sent_refuses_a_message_count_that_is_no_count():
@@ -1805,7 +1836,7 @@ def test_a_name_or_an_ipv4_address_still_scans_with_the_ipv6_literal_refused(tmp
     zap = InertStoringZap()
     rc, cmd = run_active(w, tmp_path, monkeypatch, zap, proc_tables(tmp_path), host=host, address=address)
     out, err = capsys.readouterr()
-    assert rc == 0 and json.loads(out)["@programName"] == "ZAP", err
+    assert rc == 0 and said(out)["@programName"] == "ZAP", err
     assert cmd is not None and zap.named("spider", "scan")[0]["url"] == f"http://{host}:3000/"
 
 
@@ -1835,7 +1866,7 @@ def test_the_active_wrapper_reads_an_ipv4_mapped_host_as_its_ipv4_address_before
     zap = InertStoringZap()
     rc, cmd = run_active(w, tmp_path, monkeypatch, zap, proc_tables(tmp_path), host=host, address=ipv4)
     out, err = capsys.readouterr()
-    assert rc == 0 and json.loads(out)["@programName"] == "ZAP", err
+    assert rc == 0 and said(out)["@programName"] == "ZAP", err
     assert cmd is not None and w.IPV6_LITERAL not in err
     # The IPv4 address is what ZAP's context, the spider, the active scan and the rate rule name.
     [included] = zap.named("context", "includeInContext")
@@ -2522,7 +2553,7 @@ def test_a_scan_whose_zap_will_not_stop_after_its_report_exits_0_after_a_bounded
     assert rc == 0, after.err
     # The report was whole on stdout before the shutdown call, and nothing reaches stdout after it.
     before = zap.at_shutdown
-    assert before is not None and json.loads(before.out)["@programName"] == "ZAP" and after.out == ""
+    assert before is not None and said(before.out)["@programName"] == "ZAP" and after.out == ""
     assert {x["plugin_id"] for x in parse.zap_json_v1(before.out.encode())} == {40018}
     # The bound and shape of _load_check's teardown, and main returns only once a ZAP that can die has died.
     assert proc.events == [("wait", 30), ("kill",), ("wait", 30)], proc.events
@@ -2555,7 +2586,7 @@ def test_a_scan_whose_zap_stops_on_its_shutdown_carries_no_teardown_mark(tmp_pat
     assert run_scan_main(w, tmp_path, monkeypatch, zap, proc) == 0
     after = capsys.readouterr()
     assert proc.events == [("wait", 30)] and proc.exited
-    assert json.loads(zap.at_shutdown.out)["@programName"] == "ZAP"
+    assert said(zap.at_shutdown.out)["@programName"] == "ZAP"
     assert TEARDOWN not in after.err + zap.at_shutdown.err
     assert '"kind": "zap_active_summary"' not in zap.at_shutdown.err, zap.at_shutdown.err
     summary = json.loads(after.err.splitlines()[-1])
@@ -2813,7 +2844,7 @@ def sent(path="/", status="HTTP/1.1 200 OK", **changes):
     return {**api_message(m), **changes}
 
 
-def stub_zap(w, history, spider=None, views=None, capped=False):
+def stub_zap(w, history, spider=None, views=None, capped=False, sent_counts=None):
     """ZAP's API with the history given: every other call answers as a scan that went well, but for those `views`
     answers in its place. core/messages pages from 1, as ZAP 2.17.0's does, and start=0 gives the first message too
     (E0 measured both). With `capped`, each page's answer goes as JSON bytes through the wrapper's own Zap.call, so
@@ -2842,6 +2873,8 @@ def stub_zap(w, history, spider=None, views=None, capped=False):
                 ("pscan", "recordsToScan"): {"recordsToScan": "0"},
                 ("core", "numberOfMessages"): {"numberOfMessages": str(len(history))},
                 ("core", "jsonreport"): raw(report()),
+                ("stats", "optionInMemoryEnabled"): {"InMemoryEnabled": "true"},
+                ("stats", "stats"): {} if len([c for c in self.calls if c[:2] == ("stats", "stats")]) == 1 else sent_counts or {f"{SEND}.success": "5"},
                 **(views or {}),
             }.get((component, name), {"Result": "OK"})
 
@@ -2898,7 +2931,7 @@ def test_each_measured_live_history_is_a_clean_scan_with_its_counts(answers, mon
     t = answers(OK_REPLY, tls=tmp_path / "tls" if case == "F" else None)
     rc, zap, started = run_wrapper(w, monkeypatch, tmp_path, t.port, history(case), scheme=scheme)
     out, err = capsysbinary.readouterr()
-    assert rc == 0 and json.loads(out)["@programName"] == "ZAP" and len(started) == 1, err.decode()[-2000:]
+    assert rc == 0 and said(out)["@programName"] == "ZAP" and len(started) == 1, err.decode()[-2000:]
     got = summary(err.decode())
     assert got["history"]["read"] == len(MEASURED[case]) and held(got) == counts(positive=positive, never_sent=1)
     assert got["history"]["unknown_entries"] == []
@@ -2953,7 +2986,7 @@ def test_a126_the_report_keeps_its_alerts_and_says_whether_the_passive_scan_was_
     w = load_wrapper()
     views = {("pscan", "recordsToScan"): answer, ("core", "jsonreport"): raw(report(alert()))}
     rc, out, got = a126_scan(w, monkeypatch, tmp_path, answers, capsysbinary, views=views)
-    assert rc == 0 and json.loads(out)["knightScan"] == said, out[:300]
+    assert rc == 0 and json.loads(parse.split_count(out)[0])["knightScan"] == said, out[:300]
     records, summarized = parsers.parse_summarized("zap_json_v1", out)
     assert records == parsers.parse("zap_json_v1", out) and records and summarized == said
     # No count is never an empty queue: the summary's backlog is unknown, not 0.
@@ -2965,7 +2998,7 @@ def test_a126_a_spider_that_took_its_whole_time_is_cut_though_zap_says_100(answe
     w = load_wrapper()
     monkeypatch.setattr(w, "SPIDER_SLACK", 60)
     rc, out, got = a126_scan(w, monkeypatch, tmp_path, answers, capsysbinary)
-    assert rc == 0 and json.loads(out)["knightScan"]["spider_cut"] is True and got["spider_stopped_at_limit"] is True
+    assert rc == 0 and json.loads(parse.split_count(out)[0])["knightScan"]["spider_cut"] is True and got["spider_stopped_at_limit"] is True
 
 
 @pytest.mark.parametrize("block", [
@@ -3041,7 +3074,7 @@ def test_one_positive_reply_among_unknowns_is_a_clean_scan_with_each_unknown_cou
     ]
     rc, _, _ = run_wrapper(w, monkeypatch, tmp_path, t.port, [*odd[:3], sent("/real", "HTTP/1.1 404 Not Found"), *odd[3:]])
     out, err = capsysbinary.readouterr()
-    assert rc == 0 and json.loads(out)["@programName"] == "ZAP"
+    assert rc == 0 and said(out)["@programName"] == "ZAP"
     got = summary(err.decode())
     assert held(got) == counts(positive=1, unknown=7)
     assert got["history"]["unknown_entries"] == [
@@ -3122,18 +3155,19 @@ def test_a_history_of_23_messages_is_read_from_start_1_and_counted_once_each(ans
     pages = [c[2] for c in zap.calls if c[:2] == ("core", "messages")]
     got = summary(err.decode())
     assert rc == 0 and got["history"]["read"] == 23 and held(got) == counts(positive=23)
-    assert [(int(p["start"]), int(p["count"])) for p in pages] == [(1, 10), (11, 10), (21, 10)]
+    assert [(int(p["start"]), int(p["count"])) for p in pages] == [(1, 10), (11, 10), (21, 10), (1, 100)]  # judged, then read for a gateway's status
 
 
-def test_the_origins_messages_are_read_in_pages_and_at_most_500(answers, monkeypatch, tmp_path, capsysbinary):
+def test_the_origins_messages_are_judged_in_pages_and_at_most_500(answers, monkeypatch, tmp_path, capsysbinary):
     w = load_wrapper()
     t = answers(OK_REPLY)
     rc, zap, _ = run_wrapper(w, monkeypatch, tmp_path, t.port, [sent(f"/{n}") for n in range(700)])
     _, err = capsysbinary.readouterr()
     pages = [c[2] for c in zap.calls if c[:2] == ("core", "messages")]
     assert rc == 0 and summary(err.decode())["history"]["read"] == 500
-    assert sum(int(p["count"]) for p in pages) == 500 and all(int(p["count"]) <= w.MESSAGE_PAGE < 500 for p in pages)
-    assert [int(p["start"]) for p in pages] == list(range(1, 501, w.MESSAGE_PAGE))
+    # The 500 judged come first; the whole list is then read once more for a gateway's status alone, in larger pages.
+    assert [(int(p["start"]), int(p["count"])) for p in pages] == [*((n, w.MESSAGE_PAGE) for n in range(1, 501, w.MESSAGE_PAGE)),
+                                                                 *((n, w.GATEWAY_PAGE) for n in range(1, 702, w.GATEWAY_PAGE))]
 
 
 def test_a_history_page_over_the_answer_cap_is_read_again_one_message_at_a_time_and_never_fails_the_scan(answers, monkeypatch, tmp_path, capsysbinary):
@@ -3147,11 +3181,13 @@ def test_a_history_page_over_the_answer_cap_is_read_again_one_message_at_a_time_
     rest = [sent("/huge", responseBody="y" * 30_000), sent("/after"), api_message(MEASURED["A"][1])]
     rc, zap, _ = run_wrapper(w, monkeypatch, tmp_path, t.port, [*big, *rest], capped=True)
     out, err = capsysbinary.readouterr()
-    assert rc == 0 and json.loads(out)["@programName"] == "ZAP", err.decode()[-2000:]
+    assert rc == 0 and said(out)["@programName"] == "ZAP", err.decode()[-2000:]
     got = summary(err.decode())
     assert got["history"]["read"] == 13 and held(got) == counts(positive=11, never_sent=1, oversized=1)
     pages = [(int(c[2]["start"]), int(c[2]["count"])) for c in zap.calls if c[:2] == ("core", "messages")]
-    assert pages == [(1, 10), *[(n, 1) for n in range(1, 11)], (11, 10), *[(n, 1) for n in range(11, 15)]]
+    # Judged, then read once more for a gateway's status, the same way: one page over the cap, then its messages one by one.
+    judged = [(1, 10), *[(n, 1) for n in range(1, 11)], (11, 10), *[(n, 1) for n in range(11, 15)]]
+    assert pages[:len(judged)] == judged and pages[len(judged):] == [(1, 100), *[(n, 1) for n in range(1, 15)]]
 
 
 def test_a_history_whose_one_reply_is_over_the_answer_cap_alone_exits_4_with_it_counted(answers, monkeypatch, tmp_path, capsysbinary):
@@ -3174,7 +3210,7 @@ def test_the_wrapper_sends_one_get_of_its_own_to_the_address_and_port_alone_and_
     monkeypatch.setattr(socket, "create_connection", lambda where, *rest, **kw: dialed.append(where) or real(where, *rest, **kw))
     rc, _, started = run_wrapper(w, monkeypatch, tmp_path, t.port, history("A"))
     out, err = capsysbinary.readouterr()
-    assert rc == 0 and json.loads(out)["@programName"] == "ZAP" and len(started) == 1
+    assert rc == 0 and said(out)["@programName"] == "ZAP" and len(started) == 1
     # One request, to the approved address and port, with the origin's own Host header; the name is never looked up.
     assert dialed == [("127.0.0.1", t.port)]
     assert t.requests == [f"GET / HTTP/1.1\r\nHost: juice-shop.lab.test:{t.port}\r\nUser-Agent: knight-zap (authorized security test)\r\nConnection: close\r\n\r\n".encode()]
@@ -3849,7 +3885,7 @@ def main(argv):
     data = sys.stdin.buffer.read()
     assert argv[argv.index("--definition-sha256") + 1] == hashlib.sha256(data).hexdigest()
     report = {"site": [{"alerts": [{"pluginid": "40018", "instances": [{"method": "GET", "uri": "http://api.lab.test:8000/api/a"}]}]}]}
-    sys.stdout.buffer.write(json.dumps(report).encode())
+    sys.stdout.buffer.write(json.dumps(report).encode() + b'\\n{"knight-requests":{"asked":4,"unanswered":0}}\\n')
     sys.stdout.flush()
     print(json.dumps({"kind": "zap_api_summary", "requests_built": 1}), file=sys.stderr)
     return 0
@@ -5335,7 +5371,7 @@ class FakeApiZap(FakeZap):
                      if self.keep_excluded is True or (isinstance(self.keep_excluded, tuple) and p["name"] in self.keep_excluded)]
             return {"excludedParams": [{"parameter": "(?i)PHPSESSID", "url": "*", "type": {"name": "Any", "id": "-1"}}] +
                     [{"parameter": p["name"], "url": "*", "type": {"name": "JSON", "id": str(p["type"])}} for p in added]}
-        return self.views[(component, name)]
+        return self.answer(component, name, params)
 
 
 def test_the_api_plan_sends_each_built_request_once_through_send_request_and_scans_one_node_at_a_time():
@@ -5442,8 +5478,9 @@ def test_the_history_check_reads_every_page_of_zaps_history_unfiltered(monkeypat
         w.scan_api(a, FakeApiZap(messages=api_history(*lines)), requests, counts)
     zap = FakeApiZap(messages=api_history(*["GET http://apishop.lab.test:8080/api/items?q=knight"] * 4, "POST http://apishop.lab.test:8080/api/items"))
     assert w.scan_api(a, zap, requests, counts)["messages"] == 5
-    assert [p for c, n, p in zap.calls if (c, n) == ("core", "numberOfMessages")] == [{}]
-    assert [p for c, n, p in zap.calls if (c, n) == ("core", "messages")] == [
+    # The count's own read names the origin (gateway_replies); this check's names nothing.
+    assert [p for c, n, p in zap.calls if (c, n) == ("core", "numberOfMessages") and "baseurl" not in p] == [{}]
+    assert [p for c, n, p in zap.calls if (c, n) == ("core", "messages") and "baseurl" not in p] == [
         {"start": 1, "count": 2, "timeout": 120}, {"start": 3, "count": 2, "timeout": 120}, {"start": 5, "count": 2, "timeout": 120}]
 
 
@@ -5546,3 +5583,475 @@ def test_main_reads_the_definition_before_zap_starts_and_a_refused_one_exits_2_w
     assert w.main(argv) == 2 and started == []
     err = capsys.readouterr().err
     assert "Swagger 2.0 is not read" in err and "swagger" not in err.replace("Swagger 2.0", "")
+
+
+# --- how much of a scan got an answer ---------------------------------------------------------
+
+
+def origin_message(ident, status="HTTP/1.1 200 OK", kind="14"):
+    return {**sent_message(ident, f"{PROBE_ORIGIN}/{ident}"), "type": kind, "responseHeader": f"{status}\r\n\r\n"}
+
+
+class CountedZap(InertZap):
+    """InertZap with a history: `spider` and `scan` are the statuses of the replies before and during the active scan."""
+
+    def __init__(self, spider=(), scan=(), **kw):
+        super().__init__()
+        for key, value in kw.items():
+            setattr(self, key, list(value) if key == "sends" else value)
+        self.messages = [m if isinstance(m, dict) else origin_message(n, m) for n, m in enumerate((*spider, *scan), 1)]
+        self.views[("ascan", "messagesIds")] = {"messagesIds": [str(n) for n in range(len(spider) + 1, len(self.messages) + 1)]}
+        self.views[("core", "numberOfMessages")] = {"numberOfMessages": str(max(1, len(self.messages)))}
+
+    def answer(self, component, name, params):
+        if (component, name) == ("core", "messages"):
+            first = int(params["start"]) - 1
+            return {"messages": self.messages[first:first + int(params["count"])]}
+        return super().answer(component, name, params)
+
+
+OK, DOWN = "HTTP/1.1 200 OK", "HTTP/1.1 503 Service Unavailable"
+MADE_UP_REPLY = origin_message(1, "HTTP/1.1 502 ZAP Error [java.net.ConnectException]")
+NEVER_SENT = origin_message(1, DOWN, kind="0")
+
+
+@pytest.mark.parametrize(("zap", "pair"), [
+    ({}, (40, 0)),
+    ({"sends": ((0, 0), (9, 0), (46, 3)), "ran": ("Complete", 37)}, (40, 3)),
+    ({"sends": ((0, 0), (8, 1), (48, 1))}, (41, 1)),
+    ({"sends": ((2, 1), (9, 1), (49, 1))}, (40, 0)),
+    ({"sends": ((0, 0), (9, 0), (9, 0)), "ran": ("Complete", 0)}, (0, 0)),
+    ({"sends": ((0, 0), (9, 0), (10, 1)), "ran": ("Complete", 0)}, (1, 1)),
+    ({"spider": (OK, "HTTP/1.1 502 Bad Gateway")}, (41, 1)),
+    ({"scan": (DOWN,) * 40}, (40, 40)),
+    ({"scan": (DOWN,) * 43}, (40, 40)),
+    ({"scan": (OK, "HTTP/1.1 429 Too Many Requests", "HTTP/1.1 504 Gateway Timeout", "HTTP/1.1 500 Internal Server Error")}, (40, 2)),
+    ({"spider": (MADE_UP_REPLY, NEVER_SENT, origin_message(1, DOWN, kind="19"))}, (40, 0)),
+], ids=["whole", "three-lost-in-the-scan", "a-page-the-spider-lost", "what-zap-sent-before-the-scan", "nothing-to-send", "one-lost-and-later-answers",
+        "a-page-a-gateway-answered", "every-attack-503", "and-the-analysers-own", "two-of-the-attacks", "replies-zap-made-up-or-never-asked-for"])
+def test_an_active_scan_says_how_many_of_its_checks_got_an_answer(tmp_path, monkeypatch, capsys, zap, pair):
+    w = load_active()
+    rc, _cmd = run_active(w, tmp_path, monkeypatch, CountedZap(**zap), proc_tables(tmp_path))
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    asked, unanswered = pair
+    assert out.endswith(f'\n{{"knight-requests":{{"asked":{asked},"unanswered":{unanswered}}}}}\n')
+    assert json.loads(err.strip().splitlines()[-1])["requests"] == {"asked": asked, "unanswered": unanswered}
+    assert counts_module().said_counts_v1(out.encode()) == [{"asked": asked, "unanswered": unanswered, "extraports": None}]
+
+
+def counts_module():
+    from knight import counts as module
+
+    return module
+
+
+class ViewZap(CountedZap):
+    """CountedZap that gives `given` for one view, or raises it."""
+
+    def __init__(self, of, given, **kw):
+        super().__init__(**kw)
+        self.of, self.given = of, given
+
+    def answer(self, component, name, params):
+        if (component, name) == self.of and params.get("keyPrefix", SEND) == SEND:
+            if isinstance(self.given, Exception):
+                raise self.given
+            return self.given
+        return super().answer(component, name, params)
+
+
+@pytest.mark.parametrize("make", [
+    lambda: CountedZap(ran=("52%", 12)),
+    lambda: CountedZap(ran=("Skipped, by the user", 12)),
+    lambda: CountedZap(ran=("Complete", "many")),
+    lambda: ViewZap(("ascan", "scanProgress"), {"scanProgress": ["http://juice-shop.lab.test:3000", {"HostProcess": []}]}),
+    lambda: ViewZap(("ascan", "scanProgress"), ["no", "map"]),
+    lambda: ViewZap(("stats", "stats"), {f"{SEND}.success": "nine"}),
+    lambda: ViewZap(("stats", "stats"), ["no", "map"]),
+    lambda: ViewZap(("ascan", "scanProgress"), OSError("reset")),
+    lambda: ViewZap(("ascan", "messagesIds"), {"messagesIds": "7"}),
+    lambda: ViewZap(("core", "messages"), {"messages": "none"}),
+    lambda: ViewZap(("core", "messages"), OSError("reset")),
+], ids=["a-rule-its-time-stopped", "a-rule-skipped", "a-count-that-is-no-number", "no-rule-listed", "progress-of-another-shape", "a-counter-that-is-no-number",
+        "counters-of-another-shape", "progress-that-cannot-be-read", "scan-ids-of-another-shape", "a-history-of-another-shape", "a-history-that-cannot-be-read"])
+def test_an_active_scan_nobody_can_count_keeps_its_report_and_says_null(tmp_path, monkeypatch, capsys, make):
+    w = load_active()
+    rc, _cmd = run_active(w, tmp_path, monkeypatch, make(), proc_tables(tmp_path))
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    assert out.endswith('\n{"knight-requests":null}\n') and said(out)["@programName"] == "ZAP"
+
+
+@pytest.mark.parametrize(("seconds", "pair"), [(239, {"asked": 40, "unanswered": 0}), (240, None), (269, None)])
+def test_an_active_scan_its_time_limit_stopped_has_no_sound_count(monkeypatch, seconds, pair):
+    # The look at the built image: ZAP calls the rule Complete with 14 of its 26 checks sent, so by its word alone a scan that
+    # was cut read as answered in full. The limit is 4 minutes here.
+    w = load_active()
+    clock = [0.0]
+    monkeypatch.setattr(w, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0], sleep=lambda s: None))
+    monkeypatch.setattr(w, "wait_for", waits(w, clock, ascan=seconds))
+    assert w.scan(aargs(w), CountedZap())["requests"] == pair
+    a = api_args(w)
+    requests, counts = w.read_definition(a, io.BytesIO(API_DEF_BYTES))
+    del requests[1:]
+    api = w.scan_api(a, FakeApiZap(), requests, counts)
+    assert (api["nodes"], api["nodes_scanned"], api["requests"]) == (1, 1, pair)
+
+
+@pytest.mark.parametrize(("wall", "pair"), [(229, {"asked": 40, "unanswered": 0}), (230, None), (-900, {"asked": 40, "unanswered": 0})],
+                         ids=["a-small-jump", "past-the-limit-by-the-wall-clock", "set-back"])
+def test_an_active_scan_the_wall_clock_cut_has_no_sound_count(monkeypatch, wall, pair):
+    # ZAP goes by the wall clock, so one that jumps ahead ends the scan early, and ZAP calls it finished. The limit is
+    # 4 minutes and the scan took 10 seconds by the steady clock. Failed before.
+    w = load_active()
+    clock = [0.0]
+    monkeypatch.setattr(w, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0] + wall * (clock[0] > 0), sleep=lambda s: None))
+    monkeypatch.setattr(w, "wait_for", waits(w, clock, ascan=10))
+    assert w.scan(aargs(w), CountedZap())["requests"] == pair
+
+
+def waits(w, clock, **seconds):
+    """wait_for that takes `seconds` of `clock` for each component named."""
+    waited = w.wait_for
+
+    def wait(zap, component, *rest):
+        clock[0] += seconds.get(component, 0)
+        return waited(zap, component, *rest)
+
+    return wait
+
+
+WHOLE = {"asked": 40, "unanswered": 0}
+
+
+@pytest.mark.parametrize(("seconds", "wall", "progress", "pair"), [
+    (119, 0, "100", WHOLE), (121, 0, "100", WHOLE), (149, 0, "100", WHOLE), (0, 0, "40", None), (10, 190, "100", None), (10, 169, "100", WHOLE),
+], ids=["in-time", "past-its-limit-and-done-by-itself", "done-just-before-the-wrappers-stop", "the-wrapper-stopped-it", "the-wall-clock-jumped", "and-not-so-far"])
+def test_an_active_scan_whose_spider_was_cut_has_no_sound_count(monkeypatch, seconds, wall, progress, pair):
+    # The active scan attacks only what the spider found, so pages it never opened are in no count. ZAP
+    # stops a spider by the wall clock, a minute past its limit of 2, and calls no other cut spider finished. Failed before.
+    w = load_active()
+    clock = [0.0]
+    monkeypatch.setattr(w, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s)))
+    monkeypatch.setattr(w.time, "time", lambda: clock[0] + wall * (clock[0] > 0))
+    monkeypatch.setattr(w, "wait_for", waits(w, clock, spider=seconds))
+    zap = CountedZap()
+    zap.views[("spider", "status")] = {"status": progress}
+    summary = w.scan(aargs(w), zap)
+    assert summary["requests"] == pair and summary["spider_stopped_at_limit"] is (progress == "40")
+
+
+class ListedZap(CountedZap):
+    """CountedZap whose scan sent `sent` requests, of which its history lists the statuses `scan`: ZAP leaves images out."""
+
+    def __init__(self, sent, **kw):
+        super().__init__(**kw)
+        self.views[("ascan", "messagesIds")] = {"messagesIds": [str(n) for n in range(1, sent + 1)]}
+
+
+@pytest.mark.parametrize(("scan", "pair"), [((DOWN,) * 3, {"asked": 40, "unanswered": 40}), ((DOWN, OK), {"asked": 40, "unanswered": 1}), ((), None)],
+                         ids=["all-listed-are-a-gateways", "some-are-the-targets", "none-is-listed"])
+def test_replies_zap_does_not_list_are_a_gateways_when_all_it_lists_are(scan, pair):
+    # Failed before: 3 of 40, 1 of 40 and 0 of 40.
+    w = load_active()
+    assert w.scan(aargs(w), ListedZap(40, scan=scan))["requests"] == pair
+
+
+def test_an_active_scans_count_takes_a_minute_at_most_and_costs_no_report(monkeypatch):
+    # ZAP walks its history from the first entry for each page, so on a large site the count could use up the call.
+    w = load_active()
+    clock = [0.0]
+    monkeypatch.setattr(w, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0], sleep=lambda s: None))
+
+    class Slow(CountedZap):
+        def answer(self, component, name, params):
+            if (component, name) == ("core", "messages"):
+                assert 0 < params["timeout"] <= w.COUNT_SECONDS - clock[0]
+                clock[0] += 5
+            return super().answer(component, name, params)
+
+    zap = Slow(scan=(OK,) * 1300)
+    assert w.scan(aargs(w), zap)["requests"] is None
+    assert len(zap.named("core", "messages")) == 12
+    clock[0] = 0.0
+    assert w.scan(aargs(w), Slow(scan=(OK,) * 1200))["requests"] == {"asked": 40, "unanswered": 0}
+
+
+def test_an_active_scans_count_takes_a_minute_at_most_with_its_ids_and_its_message_count(monkeypatch):
+    # The ids of each scan and the count of the messages were read before the minute was looked at, 30 seconds
+    # each at most. Failed before: 116 seconds.
+    w = load_active()
+    clock = [0.0]
+    monkeypatch.setattr(w, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0], sleep=lambda s: None))
+
+    class Slow(CountedZap):
+        def answer(self, component, name, params):
+            given = params.get("timeout", 30)
+            clock[0] += min(29, given)
+            if given < 29:
+                raise OSError("timed out")
+            return super().answer(component, name, params)
+
+    assert w.gateway_replies(aargs(w), Slow(scan=(OK,)), ["0", "1", "2"], 9) is None
+    assert clock[0] == w.COUNT_SECONDS
+    clock[0] = 0.0
+    assert w.gateway_replies(aargs(w), Slow(scan=(OK,)), ["0"], 9) is None and clock[0] == w.COUNT_SECONDS
+
+
+@pytest.mark.parametrize("plan", ["api", "seeds"])
+@pytest.mark.parametrize(("sends", "error"), [(((0, 0), (0, 1)), "Unreached"), (((0, 0), (1, 1)), "ScanError"), (((0, 0), (0, 0)), "ScanError")],
+                         ids=["dead", "answered-one-before", "refused-by-zap-itself"])
+def test_a_first_request_zap_could_not_send_says_that_the_target_answered_nothing(plan, sends, error):
+    # ZAP answers sendRequest and accessUrl with an error when the request fails, which was exit 3. Failed before.
+    w = load_active()
+
+    class Fails(FakeApiZap if plan == "api" else CountedZap):
+        def action(self, component, name, /, **params):
+            if name in ("sendRequest", "accessUrl"):
+                raise w.ScanError(f"ZAP refused {component}/{name}: HTTP 500")
+            return super().action(component, name, **params)
+
+    zap = Fails(sends=sends)
+    with pytest.raises(w.ScanError) as raised:
+        if plan == "api":
+            w.scan_api(api_args(w), zap, *w.read_definition(api_args(w), io.BytesIO(API_DEF_BYTES)))
+        else:
+            w.scan(aargs(w, seeds=LAB_SEED), zap)
+    assert type(raised.value).__name__ == error and zap.named("ascan", "scan") == []
+
+
+def test_a_history_past_its_cap_gives_an_active_scan_no_count(tmp_path, monkeypatch, capsys):
+    w = load_active()
+    monkeypatch.setattr(w, "HISTORY_MAX_MESSAGES", 2)
+    rc, _cmd = run_active(w, tmp_path, monkeypatch, CountedZap(scan=(OK,) * 3), proc_tables(tmp_path))
+    assert rc == 0 and capsys.readouterr().out.endswith('\n{"knight-requests":null}\n')
+
+
+def test_a_history_page_past_the_answer_cap_is_read_one_message_at_a_time():
+    w = load_active()
+
+    class Big(CountedZap):
+        def answer(self, component, name, params):
+            if (component, name) == ("core", "messages") and (int(params["count"]) > 1 or int(params["start"]) == 2):
+                raise w.TooLarge("too large")
+            return super().answer(component, name, params)
+
+    zap = Big(spider=(DOWN, OK), scan=(OK, DOWN, DOWN))
+    assert w.gateway_replies(aargs(w), zap, ["0"], 9) == (1, 2)
+
+
+@pytest.mark.parametrize(("sends", "ran", "words", "attacked"), [
+    (((0, 0), (0, 3)), ("Complete", 0), "answered none of the 3 requests sent before the active scan", False),
+    (((4, 0), (4, 3)), ("Complete", 0), "answered none of the 3 requests sent before the active scan", False),
+    (((0, 0), (9, 0), (9, 4)), ("Complete", 0), "answered before the active scan and none of its 4 requests since", True),
+], ids=["dead-from-the-start", "dead-and-zap-had-sent-its-own", "quiet-after-the-spider"])
+def test_an_active_scan_of_a_target_that_answered_nothing_exits_4_with_no_report(tmp_path, monkeypatch, capsys, sends, ran, words, attacked):
+    # Failed before: it ended well with an empty report, which reads as a clean target.
+    w = load_active()
+    zap = CountedZap(sends=sends, ran=ran)
+    rc, _cmd = run_active(w, tmp_path, monkeypatch, zap, proc_tables(tmp_path))
+    out, err = capsys.readouterr()
+    assert (rc, out) == (4, "") and words in err
+    assert bool(zap.named("ascan", "scan")) is attacked
+
+
+def test_an_api_scan_adds_up_its_nodes_and_says_null_when_the_deadline_left_one_out(monkeypatch):
+    w = load_active()
+    a = api_args(w)
+    requests, counts = w.read_definition(a, io.BytesIO(API_DEF_BYTES))
+    zap = FakeApiZap(sends=((0, 0), (2, 0), (80, 2)), ran=("Complete", 39))
+    assert w.scan_api(a, zap, requests, counts)["requests"] == {"asked": 80, "unanswered": 2}
+    assert len(zap.named("ascan", "scanProgress")) == 2
+    clock = [0.0]
+    monkeypatch.setattr(w, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0], sleep=lambda s: None))
+    monkeypatch.setattr(w, "wait_for", lambda *_: clock.__setitem__(0, clock[0] + 100_000) or (100, False))
+    summary = w.scan_api(a, FakeApiZap(), requests, counts)
+    assert summary["nodes"] == 2 and summary["nodes_scanned"] == 1 and summary["requests"] is None
+
+
+def test_an_api_scan_of_a_target_that_answered_nothing_attacks_no_node():
+    w = load_active()
+    a = api_args(w)
+    requests, counts = w.read_definition(a, io.BytesIO(API_DEF_BYTES))
+    zap = FakeApiZap(sends=((0, 0), (0, 2)))
+    with pytest.raises(w.Unreached, match="answered none of the 2 requests"):
+        w.scan_api(a, zap, requests, counts)
+    assert zap.named("ascan", "scan") == []
+
+
+@pytest.mark.parametrize(("stub", "pair"), [
+    ({}, '{"asked":5,"unanswered":0}'),
+    ({"sent_counts": {f"{SEND}.success": "1", f"{SEND}.failure": "6"}}, '{"asked":7,"unanswered":6}'),
+    ({"sent_counts": {f"{SEND}.success": "many"}}, "null"),
+    ({"views": {("stats", "optionInMemoryEnabled"): {"InMemoryEnabled": "false"}}}, "null"),
+    ({"views": {("stats", "optionInMemoryEnabled"): ["no", "map"]}}, "null"),
+], ids=["whole", "quiet-after-one-page", "no-number", "counters-off", "another-shape"])
+def test_a_baseline_says_how_many_of_its_requests_got_an_answer(answers, monkeypatch, tmp_path, capsysbinary, stub, pair):
+    w = load_wrapper()
+    rc, _zap, _started = run_wrapper(w, monkeypatch, tmp_path, answers(OK_REPLY).port, history("A"), **stub)
+    out, err = capsysbinary.readouterr()
+    assert rc == 0 and out.endswith(f'\n{{"knight-requests":{pair}}}\n'.encode()), err.decode()[-1000:]
+    assert summary(err.decode())["requests"] == json.loads(pair) and said(out)["@programName"] == "ZAP"
+
+
+@pytest.mark.parametrize(("seconds", "wall", "progress", "pair"), [
+    (54, 0, "100", '{"asked":5,"unanswered":0}'), (59, 0, "100", "null"), (61, 0, "100", "null"), (0, 0, "40", "null"), (10, 110, "100", "null"),
+    (10, 109, "100", '{"asked":5,"unanswered":0}'),
+], ids=["in-time", "within-seconds-of-its-limit", "past-its-limit", "the-wrapper-stopped-it", "the-wall-clock-jumped", "and-not-so-far"])
+def test_a_baseline_whose_spider_was_cut_has_no_sound_count(answers, monkeypatch, tmp_path, capsysbinary, seconds, wall, progress, pair):
+    # With a count, a site too large for its spider read as answered in full. Failed before: 5 of 5. ZAP
+    # stops a spider by the wall clock, a minute past its limit of 1. Failed before.
+    # The wrapper takes a spider that ran to within SPIDER_SLACK seconds of its limit, or longer, as cut whatever ZAP
+    # says, so it has no count.
+    w = load_wrapper()
+    clock = [0.0]
+    monkeypatch.setattr(w, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s)))
+
+    monkeypatch.setattr(w.time, "time", lambda: clock[0] + wall * (clock[0] > 0))
+
+    class Status(dict):
+        def get(self, key, default=None):
+            clock[0] += seconds
+            return progress
+
+    rc, _zap, _started = run_wrapper(w, monkeypatch, tmp_path, answers(OK_REPLY).port, history("A"), views={("spider", "status"): Status()})
+    out, err = capsysbinary.readouterr()
+    assert rc == 0 and out.endswith(f'\n{{"knight-requests":{pair}}}\n'.encode()), err.decode()[-800:]
+
+
+def test_a_baselines_counters_that_fell_give_no_count_below_zero(monkeypatch):
+    # With only a gateway's replies listed the pair was -9 and -9, which parse.split_count leaves behind the report.
+    w = load_wrapper()
+    zap = stub_zap(w, [sent("/", status=DOWN)], sent_counts={f"{SEND}.success": "0"})
+    assert w.requests_pair(wargs(w), zap, (9, 0), True) is None
+
+
+def test_a_baseline_only_a_gateway_answered_says_so_of_the_images_zap_does_not_list_too(answers, monkeypatch, tmp_path, capsysbinary):
+    # A gateway's error page with a logo on it. ZAP lists no image and counts its request. Failed before: 3 of 4, "in part".
+    down = [sent(f"/{n}", status=DOWN) for n in range(3)]
+    for n, (pages, unanswered) in enumerate(((down, 4), ([*down[:2], sent("/ok")], 2))):
+        w = load_wrapper()
+        (tmp_path / str(n)).mkdir()
+        rc, _zap, _started = run_wrapper(w, monkeypatch, tmp_path / str(n), answers(OK_REPLY).port, pages, sent_counts={f"{SEND}.success": "4"})
+        assert rc == 0 and capsysbinary.readouterr().out.endswith(f'\n{{"knight-requests":{{"asked":4,"unanswered":{unanswered}}}}}\n'.encode())
+
+
+def test_a_baselines_count_takes_a_minute_at_most_and_costs_no_report(answers, monkeypatch, tmp_path, capsysbinary):
+    w = load_wrapper()
+    clock = [0.0]
+    monkeypatch.setattr(w, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0], sleep=lambda s: None))
+    read = w.messages
+
+    def slow(a, zap, start, count, *rest, **kw):
+        clock[0] += 5 * (count == w.GATEWAY_PAGE)
+        return read(a, zap, start, count, *rest, **kw)
+
+    monkeypatch.setattr(w, "messages", slow)
+    rc, zap, _started = run_wrapper(w, monkeypatch, tmp_path, answers(OK_REPLY).port, [sent(f"/{n}") for n in range(1300)], sent_counts={f"{SEND}.success": "1300"})
+    out = capsysbinary.readouterr().out
+    assert rc == 0 and out.endswith(b'\n{"knight-requests":null}\n') and said(out)["@programName"] == "ZAP"
+    assert len([c for c in zap.calls if c[:2] == ("core", "messages") and c[2]["count"] == w.GATEWAY_PAGE]) == 12
+
+
+def test_a_baselines_pages_a_gateway_answered_got_no_answer(answers, monkeypatch, tmp_path, capsysbinary):
+    w = load_wrapper()
+    pages = [sent("/"), sent("/a", status=DOWN), sent("/b", status="HTTP/1.1 429 Too Many Requests"), sent("/c", status="HTTP/1.1 500 Oops"), sent("/d")]
+    rc, _zap, _started = run_wrapper(w, monkeypatch, tmp_path, answers(OK_REPLY).port, pages)
+    assert rc == 0 and capsysbinary.readouterr().out.endswith(b'\n{"knight-requests":{"asked":5,"unanswered":2}}\n')
+    # Past the entries it reads nobody can say.
+    w = load_wrapper()
+    monkeypatch.setattr(w, "GATEWAY_MESSAGES", 10)
+    monkeypatch.setattr(w, "GATEWAY_PAGE", 10)
+    (tmp_path / "again").mkdir()
+    rc, _zap, _started = run_wrapper(w, monkeypatch, tmp_path / "again", answers(OK_REPLY).port, [sent(f"/{n}") for n in range(10)])
+    assert rc == 0 and capsysbinary.readouterr().out.endswith(b'\n{"knight-requests":null}\n')
+
+
+# What ZAP 2.17.1 answered in the built active image on 2026-12-23, the baseline's wrapper in it too, scanning a small site on the
+# container's own loopback: its send counters each time they were read, scanProgress, messagesIds and each history entry's id,
+# type and status line, with the origin's name put in, beside the exit and the pair the wrapper gave.
+ANSWERED = json.loads((ROOT / "tests" / "fixtures" / "zap" / "counted-2.17.1.json").read_text(encoding="utf-8"))
+
+
+def test_the_look_at_the_built_image_saw_each_way_a_scan_can_end():
+    assert {case: (held["exit"], held["requests"] and tuple(held["requests"].values())) for case, held in ANSWERED.items()} == {
+        "active-ok": (0, (26, 0)), "active-noparam": (0, (0, 0)), "active-midway": (0, (8, 1)), "active-attack503": (0, (26, 26)),
+        "active-gateway": (0, (3, 3)), "active-slow": (0, None), "active-dead": (4, None), "active-quiet": (4, None),
+        "active-cut": (0, None), "active-seeddead": (4, None),
+        "baseline-ok": (0, (5, 0)), "baseline-gateway": (0, (4, 4)), "baseline-quiet": (0, (5, 3)), "baseline-cut": (0, None)}
+
+
+@pytest.mark.parametrize("case", sorted(case for case in ANSWERED if case.startswith("active-")))
+def test_the_active_wrapper_reads_the_built_images_own_answers(monkeypatch, case):
+    w, held = load_active(), ANSWERED[case]
+    clock = [0.0]
+    monkeypatch.setattr(w, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s)))
+
+    class Recorded(CountedZap):
+        def answer(self, component, name, params):
+            if component == "ascan" and name == "status" and case == "active-slow":
+                clock[0] += 64  # the scan's own time there, its limit one minute
+            if (component, name) == ("stats", "stats") and params["keyPrefix"] == SEND:
+                return self.sends.pop(0)
+            return held[name] if name in ("scanProgress", "messagesIds") and name in held else super().answer(component, name, params)
+
+        def action(self, component, name, /, **params):
+            if name == "accessUrl":  # ZAP's answer to a seed that got no reply
+                raise w.ScanError(f"ZAP refused {component}/{name}: HTTP 500")
+            return super().action(component, name, **params)
+
+    zap = Recorded(sends=held["sends"])
+    if case == "active-cut":  # the spider stood there until the wrapper stopped it
+        zap.views[("spider", "status")] = {"status": "49"}
+    zap.messages = [{**origin_message(ident, status, kind=kind), "id": ident} for ident, kind, status in held["history"]]
+    zap.views[("core", "numberOfMessages")] = {"numberOfMessages": str(max(1, len(zap.messages)))}
+    a = aargs(w, **{"scan-minutes": "1" if case == "active-slow" else "2", **({"seeds": LAB_SEED} if case == "active-seeddead" else {})})
+    if held["exit"] == 4:
+        with pytest.raises(w.Unreached):
+            w.scan(a, zap)
+    else:
+        assert w.scan(a, zap)["requests"] == held["requests"]
+    assert zap.sends == [], "a reading the wrapper no longer takes"
+
+
+@pytest.mark.parametrize("case", sorted(case for case in ANSWERED if case.startswith("baseline-")))
+def test_the_baseline_wrapper_reads_the_built_images_own_answers(answers, monkeypatch, tmp_path, capsysbinary, case):
+    w, held = load_wrapper(), ANSWERED[case]
+    entries = [sent(f"/{ident}", status=status, type=kind) for ident, kind, status in held["history"]]
+    assert held["sends"][0] == {}
+    clock = [0.0]
+    monkeypatch.setattr(w, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s)))
+    cut = {"views": {("spider", "status"): {"status": "49"}}} if case == "baseline-cut" else {}
+    rc, _zap, _started = run_wrapper(w, monkeypatch, tmp_path, answers(OK_REPLY).port, entries, sent_counts=held["sends"][1], **cut)
+    out, err = capsysbinary.readouterr()
+    assert rc == held["exit"] == 0, err.decode()[-800:]
+    assert json.loads(out.splitlines()[-1]) == {"knight-requests": held["requests"]}
+
+
+def test_the_two_wrappers_hold_one_gateway_set_and_one_count_line_with_the_harness():
+    for w in (load_active(), load_wrapper()):
+        assert w.GATEWAY == parse.GATEWAY and w.SEND_COUNTERS == SEND
+        line = json.dumps({w.COUNT_KEY: {"asked": 40, "unanswered": 3}}, separators=(",", ":")).encode()
+        assert parse.COUNT_LINE.fullmatch(line) and parse.split_count(b"{}\n" + line + b"\n") == (b"{}\n", line)
+    active, baseline = load_active(), load_wrapper()
+    assert set(active.MADE_UP) == set(baseline.MADE_UP) and active.STORED_STATUS.pattern == baseline.STORED_STATUS.pattern
+    assert active.NO_REPLY_TYPES == (str(baseline.TYPE_TEMPORARY), str(baseline.TYPE_SPIDER_TEMPORARY))
+
+
+def test_the_parser_reads_a_report_alike_with_its_count_line_and_without():
+    line = b'\n{"knight-requests":{"asked":40,"unanswered":3}}\n'
+    assert parse.zap_json_v1(FIXTURE.read_bytes() + line) == parse.zap_json_v1(FIXTURE.read_bytes())
+
+
+@needs_opa
+@pytest.mark.parametrize(("line", "kept"), [
+    (b'\n{"knight-requests":{"asked":40,"unanswered":3}}\n', {"asked": 40, "unanswered": 3}),
+    (b'\n{"knight-requests":null}\n', None),
+    (b"", None),
+], ids=["a-pair", "null", "an-image-older-than-the-count"])
+def test_a_zap_calls_record_keeps_its_count(verified, home, docker, monkeypatch, line, kept):
+    result = scan_through_the_loop(verified, docker, monkeypatch, body=FIXTURE.read_bytes() + line)
+    record = sealed.body(result.record)
+    assert result.status == "done", result.reasons
+    assert record["requests"] == kept and "count_failed" not in record and len(record["alerts"]) == 15

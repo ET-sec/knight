@@ -24,9 +24,11 @@ ACTIVE = "/opt/knight/active.py"
 
 def alerts(report: bytes) -> list[list[str]]:
     """Each alert instance of ZAP's traditional JSON report as [plugin id, method, uri]; none when there is no report."""
-    if not report.strip():
+    # The wrapper's last line is its own count of the requests, no part of the report (parse.split_count, which this image lacks).
+    kept = [line for line in report.splitlines() if not line.startswith(b'{"knight-requests":')]
+    if not kept:
         return []
-    doc = json.loads(report)
+    doc = json.loads(b"\n".join(kept))
     return [[str(alert.get("pluginid")), str(instance.get("method")), str(instance.get("uri"))]
             for site in doc.get("site") or [] for alert in site.get("alerts") or [] for instance in alert.get("instances") or []]
 

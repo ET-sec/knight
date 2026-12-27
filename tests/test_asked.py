@@ -202,7 +202,8 @@ def test_every_table_names_only_what_the_catalog_and_the_profiles_hold():
         assert lane in catalog[tool]["lanes"], tool
         if name:
             assert profile.load(lane, tool, catalog_profile=name[0]).data["lane"] == lane, (tool, name)
-    for lane, tool, name in asked().FAILS_WHEN_DEAD:
+    assert not asked().FAILS_WHEN_DEAD & asked().FAILS_WHEN_DEAD_BY_COUNT
+    for lane, tool, name in asked().FAILS_WHEN_DEAD | asked().FAILS_WHEN_DEAD_BY_COUNT:
         assert profile.load(lane, tool, catalog_profile=name).data["lane"] == lane, tool
     tables = (asked().FAILS_ON_ONE_SILENCE, asked().NAMED_APART, asked().LOOKS_FOR_NOTHING)
     assert sum(map(len, tables)) == len(frozenset().union(*tables)), "a tool is in two tables"
@@ -237,7 +238,7 @@ def test_only_a_later_whole_run_of_the_same_job_clears_an_earlier_call(change, c
     assert asked().left_open([later, first]) == [n for n in (9, 7) if n in left]
 
 
-@pytest.mark.parametrize("key", ["egress_port", "account", "owner_account", "ai_endpoint", "mcp_server", "api_map_scripts"])
+@pytest.mark.parametrize("key", ["egress_port", "account", "owner_account", "ai_endpoint", "mcp_server", "api_map_scripts", "api_definition"])
 def test_what_the_harness_gave_a_call_is_part_of_its_job(key):
     # An API map's scripts are no input: the harness lists them from the crawls, so a map of other scripts clears nothing.
     def given(value, requests):
@@ -256,6 +257,17 @@ def test_a_map_whose_list_was_cut_is_answered_in_part_and_clears_nothing():
     cut, full = ({**body(WHOLE), "api_map": {"found": n, "cut": n > 64}} for n in (90, 64))
     assert asked().state(data, cut) == "partial" and asked().state(data, full) == "whole"
     assert asked().left_open([(3, data, body(PART)), (5, data, cut)]) == [3, 5]
+
+
+@pytest.mark.parametrize(("kept", "shows"), [
+    ({}, False), ({"requests": None}, False), ({"requests": {"asked": 0, "unanswered": 0}}, True), ({"requests": PART}, True),
+    ({"requests": {"asked": 40, "unanswered": 40}}, False),
+], ids=["an-older-record", "no-sound-count", "nothing-to-send", "a-pair", "a-gateway-answered-them-all"])
+def test_zaps_active_scan_shows_an_answer_only_by_a_count_it_can_read(kept, shows):
+    # The wrapper fails a dead target by the counters its pair comes from. An older record, or one whose counters could
+    # not be read, may have come from a dead one.
+    data = {"lane": "web", "tool": "zap", "profile": "active", "target": "juice-shop.lab.test"}
+    assert asked().answered(data, {"call": {}, "alerts": [], **kept}) is shows
 
 
 def test_a_whole_run_clears_nothing_that_came_after_it():

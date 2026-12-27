@@ -33,6 +33,12 @@ keeps every alert and carries one key of Knight's own, knightScan: whether the
 passive scanner emptied its queue before PASSIVE_UNTIL, how many records it
 had left when ZAP gave a count, and whether the spider was cut at its limit,
 so a scan that was not whole never reads as whole.
+
+After the report comes one line more, the last of stdout: how many requests ZAP
+sent and how many of them got no answer,
+{"knight-requests":{"asked":40,"unanswered":3}}, or null for the pair when
+nobody can say. A reply with a status of GATEWAY is a gateway's word for a
+target that gave none, so it counts as no answer.
 """
 
 from __future__ import annotations
@@ -106,6 +112,18 @@ TYPE_SPIDER_TEMPORARY = 19
 # The types of a request ZAP sent for this scan. The baseline drives the spider alone, so only the spider's counts.
 SENT_TYPES = {"TYPE_SPIDER": 2}
 STORED_STATUS = re.compile(r"HTTP/[0-9](?:\.[0-9])? ([0-9]{3})(?: .*)?")
+# How much of the scan got an answer. ZAP's network add-on adds one to `success` or to `failure` under this prefix for
+# every request it sends (BaseHttpSender, network 0.33.0); a reply whose body broke off is a success to it.
+SEND_COUNTERS = "stats.network.send"
+COUNT = re.compile(r"[0-9]{1,18}")
+# The statuses a proxy or a gateway answers with for a target that did not, held equal to knight.parse.GATEWAY by a test.
+GATEWAY = frozenset({429, 502, 503, 504})
+GATEWAY_MESSAGES = 20000  # the most entries read for a gateway's status alone; past them nobody can say
+GATEWAY_PAGE = 100  # and how many a page: ZAP walks its history from the first entry for each page
+# The most time that read may take of the call's: a report that is whole must not be lost to a count. The profile's time limit
+# has room for it.
+COUNT_SECONDS = 60
+COUNT_KEY = "knight-requests"
 KINDS = ("positive", "never_sent", "made_up_after_failure", "made_up", "unknown", "oversized")
 OVERSIZED = object()  # an entry whose answer alone, read by itself, is larger than MAX_REPORT, so it is never judged
 
@@ -287,8 +305,8 @@ def judge(message: object) -> str:
     return "unknown"
 
 
-def messages(a: argparse.Namespace, zap: Zap, start: int, count: int) -> list[object]:
-    answer = zap.view("core", "messages", baseurl=origin(a), start=start, count=count)
+def messages(a: argparse.Namespace, zap: Zap, start: int, count: int, timeout: float = 30) -> list[object]:
+    answer = zap.view("core", "messages", baseurl=origin(a), start=start, count=count, timeout=timeout)
     page = answer.get("messages") if isinstance(answer, dict) else None
     if not isinstance(page, list):
         raise ScanError("ZAP's list of the origin's messages is not a list")
@@ -313,6 +331,81 @@ def window(a: argparse.Namespace, zap: Zap, start: int, count: int) -> list[obje
             break
         page.extend(one)
     return page
+
+
+def sends(zap: Zap) -> tuple[int, int] | None:
+    """How many requests ZAP has sent so far that got an answer, and how many that got none, by its own counters. A counter
+    ZAP has not made yet is 0; None when what it says is not two counts."""
+    counters = zap.view("stats", "stats", keyPrefix=SEND_COUNTERS)
+    if not isinstance(counters, dict):
+        return None
+    values = [counters.get(f"{SEND_COUNTERS}.{word}", "0") for word in ("success", "failure")]
+    if not all(isinstance(v, str) and COUNT.fullmatch(v) for v in values):
+        return None
+    return int(values[0]), int(values[1])
+
+
+def counts_kept(zap: Zap) -> bool:
+    """Whether ZAP says it keeps its counters. With them off every one would read as 0."""
+    answer = zap.view("stats", "optionInMemoryEnabled")
+    return isinstance(answer, dict) and answer.get("InMemoryEnabled") == "true"
+
+
+def gateway_page(a: argparse.Namespace, zap: Zap, start: int, count: int, deadline: float) -> list[object]:
+    """A page of the origin's messages for that read, as `window` reads one; ScanError once `deadline` has passed."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise ScanError("the count's time is up")
+    try:
+        return messages(a, zap, start, count, timeout=left)
+    except TooLarge:
+        if count == 1:
+            return [OVERSIZED]
+    page: list[object] = []
+    for at in range(start, start + count):
+        one = gateway_page(a, zap, at, 1, deadline)
+        if not one:
+            break
+        page.extend(one)
+    return page
+
+
+def gateway_replies(a: argparse.Namespace, zap: Zap, answered: int) -> int | None:
+    """How many of the `answered` requests a gateway answered in the target's place, by the statuses in ZAP's history for the
+    origin. An entry too large to read by itself is taken for the target's own: no gateway's page is that large. None when the
+    history holds more than GATEWAY_MESSAGES entries. ZAP leaves an image out of what it lists, by the path's ending or the
+    reply's type, and still counts its request, so when every reply listed was a gateway's the rest count as a gateway's too."""
+    deadline = time.monotonic() + COUNT_SECONDS
+    found = own = read = 0
+    while read < GATEWAY_MESSAGES:
+        page = gateway_page(a, zap, 1 + read, GATEWAY_PAGE, deadline)
+        for message in page:
+            status = None if message is OVERSIZED or judge(message) != "positive" else STORED_STATUS.fullmatch(stored_status(message))
+            if status is not None and int(status.group(1)) in GATEWAY:
+                found += 1
+            elif status is not None or message is OVERSIZED:
+                own += 1
+        read += len(page)
+        if len(page) < GATEWAY_PAGE:
+            return answered if found and not own else found
+    return None
+
+
+def requests_pair(a: argparse.Namespace, zap: Zap, start: tuple[int, int] | None, whole: bool) -> dict[str, int] | None:
+    """Every request ZAP sent since `start` and how many of them got no answer, or None when ZAP's own numbers do not say, or
+    when the spider was stopped at its time limit (`whole` false) and left pages nobody can count. It decides no more than a
+    count, so it never fails a scan that has its report."""
+    try:
+        end = sends(zap)
+        if start is None or end is None or not whole or not counts_kept(zap):
+            return None
+        answered, failed = end[0] - start[0], end[1] - start[1]
+        behind = gateway_replies(a, zap, answered)
+    except (ScanError, OSError, ValueError, http.client.HTTPException):
+        return None
+    if answered < 0 or failed < 0 or behind is None or behind > answered:
+        return None
+    return {"asked": answered + failed, "unanswered": failed + behind}
 
 
 def replies(a: argparse.Namespace, zap: Zap, summary: dict[str, object]) -> None:
@@ -434,6 +527,8 @@ def scan(a: argparse.Namespace, zap: Zap, summary: dict[str, object], begun: flo
     zap.action("spider", "setOptionPostForm", Boolean="false")
     zap.action("spider", "setOptionParseRobotsTxt", Boolean="true")
     zap.action("spider", "setOptionParseSitemapXml", Boolean="true")
+    start = sends(zap)
+    began = time.time()
     started = zap.action("spider", "scan", url=url, contextName="knight", recurse="true", subtreeOnly="false")
     scan_id = started.get("scan") if isinstance(started, dict) else None
     if not isinstance(scan_id, str) or not scan_id.isdigit():
@@ -449,6 +544,10 @@ def scan(a: argparse.Namespace, zap: Zap, summary: dict[str, object], begun: flo
     stopped = progress < 100 or time.monotonic() - spidered >= a.spider_minutes * 60 - SPIDER_SLACK
     if progress < 100:
         zap.action("spider", "stop", scanId=scan_id)
+    # ZAP stops a spider itself only a whole minute past the limit (spider add-on 0.20.0, read in its source), so the stop above,
+    # half a minute past it, comes first. ZAP goes by the wall clock, though: when that one jumped it can have stopped the spider
+    # early, so the same clock, read from before ZAP was asked, is a second guard.
+    whole = not stopped and time.time() - began < (a.spider_minutes + 1) * 60
     summary.update(spider_progress=progress, spider_stopped_at_limit=stopped, rate=rate)
     deadline = (time.monotonic() if begun is None else begun) + PASSIVE_UNTIL
     left = -1
@@ -462,6 +561,7 @@ def scan(a: argparse.Namespace, zap: Zap, summary: dict[str, object], begun: flo
         time.sleep(2)
     summary["passive_backlog"] = left
     replies(a, zap, summary)
+    summary["requests"] = requests_pair(a, zap, start, whole)
 
 
 def failed(exc: BaseException, summary: dict[str, object], log_path: str) -> None:
@@ -518,7 +618,10 @@ def main(argv: list[str] | None = None) -> int:
             said = {"passive_whole": left == 0, **({"passive_left": left} if isinstance(left, int) and left >= 0 else {}),
                     "spider_cut": summary["spider_stopped_at_limit"] is True}
             # ZAP's own bytes are kept as they came; Knight's key goes in before the object's last brace.
-            sys.stdout.buffer.write(report.rstrip()[:-1] + b"," + json.dumps(SCAN_KEY).encode() + b":" + json.dumps(said).encode() + b"}")
+            report = report.rstrip()[:-1] + b"," + json.dumps(SCAN_KEY).encode() + b":" + json.dumps(said).encode() + b"}"
+            # The count is written last, so nothing a target sent can stand in its place: the parser reads the last line alone.
+            line = json.dumps({COUNT_KEY: summary["requests"]}, separators=(",", ":"))
+            sys.stdout.buffer.write(report + f"\n{line}\n".encode())
             sys.stdout.flush()
             print(json.dumps(summary), file=sys.stderr)
             return 0

@@ -56,8 +56,8 @@ argv_by_profile:
 forbidden_flags: []
 capabilities: []
 # ZAP takes up to four minutes to start on one CPU, the reader seconds before it, the node scans up to ten and a half
-# minutes in all, the passive scanner up to five more, the history read and the report up to two: 1290 seconds at the
-# caps, and the container's own start on top.
+# minutes in all, the passive scanner up to five more, the history read and the report up to two, the count of the
+# answers up to one: 1350 seconds at the caps, and the container's own start on top.
 timeout_seconds: 1500
 memory: 2048m
 tmp_mb: 512

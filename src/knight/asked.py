@@ -50,16 +50,22 @@ LOOKS_FOR_NOTHING: Table = frozenset({
     ("ai", "canary-plant", "plant"), ("ai", "canary-plant", "remove"),
 })
 # The profiles whose run fails when nothing at all came back, by lane, tool and profile (None for a tool with no catalog
-# profile): the call finished, so the target answered at least once, whatever it did later. ZAP's active profile is not
-# one of them: its own check counts ZAP's messages, which hold entries ZAP never sent.
+# profile): the call finished, so the target answered at least once, whatever it did later. ZAP's active profile is one
+# of them only once it keeps a count (FAILS_WHEN_DEAD_BY_COUNT).
 FAILS_WHEN_DEAD = frozenset({
     ("scout", "agent-probe", "fingerprint"), ("web", "scrapling", "fetch"), ("web", "zap", "baseline"), ("web", "zap", "api"),
     ("web", "playwright", "browse"), ("web", "api-map", "static"), ("web", "web-cache-vulnerability-scanner", "scan"),
 })
 
+# The same, for a record that holds a count it can read: ZAP's active wrapper fails a dead target by the counters its pair
+# comes from. An older record's own check counted ZAP's messages, which hold entries ZAP never sent, and `requests` as None
+# says that the counters could not be read, so neither shows an answer.
+FAILS_WHEN_DEAD_BY_COUNT = frozenset({("web", "zap", "active")})
+
 # What the harness adds to a call beside its inputs that decides what is asked, or of whom (run.HARNESS_ONLY holds the
-# rest, which do not): the port, the accounts, the AI endpoint, the MCP server and the API map's list of scripts.
-GIVEN = ("egress_port", "account", "owner_account", "ai_endpoint", "mcp_server", "api_map_scripts")
+# rest, which do not): the port, the accounts, the AI endpoint, the MCP server, the API map's list of scripts and the scope's
+# API definition.
+GIVEN = ("egress_port", "account", "owner_account", "ai_endpoint", "mcp_server", "api_map_scripts", "api_definition")
 
 
 def _stands_in(data: dict[str, Any], table: Table) -> bool:
@@ -286,7 +292,8 @@ def answered(data: dict[str, Any], body: dict[str, Any]) -> bool:
         return isinstance(body.get("stealth"), dict) and _came_back(body)
     if state(data, body) in ("whole", "partial") or _came_back(body):
         return True
-    return (data.get("lane"), data.get("tool"), data.get("profile")) in FAILS_WHEN_DEAD and not any(_gateways(row) for _field, row in _rows(body))
+    known = FAILS_WHEN_DEAD if pair is None else FAILS_WHEN_DEAD | FAILS_WHEN_DEAD_BY_COUNT
+    return (data.get("lane"), data.get("tool"), data.get("profile")) in known and not any(_gateways(row) for _field, row in _rows(body))
 
 
 # Knight's own parameter finder, by lane and tool, and the form of a name on its list, to which the run loop holds each one.

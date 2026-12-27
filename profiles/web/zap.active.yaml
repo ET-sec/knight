@@ -74,8 +74,9 @@ forbidden_flags: []
 capabilities: []
 # ZAP takes up to four minutes to start on one CPU, the spider up to five
 # and a half, the active scan up to ten and a half, the passive scanner up to
-# five more to finish its backlog, then up to two for the report: 1650
-# seconds at the caps, and the container's own start on top.
+# five more to finish its backlog, the count of the answers up to one, then up
+# to two for the report: 1710 seconds at the caps, and the container's own start
+# on top.
 timeout_seconds: 1800
 memory: 2048m
 tmp_mb: 512

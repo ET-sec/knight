@@ -74,6 +74,12 @@ scan progress, URLs seen, seeds named, passive scan backlog, and how many
 alerts of other rules were left out) goes to stderr, which Knight stores as evidence
 too. ZAP's own log goes to a file in /tmp and only its last lines reach
 stderr, and only when the scan fails.
+
+After the report comes one line more, the last of stdout: how many of the scan's checks got an answer,
+{"knight-requests":{"asked":40,"unanswered":3}}, or null for the pair when nobody can say.
+The checks are the requests the policy's rules sent. A request that failed got no answer, the spider's included, since
+what a lost page held was never tested, and neither did one a gateway answered for its target with a status of GATEWAY.
+A target that answered nothing at all fails the call with exit 4 and no report.
 """
 
 from __future__ import annotations
@@ -172,6 +178,25 @@ HISTORY_PAGE = 100
 HISTORY_MAX_BYTES = 256 * 1024 * 1024
 # The most query fields read from one request line; a request with more is not read past them, so it makes no record.
 HISTORY_MAX_FIELDS = 256
+# How much of the scan got an answer. ZAP's network add-on adds one to `success` or to `failure` under this prefix for
+# every request it sends (BaseHttpSender, network 0.33.0); a reply whose body broke off is a success to it.
+SEND_COUNTERS = "stats.network.send"
+# A finished rule's word in ascan/scanProgress; a skipped or waiting one has another. ZAP 2.17.1 says it of a rule its scan's
+# time limit stopped too (seen on the built image, 14 of 26 checks sent), so a scan's time is held to the limit beside it (in_time).
+RULE_DONE = "Complete"
+# The statuses a proxy or a gateway answers with for a target that did not, held equal to knight.parse.GATEWAY by a test.
+GATEWAY = frozenset({429, 502, 503, 504})
+STORED_STATUS = re.compile(r"HTTP/[0-9](?:\.[0-9])? ([0-9]{3})(?: .*)?")
+# History entries that hold no reply of the target's: the types ZAP gives a seed it never sent and a reply it made up,
+# and the phrases it makes replies up with, both as containers/zap/baseline.py pins them.
+NO_REPLY_TYPES = ("0", "19")
+MADE_UP = ("HTTP/1.1 400 ZAP IO Error", "ZAP Error", "ZAP SSL Error")
+COUNT_KEY = "knight-requests"
+# The most time the count may take of the call's, all its reads of ZAP's history together: ZAP walks the history from its first
+# entry for each page, and a report that is whole must not be lost to a count. Each profile's time limit has room for it.
+COUNT_SECONDS = 60
+UNREACHED_EXIT = 4
+OVERSIZED = object()  # a history entry whose answer alone, read by itself, is larger than MAX_REPORT
 SELF_CHECK = "--self-check"  # the build's load check (containers/zap-active/Dockerfile), asked for alone
 NO_PERF_DATA = "-XX:-UsePerfData"
 # The wrapper's own words, on stderr and in the summary, for a scan whose ZAP did not stop on its shutdown call.
@@ -182,6 +207,14 @@ IPV6_LITERAL = "--host is an IPv6 literal, which Knight refuses before ZAP start
 
 class ScanError(Exception):
     """The scan cannot go on; the message says why."""
+
+
+class Unreached(ScanError):
+    """The target answered nothing, so there is no report; the message says when. The wrapper exits UNREACHED_EXIT."""
+
+
+class TooLarge(ScanError):
+    """ZAP's answer is larger than MAX_REPORT."""
 
 
 def gate_spelling(host: str) -> str:
@@ -1175,7 +1208,7 @@ class Zap:
         with opener.open(req, timeout=timeout) as resp:
             body = resp.read(MAX_REPORT + 1)
         if len(body) > MAX_REPORT:
-            raise ScanError("ZAP's answer is larger than the report cap")
+            raise TooLarge("ZAP's answer is larger than the report cap")
         return body if kind == "other" else json.loads(body)
 
     def action(self, component: str, name: str, /, **params: object) -> object:
@@ -1425,6 +1458,172 @@ def passive_backlog(zap: Zap) -> int:
     return left
 
 
+def sends(zap: Zap) -> tuple[int, int] | None:
+    """How many requests ZAP has sent so far that got an answer, and how many that got none, by its own counters. A counter
+    ZAP has not made yet is 0; None when what it says is not two counts."""
+    counters = zap.view("stats", "stats", keyPrefix=SEND_COUNTERS)
+    if not isinstance(counters, dict):
+        return None
+    values = [counters.get(f"{SEND_COUNTERS}.{word}", "0") for word in ("success", "failure")]
+    if not all(isinstance(v, str) and COUNT.fullmatch(v) for v in values):
+        return None
+    return int(values[0]), int(values[1])
+
+
+def rule_requests(zap: Zap, scan_id: str, rules: tuple[str, ...]) -> tuple[int, bool] | None:
+    """The requests the policy's rules sent and got an answer to in one active scan, since ZAP counts one for a rule once its
+    reply is in, and whether every rule ran to its end. None when ZAP's list does not hold each rule with a count."""
+    answer = zap.view("ascan", "scanProgress", scanId=scan_id)
+    listed = answer.get("scanProgress") if isinstance(answer, dict) else None
+    # One entry names the host and the next holds its rules, each as name, id, quality, status, time, requests, alerts.
+    entries = [entry.get("HostProcess") for entry in listed if isinstance(entry, dict)] if isinstance(listed, list) else []
+    rows = [plugin.get("Plugin") for held in entries if isinstance(held, list) for plugin in held if isinstance(plugin, dict)]
+    if not all(isinstance(row, list) and len(row) >= 6 and isinstance(row[5], str) and COUNT.fullmatch(row[5]) for row in rows):
+        return None
+    kept = [row for row in rows if row[1] in rules]
+    if {row[1] for row in kept} != set(rules):
+        return None
+    return sum(int(row[5]) for row in kept), all(row[3] == RULE_DONE for row in kept)
+
+
+def reply_status(message: object) -> int | None:
+    """The status of a history entry's reply when one came over the network; None for one ZAP never asked for or made up."""
+    head = message.get("responseHeader") if isinstance(message, dict) else None
+    line = head.split("\n", 1)[0].rstrip("\r") if isinstance(head, str) else ""
+    status = STORED_STATUS.fullmatch(line)
+    if status is None or str(message.get("type")) in NO_REPLY_TYPES or any(phrase in line for phrase in MADE_UP):
+        return None
+    return int(status.group(1))
+
+
+def time_left(deadline: float) -> float:
+    """The seconds one more read of the count's may take; ScanError once `deadline` has passed."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise ScanError("the count's time is up")
+    return left
+
+
+def history_page(a: argparse.Namespace, zap: Zap, start: int, count: int, deadline: float) -> list[object]:
+    """A page of the origin's messages, each with its bodies. A page larger than MAX_REPORT is read again one message at a
+    time, and a message that large by itself stands as OVERSIZED: no gateway's page is. ScanError once `deadline` has passed."""
+    try:
+        page = zap.view("core", "messages", baseurl=origin(a), start=start, count=count, timeout=time_left(deadline))
+    except TooLarge:
+        return [OVERSIZED] if count == 1 else [m for at in range(start, start + count) for m in history_page(a, zap, at, 1, deadline)]
+    messages = page.get("messages") if isinstance(page, dict) else None
+    if not isinstance(messages, list) or len(messages) > count:
+        raise ScanError("ZAP's message history is not a list of at most the messages asked for")
+    return messages
+
+
+def gateway_replies(a: argparse.Namespace, zap: Zap, scan_ids: list[str], answered: int) -> tuple[int, int] | None:
+    """How many replies a gateway gave in the target's place: to the requests before the active scans `scan_ids`, and to the
+    `answered` requests of their rules. Read back from ZAP's own history with no new request to the target. It decides no more
+    than a count, so a history past its caps or COUNT_SECONDS, or one out of ZAP's shape, gives None and never fails the scan.
+
+    ZAP leaves an image out of what it lists, by the path's ending or the reply's type, and still counts its request. So when
+    every reply listed of the scans' was a gateway's, the rest count as a gateway's too, and when none is listed nobody can say."""
+    deadline = time.monotonic() + COUNT_SECONDS
+    try:
+        sent: set[str] = set()
+        for scan_id in scan_ids:
+            answer = zap.view("ascan", "messagesIds", scanId=scan_id, timeout=time_left(deadline))
+            ids = answer.get("messagesIds") if isinstance(answer, dict) else None
+            if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+                return None
+            sent.update(ids)
+        counted = zap.view("core", "numberOfMessages", baseurl=origin(a), timeout=time_left(deadline))
+        total = counted.get("numberOfMessages") if isinstance(counted, dict) else None
+        if not isinstance(total, str) or not COUNT.fullmatch(total) or int(total) > HISTORY_MAX_MESSAGES:
+            return None
+        before = during = own = read = 0
+        for start in range(1, int(total) + 1, HISTORY_PAGE):
+            for message in history_page(a, zap, start, min(HISTORY_PAGE, int(total) + 1 - start), deadline):
+                if message is OVERSIZED:
+                    own += 1
+                    continue
+                read += sum(len(v) for v in message.values() if isinstance(v, str)) if isinstance(message, dict) else 0
+                if read > HISTORY_MAX_BYTES:
+                    return None
+                status = reply_status(message)
+                if status in GATEWAY:
+                    during += message["id"] in sent
+                    before += message["id"] not in sent
+                elif status is not None:
+                    own += message["id"] in sent
+        if own == 0 and during == 0 and sent and answered:
+            return None
+        # ZAP lists its analyser's few requests as the scan's too and counts them for no rule, so a gateway can have answered
+        # more of the scan's requests than the rules sent. The rules' own are never counted twice.
+        return before, answered if own == 0 and during else min(during, answered)
+    except (ScanError, OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+        return None
+
+
+def clocks() -> tuple[float, float]:
+    """The steady clock and the wall clock. ZAP goes by the wall clock, which can jump."""
+    return time.monotonic(), time.time()
+
+
+def in_time(minutes: int, began: tuple[float, float], stopped: bool) -> bool:
+    """Whether a spider or an active scan that began at `began` (`clocks`, read before ZAP was asked) ended by itself: the wrapper
+    did not stop it, and by neither clock did it last the `minutes` after which ZAP stops it.
+
+    ZAP stops an active scan at its limit and calls it finished. It stops a spider only a whole minute past its limit (spider
+    add-on 0.20.0, read in its source), so the wrapper's own stop, half a minute past the limit, comes first, and the clocks
+    are a second guard there: they matter only when the wall clock jumped."""
+    return not stopped and all(now - then < minutes * 60 for now, then in zip(clocks(), began, strict=True))
+
+
+def ask_target(a: argparse.Namespace, zap: Zap, start: tuple[int, int] | None, name: str, **params: object) -> None:
+    """One request of the wrapper's own list, sent through ZAP. ZAP answers one that got no reply with an error of its own, so a
+    target that has answered nothing yet raises Unreached here, and any other refusal of ZAP's its ScanError."""
+    try:
+        zap.action("core", name, followRedirects="false", **params)
+    except ScanError:
+        now = sends(zap)
+        if start is not None and now is not None and now[1] > start[1]:
+            reached(a, start, now)
+        raise
+
+
+def reached(a: argparse.Namespace, start: tuple[int, int] | None, middle: tuple[int, int] | None) -> None:
+    """Before the active scan: the target answered at least one request since `start`, or there is nothing to attack."""
+    if start is not None and middle is not None and middle[0] <= start[0]:
+        raise Unreached(f"{origin(a)} answered none of the {middle[1] - start[1]} requests sent before the active scan; nothing was attacked, no report")
+
+
+def requests_pair(a: argparse.Namespace, zap: Zap, readings: tuple[tuple[int, int] | None, tuple[int, int] | None], rules: tuple[str, ...],
+                  scan_ids: list[str], in_full: bool) -> dict[str, int] | None:
+    """The scan's checks and how many of them got no answer, or None when ZAP's own numbers do not say. `readings` are
+    the send counters at the start and before the active scan; the third is read here, once all is sent. A spider or a scan its
+    time limit stopped, and a node the deadline left out (`in_full` false), left checks nobody can count, so they give None. So
+    does a read ZAP does not answer: the scan has its report by then, and loses it to no count.
+
+    A target that answered the spider and then nothing raises Unreached: no reply at all since `middle`, and a request of the
+    scan's that failed. One lost request on a site with nothing to test is no such thing."""
+    start, middle = readings
+    try:
+        end = sends(zap)
+        ran = [rule_requests(zap, scan_id, rules) for scan_id in scan_ids]
+    except (ScanError, OSError, ValueError, http.client.HTTPException):
+        return None
+    if start is None or middle is None or end is None or None in ran:
+        return None
+    answered = sum(one[0] for one in ran if one is not None)
+    if answered == 0 and end[0] == middle[0] and end[1] > middle[1]:
+        raise Unreached(f"{origin(a)} answered before the active scan and none of its {end[1] - middle[1]} requests since; no report")
+    failed = end[1] - start[1]
+    if not in_full or failed < 0 or not all(one[1] for one in ran if one is not None):
+        return None
+    behind = gateway_replies(a, zap, scan_ids, answered)
+    if behind is None:
+        return None
+    before, during = behind
+    return {"asked": answered + failed + before, "unanswered": failed + before + during}
+
+
 # --- the api plan ---------------------------------------------------------------------------------------------------
 
 API_TARGET = 3  # injectable: 1 the query string and 2 POST data, the JSON body's values among them
@@ -1529,12 +1728,15 @@ def scan_api(a: argparse.Namespace, zap: Zap, requests: list[ApiRequest], counts
     origin; no spider runs and no seed is opened. The active scan then runs on one node at a time (recurse false, the
     node's own method and body), which kept the attack on that node in probe P10, and the history is read after."""
     context_id, rate = scope_zap(a, zap)
+    start = sends(zap)
     zap.action("pscan", "disableScanners", ids=",".join(str(i) for i in SKIP_RULES))
     pattern = re.compile(scope_regex(a))
     for request in requests:
         if not pattern.fullmatch(request.url):
             raise ScanError("a built request does not stay on the scanned origin; nothing was scanned")
-        zap.action("core", "sendRequest", request=raw_request(a, request), followRedirects="false")
+        ask_target(a, zap, start, "sendRequest", request=raw_request(a, request))
+    middle = sends(zap)
+    reached(a, start, middle)
     zap.action("ascan", "setOptionTargetParamsInjectable", Integer=API_TARGET)
     zap.action("ascan", "setOptionTargetParamsEnabledRPC", Integer=API_RPC)
     zap.action("ascan", "setOptionAddQueryParam", Boolean="false")
@@ -1549,21 +1751,27 @@ def scan_api(a: argparse.Namespace, zap: Zap, requests: list[ApiRequest], counts
     rules = scan_policy(a, zap)
     deadline = time.monotonic() + a.scan_minutes * 60
     scanned = stopped = 0
+    scan_ids: list[str] = []
+    in_full = True
     nodes = list(dict.fromkeys((r.method, r.url, r.body) for r in requests))
     for method, url, body in nodes:
         left = deadline - time.monotonic()
         if left <= 0:
             break
         extra = {"postData": body} if body else {}
+        began = clocks()
         started = zap.action("ascan", "scan", url=url, recurse="false", contextId=context_id, scanPolicyName=POLICY_NAME, method=method, **extra)
-        _, at_limit = wait_for(zap, "ascan", started_id(started, "active scan"), int(left) + 30)
+        scan_ids.append(started_id(started, "active scan"))
+        _, at_limit = wait_for(zap, "ascan", scan_ids[-1], int(left) + 30)
         scanned += 1
         stopped += int(at_limit)
+        in_full = in_full and in_time(a.scan_minutes, began, at_limit)
     left_over = passive_backlog(zap)
     messages = history_check(a, zap)
     if messages == 0:
         raise ScanError(f"{origin(a)} never answered; nothing to report")
-    return {"kind": "zap_api_summary", "policy": a.policy, "rules": list(rules), "api_kind": a.api_kind, "methods": a.api_methods,
+    pair = requests_pair(a, zap, (start, middle), rules, scan_ids, in_full and scanned == len(nodes))
+    return {"kind": "zap_api_summary", "requests": pair, "policy": a.policy, "rules": list(rules), "api_kind": a.api_kind, "methods": a.api_methods,
             "values": a.api_values, **counts, "nodes": len(nodes), "nodes_scanned": scanned, "nodes_stopped_at_limit": stopped,
             "messages": messages, "passive_backlog": left_over, "rate": rate}
 
@@ -1571,11 +1779,12 @@ def scan_api(a: argparse.Namespace, zap: Zap, requests: list[ApiRequest], counts
 def scan(a: argparse.Namespace, zap: Zap) -> dict[str, object]:
     url = origin(a) + "/"
     context_id, rate = scope_zap(a, zap)
+    start = sends(zap)
     # Each seed is opened once, by ZAP itself, before the spider starts: the URL is this origin with the seed's path and
     # query, so it is inside the context, and ZAP keeps it in its site tree, which the spider and the active scan of the
     # origin then cover. A seed changes where the scan starts, never what it may reach, its rate, its rules or its caps.
     for url_of_seed in seed_urls(a, seeds(a)):
-        zap.action("core", "accessUrl", url=url_of_seed, followRedirects="false")
+        ask_target(a, zap, start, "accessUrl", url=url_of_seed)
     # "ZAP is Out of Date" speaks about the scanner, not the target, so it never becomes a finding.
     zap.action("pscan", "disableScanners", ids=",".join(str(i) for i in SKIP_RULES))
     zap.action("spider", "setOptionMaxDepth", Integer=a.max_depth)
@@ -1585,8 +1794,12 @@ def scan(a: argparse.Namespace, zap: Zap) -> dict[str, object]:
     zap.action("spider", "setOptionPostForm", Boolean="false")
     zap.action("spider", "setOptionParseRobotsTxt", Boolean="true")
     zap.action("spider", "setOptionParseSitemapXml", Boolean="true")
+    began = clocks()
     spider_id = started_id(zap.action("spider", "scan", url=url, contextName="knight", recurse="true", subtreeOnly="false"), "spider")
     spider_progress, spider_stopped = wait_for(zap, "spider", spider_id, a.spider_minutes * 60 + 30)
+    spider_whole = in_time(a.spider_minutes + 1, began, spider_stopped)
+    middle = sends(zap)
+    reached(a, start, middle)
     # The active scanner changes only the query string of what the spider found or a seed named, adds no parameter, sends no header
     # of its own and fetches no anti cross-site request forgery (CSRF) token, which would mean requests the policy did not name.
     zap.action("ascan", "setOptionTargetParamsInjectable", Integer=TARGET_QUERY)
@@ -1599,14 +1812,17 @@ def scan(a: argparse.Namespace, zap: Zap) -> dict[str, object]:
     zap.action("ascan", "setOptionMaxScanDurationInMins", Integer=a.scan_minutes)
     zap.action("ascan", "setOptionMaxRuleDurationInMins", Integer=a.scan_minutes)
     rules = scan_policy(a, zap)
+    began = clocks()
     started = zap.action("ascan", "scan", url=url, recurse="true", contextId=context_id, scanPolicyName=POLICY_NAME, method="GET")
     scan_id = started_id(started, "active scan")
     scan_progress, scan_stopped = wait_for(zap, "ascan", scan_id, a.scan_minutes * 60 + 30)
+    in_full = spider_whole and in_time(a.scan_minutes, began, scan_stopped)
     left = passive_backlog(zap)
     seen = zap.view("core", "numberOfMessages", baseurl=origin(a)).get("numberOfMessages", "0")
     if not str(seen).isdigit() or int(seen) == 0:
         raise ScanError(f"{origin(a)} never answered; nothing to report")
-    return {"kind": "zap_active_summary", "policy": a.policy, "rules": list(rules), "spider_progress": spider_progress,
+    pair = requests_pair(a, zap, (start, middle), rules, [scan_id], in_full)
+    return {"kind": "zap_active_summary", "requests": pair, "policy": a.policy, "rules": list(rules), "spider_progress": spider_progress,
             "spider_stopped_at_limit": spider_stopped, "scan_progress": scan_progress, "scan_stopped_at_limit": scan_stopped,
             "messages": int(seen), "passive_backlog": left, "rate": rate, "seeds": len(seeds(a))}
 
@@ -1879,7 +2095,9 @@ def main(argv: list[str] | None = None) -> int:
                 probes = callback_probes(a, zap, oast)
                 doc[PROBES_KEY] = {"pluginid": rule, "sent": probes}
                 summary["callback_probes"] = len(probes)
-            sys.stdout.buffer.write(json.dumps(doc, ensure_ascii=False).encode())
+            # The count is written last, so nothing a target sent can stand in its place: the parser reads the last line alone.
+            line = json.dumps({COUNT_KEY: summary["requests"]}, separators=(",", ":"))
+            sys.stdout.buffer.write(json.dumps(doc, ensure_ascii=False).encode() + f"\n{line}\n".encode())
             sys.stdout.flush()
         # http.client.HTTPException: an answer cut short (IncompleteRead) or a malformed status or header line, which
         # urllib lets through since it wraps only OSError, and which is neither an OSError nor a ValueError.
@@ -1890,7 +2108,7 @@ def main(argv: list[str] | None = None) -> int:
             with open(log_path, "rb") as fh:
                 fh.seek(max(0, os.path.getsize(log_path) - 2048))
                 sys.stderr.write(fh.read().decode("utf-8", "replace"))
-            return 3
+            return UNREACHED_EXIT if isinstance(exc, Unreached) else 3
         # A ZAP answer of a shape the wrapper does not read (a list where it reads a field, a null where it reads a
         # number) raises something that is none of the above. As containers/zap/baseline.py does, name it and exit 3 rather than
         # leave main a traceback at exit 1, which carries no "zap active:" reason line and no tail of ZAP's log.

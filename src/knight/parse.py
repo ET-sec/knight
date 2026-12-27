@@ -996,6 +996,7 @@ def zap_json_v1(data: bytes) -> list[dict[str, Any]]:
 
 def _zap_doc(data: bytes) -> dict[str, Any]:
     """ZAP's traditional JSON report as a mapping, or ParseError."""
+    data, _count = split_count(data)  # counts.said_counts_v1 reads the count
     if len(data) > MAX_INPUT:
         raise ParseError(f"ZAP report is larger than {MAX_INPUT} bytes")
     try:

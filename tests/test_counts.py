@@ -316,6 +316,28 @@ def test_an_api_map_output_with_no_sound_summary_leaves_no_count(data):
     assert counting().counted("api_map_v1", data, None, {}) == {"requests": None}
 
 
+COUNTED = b'{"knight-requests":{"asked":40,"unanswered":3}}'
+
+
+def test_a_wrappers_count_is_its_outputs_last_line_and_nothing_else():
+    # What a target sent stands before the wrapper's own last line, so a line a target wrote is never read.
+    assert counts().said_counts_v1(b'{"a": 1}\n' + COUNTED + b"\n") == [{"asked": 40, "unanswered": 3, "extraports": None}]
+    assert counts().said_counts_v1(b'{"a": 1}\n' + COUNTED + b'\n{"knight-requests":{"asked":9,"unanswered":9}}\n') == [
+        {"asked": 9, "unanswered": 9, "extraports": None}]
+    assert parse.split_count(b"ab\ncd") == (b"ab\ncd", None) and parse.split_count(b"ab\n" + COUNTED) == (b"ab\n", COUNTED)
+
+
+@pytest.mark.parametrize("data", [
+    b"", b'{"a": 1}', COUNTED + b'\n{"a": 1}\n', b'{"a": 1}\n' + COUNTED + b"\n\n", b'{}\n{"knight-requests":null}\n',
+    b'{}\n{"knight-requests":{"asked":3,"unanswered":5}}\n', b'{}\n{"knight-requests":{"asked":70000,"unanswered":0}}\n',
+    b'{}\n{"knight-requests":{"asked":-1,"unanswered":0}}\n', b'{}\n{"knight-requests": {"asked": 4, "unanswered": 0}}\n',
+    b'{}\n{"knight-requests":{"asked":04,"unanswered":0}}\n', b'{}\n{"knight-requests":{"asked":true,"unanswered":0}}\n',
+], ids=["empty", "an-older-image", "not-last", "a-blank-line-after", "null", "more-unanswered-than-asked", "past-the-cap", "below-zero", "another-spacing",
+        "a-leading-zero", "a-bool"])
+def test_an_output_with_no_sound_count_line_leaves_no_count(data):
+    assert counting().counted("zap_json_v1", data, None, {}) == {"requests": None}
+
+
 def test_limitations_says_what_a_count_and_a_gateways_page_cannot_show():
     # What stays open until the crawler and the browser count, and what the relay cannot see.
     flat = " ".join((ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8").split())
@@ -329,8 +351,7 @@ def test_limitations_says_what_a_count_and_a_gateways_page_cannot_show():
 # profile leaves this set when it gets a counter, and none joins it without a reason in docs/engineering/known-gaps.md.
 UNCOUNTED = {("mcp", "mcp-fuzz", name) for name in ("audience", "authorization", "definitions", "origin", "protocol")} | {
     ("scout", "naabu", None), ("web", "playwright", "browse"), ("web", "playwright", "workflow"), ("web", "playwright", "variant"),
-    ("web", "scrapling", "fetch"), ("web", "smugglex", "scan"),
-    ("web", "zap", "active"), ("web", "zap", "api"), ("web", "zap", "baseline")}
+    ("web", "scrapling", "fetch"), ("web", "smugglex", "scan")}
 # The profiles whose own records hold the count beside the key (asked.held).
 IN_ITS_RECORDS = {("web", "web-cache-vulnerability-scanner", "scan"), ("web", "stealth", "crawl"), ("infra", "nuclei", "detect")}
 
