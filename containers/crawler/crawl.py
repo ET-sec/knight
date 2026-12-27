@@ -32,7 +32,24 @@ stopped early says why in its summary's `stopped`: `deadline`, `timeouts` or
 that asked for all it found has no such field.
 
 Output is JSON Lines on stdout: one record per page that answered, a 429 or
-503 that arrives in full getting none, then one summary record. Every value is
+503 that arrives in full getting none, then one summary record, and last, from
+a crawl that reached its target, how many URLs it asked for and how many of
+them got no answer, {"knight-requests":{"asked":40,"unanswered":3}}. A reply
+with a status of GATEWAY is a gateway's word for a target that gave none, and
+a page still arriving when its request timed out was not read, so neither is
+an answer. A crawl that stopped early counts the URLs it had queued and never
+sent, and one whose output cap was spent the pages it could not record. When
+the target refused some by status (BLOCKS), the pair says how many of each and
+whether that was every answer, a 401 left out, which a login sends too:
+{"asked":40,"unanswered":3,"refused":{"403":37,"503":3},"blocked":true}.
+When every address got one and the same reply, the pair ends with
+"alike":"pages": a filter that sends its own page with a
+200 or a 404, or everybody to a sign-in, is seen by nothing else. Only then,
+and only while --max-pages has room, the crawl sends one GET more, for an
+address nobody has, /knight- and twelve random hex characters, so the client
+finds it in its log. The word is "anywhere" when that address got the same
+reply too. The summary names it (stranger); it is no page and in no count.
+Every value of a page is
 capped here and again by Knight's parser, which treats the whole output as
 untrusted. Logs go to stderr only.
 
@@ -57,12 +74,16 @@ is sent.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import html
 import ipaddress
 import json
 import logging
 import re
+import secrets
 import sys
 import time
+import urllib.parse
 from urllib.parse import quote, urljoin, urlsplit
 
 
@@ -80,10 +101,15 @@ TIMED_OUT = 28
 DEADLINE_MARGIN = 60
 # Timeouts in a row that end the crawl: a site that stalls every request is not crawled for the whole budget.
 MAX_TIMEOUTS = 3
+COUNT_KEY = "knight-requests"
+# The statuses a proxy or a gateway answers with for a target that did not, and those of a block, each held equal to
+# knight.parse's set of that name by a test.
+GATEWAY = frozenset({429, 502, 503, 504})
+BLOCKS = frozenset({401, 403, 407, 429, *range(500, 600)})
 # The exit code of a crawl whose seeds got no HTTP status, or none but these: it reached nothing, which is no clean
 # crawl of 0 pages. A rate limiter answers 429 or 503, and a gateway 502, 503 or 504, before the application is asked.
 NOT_REACHED = 4
-PUSHED_BACK = frozenset({429, 502, 503, 504})
+PUSHED_BACK = GATEWAY
 clock = time.monotonic
 
 
@@ -94,6 +120,7 @@ UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u206f
 # The discovery files first: with one request at a time, the links they list are queued before the
 # home page's links can fill the request budget.
 SEEDS = ("/robots.txt", "/sitemap.xml", "/.well-known/security.txt", "/")
+DISCOVERY = frozenset(SEEDS)
 # What curl_cffi's requote_uri leaves as it is, past letters, digits and -._~, when it percent-encodes a URL before
 # sending it; it encodes every other character.
 URL_SAFE = "!#$%&'()*+,/:;=?@[]~|"
@@ -181,6 +208,51 @@ def origin_path(url: str, scheme: str, address: str, port: int, name: str | None
         return None
 
 
+# A run of digits, or an id of eight and more: a filter's page names the incident, and no two pages would be alike.
+VARIES = re.compile(r"[0-9A-Fa-f][0-9A-Fa-f-]{7,}|[0-9]+")
+MAX_FORM = 65536
+
+
+def forms(status: int, place: str, body: str, asked: list[str], by: str) -> set[str]:
+    """The hashes one reply is known by: its status, the place it sends to and the start of its body, once as it came and once with
+    what was asked for replaced by `by`, since many a page prints that. Only a whole word of the page goes, and never what follows a
+    `<`: the path /p would take `</p>` out of its own page's replies alone, /a the start of /about, and the value 1 the end of `<h1`.
+    Two replies are the same when they share a hash."""
+    text = f"{place}\n{body[:MAX_FORM]}"
+    said = {form for word in asked if word for form in (word, urllib.parse.quote(word), urllib.parse.quote(word, safe=""), urllib.parse.quote_plus(word))}
+    whole = [("(?<![0-9A-Za-z])" if one[0].isalnum() else "(?<!<)") + re.escape(one) + ("(?![0-9A-Za-z])" if one[-1].isalnum() else "")
+             for one in sorted(said | {html.escape(form) for form in said}, key=lambda form: (-len(form), form))]
+    bare = re.sub("|".join(whole), lambda _found: by, text) if whole else text
+    return {hashlib.sha256(f"{status} {VARIES.sub('#', one)}".encode("utf-8", "surrogatepass")).hexdigest() for one in (text, bare)}
+
+
+def all_alike(replies: dict[str, set[str]], moved: set[str]) -> bool:
+    """Whether every address asked for got one and the same reply, the home page and one more at least; or, when the home page sends its
+    visitor elsewhere, whether every discovery file is sent to that same place: what is read there is another page, and the site
+    behind it was not. `replies` holds each address's hashes (forms), none for one that got no whole answer, and `moved` those sent on."""
+    if "/" not in replies or len(replies) < 2:
+        return False
+    first = [reply for path, reply in replies.items() if path in DISCOVERY]
+    return bool(set.intersection(*replies.values())) or (len(first) > 1 and moved >= replies.keys() & DISCOVERY and bool(set.intersection(*first)))
+
+
+def requests_pair(told: dict[str, int | None], left: set[str], alike: str | None = None) -> dict[str, object]:
+    """The crawl's count: `told` holds each path whose request ended, with the status it got or None for none, and `left` the
+    paths queued and never sent when the crawl stopped early. `alike` is the word for a crawl whose every reply was the same."""
+    refused: dict[str, int] = {}
+    for status in told.values():
+        if status in BLOCKS:
+            refused[str(status)] = refused.get(str(status), 0) + 1
+    asked = told.keys() | left
+    pair: dict[str, object] = {"asked": len(asked), "unanswered": len(asked) - sum(s is not None and s not in GATEWAY for s in told.values())}
+    if refused:
+        answers = [s for s in told.values() if s is not None and s not in GATEWAY]
+        pair.update(refused=dict(sorted(refused.items())), blocked=all(s in BLOCKS and s != 401 for s in answers))
+    if alike and not left and not pair.get("blocked"):
+        pair["alike"] = alike
+    return pair
+
+
 class Body:
     """One response body, collected as curl decodes it. Past MAX_BODY it keeps the first MAX_BODY bytes and stops the transfer."""
 
@@ -252,6 +324,14 @@ def main() -> int:
     seeds = frozenset(SEEDS[: a.max_pages])
     # The seeds that have had their answer or their error: the timeouts stop waits for all of them.
     seeds_done: set[str] = set()
+    # Each path whose request ended, with the status the target gave it, or None when it gave none or its page was not read.
+    told: dict[str, int | None] = {}
+    # Each path's reply as the hashes it is known by (forms), none for one that got no whole answer, and the paths sent elsewhere.
+    replies: dict[str, set[str]] = {}
+    moved: set[str] = set()
+    # The address nobody has, once it is asked for, and what its reply is known by.
+    stranger: str | None = None
+    strangers: set[str] = set()
     pages = 0
     written = 0
     reached = False
@@ -283,11 +363,32 @@ def main() -> int:
         elif path == "/":
             home_pushed_back = status in PUSHED_BACK
 
-    def finished(url: str) -> None:
-        """A request for this URL ended, with an answer or an error: when it is a seed, it was sent."""
+    def finished(url: str, status: int | None) -> None:
+        """A request for this URL ended, with this status or with none: it counts, and when it is a seed, it was sent."""
         path = same_origin(url)
+        if path is None or path == stranger:
+            return
+        if told.get(path) is None:
+            told[path] = status
+        replies.setdefault(path, set())
         if path in seeds:
             seeds_done.add(path)
+
+    def replied(url: str, status: int, raw_headers, content: bytes) -> None:
+        """A whole answer for this URL: keep what it is known by, never a byte of it. A gateway's status is no word of the target's, so
+        a target behind one that pushes everything back is not read as one that answers all alike."""
+        nonlocal strangers
+        path = same_origin(url)
+        if path is None or status in GATEWAY:
+            return
+        where = next((str(v) for k, v in dict(raw_headers).items() if str(k).lower() == "location"), "")
+        known = forms(status, where, content[:MAX_FORM].decode("utf-8", "replace"), [path], "/")
+        if path == stranger:
+            strangers = known
+            return
+        replies[path] = known
+        if 300 <= status <= 399 and where:
+            moved.add(path)
 
     def emit(record: dict) -> bool:
         """Write one record unless the output budget is spent; False means stop."""
@@ -323,7 +424,7 @@ def main() -> int:
         async def is_blocked(self, response: Response) -> bool:
             # Both engines ask this about every answer that arrived in full, and a 429 or 503 then reaches no
             # callback, so the deadline is read here too: a site that answers 429 to everything still ends on time.
-            finished(str(response.url))
+            finished(str(response.url), int(response.status))
             self.over()
             # Only "slow down" answers count as blocking. A 401, 403 or 404 is an answer, and the page is recorded.
             answered(str(response.url), int(response.status))
@@ -375,12 +476,13 @@ def main() -> int:
                 self.pause()
 
         async def parse(self, response: Response):
-            nonlocal timeouts
+            nonlocal timeouts, stranger
             timeouts = 0
-            finished(str(response.url))
+            finished(str(response.url), int(response.status))
             self.over()
             body = (getattr(response, "meta", None) or {}).get("knight_body")
             content = bytes(body.data) if isinstance(body, Body) else (response.body or b"")
+            replied(str(response.url), int(response.status), response.headers or {}, content)
             links = record(str(response.url), int(response.status), response.headers or {}, content, False)
             if full:
                 self.over()
@@ -388,6 +490,10 @@ def main() -> int:
                 if stopped:
                     break
                 yield self.request(link)
+            # Nothing is left to ask, every address got one reply, and the budget has room for one request more.
+            if stranger is None and stopped is None and queued <= told.keys() and len(queued) < a.max_pages and all_alike(replies, moved):
+                stranger = f"/knight-{secrets.token_hex(6)}"
+                yield self.request(origin + stranger)
 
         async def on_error(self, request, error: Exception) -> None:
             nonlocal timeouts
@@ -395,12 +501,13 @@ def main() -> int:
             # carries the status and headers it read.
             timed_out = getattr(error, "code", None) == TIMED_OUT
             timeouts = timeouts + 1 if timed_out else 0
-            finished(str(request.url))
-            self.over()
             body = request.meta.get("knight_body") if isinstance(getattr(request, "meta", None), dict) else None
             answer = getattr(error, "response", None)
             status = getattr(answer, "status_code", None)
             has_status = type(status) is int and 100 <= status <= 599
+            # A site that sends its status line and then nothing was not read; a body cut at Knight's own cap was.
+            finished(str(request.url), status if has_status and isinstance(body, Body) and body.truncated else None)
+            self.over()
             if has_status:
                 # The answer was cut short after its status line, so a seed answered. A refused or reset connection,
                 # or a timeout before any status, leaves curl's status 0 or no answer at all, and counts for nothing.
@@ -415,7 +522,9 @@ def main() -> int:
         """Record one page and return the same-origin URLs to queue next."""
         nonlocal pages, full, left_out
         path = same_origin(url)
-        if path is None or path in seen or pages >= a.max_pages:
+        if path is None or path == stranger or path in seen or pages >= a.max_pages:
+            if a.max_pages == 0 and path is not None and path != stranger and path not in seen:
+                told[path] = None  # it answered, and the output budget had no room for its record
             return []
         seen.add(path)
         pages += 1
@@ -468,7 +577,7 @@ def main() -> int:
             # The output budget is spent: record nothing more and queue nothing more.
             pages -= 1
             a.max_pages = 0
-            full = True
+            full, told[path] = True, None
             return []
         if truncated:
             return []
@@ -495,12 +604,17 @@ def main() -> int:
     Crawl().start()
     if home_pushed_back and seen <= seeds:
         reached = False
+    # A page past the budget was never asked for, so only a crawl that stopped early leaves queued pages behind.
+    left = queued - told.keys() if stopped else set()
     stopped = stopped or ("page_budget" if left_out else None)
     print(json.dumps({"kind": "summary", "pages": pages, "origin_port": a.port, "scheme": a.scheme, "reached": reached,
-                      **({"stopped": stopped} if stopped and reached else {})}, sort_keys=True), flush=True)
+                      **({"stopped": stopped} if stopped and reached else {}), **({"stranger": stranger} if stranger else {})}, sort_keys=True), flush=True)
     if not reached:
         print("the home page got no HTTP status other than 429, 502, 503 or 504, and no page beside the seeds was read: the target was not reached", file=sys.stderr)
         return NOT_REACHED
+    # Written last, so nothing a page holds can stand in its place: the parser reads the last line alone.
+    alike = "anywhere" if strangers & replies.get("/", set()) else "pages"
+    print(json.dumps({COUNT_KEY: requests_pair(told, left, alike if all_alike(replies, moved) else None)}, separators=(",", ":")), flush=True)
     return 0
 
 

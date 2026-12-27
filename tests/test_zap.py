@@ -3,6 +3,7 @@ the finding record and its schema, `knight findings`, the gate, and a live basel
 
 import copy
 import hashlib
+import html
 import http.client
 import importlib.util
 import inspect
@@ -898,6 +899,13 @@ def said(out):
     report, line = parse.split_count(out if isinstance(out, bytes) else out.encode())
     assert line is not None, out[-200:]
     return json.loads(report)
+
+
+def pair_of(held):
+    """The two numbers of a count, given as a wrapper's output or as its summary's `requests`; None for none."""
+    if isinstance(held, (str, bytes)):
+        held = json.loads(held.splitlines()[-1])["knight-requests"]
+    return held and {key: held[key] for key in ("asked", "unanswered")}
 
 
 SEND = "stats.network.send"
@@ -5600,6 +5608,9 @@ class CountedZap(InertZap):
         for key, value in kw.items():
             setattr(self, key, list(value) if key == "sends" else value)
         self.messages = [m if isinstance(m, dict) else origin_message(n, m) for n, m in enumerate((*spider, *scan), 1)]
+        for n, m in enumerate(scan, len(spider) + 1):
+            if not isinstance(m, dict):
+                self.messages[n - 1]["requestHeader"] = self.messages[n - 1]["requestHeader"].replace(f"/{n} ", "/a?q=1%27 ")
         self.views[("ascan", "messagesIds")] = {"messagesIds": [str(n) for n in range(len(spider) + 1, len(self.messages) + 1)]}
         self.views[("core", "numberOfMessages")] = {"numberOfMessages": str(max(1, len(self.messages)))}
 
@@ -5635,9 +5646,10 @@ def test_an_active_scan_says_how_many_of_its_checks_got_an_answer(tmp_path, monk
     out, err = capsys.readouterr()
     assert rc == 0, err
     asked, unanswered = pair
-    assert out.endswith(f'\n{{"knight-requests":{{"asked":{asked},"unanswered":{unanswered}}}}}\n')
-    assert json.loads(err.strip().splitlines()[-1])["requests"] == {"asked": asked, "unanswered": unanswered}
-    assert counts_module().said_counts_v1(out.encode()) == [{"asked": asked, "unanswered": unanswered, "extraports": None}]
+    kept = json.loads(out.splitlines()[-1])["knight-requests"]
+    assert out.endswith("\n" + json.dumps({"knight-requests": kept}, separators=(",", ":")) + "\n") and pair_of(out) == {"asked": asked, "unanswered": unanswered}
+    assert json.loads(err.strip().splitlines()[-1])["requests"] == kept
+    assert counts_module().said_counts_v1(out.encode()) == [{**kept, "extraports": None}]
 
 
 def counts_module():
@@ -5755,7 +5767,7 @@ class ListedZap(CountedZap):
 def test_replies_zap_does_not_list_are_a_gateways_when_all_it_lists_are(scan, pair):
     # Failed before: 3 of 40, 1 of 40 and 0 of 40.
     w = load_active()
-    assert w.scan(aargs(w), ListedZap(40, scan=scan))["requests"] == pair
+    assert pair_of(w.scan(aargs(w), ListedZap(40, scan=scan))["requests"]) == pair
 
 
 def test_an_active_scans_count_takes_a_minute_at_most_and_costs_no_report(monkeypatch):
@@ -5838,7 +5850,7 @@ def test_a_history_page_past_the_answer_cap_is_read_one_message_at_a_time():
             return super().answer(component, name, params)
 
     zap = Big(spider=(DOWN, OK), scan=(OK, DOWN, DOWN))
-    assert w.gateway_replies(aargs(w), zap, ["0"], 9) == (1, 2)
+    assert w.gateway_replies(aargs(w), zap, ["0"], 9)[:2] == (1, 2)
 
 
 @pytest.mark.parametrize(("sends", "ran", "words", "attacked"), [
@@ -5891,8 +5903,8 @@ def test_a_baseline_says_how_many_of_its_requests_got_an_answer(answers, monkeyp
     w = load_wrapper()
     rc, _zap, _started = run_wrapper(w, monkeypatch, tmp_path, answers(OK_REPLY).port, history("A"), **stub)
     out, err = capsysbinary.readouterr()
-    assert rc == 0 and out.endswith(f'\n{{"knight-requests":{pair}}}\n'.encode()), err.decode()[-1000:]
-    assert summary(err.decode())["requests"] == json.loads(pair) and said(out)["@programName"] == "ZAP"
+    assert rc == 0 and pair_of(out) == json.loads(pair), err.decode()[-1000:]
+    assert pair_of({**(summary(err.decode())["requests"] or {})} or None) == json.loads(pair) and said(out)["@programName"] == "ZAP"
 
 
 @pytest.mark.parametrize(("seconds", "wall", "progress", "pair"), [
@@ -5917,7 +5929,7 @@ def test_a_baseline_whose_spider_was_cut_has_no_sound_count(answers, monkeypatch
 
     rc, _zap, _started = run_wrapper(w, monkeypatch, tmp_path, answers(OK_REPLY).port, history("A"), views={("spider", "status"): Status()})
     out, err = capsysbinary.readouterr()
-    assert rc == 0 and out.endswith(f'\n{{"knight-requests":{pair}}}\n'.encode()), err.decode()[-800:]
+    assert rc == 0 and pair_of(out) == json.loads(pair), err.decode()[-800:]
 
 
 def test_a_baselines_counters_that_fell_give_no_count_below_zero(monkeypatch):
@@ -5934,7 +5946,7 @@ def test_a_baseline_only_a_gateway_answered_says_so_of_the_images_zap_does_not_l
         w = load_wrapper()
         (tmp_path / str(n)).mkdir()
         rc, _zap, _started = run_wrapper(w, monkeypatch, tmp_path / str(n), answers(OK_REPLY).port, pages, sent_counts={f"{SEND}.success": "4"})
-        assert rc == 0 and capsysbinary.readouterr().out.endswith(f'\n{{"knight-requests":{{"asked":4,"unanswered":{unanswered}}}}}\n'.encode())
+        assert rc == 0 and pair_of(capsysbinary.readouterr().out) == {"asked": 4, "unanswered": unanswered}
 
 
 def test_a_baselines_count_takes_a_minute_at_most_and_costs_no_report(answers, monkeypatch, tmp_path, capsysbinary):
@@ -5958,7 +5970,7 @@ def test_a_baselines_pages_a_gateway_answered_got_no_answer(answers, monkeypatch
     w = load_wrapper()
     pages = [sent("/"), sent("/a", status=DOWN), sent("/b", status="HTTP/1.1 429 Too Many Requests"), sent("/c", status="HTTP/1.1 500 Oops"), sent("/d")]
     rc, _zap, _started = run_wrapper(w, monkeypatch, tmp_path, answers(OK_REPLY).port, pages)
-    assert rc == 0 and capsysbinary.readouterr().out.endswith(b'\n{"knight-requests":{"asked":5,"unanswered":2}}\n')
+    assert rc == 0 and pair_of(capsysbinary.readouterr().out) == {"asked": 5, "unanswered": 2}
     # Past the entries it reads nobody can say.
     w = load_wrapper()
     monkeypatch.setattr(w, "GATEWAY_MESSAGES", 10)
@@ -6011,7 +6023,7 @@ def test_the_active_wrapper_reads_the_built_images_own_answers(monkeypatch, case
         with pytest.raises(w.Unreached):
             w.scan(a, zap)
     else:
-        assert w.scan(a, zap)["requests"] == held["requests"]
+        assert pair_of(w.scan(a, zap)["requests"]) == held["requests"]
     assert zap.sends == [], "a reading the wrapper no longer takes"
 
 
@@ -6026,12 +6038,13 @@ def test_the_baseline_wrapper_reads_the_built_images_own_answers(answers, monkey
     rc, _zap, _started = run_wrapper(w, monkeypatch, tmp_path, answers(OK_REPLY).port, entries, sent_counts=held["sends"][1], **cut)
     out, err = capsysbinary.readouterr()
     assert rc == held["exit"] == 0, err.decode()[-800:]
-    assert json.loads(out.splitlines()[-1]) == {"knight-requests": held["requests"]}
+    assert pair_of(out) == held["requests"]
 
 
 def test_the_two_wrappers_hold_one_gateway_set_and_one_count_line_with_the_harness():
     for w in (load_active(), load_wrapper()):
         assert w.GATEWAY == parse.GATEWAY and w.SEND_COUNTERS == SEND
+        assert w.BLOCKS == parse.BLOCKS and w.GATEWAY < w.BLOCKS
         line = json.dumps({w.COUNT_KEY: {"asked": 40, "unanswered": 3}}, separators=(",", ":")).encode()
         assert parse.COUNT_LINE.fullmatch(line) and parse.split_count(b"{}\n" + line + b"\n") == (b"{}\n", line)
     active, baseline = load_active(), load_wrapper()
@@ -6055,3 +6068,287 @@ def test_a_zap_calls_record_keeps_its_count(verified, home, docker, monkeypatch,
     record = sealed.body(result.record)
     assert result.status == "done", result.reasons
     assert record["requests"] == kept and "count_failed" not in record and len(record["alerts"]) == 15
+
+
+# A target that refuses every request answered each of them, so the count alone read as answered in full.
+# Each case failed before: the count line held the pair alone.
+BAD, REFUSED, SIGN_IN, MOVED, BROKEN = "HTTP/1.1 400 Bad Request", "HTTP/1.1 403 Forbidden", "HTTP/1.1 401 Unauthorized", "HTTP/1.1 302 Found", "HTTP/1.1 500 Internal Server Error"
+NOTHING_TO_SEND = {"sends": ((0, 0), (3, 0), (3, 0)), "ran": ("Complete", 0)}
+
+
+@pytest.mark.parametrize(("zap", "said"), [
+    ({**NOTHING_TO_SEND, "spider": (REFUSED,) * 3}, (3, 0, {"403": 3}, True)),
+    ({"spider": (OK,), "scan": (REFUSED,) * 40}, (40, 0, {"403": 40}, True)),
+    ({"spider": (OK,), "scan": (REFUSED,) * 43}, (40, 0, {"403": 40}, True)),
+    ({"spider": (OK,), "scan": (*(REFUSED,) * 39, MOVED)}, (40, 0, {"403": 39}, False)),
+    ({"spider": (OK,), "scan": (*(BAD,) * 39, REFUSED)}, (40, 0, {"403": 1}, False)),
+    ({"spider": (OK,), "scan": (SIGN_IN,) * 40}, (40, 0, {"401": 40}, False)),
+    ({"spider": (OK,), "scan": (*(origin_message(n, "HTTP/1.1 404 Not Found") for n in (2, 3, 4)), *(REFUSED,) * 40)}, (40, 0, {"403": 40}, True)),
+    ({"spider": (OK,), "scan": (*(origin_message(n, REFUSED) for n in (2, 3, 4)), *(REFUSED,) * 39, OK)}, (40, 0, {"403": 39}, False)),
+    ({"spider": (OK,), "scan": (*(REFUSED,) * 30, *(DOWN,) * 10)}, (40, 10, {"403": 30, "503": 10}, True)),
+    ({"spider": (OK,), "scan": (*(REFUSED,) * 39, OK)}, (40, 0, {"403": 39}, False)),
+    ({"spider": (OK,), "scan": (*(REFUSED,) * 39, BROKEN)}, (40, 0, {"403": 39}, False)),
+    ({"spider": (OK, SIGN_IN), "scan": (OK,) * 40}, (41, 0, {"401": 1}, False)),
+    ({"spider": (OK, BROKEN), "scan": (OK,) * 40}, (41, 0, {"500": 1}, False)),
+    ({**NOTHING_TO_SEND, "spider": (OK, REFUSED)}, (1, 0, {"403": 1}, False)),
+    ({"scan": (DOWN,) * 40}, (40, 40, {"503": 40}, True)),
+], ids=["every-page-and-nothing-to-attack", "every-attack", "more-listed-than-counted", "a-redirect-is-an-answer", "bad-input-and-one-refusal",
+        "a-login-that-turns-each-down", "the-analysers-own-drew-a-404", "the-analysers-own-were-refused-too", "a-gateways-among-them", "all-but-one",
+        "all-but-one-that-broke-the-application", "one-page-behind-a-sign-in", "one-page-that-fails", "one-page-of-a-site-with-nothing-to-attack", "a-gateway-alone"])
+def test_an_active_scan_says_what_its_target_refused_by_status(tmp_path, monkeypatch, capsys, zap, said):
+    w = load_active()
+    rc, _cmd = run_active(w, tmp_path, monkeypatch, CountedZap(**zap), proc_tables(tmp_path))
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    want = dict(zip(("asked", "unanswered", "refused", "blocked"), said, strict=True))
+    assert json.loads(out.splitlines()[-1]) == {"knight-requests": want}
+    assert counts_module().said_counts_v1(out.encode()) == [{**want, "extraports": None}]
+
+
+def test_an_attack_the_application_failed_on_is_no_refusal(tmp_path, monkeypatch, capsys):
+    # A 500 to an injection is what a rule looks for. New: it holds the exception the wrapper makes.
+    rc, _cmd = run_active(w := load_active(), tmp_path, monkeypatch, CountedZap(scan=(BROKEN,) * 40), proc_tables(tmp_path))
+    assert rc == 0 and json.loads(capsys.readouterr().out.splitlines()[-1]) == {"knight-requests": {"asked": 40, "unanswered": 0}}
+    assert 500 in w.BLOCKS
+
+
+@pytest.mark.parametrize(("pages", "said"), [
+    ((REFUSED,) * 5, (5, 0, {"403": 5}, True)),
+    ((REFUSED, SIGN_IN, DOWN, MOVED, "HTTP/1.1 429 Too Many Requests"), (5, 2, {"401": 1, "403": 1, "429": 1, "503": 1}, False)),
+    ((REFUSED, REFUSED, REFUSED, DOWN, DOWN), (5, 2, {"403": 3, "503": 2}, True)),
+    ((SIGN_IN,) * 5, (5, 0, {"401": 5}, False)),
+    ((OK, OK, OK, OK, SIGN_IN), (5, 0, {"401": 1}, False)),
+    ((OK, OK, OK, OK, BROKEN), (5, 0, {"500": 1}, False)),
+    (("HTTP/1.1 404 Not Found", *(REFUSED,) * 4), (5, 0, {"403": 4}, False)),
+], ids=["every-page", "each-status-counted", "a-gateways-among-them", "a-sign-in-everywhere", "one-page-behind-a-sign-in", "one-page-that-fails", "a-404-is-an-answer"])
+def test_a_baseline_says_what_its_target_refused_by_status(answers, monkeypatch, tmp_path, capsysbinary, pages, said):
+    w = load_wrapper()
+    rc, _zap, _started = run_wrapper(w, monkeypatch, tmp_path, answers(OK_REPLY).port, [sent(f"/{n}", status=status) for n, status in enumerate(pages)])
+    out, err = capsysbinary.readouterr()
+    assert rc == 0, err.decode()[-800:]
+    want = dict(zip(("asked", "unanswered", "refused", "blocked"), said, strict=True))
+    assert json.loads(out.splitlines()[-1]) == {"knight-requests": want} and summary(err.decode())["requests"] == want
+    assert counts_module().said_counts_v1(out) == [{**want, "extraports": None}]
+
+
+def test_a_baseline_whose_history_lists_more_refusals_than_zap_sent_leaves_no_count(answers, monkeypatch, tmp_path, capsysbinary):
+    w = load_wrapper()
+    rc, _zap, _started = run_wrapper(w, monkeypatch, tmp_path, answers(OK_REPLY).port, [sent(f"/{n}", status=REFUSED) for n in range(6)])
+    assert rc == 0 and json.loads(capsysbinary.readouterr().out.splitlines()[-1]) == {"knight-requests": None}
+
+
+@pytest.mark.parametrize("case", ["active-attack503", "active-gateway", "baseline-gateway"])
+def test_the_built_images_own_gateway_replies_are_named_by_their_status(answers, monkeypatch, tmp_path, case):
+    # From the recording of the built image: every reply of each was a 503.
+    held = ANSWERED[case]
+    if case.startswith("active-"):
+        w = load_active()
+        zap = CountedZap(sends=held["sends"])
+        zap.answer = lambda component, name, params, real=zap.answer: held[name] if name in ("scanProgress", "messagesIds") else (
+            zap.sends.pop(0) if (component, name) == ("stats", "stats") and params["keyPrefix"] == SEND else real(component, name, params))
+        # The recording keeps no address; the look's own log shows a query on every request of the rules.
+        zap.messages = [{**origin_message(ident, status, kind=kind), "id": ident, "requestHeader": f"GET {PROBE_ORIGIN}/a?q=1%27 HTTP/1.1\r\n\r\n"}
+                        for ident, kind, status in held["history"]]
+        zap.views[("core", "numberOfMessages")] = {"numberOfMessages": str(len(zap.messages))}
+        kept = w.scan(aargs(w), zap)["requests"]
+    else:
+        w = load_wrapper()
+        zap = stub_zap(w, [sent(f"/{ident}", status=status, type=kind) for ident, kind, status in held["history"]], sent_counts=held["sends"][1])
+        assert w.sends(zap) == (0, 0)
+        kept = w.requests_pair(wargs(w), zap, (0, 0), True)
+    assert set(kept["refused"]) == {"503"} and 0 < kept["refused"]["503"] <= kept["unanswered"] and kept["blocked"] is True
+
+
+@needs_opa
+def test_a_zap_calls_record_keeps_what_its_target_refused(verified, home, docker, monkeypatch):
+    kept = {"asked": 40, "unanswered": 3, "refused": {"403": 37, "503": 3}, "blocked": True}
+    line = b"\n" + json.dumps({"knight-requests": kept}, separators=(",", ":")).encode() + b"\n"
+    result = scan_through_the_loop(verified, docker, monkeypatch, body=FIXTURE.read_bytes() + line)
+    record = sealed.body(result.record)
+    assert result.status == "done" and record["requests"] == kept and len(record["alerts"]) == 15, result.reasons
+
+
+# A filter that answers attacks with its own page and a 200. The requests are those ZAP 2.17.1 sent in the
+# recorded scan (look, active-ok): the page's own value and harmless sums stand among the attacks, and a filter lets them through.
+SENT_VALUES = ("%27", "1%27", "%22", "1%3B", "1", "3-2", "4-2", "2%2F2", "1", "1+AND+1%3D1+--+", "1%27+OR+%271%27%3D%271%27+--+", "1+UNION+ALL+select+NULL+--+")
+
+
+def scan_of(answer, spider=("/", "/a?q=1"), pages=("/a?q",), values=SENT_VALUES):
+    """CountedZap for a scan of `pages` with `values`, each given as its path and its parameter: `answer` gives the reply for each value, and for the
+    address as sent when it takes that too, as text or as a status line and text."""
+    takes = len(inspect.signature(answer).parameters)
+
+    def entry(ident, target, value):
+        given = answer(*(urllib.parse.unquote_plus(value) if value is not None else None, f"{PROBE_ORIGIN}{target}")[:takes])
+        status, text = given if isinstance(given, tuple) else ("HTTP/1.1 200 OK", given)
+        return {**sent_message(ident, f"{PROBE_ORIGIN}{target}", body=text), "responseHeader": f"{status}\r\n\r\n"}
+
+    before = [entry(n, target, target.rpartition("=")[2] if "=" in target else None) for n, target in enumerate(spider, 1)]
+    stranger = entry(len(before) + 1, "/3917164007678357001", None)  # ZAP's analyser
+    attacks = [entry(n, f"{page}={value}", value) for n, (page, value) in enumerate(((p, v) for p in pages for v in values), len(before) + 2)]
+    return CountedZap(spider=before, scan=[stranger, *attacks], sends=((0, 0), (9, 0), (9 + len(attacks), 0)), ran=("Complete", len(attacks)))
+
+
+def attack(value):
+    return value is not None and re.search("[^A-Za-z0-9/-]", value)
+
+
+BLOCK_PAGE = "<h1>Request stopped</h1><p>Your support ID is: {}</p>"
+STOPPED = {"n": 0}
+
+
+def incident():
+    STOPPED["n"] += 7919
+    return BLOCK_PAGE.format(f"{STOPPED['n']:018d}")
+
+
+@pytest.mark.parametrize(("answer", "alike"), [
+    (lambda v: incident() if attack(v) else f"item {v}", True),
+    (lambda v: f"Stopped: {html.escape(v)}" if attack(v) else f"<ul>{v}</ul>", True),
+    (lambda v: ("HTTP/1.1 406 Not Acceptable", "no") if attack(v) else "item", True),
+    (lambda v: "" if attack(v) else "item", True),
+    (lambda v: "item" if v in (None, "1") else "Nothing found", False),
+    (lambda v: "item" if v in (None, "1") else f"Nothing found for {html.escape(v)}", False),
+    (lambda v: "the same page whatever it is asked", False),
+    (lambda v: f"You searched {v}", False),
+    (lambda v: ("no such item" if "'" in v else "a list") if attack(v) else "item", False),
+    (lambda v: ("HTTP/1.1 500 Internal Server Error", "it broke") if attack(v) else "item", False),
+], ids=["a-page-that-names-the-incident", "a-page-that-prints-the-attack", "a-status-of-its-own", "an-empty-page", "a-search-that-finds-nothing",
+        "a-search-that-says-what-it-looked-for", "a-page-that-ignores-its-query", "a-page-that-prints-its-query", "two-different-answers", "an-application-that-fails"])
+def test_every_attack_answered_with_one_page_the_page_gives_nothing_else_is_named(answer, alike):
+    # Failed before, each True: the scan read as answered in full.
+    w = load_active()
+    assert w.scan(aargs(w), scan_of(answer))["requests"] == {"asked": 12, "unanswered": 0, **({"alike": "attacks"} if alike else {})}
+
+
+TWO_PAGES = {"spider": ("/", "/a?q=1", "/shop/list?id=1"), "pages": ("/a?q", "/shop/list?id")}
+
+
+# The same values with a bracket left as it is, which Python would write as %28: an address is spelt in more ways than one.
+OTHER_SPELLING = {"values": tuple(value.replace("%27", "%27(") for value in SENT_VALUES)}
+
+
+@pytest.mark.parametrize("pages", [{}, OTHER_SPELLING, TWO_PAGES], ids=["one-page", "one-page-spelt-otherwise", "two-pages"])
+@pytest.mark.parametrize(("answer", "alike"), [
+    (lambda v, url: f"The address {urllib.parse.urlsplit(url).path} was stopped" if attack(v) else f"item {v}", True),
+    (lambda v, url: f"Not allowed: {url}" if attack(v) else f"item {v}", True),
+    (lambda v, url: f"Not allowed: {html.escape(url.removeprefix(PROBE_ORIGIN))}" if attack(v) else f"item {v}", True),
+    (lambda v, url: f"Not allowed: {html.escape(urllib.parse.unquote_plus(url))}" if attack(v) else f"item {v}", True),
+    (lambda v, url: "item" if v in (None, "1") else f"Nothing found at {urllib.parse.urlsplit(url).path}", False),
+    (lambda v, url: "item" if v in (None, "1") else f"Nothing found at {html.escape(url)}", False),
+], ids=["its-path", "the-address-as-sent", "from-its-path-on", "the-address-decoded", "a-search-that-prints-its-path", "a-search-that-prints-its-address"])
+def test_a_filter_whose_page_prints_the_address_it_stopped_is_named_too(answer, alike, pages):
+    # Failed on the first cut: each True on two pages, and on one page the two that print the address as it was spelt.
+    w = load_active()
+    assert ("alike" in w.scan(aargs(w), scan_of(answer, **pages))["requests"]) is alike
+
+
+def tagged(said):
+    """A filter's page, or a search's, as pages are written: with a heading, a closing tag and a link."""
+    return f"<html><h1>Request</h1><p title='x'>{said}</p>&nbsp;<a href=\"/about\">help</a></html>"
+
+
+@pytest.mark.parametrize("pages", [("/?q", "/shop?q"), ("/a?q", "/p?q"), ("/a?id=1&q", "/shop?q"), ("/?q",)],
+                         ids=["the-root-and-another", "paths-spelt-like-tags", "one-with-a-second-value", "the-root-alone"])
+@pytest.mark.parametrize(("answer", "alike"), [
+    (lambda v, url: tagged("stopped") if attack(v) else tagged(f"item {v}"), True),
+    (lambda v, url: tagged(f"stopped: {html.escape(v)}") if attack(v) else tagged(f"item {v}"), True),
+    (lambda v, url: tagged(f"stopped at {html.escape(url)}") if attack(v) else tagged(f"item {v}"), True),
+    (lambda v, url: tagged("item") if v in (None, "1") else tagged("nothing found"), False),
+    (lambda v, url: tagged("item") if v in (None, "1") else tagged(f"nothing found for {html.escape(v)}"), False),
+    (lambda v, url: tagged("item") if v in (None, "1") else tagged(f"nothing found at {html.escape(url)}"), False),
+], ids=["a-filter", "a-filter-that-prints-the-value", "a-filter-that-prints-the-address", "a-search", "a-search-that-prints-the-value", "a-search-that-prints-the-address"])
+def test_what_was_asked_for_goes_out_of_a_page_and_its_tags_and_links_stay(answer, alike, pages):
+    # The path / took every slash out of its own page's replies, </p> among them, and so no two pages were alike.
+    w = load_active()
+    spider = ("/", *(f"{page}=1" for page in pages))
+    assert ("alike" in w.scan(aargs(w), scan_of(answer, spider=spider, pages=pages, values=(*SENT_VALUES, "%3B")))["requests"]) is alike
+
+
+def test_comparing_the_replies_takes_half_of_the_counts_time_at_most(monkeypatch):
+    # Large pages could use the minute up, and a scan would lose the count it has.
+    w = load_active()
+    clock = [0.0]
+    monkeypatch.setattr(w, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0], sleep=lambda s: None))
+    read = CountedZap.answer
+    for spent, alike in ((w.COUNT_SECONDS / 2, True), (w.COUNT_SECONDS / 2 + 1, False)):
+        zap = scan_of(lambda v: "stopped" if attack(v) else "item")
+
+        def slow(component, name, params, zap=zap, spent=spent):
+            clock[0] += spent * ((component, name) == ("core", "messages"))
+            return read(zap, component, name, params)
+
+        zap.answer = slow
+        kept = w.scan(aargs(w), zap)["requests"]
+        assert (kept["asked"], kept["unanswered"], "alike" in kept) == (12, 0, alike), spent
+
+
+def test_a_scan_that_sent_no_harmless_value_or_one_attack_alone_is_not_named():
+    # New: with nothing to hold beside the attacks nobody can say whose page it is.
+    w = load_active()
+    page, stop, before = {"a"}, {"b"}, [("GET /a", ["1"], {"a"})]
+    assert w.attacks_alike(before, [("GET /a", ["2'"], stop), ("GET /a", ["1'"], stop), ("GET /a", ["3-2"], page)]) is True
+    assert w.attacks_alike(before, [("GET /a", ["2'"], stop), ("GET /a", ["1'"], stop), ("GET /a", ["1"], page)]) is False
+    assert w.attacks_alike(before, [("GET /a", ["1'"], stop), ("GET /a", ["3-2"], page)]) is False
+    assert w.attacks_alike(before, [("GET /b", ["2'"], stop), ("GET /b", ["1'"], stop), ("GET /b", ["3-2"], page)]) is False
+    # One quote mark alone is no attack to compare: what it drew decides nothing, either way.
+    assert w.attacks_alike(before, [("GET /a", ["2'"], stop), ("GET /a", ["1'"], stop), ("GET /a", ["'"], {"c"}), ("GET /a", ["3-2"], page)]) is True
+    assert w.attacks_alike(before, [("GET /a", ["'"], stop), ("GET /a", ['"'], stop), ("GET /a", ["3-2"], page)]) is False
+    assert w.attacks_alike(before, []) is False
+
+
+@pytest.mark.parametrize(("message", "sent"), [
+    ({"requestHeader": "GET http://h/a?q=1%27&r=x HTTP/1.1\r\n", "requestBody": ""}, ("GET /a", ["1'", "x"])),
+    ({"requestHeader": "POST http://h HTTP/1.1\r\n", "requestBody": "a=1&b=%22"}, ("POST /", ["1", '"'])),
+    ({"requestHeader": "POST http://h/x HTTP/1.1\r\n", "requestBody": '{"a": {"b": ["1\' OR"]}, "c": 5}'}, ("POST /x", ["5", "1' OR"])),
+    ({"requestHeader": "POST http://h/x HTTP/1.1\r\n", "requestBody": '{"a": '}, None),
+    ({"requestHeader": "POST http://h/x HTTP/1.1\r\n", "requestBody": "[" * 100000}, None),
+    ({"requestHeader": "GET", "requestBody": ""}, None), ({}, None),
+], ids=["a-query", "a-form", "json", "broken-json", "deep-json", "no-request-line", "nothing"])
+def test_the_values_of_a_request_are_read_from_its_query_and_its_body(message, sent):
+    assert load_active().values_sent(message) == sent
+
+
+def test_a_scan_whose_attacks_were_refused_says_so_and_keeps_the_word_beside_it():
+    w = load_active()
+    kept = w.scan(aargs(w), scan_of(lambda v: (REFUSED, "stopped") if attack(v) else "item"))["requests"]
+    assert kept["refused"] == {"403": 7} and kept["blocked"] is False and kept["alike"] == "attacks"
+    assert "alike" not in w.scan(aargs(w), scan_of(lambda v: (REFUSED, "stopped") if v is not None else "item", spider=("/", "/a?q=9")))["requests"]
+
+
+@pytest.mark.parametrize(("pages", "alike"), [
+    ([("/robots.txt", OK, "Stopped, ID 1234567890"), ("/sitemap.xml", OK, "Stopped, ID 9876543210"), ("/", OK, "Stopped, ID 5555555555")], True),
+    ([("/robots.txt", MOVED + "\r\nLocation: /login?next=/robots.txt", ""), ("/", MOVED + "\r\nlocation: /login?next=/", ""), ("/login?next=/", OK, "Sign in")], True),
+    ([("/robots.txt", OK, "none"), ("/", OK, "Home")], False),
+    ([("/", OK, "one page")], False),
+    ([("/robots.txt", REFUSED, "no"), ("/", REFUSED, "no")], False),
+], ids=["one-page-for-all", "a-sign-in", "a-home-page", "one-page-alone", "refused-throughout"])
+def test_a_baseline_whose_every_address_got_one_reply_says_so(answers, monkeypatch, tmp_path, capsysbinary, pages, alike):
+    # Failed before, each True.
+    w = load_wrapper()
+    held = [{**sent(path, status=status), "responseBody": body} for path, status, body in pages]
+    rc, _zap, _started = run_wrapper(w, monkeypatch, tmp_path, answers(OK_REPLY).port, held, sent_counts={f"{SEND}.success": str(len(held))})
+    out, err = capsysbinary.readouterr()
+    assert rc == 0, err.decode()[-800:]
+    kept = json.loads(out.splitlines()[-1])["knight-requests"]
+    assert (kept.get("alike") == "pages") is alike and kept["asked"] == len(pages)
+
+
+def test_comparing_a_baselines_replies_takes_half_of_the_counts_time_at_most(monkeypatch):
+    w = load_wrapper()
+    clock = [0.0]
+    monkeypatch.setattr(w, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    read = w.messages
+    for spent, alike in ((w.COUNT_SECONDS / 2, True), (w.COUNT_SECONDS / 2 + 1, False)):
+        monkeypatch.setattr(w, "messages", lambda *a, spent=spent, **kw: clock.__setitem__(0, clock[0] + spent) or read(*a, **kw))
+        zap = stub_zap(w, [sent("/robots.txt"), sent("/")], sent_counts={f"{SEND}.success": "2"})
+        assert w.sends(zap) == (0, 0)
+        kept = w.requests_pair(wargs(w), zap, (0, 0), True)
+        assert (kept["asked"], kept["unanswered"], "alike" in kept) == (2, 0, alike), spent
+
+
+def test_a_baseline_that_lost_a_page_says_nothing_was_alike(monkeypatch):
+    w = load_wrapper()
+    zap = stub_zap(w, [sent("/robots.txt"), sent("/")], sent_counts={f"{SEND}.success": "2", f"{SEND}.failure": "1"})
+    w.sends(zap)
+    assert w.requests_pair(wargs(w), zap, (0, 0), True) == {"asked": 3, "unanswered": 1}

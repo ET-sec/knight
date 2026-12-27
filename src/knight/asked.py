@@ -3,13 +3,14 @@
 A scanner that asks a target which stopped answering finds nothing, and so does one that asked a target with nothing
 to find. A run record tells the two apart by one key, `requests`: how many checks the tool sent and how many of them got
 no answer, `{"asked": 100, "unanswered": 3}`, and for an AI endpoint how many it refused with a 4xx, `refused`, a third
-number only a call with one holds, since a refusal is an answer and still no word of the model; or None when the tool should have counted and nobody can read its count.
+number only a call with one holds, since a refusal is an answer and still no word of the model. A web target that refused some of them
+adds how many, by status, and whether it answered none of them in another way (`refusals`). It is None when the tool should have counted and nobody can read its count.
 A record with no such key is an older one, or one of a tool that cannot say.
 
 `state` turns the pair into one of four words, and no share of answers moves a call from one to another:
 
 - `whole`: every check was answered, and none refused;
-- `partial`: some were and some were not, so what did not match is not shown absent;
+- `partial`: some were and some were not, or the target refused some by status, so what did not match is not shown absent;
 - `inconclusive`: none was, each unanswered or refused, or the count could not be read;
 - `not_known`: the record holds no count. A tool this module has never heard of reads so, never as whole.
 
@@ -82,28 +83,59 @@ def _pair(asked: Any, unanswered: Any, refused: Any = 0) -> dict[str, int] | Non
     return {"asked": asked, "unanswered": unanswered, **({"refused": refused} if refused else {})}
 
 
+def _told(body: dict[str, Any]) -> tuple[bool, Any]:
+    """Whether a run record says anything of its count, and what it says, as it stands there."""
+    if "requests" in body:
+        return True, body["requests"]
+    if "nuclei_requests" in body:  # nuclei's count stands under a key of its own (run.nuclei_count)
+        return True, body["nuclei_requests"]
+    note = body.get("stealth")
+    if isinstance(note, dict):
+        return True, note.get("requests")
+    checks = body.get("web_checks")
+    if isinstance(checks, list) and checks and all(isinstance(c, dict) and "proxy_forwarded" in c for c in checks):
+        told = [{name: c.get(key) for name, key in (("asked", "proxy_forwarded"), ("unanswered", "proxy_upstream_failed"), ("refused", "proxy_target_refused"),
+                                                    ("blocked", "proxy_target_blocked")) if key in c} for c in checks]
+        return True, told[0] if all(one == told[0] for one in told) else None
+    return False, None
+
+
 def held(body: dict[str, Any]) -> tuple[bool, dict[str, int] | None]:
     """Whether a run record says anything of its count, and the pair it holds, None for one nobody can read.
 
     The disguised crawl keeps its pair in its `stealth` note, whose word is None when it holds no sound one.
     The Web Cache Vulnerability Scanner's records have held its proxy's own two counts since before the key, the same
     two on each (parse.wcvs_json_v1), so they are read here and never written twice."""
-    if "requests" in body:
-        given = body["requests"]
-        return True, _pair(given.get("asked"), given.get("unanswered"), given.get("refused", 0)) if isinstance(given, dict) else None
-    if "nuclei_requests" in body:  # nuclei's count stands under a key of its own (run.nuclei_count)
-        given = body["nuclei_requests"]
-        return True, _pair(given.get("asked"), given.get("unanswered")) if isinstance(given, dict) else None
-    note = body.get("stealth")
-    if isinstance(note, dict):
-        given = note.get("requests")
-        return True, _pair(given.get("asked"), given.get("unanswered")) if isinstance(given, dict) else None
-    checks = body.get("web_checks")
-    if isinstance(checks, list) and checks and all(isinstance(c, dict) and "proxy_forwarded" in c for c in checks):
-        counts = {(c.get("proxy_forwarded"), c.get("proxy_upstream_failed")) for c in checks
-                  if type(c.get("proxy_forwarded")) is int and type(c.get("proxy_upstream_failed")) is int}
-        return True, _pair(*counts.pop()) if len(counts) == 1 else None
-    return False, None
+    says, given = _told(body)
+    if not isinstance(given, dict):
+        return says, None
+    refused = given.get("refused", 0)
+    # An AI endpoint's refusals are one number, and a web target's are named by status beside `blocked` (refusals). Neither reads as the other.
+    named = isinstance(refused, dict) or "blocked" in given
+    pair = _pair(given.get("asked"), given.get("unanswered"), 0 if named else refused)
+    # Refusals nobody can read leave no sound count: without this the pair alone would read as answered in full.
+    if pair is not None and named and not parse.sound_refusals(pair["asked"], pair["unanswered"], refused, given.get("blocked")):
+        pair = None
+    if pair is not None and "alike" in given and given["alike"] not in parse.ALIKE:
+        pair = None
+    return says, pair
+
+
+def refusals(body: dict[str, Any]) -> tuple[dict[str, int], bool]:
+    """How many of a call's checks its target refused, by status, and whether every answer it gave was a refusal, so that nothing behind
+    the block was tested. One is enough to keep a call from reading as whole: the one path a target refused may be
+    the one that would have matched. ({}, False) for a record that names none, as an AI endpoint's, whose refusals are one number."""
+    _says, given = _told(body)
+    if not isinstance(given, dict) or not isinstance(given.get("refused"), dict) or held(body)[1] is None:
+        return {}, False
+    return given["refused"], given["blocked"]
+
+
+def alike(body: dict[str, Any]) -> str | None:
+    """What of a call its target answered with one and the same reply, a word of parse.ALIKE, or None. Such a
+    call never reads as whole: a filter answered it, or an application that says the same whatever it is asked."""
+    _says, given = _told(body)
+    return given.get("alike") if isinstance(given, dict) and held(body)[1] is not None else None
 
 
 def looks(data: dict[str, Any]) -> bool:
@@ -143,12 +175,12 @@ def counted(data: dict[str, Any], body: dict[str, Any]) -> str:
 
 def state(data: dict[str, Any], body: dict[str, Any], attacks: bool = True) -> str:
     """What is known of a finished call, one of STATES: its own count's word, and never `whole` when its relay lost a
-    connection, for a disguised crawl that stopped or whose pages' own requests the relay refused, for
+    connection, when its target refused a check by status (refusals) or answered all alike (alike), for a disguised crawl that stopped or whose pages' own requests the relay refused, for
     an API map handed only the first of its scripts or with a script its reader left part of (map_short), or for a nuclei call whose answers
     leave something open (nuclei_left); nor, with `attacks`, for an attack that stopped early
     (attack_short), which knight.report/15 is the first to read, so a report of version 14 renders again as it was."""
     word = counted(data, body)
-    short = lost(body) or crawl_short(body) or map_short(body) or nuclei_left(body) or (attacks and attack_short(data, body))
+    short = lost(body) or refusals(body)[0] or alike(body) or crawl_short(body) or map_short(body) or nuclei_left(body) or (attacks and attack_short(data, body))
     return "partial" if word == "whole" and short else word
 
 

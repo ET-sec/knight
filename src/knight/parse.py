@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import calendar
+import copy
 import hashlib
 import html
 import ipaddress
@@ -41,6 +42,9 @@ from knight.verify import VerifyError, web
 # The statuses a proxy or a gateway gives for a server that did not answer it, containers/agent-probe/probe.py's
 # NO_SERVICE. A reply that has one shows nothing of the target, so no count and no report takes it for its answer.
 GATEWAY = frozenset({429, 502, 503, 504})
+# The statuses of a block: the target, or a filter in front of it, refused the request or failed at
+# it, so what was asked for was not seen. Those of GATEWAY among them count as no answer too.
+BLOCKS = frozenset({401, 403, 407, 429, *range(500, 600)})
 
 MAX_INPUT = 16 * 1024 * 1024
 MAX_FIELD = 256
@@ -148,9 +152,29 @@ def utf8(data: bytes, what: str) -> str:
 
 
 # The last line of output a wrapper of Knight's that counts writes after everything its tool wrote: how many requests the
-# run made, how many of them got no answer and, on a run with one, how many the endpoint refused, or null when it lost
-# count. Only the last line is ever read as one, so a target whose words the tool prints cannot write it.
-COUNT_LINE = re.compile(rb'\{"knight-requests":(?:null|\{"asked":(0|[1-9][0-9]{0,6}),"unanswered":(0|[1-9][0-9]{0,6})(?:,"refused":([1-9][0-9]{0,6}))?\})\}')
+# run made and how many of them got no answer, or null when it lost count. Refusals come in two forms, and a line holds one:
+# an AI endpoint's as one number, and a web target's by status, with whether that was every answer it gave. A web tool may add
+# the word for what was answered alike. Only the last line is ever read as one, so a target whose words the tool prints cannot write it.
+COUNT_LINE = re.compile(rb'\{"knight-requests":(?:null|\{"asked":(0|[1-9][0-9]{0,6}),"unanswered":(0|[1-9][0-9]{0,6})'
+                        rb'(?:,"refused":([1-9][0-9]{0,6})'
+                        rb'|(?:,"refused":(\{"[45][0-9]{2}":[1-9][0-9]{0,6}(?:,"[45][0-9]{2}":[1-9][0-9]{0,6}){0,103}\}),"blocked":(true|false))?'
+                        rb'(?:,"alike":"(attacks|pages|anywhere)")?)\})\}')
+# What a wrapper saw answered with one and the same reply: every attack, every page, or every page and an
+# address nobody made. A filter that sends its own page with a 200 or a 404 is seen by nothing else.
+ALIKE = ("attacks", "pages", "anywhere")
+
+
+def sound_refusals(asked: int, unanswered: int, refused: Any, blocked: Any) -> bool:
+    """Whether `refused` is a count's refusals by status, `{"403": 14}`, each a status of BLOCKS, and `blocked` a plain yes or no.
+    Those a gateway sent are among the `unanswered`, and the rest among the answered. A yes stands only when each answer of the
+    target's own was a refusal, and none a 401: a login that turns an attack down answers so."""
+    if type(refused) is not dict or not refused or type(blocked) is not bool:
+        return False
+    if not all(type(code) is str and re.fullmatch(r"[0-9]{3}", code, re.ASCII) and int(code) in BLOCKS and type(n) is int and n > 0 for code, n in refused.items()):
+        return False
+    gateways = sum(n for code, n in refused.items() if int(code) in GATEWAY)
+    own = sum(refused.values()) - gateways
+    return gateways <= unanswered and own <= asked - unanswered and not (blocked and own - refused.get("401", 0) < asked - unanswered)
 
 
 def split_count(data: bytes) -> tuple[bytes, bytes | None]:
@@ -377,6 +401,7 @@ def scrapling_crawl_summarized_v1(data: bytes) -> dict[str, Any]:
     (a form action, a redirect, a script) is kept only when it stays on the
     origin.
     """
+    data, _count = split_count(data)  # counts.said_counts_v1 reads the count
     if len(data) > MAX_INPUT:
         raise ParseError(f"crawl output is larger than {MAX_INPUT} bytes")
     lines = utf8(data, "crawl output").splitlines()
@@ -6101,7 +6126,8 @@ WCVS_RESULT_KEYS = {"technique", "hasError", "errorMessages", "isVulnerable", "c
 WCVS_CHECK_REQUIRED = {"identifier", "reason", "request"}
 WCVS_CHECK_KEYS = WCVS_CHECK_REQUIRED | {"reflections", "secondRequest"}
 WCVS_REQUEST_KEYS = {"curlCommand", "request", "response"}
-# Every key a WCVS record holds, in this order.
+# Every key a WCVS record holds, in this order. One of a run whose target refused some requests by status holds two more,
+# `proxy_target_refused` and `proxy_target_blocked`.
 WCVS_KEYS = ("scheme", "host", "port", "technique", "vulnerable", "error", "indicator", "checks", "reflected",
              "status_changed", "length_changed", "cached", "proxy_forwarded", "proxy_upstream_failed", "proxy_refused")
 
@@ -6168,10 +6194,11 @@ def _wcvs_count(value: Any) -> int:
     return value
 
 
-def _wcvs_proxy(value: Any) -> tuple[int, int, dict[str, int]]:
+def _wcvs_proxy(value: Any) -> tuple[int, int, dict[str, int], dict[str, Any]]:
     """The proxy's forwarded count, the count of requests the target did not answer
-    and its refused count under each reason, from the key the wrapper put first."""
-    if type(value) is not dict or set(value) != {"forwarded", "upstream_failed", "refused"}:
+    and its refused count under each reason, from the key the wrapper put first; and the record's two
+    keys for what the target refused by status, from its key `target`, none when the wrapper wrote none."""
+    if type(value) is not dict or set(value) - {"target"} != {"forwarded", "upstream_failed", "refused"}:
         raise ParseError(f"{WCVS}: the proxy's counts are not exactly forwarded, upstream_failed and refused")
     refused = value["refused"]
     if type(refused) is not dict or set(refused) != set(WCVS_REFUSALS):
@@ -6185,7 +6212,12 @@ def _wcvs_proxy(value: Any) -> tuple[int, int, dict[str, int]]:
         raise ParseError(f"{WCVS}: the proxy forwarded no request")
     if failed >= forwarded:
         raise ParseError(f"{WCVS}: the target answered no request the proxy forwarded")
-    return forwarded, failed, counts
+    if "target" not in value:
+        return forwarded, failed, counts, {}
+    target = value["target"]
+    if type(target) is not dict or set(target) != {"refused", "blocked"} or not sound_refusals(forwarded, failed, target["refused"], target["blocked"]):
+        raise ParseError(f"{WCVS}: the proxy's counts of what the target refused do not fit its other counts")
+    return forwarded, failed, counts, {"proxy_target_refused": target["refused"], "proxy_target_blocked": target["blocked"]}
 
 
 def _wcvs_request(value: Any) -> None:
@@ -6215,7 +6247,7 @@ def _wcvs_check(check: Any, counts: dict[str, int]) -> None:
         _wcvs_request(check["secondRequest"])
 
 
-def _wcvs_result(result: Any, host: str, port: int, indicator: str | None, proxy: tuple[int, int, dict[str, int]]) -> dict[str, Any]:
+def _wcvs_result(result: Any, host: str, port: int, indicator: str | None, proxy: tuple[int, int, dict[str, int], dict[str, Any]]) -> dict[str, Any]:
     result = _wcvs_keys(result, WCVS_RESULT_KEYS, WCVS_RESULT_KEYS, "a result")
     technique = result["technique"]
     if type(technique) is not str or technique not in WCVS_TECHNIQUES:
@@ -6244,6 +6276,7 @@ def _wcvs_result(result: Any, host: str, port: int, indicator: str | None, proxy
         "proxy_forwarded": proxy[0],
         "proxy_upstream_failed": proxy[1],
         "proxy_refused": dict(proxy[2]),
+        **copy.deepcopy(proxy[3]),
     }
 
 
@@ -6256,7 +6289,7 @@ def wcvs_json_v1(data: bytes) -> list[dict[str, Any]]:
     the knightcb cache buster, a cache header WCVS does not name, a website with no technique result, a technique
     Knight does not ask for or one named twice, a reason WCVS does not write, a value of the wrong type, a flag that
     disagrees with the checks or results under it, and proxy counts (WCVS_PROXY) that are not exactly forwarded,
-    upstream_failed and refused, each a whole number, with forwarded at least 1, upstream_failed below it and one refused
+    upstream_failed, refused and at most target, each a whole number, with forwarded at least 1, upstream_failed below it and one refused
     count for each reason in WCVS_REFUSALS. A refusal names a key, never a value. A record keeps no text of a request, a response, a
     reflection, an error, the command or the config; each record keeps the proxy's counts of the whole run.
     """

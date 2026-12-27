@@ -61,12 +61,14 @@ again when it ends; it exits 1 on a fatal error. The script takes the one
 report WCVS left in /tmp/out/ only when its duration is one Go writes for a
 finished scan, it names exactly the call's URL, WCVS found the knightcb
 buster, the proxy forwarded at least one request and the target answered at
-least one of them. Then it prints the
-report's bytes on standard output with one key put first, knight_proxy,
+least one of them. Then it prints the report's bytes on standard output with one key put first, knight_proxy,
 which holds the proxy's forwarded count, every request it sent on, the count
 of those the target did not answer (upstream_failed, so it answered the
 difference) and its refused count under every
-reason, prints one line of the proxy's counts on standard
+reason, and, when the target refused some of them by status
+(BLOCKS), a key target with how many of each and whether that was every
+answer it gave, a 401 left out. A reply with a status of GATEWAY is a gateway's word
+for a target that gave none, so it counts under upstream_failed too. Then it prints one line of the proxy's counts on standard
 error, and exits 0. A report that already holds knight_proxy is refused. Anything else prints nothing on standard
 output, the counts and one fixed line on standard error, and exits 2.
 Knight's parser, parse.wcvs_json_v1, reads the report. Standard library
@@ -129,6 +131,12 @@ HOP = frozenset((b"connection", b"keep-alive", b"proxy-connection"))
 REASONS = ("connect", "line_break", "head_size", "incomplete", "request_line", "method", "path", "header", "host",
            "transfer_encoding", "content_length", "buster", "pipelined")
 PROXY_KEY = "knight_proxy"
+# The statuses a proxy or a gateway answers with for a target that did not, held equal to knight.parse.GATEWAY by a test, and
+# those by which a target or a filter refuses a request. Any other 5xx is no refusal here: a site that fails on a poisoned
+# request is what one of the techniques looks for.
+GATEWAY = frozenset({429, 502, 503, 504})
+BLOCKS = frozenset({401, 403, 407}) | GATEWAY
+STATUS = re.compile(rb"HTTP/1\.[0-9] ([0-9]{3})(?=[ \r\n]|$)")
 REPORT_NAME = re.compile(r"WCVS_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}_[A-Za-z0-9]{8}_Report\.json")
 # What Go's time.Duration.String writes: 0s, a count of ns, µs or ms under a second, or hours, minutes and seconds.
 GO_DURATION = re.compile(r"0s|(?:[0-9]+h)?(?:[0-9]+m)?[0-9]+(?:\.[0-9]+)?s|[0-9]+(?:\.[0-9]+)?(?:ms|µs|ns)")
@@ -415,7 +423,7 @@ class Proxy:
             drawn = buster()
         self.buster = drawn
         self.counts: dict[str, Any] = {"key_checks": 0, "connects": 0, "forwarded": 0, "buster_added": 0, "buster_kept": 0,
-                             "upstream_failed": 0, "refused": {}}
+                             "upstream_failed": 0, "refused": {}, "blocks": {}}
         self._lock = threading.Lock()
         self._last = 0.0
         self._stopping = threading.Event()
@@ -511,10 +519,18 @@ class Proxy:
         self.counts["buster_kept" if kept else "buster_added"] += 1
         self._forward(conn, out + body)
 
+    def _read_status(self, head: bytes) -> None:
+        """Count one reply by its status. A gateway's leaves its request among those the target did not answer."""
+        found = STATUS.match(head)
+        status = int(found[1]) if found is not None else 0
+        self.counts["upstream_failed"] += status in GATEWAY
+        if status in BLOCKS:
+            self.counts["blocks"][str(status)] = self.counts["blocks"].get(str(status), 0) + 1
+
     def _forward(self, conn: socket.socket, request: bytes) -> None:
         """Send one request to the target and its reply back to WCVS. forwarded counts each request the proxy sends on,
         reached or not, and upstream_failed each of those the target did not answer with an HTTP/1 reply head, whether
-        it could not be reached, sent none or sent something else, so the target answered the difference; once a head
+        it could not be reached, sent none or sent something else, or a gateway answered for it, so the target answered the difference; once a head
         came back, a failure on WCVS's side of the tunnel counts nothing."""
         self._pace()
         self.counts["forwarded"] += 1
@@ -528,6 +544,7 @@ class Proxy:
                     return
                 answered = True
                 head, rest = found
+                self._read_status(head)
                 conn.sendall(_response_head(head) + rest)
                 sent = len(rest)
                 while sent < MAX_RESPONSE:
@@ -551,10 +568,12 @@ class Proxy:
 
     def report_counts(self) -> dict[str, Any]:
         """The counts the report carries to the records: requests forwarded, those the target did not answer,
-        and refusals under every reason, 0 or more."""
-        refused = self.counts["refused"]
+        and refusals under every reason, 0 or more; and what the target refused, by status, when it did."""
+        refused, blocks = self.counts["refused"], self.counts["blocks"]
+        own = sum(n for code, n in blocks.items() if code != "401" and int(code) not in GATEWAY)
         return {"forwarded": self.counts["forwarded"], "upstream_failed": self.counts["upstream_failed"],
-                "refused": {reason: refused.get(reason, 0) for reason in REASONS}}
+                "refused": {reason: refused.get(reason, 0) for reason in REASONS},
+                **({"target": {"refused": dict(sorted(blocks.items())), "blocked": own == self.counts["forwarded"] - self.counts["upstream_failed"]}} if blocks else {})}
 
 
 def key_check(proxy: Proxy, a: str, b: str) -> bool:

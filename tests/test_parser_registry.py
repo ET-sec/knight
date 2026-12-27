@@ -228,6 +228,11 @@ def _smugglex_answered():
                             "HTTP/1.1 504 Gateway Timeout")).encode()
 
 
+def _wcvs_refused():
+    # A run whose target refused some requests by status holds two keys more.
+    return json.dumps(_with(_recorded("wcvs", "made-up.json"), ("knight_proxy", "target"), {"refused": {"403": 9, "503": 2}, "blocked": False})).encode()
+
+
 def _wcvs_unmarked():
     # Built by hand from the made-up Web Cache Vulnerability Scanner fixture: WCVS names no cache
     # header for the site, so the indicator is seen empty as well as set.
@@ -429,7 +434,7 @@ OUTPUTS = {
     # The made-up Web Cache Vulnerability Scanner fixture, built from the shape WCVS 2.0.0's source writes,
     # the case built by hand from it that names no cache header, and the report of the staging lab recorded from a live
     # run, through the wrapper.
-    "wcvs_json_v1": [(FIXTURES / "wcvs" / "made-up.json").read_bytes(), _wcvs_unmarked(),
+    "wcvs_json_v1": [(FIXTURES / "wcvs" / "made-up.json").read_bytes(), _wcvs_unmarked(), _wcvs_refused(),
                      (FIXTURES / "wcvs" / "lab.json").read_bytes()],
     # Built by hand as signin.py --seed prints them: a seeded read whole, one whose write
     # timed out (the canary's hash kept, no write status, no rounds), and one refused before any connection.

@@ -441,6 +441,8 @@ def _environments(value: Any) -> str:
     return "; ".join(f"{word}: {', '.join(targets) or 'none'}" for word, targets in groups.items())
 
 
+# The one request a tool may send for a page the target never named (containers/crawler/crawl.py), said to whoever signs.
+CRAWL_STRANGER = "a crawl answered alike throughout asks for one address nobody has, /knight- and twelve random hex characters"
 # What summary puts between its parts. separator_problem keeps it out of every value the summary prints.
 SEPARATOR = "; "
 # The words of an api_definitions entry the summary prints bare, the scope schema's lists (held equal by a test); any
@@ -737,6 +739,7 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None, chain: Ite
         f"capture {_items(scope.get('capture')) or 'none'}",
         f"techniques {_techniques(scope)}",
         f"recheck {_recheck(scope)}",
+        CRAWL_STRANGER,
     ]
     # The address families, only when the scope names one, so the signer sees that IPv6 is on. Absent reads [4].
     if "address_families" in scope or "resolved_families" in scope:

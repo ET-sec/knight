@@ -270,6 +270,48 @@ def test_zaps_active_scan_shows_an_answer_only_by_a_count_it_can_read(kept, show
     assert asked().answered(data, {"call": {}, "alerts": [], **kept}) is shows
 
 
+@pytest.mark.parametrize(("more", "word", "said"), [
+    ({"refused": {"403": 40}, "blocked": True}, "partial", ({"403": 40}, True)),
+    ({"refused": {"401": 1}, "blocked": False}, "partial", ({"401": 1}, False)),
+    ({"refused": {"403": 41}, "blocked": True}, "inconclusive", ({}, False)),
+    ({"refused": {"403": 1}}, "inconclusive", ({}, False)),
+    ({"refused": None, "blocked": False}, "inconclusive", ({}, False)),
+    ({}, "whole", ({}, False)),
+], ids=["all", "one-is-enough", "more-than-were-asked", "half-of-it", "none-nobody-can-read", "an-older-count"])
+def test_a_call_whose_target_refused_a_check_never_reads_as_whole(more, word, said):
+    # Failed before: a target that answered 403 to all forty was `whole`, and got no line.
+    data, held = {"lane": "web", "tool": "zap", "profile": "baseline", "target": "juice-shop.lab.test"}, body({"asked": 40, "unanswered": 0, **more})
+    assert asked().state(data, held) == word and asked().refusals(held) == said
+    assert asked().answered(data, held) is True
+    # A later scan of the same job nothing was refused in answers for it, and not the other way round.
+    clean = body({"asked": 40, "unanswered": 0})
+    assert asked().left_open([(3, data, held), (5, data, clean)]) == []
+    assert asked().left_open([(3, data, clean), (5, data, held)]) == ([] if word == "whole" else [5])
+
+
+def test_the_cache_scanners_refusals_are_read_from_its_checks():
+    # Failed before: a run every request of which drew a 403 was `whole`.
+    row = {"technique": "headers", "proxy_forwarded": 40, "proxy_upstream_failed": 2}
+    wcvs = {"lane": "web", "tool": "web-cache-vulnerability-scanner", "profile": "scan"}
+    refused = {**row, "proxy_target_refused": {"403": 38, "503": 2}, "proxy_target_blocked": True}
+    one = {**row, "proxy_upstream_failed": 0, "proxy_target_refused": {"403": 1}, "proxy_target_blocked": False}
+    assert asked().refusals(body(web_checks=[refused, dict(refused, technique="cookies")])) == ({"403": 38, "503": 2}, True)
+    assert asked().state(wcvs, body(web_checks=[one])) == "partial" and asked().state(wcvs, body(web_checks=[{**row, "proxy_upstream_failed": 0}])) == "whole"
+    assert asked().held(body(web_checks=[refused, row])) == (True, None)
+    assert asked().held(body(web_checks=[{**refused, "proxy_target_refused": {"403": 39}}])) == (True, None)
+
+
+def test_a_call_answered_with_one_reply_never_reads_as_whole():
+    # Failed before: it was `whole`.
+    data = {"lane": "web", "tool": "zap", "profile": "active", "target": "juice-shop.lab.test"}
+    for word in parse().ALIKE:
+        held = body({"asked": 40, "unanswered": 0, "alike": word})
+        assert asked().alike(held) == word and asked().state(data, held) == "partial" and asked().answered(data, held) is True
+    assert asked().alike(body({"asked": 40, "unanswered": 0})) is None and asked().alike(body()) is None
+    odd = body({"asked": 40, "unanswered": 0, "alike": "clean"})
+    assert asked().alike(odd) is None and asked().state(data, odd) == "inconclusive"
+
+
 def test_a_whole_run_clears_nothing_that_came_after_it():
     assert asked().left_open([(7, NMAP, body(WHOLE)), (9, NMAP, body(PART))]) == [9]
     assert asked().left_open([(7, NMAP, body()), (8, NMAP, body(WHOLE)), (9, NMAP, body(None))]) == [9]

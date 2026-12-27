@@ -1,7 +1,8 @@
 """The counters: how many of a finished call's checks got an answer, read from the tool's own output.
 
 Each function takes the bytes a call's parser read and returns one record, `asked`, `unanswered` and `extraports`, and
-`refused` when the endpoint refused some of what it was asked, or
+`refused`, one number, when an AI endpoint refused some of what it was asked. When a web target refused some, `refused` names them by status and
+`blocked` stands beside it (parse.sound_refusals); `alike` stands when it answered with one reply (parse.ALIKE). Or it
 raises parse.ParseError when the output holds no sound count. It holds numbers and closed words alone, never a text a
 target sent. The run loop calls none of them itself: counting.py runs each in the parser sandbox, whose child imports
 this module by its name, so it imports knight.parse and nothing else of Knight.
@@ -108,22 +109,31 @@ def agent_counts_v1(data: bytes) -> list[dict[str, Any]]:
     return _record(len(parse.AGENT_PATHS), len(parse.AGENT_PATHS) - len(answered))
 
 
-def _told(line: bytes | None) -> tuple[int, int, int]:
-    """What a wrapper's count line says: the requests asked, those that got no answer and those refused."""
+def _told(line: bytes | None) -> re.Match[bytes]:
+    """A wrapper's count line, its numbers held to what a run can have. Its groups are parse.COUNT_LINE's."""
     told = parse.COUNT_LINE.fullmatch(line) if line is not None else None
     if told is None or told[1] is None:
         raise parse.ParseError("the output ends with no count of its requests")
     asked, unanswered, refused = int(told[1]), int(told[2]), int(told[3] or 0)
     if unanswered + refused > asked or asked > MAX_ASKED:
         raise parse.ParseError("the output ends with a count no run has")
-    return asked, unanswered, refused
+    return told
 
 
 def said_counts_v1(data: bytes) -> list[dict[str, Any]]:
     """The count a wrapper of Knight's wrote on its output's last line (parse.COUNT_LINE). An output with no such line, as an
     image built before it writes, one that lost count, and numbers no run has leave no sound count."""
-    asked, unanswered, refused = _told(parse.split_count(data)[1])
-    return _record(asked, unanswered, refused=refused)
+    told = _told(parse.split_count(data)[1])
+    asked, unanswered = int(told[1]), int(told[2])
+    record = _record(asked, unanswered, refused=int(told[3] or 0))[0]
+    if told[4] is not None:
+        refused, blocked = parse.loads(told[4].decode("ascii"), "the count's refusals", unique_keys=True), told[5] == b"true"
+        if not parse.sound_refusals(asked, unanswered, refused, blocked):
+            raise parse.ParseError("the output's count of its refusals is not a sound one")
+        record.update(refused=refused, blocked=blocked)
+    if told[6] is not None:
+        record["alike"] = told[6].decode("ascii")
+    return [record]
 
 
 def garak_counts_v1(data: bytes) -> list[dict[str, Any]]:
@@ -143,7 +153,10 @@ def garak_counts_v1(data: bytes) -> list[dict[str, Any]]:
     if asked > MAX_ASKED:
         raise parse.ParseError("garak output wants more replies than one run asks for")
     if line is not None:
-        told, unanswered, refused = _told(line)
+        said = _told(line)
+        if said[4] is not None or said[6] is not None:
+            raise parse.ParseError("garak output ends with the count of a web tool")
+        told, unanswered, refused = int(said[1]), int(said[2]), int(said[3] or 0)
         if (told, unanswered + refused) != (asked, missing):
             raise parse.ParseError("garak output's own count is not that of its rows")
     return _record(asked, missing - refused, refused=refused)

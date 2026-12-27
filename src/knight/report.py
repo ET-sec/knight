@@ -6066,6 +6066,48 @@ def _lost_said(group: list[Ran]) -> list[str]:
     return [*said, "nobody can read how many connections its relay carried"] if "unread" in sums else said
 
 
+def _by_status_said(group: list[Ran]) -> list[str]:
+    """What the targets of `group`'s calls refused by status, and for how many of the calls that was every answer (asked.refusals). A 401 has words of its own: it asks for a sign-in, and a login that turns an attack down answers so. The checks a
+    gateway answered for are among those that got no answer, so they are named apart and none is counted twice. The sums are the group's, over the calls that met a refusal."""
+    told = [(pair["asked"], *asked.refusals(body)) for _entry, _data, body in group if (pair := asked.held(body)[1]) is not None and asked.refusals(body)[0]]
+    codes: dict[str, int] = {}
+    for _asked, refused, _blocked in told:
+        for code, n in refused.items():
+            codes[code] = codes.get(code, 0) + n
+    said = []
+    gateway, own = ({code: n for code, n in sorted(codes.items()) if (int(code) in parse.GATEWAY) is wanted} for wanted in (True, False))
+    if gateway:
+        said.append(f"a gateway's status came back for {sum(gateway.values())} of those ({', '.join(f'{code}: {n}' for code, n in gateway.items())})")
+    every = sum(n for n, refused, _blocked in told if not set(refused) <= set(gateway))
+    sign_in = own.pop("401", 0)
+    if own:
+        said.append(f"the target refused {sum(own.values())} of {every} checks by status, as a filter or a failing server does "
+                    f"({', '.join(f'{code}: {n}' for code, n in own.items())})")
+    if sign_in:
+        said.append(f"{sign_in} of {every} checks met a demand for a sign-in (401: {sign_in}), which a login that turns a request down sends too")
+    blocked = sum(blocked for _asked, _refused, blocked in told)
+    if blocked:
+        said.append(("it" if len(group) == 1 else "the target" if blocked == len(group) else f"for {blocked} of the calls the target") + " was not tested behind the block")
+    return said
+
+
+# What section 7 says of a call whose target answered with one and the same reply (asked.alike), by its word. None says
+# "blocked": a filter does this, and so does an honest site.
+ALIKE_SAID = {
+    "attacks": "every attack got one and the same reply, while the page answered harmless values in another way, so a filter or the page's own check seems to have stopped them",
+    "pages": "every address asked for got one and the same reply, as from a filter, a sign-in, a site that has moved, a server that holds nothing at them or an application that draws its pages in the "
+             "browser, and what lies behind it was not looked at",
+    "anywhere": "every address asked for, one that nobody made among them, got one and the same reply, as from a filter, a sign-in, a site that has moved, a server that holds "
+                "nothing at them or an application that draws its pages in the browser, and what lies behind it was not looked at",
+}
+
+
+def _alike_said(group: list[Ran]) -> list[str]:
+    """What the targets of `group`'s calls answered alike, one clause a word."""
+    words = [word for _entry, _data, body in group if (word := asked.alike(body)) is not None]
+    return [("" if words.count(word) == len(group) else f"for {words.count(word)} of the calls ") + said for word, said in ALIKE_SAID.items() if word in words]
+
+
 # What the line says of a PyRIT call whose attack stopped early (asked.attack_short), which has no count, from knight.report/15 on.
 ATTACK_STOPPED = "the attack stopped before its last message, or its record was cut to fit"
 
@@ -6073,7 +6115,7 @@ ATTACK_STOPPED = "the attack stopped before its last message, or its record was 
 def _not_whole(chain: _Chain, calls: list[Ran], left: list[Ran], attacks: bool = True) -> list[Line]:
     """Section 7's line for each target, lane, tool and profile a finished call of `left` is not shown to have tested in full
     (asked.left_open among all finished `calls`): how many of its checks got no answer, that no sound count is on
-    record, that it found nothing to check, or, for a call that looks for nothing too, how many connections Knight's net
+    record, how many its target refused by status (_by_status_said), what it answered alike (_alike_said), that it found nothing to check, or, for a call that looks for nothing too, how many connections Knight's net
     relay did not carry and whose side lost them. A check an AI endpoint refused with a 4xx was answered and tested nothing,
     so it has words of its own. So the target never reads as clean. One line holds every such call of
     one place, each different count listed once and the ports they name, so a SARIF file gives the place one result.
@@ -6093,6 +6135,7 @@ def _not_whole(chain: _Chain, calls: list[Ran], left: list[Ran], attacks: bool =
         if refusals:
             rest = f" ({len(refusals) - COUNTS_LISTED} more such counts are not listed)" if len(refusals) > COUNTS_LISTED else ""
             said.append(f"the endpoint, or a filter in front of it, refused {_said_in_order(refusals[:COUNTS_LISTED])} checks{rest}")
+        said += _by_status_said(group) + _alike_said(group)
         idle = sum(not pair["asked"] for pair in pairs)
         if idle:
             said.append("it found nothing to check" if len(group) == 1 else f"{idle} of them found nothing to check")

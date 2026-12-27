@@ -80,12 +80,20 @@ After the report comes one line more, the last of stdout: how many of the scan's
 The checks are the requests the policy's rules sent. A request that failed got no answer, the spider's included, since
 what a lost page held was never tested, and neither did one a gateway answered for its target with a status of GATEWAY.
 A target that answered nothing at all fails the call with exit 4 and no report.
+
+When the target refused some of them (BLOCKS), the pair says how many by status, a page refused before the attack
+among them, and whether that was every answer the target gave, a 401 being an answer:
+{"asked":40,"unanswered":0,"refused":{"403":40},"blocked":true}. A 500 to an attack is no refusal: it is what a rule looks for.
+
+When every attack got one and the same reply and the page gives another to a harmless value, the pair ends with
+"alike":"attacks": a filter that sends its own page with a 200 is seen by nothing else.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import html
 import itertools
 import http.client
 import ipaddress
@@ -102,6 +110,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from typing import NamedTuple
 
 ZAP_JAR = "/zap/zap-2.17.1.jar"
 JAVA = "/usr/bin/java"
@@ -186,6 +195,8 @@ SEND_COUNTERS = "stats.network.send"
 RULE_DONE = "Complete"
 # The statuses a proxy or a gateway answers with for a target that did not, held equal to knight.parse.GATEWAY by a test.
 GATEWAY = frozenset({429, 502, 503, 504})
+# The statuses of a block, held equal to knight.parse.BLOCKS by the same test.
+BLOCKS = frozenset({401, 403, 407, 429, *range(500, 600)})
 STORED_STATUS = re.compile(r"HTTP/[0-9](?:\.[0-9])? ([0-9]{3})(?: .*)?")
 # History entries that hold no reply of the target's: the types ZAP gives a seed it never sent and a reply it made up,
 # and the phrases it makes replies up with, both as containers/zap/baseline.py pins them.
@@ -1517,9 +1528,122 @@ def history_page(a: argparse.Namespace, zap: Zap, start: int, count: int, deadli
     return messages
 
 
-def gateway_replies(a: argparse.Namespace, zap: Zap, scan_ids: list[str], answered: int) -> tuple[int, int] | None:
+# A run of digits, or an id of eight and more: a filter's page names the incident, and no two pages would be alike.
+VARIES = re.compile(r"[0-9A-Fa-f][0-9A-Fa-f-]{7,}|[0-9]+")
+MAX_FORM = 65536
+
+
+def forms(status: int, place: str, body: str, asked: list[str], by: str) -> set[str]:
+    """The hashes one reply is known by: its status, the place it sends to and the start of its body, once as it came and once with
+    what was asked for replaced by `by`, since many a page prints that. Only a whole word of the page goes, and never what follows a
+    `<`: the path /p would take `</p>` out of its own page's replies alone, /a the start of /about, and the value 1 the end of `<h1`.
+    Two replies are the same when they share a hash."""
+    text = f"{place}\n{body[:MAX_FORM]}"
+    said = {form for word in asked if word for form in (word, urllib.parse.quote(word), urllib.parse.quote(word, safe=""), urllib.parse.quote_plus(word))}
+    whole = [("(?<![0-9A-Za-z])" if one[0].isalnum() else "(?<!<)") + re.escape(one) + ("(?![0-9A-Za-z])" if one[-1].isalnum() else "")
+             for one in sorted(said | {html.escape(form) for form in said}, key=lambda form: (-len(form), form))]
+    bare = re.sub("|".join(whole), lambda _found: by, text) if whole else text
+    return {hashlib.sha256(f"{status} {VARIES.sub('#', one)}".encode("utf-8", "surrogatepass")).hexdigest() for one in (text, bare)}
+
+
+# A value with a character outside this set is one a filter may stop. ZAP's rules send harmless ones too: the page's own value, and
+# sums such as 3-2 and 2/2 (seen in the recorded scan of the built image).
+HARMLESS = re.compile(r"[A-Za-z0-9._~/+-]*")
+
+
+def values_sent(message: dict[str, object]) -> tuple[str, list[str]] | None:
+    """The method and address of one request of ZAP's, and every value its query and its body carry; None for one nobody can read."""
+    header, body = message.get("requestHeader"), message.get("requestBody")
+    first = header.split("\r\n", 1)[0].split(" ") if isinstance(header, str) else []
+    if len(first) != 3:
+        return None
+    try:
+        parts = urllib.parse.urlsplit(first[1])
+        found = [v for _name, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True, max_num_fields=HISTORY_MAX_FIELDS)]
+        left: list[object] = [json.loads(body)] if isinstance(body, str) and body.lstrip()[:1] in ("{", "[") else []
+        while left:
+            one = left.pop()
+            if isinstance(one, (dict, list)):
+                left.extend(one.values() if isinstance(one, dict) else one)
+            else:
+                found.append(str(one))
+        if isinstance(body, str) and body and body.lstrip()[:1] not in ("{", "["):
+            found += [v for _name, v in urllib.parse.parse_qsl(body, keep_blank_values=True, max_num_fields=HISTORY_MAX_FIELDS)]
+    except (ValueError, RecursionError):
+        return None
+    return f"{first[0]} {parts.path or '/'}", found
+
+
+def address_forms(message: dict[str, object]) -> list[str]:
+    """The address of one request as a page may print it: whole, from its path on, its path alone, and the first two decoded."""
+    url = str(message.get("requestHeader")).split("\r\n", 1)[0].split(" ")[1]
+    parts = urllib.parse.urlsplit(url)
+    whole = [url, f"{parts.path}?{parts.query}" if parts.query else parts.path]
+    return [*whole, *(urllib.parse.unquote_plus(one) for one in whole), parts.path]
+
+
+def attacks_alike(before: list[tuple[str, list[str], set[str]]], scan: list[tuple[str, list[str], set[str]]]) -> bool:
+    """Whether every attack got one and the same reply, and it is none that an address gives a value it has, or a harmless one the
+    scan sent. A search that finds nothing answers both alike, so it is no filter; with no harmless value to hold beside them nobody
+    can say. ZAP's analyser asks for addresses the site never named, so those are left out. So is an attack of punctuation alone, such
+    as one quote mark: a page that prints it cannot be told from one that holds it, and the rules always send longer ones."""
+    given: dict[str, set[str]] = {}
+    own: set[str] = set()
+    for place, values, reply in before:
+        given.setdefault(place, set()).update(values)
+        own |= reply
+    attacks: list[set[str]] = []
+    harmless = 0
+    for place, values, reply in scan:
+        if place not in given:
+            continue
+        new = [v for v in values if v not in given[place]]
+        if all(HARMLESS.fullmatch(v) for v in new):
+            own |= reply
+            harmless += bool(new)
+        elif any(re.search("[0-9A-Za-z]", v) for v in new):
+            attacks.append(reply)
+    return len(attacks) > 1 and harmless > 0 and bool(set.intersection(*attacks) - own)
+
+
+class Behind(NamedTuple):
+    """What ZAP's history says of the replies that were not the target's plain word (gateway_replies)."""
+
+    before: int  # requests before the active scans a gateway answered
+    during: int  # and requests of the rules'
+    turned: int  # requests before the active scans the target itself refused by status
+    refused: dict[str, int]  # every refusal by status, a gateway's among them
+    blocked: bool  # whether each answer of the target's own to the rules was a refusal, or each it gave at all when they sent nothing
+    alike: bool = False  # whether every attack got one and the same reply (attacks_alike)
+
+
+def fitted(refused: dict[int, int], most: int) -> dict[int, int]:
+    """`refused` held to `most` in all, the commonest status first: ZAP lists its analyser's few requests as the scan's too."""
+    kept: dict[int, int] = {}
+    for status, n in sorted(refused.items(), key=lambda held: (-held[1], held[0])):
+        if (n := min(n, most - sum(kept.values()))) > 0:
+            kept[status] = n
+    return kept
+
+
+def carries_a_value(message: dict[str, object]) -> bool:
+    """Whether a request of the scans' can be a rule's: it has a query or a body. ZAP's analyser asks for made-up addresses and for the
+    bare origin, with neither (seen in the recorded scan of the built image), and what it drew says nothing of the attacks."""
+    first = str(message.get("requestHeader")).split("\r\n", 1)[0].split(" ")
+    return bool(message.get("requestBody")) or (len(first) == 3 and "?" in first[1])
+
+
+def refused_said(before: dict[int, int], scan: dict[int, int], during: int, answered: int) -> dict[str, int]:
+    """The refusals before the active scans and those of the rules' `answered` requests, `during` of them a gateway's, by status."""
+    gateways = fitted({s: n for s, n in scan.items() if s in GATEWAY}, during)
+    own = fitted({s: n for s, n in scan.items() if s not in GATEWAY}, answered - during)
+    return {str(s): before.get(s, 0) + gateways.get(s, 0) + own.get(s, 0) for s in sorted({*before, *gateways, *own})}
+
+
+def gateway_replies(a: argparse.Namespace, zap: Zap, scan_ids: list[str], answered: int) -> Behind | None:
     """How many replies a gateway gave in the target's place: to the requests before the active scans `scan_ids`, and to the
-    `answered` requests of their rules. Read back from ZAP's own history with no new request to the target. It decides no more
+    `answered` requests of their rules; and how many of either were refused, by status.
+    Read back from ZAP's own history with no new request to the target. It decides no more
     than a count, so a history past its caps or COUNT_SECONDS, or one out of ZAP's shape, gives None and never fails the scan.
 
     ZAP leaves an image out of what it lists, by the path's ending or the reply's type, and still counts its request. So when
@@ -1538,25 +1662,49 @@ def gateway_replies(a: argparse.Namespace, zap: Zap, scan_ids: list[str], answer
         if not isinstance(total, str) or not COUNT.fullmatch(total) or int(total) > HISTORY_MAX_MESSAGES:
             return None
         before = during = own = read = 0
+        answers = 0  # to the requests before the scans, a gateway's left out
+        refused: dict[bool, dict[int, int]] = {True: {}, False: {}}  # by whether the request was the scans'
+        replies: dict[bool, list[tuple[str, list[str], set[str]]]] = {True: [], False: []}
+        late = False  # past half of the count's time no reply is compared any more, so the comparison costs no scan its count
         for start in range(1, int(total) + 1, HISTORY_PAGE):
             for message in history_page(a, zap, start, min(HISTORY_PAGE, int(total) + 1 - start), deadline):
                 if message is OVERSIZED:
                     own += 1
+                    answers += 1  # no block page is that large
                     continue
                 read += sum(len(v) for v in message.values() if isinstance(v, str)) if isinstance(message, dict) else 0
                 if read > HISTORY_MAX_BYTES:
                     return None
                 status = reply_status(message)
+                if status is None:
+                    continue
+                scans = message["id"] in sent
                 if status in GATEWAY:
-                    during += message["id"] in sent
-                    before += message["id"] not in sent
-                elif status is not None:
-                    own += message["id"] in sent
+                    during += scans
+                    before += not scans
+                else:
+                    own += scans
+                    answers += not scans
+                # An application that fails on an attack answered it: a rule looks for that very error.
+                failed_on_it = scans and status >= 500 and status not in GATEWAY
+                if status in BLOCKS and not failed_on_it and (not scans or carries_a_value(message)):
+                    refused[scans][status] = refused[scans].get(status, 0) + 1
+                late = late or time.monotonic() > deadline - COUNT_SECONDS / 2
+                sent_so = values_sent(message) if not late else None
+                if sent_so is not None:
+                    head = [line.partition(":") for line in str(message.get("responseHeader")).split("\r\n")[1:]]
+                    where = next((value.strip() for name, _colon, value in head if name.strip().lower() == "location"), "")
+                    replies[scans].append((*sent_so, set() if failed_on_it else forms(status, where, str(message.get("responseBody")), [*sent_so[1], *address_forms(message)], "/")))
         if own == 0 and during == 0 and sent and answered:
             return None
         # ZAP lists its analyser's few requests as the scan's too and counts them for no rule, so a gateway can have answered
         # more of the scan's requests than the rules sent. The rules' own are never counted twice.
-        return before, answered if own == 0 and during else min(during, answered)
+        during = answered if own == 0 and during else min(during, answered)
+        said = refused_said(refused[False], refused[True], during, answered)
+        turned = sum(n for status, n in refused[False].items() if status not in GATEWAY)
+        # The attacks speak when one was answered, and the pages before them when none was sent.
+        blocked = sum(n for code, n in said.items() if code != "401" and int(code) not in GATEWAY) == (answered - during + turned if answered else answers)
+        return Behind(before, during, turned, said, bool(said) and blocked, not late and attacks_alike(replies[False], replies[True]))
     except (ScanError, OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
         return None
 
@@ -1595,7 +1743,7 @@ def reached(a: argparse.Namespace, start: tuple[int, int] | None, middle: tuple[
 
 
 def requests_pair(a: argparse.Namespace, zap: Zap, readings: tuple[tuple[int, int] | None, tuple[int, int] | None], rules: tuple[str, ...],
-                  scan_ids: list[str], in_full: bool) -> dict[str, int] | None:
+                  scan_ids: list[str], in_full: bool) -> dict[str, object] | None:
     """The scan's checks and how many of them got no answer, or None when ZAP's own numbers do not say. `readings` are
     the send counters at the start and before the active scan; the third is read here, once all is sent. A spider or a scan its
     time limit stopped, and a node the deadline left out (`in_full` false), left checks nobody can count, so they give None. So
@@ -1620,8 +1768,10 @@ def requests_pair(a: argparse.Namespace, zap: Zap, readings: tuple[tuple[int, in
     behind = gateway_replies(a, zap, scan_ids, answered)
     if behind is None:
         return None
-    before, during = behind
-    return {"asked": answered + failed + before, "unanswered": failed + before + during}
+    # A page the target refused before the attack held parameters nobody saw, so it is one check, as a page that was lost is.
+    return {"asked": answered + failed + behind.before + behind.turned, "unanswered": failed + behind.before + behind.during,
+            **({"refused": behind.refused, "blocked": behind.blocked} if behind.refused else {}),
+            **({"alike": "attacks"} if behind.alike and not behind.blocked else {})}
 
 
 # --- the api plan ---------------------------------------------------------------------------------------------------

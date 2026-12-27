@@ -8360,7 +8360,8 @@ def test_wcvs_json_v1_parses_a_made_up_report_and_keeps_no_attacker_text():
                  "X-Cache", "Not finished"):
         assert text not in kept, text
     for record in records:
-        assert list(record) == list(parse.WCVS_KEYS) == list(parsers.REGISTRY["wcvs_json_v1"].fields)
+        # The two keys of a target that refused some requests stand in no other record.
+        assert list(record) == list(parse.WCVS_KEYS) == [key for key, field in parsers.REGISTRY["wcvs_json_v1"].fields.items() if not field.optional]
     parsers.check_records("wcvs_json_v1", records)
     assert parsers.REGISTRY["wcvs_json_v1"].record_field == "web_checks"
     assert parsers.REGISTRY["wcvs_json_v1"].family == "wcvs"

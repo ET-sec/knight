@@ -15174,3 +15174,150 @@ def test_a_red_teaming_finding_dropped_by_whole_sessions_reads_the_same_in_12_an
     for renderer in (FOURTEEN, FIFTEEN):
         for raw in garak_tiers(verified, renderer=renderer)[1:]:
             assert JUDGED_TEN in text_of(section(raw, 6).encode()), renderer
+
+
+# A target that answered 403 to everything read as answered in full, and no line named it. Each test failed before.
+BY_STATUS = "checks by status, as a filter or a failing server does"
+SIGN_IN_TOO = "which a login that turns a request down sends too"
+
+
+def refused(asked, unanswered, codes, blocked):
+    return {"requests": {"asked": asked, "unanswered": unanswered, "refused": codes, "blocked": blocked}}
+
+
+@pytest.mark.parametrize(("count", "said"), [
+    (refused(40, 0, {"403": 40}, True), f"the target refused 40 of 40 {BY_STATUS} (403: 40) and it was not tested behind the block"),
+    (refused(41, 0, {"401": 1}, False), f"1 of 41 checks met a demand for a sign-in (401: 1), {SIGN_IN_TOO}"),
+    (refused(40, 0, {"401": 5, "403": 25, "500": 1}, False),
+     f"the target refused 26 of 40 {BY_STATUS} (403: 25, 500: 1) and 5 of 40 checks met a demand for a sign-in (401: 5), {SIGN_IN_TOO}"),
+    (refused(40, 10, {"403": 30, "503": 10}, True),
+     f"10 of 40 checks got no answer, a gateway's status came back for 10 of those (503: 10), the target refused 30 of 40 {BY_STATUS} (403: 30) "
+     "and it was not tested behind the block"),
+], ids=["every-check", "a-sign-in", "each-status-once", "a-gateways-among-them"])
+def test_a_target_that_refused_checks_is_named_with_its_statuses_in_both_tiers(home, signed, count, said):
+    asked_of("z1", lane="web", tool="zap", profile="active", inputs={"scheme": "http", "port": 3000}, **count)
+    full, clean = both_tiers(signed)
+    for raw in (full, clean):
+        (row,) = rows_with(raw, 7, "Not fully tested: ")
+        assert row[0].endswith(f"tool zap, profile active, 1 call on port 3000: {said}{NOT_SHOWN}"), row[0]
+        (row,) = rows_with(raw, 1, "Finished calls: ")
+        assert "0 were answered in full, 1 in part and 0 not at all" in row[0]
+    assert SCAN["target"] not in clean.decode()
+
+
+def test_the_calls_of_one_place_share_a_line_that_adds_their_refusals_up(home, signed):
+    web = {"lane": "web", "tool": "zap", "profile": "active", "inputs": {"scheme": "http", "port": 3000}}
+    asked_of("z1", **web, **refused(40, 0, {"403": 40}, True))
+    asked_of("z2", **web, **refused(41, 0, {"401": 1, "403": 1}, False))
+    asked_of("z3", **web, requests={"asked": 40, "unanswered": 3})
+    (row,) = rows_with(rendered(signed), 7, "Not fully tested: ")
+    assert row[0].endswith(f", 3 calls on port 3000: 3 of 40 checks got no answer, the target refused 41 of 81 {BY_STATUS} (403: 41), "
+                           f"1 of 81 checks met a demand for a sign-in (401: 1), {SIGN_IN_TOO} and for 1 of the calls the target was not tested behind the block{NOT_SHOWN}")
+    # A later scan of the same job in which nothing was refused answers for the earlier ones.
+    asked_of("z4", **web, requests={"asked": 40, "unanswered": 0})
+    assert rows_with(rendered(signed), 7, "Not fully tested: ") == []
+
+
+def test_the_renderers_before_12_say_nothing_of_refusals(home, signed):
+    asked_of("z1", lane="web", tool="zap", profile="active", inputs={"scheme": "http", "port": 3000}, **refused(40, 0, {"403": 40}, True))
+    report = importlib.import_module("knight.report")
+    for renderer in report.NO_COUNTS:
+        raw = report.render(report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=renderer), "full")
+        assert rows_with(raw, 7, "Not fully tested: ") == [] and "refused 40" not in raw.decode(), renderer
+
+
+@needs_opa
+def test_a_scan_a_filter_answered_403_to_throughout_is_not_tested_behind_the_block(verified, home, docker, monkeypatch):
+    # Through run.execute and the real gate, to the line a client reads.
+    from test_run import ZAP_JUICE_SHOP, ZAP_SCAN
+
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    empty = json.dumps({**json.loads(ZAP_JUICE_SHOP.read_bytes()), "site": []}).encode()
+    docker.stdout = empty + b'\n{"knight-requests":{"asked":4,"unanswered":0,"refused":{"403":4},"blocked":true}}\n'
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    for raw in both_tiers((verified[3], verified[2])):
+        (row,) = rows_with(raw, 7, "Not fully tested: ")
+        assert f"the target refused 4 of 4 {BY_STATUS} (403: 4) and it was not tested behind the block{NOT_SHOWN}" in row[0]
+
+
+@needs_opa
+@pytest.mark.parametrize(("status", "said"), [
+    (403, f"the target refused 4 of 4 {BY_STATUS} (403: 4) and it was not tested behind the block"),
+    (503, "4 of 4 checks got no answer, a gateway's status came back for 4 of those (503: 4) and it was not tested behind the block"),
+], ids=["403-to-all", "503-to-all"])
+def test_a_crawl_a_filter_answered_throughout_is_not_tested_behind_the_block(verified, home, monkeypatch, status, said):
+    # The crawler's own wrapper writes the count, run.execute and the real gate file it, and the report says it in both tiers.
+    # Failed before: the 403s stood in the record and in no line, and a crawl of 503s kept nothing and read as answered.
+    import fakebackend
+    from test_crawler import ORIGIN as SITE
+    from test_crawler import every, load_crawler
+
+    crawler = load_crawler()
+    paths = [path.removeprefix(SITE) for path in every(status)]
+    page = {"kind": "page", "status": status, "content_type": "text/html", "server": "", "powered_by": "", "location": "", "title": "", "forms": [], "scripts": [], "truncated": False}
+    pages = [{**page, "path": path} for path in paths] if status not in crawler.GATEWAY else []
+    lines = [*pages, {"kind": "summary", "pages": len(pages), "reached": True}]
+    count = json.dumps({crawler.COUNT_KEY: crawler.requests_pair(dict.fromkeys(paths, status), set())}, separators=(",", ":"))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["scrapling.fetch"] = lambda r: ("\n".join(json.dumps(line) for line in lines) + f"\n{count}\n").encode()
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    result = run.execute({"engagement": ENGAGEMENT, "run_id": "w1", "lane": "web", "tool": "scrapling", "profile": "fetch", "target": "juice-shop.lab.test",
+                          "inputs": {"scheme": "http", "port": 3000, "max_pages": 50}}, verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    for raw in both_tiers((verified[3], verified[2])):
+        (row,) = rows_with(raw, 7, "Not fully tested: ")
+        assert row[0].endswith(f"tool scrapling, profile fetch, 1 call on port 3000: {said}{NOT_SHOWN}"), row[0]
+        assert len(rows_with(raw, 7, "No answer shown: ")) == (1 if status == 503 else 0)
+
+
+@needs_opa
+def test_a_cache_scan_whose_target_refused_every_request_is_not_tested_behind_the_block(home, tmp_path, monkeypatch):
+    # Through run.execute and the real gate, from the bytes the wrapper prints: signed, against staging, on knight-net. Failed before:
+    # the parser refused the key.
+    import test_run
+    from test_parse import _wcvs_bytes, _wcvs_doc, _wcvs_quiet
+
+    from knight import approval
+
+    target, path, private, public = "juice-shop.lab.test", tmp_path / "net.yaml", tmp_path / "net.key", tmp_path / "net.pub"
+    doc = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))
+    doc["scope"].update(web_daemon="knight-net", environments=[{"target": target, "environment": "staging"}])
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    verified = scope.verify(path, public)
+    _lanes, net, _sock = test_run._two_daemons(monkeypatch, tmp_path)
+    test_run._net_rows(monkeypatch)
+    said = _wcvs_doc()
+    _wcvs_quiet(said)
+    said["websites"][0]["url"] = f"http://{target}:3000/"
+    said["knight_proxy"] = {"forwarded": 40, "upstream_failed": 0, "refused": dict.fromkeys(parse.WCVS_REFUSALS, 0), "target": {"refused": {"403": 40}, "blocked": True}}
+    net.answers["web-cache-vulnerability-scanner.scan"] = lambda r: _wcvs_bytes(said)
+    call = {"engagement": ENGAGEMENT, "run_id": "c1", "lane": "web", "tool": "web-cache-vulnerability-scanner", "profile": "scan", "target": target,
+            "inputs": {"scheme": "http", "port": 3000}}
+    signed_call = approval.sign(run.execute(dict(call), verified, public, dry_run=True).call, "operator-1", private)
+    result = run.execute(dict(call), verified, public, approval_doc=signed_call)
+    assert result.status == "done", result.reasons
+    for raw in both_tiers((path, public)):
+        (row,) = rows_with(raw, 7, "Not fully tested: ")
+        assert f"the target refused 40 of 40 {BY_STATUS} (403: 40) and it was not tested behind the block{NOT_SHOWN}" in row[0]
+
+
+# Failed before: no line named such a call.
+@pytest.mark.parametrize(("word", "said"), [
+    ("attacks", "every attack got one and the same reply, while the page answered harmless values in another way, so a filter or the page's own check seems to have stopped them"),
+    ("pages", "every address asked for got one and the same reply, as from a filter, a sign-in, a site that has moved, a server that holds nothing at them or an application that draws its pages in the "
+              "browser, and what lies behind it was not looked at"),
+    ("anywhere", "every address asked for, one that nobody made among them, got one and the same reply, as from a filter, a sign-in, a site that has moved, a server that holds "
+                 "nothing at them or an application that draws its pages in the browser, and what lies behind it was not looked at"),
+])
+def test_a_target_that_answered_alike_is_named_in_both_tiers_and_never_called_blocked(home, signed, word, said):
+    web = {"lane": "web", "tool": "zap", "profile": "active", "inputs": {"scheme": "http", "port": 3000}}
+    asked_of("z1", **web, requests={"asked": 40, "unanswered": 0, "alike": word})
+    for raw in both_tiers(signed):
+        (row,) = rows_with(raw, 7, "Not fully tested: ")
+        assert row[0].endswith(f"1 call on port 3000: {said}{NOT_SHOWN}") and "block" not in row[0], row[0]
+    asked_of("z2", **web, requests={"asked": 40, "unanswered": 3})
+    (row,) = rows_with(rendered(signed), 7, "Not fully tested: ")
+    assert row[0].endswith(f"2 calls on port 3000: 3 of 40 checks got no answer and for 1 of the calls {said}{NOT_SHOWN}")

@@ -62,7 +62,7 @@ report's section 7 lists the call only as `failure tool_exit; class tool`,
 the same words it gives exit 2 and exit 3, so the report alone cannot tell
 a target the scan never reached from a scan error. Exit 3 is a scan error. The
 last line of standard output is the wrapper's own count of the requests ZAP sent
-and of those that got no answer ([web.md](../../docs/tools/web.md)). In `baseline.py` the history types and the
+and of those that got no answer, and of those the target refused, by status ([web.md](../../docs/tools/web.md)). In `baseline.py` the history types and the
 `MADE_UP` phrases name the ZAP 2.17.0 file and class each was read from.
 
 To move to a new ZAP release: change the tag and digest in `Dockerfile`

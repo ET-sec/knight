@@ -29,6 +29,10 @@ def _site(n):
     return {ORIGIN + "/": {"links": [f"/p{i}" for i in range(n)]}, **{ORIGIN + f"/p{i}": {"title": "t" * 50} for i in range(n)}}
 
 
+# The lines that end a crawl that reached its target and stand outside the budget: the summary and the count of requests.
+CLOSING = 2
+
+
 def _lines(crawl, capsys, monkeypatch, cap):
     monkeypatch.setattr(crawl.mod, "MAX_OUTPUT", cap)
     crawl(_site(5))
@@ -36,11 +40,11 @@ def _lines(crawl, capsys, monkeypatch, cap):
 
 
 def test_output_budget_is_exact_at_the_boundary(crawl, capsys, monkeypatch):
-    full = _lines(crawl, capsys, monkeypatch, 10**9)[:-1]
+    full = _lines(crawl, capsys, monkeypatch, 10**9)[:-CLOSING]
     k = 6
     exact = sum(len(line) + 1 for line in full[:k])
-    assert len(_lines(crawl, capsys, monkeypatch, exact)) - 1 == k
-    assert len(_lines(crawl, capsys, monkeypatch, exact - 1)) - 1 == k - 1
+    assert len(_lines(crawl, capsys, monkeypatch, exact)) - CLOSING == k
+    assert len(_lines(crawl, capsys, monkeypatch, exact - 1)) - CLOSING == k - 1
 
 
 def test_nothing_is_written_after_the_budget_stops(crawl, capsys, monkeypatch):
@@ -50,7 +54,7 @@ def test_nothing_is_written_after_the_budget_stops(crawl, capsys, monkeypatch):
         big: {"title": "t" * 250}, small: {},
     }
     crawl(site)
-    full = capsys.readouterr().out.splitlines()[:-1]
+    full = capsys.readouterr().out.splitlines()[:-CLOSING]
     paths = [json.loads(line)["path"] for line in full]
     before = sum(len(line) + 1 for line, p in zip(full, paths, strict=True) if p not in ("/big", "/small"))
     small_len = len(full[paths.index("/small")]) + 1

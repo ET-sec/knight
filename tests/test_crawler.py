@@ -246,7 +246,7 @@ class Spider:
             while queue and len(World.fetched) < 200 and not getattr(self, "_paused", False):
                 req = queue.pop(0)
                 World.fetched.append(req.url)
-                spec = site_spec(req.url, {"status": 404, "headers": {"Content-Type": "text/html"}})
+                spec = site_spec(req.url, World.site.get("*") or {"status": 404, "headers": {"Content-Type": "text/html"}})
                 # A Request keeps its URL as given, and the response carries the URL curl sent.
                 response = Response(requote(req.url), spec)
                 response.meta = dict(req.meta)
@@ -357,8 +357,13 @@ def crawl(monkeypatch, crawler):
     return go
 
 
+def records_of(out):
+    """A crawl's page records and its summary, less the count that is the last line of a crawl that reached its target."""
+    return [json.loads(line) for line in parse.split_count(out.encode())[0].decode().splitlines()]
+
+
 def out_records(capsys):
-    return [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    return records_of(capsys.readouterr().out)
 
 
 ORIGIN = "http://10.0.0.5:3000"
@@ -541,7 +546,7 @@ def test_a_429_or_503_answer_is_neither_retried_nor_recorded(crawl, capsys):
     assert crawl(site) == 0
     out = capsys.readouterr().out
     parsed = parse.parse("scrapling_crawl_v1", out.encode())
-    recs = [json.loads(line) for line in out.splitlines()]
+    recs = records_of(out)
     paths = [r["path"] for r in recs if r["kind"] == "page"]
     assert "/busy" not in paths and "/down" not in paths and {"/locked", "/after"} <= set(paths)
     assert recs[-1]["kind"] == "summary" and recs[-1]["pages"] == len(paths) == len(parsed)
@@ -691,7 +696,7 @@ def test_output_stops_at_the_byte_cap_and_the_summary_counts_what_was_written(cr
     monkeypatch.setattr(crawl.mod, "MAX_OUTPUT", 600)
     crawl({ORIGIN + "/": {"title": "t" * 200, "links": [f"/p{i}" for i in range(30)]}, **{ORIGIN + f"/p{i}": {"title": "t" * 200} for i in range(30)}})
     out = capsys.readouterr().out
-    lines = out.splitlines()
+    lines = parse.split_count(out.encode())[0].decode().splitlines()
     records = [json.loads(line) for line in lines]
     pages = [r for r in records if r["kind"] == "page"]
     assert 0 < len(pages) < 30
@@ -715,7 +720,7 @@ def test_the_x_powered_by_header_is_kept_as_a_capped_field_and_parses(crawl, cap
     # The two headers that name a technology: Server and X-Powered-By. Rule set web-1's graph reads both.
     crawl({ORIGIN + "/": {"title": "Home", "headers": {"Content-Type": "text/html", "X-Powered-By": "Express‮" + "x" * 400}}})
     out = capsys.readouterr().out
-    first = next(r for r in (json.loads(line) for line in out.splitlines()) if r["kind"] == "page" and r["path"] == "/")
+    first = next(r for r in records_of(out) if r["kind"] == "page" and r["path"] == "/")
     assert first["powered_by"].startswith("Express") and len(first["powered_by"]) == 256 and "‮" not in first["powered_by"]
     page = next(p for p in parse.scrapling_crawl_v1(out.encode()) if p["path"] == "/")
     assert page["powered_by"] == first["powered_by"] and page["server"] is None
@@ -730,7 +735,7 @@ def test_a_body_past_the_cap_stops_its_transfer_and_is_recorded_as_truncated(cra
     site = {ORIGIN + "/": {"title": "Home", "links": ["/bomb", "/after"]}, ORIGIN + "/bomb": {"title": "Bomb", "body": bomb, "links": ["/never"]}, ORIGIN + "/after": {"title": "After"}}
     assert crawl(site) == 0
     out = capsys.readouterr().out
-    recs = [json.loads(line) for line in out.splitlines()]
+    recs = records_of(out)
     pages = {r["path"]: r for r in recs if r["kind"] == "page"}
     # The bomb is a page like any other, marked truncated, read only up to the cap, and its links are not followed.
     assert pages["/bomb"]["truncated"] is True and pages["/bomb"]["status"] == 200 and pages["/bomb"]["title"] == "Bomb"
@@ -752,7 +757,7 @@ def test_the_body_cap_is_the_documented_four_megabytes(crawler):
 def test_a_resource_that_fails_for_another_reason_is_skipped_and_the_crawl_goes_on(crawl, capsys):
     site = {ORIGIN + "/": {"links": ["/broken", "/after"]}, ORIGIN + "/broken": {"error": True}, ORIGIN + "/after": {"title": "After"}}
     assert crawl(site) == 0
-    recs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    recs = out_records(capsys)
     paths = [r["path"] for r in recs if r["kind"] == "page"]
     # A transfer that failed without passing the cap is not a page: nothing about it is known for certain.
     assert "/after" in paths and "/broken" not in paths
@@ -791,7 +796,7 @@ def test_the_crawl_stops_at_its_own_deadline_and_still_prints_its_summary(crawl,
     # Every page takes 30 seconds; the profile's 900 second timeout leaves a deadline 60 seconds before it.
     monkeypatch.setattr(crawl.mod, "clock", Clock(30))
     assert crawl(drip(60), max_pages=60) == 0
-    recs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    recs = out_records(capsys)
     assert recs[-1]["kind"] == "summary" and recs[-1]["pages"] == len(recs) - 1
     assert World.paused >= 1 and len(World.fetched) < 30  # 840 seconds of 30 second pages, never all 60
 
@@ -813,7 +818,7 @@ def test_a_profile_timeout_too_short_for_a_margin_is_refused(crawl, capsys, time
 def test_consecutive_timeouts_stop_the_crawl_and_each_timed_out_page_is_recorded_as_truncated(crawl, capsys, monkeypatch):
     monkeypatch.setattr(crawl.mod, "MAX_TIMEOUTS", 3)
     assert crawl(drip(20), max_pages=30) == 0
-    recs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    recs = out_records(capsys)
     timed_out = [r for r in recs if r["kind"] == "page" and r["path"].startswith("/drip")]
     assert len(timed_out) == 3 and all(r["truncated"] is True and r["status"] == 200 for r in timed_out)
     assert World.paused == 1 and recs[-1]["kind"] == "summary"
@@ -841,7 +846,7 @@ def test_a_crawl_that_stops_early_says_why_in_its_summary_and_a_whole_one_says_n
         assert crawl(site, max_pages=60, **kw) == 0
         out = capsys.readouterr().out.encode()
         records, told = parsers.parse_summarized("scrapling_crawl_v1", out)
-        assert records == parse.scrapling_crawl_v1(out) and json.loads(out.splitlines()[-1]).get("stopped") == told.get("stopped")
+        assert records == parse.scrapling_crawl_v1(out) and records_of(out.decode())[-1].get("stopped") == told.get("stopped")
         counts.append(len(records))
         return told
 
@@ -865,13 +870,13 @@ def test_one_page_cannot_spend_the_output_budget(crawl, capsys):
     site = {ORIGIN + "/": {"title": "Home", "forms": [{"action": f"/f{i}", "inputs": names} for i in range(64)], "links": ["/next"]}, ORIGIN + "/next": {"title": "Next"}}
     assert crawl(site) == 0
     out = capsys.readouterr().out
-    pages = {r["path"]: r for r in map(json.loads, out.splitlines()) if r["kind"] == "page"}
+    pages = {r["path"]: r for r in records_of(out) if r["kind"] == "page"}
     assert pages["/"]["title"] == "Home" and pages["/next"]["title"] == "Next"
     # What was cut is the end of the form list, and the page says that it is not whole.
     kept = [f["action"] for f in pages["/"]["forms"]]
     assert kept == [f"/f{i}" for i in range(len(kept))] and 0 < len(kept) < 64 and pages["/"]["truncated"] is True and pages["/next"]["truncated"] is False
     assert max(len(line) for line in out.splitlines()) <= crawl.mod.MAX_RECORD < crawl.mod.MAX_OUTPUT / 3
-    assert "stopped" not in json.loads(out.splitlines()[-1])
+    assert "stopped" not in records_of(out)[-1]
     # The largest page of plain letters is kept whole.
     capsys.readouterr()
     assert crawl({ORIGIN + "/": {"forms": [{"action": "/f", "inputs": ["n" * 256] * 64}] * 64}}) == 0
@@ -892,7 +897,7 @@ def test_a_long_token_is_never_kept_in_part_in_any_field_of_a_page(crawl, capsys
     assert "AAAAAAAA" not in out and "BBBBBBBB" not in out
     # The page itself was asked for whole, and what stood before the token is kept.
     assert ORIGIN + reset in World.fetched
-    pages = {r["path"]: r for r in map(json.loads, out.splitlines()) if r["kind"] == "page"}
+    pages = {r["path"]: r for r in records_of(out) if r["kind"] == "page"}
     assert "/reset/" in pages and pages["/"]["location"] == "/reset/" and pages["/"]["title"] == "Hello " and pages["/"]["scripts"][0] == "/s/"
     assert pages["/plain"]["title"] == ("eyebrow " * 60)[:256]
     assert len(parse.parse("scrapling_crawl_v1", out.encode())) == len(pages)
@@ -921,7 +926,7 @@ def test_a_run_of_429_answers_still_stops_at_the_deadline_and_prints_its_summary
     site.update({ORIGIN + f"/busy{i}": {"status": 429} for i in range(60)})
     assert crawl(site, max_pages=70) == 0
     captured = capsys.readouterr()
-    recs = [json.loads(line) for line in captured.out.splitlines()]
+    recs = records_of(captured.out)
     assert recs[-1]["kind"] == "summary" and recs[-1]["pages"] == len(recs) - 1
     assert "stopping: deadline reached" in captured.err
     # The deadline is the 29th read of the clock: one sets it, each seed reads it twice (is_blocked and parse) and
@@ -965,7 +970,7 @@ def test_a_page_whose_body_cannot_be_parsed_is_still_recorded_and_the_summary_co
     assert crawl(site) == 0
     out = capsys.readouterr().out
     parsed = parse.parse("scrapling_crawl_v1", out.encode())
-    recs = [json.loads(line) for line in out.splitlines()]
+    recs = records_of(out)
     records = [r for r in recs if r["kind"] == "page"]
     assert recs[-1]["kind"] == "summary" and recs[-1]["pages"] == len(records) == len(parsed)
     pages = {r["path"]: r for r in records}
@@ -1004,7 +1009,7 @@ def test_a_page_whose_charset_lxml_does_not_know_is_still_recorded(crawl, capsys
     assert crawl(site) == 0
     out = capsys.readouterr().out
     parsed = parse.parse("scrapling_crawl_v1", out.encode())
-    recs = [json.loads(line) for line in out.splitlines()]
+    recs = records_of(out)
     pages = {r["path"]: r for r in recs if r["kind"] == "page"}
     assert recs[-1]["kind"] == "summary" and recs[-1]["pages"] == len(pages) == len(parsed)
     page = pages[path]
@@ -1035,7 +1040,7 @@ def test_a_page_cut_short_at_a_path_curl_encodes_is_recorded_as_curl_sent_it(cra
     assert crawl(site) == 0
     out = capsys.readouterr().out
     parsed = parse.parse("scrapling_crawl_v1", out.encode())
-    recs = [json.loads(line) for line in out.splitlines()]
+    recs = records_of(out)
     pages = [r for r in recs if r["kind"] == "page"]
     assert recs[-1]["kind"] == "summary" and recs[-1]["pages"] == len(pages) == len(parsed)
     cut = next(r for r in pages if r["path"] == sent)
@@ -1150,7 +1155,7 @@ def test_one_seed_answering_with_any_status_reaches_the_target(crawl, capsys, se
     # Any status line but the four of PUSHED_BACK counts, an error included: the target answered.
     assert crawl(silent(**{seed: {"status": status, "headers": {"Content-Type": "text/plain"}, "body": b"no"}})) == 0
     out = capsys.readouterr().out
-    recs = [json.loads(line) for line in out.splitlines()]
+    recs = records_of(out)
     pages = [r for r in recs if r["kind"] == "page"]
     assert [p["path"] for p in pages] == [seed]
     assert summary(recs) == {"kind": "summary", "pages": len(pages), "origin_port": 3000, "scheme": "http", "reached": True}
@@ -1323,3 +1328,206 @@ def test_the_spider_never_turns_on_the_fingerprint_shapes_or_the_cache_that_reac
              or (isinstance(node, ast.keyword) and node.arg in ORJSON_SHAPES)
              or (isinstance(node, ast.Constant) and node.value in ORJSON_SHAPES)]
     assert len(named) == len(ORJSON_SHAPES), [ast.dump(node) for node in named]
+
+
+# How much of what a crawl asked for got an answer, and what its target refused. Each test failed before.
+def count_of(out):
+    """What the last line of a crawl's output says of its requests."""
+    line = out.splitlines()[-1]
+    assert out.endswith(line + "\n") and parse.COUNT_LINE.fullmatch(line.encode()), line
+    return json.loads(line)["knight-requests"]
+
+
+def every(status, paths=("/robots.txt", "/sitemap.xml", "/.well-known/security.txt", "/"), **more):
+    return {ORIGIN + path: {"status": status, **more} for path in paths}
+
+
+@pytest.mark.parametrize(("site", "said"), [
+    ({ORIGIN + "/": {"links": ["/a"]}}, (5, 0)),
+    (every(403), (4, 0, {"403": 4}, True)),
+    ({**every(503), **every(403, ("/",))}, (4, 3, {"403": 1, "503": 3}, True)),
+    ({**every(403), **every(429, ("/robots.txt",)), **every(401, ("/sitemap.xml",))}, (4, 1, {"401": 1, "403": 2, "429": 1}, False)),
+    ({**every(403), **every(429, ("/robots.txt",))}, (4, 1, {"403": 3, "429": 1}, True)),
+    (every(401), (4, 0, {"401": 4}, False)),
+    ({**every(400), **every(403, ("/",))}, (4, 0, {"403": 1}, False)),
+    ({**every(403), **every(302, ("/",), headers={"Location": "https://sign-in.example.test/"})}, (4, 0, {"403": 3}, False)),
+    ({**every(403), **every(404, ("/robots.txt",))}, (4, 0, {"403": 3}, False)),
+    ({ORIGIN + "/": {"links": ["/a", "/b"]}, ORIGIN + "/a": {"status": 401}, ORIGIN + "/b": {"status": 500}}, (6, 0, {"401": 1, "500": 1}, False)),
+    ({ORIGIN + "/": {"links": ["/a", "/b"]}, ORIGIN + "/a": {"no_answer": 7}}, (6, 1)),
+], ids=["whole", "403-to-all", "503-to-all-but-the-home-page", "each-status-counted", "a-gateways-among-them", "a-sign-in-everywhere",
+        "bad-input-and-one-refusal", "a-redirect-is-an-answer", "a-404-is-an-answer", "a-sign-in-and-a-broken-page",
+        "one-page-reset"])
+def test_a_crawl_says_how_many_pages_answered_and_what_its_target_refused(crawl, capsys, site, said):
+    assert crawl(site) == 0
+    out = capsys.readouterr().out
+    assert {key: value for key, value in count_of(out).items() if key != "alike"} == dict(zip(("asked", "unanswered", "refused", "blocked"), said, strict=False))
+    # The parser reads the pages alike with the line and without it.
+    assert parse.scrapling_crawl_v1(out.encode()) == parse.scrapling_crawl_v1(parse.split_count(out.encode())[0])
+
+
+def test_a_page_that_sent_its_headers_and_then_nothing_was_not_read(crawl, capsys, monkeypatch):
+    # A page cut at Knight's own cap was read as far as Knight reads any.
+    site = {ORIGIN + "/": {"links": ["/slow", "/big"]}, ORIGIN + "/slow": {"body": b"x", "timeout": True}, ORIGIN + "/big": {"body": b"y" * 90000}}
+    monkeypatch.setattr(crawl.mod, "MAX_BODY", 40000)
+    assert crawl(site) == 0
+    assert count_of(capsys.readouterr().out) == {"asked": 6, "unanswered": 1}
+
+
+@pytest.mark.parametrize("why", ["deadline", "timeouts", "output"])
+def test_a_crawl_that_stopped_early_counts_the_pages_it_never_sent(crawl, capsys, monkeypatch, why):
+    site = drip(20) if why == "timeouts" else {ORIGIN + "/": {"title": "t" * 100, "links": [f"/p{i}" for i in range(20)]}}
+    if why == "deadline":
+        monkeypatch.setattr(crawl.mod, "clock", Clock(60))
+    if why == "output":
+        monkeypatch.setattr(crawl.mod, "MAX_OUTPUT", 1400)
+    assert crawl(site, max_pages=30) == 0
+    out = capsys.readouterr().out
+    pages = [r for r in records_of(out) if r["kind"] == "page" and not r["truncated"]]
+    count = count_of(out)
+    assert count["asked"] == 24, "the four seeds and the twenty links"
+    assert 0 < count["unanswered"] < 24
+    # What reads as answered is what the records hold: a page the output had no room for was read by nobody.
+    assert count["asked"] - count["unanswered"] == len(pages)
+
+
+def test_a_crawl_that_met_its_page_budget_is_whole(crawl, capsys):
+    # The budget is the call's own input: a page past it was never asked for. A path linked in two spellings is one page.
+    assert crawl({ORIGIN + "/": {"links": ["/a", "/%61", *(f"/p{i}" for i in range(30))]}}, max_pages=10) == 0
+    assert count_of(capsys.readouterr().out) == {"asked": 10, "unanswered": 0}
+
+
+@pytest.mark.parametrize("answer", [{"no_answer": 7}, {"status": 503}], ids=["no-answer", "pushed-back"])
+def test_a_crawl_that_reached_nothing_writes_no_count(crawl, capsys, answer):
+    assert crawl({ORIGIN + path: answer for path in crawl.mod.SEEDS}) == crawl.mod.NOT_REACHED
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["kind"] == "summary"
+
+
+def test_the_crawler_holds_the_harnesss_sets_of_statuses_and_its_count_line(crawler):
+    assert crawler.GATEWAY == parse.GATEWAY and crawler.BLOCKS == parse.BLOCKS
+    line = json.dumps({crawler.COUNT_KEY: crawler.requests_pair({"/": 403, "/a": 503}, {"/b"})}, separators=(",", ":")).encode()
+    assert parse.COUNT_LINE.fullmatch(line)
+
+
+# A site, or a filter before it, that answers every address with one page. Each case that names one failed before.
+def all_pages(answer, *more):
+    """A site whose every address, the four seeds and `more`, gets what `answer` gives for its path."""
+    return {ORIGIN + path: answer(path) for path in ("/robots.txt", "/sitemap.xml", "/.well-known/security.txt", "/", *more)}
+
+
+def html_page(text, **spec):
+    return {"body": f"<html>{text}</html>".encode(), **spec}
+
+
+INCIDENT = {"n": 10**17}
+
+
+def stopped_page(_path):
+    INCIDENT["n"] += 7919
+    return html_page(f"Request stopped. Your support ID is: {INCIDENT['n']}")
+
+
+def sign_in(path):
+    return html_page("moved", status=302, headers={"Content-Type": "text/html", "Location": f"/login?next={quote(path, safe='')}"})
+
+
+@pytest.mark.parametrize(("site", "alike"), [
+    (all_pages(stopped_page), True),
+    (all_pages(lambda path: html_page(f"Cannot GET {path}", status=404)), True),
+    (all_pages(lambda path: html_page("moved", status=301, headers={"Content-Type": "text/html", "Location": f"https://app.test{path}"})), True),
+    ({**all_pages(sign_in), ORIGIN + "/login?next=%2F": html_page("Sign in", links=["/logo.svg"]), ORIGIN + "/logo.svg": html_page("a drawing")}, True),
+    ({**all_pages(lambda path: html_page("one page", links=["/app.js"])), ORIGIN + "/app.js": html_page("a script")}, False),
+    ({**all_pages(lambda path: html_page("none", status=404)), ORIGIN + "/": html_page("Home")}, False),
+    ({**all_pages(stopped_page), ORIGIN + "/": {"no_answer": 7}}, False),
+    ({**all_pages(stopped_page), ORIGIN + "/robots.txt": html_page("x", timeout=True)}, False),
+    ({**all_pages(lambda path: html_page("stopped", status=503)), ORIGIN + "/": html_page("stopped", status=404)}, False),
+], ids=["a-page-that-names-the-incident", "a-404-that-prints-the-address", "a-site-that-moved", "a-sign-in", "one-page-and-its-script", "a-site-with-a-home-page",
+        "a-home-page-reset", "a-page-not-read", "a-gateways-page"])
+def test_a_crawl_whose_every_address_got_one_reply_says_so(crawl, capsys, site, alike):
+    assert crawl(site, max_pages=8) == 0
+    assert ("alike" in count_of(capsys.readouterr().out)) is alike
+
+
+def test_a_crawl_refused_throughout_is_called_blocked_and_not_alike_too(crawl, capsys):
+    assert crawl(all_pages(lambda path: html_page("stopped", status=403))) == 0
+    assert count_of(capsys.readouterr().out) == {"asked": 4, "unanswered": 0, "refused": {"403": 4}, "blocked": True}
+
+
+def test_a_crawl_that_stopped_early_says_nothing_was_alike(crawl, capsys, monkeypatch):
+    monkeypatch.setattr(crawl.mod, "clock", Clock(100))
+    assert crawl(all_pages(stopped_page), timeout=600) == 0
+    assert "alike" not in count_of(capsys.readouterr().out)
+
+
+def test_the_three_wrappers_know_a_reply_by_one_text(crawler):
+    import inspect
+
+    from test_zap import load_active, load_wrapper
+
+    active, baseline = load_active(), load_wrapper()
+    for w in (active, baseline):
+        assert inspect.getsource(w.forms) == inspect.getsource(crawler.forms) and (w.VARIES.pattern, w.MAX_FORM) == (crawler.VARIES.pattern, crawler.MAX_FORM)
+    assert inspect.getsource(baseline.all_alike) == inspect.getsource(crawler.all_alike) and baseline.DISCOVERY < crawler.DISCOVERY == set(crawler.SEEDS)
+    # A short word and a long one: what a page prints of its question is no difference, and what it says beside it is.
+    for word in ("/a b", "/%C3%BC"):
+        assert crawler.forms(200, "", f"no {word}!", [word], "/") & crawler.forms(200, "", "no /!", ["/"], "/")
+    assert not crawler.forms(200, "", "yes", ["/a"], "/") & crawler.forms(200, "", "no", ["/a"], "/")
+    assert not crawler.forms(200, "", "no", ["/a"], "/") & crawler.forms(404, "", "no", ["/a"], "/")
+
+
+STRANGER = re.compile(re.escape(ORIGIN) + "/knight-[0-9a-f]{12}")
+
+
+@pytest.mark.parametrize(("other", "word"), [
+    (html_page("Request stopped. Your support ID is: 123456789012"), "anywhere"),
+    (html_page("no such page", status=404), "pages"),
+    ({"no_answer": 7}, "pages"),
+    (html_page("Request stopped.", timeout=True), "pages"),
+    (html_page("busy", status=503), "pages"),
+], ids=["the-same-page", "another-page", "a-reset", "a-page-not-read", "a-gateways"])
+def test_a_crawl_answered_alike_asks_for_one_address_nobody_has(crawl, capsys, other, word):
+    # Failed before: no such request was sent.
+    assert crawl({**all_pages(stopped_page), "*": other}) == 0
+    out = capsys.readouterr().out
+    assert len(World.fetched) == 5 and STRANGER.fullmatch(World.fetched[-1])
+    assert count_of(out) == {"asked": 4, "unanswered": 0, "alike": word}
+    # The client finds it by its name; it is no page of the site, and the summary, which is evidence, says which it was.
+    records = records_of(out)
+    assert [r["path"] for r in records if r["kind"] == "page"] == ["/robots.txt", "/sitemap.xml", "/.well-known/security.txt", "/"]
+    assert ORIGIN + records[-1]["stranger"] == World.fetched[-1] and records[-1]["pages"] == 4
+    assert [p["path"] for p in parse.scrapling_crawl_v1(out.encode())][-1] == "/"
+
+
+@pytest.mark.parametrize("site", [
+    {ORIGIN + "/": html_page("Home", links=["/a"])}, {**all_pages(lambda path: html_page("stopped", status=503)), ORIGIN + "/": html_page("stopped", status=404)},
+    {**all_pages(stopped_page), ORIGIN + "/robots.txt": {"no_answer": 7}},
+], ids=["a-site-with-pages", "a-gateways-page", "a-page-that-got-no-answer"])
+def test_a_crawl_not_answered_alike_asks_for_no_such_address(crawl, capsys, site):
+    # New: the one request stands behind the finding of the test above.
+    assert crawl(site) == 0
+    assert not any("/knight-" in url for url in World.fetched) and "stranger" not in records_of(capsys.readouterr().out)[-1]
+
+
+def test_the_address_nobody_has_counts_against_the_page_budget(crawl, capsys):
+    # New: no stated bound moves. Four seeds use a budget of four up, and a fifth request fits one of five.
+    for budget, sent in ((4, 4), (5, 5)):
+        World.fetched.clear()
+        assert crawl({**all_pages(stopped_page), "*": html_page("x")}, max_pages=budget) == 0
+        assert len(World.fetched) == sent
+    capsys.readouterr()
+
+
+def test_the_address_nobody_has_is_another_each_time(crawl, capsys):
+    asked = set()
+    for _ in range(2):
+        World.fetched.clear()
+        assert crawl({**all_pages(stopped_page), "*": html_page("x")}) == 0
+        asked.add(World.fetched[-1])
+    assert len(asked) == 2
+    capsys.readouterr()
+
+
+def test_the_pages_say_that_a_crawl_may_ask_for_one_address_nobody_has():
+    # Where a person reads what a crawl sends. Failed before.
+    for name in ("docs/tools/web.md", "docs/scope.md", "profiles/web/scrapling.fetch.yaml"):
+        text = " ".join((ROOT / name).read_text(encoding="utf-8").replace("\n#", " ").split())
+        assert "`/knight-` and twelve random hex characters" in text, name

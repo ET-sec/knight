@@ -1120,10 +1120,11 @@ def test_environment_rows_need_a_target_and_an_environment_from_the_two_words(ro
 # The summary of a scope without the field, as it was before the field existed, with the key file's word (pair, where
 # it was ed25519).
 SUMMARY_BASE = {"engagement": "e", "operator": "o", "targets": ["juice-shop.lab.test", "198.51.100.0/24"], "window": {"start": "s", "end": "x"}}
+CRAWL_SAID = "; a crawl answered alike throughout asks for one address nobody has, /knight- and twelve random hex characters"
 SUMMARY_BEFORE = (
     "scope for engagement 'e', operator 'o'; targets 'juice-shop.lab.test', '198.51.100.0/24'; window 's' to 'x'; approvers none; "
     "approval signers pair; require attestation no; autonomy ask, never-auto lifted: none; standing approvals 0; "
-    "capture none; techniques not listed; recheck 5 minutes by default; authorization none"
+    "capture none; techniques not listed; recheck 5 minutes by default" + CRAWL_SAID + "; authorization none"
 )
 
 
@@ -2537,7 +2538,8 @@ def test_a_menu_without_the_notebook_key_shows_as_it_did_under_u5():
     for name, steer in U5_MENUS.items():
         text = scope.summary(SUMMARY_BASE | {"campaign": dict(CAMPAIGN, steer=steer), "limits": LOOP_LIMITS})
         assert "notebook" not in text, name
-        shown[name] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        # The one sentence on that address stands in every summary since; the rest is as before to the byte.
+        shown[name] = hashlib.sha256(text.replace(CRAWL_SAID, "").encode("utf-8")).hexdigest()
     assert shown == U5_SHOWN_SHA256
     plain = scope.summary(SUMMARY_BASE | {"campaign": dict(CAMPAIGN, steer=[MENU]), "limits": LOOP_LIMITS})
     assert f", {SHOWN_MENU}; loop limits" in plain
@@ -4990,3 +4992,12 @@ def test_the_scope_summary_says_that_a_standing_entry_covers_any_arguments():
     said = "each standing approval covers any arguments its profile accepts, but for the port and the steps its hash holds"
     assert said in scope.summary({"engagement": "e", "window": {}, "standing_approvals": [ENTRY]}).split("; ")
     assert said not in scope.summary({"engagement": "e", "window": {}})
+
+
+def test_the_signing_summary_says_that_a_crawl_may_ask_for_one_address_nobody_has():
+    # Failed before. The client's own record is a hash of the authorization summary, another text, so none goes stale.
+    from knight import authorize
+
+    said = "a crawl answered alike throughout asks for one address nobody has, /knight- and twelve random hex characters"
+    assert said in scope.summary(SUMMARY_BASE).split(scope.SEPARATOR)
+    assert "/knight-" not in authorize.summary_bytes(SUMMARY_BASE).decode()

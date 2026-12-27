@@ -34,7 +34,10 @@ capabilities: []
 timeout_seconds: 900
 # What `knight plan --estimate` counts (decision 0017): every request, the
 # discovery files and the home page included, counts against max_pages, and a
-# blocked request is never retried, so the crawl sends at most that many.
+# blocked request is never retried, so the crawl sends at most that many. That
+# holds the one request for a page the site never named: a crawl whose every
+# address got one and the same reply asks for one address nobody has,
+# `/knight-` and twelve random hex characters, while max_pages has room.
 estimate:
   requests_at_most: max_pages
 memory: 512m

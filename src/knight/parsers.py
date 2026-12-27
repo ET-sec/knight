@@ -89,6 +89,7 @@ from typing import Any, Literal
 
 from knight import osint_parse
 from knight.parse import (
+    BLOCKS,
     TLS_FAULT_WORDS,
     TLS_GROUP_WORDS,
     TLS_KEY_WORDS,
@@ -900,7 +901,8 @@ FIELDS["smugglex_json_v1"] = {
 # it found none), the number of checks it reported, and how many of them were a reflection, a changed status, a
 # changed length or a cached deception; then the wrapper's proxy counts of the whole run, the requests it forwarded,
 # the forwarded ones the target never answered (proxy_upstream_failed), and the ones it refused under each closed
-# reason (parse.WCVS_REFUSALS), every reason always present. No key holds a
+# reason (parse.WCVS_REFUSALS), every reason always present; and, when the target refused some by status, how many of each
+# and whether that was every answer it gave. No key holds a
 # request, a response, a reflection or an error message.
 FIELDS["wcvs_json_v1"] = {
     "scheme": _text(4),
@@ -918,6 +920,8 @@ FIELDS["wcvs_json_v1"] = {
     "proxy_forwarded": INT,
     "proxy_upstream_failed": INT,
     "proxy_refused": Field("map", keys={reason: INT for reason in WCVS_REFUSALS}),
+    "proxy_target_refused": Field("map", keys={str(code): Field("int", optional=True) for code in sorted(BLOCKS)}, optional=True),
+    "proxy_target_blocked": Field("bool", optional=True),
 }
 
 # One record for each page line of the disguised crawl (parse.stealth_crawl_v1): the path of the origin,

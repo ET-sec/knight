@@ -5205,6 +5205,8 @@ WCVS_WHOLE = {"The response got cached due to Web Cache Deception": "cached", "H
 WCVS_COUNTS = ("reflected", "status_changed", "length_changed", "cached")
 # The reasons the wrapper's proxy refuses under (containers/wcvs/cache.py REASONS, `path` among them), written
 # again here, whose counts it puts first in the report under knight_proxy.
+# The statuses by which a target refuses a request, the suite's own copy.
+WCVS_BLOCKS = frozenset({"401", "403", "407", "429", *(str(status) for status in range(500, 600))})
 WCVS_PROXY_REASONS = frozenset({"connect", "line_break", "head_size", "incomplete", "request_line", "method", "path",
                                 "header", "host", "transfer_encoding", "content_length", "buster", "pipelined"})
 
@@ -5330,6 +5332,11 @@ WCVS_SLOTS: tuple[tuple[str, Callable[[dict[str, Any], str], None], Callable[[st
     ("proxy key", lambda d, v: _wcvs_proxy(d).__setitem__(v, 1), lambda v: v == "upstream_failed",
      lambda base, v: _wcvs_with(base, proxy_upstream_failed=1)),
     ("proxy count", lambda d, v: _wcvs_proxy(d)["refused"].__setitem__("host", v), _never, _wcvs_same),
+    # What the target refused, by status: a status of the closed list is kept as a key, and nothing else is, in any of its places.
+    ("target status", lambda d, v: _wcvs_proxy(d).__setitem__("target", {"refused": {v: 1}, "blocked": False}), lambda v: v in WCVS_BLOCKS,
+     lambda base, v: _wcvs_with(base, proxy_target_refused={v: 1}, proxy_target_blocked=False)),
+    ("target count", lambda d, v: _wcvs_proxy(d).__setitem__("target", {"refused": {"403": v}, "blocked": False}), _never, _wcvs_same),
+    ("target flag", lambda d, v: _wcvs_proxy(d).__setitem__("target", {"refused": {"403": 1}, "blocked": v}), _never, _wcvs_same),
 )
 WCVS_NAMED = frozenset({"url", "indicator"})
 
@@ -5341,16 +5348,17 @@ def wcvs_bytes(doc: Any) -> bytes:
 
 def _wcvs_problem(records: list[dict[str, Any]]) -> str | None:
     """The first property the records break whatever the report held, or None."""
-    keys = tuple(parsers.REGISTRY["wcvs_json_v1"].fields)
+    fields = parsers.REGISTRY["wcvs_json_v1"].fields
+    shapes = (tuple(key for key, field in fields.items() if not field.optional), tuple(fields))
     if len(records) != WCVS_RECORDS:
         return f"one report became {len(records)} records"
     for record in records:
-        if tuple(record) != keys:
+        if tuple(record) not in shapes:
             return f"a record's keys are not wcvs_json_v1's own, in order: {sorted(record)}"
         for text in _strings(record):
             if _unsafe(text, 253):
                 return f"a field kept {text[:80]!r}"
-            if text in WCVS_WORDS or WCVS_NAME.fullmatch(text):
+            if text in WCVS_WORDS or text in WCVS_BLOCKS or WCVS_NAME.fullmatch(text):
                 continue
             try:
                 if ipaddress.ip_address(text).compressed == text:

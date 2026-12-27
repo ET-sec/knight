@@ -4055,6 +4055,9 @@ def test_wcvs_values_reach_no_record_as_text(capsys):
     # The oracle's own copy of the proxy's reasons is the parser's, word for word: the path reason was once missing
     # from it, and nothing compared the two.
     assert families.WCVS_PROXY_REASONS == set(parse.WCVS_REFUSALS)
+    assert families.WCVS_BLOCKS == {str(status) for status in parse.BLOCKS}
+    for status in ("403", "503"):
+        assert measure(status).violation is None, status
 
 
 def test_wcvs_reports_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():

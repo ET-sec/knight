@@ -39,11 +39,21 @@ sent and how many of them got no answer,
 {"knight-requests":{"asked":40,"unanswered":3}}, or null for the pair when
 nobody can say. A reply with a status of GATEWAY is a gateway's word for a
 target that gave none, so it counts as no answer.
+
+When the target refused some of them (BLOCKS), the pair says how many by status
+and whether that was every reply the target gave; a 401 is
+an answer there, since a login that turns a request down sends one:
+{"asked":40,"unanswered":3,"refused":{"403":37,"503":3},"blocked":true}.
+When every address got one and the same reply, the pair ends with
+"alike":"pages": a filter that sends its own page with a
+200 or a 404, or everybody to a sign-in, is seen by nothing else.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import html
 import http.client
 import ipaddress
 import json
@@ -118,6 +128,9 @@ SEND_COUNTERS = "stats.network.send"
 COUNT = re.compile(r"[0-9]{1,18}")
 # The statuses a proxy or a gateway answers with for a target that did not, held equal to knight.parse.GATEWAY by a test.
 GATEWAY = frozenset({429, 502, 503, 504})
+# The statuses of a block, held equal to knight.parse.BLOCKS by the same test.
+BLOCKS = frozenset({401, 403, 407, 429, *range(500, 600)})
+DISCOVERY = frozenset({"/", "/robots.txt", "/sitemap.xml"})  # what the spider asks for on every site
 GATEWAY_MESSAGES = 20000  # the most entries read for a gateway's status alone; past them nobody can say
 GATEWAY_PAGE = 100  # and how many a page: ZAP walks its history from the first entry for each page
 # The most time that read may take of the call's: a report that is whole must not be lost to a count. The profile's time limit
@@ -370,28 +383,82 @@ def gateway_page(a: argparse.Namespace, zap: Zap, start: int, count: int, deadli
     return page
 
 
-def gateway_replies(a: argparse.Namespace, zap: Zap, answered: int) -> int | None:
+# A run of digits, or an id of eight and more: a filter's page names the incident, and no two pages would be alike.
+VARIES = re.compile(r"[0-9A-Fa-f][0-9A-Fa-f-]{7,}|[0-9]+")
+MAX_FORM = 65536
+
+
+def forms(status: int, place: str, body: str, asked: list[str], by: str) -> set[str]:
+    """The hashes one reply is known by: its status, the place it sends to and the start of its body, once as it came and once with
+    what was asked for replaced by `by`, since many a page prints that. Only a whole word of the page goes, and never what follows a
+    `<`: the path /p would take `</p>` out of its own page's replies alone, /a the start of /about, and the value 1 the end of `<h1`.
+    Two replies are the same when they share a hash."""
+    text = f"{place}\n{body[:MAX_FORM]}"
+    said = {form for word in asked if word for form in (word, urllib.parse.quote(word), urllib.parse.quote(word, safe=""), urllib.parse.quote_plus(word))}
+    whole = [("(?<![0-9A-Za-z])" if one[0].isalnum() else "(?<!<)") + re.escape(one) + ("(?![0-9A-Za-z])" if one[-1].isalnum() else "")
+             for one in sorted(said | {html.escape(form) for form in said}, key=lambda form: (-len(form), form))]
+    bare = re.sub("|".join(whole), lambda _found: by, text) if whole else text
+    return {hashlib.sha256(f"{status} {VARIES.sub('#', one)}".encode("utf-8", "surrogatepass")).hexdigest() for one in (text, bare)}
+
+
+def all_alike(replies: dict[str, set[str]], moved: set[str]) -> bool:
+    """Whether every address asked for got one and the same reply, the home page and one more at least; or, when the home page sends its
+    visitor elsewhere, whether every discovery file is sent to that same place: what is read there is another page, and the site
+    behind it was not. `replies` holds each address's hashes (forms), none for one that got no whole answer, and `moved` those sent on."""
+    if "/" not in replies or len(replies) < 2:
+        return False
+    first = [reply for path, reply in replies.items() if path in DISCOVERY]
+    return bool(set.intersection(*replies.values())) or (len(first) > 1 and moved >= replies.keys() & DISCOVERY and bool(set.intersection(*first)))
+
+
+def reply_kept(message: dict[str, object], status: int) -> tuple[str, set[str], bool] | None:
+    """The address one reply of ZAP's history answered, the hashes the reply is known by, and whether it sends its reader on."""
+    first = str(message.get("requestHeader")).split("\r\n", 1)[0].split(" ")
+    try:
+        parts = urllib.parse.urlsplit(first[1] if len(first) == 3 else "")
+    except ValueError:
+        return None
+    path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    head = [line.partition(":") for line in str(message.get("responseHeader")).split("\r\n")[1:]]
+    where = next((value.strip() for name, _colon, value in head if name.strip().lower() == "location"), "")
+    return path, forms(status, where, str(message.get("responseBody")), [path], "/"), bool(300 <= status <= 399 and where)
+
+
+def gateway_replies(a: argparse.Namespace, zap: Zap, answered: int) -> tuple[int, dict[str, int], bool] | None:
     """How many of the `answered` requests a gateway answered in the target's place, by the statuses in ZAP's history for the
-    origin. An entry too large to read by itself is taken for the target's own: no gateway's page is that large. None when the
+    origin; how many the target or the gateway refused, by status; and whether every address got one and the same reply (all_alike).
+    An entry too large to read by itself is taken for the target's own: no gateway's page is that large. None when the
     history holds more than GATEWAY_MESSAGES entries. ZAP leaves an image out of what it lists, by the path's ending or the
     reply's type, and still counts its request, so when every reply listed was a gateway's the rest count as a gateway's too."""
     deadline = time.monotonic() + COUNT_SECONDS
     found = own = read = 0
+    refused: dict[str, int] = {}
+    replies: dict[str, set[str]] = {}
+    moved: set[str] = set()
+    late = False  # past half of the count's time no reply is compared any more, so the comparison costs no scan its count
     while read < GATEWAY_MESSAGES:
         page = gateway_page(a, zap, 1 + read, GATEWAY_PAGE, deadline)
         for message in page:
-            status = None if message is OVERSIZED or judge(message) != "positive" else STORED_STATUS.fullmatch(stored_status(message))
-            if status is not None and int(status.group(1)) in GATEWAY:
-                found += 1
-            elif status is not None or message is OVERSIZED:
-                own += 1
+            line = None if message is OVERSIZED or judge(message) != "positive" else STORED_STATUS.fullmatch(stored_status(message))
+            status = int(line.group(1)) if line is not None else None
+            found += status in GATEWAY
+            own += message is OVERSIZED or (status is not None and status not in GATEWAY)
+            if status in BLOCKS:
+                refused[str(status)] = refused.get(str(status), 0) + 1
+            late = late or time.monotonic() > deadline - COUNT_SECONDS / 2
+            kept = reply_kept(message, status) if status is not None and isinstance(message, dict) and not late else None
+            if kept is not None:
+                replies[kept[0]] = kept[1]
+                moved |= {kept[0]} if kept[2] else set()
+            elif message is OVERSIZED:
+                replies["oversized"] = set()  # no block page is that large, so not every reply was one
         read += len(page)
         if len(page) < GATEWAY_PAGE:
-            return answered if found and not own else found
+            return answered if found and not own else found, dict(sorted(refused.items())), not late and all_alike(replies, moved)
     return None
 
 
-def requests_pair(a: argparse.Namespace, zap: Zap, start: tuple[int, int] | None, whole: bool) -> dict[str, int] | None:
+def requests_pair(a: argparse.Namespace, zap: Zap, start: tuple[int, int] | None, whole: bool) -> dict[str, object] | None:
     """Every request ZAP sent since `start` and how many of them got no answer, or None when ZAP's own numbers do not say, or
     when the spider was stopped at its time limit (`whole` false) and left pages nobody can count. It decides no more than a
     count, so it never fails a scan that has its report."""
@@ -400,12 +467,17 @@ def requests_pair(a: argparse.Namespace, zap: Zap, start: tuple[int, int] | None
         if start is None or end is None or not whole or not counts_kept(zap):
             return None
         answered, failed = end[0] - start[0], end[1] - start[1]
-        behind = gateway_replies(a, zap, answered)
+        told = gateway_replies(a, zap, answered)
     except (ScanError, OSError, ValueError, http.client.HTTPException):
         return None
-    if answered < 0 or failed < 0 or behind is None or behind > answered:
+    if answered < 0 or failed < 0 or told is None:
         return None
-    return {"asked": answered + failed, "unanswered": failed + behind}
+    behind, refused, alike = told
+    if max(behind, sum(refused.values())) > answered:
+        return None
+    blocked = sum(n for code, n in refused.items() if code != "401" and int(code) not in GATEWAY) == answered - behind
+    return {"asked": answered + failed, "unanswered": failed + behind, **({"refused": refused, "blocked": blocked} if refused else {}),
+            **({"alike": "pages"} if alike and not (refused and blocked) and not failed else {})}
 
 
 def replies(a: argparse.Namespace, zap: Zap, summary: dict[str, object]) -> None:

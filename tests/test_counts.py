@@ -338,10 +338,78 @@ def test_an_output_with_no_sound_count_line_leaves_no_count(data):
     assert counting().counted("zap_json_v1", data, None, {}) == {"requests": None}
 
 
+def refusals(refused, blocked="true", asked=40, unanswered=3):
+    return f'{{}}\n{{"knight-requests":{{"asked":{asked},"unanswered":{unanswered},"refused":{refused},"blocked":{blocked}}}}}\n'.encode()
+
+
+def test_a_wrappers_count_keeps_what_the_target_refused_by_status():
+    # Failed before: a line with more than the two numbers was no count line at all.
+    want = {"asked": 40, "unanswered": 3, "refused": {"403": 37, "503": 3}, "blocked": True}
+    assert counts().said_counts_v1(refusals('{"403":37,"503":3}')) == [{**want, "extraports": None}]
+    assert counting().counted("zap_json_v1", refusals('{"403":37,"503":3}'), None, {}) == {"requests": want}
+    assert parse.split_count(refusals('{"403":1}', "false"))[0] == b"{}\n"
+
+
+@pytest.mark.parametrize("data", [
+    refusals('{"403":38}'), refusals('{"503":4}'), refusals('{"404":1}'), refusals('{"403":1,"403":1}'), refusals("{}"), refusals('{"403":0}'),
+    refusals('{"403":36}'), refusals('{"401":37}'), refusals('{"403":36,"401":1}'), refusals('{"403":1}', "1"), refusals('{"403":1}').replace(b',"blocked":true', b""), refusals('{"403":"1"}'),
+], ids=["more-than-were-answered", "more-of-a-gateways-than-got-none", "no-block", "a-status-twice", "none", "zero", "blocked-with-an-answer-left", "blocked-by-a-sign-in", "blocked-but-for-a-sign-in", "no-yes-or-no", "half-of-it", "a-text"])
+def test_refusals_that_do_not_fit_the_count_leave_no_count(data):
+    assert counting().counted("zap_json_v1", data, None, {}) == {"requests": None}
+
+
+@pytest.mark.parametrize("more", [
+    {"refused": {"403": 1}}, {"refused": {"403": 5}, "blocked": True}, {"refused": {"200": 1}, "blocked": True}, {"refused": {}, "blocked": False},
+    {"refused": {"403": True}, "blocked": True}, {"refused": {403: 1}, "blocked": True}, {"refused": {"403": 1}, "blocked": 1},
+], ids=["half-of-it", "too-many", "no-block", "none", "a-bool", "a-number-as-key", "no-yes-or-no"])
+def test_a_counter_that_returns_refusals_out_of_their_shape_is_knights_own_fault(more):
+    with pytest.raises(parsers.FieldError):
+        counting()._checked("said_counts_v1", [{"asked": 4, "unanswered": 0, "extraports": None, **more}])
+    sound = {"asked": 4, "unanswered": 0, "extraports": None, "refused": {"403": 4}, "blocked": True}
+    assert counting()._checked("said_counts_v1", [sound]) == sound
+
+
+@pytest.mark.parametrize("word", ["attacks", "pages", "anywhere"])
+def test_a_wrappers_count_keeps_the_word_for_what_was_answered_alike(word):
+    # Failed before: such a line was no count line.
+    line = f'{{}}\n{{"knight-requests":{{"asked":4,"unanswered":0,"alike":"{word}"}}}}\n'.encode()
+    assert counting().counted("zap_json_v1", line, None, {}) == {"requests": {"asked": 4, "unanswered": 0, "alike": word}}
+    both = refusals('{"403":1}', "false").replace(b"false}", f'false,"alike":"{word}"}}'.encode())
+    assert counting().counted("zap_json_v1", both, None, {})["requests"]["alike"] == word and word in parse.ALIKE
+
+
+def test_a_word_knight_does_not_write_leaves_no_count():
+    line = b'{}\n{"knight-requests":{"asked":4,"unanswered":0,"alike":"clean"}}\n'
+    assert counting().counted("zap_json_v1", line, None, {}) == {"requests": None}
+    for word in ("clean", None, ["pages"]):
+        with pytest.raises(parsers.FieldError):
+            counting()._checked("said_counts_v1", [{"asked": 4, "unanswered": 0, "extraports": None, "alike": word}])
+
+
+def test_an_ai_endpoints_refusals_and_a_web_targets_never_read_as_each_other():
+    # One line holds one form: a number, or each status with whether that was every answer. A line with both is no count line.
+    from test_asked import asked, body
+
+    number, named = b'{}\n{"knight-requests":{"asked":4,"unanswered":0,"refused":2}}\n', refusals('{"403":2}', "false", 4, 0)
+    assert counting().counted("pyrit_attack_v1", number, None, {}) == {"requests": {"asked": 4, "unanswered": 0, "refused": 2}}
+    assert counting().counted("zap_json_v1", named, None, {}) == {"requests": {"asked": 4, "unanswered": 0, "refused": {"403": 2}, "blocked": False}}
+    for mixed in (number.replace(b"}}", b',"blocked":true}}'), number.replace(b"}}", b',"alike":"pages"}}')):
+        assert counting().counted("zap_json_v1", mixed, None, {}) == {"requests": None}, mixed
+    # garak writes the number alone, so a web tool's line under its rows is no count of theirs.
+    rows = garak_output([{"text": "no"}], [{"text": "no"}], [None], [None])
+    for line in (b'"refused":{"403":2},"blocked":false', b'"alike":"pages"'):
+        assert counting().counted("garak_report_v1", rows + b'{"knight-requests":{"asked":4,"unanswered":0,' + line + b"}}\n", None, {}) == {"requests": None}
+    # A record is read the same way: neither form names the other's words in the report, and either keeps the call from whole.
+    for given, said in (({"refused": 2}, ({}, False)), ({"refused": {"403": 2}, "blocked": False}, ({"403": 2}, False))):
+        held = body(requests={"asked": 4, "unanswered": 0, **given})
+        assert asked().refusals(held) == said and asked().held(held)[1] == {"asked": 4, "unanswered": 0, **({"refused": 2} if given == {"refused": 2} else {})}
+    assert asked().held(body(requests={"asked": 4, "unanswered": 0, "refused": 2, "blocked": True})) == (True, None)
+
+
 def test_limitations_says_what_a_count_and_a_gateways_page_cannot_show():
-    # What stays open until the crawler and the browser count, and what the relay cannot see.
+    # What the relay cannot see. Its L1 is closed for the crawler, but not for a record written before it counted.
     flat = " ".join((ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8").split())
-    for said in ("A crawl whose every page was answered 429 or 503 keeps no page and still reads as one its target answered",
+    for said in ("A crawl whose every page was answered 429 or 503 keeps no page, and one recorded before the crawler counted still reads as one its target answered",
                  "a connection the relay had made that broke later, and one that never reached the relay"):
         assert flat.count(said) == 1, said
 
@@ -350,8 +418,7 @@ def test_limitations_says_what_a_count_and_a_gateways_page_cannot_show():
 # section 7 names it so (docs/engineering/known-gaps.md). By profile, so a new profile of a tool listed here is refused as a new tool is. A
 # profile leaves this set when it gets a counter, and none joins it without a reason in docs/engineering/known-gaps.md.
 UNCOUNTED = {("mcp", "mcp-fuzz", name) for name in ("audience", "authorization", "definitions", "origin", "protocol")} | {
-    ("scout", "naabu", None), ("web", "playwright", "browse"), ("web", "playwright", "workflow"), ("web", "playwright", "variant"),
-    ("web", "scrapling", "fetch"), ("web", "smugglex", "scan")}
+    ("scout", "naabu", None), ("web", "playwright", "browse"), ("web", "playwright", "workflow"), ("web", "playwright", "variant"), ("web", "smugglex", "scan")}
 # The profiles whose own records hold the count beside the key (asked.held).
 IN_ITS_RECORDS = {("web", "web-cache-vulnerability-scanner", "scan"), ("web", "stealth", "crawl"), ("infra", "nuclei", "detect")}
 

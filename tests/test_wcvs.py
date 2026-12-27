@@ -863,3 +863,59 @@ def test_wcvs_installs_through_the_go_checksum_database_off_the_exempt_list():
     assert (module["name"], module["path"], module["version"]) == ("module", WCVS_MODULE, WCVS_COMMIT)
     assert lock["version"] == WCVS_COMMIT[1:]
     assert supply.pin_problems(ROOT / "containers/wcvs", lock, row) == []
+
+
+# A gateway's reply is no answer of the target's, and what the target refused is counted by status. Each
+# test but the one that says so failed before: the proxy read no status.
+def status_reply(status: bytes) -> bytes:
+    return reply(b"X-Cache: MISS").replace(b"200 OK", status, 1)
+
+
+FORBIDDEN, GONE_AWAY, FAILED_ON_IT = (status_reply(s) for s in (b"403 Forbidden", b"503 Service Unavailable", b"500 Internal Server Error"))
+
+
+@pytest.mark.parametrize(("replies", "failed", "target"), [
+    ((FORBIDDEN,) * 3, 0, {"refused": {"403": 3}, "blocked": True}),
+    ((FORBIDDEN, MISS, GONE_AWAY), 1, {"refused": {"403": 1, "503": 1}, "blocked": False}),
+    ((FORBIDDEN, status_reply(b"302 Found"), FORBIDDEN), 0, {"refused": {"403": 2}, "blocked": False}),
+    ((status_reply(b"401 Unauthorized"),) * 3, 0, {"refused": {"401": 3}, "blocked": False}),
+    ((FORBIDDEN, FORBIDDEN, GONE_AWAY), 1, {"refused": {"403": 2, "503": 1}, "blocked": True}),
+    ((FORBIDDEN, status_reply(b"404 Not Found"), FORBIDDEN), 0, {"refused": {"403": 2}, "blocked": False}),
+], ids=["403-to-all", "a-gateways-among-them", "a-redirect-is-an-answer", "a-sign-in-everywhere", "refused-but-for-a-gateway", "a-404-is-an-answer"])
+def test_the_proxy_counts_what_the_target_refused_by_status(run, replies, failed, target):
+    code, out, err, server = run(f"fetch(); fetch(); fetch(); report(site={{'results': [{CLEAN_COOKIES}, {CLEAN_PARAMETERS}]}})", replies=(MISS, HIT, MISS, *replies))
+    assert code == 0, err
+    counts = json.loads(out)["knight_proxy"]
+    assert counts["forwarded"] == 3 and counts["upstream_failed"] == failed and counts["target"] == target
+    for record in parse.wcvs_json_v1(out):
+        assert record["proxy_target_refused"] == target["refused"] and record["proxy_target_blocked"] is target["blocked"]
+    # The reply still reaches the scanner, whatever its status.
+    assert len(server.seen) == 6
+
+
+def test_a_run_a_gateway_alone_answered_prints_no_report(run):
+    code, out, err, _ = run("fetch(); fetch(); report()", replies=(MISS, HIT, MISS, GONE_AWAY))
+    assert code == 2 and out == b"" and err.decode().splitlines()[0].endswith(" upstream_failed=2")
+
+
+def test_a_site_that_fails_on_a_poisoned_request_refused_nothing(run):
+    # New: it holds the exception the proxy makes for what a technique looks for.
+    code, out, _err, _ = run(f"fetch(); report(site={{'results': [{CLEAN_COOKIES}]}})", replies=(MISS, HIT, MISS, FAILED_ON_IT))
+    assert code == 0 and json.loads(out)["knight_proxy"] == {"forwarded": 1, "upstream_failed": 0, "refused": {reason: 0 for reason in parse.WCVS_REFUSALS}}
+
+
+def test_the_proxy_holds_the_harnesss_gateway_set_and_no_status_of_its_own(cache):
+    assert cache.GATEWAY == parse.GATEWAY and cache.BLOCKS < parse.BLOCKS
+
+
+@pytest.mark.parametrize("target", [
+    {"refused": {"403": 4}, "blocked": True}, {"refused": {"503": 1}, "blocked": True}, {"refused": {"404": 1}, "blocked": False}, {"refused": {}, "blocked": False},
+    {"refused": {"403": 1}}, {"refused": {"403": 1}, "blocked": 0}, {"refused": {"403": 1}, "blocked": False, "more": 1}, None,
+], ids=["more-than-were-answered", "a-gateways-the-count-lacks", "no-block", "none", "half-of-it", "no-yes-or-no", "one-key-more", "null"])
+def test_the_parser_refuses_refusals_that_do_not_fit_the_proxys_counts(run, target):
+    _code, out, _err, _ = run(f"fetch(); report(site={{'results': [{CLEAN_COOKIES}]}})")
+    doc = json.loads(out)
+    assert parse.wcvs_json_v1(json.dumps(doc).encode())
+    doc["knight_proxy"].update(forwarded=3, target=target)
+    with pytest.raises(parse.ParseError, match="what the target refused do not fit"):
+        parse.wcvs_json_v1(json.dumps(doc).encode())
