@@ -102,7 +102,10 @@ a failed exec or a line it cannot read whole, so a count it could not read is
 never taken for 0. A browser map's relay call reads it before its guard's
 drop (container's relay counts), and the run record holds it to the
 relay's own count of the connections it dialled (run.relay_facts,
-guard_disagrees); the reconcile that compares the counts
+guard_disagrees). A plain browse's call reads it too, before
+the guard's removal (container.counts_browse), and its run record and call
+entry set it beside the number of requests the browser's own record holds
+(run.browse_guard_facts); the reconcile that compares the counts
 with what every other call recorded is not built. The counters say only
 how many connections the guard let out and how many packets its `DROP` policy
 took; whether a call's target answered is one fact on the call's record,

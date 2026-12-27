@@ -324,6 +324,8 @@ class RunError(Exception):
     # The call's relay's report, as `egress` holds the proxy's: None for a call handed no relay or that never closed one.
     relay: relaycall.Report | None = None
     relay_guard: guard.Counts | str | None = None
+    # A plain browse's guard counts, as Outcome.browse_guard holds them, so a browse that ended in a run error keeps them.
+    browse_guard: guard.Counts | str | None = None
     # Set by _container when the tool exited but a pipe of its stayed open past daemons.READER_END_SECONDS, or its
     # consumer ran past its time: the exit code, which pipes, and what was read, which is incomplete and never parsed.
     # run.py records the call as output_held.
@@ -657,6 +659,9 @@ class Outcome:
     relay: relaycall.Report | None = None
     # The connections the relay call's guard let out (guard.Counts), read before its drop and removal, or why not.
     relay_guard: guard.Counts | str | None = None
+    # A plain browse's guard counts (guard.Counts), read before its removal, or why not: None for
+    # every call that is not a plain browse (counts_browse).
+    browse_guard: guard.Counts | str | None = None
 
 
 @dataclass(frozen=True)
@@ -1659,6 +1664,19 @@ def egress_left(report: proxies.Report | None, name: str, left: Exception | None
 # told to drop all traffic at once, and the drop clears its counts (Docker._relay_counts).
 RELAY_COUNTS_DROPPED = ("guard counts unread: the relay or the tool beside it may still run, so its guard was told to drop "
                         "all traffic first, which clears its counts")
+# Why a plain browse's guard counts were not read: its browser's container was not confirmed gone,
+# so the browser may still send, and a count read then is not the call's whole count.
+BROWSE_COUNTS_LEFT = "guard counts unread: the browser's container was not confirmed gone, so it may still send"
+# The parser of a browser that records its own capture (parse.playwright_har_v1): a call of a profile that names it and
+# maps no pages is a plain browse, which goes out past no relay.
+BROWSE_PARSER = "playwright_har_v1"
+
+
+def counts_browse(prof: profile.Profile) -> bool:
+    """Whether a call of `prof` is a plain browse, whose guard's counts are read before its removal so they stand
+    beside the browser's own record: a profile that names the browser's capture parser and maps
+    no pages. A browser map runs behind its relay, and its guard's count is the relay's (Docker._relay_counts)."""
+    return prof.data.get("parser") == BROWSE_PARSER and not profile.maps_pages(prof)
 
 
 def relay_left(report: relaycall.Report | None, name: str, left: Exception | None) -> Exception | None:
@@ -2252,12 +2270,28 @@ class Docker:
         guard from its end."""
         if relay_report is None or relay_report.unstopped or discarded is not None:
             return RELAY_COUNTS_DROPPED
+        return self._counts_read(guard_name)
+
+    def _counts_read(self, guard_name: str) -> guard.Counts | str:
+        """guard.counts for the call's guard, or why it was not read: a read that raises anything is unread, never 0."""
         try:
             return guard.counts(guard_name, daemon=self.daemon)
         except guard.GuardError as exc:
             return str(exc)
         except Exception as exc:  # noqa: BLE001 - the count is a witness, and the guard's end must still come
             return f"guard counts unread: the read raised {type(exc).__name__}"
+
+    def _guard_counts(self, prof: profile.Profile, guard_name: str, relayed: bool, relay_report: relaycall.Report | None,
+                      discarded: Exception | None, tool_started: bool) -> tuple[guard.Counts | str | None, guard.Counts | str | None]:
+        """The call's guard counts before its removal, as (relay_guard, browse_guard): a relay call's (_relay_counts),
+        or a plain browse's (counts_browse), read only once the browser's container is confirmed gone, since a browser
+        that may still send has no whole count yet (BROWSE_COUNTS_LEFT); (None, None) for every other call, which reads
+        nothing, and for a plain browse whose browser never started, which sent nothing to count."""
+        if relayed:
+            return self._relay_counts(guard_name, relay_report, discarded), None
+        if not counts_browse(prof) or not tool_started:
+            return None, None
+        return None, BROWSE_COUNTS_LEFT if discarded is not None else self._counts_read(guard_name)
 
     def _guard_end(self, guard_name: str, guarded: bool, relay_tried: bool, relay_report: relaycall.Report | None,
                    failed: Exception | None, discarded: Exception | None) -> Exception | None:
@@ -2396,7 +2430,7 @@ class Docker:
         proxy_handle: proxies.Handle | None = None
         proxy_report: proxies.Report | None = None
         relay_handle: relaycall.Handle | None = None
-        relay_tried, relay_guard = False, None
+        relay_tried, relay_guard, browse_guard, tool_started = False, None, None, False
         relay_report: relaycall.Report | None = None
         memory: MemoryRecord | None = None
         discarded: Exception | None = None
@@ -2568,7 +2602,7 @@ class Docker:
                 elif pipe is not None:
                     # check_pipe has refused a pipe beside a key or for a wrapped tool: the model pipe's token and replies.
                     feed = pipe
-                started = time.monotonic()
+                started, tool_started = time.monotonic(), True
                 try:
                     try:
                         # A call bound to this thread (observe.bind, knightd's pump) is named with its docker run in flight, in
@@ -2619,7 +2653,7 @@ class Docker:
             finally:
                 try:
                     try:
-                        relay_guard = self._relay_counts(guard_name, relay_report, discarded) if guarded and relay_handle is not None else None
+                        relay_guard, browse_guard = self._guard_counts(prof, guard_name, relay_handle is not None, relay_report, discarded, tool_started) if guarded else (None, None)
                     finally:  # the guard's end comes whatever the read raised, an interrupt too
                         left = self._guard_end(guard_name, guarded, relay_tried, relay_report, failed, discarded)
                 finally:
@@ -2646,7 +2680,7 @@ class Docker:
             exc.window_cut = window_cut and isinstance(exc.__cause__, subprocess.TimeoutExpired)
             exc.broker = report
             exc.broker_started = handle is not None
-            exc.egress, exc.relay, exc.relay_guard = proxy_report, relay_report, relay_guard
+            exc.egress, exc.relay, exc.relay_guard, exc.browse_guard = proxy_report, relay_report, relay_guard, browse_guard
             raise
         # OOM-FC: the parent's count joins Docker's own record, so the verdict (run.memory_verdict) reads both. A call whose tool
         # never ran keeps memory None, as before; its count is not judged.
@@ -2661,7 +2695,7 @@ class Docker:
                 counted, count_why = None, "the tool ran under a runtime that is not runc, so the call's cgroup count cannot be trusted"
             memory = replace(memory, counted=counted, count_why=count_why)
         outcome.closed, outcome.guarded, outcome.broker, outcome.memory = closed, guarded, report, memory
-        outcome.egress, outcome.relay, outcome.relay_guard = proxy_report, relay_report, relay_guard
+        outcome.egress, outcome.relay, outcome.relay_guard, outcome.browse_guard = proxy_report, relay_report, relay_guard, browse_guard
         return outcome
 
     def drop_guards(self, engagement: str) -> list[str]:

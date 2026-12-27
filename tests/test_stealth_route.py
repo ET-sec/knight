@@ -121,8 +121,11 @@ def test_every_relay_site_asks_behind_relay_and_maps_pages_is_left_to_the_page_l
     for module, sites in (("container.py", {"check_relay"}), ("binding.py", {"members"}), ("images.py", {"net_images"}),
                           ("run.py", {"relay_refusal", "relay_held", "_execute"})):
         assert sites <= _callers(src / module, "behind_relay"), module
-    for module in ("container.py", "binding.py", "images.py"):
+    for module in ("binding.py", "images.py"):
         assert not _callers(src / module, "maps_pages"), module
+    # In container.py it only tells a plain browse from a browser map. Both name the same parser, but a browse is counted
+    # by its guard and a map by its relay.
+    assert _callers(src / "container.py", "maps_pages") == {"counts_browse"}
     # In run.py maps_pages is left to the browser map's own: its page list (api_map_slots, maps_origin), its record check
     # (_hold_to_call), its fixed markers (call_markers, marker_count) and the wrapper itself.
     assert _callers(src / "run.py", "maps_pages") == {"call_markers", "marker_count", "_hold_to_call", "api_map_slots", "maps_origin", "maps_pages"}

@@ -3748,7 +3748,7 @@ def collect(engagement: str, upto: int | None = None, reader: records.Reader | N
     With `resettle` False such a drop stands until a later scan reports the finding
     again, and a verdict written over it moves nothing: the report renderers up to
     knight.report/9 (report.DROP_STANDS) read the chain so, and print the bytes they printed. With `races` False no race
-    condition finding is built, as the renderers up to knight.report/10 (report.NO_RACES) read the chain.
+    condition finding is built, as the renderers of report.NO_RACES read the chain.
     """
     found, _life, cap = _read(engagement, upto, reader, reopen, ai, public_key=public_key, unverified=unverified, older=older, resume=resume,
                                verified_scope=verified_scope, resettle=resettle, races=races)

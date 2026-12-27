@@ -601,6 +601,9 @@ NO_RANGE_PART = (*NO_COUNTS, "knight.report/14")
 # The renderers written before a race call filed a finding of its own: each reads the chain without it (findings.collect's
 # `races`), so a report one of them wrote renders and lints as it did; knight.report/14 is the first.
 NO_RACES = NO_COUNTS
+# The renderers written before a plain browse's guard count stood in section 9 (_browsed), so a report one of them wrote renders
+# and lints as it did; knight.report/14 is the first.
+NO_BROWSE_GUARD = NO_COUNTS
 # A MITRE ATLAS technique id, as a call entry's atlas_ids holds it: a second spelling of profile.ATLAS_ID, which the
 # profile loader holds a profile's atlas list to, so the report checks what the chain holds without trusting the writer.
 ATLAS_ID = re.compile(r"AML\.T[0-9]{4}(\.[0-9]{3})?")
@@ -2711,6 +2714,7 @@ def _cleanup(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], di
     lines += _relayed(chain)
     if renderer not in NO_DISGUISE:
         lines += _disguised(chain)
+    lines += [] if renderer in NO_BROWSE_GUARD else _browsed(chain)
     obtained = _obtained(chain, calls, renderer, confirm_records or {})
     unsettled = [] if renderer in NO_OPEN_STARTS else _sealed_no_outcome(chain)
     if unsettled and not obtained:
@@ -3117,6 +3121,54 @@ def _relay_end(said: dict[str, Any]) -> str:
     if said.get("error") in relaycall.ERRORS:
         return f"its relay ended with {said['error']}"
     return "its relay ended whole" if said.get("complete") is True else "its relay did not end whole"
+
+
+# Section 9's lead for its plain browse lines, said once before them: what the two
+# counts are and what a difference between them can and cannot say, either way.
+BROWSED_LEAD = ("Plain browses whose call kept its guard's count, one line each: the requests the browser's own record holds "
+                "on the call's origin, some of which may never have left, such as one the browser aborted, beside the "
+                "connections its guard let out to the approved address and port and the packets the guard dropped, which can "
+                "include the machine's own. The guard counts connections, and one connection can carry many requests, so a "
+                "count at or under the record's does not show that nothing was kept out of the record. A browser can also open "
+                "a connection and send no request on it, a spare one when the first is slow or one the page asked for, and a "
+                "lost packet can be counted twice, so more connections than requests does not show that a request was kept "
+                "out. Neither names a request.")
+# Said on a plain browse's line when its guard let out more connections than the browser's record holds requests.
+BROWSED_DIFFERS = ("its guard let out more connections than the browser's record holds requests, which a request kept out "
+                   "of the record or a connection that carried none both give")
+# Said when the guard let out no connection while the record holds requests the target answered: both cannot
+# be so, so the record did not come through this guard.
+BROWSED_NONE_OUT = ("its guard let out no connection while the browser's record holds requests the target answered, which "
+                    "cannot both be so: that record did not come through this guard")
+
+
+def _browsed(chain: _Chain) -> list[Line]:
+    """Section 9's line for each call entry up to the head that carries a plain browse's `browse_guard` object
+    (run.browse_guard_entry), whatever the call's status, after BROWSED_LEAD: the requests the
+    browser's own record holds on the origin, the connections the guard let out and the packets it dropped, or that its
+    count was not read, BROWSED_DIFFERS when the guard let out more connections than the record holds requests, and
+    BROWSED_NONE_OUT when it let out none while the record holds answered requests. Only Knight's own words and whole
+    numbers are printed. From knight.report/14 on (NO_BROWSE_GUARD)."""
+    lines: list[Line] = []
+    for entry in chain.entries:
+        data = entry.get("data")
+        if entry.get("kind") != "call" or not isinstance(data, dict) or not isinstance(data.get("browse_guard"), dict):
+            continue
+        said: dict[str, Any] = data["browse_guard"]
+        requests, let_out, dropped = _whole(said.get("requests")), _whole(said.get("connections")), _whole(said.get("dropped"))
+        answered = _whole(said.get("answered"))
+        recorded = ("the browser's record was not filed" if requests is None
+                    else f"the browser's own record holds {_plural(requests, 'request', 'requests')} on the call's origin")
+        guard_words = ("its guard's count was not read" if let_out is None
+                       else f"its guard let out {_plural(let_out, 'connection', 'connections')} and dropped "
+                            f"{_counted_as(dropped, 'packet', 'packets')}")
+        differs = f"; {BROWSED_DIFFERS}" if requests is not None and let_out is not None and let_out > requests else ""
+        differs += f"; {BROWSED_NONE_OUT}" if let_out == 0 and answered else ""
+        lines.append(_fact(
+            chain.claim("call", [entry["seq"]], [data.get("record_sha256"), data.get("evidence_sha256")]),
+            f"Plain browse at audit chain entry {entry['seq']}, run ", _v(data.get("run_id"), "id"), ", tool ",
+            _v(data.get("tool"), "name"), ", profile ", _v(_profile(data), "name"), f": {recorded}; {guard_words}{differs}."))
+    return [_text(BROWSED_LEAD), *lines] if lines else []
 
 
 def _relayed(chain: _Chain) -> list[Line]:

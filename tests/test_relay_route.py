@@ -106,4 +106,14 @@ def test_a_route_error_holds_the_outcomes_three_reports():
     assert (error.relay, error.relay_guard, error.egress) == (tm.RELAY_REPORT, COUNTS, None)
     # An outcome that is no Outcome, as a test's stand-in tool returns, carries nothing and raises nothing.
     bare = run._route_error("x", "ran")
-    assert (bare.relay, bare.relay_guard, bare.egress) == (None, None, None)
+    assert (bare.relay, bare.relay_guard, bare.egress, bare.browse_guard) == (None, None, None, None)
+
+
+def test_a_route_error_holds_a_plain_browses_guard_count():
+    """The run loop reads a plain browse's count off the route's error, which copied
+    three reports and not this one, so an off-lab browse whose route failed lost its count without a word. Failed
+    before: the error had no browse_guard."""
+    outcome = container.Outcome(browse_guard=COUNTS)
+    assert run._route_error("the net relay ended", outcome).browse_guard == COUNTS
+    assert run.relay_record("lab-001", run._route_error("x", container.Outcome(browse_guard="guard counts unread: x"))) == {
+        "browse_guard": {"unread": "guard counts unread: x"}}

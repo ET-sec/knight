@@ -610,6 +610,9 @@ class FakeBackend:
         # out as the backend reads them before its drop and removal (guard.Counts), or why they were not read.
         self.userns: bool | None = False
         self.relay_guard: guard.Counts | str = guard.Counts(v4=3, v6=0, dropped4=0, dropped6=0, cb4=0, cb6=0)
+        # The counts a plain browse's guard holds before its removal, as the backend reads them,
+        # or why they were not read.
+        self.browse_guard: guard.Counts | str = guard.Counts(v4=2, v6=0, dropped4=4, dropped6=0, cb4=0, cb6=0)
         # Why the removal of a tool's container was not confirmed, as Docker._discard says it (see the docstring above).
         self.discard_fails: str | None = None
         self.runs: list[Run] = []
@@ -794,7 +797,7 @@ class FakeBackend:
         why, proc, failed, started, closed, window_cut = None, None, None, time.monotonic(), False, False
         broker_up, report, holder_left = False, None, None
         proxy_up, proxy_report = False, None
-        relay_up, relay_tried, relay_report, relay_guard = False, False, None, None
+        relay_up, relay_tried, relay_report, relay_guard, browse_guard, tool_started = False, False, None, None, None, False
         try:
             why = ask(True)
             if not why and container.capped(run.timeout, deadline, (clock or container._wall)()) is None:
@@ -894,6 +897,7 @@ class FakeBackend:
             if not why:
                 started = time.monotonic()
                 try:
+                    tool_started = True
                     proc = handed(self._tool(run, credential, pipe), consume, isolation.max_output or container.MAX_OUTPUT)
                 finally:
                     if pipe is not None and run.feed is not None:
@@ -937,6 +941,13 @@ class FakeBackend:
                     with self._lock:
                         self.events.append(("counts", run.guard_box.name))
                 relay_guard = self.relay_guard if stopped else container.RELAY_COUNTS_DROPPED
+            elif run.guard_box is not None and container.counts_browse(prof) and tool_started:
+                # As Docker._guard_counts: a plain browse's guard is read while it still stands, once the browser's
+                # container is confirmed gone.
+                if discarded is None:
+                    with self._lock:
+                        self.events.append(("counts", run.guard_box.name))
+                browse_guard = self.browse_guard if discarded is None else container.BROWSE_COUNTS_LEFT
             # As Docker._guard_end: the guard is removed in every case, since its removal cuts the
             # road, an interrupt during the drop included; only a removal not confirmed after a drop not
             # confirmed is named with both.
@@ -971,10 +982,10 @@ class FakeBackend:
             exc.window_cut = window_cut and isinstance(exc.__cause__, subprocess.TimeoutExpired)
             exc.broker = report
             exc.broker_started = broker_up
-            exc.egress, exc.relay, exc.relay_guard = proxy_report, relay_report, relay_guard
+            exc.egress, exc.relay, exc.relay_guard, exc.browse_guard = proxy_report, relay_report, relay_guard, browse_guard
             raise
         outcome.closed, outcome.guarded, outcome.broker, outcome.egress = closed, guarded, report, proxy_report
-        outcome.relay, outcome.relay_guard = relay_report, relay_guard
+        outcome.relay, outcome.relay_guard, outcome.browse_guard = relay_report, relay_guard, browse_guard
         if proc is not None:
             outcome.memory = self.memory(run, proc.returncode)
             # OOM-FC (M1/L2): the parent's count joins Docker's own record, as container.Docker._run attaches it. A name

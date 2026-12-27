@@ -1944,6 +1944,9 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             # Only a browser map whose relay ran carries what it said: its fixed words, counts and hashes, and that its
             # guard's count was unread, never why, which the sealed record alone keeps (relay_facts, relay_entry).
             **({"relay": relay_entry(extra["relay"])} if extra.get("relay") else {}),
+            # Only a plain browse carries its guard's counts beside the number of requests its record holds,
+            # never why a count was unread, which the sealed record alone keeps (browse_guard_entry).
+            **({"browse_guard": browse_guard_entry(extra["browse_guard"], result.exchanges)} if extra.get("browse_guard") else {}),
         },
         # A call that committed takes one outcome: a second `call` entry naming its start is refused. No call is
         # recorded once the chain holds engagement_closed, so a call that outlived close cannot extend a closed chain.
@@ -2942,11 +2945,14 @@ def _fail_not_carried(engagement: str, route: daemons.NetRoute, counts: dict[str
 def _route_error(words: str, outcome: Any) -> container.RunError:
     """The RunError a route that failed its call raises after the tool returned, carrying the outcome's egress proxy
     report, the recorder's report (`relay`) and its guard's counts (`relay_guard`) as container.Docker._run's own raise
-    does, so the call's proxy log and facts and the recorder's log are sealed all the same."""
+    does, so the call's proxy log and facts and the recorder's log are sealed all the same;
+    and a plain browse's guard count (`browse_guard`), so an off-lab browse whose
+    route failed keeps it."""
     error = container.RunError(words)
     error.egress = getattr(outcome, "egress", None)
     error.relay = getattr(outcome, "relay", None)
     error.relay_guard = getattr(outcome, "relay_guard", None)
+    error.browse_guard = getattr(outcome, "browse_guard", None)
     return error
 
 
@@ -5570,12 +5576,38 @@ def relay_ended(call: dict[str, Any], report: relaycall.Report | None, argv: lis
     return relay_socket(call, report, argv, exit_code, extra, may_run, leaked)
 
 
-def relay_record(engagement: str, report: relaycall.Report | None, counted: object,
-                 markers: int = len(API_MAP_MARKERS)) -> dict[str, Any]:
+def relay_record(engagement: str, ran: object, markers: int = len(API_MAP_MARKERS)) -> dict[str, Any]:
     """The run record's and the call entry's `relay`, relay_facts, for a call whose relay ran beside its tool and said
-    what it did, on every way out from the run; nothing for any other call, so its entries keep their shape. `markers`
-    is how many the relay took: a browser map's fixed ones, or a disguised crawl's one."""
-    return {} if report is None else {"relay": relay_facts(engagement, report, counted, markers)}
+    what it did, on every way out from the run; a plain browse's `browse_guard` (browse_guard_facts); nothing for any
+    other call, so its entries keep their shape. `ran` is the backend's Outcome, or the RunError it raised.
+    `markers` is how many the relay took: a browser map's fixed ones, or a disguised crawl's one."""
+    report, browsed = getattr(ran, "relay", None), getattr(ran, "browse_guard", None)
+    if report is not None:
+        return {"relay": relay_facts(engagement, report, getattr(ran, "relay_guard", None), markers)}
+    return {} if browsed is None else {"browse_guard": browse_guard_facts(browsed)}
+
+
+def browse_guard_facts(counted: object) -> dict[str, Any]:
+    """What a plain browse's run record says its guard did: the connections it let out to the
+    approved address and port and the packets its drop policy took, as the backend read them before the guard's
+    removal, or why they were not read, never 0 for a count that was not read. They stand beside the browser's own
+    record of its requests (browse_guard_entry). More connections than requests is what a request the page kept out of
+    that record gives, and also what a connection that carried none gives (a spare one, a preconnect); one connection
+    can carry many requests; so no count names a request, either way."""
+    if isinstance(counted, guard.Counts):
+        return {"connections": counted.v4 + counted.v6, "dropped": counted.dropped4 + counted.dropped6}
+    return {"unread": str(counted or "the backend read no count")}
+
+
+def browse_guard_entry(facts: dict[str, Any], exchanges: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """A plain browse's guard counts as its call entry keeps them, with the number of requests the browser's own record
+    holds on the call's origin (its kept exchanges) and how many of them the target answered (a status), or None for
+    both when no record was filed: so the report can set them side by side from the chain alone (report._browsed). Why
+    a count was not read can be a line of the daemon's own, so the entry says only that it was unread, as relay_entry
+    does."""
+    said = {"unread": True} if "unread" in facts else facts
+    answered = None if exchanges is None else sum(1 for exchange in exchanges if exchange.get("status") is not None)
+    return {**said, "requests": None if exchanges is None else len(exchanges), "answered": answered}
 
 
 def relay_entry(facts: dict[str, Any]) -> dict[str, Any]:
@@ -7861,7 +7893,7 @@ def _execute(
             if launch is not None and getattr(exc, "egress", None) is not None:
                 # The proxy ran beside the tool and said what it exchanged before the run failed: sealed all the same.
                 extra["proxy"] = proxy_facts(call["engagement"], exc.egress, launch.issued)
-            extra.update(relay_record(call["engagement"], getattr(exc, "relay", None), getattr(exc, "relay_guard", None), marker_count(prof)))  # so is the relay's
+            extra.update(relay_record(call["engagement"], exc, marker_count(prof)))  # so is the relay's, or a plain browse's guard count
             unstopped = isinstance(exc, container.UnstoppedError)
             if unstopped:
                 # The tool or its guard may still run: a committed start stays open until a halt reaches the daemon or
@@ -7891,7 +7923,7 @@ def _execute(
     report = outcome.egress if launch is not None else None
     if launch is not None and report is not None:
         extra["proxy"] = proxy_facts(call["engagement"], report, launch.issued)
-    extra.update(relay_record(call["engagement"], outcome.relay, outcome.relay_guard, marker_count(prof)))  # the relay's, its capture sealed
+    extra.update(relay_record(call["engagement"], outcome, marker_count(prof)))  # the relay's, its capture sealed, or a plain browse's guard count
     if outcome.stopped:
         tool_not_started(extra, outcome.unstopped)
     if outcome.unstopped:
