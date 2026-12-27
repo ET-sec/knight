@@ -211,21 +211,21 @@ def needs_reader(call: dict[str, Any], seen: dict[tuple[Any, Any, Any], bool]) -
     return seen[key]
 
 
-def _swappable(folder: Path, found: os.stat_result, inside: os.stat_result) -> str | None:
+def _swappable(folder: Path, found: os.stat_result, inside: os.stat_result, what: str) -> str | None:
     """Why another user could swap what `folder` holds, or None. `found` is the folder as lstat saw it, `inside` the
     next part of the path. A folder owned by another user but root, or one its group or others can write, lets them;
     a folder of this user or root with the sticky bit, whose next part is this user's, does not."""
     me = os.geteuid()
     if found.st_uid not in (me, 0):
-        return f"{folder}, above a file knightd reads, is owned by user {found.st_uid}, who can swap what it holds"
+        return f"{folder}, above {what}, is owned by user {found.st_uid}, who can swap what it holds"
     if found.st_mode & 0o022 and not (found.st_mode & stat.S_ISVTX and inside.st_uid == me):
-        return (f"{folder}, above a file knightd reads, can be written by users other than {me}, who can swap what "
+        return (f"{folder}, above {what}, can be written by users other than {me}, who can swap what "
                 f"it holds")
     return None
 
 
-def folders_problem(path: Path) -> str | None:
-    """Why a folder above `path` lets another user swap the file after knightd checks it, or None. Each folder from the
+def folders_problem(path: Path, what: str = "a file knightd reads") -> str | None:
+    """Why a folder above `path`, called `what`, lets another user swap it after Knight checks it, or None. Each folder from the
     root down is looked at twice: along the path as given, without following links, and along the path with its links
     resolved, so a link in a safe folder that leads into an unsafe one is refused too. A part that is not there is
     left to `file_problem`, which refuses nothing that is not there."""
@@ -238,7 +238,7 @@ def folders_problem(path: Path) -> str | None:
                 inside = os.lstat(Path(*parts[: n + 1]))
                 # A link along the path as given is not a folder: the walk along the resolved path looks at where it
                 # leads.
-                why = _swappable(Path(*parts[:n]), folder, inside) if stat.S_ISDIR(folder.st_mode) else None
+                why = _swappable(Path(*parts[:n]), folder, inside, what) if stat.S_ISDIR(folder.st_mode) else None
                 if why is not None:
                     return why
                 folder = inside

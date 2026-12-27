@@ -96,6 +96,7 @@ find there.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import hashlib
 import io
@@ -109,13 +110,14 @@ import subprocess
 import tarfile
 import tempfile
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, NoReturn, overload
 
 import yaml
 
-from knight import anchor, daemons, parse, paths
+from knight import anchor, daemons, packed, parse, paths
 from knight import trust as pinned_trust
 from knight.gate import repo_root
 
@@ -262,6 +264,29 @@ def ipv6_file(root: Path | None = None) -> Path:
     return (root or repo_root()) / "lab" / "compose.ipv6.yaml"
 
 
+# The compose words that build an image, so they read the build folders beside the compose file.
+BUILDING = ("up", "build", "run")
+
+
+@contextlib.contextmanager
+def _files(ipv6: bool, building: bool = True) -> Iterator[list[str]]:
+    """The -f words of one compose call. Compose reads each service's build folder beside the file it is given, so an
+    installed Knight lays the whole lab folder from its archive for a call that is `building`, and it goes when the call
+    ends. Any other call gets the package's plain files and writes nothing, so a lab can be stopped on a full disk, and
+    after an upgrade. The files Knight itself reads (net_lab) are the plain ones too."""
+    folder = packed.tree(repo_root(), "lab")
+    if isinstance(folder, Path) or not building:
+        yield ["-f", str(compose_file()), *(["-f", str(ipv6_file())] if ipv6 else [])]
+        return
+    with contextlib.ExitStack() as held:
+        try:
+            place = held.enter_context(packed.scratch("knight-lab-", held=True)) / "lab"
+            packed.copy(folder, place)
+        except OSError as exc:
+            raise LabError(f"the lab's files cannot be laid for docker compose: {exc}") from exc
+        yield [word for name in (compose_file().name, *([ipv6_file().name] if ipv6 else [])) for word in ("-f", str(place / name))]
+
+
 def _compose(*args: str, timeout: int = WAIT_SECONDS + 60, profiles: tuple[str, ...] = (), ipv6: bool = False,
              given: str | bytes | None = None, text: bool = True, seeding: bool = False) -> subprocess.CompletedProcess[Any]:
     """One docker compose call against the lab's files, its output captured. A call past `timeout` is LabError in fixed
@@ -269,12 +294,11 @@ def _compose(*args: str, timeout: int = WAIT_SECONDS + 60, profiles: tuple[str, 
     try:
         daemon = daemons.lanes()
         named = [word for name in profiles for word in ("--profile", name)]
-        files = ["-f", str(compose_file()), *(["-f", str(ipv6_file())] if ipv6 else [])]
-        argv = daemon.argv("compose", "-p", PROJECT, *files, *named, *args)
+        with _files(ipv6, args[0] in BUILDING) as files:
+            argv = daemon.argv("compose", "-p", PROJECT, *files, *named, *args)
+            return subprocess.run(argv, input=given, capture_output=True, text=text, timeout=timeout, check=False, env=daemon.env())
     except daemons.DaemonError as exc:
         raise LabError(str(exc)) from exc
-    try:
-        return subprocess.run(argv, input=given, capture_output=True, text=text, timeout=timeout, check=False, env=daemon.env())
     except subprocess.TimeoutExpired as exc:
         if not seeding:
             raise LabError(f"docker compose {args[0]} did not finish in {timeout} seconds") from exc

@@ -289,25 +289,24 @@ def test_limitations_says_what_sealed_evidence_leaves_open():
     assert "knight engagement close" in effect and "2.1" not in closed
 
 
-def test_the_pages_say_an_installed_knight_runs_no_tool():
-    # Failed before: a page said that a built wheel runs from any directory, and no page said what needs a clone. The
-    # package leaves out sandbox/holder/, whose image every tool call needs. The day it carries that folder, this fails, and the row
-    # is read again: folders alone do not mend it, since pip leaves compiled files in them, which Knight refuses.
-    from test_packaging import _resources
+def test_the_pages_say_what_an_installed_knight_still_needs_a_clone_for():
+    # Failed before: the package left out sandbox/holder/, whose image every tool call needs, and the pages said that an installed copy
+    # runs no tool.
+    from test_packaging import bundled
 
-    from knight import container
+    from knight import container, layout
 
-    shipped = _resources()
-    assert container.HOLDER_FOLDER not in shipped and "vm" not in shipped and "scripts" not in shipped
-    gap, effect, closed = _row_with(_gap_rows(), "An installed Knight runs no tool; a clone does")
-    for phrase in ("`sandbox/holder/`", "`knight demo` works", "is not enough: pip compiles the Python files it installs", "no real wheel was built and installed",
-                   "`pip install -e .` in a clone, runs from the clone", "Two things need a clone by design: `knight tools scan`", "the scripts under `sandbox/vm/`"):
+    shipped = bundled()
+    assert f"{layout.place(container.HOLDER_FOLDER)}/Dockerfile" in shipped and not [n for n in shipped if n.startswith(("sandbox/vm/", "scripts/"))]
+    _gap, effect, closed = _row_with(_gap_rows(), "An installed Knight still needs a clone for two things")
+    for phrase in ("`folders.zip`", "pip compiles the Python files it installs", "Two things need a clone by design: `knight tools scan`", "the scripts under `sandbox/vm/`",
+                   "refuses each call that needs a build folder until Knight is started again", "no CI job builds a wheel, installs it and runs a tool from it"):
         assert phrase in effect, phrase
-    assert "one checked archive" in closed
+    assert "installs the wheel" in closed
     assert "run it from a clone of the repository" in (ROOT / "src" / "knight" / "imagescan.py").read_text(encoding="utf-8")
     page = (ROOT / "docs" / "what-runs-today.md").read_text(encoding="utf-8")
     (line,) = [x for x in page.splitlines() if x.startswith("| Packaging: Knight runs from a clone of this repository")]
-    assert "runs no tool yet" in line and "runs from any directory" not in page
+    assert "or from its installed package" in line and "No CI job runs a tool from an installed wheel yet" in line
 
 
 def test_limitations_says_what_frames_and_the_bake_leave_open() -> None:

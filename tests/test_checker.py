@@ -24,6 +24,7 @@ import bundlefix
 from bundlefix import CHECKER, build, lines, plain_python, run_checker, sha256
 from test_findings import ENGAGEMENT as KNIGHT_ENGAGEMENT
 from test_findings import csp_at_root, scan, three, three_verdict
+from test_packaging import bundled
 from test_report import NOTES, keys, signed  # noqa: F401
 from test_run import home  # noqa: F401
 
@@ -676,7 +677,7 @@ def test_the_packaged_folders_hold_the_checker():
     # The exporter copies the checker out of the installed package, so the folder ships with it (tests/test_packaging.py).
     assert CHECKER.is_file() and CHECKER.parent.name == "checker"
     assert [p.name for p in CHECKER.parent.iterdir() if p.name != "__pycache__" and not p.name.startswith(".")] == ["knight_check.py"]
-    assert Path(bundlefix.ROOT / "MANIFEST.in").read_text().count("graft checker\n") == 1
+    assert [name for name in bundled() if name.startswith("checker/")] == ["checker/knight_check.py"]
 
 
 # --- the audit chain ----------------------------------------------------------------------------------------------

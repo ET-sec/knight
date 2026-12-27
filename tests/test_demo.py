@@ -329,7 +329,7 @@ def test_the_notes_summary_names_both_verified_kinds_and_says_the_evidence_key_c
 
 
 def test_the_bundle_ships_from_the_resource_root():
-    # An installed knight reads the bundle from knight/_resources, which setup.py fills from `RESOURCES`.
+    # An installed knight reads the bundle from knight/_resources, which setup.py fills.
     assert (gate.repo_root() / "demo" / demo_build.MANIFEST).is_file()
 
 

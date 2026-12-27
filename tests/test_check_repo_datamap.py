@@ -127,6 +127,10 @@ FORMS = [
     ("import gzip\ndef f(p):\n    gzip.open(p, 'wb')\n", "gzip.open"),
     ("import gzip\ndef f(p):\n    gzip.GzipFile(p, 'wb')\n", "gzip.GzipFile"),
     ("import zipfile\ndef f(p):\n    zipfile.ZipFile(p, 'w')\n", "zipfile.ZipFile"),
+    ("import zipfile\ndef f(p):\n    zipfile.ZipFile(p, mode='a')\n", "zipfile.ZipFile"),
+    ("import zipfile\ndef f(p):\n    zipfile.ZipFile(p, 'x', zipfile.ZIP_STORED)\n", "zipfile.ZipFile"),
+    ("import zipfile\ndef f(p, how):\n    zipfile.ZipFile(p, how)\n", "zipfile.ZipFile"),
+    ("import zipfile\ndef f(p, how):\n    zipfile.ZipFile(p, **how)\n", "zipfile.ZipFile"),
     # More forms that write.
     ("import os\ndef f(fd):\n    os.pwrite(fd, b'x', 0)\n", "os.pwrite"),
     ("import os\ndef f(fd):\n    os.pwritev(fd, [b'x'], 0)\n", "os.pwritev"),
@@ -167,6 +171,8 @@ NOT_WRITES = [
     "import lzma\ndef f(p):\n    lzma.open(p)\n",
     "import bz2\ndef f(p):\n    bz2.open(p, 'rb')\n",
     "import io\ndef f(fd):\n    io.FileIO(fd, 'rb', closefd=True)\n",
+    "import zipfile\ndef f(p):\n    zipfile.ZipFile(p)\n",
+    "import zipfile\ndef f(p):\n    zipfile.ZipFile(p, 'r')\n",
 ]
 
 

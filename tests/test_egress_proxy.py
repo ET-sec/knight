@@ -41,6 +41,7 @@ import pytest
 
 import childenv
 from knight import egress, layout, tools
+from test_packaging import bundled
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
 
@@ -1687,10 +1688,7 @@ def test_knight_builds_and_bundles_the_egress_image_as_a_harness_image(monkeypat
     assert tools.build() == [("broker", "t"), ("egress", "t"), ("guard", "t"), ("holder", "t")]
     assert built == ["broker", "egress", "guard", "holder"]
     assert "egress" in tools.HARNESS_IMAGES and "egress" in tools.folders()
-    setup = ast.parse((ROOT / "setup.py").read_text())
-    resources = next(ast.literal_eval(n.value) for n in ast.walk(setup)
-                     if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "RESOURCES")
-    assert "sandbox/egress" in resources and "graft sandbox/egress" in (ROOT / "MANIFEST.in").read_text().splitlines()
+    assert {"sandbox/egress/Dockerfile", "sandbox/egress/serve.py"} <= set(bundled())
 
 
 def test_an_upstream_that_stalls_the_handshake_is_refused_as_upstream_within_its_open_timeout(start, serve, monkeypatch):

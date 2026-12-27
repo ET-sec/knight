@@ -20,7 +20,7 @@ import pytest
 import yaml
 
 import dockerargv
-from knight import credential, daemons, images, layout, paths, supply
+from knight import credential, daemons, images, layout, packed, paths, supply
 from test_supply_lock import copy_repo, edit_lock, lock, replace
 from test_supply_consent import _no_run_credential_left_by_another_test  # noqa: F401 - an autouse fixture
 
@@ -504,6 +504,32 @@ def test_the_pin_check_reads_here_documents_and_exec_form_uv_pip(tmp_path):
     assert supply._hashed_tree(folder) == [
         "containers/crawler/Dockerfile: pip installs without --require-hashes -r requirements.txt, so the dependency tree is not "
         "held to the hashes requirements.txt pins: RUN uv pip install requests"]
+
+
+def test_an_archive_replaced_while_the_pins_are_read_fails_that_tool_alone_and_is_recorded(repo, store, monkeypatch):
+    # An installed Knight reads its build folders from its archive, and an upgrade beside a running install replaces it.
+    real = supply.pin_problems
+
+    def moved(path, entry, row):
+        if path.name == "crawler" and sys._getframe(1).f_code.co_name == "_install_one":
+            raise packed.Moved(packed.MOVED)
+        return real(path, entry, row)
+
+    monkeypatch.setattr(supply, "pin_problems", moved)
+    found = install(repo)
+    assert (found["scrapling"]["status"], found["scrapling"]["stage"], found["scrapling"]["reason"]) == ("failed", "build", packed.MOVED)
+    assert [e["kind"] for e in install_entries() if e["data"]["tool"] == "scrapling"] == [supply.INSTALL_FAILED]
+    assert {t for t, r in found.items() if r["status"] == "installed"} == set(FOLDERS) - {"scrapling"}
+
+
+def test_an_archive_that_cannot_be_read_ends_the_consent_step_in_words(repo, monkeypatch):
+    def moved(*_args):
+        raise packed.Moved(packed.MOVED)
+
+    monkeypatch.setattr(supply, "pin_problems", moved)
+    with pytest.raises(supply.ConsentError, match="cannot be read, so Knight asks nothing: ") as caught:
+        supply.screen(repo)
+    assert packed.MOVED in str(caught.value)
 
 
 def test_an_exempt_folder_edited_while_its_pins_are_checked_refuses(repo, store, monkeypatch):

@@ -21,7 +21,7 @@ import pytest
 import yaml
 
 from knight import audit, demo, findings, gate, joust, metrics, parse, report, scope
-from test_packaging import _resources
+from test_packaging import bundled
 from test_run import home  # noqa: F401 - a fixture
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -105,7 +105,7 @@ def test_the_answer_key_host_and_version_come_from_the_compose_file_and_the_exam
 
 def test_the_answer_key_ships_with_the_lab_resource():
     assert gate.repo_root().joinpath(*demo.ANSWER_KEY).is_file()
-    assert "lab" in _resources()
+    assert "lab/answer-key.yaml" in bundled()
     header = []
     for line in _key_path().read_text(encoding="utf-8").splitlines():
         if not line.startswith("#"):

@@ -550,6 +550,7 @@ jobs:
           tests/test_gate.py
           tests/test_githooks.py
           tests/test_graph.py
+          tests/test_installed.py
           tests/test_intake.py
           tests/test_joust_blind.py
           tests/test_joust_match.py
@@ -563,6 +564,7 @@ jobs:
           tests/test_metrics.py
           tests/test_opa.py
           tests/test_packaging.py
+          tests/test_packed.py
           tests/test_profile.py
           tests/test_records.py
           tests/test_report_joust.py

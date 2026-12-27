@@ -24,7 +24,7 @@ from typing import Any
 
 import yaml
 
-from knight import daemons, images, layout, profile, supply
+from knight import daemons, images, layout, packed, profile, supply
 from knight.gate import repo_root
 
 
@@ -197,7 +197,8 @@ def param_names(root: Path | None = None) -> frozenset[str]:
     hold what the finder printed to it. Empty when the list cannot be read, which no list of names is, so the check that
     asks for it then refuses the output (parse.param_finder_check)."""
     try:
-        text = (layout.folder("param-finder", root or repo_root()) / "names.txt").read_text(encoding="ascii")
+        folder = packed.tree(root or repo_root(), layout.place("param-finder"))
+        text = (folder / "names.txt").read_text(encoding="ascii")
     except (OSError, UnicodeDecodeError):
         return frozenset()
     return frozenset(text.split("\n")) - {""}

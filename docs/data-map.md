@@ -514,11 +514,11 @@ The check reads the Python modules under `src/knight` and nothing else:
 
 ### build-contexts
 
-- Where: `temp: knight-build-, knight-bake- and knight-scan- folders, and the build context a caller names`
-- Holds: copies of the image build folders, their tool.lock and verified artifacts
+- Where: `temp: knight-build-, knight-bake-, knight-lab- and knight-scan- folders, and the build context a caller names`
+- Holds: copies of the image build folders, their tool.lock and verified artifacts, and for an installed Knight the lab's folder for one docker compose call
 - Cap: supply.MAX_ARTIFACT per artifact
-- Lifetime: removed when the build or scan ends
-- Written by: `src/knight/images.py` `stage_wrapper`, `src/knight/images.py` `_build`, `src/knight/images.py` `_place_artifacts`, `src/knight/images.py` `bake`, `src/knight/imagescan.py` `scan`, `src/knight/supply.py` `stage`, `src/knight/supply.py` `stage.fresh`
+- Lifetime: removed when the build, the scan or the docker compose call ends
+- Written by: `src/knight/images.py` `stage_wrapper`, `src/knight/images.py` `_build`, `src/knight/images.py` `_place_artifacts`, `src/knight/packed.py` `copy`, `src/knight/packed.py` `write`, `src/knight/packed.py` `scratch`, `src/knight/imagescan.py` `scan`, `src/knight/supply.py` `stage`, `src/knight/supply.py` `stage.fresh`
 
 ### gpgv-temp
 

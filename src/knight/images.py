@@ -63,7 +63,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from knight import approval, audit, confine, daemons, layout, observe, onekey, parse, supply
+from knight import approval, audit, confine, daemons, failure, layout, observe, onekey, packed, parse, supply
 from knight.gate import repo_root
 
 FOLDER = layout.NAME
@@ -155,6 +155,24 @@ class NotInstalled(ImageError):
     refusal. Nothing was built."""
 
 
+class Replaced(ImageError):
+    """The installed Knight was replaced while this one runs (packed.Moved). The operator did that, and no target and no
+    model, so a call it refuses is class operator, which no run credential counts (failure.of_error)."""
+    failure_class = failure.OPERATOR
+
+
+@contextlib.contextmanager
+def _plain() -> Iterator[None]:
+    """A folder of an installed Knight's archive that cannot be read or laid (packed.PackedError) refuses as every
+    other fault of a build folder does."""
+    try:
+        yield
+    except packed.Moved as exc:
+        raise Replaced(str(exc)) from exc
+    except packed.PackedError as exc:
+        raise ImageError(str(exc)) from exc
+
+
 def third_party(name: str, root: Path | None = None) -> bool:
     """Whether build folder `name` carries a tool.lock, a link in its place included: a third-party tool's folder,
     whose image only knight tools install builds (supply.install)."""
@@ -177,18 +195,34 @@ def second_refusal(name: str, root: Path | None = None, full: str | None = None)
         return supply.untrusted(exc)
 
 
-def _folder(name: str, root: Path | None = None) -> Path:
+def _folder(name: str, root: Path | None = None) -> packed.Tree:
     if not FOLDER.fullmatch(name):
         raise ImageError(f"build folder {name!r} must be one folder name")
     base = root or repo_root()
-    path = layout.folder(name, base)
+    path = packed.tree(base, layout.place(name))
     if (link := layout.linked(name, base)) is not None:
         raise ImageError(f"build folder {name} is a symbolic link{'' if link == layout.place(name) else f' at {link}/'}; make it a real folder in the repository")
     if not (path / "Dockerfile").is_file():
         raise ImageError(f"build folder {name} has no Dockerfile at {layout.place(name)}/; add one, or fix `build` in the profile")
+    if isinstance(path, packed.Packed):
+        _one_lock(name, path / LOCK, layout.folder(name, base) / LOCK)
     return path
 
 
+def _one_lock(name: str, held: packed.Packed, beside: Path) -> None:
+    """Refuse an installed copy's folder whose tool.lock in the archive, `held`, is not the plain one in the package,
+    `beside`. The hash reads the first; whether the folder is a third-party tool's (third_party, supply.locked_build) is
+    read from the second, so with that one gone the tool would run with no consent and no install record."""
+    want = held.read_bytes() if held.exists() else None
+    try:
+        found = beside.read_bytes() if beside.exists() else None
+    except OSError as exc:
+        raise ImageError(f"build folder {name}'s {LOCK} in the installed package cannot be read: {exc}; install Knight again") from exc
+    if beside.is_symlink() or found != want:
+        raise ImageError(f"build folder {name}'s {LOCK} in the installed package is not the one its {packed.ARCHIVE} holds; install Knight again")
+
+
+@_plain()
 def source_sha256(name: str, root: Path | None = None, *, lock: bytes | None = None) -> str:
     """The hash of every file Docker reads from the folder, with its path. Symbolic links and cached bytecode are refused.
 
@@ -205,13 +239,13 @@ def stages(name: str) -> bool:
     return name in WRAPPED or name in STAGED
 
 
-def _staged_files(name: str, root: Path | None) -> dict[str, Path]:
+def _staged_files(name: str, root: Path | None) -> dict[str, packed.Tree]:
     """The files folder `name` takes from other folders (STAGED), by their name in its build context; empty for any
     other folder. Raises ImageError when one is a symbolic link or is not a file."""
-    files = {}
+    files: dict[str, packed.Tree] = {}
     base = root or repo_root()
     for dest, holder in STAGED.get(name, ()):
-        path, src = layout.folder(holder, base) / dest, f"{layout.place(holder)}/{dest}"
+        path, src = packed.tree(base, layout.place(holder)) / dest, f"{layout.place(holder)}/{dest}"
         if path.is_symlink() or layout.linked(holder, base) is not None:
             raise ImageError(f"{src} is a symbolic link, and build folder {name} takes it as its {dest}; make it a real file so the hash covers what Docker reads")
         if not path.is_file():
@@ -224,14 +258,14 @@ def _holds_own(name: str, dest: str, holder: str) -> str:
     return f"build folder {name} holds its own {dest}, where {layout.place(holder)}/{dest} is staged; delete it so the one in {layout.place(holder)}/ is built"
 
 
-def _wrapper_tree(name: str, root: Path | None) -> Path | None:
+def _wrapper_tree(name: str, root: Path | None) -> packed.Tree | None:
     """The repository's wrapper tree when folder `name` carries the wrapper (WRAPPED), or None for any other folder.
 
     Raises ImageError when the tree is a symbolic link or is not a folder."""
     if name not in WRAPPED:
         return None
     base = root or repo_root()
-    tree = layout.folder(WRAPPER_TREE, base)
+    tree = packed.tree(base, layout.place(WRAPPER_TREE))
     if (link := layout.linked(WRAPPER_TREE, base)) is not None:
         raise ImageError(f"the wrapper tree {link}/ is a symbolic link; make it a real folder in the repository so the hash of build folder {name} covers what Docker reads")
     if not tree.is_dir():
@@ -239,6 +273,7 @@ def _wrapper_tree(name: str, root: Path | None) -> Path | None:
     return tree
 
 
+@_plain()
 def stage_wrapper(name: str, root: Path | None, context: Path) -> None:
     """Copy the wrapper tree to `context/wrapper` when folder `name` carries the wrapper (WRAPPED), and each file it
     takes from another folder to its name in `context` (STAGED); nothing otherwise.
@@ -254,7 +289,11 @@ def stage_wrapper(name: str, root: Path | None, context: Path) -> None:
         if target.is_symlink() or target.exists():
             raise ImageError(_holds_own(name, dest, holder))
         try:
-            shutil.copyfile(files[dest], target, follow_symlinks=False)
+            held = files[dest]
+            if isinstance(held, Path):
+                shutil.copyfile(held, target, follow_symlinks=False)
+            else:
+                packed.write(target, held.read_bytes())
         except OSError as exc:
             target.unlink(missing_ok=True)
             raise ImageError(f"cannot copy {layout.place(holder)}/{dest} into build folder {name}'s context: {exc}") from exc
@@ -265,7 +304,7 @@ def stage_wrapper(name: str, root: Path | None, context: Path) -> None:
     if staged.is_symlink() or staged.exists():
         raise ImageError(f"build folder {name} holds its own {WRAPPER_TREE}/, where the wrapper tree is staged; rename it")
     try:
-        shutil.copytree(tree, staged, symlinks=True)
+        packed.copy(tree, staged)
         linked = sorted(f for f in staged.rglob("*") if f.is_symlink())
     except OSError as exc:
         shutil.rmtree(staged, ignore_errors=True)
@@ -275,7 +314,15 @@ def stage_wrapper(name: str, root: Path | None, context: Path) -> None:
         raise ImageError(f"build folder {name} holds a symbolic link, {WRAPPER_TREE}/{linked[0].relative_to(staged)}; replace it with a real file so the hash covers what Docker reads")
 
 
-def _tree_sha256(name: str, path: Path, *, lock: bytes | None = None, wrapper: Path | None = None, staged: dict[str, Path] | None = None) -> str:
+def _under(tree: packed.Tree, *front: str) -> list[tuple[tuple[str, ...], Path | bytes]]:
+    """What lies under `tree`, by its parts below it with `front` ahead of them: each path of a folder on disk, links
+    and folders too, or each file's bytes from an installed Knight's archive."""
+    if isinstance(tree, Path):
+        return [((*front, *f.relative_to(tree).parts), f) for f in tree.rglob("*")]
+    return [((*front, *parts), data) for parts, data in tree.files().items()]
+
+
+def _tree_sha256(name: str, path: packed.Tree, *, lock: bytes | None = None, wrapper: packed.Tree | None = None, staged: dict[str, packed.Tree] | None = None) -> str:
     """Each file's path and content go in with their lengths as 8-byte prefixes, after the TREE tag, so no bytes in a
     file can stand for another file's path or content, and two different folders never give the same bytes to hash.
 
@@ -291,29 +338,30 @@ def _tree_sha256(name: str, path: Path, *, lock: bytes | None = None, wrapper: P
     digest = hashlib.sha256(TREE)
     replaced = False
     # Sorted by path parts, which is the order sorted(path.rglob("*")) gave before the wrapper tree joined.
-    files = [(f.relative_to(path).parts, f) for f in path.rglob("*")]
+    files = _under(path)
     if wrapper is not None:
         own = path / WRAPPER_TREE
         if own.is_symlink() or own.exists():
             raise ImageError(f"build folder {name} holds its own {WRAPPER_TREE}/, where the wrapper tree is staged; rename it")
-        files += [((WRAPPER_TREE, *f.relative_to(wrapper).parts), f) for f in wrapper.rglob("*")]
+        files += _under(wrapper, WRAPPER_TREE)
     for dest, holder in STAGED.get(name, ()) if staged else ():
         own = path / dest
         if own.is_symlink() or own.exists():
             raise ImageError(_holds_own(name, dest, holder))
-        files.append(((dest,), staged[dest]))
-    for parts, f in sorted(files):
+        held = staged[dest]
+        files.append(((dest,), held if isinstance(held, Path) else held.read_bytes()))
+    for parts, f in sorted(files, key=lambda each: each[0]):
         shown = "/".join(parts)
-        if "__pycache__" in f.parts or f.name == ".dockerignore":
+        if "__pycache__" in (parts if isinstance(f, bytes) else f.parts) or parts[-1] == ".dockerignore":
             raise ImageError(f"build folder {name} holds {shown}; Docker would read files the hash leaves out, so delete it")
-        if f.is_symlink():
+        if isinstance(f, Path) and f.is_symlink():
             raise ImageError(f"build folder {name} holds a symbolic link, {shown}; replace it with a real file so the hash covers what Docker reads")
-        if f.is_file():
+        if isinstance(f, bytes) or f.is_file():
             rel = shown.encode()
-            if lock is not None and len(parts) == 1 and f.name == LOCK:
+            if lock is not None and parts == (LOCK,):
                 content, replaced = lock, True
             else:
-                content = f.read_bytes()
+                content = f if isinstance(f, bytes) else f.read_bytes()
             digest.update(len(rel).to_bytes(8, "big") + rel + len(content).to_bytes(8, "big") + content)
     if lock is not None and not replaced:
         raise ImageError(f"build folder {name} has no tool.lock, so no lock can replace it; a machine lock row is only for a folder that carries one")
@@ -458,6 +506,7 @@ def _window_passed(end: datetime) -> bool:
     return credential._now() >= end
 
 
+@_plain()
 def _build(name: str, root: Path | None, full: str, wanted: str, daemon: daemons.Daemon, env: dict[str, str], *, lock: bytes | None = None,
            artifacts: Collection[str] = ()) -> None:
     """Build `wanted` from a private copy of the folder, once the copy hashes to `full`, the hash its tag and label name.
@@ -466,11 +515,12 @@ def _build(name: str, root: Path | None, full: str, wanted: str, daemon: daemons
     a folder in STAGED are copied into it (`stage_wrapper`), before the copy is hashed, so the copy Docker reads holds them all, and anything else that moved
     after the hash was taken still refuses with SourceMoved. Each of `artifacts` is
     added after that check, re-hashed against the copy's tool.lock, which the folder hash covers (`_place_artifacts`)."""
-    with tempfile.TemporaryDirectory(prefix="knight-build-") as tmp:
-        copy = Path(tmp) / name
+    folder = _folder(name, root)
+    with packed.scratch("knight-build-", held=isinstance(folder, packed.Packed)) as tmp:
+        copy = tmp / name
         try:
             # Links are copied as links, so the copy's hash refuses them as the folder's does.
-            shutil.copytree(_folder(name, root), copy, symlinks=True)
+            packed.copy(folder, copy)
             if lock is not None:
                 # The copied tool.lock is unlinked first, so a link planted in its place is never written through.
                 (copy / LOCK).unlink(missing_ok=True)
@@ -730,6 +780,7 @@ def bake_refusal(text: str, folder: Path) -> str | None:
     return None if seen_from else "the Dockerfile has no FROM line"
 
 
+@_plain()
 def bake(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound: str | None = None) -> str:
     """The image tag for this folder, baked first if `daemon` does not have it: how an image will be made on knight-re.
 
@@ -755,11 +806,12 @@ def bake(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound: 
     if unasked is not None:
         raise NotInstalled(unasked)
     wanted = f"knight-{name}:{full[:16]}"
-    with tempfile.TemporaryDirectory(prefix="knight-bake-") as tmp:
-        copy = Path(tmp) / name
+    folder = _folder(name, root)
+    with packed.scratch("knight-bake-", held=isinstance(folder, packed.Packed)) as tmp:
+        copy = tmp / name
         try:
             # Links are copied as links, so the copy's hash refuses them as the folder's does.
-            shutil.copytree(_folder(name, root), copy, symlinks=True)
+            packed.copy(folder, copy)
         except OSError as exc:
             raise ImageError(f"cannot copy build folder {name} to bake it: {exc}") from exc
         copied = _tree_sha256(name, copy)

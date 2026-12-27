@@ -23,6 +23,7 @@ import threading
 import time
 import unittest.mock
 import warnings
+import zipfile
 from datetime import date, timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -11042,6 +11043,23 @@ def test_a_call_to_an_uninstalled_third_party_tool_refuses_naming_knight_tools_i
     assert why.startswith("tool_not_installed: ") and f"build folder {call['tool']}" in why and "run knight tools install" in why, why
     assert _claims() == [] and docker.calls == [] and docker.guard_events == []
     assert _calls()[-1]["status"] == "refused" and _calls()[-1]["failure_class"] == failure.OPERATOR
+
+
+def test_a_call_under_an_installed_knight_that_was_replaced_refuses_as_operator_and_is_not_counted(verified, home, docker, monkeypatch, tmp_path):
+    # Failed before: class policy, which a run credential counts, so an upgrade under a running knightd paused
+    # its runs until a person acknowledged it. Every folder is read from an archive this code was not loaded beside.
+    packed, archive = binding.images.packed, tmp_path / "folders.zip"
+    with zipfile.ZipFile(archive, "w") as out:
+        out.writestr("nmap/Dockerfile", "FROM scratch\n")
+    monkeypatch.setattr(packed, "_OWN", archive)
+    monkeypatch.setattr(packed, "_BORN", (0, 0, 0, 0))
+    monkeypatch.setattr(packed, "tree", lambda root, name: packed.Packed(name))
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.failure_class == failure.OPERATOR, (result.failure_class, result.reasons)
+    (why,) = result.reasons
+    assert "was replaced while this one runs" in why and "restart it, knightd too" in why
+    assert _claims() == [] and docker.calls == [] and docker.guard_events == []
+    assert _calls()[-1]["failure_class"] == failure.OPERATOR and not failure.counted(_calls()[-1])
 
 
 @needs_opa

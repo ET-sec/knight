@@ -5720,6 +5720,17 @@ def check_semgrepignore(errors: list[str], tree: facts.Tree | None = None) -> No
                for n in (tree or facts.Tree(ROOT)).names() if SEMGREPIGNORE.fullmatch(PurePosixPath(n).name)]
 
 
+RELEASE_LIST = "RELEASE-FILES"   # scripts/release_files.py LIST
+
+
+def check_release_list(errors: list[str]) -> None:
+    """The list a source package carries of its files is not tracked at the top of the repository: a download of the
+    tree without git would build from it, by the names and hashes of the day it was added."""
+    errors += [f"{name}: tracked at the top of the repository; the source package's build writes this list, and a"
+               " download of the tree without git would build from an old one, so none is kept in the tree"
+               for name, _mode in tracked.entries(ROOT) if name.casefold() == RELEASE_LIST.casefold()]
+
+
 # Grype reads a config of its own from the folder it runs in (.grype.yaml, .grype.yml or .grype/config.yaml), and the
 # daily freshness scan runs in the checkout, so one such file in the tree could turn its scans clean. Knight's scans
 # run Grype in a folder of their own with the config scripts/tool_freshness.py writes, named with -c; this check is
@@ -6993,11 +7004,11 @@ DATA_WRITES = frozenset({
     "os.link", "os.symlink", "os.mkdir", "os.makedirs", "os.truncate", "os.ftruncate", "shutil.move", "sqlite3.connect",
     "sqlite3.dbapi2.connect", "tempfile.mkstemp", "tempfile.mkdtemp", "tempfile.NamedTemporaryFile",
     "tempfile.TemporaryDirectory", "tempfile.TemporaryFile", "tempfile.SpooledTemporaryFile", "logging.FileHandler",
-    "logging.handlers.RotatingFileHandler", "gzip.open", "gzip.GzipFile", "zipfile.ZipFile",
+    "logging.handlers.RotatingFileHandler", "gzip.open", "gzip.GzipFile",
 })
 # Opens that write when their mode does, with the place of the mode among the positional arguments.
 DATA_MODE_OPENS = {"builtins.open": 1, "io.open": 1, "io.FileIO": 1, "os.fdopen": 1, "tarfile.open": 1, "lzma.open": 1,
-                   "bz2.open": 1}
+                   "bz2.open": 1, "zipfile.ZipFile": 1}
 # Path methods that write, matched by attribute name on any receiver. `replace` counts only with one positional
 # argument and no keyword, so a date's or a string's replace is no site; `open` counts when its mode writes.
 # extract and extractall are an archive's, tarfile's or zipfile's, which write the members they take out.
@@ -7126,7 +7137,7 @@ def check_data_map(errors: list[str]) -> None:
     calls a write (`_data_write`): a paths.py write primitive; write_text, write_bytes, mkdir, touch, rename,
     symlink_to, hardlink_to, extract, extractall, a one-argument replace, or an open whose mode writes, by attribute name on any receiver;
     os.open with flags that write or that the check cannot read; open, io.open, io.FileIO, os.fdopen, tarfile.open,
-    lzma.open or bz2.open with a mode that writes; and DATA_WRITES. Names are read through each module's imports (`_imported_names`). The bodies of the
+    lzma.open, bz2.open or zipfile.ZipFile with a mode that writes; and DATA_WRITES. Names are read through each module's imports (`_imported_names`). The bodies of the
     paths.py primitives are not sites. A site in no row, a site in two rows, a row site that no longer writes, a row
     field that is empty, a class outside A to F, and a `none` cap or a lifetime starting `kept` on class A, C or D
     with no gap each fail. Only tracked modules under src/knight are walked. What the walk cannot see, a write through
@@ -7226,6 +7237,7 @@ SECURITY_MODULES = (
     "src/knight/tokens.py",
     "src/knight/intake.py",
     "src/knight/admission.py",
+    "src/knight/packed.py",
     "src/knight/control.py",
     "src/knight/pump.py",
     "src/knight/decide.py",
@@ -8419,6 +8431,7 @@ def run(args: argparse.Namespace) -> int:
     check_workflow_audit(errors)
     check_workflow_guard(errors)
     check_semgrepignore(errors)
+    check_release_list(errors)
     check_grype_config(errors)
     check_docker_calls(errors)
     check_opa_calls(errors)

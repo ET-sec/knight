@@ -1167,9 +1167,9 @@ def _file_held(held: Result, extra: dict[str, Any], cause: daemons.StreamsHeld,
 def image_refused(exc: Exception, refuse: Callable[[list[str], str], Result], call: dict[str, Any], extra: dict[str, Any], argv: list[str]) -> Result:
     """A call stopped at its image step. A build the window cut (images.BuildCut) is filed as the other window ends
     before a tool are: halted, policy, cause window_closed, which no run credential counts.
-    Any other image, guard or profile error is refused infra_fatal: it fails the same way on the next try."""
+    A Knight replaced while it runs (images.Replaced) is refused as operator. Any other image, guard or profile error is refused infra_fatal: it fails the same way on the next try."""
     if not isinstance(exc, images.BuildCut):
-        return refuse([str(exc)], failure.INFRA_FATAL)
+        return refuse([str(exc)], failure.of_error(exc, failure.INFRA_FATAL))
     extra["cause"] = credential.WINDOW_CLOSED
     result = Result("halted", call, reasons=[str(exc)], argv=argv, failure_class=failure.POLICY)
     result.record = write_record(result, extra)
@@ -6937,7 +6937,7 @@ def _execute(
         if isinstance(exc.__cause__, CATALOG_UNREAD):
             result = catalog_refused(call, exc, argv=template)
         else:
-            result = Result("refused", call, reasons=[str(exc)], argv=template, failure_class=failure.POLICY)
+            result = Result("refused", call, reasons=[str(exc)], argv=template, failure_class=failure.of_error(exc, failure.POLICY))
         if not dry_run:
             result.record = write_record(result, {"plan": ref, "call_id": call_id, **noted})
         return result

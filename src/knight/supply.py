@@ -60,7 +60,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from knight import layout
+from knight import layout, packed
 
 if TYPE_CHECKING:
     from knight.daemons import Daemon
@@ -732,17 +732,17 @@ def lock_problems(root: Path | None = None, today: datetime.date | None = None) 
                 message += f"; {tool} has a trust row, so its build folder needs a tool lock"
             found.append(message)
             continue
-        found.extend(pin_problems(layout.folder(name, repo), entry, rows[tool]))
+        found.extend(pin_problems(packed.tree(repo, layout.place(name)), entry, rows[tool]))
         if today is not None and (early := cooldown(entry, rows[tool], today)) is not None:
             found.append(f"{layout.place(name)}/{LOCK}: {early}")
     # The build folders with no lock of their own, Knight's own tools and a tool's second image, are read by the same words.
     for name in layout.holding(repo):
         if name not in locked:
-            found.extend(unread_words(layout.folder(name, repo)))
+            found.extend(unread_words(packed.tree(repo, layout.place(name))))
     return found
 
 
-def pin_problems(path: Path, entry: dict[str, Any], row: TrustRow) -> list[str]:
+def pin_problems(path: packed.Tree, entry: dict[str, Any], row: TrustRow) -> list[str]:
     """Where a committed lock disagrees with its trust row or with the pins its build folder `path` builds from.
 
     The lock names its row's tool and signer, every address it names is on one of the row's hosts, and each artifact
@@ -811,7 +811,7 @@ ODD_END = re.compile(r"[^\n\t -~]")
 ODD_PLACE = re.compile(r"[\"'\\]|//|/\.(?:/|$)")
 
 
-def unread_words(path: Path) -> list[str]:
+def unread_words(path: packed.Tree) -> list[str]:
     """What the Dockerfile at `path` holds that Docker acts on and a check of build folders would pass over, whatever signs the
     tool. Docker gives a file whose first lines name a frontend to another build program, and
     looks for that name behind a byte order mark, after a `#!` line and after `//` as well, so none of the three stands here,
@@ -925,7 +925,7 @@ FETCHES = re.compile(r"://|(?<![\w.-])(?:curl|wget|apt-get|apk)(?![\w.-])")
 GIT_ADDRESS = re.compile(r"[\w.-]+@[\w.-]+:\S*")
 
 
-def _copied(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
+def _copied(path: packed.Tree, shown: str, entry: dict[str, Any]) -> list[str]:
     """A signed tool's build copies each artifact the host fetch verified, by its lock name, and fetches nothing."""
     lines = _logical_lines((path / "Dockerfile").read_text(encoding="utf-8"))
     copied = {m["name"] for line in lines if (m := COPY_ARTIFACT.fullmatch(line))}
@@ -963,7 +963,7 @@ def _file_versions(shown: str, entry: dict[str, Any]) -> list[str]:
     return found
 
 
-def _modules(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
+def _modules(path: packed.Tree, shown: str, entry: dict[str, Any]) -> list[str]:
     sums = set((path / "go.sum").read_text(encoding="utf-8").splitlines())
     mod = (path / "go.mod").read_text(encoding="utf-8")
     found = []
@@ -978,7 +978,7 @@ def _modules(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
     return found
 
 
-def _bases(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
+def _bases(path: packed.Tree, shown: str, entry: dict[str, Any]) -> list[str]:
     bases = {m["ref"] for line in _logical_lines((path / "Dockerfile").read_text(encoding="utf-8"))
              if (m := FROM_LINE.fullmatch(line))}
     found = []
@@ -991,7 +991,7 @@ def _bases(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
     return found
 
 
-def _digest_bases(path: Path) -> list[str]:
+def _digest_bases(path: packed.Tree) -> list[str]:
     """Every base the Dockerfile at `path` builds from, other than an earlier stage of the same file, is pinned by digest
     (@sha256): a tag alone lets the build pull another image under it. A base is what a FROM names, and what a
     COPY --from= or a RUN --mount= with from= names, since each of those reads an image when it names no stage."""
@@ -1047,7 +1047,7 @@ def _exec_form(line: str) -> list[str] | None:
     return argv if isinstance(argv, list) and all(isinstance(a, str) for a in argv) else None
 
 
-def _fetches(path: Path, *, adds_checked: bool = False, go: bool = False) -> list[str]:
+def _fetches(path: packed.Tree, *, adds_checked: bool = False, go: bool = False) -> list[str]:
     """A build of a tool with no signer identity fetches nothing of its own: no RUN or ADD line of the Dockerfile at
     `path` names an address or curl, wget, apt-get or apk, no ADD takes a git address, and no RUN takes a
     here-document, whose lines are not RUN lines and so would go unread. Its pinned base and its hashed requirements
@@ -1093,7 +1093,7 @@ PARSER_DIRECTIVE = re.compile(r"#\s*(syntax|escape|check)\s*=", re.IGNORECASE)
 SEALED_RUN = re.compile(r"RUN --network=none (?!--)\S.*")
 
 
-def _sealed_runs(path: Path) -> list[str]:
+def _sealed_runs(path: packed.Tree) -> list[str]:
     """A build of a tool whose upstream signs nothing cannot fetch from a RUN step at all, rather than by a list of
     programs it must not name: every RUN line of the Dockerfile at `path` starts `RUN --network=none` and takes no other
     flag. No line is a parser directive, and no line ends in a backslash, since Docker drops a comment or an empty line
@@ -1150,7 +1150,7 @@ def _sealed_apk_del(line: str) -> bool:
     return argv is not None and argv[:2] == ["apk", "del"] and not any("://" in arg for arg in argv)
 
 
-def _go_runs(path: Path) -> list[str]:
+def _go_runs(path: packed.Tree) -> list[str]:
     """A Go build from source (kind gosumdb) gives the network to one step alone, as kind none gives it to none
     (`_sealed_runs`): exactly one `GO_DOWNLOAD`, whose stage keeps the committed go.sum aside (`GO_SUM_KEPT`) and sets
     `GOPROXY` to the module proxy alone (`GO_PROXY`) by ENV before it, and which `GO_SUM_CHECK` follows at once. Every
@@ -1270,7 +1270,7 @@ def _go_env(shown: str, after: list[str]) -> list[str]:
             for line in after for name in _env_settings(line) if name in GO_ENV_REFUSED]
 
 
-def _checked_adds(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
+def _checked_adds(path: packed.Tree, shown: str, entry: dict[str, Any]) -> list[str]:
     """A build of a tool whose upstream signs nothing fetches each lock artifact once, by an ADD line of
     `CHECKED_ADD`'s form naming that artifact's url and SHA-256, and fetches nothing else: every ADD line is of that
     form and names an artifact of the lock, and every artifact has exactly one such line. With `_fetches` over the RUN
@@ -1300,7 +1300,7 @@ def _checked_adds(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
     return found
 
 
-def _hashed_tree(path: Path, hosts: tuple[str, ...] = ()) -> list[str]:
+def _hashed_tree(path: packed.Tree, hosts: tuple[str, ...] = ()) -> list[str]:
     """The whole dependency tree of the folder at `path` is held by hash: each requirement line of requirements.txt is
     name==version and a --hash=sha256 for each file, nothing else, and each pip install in the Dockerfile runs with
     --require-hashes and -r requirements.txt, so pip refuses any file, and any dependency, the file does not pin.
@@ -1400,7 +1400,7 @@ def _normal(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def _wheels(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
+def _wheels(path: packed.Tree, shown: str, entry: dict[str, Any]) -> list[str]:
     pinned: dict[tuple[str, str], set[str]] = {}
     for line in _logical_lines((path / "requirements.txt").read_text(encoding="utf-8")):
         words = line.split(" ")
@@ -1773,7 +1773,7 @@ def stage(folder: str, lock: bytes, workdir: Path, *, root: Path | None = None,
         raise FetchError(f"cannot stage {folder}: {link} is a symbolic link; a build folder is a real folder in the repository")
     try:
         # Links are copied as links, as images._build copies a folder, so a link never brings in a file outside it.
-        shutil.copytree(layout.folder(folder, repo), context, symlinks=True)
+        packed.copy(packed.tree(repo, layout.place(folder)), context)
         # The copied tool.lock is unlinked first, so a link planted in its place is never written through.
         (context / LOCK).unlink(missing_ok=True)
         with open(context / LOCK, "xb") as out:
@@ -2184,7 +2184,10 @@ def screen(root: Path | None = None) -> Screen:
     from knight.output import terminal
 
     repo = _repo(root)
-    found = lock_problems(repo)
+    try:
+        found = lock_problems(repo)
+    except packed.PackedError as exc:
+        raise ConsentError(f"the tool locks cannot be read, so Knight asks nothing: {exc}") from exc
     if found:
         raise ConsentError("the tool locks in this checkout break their rules, so Knight asks nothing: " + "; ".join(found))
     try:
@@ -3030,9 +3033,9 @@ def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[s
         # only what was checked.
         try:
             context = images.source_sha256(name, repo, lock=lock)
-            found = pin_problems(layout.folder(name, repo), lock_entry, row)
+            found = pin_problems(packed.tree(repo, layout.place(name)), lock_entry, row)
             after = images.source_sha256(name, repo, lock=lock)
-        except images.ImageError as exc:
+        except (images.ImageError, OSError) as exc:
             return failed("build", str(exc))
         if not found and after != context:
             found = [f"build folder {name} changed while its pins were checked: it hashed to {context[:12]} before and "
@@ -3257,7 +3260,7 @@ def second_image_difference(name: str, source: str, root: Path | None = None) ->
         return f"{layout.place(name)}/ hashes to {source}, and {SECOND_SHOWN} holds {row['source_sha256']}"
     first = row["beside"]
     for file in PIN_FILES:
-        path = layout.folder(first, _repo(root)) / file
+        path = packed.tree(_repo(root), layout.place(first)) / file
         try:
             found = None if path.is_symlink() else hashlib.sha256(path.read_bytes()).hexdigest()
         except OSError:
