@@ -4812,7 +4812,7 @@ def test_destination_takes_only_an_https_address_on_the_guards_port(url, ok):
 def crtsh_with_effect(tmp_path, monkeypatch):
     """A copy of the gate and catalog where crt.sh carries a never-auto effect, as a source that verifies a found secret would."""
     root = tmp_path / "gate-root"
-    for part in ("policy", "catalog", "config/schemas", "config"):
+    for part in ("policy", "catalog", "config"):
         shutil.copytree(ROOT / part, root / part)
     cat = root / "catalog" / "tools.yaml"
     data = yaml.safe_load(cat.read_text())

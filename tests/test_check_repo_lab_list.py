@@ -1449,8 +1449,8 @@ DISK_RUN = (
 PIP_STEP = {"run": "pip install --require-hashes -r requirements-dev.txt"}
 # SHA-256 of each pinned shape as canonical JSON (sorted keys, ASCII, no spaces). BEFORE_DISK_SHA256 is LAB_STEPS as it
 # was before the rule was widened, so the widening changed no step of it.
-BEFORE_DISK_SHA256 = "ca935e02c27b8191cab6bf851fe6ecfd1b5ab579e4dc3f7b7020f0f7baa2c8e2"
-DISK_SHA256 = "46f1692db5b4bc4be39a23ac6692f472dfeb2f8f3cc6cf2422aa2a96c54e6094"
+BEFORE_DISK_SHA256 = "1ff01d4646675237b3e828b900ab617b51f593580fb9b1ad251a348599443700"
+DISK_SHA256 = "686bb1d927154a2c3052920242454b60fb263f50053d2d152ed9b1a1206f8965"
 
 
 def _named(steps, prefix):

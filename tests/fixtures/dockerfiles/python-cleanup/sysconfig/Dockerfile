@@ -1,4 +1,4 @@
-# The form ruling 69 asks for: both paths from sysconfig, and the guard before the shells go.
+# The form the check asks for: both paths from sysconfig, and the guard before the shells go.
 FROM python:3.12-slim-trixie@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159
 RUN std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
     && pure="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \

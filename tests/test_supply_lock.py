@@ -2243,7 +2243,7 @@ def test_only_base2048_carries_a_marker_and_installs_on_x86_64_alone_through_the
     override = (PYRIT / "overrides.txt").read_text(encoding="utf-8")
     assert [line for line in override.splitlines() if line and not line.startswith("#")] == [BASE2048]
     comment = " ".join(line.removeprefix("# ") for line in override.splitlines() if line.startswith("#"))
-    for named in ("2026-11-30", "no Linux arm64 wheel", "Base2048 converter", "no profile", "version bump"):
+    for named in ("installs on x86_64 alone", "no Linux arm64 wheel", "Base2048 converter", "no profile", "version bump"):
         assert named in comment, named
     readme = " ".join((PYRIT / "README.md").read_text(encoding="utf-8").split())
     for machine in ("x86_64", "aarch64"):

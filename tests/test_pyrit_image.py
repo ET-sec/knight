@@ -1925,8 +1925,8 @@ def test_the_readme_says_what_the_image_leaves_out_and_holds_both_compile_comman
                   # because PyPI publishes no attestation.
                   "the third tool exempt by name because PyPI publishes no attestation, after garak and "
                   "Snyk Agent Scan; ZAP and Scrapling are on the list until their signatures are confirmed.",
-                  # The bump names the two known-gaps.md rows that state the version, and the proof's pin.
-                  "docs/engineering/known-gaps.md's two PyRIT rows and this README's dated check", "`PROVEN`"):
+                  # The bump names the two rows of known limits that state the version, in the page's own words, and the proof's pin.
+                  "LIMITATIONS.md's two PyRIT rows and this README's dated check", "`PROVEN`"):
         assert named in text, named
     assert "the third such tool" not in text
     # Both compile commands, one per architecture, with the same options but the platform and the output.

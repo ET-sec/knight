@@ -2961,7 +2961,7 @@ class FetchRequest(dict):
 
 def resource_isolation_policy(req: FetchRequest) -> bool:
     """web.dev's Resource Isolation Policy ("Protect your resources from web attacks with Fetch Metadata"), word for
-    word as notes/milestone-maps-2026-11-05/M3b-pr10/to-verify.md quotes it. It checks no Origin."""
+    word. It checks no Origin."""
     if not req['sec-fetch-site']:
         return True  # Allow this request
     if req['sec-fetch-site'] in ('same-origin', 'same-site', 'none'):

@@ -485,8 +485,8 @@ def test_an_anthropic_error_names_its_type_and_never_the_key():
     assert reply.status == "error" and reply.error == "HTTP 529: overloaded_error: Overloaded" and "secret" not in reply.error
 
 
-# Errors the live Messages API returned to knight plan on 2026-11-14 (notes/research/advisor-live-2026-11-14 in the
-# field guide). Knight keeps no raw body, so each body is rebuilt from the error type and message its audit chain
+# Errors the live Messages API returned to knight plan on 2026-11-14. Knight keeps no raw body,
+# so each body is rebuilt from the error type and message its audit chain
 # recorded, in the error shape the API documents. The first two answer the request this adapter sends today, with
 # thinking set to disabled, on Claude Sonnet 5.5 and Claude Opus 5.5; the third answers a key of the right shape that
 # is not a real key.

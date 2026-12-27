@@ -53,6 +53,14 @@ def _line(text, whole):
     return found[0]
 
 
+def _lines(text, whole):
+    """The numbers of the lines of `text` that are `whole`, at least one: a line of a quickstart block that the
+    quickstart-ci block after it holds again is two."""
+    found = [n for n, line in enumerate(text.splitlines(), 1) if line == whole]
+    assert found, f"{whole!r} is no line of the guide"
+    return found
+
+
 def _line_with(text, token):
     """The number of the one line of `text` that holds `token`."""
     found = [n for n, line in enumerate(text.splitlines(), 1) if token in line]
@@ -74,7 +82,10 @@ def guide(tmp_path):
     def run(edit=None, rewrite=False):
         path = tmp_path / GUIDE
         if edit:
-            path.write_text(edit(path.read_text()))
+            before = path.read_text()
+            after = edit(before)
+            assert after != before, "the edit planted nothing: what it plants beside is not in the guide"
+            path.write_text(after)
         if rewrite:
             (tmp_path / CI_SCRIPT).write_text(_printed(tmp_path))
         errors: list[str] = []
@@ -141,7 +152,8 @@ def test_every_slot_of_every_form_refuses_each_shell_metacharacter(guide, char):
     assert slotted, "no form has a slot, so the walk reaches nothing"
     for form in slotted:
         plain = "".join(VALUE if isinstance(part, mod.Slot) else part for part in form.parts)
-        assert mod.allowed("quickstart", plain) and mod.command_errors("quickstart", plain, parse) == [], plain
+        for tag in form.tags:
+            assert mod.allowed(tag, plain) and mod.command_errors(tag, plain, parse) == [], (tag, plain)
     lines = _walked(mod, char)
     assert len(lines) == 4 * sum(isinstance(part, mod.Slot) for form in slotted for part in form.parts)
     for line in lines:
@@ -203,9 +215,9 @@ def test_the_copied_guide_passes_in_a_tree_of_its_own(guide):
 def test_a_command_the_parser_rejects_fails_with_the_guide_line(guide, old, new, token):
     # No form holds these lines, so the form rule refuses each before the parser reads it. The parser still reads a
     # line that equals a form: test_a_form_whose_slot_the_parser_or_the_host_rule_refuses_fails.
-    line = _line(guide.text(), old)
+    lines = _lines(guide.text(), old)
     errors = guide(lambda text: text.replace(old, new))
-    assert errors == [f"{GUIDE}:{line}: {FORM}"]
+    assert errors == [f"{GUIDE}:{line}: {FORM}" for line in lines]
 
 
 @pytest.mark.parametrize(("new", "token"), [
@@ -419,8 +431,8 @@ def test_a_ci_anchor_with_admin_mode_or_a_state_folder_or_group_of_its_own_fails
 def test_a_relative_file_name_is_not_read_as_a_host(guide, old, new):
     # A reader in the clone may name a file with no folder; its suffix marks it a file and not a host. No form holds
     # these lines, since a path of the sign line is no slot, so the form rule refuses them and no other rule does.
-    line = _line(guide.text(), old)
-    assert guide(lambda text: text.replace(f"{old}\n", f"{new}\n")) == [f"{GUIDE}:{line}: {FORM}"]
+    lines = _lines(guide.text(), old)
+    assert guide(lambda text: text.replace(f"{old}\n", f"{new}\n")) == [f"{GUIDE}:{line}: {FORM}" for line in lines]
     assert [w for w in new.split() if guide.mod._hosts(w)] == []
 
 
@@ -455,9 +467,9 @@ COPY = "cp examples/scope/lab.yaml ~/knight-lab/lab.yaml"
 def test_a_cp_other_than_the_one_copy_line_fails(guide, new):
     # With -t the last word is a source too, so a rule that read every word but the last as a source let any file
     # through; the copy line is a form with no slot, its exact text.
-    line = _line(guide.text(), COPY)
+    lines = _lines(guide.text(), COPY)
     errors = guide(lambda text: text.replace(f"{COPY}\n", f"{new}\n"))
-    assert errors == [f"{GUIDE}:{line}: {FORM}"]
+    assert errors == [f"{GUIDE}:{line}: {FORM}" for line in lines]
 
 
 MKDIR = "mkdir -p -m 700 ~/knight-lab"
@@ -476,9 +488,9 @@ MKDIR = "mkdir -p -m 700 ~/knight-lab"
 def test_a_mkdir_other_than_the_one_folder_line_fails(guide, new):
     # The guide makes ~/knight-lab owner-only for the key, the scope and the call; mkdir is on the short
     # list for that one line alone, a form with no slot, so any other folder, mode or word is none of the forms.
-    line = _line(guide.text(), MKDIR)
+    lines = _lines(guide.text(), MKDIR)
     errors = guide(lambda text: text.replace(f"{MKDIR}\n", f"{new}\n"))
-    assert errors == [f"{GUIDE}:{line}: {FORM}"]
+    assert errors == [f"{GUIDE}:{line}: {FORM}" for line in lines]
 
 
 @pytest.mark.parametrize("targets", [
@@ -700,7 +712,7 @@ def test_a_tagged_fence_inside_a_tilde_fence_or_a_comment_fails(guide, start, en
     # opening inside a backtick block is code, so the error names the second one.
     shown = f"```text\n{start}\n```\n\n"
     hidden = f"{start}\n```sh quickstart\nknight lab up\n```\n{end}\n\n"
-    planted = guide.text().replace("## 12. Take the lab down\n", f"{shown}{hidden}## 12. Take the lab down\n")
+    planted = guide.text().replace("## 11. Take the lab down\n", f"{shown}{hidden}## 11. Take the lab down\n")
     lines = planted.splitlines()
     opened = lines.index(start, lines.index(start) + 1) + 1
     assert guide(lambda text: planted) == [f"{GUIDE}:{opened + 1}: a fence inside the {kind} opened at line {opened}, "
@@ -724,8 +736,8 @@ CONTAINED = "a quickstart fence inside a block quote or a list item, which a rea
 def test_a_tagged_fence_inside_a_block_quote_or_a_list_item_fails(guide, opener, inner, tag, body):
     # A reader sees the block inside the quote or the item, and the extractor reads a fence only at a line's start, so
     # CI would never run it and the check would never read it. A comment opened in the info string is text to a reader.
-    planted = guide.text().replace("## 12. Take the lab down\n", f"{opener}```sh {tag}\n{inner}{body}\n{inner}```"
-                                   "\n\n## 12. Take the lab down\n")
+    planted = guide.text().replace("## 11. Take the lab down\n", f"{opener}```sh {tag}\n{inner}{body}\n{inner}```"
+                                   "\n\n## 11. Take the lab down\n")
     line = _line(planted, f"{opener}```sh {tag}")
     assert guide(lambda text: planted) == [f"{GUIDE}:{line}: {CONTAINED}"]
 
@@ -737,16 +749,16 @@ def test_a_tagged_fence_inside_a_block_quote_or_a_list_item_fails(guide, opener,
 def test_a_quickstart_fence_made_of_tildes_fails(guide, fence, message):
     # A reader sees a tagged block of tildes as code, and the extractor opens only backtick fences.
     inner = fence.removesuffix("~~~")
-    planted = guide.text().replace("## 12. Take the lab down\n", f"{fence}sh quickstart\n{inner}curl http://198.51.100.7\n"
-                                   f"{fence}\n\n## 12. Take the lab down\n")
+    planted = guide.text().replace("## 11. Take the lab down\n", f"{fence}sh quickstart\n{inner}curl http://198.51.100.7\n"
+                                   f"{fence}\n\n## 11. Take the lab down\n")
     assert guide(lambda text: planted) == [f"{GUIDE}:{_line(planted, f'{fence}sh quickstart')}: {message}"]
 
 
 @pytest.mark.parametrize("fence", ["```", "~~~"], ids=["backticks", "tildes"])
 def test_a_fence_inside_an_untagged_block_in_a_list_item_fails(guide, fence):
     # A reader sees the second fence as text in the item's block; at two spaces in, the extractor would open it.
-    planted = guide.text().replace("## 12. Take the lab down\n", f"- {fence}text\n  ```sh quickstart\n  knight lab status\n"
-                                   f"  {fence}\n\n## 12. Take the lab down\n")
+    planted = guide.text().replace("## 11. Take the lab down\n", f"- {fence}text\n  ```sh quickstart\n  knight lab status\n"
+                                   f"  {fence}\n\n## 11. Take the lab down\n")
     line = _line(planted, "  ```sh quickstart")
     assert guide(lambda text: planted) == [f"{GUIDE}:{line}: a fence inside the fenced block in a block quote or a list "
                                            f"item opened at line {line - 1}, which a reader does not see as a block"]
@@ -754,8 +766,8 @@ def test_a_fence_inside_an_untagged_block_in_a_list_item_fails(guide, fence):
 
 def test_an_untagged_fence_inside_a_block_quote_passes(guide):
     # Only a tagged fence is a block the job would run; a quoted example stays a reader's text.
-    planted = guide.text().replace("## 12. Take the lab down\n", "> ```sh\n> knight lab up\n> ```\n\n"
-                                   "## 12. Take the lab down\n")
+    planted = guide.text().replace("## 11. Take the lab down\n", "> ```sh\n> knight lab up\n> ```\n\n"
+                                   "## 11. Take the lab down\n")
     assert guide(lambda text: planted, rewrite=True) == []
 
 
@@ -793,8 +805,8 @@ BREAKS = ["\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", " ", " "]
 def test_a_line_break_other_than_a_line_feed_before_a_tagged_fence_fails(guide, char):
     # Python's splitlines starts a line at each of these, the shell at none of them and a reader of Markdown at a
     # carriage return alone, so a split other than at the line feed could open a block one reader sees as text.
-    planted = guide.text().replace("## 12. Take the lab down\n", f"The lab comes down next.{char}```sh quickstart\n"
-                                   "knight lab status\n```\n\n## 12. Take the lab down\n")
+    planted = guide.text().replace("## 11. Take the lab down\n", f"The lab comes down next.{char}```sh quickstart\n"
+                                   "knight lab status\n```\n\n## 11. Take the lab down\n")
     line = next(n for n, text in enumerate(planted.split("\n"), 1) if char in text)
     assert guide(lambda text: planted) == [f"{GUIDE}:{line}: {LINE_BREAK}: U+{ord(char):04X}"]
 
@@ -803,8 +815,9 @@ def test_a_line_break_other_than_a_line_feed_fails_the_script_for_ci(tmp_path, c
     # The script a CI job runs is read from the guide's bytes, so a carriage return is not turned into a line feed.
     mod = _quickstart_module()
     mod.ROOT = tmp_path
-    text = (REPO / GUIDE).read_text().replace("## 12. Take the lab down\n", "The lab comes down next.\r```sh quickstart\n"
-                                               "knight lab status\n```\n\n## 12. Take the lab down\n")
+    text = (REPO / GUIDE).read_text().replace("## 11. Take the lab down\n", "The lab comes down next.\r```sh quickstart\n"
+                                               "knight lab status\n```\n\n## 11. Take the lab down\n")
+    assert text != (REPO / GUIDE).read_text(), "the edit planted nothing"
     (tmp_path / "guide.md").write_bytes(text.encode())
     line = next(n for n, line in enumerate(text.split("\n"), 1) if "\r" in line)
     assert mod.main([str(tmp_path / "guide.md"), "--ci"]) == 1
@@ -813,10 +826,10 @@ def test_a_line_break_other_than_a_line_feed_fails_the_script_for_ci(tmp_path, c
 
 ANYWHERE = [
     lambda text: "﻿" + text,
-    lambda text: text.replace("## 12. Take the lab down\n", "The lab comes\x00 down next.\n\n## 12. Take the lab down\n"),
-    lambda text: text.replace("## 12. Take the lab down\n", "The lab comes\tdown next.\n\n## 12. Take the lab down\n"),
-    lambda text: text.replace("## 12. Take the lab down\n", "## 12. Take the lab\x7f down\n"),
-    lambda text: text.replace("## 12. Take the lab down\n", "## 12. Take the lab\xa0down\n"),
+    lambda text: text.replace("## 11. Take the lab down\n", "The lab comes\x00 down next.\n\n## 11. Take the lab down\n"),
+    lambda text: text.replace("## 11. Take the lab down\n", "The lab comes\tdown next.\n\n## 11. Take the lab down\n"),
+    lambda text: text.replace("## 11. Take the lab down\n", "## 12. Take the lab\x7f down\n"),
+    lambda text: text.replace("## 11. Take the lab down\n", "## 12. Take the lab\xa0down\n"),
     lambda text: text.replace("/usr/bin/sudo -k\n", "/usr/bin/sudo -k\x1b\n"),
 ]
 
@@ -836,6 +849,7 @@ def test_a_control_or_non_ascii_character_in_prose_fails_the_script_for_ci(tmp_p
     mod = _quickstart_module()
     mod.ROOT = tmp_path
     text = edit((REPO / GUIDE).read_text())
+    assert text != (REPO / GUIDE).read_text(), "the edit planted nothing"
     (tmp_path / "guide.md").write_bytes(text.encode())
     line = next(n for n, line in enumerate(text.split("\n"), 1) if chr(int(code, 16)) in line)
     assert mod.main([str(tmp_path / "guide.md"), "--ci"]) == 1
@@ -844,11 +858,12 @@ def test_a_control_or_non_ascii_character_in_prose_fails_the_script_for_ci(tmp_p
 
 def test_a_guide_git_does_not_track_fails(tmp_path):
     mod = _module(tmp_path)
-    for name in (GUIDE, LAB_SCOPE):
+    for name in (GUIDE, LAB_SCOPE, LAB_CALL):
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO / name, tmp_path / name)
     gitrepo.init(tmp_path)
     gitrepo.stage(tmp_path, LAB_SCOPE)
+    gitrepo.stage(tmp_path, LAB_CALL)
     errors: list[str] = []
     mod.check_quickstart(errors)
     assert errors == [f"{GUIDE}: missing or not tracked; the quickstart guide is checked here"]

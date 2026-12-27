@@ -1072,7 +1072,7 @@ def test_steps_pages_bytes_and_time_are_capped(browse, chromium, monkeypatch):
 def test_a_step_that_fails_after_a_reply_ends_the_job_there_with_its_capture(browse, chromium, monkeypatch):
     """A step that fails after the target answered ends the job there, exit 0, with failed_step and the capture of
     what it has. It passes at 60ce0c67, and failed first on a stub that refuses too eagerly, every
-    failed step as target_unreached (builder/egress-evidence/unreached/ in the field guide)."""
+    failed step as target_unreached."""
     monkeypatch.setattr(Browser, "__init__", _fail(Browser.__init__, ("click", "Account")))
     code, out, err = run(browse, chromium, monkeypatch, [OPEN, CLICK, CAPTURE])
     assert code == 0 and summary(err).get("refusal") is None, summary(err)
@@ -1264,8 +1264,7 @@ OFF = "http://other.lab.test:3000/"
 TIMED_OUT = "Page.goto: Timeout 30000ms exceeded."
 # Each a navigation the target answered: (reply, redirect, the error goto raises, subrequests, the failed step, the
 # HAR's entries). Each HAR is the shape the real browser wrote for the same case in the image, a 302 then its hop, a
-# blocked script with its failure text, an aborted one with a 404 (reach-probe-real-chromium.txt, in
-# builder/egress-evidence/unreached/ in the field guide).
+# blocked script with its failure text, an aborted one with a 404.
 REACHED = {
     "200_whose_scripts_fail": (
         200, None, None, ["http://cdn.example.test/lib.js", f"{ORIGIN}/missing.js"], None,
@@ -1288,8 +1287,7 @@ def test_a_navigation_the_target_answered_is_reached_whatever_it_answered(browse
     """A 200 whose scripts fail, a 404, a 500, a redirect the target sent, on the origin or off it, and a document
     that arrived before a load that never fired are each reached: exit 0, no refusal, the capture on stdout, and a
     navigation that raised after the reply is the failed step. Each passes at 60ce0c67, and
-    each failed first on one or more of the stubs that judge reached wrongly (mutants.py and results.txt in
-    builder/egress-evidence/unreached/ in the field guide): one that refuses every failed step, one that counts only a
+    each failed first on one or more of the stubs that judge reached wrongly: one that refuses every failed step, one that counts only a
     status under 400, one that reads only what goto returns, one that refuses on any failure text in the capture, and
     one that wants the capture's first document to be a 2xx."""
     reply, redirect, error, subrequests, failed, entries = REACHED[case]
@@ -1309,8 +1307,7 @@ def _hidden_post(page):
 def test_every_other_refusal_wins_over_target_unreached_and_writes_no_capture(browse, chromium, monkeypatch, first):
     """The ledger compare still runs on a browse that never reached its target, and any other refusal is the one the
     summary names, with exit 4 and no capture on stdout, as before. It passes at 60ce0c67, which has no
-    target_unreached, and failed first on a stub that names target_unreached ahead of every other reason
-    (builder/egress-evidence/unreached/ in the field guide)."""
+    target_unreached, and failed first on a stub that names target_unreached ahead of every other reason."""
     error, failure = UNREACHED["A_refused"]
     har = _big_har([("GET", f"{ORIGIN}/")], browse.MAX_HAR) if first == "har_over_max" else failed_har(f"{ORIGIN}/", failure)
     # A goto that raises never reaches a _goto_then hook, so the cases with a hook take the goto that returns None.
@@ -1431,7 +1428,7 @@ def test_no_request_body_shape_reaches_the_written_har(browse, chromium, monkeyp
 def test_a_post_data_with_no_text_credits_nothing(browse):
     """A postData with no text is a body the HAR does not hold as text, so it credits no request, not even
     one with no body. It kills the mutant of _recorded that gives the empty body's hash for it, which passed every
-    test at 60ce0c67 (builder/egress-evidence/unreached/ in the field guide)."""
+    test at 60ce0c67."""
     url = f"{ORIGIN}/api/save"
     assert browse._recorded({"postData": {"mimeType": "application/octet-stream"}}) is None
     no_text = {"request": {"method": "POST", "url": url, "postData": {"mimeType": "application/octet-stream"}},

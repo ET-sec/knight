@@ -764,7 +764,7 @@ def test_limitations_says_what_the_phone_callback_and_the_clients_choices_leave_
     gap, effect, closed = _row_with(rows, "Knight cannot prove a letter is real")
     for phrase in ("`knight authorize callback`", "cannot hear the call", "signed word", "same user", "latest signed call time", "chain position"):
         assert phrase in effect, f"the letter row does not say {phrase!r}"
-    assert closed, "the letter row names no closer"
+    assert closed.startswith("Partly closed. Legal authority stays a human check"), closed
     gap, effect, closed = _row_with(rows, "officer's name")
     for phrase in ("as the operator entered them", "audit chain", "`knight engagement close`", "sealed"):
         assert phrase in effect, f"the callback data row does not say {phrase!r}"

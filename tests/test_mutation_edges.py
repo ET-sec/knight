@@ -9,7 +9,7 @@ import subprocess
 import pytest
 
 import dockerargv
-from knight import daemons, images, parse
+from knight import daemons, images, layout, parse
 from test_crawler import ORIGIN, Response, World, crawl, crawler, out_records  # noqa: F401
 
 BOUNDARY = ["\x00", "\x1f", "\x7f", "\x9f", "؜", "​", "‏", " ", "‮", "⁠", "⁯", "﻿"]
@@ -105,8 +105,9 @@ def test_local_drops_any_scheme_and_keeps_a_url_inside_an_on_origin_query():
 
 
 def _box(tmp_path):
-    (tmp_path / "box").mkdir()
-    (tmp_path / "box" / "Dockerfile").write_text("FROM scratch\n")
+    box = layout.folder("box", tmp_path)
+    box.mkdir(parents=True)
+    (box / "Dockerfile").write_text("FROM scratch\n")
 
 
 def test_a_label_sharing_only_the_short_prefix_is_rebuilt(tmp_path, monkeypatch):

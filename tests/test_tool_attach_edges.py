@@ -13,7 +13,7 @@ from opabin import needs_opa
 import dockerargv
 import fakebackend
 import sealed
-from knight import approval, audit, binding, cli, daemons, images, parse, profile, run, tools, records
+from knight import approval, audit, binding, cli, daemons, images, layout, parse, profile, run, tools, records
 from knight.gate import repo_root
 from test_binding import read_from
 from test_run import SCAN, FakeDocker, _approve, docker, exploit_profile, home, moved_after_the_gate, only_docker, verified  # noqa: F401 - fixtures
@@ -77,8 +77,8 @@ def test_more_unsafe_profiles_are_refused(tmp_path, mutate, message):
 
 
 def box(tmp_path, name="box", files=None):
-    d = tmp_path / name
-    d.mkdir()
+    d = layout.folder(name, tmp_path)
+    d.mkdir(parents=True)
     (d / "Dockerfile").write_text("FROM scratch\n")
     for k, v in (files or {}).items():
         (d / k).parent.mkdir(parents=True, exist_ok=True)
