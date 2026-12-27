@@ -2415,7 +2415,7 @@ def test_known_gaps_names_a_run_of_ci_by_hand_on_a_pull_requests_branch(monkeypa
     freshness = (ROOT / "docs" / "tool-freshness.md").read_text()
     assert "by hand on its branch" not in freshness
     step = next(line for line in freshness.splitlines() if line.startswith("2. **The lab CI.**"))
-    assert "never starts `ci.yml` by hand on the pull request's branch" in step, step
+    assert "Nobody starts `ci.yml` by hand on the pull request's branch" in step, step
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     spec = importlib.util.spec_from_file_location("guard_checks_for_limitations", ROOT / "scripts/guard_checks.py")
     assert spec is not None and spec.loader is not None
