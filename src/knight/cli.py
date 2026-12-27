@@ -65,7 +65,7 @@ from typing import Any, NoReturn
 
 import getpass
 
-from knight import __version__, accounts, anchor, approval, audit, authorize, batch, binding, callback, campaign, ci, commit, commitsvc, control, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, layout, loot, notes, observe, onekey, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, supply, tokens, toolkey, tools, verifier
+from knight import __version__, accounts, anchor, approval, audit, authorize, batch, binding, callback, campaign, ci, commit, commitsvc, control, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, layout, loot, notes, observe, onekey, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, screen, supply, tokens, toolkey, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -2385,22 +2385,29 @@ def _status_watch(args: argparse.Namespace, sleep: Callable[[float], None] = tim
     ends the watch quietly with exit 0, with standard output pointed at the null device so nothing more is written."""
     if args.engagement is not None:
         control.pause_path(args.engagement)
-    clear = not args.json and sys.stdout.isatty()
+    return _redraw(lambda: _status_shown(_status_view(args), args.json), KNIGHTD_REFUSALS, STREAMER_REFUSAL if args.streamer else None, args.watch, args.json, sleep)
+
+
+def _redraw(draw: Callable[[], str], again: tuple[type[BaseException], ...], hidden: str | None, seconds: float, as_json: bool, sleep: Callable[[float], None]) -> int:
+    """Print what `draw` gives, then `sleep` for `seconds`, until Ctrl+C: the one loop behind knight status --watch and
+    knight campaign watch. A refusal in `again` does not end it: its `refuse:` line, with the text `hidden` in place of
+    its own when one is given, is printed where the view would be. Any other error ends the watch and is the caller's."""
+    clear = not as_json and sys.stdout.isatty()
     first = True
     try:
         while True:
             try:
-                shown = _status_shown(_status_view(args), args.json)
-            except KNIGHTD_REFUSALS as exc:
-                refused = f"refuse: {STREAMER_REFUSAL if args.streamer else t(exc)}\n"
-                if args.json:
+                shown = draw()
+            except again as exc:
+                refused = f"refuse: {t(exc) if hidden is None else hidden}\n"
+                if as_json:
                     print(refused, end="", file=sys.stderr, flush=True)
                     shown = ""
                 else:
                     shown = refused
             if clear:
                 shown = CLEAR_SCREEN + shown
-            elif not first and not args.json:
+            elif not first and not as_json:
                 shown = "\n" + shown
             # Flushed at once, so a reader at the other end of a pipe gets each view as it is drawn.
             try:
@@ -2409,9 +2416,77 @@ def _status_watch(args: argparse.Namespace, sleep: Callable[[float], None] = tim
                 _quiet_stdout()
                 return 0
             first = False
-            sleep(args.watch)
+            sleep(seconds)
     except KeyboardInterrupt:
         return 0
+
+
+def _window() -> tuple[int, int] | None:
+    """The terminal's columns and lines, asked anew for each view so a window made smaller is seen, or None when standard
+    output is none. The terminal itself is asked and never the shell's `COLUMNS` and `LINES`, which may be another
+    window's; one that gives no size, or 0, is taken for screen.SIZE."""
+    if not sys.stdout.isatty():
+        return None
+    try:
+        columns, lines = os.get_terminal_size(sys.stdout.fileno())
+    except (OSError, ValueError, AttributeError):
+        columns, lines = 0, 0
+    return (columns, lines) if columns > 0 and lines > 0 else screen.SIZE
+
+
+# What campaign watch --streamer prints in place of a refusal, whose text may name an engagement, a target or a path.
+SCREEN_REFUSAL = "knight campaign watch could not read its view; run it without --streamer to see why"
+
+
+def _campaign_watch(args: argparse.Namespace, sleep: Callable[[float], None] = time.sleep) -> int:
+    """knight campaign watch: the live run screen (screen.view), read from the engagement's verified chain and drawn
+    again every --every seconds, or once with --once. It opens the chain, the halt marks and, when they are given, the
+    scope and the operator's public key, writes nothing, starts nothing and asks no socket, daemon or model.
+
+    The scope and the key are read once, before the first view, and the scope read only (scope.verify). Each view reads
+    the whole chain again and verifies it, which grows with the chain, so the wait after a view is never shorter than the
+    view took: the screen takes half of one core at the most, and says when it waits longer than --every. A chain lock held too long prints its refusal and the next view is read as
+    ever. Anything else, a chain that does not verify above all, ends the watch with exit 2, so no view is drawn from
+    entries nobody vouches for. With --streamer a refusal is SCREEN_REFUSAL."""
+    from datetime import UTC, datetime
+
+    try:
+        if not paths.safe_id(args.engagement):
+            raise audit.AuditError(f"engagement id {args.engagement!r} cannot name a file")
+        if args.scope is not None and args.pub is None:
+            raise scope.ScopeError("--scope needs --pub, the operator's public key that verifies it")
+        pub = Path(args.pub) if args.pub is not None else None
+        if pub is not None:
+            scope.public_pair(pub)  # a key that does not load is refused here; the ledger would read it as no key at all
+        limits, why, sha256 = None, screen.NO_SCOPE, None
+        if args.scope is not None and pub is not None:
+            verified = scope.verify(Path(args.scope), pub, read_only=True)
+            if verified.get("engagement") != args.engagement:
+                raise scope.ScopeError(f"the scope given is for engagement {verified.get('engagement')!r}, not {args.engagement!r}")
+            limits, why, sha256 = scope.loop_limits(verified), screen.NO_CAMPAIGN, decision.scope_sha256(verified)
+
+        took = 0.0
+
+        def draw() -> str:
+            nonlocal took
+            began = time.monotonic()
+            entries = audit.entries(args.engagement)
+            shown = screen.view(entries, engagement=args.engagement, now=datetime.now(UTC), limits=limits, limits_why=why, scope_sha256=sha256,
+                                public_key=pub, halted=audit.halted(args.engagement))
+            if args.streamer:
+                shown = screen.streamed(shown, entries, _alias)
+            took = time.monotonic() - began
+            if args.json:
+                return json.dumps(shown, sort_keys=True, allow_nan=False) + "\n"
+            return screen.text(shown, None if args.streamer else args.engagement, took if took > args.every and not args.once else None, _window())
+
+        if args.once:
+            print(draw(), end="")
+            return 0
+        return _redraw(draw, (audit.LockTimeout,), SCREEN_REFUSAL if args.streamer else None, args.every, args.json, lambda seconds: sleep(max(seconds, took)))
+    except (*REFUSALS, campaign.CampaignError) as exc:
+        print(f"refuse: {SCREEN_REFUSAL if args.streamer else t(exc)}", file=sys.stderr)
+        return 2
 
 
 def _quiet_stdout() -> None:
@@ -4825,6 +4900,19 @@ def _lab_up_parser(lab_sub: argparse._SubParsersAction[argparse.ArgumentParser])
     return lab_up
 
 
+def _campaign_watch_parser(campaign_sub: Any) -> None:
+    watch = campaign_sub.add_parser("watch", help="the live run screen: an engagement's calls, its campaign loop, what the loop has spent and what waits for you, read again and again from the verified audit chain; it starts and stops nothing")
+    watch.add_argument("engagement")
+    watch.add_argument("--scope", help="the signed scope, read once and verified, to show the loop's signed limits beside what is spent; needs --pub")
+    watch.add_argument("--pub", help="the operator's public key: with it a pause you already answered is left out")
+    how = watch.add_mutually_exclusive_group()
+    how.add_argument("--every", type=_watch_seconds, default=WATCH_SECONDS, metavar="SECONDS", help=f"seconds between two views, whole, from {WATCH_LEAST} to {WATCH_MOST} (default {WATCH_SECONDS}), until Ctrl+C, which ends the screen and stops no call")
+    how.add_argument("--once", action="store_true", help="print one view and end")
+    watch.add_argument("--json", action="store_true", help="print each view as one JSON object on one line, schema knight.screen/1")
+    watch.add_argument("--streamer", action="store_true", help="for a shared screen: the engagement as its knight status --streamer alias and each target as a number; lane and tool names are shown as they are, and a refusal names nothing. An alias is not secret")
+    watch.set_defaults(func=_campaign_watch)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="knight", description=__doc__)
     parser.add_argument("--version", action="version", version=f"knight {__version__}")
@@ -5153,6 +5241,7 @@ def build_parser() -> argparse.ArgumentParser:
     campaign_start.add_argument("--rules", action="append", required=True, metavar="ID", help="a rule set the loop plans with; give it once per rule set; the loop takes them in turn, one plan a turn")
     campaign_start.add_argument("--pacing", choices=sorted(campaign.PACINGS), default=campaign.PACING, help=f"the run step's workers and calls at once per target (default {campaign.PACING})")
     campaign_start.set_defaults(func=_campaign_start)
+    _campaign_watch_parser(campaign_sub)
 
     status_cmd = sub.add_parser("status", help="show whether knightd holds its lock, the state of its dead man's switch, each engagement's pause flag and its calls waiting in the queue, and the command each unfinished call has in flight and for how long, read from files without writing queue.db and without asking knightd")
     status_cmd.add_argument("engagement", nargs="?")
