@@ -6281,8 +6281,8 @@ def test_limitations_says_doctor_names_no_token_slot_and_mcp_key_list_names_an_a
     assert "if _is_keyed(s, keyed)" in doctor.split("def _broker_problems(", 1)[1].split("\ndef ", 1)[0]
 
 
-def test_limitations_says_the_live_exit_test_finds_w4_and_w3_and_the_rest_waits_on_question_6() -> None:
-    """Live W2 and the clean reports pass skip naming Question 6 of M5-key-route's plan, since the lab
+def test_limitations_says_the_live_exit_test_finds_w4_and_w3_and_the_rest_waits_on_a_lab_change() -> None:
+    """Live W2 and the clean reports pass skip with a reason that says what they wait on, since the lab
     refuses an MCP request with no token and the definitions and protocol runs carry none. W4 runs live, and since M5-key-route K3
     so does W3."""
     exit_test = EXIT_TEST.read_text(encoding="utf-8")
@@ -6297,7 +6297,7 @@ def test_limitations_says_the_live_exit_test_finds_w4_and_w3_and_the_rest_waits_
                    "cannot see an address inside the tool's namespace, loopback among them",
                    "The lab refuses every other MCP request that carries no token, on ledgerline and reports alike",
                    "the `definitions` and `protocol` runs carry none",
-                   "live W2 (the rug pull on a relist) and the clean pass on reports are skips whose reason names M5-key-route",
+                   "live W2 (the rug pull on a relist) and the clean pass on reports are skips whose reason says so",
                    "Live W3 (the audience) runs since M5-key-route's audience half",
                    "find W3 on ledgerline and pass on reports",
                    "the capture, judged against the chain, shows each run reached only its own server's address, "
