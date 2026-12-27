@@ -654,6 +654,8 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
         f"autonomy {_word(autonomy.get('level', 'ask'), AUTONOMY_LEVELS)}, never-auto lifted: {_items(autonomy.get('allow_never_auto'), NEVER_AUTO) or 'none'}",
         f"standing approvals {len(standing)}"
         + (": " + ", ".join(granted(a) for a in standing if isinstance(a, dict)) if standing else ""),
+        # The hash binds what runs and, of the inputs, a one-port profile's port and a browser's steps alone, so the signer reads that one entry is many calls.
+        *(["each standing approval covers any arguments its profile accepts, but for the port and the steps its hash holds"] if standing else []),
         f"capture {_items(scope.get('capture')) or 'none'}",
         f"techniques {_techniques(scope)}",
         f"recheck {_recheck(scope)}",

@@ -495,14 +495,14 @@ def _matches(target: str, entry: Any) -> bool:
 
 
 def _instant(value: Any) -> int | None:
-    """An RFC 3339 time in nanoseconds since the epoch, as the gate's time.parse_rfc3339_ns gives it; None for anything it cannot read."""
+    """An RFC 3339 time in nanoseconds since the epoch, as the gate reads it (time_form, then time.parse_rfc3339_ns); None for anything it refuses."""
     m = STAMP.fullmatch(value) if isinstance(value, str) else None
     if m is None:
         return None
     zone = m[8]
     hours, minutes = (0, 0) if zone == "Z" else (int(zone[1:3]), int(zone[4:6]))
-    # Go's time.Parse takes an offset up to 24 hours and 60 minutes.
-    if hours > 24 or minutes > 60:
+    # The gate's time_form takes an offset up to 23 hours and 59 minutes, though OPA's own reader takes a little more.
+    if hours > 23 or minutes > 59:
         return None
     try:
         when = datetime(*(int(g) for g in m.groups()[:6]), tzinfo=UTC)

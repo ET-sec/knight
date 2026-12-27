@@ -8310,3 +8310,38 @@ def test_a_refused_lookups_query_holds_no_secret_its_call_typed(signed):
     (q,) = entries(osint.QUERY)
     assert q["reasons"] == [f"tool '{loot.TYPED}' is no source of this lane"] and q["source"] == osint.WITHHELD
     assert token not in chain_text() and host not in chain_text() and typed in result.reasons[0]
+
+
+# --- A lookup's start in a closed engagement -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("held", [None, lambda: False], ids=["no hold", "a hold that is not on"])
+def test_a_lookup_whose_engagement_closed_after_the_gate_writes_no_start_and_reaches_no_container(signed, box, monkeypatch, held):
+    # The tool path refuses under the chain's lock; the lookup's own start asked the caller's hold alone, or nothing.
+    real = osint.commit.deadline_after
+
+    def closing(*args):
+        marker = audit.closed_path("lab-001")
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("closed\n")
+        return real(*args)
+
+    monkeypatch.setattr(osint.commit, "deadline_after", closing)
+    box.outputs = [envelope("certificates for %.example.com", b"[]")]
+    with pytest.raises(audit.AuditError, match="closed"):
+        go(box, call(), verified(signed), **({} if held is None else {"held": held}))
+    assert entries(audit.CALL_STARTED) == [] and [g for g in box.guards if g[0] != "stopped"] == []
+
+
+# --- The lookup's own cap -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("end", ["2027-12-31T00:00:00+24:00", "whenever"])
+def test_a_lookup_under_a_window_whose_end_cannot_be_read_never_starts(signed, box, monkeypatch, end):
+    # verify and the gate refuse such a scope before this, so the gate is stood in: here no end was read as no cut.
+    monkeypatch.setattr(osint.gate, "ask", lambda *a, **k: osint.gate.Decision(True, []))
+    doc = verified(signed)
+    box.outputs = [envelope("certificates for %.example.com", b"[]")]
+    result = go(box, call(), {**doc, "window": {**doc["window"], "end": end}})
+    assert result.status == "refused" and result.reasons == [osint.commit.WINDOW_UNREAD], result.reasons
+    assert entries(audit.CALL_STARTED) == [] and [g for g in box.guards if g[0] != "stopped"] == []

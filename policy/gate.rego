@@ -3496,6 +3496,19 @@ osint_subject_in(entries) if {
 	net.cidr_intersects(net_of(canonical(e)), net_of(canonical(input.subject)))
 }
 
+# Every other kind is a name the scope lists word for word. An exclusion or a decoy is read more widely, so that a second
+# spelling cannot slip past it: folded as a host name is, and a network number without the zeros in front.
+osint_subject_in(entries) if {
+	input.subject_kind in {"organization", "asn", "code_org", "cloud_account"}
+	some e in entries
+	is_string(e)
+	osint_name(e) == osint_name(input.subject)
+}
+
+osint_name(t) := canonical(trim_space(t)) if input.subject_kind != "asn"
+
+osint_name(t) := regex.replace(canonical(trim_space(t)), `^as0+([0-9])`, "as$1") if input.subject_kind == "asn"
+
 # What the catalog says about the source: the subject kinds it takes, its
 # endpoints, and whether it works offline from data bundled with Knight.
 osint_source := object.get(tools[input.tool], "osint", {})

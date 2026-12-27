@@ -142,6 +142,10 @@ def _whole(moment: datetime) -> datetime:
     return moment.astimezone(UTC).replace(microsecond=0)
 
 
+# Why no call starts under a window whose end cannot be read, here and in the OSINT lane, which does not pass last_moment.
+WINDOW_UNREAD = "the scope's window has an end Knight cannot read, so nothing could stop the call at it; it does not start"
+
+
 def hard_deadline(budget: Deadline, timeout: int, window_end: datetime | None) -> datetime:
     """The time by which the call's tool must be gone: the budget's end plus `timeout` and TOOL_GRACE_SECONDS, or the window end if earlier."""
     return deadline_after(budget.ends_at, timeout, window_end)
@@ -322,7 +326,7 @@ def last_moment(
         end = credential.window_end(verified_scope)
         # scope.verify refuses such a scope (scope.time_problem). Should one come here all the same, no end is not read as no limit.
         if end is None and isinstance(verified_scope.get("window"), dict):
-            return "the scope's window has an end Knight cannot read, so nothing could stop the call at it; it does not start"
+            return WINDOW_UNREAD
         if end is not None and window_now >= end:
             return f"the engagement window ended at {verified_scope['window']['end']} before the call's commit"
     signed = call.get("approval")

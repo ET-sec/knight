@@ -1785,12 +1785,16 @@ def _execute(
         # source's lock held here. Its hard deadline counts from now: the profile's timeout plus
         # commit.TOOL_GRACE_SECONDS, never past the window end; the fetcher and its guard carry it as a label.
         window_end = credential.window_end(verified_scope)
+        if window_end is None and isinstance(verified_scope.get("window"), dict):
+            # scope.verify and the gate refuse such a scope; here, as at a tool call's commit, no end is not read as no limit.
+            return refuse([commit.WINDOW_UNREAD], cls=failure.POLICY)
         hard = commit.deadline_after(now(), prof.timeout_seconds, window_end)
         # Whether the hard deadline is the window end, so a fetch cut or never started there was stopped by the window.
         window_bound = commit.window_bound(hard, window_end)
         # Before the fetcher's guard, under the lock: a halt reads the open starts to find every daemon that may run
         # this engagement's work, the fetcher's included, even when the process running this lookup dies, and
-        # knight reconcile finds the call's containers by the call id it records.
+        # knight reconcile finds the call's containers by the call id it records. A closed engagement takes no start: close may
+        # have landed since the gate answered, and a start after it would stand in a closed chain, or begin a new one.
         held_under_lock: list[bool] = []
         unanswered: list[str] = []
 
@@ -1804,7 +1808,7 @@ def _execute(
                     # Only for a brokered lookup, so every other start keeps its shape: the id of the key it runs with,
                     # and the max age that key was held to, which knight doctor reads its warning from.
                     **({"key_id": call["key_id"], "key_max_age_days": key_max_days} if "key_id" in call else {}),
-                }, check=lambda chained: _start_refusal(call["engagement"], chained, held, held_under_lock, unanswered))
+                }, check=audit.not_closed(call["engagement"], lambda chained: _start_refusal(call["engagement"], chained, held, held_under_lock, unanswered)))
         except audit.AuditError:
             if held_under_lock:
                 return held_back()

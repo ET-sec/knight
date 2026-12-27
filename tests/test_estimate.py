@@ -481,7 +481,7 @@ def test_a_standing_entry_up_to_the_window_end_names_itself_and_the_estimate_rea
 
 @needs_opa
 def test_the_estimate_reads_a_time_as_the_gate_does():
-    # The gate's time.parse_rfc3339_ns is Go's time.Parse: an offset up to 24 hours and 60 minutes, nanoseconds in a
+    # The gate reads a time in its one form (gate.rego time_form: an offset up to 23 hours and 59 minutes) with OPA's reader, nanoseconds in a
     # signed 64-bit number, no leap second, and an error that leaves the rule undefined for anything else.
     stamps = [
         "2027-12-31T23:59:59Z", "2028-01-01T00:59:59+01:00", "2027-12-31T18:59:59-05:00", "2027-12-31T23:59:59-00:00",
@@ -497,7 +497,8 @@ def test_the_estimate_reads_a_time_as_the_gate_does():
         "2027-12-31T23:59:59z", "2027-12-31T23:59:59Zjunk",
     ]
     ran = subprocess.run(
-        [*opa.argv(), "eval", "--format", "json", "--stdin-input", "{s: time.parse_rfc3339_ns(s) | some s in input}"],
+        [*opa.argv(), "eval", "--format", "json", "--stdin-input", "--data", str(ROOT / "policy" / "gate.rego"),
+         "{s: time.parse_rfc3339_ns(s) | some s in input; data.knight.gate.time_form(s)}"],
         input=json.dumps(stamps), capture_output=True, text=True, check=True, env={},
     )
     read = json.loads(ran.stdout)["result"][0]["expressions"][0]["value"]

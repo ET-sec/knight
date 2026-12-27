@@ -4908,3 +4908,12 @@ def test_lists_not_of_the_schemas_form_are_left_to_the_schema():
     for lists in ({}, {"excluded": "a.test"}, {"excluded": [7], "flagged_decoys": None}):
         assert scope.tripwire_problem(lists) is None
     assert scope.tripwire_problem({"excluded": ["a.test"], "resolved": ["a.test"]}) == _unrecorded("excluded", "a.test")
+
+
+# --- What a standing approval covers, on the page its signer reads -------------------------------------
+
+
+def test_the_scope_summary_says_that_a_standing_entry_covers_any_arguments():
+    said = "each standing approval covers any arguments its profile accepts, but for the port and the steps its hash holds"
+    assert said in scope.summary({"engagement": "e", "window": {}, "standing_approvals": [ENTRY]}).split("; ")
+    assert said not in scope.summary({"engagement": "e", "window": {}})

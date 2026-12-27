@@ -222,6 +222,70 @@ test_a_decoy_named_as_a_lookup_subject_stops_the_osint_lane if {
 	gate.stop_lane with input as h with data.scope as object.union(scope, {"flagged_decoys": ["mail.example.net"], "resolved": {"mail.example.net": []}}) with time.now_ns as g.noon
 }
 
+# An exclusion or a decoy matched a domain, a host name and a range alone, so one that named a listed
+# autonomous system, organization, code organization or cloud account was read by nothing, and the lookup went out.
+other_kinds := {"organization": "Example Corp", "asn": "AS64500", "code_org": "example-corp", "cloud_account": "123456789012"}
+
+test_an_excluded_subject_of_any_kind_is_refused if {
+	every kind, subject in other_kinds {
+		i := object.union(ct, {"subject_kind": kind, "subject": subject})
+		s := object.union(scope, {"excluded": ["tunnel", upper(subject)], "resolved": {subject: []}})
+		gate.allow with input as i with data.scope as scope with data.catalog.tools as every_kind with time.now_ns as g.noon
+		not gate.allow with input as i with data.scope as s with data.catalog.tools as every_kind with time.now_ns as g.noon
+		sprintf("subject %q is excluded in the scope", [subject]) in gate.deny with input as i with data.scope as s with data.catalog.tools as every_kind with time.now_ns as g.noon
+		not gate.stop_lane with input as i with data.scope as s with data.catalog.tools as every_kind with time.now_ns as g.noon
+		other := object.union(scope, {"excluded": ["AS64501", "other"], "resolved": {"as64501": [], "other": []}})
+		gate.allow with input as i with data.scope as other with data.catalog.tools as every_kind with time.now_ns as g.noon
+	}
+}
+
+test_a_decoy_of_any_kind_stops_the_osint_lane if {
+	every kind, subject in other_kinds {
+		i := object.union(ct, {"subject_kind": kind, "subject": subject})
+		s := object.union(scope, {"flagged_decoys": ["keycloak", lower(subject)], "resolved": {subject: []}})
+		not gate.allow with input as i with data.scope as s with data.catalog.tools as every_kind with time.now_ns as g.noon
+		gate.stop_lane with input as i with data.scope as s with data.catalog.tools as every_kind with time.now_ns as g.noon
+	}
+}
+
+# One name in two spellings: a zero in front of a network number, a last dot, another case. Failed before: each of
+# them went out, though the exclusion stood there.
+test_an_excluded_or_decoy_name_is_refused_however_either_side_spells_it if {
+	pairs := [
+		["asn", "asns", "AS064500", "AS64500"],
+		["asn", "asns", "AS64500", "as0064500."],
+		["code_org", "code_orgs", "example-corp", "example-corp."],
+		["organization", "organizations", "Acme", "acme."],
+		["cloud_account", "cloud_accounts", "acct-1", "ACCT-1."],
+	]
+	every p in pairs {
+		[kind, key, listed, entry] := p
+		i := object.union(ct, {"subject_kind": kind, "subject": listed})
+		s := with_block(object.union(block, {"subjects": object.union(block.subjects, {key: [listed]})}))
+		out := object.union(s, {"excluded": [entry], "resolved": {entry: []}})
+		decoy := object.union(s, {"flagged_decoys": [entry], "resolved": {entry: []}})
+		gate.allow with input as i with data.scope as s with data.catalog.tools as every_kind with time.now_ns as g.noon
+		not gate.allow with input as i with data.scope as out with data.catalog.tools as every_kind with time.now_ns as g.noon
+		sprintf("subject %q is excluded in the scope", [listed]) in gate.deny with input as i with data.scope as out with data.catalog.tools as every_kind with time.now_ns as g.noon
+		gate.stop_lane with input as i with data.scope as decoy with data.catalog.tools as every_kind with time.now_ns as g.noon
+	}
+}
+
+test_an_exclusion_refuses_no_name_that_only_looks_like_it if {
+	pairs := [
+		["asn", "asns", "AS645000", "AS64500"],
+		["asn", "asns", "AS10", "AS1"],
+		["code_org", "code_orgs", "example-corps", "example-corp."],
+		["organization", "organizations", "AS01", "AS1"],
+	]
+	every p in pairs {
+		[kind, key, listed, entry] := p
+		i := object.union(ct, {"subject_kind": kind, "subject": listed})
+		s := object.union(with_block(object.union(block, {"subjects": object.union(block.subjects, {key: [listed]})})), {"excluded": [entry], "resolved": {entry: []}})
+		gate.allow with input as i with data.scope as s with data.catalog.tools as every_kind with time.now_ns as g.noon
+	}
+}
+
 # --- the source is listed, takes the kind, and lookups are allowed ----------------------
 
 test_unlisted_source_refused_with_reason if {
