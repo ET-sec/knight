@@ -25,7 +25,7 @@ import gitrepo
 import pytest
 
 from childenv import NOANCHOR, child_env
-from test_binding import GOLDEN, inputs_for, runnable
+from test_binding import golden_rows, inputs_for, runnable
 
 ROOT = Path(__file__).resolve().parents[1]
 CHILD = ROOT / "tests" / "installed_child.py"
@@ -163,7 +163,7 @@ def test_the_child_reads_the_laid_out_copy_and_nothing_of_the_checkout(site, ans
 def test_every_profile_hashes_in_an_installed_copy_as_it_does_in_a_clone(answers):
     # Failed before its fix: 0 of 41. Each call's hash binds the holder image, and holder/ was on neither list. With
     # every folder there and plain, still only the profiles of nmap and naabu: every other call's folders were compiled.
-    recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    recorded = golden_rows()
     said = answers["hashes"]
     same = [key for key in recorded if said.get(key) == recorded[key]]
     other = {key: said.get(key) for key in recorded if key not in same}

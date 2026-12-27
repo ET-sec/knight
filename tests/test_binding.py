@@ -218,7 +218,7 @@ def test_the_projection_holds_staging_only_as_written_whenever_the_gate_reads_it
 
 
 def test_staging_only_moves_only_the_rows_of_the_tool_that_gains_it(whole_root):
-    recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    recorded = golden_rows()
     # The two tools that carry the key, smugglex and the Web Cache Vulnerability Scanner, have had a profile file
     # each, so their recorded rows hold it already, and none moves here.
     assert every_hash(whole_root) == recorded
@@ -230,7 +230,7 @@ def test_staging_only_moves_only_the_rows_of_the_tool_that_gains_it(whole_root):
 
 
 def test_endpoint_bound_moves_garaks_golden_row_and_no_other(whole_root):
-    recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    recorded = golden_rows()
     before = every_hash(whole_root)
     assert before == recorded
     drop_entry_key(whole_root, "garak", "endpoint_bound")
@@ -259,7 +259,7 @@ def test_oast_binds_the_fixed_callback_port_into_an_active_call(whole_root):
 
 
 def test_oast_moves_zaps_active_golden_row_and_no_other(whole_root):
-    recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    recorded = golden_rows()
     before = every_hash(whole_root)
     assert before == recorded
     set_entry(whole_root, "zap", "oast", [])
@@ -537,7 +537,11 @@ def test_every_runnable_profile_hashes_without_docker(monkeypatch, lane, tool, p
 # The exec_sha256 of every runnable profile with the inputs `inputs_for` gives it. An edit to a profile, a key of its
 # catalog entry the hash holds, sandbox/guard/, a build folder or a default in binding.py moves a value here, so the change
 # shows in review; the commit that makes the edit re-records the file and names the keys that moved.
+# Each value is written as sha256: and its 64 digits, so a reader and a secret scan both see a public hash and no key.
+# golden_json alone writes that form, and golden_rows alone reads it.
 GOLDEN = ROOT / "tests" / "fixtures" / "binding" / "exec_sha256.json"
+GOLDEN_LABEL = "sha256:"
+GOLDEN_VALUE = re.compile(r"sha256:[0-9a-f]{64}")
 
 
 def golden_key(lane: str, tool: str, prof: str | None) -> str:
@@ -545,12 +549,38 @@ def golden_key(lane: str, tool: str, prof: str | None) -> str:
 
 
 def golden_json(hashes: dict[str, str]) -> str:
-    return json.dumps(hashes, indent=2, sort_keys=True) + "\n"
+    """The file's text for these hashes, each written with its label."""
+    return json.dumps({key: GOLDEN_LABEL + value for key, value in hashes.items()}, indent=2, sort_keys=True) + "\n"
+
+
+def golden_rows(path: Path = GOLDEN) -> dict[str, str]:
+    """The recorded hashes, each without its label. A value in any other form is refused, a bare hash too."""
+    rows = json.loads(path.read_text(encoding="utf-8"))
+    other = sorted(key for key, value in rows.items() if not isinstance(value, str) or not GOLDEN_VALUE.fullmatch(value))
+    assert not other, f"{path.name}: the value of {', '.join(other)} is not sha256: and 64 lower-case hexadecimal digits"
+    return {key: value.removeprefix(GOLDEN_LABEL) for key, value in rows.items()}
+
+
+@pytest.mark.parametrize("value", ["ab" * 32, "sha256:" + "AB" * 32, "sha256:" + "ab" * 31, "sha256:" + "ab" * 33, "sha512:" + "ab" * 32,
+                                   " sha256:" + "ab" * 32, "sha256:" + "ab" * 32 + "\n", "", None])
+def test_a_golden_value_that_does_not_say_it_is_a_sha256_is_refused(tmp_path, value):
+    # Failed before: the file held the bare digits, which a secret scan took for a key, and any text was read as a hash.
+    path = tmp_path / "exec_sha256.json"
+    path.write_text(json.dumps({"web/a/b": "sha256:" + "cd" * 32, "web/c/d": value}), encoding="utf-8")
+    with pytest.raises(AssertionError, match="the value of web/c/d is not sha256: and 64 lower-case hexadecimal digits"):
+        golden_rows(path)
+
+
+def test_the_golden_file_reads_back_as_it_was_written(tmp_path):
+    hashes, path = {"web/c/d": "cd" * 32, "web/a/b": "ab" * 32}, tmp_path / "exec_sha256.json"
+    path.write_text(golden_json(hashes), encoding="utf-8")
+    assert golden_rows(path) == hashes
+    assert path.read_text(encoding="utf-8").splitlines()[1] == f'  "web/a/b": "sha256:{"ab" * 32}",'
 
 
 def test_golden_hashes_for_every_profile():
     now = {golden_key(*call): binding.exec_sha256(*call, inputs_for(*call)) for call in runnable()}
-    recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    recorded = golden_rows()
     moved = sorted(k for k in recorded.keys() | now.keys() if recorded.get(k) != now.get(k))
     assert not moved, (
         f"exec_sha256 moved for {', '.join(moved)}. If the edit is meant, write this to {GOLDEN.relative_to(ROOT)} "
@@ -562,7 +592,7 @@ def test_golden_hashes_for_every_profile():
 
 def test_every_profile_file_has_a_golden_row():
     covered = set()
-    for key in json.loads(GOLDEN.read_text(encoding="utf-8")):
+    for key in golden_rows():
         lane, tool, *prof = key.split("/")
         covered.add(profile.read(lane, tool, None, prof[0] if prof else None)[1])
     # Any case of the suffix, as plan._profile_files reads it: a case-insensitive disk opens nmap.YAML for nmap.yaml.
@@ -792,7 +822,7 @@ def test_profiles_with_no_broker_keep_their_hashes(whole_root):
     # Censys and Shodan are the shipped profiles that name a broker map.
     # Every other profile hashes no broker member and keeps its golden row, and an edit to the broker's build folder
     # moves those two rows alone.
-    recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    recorded = golden_rows()
     brokered = set()
     for call in runnable():
         if profile.load(call[0], call[1], catalog_profile=call[2]).broker is not None:
@@ -822,7 +852,7 @@ def test_the_seccomp_file_is_in_exec_sha256_when_a_profile_names_one(whole_root)
     # scan's image under its file, so an edit to ZAP's seccomp file moves those two golden rows and no other. The sign-in
     # tool's seed profile names its own, and api-map's browser
     # names browser.json, as browse does, and so does the disguised crawl. The parameter finder names its own.
-    recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    recorded = golden_rows()
     named = {golden_key(*call) for call in runnable() if "seccomp_sha256" in binding.members(*call, inputs_for(*call))}
     assert named == {"ai/canary-plant/plant", "ai/canary-plant/remove", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active",
                      "web/zap/api", "web/replay/request", "web/replay/active", "web/replay/send", "web/replay/race", "ai/pyrit/red_teaming", "ai/pyrit/crescendo", "ai/pyrit/pair",
@@ -882,7 +912,7 @@ def test_a_seccomp_file_that_cannot_be_read_refuses_the_binding(whole_root, monk
 @pytest.mark.parametrize("spelling", ["yes", "on"])
 def test_garaks_endpoint_bound_respelled_is_refused_at_load_and_never_hashes_as_its_golden_row(whole_root, spelling):
     call = ("ai", "garak", "fixed-probes")
-    recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))["ai/garak/fixed-probes"]
+    recorded = golden_rows()["ai/garak/fixed-probes"]
     assert binding.exec_sha256(*call, inputs_for(*call), root=whole_root) == recorded
     path = whole_root / "catalog" / "tools.yaml"
     text = path.read_text(encoding="utf-8")
@@ -976,7 +1006,7 @@ def test_the_exec_sha256_golden_moves_for_replay_request_only(whole_root):
     assert proxied == {"web/replay/request"}
     assert profile.load(*REPLAY[:2], catalog_profile=REPLAY[2]).proxy == REPLAY_PROXY
     before = every_hash(whole_root)
-    assert before == json.loads(GOLDEN.read_text(encoding="utf-8"))
+    assert before == golden_rows()
     # The row the replay profile hashed before it opted in, in 1b.4's golden file.
     assert before["web/replay/request"] != "8703480dae87cf2bd59a6f5a464c77c90ba120bdc7e5282cda312cfe270fc6fe"
     append(whole_root / "sandbox/egress" / "serve.py", "# rebuilt\n")
@@ -1031,7 +1061,7 @@ def test_the_browser_key_moves_no_golden_row_but_the_browse_profiles(whole_root)
     # With Playwright's browser mark taken off the catalog every row hashes as it did before the mark, so only the browse
     # row, the signed-in workflow map's and its variant's move: the browser key is there only for a browser call. api-map's browser profile
     # carries its own tool's mark, which stays on, so it is keyed as browse is.
-    recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    recorded = golden_rows()
     assert every_hash(whole_root) == recorded
     browser_mark(whole_root, UNSET)
     unmarked = every_hash(whole_root)
