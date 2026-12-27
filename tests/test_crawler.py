@@ -16,7 +16,7 @@ from urllib.parse import parse_qsl, quote, unquote_to_bytes, urlencode, urlsplit
 
 import pytest
 
-from knight import parse, parsers
+from knight import findings, naming, parse, parsers
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -504,6 +504,21 @@ def test_session_headers_and_pacing(crawl, capsys):
     crawl({}, port=443, scheme="https", rate=1)
     assert World.sessions["default"].kw["headers"]["Host"] == "app.test"
     assert World.spider.download_delay == 1.0
+
+
+# Nine of these thirteen failed before the change they came with. An IPv6 target's address stood in the header with no brackets,
+# so its last part and the port ran together, http on 443 and https on 80 lost their port, and the target kept the spelling it
+# was typed in. The other four hold what was right. Each header is the one Knight's own findings.host_header writes.
+@pytest.mark.parametrize("host, scheme, port, header", [
+    ("app.test", "http", 80, "app.test"), ("app.test", "https", 443, "app.test"), ("app.test", "http", 3000, "app.test:3000"),
+    ("2001:db8::7", "http", 80, "[2001:db8::7]"), ("2001:db8::7", "https", 443, "[2001:db8::7]"), ("2001:db8::7", "http", 3000, "[2001:db8::7]:3000"),
+    ("192.0.2.7", "http", 8080, "192.0.2.7:8080"), ("app.test", "http", 443, "app.test:443"), ("app.test", "https", 80, "app.test:80"),
+    ("App.Test.", "http", 80, "app.test"), ("192.0.2.7.", "http", 8080, "192.0.2.7:8080"), ("::ffff:192.0.2.7", "http", 3000, "192.0.2.7:3000"),
+    ("2001:DB8:0::7", "http", 3000, "[2001:db8::7]:3000"),
+])
+def test_the_host_header_names_the_target_and_its_port(crawl, capsys, host, scheme, port, header):
+    crawl({}, host=host, scheme=scheme, port=port)
+    assert World.sessions["default"].kw["headers"]["Host"] == header == findings.host_header(naming.canonical_target(host), scheme, port)
 
 
 def test_only_slow_down_answers_count_as_blocking(crawl, capsys):

@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import http.client
+import ipaddress
 import json
 import re
 import socket
@@ -311,6 +312,26 @@ class _Connection(http.client.HTTPSConnection):
         tls.do_handshake()
 
 
+def gate_spelling(target: str) -> str:
+    """A target as the gate spells it, as containers/agent-probe/probe.py writes it: lower case, one trailing dot removed, an IP address
+    in its one form, and an IPv4-mapped IPv6 address as its IPv4 address."""
+    name = target.lower()
+    name = name[:-1] if name.endswith(".") else name
+    try:
+        ip = ipaddress.ip_address(name)
+    except ValueError:
+        return name
+    return (getattr(ip, "ipv4_mapped", None) or ip).compressed
+
+
+def host_header(target: str, scheme: str, port: int) -> str:
+    """The Host header: the target as the gate spells it, an IPv6 address in brackets, and the port when it is not the scheme's
+    own. Knight's own findings.host_header writes the same, and a test holds the two together."""
+    host = gate_spelling(target)
+    host = f"[{host}]" if ":" in host else host
+    return host if port == (443 if scheme == "https" else 80) else f"{host}:{port}"
+
+
 def _expire(conn: http.client.HTTPConnection, expired: threading.Event) -> None:
     """A fetch's deadline, run by its watchdog: shut the descriptor of the connection's socket, so a read waiting on it
     ends now. It is socket.socket's own shutdown, under TLS too: SSLSocket.shutdown drops its TLS object before it
@@ -341,7 +362,7 @@ def fetch(args: argparse.Namespace, path: str, until: float) -> tuple[int, str |
         conn = http.client.HTTPConnection(args.address, args.port, timeout=REQUEST_TIMEOUT)
     # No connect, handshake or read waits past the fetch's deadline, so a fetch begun near the run's deadline ends by it.
     conn.timeout = min(REQUEST_TIMEOUT, left)
-    host = args.host if args.port in (80, 443) else f"{args.host}:{args.port}"
+    host = host_header(args.host, args.scheme, args.port)
     watchdog = threading.Timer(max(0.0, until - time.monotonic()), _expire, (conn, expired))
     watchdog.start()
     try:
@@ -401,7 +422,7 @@ def script_list(value: str) -> list[str]:
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="map.py", allow_abbrev=False, description=__doc__.split("\n", 1)[0])
     p.add_argument("--address", required=True)
-    p.add_argument("--host", required=True)
+    p.add_argument("--host", type=gate_spelling, required=True)
     p.add_argument("--port", type=int, required=True)
     p.add_argument("--scheme", choices=("http", "https"), required=True)
     p.add_argument("--rate", type=float, required=True, help="requests per second, at most")

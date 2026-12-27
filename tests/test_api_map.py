@@ -6,6 +6,7 @@ module is loaded with bytecode writing off and a test checks no __pycache__ was 
 
 import contextlib
 import hashlib
+import http.client
 import http.server
 import importlib.util
 import json
@@ -20,6 +21,8 @@ import tracemalloc
 from pathlib import Path
 
 import pytest
+
+from knight import findings, naming
 
 ROOT = Path(__file__).resolve().parents[1]
 HOST = "app.example.test"
@@ -208,6 +211,37 @@ def run(mapper, site, scripts, capsys, rate=100.0, timeout=120, err=None):
         err.append(captured.err)
     lines = [json.loads(line) for line in captured.out.splitlines()]
     return code, lines
+
+
+# Nine of these thirteen failed before the change they came with. An IPv6 target's address stood in the header with no brackets,
+# so its last part and the port ran together, http on 443 and https on 80 lost their port, and the target kept the spelling it
+# was typed in. The other four hold what was right. Each header is the one Knight's own findings.host_header writes.
+@pytest.mark.parametrize("host, scheme, port, header", [
+    ("app.test", "http", 80, "app.test"), ("app.test", "https", 443, "app.test"), ("app.test", "http", 3000, "app.test:3000"),
+    ("2001:db8::7", "http", 80, "[2001:db8::7]"), ("2001:db8::7", "https", 443, "[2001:db8::7]"), ("2001:db8::7", "http", 3000, "[2001:db8::7]:3000"),
+    ("192.0.2.7", "http", 8080, "192.0.2.7:8080"), ("app.test", "http", 443, "app.test:443"), ("app.test", "https", 80, "app.test:80"),
+    ("App.Test.", "http", 80, "app.test"), ("192.0.2.7.", "http", 8080, "192.0.2.7:8080"), ("::ffff:192.0.2.7", "http", 3000, "192.0.2.7:3000"),
+    ("2001:DB8:0::7", "http", 3000, "[2001:db8::7]:3000"),
+])
+def test_the_host_header_names_the_target_and_its_port(mapper, monkeypatch, host, scheme, port, header):
+    sent = []
+
+    class Closed(OSError):
+        pass
+
+    def stop(self):
+        raise Closed
+
+    for conn in (mapper._Connection, http.client.HTTPConnection):
+        monkeypatch.setattr(conn, "connect", lambda self: setattr(self, "sock", socket.socket()))
+        monkeypatch.setattr(conn, "putheader", lambda self, name, value: sent.append((name, value)))
+        monkeypatch.setattr(conn, "endheaders", stop)
+    args = mapper.parse_args(["--address", LOOPBACK, "--host", host, "--port", str(port), "--scheme", scheme, "--rate", "5", "--timeout", "120", "--scripts", "/a.js"])
+    with pytest.raises(Closed):
+        mapper.fetch(args, "/a.js", time.monotonic() + 30)
+    assert dict(sent)["Host"] == header == findings.host_header(naming.canonical_target(host), scheme, port)
+    # The server name of TLS and the origin a script's links are held to are read from the same argument.
+    assert args.host == naming.canonical_target(host)
 
 
 def test_the_listed_scripts_are_fetched_by_get_on_the_approved_address_with_no_credential(mapper, site, capsys):

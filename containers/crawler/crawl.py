@@ -57,6 +57,7 @@ is sent.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import logging
 import re
@@ -209,6 +210,26 @@ def args() -> argparse.Namespace:
     return p.parse_args()
 
 
+def gate_spelling(target: str) -> str:
+    """A target as the gate spells it, as containers/agent-probe/probe.py writes it: lower case, one trailing dot removed, an IP address
+    in its one form, and an IPv4-mapped IPv6 address as its IPv4 address."""
+    name = target.lower()
+    name = name[:-1] if name.endswith(".") else name
+    try:
+        ip = ipaddress.ip_address(name)
+    except ValueError:
+        return name
+    return (getattr(ip, "ipv4_mapped", None) or ip).compressed
+
+
+def host_header(target: str, scheme: str, port: int) -> str:
+    """The Host header: the target as the gate spells it, an IPv6 address in brackets, and the port when it is not the scheme's
+    own. Knight's own findings.host_header writes the same, and a test holds the two together."""
+    host = gate_spelling(target)
+    host = f"[{host}]" if ":" in host else host
+    return host if port == (443 if scheme == "https" else 80) else f"{host}:{port}"
+
+
 def main() -> int:
     # Imported here so the origin check can be tested without Scrapling installed.
     from scrapling.fetchers import FetcherSession
@@ -312,7 +333,7 @@ def main() -> int:
             # The in-scope name goes in the Host header; the connection goes to the approved address.
             # No browser impersonation and no disguised headers: the fetch profile says who it is,
             # so the client can match this traffic to their own logs. Disguise belongs to the stealth profile.
-            host = a.host if a.port in (80, 443) else f"{a.host}:{a.port}"
+            host = host_header(a.host, a.scheme, a.port)
             manager.add(
                 "default",
                 FetcherSession(
