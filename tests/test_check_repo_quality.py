@@ -108,8 +108,10 @@ def test_every_security_module_that_exists_is_in_the_mypy_gate(monkeypatch):
     doc = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
     files = doc["tool"]["mypy"]["files"]
     assert "src/knight/records.py" in files and "src/knight/addresses.py" in files
+    # src/knight/parsers is the one name on the list with nothing behind it yet: the folder parsers.py would become.
+    assert [path for path in mod.SECURITY_MODULES if not (REPO / path).exists()] == ["src/knight/parsers"]
     for path in mod.SECURITY_MODULES:
-        if (REPO / path).exists():
+        if path != "src/knight/parsers":
             assert path in files, path
     assert gates(monkeypatch, REPO) == []
 

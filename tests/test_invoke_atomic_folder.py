@@ -167,6 +167,7 @@ def test_the_install_scripts_that_fetch_are_removed_from_the_module():
 
 
 def test_the_folder_holds_no_key():
+    assert (FOLDER / "Dockerfile").is_file()
     for path in FOLDER.rglob("*"):
         assert not re.search(r"(^id_|\.key$|\.pem$|\.p12$|\.pfx$)", path.name), path
         if path.is_file():

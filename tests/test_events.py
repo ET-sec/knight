@@ -45,6 +45,7 @@ def _refused(event, field):
 
 def _python_files():
     for folder in ("src/knight", "scripts"):
+        assert (REPO / folder).is_dir(), folder
         yield from sorted((REPO / folder).rglob("*.py"))
 
 

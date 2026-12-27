@@ -37,8 +37,7 @@ def check(tmp_path, monkeypatch):
     shutil.copytree(REPO / "catalog", tmp_path / "catalog")
     (tmp_path / "src" / "knight").mkdir(parents=True)
     for name in ("trust.py", "doh.py"):
-        if (REPO / "src" / "knight" / name).is_file():
-            shutil.copy(REPO / "src" / "knight" / name, tmp_path / "src" / "knight" / name)
+        shutil.copy(REPO / "src" / "knight" / name, tmp_path / "src" / "knight" / name)
     gitrepo.init(tmp_path)
     gitrepo.stage(tmp_path, ".")
     spec = importlib.util.spec_from_file_location("check_repo_under_test", REPO / "scripts" / "check_repo.py")

@@ -505,4 +505,5 @@ def test_a_target_that_never_answers_exits_not_reached(mapper, capsys):
 
 
 def test_no_pycache_is_left_in_the_build_folder():
-    assert not (ROOT / "containers/api-map" / "__pycache__").exists()
+    folder = ROOT / "containers/api-map"
+    assert (folder / "map.py").is_file() and not (folder / "__pycache__").exists()

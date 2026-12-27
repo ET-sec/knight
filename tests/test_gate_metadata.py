@@ -94,5 +94,6 @@ def test_no_shipped_planner_rule_proposes_a_metadata_reach_follow_up():
     # proposes a credential fetch from a metadata-reaching finding at this head, so nothing sets input.metadata_reach.
     # This guards the fail-open side: when a later part wires such a follow-up it must carry the field, and this fires.
     rules_dir = REPO / "src" / "knight" / "rules"
+    assert (rules_dir / "common.py").is_file()
     offenders = [path.name for path in sorted(rules_dir.glob("*.py")) if "metadata_reach" in path.read_text()]
     assert offenders == [], offenders

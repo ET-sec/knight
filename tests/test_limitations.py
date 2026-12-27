@@ -6952,7 +6952,8 @@ def test_limitations_says_the_inspector_token_step_is_not_built() -> None:
     assert named == scout_files, named
     # The token step is the mcp lane's, and it is not built: no mcp-lane profile and no catalog tool entry names an
     # Inspector, and no loot field is an Inspector token (the loot.FIELDS and sealed-loot-store checks above and below).
-    assert not any(names_inspector(p) for p in (ROOT / "profiles" / "mcp").rglob("*.yaml"))
+    mcp_profiles = sorted((ROOT / "profiles" / "mcp").rglob("*.yaml"))
+    assert mcp_profiles and not any(names_inspector(p) for p in mcp_profiles)
     assert "inspector" not in (ROOT / "catalog" / "tools.yaml").read_bytes().lower().decode("utf-8", "replace")
     gap, effect, closed = _row_with(_gap_rows(), MCP_CALL_ROWS[5])
     for phrase in ("verify class under the never-auto effect `credential_use`", "the sealed `loot` store",
@@ -7646,6 +7647,7 @@ def test_limitations_says_what_autonomous_and_standing_do_for_harmful_content() 
     assert "`policy/gate.rego`" in closed, closed
     # No rule set names the profile, so no plan can hold a harmful-content call.
     rules = ROOT / "src" / "knight" / "rules"
+    assert (rules / "common.py").is_file()
     assert not [p.name for p in sorted(rules.glob("*.py")) if "harmful-content" in p.read_text(encoding="utf-8")]
 
 

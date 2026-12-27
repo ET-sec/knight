@@ -4350,7 +4350,9 @@ def test_every_tool_container_leaves_no_core_file():
     """Only a tool fed on its standard input ran with core=0, so a crash of any other, under the
     wrapper or not, could write a target's bytes to the host's disk. Every profile is held to it, each way it can start."""
     root = Path(__file__).resolve().parents[1] / "profiles"
-    for path in sorted(root.glob("*/*.yaml")):
+    paths = sorted(root.glob("*/*.yaml"))
+    assert len(paths) >= 20
+    for path in paths:
         tool, _, named = path.stem.partition(".")
         prof = profile.load(path.parent.name, tool, catalog_profile=named or None)
         for how in ({}, {"wrapped": True}, {"stdin": True}):

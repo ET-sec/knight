@@ -987,6 +987,7 @@ def test_web_md_describes_the_callback_path_and_the_metadata_stop():
     assert 'call_effects contains "credential_use" if {\n\tmetadata_reach_present\n\tmetadata_reach_address\n}' in rego
     # Nothing sets the field yet: no profile and no planner rule names it.
     for folder in ("profiles", "src/knight/rules"):
+        assert (ROOT / folder).is_dir(), folder
         for path in sorted((ROOT / folder).rglob("*")):
             if path.is_file() and path.suffix in (".yaml", ".py"):
                 assert "metadata_reach" not in path.read_text(), path

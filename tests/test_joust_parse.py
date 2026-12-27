@@ -332,7 +332,9 @@ def test_the_widest_accepted_file_answers_under_the_wire_cap():
 
 
 def test_the_records_are_plain_json_and_meet_their_declaration():
-    for path in sorted(FALCO.glob("*.jsonl")):
+    recorded = sorted(FALCO.glob("*.jsonl"))
+    assert recorded, FALCO
+    for path in recorded:
         records = parsers.parse(NAME, path.read_bytes())
         assert records, path.name
         text = json.dumps(records, allow_nan=False)
