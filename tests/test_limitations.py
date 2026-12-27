@@ -91,6 +91,24 @@ def test_limitations_says_that_the_export_names_what_an_older_chain_holds() -> N
     assert "Before an older engagement's report leaves you" in effect
 
 
+def test_limitations_says_whose_words_a_confined_parsers_refusal_is() -> None:
+    """A key no declaration names is counted and never quoted, but a child's own refusal is still kept as Knight's reason, up to
+    parserchild.MESSAGE_MAX characters. The row says so while sandbox.py takes that message. Failed before: no row said it."""
+    from knight import parse, parserchild
+
+    gap, effect, closed = _row_with(_gap_rows(), "A taken-over parser child writes Knight's reason for refusing an output")
+    assert f"up to {parserchild.MESSAGE_MAX} characters" in effect and "only on macOS" in effect
+    for phrase in ("the audit chain holds a fixed sentence and a code", "No record and no finding comes of it", "A key no declaration names is counted and never quoted"):
+        assert phrase in effect, phrase
+    assert "a closed list" in closed
+    source = (ROOT / "src" / "knight" / "sandbox.py").read_text(encoding="utf-8")
+    assert 'answer["message"]' in source, "the child's message is no longer taken, so the row can go"
+    # A public lookup's child is a second one, on every system, with a cap of its own.
+    lookups = (ROOT / "src" / "knight" / "osint.py").read_text(encoding="utf-8")
+    assert f"up to {parse.MAX_FIELD} characters of it" in effect and "on every system" in effect
+    assert 'answer["refused"][: parse.MAX_FIELD]' in lookups, "the lookups' child no longer sends its words, so the row's last sentence can go"
+
+
 # The tripwire for the claim that the capture streams. That capture is built (run.FramedCapture),
 # so the rows that describe the capture must make the claim.
 STREAMING = re.compile(

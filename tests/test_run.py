@@ -1648,7 +1648,7 @@ def test_output_the_parser_refuses_fails_the_call(verified, home, docker):
 # the tool wrote reaches it. The chain holds a fixed reason and its code; the full text is in the sealed run record.
 def test_a_parser_refusal_writes_no_output_text_to_the_chain(verified, home, docker, monkeypatch, capsys):
     monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
-    # The nmap parser's message quotes the root tag of the output it refuses.
+    # The nmap parser refuses this root tag and quotes nothing of it, so the sealed record's detail holds Knight's words alone.
     docker.stdout = b"<KNIGHTCANARY21SEALME/>"
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed" and result.failure_class == "target_caused"
@@ -1658,7 +1658,7 @@ def test_a_parser_refusal_writes_no_output_text_to_the_chain(verified, home, doc
     assert result.reasons == entry["reasons"]
     record = json.loads(sealed.text(result.record))
     assert record["reasons"] == entry["reasons"] and record["failure"] == "parser"
-    assert len(record["detail"]) == 1 and "KNIGHTCANARY21SEALME" in record["detail"][0]
+    assert record["detail"] == ["parser refused the output: expected <nmaprun>, found a root element of another name"]
     # knight audit attempts reads the chain alone, and says where the full text is.
     assert cli.main(["audit", "attempts", "lab-001"]) == 0
     out = capsys.readouterr().out
@@ -3523,7 +3523,7 @@ def test_an_undeclared_field_is_a_harness_failure_not_a_target_one(verified, hom
     fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed", result.reasons
-    assert "'banner'" in result.reasons[0] and result.assets is None
+    assert "has 1 field no declaration names" in result.reasons[0] and "banner" not in result.reasons[0] and result.assets is None
     assert _failure(result) == "harness" and result.failure_class == failure.INFRA_FATAL
     assert records.chain("lab-001")[-1]["data"]["failure_class"] == failure.INFRA_FATAL
     # The injection pause counts a result of class None or target_caused (dispatch.py pause_if_due); a run credential counts failure.COUNTED.

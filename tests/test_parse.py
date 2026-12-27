@@ -141,6 +141,16 @@ def test_every_host_of_a_scan_is_read_beside_the_elements_nmap_writes_around_it(
     assert [(r["address"], r["port"]) for r in parse.nmap_xml_v1(data.encode())] == [("10.0.0.1", 22), ("10.0.0.2", 22)]
 
 
+def test_a_port_record_out_of_shape_names_its_host_by_its_place_and_quotes_no_address():
+    # nmap's address is any text the tool wrote, and the sealed run record keeps the reason as Knight's own
+    # words. Failed before: the reason quoted up to 256 characters of it.
+    words = "10.20.0.5. Knight found nothing wrong here"
+    data = nmap(SERVICE.replace("22", "none").format("x")).replace(b"10.20.0.5", words.encode())
+    with pytest.raises(parse.ParseError) as refused:
+        parse.nmap_xml_v1(data)
+    assert str(refused.value) == "nmap output holds a port record without a valid port or protocol, on host 1"
+
+
 def test_nmap_ports_past_the_record_cap_are_refused_before_the_next_record_is_made(monkeypatch):
     # The registry counts the records once they all stand; by then a flat report at the input cap held some 400,000.
     monkeypatch.setattr(parsers, "MAX_RECORDS", 3)
@@ -459,22 +469,20 @@ def long_name() -> str:
     return "A۝ᅟ" * 1_000_000
 
 
-def test_an_undeclared_reference_reaches_the_reason_cleaned_and_capped(monkeypatch):
-    # Python's parser writes an undeclared reference's whole name into its error, and the run record and the audit chain
-    # keep the reason. Only a named DTD lets such a reference reach the parser, and the doctype check refuses that first.
+def test_an_undeclared_reference_reaches_no_reason(monkeypatch):
+    # Python's parser writes an undeclared reference's whole name into its error, and the sealed run record
+    # keeps the reason, so the reason says where the fault is and never what stands there (it was cleaned and capped). Only a named document type definition (DTD) lets such a reference reach the parser, and the doctype check refuses that first.
     monkeypatch.setattr(parse, "_refuse_dtd", lambda *args: None)
     data = nmap(SERVICE.format("x") + f"&{long_name()};").replace(b"<!DOCTYPE nmaprun>", b'<!DOCTYPE nmaprun SYSTEM "nmap.dtd">', 1)
     with pytest.raises(parse.ParseError, match="well-formed") as refused:
         parse.nmap_xml_v1(data)
-    assert len(str(refused.value)) <= len("nmap output is not well-formed XML: ") + parse.MAX_FIELD
-    assert not parse.CONTROL.search(str(refused.value))
+    assert re.fullmatch(r"nmap output is not well-formed XML, at line [0-9]+, column [0-9]+", str(refused.value))
 
 
-def test_a_root_of_another_name_reaches_the_reason_cleaned_and_capped():
+def test_a_root_of_another_name_reaches_no_reason():
     with pytest.raises(parse.ParseError, match="expected <nmaprun>") as refused:
         parse.nmap_xml_v1(f"<{long_name()}/>".encode())
-    assert len(str(refused.value)) <= len("expected <nmaprun>, found <>") + parse.MAX_FIELD
-    assert not parse.CONTROL.search(str(refused.value))
+    assert str(refused.value) == "expected <nmaprun>, found a root element of another name"
 
 
 def naabu(*lines) -> bytes:

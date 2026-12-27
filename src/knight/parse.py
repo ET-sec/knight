@@ -249,9 +249,10 @@ def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
     try:
         root = _xml(text)
     except ET.ParseError as exc:
-        # The reason goes into the run record and the audit chain, and Python's parser quotes an undeclared entity's
-        # whole name, so the text is cleaned and capped like a field. So is the root's name below.
-        raise ParseError(f"nmap output is not well-formed XML: {clean(str(exc))}") from exc
+        # The reason goes into the sealed run record as Knight's words, and Python's parser quotes an undeclared
+        # entity's whole name, so the reason says where the fault is and quotes nothing. Nor is the root's name below.
+        line, column = exc.position
+        raise ParseError(f"nmap output is not well-formed XML, at line {line}, column {column}") from exc
     except (defusedxml.DTDForbidden, defusedxml.EntitiesForbidden) as exc:
         raise ParseError("nmap output defines entities or an internal DTD subset; refused") from exc
     except defusedxml.ExternalReferenceForbidden as exc:
@@ -261,7 +262,7 @@ def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
     except defusedxml.DefusedXmlException as exc:  # NotSupportedError, or a refusal a later defusedxml adds
         raise ParseError(f"nmap output uses XML that defusedxml refuses ({type(exc).__name__}); refused") from exc
     if root.tag != "nmaprun":
-        raise ParseError(f"expected <nmaprun>, found <{clean(root.tag) or ''}>")
+        raise ParseError("expected <nmaprun>, found a root element of another name")
     placed = sum(1 for _ in root.iterfind("host")) + sum(1 for _ in root.iterfind("host/ports/port"))
     if sum(1 for element in root.iter() if element.tag in ("host", "port")) != placed:
         raise ParseError("nmap output holds a host or a port out of its place")
@@ -269,7 +270,7 @@ def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
     from knight import parsers
 
     records: list[dict[str, Any]] = []
-    for host in root.iterfind("host"):
+    for n, host in enumerate(root.iterfind("host"), 1):
         address = next(
             (clean(a.get("addr")) for a in host.findall("address") if a.get("addrtype") in ("ipv4", "ipv6")),
             None,
@@ -305,7 +306,8 @@ def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
                 },
             }
             if record["port"] is None or record["protocol"] not in ("tcp", "udp", "sctp"):
-                raise ParseError(f"port record without a valid port or protocol on {address}")
+                # The address is any text the tool wrote there, and the reason is kept as Knight's words, so the host is named by its place.
+                raise ParseError(f"nmap output holds a port record without a valid port or protocol, on host {n}")
             records.append(record)
     return records
 

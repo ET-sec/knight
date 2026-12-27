@@ -92,7 +92,7 @@ def test_the_fixture_check_reads_fixtures_through_the_registry_field_check(monke
     want = sorted([f"{plugin}-{kind}.jsonl" for plugin in ROWS | ACTIVE_ROWS for kind in ("positive", "negative")]
                   + [f"{plugin}-static.jsonl" for plugin in ACTIVE_ROWS])
     assert sorted(p.split(":")[0] for p in problems) == want, problems
-    assert all("no declaration names: 'stray'" in p for p in problems), problems
+    assert all("has 1 field no declaration names" in p and "stray" not in p for p in problems), problems
 
 
 def test_replies_that_disagree_or_fail_are_inconclusive_never_dropped():

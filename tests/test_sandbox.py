@@ -770,7 +770,7 @@ def test_a_child_that_returns_an_undeclared_field_is_refused_by_the_parent(confi
         check(name, records)
 
     monkeypatch.setattr(parsers, "check_records", witness)
-    with pytest.raises(parsers.FieldError, match="has a field no declaration names: 'extra'"):
+    with pytest.raises(parsers.FieldError, match="has 1 field no declaration names$"):
         confined.parse(entry, b"", extra_roots=ROOTS)
     # The child handed the lie over, and the parent's own check refused it.
     assert checked == [("probe_lie", lie)]

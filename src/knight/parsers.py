@@ -1323,9 +1323,8 @@ def check_facts(name: str, parsed: object) -> None:
             raise FieldError(f"{where} is not a plain mapping")
         kind = fact.get("kind")
         if type(kind) is not str or kind not in entry.facts:
-            # The kind may be anything the parser wrote, and the reason reaches the run record, so it is cleaned.
-            named = clean(repr(kind)) or ""
-            raise FieldError(f"{where} has a kind no declaration names: {named}")
+            # The kind may be anything the parser wrote, and the reason is kept as Knight's words, so none of it is quoted.
+            raise FieldError(f"{where} has a kind no declaration names")
         _check(fact, entry.facts[kind], f"{where} ({kind})")
         for key, value in fact.items():
             _plain(value, f"{where} field {key!r}")
@@ -1355,10 +1354,11 @@ def _plain(value: object, where: str) -> None:
 def _check(record: Any, fields: Mapping[str, Field], where: str) -> None:
     if not isinstance(record, dict):
         raise FieldError(f"{where} is not a mapping")
-    # Keys come from Knight's own parser code, but the reason reaches the run record and the chain, so it is cleaned.
-    undeclared = sorted(clean(repr(key)) or "" for key in record if key not in fields)
+    # A confined parser's records come from the child that read a hostile answer, so an undeclared key is any text that child wrote. The run
+    # record, the audit chain and the report keep the reason as Knight's words: it counts such keys and quotes none.
+    undeclared = sum(key not in fields for key in record)
     if undeclared:
-        raise FieldError(f"{where} has a field no declaration names: {', '.join(undeclared)}")
+        raise FieldError(f"{where} has {undeclared} {'field' if undeclared == 1 else 'fields'} no declaration names")
     for key, field in fields.items():
         if key not in record:
             if field.optional:
@@ -1401,12 +1401,13 @@ def _value(value: Any, field: Field, where: str) -> None:
 
 
 def _open(value: Any, field: Field, values: Field, where: str) -> None:
-    # An open map's keys come from the reply or the scope (a DKIM selector), so each is checked as text is.
+    # An open map's keys come from the reply or the scope (a DKIM selector), so each is checked as text is, and a reason names it by its
+    # place in the map.
     if not isinstance(value, dict):
         raise FieldError(f"{where} is not a mapping")
     if field.cap is not None and len(value) > field.cap:
         raise FieldError(f"{where} is not a mapping of at most {field.cap} keys")
-    for key, item in value.items():
+    for n, (key, item) in enumerate(value.items(), 1):
         if not isinstance(key, str):
             raise FieldError(f"{where} has a key that is not text")
         longest = field.key_cap
@@ -1416,4 +1417,4 @@ def _open(value: Any, field: Field, values: Field, where: str) -> None:
             raise FieldError(
                 f"{where} has a key holding a control or override character"
             )
-        _value(item, values, f"{where} key {key!r}")
+        _value(item, values, f"{where} key {n}")

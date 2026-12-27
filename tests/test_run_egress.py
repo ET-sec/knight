@@ -427,7 +427,7 @@ def test_a_proxied_replays_record_names_the_reply_parser_run_in_the_harness_and_
     assert extra.status == "failed" and extra.responses is None, extra.reasons
     assert extra.failure_class == failure.INFRA_FATAL and sealed.body(extra.record)["failure"] == "harness"
     assert extra.reasons[0].startswith("the proxy reply parser returned a record its declared fields do not allow: ")
-    assert "has a field no declaration names:" in extra.reasons[0] and "surprise" in extra.reasons[0], extra.reasons
+    assert "has 1 field no declaration names" in extra.reasons[0] and "surprise" not in extra.reasons[0], extra.reasons
 
     monkeypatch.setattr(run.parse, "replies_from_proxy", drift(drop="markers"))
     missing = replay(verified, None, ftp["id"], run_id="n1c")
