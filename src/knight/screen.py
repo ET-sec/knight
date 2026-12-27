@@ -332,8 +332,8 @@ def text(shown: dict[str, Any], commands_for: str | None = None, slow: float | N
             parts.append((8, f"  {LIMITS_WHY[shown['limits_why']]}"))
     at = len(parts)  # where the calls print
     parts.append((2, f"stop everything now: knight halt {named} --reason WHY"))
-    if shown["loop"] is not None and shown["loop"]["state"] == campaign.RUNNING:
-        parts.append((7, "end the loop: Ctrl+C in the terminal knight campaign start runs in; knight pause holds knightd's queue alone and not this loop"))
+    if shown["loop"] is not None and shown["loop"]["state"] != campaign.ENDED:
+        parts.append((7, f"hold the loop: knight pause {named}, until knight continue {named}; end it: Ctrl+C in the terminal knight campaign start runs in"))
     if slow is not None:
         parts.append((8, f"a view of this chain takes {math.ceil(slow)} seconds, so the next one waits as long"))
     parts.append((9, "this screen only reads: Ctrl+C here ends the screen and stops no call"))

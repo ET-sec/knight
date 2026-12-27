@@ -1258,6 +1258,22 @@ def _verify_reads(args: argparse.Namespace, prover: authorize.Prover, expected: 
     return read
 
 
+# What a call --heed-pause handed back prints, in run and verify alike.
+HEED_HELD = "not started: knight pause holds this engagement"
+
+
+def _heeding(args: argparse.Namespace, engagement: str) -> dict[str, Any]:
+    """The dispatcher's hold for --heed-pause, or nothing: asked before each call is taken and again up to its first chain
+    write (dispatch.execute_many), it looks at knight pause's flag (campaign.flagged), so no call starts under a pause and
+    one that started runs to its end."""
+    return {"hold": lambda: not campaign.flagged(engagement)} if getattr(args, "heed_pause", False) else {}
+
+
+def _heed_option(cmd: argparse.ArgumentParser) -> None:
+    cmd.add_argument("--heed-pause", action="store_true", help="start no further call while knight pause holds the engagement: the calls not started yet are handed back "
+                     f"with nothing recorded, and the exit is {campaign.RUN_HELD}; the campaign loop gives it to each command it starts. Without it a command typed by hand runs on")
+
+
 def _run(args: argparse.Namespace) -> int:
     expected = _expect_scope(args)
     if getattr(args, "detach", False):
@@ -1272,6 +1288,8 @@ def _run(args: argparse.Namespace) -> int:
         raise run.RunError("--calls runs a batch; --call and --approval are for one call")
     if args.batch and args.approval:
         raise run.RunError("give --approval for one call or --batch for a signed plan, not both")
+    if getattr(args, "heed_pause", False) and (not args.calls or args.dry_run):
+        raise run.RunError("--heed-pause goes with --calls, and not with --dry-run, which starts nothing")
     batch_doc = batch.load(Path(args.batch)) if args.batch else None
     # One prover per run: owner proofs are checked at the first call to each target and again once they are due.
     prover = authorize.Prover(Path(args.scope), public_key=Path(args.pub))
@@ -1281,6 +1299,9 @@ def _run(args: argparse.Namespace) -> int:
             return _dry_calls(calls, verified, Path(args.pub), prover, batch_doc is not None, per_target=args.per_target)
         # Why each worker of the dispatcher died: its calls left are refused unrecorded, so the run exits RUN_ERROR.
         died: list[str] = []
+        heeding, taken = _heeding(args, str(verified.get("engagement", ""))), set[int]()
+        if heeding:
+            heeding["on_take"] = taken.add
         try:
             results = dispatch.execute_many(
                 calls,
@@ -1299,6 +1320,7 @@ def _run(args: argparse.Namespace) -> int:
                 reader=run.replay_reader(calls, str(verified.get("engagement", ""))),
                 on_died=died.append,
                 settle_by=dispatch.settle_deadline(verified),
+                **heeding,
             )
         except Exception as exc:
             # The dispatcher raises after a worker died only when a worker thread could not start, once the workers
@@ -1307,8 +1329,14 @@ def _run(args: argparse.Namespace) -> int:
                 raise
             print(f"error: the dispatcher stopped ({t(died[0])}): {t(exc)}", file=sys.stderr)
             return campaign.RUN_ERROR
+        # The calls a pause handed back: never taken, or taken and stopped before their first chain write. No refusal: Knight
+        # refused none of them and the chain names none, so they are counted apart. After a worker died nothing says which.
+        back = {n for n, r in enumerate(results) if isinstance(r, dispatch.HeldBack) or n not in taken} if heeding and not died else set[int]()
         chains: dict[str, list[dict[str, Any]] | None] = {}
         for n, r in enumerate(results):
+            if n in back:
+                print(f"{n:>3}  {'held':<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {HEED_HELD}")
+                continue
             print(f"{n:>3}  {r.status:<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {t('; '.join(r.reasons))}")
             for line in [*_note_lines(r), *_cleanup_lines(r), *_earlier_left_lines(r, chains)]:
                 print(f"       {line}")
@@ -1316,9 +1344,10 @@ def _run(args: argparse.Namespace) -> int:
             # cleanup lines above, in their indent. An osint lookup's result has no standing, since it runs no container.
             for line in getattr(r, "standing", ()):
                 print(f"       {t(line)}")
-        counts = {s: sum(r.status == s for r in results) for s in ("done", "refused", "failed", "halted")}
-        print(", ".join(f"{v} {k}" for k, v in counts.items()))
-        infra = sum(r.status == "refused" and r.failure_class in failure.INFRASTRUCTURE for r in results)
+        ran = [r for n, r in enumerate(results) if n not in back]
+        counts = {s: sum(r.status == s for r in ran) for s in ("done", "refused", "failed", "halted")}
+        print(", ".join(f"{v} {k}" for k, v in counts.items()) + (f", {len(back)} held" if back else ""))
+        infra = sum(r.status == "refused" and r.failure_class in failure.INFRASTRUCTURE for r in ran)
         if infra:
             # Knight's own failures: neither the run credential nor the injection pause counted them.
             print(f"{infra} of the refused calls were refused as infrastructure and not counted against the run")
@@ -1341,6 +1370,8 @@ def _run(args: argparse.Namespace) -> int:
         if results.unwritten:
             # Named on the screen as the run ended: the chain does not say why it stopped, so it never ends as done.
             return campaign.RUN_ERROR
+        if back:
+            return campaign.RUN_HELD
         return campaign.RUN_FAILED if counts["failed"] else campaign.RUN_DONE
     if not args.call:
         raise run.RunError("give --call for one call or --calls for many")
@@ -1786,7 +1817,7 @@ def _reconcile(args: argparse.Namespace) -> int:
 # What `knight run --detach` refuses: each is for a call run in the foreground. knightd keeps no ledger of its own.
 # knightd verifies the scope itself at each admission, so --expect-scope, which binds this command's own check, is too.
 DETACH_REFUSES = (("call", "--call"), ("dry_run", "--dry-run"), ("approval", "--approval"),
-                  ("allow_rootful", "--allow-rootful"), ("ledger", "--ledger"), ("expect_scope", "--expect-scope"))
+                  ("allow_rootful", "--allow-rootful"), ("ledger", "--ledger"), ("expect_scope", "--expect-scope"), ("heed_pause", "--heed-pause"))
 # What `knight run --detach` sends as the submission's class: interactive (P2, the operator's) or background.
 DETACH_CLASSES = (("interactive", "--interactive"), ("background", "--background"))
 # Where a knightd the command starts writes what it prints, in its run folder.
@@ -3911,6 +3942,8 @@ def _verify_findings(args: argparse.Namespace) -> int:
         raise verifier.VerifierError(verifier.JSON_NOT_WITH_AI)
     if args.retest is not None and (args.ai is not None or args.finding or args.json):
         raise verifier.VerifierError(verifier.RETEST_ALONE)
+    if getattr(args, "heed_pause", False) and (args.ai is not None or args.retest is not None or args.emit_calls or args.dry_run):
+        raise verifier.VerifierError("--heed-pause goes with a replay of the web candidates alone: not with --ai, --retest, --emit-calls or --dry-run")
     if args.emit_calls:
         # The call files a replay of exploit class work needs signed: each binds this run id, so the run that sends
         # them is knight verify with the same --run-id and --approvals.
@@ -3973,6 +4006,7 @@ def _verify_findings(args: argparse.Namespace) -> int:
         approvals=Path(args.approvals) if args.approvals else None,
         allow_rootful=args.allow_rootful,
         retest=args.retest,
+        **_heeding(args, args.engagement),
     )
     if args.retest is not None:
         return _retest_lines(args, report)
@@ -3998,6 +4032,8 @@ def _verify_findings(args: argparse.Namespace) -> int:
     # A halt that lands between two calls leaves the later ones refused, not halted, so the halt file is read too.
     if any(r.status == "halted" for r in report.results) or audit.halted(args.engagement):
         return campaign.VERIFY_HALTED
+    if getattr(report, "held", False) and not report.unwritten:
+        return campaign.VERIFY_HELD
     return campaign.VERIFY_UNSETTLED if counts["inconclusive"] or counts["unrecorded"] or report.unwritten else campaign.VERIFY_DONE
 
 
@@ -5023,6 +5059,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument("--dry-run", action="store_true", help="print the call with its argument hash and exec_sha256 and the command, run nothing; with --calls, print each call's command, both hashes and the gate's answer before the name lookup, and write nothing")
     run_cmd.add_argument("--expect-scope", metavar="HASH", help=EXPECT_SCOPE_HELP + "; with --calls, once the next call or the run credential's next renewal reads a scope "
                          "signed again, no further call starts, and a call whose tool is already running runs to its end")
+    _heed_option(run_cmd)
     run_cmd.add_argument("--detach", action="store_true", help="hand the --calls file to knightd, starting it when none runs, and return once its calls are queued; knight status shows them")
     run_cmd.add_argument("--interactive", action="store_true", help="with --detach: queue the calls in the interactive class, P2, which only the operator sets")
     run_cmd.add_argument("--background", action="store_true", help="with --detach: queue the calls in the background class, P4")
@@ -5104,6 +5141,7 @@ def build_parser() -> argparse.ArgumentParser:
     signed_cmd.add_argument("--approvals", metavar="FOLDER",
                             help="the signed approvals for those calls, each under its call file's name; without one, such a request is skipped")
     _verify_replay_options(verify_cmd)
+    _heed_option(verify_cmd)
     _verify_ai_options(verify_cmd)
     verify_cmd.add_argument("--expect-scope", metavar="HASH", help=EXPECT_SCOPE_HELP + "; once the next call or the run credential's next renewal reads a scope "
                             "signed again, no further replay call starts, and one whose tool is already running runs to its end")
@@ -5250,7 +5288,7 @@ def build_parser() -> argparse.ArgumentParser:
     status_cmd.add_argument("--streamer", action="store_true", help=f"show each engagement as an alias, {ALIAS_START} and {ALIAS_DIGITS} hexadecimal digits of a hash of its id, the same on every run, in the text, the JSON and every view of --watch; call ids are shown as they are, and a refusal names no engagement. It keeps a name off a shared screen; anyone who can guess an engagement id can compute its alias, so it is not secret. Logs and chains keep the real ids")
     status_cmd.set_defaults(func=_status)
 
-    pause_cmd = sub.add_parser("pause", help="pause an engagement: knightd starts no new call of it and lets running ones finish; works with knightd down")
+    pause_cmd = sub.add_parser("pause", help="pause an engagement: neither knightd nor a campaign loop starts a new call of it, and running ones finish; works with knightd down")
     pause_cmd.add_argument("engagement")
     pause_cmd.set_defaults(func=_pause)
 

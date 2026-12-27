@@ -590,8 +590,8 @@ def test_the_loop_lock_is_never_taken_through_a_link_put_where_its_file_goes(tmp
 # The exits the supervisor reads from each child, by the function of cli.py that returns them. campaign.py names each
 # exit once and cli.py returns it by that name, so neither side can change one alone.
 CHILD_EXITS = {
-    "_run": {"RUN_DONE", "RUN_FAILED", "RUN_REFUSED", "RUN_HALTED", "RUN_ERROR"},
-    "_verify_findings": {"VERIFY_DONE", "VERIFY_UNSETTLED", "VERIFY_HALTED"},
+    "_run": {"RUN_DONE", "RUN_FAILED", "RUN_REFUSED", "RUN_HALTED", "RUN_ERROR", "RUN_HELD"},
+    "_verify_findings": {"VERIFY_DONE", "VERIFY_UNSETTLED", "VERIFY_HALTED", "VERIFY_HELD"},
     "_plan": {"PLAN_MADE", "PLAN_EMPTY", "ESTIMATE_MADE"},
     "_findings": {"GOAL_MET", "GOAL_UNMET"},
 }

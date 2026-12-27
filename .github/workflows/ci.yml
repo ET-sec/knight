@@ -213,6 +213,8 @@ jobs:
           tests/test_anchor_real.py
           tests/test_approvals_v2_exit.py
           tests/test_campaign_ledger.py
+          tests/test_campaign_pause.py
+          tests/test_campaign_heed.py
           tests/test_screen.py
           tests/test_screen_watch.py
           tests/test_campaign_turn.py

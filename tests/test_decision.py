@@ -360,7 +360,7 @@ def test_how_knight_decides_and_the_glossary_name_the_loop_entries_among_those_t
     root = Path(__file__).resolve().parents[1]
     [line] = [row for row in (root / "docs" / "how-knight-decides.md").read_text(encoding="utf-8").splitlines() if row.startswith("  - A plan that reproduces can still be stale.")]
     listed = ", ".join(f"`{kind}`" for kind in LOOP_KINDS[:-1]) + f" and `{LOOP_KINDS[-1]}`"
-    assert f"and the campaign loop's seven entries ({listed}; `knight campaign start` writes all but `loop_paused` and `loop_resumed`, which nothing writes yet), the one list `decision.NO_FACT` that claims use too" in line
+    assert f"and the campaign loop's seven entries ({listed}; `knight campaign start` writes them all), the one list `decision.NO_FACT` that claims use too" in line
     [row] = [row for row in (root / "docs" / "glossary.md").read_text(encoding="utf-8").splitlines() if row.startswith("| Stale plan |")]
     assert "the campaign loop's own entries" in row
 

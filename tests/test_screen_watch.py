@@ -96,18 +96,17 @@ def test_watch_prints_the_halt_command_says_what_pause_holds_and_runs_neither(ho
         monkeypatch.setattr(owner, name, lambda *a, _n=name, **k: pytest.fail(f"the screen called {_n}"))
     out, _ = ran(capsys, "--once")
     assert f"stop everything now: knight halt {ENG} --reason WHY" in out
-    assert "Ctrl+C in the terminal knight campaign start runs in; knight pause holds knightd's queue alone and not this loop" in out
+    assert f"hold the loop: knight pause {ENG}, until knight continue {ENG}; end it: Ctrl+C in the terminal knight campaign start runs in" in out
     assert tree(home) == before
 
 
-def test_the_campaign_loop_reads_no_pause_flag_so_the_screens_words_hold():
-    # The words above are true for as long as neither the loop nor the run loop its children start reads knightd's flag.
-    # A change that makes the loop heed knight pause fails here, and the screen's line changes with it.
+def test_the_campaign_loop_heeds_the_pause_flag_so_the_screens_words_hold():
+    # The words above are true for as long as the loop looks at knightd's flag before its steps and its children between
+    # their calls (tests/test_campaign_pause.py and tests/test_campaign_heed.py). A change that takes either away fails here too.
     source = Path(cli.__file__).parent
-    for name in ("campaign.py", "run.py", "dispatch.py"):
-        text = (source / name).read_text(encoding="utf-8")
-        assert "read_pause" not in text and "pause_folder" not in text, name
-    assert "knight pause holds knightd's queue alone and not this loop" in (source / "screen.py").read_text(encoding="utf-8")
+    loop = (source / "campaign.py").read_text(encoding="utf-8")
+    assert loop.count("self.hold()") >= 2 and loop.count('"--heed-pause"') == 2 and "campaign.flagged" in (source / "cli.py").read_text(encoding="utf-8")
+    assert "hold the loop: knight pause" in (source / "screen.py").read_text(encoding="utf-8")
 
 
 def test_a_planted_run_record_changes_nothing_in_the_view(home, capsys):  # noqa: F811
@@ -232,7 +231,7 @@ def test_status_and_the_screen_share_one_redraw_loop(home, monkeypatch, capsys):
 def test_the_page_and_the_limits_name_what_the_command_does_not_say():
     root = Path(__file__).resolve().parents[1]
     page = (root / "docs" / "events.md").read_text(encoding="utf-8").split("## knight campaign watch\n", 1)[1].split("\n## ", 1)[0]
-    for said in ("schema `knight.screen/1`", "A chain that does not verify ends it with exit 2.", "a halt is its first line", "that flag holds `knightd`'s queue, and a campaign loop never reads it"):
+    for said in ("schema `knight.screen/1`", "A chain that does not verify ends it with exit 2.", "a halt is its first line", "that flag holds `knightd`'s queue and a campaign loop, and not a `knight run` typed by hand"):
         assert said in page, said
     row = next(line for line in (root / "docs/engineering/known-gaps.md").read_text(encoding="utf-8").splitlines() if line.startswith("| The live run screen says"))
     for said in ("its screen still says `running by the chain`", "`knight status` shows them and this screen does not", "planned and not built"):

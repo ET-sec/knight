@@ -260,13 +260,15 @@ def turns(entries: list[dict[str, Any]]) -> list[Turn]:
 @dataclass(frozen=True)
 class Loop:
     """The newest loop in a chain: its id, its `loop_started` entry, its state, the entry its stop checks read from
-    (`loop_started`, or the newest `loop_resumed`) and its turns."""
+    (`loop_started`, or the newest `loop_resumed` that answered more than knight pause), its turns, and the
+    `loop_paused` entry that holds it, None while nothing does."""
 
     id: str
     started: dict[str, Any]
     state: str
     since: int
     turns: tuple[Turn, ...]
+    held_by: int | None = None
 
     @property
     def run_ids(self) -> set[str]:
@@ -282,6 +284,11 @@ def loop(entries: list[dict[str, Any]]) -> Loop | None:
 
     A loop is `stopped` once its `loop_stopped` is written and nothing after that changes it; otherwise it is `paused`
     after a `loop_paused` no `loop_resumed` follows, and `running` if not.
+
+    A resume of the loop's own hold (`reason` OPERATOR_PAUSE) leaves `since` where it was: the pause may have come in the
+    middle of a turn, and what went wrong in that turn, or in the one before, still counts toward every stop as if nobody
+    had paused. Nothing old is held against the loop by that: each stop that stood was asked under the chain lock before
+    that resume was written. Any other resume is a person's fresh start and moves it.
     """
     started = None
     for e in entries:
@@ -290,17 +297,19 @@ def loop(entries: list[dict[str, Any]]) -> Loop | None:
     if started is None:
         return None
     name = _data(started)["loop"]
-    state, since = RUNNING, started["seq"]
+    state, since, held_by = RUNNING, started["seq"], None
     for e in entries:
         if e["seq"] <= started["seq"] or _data(e).get("loop") != name or state == ENDED:
             continue
         if e.get("kind") == STOPPED:
             state = ENDED
         elif e.get("kind") == PAUSED:
-            state = HELD
+            state, held_by = HELD, e["seq"]
         elif e.get("kind") == RESUMED:
-            state, since = RUNNING, e["seq"]
-    return Loop(name, started, state, since, tuple(t for t in turns(entries) if t.name[0] == name and t.entry["seq"] > started["seq"]))
+            state, held_by = RUNNING, None
+            if _data(e).get("reason") != OPERATOR_PAUSE:
+                since = e["seq"]
+    return Loop(name, started, state, since, tuple(t for t in turns(entries) if t.name[0] == name and t.entry["seq"] > started["seq"]), held_by)
 
 
 @dataclass(frozen=True)
@@ -677,7 +686,8 @@ def progress(entries: list[dict[str, Any]], turn: Turn) -> bool:
 
 
 def idle_turns(entries: list[dict[str, Any]]) -> int:
-    """How many closed turns in a row, counted back from the newest loop's last closed one, made no progress."""
+    """How many closed turns in a row, counted back from the newest loop's last closed one, made no progress. A turn a
+    pause cut short (`held`) and that made none is passed over: a person held it, so it says nothing of the engagement."""
     current = loop(entries)
     count = 0
     for turn in reversed(current.turns if current is not None else ()):
@@ -685,7 +695,7 @@ def idle_turns(entries: list[dict[str, Any]]) -> int:
             continue
         if progress(entries, turn):
             break
-        count += 1
+        count += _data(turn.end).get("held") is not True
     return count
 
 
@@ -732,8 +742,8 @@ def rules_exhausted(entries: list[dict[str, Any]], *, public_key: Path | None = 
     short, holds an open turn or a rule set twice, a turn that left no plan entry, as after a plan child that failed,
     and a plan entry whose three lists are not lists, or whose `silent` or `passed_over`, when it holds one, is no list of names or of ports. So the answer is None for as long as the newest turn is open:
     the check has something to say only between a turn's end and the next `loop_turn`. A turn before the newest
-    `loop_resumed` is no part of a pass, since what a person did before the resume may have changed what its rule set
-    would plan. A call or a lookup that started and names a record, whatever its status (_left_a_fact), or an entry
+    `loop_resumed` that moved the loop's mark (Loop.since) is no part of a pass, since what a person did before that
+    resume may have changed what its rule set would plan. A call or a lookup that started and names a record, whatever its status (_left_a_fact), or an entry
     that moves a finding, written after the first plan of the pass reopens it, whoever wrote it, a finding rejection
     only when its statement verifies with the operator's pair in `public_key` (_rejection_signed; with no key none
     does), as the goal child reads it: a rule set that planned before that fact landed has not planned since. The
@@ -990,6 +1000,40 @@ SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
+# Copies of control.PAUSE_FOLDER and control.SUFFIX, where knight pause keeps an engagement's flag, and of
+# commitsvc.SCHED, the kind of the entry knight continue leaves; tests/test_campaign_pause.py holds each equal.
+PAUSE_FOLDER, PAUSE_SUFFIX, SCHED = "pause", ".json", "sched"
+# The reason the loop's own loop_paused gives; how often a held loop looks at the flag and the halt file, and how often it
+# runs every stop check, the scope's own window among them.
+OPERATOR_PAUSE = "operator_pause"
+HOLD_LOOK_SECONDS = 1.0
+HOLD_CHECK_SECONDS = 30.0
+
+
+def flagged(engagement: str) -> bool:
+    """Whether knight pause holds this engagement, by its flag alone, which holds with knightd down too. It is looked at
+    as audit.halted looks at a halt file (audit._there): only its absence reads as no pause, so a flag that cannot be
+    read, a link, a folder in its place and a pause folder that cannot be looked into all hold. Nothing is opened, so
+    it may be asked under the chain lock."""
+    return audit._there(paths.home() / PAUSE_FOLDER / f"{engagement}{PAUSE_SUFFIX}")[0]
+
+
+def flag_mark(engagement: str) -> tuple[int, int, int] | None:
+    """Which flag stands, so a pause written over or after another is told from it: the file's own numbers, looked at and
+    never opened (knight pause writes each flag as a new file). None when none stands or no look gives them."""
+    try:
+        found = os.lstat(paths.home() / PAUSE_FOLDER / f"{engagement}{PAUSE_SUFFIX}")
+    except OSError:
+        return None
+    return found.st_dev, found.st_ino, found.st_mtime_ns
+
+
+def continued(entries: list[dict[str, Any]], after: int) -> dict[str, Any] | None:
+    """The newest knight continue written after entry `after`: the `sched` entry knightd writes before it clears the flag."""
+    said = [e for e in entries if e["seq"] > after and e.get("kind") == SCHED and _data(e).get("op") == "continue"]
+    return said[-1] if said else None
+
+
 class StartError(CampaignError):
     """`knight campaign start` refused before it wrote anything."""
 
@@ -1040,8 +1084,10 @@ GOAL_SECONDS = 300
 # calls it left were refused unrecorded as `not run: the dispatcher stopped` and no exit above says what they did;
 # run_step reads it as a failed step, and the stop check stops the loop at once. The exits of `knight verify`: every verdict settled, and the dry run's plan
 # printed; a verdict inconclusive or unrecorded; a call halted, or the engagement halted.
-RUN_DONE, RUN_FAILED, RUN_REFUSED, RUN_HALTED, RUN_ERROR = 0, 1, 2, 3, 4
-VERIFY_DONE, VERIFY_UNSETTLED, VERIFY_HALTED = 0, 1, 3
+# RUN_HELD and VERIFY_HELD: under --heed-pause the command handed back calls it had not started, since knight pause holds
+# the engagement, and nothing above outranks that; what it did start is in the chain. 5 stays an exit nobody gives.
+RUN_DONE, RUN_FAILED, RUN_REFUSED, RUN_HALTED, RUN_ERROR, RUN_HELD = 0, 1, 2, 3, 4, 6
+VERIFY_DONE, VERIFY_UNSETTLED, VERIFY_HALTED, VERIFY_HELD = 0, 1, 3, 6
 # The verify step: its reserve's step, the time the supervisor holds for its dry run, and how
 # many inconclusive verdicts since the loop started leave a finding out until a person replays it by hand. Copies,
 # each held equal to its source by a test: the verdict kind that leaves a finding as it was (sarif.INCONCLUSIVE), the
@@ -1482,6 +1528,8 @@ class Supervisor:
         self.lock.take(self.loop_id)
         self.open_turn: tuple[int, dict[str, Any]] | None = None
         self.ended = False
+        # The entry of the loop's own loop_paused while knight pause holds it (hold).
+        self.held_at: int | None = None
         # The one object the goal child printed after the newest turn, which verified_finding looks up in the chain.
         self.said: Any = None
         try:
@@ -1701,7 +1749,7 @@ class Supervisor:
     def stops(self, entries: list[dict[str, Any]], scope_word: str | None, **more: int) -> list[str]:
         """Every stop that stands before a step, first the one that is the reason, in the plan's order of precedence:
         the loop's own entries no longer say it runs (another writer wrote its `loop_paused` or `loop_stopped`, or a
-        newer loop started); the clock behind the chain; a halt since the loop started or resumed, lifted or not; a
+        newer loop started); the clock behind the chain; a halt since the loop's mark (`Loop.since`), lifted or not; a
         likely injection (injected); the scope on disk another or no longer verifying, or its window ended
         (`scope_word`, which scope_problem gives outside the chain lock), or the engagement closed; a decoy that
         stopped a lane; a budget the step's figures would pass; two failed plans in a row; infrastructure that failed
@@ -1714,7 +1762,7 @@ class Supervisor:
         mine = current if current is not None and current.id == self.loop_id else None
         if mine is None:
             found.append(STOP_NOT_MINE)
-        elif mine.state != RUNNING:
+        elif mine.state != RUNNING and not (mine.state == HELD and self.held_at is not None and mine.held_by == self.held_at):
             found.append(STOP_LOOP_PAUSED if mine.state == HELD else STOP_LOOP_STOPPED)
         if clock_problem(entries, self.now()) is not None:
             found.append(STOP_CLOCK)
@@ -1756,9 +1804,96 @@ class Supervisor:
             found.append(STOP_WAITING)
         return found
 
+    def hold(self) -> str | None:
+        """Before each step that starts a call: None at once when knight pause holds nothing. While it does, the loop
+        starts no child: it writes one `loop_paused`, says so, and waits. It goes on, after one `loop_resumed` naming
+        the entry, only when the flag is gone and the chain holds a knight continue written after the loop first saw that
+        flag, as knightd lets a hold go: a flag taken away by hand lets nothing go, and a continue that answered an
+        older flag does not answer a newer one (flag_mark). A call that ran when the pause came has ended by then or is
+        the run child's, which hands back what it has not started (--heed-pause).
+
+        Every stop outranks the hold, and none is lost to it: the halt file is looked at each second, every stop check
+        runs each HOLD_CHECK_SECONDS and once more under the chain lock with the `loop_resumed`, so a halt that came
+        and was lifted while the loop was held still stops it; and the resume moves no stop's count (loop). The stop met,
+        or None when the loop goes on."""
+        if not flagged(self.engagement):
+            return None
+        # The chain's end is read before the flag is looked at once more, so a continue that answers this flag stands after it
+        # though it lands before the loop_paused below.
+        after, mark = self.entries()[-1]["seq"], flag_mark(self.engagement)
+        if not flagged(self.engagement):
+            return None
+        word = self.scope_problem()
+        try:
+            held = self.append(PAUSED, {"loop": self.loop_id, "reason": OPERATOR_PAUSE, "turn": None if self.open_turn is None else self.open_turn[0]},
+                               check=lambda e: next(iter(self.stops(e, word)), None))
+        except Refused as exc:
+            return exc.word
+        self.held_at = held["seq"]
+        self.say(f"campaign loop {self.loop_id} is held by knight pause: it starts no call until knight continue {self.engagement}")
+        due, told = time.monotonic() + HOLD_CHECK_SECONDS, False
+        while True:
+            time.sleep(HOLD_LOOK_SECONDS)
+            if audit.halted(self.engagement):
+                return STOP_HALT
+            still = flagged(self.engagement)
+            if still and flag_mark(self.engagement) != mark:
+                # Another pause than the one seen last: only a continue written from here on answers it.
+                after, mark = self.entries()[-1]["seq"], flag_mark(self.engagement)
+            told = told and not still
+            # Once the loop has said that it stays held, it reads the chain no more often than under a flag.
+            if (still or told) and time.monotonic() < due:
+                continue
+            due = time.monotonic() + HOLD_CHECK_SECONDS
+            entries, word = self.entries(), self.scope_problem()
+            found = self.stops(entries, word)
+            if found:
+                return found[0]
+            go = continued(entries, after)
+            if still:
+                continue
+            if go is None:
+                if not told:
+                    self.say(f"campaign loop {self.loop_id} stays held: the pause flag is gone and there is no knight continue after it; "
+                             f"run knight pause {self.engagement}, then knight continue {self.engagement}")
+                told = True
+                continue
+            try:
+                self.append(RESUMED, {"loop": self.loop_id, "reason": OPERATOR_PAUSE, "paused_entry": held["seq"], "continue_entry": go["seq"]},
+                            check=self.stop_or_pause(word))
+            except Refused as exc:
+                if exc.word == OPERATOR_PAUSE:
+                    continue  # paused again before the resume was written: the loop_paused above still stands
+                return exc.word
+            self.held_at = None
+            self.say(f"campaign loop {self.loop_id} goes on: knight continue is audit chain entry {go['seq']}")
+            return None
+
+    def stop_or_pause(self, word: str | None, **size: int) -> Callable[[list[dict[str, Any]]], str | None]:
+        """The check of an entry that lets calls start, asked under the chain lock: the first stop, with `word` what
+        scope_problem gave, or OPERATOR_PAUSE when only knight pause stands in the way."""
+        return lambda entries: next(iter(self.stops(entries, word, **size)), None) or (OPERATOR_PAUSE if flagged(self.engagement) else None)
+
+    def reserve(self, data: dict[str, Any], size: dict[str, int]) -> str | None:
+        """`loop_reserve`, the last write before a step's calls: the stop that refused it, or None once it is written.
+        The hold is asked first and the flag again under the chain lock, so a pause that lands between the two holds
+        the step too, and the step then waits with its plan and starts it when the loop goes on."""
+        while True:
+            stop = self.hold()
+            if stop is not None:
+                return stop
+            word = self.scope_problem()
+            try:
+                self.append(RESERVE, data, check=self.stop_or_pause(word, **size))
+            except Refused as exc:
+                if exc.word == OPERATOR_PAUSE:
+                    continue
+                return exc.word
+            return None
+
     def injected(self, entries: list[dict[str, Any]], mine: Loop | None) -> bool:
         """A likely injection: a pause in the engagement no signed acknowledgement answered, whatever run id it names;
-        and for this loop, since it started or resumed, a refusal marked `run_stopped` under its run ids, or a turn whose
+        and for this loop, since its mark (`Loop.since`), a refusal marked `run_stopped` under its run ids, or a turn whose
         run child said calls were refused when the chain held no refusal under its run id; and counted refusals across
         its run ids as many as REFUSALS_TO_STOP, counted as counted_refusals counts them (since the loop started, or
         since a pause naming one of its run ids was last answered whole)."""
@@ -1837,7 +1972,11 @@ class Supervisor:
 
     def turn(self, number: int, rules: str) -> str | None:
         """One turn, from its stop check to its `loop_turn_end`: the stop it met, or None when the loop goes on. A failed
-        plan and a failed step end the turn and are stops only twice (stops)."""
+        plan and a failed step end the turn and are stops only twice (stops). A pause holds the loop before the turn is
+        charged (hold)."""
+        stop = self.hold()
+        if stop is not None:
+            return stop
         word = self.scope_problem()
         found = self.stops(self.entries(), word, turns=1)
         if found:
@@ -1940,22 +2079,21 @@ class Supervisor:
             return STOP_BUDGET
         chosen, size = eligible[:k], worst(k)
         run_id = _data(turn)["run_id"]
-        reserve = {"loop": self.loop_id, "turn": number, "step": RUN, "plan": plan_sha256, "plan_entry": entry["seq"], "ranks": chosen,
+        reserved = {"loop": self.loop_id, "turn": number, "step": RUN, "plan": plan_sha256, "plan_entry": entry["seq"], "ranks": chosen,
                    "run_id": run_id, **size, "requests_bound": CAP if all(jobs[r][1] for r in chosen) else "floor", "estimate_sha256": estimate_sha256}
-        word = self.scope_problem()
-        try:
-            self.append(RESERVE, reserve, check=lambda e: next(iter(self.stops(e, word, **size)), None))
-        except Refused as exc:
-            # A stop landed while the plan or the estimate child ran. No reserve was written, so the turn ends here.
-            self.turn_end(number, turn, "done", {"plan_entry": entry["seq"], "refused": exc.word, "left": eligible, "waiting": waiting})
-            return exc.word
+        stop = self.reserve(reserved, size)
+        if stop is not None:
+            # A stop landed while the plan or the estimate child ran, or while a pause held the step. No reserve was
+            # written, so the turn ends here.
+            self.turn_end(number, turn, "done", {"plan_entry": entry["seq"], "refused": stop, "left": eligible, "waiting": waiting})
+            return stop
         run_file = self.work / f"t{number}.run.json"
         with open(run_file, "x", encoding="utf-8") as fh:
             os.chmod(run_file, 0o600)
             json.dump([c for c in calls if c["rank"] in chosen], fh, indent=2)
         run_seconds = size["seconds"] + k * BUILD_SECONDS + CHILD_SLACK_SECONDS
         ran = self.run_child(["run", "--scope", str(self.scope_path), "--pub", str(self.pub), "--calls", str(run_file), "--workers", str(workers),
-                           "--per-target", str(per_target), "--expect-scope", self.scope_sha256], False, run_seconds)
+                           "--per-target", str(per_target), "--heed-pause", "--expect-scope", self.scope_sha256], False, run_seconds)
         if ran.timed_out:
             self.turn_end(number, turn, TIMED_OUT, {"plan_entry": entry["seq"], "step": "run", "seconds": run_seconds,
                                                     "ranks": chosen, "left": eligible[k:], "waiting": waiting, "infrastructure": True})
@@ -1975,15 +2113,16 @@ class Supervisor:
         # And a run child that made more calls than its reserve holds, which the reserve did not bound.
         counted = step_calls(entries, turn["seq"], run_id)
         over = {"over_reserve": {"counted": counted, "reserved": size["calls"]}} if counted > size["calls"] else {}
-        failed = (ran.code not in (RUN_DONE, RUN_FAILED, RUN_REFUSED, RUN_HALTED)
+        failed = (ran.code not in (RUN_DONE, RUN_FAILED, RUN_REFUSED, RUN_HALTED, RUN_HELD)
                   or (ran.code in (RUN_FAILED, RUN_REFUSED) and not mine) or bool(over))
         more = {"plan_entry": entry["seq"], "ranks": chosen, "left": eligible[k:], "waiting": waiting, "run_exit": ran.code,
                 "refusals": sum(1 for e in held if failure.counted(_data(e))), "refusals_unrecorded": ran.code == RUN_REFUSED and bool(mine) and not held,
-                **over, **({"infrastructure": True} if failed else {})}
+                **over, **({"infrastructure": True} if failed else {}), **({"held": True} if ran.code == RUN_HELD else {})}
         outcome, stop = "done", None
         # The verify step follows a run that did not halt; a counted refusal ends the turn before it, and a pause the
-        # run wrote is the stop check's (verify_step).
-        if (self.verified["campaign"].get("verify") is True and ran.code != RUN_HALTED and not more["refusals"] and not more["refusals_unrecorded"]
+        # run wrote is the stop check's (verify_step). A run a pause cut short is followed by none either: the next turn
+        # waits for knight continue and plans what was left again.
+        if (self.verified["campaign"].get("verify") is True and ran.code not in (RUN_HALTED, RUN_HELD) and not more["refusals"] and not more["refusals_unrecorded"]
                 and not failed):
             outcome, stop = self.verify_step(number, turn["seq"], run_id, more)
         self.turn_end(number, turn, outcome, more)
@@ -2037,18 +2176,15 @@ class Supervisor:
             more["verify"] = {"findings": [], "left": left, **note}
             return "done", (STOP_BUDGET if kept else None)
         size = worst(k)
-        word = self.scope_problem()
-        try:
-            self.append(RESERVE, {"loop": self.loop_id, "turn": number, "step": VERIFY, "run_id": check_id, "findings": ids, **size, "requests_bound": "floor"},
-                        check=lambda e: next(iter(self.stops(e, word, **size)), None))
-        except Refused as exc:
-            more["verify"] = {"refused": exc.word, "left": ids + left, **note}
-            return "done", exc.word
+        stop = self.reserve({"loop": self.loop_id, "turn": number, "step": VERIFY, "run_id": check_id, "findings": ids, **size, "requests_bound": "floor"}, size)
+        if stop is not None:
+            more["verify"] = {"refused": stop, "left": ids + left, **note}
+            return "done", stop
         workers, _ = PACINGS[self.pacing]
         # As for the run child: each replay call may build or check its image before its own budget starts.
         seconds = size["seconds"] + size["calls"] * BUILD_SECONDS + CHILD_SLACK_SECONDS
         ran = self.run_child([VERIFY, self.engagement, *common, *(x for f in ids for x in ("--finding", f)), "--workers", str(workers),
-                              "--expect-scope", self.scope_sha256], False, seconds)
+                              "--heed-pause", "--expect-scope", self.scope_sha256], False, seconds)
         if ran.timed_out:
             more.update(verify={"findings": ids, "left": left, "step": VERIFY, "seconds": seconds, **note}, infrastructure=True)
             return TIMED_OUT, None
@@ -2061,7 +2197,9 @@ class Supervisor:
         # VERIFY_UNSETTLED with no call or call start under the step's run id, as a traceback before any call exits.
         entries = self.entries()
         mine = any(e.get("kind") in (*CALL_KINDS, audit.CALL_STARTED) and _under(e, {check_id}) for e in entries)
-        if ran.code not in (VERIFY_DONE, VERIFY_UNSETTLED, VERIFY_HALTED) or (ran.code == VERIFY_UNSETTLED and not mine):
+        if ran.code == VERIFY_HELD:
+            more["held"] = True
+        if ran.code not in (VERIFY_DONE, VERIFY_UNSETTLED, VERIFY_HALTED, VERIFY_HELD) or (ran.code == VERIFY_UNSETTLED and not mine):
             more["infrastructure"] = True
         # The verify child groups the ids it is handed again; more calls than the reserve holds were not bounded by it.
         counted = step_calls(entries, after, check_id)

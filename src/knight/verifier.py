@@ -404,6 +404,12 @@ class Report:
     swaps: list[dict[str, Any]] = field(default_factory=list)
     # The WebSocket Origin candidates (upgrades): judged on each one's upgrade call's own record, never replayed.
     upgrades: list[dict[str, Any]] = field(default_factory=list)
+    # Whether the caller's hold handed back a call of a group, which then has no verdict (HELD_NO_VERDICT).
+    held: bool = False
+
+
+# What a finding is told whose replay a pause held.
+HELD_NO_VERDICT = "knight pause held a replay call of its group before it started, so no verdict is written"
 
 
 def refusal(engagement: str) -> str | None:
@@ -808,6 +814,7 @@ def verify(
     approvals: Path | None = None,
     allow_rootful: bool = False,
     retest: list[str] | None = None,
+    hold: Callable[[], bool] | None = None,
 ) -> Report:
     """Replay the engagement's replayable candidates and append a verdict for each finding; with `dry_run`, only plan.
     With `retest`, one finding id, replay that verified or fixed finding alone and append one retest entry for it
@@ -815,7 +822,8 @@ def verify(
     `approvals` is the folder of signed approvals for the calls of signed-only groups (`emit_calls`); a group whose
     replay presents a token from a slot that would not open one now is skipped before any call (`_keyed`). `allow_rootful`
     is the operator's override that lets a replay of exploit class work run on a rootful runtime (run.rootless_refusal),
-    handed to every replay call and recorded on each one it lets run."""
+    handed to every replay call and recorded on each one it lets run. `hold` is the caller's hold (dispatch.execute_many): a
+    group with a call it handed back gets no verdict (HELD_NO_VERDICT), since a replay nobody sent says nothing."""
     if not 1 <= workers <= dispatch.MAX_WORKERS:
         raise VerifierError(f"workers must be 1 to {dispatch.MAX_WORKERS}")
     if not paths.safe_id(run_id):
@@ -864,14 +872,20 @@ def verify(
     reader = records.open(engagement).unlock()
 
     def execute(calls: list[dict[str, Any]]) -> list[Any]:
+        taken: set[int] = set()
+        died: list[str] = []
+        heeding: dict[str, Any] = {} if hold is None else {"hold": hold, "on_take": taken.add, "on_died": died.append}
         # A retest's own calls replay its verified or fixed finding; every other run's calls take a candidate alone.
         results = dispatch.execute_many(calls, verified_scope, public_key, workers=workers, per_target=min(dispatch.DEFAULT_PER_TARGET, workers),
                                         allow_rootful=allow_rootful, recheck=recheck, prover=prover, reader=reader,
                                         settle_by=dispatch.settle_deadline(verified_scope),
-                                        statuses=findings.REPLAYED if retesting is not None else findings.CANDIDATE)
+                                        statuses=findings.REPLAYED if retesting is not None else findings.CANDIDATE, **heeding)
         report.paused = report.paused or results.paused
         report.unwritten += results.unwritten
-        return list(results)
+        if hold is None or died:
+            return list(results)
+        # A call no worker took under the hold is one the hold handed back, as a call it stopped later is.
+        return [r if n in taken else dispatch.HeldBack("refused", dict(calls[n]), reasons=[dispatch.HELD_BACK]) for n, r in enumerate(results)]
 
     # Ordinal 1 of every request first. Ordinals 2 and 3 go only for a request whose first call finished, so a request
     # the gate refuses counts once toward the injection pause, and one that failed or halted sends nothing more. A
@@ -899,6 +913,10 @@ def verify(
                             for group in groups for f in group.findings]
     else:
         for group, three in zip(groups, made, strict=True):
+            if any(isinstance(r, dispatch.HeldBack) for r in three):
+                report.held = True
+                report.outcomes += [Outcome(f["id"], "unrecorded", HELD_NO_VERDICT) for f in group.findings]
+                continue
             # A retest is passed by name, and only to a retest run: a verify keeps the six arguments it always gave.
             report.outcomes += (_judge_group(engagement, group, three, by_record, bodies, public_key, retest=retesting) if retesting is not None
                                 else _judge_group(engagement, group, three, by_record, bodies, public_key))
