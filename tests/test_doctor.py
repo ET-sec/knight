@@ -671,7 +671,7 @@ def test_doctor_reports_a_suffix_list_that_cannot_be_read(monkeypatch, tmp_path,
 # --- Rows run by role, so a reverse engineering session checks only its own rows ----------------
 # Each test below failed before its fix.
 
-MACHINE_ROWS = ("python", "opa", "gate_tests", "trust_pins", "state_dir", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours")
+MACHINE_ROWS = ("python", "opa", "gate_tests", "trust_pins", "state_dir", "anchor", "disk_encryption", "passkeys", "internal_ranges", "parser_sandbox", "vm_neighbours")
 LANES_ROWS = ("resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health", "joust_sensor")
 RE_ROWS = ("re_vm", "re_runtimes")
 NET_ROWS = ("net_vm", "net_runtimes", "net_images_loaded", "net_relay")
@@ -679,7 +679,7 @@ EVIDENCE_ROWS = ("custody", "backups", "evidence_sealed", "closed_chains", "brok
 EVENT_ROWS = ("event_log", "heartbeat", "deadman_receiver")
 # Every machine row the role tests count is a stand-in, so the totals depend on the role logic and never on this host:
 # no opa on PATH, or an administrator file under /etc/knight, would otherwise change them.
-STAND_IN_NAMES = {"python": "python", "opa": "opa", "gate_tests": "gate tests", "trust_pins": "trust", "passkeys": "passkeys", "internal_ranges": "internal ranges", "resolvers": "resolvers", "re_vm": "knight-re", "re_runtimes": "re runtimes", "net_vm": "knight-net", "net_runtimes": "net runtimes", "net_images_loaded": "net images", "net_relay": "net relay", "vm_neighbours": "vm neighbours", "disk_encryption": "disk encryption", "custody": "custody", "backups": "backups", "evidence_sealed": "evidence", "closed_chains": "closed chains", "tools_installed": "tools", "event_log": "event log", "heartbeat": "heartbeat", "deadman_receiver": "dead man's switch", "broker_keys": "broker keys"}
+STAND_IN_NAMES = {"python": "python", "opa": "opa", "gate_tests": "gate tests", "trust_pins": "trust", "passkeys": "passkeys", "internal_ranges": "internal ranges", "parser_sandbox": "parser sandbox", "resolvers": "resolvers", "re_vm": "knight-re", "re_runtimes": "re runtimes", "net_vm": "knight-net", "net_runtimes": "net runtimes", "net_images_loaded": "net images", "net_relay": "net relay", "vm_neighbours": "vm neighbours", "disk_encryption": "disk encryption", "custody": "custody", "backups": "backups", "evidence_sealed": "evidence", "closed_chains": "closed chains", "tools_installed": "tools", "event_log": "event log", "heartbeat": "heartbeat", "deadman_receiver": "dead man's switch", "broker_keys": "broker keys"}
 
 
 def _raise(exc):
@@ -716,7 +716,7 @@ def test_role_re_skips_the_lanes_rows_and_exits_zero(no_daemon, capsys):
     out = capsys.readouterr().out
     for name in ("resolvers", "docker", "docker variables", "rootless runtime", "image scans", "tools", "lab", "joust sensor", "knight-net", "net runtimes", "net images", "net relay"):
         assert status_of(out, name) == "not checked", (name, out)
-    for name in ("python", "opa", "gate tests", "trust", "state", "disk encryption", "passkeys", "internal ranges", "vm neighbours", "knight-re", "re runtimes", "custody", "backups", "evidence"):
+    for name in ("python", "opa", "gate tests", "trust", "state", "disk encryption", "passkeys", "internal ranges", "parser sandbox", "vm neighbours", "knight-re", "re runtimes", "custody", "backups", "evidence"):
         assert status_of(out, name) == "ok", (name, out)
     assert "this session runs the re role" in out
     assert status_of(out, "anchor") == "warn"  # no anchor installed: knight run refuses every call (3B/7)
@@ -743,7 +743,7 @@ def test_role_all_is_todays_output(monkeypatch, tmp_path):
     for name in MACHINE_ROWS + LANES_ROWS + RE_ROWS + NET_ROWS + EVIDENCE_ROWS + EVENT_ROWS:
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""), raising=False)
     names = [c.name for c in doctor.run_all()]
-    assert names == ["python", "opa", "gate_tests", "trust_pins", "resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health", "joust_sensor", "state_dir", "event_log", "heartbeat", "deadman_receiver", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours", "re_vm", "re_runtimes", "net_vm", "net_runtimes", "net_images_loaded", "net_relay", "custody", "backups", "evidence_sealed", "closed_chains", "broker_keys"]
+    assert names == ["python", "opa", "gate_tests", "trust_pins", "resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health", "joust_sensor", "state_dir", "event_log", "heartbeat", "deadman_receiver", "anchor", "disk_encryption", "passkeys", "internal_ranges", "parser_sandbox", "vm_neighbours", "re_vm", "re_runtimes", "net_vm", "net_runtimes", "net_images_loaded", "net_relay", "custody", "backups", "evidence_sealed", "closed_chains", "broker_keys"]
     assert doctor.run_all(role="all") == doctor.run_all()
     assert doctor.run_all(tmp_path / "k", "all")[-1].name == "signing key"
 
@@ -825,7 +825,7 @@ def test_role_net_runs_the_machine_rows_and_the_four_knight_net_rows_only(no_dae
     out = capsys.readouterr().out
     for name in ("resolvers", "docker", "docker variables", "rootless runtime", "image scans", "tools", "lab", "joust sensor", "knight-re", "re runtimes"):
         assert status_of(out, name) == "not checked", (name, out)
-    for name in ("python", "opa", "gate tests", "trust", "state", "disk encryption", "passkeys", "internal ranges", "vm neighbours", "knight-net", "net runtimes", "net images", "net relay", "custody", "backups", "evidence"):
+    for name in ("python", "opa", "gate tests", "trust", "state", "disk encryption", "passkeys", "internal ranges", "parser sandbox", "vm neighbours", "knight-net", "net runtimes", "net images", "net relay", "custody", "backups", "evidence"):
         assert status_of(out, name) == "ok", (name, out)
     assert "this session runs the net role" in out
     assert status_of(out, "anchor") == "warn"

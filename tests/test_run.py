@@ -4491,7 +4491,7 @@ def _memory_unreadable_arm(verified, monkeypatch, home, request):
 
 
 def _sandbox_violation_arm(verified, monkeypatch, home, request):
-    # The probes that reach this arm for real run only on macOS (the sandbox tests above), so the sandbox's own refusal
+    # The probes that reach this arm for real run in a child on macOS and Linux (the sandbox tests above), so the sandbox's own refusal
     # is raised in their place and the case runs on every host.
     _routed_as(monkeypatch, "assets")
 
@@ -5132,7 +5132,6 @@ def test_the_shipped_parser_rule_names_a_profile_or_catalog_entry_whose_parser_f
 # Each test below failed while run.py called parsers.parse in its own process.
 
 TESTS = Path(__file__).resolve().parent
-darwin = pytest.mark.skipif(sys.platform != "darwin", reason="the seatbelt backend runs only on macOS")
 DENIED = "the parser tried something its sandbox denies; nothing it returned is used"
 
 
@@ -5167,11 +5166,11 @@ def _failed_with_its_evidence(result, stdout, failure_name, failure_class):
 def _violated(result, stdout):
     record, entry = _failed_with_its_evidence(result, stdout, "sandbox_violation", failure.TARGET_CAUSED)
     # A fixed reason and nothing the child said, so the chain carries no text the parser saw.
-    assert result.reasons == [DENIED] and "detail" not in record and record["parser_sandbox"] == "seatbelt"
+    assert result.reasons == [DENIED] and "detail" not in record and record["parser_sandbox"] == sandbox.backend() != "none"
     return record, entry
 
 
-@darwin
+@pytest.mark.skipif(sys.platform not in ("darwin", "linux"), reason="a parser has a child of its own only on macOS and Linux")
 def test_a_parser_that_tries_the_network_fails_the_call_and_the_evidence_is_recorded(verified, home, real_sandbox, monkeypatch):
     with socket.create_server(("127.0.0.1", 0)) as server:
         stdout = f"127.0.0.1:{server.getsockname()[1]}".encode()
@@ -5186,7 +5185,7 @@ def test_a_parser_that_tries_the_network_fails_the_call_and_the_evidence_is_reco
             server.accept()
 
 
-@darwin
+@pytest.mark.skipif(sys.platform not in ("darwin", "linux"), reason="a parser has a child of its own only on macOS and Linux")
 def test_a_parser_that_tries_a_socket_fails_the_call_and_the_evidence_is_recorded(verified, home, real_sandbox, monkeypatch):
     # Short, under the system's temporary folder: a path socket's name holds at most 104 bytes on macOS.
     folder = tempfile.mkdtemp()
@@ -5207,7 +5206,7 @@ def test_a_parser_that_tries_a_socket_fails_the_call_and_the_evidence_is_recorde
         shutil.rmtree(folder)
 
 
-@darwin
+@pytest.mark.skipif(sys.platform not in ("darwin", "linux"), reason="a parser has a child of its own only on macOS and Linux")
 def test_a_parser_that_reads_knight_home_fails_the_call_and_the_evidence_is_recorded(verified, home, real_sandbox, monkeypatch):
     from knight import paths
 
@@ -5235,7 +5234,7 @@ def test_a_parser_that_crashes_in_its_sandbox_fails_the_call_as_harness_and_keep
     # Knight's failure, as when the sandbox cannot start, and never the target's.
     record, entry = _failed_with_its_evidence(result, stdout, "harness", failure.INFRA_FATAL)
     assert record["parser_sandbox"] == sandbox.backend() != "none"
-    assert result.reasons == [f"the parse failed in its {sandbox.called()}: the nmap_xml_v1 parser failed in its {sandbox.called()}"]
+    assert result.reasons == ["the parse failed in its sandbox: the nmap_xml_v1 parser failed in its sandbox"]
     assert all("KNIGHTCANARY" not in text for text in (json.dumps(record), json.dumps(entry), *result.reasons))
 
 @pytest.mark.skipif(sys.platform not in ("darwin", "linux"), reason="a parser has a child of its own only on macOS and Linux")
@@ -5251,7 +5250,7 @@ def test_a_hostile_nmap_report_that_answers_past_the_cap_fails_the_call_as_harne
     result = run.execute(dict(SCAN), verified[0], verified[2])
     record, _ = _failed_with_its_evidence(result, stdout, "harness", failure.INFRA_FATAL)
     assert record["parser_sandbox"] == sandbox.backend() != "none" and record["parser"] == "nmap_xml_v1"
-    assert result.reasons == [f"the parse failed in its {sandbox.called()}: the parser child's answer passed the cap of {sandbox.MAX_WIRE} bytes"]
+    assert result.reasons == [f"the parse failed in its sandbox: the parser child's answer passed the cap of {sandbox.MAX_WIRE} bytes"]
 
 
 def test_a_sandbox_that_cannot_start_fails_the_call_as_harness_and_keeps_the_evidence(verified, home, monkeypatch, tmp_path):

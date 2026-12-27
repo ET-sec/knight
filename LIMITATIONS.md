@@ -24,7 +24,7 @@ Gaps that can affect a real test. The full technical list is in the [engineering
 - If Knight crashes, a tool can keep running. Run `knight halt`, then check `docker ps`.
 - A running tool does not notice a new scope. Halt before you change it.
 - Outside the practice lab, Knight refuses ZAP's active and API scans, the browser, smugglex, the web cache scanner and resending a request that changes data.
-- On Linux, Knight reads target output without a sandbox. Use a machine that holds nothing else.
+- Knight reads what a target sends back inside a sandbox. A fault in the kernel could still let it out, so use a machine that holds nothing else.
 - Documents planted to test a chatbot can stay behind. Section 9 of the report names them.
 
 ## Reading the results

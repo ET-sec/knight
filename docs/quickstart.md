@@ -210,7 +210,7 @@ It removes the lab's containers, so the next start is clean. The anchor, the ins
 ### Your machine
 
 - Encrypt the disk and the swap space, because reports are plain text and tools can leave client data there.
-- On Linux, Knight reads what a target sends back without a sandbox, so use a machine that holds nothing else.
+- Knight reads what a target sends back inside a sandbox. A fault in the kernel could still let it out, so use a machine that holds nothing else.
 - Use rootless Docker. Knight refuses attacks on ordinary Docker, Docker Desktop included, unless you add `--allow-rootful`. With that, a tool that breaks out of its container can take over the machine.
 - Leave Docker Desktop's network setting as it is, or put the new range under `excluded`. Otherwise a tool could reach your own machine.
 - Never start a tool's image by hand. ZAP's and invoke-atomic's hold known flaws, and `knight tools scan` lists the ones that have a fix.

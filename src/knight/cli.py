@@ -3083,7 +3083,7 @@ def _joust_ingest(args: argparse.Namespace) -> int:
         # The parser refuses in fixed words that name a line and a key, never a value from the file.
         raise joust.JoustError(f"the Falco file was refused: {exc}") from None
     except sandbox.SandboxError:
-        raise joust.JoustError(f"the Falco file could not be parsed in the parser {sandbox.called()}") from None
+        raise joust.JoustError("the Falco file could not be parsed in the parser sandbox") from None
     # A file with no alert covers no span, so it is refused before anything is sealed, and so is an alert whose time or
     # priority the matcher cannot read, so no sealed file is left that no entry names.
     joust.span(alerts)

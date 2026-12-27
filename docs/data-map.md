@@ -625,7 +625,7 @@ The check reads the Python modules under `src/knight` and nothing else:
 - Holds: nothing kept
 - Cap: nothing kept
 - Lifetime: nothing kept
-- Written by: `src/knight/cli.py` `_quiet_stdout`, `src/knight/modelpipe.py` `decoded`, `src/knight/reader.py` `decoded`, `src/knight/sandbox.py` `parse`
+- Written by: `src/knight/cli.py` `_quiet_stdout`, `src/knight/modelpipe.py` `decoded`, `src/knight/parserchild.py` `canary_shut_in`, `src/knight/reader.py` `decoded`, `src/knight/sandbox.py` `parse`
 
 ### bundle-witness-temp
 

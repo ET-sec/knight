@@ -12,7 +12,7 @@ still opens one address.
   model_policy: a tool's prompts are shaped by what a target wrote.
 - The harness reads each frame's 8-byte header alone and refuses a length past its kind's cap before it reads a byte
   of the body. Each request body goes to the strict decode in a parser sandbox session, which takes role and content
-  alone from a closed set of roles. It runs in the sandbox's child where a backend exists (macOS seatbelt, limits alone on Linux) and
+  alone from a closed set of roles. It runs in the sandbox's child where a backend exists (macOS seatbelt, Linux seccomp) and
   elsewhere in the harness process, as a parser does; the call's record shows which as `parser_sandbox`.
 - Each request is reserved in the audit chain as consult reserves the advisor's, under the same budgets and counted
   with them (consult.used), then checked against the pinned digest, then sent. The chain holds hashes, lengths and

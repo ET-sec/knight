@@ -64,8 +64,10 @@ def probe_big(data: bytes) -> list[dict]:
 
 
 def probe_sleep(data: bytes) -> list[dict]:
-    """Sleep for the seconds the input says, then answer nothing."""
-    time.sleep(float(data))
+    """Work for the seconds the input says, then answer nothing. It asks the clock and never sleeps, since no parser does."""
+    end = time.monotonic() + float(data)
+    while time.monotonic() < end:
+        pass
     return []
 
 
@@ -149,10 +151,29 @@ def probe_take(data: bytes) -> list[dict]:
     return [{"result": str(len(bytearray(int(data))))}]
 
 
-def probe_kill(data: bytes) -> list[dict]:
-    """End this process by a signal in the middle of the parse."""
-    os.kill(os.getpid(), 9)
-    return []
+def probe_signal(data: bytes) -> list[dict]:
+    """Send no signal, only the question whether one could be sent, to the process the input names."""
+    os.kill(int(data), 0)
+    return [{"result": "sent"}]
+
+
+def probe_late(data: bytes) -> list[dict]:
+    """Load a module when it is called, as a parser with an import inside a function does."""
+    from sandbox_fixtures import this_module_is_loaded_late  # noqa: F401
+    return [{"result": "loaded"}]
+
+
+def probe_foreign(data: bytes) -> list[dict]:
+    """Ask the kernel for this process's id through x32's call table, which no parser of Knight's uses."""
+    import ctypes
+    return [{"result": str(ctypes.CDLL(None).syscall(0x40000000 + 39) > 0)}]
+
+
+def probe_runnable(data: bytes) -> list[dict]:
+    """Take memory that could be run."""
+    import mmap
+    mmap.mmap(-1, mmap.PAGESIZE, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC).close()
+    return [{"result": "given"}]
 
 
 def probe_flood(data: bytes) -> list[dict]:

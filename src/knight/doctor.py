@@ -32,7 +32,7 @@ from cryptography.exceptions import UnsupportedAlgorithm
 
 from knight import anchor as anchor_file, approval, authorize, confine, daemons, doh, gate, images, lab, parse, passkey, ranges, scope, supply, tools, trust
 from knight import opa as installed_opa
-from knight import audit, deadman, eventlog, intake, keystore, knightd, observe, osint, paths, records
+from knight import audit, deadman, eventlog, intake, keystore, knightd, observe, osint, paths, records, sandbox
 from knight.gate import RULE_FILES, colon_refusal, repo_root
 
 OK, WARN, FAIL = "ok", "warn", "fail"
@@ -69,6 +69,7 @@ ROWS: tuple[tuple[str, str, str], ...] = (
     (MACHINE, "disk encryption", "disk_encryption"),
     (MACHINE, "passkeys", "passkeys"),
     (MACHINE, "internal ranges", "internal_ranges"),
+    (MACHINE, "parser sandbox", "parser_sandbox"),
     (MACHINE, "vm neighbours", "vm_neighbours"),
     (RE, "knight-re", "re_vm"),
     (RE, "re runtimes", "re_runtimes"),
@@ -647,6 +648,18 @@ def internal_ranges() -> Check:
     if not listed:
         return Check("internal ranges", OK, "none listed; internal mode reaches the private ranges alone with no owner's proof")
     return Check("internal ranges", OK, f"{', '.join(listed)} from {passkey.admin_path()}, sha256 {ranges.sha256(listed)}")
+
+
+def parser_sandbox() -> Check:
+    """Whether a tool's output can be read here: the parser sandbox's own self-test, run for real. Where it fails no parser runs
+    (sandbox.Session.open), so every call whose tool has one fails, and this row says why."""
+    name, kind = "parser sandbox", sandbox.backend()
+    if kind == "none":
+        return Check(name, WARN, f"none is written for {sys.platform}; a tool's output is read in Knight's own process")
+    problems = sandbox.selftest()
+    if problems:
+        return Check(name, FAIL, f"{kind}: {'; '.join(problems)}; no tool's output is read here until this passes, so every call that has a parser fails")
+    return Check(name, OK, f"{kind}: a tool's output is read in a confined child process; its self-test passed just now")
 
 
 def _re_instance() -> tuple[dict | None, Check | None]:

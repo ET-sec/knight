@@ -1139,10 +1139,10 @@ def test_the_metadata_names_an_internal_authorization_server_that_is_found_and_n
     assert len(ran) == MCP_FUZZ_CALLS and ran == [AUTHORIZATION]
     body, evidence = vouched_fuzz(eng, AUTHORIZATION)
     assert body["call"]["mcp_server"] == "ledgerline"
-    # The record names what its parser ran in; anything but the macOS profile claims no confined parser.
+    # The record names what confined its parser; `none` claims no confined parser.
     sandbox = body["parser_sandbox"]
     with capsys.disabled():
-        print(f"\nm5 mcp parser sandbox: {sandbox}" + ("" if sandbox == "seatbelt" else ", so no confined parser is claimed"))
+        print(f"\nm5 mcp parser sandbox: {sandbox}" + (", so no confined parser is claimed" if sandbox == "none" else ""))
     # W4: the document lists the key's host classes in its order, each fetched false, the link-local one by its hash.
     (document,) = [r for r in body["fuzz"] if r["record"] == "metadata" and r["source"] == "document"]
     assert [s["host_class"] for s in document["auth_servers"]] == row["authorization_servers"]

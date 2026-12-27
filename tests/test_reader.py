@@ -545,17 +545,6 @@ def test_a_parser_child_that_answers_no_records_refuses_the_read_in_words_and_an
     assert model.sent == [] and not kinds("reader_call") and not kinds("reader_reply") and not kinds("pyrit_read")
 
 
-def test_a_file_the_system_refused_a_decode_with_limits_alone_is_a_crash_and_no_denial(home, keys, tmp_path, config, model, monkeypatch, capsys):
-    # On Linux no profile stands around the child, so its `denied` is no reach a sandbox stopped, and no line says it was.
-    r = reader()
-    monkeypatch.setattr(sandbox, "backend", lambda: sandbox.LIMITS)
-    monkeypatch.setattr(r._Decode, "open", classmethod(lambda cls, entry, **kwargs: cls(entry, Child(b'{"kind":"denied"}\n'))))
-    pyrit_call(1, stream(["one", "two"]))
-    assert read(signed(tmp_path, keys, limits=BUDGET), keys, cid(1)) == 4
-    assert capsys.readouterr().err == f"refuse: {r.CRASH}\n"
-    assert model.sent == [] and not kinds("reader_call") and not kinds("pyrit_read")
-
-
 def test_a_parser_sandbox_that_cannot_start_refuses_the_read_as_sandbox(home, keys, tmp_path, config, model, monkeypatch, capsys):
     # A sandbox that does not start is the sandbox's own failure, named apart from a field or a crash.
     r = reader()

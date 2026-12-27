@@ -12,7 +12,7 @@ A call the Joust cannot speak for is not judged, and `knight joust show` lists i
 
 ## A pull
 
-`knight joust ingest ENGAGEMENT --falco FILE --scope SCOPE --pub KEY` verifies the signed scope, reads one Falco output file, parses it in the parser's child process (confined on macOS, with limits alone on Linux) and seals its bytes in the engagement's evidence. It then writes one `joust_pull` entry, the pull, whatever it goes on to judge: the file's SHA-256, how many alerts it held, the times of its first and last alert, the threshold, the hash of the scope the threshold came from, and how many of its alerts came from a source address a call of the chain used. Then it writes one `joust_verdict` entry for each step it judges, each naming the pull.
+`knight joust ingest ENGAGEMENT --falco FILE --scope SCOPE --pub KEY` verifies the signed scope, reads one Falco output file, parses it in the parser sandbox and seals its bytes in the engagement's evidence. It then writes one `joust_pull` entry, the pull, whatever it goes on to judge: the file's SHA-256, how many alerts it held, the times of its first and last alert, the threshold, the hash of the scope the threshold came from, and how many of its alerts came from a source address a call of the chain used. Then it writes one `joust_verdict` entry for each step it judges, each naming the pull.
 
 No text from an alert reaches the chain: a verdict holds fixed words, whole numbers, canonical addresses, hashes and what the step's own chain entries already hold. The planner and the advisor never read a pull or a verdict, so the Joust cannot rank which steps went unseen for the next plan.
 

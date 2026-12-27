@@ -7450,7 +7450,7 @@ def _execute(
             entry = parsers.get(prof.data["parser"])
             # Named before the parse, so a call whose output is refused names its parser too; the chain entry covers it through the record's hash.
             extra["parser"] = entry.name
-            # Which sandbox the parse runs in (sandbox.py): `seatbelt` on macOS, sandbox.LIMITS on Linux, whose words say that it is none, `none` where the parser runs in this process.
+            # Which sandbox the parse runs in (sandbox.py): `seatbelt` on macOS, `seccomp` on Linux, `none` where the parser runs in this process.
             extra["parser_sandbox"] = sandbox.backend()
             # Through the sandbox, whose parent checks every record against its parser's declared fields before anything reads it.
             with observe.stage("collect"):
@@ -7487,7 +7487,7 @@ def _execute(
             # say), passed a cap or the deadline, or broke the wire: Knight's own fault, counted by nothing, as a field
             # error.
             result.status = "failed"
-            result.reasons = [f"the parse failed in its {sandbox.called()}: {exc}"]
+            result.reasons = [f"the parse failed in its sandbox: {exc}"]
             extra["failure"] = "harness"
             result.failure_class = failure.INFRA_FATAL
         except parsers.FieldError as exc:

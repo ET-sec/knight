@@ -201,11 +201,10 @@ class _Decode(sandbox.Session):
         # child wrote is kept.
         if answer["kind"] == "parse":
             raise parse.ParseError(NO_REPORT)
-        if answer["kind"] == "denied" and sandbox.backend() != sandbox.LIMITS:
+        if answer["kind"] == "denied":
             raise sandbox.SandboxViolation(DENIED)
         if answer["kind"] != "ok":
-            # With limits alone no profile denied anything: the operating system refused the decode a file, an error of its own.
-            raise _Failed({"field": FIELD, "crash": CRASH, "denied": CRASH}.get(answer["kind"], SANDBOX))
+            raise _Failed({"field": FIELD, "crash": CRASH}.get(answer["kind"], SANDBOX))
         records_: list[dict[str, Any]] = answer["records"]
         return records_
 

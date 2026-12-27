@@ -14,8 +14,10 @@ import io
 import json
 import os
 import pwd
+import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import sysconfig
@@ -33,6 +35,7 @@ from sandbox_fixtures import probes, reports
 
 from knight import confine, output, parse, parsers, paths
 from knight.parsers import Field, Parser
+from knight.verify import web
 
 TESTS = Path(__file__).resolve().parent
 FIXTURES = TESTS / "fixtures"
@@ -60,9 +63,9 @@ def sandbox(real_sandbox):
     return sandbox
 
 
-# The platforms whose tool parsers run in a child: macOS under the seatbelt profile, Linux under limits alone (sandbox.LIMITS).
+# The platforms whose tool parsers run in a confined child: macOS under the seatbelt profile, Linux behind the seccomp filter.
 childed = pytest.mark.skipif(sys.platform not in ("darwin", "linux"), reason="a tool's parser has a child of its own only on macOS and Linux")
-linux = pytest.mark.skipif(sys.platform != "linux", reason="the child with limits and no sandbox runs only on Linux")
+linux = pytest.mark.skipif(sys.platform != "linux", reason="the seccomp filter runs only on Linux")
 
 
 @pytest.fixture
@@ -246,7 +249,7 @@ def test_the_child_answers_no_more_records_than_the_cap(sandbox, monkeypatch, sa
     for count, kind in ((2, "ok"), (3, "field")):
         monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(b"")))
         monkeypatch.setattr(parse, "naabu_json_v1", lambda data, count=count: said([{}] * count))
-        assert json.loads(child._answer("knight.parse:naabu_json_v1"))["kind"] == kind
+        assert json.loads(child._answer(child._load("knight.parse:naabu_json_v1")))["kind"] == kind
     # The parent says what the word covers, since the child gives no count.
     with pytest.raises(parsers.FieldError, match=f"or more than the cap of {parsers.MAX_RECORDS}"):
         _finish(sandbox, "naabu_json_v1", {"kind": "field"})
@@ -326,8 +329,8 @@ def test_on_a_framework_build_the_child_runs_the_program_inside_python_app(sandb
     monkeypatch.setattr(sandbox.sys, "executable", str(venv / "python"))
     monkeypatch.setattr(sandbox.sys, "base_prefix", str(base))
     monkeypatch.setattr(sysconfig, "get_config_var", lambda name: "Python" if name == "PYTHONFRAMEWORK" else real_config(name))
-    # The child with limits alone is started without sandbox-exec, from the same program.
-    monkeypatch.setattr(sandbox, "backend", lambda: sandbox.LIMITS)
+    # The child that shuts itself in on Linux is started without sandbox-exec, from the same program.
+    monkeypatch.setattr(sandbox, "backend", lambda: sandbox.SECCOMP)
     assert sandbox._argv("knight.parse:nmap_xml_v1", roots=[], hidden=[], table=False)[0] == os.path.realpath(app)
     monkeypatch.setattr(sandbox, "backend", lambda: "seatbelt")
     argv = sandbox._argv("knight.parse:nmap_xml_v1", roots=[], hidden=[], table=False)
@@ -375,30 +378,30 @@ def test_the_child_environment_holds_no_knight_variable(child, monkeypatch):
     assert [n for n in names if n.startswith(("KNIGHT_", "DOPPLER_")) or n == "HOME"] == []
 
 
-@darwin
-def test_a_parser_that_connects_to_a_loopback_listener_is_denied(confined, monkeypatch):
+@childed
+def test_a_parser_that_connects_to_a_loopback_listener_is_denied(child, monkeypatch):
     entry = probe(monkeypatch, "probe_connect")
     with socket.create_server(("127.0.0.1", 0)) as server:
         target = f"127.0.0.1:{server.getsockname()[1]}".encode()
         assert probes.probe_connect(target) == [{"result": "connected"}]
         server.accept()[0].close()
-        with pytest.raises(confined.SandboxViolation):
-            confined.parse(entry, target, extra_roots=ROOTS)
+        with pytest.raises(child.SandboxViolation):
+            child.parse(entry, target, extra_roots=ROOTS)
         server.setblocking(False)
         with pytest.raises(BlockingIOError):
             server.accept()
 
 
-@darwin
-def test_a_parser_that_binds_a_socket_is_denied(confined, monkeypatch):
+@childed
+def test_a_parser_that_binds_a_socket_is_denied(child, monkeypatch):
     entry = probe(monkeypatch, "probe_bind")
     assert probes.probe_bind(b"127.0.0.1") == [{"result": "bound"}]
-    with pytest.raises(confined.SandboxViolation):
-        confined.parse(entry, b"127.0.0.1", extra_roots=ROOTS)
+    with pytest.raises(child.SandboxViolation):
+        child.parse(entry, b"127.0.0.1", extra_roots=ROOTS)
 
 
-@darwin
-def test_a_parser_that_connects_to_a_path_socket_is_denied(confined, monkeypatch):
+@childed
+def test_a_parser_that_connects_to_a_path_socket_is_denied(child, monkeypatch):
     entry = probe(monkeypatch, "probe_unix")
     # Short, under the system's temporary folder: a path socket's name holds at most 104 bytes on macOS.
     folder = tempfile.mkdtemp()
@@ -409,8 +412,8 @@ def test_a_parser_that_connects_to_a_path_socket_is_denied(confined, monkeypatch
             server.listen()
             assert probes.probe_unix(path.encode()) == [{"result": "connected"}]
             server.accept()[0].close()
-            with pytest.raises(confined.SandboxViolation):
-                confined.parse(entry, path.encode(), extra_roots=ROOTS)
+            with pytest.raises(child.SandboxViolation):
+                child.parse(entry, path.encode(), extra_roots=ROOTS)
             server.setblocking(False)
             with pytest.raises(BlockingIOError):
                 server.accept()
@@ -432,20 +435,20 @@ def test_a_parser_that_reads_a_file_under_knight_home_is_denied(confined, monkey
     assert confined.parse(entry, str(allowed).encode(), extra_roots=ROOTS) == probes.probe_read(str(allowed).encode())
 
 
-@darwin
-def test_a_parser_that_writes_a_file_is_denied_and_nothing_appears(confined, monkeypatch, tmp_path):
+@childed
+def test_a_parser_that_writes_a_file_is_denied_and_nothing_appears(child, monkeypatch, tmp_path):
     entry = probe(monkeypatch, "probe_write")
     assert probes.probe_write(str(tmp_path / "control.txt").encode()) == [{"result": "written"}]
     assert (tmp_path / "control.txt").read_text(encoding="utf-8") == "written"
     out = tmp_path / "out"
     out.mkdir()
-    with pytest.raises(confined.SandboxViolation):
-        confined.parse(entry, str(out / "written.txt").encode(), extra_roots=ROOTS)
+    with pytest.raises(child.SandboxViolation):
+        child.parse(entry, str(out / "written.txt").encode(), extra_roots=ROOTS)
     assert list(out.iterdir()) == []
 
 
-@darwin
-def test_a_parser_that_starts_a_process_is_denied(confined, monkeypatch):
+@childed
+def test_a_parser_that_starts_a_process_is_denied(child, monkeypatch):
     entry = probe(monkeypatch, "probe_exec")
     # The control runs in a Python of its own, since the probe replaces the process that calls it.
     env = childenv.child_env(paths.home())
@@ -453,8 +456,8 @@ def test_a_parser_that_starts_a_process_is_denied(confined, monkeypatch):
     unconfined = subprocess.run([sys.executable, "-c", "from sandbox_fixtures import probes; probes.probe_exec(b'/bin/echo')"],
                                 env=env, capture_output=True, timeout=60, check=False)
     assert unconfined.stdout == b"escaped\n"
-    with pytest.raises(confined.SandboxViolation):
-        confined.parse(entry, b"/bin/echo", extra_roots=ROOTS)
+    with pytest.raises(child.SandboxViolation):
+        child.parse(entry, b"/bin/echo", extra_roots=ROOTS)
 
 
 @darwin
@@ -531,8 +534,8 @@ def test_the_kernel_denies_the_child_a_read_of_the_operators_files(confined, mon
         assert [p for p in places if not confine._sandbox_denies(pid, "file-read-data", p)] == []
 
 
-@darwin
-def test_a_parser_that_reads_the_operators_key_is_denied(confined, monkeypatch, tmp_path):
+@childed
+def test_a_parser_that_reads_the_operators_key_is_denied(child, monkeypatch, tmp_path):
     entry = probe(monkeypatch, "probe_read", {"result": Field("text", 1 << 20)})
     operator = tmp_path / "operator"
     (operator / ".ssh").mkdir(parents=True)
@@ -543,13 +546,13 @@ def test_a_parser_that_reads_the_operators_key_is_denied(confined, monkeypatch, 
     assert pwd.getpwuid(os.getuid()).pw_dir == str(operator)
     # The control: unconfined, the probe reads the key.
     assert probes.probe_read(str(key).encode()) == [{"result": "a planted private key"}]
-    with pytest.raises(confined.SandboxViolation) as refused:
-        confined.parse(entry, str(key).encode(), extra_roots=ROOTS)
+    with pytest.raises(child.SandboxViolation) as refused:
+        child.parse(entry, str(key).encode(), extra_roots=ROOTS)
     assert "planted" not in str(refused.value)
 
 
-@darwin
-def test_a_parser_that_forks_is_denied(confined, monkeypatch):
+@childed
+def test_a_parser_that_forks_is_denied(child, monkeypatch):
     entry = probe(monkeypatch, "probe_fork")
     # The control: unconfined, the probe forks and its new process exits. It runs in a fresh interpreter, since a
     # fork in this test process, which may hold threads, is one Python warns can deadlock.
@@ -558,8 +561,8 @@ def test_a_parser_that_forks_is_denied(confined, monkeypatch):
          "print(probes.probe_fork(b''))", str(TESTS)], env=childenv.child_env(paths.home()), capture_output=True, text=True,
         timeout=30, check=False)
     assert (control.returncode, control.stdout) == (0, "[{'result': 'forked'}]\n"), control.stderr
-    with pytest.raises(confined.SandboxViolation):
-        confined.parse(entry, b"", extra_roots=ROOTS)
+    with pytest.raises(child.SandboxViolation):
+        child.parse(entry, b"", extra_roots=ROOTS)
 
 
 @darwin
@@ -844,7 +847,12 @@ def test_what_the_child_writes_to_standard_error_never_reaches_knights(child, mo
     # The control: unconfined, the write shows on this process's standard error.
     assert probes.probe_stderr(text) == [{"result": "written"}]
     assert "KNIGHTCANARY" in capfd.readouterr().err
-    assert child.parse(entry, text, extra_roots=ROOTS) == [{"result": "written"}]
+    if sys.platform == "linux":
+        # Behind the filter the child may write to its answer alone.
+        with pytest.raises(child.SandboxViolation):
+            child.parse(entry, text, extra_roots=ROOTS)
+    else:
+        assert child.parse(entry, text, extra_roots=ROOTS) == [{"result": "written"}]
     assert "KNIGHTCANARY" not in capfd.readouterr().err
 
 def test_the_answer_cap_is_the_harness_output_cap(sandbox):
@@ -1760,7 +1768,7 @@ def test_only_the_replay_parser_may_read_the_criteria_table(confined):
         finally:
             session.close()
 
-# --- the child with limits and no sandbox, on Linux ------------------------------------------------
+# --- the child on Linux: its limits and its seccomp filter ----------------------------------
 
 
 @linux
@@ -1770,7 +1778,7 @@ def test_an_output_that_fills_the_memory_is_one_failed_call_and_knight_goes_on(c
     start = time.monotonic()
     with pytest.raises(child.SandboxError) as failed:
         child.parse(entry, b"", extra_roots=ROOTS)
-    assert str(failed.value) == "the probe_memory parser failed in its child process" and time.monotonic() - start < child.DEADLINE
+    assert str(failed.value) == "the probe_memory parser failed in its sandbox" and time.monotonic() - start < child.DEADLINE
     # The next parse is read as if nothing had been.
     naabu = (FIXTURES / "naabu" / "connect-scan.jsonl").read_bytes()
     assert child.parse(parsers.get("naabu_json_v1"), naabu) == parsers.parse("naabu_json_v1", naabu)
@@ -1786,14 +1794,15 @@ def test_the_memory_limit_is_the_lookups_number_and_leaves_room_below_it(child, 
     assert child.parse(entry, str(limit // 2).encode(), extra_roots=ROOTS) == [{"result": str(limit // 2)}]
     # The cap is on all the child holds, and Python takes and gives back its own memory by the MiB once the cap is set, so
     # the room for one take moves by a piece or two from child to child. 16 MiB past the limit is past every such move.
-    with pytest.raises(child.SandboxError, match="failed in its child process"):
+    with pytest.raises(child.SandboxError, match="failed in its sandbox"):
         child.parse(entry, str(limit + 16 * 1024 * 1024).encode(), extra_roots=ROOTS)
 
 
 @linux
 def test_a_child_that_ends_in_the_middle_is_a_failed_parse_and_is_reaped(child, monkeypatch):
-    entry = probe(monkeypatch, "probe_kill")
-    session = child.Session.open(entry, extra_roots=ROOTS)
+    session = child.Session.open(probe(monkeypatch, "probe_sleep"), extra_roots=ROOTS)
+    session.feed(b"600")
+    os.kill(session.pid, 9)
     with pytest.raises(child.SandboxError, match="ended with status -9"):
         session.finish()
     assert _gone(session.pid)
@@ -1830,7 +1839,7 @@ def test_a_canary_that_failed_once_is_asked_again_and_no_parser_runs_till_it_pas
         for _ in range(2):
             assert sandbox.parse(parsers.get("naabu_json_v1"), naabu) == parsers.parse("naabu_json_v1", naabu)
         # The good answer is kept.
-        assert asked == ["canary_limits"] * 2
+        assert asked == ["canary_shut_in"] * 2
     finally:
         sandbox._selftest.cache_clear()
 
@@ -1842,44 +1851,199 @@ def test_the_child_starts_fresh_with_none_of_knights_memory_environment_or_descr
     assert argv[0] == child._python() and argv[1:4] == ["-I", "-c", child.BOOT] and child.SANDBOX_EXEC not in argv
 
 
-class Denied:
-    """A child whose answer says that the operating system refused it something."""
+class Answered:
+    """A child that answers `line`."""
+
+    def __init__(self, line):
+        self.line = line
 
     def answer(self):
-        return b'{"kind":"denied"}\n'
+        return self.line
 
     def kill(self):
         pass
 
 
 @linux
-def test_the_record_and_the_reasons_never_call_the_child_with_limits_a_sandbox(child):
-    assert child.backend() == child.LIMITS == "limits, no sandbox" and child.called() == "child process"
-    # Nothing is denied where there is no profile, so `denied` is no violation, which the pause would count, but a failed parse.
-    with pytest.raises(child.SandboxError) as failed:
-        child.Session(parsers.get("nmap_xml_v1"), Denied()).finish()
-    assert str(failed.value) == "the nmap_xml_v1 parser failed in its child process"
+def test_what_the_filter_refuses_is_a_violation_and_the_record_names_the_filter(child):
+    assert child.backend() == child.SECCOMP == "seccomp" and not hasattr(child, "LIMITS")
+    with pytest.raises(child.SandboxViolation, match="tried something its sandbox denies"):
+        child.Session(parsers.get("nmap_xml_v1"), Answered(b'{"kind":"denied"}\n')).finish()
 
 
 @linux
-def test_no_parser_runs_where_the_limits_do_not_hold(sandbox, monkeypatch):
+def test_the_kernel_says_that_the_child_is_shut_in_before_it_has_a_byte_to_read(child):
+    def said(pid):
+        lines = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8").splitlines() if ":" in line)
+        return lines["Seccomp"].strip(), lines["NoNewPrivs"].strip()
+
+    # The control: whatever holds this process, the child has one filter more, and here it is told by the mode alone.
+    session = child.Session.open(parsers.get("naabu_json_v1"))
+    try:
+        deadline = time.monotonic() + 20
+        while said(session.pid) != ("2", "1") and time.monotonic() < deadline:
+            time.sleep(0.01)
+        # Nothing has been fed yet, so no byte a target wrote can be read before the filter stands.
+        assert said(session.pid) == ("2", "1") and session._child._sent == 0
+        session.feed((FIXTURES / "naabu" / "connect-scan.jsonl").read_bytes())
+        assert session.finish() != []
+    finally:
+        session.close()
+
+
+@linux
+@pytest.mark.parametrize("name", ["probe_signal", "probe_runnable"])
+def test_a_parser_that_reaches_for_knight_or_for_memory_it_could_run_is_denied(name, child, monkeypatch):
+    entry, data = probe(monkeypatch, name), str(os.getpid()).encode()
+    # The control: unconfined, each is given.
+    assert getattr(probes, name)(data)[0]["result"] in ("sent", "given")
+    with pytest.raises(child.SandboxViolation):
+        child.parse(entry, data, extra_roots=ROOTS)
+
+
+@linux
+def test_a_parser_that_loads_a_module_late_fails_its_parse(child, monkeypatch):
+    # Nothing can be opened behind the filter, so a new import inside a parser fails here and is never a silent gap.
+    entry = probe(monkeypatch, "probe_late")
+    assert probes.probe_late(b"") == [{"result": "loaded"}]
+    with pytest.raises((child.SandboxError, child.SandboxViolation)):
+        child.parse(entry, b"", extra_roots=ROOTS)
+
+
+@linux
+@pytest.mark.skipif(os.uname().machine != "x86_64", reason="only an x86_64 kernel has x32's call table")
+def test_a_call_through_another_table_ends_the_child_as_a_violation(child, monkeypatch):
+    with pytest.raises(child.SandboxViolation, match="ended by its seccomp filter"):
+        child.parse(probe(monkeypatch, "probe_foreign"), b"", extra_roots=ROOTS)
+
+
+def _judge(code, arch, nr, args=(0, 0, 0)):
+    """What the seccomp program `code` answers for one call, read as the kernel reads it: for a processor this machine is not."""
+    words = {0: nr, 4: arch, **{16 + 8 * n: a & 0xFFFFFFFF for n, a in enumerate(args)}}
+    steps, at, held = list(struct.iter_unpack("=HBBI", code)), 0, None
+    while True:
+        op, yes, no, k = steps[at]
+        at += 1
+        if op == 0x20:
+            held = words[k]
+        elif op == 0x06:
+            return {0x7FFF0000: "allow", 0x00050001: "refuse", 0x80000000: "end"}[k]
+        else:
+            at += yes if {0x15: held == k, 0x35: held >= k, 0x45: bool(held & k)}[op] else no
+
+
+@pytest.mark.parametrize("machine", ["x86_64", "aarch64"])
+def test_the_filter_lets_the_listed_calls_through_and_no_other(machine, sandbox):
+    child = sandbox.parserchild
+    code, calls, arch = child._filter(machine), child.CALLS[machine], child.ARCHES[machine]
+    bounded = {"write", "mmap", "mprotect"}
+    let = {nr for nr in range(1024) if _judge(code, arch, nr) == "allow"}
+    # With every argument 0, a write goes to descriptor 0 and is refused; memory is asked for with no right to run it.
+    assert let == {nr for name, nr in calls.items() if name != "write"}
+    assert [fd for fd in range(64) if _judge(code, arch, calls["write"], (fd, 0, 0)) == "allow"] == [1]
+    for name in ("mmap", "mprotect"):
+        assert [prot for prot in range(16) if _judge(code, arch, calls[name], (0, 0, prot)) == "allow"] == [0, 1, 2, 3, 8, 9, 10, 11]
+    assert {_judge(code, other, 0) for other in (0x40000003, 0x40000028, next(a for m, a in child.ARCHES.items() if m != machine))} == {"end"}
+    if machine == "x86_64":
+        assert _judge(code, arch, 0x40000000) == _judge(code, arch, 0x40000001) == "end"
+    # Closed by name as well: a call added to the list is an edit of this test, which says what it opens.
+    assert set(calls) == bounded | {"read", "close", "fstat", "lseek", "munmap", "brk", "rt_sigaction", "rt_sigprocmask", "rt_sigreturn", "mremap", "madvise",
+                                    "exit", "futex", "clock_gettime", "exit_group", "getrandom"}
+
+
+@pytest.mark.parametrize(("machine", "header", "form"), [("x86_64", "/usr/include/x86_64-linux-gnu/asm/unistd_64.h", r"#define __NR_{} (\d+)"),
+                                                          ("aarch64", "/usr/include/asm-generic/unistd.h", r"#define __NR(?:3264)?_{} (\d+)")])
+def test_the_call_numbers_are_the_kernel_headers_own(machine, header, form, sandbox):
+    if not os.path.exists(header):
+        pytest.skip(f"{header} is not on this machine")
+    text = re.sub(r"[ \t]+", " ", Path(header).read_text(encoding="utf-8"))
+    said = {name: int(re.search(form.format(name) + r"\b", text)[1]) for name in sandbox.parserchild.CALLS[machine]}
+    assert said == sandbox.parserchild.CALLS[machine]
+
+
+def test_the_childs_list_of_table_parsers_is_the_parents(sandbox):
+    assert tuple(sandbox.parserchild.TABLED) == tuple(function.__name__ for function in sandbox.TABLE_PARSERS)
+
+
+@linux
+@pytest.mark.parametrize(("parser", "what"), [("replay_v1", "replay"), ("replay_burst_v1", "race")])
+def test_a_broken_criteria_table_is_named_as_the_parsers_own_reason(parser, what, child, monkeypatch, tmp_path):
+    """The child reads the table before it shuts itself in, so a table that cannot be used is met there, and behind the filter no
+    file can be opened to meet it again. The record still holds the sentence the parser gives in process, word for word. Failed
+    before: it said only that the parser failed in its sandbox."""
+    for name in (web.TABLE_PATH, web.FINDING_SCHEMA_PATH):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(web._root() / name, tmp_path / name)
+    (tmp_path / web.TABLE_PATH).write_text("verification: {version: 0, web: {}}\n", encoding="utf-8")
+    data = b"{}\n{}\n"
+    with monkeypatch.context() as here:
+        here.setattr(web, "_root", lambda: tmp_path)
+        web.table.cache_clear()
+        with pytest.raises(parse.ParseError) as said:
+            parsers.get(parser).function(data)
+    web.table.cache_clear()
+    assert str(said.value).startswith(f"{what} output cannot be read without its criteria table: ") and web.TABLE_PATH in str(said.value)
+    broken = f"import pathlib,knight.verify.web as w;w._root=lambda: pathlib.Path({str(tmp_path)!r});"
+    monkeypatch.setattr(child, "BOOT", child.BOOT.replace("parserchild.main(", f"{broken}parserchild.main("))
+    with pytest.raises(parse.ParseError) as refused:
+        child.parse(parsers.get(parser), data)
+    assert str(refused.value) == str(said.value)
+
+
+@linux
+@pytest.mark.parametrize(("change", "problem"), [
+    ("parserchild._shut_in=lambda: None", "the canary's {} was allowed, where the sandbox should leave it denied"),
+    ("parserchild._limit=lambda: None", "the canary's memory past the limit was allowed, where the sandbox should leave it denied"),
+    ("parserchild._shut_in=lambda: (_ for _ in ()).throw(OSError(22,'x'))",
+     "the canary did not run behind the seccomp filter: the parser child said that it could not shut itself in, so no answer of it is taken"),
+    # The filter holds the thread that asks for it alone, so a second one would stand outside it in the same memory.
+    ("import threading,time;threading.Thread(target=time.sleep,args=(60,),daemon=True).start()",
+     "the canary did not run behind the seccomp filter: the parser child said that it could not shut itself in, so no answer of it is taken"),
+    # A Python built without ctypes cannot ask the kernel for the filter.
+    ("sys.modules['ctypes']=None",
+     "the canary did not run behind the seccomp filter: the parser child said that it could not shut itself in, so no answer of it is taken"),
+    # A machine whose interpreter needs one call more: every parse there would fail and look like the target's doing.
+    ("import os,knight.parse as p;p.naabu_json_v1=lambda data: os.open('/dev/null',0)",
+     "the canary's parse of a line of Knight's own was denied, where the sandbox should leave it allowed"),
+    ("raise SystemExit(3)", "the canary did not run behind the seccomp filter: the parser child ended with status 3")],
+    ids=["no filter", "no limit", "refused", "two threads", "no ctypes", "one call more", "no start"])
+def test_no_parser_runs_where_the_filter_or_the_limit_does_not_hold(change, problem, sandbox, monkeypatch):
     real = sandbox.BOOT
     sandbox._selftest.cache_clear()
     try:
         assert sandbox.selftest() == []
-        # A child that sets no limit on its memory: the canary is given what the limit should refuse.
-        monkeypatch.setattr(sandbox, "BOOT", real.replace("parserchild.main(", "parserchild._limit=lambda: None;parserchild.main("))
+        monkeypatch.setattr(sandbox, "BOOT", real.replace("parserchild.main(", f"{change};parserchild.main("))
         sandbox._selftest.cache_clear()
-        [problem] = sandbox.selftest()
-        assert problem == "the canary's memory past the limit was allowed, where the limit should leave it denied"
-        with pytest.raises(sandbox.SandboxError, match="the parser child process failed its self-test, so no parser runs"):
+        # With no filter every probe it must refuse is given, each by its name, so each was tried for real.
+        refused = [name for name, outcome in sandbox._CANARY_SHUT_IN.items() if outcome == "denied" and name != "memory past the limit"]
+        assert len(refused) == 12 and sandbox.selftest() == ([problem.format(name) for name in refused] if "{}" in problem else [problem])
+        with pytest.raises(sandbox.SandboxError, match="the parser sandbox failed its self-test, so no parser runs"):
             sandbox.Session.open(parsers.get("naabu_json_v1"))
-        # And one that cannot start at all.
-        monkeypatch.setattr(sandbox, "BOOT", "raise SystemExit(3)")
-        sandbox._selftest.cache_clear()
-        assert sandbox.selftest() == ["the canary did not run under the limits: the parser child ended with status 3"]
     finally:
         monkeypatch.setattr(sandbox, "BOOT", real)
+        sandbox._selftest.cache_clear()
+
+
+@linux
+def test_a_processor_with_no_list_runs_no_parser_and_doctor_says_why(sandbox, monkeypatch):
+    from knight import doctor
+
+    sandbox._selftest.cache_clear()
+    good = doctor.parser_sandbox()
+    assert (good.name, good.status) == ("parser sandbox", doctor.OK) and good.detail.startswith("seccomp: ")
+    here = os.uname()
+    monkeypatch.setattr(os, "uname", lambda: os.uname_result((here.sysname, here.nodename, here.release, here.version, "riscv64")))
+    sandbox._selftest.cache_clear()
+    try:
+        why = "no list of system calls is written for the riscv64 processor"
+        # Never less in silence: the parse is refused, no word of the record falls back, and no parser runs in Knight's process.
+        monkeypatch.setattr(parsers, "parse", lambda *a: pytest.fail("a parser ran in Knight's own process"))
+        with pytest.raises(sandbox.SandboxError, match=why):
+            sandbox.parse(parsers.get("naabu_json_v1"), b"{}")
+        assert sandbox.backend() == "seccomp"
+        bad = doctor.parser_sandbox()
+        assert bad.status == doctor.FAIL and bad.detail == f"seccomp: {why}; no tool's output is read here until this passes, so every call that has a parser fails"
+    finally:
         sandbox._selftest.cache_clear()
 
 
