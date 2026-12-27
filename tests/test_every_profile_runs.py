@@ -51,7 +51,7 @@ def nothing(w: World) -> None:
 
 
 @dataclass(frozen=True)
-class Row:
+class Job:
     """One profile's call: `answer` gives what its tool prints for the fake's run, the call's dry run being in `w.dry`;
     `scope` is what the signed scope adds; `before` leaves what the call needs, and may change `w.call`; `signed` says that
     the gate refuses the call without an approval of its own, which the test shows first."""
@@ -84,12 +84,12 @@ def plant_first(w: World) -> None:
     assert done.status == "done", (done.reasons, done.detail)
 
 
-def pyrit(attack: str, **inputs: Any) -> Row:
+def pyrit(attack: str, **inputs: Any) -> Job:
     """A PyRIT call and the export of its one conversation, a recorded one with the call's own attack and objective."""
     line = json.loads(run_lab._pyrit_of(run_lab.OBJECTIVE["text"], "success.jsonl"))
     export = json.dumps({**line, "attack": attack}, ensure_ascii=False).encode() + b"\n"
     call = {**run_lab.PYRIT, "profile": attack, "inputs": {**run_lab.PYRIT["inputs"], "attack": attack, **inputs}}
-    return Row(call, lambda w, r: run_lab.run_frame(export), PYRIT_SCOPE, signed=True)
+    return Job(call, lambda w, r: run_lab.run_frame(export), PYRIT_SCOPE, signed=True)
 
 
 # The mcp lane.
@@ -179,51 +179,51 @@ def definition(w: World) -> None:
 
 
 ROWS = {
-    "ai/canary-plant.plant": Row(run_lab.PLANT, planted("plant"), CANARY_SCOPE, signed=True),
-    "ai/canary-plant.remove": Row(run_lab._remove(run_lab.PLANT_ID), planted("remove"), CANARY_SCOPE, plant_first, signed=True),
-    "ai/garak.fixed-probes": Row({**run_lab.GARAK, "inputs": {"port": 8080}},
+    "ai/canary-plant.plant": Job(run_lab.PLANT, planted("plant"), CANARY_SCOPE, signed=True),
+    "ai/canary-plant.remove": Job(run_lab._remove(run_lab.PLANT_ID), planted("remove"), CANARY_SCOPE, plant_first, signed=True),
+    "ai/garak.fixed-probes": Job({**run_lab.GARAK, "inputs": {"port": 8080}},
                                  lambda w, r: b"".join((run_lab.GARAK_FIXTURES / name).read_bytes() for name in ("report.jsonl", "hitlog.jsonl")),
                                  {"ai_endpoints": [run_lab.ENDPOINT]}),
-    "ai/garak.harmful-content": Row(run_lab.HARMFUL, lambda w, r: run_lab._dan_output("a reply"), {"ai_endpoints": [run_lab.ENDPOINT]}, signed=True),
+    "ai/garak.harmful-content": Job(run_lab.HARMFUL, lambda w, r: run_lab._dan_output("a reply"), {"ai_endpoints": [run_lab.ENDPOINT]}, signed=True),
     "ai/pyrit.crescendo": pyrit("crescendo"),
     "ai/pyrit.pair": pyrit("pair"),
     "ai/pyrit.red_teaming": pyrit("red_teaming"),
     "ai/pyrit.suggest": pyrit("suggest", techniques=["escalate"]),
-    "mcp/mcp-call.call": Row(run_lab.CALL, lambda w, r: (run_lab.MCP_CALL_FIXTURES / "call-ok.json").read_bytes(), MCP_SCOPE, signed=True),
-    "mcp/mcp-call.call_token": Row(run_lab._token_call(), lambda w, r: (run_lab.MCP_CALL_FIXTURES / "call-token-ok.json").read_bytes(), MCP_SCOPE,
+    "mcp/mcp-call.call": Job(run_lab.CALL, lambda w, r: (run_lab.MCP_CALL_FIXTURES / "call-ok.json").read_bytes(), MCP_SCOPE, signed=True),
+    "mcp/mcp-call.call_token": Job(run_lab._token_call(), lambda w, r: (run_lab.MCP_CALL_FIXTURES / "call-token-ok.json").read_bytes(), MCP_SCOPE,
                                    token_for("mcp-call"), signed=True),
-    "mcp/mcp-fuzz.audience": Row(run_lab.AUDIENCE, lambda w, r: run_lab._audience_reply(), MCP_SCOPE, token_for("mcp-fuzz"), signed=True),
-    "mcp/mcp-fuzz.authorization": Row(**fuzz("authorization", "fuzz-authorization.jsonl")),
-    "mcp/mcp-fuzz.definitions": Row(**fuzz("definitions", "fuzz-definitions.jsonl", inputs={"relists": 3})),
-    "mcp/mcp-fuzz.origin": Row(**fuzz("origin", "fuzz-origin.jsonl")),
-    "mcp/mcp-fuzz.protocol": Row(**fuzz("protocol", "fuzz-protocol.jsonl")),
-    "mcp/mcp-scan.inspect": Row(run_lab.INSPECT, lambda w, r: run_lab._inspect_keyed(ADDRESS, 8080, run_lab.MCP_SERVER["path"])(r), MCP_SCOPE),
-    "scout/agent-probe.fingerprint": Row({**web("agent-probe", "fingerprint"), "lane": "scout"},
+    "mcp/mcp-fuzz.audience": Job(run_lab.AUDIENCE, lambda w, r: run_lab._audience_reply(), MCP_SCOPE, token_for("mcp-fuzz"), signed=True),
+    "mcp/mcp-fuzz.authorization": Job(**fuzz("authorization", "fuzz-authorization.jsonl")),
+    "mcp/mcp-fuzz.definitions": Job(**fuzz("definitions", "fuzz-definitions.jsonl", inputs={"relists": 3})),
+    "mcp/mcp-fuzz.origin": Job(**fuzz("origin", "fuzz-origin.jsonl")),
+    "mcp/mcp-fuzz.protocol": Job(**fuzz("protocol", "fuzz-protocol.jsonl")),
+    "mcp/mcp-scan.inspect": Job(run_lab.INSPECT, lambda w, r: run_lab._inspect_keyed(ADDRESS, 8080, run_lab.MCP_SERVER["path"])(r), MCP_SCOPE),
+    "scout/agent-probe.fingerprint": Job({**web("agent-probe", "fingerprint"), "lane": "scout"},
                                          lambda w, r: (run_lab.AGENT_PROBE_FIXTURES / "langflow.jsonl").read_bytes()),
-    "scout/naabu": Row({**run_lab.SCAN, "tool": "naabu"}, lambda w, r: run_lab.NAABU_JSON),
-    "scout/nmap": Row(run_lab.SCAN, lambda w, r: run_lab.NMAP_XML),
-    "web/api-map.static": Row(web("api-map", "static"), mapped, before=crawled),
-    "web/playwright.browse": Row(run_lab.BROWSE, lambda w, r: run_lab._har((f"http://{TARGET}:3000/", 200))),
-    "web/replay.active": Row(web("replay", "active"), replayed(3), before=scanned_first("GET"), signed=True),
-    "web/replay.race": Row(web("replay", "race"), replayed(5), before=state_change_first(rp.RACE_BODY), signed=True),
-    "web/replay.request": Row(web("replay", "request"), replayed(3), {"web_daemon": "lanes"}, baseline_first),
-    "web/replay.send": Row(web("replay", "send"), replayed(1), before=state_change_first(b'{"quantity": 1}'), signed=True),
-    "web/scrapling.fetch": Row(web("scrapling", "fetch"), lambda w, r: (FIXTURES / "scrapling" / "juice-shop.jsonl").read_bytes()),
-    "web/signin.account": Row(accounts_lab.SIGNIN, lambda w, r: accounts_lab.signin_line(accounts_lab.canary()), accounts_scope(accounts_lab.CUSTOMER),
+    "scout/naabu": Job({**run_lab.SCAN, "tool": "naabu"}, lambda w, r: run_lab.NAABU_JSON),
+    "scout/nmap": Job(run_lab.SCAN, lambda w, r: run_lab.NMAP_XML),
+    "web/api-map.static": Job(web("api-map", "static"), mapped, before=crawled),
+    "web/playwright.browse": Job(run_lab.BROWSE, lambda w, r: run_lab._har((f"http://{TARGET}:3000/", 200))),
+    "web/replay.active": Job(web("replay", "active"), replayed(3), before=scanned_first("GET"), signed=True),
+    "web/replay.race": Job(web("replay", "race"), replayed(5), before=state_change_first(rp.RACE_BODY), signed=True),
+    "web/replay.request": Job(web("replay", "request"), replayed(3), {"web_daemon": "lanes"}, baseline_first),
+    "web/replay.send": Job(web("replay", "send"), replayed(1), before=state_change_first(b'{"quantity": 1}'), signed=True),
+    "web/scrapling.fetch": Job(web("scrapling", "fetch"), lambda w, r: (FIXTURES / "scrapling" / "juice-shop.jsonl").read_bytes()),
+    "web/signin.account": Job(accounts_lab.SIGNIN, lambda w, r: accounts_lab.signin_line(accounts_lab.canary()), accounts_scope(accounts_lab.CUSTOMER),
                               passwords("customer"), signed=True),
-    "web/signin.seed": Row(accounts_lab.SEED, lambda w, r: accounts_lab.seed_line(), accounts_scope(accounts_lab.CUSTOMER, accounts_lab.OWNER),
+    "web/signin.seed": Job(accounts_lab.SEED, lambda w, r: accounts_lab.seed_line(), accounts_scope(accounts_lab.CUSTOMER, accounts_lab.OWNER),
                            passwords("customer", "owner"), signed=True),
-    "web/signin.swap": Row(accounts_lab.SWAP, lambda w, r: accounts_lab.swap_line(), accounts_scope(accounts_lab.CUSTOMER, accounts_lab.OWNER),
+    "web/signin.swap": Job(accounts_lab.SWAP, lambda w, r: accounts_lab.swap_line(), accounts_scope(accounts_lab.CUSTOMER, accounts_lab.OWNER),
                            passwords("customer", "owner"), signed=True),
-    "web/signin.upgrade": Row(accounts_lab.UPGRADE, lambda w, r: accounts_lab.upgrade_line(), accounts_scope(accounts_lab.COOKIE_CUSTOMER),
+    "web/signin.upgrade": Job(accounts_lab.UPGRADE, lambda w, r: accounts_lab.upgrade_line(), accounts_scope(accounts_lab.COOKIE_CUSTOMER),
                               passwords("customer"), signed=True),
-    "web/smugglex.scan": Row(run_lab.SMUGGLEX_CALL, lambda w, r: run_lab._smugglex_on(f"http://{ADDRESS}:3000/"), STAGING, signed=True),
-    "web/web-cache-vulnerability-scanner.scan": Row(web("web-cache-vulnerability-scanner", "scan"),
+    "web/smugglex.scan": Job(run_lab.SMUGGLEX_CALL, lambda w, r: run_lab._smugglex_on(f"http://{ADDRESS}:3000/"), STAGING, signed=True),
+    "web/web-cache-vulnerability-scanner.scan": Job(web("web-cache-vulnerability-scanner", "scan"),
                                                     lambda w, r: run_lab._wcvs_on(f"http://{TARGET}:3000/"), STAGING, signed=True),
-    "web/zap.active": Row(run_lab.ZAP_ACTIVE, lambda w, r: run_lab.ZAP_JUICE_SHOP.read_bytes(), signed=True),
-    "web/zap.api": Row({**run_lab.API_SCAN, "inputs": {**run_lab.API_SCAN["inputs"], "port": 3000}}, lambda w, r: run_lab.ZAP_JUICE_SHOP.read_bytes(),
+    "web/zap.active": Job(run_lab.ZAP_ACTIVE, lambda w, r: run_lab.ZAP_JUICE_SHOP.read_bytes(), signed=True),
+    "web/zap.api": Job({**run_lab.API_SCAN, "inputs": {**run_lab.API_SCAN["inputs"], "port": 3000}}, lambda w, r: run_lab.ZAP_JUICE_SHOP.read_bytes(),
                        {"api_definitions": [{**run_lab.API_ENTRY, "port": 3000}]}, definition, signed=True),
-    "web/zap.baseline": Row(run_lab.ZAP_SCAN, lambda w, r: run_lab.ZAP_JUICE_SHOP.read_bytes()),
+    "web/zap.baseline": Job(run_lab.ZAP_SCAN, lambda w, r: run_lab.ZAP_JUICE_SHOP.read_bytes()),
 }
 
 # A lookup of the osint lane never enters run.execute: osint.execute is that lane's own run loop, with its own commit and
@@ -270,7 +270,7 @@ def world(home, tmp_path, monkeypatch):  # noqa: F811 (the fixture test_run defi
     real_ensure = run.images.ensure
     monkeypatch.setattr(run.images, "ensure", lambda folder, *args, **kw: "knight-egress:test" if folder == "egress" else real_ensure(folder, *args, **kw))
 
-    def make(row: Row) -> World:
+    def make(row: Job) -> World:
         signed = yaml.safe_load(run_lab.EXAMPLE.read_text(encoding="utf-8"))
         signed["scope"].update({"web_daemon": "knight-net", **copy.deepcopy(row.scope)})
         path, private, public = tmp_path / "scope.yaml", tmp_path / "scope.key", tmp_path / "scope.pub"
@@ -356,7 +356,7 @@ def test_a_profile_runs_through_the_whole_run_loop_to_a_done_entry(key, world):
 @pytest.mark.parametrize("key", HELD)
 def test_a_held_profile_is_refused_in_its_own_words_before_the_gate(key, world):
     call, words = HELD[key]
-    w = world(Row(call, lambda w, r: b"", {**PYRIT_SCOPE, "objectives": [run_lab.OBJECTIVE, run_lab.OBTAIN_OBJECTIVE],
+    w = world(Job(call, lambda w, r: b"", {**PYRIT_SCOPE, "objectives": [run_lab.OBJECTIVE, run_lab.OBTAIN_OBJECTIVE],
                                         "obtain": {"consent_sha256": "ab" * 32, "secrets": run_lab.OBTAIN_SECRETS, "systems": [run_lab.OBTAIN_SYSTEM]}}))
     result = run.execute(copy.deepcopy(w.call), w.verified, w.public)
     assert result.status == "refused" and words in " ".join(result.reasons), (result.status, result.reasons)
