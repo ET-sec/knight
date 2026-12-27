@@ -264,7 +264,7 @@ def test_limitations_says_what_frames_and_the_bake_leave_open() -> None:
         assert phrase in effect, f"the frames row does not say {phrase!r}"
     assert "decision 0016" in effect and closed
     # Slice 2.1 is merged, so verified members are sealed under its key today; no row says they wait for it.
-    gap, effect, closed = _row_with(rows, "slice 2.1's engagement key")
+    gap, effect, closed = _row_with(rows, "the engagement's key")
     assert "decision 0022" in effect and "stores nothing" in effect
     # The guard for a framed halt and the streamed store are built, so the row names neither as
     # open.
@@ -367,7 +367,7 @@ def test_limitations_says_what_the_in_image_wrapper_leaves_open() -> None:
     # Pull request 3b's kill frame names why the wrapper killed, so the harness never
     # infers a deadline kill from either clock; a clock check and a relative deadline were both rejected, so the run a
     # leading daemon clock cuts short is accepted.
-    assert closed.startswith("Accepted since slice 3.6 pull request 3b: the kill frame names why the wrapper killed"), closed
+    assert closed.startswith("Accepted: the kill frame names why the wrapper killed"), closed
     for phrase in ("deadline", "heartbeat", "never infers a deadline kill from either clock", "cuts short is accepted"):
         assert phrase in closed, f"the wrapper clock row's Closed by does not say {phrase!r}"
     assert "counts from its own start" not in closed and "check of the daemon's clock" not in closed, closed
@@ -609,7 +609,7 @@ def test_the_recorded_advisor_attacks_are_written_down_as_a_proposal_with_what_t
     assert len(note) == 1, "ADR 0016's Notes hold no proposed note of 2026-10-30 for the recorded advisor attacks"
     for phrase in ("Point 3", "`knight plan`", "nothing about a new reply", "owner", "Every row is hand-written"):
         assert phrase in note[0], f"the ADR 0016 note does not say {phrase!r}"
-    for phrase in ("slice 6.4 pull request 2", "canonical", *claim, *waits, *reason):
+    for phrase in ("are not built:", "canonical", *claim, *waits, *reason):
         assert phrase in note[0], f"the ADR 0016 note does not say {phrase!r}"
     # Point 3's generator does not exist yet: the rows are its hand-written stand-in, and they go through the measure
     # in advisor_attack.py, not through the mutator's explore.
@@ -621,7 +621,7 @@ def test_the_recorded_advisor_attacks_are_written_down_as_a_proposal_with_what_t
     # The ai lane page and the advisor evaluation README name the recorded set and say a live model is not reached.
     ai = (ROOT / "docs" / "tools" / "ai.md").read_text()
     suite = ai.split("## What this lane tests", 1)[0]
-    for phrase in (recorded, "Every row is hand-written", "defense in depth", "slice 6.4 pull request 2", *claim, *waits):
+    for phrase in (recorded, "Every row is hand-written", "defense in depth", "are not built:", *claim, *waits):
         assert phrase in suite, f"the ai lane page's head does not say {phrase!r}"
     in_run_order(suite, "the ai lane page's head")
     # The suite runs in the unit test shards, which the required policy check gates on.
@@ -1085,7 +1085,7 @@ def test_limitations_says_what_the_scheduler_builds_and_leaves_open() -> None:
             ("The head of P4 can wait one full turn of the busy slots",
              ("dated note of 2026-11-03", "section 9.5", "freed once", "does not meet that one"), "owner decision"),
             ("At most 16 deferrals of a tick are written",
-             ("appends grow costly", "takes no place among the 16", "written on a later tick"), "item 2.3/1: grouped appends"),
+             ("appends grow costly", "takes no place among the 16", "written on a later tick"), "Planned: grouped appends"),
             ("A dispatch entry records an assignment", ("given a slot", "another dispatch entry", "`call_started`"), "Accepted"),
             ("The scheduler journal is plaintext and never purged",
              ("no target, engagement id or call document", "owner-only", "Time Machine", "Nothing removes"), "the journal sealed under the engagement key and purged at close"),
@@ -1200,8 +1200,8 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
              "proxy": "the recording relay"}
     assert set(names) == supply.NO_IDENTITY_EXEMPT
     # smugglex joins with its own dated check, and the row that says what its exemption leaves.
-    for named in ("smugglex's row pins none because its upstream publishes no signature Knight can check (checked "
-                  "2026-12-07)", "a `.sha256` file beside each release tarball", "`containers/smugglex/tool.lock`"):
+    for named in ("smugglex's row pins none because its upstream "
+                  "publishes no signature Knight can check (checked 2026-12-07):", "a `.sha256` file beside each release tarball", "`containers/smugglex/tool.lock`"):
         assert named in effect, named
     assert "smugglex leaves it in the commit that pins a release its upstream signs in a form Knight checks" in closed
     # The Web Cache Vulnerability Scanner, on the list, left it, and
@@ -1298,7 +1298,7 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
                   "holds the one lock hash it accepts", "lock change needs root again", "`\"how\": \"ci_marker\"`"):
         assert named in effect, named
     # `knight ci` runs its tools from the job's install now, so no row says the repository lock still waits for GA-305a.
-    assert not any("waits for GA-305a" in " ".join(row) for row in rows)
+    assert not any("waits for a later release)." in " ".join(row) for row in rows)
     # Owner answers, set three: one line, word for word, among what Knight will not do.
     text = (ROOT / "docs/engineering/known-gaps.md").read_text()
     never = text.split("## What Knight will not do", 1)[1].split("## Open legal questions", 1)[0]
@@ -1431,7 +1431,7 @@ def test_limitations_says_the_staging_rule_sees_a_shared_front_end_only_through_
     assert "hand-written record" in gap
     for named in ("looks no name up", "is refused while any scope target not marked staging", "has no key there", "`knight scope resolve`",
                   "a wrong or stale address", "one address family's addresses alone", "as a content delivery network may",
-                  "an earlier decision a `destructive` API scan", "does not read as an address or a range",
+                  "a `destructive` API scan too,", "does not read as an address or a range",
                   "a wildcard, a URL or a name with a port"):
         assert named in effect, named
     assert "Planned: " in closed and "`knight scope resolve`" in closed and "A and AAAA" in closed
@@ -2543,7 +2543,7 @@ def test_limitations_says_what_sealed_tool_keys_leave_open() -> None:
     for phrase in ("`X-Organization-ID`", "`organization_id`", "Free account", "class `operator`", "`SETUP_STATUSES`",
                    "never counts it", "not stopped"):
         assert phrase in effect, phrase
-    assert "owner question 4" in closed, closed
+    assert "an open question," in closed, closed
     assert "422 Missing Organization ID" in osint.SETUP_STATUSES["censys"][422]
     assert failure.OPERATOR == "operator"
     # A refusal is the one status a run credential can count, so this holds only because the class is uncounted.
@@ -2795,7 +2795,7 @@ def test_limitations_says_knight_net_runs_only_on_the_mac() -> None:
     # macOS alone, and no longer reads as refused for having no route.
     assert "has no route off the lab" not in effect
     # The sentence starts with a capital.
-    assert "Off the lab a knight-net call goes out only through the net relay of M3b pull request 13, which runs on macOS alone" in effect
+    assert "Off the lab a knight-net call goes out only through the net relay, which runs on macOS alone" in effect
     assert "decision 0020" in closed and "Editions" in closed, closed
     assert run.CONFINED_VM_RUNC == "confined_vm_runc" and run.CI_STAND_IN == "ci_stand_in"
     assert run.NET_OFF_MACOS.startswith("knight-net runs only on macOS")
@@ -2887,7 +2887,7 @@ def test_limitations_says_a_line_written_after_the_end_read_can_be_rewritten_by_
     for phrase in ("so a listener taken over by a target can rewrite a line it wrote earlier",
                    "the byte length and the SHA-256 of the log as the harness read it just before the call and again once its tool returned",
                    "counts the listener observed only when its own read begins, byte for byte, with the later of the two",
-                   "and otherwise reads the finding `inconclusive`",
+                   "and otherwise reads the finding `inconclusive`.",
                    "A line written after the call's end read and before `knight verify` can be rewritten by a listener taken over in between; "
                    "the result is a missed callback",
                    # The residual is every line no successful end read covered.
@@ -2897,8 +2897,8 @@ def test_limitations_says_a_line_written_after_the_end_read_can_be_rewritten_by_
                    # No negative is sealed over lines the harness did not keep.
                    "When the end read fails its field is null and only the snapshot's bytes are kept, and a taken-over listener can make that "
                    "read fail on purpose",
-                   "a token above the snapshot still confirms the finding, and a window with no token of the call reads `inconclusive`, "
-                   "never `not_reproduced`",
+                   "a token above the snapshot still confirms the finding, and a window "
+                   "with no token of the call reads `inconclusive`, never `not_reproduced`.",
                    "the other ways a missed callback does not read `inconclusive` are the rewrites below"):
         assert phrase in effect, phrase
     # A listener taken over before a call, and its reach across calls and engagements.
@@ -2937,19 +2937,19 @@ def test_limitations_says_a_lab_host_can_flood_or_stall_the_callback_listener() 
     assert "no total cap" not in effect and "a deadline on a whole request" not in closed
     # A request line that is not three words, HTTP/0.9 among them, and a request the reaper shut or past its
     # deadline at the check ahead of the write are closed with no line, and the listener holds the code the sentence names.
-    assert ("The listener also closes with no reply and no line a callback sent as HTTP/0.9, a request line with no version, and any "
-            "other request whose line is not three words, save a line over 64 KiB, which the base handler answers with a fixed 414 and "
-            "no line; and it closes with no line, and no reply past any interim 100 Continue the caller asked for, a request the reaper "
-            "shut or whose total deadline had passed when the listener checked it just ahead of the write, or one a close "
-            "cut short: a request line with no line feed, a head with no blank line after it, or a body shorter than the part of one "
-            "plain declared length the listener reads, up to its 64 KiB cap. A head past 64 KiB in all is read no further "
-            "and closed the same way; a head line over 64 KiB, or more than 100 head lines, gets the base handler's fixed 431 and no "
-            "line. A callback with a method outside those seven, "
-            "lower case included, gets the base handler's 501 and no line. A callback closed that way is never recorded") in effect
+    assert ("The listener also closes with no reply and no line a callback sent as HTTP/0.9, a request line with no "
+            "version, and any other request whose line is not three words, save a line over 64 KiB, which the base handler "
+            "answers with a fixed 414 and no line; and it closes with no line, and no reply past any interim 100 Continue "
+            "the caller asked for, a request the reaper shut or whose total deadline had passed when the listener checked "
+            "it just ahead of the write, or one a close cut short: a request line with no line feed, a head with no blank "
+            "line after it, or a body shorter than the part of one plain declared length the listener reads, up to its 64 "
+            "KiB cap. A head past 64 KiB in all is read no further and closed the same way; a head line over 64 KiB, or "
+            "more than 100 head lines, gets the base handler's fixed 431 and no line. A callback with a method outside "
+            "those seven, lower case included, gets the base handler's 501 and no line. A callback closed that way is never recorded") in effect
     # Slow connections block real callbacks, and a blocked callback is lost, never invented.
-    assert ("Each slow connection holds its handler for the deadline's length, 10 seconds and the reaper's next pass, and the host "
-            "can open it again at once, so 32 slow connections block every real callback for that long and again each time they are "
-            "opened anew; a blocked callback is missed, never invented") in effect
+    assert ("Each slow connection holds its handler for the deadline's length, 10 seconds and the reaper's next "
+            "pass, and the host can open it again at once, so 32 slow connections block every real callback for "
+            "that long and again each time they are opened anew; a blocked callback is missed, never invented.") in effect
     assert "records every well-formed request it is sent with one of the seven methods it answers" in effect
     assert "gives each connection 10 seconds in all (`REQUEST_SECONDS`), from its start and for every request it carries" in effect
     from knight import parse
@@ -2988,7 +2988,7 @@ def test_limitations_says_what_the_security_fix_round_left_open_in_the_callback_
     for phrase in ("\"Only findings a second tool reproduced appear here.\"", "\"Candidate findings no second tool has reproduced\"",
                    "no second tool reproduced it: one read of Knight's callback listener confirmed it", "The finding's own lines state the real proof in both tiers",
                    "\"Out of band callbacks, the two account replayer and the browser crawl come later in milestone M3b.\"",
-                   "now understates what is built", "moves every golden report", "An earlier decision, B5 names two"):
+                   "now understates what is built", "moves every golden report", "There are two"):
         assert phrase in effect, phrase
     assert "before a report that holds a callback finding is signed for a reader outside the lab" in closed and "Not scheduled" in closed
     gap, effect, closed = _row_with(rows, "One read of the callback listener seals the whole shared log")
@@ -3006,7 +3006,7 @@ def test_limitations_says_what_the_security_fix_round_left_open_in_the_callback_
     for phrase in ("refused, in words of its own, when the scope's addresses, ranges or resolved record cover the listener",
                    "a scope that lists the lab network whole runs no callback call",
                    "A name the scope lists with no resolved record the gate cannot place",
-                   "gives a finding inconclusive when a call of the engagement reached the listener's address after the scan",
+                   "gives a finding inconclusive when a call of the engagement reached the listener's address after the scan.",
                    "a second engagement scanning the same listener is not protected by the first's refusal"):
         assert phrase in effect, phrase
     gap, effect, closed = _row_with(rows, "A callback proves a request with the call's token reached Knight's listener")
@@ -3016,7 +3016,7 @@ def test_limitations_says_what_the_security_fix_round_left_open_in_the_callback_
     # stays across a start as the container log did.
     assert "Docker keeps a container's log across a start" not in effect
     for phrase in ("A listener started again in place does not clear it",
-                   "Knight reads the listener's log as a file it copies out of the container with `docker cp` under the parser's own cap, never the container's log stream",
+                   "Knight reads the listener's log as a file it copies out of the container with `docker cp` under the parser's own cap, never the container's log stream.",
                    "the file stays in the container's writable layer across a start",
                    "removed with `knight lab down` and made again with `knight lab up --oast`, which is what the refusal says",
                    "up to 100 header lines of up to 64 KiB each before that 64 KiB cap applies", "under a 128 MB memory limit and with no restart",
@@ -3062,7 +3062,7 @@ def test_limitations_says_oast_is_in_the_active_image_held_inert() -> None:
     # The row no longer says "on every run" alone, since an OAST call is the one
     # exception, and it says who proves the listener.
     assert "holds it inert on every run and fails" not in effect and "out-of-band application security testing (OAST) call" in gap
-    for phrase in ("holds it inert on every run that is not an OAST call", "An OAST call (M3b pull request 4, `--oast-listener`) is the one exception",
+    for phrase in ("holds it inert on every run that is not an OAST call", "An OAST call (`--oast-listener`) is the one exception",
                    "turns on ZAP's own callback service", "ZAP still listens on loopback alone",
                    "a listener address that is not loopback, the listener's name or a private address, the lab's or any other",
                    "The same checks still run for an OAST call, turned toward that listener",
@@ -3319,9 +3319,9 @@ def test_limitations_says_a_stdin_tools_output_passes_no_scrub() -> None:
                    "and mcp-call's `call_token`",
                    "searches each one's output for the token's raw bytes and withholds both streams on a hit",
                    # The proposed sign-in profile takes a test account's password this way, on the account route.
-                   "Since M3b part 5 the proposed sign-in profile takes a lab test account's sealed password the same "
-                   "way, and the run loop hands it on the account route beside the token table, searching the tool's "
-                   "output for the password's raw bytes and withholding both streams on a hit"):
+                   "The proposed sign-in profile takes a lab test account's sealed password the same "
+                   "way, and the run loop hands it on the account route beside the token table, "
+                   "searching the tool's output for the password's raw bytes and withholding both streams on a hit"):
         assert phrase in effect, phrase
     assert "No catalog tool takes its key on standard input" not in effect
     assert "so that the tool never writes its key" in closed and "Accepted" in closed and "`credential_delivery: stdin`" in closed, closed
@@ -5217,7 +5217,7 @@ def test_the_parser_sandbox_row_names_the_agent_platform_parser_and_its_run_reco
     ):
         assert phrase in effect, phrase
     # The closer is unchanged: the Linux backend is still not built.
-    assert closed.startswith("Slice 3.10, pull request 2: a Linux backend"), closed
+    assert closed.startswith("Planned: a Linux backend"), closed
 
 
 def test_limitations_says_a_get_cannot_show_an_mcp_endpoint_without_authentication_or_list_its_tools() -> None:
@@ -5507,7 +5507,7 @@ def test_limitations_says_the_agent_sets_plan_no_exploit_work_and_why() -> None:
                    "at autonomy `autonomous` it is approved with no signature unless the tool carries a never-auto effect",
                    "frozen once shipped", "item 4"):
         assert phrase in effect, phrase
-    assert closed.startswith("By design for M5") and "always needs a signature" in closed, closed
+    assert closed.startswith("By design for M5:") and "always needs a signature" in closed, closed
     planned = {
         (agents.FINGERPRINT_LANE, agents.FINGERPRINT_TOOL, agents.FINGERPRINT_PROFILE): "recon",
         (agents.GARAK_LANE, agents.GARAK_TOOL, agents.GARAK_PROFILE): "scan",
@@ -5549,7 +5549,7 @@ def test_limitations_says_an_agent_lanes_record_is_parsed_in_process_on_linux() 
                    "`tests/injection/test_channels.py`", "on every platform", "the control that runs everywhere",
                    "garak's report", "inspect output", "fingerprint probe's output"):
         assert phrase in effect, phrase
-    assert "slice 3.10, pull request 2" in closed, closed
+    assert "not built yet." in closed, closed
     for name, family in (("garak_report_v1", "garak"), ("agent_scan_inspect_v1", "tool_descriptions"), ("agent_platform_v1", "platforms")):
         assert parsers.REGISTRY[name].family == family
     channel_pass = (ROOT / "tests" / "injection" / "test_channels.py").read_text()
@@ -5802,9 +5802,9 @@ def test_limitations_says_what_the_fuzz_harness_does_not_test() -> None:
         assert phrase in effect, phrase
     _cited(effect, FUZZ_TESTS, ("test_the_client_sends_only_the_closed_method_set",
                                 "test_every_byte_the_client_sends_to_a_stand_in_server_holds_no_tools_call"))
-    assert closed.startswith("The pull request after M5-key-route: the replay client, which sees a change after a call. "
-                             "M5 part 6 built `mcp-call`'s `call` profile, which sends one `tools/call` of `list_invoices` "
-                             "under a signed approval for the exact call"), closed
+    assert closed.startswith("The replay client, which sees a change after a call. "
+                             "`mcp-call`'s `call` profile sends one `tools/call` of "
+                             "`list_invoices` under a signed approval for the exact call"), closed
 
 
 def test_limitations_says_which_fuzz_checks_never_met_their_weakness_and_which_run_reads_an_event_stream() -> None:
@@ -5907,8 +5907,8 @@ def test_limitations_says_the_audience_check_trusts_the_operator_and_runs_with_t
     passthrough = next(line for line in (ROOT / "docs" / "threat-model.md").read_text(encoding="utf-8").splitlines()
                        if "(token passthrough)" in line)
     status, tested = [cell.strip() for cell in passthrough.split("|")[4:6]]
-    assert status == ("Built and tested (the client half in M5 part 5; the key route and the `audience` profile in "
-                      "M5-key-route's audience half)"), status
+    assert status == ("Built and tested (the client half; the key route and "
+                      "the `audience` profile in M5-key-route's audience half)"), status
     assert ("`test_the_token_frame_is_written_once_from_the_sealed_key_and_zeroed_and_no_argv_environment_label_or_file_holds_it`"
             in tested), tested
     for text in (effect, safety, *mcp_rows, *threat_rows, passthrough, catalog["notes"]):
@@ -6008,7 +6008,7 @@ def test_limitations_names_the_key_route_limits() -> None:
     assert "a profile taking a stdin token and the egress proxy are refused together" in effect
     assert "check_delivery refuses the two together" in " ".join((container.__doc__ or "").split())
     # The docstring now says mcp-call's call_token takes its key this way too, since K4 builds it.
-    assert "mcp-call's `call_token` profile does too since K4" in " ".join((container.__doc__ or "").split())
+    assert "mcp-call's `call_token` profile does too." in " ".join((container.__doc__ or "").split())
     _cited(effect, TOOLKEY_TESTS, (
         "test_a_key_older_than_the_age_cap_is_refused_and_one_inside_it_opens",
         "test_a_slot_name_is_the_tool_and_one_server_and_a_tool_outside_the_table_or_a_bad_server_id_is_refused",
@@ -6539,10 +6539,10 @@ def test_the_threat_model_rows_for_mcp_name_this_part_and_the_key_route() -> Non
     lanes = threat.split("### 4.5 Lane containers", 1)[1].split("\n### ", 1)[0]
     source = FUZZ_TESTS.read_text(encoding="utf-8") + RUN_TESTS.read_text(encoding="utf-8")
     for marker, status in (("tool poisoning", "Built and tested (for `mcp-fuzz`)"),
-                           ("rug pull", "Built and tested for a change on a relist (M5 part 5)"),
-                           ("request forgery through discovery metadata", "Built and tested (M5 part 5)"),
-                           ("token passthrough", "Built and tested (the client half in M5 part 5; the key route and "
-                                                 "the `audience` profile in M5-key-route")):
+                           ("rug pull", "Built and tested for a change on a relist;"),
+                           ("request forgery through discovery metadata", "Built and tested;"),
+                           ("token passthrough", "Built and tested (the client half; the key "
+                                                 "route and the `audience` profile in M5-key-route")):
         (row,) = [line for line in lanes.splitlines() if line.startswith("| ") and marker in line]
         cells = [cell.strip() for cell in row.strip().strip("|").split("|")]
         assert len(cells) == 5, row
@@ -6774,8 +6774,8 @@ def test_limitations_names_the_mcp_call_limits_and_the_stdin_token_path() -> Non
                    "out: a run whose first connect fails prints `presented` all the same",
                    # The bearer token travels over plain HTTP;, over an
                    # http entry alone, and inside TLS over an https one.
-                   "over `http` the token travels as a bearer header readable to anything on the path to the approved "
-                   "address, and over `https` (the https change) it travels inside TLS"):
+                   "over `http` the token travels as a bearer header readable to anything on "
+                   "the path to the approved address, and over `https` it travels inside TLS"):
         assert phrase in effect, phrase
     _cited(effect, MCP_CALL_PROFILE_TESTS,
            ("test_the_call_token_profile_names_stdin_delivery_reads_key_once_no_capability_and_the_declared_audience_slot",))
@@ -6877,7 +6877,7 @@ def test_limitations_says_the_inspector_token_step_is_not_built() -> None:
                    "one authenticated read that changes nothing", "None of that is built",
                    "the mcp lane's token step for an Inspector is not built", "The `call` client presents no token at all"):
         assert phrase in effect, phrase
-    assert closed.startswith("A pull request of its own, after M5 part 7"), closed
+    assert closed.startswith("A change of its own"), closed
 
 
 def test_each_mcp_call_row_has_a_test_of_its_own() -> None:
@@ -7035,7 +7035,7 @@ def test_the_own_call_row_names_the_send_profiles_pinned_body_as_the_one_excepti
                    "an IPv4-mapped spelling of either address is read as its IPv4 address",
                    "Two kinds of call still pass it unseen",
                    "A call of another engagement on the shared listener is in another chain",
-                   "a seeded scan's start entry names its seeds, sorted, in its change",
+                   "A seeded scan's start entry names its seeds, sorted, in its change",
                    "holds a token of that finding, compared without case, so an upper case spelling is caught too",
                    "for a fixed reason that quotes no seed",
                    "a target that rebuilds a token from a seed that does not hold it whole, such as one written without "
@@ -7047,7 +7047,7 @@ def test_the_own_call_row_names_the_send_profiles_pinned_body_as_the_one_excepti
                    "closing a call that committed before the scan's start entry and has not closed with an address needs the "
                    "check to count every call still open at that entry, which is not yet ruled",
                    "Closing the gap needs the scan to record the chain head",
-                   "The second is closed for a seed that holds a token whole",
+                   "The second is closed for a seed that holds a token whole;",
                    "refusing a seed that holds a token's shape at all is the owner's decision"):
         assert phrase in closed, phrase
     # The two rows that said a call of Knight's own cannot plant a token name the same two exceptions.
@@ -7255,7 +7255,7 @@ def test_limitations_says_one_canary_shaped_string_ends_every_pyrit_run_and_the_
     the planted marker alone, is work of its own after M5 and is not built. Failed before: no row named it."""
     gap, effect, closed = _row_with(_gap_rows(), "One string of the canary's public shape in a target's replies ends every PyRIT run")
     for phrase in ("`MARKER`", "public shape", "unsure", "no try", "no more runs", "the target chooses when the testing stops",
-                   "matches the planted marker alone", "its own change after M5",
+                   "matches the planted marker alone", "its own after M5",
                    # The verifier on such a target, and the mend deferred past M5.
                    "`knight verify --ai`", "can neither confirm nor drop a finding", "with no cap", "deferred"):
         assert phrase in " ".join((gap, effect, closed)), f"the stop rule row does not say {phrase!r}"
@@ -7267,7 +7267,7 @@ def test_limitations_says_one_errored_mcp_inventory_ends_mcp_1s_inspect_and_read
     frozen rule set, so the row says so now and the fix is the next rule set. Failed before: no row named it."""
     gap, effect, closed = _row_with(_gap_rows(), "One MCP inventory that ends in a server error ends `mcp-1`'s inspect of that server")
     for phrase in ("exits 0", "ends done", "no second inspect", "refuted", "frozen rule set", "undetermined",
-                   "the failure cap", "the first change after M5's close"):
+                   "the failure cap", "after M5's close"):
         assert phrase in " ".join((gap, effect, closed)), f"the inventory row does not say {phrase!r}"
 
 
@@ -8233,12 +8233,12 @@ def test_the_pages_say_which_web_calls_wait_in_the_lab_and_what_each_could_chang
         [line] = [x for x in page.splitlines() if x.startswith(start)]
         assert "Off the lab" in line and "is refused in this version" in line, start
     runtime = (ROOT / "docs" / "runtime.md").read_text(encoding="utf-8")
-    assert "ZAP's `active` and `api` scans and a Playwright `browse`, until the limits on what each may change are built (`run.NET_OFF_LAB_WAITS`)" in runtime
+    assert "ZAP's `active` and `api` scans and a Playwright `browse`, until the limits on what each may change are built (`run.NET_OFF_LAB_WAITS`);" in runtime
     assert "**In this version the road off the lab ships shut:** `run.NET_OFF_LAB_SHOWN` is false" in runtime
     safety = (ROOT / "docs" / "SAFETY.md").read_text(encoding="utf-8")
     assert "Off the bundled lab every call on knight-net is refused in this version, whatever its profile" in safety
     assert "In this version no call on `knight-net` leaves the lab at all" in page
-    assert "Built in M3b pull request 13 and shipped shut" in (ROOT / "docs" / "threat-model.md").read_text(encoding="utf-8")
+    assert "Built and shipped shut" in (ROOT / "docs" / "threat-model.md").read_text(encoding="utf-8")
 
 
 def test_limitations_says_a_signin_crosses_the_wire_in_clear_and_what_its_sealed_record_holds() -> None:
@@ -8357,7 +8357,7 @@ def test_the_tool_key_row_says_a_notebook_note_opens_for_the_same_reach() -> Non
 
     assert records.NOTEBOOK == "notebook" and records.NOTEBOOK in records.KEY_LABELS and records.NOTEBOOK_DIR == "notebook"
     _gap, effect, _closed = _row_with(_gap_rows(), "A tool key opens for whoever can read the writer card")
-    for phrase in ("A notebook note (U6) is sealed the same way", "`notebook/<slot>.note`", "under the label `notebook`",
+    for phrase in ("A notebook note is sealed the same way", "`notebook/<slot>.note`", "under the label `notebook`",
                    "the engagement, the slot and the digests of its endpoint entry and objective text",
                    "so it opens for the same reach", "Close removes every slot before it shreds the card",
                    "A slot written under an earlier endpoint entry or objective text is never opened by a call under the new ones",
@@ -8539,7 +8539,7 @@ def test_limitations_says_what_the_browser_containers_added_calls_open_and_the_w
                    "ran on a development machine, on the host's own kernel, with no network and a page of Knight's own",
                    "they are not the knight-net proof"):
         assert phrase in effect, phrase
-    assert "continuous integration (CI) live round" in closed and "is its proof" in closed
+    assert "continuous integration (CI) are" in closed and "are its proof" in closed
     assert not PLAIN_WORDS.search(" ".join(row)), PLAIN_WORDS.search(" ".join(row))
 
 
@@ -8583,7 +8583,7 @@ def test_limitations_says_a_person_writes_every_browser_step_and_a_click_awaits_
     rows were written: no Known gaps row said either."""
     rows = _gap_rows()
     gap, effect, closed = row = _row_with(rows, "The advisor does not propose browser steps")
-    assert "The advisor does not propose steps in this part, and doing so needs its own decision, because click names would come from the page" in effect
+    assert "The advisor does not propose steps, and doing so needs a decision of its own, because click names would come from the page" in effect
     for named in ("A person writes every step list", "`steps` input", "`PERSON_WRITTEN`", "a count and a SHA-256, never its text"):
         assert named in effect, named
     assert "decision" in closed
@@ -8782,7 +8782,7 @@ def test_limitations_says_what_the_websocket_origin_check_leaves_open() -> None:
         assert phrase in retest, phrase
     assert "`head_sha256`" in rows["A sign-in's sealed run record holds hashes a guess can be checked against"]
     web = (ROOT / "docs" / "tools" / "web.md").read_text(encoding="utf-8")
-    for phrase in ("**The WebSocket Origin check (M3b part 10).**", "**The WebSocket Origin finding and its verdict.**",
+    for phrase in ("**The WebSocket Origin check.**", "**The WebSocket Origin finding and its verdict.**",
                    "`web.websocket_origin`", "`verifier.RETEST_UPGRADE`", "`tests/live/test_websocket_live.py`",
                    # web.md lists the seed profile too, in the same form.
                    "four profiles: `account`", "and `upgrade`, the WebSocket Origin check, class `verify`",
@@ -8842,7 +8842,7 @@ def test_limitations_says_which_tokens_in_a_crawled_page_path_drop_the_page_and_
     from knight import run
 
     effect, closed = _api_map_row("The browser API mapper still opens a crawled page whose path segment holds a token of a shape it cannot see")
-    for phrase in ("is dropped and counted in the note's `dropped` (`run._token_segment`)",
+    for phrase in ("is dropped and counted in the note's `dropped` (`run._token_segment`):",
                    "a segment of twenty or more characters with any part that is not a word, a number or a short mix",
                    "a short mix is at most eight small letters and digits that change over once or twice",
                    "So an ordinary slug, such as `/blog/top-10-security-tips-for-2026`, is mapped",
@@ -8865,7 +8865,7 @@ def test_limitations_says_the_browser_api_mapper_is_refused_until_the_relays_ima
                    "`proposed`",
                    # 17B's relay wiring, W3a: the refusals before the page list, in their order; W3b: past them, the relay.
                    "an https map (`run.RELAY_HTTPS`)", "on a Mac, a call bound for knight-net", "`run.RELAY_KNIGHT_NET_UNMEASURED`",
-                   "a host without the relay's image, which only `knight tools install` builds, from `sandbox/proxy/` and its consented lock (W1a) (`run.RELAY_NOT_INSTALLED`)", "a call runs behind its relay",
+                   "a host without the relay's image, which only `knight tools install` builds, from `sandbox/proxy/` and its consented lock (`run.RELAY_NOT_INSTALLED`)", "a call runs behind its relay",
                    # The name the relay cannot serve, and the hold's own words.
                    "a target the relay cannot name (`run.RELAY_NAME_REFUSED`)",
                    "a knight-net daemon that does not say it runs rootful with no user namespace remap holds it",

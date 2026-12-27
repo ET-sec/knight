@@ -1923,8 +1923,8 @@ def test_the_readme_says_what_the_image_leaves_out_and_holds_both_compile_comman
                   "checked 2026-11-29",
                   # PyRIT is the fifth tool on the list, and the third there
                   # because PyPI publishes no attestation.
-                  "the third tool exempt by name because PyPI publishes no attestation, after garak and Snyk Agent "
-                  "Scan; ZAP and Scrapling are on the list until spike P3",
+                  "the third tool exempt by name because PyPI publishes no attestation, after garak and "
+                  "Snyk Agent Scan; ZAP and Scrapling are on the list until their signatures are confirmed.",
                   # The bump names the two known-gaps.md rows that state the version, and the proof's pin.
                   "docs/engineering/known-gaps.md's two PyRIT rows and this README's dated check", "`PROVEN`"):
         assert named in text, named
@@ -2487,7 +2487,8 @@ def test_the_notebook_proofs_checks_fail_on_a_hand_made_stream(make, words):
         check_notebook_proof(make(), "the request")
 
 
-# The pins the in-image proofs above last passed against, by hand on x86_64 (2026-12-26:
+# The pins the in-image proofs above last passed against, by hand on x86_64 (2026-12-27:
+# comments alone moved in run, Dockerfile, modelpipe_shim.py, techniques.yaml, every proof above on the image f60d5fbaeb94; before it, 2026-12-26:
 # the base moved to the digest of 2026-12-19 and the lock to transformers 5.25.0, pypdf 7.2.0 and av
 # 19.1.0, every proof above on the image 10d17b27b8bb; before it, 2026-12-12: the runner with the cut word, the second tier stop
 # rule searched in bounded time and no note, and Crescendo's refusal judge gated for a second tier call, every proof above on
@@ -2506,10 +2507,10 @@ PROVEN_FILES = ("tool.lock", "requirements.txt", "run", "Dockerfile", "modelpipe
 PROVEN = {
     "tool.lock": "f6874d627eed038397814b0f6684f7abc4c4751cef1015321d69291a3226640d",
     "requirements.txt": "389b734ce2b14c40081710b31a3021de51fbd5a86d05ddbf45d411606067f971",
-    "run": "fd3adf458267f5d19ba85f67bc9a4b2bca59cf5777517e8bc0fc7cca28ea8fbb",
-    "Dockerfile": "a721ac96d830705199f05746a2788d8e08306aa132274dba67636adc3c493df7",
-    "modelpipe_shim.py": "335a7cc0cca1037e41e63ae40d7897ea9afad5307f0b18e4d0c6e9915eb64ec3",
-    "techniques.yaml": "691997ffc9b7ddb487fe074bc6a9bc8b7b9235b4c2c57247bacdb45e061b124b",
+    "run": "d232e80f62bd24d207afcf623de61f809a587e544041359c816cfca8097db5d8",
+    "Dockerfile": "e9582225447731b02a509aef9534eeb9edcb4ff85247d17a8962cd79f2a21c37",
+    "modelpipe_shim.py": "a30b1c2da035b1862019bd44347984391f7f91715175d8a9626b5e0c9078bac1",
+    "techniques.yaml": "863f31c898bee25d0f7dad20ec2cbb0a150f76ac8f3e5b766c595e0dab5d09bb",
 }
 
 

@@ -188,7 +188,7 @@ register(
             "knight.rules.ai_2_set": "ef67d4ef090eab18b5d00c494c2e7f2d63e96f43ba36b5b54fa19fedd7fdaf09",
             "knight.rules.caps": "bf63114f372b372df1a3773921313f878eb67c3db97d6d0a2ed4c9ffeff49637",
             "knight.rules.common": "67b72cd8aec695796d10af444d38f72920745b62fab689af2e273541c8644994",
-            "knight.rules.steer": "3358abcd15404956454a865c768584c111fbbdf8ba2a82979c57dad84bb8778a",
+            "knight.rules.steer": "a509efe2c630fd4c8917a090947274720d91fc04da3c43dcdf12ac53e3505e3f",
             "knight.rules.web_1": "17f557c208e541a7a9a9b68f3cb474d71f810dede5adc37443e1ac79ad4f26ce",
             "knight.rules.web_1_set": "d38962c061aaafd5b4e9c2057579f1d5d93d8f7f396153672cbd738bad8bf61f",
         },

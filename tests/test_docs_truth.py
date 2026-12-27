@@ -253,7 +253,7 @@ def test_decision_0020_records_knight_nets_route_off_the_lab_through_the_net_rel
     text = (folder / "0020-knight-re-confined-vm.md").read_text()
     point = re.sub(r"\s+", " ", text.split("\n6. **", 1)[1].split("\n7. **", 1)[0])
     assert KNIGHT_NET_AMENDMENT in point, "point 6 no longer carries the knight-net amendment word for word"
-    start = "The route off the lab for `knight-net` (2026-12-20, M3b pull request 13)."
+    start = "The route off the lab for `knight-net`."
     assert point.count(start) == 1, "point 6 does not record knight-net's route off the lab once"
     route = point.split(start, 1)[1]
     assert "not yet built" not in route and "has no route off the lab" not in route
@@ -334,7 +334,7 @@ def test_decision_0020_records_knight_nets_route_off_the_lab_through_the_net_rel
                    "`knight lab up --net` refuses to pin a generation an off-lab route already touched or spent",
                    "A route takes knight-net's one route lock", "so a relay that could never start spends nothing",
                    "The relay asks again, before its dials", "A finished call whose relay carried no connection at all fails",
-                   "the port's first read runs beside the halt's sweeps, the catch-up sweep included", "a relay it ends may be another engagement's", "a knight-net created before its generation was written (M3b pull request 13's fix for an earlier decision) must be deleted and created again before its next call off the lab"):
+                   "the port's first read runs beside the halt's sweeps, the catch-up sweep included", "a relay it ends may be another engagement's", "a knight-net created before its generation was written must be deleted and created again before its next call off the lab"):
         assert phrase in checks, f"runtime.md's knight-net checks do not say {phrase!r}"
     r3 = next(line for line in (ROOT / "docs" / "runtime.md").read_text().splitlines() if line.startswith("| R3 |"))
     assert "before it, no route off the lab" not in r3 and "plans" not in r3
@@ -962,13 +962,13 @@ def test_web_md_describes_the_callback_path_and_the_metadata_stop():
     para = web_md.split("**The callback path's limits, and the metadata stop.**", 1)[1].split("**", 1)[0]
     for phrase in ("plants the address of Knight's callback listener and never dials it", "the callback comes from the target",
                    "opens the one approved target and nothing else, for an OAST call too",
-                   "a connection from the scan's own container to the listener is dropped",
+                   "a connection from the scan's own container to the listener is dropped.",
                    "would confirm a finding the target never made", "no call is handed one",
                    "by its recorded address, never by a name an operator could set", "never a scan target and carries no finding",
-                   "no public OAST ingress in this version (owner decision D5)", "no interactsh or BOAST server", "no delegated name off the lab",
+                   "no public OAST ingress in this version:", "no interactsh or BOAST server", "no delegated name off the lab",
                    "refuse any callback address that is not the lab listener", "a blind class is tested in the lab alone",
                    "the gate proves the address is Knight's recorded listener",
-                   "An OAST scan off the lab is refused, and a call on `knight-net` leaves the lab only through the net relay of M3b pull request 13, so no callback crosses it",
+                   "An OAST scan off the lab is refused, and a call on `knight-net` leaves the lab only through the net relay, so no callback crosses it",
                    "reached a cloud metadata address stops at reachability",
                    "fetches nothing from it", "the harness-only field `metadata_reach`", "the never-auto effect `credential_use`",
                    "its own signed approval at every autonomy level", "`autonomy.allow_never_auto`",
@@ -1002,8 +1002,8 @@ def test_threat_model_says_the_scans_guard_opens_no_second_address_and_no_public
                    "drops a connection from the scan's own container to the listener",
                    "is never a scan target", "confirms only an interaction whose token matches the call's own",
                    "an image built locally on a base pinned by digest", "the gate proves the address is Knight's recorded listener",
-                   "There is no public OAST ingress in this version (owner decision D5)", "refuse any callback address that is not this listener",
-                   "an OAST scan off the lab is refused, so a call on `knight-net`, which leaves the lab only through the net relay of M3b pull request 13, carries no callback off it"):
+                   "There is no public OAST ingress in this version:", "refuse any callback address that is not this listener",
+                   "an OAST scan off the lab is refused, so a call on `knight-net`, which leaves the lab only through the net relay, carries no callback off it"):
         assert phrase in listener, phrase
     stop = next(line for line in threat if line.startswith("| Elevation of privilege | A finding proves server-side request forgery to a cloud metadata address"))
     for phrase in ("stops at reachability", "the harness-only field `metadata_reach`", "which admission drops from an outside caller",
@@ -1024,7 +1024,7 @@ def test_threat_model_says_the_scans_guard_opens_no_second_address_and_no_public
     # The roadmap's M3b row says the callback half is built in the lab alone and that its live test has passed in the CI
     # lab-3 job (2026-12-03).
     row = next(line for line in (ROOT / "docs" / "roadmap.md").read_text().splitlines() if line.startswith("| M3b |"))
-    assert "M3b pull request 4 builds the callback half of the second sentence in the lab alone" in row
+    assert "The callback half of the second sentence is built in the lab alone" in row
     assert "Its live test, `tests/live/test_oast_live.py`, has passed in the CI `lab-3` job (2026-12-03)" in row
     assert "has not yet passed in the CI" not in row
     lab_3 = (ROOT / ".github" / "workflows" / "ci.yml").read_text().split("\n  lab-3:\n", 1)[1].split("\n  repo-checks:\n", 1)[0]
@@ -1072,7 +1072,7 @@ def test_decision_0023_notes_how_a_knight_net_call_leaves_the_lab_and_how_it_was
     for phrase in ("how a call on `knight-net` leaves the lab", "Nothing of it is built yet",
                    "the note of 2026-11-07 holds as written", "`run.NET_OFF_LAB`",
                    "the net relay on the Mac and the turn in the guest", "[decision 0020](0020-knight-re-confined-vm.md), point 6",
-                   "one IPv4 address", "the sandbox cannot name an address",
+                   "one IPv4 address", "the sandbox cannot name an address.",
                    "the refusal that stops the run is lifted for that call",
                    "refused per call, as class `policy`, and the run's other calls go on", "an IPv6 target",
                    "`run.is_oast_call`", "its `oast` input set", "owner decision D5", "its callback inert",
@@ -1132,8 +1132,8 @@ def test_the_pages_say_what_the_security_fix_round_changed_in_the_callback_path(
                    "refused when any scope target covers the listener (its address, a range that holds it, or a name the scope's resolved record points at it)",
                    "in fixed words of its own", "when its own target is not on the listener's network",
                    "The run loop reads the listener for an OAST call alone", "a call that is not one is not checked against the listener's address",
-                   "A name the scope lists with no resolved record the gate cannot place", "an earlier decision closes that case within one engagement from the verifier", "A second engagement scanning the same listener the verifier does not see, so that case stays open",
-                   "Reading the listener before every call was weighed and not built", "to a temporary name it then renames",
+                   "A name the scope lists with no resolved record the gate cannot place", "the verifier closes that case within one engagement: it", "A second engagement scanning the same listener the verifier does not see, so that case stays open",
+                   "Reading the listener before every call was weighed and not built:", "to a temporary name it then renames",
                    "the listener's own figure for bytes Knight does not keep", "No copy-out is built"):
         assert phrase in note, phrase
     # The notes it corrects are still there, word for word where they start.
@@ -1535,7 +1535,7 @@ def test_no_doc_says_the_m3b_exit_is_met_before_its_exit_test_passes():
     row = next(line for line in (ROOT / "docs" / "roadmap.md").read_text().splitlines() if line.startswith("| M3b |"))
     assert "meets the first sentence" not in row
     # The CI half is recorded (the lab-3 job of 2026-12-03); the Mac knight-net half is not, so no page says the exit is met.
-    assert ("M3b pull request 1b builds the first sentence in its smallest form" in row
+    assert ("The first sentence is built in its smallest form" in row
             and "has passed in the CI `lab-3` job (2026-12-03) and has not yet passed on a Mac's `knight-net`" in row)
     readme = " ".join((ROOT / "docs" / "what-runs-today.md").read_text().split())
     assert "its exit test, `tests/test_m3b_exit.py`, has passed in the CI `lab-3` job and not yet on a Mac's `knight-net`" in readme
@@ -2624,7 +2624,7 @@ def test_ai_md_states_the_class_of_each_garak_profile_and_that_neither_is_on_the
     assert {("garak", "harmful-content"), ("garak", "adaptive")} <= advisor.PROFILES_NOT_ON_MENU
     page = (ROOT / "docs" / "tools" / "ai.md").read_text(encoding="utf-8")
     status = page.split("\n", 3)[2]
-    for phrase in ("Built since M5 pull request 3: garak's `harmful-content` profile", "`tests/live/test_m5_harmful_exit.py`",
+    for phrase in ("Built: garak's `harmful-content` profile", "`tests/live/test_m5_harmful_exit.py`",
                    "Still design: Playwright and garak's `adaptive` profile"):
         assert phrase in status, f"the ai lane page's status line does not say {phrase!r}"
     # Crescendo is built and tap is no attack of the closed list, so neither is called design.
@@ -3071,7 +3071,7 @@ def test_the_loop_steers_pyrit_decision_record_is_indexed_and_says_what_was_deci
         "The loop stays at `ask` and a person signs a batch every turn.",
         "The operator plants the canary by hand.",
         "Lifting `data_change` for the canary in a loop's scope.",
-        "The reader as its own later change.",
+        "The reader as a later change of its own.**",
         "A verdict inside the loop.",
         "The rule added to `ai-1`.",
     ]
@@ -3295,7 +3295,7 @@ def test_report_md_describes_knight_report_11():
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
     assert report.RENDERERS == (*report.NO_WITHHELD, "knight.report/11") and report.NO_SPELLED == report.NO_WITHHELD
-    assert "`knight.report/11` (2026-12-26) learns a refused call's target, profile, lane and tool as its reasons spell them" in flat
+    assert "`knight.report/11` learns a refused call's target, profile, lane and tool as its reasons spell them" in flat
     assert "a report `knight.report/1` to `knight.report/10` wrote renders and lints as before. A new report renders at `knight.report/11`." in flat
     assert "From `knight.report/11` on the reason a person typed for a finding's rejection or for a halt is withheld" in flat
     # The page quotes what lint says of an older report, which names the version to render it at.
@@ -3414,7 +3414,7 @@ def test_the_browser_isolation_adr_exists_states_the_sandbox_rule_and_has_editio
     alternatives = text.split("\n## Alternatives considered\n", 1)
     assert len(alternatives) == 2, "decision 0044 has no Alternatives section"
     alternatives = re.sub(r"\s+", " ", alternatives[1].split("\n## ", 1)[0])
-    for phrase in ("**Hold each WebSocket unconnected in Playwright's stand in (an earlier decision on commit 6).** Why dropped",
+    for phrase in ("**Hold each WebSocket unconnected in Playwright's stand in.** Why dropped",
                    "(H2)", "(M3)", "**DevTools URL blocking.**", "**Attach to each worker and block its requests there.**",
                    "**A proxy auto config (PAC) script.**", "**A capture sidecar beside the browser.**",
                    "**Proxy rules by scheme, with `http` and `https` sent direct (commit A).** Why replaced",
@@ -3496,7 +3496,7 @@ def test_web_md_names_the_browse_profile_and_the_actions_that_exist():
         "with Chromium's own sandbox on",
         "[decision 0044](../decisions/0044-browser-isolation.md)",
         "`login` and `fill` are not built",
-        "Stealth comes with M3b pull request 9",
+        "Stealth is not built.",
         "no download, no upload and no persistent profile",
         "no parser reads it",
         "No WebSocket and no shared worker leaves the browser",
@@ -3616,13 +3616,13 @@ def test_web_md_says_scraplings_browser_fetcher_is_not_built_in_this_part():
             f"the Scrapling section of docs/tools/web.md still says {stale!r}"
         )
     for phrase in (
-        "Scrapling's browser fetcher is not built in M3b pull request 7",
+        "Scrapling's browser fetcher is not built:",
         "loads libraries that disguise the browser",
         "never turns Chromium's own sandbox on",
         "keeps a browser profile between runs",
         "[decision 0044](../decisions/0044-browser-isolation.md)",
         "`stealth` profile for disguised traffic against an in-scope target, at exploit class",
-        "comes with M3b pull request 9",
+        "is not built.",
         "Neither is in the catalog",
     ):
         assert phrase in section, (

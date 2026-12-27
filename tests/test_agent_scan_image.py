@@ -560,7 +560,7 @@ def test_the_requirements_name_the_wheel_the_lock_pins_and_no_index():
 
 # The patched client's bytes, and the bytes of the file it replaces: agent_scan/mcp_client.py of the wheel tool.lock
 # pins, as that wheel's .dist-info/RECORD lists it. A change to either shows in this file too.
-CLIENT_SHA256 = "120232c2ce8546ccee4f806e05766135d846e607cfa6eda15548a2292e2d41f5"
+CLIENT_SHA256 = "da78b4856af6fb003e7a58178fc916a1033a138856d633c945bc157cf45c0e05"
 UPSTREAM_CLIENT_SHA256 = "9fe3cee7172737c35a043097b2784f12ed5ff76e25a1d24e5b17fc894cf5f2d7"
 HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 

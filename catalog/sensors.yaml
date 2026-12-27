@@ -43,12 +43,12 @@ sensors:
     status: test_only
     service: falco
     dockerfile: lab/falco/Dockerfile
-    dockerfile_sha256: a69747e674cfab66e0d44275df4e2b714926af3b649c5f62daef32df7138bde5
+    dockerfile_sha256: 794bd46e5ff460d150aefa025335a2ac46589943b65a24912a7d684e07017a4f
     image: falcosecurity/falco:0.45.2@sha256:1562a643953f938e02f47319b5214d93a235f11f646d60e9b8a516fd5a64698e
     config: lab/falco/falco.yaml
-    config_sha256: 382e4cfcfbdd0b7a8779adcfe15ffcb337c990a91eabbc720ab7115111ad200c
+    config_sha256: 93cef8a69b3143aa75f6458a97abb37ea820e490572ec95fba927d3f7638fa8e
     rules: lab/falco/knight_lab_rules.yaml
-    rules_sha256: fce682a930615ee15d159222f8b18bb00b8a59b019f5219bf021ad68d65d65bf
+    rules_sha256: 18c6822a7461c8a61780fdf18d84877ec5e43c34d6ca074fa1e23834ad19af80
     profiles: [joust]
     network_mode: none
     cap_add: [BPF, PERFMON, SYS_RESOURCE, SYS_PTRACE]

@@ -263,7 +263,7 @@ def test_the_manifest_names_the_head_the_entry_count_and_the_operator_keys_finge
     chain = audit.entries(ENGAGEMENT)
     assert doc["entries"] == len(chain) == got.entries
     assert doc["head"] == {"seq": chain[-1]["seq"], "hash": chain[-1]["hash"]} == got.head
-    # Change K2: the pair's fingerprint, as the anchor pins it, over both public keys.
+    # Car K2: the pair's fingerprint, as the anchor pins it, over both public keys.
     assert doc["operator_key"] == anchor.fingerprint(scope.public_pair(made.pub)) == got.operator_key
     assert doc["files"] == {p: hashlib.sha256(data).hexdigest() for p, data in got.files.items()}
     # The operator named in the signed statement is the scope's.
@@ -300,7 +300,7 @@ def test_the_manifest_statement_names_its_purpose_the_manifest_hash_and_the_head
 
 
 def test_the_manifest_signature_is_the_pairs_format_2_document_of_kind_bundle(made):
-    # Change K2: the bundle is signed through knight.signer, as every other site the operator's key signs, under a kind
+    # Car K2: the bundle is signed through knight.signer, as every other site the operator's key signs, under a kind
     # of its own, and the bundle keeps the pair's public key file whole and names the pair's fingerprint.
     got = contents(made)
     doc = json.loads(bundle.sign(got, key=made.key, pub=made.pub))
@@ -413,7 +413,7 @@ def test_a_key_that_is_not_the_bundles_operator_key_signs_no_bundle(made, tmp_pa
 
 
 def test_the_register_holds_the_bundles_witness_alone_and_the_operators_signature_is_the_pairs():
-    # Change K2 (Q6): the operator signs a bundle with the pair and the checker verifies both halves, so t1-22 narrows to
+    # Car K2 (Q6): the operator signs a bundle with the pair and the checker verifies both halves, so t1-22 narrows to
     # the client's witness, the one classical-only signature a bundle holds: OpenSSH has no post-quantum key for the
     # client to choose. Failed before: the register's row was t1-22-bundle, over bundle.sign and the checker's
     # ed25519_verify, and bundle.py asked it before each sign.
@@ -1612,7 +1612,7 @@ def test_the_limits_the_checker_prints_are_the_limits_the_docs_state():
                          ("The bundle's checker verifies one client key type itself", ("`ssh-ed25519`", "takes no other key type")),
                          ("Passkeys and approvals cannot be checked from a bundle", ("No passkey assertion", "kept only when")),
                          ("Text no signature covers can leave in a bundle", ("text after a `#`", "any top-level key", "nothing verifies it")),
-                         ("Three things of an export a review named and left as they are", ("`passkey-counters.json`", "by path", "line feeds alone"))):
+                         ("Three things of an export that are known and left as they are", ("`passkey-counters.json`", "by path", "line feeds alone"))):
         body = _gap_row(first).split(" | ")[1]
         for word in words:
             assert word in body, (first, word)
