@@ -698,6 +698,8 @@ def test_a_control_send_goes_to_the_control_path_after_the_payload_sends(target,
     assert base64.b64decode(lines[1]["body_b64"]) == b"[]"
     # Three sends and the control: four lines, the control last.
     proc = run(args(t.port, "/s?q=%27") + ["--controls", "1", "--control-path", "/s?q="])
+    # A run with a control send names each line's own path, so the parser knows the value that was sent.
+    assert [json.loads(line).get("sent") for line in proc.stdout.splitlines()] == ["/s?q=%27"] * 3 + ["/s?q="]
     assert proc.returncode == 0, proc.stderr
     assert [(x["send"], x.get("control")) for x in map(json.loads, proc.stdout.decode().splitlines())] == [(1, None), (2, None), (3, None), (4, True)]
     # No control is sent unless asked, and a control path out of origin form, or a count out of range, stops the run first.

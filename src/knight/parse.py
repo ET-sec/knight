@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import calendar
 import hashlib
+import html
 import ipaddress
 import json
 import re
@@ -29,7 +30,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime
 from types import MappingProxyType
 from typing import Any, NamedTuple
-from urllib.parse import quote, urljoin, urlsplit, urlunsplit
+from urllib.parse import quote, quote_plus, unquote, unquote_plus, urljoin, urlsplit, urlunsplit
 
 import defusedxml
 from defusedxml.ElementTree import DefusedXMLParser
@@ -1075,6 +1076,59 @@ def _page_run(m: re.Match[bytes]) -> bytes:
     return PAGE_WORD.sub(_page_word, run)
 
 
+# The code a page gives one inline script or style, new each time: no part of what the page says. Its quotes stay,
+# as they do where the token rule takes a long one out, so a proof written before this rule still matches its page. One
+# without quotes is taken here only when it is too short to be a token, for the same reason.
+PAGE_NONCE = re.compile(rb"""(?i)(\bnonce[ \t]{0,8}=[ \t]{0,8})(?:(")[^"]{0,256}"|(')[^']{0,256}'|[^\s"'<>]{1,13}(?=[\s>]))""")
+# The path and query of one request as the replay tool names it (containers/replay/replay.py PATH and MAX_PATH).
+REPLAY_SENT = re.compile(r"/(?!/)[\x21\x22\x24-\x5b\x5d-\x7e]*")
+REPLAY_SENT_MAX = 1024
+
+
+def _sent_value(docs: list[Any]) -> str | None:
+    """The attacked parameter's value as a replay with a control send sent it, from the path each line names: the one
+    part of the query the control line leaves empty. None for output of a tool that names no path, as an older one's."""
+    sent = [doc.get("sent") for doc in docs]
+    if sent == [None] * len(docs):
+        return None
+    if not all(isinstance(s, str) and len(s) <= REPLAY_SENT_MAX and REPLAY_SENT.fullmatch(s) for s in sent) or len(set(sent[:-1])) != 1:
+        raise ParseError("replay output names no one path for its sends")
+    attack, harmless = (s.partition("?") for s in (sent[0], sent[-1]))
+    parts, empty = attack[2].split("&"), harmless[2].split("&")
+    differ = [(one, other) for one, other in zip(parts, empty, strict=False) if one != other]
+    if attack[0] != harmless[0] or len(parts) != len(empty) or len(differ) != 1:
+        raise ParseError("replay output's control send does not differ from its sends by one value")
+    one, other = differ[0]
+    if other != one.partition("=")[0] + "=":
+        raise ParseError("replay output's control send does not leave the value empty")
+    return one[len(other):]
+
+
+def sent_spellings(value: str) -> tuple[bytes, ...]:
+    """The ways a page may write back the `value` a request sent, longest first: as sent, decoded, and each of those as
+    HTML, JSON, or a part of another address writes it, its escapes in either case. A spelling of three letters or
+    digits or fewer is left out, since it stands in words of the page's own. A longer one is cut wherever it stands: a
+    value that is a word of the page takes that word with it, and a value of one sign takes every such sign, from the
+    attack's page and the harmless one alike. So the cut can make two pages one, which keeps a finding open."""
+    plain = {value, unquote(value), unquote_plus(value)}
+    out = set(plain)
+    for text in plain:
+        marked = html.escape(text)
+        out |= {html.escape(text, quote=False), text.replace("'", "\\'"), text.replace("'", "''")}
+        for quote_mark in ("&#x27;", "&#39;", "&#039;", "&apos;"):
+            quoted = marked.replace("&#x27;", quote_mark)
+            template = quoted.replace("=", "&#x3D;").replace("`", "&#x60;")  # as Handlebars writes it; Mustache takes `/` too
+            out |= {quoted, quoted.replace("&quot;", "&#34;"), template, template.replace("/", "&#x2F;")}
+        written = json.dumps(text)[1:-1]
+        out |= {written, written.replace("/", "\\/"), json.dumps(text, ensure_ascii=False)[1:-1],
+                *(re.sub(f"[{marks}]", lambda m, form=form: f"\\u{format(ord(m.group(0)), form)}", written) for marks in ("<>&", "<>&'") for form in ("04x", "04X"))}
+        for safe in ("", "/", "!'()*~", "/!'()*~"):
+            out |= {quote(text, safe=safe), quote_plus(text, safe=safe)}
+    out |= {re.sub(r"%[0-9A-Fa-f]{2}", lambda m: m.group(0).lower(), text) for text in out}
+    kept = {text.encode("utf-8", "replace") for text in out if len(text) > 3 or not text.isalnum()}
+    return tuple(sorted(kept - {b""}, key=lambda b: (-len(b), b)))
+
+
 def page_sha256(body: bytes) -> str | None:
     """A second SHA-256 of a page, of its body with numbers and long tokens left out, so a time, a count, a build's file
     name or a form token in it does not make it another page. A token is a run of 20 or more letters,
@@ -1082,10 +1136,34 @@ def page_sha256(body: bytes) -> str | None:
     or more between its `/`, `_` and `-`; or, in a run of 8 or more, each part between them that holds a digit. So two
     addresses or two joined words that differ in a word stay two pages. None when no letter is left, since such a page
     has no words to tell it by, and for a body that starts with `{` or `[`, whose numbers may be what it says, such as
-    `{"code":403}`: either is held to its hash alone."""
-    if body.removeprefix(b"\xef\xbb\xbf").lstrip()[:1] in (b"{", b"["):
+    `{"code":403}`: either is held to its hash alone. A retest is held to this digest alone."""
+    if _is_json(body):
         return None
     left = re.sub(rb"[0-9]+", b"", PAGE_RUN.sub(_page_run, body))
+    return hashlib.sha256(left).hexdigest() if re.search(rb"[A-Za-z\x80-\xff]", left) else None
+
+
+# An id a JSON reply gives each request: its groups of letters alone would else be words.
+JSON_ID = re.compile(rb"\b[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\b|\b[0-9A-Fa-f]{16,}\b")
+
+
+def _is_json(body: bytes) -> bool:
+    return body.removeprefix(b"\xef\xbb\xbf").lstrip()[:1] in (b"{", b"[")
+
+
+def words_sha256(body: bytes, sent: tuple[bytes, ...] = ()) -> str | None:
+    """The digest of the words of a page or a JSON body with more left out than page_sha256 leaves: each spelling of the value the
+    replay sent (sent_spellings), its scripts' nonces, and the ids of a JSON reply. It has one use alone: to see that every request
+    of a replay got one page, so the replies drop nothing (web._says_nothing). It is asked beside
+    page_sha256 and never in its place, so it can only keep a finding open, and no retest is ever held to it."""
+    return _page_words(JSON_ID.sub(b"", body) if _is_json(body) else body, sent)
+
+
+def _page_words(body: bytes, sent: tuple[bytes, ...]) -> str | None:
+    """The SHA-256 of a body less the spellings of the value sent, its nonces, its long tokens and its numbers."""
+    for spelling in sent:
+        body = body.replace(spelling, b"")
+    left = re.sub(rb"[0-9]+", b"", PAGE_RUN.sub(_page_run, PAGE_NONCE.sub(lambda m: m.group(1) + 2 * (m.group(2) or m.group(3) or b""), body)))
     return hashlib.sha256(left).hexdigest() if re.search(rb"[A-Za-z\x80-\xff]", left) else None
 
 
@@ -1176,7 +1254,9 @@ def replay_v1(data: bytes) -> list[dict[str, Any]]:
     SHA-256, its length and which of the table's fixed markers it holds, and
     the raw output stays in the evidence store. In a replay with a control line
     each record also holds page_sha256, the second digest a page is told by
-    (page_sha256), unless the page has none; no other replay's record does.
+    (page_sha256), unless the page has none, and words_sha256, which the drop rule alone reads; no
+    other replay's record holds either. The path each line of such a replay names gives the value that was sent, which
+    is cut out of every page before that digest (_sent_value); no record keeps it.
     """
     if len(data) > MAX_INPUT:
         raise ParseError(f"replay output is larger than {MAX_INPUT} bytes")
@@ -1199,10 +1279,13 @@ def replay_v1(data: bytes) -> list[dict[str, Any]]:
     if len(records) - len(controls) > REPLAY_SENDS:
         raise ParseError(f"replay output holds more than {REPLAY_SENDS} payload lines")
     if controls:
+        value = _sent_value(docs)
+        sent = sent_spellings(value) if value is not None else ()
         for record, doc in zip(records, docs, strict=True):
-            digest = page_sha256(base64.b64decode(doc["body_b64"]))
-            if digest is not None:
-                record["page_sha256"] = digest
+            body = base64.b64decode(doc["body_b64"])
+            for key, digest in (("page_sha256", page_sha256(body)), ("words_sha256", words_sha256(body, sent))):
+                if digest is not None:
+                    record[key] = digest
     return records
 
 

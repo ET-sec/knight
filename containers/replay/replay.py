@@ -80,7 +80,8 @@ certificate that verifies. Plain http goes to the proxy in absolute form,
 http://<Host header><path>, which the proxy sends on in origin form.
 
 Output is JSON Lines on stdout, one line per send, the control last and
-marked `control: true`: `send` (from 1),
+marked `control: true`: `send` (from 1), in a run with a control send `sent`,
+the path and query of that line's own request,
 `request_sha256` of the request as the target receives it, in origin form,
 which is the exact bytes written except for an http request line in absolute
 form (null when the request was not written whole), `status`, `headers` as
@@ -238,7 +239,8 @@ def tls_context(trust: str, proxied: bool = False) -> ssl.SSLContext:
 def send(n: int, a: argparse.Namespace, context: ssl.SSLContext | None, control: bool = False) -> dict:
     """One send, to --path, or to --control-path for the control. Whatever arrived before the deadline is kept: the
     status line, the headers and the body read so far."""
-    out: dict = {"send": n, **({"control": True} if control else {}), "request_sha256": None, "status": None, "headers": [], "body_b64": "",
+    out: dict = {"send": n, **({"control": True} if control else {}), **({"sent": a.control_path if control else a.path} if a.controls else {}),
+                 "request_sha256": None, "status": None, "headers": [], "body_b64": "",
                  "body_truncated": False, "started": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")}
     deadline = time.monotonic() + DEADLINE_SECONDS
     if a.proxy_port is None:

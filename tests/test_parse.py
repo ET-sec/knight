@@ -779,6 +779,121 @@ def test_two_pages_that_differ_in_a_word_beside_a_number_keep_two_second_digests
     assert None not in (parse.page_sha256(one), parse.page_sha256(other)) and parse.page_sha256(one) != parse.page_sha256(other)
 
 
+# A sign-in page that repeats the address it was asked for differs from the one the
+# control send got by the value alone, and read as another page.
+ATTACK, HARMLESS = "/rest/products/search?q=apple%27%28%3Cb%3E&sort=up", "/rest/products/search?q=&sort=up"
+REPEATS = {
+    "as sent": "apple%27%28%3Cb%3E", "decoded": "apple'(<b>", "in HTML": "apple&#x27;(&lt;b&gt;", "in HTML, the quote by number": "apple&#39;(&lt;b&gt;",
+    "in another address": "apple%2527%2528%253Cb%253E", "in another address, small escapes": "apple%27%28%3cb%3e", "in JSON": "apple'(\\u003cb\\u003e",
+    "as encodeURIComponent writes it": "apple'(%3Cb%3E",
+}
+# What Mustache and Handlebars write for a value with `/`, `=` and a backtick in it.
+TEMPLATES = {"Mustache": "&#39; OR 1&#x3D;1 &#x2F;* &#x60;", "Handlebars": "&#x27; OR 1&#x3D;1 /* &#x60;"}
+
+
+@pytest.mark.parametrize("repeated", TEMPLATES.values(), ids=TEMPLATES)
+def test_a_value_as_a_template_writes_it_is_cut(repeated):
+    attack, harmless = asked((f"<p>Sign in to see {repeated}</p>", "<p>Sign in to see </p>"), "/s?q=%27%20OR%201=1%20/*%20%60", "/s?q=")
+    assert attack["words_sha256"] == harmless["words_sha256"]
+
+
+def asked(page, attack=ATTACK, harmless=HARMLESS):
+    """The records of one attack send and its control, each reply `page` with what the page repeats of its request."""
+    lines = [json.loads(line) for line in replay_lines({"sent": attack}, {"sent": harmless, "control": True}).splitlines()]
+    for line, repeated in zip(lines, page, strict=True):
+        line["body_b64"] = base64.b64encode(repeated.encode()).decode()
+    return parse.parse("replay_v1", "".join(json.dumps(line) + "\n" for line in lines).encode())
+
+
+@pytest.mark.parametrize("repeated", REPEATS.values(), ids=REPEATS)
+def test_a_page_that_repeats_the_value_it_was_sent_keeps_one_digest_of_its_words(repeated):
+    sign_in = "<title>Sign in</title><form action=/login><input name=next value='/search?q=%s'></form>"
+    attack, harmless = asked((sign_in % repeated, sign_in % ""))
+    assert attack["body_sha256"] != harmless["body_sha256"] and attack["words_sha256"] == harmless["words_sha256"]
+    assert "sent" not in attack and "sent" not in harmless
+    # The digest a retest reads is made as if nothing had been sent.
+    assert [r["page_sha256"] for r in (attack, harmless)] == [parse.page_sha256((sign_in % s).encode()) for s in (repeated, "")]
+    # A page with other words is another page still.
+    attack, harmless = asked((f"<p>No results for {repeated}</p>", "<p>Apple Juice</p>"))
+    assert attack["words_sha256"] != harmless["words_sha256"] and attack["page_sha256"] != harmless["page_sha256"]
+
+
+def test_a_value_is_cut_from_both_pages_alike_and_a_short_one_from_neither():
+    # The control's page may hold the value as a word of its own: it goes from both, so both are still one page.
+    page = "<p>Sort by apple</p>"
+    attack, harmless = asked((page, page), "/s?q=apple", "/s?q=")
+    assert attack["words_sha256"] == harmless["words_sha256"] == parse.words_sha256(b"<p>Sort by </p>")
+    assert attack["page_sha256"] == harmless["page_sha256"] == parse.page_sha256(page.encode())
+    assert parse.sent_spellings("in") == () and b"apple" in parse.sent_spellings("apple") and b"'(" in parse.sent_spellings("%27%28")
+    assert parse.words_sha256(b"<p>Sign in</p>", parse.sent_spellings("in")) == parse.words_sha256(b"<p>Sign in</p>")
+    assert parse.words_sha256(b'{"q":"apple"}', parse.sent_spellings("apple")) == parse.words_sha256(b'{"q":""}')
+
+
+def test_a_page_whose_scripts_alone_have_a_new_nonce_is_one_page_by_its_words():
+    page = b"<title>Sign in</title><script nonce%s>go()</script>"
+    for one, other in ((b'="aXk2p"', b'="Qz/8r"'), (b"='aXk2p'", b"='Qz/8r'"), (b"=aXk+p", b"=Qz/8r="), (b' = "aXk2p"', b' = "Qz/8r"')):
+        assert parse.words_sha256(page % one) == parse.words_sha256(page % other) != parse.words_sha256(page.replace(b"go()", b"stop()") % one), one
+        # A retest does not leave a short nonce out, so such a page never reads fixed.
+        assert parse.page_sha256(page % one) != parse.page_sha256(page % other), one
+
+
+def test_a_proof_written_before_the_nonce_rule_still_matches_its_page():
+    # The rule before took a long nonce out as a token and left its quotes, or the bare name.
+    for nonce, left in ((b'="aB3dE5fG7hJ9kL1mN3pQ5r"', b'=""'), (b"='aB3dE5fG7hJ9kL1mN3pQ5r'", b"=''"), (b"=9f86d081884c7d659a2feaa0c55ad015", b"=")):
+        page = b"<title>Sign in</title><script nonce%s>go()</script>"
+        assert parse.page_sha256(page % nonce) == hashlib.sha256(page % left).hexdigest(), nonce
+
+
+def test_a_json_body_has_a_digest_of_its_words_and_none_a_retest_reads():
+    # Ids, numbers and tokens are left out, so a refusal is one page whatever its id.
+    walls = [b'{"error":"sign in first","id":"%s","at":%d}' % (i, n) for n, i in enumerate(
+        (b"3f9a1c7e-abcd-4e5f-beef-0123456789ab", b"9f86d081-dead-4c7d-a2fe-aa0c55ad015b", b"9f86d081884c7d659a2feaa0c55ad015"))]
+    assert len({parse.words_sha256(w) for w in walls}) == 1 and {parse.page_sha256(w) for w in walls} == {None}
+    assert parse.words_sha256(b'{"data":[]}') not in (None, parse.words_sha256(walls[0])) and parse.words_sha256(b'{"":12}') is None
+    records = parse.parse("replay_v1", replay_lines({}, {"control": True}, body=walls[0]))
+    assert [("page_sha256" in r, r["words_sha256"]) for r in records] == [(False, parse.words_sha256(walls[0]))] * 2
+    assert "words_sha256" not in parse.parse("replay_v1", replay_lines({}, {}, body=walls[0]))[0]
+
+
+def test_a_replay_that_names_no_path_is_read_as_before():
+    # Output of the tool before it named each line's path, which an older run's evidence holds.
+    records = parse.parse("replay_v1", replay_lines({}, {"control": True}, body=b"<p>apple</p>"))
+    assert [(r["page_sha256"], r["words_sha256"]) for r in records] == [(parse.page_sha256(b"<p>apple</p>"), parse.words_sha256(b"<p>apple</p>"))] * 2
+
+
+@pytest.mark.parametrize(("sends", "says"), [
+    (({"sent": ATTACK}, {"control": True}), "names no one path"),
+    (({"sent": 7}, {"sent": HARMLESS, "control": True}), "names no one path"),
+    (({"sent": "//other.example/?q=1"}, {"sent": "//other.example/?q=", "control": True}), "names no one path"),
+    (({"sent": "/?q=" + "a" * 2048}, {"sent": "/?q=", "control": True}), "names no one path"),
+    (({"sent": ATTACK}, {"sent": ATTACK + "x"}, {"sent": HARMLESS, "control": True}), "names no one path"),
+    (({"sent": ATTACK}, {"sent": ATTACK, "control": True}), "does not differ from its sends by one value"),
+    (({"sent": ATTACK}, {"sent": "/rest/products/search?q=&sort=", "control": True}), "does not differ from its sends by one value"),
+    (({"sent": ATTACK}, {"sent": "/other?q=&sort=up", "control": True}), "does not differ from its sends by one value"),
+    (({"sent": "/s?q=ab"}, {"sent": "/s?q=a", "control": True}), "does not leave the value empty"),
+])
+def test_a_replay_whose_paths_do_not_differ_by_one_emptied_value_is_refused(sends, says):
+    with pytest.raises(parse.ParseError, match=says):
+        parse.parse("replay_v1", replay_lines(*sends))
+
+
+def test_the_sent_path_is_held_to_the_form_the_tool_takes():
+    text = (Path(__file__).resolve().parents[1] / "containers/replay" / "replay.py").read_text(encoding="utf-8")
+    assert f'PATH = re.compile(r"{parse.REPLAY_SENT.pattern}")' in text and f"MAX_PATH = {parse.REPLAY_SENT_MAX}" in text
+
+
+def test_the_longest_value_and_body_are_read_in_linear_time():
+    started = time.monotonic()
+    for unit in ("a", "%27", "'\"<&", "%"):
+        spellings = parse.sent_spellings((unit * 1024)[:1024])
+        assert 0 < len(spellings) < 256
+        for page in (unit, unit * 1023 + "b", "nonce='"):
+            body = (page.encode() * (parse.REPLAY_BODY // len(page) + 1))[:parse.REPLAY_BODY]
+            assert len(body) == parse.REPLAY_BODY
+            parse.words_sha256(body, spellings)
+    assert time.monotonic() - started < 10
+
+
 def test_a_joined_word_whose_number_grows_is_the_same_page():
     assert parse.page_sha256(b"<li id=item-99>") == parse.page_sha256(b"<li id=item-100>") is not None
 

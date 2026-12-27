@@ -589,7 +589,9 @@ def _dropped(seen: Sequence[str]) -> str:
 # What a drop's reason adds when a reply was a page that is not there: the miss alone names no status for most rows.
 RESTS_ON = "; it rests on status {}"
 # What the drop of a row that reads the page says of its own limit: there is no first page to compare
-# with, and a sign-in page that repeats the address it was asked for differs from the one without the attack value.
+# with, and a sign-in page that repeats the address it was asked for in a spelling parse.sent_spellings does not know
+# differs from the one without the attack value. The chain reader holds a verdict to these very words
+# (findings._web_judged_again), so they stay as they are.
 HIDES = "; a page that repeats the request can hide the finding"
 
 
@@ -705,11 +707,13 @@ def _says_nothing(control: Mapping[str, Any], payload: Sequence[Mapping[str, Any
     """Why payload replies without the marker say nothing of the finding, or None: one is empty, or every request got one
     page, the control's too, as a sign-in page put in front answers. Of three one-send calls only the first holds the
     second digest, so a later reply that cannot be compared does not make the pages differ. In a call that holds the
-    digest on a later reply, a reply with none is a page that has none, such as JSON, and so another page."""
+    digest on a later reply, a reply with none is a page that has none, such as JSON, and so another page. Two replies are
+    one here by their words too (parse.words_sha256), which only ever makes more of them one, and so keeps a finding open."""
     for n, reply in enumerate(payload, 1):
         if reply["body_bytes"] == 0:
             return f"send {n} got an empty page, which says nothing of the finding"
-    like = [_alike(r, control) for r in payload]
+    words = control.get("words_sha256")
+    like = [_alike(r, control) or (isinstance(words, str) and r.get("words_sha256") == words) for r in payload]
     told = any("page_sha256" in r for r in payload[1:])
     if any(like) and all(same or not (told or "page_sha256" in r) for same, r in zip(like, payload, strict=True)):
         return ("every request got one page, the one without the attack value too, as a sign-in page or another page in front of the "

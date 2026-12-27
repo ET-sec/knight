@@ -1410,6 +1410,52 @@ def test_a_rule_that_reads_the_page_drops_nothing_when_every_request_got_one_pag
     assert web.judge(f, lines(), settled_only=False).result == "not_reproduced"
 
 
+def test_a_json_refusal_with_a_new_id_each_time_drops_nothing_and_is_never_a_fix():
+    # Each reply's id is its own, so the four read as four pages and the finding was dropped.
+    walls = [b'{"error":"sign in first","id":"%s"}' % i for i in (b"3f9a1c7e-abcd-4e5f-beef-0123456789ab", b"9f86d081-dead-4c7d-a2fe-aa0c55ad015b",
+                                                                 b"00000000-face-4c7d-a2fe-aa0c55ad015b", b"11111111-cafe-4c7d-a2fe-aa0c55ad015b")]
+    f, lines = active_finding(), on_all(*walls)
+    for got in (web.judge(f, lines), web.judge_replays(f, three_calls(lines))):
+        assert got.result == "inconclusive" and "every request got one page" in got.reason, got
+    # An answer with other words still drops it, and a retest is held to the proof's own page: the words alone never fix.
+    assert web.judge(f, on_all(b'{"data":[]}', b'{"data":[]}', b'{"data":[]}', walls[3])).result == "not_reproduced"
+    got = web.judge_retest(f, on_all(b'{"data":[]}', b'{"data":[]}', b'{"data":[]}', walls[3]), first=first(walls[0]))
+    assert got.result == "cannot_confirm" and OTHER in got.reason, got
+
+
+def asked_all(value, *bodies):
+    """on_all's records of a replay whose tool names the path of each request, with `value` in the attacked parameter."""
+    return edited("40018-negative.jsonl", {n: {"sent": f"/s?q={value if n < 3 else ''}", "body_b64": page(body)} for n, body in enumerate(bodies)})
+
+
+def test_a_sign_in_page_that_repeats_the_value_sent_drops_nothing():
+    f, wall = active_finding(), SIGN_IN + b"<a href='/s?q=%s'>back</a>"
+    lines = asked_all("apple%27", *[wall % b"apple%27"] * 3, wall % b"")
+    for got in (web.judge(f, lines), web.judge_replays(f, three_calls(lines))):
+        assert got.result == "inconclusive" and "every request got one page" in got.reason, got
+
+
+@pytest.mark.parametrize("bodies", [
+    (b'{"error":"sign in first"}', b'{"data":[]}', b'{"data":[]}', b'{"error":"sign in first"}'),
+    (b"<p>Sort by apple1</p>", b"<p>Sort by apple1</p>", b"<p>Sort by apple1</p>", b"<p>Sort by apple2</p>"),
+], ids=["one JSON reply like the control and two of other words", "a page with the value and one with a near value"])
+def test_leaving_the_value_out_never_drops_a_finding_the_page_alone_keeps_open(bodies):
+    # The digest of the words is asked beside the page's own and never in its place, so it can only make more replies one.
+    f = active_finding()
+    assert web.judge(f, on_all(*bodies)).result == "inconclusive"
+    got = web.judge(f, asked_all("apple1", *bodies))
+    assert got.result == "inconclusive" and "every request got one page" in got.reason, got
+
+
+def test_a_retest_is_held_to_the_whole_page_the_value_included():
+    # Both pages answer the request without the value, so the value on one of them is the page's own word.
+    f, empty = active_finding(), b'{"data":[]}'
+    before = asked_all("apple", empty, empty, empty, b"<p>Sort by apple</p>")[3]
+    got = web.judge_retest(f, asked_all("apple", empty, empty, empty, b"<p>Sort by </p>"), first=before)
+    assert got.result == "cannot_confirm" and OTHER in got.reason, got
+    assert web.judge_retest(f, asked_all("apple", empty, empty, empty, b"<p>Sort by apple</p>"), first=before).result == "fixed"
+
+
 def test_one_page_is_told_by_the_first_call_when_the_later_calls_hold_no_second_digest():
     # Only the call that carries the control holds the second digest, so of three one-send calls the first alone tells.
     lines = on_all(*(SIGN_IN + b"<!-- %d -->" % n for n in range(4)))

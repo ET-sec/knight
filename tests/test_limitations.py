@@ -2156,7 +2156,7 @@ def test_limitations_says_which_statuses_let_a_replay_drop_a_finding_and_what_th
     assert web.GONE == {404, 410} and web.IN_PLACE == {407, 429, 502, 503, 504} and web.ABSENT_ON == {"strict-transport-security": (2, 3)}
     for phrase in ("`web._settles`", "is verified on a 2xx alone", "confirms on a 2xx or a 3xx alone", "or on the 500 the rule's own evidence names", "a 407, 429, 502, 503 or 504 confirms nothing at all",
                    "drops nothing without a normal answer", "four like pages leave the finding a candidate",
-                   "a sign-in page that repeats the address it was asked for", "a later scan raises the finding again",
+                   "a sign-in page that repeats the address it was asked for", "`parse.sent_spellings`", "`parse.words_sha256`", "can only keep a finding open", "a retest never reads that digest", "a later scan raises the finding again",
                    "a page that starts with `{` or `[`, is held to its SHA-256 alone", "differ in numbers alone read as one",
                    "only when each of the three attack replies is a 2xx with a body", "numbers and long tokens left out",
                    "A site that fixes an injection by answering 400, 404 or 422", "a cache", "header rule has no such request",
