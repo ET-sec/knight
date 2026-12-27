@@ -595,6 +595,13 @@ WITHHELD = "(not listed in the scope; withheld)"
 WITHHELD_REASON = "refused before anything was asked: the subject is not one the signed scope lists under a kind the lane takes, in the shape that kind allows, so it is withheld here"
 
 
+# What the chain says about a lookup of the wrong shape (_check_call): a field missing, of another kind or too many. Its
+# subject may be a person's name, and so may any other field or a field's own name, so nothing of them is written.
+MALFORMED = "(malformed lookup; withheld)"
+MALFORMED_REASON = ("the lookup is malformed, so its entry leaves out what it asked about: a lookup takes six fields of plain text, "
+                    "none of them empty, and no other field")
+
+
 def listed(scope: dict[str, Any], kind: str, subject: str) -> bool:
     """Whether the signed scope lists this canonical subject under its kind, read the way the gate reads it."""
     block = scope.get("osint") if isinstance(scope.get("osint"), dict) else {}
@@ -1221,6 +1228,16 @@ def _check_call(call: Any) -> dict[str, Any]:
     return dict(call)
 
 
+def _malformed(call: Any) -> dict[str, Any]:
+    """What a lookup `_check_call` refuses is recorded as: its engagement and its run, its source and its kind when each is
+    text, which `_query_body` writes only when it is a word of the lane's own, and MALFORMED for its subject, whatever it
+    was. OsintError for one that names no engagement and run in a sound form, since no entry can stand for it."""
+    if not isinstance(call, dict) or not all(isinstance(call.get(k), str) and paths.safe_id(call[k]) for k in ("engagement", "run_id")):
+        raise OsintError("the lookup is malformed and names no engagement and run in a sound form, so it is recorded nowhere")
+    source_name, kind = (call[k] if isinstance(call.get(k), str) else "" for k in ("tool", "subject_kind"))
+    return {"engagement": call["engagement"], "run_id": call["run_id"], "lane": LANE, "tool": source_name, "subject_kind": kind, "subject": MALFORMED}
+
+
 def _raised_object(text: str, length: int, cut: bool, salt: str) -> bytes:
     """The sealed object of a raised lookup's text, in the shape records `query_detail` opens: a refusal names no
     question, and `salt`, random per object, keeps its hash in the chain from confirming a guessed text."""
@@ -1295,17 +1312,24 @@ def record_refusal(call: dict[str, Any], verified_scope: dict[str, Any], reasons
     Every query is recorded, refused ones included (decision 0018 item 9), so a lookup refused because its lane
     stopped, its run paused or its run credential is gone still writes an `osint_query` entry, marked with the stop
     it follows (`lane_stopped` or `run_stopped`) so a renewal leaves it uncounted. The call is checked as execute
-    checks it and raises OsintError, recording nothing, when its shape is wrong. A subject the signed scope does not
-    list is recorded as withheld; the reasons are the dispatcher's own words, never built from this call. The query
+    checks it, and one of the wrong shape is recorded in fixed words (`_malformed`), with MALFORMED_REASON beside the
+    reasons given; it raises OsintError, recording nothing, only when such a call names no sound engagement and run. A
+    subject the signed scope does not list is recorded as withheld; the reasons are the dispatcher's own words, never
+    built from this call. The query
     carries `failure_class` when given, and otherwise the class of the stop it follows (failure.MARKS).
 
     `raised` is the text of an exception the lookup raised out of its lane (dispatch.py `raised`). Once the call is
     checked it is sealed for the key holder (_keep_raised), and the query carries LANE_RAISED with the object's hash,
-    or `detail_kept: false` and why; the text itself is in neither the query nor the Result.
+    or `detail_kept: false` and why; the text itself is in neither the query nor the Result. For a call of the wrong
+    shape nothing is sealed, and its query names no text.
     """
-    call = _check_call(call)
-    kind = call["subject_kind"]
-    call["subject"] = canonical_subject(kind, call["subject"]) if recordable(verified_scope, kind, call["subject"]) else WITHHELD
+    try:
+        call = _check_call(call)
+    except OsintError:
+        call, reasons, raised = _malformed(call), [*reasons, MALFORMED_REASON], None
+    else:
+        kind = call["subject_kind"]
+        call["subject"] = canonical_subject(kind, call["subject"]) if recordable(verified_scope, kind, call["subject"]) else WITHHELD
     mismatch = keystore.scope_refusal(call["engagement"], verified_scope)
     if mismatch:
         # That engagement's chain is not this scope's to write, so nothing is recorded, as run.execute refuses such a

@@ -631,7 +631,8 @@ def execute_many(
             try:
                 return osint.record_refusal(_lookup(call), latest(), [why], **marks)
             except osint.OsintError:
-                # A call of the wrong shape is recorded nowhere, as osint.execute records none; it is still refused.
+                # A lookup of the wrong shape that names no sound engagement and run too: nothing can stand for it in the
+                # chain, and it is still refused.
                 pass
         return run.Result("refused", dict(call), reasons=[why], failure_class=failure.of(marks))
 

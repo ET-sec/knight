@@ -11541,6 +11541,19 @@ def lint_both(verified) -> list[str]:
     return problems
 
 
+def test_a_malformed_lookups_entry_prints_its_fixed_words_and_lints_in_both_tiers(home, verified):
+    # Such a lookup had no entry, so no report could say that one was refused.
+    from knight import failure, osint
+
+    asked = {"engagement": ENGAGEMENT, "run_id": "r1", "lane": osint.LANE, "tool": "crtsh", "subject_kind": "domain", "subject": ["Jane Canary"]}
+    sealed.key(ENGAGEMENT)
+    osint.record_refusal(asked, verified[0], ["the call raised OsintError out of its lane"], failure_class=failure.INFRA_FATAL)
+    full, clean = verified_tiers(verified)
+    assert osint.MALFORMED in text_of(full) and "the lookup is malformed" in text_of(full) and "OSINT query refused" in text_of(clean)
+    assert b"Canary" not in full + clean
+    assert lint_both(verified) == []
+
+
 def test_an_access_verdict_prints_each_rounds_statuses(home, verified):
     _f, entry, v = access_verified(verified)
     full, clean = verified_tiers(verified)

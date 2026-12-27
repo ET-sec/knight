@@ -1340,7 +1340,8 @@ def test_a_lookups_crash_text_longer_than_the_cap_in_characters_is_never_seriali
 @pytest.mark.parametrize("said", ["the source wrote this", "the source wrote this, with Authorization: Bearer " + "q8ZtK2mWv9" * 4], ids=["plain", "with_a_secret"])
 def test_a_raised_lookup_whose_call_fails_its_check_leaves_the_evidence_and_loot_stores_as_they_were(monkeypatch, home, bad, said):
     # Mutant M17 (the seal made before the call is checked): a lookup whose call is malformed
-    # and that raises is recorded nowhere, as before, and seals nothing. The seal comes only after _check_call.
+    # and that raises seals nothing. The seal comes only after _check_call. Its entry holds fixed words alone,
+    # and there is none when it names no sound run.
     sealed.key("lab-001")
 
     def broken(c, *a, **k):
@@ -1350,9 +1351,12 @@ def test_a_raised_lookup_whose_call_fails_its_check_leaves_the_evidence_and_loot
     call = {k: v for k, v in {**lookup(1), **bad}.items() if v is not None}
     before = evidence_files()
     (result,) = dispatch.execute_many([call], OSINT_SCOPE, Path("x"), workers=1)
-    assert result.status == "refused" and result.reasons == ["the call raised RuntimeError out of its lane"]
+    named = "run_id" not in bad
+    why = ["the call raised RuntimeError out of its lane", *([osint.MALFORMED_REASON] if named else [])]
+    assert result.status == "refused" and result.reasons == why
     assert evidence_files() == before
-    assert [e for e in audit.read("lab-001") if e["kind"] == osint.QUERY] == []
+    assert [q["reasons"] for q in osint_queries()] == ([why] if named else [])
+    assert "the source wrote" not in audit.chain_path("lab-001").read_text()
 
 
 def test_a_lookups_crash_text_one_byte_over_the_cap_is_cut_and_its_object_fits(monkeypatch, home):
@@ -1864,32 +1868,78 @@ def test_an_acknowledged_pause_lets_a_lookup_through_the_dispatcher_to_the_lane(
     assert len(queries) == 1 and "run_stopped" not in queries[0] and queries[0]["subject"] == osint.WITHHELD
 
 
-def test_a_malformed_lookup_the_dispatcher_refuses_is_still_refused_and_recorded_nowhere(monkeypatch, home):
-    # Guards the other side: osint.execute records nothing for a call of the wrong shape, and neither does a refusal
-    # the dispatcher makes for one. The call is still refused with the dispatcher's reason.
+def test_a_malformed_lookup_the_dispatcher_refuses_is_recorded_in_fixed_words_with_the_stop_it_follows(monkeypatch, home):
+    # A lookup of the wrong shape had no entry, whoever refused it, while every other refused lookup has one.
     monkeypatch.setattr(run, "execute", Gate())
     calls = [ranked("offscope.lab.test", n, rank=n + 1) for n in range(3)] + [lookup(3, rank=4, target="juice-shop.lab.test")]
     results = dispatch.execute_many(calls, OSINT_SCOPE, Path("x"), workers=1)
     assert results[3].status == "refused" and results[3].reasons[0].startswith(dispatch.PAUSED)
-    assert osint_queries() == []
+    (query,) = osint_queries()
+    assert query["reasons"] == [results[3].reasons[0], osint.MALFORMED_REASON] and query["run_stopped"] is True
+    assert (query["run_id"], query["source"], query["subject_kind"], query["subject"]) == ("r3", "crtsh", "domain", osint.MALFORMED)
 
 
-@pytest.mark.parametrize("field", ["note", "subject"])
-def test_a_lookup_nested_too_deep_is_refused_with_no_entry_alone_and_in_a_batch(home, field):
-    # The exception docs/engineering/known-gaps.md names: a lookup takes plain text alone, so its lane refuses the shape before any record.
+def nested(levels: int) -> object:
+    deep: object = "Jane Canary"
+    for _ in range(levels):
+        deep = {"Jane Canary": deep}
+    return deep
+
+
+# A person's name can stand in any field of a lookup, and in the name of a field: none of it may reach the chain, which can
+# never be purged.
+MALFORMED_LOOKUPS = {
+    "a field more": {"Jane Canary": "Jane Canary"},
+    "a subject that is a list": {"subject": ["Jane Canary"]},
+    "a subject nested deep": {"subject": nested(60)},
+    "a note nested deep": {"note": nested(60)},
+    "no subject": {"subject": ""},
+    "no subject, and a kind of no kind": {"subject": "", "subject_kind": "Jane Canary"},
+    "no kind, and a subject": {"subject_kind": None, "subject": "Jane Canary"},
+    "a source that is a list": {"tool": ["Jane Canary"], "subject": "Jane Canary"},
+    "no known source, and a field more": {"tool": "Jane Canary", "target": "Jane Canary"},
+    "a subject the scope lists, and a field more": {"target": "Jane Canary"},
+}
+
+
+@pytest.mark.parametrize("wrong", MALFORMED_LOOKUPS.values(), ids=MALFORMED_LOOKUPS)
+def test_a_malformed_lookup_in_a_batch_has_its_entry_in_fixed_words_alone(home, wrong):
+    # The lane refuses the shape and the dispatcher recorded it by a check that refuses the same shape, so nothing stood
+    # in the chain. The entry names the source and the kind only when they are words of Knight's own, and never the subject.
     sealed.key("lab-001")
-    deep: object = "deep-canary"
-    for _ in range(60):
-        deep = {"n": deep}
-    asked = {**lookup(1), field: deep}
+    asked = {**lookup(1), **wrong}
     before = audit.read("lab-001")
     with pytest.raises(osint.OsintError):
         osint.execute(asked, OSINT_SCOPE)
+    # Alone it still leaves none: knight osint run makes its own call, and never one of the wrong shape but an empty word.
     assert audit.read("lab-001") == before
     (result,) = dispatch.execute_many([asked], OSINT_SCOPE, Path("x"), workers=1)
-    assert result.status == "refused"
-    # The batch itself writes its run credential, and nothing more.
-    assert [e["kind"] for e in audit.read("lab-001")[len(before):]] == ["credential_issue"]
+    assert result.status == "refused" and result.queries == 1 and not result.withheld
+    assert [e["kind"] for e in audit.read("lab-001")[len(before):]] == ["credential_issue", osint.QUERY]
+    (query,) = osint_queries()
+    assert query["subject"] == osint.MALFORMED and query["sent"] is False and query["status"] == "refused"
+    assert query["source"] == ("crtsh" if "tool" not in wrong else osint.WITHHELD)
+    assert query["subject_kind"] == ("domain" if "subject_kind" not in wrong else osint.WITHHELD)
+    assert query["reasons"] == ["the call raised OsintError out of its lane", osint.MALFORMED_REASON]
+    assert "Canary" not in audit.chain_path("lab-001").read_text()
+    # A fault of the call's writer, as any malformed call of a batch: it sets off no pause and stops no renewal.
+    assert query["failure_class"] == failure.INFRA_FATAL and failure.INFRA_FATAL not in failure.COUNTED
+    # Nothing is sealed for a call that failed its check, so the entry names no text.
+    assert not {"detail_sha256", "detail_kept", "reason_code"} & set(query)
+
+
+@pytest.mark.parametrize("wrong", [{"run_id": "../x"}, {"run_id": ["r1"]}, {"run_id": "Jane Canary", "subject": ""}], ids=repr)
+def test_a_malformed_lookup_that_names_no_run_leaves_no_entry(home, wrong):
+    sealed.key("lab-001")
+    with pytest.raises(osint.OsintError, match="names no engagement and run"):
+        osint.record_refusal({**lookup(1), **wrong}, OSINT_SCOPE, ["why"], failure_class=failure.INFRA_FATAL)
+    assert osint_queries() == [] and "Canary" not in audit.chain_path("lab-001").read_text()
+
+
+def test_a_malformed_lookup_of_an_engagement_the_scope_does_not_name_writes_to_no_chain(home):
+    # The bound every recorded lookup is held to (keystore.scope_refusal), held for one of the wrong shape as well.
+    result = osint.record_refusal({**lookup(1, subject=""), "engagement": "lab-002"}, OSINT_SCOPE, ["why"], failure_class=failure.INFRA_FATAL)
+    assert result.status == "refused" and result.run_wide and not audit.chain_path("lab-002").exists()
 
 
 @pytest.mark.parametrize("lane", ["scout", "osint"])
