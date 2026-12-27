@@ -5676,7 +5676,7 @@ LOCKED_MODULES: dict[str, tuple[str, ...]] = {
     "librt": ("librt",),
     "markdown-it-py": ("markdown_it",),
     "mdurl": ("mdurl",),
-    "mypy": ("6ec57f84c680d3a3778b__mypyc", "mypy", "mypyc"),
+    "mypy": ("c3c6d6eb3d8a84a684cb__mypyc", "mypy", "mypyc"),
     "mypy-extensions": ("mypy_extensions",),
     "packaging": ("packaging",),
     "pathspec": ("pathspec",),
@@ -5766,6 +5766,7 @@ STDLIB_NAMES = frozenset("""
 # a later release adds, is in docs/engineering/known-gaps.md, Known gaps.
 OPTIONAL_IMPORTS: dict[str, tuple[str, str]] = {
     "bcrypt": ("cryptography", "cryptography/hazmat/primitives/serialization/ssh.py"),
+    "meteorjson": ("mypy", "mypy/util.py"),
     "setuptools": ("cffi", "cffi/_shimmed_dist_utils.py"),
     "sniffio": ("dnspython", "dns/asyncbackend.py"),
     "smartcard": ("fido2", "fido2/pcsc.py"),
@@ -5790,7 +5791,6 @@ OPTIONAL_IMPORTS: dict[str, tuple[str, str]] = {
     "requests": ("jsonschema", "jsonschema/validators.py"),
     "linkify_it": ("markdown-it-py", "markdown_it/main.py"),
     "lxml": ("mypy", "mypy/report.py"),
-    "orjson": ("mypy", "mypy/util.py"),
     "_manylinux": ("packaging", "packaging/_manylinux.py"),
     "hyperscan": ("pathspec", "pathspec/_backends/hyperscan/base.py"),
     "re2": ("pathspec", "pathspec/_backends/re2/_base.py"),
