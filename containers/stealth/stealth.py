@@ -499,6 +499,11 @@ class Crawl(browse.Job):
         self.unanswered = False
         # The given up tabs whose close gave no answer: the browser may list them still, and none is asked again.
         self.left_open: list[Any] = []
+        # The id of the open page's tab, which Chromium gives the tab's own frame too, or None when it could not be read;
+        # the ids of the tabs left behind; and how many requests of theirs were failed (_from_a_left_tab).
+        self.tab: str | None = None
+        self.left_tabs: set[str] = set()
+        self.left_refused = 0
         # Set just before the pages' requests are counted for the last time: no request leaves after it, since a tab left
         # open would send one no line counts, and the harness refuses a crawl whose relay counted more than its lines say.
         self.over = False
@@ -549,6 +554,9 @@ class Crawl(browse.Job):
         if self.ledger_count > browse.MAX_REQUESTS and self.stopped is None:
             self.stopped = REQUEST_CAP
         if self.ledger_count > browse.MAX_REQUESTS or not self.origin.allows(url) or self.stopped is not None or self.over:
+            _fail(session, params)
+            return
+        if self._from_a_left_tab(params):
             _fail(session, params)
             return
         if self.goes_untyped(params, url):
@@ -614,6 +622,9 @@ class Crawl(browse.Job):
             # refusal), or the pages were counted meanwhile: no request leaves once the job has stopped or is over.
             _fail(session, params)
             return
+        if self._from_a_left_tab(params):  # its tab was given up while the pacer held it
+            _fail(session, params)
+            return
         # The page it belongs to is read before the send, so a crawl that moves on while the send waits never counts it
         # under the next page.
         page = self.current
@@ -634,6 +645,15 @@ class Crawl(browse.Job):
             return
         self.last_left = browse.clock()
         self.next_slot = max(self.next_slot, self.last_left + self.interval)
+
+    def _from_a_left_tab(self, params: Any) -> bool:
+        """Whether the page of a tab left behind asks for this, by the frame the request names: it is then failed and
+        counted on the summary, since the page open now never sent it. A frame or a worker inside such a tab has an id
+        of its own and is not known by this."""
+        if params.get("frameId") not in self.left_tabs:
+            return False
+        self.left_refused += 1
+        return True
 
     def _count(self, page: str | None, n: int) -> None:
         """Adds `n` to the requests of `page`, or to those made with no page open."""
@@ -746,9 +766,16 @@ class Crawl(browse.Job):
             pass
 
     def _disguise_page(self) -> None:
-        """The page's own DevTools session, kept, and the user agent override on it."""
+        """The page's own DevTools session, kept, the user agent override on it, and the id of the page's tab."""
         self.cdp = self.context.new_cdp_session(self.page)
         self.cdp.send("Emulation.setUserAgentOverride", override(self.values))
+        self.tab = None
+        try:
+            self.tab = str(self.cdp.send("Target.getTargetInfo", {})["targetInfo"]["targetId"])
+        except Unanswered:
+            raise
+        except Exception:  # an id that cannot be read: what this tab sends once it is left behind is counted as before
+            pass
 
     def popup(self, page: Any) -> None:
         """browse.Job's popup rule, its close guarded (7), except while renew() makes a fresh page: renew() judges the
@@ -871,6 +898,8 @@ class Crawl(browse.Job):
                     held.close()
             except Unanswered:  # it may stand open still: left behind, and never taken for a popup below
                 self.left_open.append(held)
+                if self.tab is not None:
+                    self.left_tabs.add(self.tab)
             except Exception:  # a tab the browser has let go already
                 pass
             with self.limited():
@@ -993,7 +1022,7 @@ def _say(job: Crawl, lines: list[dict[str, Any]], values: dict[str, Any], refuse
     summary = {"stopped": job.stopped, "refused": job.refused, "targets": job.targets,
                "unattributed": job.unattributed, "jar_failed": job.jar_failed, "read_back": refused,
                "untyped_unattributed": job.untyped_unattributed, "kind_refused": job.kind_refused,
-               "tabs_left_open": len(job.left_open)}
+               "tabs_left_open": len(job.left_open), "left_tab_refused": job.left_refused}
     code = 0
     if job.refusal is not None:
         summary["refusal"] = job.refusal
