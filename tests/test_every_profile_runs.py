@@ -8,7 +8,8 @@ keys, the policy gate itself, the commit, the parser in the file's own profile a
 fake backend's, on the lanes daemon and on knight-net as a Mac measures it, so nothing here says what a real tool prints.
 
 A profile file with no row and no reason in words fails the second test, so a new kind of call owes its row the day it is
-written. The tools of `PROPOSED` alone are read as current, since the gate refuses them by the catalog's word proposed.
+written. The tools of `PROPOSED` alone are read as current, and the profiles of `HELD_BACK` alone as let go, since the
+gate refuses both by the catalog's word proposed.
 """
 
 from __future__ import annotations
@@ -27,21 +28,26 @@ import pytest
 import yaml
 
 import fakebackend
+import test_many_reads as listing
 import test_replay as rp
 import test_run as run_lab
 import test_run_api_map as mapping
 import test_run_egress as proxied
 import test_run_signin as accounts_lab
+import test_run_workflow as flows
+import test_stealth_route as crawling
 from opabin import needs_opa
 from test_run import home  # noqa: F401 (a fixture)
-from knight import accounts, approval, audit, findings, modelpipe, parsers, run, scope, tools, toolkey
+from knight import accounts, approval, audit, findings, modelpipe, parsers, relaycall, run, scope, tools, toolkey
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGAGEMENT, TARGET, ADDRESS = "lab-001", "juice-shop.lab.test", "172.18.0.2"
 FIXTURES = ROOT / "tests" / "fixtures"
 REAL_ASK = run.gate.ask
 # The tools of the table the catalog still calls proposed. A tool that goes current leaves this list in the same commit.
-PROPOSED = {"api-map", "signin"}
+PROPOSED = {"api-map"}
+# The profiles a current tool of the table still holds back as proposed, by tool. One that is let go leaves in that commit.
+HELD_BACK = {"signin": ["seed"]}
 
 World = SimpleNamespace
 
@@ -54,13 +60,15 @@ def nothing(w: World) -> None:
 class Job:
     """One profile's call: `answer` gives what its tool prints for the fake's run, the call's dry run being in `w.dry`;
     `scope` is what the signed scope adds; `before` leaves what the call needs, and may change `w.call`; `signed` says that
-    the gate refuses the call without an approval of its own, which the test shows first."""
+    the gate refuses the call without an approval of its own, which the test shows first. `relay` says that the call runs
+    behind the recording relay, which `world` lets it do on knight-net."""
 
     call: dict[str, Any]
     answer: Callable[[World, fakebackend.Run], bytes]
     scope: dict[str, Any] = field(default_factory=dict)
     before: Callable[[World], None] = nothing
     signed: bool = False
+    relay: bool = False
 
 
 def web(tool: str, prof: str, **inputs: Any) -> dict[str, Any]:
@@ -174,6 +182,50 @@ def passwords(*ids: str) -> Callable[[World], None]:
     return before
 
 
+def shown_first(*ids: str) -> Callable[[World], None]:
+    """The accounts' passwords, each shown to work by an account call that ran through the loop, as a call that opens one
+    and cannot tell a login from a page that hands any visitor a session asks for."""
+    def before(w: World) -> None:
+        passwords(*ids)(w)
+        answer(w, "signin.account", lambda r: accounts_lab.signin_line(accounts_lab.canary()))
+        for name in ids:
+            done = approved(w, {**accounts_lab.SIGNIN, "run_id": f"shown-{name}", "account": name})
+            assert done.status == "done", (done.reasons, done.detail)
+        for fake in (w.lanes, w.net):
+            fake.runs.clear()
+    return before
+
+
+def two_accounts(*items: dict[str, Any]) -> dict[str, Any]:
+    """The scope of a call that reads one account's objects as another: both accounts, and the objects it lists."""
+    return {**accounts_scope(accounts_lab.CUSTOMER, accounts_lab.OWNER), "access_control": [dict(item) for item in items]}
+
+
+# The web lane's calls behind the recording relay. Each drives a browser, which the gate lets run on knight-net alone. The
+# relay reports what its own tests have it report for the same call.
+def relayed(report: relaycall.Report, first: Callable[[World], None] = nothing) -> Callable[[World], None]:
+    def before(w: World) -> None:
+        first(w)
+        w.net.relay_report = report
+    return before
+
+
+FLOW_REPORT = relaycall.Report(refused={}, complete=True, unstopped=False, counts=dict.fromkeys(relaycall.COUNTS, 0), capture=b"{}", workflow=True)
+
+
+# The disguised crawl: two requests forwarded, one for each page its answer names, in an engagement whose chain has begun.
+CRAWL_REPORT = relaycall.Report(refused=mapping.RELAY_REPORT.refused, complete=True, unstopped=False,
+                                counts={**mapping.RELAY_REPORT.counts, "requests_forwarded": 2}, capture=mapping.RELAY_REPORT.capture)
+
+
+def chain_started(w: World) -> None:
+    audit.append(ENGAGEMENT, "chain_started", {"why": "a crawl reads the chain for the engagement's callback tokens"})
+
+
+def pages_crawled(w: World) -> None:
+    mapping.crawl([mapping.page("/p0"), mapping.page("/p1")])
+
+
 def definition(w: World) -> None:
     run_lab._api_member(w.home)
 
@@ -202,8 +254,13 @@ ROWS = {
                                          lambda w, r: (run_lab.AGENT_PROBE_FIXTURES / "langflow.jsonl").read_bytes()),
     "scout/naabu": Job({**run_lab.SCAN, "tool": "naabu"}, lambda w, r: run_lab.NAABU_JSON),
     "scout/nmap": Job(run_lab.SCAN, lambda w, r: run_lab.NMAP_XML),
+    "web/api-map.browser": Job(web("api-map", "browser"), lambda w, r: mapping.MAPPED, before=relayed(mapping.RELAY_REPORT, pages_crawled), relay=True),
     "web/api-map.static": Job(web("api-map", "static"), mapped, before=crawled),
     "web/playwright.browse": Job(run_lab.BROWSE, lambda w, r: run_lab._har((f"http://{TARGET}:3000/", 200))),
+    "web/playwright.variant": Job(flows.VARIANT, lambda w, r: flows.TWICE, accounts_scope(flows.SHOPPER), relayed(FLOW_REPORT, shown_first("customer")),
+                                  signed=True, relay=True),
+    "web/playwright.workflow": Job(flows.WORKFLOW, lambda w, r: flows.MAPPED, accounts_scope(flows.SHOPPER), relayed(FLOW_REPORT, shown_first("customer")),
+                                   signed=True, relay=True),
     "web/replay.active": Job(web("replay", "active"), replayed(3), before=scanned_first("GET"), signed=True),
     "web/replay.race": Job(web("replay", "race"), replayed(5), before=state_change_first(rp.RACE_BODY), signed=True),
     "web/replay.request": Job(web("replay", "request"), replayed(3), {"web_daemon": "lanes"}, baseline_first),
@@ -211,13 +268,17 @@ ROWS = {
     "web/scrapling.fetch": Job(web("scrapling", "fetch"), lambda w, r: (FIXTURES / "scrapling" / "juice-shop.jsonl").read_bytes()),
     "web/signin.account": Job(accounts_lab.SIGNIN, lambda w, r: accounts_lab.signin_line(accounts_lab.canary()), accounts_scope(accounts_lab.CUSTOMER),
                               passwords("customer"), signed=True),
-    "web/signin.seed": Job(accounts_lab.SEED, lambda w, r: accounts_lab.seed_line(), accounts_scope(accounts_lab.CUSTOMER, accounts_lab.OWNER),
-                           passwords("customer", "owner"), signed=True),
-    "web/signin.swap": Job(accounts_lab.SWAP, lambda w, r: accounts_lab.swap_line(), accounts_scope(accounts_lab.CUSTOMER, accounts_lab.OWNER),
-                           passwords("customer", "owner"), signed=True),
+    "web/signin.seed": Job(accounts_lab.SEED, lambda w, r: accounts_lab.seed_line(), two_accounts(accounts_lab.seed_item()),
+                           shown_first("customer", "owner"), signed=True),
+    "web/signin.swap": Job(accounts_lab.SWAP, lambda w, r: accounts_lab.swap_line(), two_accounts(accounts_lab.item_of(accounts_lab.SWAP)),
+                           shown_first("customer", "owner"), signed=True),
+    "web/signin.swaplist": Job(listing.LIST, lambda w, r: listing.list_line(403, 200, 403), two_accounts(*listing.items(listing.LIST)),
+                               shown_first("customer", "owner"), signed=True),
     "web/signin.upgrade": Job(accounts_lab.UPGRADE, lambda w, r: accounts_lab.upgrade_line(), accounts_scope(accounts_lab.COOKIE_CUSTOMER),
-                              passwords("customer"), signed=True),
+                              shown_first("customer"), signed=True),
     "web/smugglex.scan": Job(run_lab.SMUGGLEX_CALL, lambda w, r: run_lab._smugglex_on(f"http://{ADDRESS}:3000/"), STAGING, signed=True),
+    "web/stealth.crawl": Job(crawling.CRAWL, lambda w, r: crawling.stealth_output(), {"disguise_accepted": [TARGET]},
+                             relayed(CRAWL_REPORT, chain_started), signed=True, relay=True),
     "web/web-cache-vulnerability-scanner.scan": Job(web("web-cache-vulnerability-scanner", "scan"),
                                                     lambda w, r: run_lab._wcvs_on(f"http://{TARGET}:3000/"), STAGING, signed=True),
     "web/zap.active": Job(run_lab.ZAP_ACTIVE, lambda w, r: run_lab.ZAP_JUICE_SHOP.read_bytes(), signed=True),
@@ -236,8 +297,7 @@ LOOKUPS = {
     "osint/shodan": "test_a_shodan_lookup_runs_through_the_broker_and_keeps_its_facts",
 }
 # The profiles no call can run as shipped, each with the words the run loop refuses it in before the gate is asked.
-# The browser map wants knight-net, which is on a Mac alone in this version, and there its relay is not measured yet.
-HELD = {"web/api-map.browser": (web("api-map", "browser"), run.RELAY_KNIGHT_NET_UNMEASURED), "web/confirm.bearer": (run_lab.CONFIRM_CALL, run.NO_CONFIRM_KEY)}
+HELD = {"web/confirm.bearer": (run_lab.CONFIRM_CALL, run.NO_CONFIRM_KEY)}
 
 
 def answer(w: World, profile_id: str, said: Callable[[Any], bytes]) -> None:
@@ -261,6 +321,8 @@ def world(home, tmp_path, monkeypatch):  # noqa: F811 (the fixture test_run defi
     doc = yaml.safe_load(real_catalog().read_text(encoding="utf-8"))
     for name in PROPOSED:
         doc["catalog"]["tools"][name]["status"] = "current"
+    for name, held in HELD_BACK.items():
+        assert doc["catalog"]["tools"][name].pop("proposed_profiles") == held
     catalog = tmp_path / "catalog" / "tools.yaml"
     catalog.parent.mkdir()
     catalog.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
@@ -270,7 +332,7 @@ def world(home, tmp_path, monkeypatch):  # noqa: F811 (the fixture test_run defi
     real_ensure = run.images.ensure
     monkeypatch.setattr(run.images, "ensure", lambda folder, *args, **kw: "knight-egress:test" if folder == "egress" else real_ensure(folder, *args, **kw))
 
-    def make(row: Job) -> World:
+    def make(row: Job, as_shipped: bool = False) -> World:
         signed = yaml.safe_load(run_lab.EXAMPLE.read_text(encoding="utf-8"))
         signed["scope"].update({"web_daemon": "knight-net", **copy.deepcopy(row.scope)})
         path, private, public = tmp_path / "scope.yaml", tmp_path / "scope.key", tmp_path / "scope.pub"
@@ -281,6 +343,15 @@ def world(home, tmp_path, monkeypatch):  # noqa: F811 (the fixture test_run defi
         run_lab._net_rows(monkeypatch)
         # Exploit class work outside the web lane runs on a rootless lanes daemon; knight-net's rows stand in for that there.
         lanes.rootless = True
+        if row.relay:
+            # The relay stands on a daemon of the shape measured for it, whatever the guard folder's hash is by now, and the
+            # hold on what no one has run on a Mac's knight-net yet is lifted, unless the test asks for it as shipped.
+            net.rootless = True
+            monkeypatch.setattr(run, "relay_installed", lambda: True)
+            monkeypatch.setattr(run, "relay_image", lambda box, engagement, bound: mapping.RELAY_IMAGE)
+            monkeypatch.setattr(run, "_guard_measured", lambda: True)
+            if not as_shipped:
+                monkeypatch.setattr(run, "MAC_UNSHOWN", {})
         w = World(home=home, call=copy.deepcopy(row.call), verified=scope.verify(path, public), private=private, public=public, lanes=lanes, net=net,
                   asked=[], dry=None)
 
@@ -312,6 +383,7 @@ def test_the_tables_only_tools_not_current_are_the_proposed_ones_it_names():
     listed = tools.catalog()
     statuses = {name: listed[name]["status"] for name in {row.call["tool"] for row in ROWS.values()}}
     assert {name: status for name, status in statuses.items() if status != "current"} == dict.fromkeys(PROPOSED, "proposed")
+    assert {name: listed[name]["proposed_profiles"] for name in statuses if listed[name].get("proposed_profiles")} == HELD_BACK
 
 
 @needs_opa
@@ -361,6 +433,21 @@ def test_a_held_profile_is_refused_in_its_own_words_before_the_gate(key, world):
     result = run.execute(copy.deepcopy(w.call), w.verified, w.public)
     assert result.status == "refused" and words in " ".join(result.reasons), (result.status, result.reasons)
     assert w.asked == [] and w.net.tools == [] and w.lanes.tools == []
+
+
+@needs_opa
+@pytest.mark.parametrize("prof", run.MAC_UNSHOWN)
+def test_a_profile_no_one_has_run_on_knight_net_is_held_there_in_its_own_words_though_the_gate_allows_it(prof, world):
+    """The rows above run these with their hold lifted. As shipped, the same signed call that the gate allows starts no tool."""
+    row = ROWS[f"web/{prof}"]
+    w = world(row, as_shipped=True)
+    w.asked.clear()
+    result = approved(w, w.call, reader=run.replay_reader([w.call], ENGAGEMENT))
+    assert result.status == "refused" and result.reasons == [run.MAC_UNSHOWN[prof]] and not result.gate_refused, (result.status, result.reasons)
+    # The gate is asked once, by the target's name, and allows the call. The hold answers next, before the name is looked up,
+    # so there is no address to ask the gate about a second time.
+    assert [said.allow for _, said in w.asked] == [True] and "resolved_address" not in w.asked[0][0], w.asked
+    assert w.net.tools == [] and w.lanes.tools == [] and w.net.resolves == [] and w.lanes.resolves == []
 
 
 def test_a_lookups_reason_names_a_test_that_asks_the_real_gate():
