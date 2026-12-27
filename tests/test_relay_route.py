@@ -50,8 +50,10 @@ def _browser_through_the_route(monkeypatch, tmp_path, close):
     net.relay_guard = COUNTS
     net.relay_report = tm.RELAY_REPORT
     net.answers["api-map.browser"] = lambda r: tm.MAPPED
-    # The crawl of the target the page list is built from, as tm.crawl writes one, for OFF.
-    tm.crawl([{**tm.page("/p0"), "target": OFF}, {**tm.page("/p1"), "target": OFF}], target=OFF)
+    # The crawl of the target the page list is built from, as tm.crawl writes one, for OFF and made at OFF, the address the
+    # call reaches: a map reads only the crawls made at its target's present address, and refuses before it starts
+    # otherwise, before any route could fail.
+    tm.crawl([{**tm.page("/p0"), "target": OFF}, {**tm.page("/p1"), "target": OFF}], target=OFF, resolved_address=OFF)
     return net
 
 
