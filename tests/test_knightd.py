@@ -335,17 +335,83 @@ def test_a_signal_stops_knightd_with_0_and_keeps_its_queue(monkeypatch, capsys, 
         reader.close()
 
 
+def test_a_signal_that_lands_while_the_stop_events_lock_is_held_is_not_waited_for():
+    """The handler runs in the main thread, which holds the event's lock at each turn of its wait. It set the event, so a
+    signal landing there waited for a lock its own thread held, for ever, and knightd outlived its stop. The lock is held
+    here by the thread that then runs the handler, as the main thread would."""
+    stop = knightd.Stop()
+
+    def landed() -> None:
+        with stop.event._cond:
+            stop.signalled(signal.SIGTERM, None)
+
+    thread = threading.Thread(target=landed, name="signal-in-the-lock", daemon=True)
+    thread.start()
+    thread.join(5)
+    assert not thread.is_alive(), "the handler waits for a lock its own thread holds"
+    assert stop.count == 1
+
+
+def test_a_signal_during_the_wait_is_followed_by_no_further_pass(monkeypatch):
+    """The mark was first asked before the wait, so a knightd told to stop during it read its queue once more, and told the dead
+    man's switch that all was well."""
+    daemon = knightd.start()
+    try:
+        passes: list[int] = []
+        with monkeypatch.context() as here:
+            here.setattr(daemon, "poll", lambda: passes.append(1))
+            here.setattr(daemon.stopping, "wait", lambda timeout: daemon.signalled(signal.SIGTERM, None) and False)
+            assert daemon.serve() == 0 and passes == [] and daemon.stopping.is_set()
+    finally:
+        daemon.close()
+
+
+# What each file hands to signal.signal: a handler of its own, by name; the one that stood there before, put back; or the system's.
+HANDED = {"relay.py": {"stop"}, "cli.py": {"_interrupt", "handler"}, "knightd.py": {"stop.signalled", "handler"},
+          "netrelay.py": {"on_signal(box)"}, "osint.py": {"signal.SIG_IGN", "signal.SIG_DFL"}}
+HANDLERS = {"relay.py": ["stop"], "cli.py": ["_interrupt"], "knightd.py": ["signalled", "signalled"], "netrelay.py": ["stop"], "osint.py": []}
+# What a handler may call: the way out of the process, the exception it raises, and knightd's own mark.
+MAY_CALL = {"_exit_now", "signal.Signals", "KeyboardInterrupt", "self.stop.signalled"}
+
+
+def test_no_signal_handler_of_knight_takes_a_lock():
+    """The same fault stood in the net relay, in knightd and in the recording relay, one after the other: the thread a handler
+    interrupts may hold the lock it asks for. So a handler leaves a plain mark, raises or exits, and calls nothing else, a helper
+    of its own included. A file that hands another function to signal.signal has to be named here first."""
+    handed: dict[str, set[str]] = {}
+    held: dict[str, list[str]] = {}
+    wrong = []
+    for path in sorted(p for top in ("src", "sandbox", "containers", "lab", "scripts") for p in (ROOT / top).rglob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        if "signal.signal(" not in text and "import signal as" not in text and "from signal import" not in text:
+            continue
+        tree = ast.parse(text)
+        to = {ast.unparse(n.args[1]) for n in ast.walk(tree) if isinstance(n, ast.Call) and ast.unparse(n.func).endswith("signal.signal")}
+        names = {word.partition("(")[0].rpartition(".")[2] for word in to}
+        made = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in names]
+        # One made by a call (netrelay.on_signal) is the function inside. A handler takes two things, the signal and the frame, so
+        # a method of the same name that takes none, as the relay's own stop, is not one.
+        own = [m for n in made for m in ([m for m in ast.walk(n) if isinstance(m, ast.FunctionDef) and m is not n] or [n])
+               if len([a for a in m.args.args if a.arg != "self"]) == 2]
+        handed[path.name], held[path.name] = to, [n.name for n in own]
+        for body in own:
+            wrong += [f"{path.name}:{n.lineno}: {ast.unparse(n)[:60]}" for n in ast.walk(body)
+                      if isinstance(n, (ast.With, ast.Await)) or isinstance(n, ast.Call) and ast.unparse(n.func) not in MAY_CALL]
+    assert handed == HANDED and held == HANDLERS
+    assert wrong == []
+
+
 def test_a_second_signal_exits_at_once(monkeypatch):
     exits: list[int] = []
     monkeypatch.setattr(knightd, "_exit_now", exits.append)
     daemon = knightd.start()
     try:
         daemon.signalled(signal.SIGTERM, None)
-        assert daemon.stopping.is_set() and exits == []
+        assert daemon.stop.count == 1 and exits == []
         daemon.signalled(signal.SIGHUP, None)
         assert exits == [knightd.EXIT_AT_ONCE]
-        # Stopping, it no longer waits to be idle.
-        assert daemon.serve() == 0
+        # Stopping, it no longer waits to be idle, and the intake takes nothing more.
+        assert daemon.serve() == 0 and daemon.stopping.is_set()
     finally:
         daemon.close()
 

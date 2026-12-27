@@ -23,7 +23,7 @@
   "scout/agent-probe/fingerprint": "a611dfc790f0785366a0b62163b1d15d91510f380bbd87802c68e84c57e775d1",
   "scout/naabu": "a5bdc64da151d2298e15c5bf40bb4f941ef9c15589139c941feb9834af707a57",
   "scout/nmap": "18ceefd7be696e7aef588d2756ec1f6ef932bf957bbfffda1d969a6b856168a0",
-  "web/api-map/browser": "2c1f2561163f3b8dcaaa8b8db33c7693f5ede1263c0c128dc007ee50aa642f9e",
+  "web/api-map/browser": "4b511cbe1d7233d6a5e8b5bc195b013b22355357503994762a6d88e482aa2d21",
   "web/api-map/static": "9eaa5bfbe52e89682b36e7bf96a0105e18e7386a3713d43ca0fa6888d4ac5427",
   "web/confirm/bearer": "602336920a700bdb570a01c27b1582674bf1c8fcaced0076ad813641e617be70",
   "web/playwright/browse": "32fa5a2352ed9a8b8d8f110d6e3ca6df511f1f962c57eeb71745b11efda64b3f",

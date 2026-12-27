@@ -1729,6 +1729,44 @@ def test_the_relay_ends_on_sigterm_with_its_standard_input_still_open(relay_mod,
     assert proc.returncode == 0 and events(out)[-1]["done"] is True
 
 
+# Runs the relay with a SIGTERM landing where it once hung: the main thread is in its event's wait and holds the event's lock.
+HELD = """import os, runpy, signal, sys, threading
+real, sent = threading.Condition.wait, []
+def wait(self, timeout=None):
+    if timeout is not None and not sent and threading.current_thread() is threading.main_thread():
+        sent.append(1)
+        os.write(2, b"held")
+        os.kill(os.getpid(), signal.SIGTERM)
+    return real(self, timeout)
+threading.Condition.wait = wait
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+def test_a_sigterm_that_lands_while_the_relay_holds_its_events_lock_ends_it(relay_mod, tmp_path):
+    """A signal's handler runs in the main thread, between two of its steps. It set the event that thread waits on, so a
+    signal landing in the moment the wait holds the event's lock waited for that lock for ever: the relay outlived its
+    stop, and closing its standard input did not end it either. It was seen once in thousands of runs."""
+    proc = spawn(tmp_path, [sys.executable, "-c", HELD, str(RELAY), *GOOD, "--listen-port", str(free_port())])
+    killer = threading.Timer(WAIT * 2, proc.kill)
+    killer.start()
+    try:
+        out = proc.stdout.read()
+        proc.wait(WAIT)
+        err = proc.stderr.read()
+    finally:
+        killer.cancel()
+        killer.join()
+        if proc.poll() is None:
+            proc.kill()
+        proc.stdin.close()
+        proc.stderr.close()
+    assert err == b"held", err  # the signal landed there, and nowhere else
+    said = events(out)
+    assert proc.returncode == 0 and said[0]["ready"] is True and said[-1]["done"] is True, (proc.returncode, said)
+
+
 CLOSE = b"Connection: close\r\n"  # the browser's own: the relay ends its connection after the reply
 
 

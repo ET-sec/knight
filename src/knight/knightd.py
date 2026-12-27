@@ -378,7 +378,12 @@ def clean_env(home: Path, package: Path | None = None) -> dict[str, str]:
 
 
 class Stop:
-    """What a signal sets: the first asks knightd to stop, the second ends it at once."""
+    """What a signal leaves: the first asks knightd to stop, the second ends it at once.
+
+    A handler runs in the main thread, between two of its steps, so it takes no lock: serve() holds the event's own lock at
+    each turn of its wait, and a signal that set the event there waited for that lock for ever, with knightd's lock and
+    sockets still held. The count is a plain attribute: serve() sees it at its next turn, at most POLL_SECONDS
+    after the pass under way, and sets the event itself; until then the intake still admits a submission, which stays queued."""
 
     def __init__(self) -> None:
         self.event = threading.Event()
@@ -388,8 +393,6 @@ class Stop:
         self.count += 1
         if self.count > 1:
             _exit_now(EXIT_AT_ONCE)
-            return
-        self.event.set()
 
 
 class Daemon:
@@ -585,7 +588,8 @@ class Daemon:
         alone, it writes the heartbeat and logs knightd's health events (`beat`)."""
         idle_since = time.monotonic()
         seen = self.accepted
-        while not self.stopping.wait(POLL_SECONDS):
+        # The count is asked after the wait, so a signal that came during it is not followed by one more pass.
+        while not (self.stopping.wait(POLL_SECONDS) or self.stop.count):
             answered = self.poll()
             healthy = answered is True and self.pump.alive
             self.watch.tick(active=bool(self.unfinished), healthy=healthy)
@@ -599,6 +603,7 @@ class Daemon:
                 print(f"knightd: idle for {IDLE_SECONDS:g} seconds, with no unfinished call and no connection; "
                       "it exits", file=sys.stderr)
                 return 0
+        self.stopping.set()  # from here the intake refuses a submission
         print("knightd: a signal asked it to stop; every unfinished call stays in the queue", file=sys.stderr)
         return 0
 

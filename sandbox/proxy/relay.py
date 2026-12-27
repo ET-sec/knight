@@ -1300,9 +1300,13 @@ def main(argv: list[str] | None = None) -> int:
     relay = Relay(Origin(args.scheme, args.name, args.port), args.address, args.listen_port,
                   read_only=not args.pass_credentials, markers=args.marker, out=out, max_requests=args.max_requests)
     done = threading.Event()
+    signalled = False
 
     def stop(signum: int, frame: object) -> None:
-        done.set()
+        # A plain mark and nothing else. A handler runs in the main thread, which holds the event's own lock at each turn
+        # of its wait: setting the event here waited for that lock for ever, and the relay outlived its stop.
+        nonlocal signalled
+        signalled = True
 
     def watch() -> None:
         # The harness stops the relay by closing its standard input, as sandbox/egress/serve.py is stopped.
@@ -1322,7 +1326,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     relay.ready()
     threading.Thread(target=watch, name="proxy-stdin", daemon=True).start()
-    while not done.wait(0.5):
+    while not (done.wait(0.5) or signalled):
         pass
     relay.stop()
     return 1 if relay.failed else 0
