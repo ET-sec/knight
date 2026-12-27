@@ -2378,6 +2378,26 @@ def test_the_wrapper_probe_builds_the_wrapper_as_nmap_and_naabu_do_and_the_raise
     assert "the five `FROM` lines name one image" in builder and "`zap-active/Dockerfile`" in builder
 
 
+def _raised(folder: str) -> list[str]:
+    """The packages a Dockerfile's last stage raises, each with its exact revision, in order."""
+    last = (REPO / folder / "Dockerfile").read_text().rsplit("\nFROM ", 1)[-1].replace("\\\n", " ")
+    lines = re.findall(r"(?m)^RUN apk add --no-cache --upgrade (.+)$", last)
+    assert len(lines) == 1, f"{folder}/Dockerfile's last stage raises packages on {len(lines)} lines"
+    return lines[0].split()
+
+
+def test_the_wrapper_probe_raises_the_packages_its_base_carries_as_the_holder_and_the_guard_do():
+    # All three images keep busybox on the same Alpine base. The probe's took the base as it came, so a scan found the 15
+    # Critical and High flaws the holder's upgrade closes, and Dependabot does not watch this folder.
+    raised = _raised("holder")
+    assert {p.split("=")[0] for p in raised} == {"libcrypto3", "libssl3", "zlib", "busybox", "busybox-binsh", "ssl_client"}
+    assert _raised("tests/live/images/wrapper-probe") == raised
+    assert [p for p in _raised("guard") if not p.startswith("iptables=")] == raised
+    scout = (REPO / "docs" / "tools" / "scout.md").read_text()
+    alpine = next(line for line in scout.splitlines() if line.startswith("- **Alpine packages.**"))
+    assert "raises the packages `holder/Dockerfile` and `guard/Dockerfile` raise" in alpine
+
+
 # --- The docker build and the third-party image id inspect are named in flight -----------
 
 
