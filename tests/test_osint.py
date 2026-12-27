@@ -6675,9 +6675,10 @@ def test_a_broker_killed_by_a_halt_or_a_lane_stop_before_it_was_ready_reads_as_t
 def test_a_broker_a_halt_or_a_lane_stop_ended_whose_kill_was_not_confirmed_keeps_its_start_open(signed, box, brokers, idle_daemons, monkeypatch, stop):
     # The halted branch's `unstopped` mark: a change that dropped it once passed every test.
     # A broker that ended before ready during a halt or a lane stop, whose kill its daemon did not confirm, may still
-    # run holding the key: the lookup reads halted, and its query keeps the start open (audit.open_starts). A halt
+    # run holding the key: its query keeps the start open (audit.open_starts) and names the kill not confirmed. A halt
     # whose sweep reached the call's daemon closes the start itself, so this one's sweep reaches none, as a halt on a
-    # daemon that did not answer would.
+    # daemon that did not answer would. The kill switch reads halted and a lane
+    # stop refused, as with a kill the daemon confirmed. Failed before: the lane stop read halted.
     if stop == "halt":
         monkeypatch.setattr(audit, "sweep", lambda *args, **kwargs: [])
     doc = verified(signed, sources=CENSYS_SOURCES)
@@ -6688,10 +6689,13 @@ def test_a_broker_a_halt_or_a_lane_stop_ended_whose_kill_was_not_confirmed_keeps
     brokers.on_start = (lambda: audit.halt("lab-001", "drill", "tester")) if stop == "halt" else (lambda: lane.append(True))
     result = censys_lookup(box, doc, lane_stopped=lambda: LANE_STOP if lane else None)
     cls = failure.POLICY if stop == "halt" else failure.DECOY
-    assert (result.status, result.failure_class) == ("halted", cls), result.reasons
+    status = "halted" if stop == "halt" else "refused"
+    assert (result.status, result.failure_class) == (status, cls), result.reasons
     (q,) = entries(osint.QUERY)
-    assert q["sent"] is False and q["status"] == "halted" and q["failure_class"] == cls
+    assert q["sent"] is False and q["status"] == status and q["failure_class"] == cls
     assert q.get("unstopped") is True and brokers.fails in q["reasons"][0]
+    assert q.get("lane_stopped") is (True if stop == "lane" else None)
+    assert q["reasons"][0].startswith(LANE_STOP if stop == "lane" else "the engagement was halted while the call's broker started")
     assert [e["seq"] for e in audit.open_starts(audit.read("lab-001"))] == [q["start_entry"]]
     assert box.cmds == [] and KEY_CANARY.decode() not in chain_text()
 

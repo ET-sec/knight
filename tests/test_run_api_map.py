@@ -769,6 +769,21 @@ def test_a_browser_map_whose_relay_did_not_say_it_was_done_whole_fails_and_keeps
     assert said["error"] == report.error and (said["capture_sha256"] is None) is (not report.capture)
 
 
+def test_a_lane_stop_that_killed_the_starting_relay_unconfirmed_is_filed_as_that_stop(home, verified, monkeypatch):
+    # The relay's road, as the proxy's (test_run_egress). Failed before: it read "the
+    # call's recording relay did not start", infra_transient.
+    fake, reader = behind_relay(verified, monkeypatch)
+    fake.relay_left = "docker kill exited with 1, and docker ps still lists it"
+    fake.relay_fails = f"the relay for juice-shop.lab.test ended before it was ready, and it may still run: {fake.relay_left}"
+    stop = "lane web stopped: call 0 reached a flagged decoy (lure.lab.test)"
+    started = lambda: any(e[0] == "start" and str(e[1]).endswith("-relay") for e in fake.events)  # noqa: E731
+    result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader, lane_stopped=lambda: stop if started() else None)
+    assert (result.status, result.failure_class) == ("refused", run.failure.DECOY), result.reasons
+    assert result.reasons[0] == f"{stop}; the call's recording relay was killed before it was ready, so no tool ran: {fake.relay_fails}"
+    assert call_entry().get("unstopped") is True
+    assert not [r for r in fake.runs if r.profile_id == "api-map.browser" and r.tool_box is not None]
+
+
 @pytest.mark.parametrize("left", [None, "docker kill exited with 1, and docker ps still lists it"])
 def test_a_browser_map_whose_relay_did_not_start_is_refused_with_nothing_sent(home, verified, monkeypatch, left):
     fake, reader = behind_relay(verified, monkeypatch)

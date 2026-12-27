@@ -7061,12 +7061,12 @@ def _execute(
         except (guard.GuardError, daemons.DaemonError, commit.BudgetSpent) as exc:
             return refuse([refusal_of(exc)], mark_guard_left(exc, extra))
         except (egress.ProxyError, relaycall.RelayError) as exc:
-            # The proxy or the relay did not say it was ready, so no tool started and nothing went out through it; its
-            # text holds no key and no byte it carried. One whose kill, or a guard whose removal, the daemon did not
-            # confirm may still run (`left`), so the call's start stays open for a halt or knight reconcile to find.
-            if exc.left is not None:
-                extra["unstopped"] = True
-            return refuse([f"the call's {'egress proxy' if isinstance(exc, egress.ProxyError) else 'recording relay'} did not start, so no tool ran: {exc}"], failure.INFRA_TRANSIENT)
+            # Not ready, so no tool ran; its text holds no key. One whose kill or guard removal the daemon did not confirm (`left`) keeps
+            # its start open, and a stop that killed it, which container._unless_stopped then does not ask, files as that stop.
+            extra.update({"unstopped": True} if exc.left is not None else {})
+            why = stopped(True) if exc.left is not None else None
+            what, why = ("egress proxy" if isinstance(exc, egress.ProxyError) else "recording relay"), why if why != HELD_BEFORE_COMMIT else None
+            return refuse([f"{why}; the call's {what} was killed before it was ready, so no tool ran: {exc}" if why else f"the call's {what} did not start, so no tool ran: {exc}"], stop_class() if why else failure.INFRA_TRANSIENT)
         except RunError as exc:
             extra["egress"] = guarded_to
             if launch is not None and getattr(exc, "egress", None) is not None:

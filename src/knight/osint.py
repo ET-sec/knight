@@ -1862,12 +1862,14 @@ def _execute(
             # key, and when the daemon did not confirm the guard gone its text says so too (BrokerError.left); either
             # way its query keeps the start open (audit.open_starts) for a halt or knight reconcile to find.
             gone = {"unstopped": True} if exc.left is not None else {}
-            # A halt or a lane stop during its ready wait kills the lane's containers, the broker's among them, so its
-            # error follows the stop and the lookup reads halted, as a fetch killed by one does below.
+            # A halt or a lane stop in its ready wait kills the broker; a kill the daemon did not confirm lets this error
+            # through, filed as that stop all the same and naming the kill: the kill switch reads halted, a lane stop
+            # refused, as before the fetch. Only a fetch a lane stop killed as it ran reads halted.
             killed = lane_stopped() if lane_stopped else None
-            if audit.halted(call["engagement"]) or killed:
-                said = f"{killed}; the call's broker was killed before it was ready, so no fetch ran: {exc}" if killed else f"the engagement was halted while the call's broker started, so no fetch ran: {exc}"
-                return refuse([said], "halted", cls=failure.DECOY if killed else failure.POLICY, **gone)
+            if audit.halted(call["engagement"]):
+                return refuse([f"the engagement was halted while the call's broker started, so no fetch ran: {exc}"], "halted", cls=failure.POLICY, **gone)
+            if killed:
+                return refuse([f"{killed}; the call's broker was killed before it was ready, so no fetch ran: {exc}"], cls=failure.DECOY, lane_stopped=True, **gone)
             return refuse([f"the call's broker did not start, so no fetch ran: {exc}"], "failed", cls=failure.INFRA_TRANSIENT, **gone)
         except container.RunError as exc:
             # The container ran, so questions may have gone out: recorded as sent, so the rate holds for the next call.

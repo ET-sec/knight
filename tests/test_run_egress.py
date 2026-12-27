@@ -506,6 +506,36 @@ def test_an_exception_before_the_drop_still_destroys_the_authority_in_the_calls_
     assert fake.tools == []
 
 
+# A halt, a run stop or a lane stop that kills the starting
+# proxy, whose kill the daemon then does not confirm, is filed as that stop, as a confirmed kill is: refused, the stop's
+# class and mark, the kill and the proxy's words named, the start left open. Failed before: each read "the call's egress
+# proxy did not start", infra_transient, whatever stopped it.
+LANE_STOP = "lane web stopped: call 0 reached a flagged decoy (lure.lab.test)"
+RUN_STOP = "run paused as likely injection: the gate refused 3"
+
+
+@pytest.mark.parametrize("stop", ["halt", "run", "lane"])
+def test_a_stop_that_killed_the_starting_proxy_unconfirmed_is_filed_as_that_stop(verified, home, tmp_path, monkeypatch, idle_daemons, stop):
+    fake = proxied(tmp_path, monkeypatch, exchanged((REQUEST, RESPONSE)))
+    # As the real start words it (egress._still): the kill and why the proxy may still run, in the error's own text.
+    fake.egress_left = "docker kill exited with 1, and docker ps still lists it"
+    fake.egress_fails = f"the egress proxy for juice-shop.lab.test ended before it was ready, and it may still run: {fake.egress_left}"
+    said: list[str] = []
+    # The stop comes while the proxy starts: no stop question asked before it says stop.
+    fake.on_egress_start = lambda proxy: said.append(stop) or (audit.halt("lab-001", "drill", "tester") if stop == "halt" else None)
+    asked = {"run_stopped": (lambda: RUN_STOP if said else None) if stop == "run" else None,
+             "lane_stopped": (lambda: LANE_STOP if said else None) if stop == "lane" else None}
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2], **{k: v for k, v in asked.items() if v is not None})
+    words = {"halt": "engagement halted by kill switch before the tool started", "run": RUN_STOP, "lane": LANE_STOP}[stop]
+    cls = failure.DECOY if stop == "lane" else failure.POLICY
+    assert (result.status, result.failure_class) == ("refused", cls), result.reasons
+    assert result.reasons[0] == f"{words}; the call's egress proxy was killed before it was ready, so no tool ran: {fake.egress_fails}", result.reasons
+    assert fake.tools == []
+    record = sealed.body(result.record)
+    assert record.get("unstopped") is True and finish().get("unstopped") is True
+    assert (record.get("lane_stopped") is True) is (stop == "lane") and (record.get("run_stopped") is True) is (stop == "run")
+
+
 # --- The run loop's proxied arms that fail or refuse a call ----------------------------------------
 # tests/test_run.py REFUSAL_ARMS holds the exits that fail a call; these refuse one, or fail it with the tool's own
 # timeout, so each has a test of its own here.
