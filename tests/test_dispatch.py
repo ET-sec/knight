@@ -16,7 +16,7 @@ import dockercli
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import sealed
-from knight import audit, campaign, cli, container, credential, dispatch, failure, findings, keystore, osint, parse, records, run, scope
+from knight import audit, authorize, campaign, cli, container, credential, dispatch, failure, findings, keystore, osint, parse, records, run, scope
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
 
@@ -376,9 +376,11 @@ def test_a_call_that_met_a_decoy_and_then_raised_leaves_its_lanes_entry(monkeypa
 
 
 def _a_kill_that_outlives_its_worker(monkeypatch, release: threading.Event) -> threading.Event:
-    """A call at a decoy whose lane's kill is not over until `release` is set. The run gives its worker up at once. The
-    event given back is set once the kill has returned."""
-    over = threading.Event()
+    """A call at a decoy whose lane's kill is not over until `release` is set. The run gives its worker up at once, but looks
+    at its limit only once the kill is under way: a worker given up on before it met the decoy stops no lane, and on a busy
+    disk the run's first chain entry alone can take longer than the limit. The event given back is set once the kill has
+    returned."""
+    over, under_way, waited = threading.Event(), threading.Event(), dispatch._waited
 
     def refusing(c, *args, at_decoy=None, **kwargs):
         at_decoy()
@@ -386,11 +388,17 @@ def _a_kill_that_outlives_its_worker(monkeypatch, release: threading.Event) -> t
         return run.Result("refused", dict(c), reasons=["decoy"], stop_lane=True)
 
     def stalled(engagement, lane=None):
+        under_way.set()
         release.wait(30)
         return audit.Killed(["c1"], [], [], [])
 
+    def from_the_kill_on(begun, until):
+        assert under_way.wait(30), "the worker never met the decoy"
+        return waited(begun, until)
+
     monkeypatch.setattr(run, "execute", refusing)
     monkeypatch.setattr(audit, "stop_containers", stalled)
+    monkeypatch.setattr(dispatch, "_waited", from_the_kill_on)
     monkeypatch.setattr(dispatch, "SETTLE_GRACE_SECONDS", 0)
     return over
 
@@ -398,13 +406,16 @@ def _a_kill_that_outlives_its_worker(monkeypatch, release: threading.Event) -> t
 def test_the_end_of_a_run_waits_for_a_lanes_kill_that_is_under_way(monkeypatch, home, capsys):
     # The run ended at the limit of its worker and never learned what the kill of its lane had reached.
     release, told = threading.Event(), []
-    _a_kill_that_outlives_its_worker(monkeypatch, release)
-    threading.Timer(2.5, release.set).start()
+    over = _a_kill_that_outlives_its_worker(monkeypatch, release)
+    # The kill ends only after the run has said that it waits for it.
+    say = authorize._say
+    monkeypatch.setattr(authorize, "_say", lambda text: (say(text), release.set() if "waiting for it" in text else None)[0])
     results = dispatch.execute_many([ranked("lure.lab.test", 0)], {"engagement": "lab-001"}, Path("x"), workers=1, settle_by=_soon(1),
                                     on_result=lambda n, r: told.append(n))
     (stop,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]
     assert stop["containers_killed"] == ["c1"] and stop["kill_error"] is None
     # The worker stays given up on: its answer is dropped and it calls no hook.
+    assert over.wait(10)
     assert results[0].status == "failed" and told == [] and results.unwritten == ()
     said = capsys.readouterr().err
     assert "the kill of lane scout is still under way: waiting for it, up to 600 seconds" in said and "warning" not in said
@@ -443,11 +454,11 @@ def test_a_terminate_signal_at_the_end_of_a_run_loses_no_lanes_entry(monkeypatch
     monkeypatch.setattr(dispatch, "settle_deadline", lambda verified: _soon(1))
     path = tmp_path / "calls.json"
     path.write_text(json.dumps([ranked("lure.lab.test", 0)]))
-    timer = threading.Timer(3, os.kill, (os.getpid(), signal.SIGTERM))
+    timer, say = threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM)), authorize._say
+    monkeypatch.setattr(authorize, "_say", lambda text: (say(text), timer.start() if "waiting for it" in text else None)[0])
     # Were knight's own handler gone by then, the signal would end the test run itself.
     before, started = signal.signal(signal.SIGTERM, lambda *a: None), time.monotonic()
     try:
-        timer.start()
         with contextlib.suppress(KeyboardInterrupt):
             cli.main(["run", "--scope", str(signed[0]), "--pub", str(signed[1]), "--calls", str(path), "--workers", "1"])
         took = time.monotonic() - started
