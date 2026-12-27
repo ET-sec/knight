@@ -78,6 +78,8 @@ READ_ONLY |= {f"tests/fixtures/demo/golden-demo-10-{tier}.md" for tier in ("full
 # The knight.report/11 render of it from before version 12's renderer, which no writer writes either.
 READ_ONLY |= {f"tests/fixtures/demo/golden-demo-11-{tier}.md" for tier in ("full", "sanitized")}
 READ_ONLY |= {f"tests/fixtures/demo/golden-demo-12-{tier}.md" for tier in ("full", "sanitized")}
+# The knight.report/13 render of it from before version 14's renderer, which no writer writes either.
+READ_ONLY |= {f"tests/fixtures/demo/golden-demo-13-{tier}.md" for tier in ("full", "sanitized")}
 # The demo's notes as the pairs of versions 8, 9 and 10 above were made with them.
 READ_ONLY |= {"tests/fixtures/demo/notes-before-11.yaml"}
 # Tests that call a writer with the write switch's helper pointed at a temporary folder, so they write no committed file.
