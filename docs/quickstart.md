@@ -6,7 +6,7 @@ This page takes you from a clone of Knight to your first scan of the practice la
 
 You need:
 
-- A clone of this repository and Python 3.11<!--fact:python_min--> or later, with a virtual environment of its own active. Knight is not on the Python Package Index (PyPI) yet, so it installs from the clone.
+- A clone of this repository and Python 3.11<!--fact:python_min--> or later, with a virtual environment of its own active. On a fresh Ubuntu or Debian, run `sudo apt update && sudo apt install python3-venv` before you make it. Knight is not on the Python Package Index (PyPI) yet, so it installs from the clone.
 - Docker running on this machine, since the lab and the tools run in containers. A rootless Docker daemon, one that runs as your own user, is the setup Knight is meant for, since a container escape on it lands as that user ([decision 0007](decisions/0007-rootless-containers.md)). `knight doctor`'s `rootless runtime` row, in step 4, says which kind you have. This page's scan only looks at the lab, which Knight calls recon, and runs on either kind; work that attacks a target, which Knight calls exploit class, needs the rootless one.
 - GnuPG's `gpgv` at `/usr/bin`, `/opt/homebrew/bin` or `/usr/local/bin`, which `knight tools install` uses to check nmap's signed source, and which `knight doctor` fails without. Most Linux distributions ship it; on macOS, `brew install gnupg` adds it.
 - sudo on your own machine, once, for the anchor step, which tells this machine which signing key is yours.
@@ -113,7 +113,7 @@ With admin mode off, the default, every approval and plan batch needs a signatur
 knight tools install
 ```
 
-It shows a consent screen with each tool's version, official source, license, what its upstream signs and its build folder, and the hash of the tool locks. For a tool it does not install yet, the screen says only why. Type yes and it fetches each artifact from its official source, verifies it against the trust root Knight pins in `config/supply/trust.yaml`, and builds each image on your Docker daemon; nmap is built here from its own source. The first install took 7 to 40 minutes on our machines. A line says as each tool begins and as it ends, with its place in the count, such as `3 of 11`, and the results stand at the end. A call to a tool that is not installed refuses as `tool_not_installed`.
+It shows a consent screen with each tool's version, official source, license, what its upstream signs and its build folder, and the hash of the tool locks. For a tool it does not install yet, the screen says only why. Type yes and it fetches each artifact from its official source, verifies it against the trust root Knight pins in `config/supply/trust.yaml`, and builds each image on your Docker daemon; nmap is built here from its own source. The first install takes 7 to 40 minutes. A line says as each tool begins and as it ends, with its place in the count, such as `3 of 11`, and the results stand at the end. A call to a tool that is not installed refuses as `tool_not_installed`.
 
 A CI job runs this in its place:
 
@@ -184,7 +184,7 @@ It removes the lab's containers, so the next start is clean. The anchor, the ins
 
 ## How to stop
 
-`knight halt lab-001 --reason "stopping the test"` stops the tools that are running and refuses new ones. It needs no key. Lifting it with `knight resume` does.
+`knight halt lab-001 --reason "stopping the test"` stops the tools that are running and refuses new ones. It needs no key. To allow the test again, run `knight resume lab-001 --scope ~/knight-lab/lab.yaml --key ~/knight-lab/operator.key --pub ~/knight-lab/operator.pub`, which needs your key.
 
 - If it says `INCOMPLETE`, a tool may still be running. Do what the message says and halt again.
 - If it still says so, `docker ps --filter label=knight.engagement=lab-001` lists what is running. End it with `docker kill` and every id it lists, or with `sandbox/vm/knight-net.sh stop` when the attack lab runs in `knight-net`.

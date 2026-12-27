@@ -12,7 +12,7 @@ Before any tool starts, a separate program called the gate checks the target aga
 
 <p align="center"><img src="docs/images/knight-demo.gif" alt="Knight signs a scope, allows a scan of a system on the list, refuses one that is not on it, refuses a scope file that was edited after signing, and shows one problem from the report with its fix" width="880"></p>
 
-The demo replays a recorded test of [OWASP Juice Shop](https://owasp.org/www-project-juice-shop/), a deliberately vulnerable web shop. It needs git and Python 3.11<!--fact:python_min--> or later.
+The demo replays a recorded test of [OWASP Juice Shop](https://owasp.org/www-project-juice-shop/), a deliberately vulnerable web shop. It needs git and Python 3.11<!--fact:python_min--> or later. On a fresh Ubuntu or Debian, run `sudo apt update && sudo apt install python3-venv` first.
 
 ```sh
 git clone https://github.com/ET-sec/knight.git
@@ -78,7 +78,7 @@ knight evidence migrate lab-001 --scope ~/knight-lab/lab.yaml --pub ~/knight-lab
 knight anchor init --pub ~/knight-lab/operator.pub --scope ~/knight-lab/lab.yaml
 ```
 
-**4. Install the tools and start the lab.** Knight shows each tool's version, source and license and waits for your yes. Allow ten minutes or more.
+**4. Install the tools and start the lab.** Knight shows each tool's version, source and license and waits for your yes. The first install takes 7 to 40 minutes and names each tool as it starts and ends.
 
 ```sh
 knight tools install
@@ -96,6 +96,7 @@ knight assets lab-001 r1
 |---|---|
 | See what Knight would run next | `knight plan lab-001 --scope ~/knight-lab/lab.yaml --pub ~/knight-lab/operator.pub` |
 | Kill a test's running tools and refuse new ones | `knight halt lab-001 --reason "stopping the test"` |
+| Allow the test again after a halt | `knight resume lab-001 --scope ~/knight-lab/lab.yaml --key ~/knight-lab/operator.key --pub ~/knight-lab/operator.pub` |
 | Shut the lab down | `knight lab down` |
 
 The [quickstart](docs/quickstart.md) explains each step. To test your own system, write a [scope](docs/scope.md) and use the [authorization letter and forms](templates/README.md).
