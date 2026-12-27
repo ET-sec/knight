@@ -267,7 +267,7 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     assert f"{'':<15} exec_sha256 web/zap/active: {active} (port 80, its default; another port has another hash)" in lines
     assert f"{'':<15} exec_sha256 web/replay/request: none until a call names its inputs (finding None is not a finding id: F- and 24 lower-case hex digits)" in lines
     # An OSINT lookup needs no approval, so it binds no hash.
-    assert not [line for line in lines if "exec_sha256 containers/osint/" in line]
+    assert not [line for line in lines if "exec_sha256 osint/" in line]
     assert cli.main(["tools", "list", "--json"]) == 0
     rows = {r["tool"]: r for r in json.loads(capsys.readouterr().out)}
     assert rows["nmap"]["exec_sha256"] == {"scout/nmap": nmap}

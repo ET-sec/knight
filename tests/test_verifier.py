@@ -788,7 +788,7 @@ def test_a_verdict_citing_three_entries_that_would_break_the_schema_is_never_wri
     broken = {**entries[0], "data": {**entries[0]["data"], "run_id": "not a run id"}}
     got = verifier._append(engagement, root, entries[-1], judged, {}, [broken, *entries[1:]])
     assert got.result == "unrecorded"
-    assert got.reason.startswith(f"finding {root['id']} would break config/schemas/finding.schema.json with this verdict")
+    assert got.reason.startswith(f"finding {root['id']} would break schemas/finding.schema.json with this verdict")
     assert "not a run id" in got.reason
     assert audit.entries(ENGAGEMENT) == before
     assert {f["id"]: f["status"] for f in findings.collect(ENGAGEMENT)}[root["id"]] == "candidate"
@@ -7832,7 +7832,7 @@ def test_plan_retest_refuses_each_finding_it_cannot_retest_in_its_own_words(veri
         (dict(f, reproduce=dict(f["reproduce"], callback={"token": "t"})),
          f"finding {fid} was confirmed by a callback, and callback rows are not retested yet (decision R6)"),
         (dict(f, found_by={"tool": "nuclei", "profile": "templates"}),
-         f"finding {fid} cannot be replayed now: found by containers/nuclei/templates, and "),
+         f"finding {fid} cannot be replayed now: found by nuclei/templates, and "),
         (dict(f, location=dict(f["location"], host=None)),
          f"finding {fid} of lane 'web' is not replayed: the lane's findings lack the location fields knight verify groups "
          "and replays by (scheme, host, port, method, path and param)"),

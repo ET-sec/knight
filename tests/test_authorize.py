@@ -3233,7 +3233,7 @@ def test_the_technique_pairs_follow_the_catalog():
     section = template.split("\n## 6. ")[1].split("\n## 7. ")[0]
     rows = [line.split("|") for line in section.splitlines() if line.startswith("|") and not line.startswith("|---")]
     column = rows[0].index(" Scope entry ")
-    assert set(re.findall(r"`([^`]+)`", "".join(row[column] for row in rows[1:]))) == {p for p in pairs if not p.startswith("containers/osint/")}
+    assert set(re.findall(r"`([^`]+)`", "".join(row[column] for row in rows[1:]))) == {p for p in pairs if not p.startswith("osint/")}
     assert set(TECHNIQUES) == pairs and len(TECHNIQUES) == len(pairs)
     rego = (root / "policy" / "gate_test.rego").read_text(encoding="utf-8")
     assert sorted(re.findall(r'"([^"]+)"', re.search(r"^techniques := \[(.*?)\]", rego, re.S | re.M).group(1))) == sorted(pairs)

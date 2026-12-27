@@ -379,7 +379,7 @@ def _append(tools, name, line):
     *[("containers/garak/README.md", f"the client reads {word} from the run", word) for word in SETTING_NAMES],
     ("containers/pyrit/Dockerfile", "ENV https_proxy=http://192.0.2.1:3128", "https_proxy"),
     ("containers/mcpfuzz/client.py", 'CA = os.environ.get("Requests_CA_Bundle")', "Requests_CA_Bundle"),
-    ("canary/notes/route.cfg", "no_proxy=*", "no_proxy"),
+    ("containers/canary/notes/route.cfg", "no_proxy=*", "no_proxy"),
     ("containers/agent-scan/requirements.in", "# All_Proxy is read by httpx", "All_Proxy"),
 ])
 def test_a_trust_store_or_proxy_setting_named_in_a_tool_folder_is_refused(tools, name, line, word):
@@ -425,7 +425,7 @@ NEW_DOCKER_RULES = ("a RUN after the bundle's build check", "ADD can fetch a fil
     (["WORKDIR /opt/knight", "COPY extra.txt /opt/knight/extra.txt", "WORKDIR /tmp", "RUN true"], None),
 ])
 def test_a_relative_write_under_a_workdir_in_opt_knight_is_refused(tools, lines, bad):
-    _append(tools, "mcpfuzz/extra.txt", "extra")
+    _append(tools, "containers/mcpfuzz/extra.txt", "extra")
     n = 0
     for line in lines:
         n = _append(tools, "containers/mcpfuzz/Dockerfile", line)
@@ -449,7 +449,7 @@ def test_a_relative_write_under_a_workdir_in_opt_knight_is_refused(tools, lines,
     ("COPY plugins/ /srv/plugins/", None, None),
 ])
 def test_a_folder_or_pattern_copied_into_opt_knight_is_refused(tools, line, source, dest):
-    _append(tools, "mcpfuzz/extra.txt", "extra")
+    _append(tools, "containers/mcpfuzz/extra.txt", "extra")
     n = _append(tools, "containers/mcpfuzz/Dockerfile", line)
     errors = [e for e in _errors(tools, "check_tool_trust") if not any(word in e for word in NEW_DOCKER_RULES)]
     assert errors == ([] if source is None else [
@@ -549,11 +549,14 @@ def test_every_error_of_the_tool_trust_check_names_a_file_and_a_line(tools):
     code = source.read_text(encoding="utf-8")
     assert 'GROUP_ORDER = "' in code
     source.write_text(code.replace('GROUP_ORDER = "', 'GROUP_ORDER = "" + "', 1), encoding="utf-8")
-    _append(tools, "mcpfuzz/notes.md", "run it with --ignore-certificate-errors")
-    _append(tools, "canary/loose.py", "import ssl\nCONTEXT = ssl.SSLContext()")
+    _append(tools, "containers/mcpfuzz/notes.md", "run it with --ignore-certificate-errors")
+    _append(tools, "containers/canary/loose.py", "import ssl\nCONTEXT = ssl.SSLContext()")
     gitrepo.stage(tools.root, ".")
     errors = _errors(tools, "check_tool_trust")
     assert len(errors) >= 12, errors
+    # Each file planted by this test is among them, so none of them is planted where nothing looks.
+    for planted in ("containers/mcpfuzz/notes.md:1: ", "containers/canary/loose.py:2: "):
+        assert any(error.startswith(planted) for error in errors), errors
     for error in expected:
         assert error in errors, errors
     for error in errors:
