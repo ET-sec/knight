@@ -1108,11 +1108,15 @@ def test_a_second_cut_after_the_move_and_before_the_new_files_keeps_the_set_asid
     cut_short(monkeypatch, custody())
     left = key_files()
 
-    def stop(path, data):
+    def stop(path, data, *rest):
         raise RuntimeError("stopped after the move and before the new files")
 
+    whole = keystore._create_whole
     with monkeypatch.context() as patch:
         patch.setattr(keystore.paths, "write_private", stop)
+        # Create writes each key file whole through _create_whole; the key encryption key's goes on.
+        patch.setattr(keystore, "_create_whole", lambda path, data, *rest: stop(path, data) if path.name in ("root.wrapped", "writer.json")
+                      else whole(path, data, *rest))
         with pytest.raises(RuntimeError, match="stopped after the move"):
             keystore.create(ENGAGEMENT, custody(), scope=SELF_OWNED)
     aside = aside_by_name()
@@ -1428,9 +1432,302 @@ def test_a_set_aside_is_flushed_to_its_folder_before_the_new_key_files_are_writt
     fsync_dir, write_private = paths.fsync_dir, paths.write_private
     monkeypatch.setattr(paths, "fsync_dir", lambda path: order.append(("fsync", str(path))) or fsync_dir(path))
     monkeypatch.setattr(paths, "write_private", lambda path, data: order.append(("write", str(path))) or write_private(path, data))
+    # Create writes each key file whole through _create_whole; both writers are recorded.
+    whole = keystore._create_whole
+    monkeypatch.setattr(keystore, "_create_whole", lambda path, data, *rest: order.append(("write", str(path))) or whole(path, data, *rest))
 
     keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
     writes = [i for i, (what, path) in enumerate(order) if what == "write" and Path(path).parent == folder]
     assert writes, order
     assert ("fsync", str(folder)) in order[: writes[0]], order
 
+
+
+# --- A creation cut short beside a chain that already holds an entry ------------------------------------------------
+# Before the mend create's install wrote both key files and only then the evidence_key line. A cut there beside a chain
+# holding any entry (a passkey scope's passkey_policy, a migration's records) left files every later create refused
+# for good, in words that were not true. Now an evidence_key_intent entry names each file's SHA-256 before either is
+# written, and each file is written whole or not at all. No name of the mend is read at module level, so this file
+# loads on the code before it.
+
+KEY_LINE = b'"kind": "evidence_key"'  # the evidence_key line alone; its intent's line reads "evidence_key_intent"
+INTENT_LINE = b'"kind": "evidence_key_intent"'
+
+
+def an_entry_first() -> None:
+    """One entry in the chain before the key, as a scope with a passkey writes at its first verify."""
+    audit.append(ENGAGEMENT, "passkey_policy", {"unit": True})
+
+
+def cut_at_the_key_line(monkeypatch, custody: keystore.Custody, *, full: bool = False) -> None:
+    """A creation stopped at its evidence_key line, after its files are written: killed there, or, with `full`, the disk
+    full at that write, which audit._write_entry cuts back, so the line is not in the chain."""
+    real = audit._write_entry
+
+    def write(fd, line, length, folder):
+        if KEY_LINE not in line:
+            return real(fd, line, length, folder)
+        if full:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        raise RuntimeError("stopped before the evidence_key entry is written")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(audit, "_write_entry", write)
+        with pytest.raises(OSError if full else RuntimeError):
+            keystore.create(ENGAGEMENT, custody, scope=SELF_OWNED)
+
+
+def refused_and_kept(match: str = "made no key") -> None:
+    before = key_files()
+    with pytest.raises(keystore.KeystoreError, match=match):
+        keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    assert key_files() == before
+
+
+@pytest.mark.parametrize("full", [False, True], ids=["killed", "disk full"])
+@pytest.mark.parametrize("custody", [keystore.FileCustody, passphrase], ids=["file", "passphrase"])
+def test_a_creation_cut_at_its_key_line_beside_an_entry_is_set_aside_and_the_key_made(monkeypatch, custody, full) -> None:
+    # Failed before the mend: the next create refused for good, saying the files
+    # "are not what a creation cut short leaves".
+    an_entry_first()
+    cut_at_the_key_line(monkeypatch, custody(), full=full)
+    left = key_files()
+    assert set(left) == {"root.wrapped", "writer.json"}
+
+    if custody is keystore.FileCustody:
+        card = keystore.ensure(ENGAGEMENT, scope=SCOPE)
+    else:
+        card = keystore.create(ENGAGEMENT, custody(), scope=SELF_OWNED)
+    assert set_aside() == left
+    entries = audit.entries(ENGAGEMENT)
+    assert [entry["kind"] for entry in entries] == ["passkey_policy", keystore.INTENT, keystore.INTENT, keystore.KEY]
+    assert {field: entries[1]["data"][field] for field in ("wrapped_sha256", "card_sha256")} == {
+        "wrapped_sha256": hashlib.sha256(left["root.wrapped"]).hexdigest(), "card_sha256": hashlib.sha256(left["writer.json"]).hexdigest()}
+    assert sorted(entries[3]["data"]["set_aside"]) == sorted(entries[2]["data"]["set_aside"]) \
+        == sorted(name for name in key_files() if ".set-aside-" in name)
+    assert keystore.writer_card(ENGAGEMENT) == card
+
+
+def test_a_creation_cut_between_its_two_files_beside_an_entry_sets_the_one_file_aside(monkeypatch) -> None:
+    # Failed before the mend: the wrapped root alone, beside a chain with an entry, was refused for good.
+    an_entry_first()
+    whole, private = keystore._create_whole, paths.write_private
+
+    def whole_stopped(path, data, *rest):
+        if path.name == keystore.CARD:
+            raise RuntimeError("stopped between the two files")
+        return whole(path, data, *rest)
+
+    def private_stopped(path, data):
+        if path.name == keystore.CARD:
+            raise RuntimeError("stopped between the two files")
+        return private(path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(keystore, "_create_whole", whole_stopped)
+        patch.setattr(paths, "write_private", private_stopped)
+        with pytest.raises(RuntimeError, match="between the two files"):
+            keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    left = key_files()
+    assert set(left) == {"root.wrapped"}
+
+    card = keystore.ensure(ENGAGEMENT, scope=SCOPE)
+    assert set_aside() == left
+    assert keystore.writer_card(ENGAGEMENT) == card
+
+
+class FullAtTheCard:
+    """The os module as keystore and paths see it, but a write of the writer card's bytes finds the disk full after its
+    first byte. Only those two modules see it, so no other thread's write is touched."""
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    @staticmethod
+    def write(fd, data):
+        if b'"name_key"' in bytes(data):
+            os.write(fd, bytes(data)[:1])
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return os.write(fd, data)
+
+
+def test_a_full_disk_inside_the_writer_cards_write_leaves_no_part_of_it_and_the_next_creation_goes_on(monkeypatch) -> None:
+    # Failed before the mend: paths.write_private wrote into the final name, so writer.json was left holding one byte,
+    # which matches nothing, and beside a chain with an entry it was refused for good.
+    an_entry_first()
+    with monkeypatch.context() as patch:
+        patch.setattr(keystore, "os", FullAtTheCard())
+        patch.setattr(paths, "os", FullAtTheCard())
+        with pytest.raises(OSError, match="No space left"):
+            keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    left = key_files()
+    assert set(left) == {"root.wrapped"}  # no writer.json of part of its bytes, and no temp file beside it
+
+    card = keystore.ensure(ENGAGEMENT, scope=SCOPE)
+    assert set_aside() == left
+    assert keystore.writer_card(ENGAGEMENT) == card
+
+
+def test_an_intent_another_creation_wrote_after_this_ones_does_not_stop_this_one(monkeypatch) -> None:
+    # Of two creations at once, the first to reach install writes the key, as
+    # before the intent, and ensure then hands out that card. A rule that asked for the last intent refused this one.
+    an_entry_first()
+    real = audit.append
+
+    def append(engagement, kind, data, check=None, **rest):
+        if kind == keystore.KEY:
+            real(engagement, keystore.INTENT, {"wrapped_sha256": "0" * 64, "card_sha256": "1" * 64})
+        return real(engagement, kind, data, check, **rest)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(audit, "append", append)
+        card = keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    assert kinds(ENGAGEMENT) == ["passkey_policy", keystore.INTENT, keystore.INTENT, keystore.KEY]
+    keystore.forget()
+    assert keystore.ensure(ENGAGEMENT, scope=SCOPE) == card
+
+
+def test_a_full_disk_at_the_intent_line_writes_no_intent_and_no_key_file(monkeypatch) -> None:
+    # Failed before the mend: there was no intent line, so the creation went through.
+    an_entry_first()
+    lines = chain_bytes()
+    real = audit._write_entry
+
+    def write(fd, line, length, folder):
+        if INTENT_LINE in line:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(fd, line, length, folder)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(audit, "_write_entry", write)
+        with pytest.raises(OSError, match="No space left"):
+            keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    assert chain_bytes() == lines
+    assert not records.keys_dir(ENGAGEMENT).exists() or key_files() == {}
+    card = keystore.ensure(ENGAGEMENT, scope=SCOPE)
+    assert keystore.writer_card(ENGAGEMENT) == card
+
+
+@pytest.mark.parametrize("how", ["link", "mode 0644"])
+def test_a_key_file_that_cannot_be_read_as_owner_only_matches_no_intent_and_is_kept(monkeypatch, how) -> None:
+    # Failed before the mend for its words: the refusal said the files "are not what a creation
+    # cut short leaves" whatever they were. Now a file _read_private refuses matches no intent, and the words say so.
+    an_entry_first()
+    cut_at_the_key_line(monkeypatch, keystore.FileCustody())
+    folder = records.keys_dir(ENGAGEMENT)
+    if how == "link":
+        os.rename(folder / "root.wrapped", folder / "elsewhere")
+        os.symlink("elsewhere", folder / "root.wrapped")
+    else:
+        os.chmod(folder / "writer.json", 0o644)
+    refused_and_kept(match="no evidence_key_intent entry in it names their SHA-256")
+    assert (folder / "root.wrapped").is_symlink() == (how == "link")
+
+
+@pytest.mark.parametrize("where", ["evidence", "queue"])
+def test_files_an_intent_names_beside_something_sealed_are_refused_and_kept(where) -> None:
+    # The pin of the one row that moved: the chain cut back between a key's intent and its evidence_key entry, or restored
+    # from a copy made then. The files are the real key's, and what it sealed is found by its seal, so they are kept.
+    # Passed before the mend too (it refused every file beside a chain with entries).
+    an_entry_first()
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    SEALED_IN[where]()
+    lines = chain_bytes().splitlines(keepends=True)
+    cut = next(i for i, line in enumerate(lines) if KEY_LINE in line)
+    audit.chain_path(ENGAGEMENT).write_bytes(b"".join(lines[:cut]))
+    keystore.forget()
+    refused_and_kept()
+
+
+def test_files_no_intent_names_beside_another_intent_are_refused_and_kept() -> None:
+    # Passed before the mend too.
+    an_entry_first()
+    audit.append(ENGAGEMENT, "evidence_key_intent", {"wrapped_sha256": "0" * 64, "card_sha256": "1" * 64})
+    paths.write_private(paths.private_dir(records.keys_dir(ENGAGEMENT)) / "root.wrapped", b"planted")
+    refused_and_kept()
+    assert key_files() == {"root.wrapped": b"planted"}
+
+
+def test_two_key_files_two_different_intents_name_are_refused_and_kept(monkeypatch) -> None:
+    # One intent must name both: the wrapped root matches this creation's intent and the card only another. Passed
+    # before the mend too.
+    an_entry_first()
+    cut_at_the_key_line(monkeypatch, keystore.FileCustody())
+    folder = records.keys_dir(ENGAGEMENT)
+    other = b'{"another": "card"}'
+    (folder / "writer.json").unlink()
+    paths.write_private(folder / "writer.json", other)
+    audit.append(ENGAGEMENT, "evidence_key_intent", {"wrapped_sha256": "0" * 64, "card_sha256": hashlib.sha256(other).hexdigest()})
+    refused_and_kept()
+
+
+def test_a_key_file_one_byte_short_of_what_its_intent_names_is_refused_and_kept(monkeypatch) -> None:
+    # Only bytes equal to what the intent names count. Passed before the mend too.
+    an_entry_first()
+    cut_at_the_key_line(monkeypatch, keystore.FileCustody())
+    card = records.keys_dir(ENGAGEMENT) / "writer.json"
+    card.write_bytes(card.read_bytes()[:-1])
+    refused_and_kept()
+
+
+def test_a_lone_intent_with_no_key_file_lets_the_next_creation_go_on() -> None:
+    # A creation killed after its intent and before its files. Passed before the mend too (no file, nothing sealed).
+    an_entry_first()
+    audit.append(ENGAGEMENT, "evidence_key_intent", {"wrapped_sha256": "0" * 64, "card_sha256": "1" * 64})
+    card = keystore.ensure(ENGAGEMENT, scope=SCOPE)
+    assert keystore.writer_card(ENGAGEMENT) == card
+
+
+def test_the_intent_entry_makes_no_plan_stale() -> None:
+    # Failed before the mend: there was no intent kind. Any kind decision.NO_FACT does not list is a fact, and an
+    # intent written before a run's first key would make every plan made before it stale.
+    assert decision.NO_FACT.count(keystore.INTENT) == 1
+    audit.append(ENGAGEMENT, "note", {})
+    head = audit.entries(ENGAGEMENT)[0]
+    audit.append(ENGAGEMENT, keystore.INTENT, {"wrapped_sha256": "0" * 64, "card_sha256": "1" * 64})
+    assert decision.moved(audit.entries(ENGAGEMENT), {"seq": head["seq"], "hash": head["hash"]}) == []
+
+
+def test_a_key_made_beside_a_chain_with_no_entry_writes_no_intent() -> None:
+    # The intent goes in only beside a chain that already holds an entry: a fresh engagement's chain is what it was
+    # before the mend, its evidence_key entry first. Passed before the mend too.
+    keystore.ensure(ENGAGEMENT, scope=SCOPE)
+    assert kinds(ENGAGEMENT) == [keystore.KEY]
+
+
+def test_a_chain_that_gains_an_entry_between_the_read_and_the_lock_gets_one_more_try_with_the_intent(monkeypatch) -> None:
+    # Read empty, then an entry lands before the key's lock: that try writes no key file, since no intent would name
+    # one, and the next try writes the intent first. Failed before the mend: there was no intent kind.
+    real = audit.append
+    landed = []
+
+    def append(engagement, kind, data, check=None, **rest):
+        if kind == keystore.KEY and not landed:
+            landed.append(real(engagement, "note", {"unit": True}))
+        return real(engagement, kind, data, check, **rest)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(audit, "append", append)
+        card = keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    assert kinds(ENGAGEMENT) == ["note", keystore.INTENT, keystore.KEY]
+    assert set(key_files()) == {"root.wrapped", "writer.json"}
+    assert keystore.writer_card(ENGAGEMENT) == card
+
+
+TRUE_WORDS = "a creation cut short while the chain held no entry writes none"
+
+
+@pytest.mark.parametrize("between", ["halt", "note"])
+def test_a_first_key_cut_short_on_an_empty_chain_then_any_entry_is_refused_and_kept_in_words_that_say_why(monkeypatch, between) -> None:
+    # Beside a chain with no entry a creation writes no
+    # intent, so a cut there followed by any entry, a halt above all, leaves files no intent names beside a chain with
+    # entries. They are refused and kept, as on the head, and the id is spent; docs/engineering/known-gaps.md says so. Failed before the
+    # fold for its words, which said no creation this chain began had left the files. With the intent on every chain
+    # (the next records) this turns round: the key is made.
+    cut_short(monkeypatch, keystore.FileCustody())
+    audit.append(ENGAGEMENT, between, {"reason": "operator"} if between == "halt" else {})
+    before = key_files()
+    with pytest.raises(keystore.KeystoreError, match=TRUE_WORDS):
+        keystore.ensure(ENGAGEMENT, scope=SCOPE)
+    assert key_files() == before
+    assert kinds(ENGAGEMENT) == [between]

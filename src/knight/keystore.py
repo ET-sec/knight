@@ -36,7 +36,11 @@ Making a key appends one `evidence_key` entry (`KEY`) to the engagement's audit 
 the card's SHA-256, the suite and the custody kind. `writer_card` refuses a card that does not match that entry, and
 `unwrapped` refuses a root whose derived public key does not, so a planted card or wrapped root is refused. A key is
 made once, under the chain's lock, and never for an engagement whose chain holds `engagement_closed` or whose closed
-marker (audit.closed_path) is there, whatever its chain holds; `ensure` hands out no card for one either. Key files the
+marker (audit.closed_path) is there, whatever its chain holds; `ensure` hands out no card for one either. Beside a
+chain that already holds an entry, a creation appends an `evidence_key_intent` entry (`INTENT`) with the SHA-256 of each
+of its two files before it writes them, so the chain itself tells files a cut left from any others; beside a chain with
+no entry, a cut leaves a chain file of zero bytes, which says as much only until another entry is written: a cut there
+followed by any entry, such as a halt, leaves files no intent names, refused for good (docs/engineering/known-gaps.md). Key files the
 chain does not name are never deleted or replaced: they are refused, or set aside when a creation cut short left them.
 
 While a root is unwrapped, the process's core size limit is set to 0 for the rest of its life (RLIMIT_CORE, hard
@@ -81,6 +85,9 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from knight import audit, evidence, paths, queuestore, records
 
 KEY = "evidence_key"
+# The entry a creation appends before it writes its two files beside a chain that already holds an entry: the
+# SHA-256 of the bytes root.wrapped and writer.json will hold, so files a cut left are known.
+INTENT = "evidence_key_intent"
 CLOSED = audit.CLOSED
 ROOT_BYTES = 32
 # What the root derives, with the length of each: the evidence key pair, then the writer card's keys, then two uses
@@ -714,15 +721,48 @@ def sealed_store_present(engagement: str) -> bool:
         return False
 
 
+# The field of an `evidence_key_intent` entry that names each key file's SHA-256.
+INTENDED = {WRAPPED: "wrapped_sha256", CARD: "card_sha256"}
+
+
+def _intended(engagement: str, entries: list[dict[str, Any]], left: list[str]) -> bool:
+    """True when one `evidence_key_intent` entry of the verified chain names the SHA-256 of every key file in `left`, the
+    same entry for each: what a creation cut short after its intent left (one file may be missing, since a cut can come
+    between the two). A file that cannot be read as an owner-only regular file (a link, a folder, a mode other users
+    can reach, one gone since it was listed) matches no entry, so it is kept and refused as before.
+    Only bytes equal to what the entry names count: a short or torn file matches nothing."""
+    folder = records.keys_dir(engagement)
+    held: dict[str, str] = {}
+    for name in left:
+        try:
+            held[name] = hashlib.sha256(_read_private(folder / name)).hexdigest()
+        except (OSError, KeystoreError):
+            return False
+    if not held:
+        return False
+    for entry in entries:
+        data = entry.get("data")
+        if entry.get("kind") == INTENT and isinstance(data, dict) \
+                and all(data.get(INTENDED[name]) == digest for name, digest in held.items()):
+            return True
+    return False
+
+
 def _leftovers_refusal(engagement: str, entries: list[dict[str, Any]], chain: tuple[int, int, int] | None) -> str | None:
     """Why no new evidence key is made while state the engagement's old key sealed is on disk; None when there is none,
     or when leftover key files are what a creation cut short leaves.
 
-    A creation writes its files under the chain's lock, and the lock comes with the chain file, so a creation cut short
-    leaves an empty chain file: zero bytes, whatever a read of it gives. Only then, and only while the store holds
-    nothing sealed, are leftover key files set aside and a key made. Key files left beside any sealed state, or a sealed
-    store with no key files at all (both lost, or the files set aside under dated names), are kept and refused: a new
-    key would orphan what the old one sealed. `_refusal` already refuses while the chain still names a key."""
+    Beside a chain that already holds an entry, a creation appends its intent (`INTENT`, the SHA-256 of each file)
+    before it writes its files, so a creation cut short there leaves a chain one of whose entries names the files
+    (`_intended`). Only then, and only while nothing sealed is on disk (`_sealed_present`, read by its seal, as for a
+    store with no key file), are leftover key files set aside and a key made. Beside a chain with no entry, as every
+    creation did before the intent, it writes its files under the chain's lock with no entry first, and the lock comes
+    with the chain file, so a cut leaves an empty chain file: zero bytes, whatever a read of it gives; those files are
+    set aside only while the store holds nothing at all (`_stored`), and only while the chain is still zero bytes: once
+    any other entry is written, such as a halt, they are files no intent names. Key files left beside any
+    sealed state, files no intent names beside a chain with entries, or a sealed store with no key files at all (both
+    lost, or the files set aside under dated names), are kept and refused: a new key would orphan what the old one
+    sealed. `_refusal` already refuses while the chain still names a key."""
     abandon = (f"or, to abandon the engagement on purpose, run knight halt {engagement} --reason <why>, then knight "
                f"engagement close {engagement}, and go on under a new engagement id")
     left = _left(engagement)
@@ -752,13 +792,25 @@ def _leftovers_refusal(engagement: str, entries: list[dict[str, Any]], chain: tu
                 "that key opens only with it. Knight kept the files as they are and made no key. Restore the chain "
                 f"from a backup, {abandon}")
     if entries:
-        return (f"the audit chain of {engagement} names no evidence key, yet {found} are there: they are not what a "
-                "creation cut short leaves, and whatever was sealed under that key opens only with it. Knight kept the "
-                f"files as they are and made no key. Restore the chain that names the key from a backup, {abandon}")
+        if not _intended(engagement, entries, left):
+            # A first key cut short while the chain held no entry, followed by any entry (a halt above all), lands here
+            # too: such a creation writes no intent, so its files cannot be told from those of a key whose chain was lost.
+            return (f"the audit chain of {engagement} names no evidence key, yet {found} are there, and no {INTENT} "
+                    "entry in it names their SHA-256: a creation cut short while the chain held no entry writes none, "
+                    "and neither did a version before this one, so Knight cannot tell such a cut, followed by another "
+                    "entry such as a halt, from the files of a key whose chain was lost; whatever was sealed under that "
+                    "key opens only with it. Knight kept the files as they are and made no key. If a backup holds the "
+                    f"chain that names this key, restore it, {abandon}")
+        sealed = _sealed_present(engagement)
+        if sealed is not None:
+            return (f"{found} are what a creation of a key for {engagement} cut short left (an {INTENT} entry names "
+                    f"them), yet the store holds {sealed}, and only the key that sealed it opens it. Knight kept the "
+                    f"files as they are and made no key. Restore from a backup the chain that names that key, {abandon}")
+        return None
     if chain[2] != 0:
         return (f"the audit chain of {engagement} at {audit.chain_path(engagement)} reads as no entries but is not zero "
-                f"bytes ({chain[2]}), yet {found} are there: only a chain file of zero bytes is what a creation cut short "
-                f"leaves. Knight kept the files as they are and made no key. Restore the chain from a backup, {abandon}")
+                f"bytes ({chain[2]}), yet {found} are there: a chain with no entry is what a creation cut short leaves "
+                f"only at zero bytes. Knight kept the files as they are and made no key. Restore the chain from a backup, {abandon}")
     stored = _stored(engagement)
     if stored is not None:
         return (f"the store of {engagement} holds {stored}, sealed under the key in {found}, which its empty audit chain "
@@ -933,9 +985,12 @@ def create(engagement: str, custody: Custody, *, scope: dict[str, Any], suite: i
     `scope` is the engagement's verified scope, read for its authorization mode. Refused when the custody kind
     cannot destroy, when it is file custody and the scope is letter mode, and when the chain already names a key or
     the engagement is closed. Key files the chain does not name are kept and refused (`_leftovers_refusal`), unless
-    a creation cut short left them: an empty chain file and nothing in the store. Those are moved to a dated
-    name no file holds (`_set_aside`), never deleted or written over, and the `evidence_key` entry names them under
-    `set_aside`.
+    a creation cut short left them: an `evidence_key_intent` entry names them and nothing sealed is on disk, or an empty
+    chain file and nothing in the store. Those are moved to a dated name no file holds (`_set_aside`), never deleted or
+    written over, and the `evidence_key` entry (and the intent, when there is one) names them under `set_aside`. When
+    the chain already holds an entry the intent is appended first; then each file is written whole or not at all
+    (`_create_whole`), then the `evidence_key` entry. A chain that gains an entry between the read and the lock gets
+    one more try, with the intent, before any file is written.
     `carried` holds the token key and loot handle key an engagement kept before its evidence was sealed, by the use
     USES names (`tokens`, `loot-handles`); the card holds them in place of the ones the root derives, so tokens and
     handles made before keep linking, and the `evidence_key` entry names which were carried.
@@ -978,28 +1033,71 @@ def create(engagement: str, custody: Custody, *, scope: dict[str, Any], suite: i
     if missed:
         data["not_excluded"] = missed
 
-    def install(entries: list[dict[str, Any]]) -> str | None:
-        # Under the chain's lock: nothing can anchor another key between this check and the entry.
-        # A chain file other than the one read before the lock counts as none: this append may have just made it.
-        # The same file is judged by its size now.
-        now = _chain_file(engagement)
-        same = now is not None and chain is not None and now[:2] == chain[:2]
+    # The intent: the SHA-256 of each key file, appended before either is written when the chain already holds an
+    # entry, so files a creation cut short there are known. A chain with no entry needs none: a cut there leaves a chain
+    # file of zero bytes, which _leftovers_refusal reads as a cut while the store holds nothing, so its chain stays as it was.
+    intent: dict[str, Any] = {"wrapped_sha256": hashlib.sha256(wrapped).hexdigest(), "card_sha256": card.sha256()}
+    state: dict[str, Any] = {"chain": chain, "intent": bool(entries), "raced": False}
+
+    def clear(entries: list[dict[str, Any]]) -> str | None:
+        # Under the chain's lock: refused, or the leftover files set aside. A chain file other than the one read before
+        # the lock counts as none: this append may have just made it. The same file is judged by its size now.
+        now, before = _chain_file(engagement), state["chain"]
+        same = now is not None and before is not None and now[:2] == before[:2]
         refused = _refusal(entries, engagement) or _leftovers_refusal(engagement, entries, now if same else None)
         if refused:
             return refused
-        folder = paths.private_dir(records.keys_dir(engagement))
         left = _left(engagement)
         if left:
             try:
-                data["set_aside"] = _set_aside(folder, left)
+                data["set_aside"] = intent["set_aside"] = _set_aside(paths.private_dir(records.keys_dir(engagement)), left)
             except OSError as exc:
                 return f"the key files a creation of {engagement} cut short left could not be set aside ({exc})"
-        paths.write_private(folder / WRAPPED, wrapped)
-        paths.write_private(folder / CARD, card.encode())
         return None
 
-    try:
+    def install(entries: list[dict[str, Any]]) -> str | None:
+        # Under the chain's lock: nothing can anchor another key between this check and the entry. Of two creations at
+        # once the first to get here writes the key and the other meets _refusal, as before the intent.
+        refused = _refusal(entries, engagement)
+        if refused:
+            return refused
+        folder = paths.private_dir(records.keys_dir(engagement))
+        if state["intent"]:
+            if not any(entry.get("kind") == INTENT and isinstance(entry.get("data"), dict)
+                       and all(entry["data"].get(field) == intent[field] for field in INTENDED.values()) for entry in entries):
+                return (f"the audit chain of {engagement} no longer holds the {INTENT} entry this creation wrote, so it "
+                        "writes no key files and made no key")
+            if _left(engagement):
+                return (f"key files appeared in {folder} after this creation of a key for {engagement} began; Knight "
+                        "kept them as they are and made no key")
+        elif entries:
+            # The chain gained an entry after create read it empty: no intent would name files written now, so none is.
+            state["raced"] = True
+            return f"the audit chain of {engagement} gained an entry while this creation began, so it wrote no key files"
+        else:
+            refused = clear(entries)
+            if refused:
+                return refused
+        # Each file whole or not at all: a full disk or a cut leaves no file of part of its bytes, which no intent names.
+        for name, raw in ((WRAPPED, wrapped), (CARD, card.encode())):
+            if not _create_whole(folder / name, raw):
+                return f"{folder / name} was made by another writer during this creation; Knight made no key"
+        return None
+
+    def make() -> None:
+        if state["intent"]:
+            audit.append(engagement, INTENT, intent, check=clear)
         audit.append(engagement, KEY, data, check=install)
+
+    try:
+        try:
+            make()
+        except audit.AuditError:
+            if not state["raced"]:
+                raise
+            # Once more, now with the intent: the chain holds an entry, and nothing was written for this creation.
+            state.update(chain=_chain_file(engagement), intent=True, raced=False)
+            make()
     except audit.AuditError as exc:
         raise KeystoreError(str(exc)) from exc
     return card

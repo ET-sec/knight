@@ -161,11 +161,12 @@ def test_the_first_plan_after_the_administrators_list_changes_is_recorded(home, 
     monkeypatch.setattr(passkey, "ROOT_UID", os.getuid())
     path = signed(tmp_path, keys, targets=["b.lab.test", "a.lab.test"], authorization={"mode": "internal", "approver": "ciso", "ticket": "SEC-1"})
     decision.record_plan(plan.make("lab-001", path, keys[1]), "x.json")
-    # The administrator's file also carries the passkey policy, which the chain records on its own.
-    assert [k for k in kinds() if k != "passkey_policy"] == ["evidence_key", "internal_ranges", "plan"]
+    # The administrator's file also carries the passkey policy, which the chain records on its own, before the key, so the
+    # key's intent goes in ahead of it.
+    assert [k for k in kinds() if k != "passkey_policy"] == ["evidence_key_intent", "evidence_key", "internal_ranges", "plan"]
     admin.write_text('[internal]\nranges = ["198.51.100.0/24", "192.0.2.0/24"]\n')
     decision.record_plan(plan.make("lab-001", path, keys[1]), "y.json")
-    assert [k for k in kinds() if k != "passkey_policy"] == ["evidence_key", "internal_ranges", "plan", "internal_ranges", "plan"]
+    assert [k for k in kinds() if k != "passkey_policy"] == ["evidence_key_intent", "evidence_key", "internal_ranges", "plan", "internal_ranges", "plan"]
 
 
 def test_planning_twice_is_fine_because_a_plan_record_changes_nothing(home, tmp_path, keys, capsys):

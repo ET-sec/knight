@@ -185,6 +185,31 @@ def test_a_migration_cut_short_finishes_on_the_next_run(home, tmp_path, keys, mo
     assert kinds().count(records.MIGRATED) == 1
 
 
+@needs_opa
+def test_a_migration_cut_at_its_key_line_finishes_on_the_next_run(home, tmp_path, keys, monkeypatch):
+    # Failed before the mend: the chain holds the plaintext calls' entries before
+    # the key, so the key files a cut at the evidence_key line left were refused on every later migration, and the
+    # plaintext stayed unsealed.
+    nmap_scan()
+    lookup()
+    files = plaintext.files()
+    real = audit._write_entry
+
+    def write(fd, line, length, folder):
+        if b'"kind": "evidence_key"' in line:
+            raise KeyboardInterrupt
+        return real(fd, line, length, folder)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(audit, "_write_entry", write)
+        with pytest.raises(KeyboardInterrupt):
+            migrated(tmp_path, keys)
+    assert keystore.KEY not in kinds() and plaintext.files() == files
+    assert migrated(tmp_path, keys) == 0
+    assert kinds().count(keystore.KEY) == 1 and kinds().count(records.MIGRATED) == 1
+    assert plaintext.files() == []
+
+
 def test_migration_excludes_the_store_from_time_machine(home, tmp_path, keys, tmutil):
     # Failed before its fix: there was no migrate command. The sealed store and the key encryption key of
     # file custody are kept out of Time Machine, and the store's folder keeps Spotlight out by its name.

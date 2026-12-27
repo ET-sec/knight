@@ -692,7 +692,7 @@ The check reads the Python modules under `src/knight` and nothing else:
 - Holds: the key files a creation cut short left, moved aside under a dated name before a new key is made
 - Cap: fixed size
 - Lifetime: destroyed at close
-- Written by: `src/knight/keystore.py` `_set_aside`
+- Written by: `src/knight/keystore.py` `_set_aside`, `src/knight/keystore.py` `create.clear`
 
 ### demo-keys
 

@@ -982,6 +982,7 @@ ROWS: tuple[Row, ...] = (
         lifetime='destroyed at close',
         sites=(
             ('src/knight/keystore.py', '_set_aside'),
+            ('src/knight/keystore.py', 'create.clear'),
         ),
     ),
     Row(
