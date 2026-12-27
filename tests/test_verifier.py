@@ -8226,6 +8226,21 @@ def active_scanned_off_lab(report=None):
     return found[0] if report is None else found
 
 
+@needs_opa
+def test_the_replay_s_shape_is_never_read_from_a_chain_that_does_not_verify(verified, home, docker, monkeypatch):
+    # A line changed on the disk could say that a scan went off the lab, or that it did not.
+    scanned(verified, docker, monkeypatch)
+    f = active_scanned_off_lab()
+    assert verifier._one_call(verifier._by_seq(ENGAGEMENT), f)
+    path = audit.chain_path(ENGAGEMENT)
+    text = path.read_text(encoding="utf-8")
+    assert text.count('"pid": 4242') + text.count('"pid":4242') == 1
+    path.write_text(text.replace('"pid": 4242', '"pid": 4243').replace('"pid":4242', '"pid":4243'), encoding="utf-8")
+    with pytest.raises(audit.AuditError):
+        audit.entries(ENGAGEMENT)
+    assert verifier._by_seq(ENGAGEMENT) == {}
+
+
 # A second SQL injection at another request of the same scan: its own group, its own road.
 SECOND_PATH = "/rest/products/search?name=%27%28"
 TWO_REQUESTS = {**ACTIVE_REPORT, "site": [{**ACTIVE_REPORT["site"][0], "alerts": [{**ACTIVE_REPORT["site"][0]["alerts"][0], "instances": [
@@ -8458,13 +8473,20 @@ def test_a_chain_the_off_lab_question_cannot_read_keeps_three_calls(verified, ho
     scanned(verified, docker, monkeypatch)
     f = active_scanned_off_lab()
 
+    # The rest of the run reads the same verified chain, so it fails for this one question alone.
+    real, asked = audit.entries, []
+
     def unread(engagement, *a, **k):
+        if sys._getframe(1).f_code.co_name != "_by_seq":
+            return real(engagement, *a, **k)
+        asked.append(engagement)
         raise audit.AuditError("the chain cannot be read")
 
-    monkeypatch.setattr(verifier.audit, "read", unread)
+    monkeypatch.setattr(verifier.audit, "entries", unread)
     calls = tmp_path / "calls"
     assert verify(verified, "--emit-calls", str(calls)) == 0
     assert sorted(p.name for p in calls.iterdir()) == [f"{f['id']}-{n}.json" for n in (1, 2, 3)]
+    assert asked
 
 
 # An https request takes no place, since replay.active never replays https, so it cannot

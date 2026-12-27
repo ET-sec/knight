@@ -359,9 +359,10 @@ def _one_call(by_seq: dict[int, dict[str, Any]], f: dict[str, Any]) -> bool:
 
 
 def _by_seq(engagement: str) -> dict[int, dict[str, Any]]:
-    """The engagement's chain by seq, for _one_call; empty when it cannot be read, so a group keeps today's shape."""
+    """The engagement's verified chain by seq, for _one_call; empty when it cannot be read or does not verify, so a group
+    keeps today's shape."""
     try:
-        return {e["seq"]: e for e in audit.read(engagement) if isinstance(e, dict) and type(e.get("seq")) is int}
+        return {e["seq"]: e for e in audit.entries(engagement)}
     except (audit.AuditError, OSError, UnicodeDecodeError):
         return {}
 
