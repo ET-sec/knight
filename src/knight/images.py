@@ -581,7 +581,7 @@ def _labelled(wanted: str, full: str, *, daemon: daemons.Daemon) -> bool:
     lists, an image ls that exits non-zero, or either question with no answer in INSPECT_SECONDS is the daemon's
     (daemons.DaemonError, or daemons.DaemonTimeout for no answer, item 7), so nothing is built on a daemon in trouble.
     Measured on Docker 29.10.1: an absent tag's image ls exits 0 with nothing printed, a present one's exits 0 with its
-    id, and a socket with no daemon exits 1; a Podman socket was not at hand (LIMITATIONS)."""
+    id, and a socket with no daemon exits 1; a Podman socket was not at hand (known-gaps.md)."""
     # A local image under this tag counts only if its label carries the full hash, so a short-tag collision or
     # a stale build is rebuilt. Anyone who can run Docker here can still plant an image with a matching label;
     # Docker access is root on this machine, which the threat model treats as already compromised.

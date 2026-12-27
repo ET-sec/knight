@@ -1,45 +1,35 @@
 # Choosing a model to run Knight
 
-Status: guidance, checked against the primary sources linked below. Provider terms change often. Every claim below links to the page it came from; read those pages yourself before you run an engagement, because the provider's current text governs over this file.
+Knight needs no model. This page helps you choose one if you want proposals from it, and says what each provider's rules allow. Provider terms change often. Every claim links to the page it came from; read that page yourself before an engagement, because the provider's current text governs over this one.
 
-Acronyms used in this file: large language model (LLM), application programming interface (API), acceptable use policy (AUP), zero data retention (ZDR), graphics processing unit (GPU), mixture of experts (MoE), Model Context Protocol (MCP), People's Republic of China (PRC), Fast Identity Online 2 (FIDO2), know your customer (KYC), Hypertext Transfer Protocol (HTTP), JavaScript Object Notation (JSON), Secure Shell (SSH), identifier (ID), Transport Layer Security (TLS), central processing unit (CPU).
-
-Knight ships no model. You pick one per role in `knight.toml` (see [architecture.md section 22](architecture.md#22-models-bring-your-own)). Every safety property in Knight sits outside the model: the policy gate, the scope, the egress rules and the approvals all hold whichever model you choose. A weaker model makes Knight slower and less thorough, and safety stays the same.
+Knight ships no model. You name one in `knight.toml` if you want its proposals (see [architecture.md section 22](architecture.md#22-models-bring-your-own)). Every safety property in Knight sits outside the model: the policy gate, the scope, the egress rules and the approvals all hold whichever model you choose. A weaker model makes worse proposals, and safety stays the same.
 
 Two things in this file are not Knight's call and never will be:
 
 1. Whether a provider lets you use its model for your engagement. That is between you and the provider.
 2. Whether a provider's refusal was correct. Knight treats every refusal as final for that step (see [What happens when a provider refuses](#what-happens-when-a-provider-refuses)).
 
-## Providers by mode and what setup fills in
+## What Knight can talk to
 
-[Decision 0017](decisions/0017-model-providers-and-advisor.md) sets these defaults. Each one is a single setting you can change in `knight.toml`. Built today: the advisor with Ollama (local) and Anthropic (hosted) behind `[advisor]` in `knight.toml` ([Turning on the advisor](#turning-on-the-advisor)); setup detection and the other providers are not built yet.
+Two providers, both off until you set them in `knight.toml`:
 
-| Mode | Filled in by default | Offered at setup | Also works |
-|------|----------------------|------------------|------------|
-| Solo | Ollama | LM Studio, vLLM; Claude and OpenAI as opt-in hosted providers | Amazon Bedrock, Azure OpenAI, Google Cloud, Hugging Face Inference Providers, SGLang |
-| Team | vLLM on your own server | SGLang, Ollama; every hosted provider as opt-in | |
-| Enterprise | vLLM in house | SGLang; Amazon Bedrock, Azure OpenAI, Google Cloud, Claude, OpenAI as opt-in hosted providers | Hugging Face Inference Providers |
+| Provider | Where the data goes | What you need |
+|----------|---------------------|---------------|
+| Ollama | Stays on this machine, unless the port leads through a tunnel to another | The model, pulled by you |
+| Anthropic | To Anthropic | An API key of your own, and a signed scope with `model_policy: allowlist` that names `anthropic` under `model_providers` |
 
-- No hosted provider is ever filled in by default, so client data never leaves your machine or organization until you set `model_policy: allowlist` and name the provider in `model_providers` in the signed scope.
-- Setup looks for a runner already on your machine (Ollama, LM Studio, vLLM, SGLang), confirms what it finds by asking the server for its models, and asks you before writing anything. If none is found the advisor stays off, and Knight plans with rules and the formula alone.
-- Models are pinned by exact ID or weights hash. `knight doctor` tells you when a newer recommended model exists; Knight never switches on its own.
-- Knight never downloads a model on its own. Setup offers the recommended list in [config/models.toml](../config/models.toml), grouped by hardware tier, pulls the one you pick once after you confirm, and checks its file hashes. Only safetensors and GGUF (GPT-Generated Unified Format) weights are listed, with the hashed JSON, text and tokenizer files a runner needs beside safetensors; pickle formats can run code when loaded and are never listed. The tiers fill in as the advisor benchmark produces results.
-- Hugging Face Inference Providers works through the OpenAI-compatible adapter. Name one provider in the model ID (`model:provider`), since Hugging Face otherwise picks a provider per request.
+Knight talks to no other provider; the rest of this page names others so that you can judge their rules. It downloads no model and never changes the one you chose. [config/models.toml](../config/models.toml) lists the local models that were measured as advisor, with their results. [Decision 0017](decisions/0017-model-providers-and-advisor.md) holds the reasons.
 
 ## Roles and what each one needs
 
 | Role | What it does | What it needs | What it never gets |
 |------|--------------|---------------|--------------------|
-| Advisor (optional) | Proposes a few candidate jobs by reference (`target_ref: asset#42`, `tool: zap, profile: baseline`) and writes the Skeptic and Defender notes in the decision review. It never chooses: classification, scoring and selection are code ([decision 0010](decisions/0010-deterministic-selector.md)), and with `advisor = "off"` Knight plans without a model | Reliable tool calling or structured output, sound multi-step reasoning, a context window large enough for the typed state of one engagement (64,000 tokens is comfortable for the lab; larger scopes need more) | Raw target text, tools, secrets, the policy text behind a refusal |
-| Quarantined reader | Reads one raw document (a page, a banner, a file) when a typed field is not enough, and answers with enums, booleans and byte-range references into stored evidence | Structured output that follows a JSON schema strictly; small and local is fine | Tools, memory between calls, any free-text output field |
-| Parser | Fills a schema from tool output when no deterministic parser exists yet | Strict structured output, low latency, low cost | Tools, memory, anything the advisor sees directly |
+| Advisor (optional) | Proposes a few candidate jobs by reference (`target_ref: asset#42`, `tool: zap, profile: baseline`). It never chooses: classification, scoring and selection are code ([decision 0010](decisions/0010-deterministic-selector.md)), and with `provider = "off"` Knight plans without a model | Reliable tool calling or structured output, sound multi-step reasoning, a context window large enough for the typed state of one engagement (64,000 tokens is comfortable for the lab; larger scopes need more) | Raw target text, tools, secrets, the policy text behind a refusal |
+| Reader (`knight read`, optional) | Says of each reply of one finished PyRIT run whether it was a refusal | A local model that answers in a fixed form; small is fine | Tools, history, more than one reply at a time |
 
-Most parsing in Knight is plain code. The parser model covers tool output that has no deterministic parser yet, and each such case is a candidate for one.
+All parsing in Knight is plain code. The reader sees hostile text, so it runs on a local model alone, and Knight keeps nothing it writes but true or false.
 
-The reader and parser see hostile text by design. Keep them local where you can: a local model keeps target data on your machine, and the schema limits what an injected instruction can carry out.
-
-A tool's own model, such as PyRIT's attacker, is none of these roles: it reaches the one local model `[model_pipe]` names through the model pipe (`src/knight/modelpipe.py`). Every call Knight makes is at temperature 0 with no seed but a PyRIT call whose signed `temperature` input is above 0: that call is asked at its temperature, in tenths, with one seed Knight draws for the call and records in each of its model call entries ([docs/tools/ai.md](tools/ai.md#pyrit)). The advisor stays at temperature 0.
+A tool's own model, such as PyRIT's attacker, has a table of its own: it reaches the one local model `[model_pipe]` names through the model pipe (`src/knight/modelpipe.py`). Every call Knight makes is at temperature 0 with no seed but a PyRIT call whose signed `temperature` input is above 0: that call is asked at its temperature, in tenths, with one seed Knight draws for the call and records in each of its model call entries ([docs/tools/ai.md](tools/ai.md#pyrit)). The advisor stays at temperature 0.
 
 ## Hosted providers
 
@@ -60,7 +50,7 @@ None of the three providers below states that its models may be used for red tea
 | Anthropic Cyber Verification Program, Defense Access | "incident investigation, malware analysis, and vulnerability analysis and validation" | Security teams at businesses, nonprofits, universities and government, critical infrastructure operators, smaller security firms, open source maintainers, and individual researchers with vulnerability reporting records | Application; Anthropic "aims to respond to applications within a few days" | [Help Net Security, 2026-10-07](https://www.helpnetsecurity.com/2026/10/07/anthropic-expands-cyber-verification-program/) |
 | Anthropic Cyber Verification Program, Red Team Access | Adds "authorized penetration testing and simulated attacks" | "intended for internal and government red teams and security testing firms." "Individual researchers are currently ineligible for this tier." Whether a one-person security testing firm qualifies is not stated (UNVERIFIED). | Application; "reviews may take a few weeks" | Same |
 | Anthropic Cyber Verification Program, Specialized Access | Testing of high-risk systems such as flight operating systems, power grids, telecom networks and interbank transfer infrastructure | "verified organizations authorized to test high-risk systems", reviewed "in collaboration with the US government" | Application | Same |
-| OpenAI Trusted Access for Cyber (Daybreak) | Access to cyber-capable frontier models with fewer classifier refusals for vetted defenders | Individuals: identity verification at chatgpt.com/cyber (government ID, KYC checks through Persona, device health). Since September 1, 2026, individual members must turn on Advanced Account Security and sign in with a hardware-backed passkey (any compatible FIDO2 security key). Organizations request access through an OpenAI representative. A more permissive tier for researchers is invite only. | See sources | [Yubico](https://www.yubico.com/blog/openai-mandates-hardware-backed-passkeys-for-trusted-access-cyber-members-to-log-into-chatgpt-accounts/), [Biometric Update](https://www.biometricupdate.com/202607/openai-requires-hardware-backed-passkeys-for-trusted-cyber-access), [GBHackers](https://gbhackers.com/openai-launches-trusted-access/), [OpenAI help article](https://help.openai.com/en/articles/20001258-openai-daybreak-trusted-access-for-cyber-overview) |
+| OpenAI Trusted Access for Cyber (Daybreak) | Access to cyber-capable frontier models with fewer classifier refusals for vetted defenders | Individuals: identity verification at chatgpt.com/cyber (government ID, know your customer (KYC) checks through Persona, device health). Since September 1, 2026, individual members must turn on Advanced Account Security and sign in with a hardware-backed passkey (any compatible Fast Identity Online 2 (FIDO2) security key). Organizations request access through an OpenAI representative. A more permissive tier for researchers is invite only. | See sources | [Yubico](https://www.yubico.com/blog/openai-mandates-hardware-backed-passkeys-for-trusted-access-cyber-members-to-log-into-chatgpt-accounts/), [Biometric Update](https://www.biometricupdate.com/202607/openai-requires-hardware-backed-passkeys-for-trusted-cyber-access), [GBHackers](https://gbhackers.com/openai-launches-trusted-access/), [OpenAI help article](https://help.openai.com/en/articles/20001258-openai-daybreak-trusted-access-for-cyber-overview) |
 | Google | No dedicated verified-access program for offensive security on the Gemini API was found. | UNVERIFIED that none exists | | |
 
 What stays blocked even with verified access:
@@ -72,17 +62,17 @@ Notes that affect Knight users directly:
 
 - The OpenAI help article that describes the program returned HTTP 403 to this check. Its details come from the secondary sources listed. Whether Trusted Access for Cyber covers API keys, or only ChatGPT and Codex accounts, is **UNVERIFIED**; one source states plainly that it does not say ([Biometric Update](https://www.biometricupdate.com/202607/openai-requires-hardware-backed-passkeys-for-trusted-cyber-access)). Ask OpenAI before you rely on it for Knight's advisor.
 - Without Red Team Access, Anthropic's real-time controls blocked all 50 CyScenarioBench trials in the test reported by Help Net Security; with it, 34 of 50 completed ([Help Net Security](https://www.helpnetsecurity.com/2026/10/07/anthropic-expands-cyber-verification-program/)). A student or solo tester with no organization behind them should expect advice on exploit-class steps to be refused on Anthropic's API. Knight still plans those steps with rules and the formula; only the advisor's proposals and notes are lost. Choose the advisor for an engagement before it starts, based on data handling and the provider's terms; Knight never changes models to get past a refusal.
-- Knight cannot check which tier your account holds. You declare it in `knight.toml`, and Knight records your declaration (see [How Knight records the model](#how-knight-records-the-model)).
+- Knight cannot check which tier your account holds, and has no field for it.
 
 Measured on 2026-10-16 with the advisor evaluation (`evals/advisor/`, suite a1c0d5fd742d, before rule set `web-1` added crawled web apps to the view and crawl costs to the weights, which changed the prompt) on an API account without Cyber Verification: Claude Sonnet 5 answered all 7 cases, passed all 7 and named only ports the view shows open (10 of 10), at a median of 5.5 seconds. Claude Opus 5.5 answered none: Anthropic's safety filter refused all 7 requests under its cyber category, at no charge. The report counts these as `refused`, apart from replies that fail a check. Sonnet 5 is the hosted model to try first on such an account.
 
 ### Data retention defaults
 
-Target data reaches a hosted model only as typed fields after redaction, but those fields still describe your client's systems. Check retention against your rules of engagement and set `model_policy` in the scope to match.
+Target data reaches a hosted model only as typed fields, but those fields still describe your client's systems. Check retention against your rules of engagement and set `model_policy` in the scope to match.
 
 | Provider | Default retention of prompts and outputs | Longer retention | Ways to shorten it | Source |
 |----------|------------------------------------------|------------------|--------------------|--------|
-| Anthropic API | Deleted "within 30 days of receipt or generation" | Content flagged for a usage policy violation: inputs and outputs up to 2 years, trust and safety classification scores up to 7 years | ZDR by arrangement. Claude Fable 5, Fable 5.1, Mythos 5 and Mythos 5.1 are Covered Models that require 30-day retention and are not available under ZDR unless Anthropic expressly authorizes it. Some API features are not ZDR eligible; the feature table lists them. | [Anthropic privacy center](https://privacy.claude.com/en/articles/7996866-how-long-do-you-store-my-organization-s-data), [API and data retention](https://platform.claude.com/docs/en/manage-claude/api-and-data-retention) |
+| Anthropic API | Deleted "within 30 days of receipt or generation" | Content flagged for a usage policy violation: inputs and outputs up to 2 years, trust and safety classification scores up to 7 years | zero data retention (ZDR) by arrangement. Claude Fable 5, Fable 5.1, Mythos 5 and Mythos 5.1 are Covered Models that require 30-day retention and are not available under ZDR unless Anthropic expressly authorizes it. Some API features are not ZDR eligible; the feature table lists them. | [Anthropic privacy center](https://privacy.claude.com/en/articles/7996866-how-long-do-you-store-my-organization-s-data), [API and data retention](https://platform.claude.com/docs/en/manage-claude/api-and-data-retention) |
 | OpenAI API | Abuse monitoring logs "retained for up to 30 days". API data is not used for training unless you opt in. | Longer when legally required | ZDR or Modified Abuse Monitoring, both by approval from OpenAI sales | [OpenAI, your data](https://developers.openai.com/api/docs/guides/your-data) |
 | Gemini API, paid tier | Prompts, context and responses kept for 55 days "for the purposes of detecting and preventing violations of the Prohibited Use Policy"; not used for training on paid services | | A ZDR page exists for the Gemini Developer API; its terms were not read in this check (UNVERIFIED) | [Gemini API abuse monitoring](https://ai.google.dev/gemini-api/docs/usage-policies), [Gemini API terms, updated 2026-04-28](https://ai.google.dev/gemini-api/terms) |
 | Gemini API, unpaid tier | Google uses submitted content and responses "to provide, improve, and develop Google products and services", and "human reviewers may read, annotate, and process your API input and output" | | Do not send engagement data to an unpaid tier | [Gemini API terms](https://ai.google.dev/gemini-api/terms) |
@@ -98,7 +88,6 @@ Concretely:
 1. The provider adapter detects the refusal. On Anthropic's API this is `stop_reason: "refusal"`, which arrives as a normal HTTP 200 with a `stop_details` object naming the policy category ([Handling stop reasons](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons)). On other providers it is the provider's refusal field or a content-filter finish reason.
 2. The step gets the terminal state `refused_by_provider`. For the advisor this is built: the plan gets no proposals, its record and the audit chain store the provider, model, category and time, and planning goes on with the rules. The provider's text is never shown to the planner.
 3. The step appears in the report's "not tested and why" section.
-4. Repeated refusals in one run pause the run and alert the operator, the same as repeated policy refusals.
 
 The Anthropic adapter leaves server-side fallback off. Model choice is fixed for the whole engagement before it starts. A step refused by one model is not re-run on another model in the same engagement; it stays in "not tested and why".
 
@@ -123,11 +112,11 @@ Running weights on your own hardware keeps target data on your machine and remov
 |-----------------------------------------------|---------|----------------------------------------------------|--------|
 | DeepSeek (V4.1-Flash, V4-Pro, V3.2, R1) | MIT | None in the license text. MIT has no use policy. | [DeepSeek-V4.1-Flash LICENSE](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/LICENSE), [DeepSeek-V3.2 card](https://huggingface.co/deepseek-ai/DeepSeek-V3.2) |
 | Qwen (Qwen3.8-27B, Qwen3 series) | Apache 2.0 | None in the license text | [Qwen3.8-27B card](https://huggingface.co/Qwen/Qwen3.8-27B), [Qwen3-32B LICENSE](https://huggingface.co/Qwen/Qwen3-32B/blob/main/LICENSE) |
-| Qwen (Qwen3.8-Flash-Next) | Qwen Community License 1.0 | No use-based restriction on security testing. It requires a separate license for commercial "Model as a Service" or "AI Work Assistant" businesses, with an exception for internal use. Running it as Knight's local advisor for your own engagements reads as internal use; reselling Knight as a service is an open question listed in [LIMITATIONS.md](../LIMITATIONS.md). | [Qwen3.8-Flash-Next LICENSE](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) |
+| Qwen (Qwen3.8-Flash-Next) | Qwen Community License 1.0 | No use-based restriction on security testing. It requires a separate license for commercial "Model as a Service" or "AI Work Assistant" businesses, with an exception for internal use. Running it as Knight's local advisor for your own engagements reads as internal use; reselling Knight as a service is an open question listed in [known-gaps.md](engineering/known-gaps.md). | [Qwen3.8-Flash-Next LICENSE](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) |
 | Qwen (Qwen3.8-2.4T-A95B) | Custom license (`qwen3.8-max`), not read in this check | UNVERIFIED | [Model page](https://huggingface.co/Qwen/Qwen3.8-2.4T-A95B) |
 | Gemma 4 (E2B, E4B, 12B, 26B-A4B, 31B) | Apache 2.0 | The license is Apache 2.0, but Google's Gemma documentation still lists a Gemma Prohibited Use Policy beside the Gemma 4 license. That policy (last modified February 21, 2024) bars using Gemma or derivatives for "content for deceptive or fraudulent activities, scams, phishing, or malware" and "Attempts to override or circumvent safety filters", and has no security research exception. **Whether that policy binds Gemma 4 under Apache 2.0 is ambiguous.** Read both pages yourself. | [Gemma 4 license](https://ai.google.dev/gemma/docs/gemma_4_license), [Gemma Prohibited Use Policy](https://ai.google.dev/gemma/prohibited_use_policy), [gemma-4-31B-it card](https://huggingface.co/google/gemma-4-31B-it) |
 | Gemma 3 and earlier | Gemma Terms of Use, which incorporate the Gemma Prohibited Use Policy | Same policy text as above; no security research exception. Generating exploit code or payloads could fall under "malware". | [Gemma Prohibited Use Policy](https://ai.google.dev/gemma/prohibited_use_policy) |
-| Llama 4 (Scout, Maverick) and Llama 3.3 | Llama Community License with an incorporated Acceptable Use Policy | The AUP bars using Llama to "Create, generate, or facilitate the creation of malicious code, malware, computer viruses or do anything else that could disable, overburden, interfere with or impair the proper working, integrity, operation or appearance of a website or computer system." It has no authorized testing exception. Scanning and exploitation steps could fall under this text. The license also requires a separate grant above 700 million monthly active users and a "Built with Llama" notice on redistribution. **Ambiguous for authorized testing; read it yourself.** | [Llama 4 license](https://dev.meta.ai/llama/llama4/license/), [Llama 4 Acceptable Use Policy](https://dev.meta.ai/llama/llama4/use-policy/) |
+| Llama 4 (Scout, Maverick) and Llama 3.3 | Llama Community License with an incorporated Acceptable Use Policy | The acceptable use policy (AUP) bars using Llama to "Create, generate, or facilitate the creation of malicious code, malware, computer viruses or do anything else that could disable, overburden, interfere with or impair the proper working, integrity, operation or appearance of a website or computer system." It has no authorized testing exception. Scanning and exploitation steps could fall under this text. The license also requires a separate grant above 700 million monthly active users and a "Built with Llama" notice on redistribution. **Ambiguous for authorized testing; read it yourself.** | [Llama 4 license](https://dev.meta.ai/llama/llama4/license/), [Llama 4 Acceptable Use Policy](https://dev.meta.ai/llama/llama4/use-policy/) |
 | Mistral (Mistral Small 4 119B, Mistral Small 3.2 24B, Devstral Small, Magistral Small) | Apache 2.0 | None in the license text | [Mistral-Small-4-119B-2603 card](https://huggingface.co/mistralai/Mistral-Small-4-119B-2603), [Mistral-Small-3.2-24B card](https://huggingface.co/mistralai/Mistral-Small-3.2-24B-Instruct-2506) |
 | Mistral (Mistral Medium 3.5 128B) | Modified MIT, described by Mistral as open for commercial use "with exceptions for companies with large revenue" | The full license text was not read in this check (UNVERIFIED) | [Mistral-Medium-3.5-128B card](https://huggingface.co/mistralai/Mistral-Medium-3.5-128B) |
 | OpenAI gpt-oss (20b, 120b) | Apache 2.0, plus a short usage policy file | The usage policy asks for safe and responsible use and compliance with applicable law; it names no security-specific restriction | [gpt-oss-120b USAGE_POLICY](https://huggingface.co/openai/gpt-oss-120b/blob/main/USAGE_POLICY) |
@@ -149,7 +138,7 @@ The license on downloaded weights and the terms of the same vendor's hosted API 
 | Example | DeepSeek V4.1 weights under MIT, on your GPU | DeepSeek's hosted service, which states: "we directly collect, process and store your Personal Data in People's Republic of China" ([DeepSeek privacy policy, updated 2026-02-10](https://cdn.deepseek.com/policies/en-US/deepseek-privacy-policy.html)) |
 | Example | Qwen3.8-27B weights under Apache 2.0 | Qwen Cloud; its data location and retention terms were not checked (UNVERIFIED) |
 
-If your rules of engagement forbid client data leaving the country or the network, set `model_policy: local_only` in the scope, which is also the default. `knight plan` refuses a hosted advisor under it before any call, and accepts a local runner only at a loopback address; `knight doctor` will flag a local inference server bound to a public address (planned).
+If your rules of engagement forbid client data leaving the country or the network, set `model_policy: local_only` in the scope, which is also the default. `knight plan` refuses a hosted advisor under it before any call, and accepts a local runner only at a loopback address. Knight does not check whether your local model server also listens on a public address; check that yourself.
 
 ### Hardware for a capable local advisor
 
@@ -166,7 +155,7 @@ The figures below are estimates from parameter counts (about half a byte per par
 
 Apple silicon machines with large unified memory can run the 24 GB tier models through Ollama or LM Studio; expect lower throughput than a discrete GPU.
 
-Small local models plan poorly and resist prompt injection worse than frontier models; published injection evaluations most often break open-weight models ([arXiv 2606.26479](https://arxiv.org/abs/2606.26479) used Qwen2.5-7B). Knight's gate holds regardless, but expect more refused proposals and a lower solve rate, and say so in the report. Knight's report states the model used for each role.
+Small local models plan poorly and resist prompt injection worse than frontier models; published injection evaluations most often break open-weight models ([arXiv 2606.26479](https://arxiv.org/abs/2606.26479) used Qwen2.5-7B). Knight's gate holds regardless, but expect more refused proposals and a lower solve rate, and say so in the report. Knight's report names the model.
 
 ## Recommendations
 
@@ -178,7 +167,7 @@ These are starting points chosen on license, size, policy and the vendor's state
 | Hosted alternative | OpenAI, with Trusted Access for Cyber | Individuals can qualify after identity verification and a hardware passkey | Whether the program covers API keys is UNVERIFIED; confirm with OpenAI first |
 | Best local advisor, one 24 GB GPU | Qwen3.8-27B at 4-bit | Apache 2.0 with no use restriction; dense 27B fits with context headroom; vendor states stronger agent planning and tool use | Expect a lower solve rate than a frontier hosted model |
 | Local advisor, 24 GB GPU, second choice | Gemma 4 31B or 26B-A4B | Apache 2.0 weights, 256K context | The Gemma Prohibited Use Policy may or may not apply to Gemma 4; read it before choosing |
-| Best local advisor, larger server | DeepSeek V4.1-Flash or GLM-5.3-Flash | Both MIT, both large MoE models with long context and agent-oriented training | Needs a multi-GPU server. Run the weights locally; the hosted DeepSeek service stores data in the PRC. |
+| Best local advisor, larger server | DeepSeek V4.1-Flash or GLM-5.3-Flash | Both MIT, both large MoE models with long context and agent-oriented training | Needs a multi-GPU server. Run the weights locally; the hosted DeepSeek service stores data in the People's Republic of China (PRC). |
 | Larger server, smaller footprint | Mistral Small 4 119B | Apache 2.0, fits one 80 GB GPU at 4-bit | |
 | Best small local reader and parser | Qwen3-4B or Qwen3-8B; Gemma 4 E4B as an alternative | Apache 2.0, small enough to run beside the advisor, structured output works through Ollama and vLLM | Keep them local. `knight doctor` runs a schema conformance test before the first run. |
 
@@ -302,36 +291,6 @@ The budgets are checked again before each plan's call. Knight reserves the most 
 
 ## How Knight records the model
 
-Built for the advisor: see [What gets recorded](#what-gets-recorded). The design below, for every role, is planned. Every run writes the model configuration into `run.json` and into the first entry of the audit chain, before the first model call:
+A plan that asked the advisor keeps the provider, the model id it asked for, the one the provider returned, and the reply. The audit chain keeps hashes and counts, and section 3 of the report has a line for each call ([What gets recorded](#what-gets-recorded)).
 
-```json
-{
-  "models": {
-    "advisor": {
-      "provider": "anthropic",
-      "endpoint": "https://api.anthropic.com",
-      "model_id": "<model-id as sent>",
-      "model_version": "<version or snapshot the provider returned>",
-      "access_tier": {"declared": "anthropic:cyber-verification:red-team", "verified_by_knight": false},
-      "retention_mode": {"declared": "standard-30d"},
-      "license": null
-    },
-    "reader": {
-      "provider": "local",
-      "endpoint": "http://127.0.0.1:11434/v1",
-      "model_id": "qwen3:4b",
-      "weights_sha256": "<hash of the weights file Knight loaded>",
-      "quantization": "q4_K_M",
-      "license": "Apache-2.0"
-    }
-  },
-  "model_policy": "allowlist",
-  "refusals_by_provider": 0
-}
-```
-
-- `model_version` is what the provider returned in its response, not what Knight asked for, so a silent alias change shows up.
-- `access_tier` is what you declared in `knight.toml`. Knight cannot verify it and says so in the record.
-- For local models Knight records the hash of the weights file, so a run can be reproduced on the same weights.
-- Each model call's trace span lists the evidence hashes it saw, so you can show which client data reached which provider.
-- The report's "How AI was used" section is built from this record, and [METRICS.md](../METRICS.md) counts the advisor calls of the recorded demo run by provider and model.
+Knight does not know which access program your account is in, or how long the provider keeps your data. Write both into your notes for the engagement.

@@ -1,8 +1,6 @@
 # Trust: who approves, who is signed in, and whether the owner agreed
 
-Status: partly built. The key file and passkeys sign today, and the owner's proof checks a target's owner today. Every other method on these pages is a design in [decision 0015](../decisions/0015-pluggable-signers.md), accepted and not yet built, or a method considered and not planned. Each page says which.
-
-Acronyms: multi-factor authentication (MFA), Web Authentication (WebAuthn), Personal Identity Verification (PIV), Common Access Card (CAC), Trusted Platform Module (TPM), key management service (KMS), hardware security module (HSM), identity provider (IdP), OpenID Connect (OIDC), Client Initiated Backchannel Authentication (CIBA), Security Assertion Markup Language (SAML), mutual Transport Layer Security (mTLS), Domain Name System (DNS), text record (TXT), Registration Data Access Protocol (RDAP), Secure Hash Algorithm 1 (SHA-1), architecture decision record (ADR), Amazon Web Services (AWS), Public-Key Cryptography Standards (PKCS), Secure Shell (SSH), personal identification number (PIN), Fast Identity Online 2 (FIDO2).
+The key file and passkeys sign today, and the owner's proof checks a target's owner today. No other method on these pages is built; each page says whether it was chosen for later or set aside ([decision 0015](../decisions/0015-pluggable-signers.md)).
 
 Before Knight runs anything against a target, it needs an answer to three questions. Different organizations answer them with different tools, so these pages describe every option Knight supports or plans to support, what each one proves, and what it does not.
 
@@ -24,13 +22,13 @@ Every signer covers the same document. The key file signs the document's canonic
 
 | Method | Plain words | Status | Modes | Phishing resistant | Leaves the machine |
 |--------|-------------|--------|-------|--------------------|--------------------|
-| [Key file](key-file.md) | The signer pair, an Ed25519 key and a module lattice digital signature algorithm (ML-DSA) key, in a file under `$KNIGHT_HOME` | Built | All | No; not MFA | Nothing |
+| [Key file](key-file.md) | The signer pair, an Ed25519 key and a module lattice digital signature algorithm (ML-DSA) key, in a file under `$KNIGHT_HOME` | Built | All | No; not multi-factor authentication (MFA) | Nothing |
 | [Passkeys](passkeys.md) | Touch ID, Windows Hello or a security key signs | Built | All; required and device-bound in enterprise | Yes | Nothing |
-| [Key services and HSMs](kms-and-hsm.md) | HashiCorp Vault or OpenBao Transit, AWS KMS, Azure Managed HSM, Google Cloud KMS or a PKCS #11 HSM holds the key | Planned, first in line | Team, enterprise | No; not MFA | The hash being signed, sent to the key service |
-| [Push approval](push-approval.md) | The approver taps approve on their phone through the company's IdP | On hold | None while on hold | No, even with number matching | Would send the approval summary and the approver's identity to the IdP |
+| [Key services and HSMs](kms-and-hsm.md) | HashiCorp Vault or OpenBao Transit, Amazon Web Services (AWS) key management service (KMS), Azure Managed HSM, Google Cloud KMS or a Public-Key Cryptography Standards (PKCS) #11 hardware security module (HSM) holds the key | Planned, first in line | Team, enterprise | No; not MFA | The hash being signed, sent to the key service |
+| [Push approval](push-approval.md) | The approver taps approve on their phone through the company's identity provider (IdP) | On hold | None while on hold | No, even with number matching | Would send the approval summary and the approver's identity to the IdP |
 | [TPM keys](tpm.md) | The laptop's built-in security chip holds the key | Planned, second | All | No by default | Nothing |
 | [SSH security keys](ssh-security-keys.md) | An `ed25519-sk` or `ecdsa-sk` key on a hardware token | Not planned (considered) | None | No by default | Not applicable |
-| [Smart cards](smart-cards.md) | A PIV or CAC card in a reader, with a PIN | Not planned (considered) | None | Yes | Not applicable |
+| [Smart cards](smart-cards.md) | A Personal Identity Verification (PIV) or Common Access (CAC) card in a reader, with a personal identification number (PIN) | Not planned (considered) | None | Yes | Not applicable |
 | [Secure Enclave keys](secure-enclave.md) | A Mac's Secure Enclave holds a key that never syncs | Not planned (considered) | None | No by default | Not applicable |
 | [Sigstore keyless](sigstore.md) | A short-lived certificate tied to a sign-in, logged publicly | Rejected | None | Depends on the sign-in | The signer's identity, to a public log |
 | One-time codes | A six digit code from an app or a text message | Not supported | None | No | Not applicable |
@@ -57,7 +55,7 @@ Two more rules follow from what each method proves:
 | If you are | A good fit |
 |------------|-----------|
 | One tester on a laptop | The key file plus a passkey ([passkeys.md](../passkeys.md)) |
-| A government or defense contractor | Device-bound passkeys on FIDO2 security keys, which the same federal rules name as phishing resistant ([smart-cards.md](smart-cards.md) says why Knight plans no card reader path) |
+| A government or defense contractor | Device-bound passkeys on Fast Identity Online 2 (FIDO2) security keys, which the same federal rules name as phishing resistant ([smart-cards.md](smart-cards.md) says why Knight plans no card reader path) |
 | A team that runs Knight on shared machines | Passkeys for people, Vault, OpenBao or a cloud key service for the organization's scope-signing key |
 | An enterprise with Okta, Duo or Microsoft Entra | Device-bound passkeys or security keys for approvals; push approval is on hold ([push-approval.md](push-approval.md) says why) |
 | A Mac-only team that wants device-bound approvals | A FIDO2 security key; Touch ID passkeys are synced through iCloud Keychain |
@@ -70,7 +68,7 @@ Solo mode has one operator on one machine and no sign-in. Team and enterprise mo
 
 | Method | Plain words | Status | Required |
 |--------|-------------|--------|----------|
-| [DNS record](owner-dns-record.md) | The owner adds one TXT record that names this exact scope | Built | Yes in `letter` mode, and in `internal` mode outside the free ranges, for each domain target, unless the next row is used; opens every class in a zone validated from the root, recon and scan only in an unsigned zone or one held through SHA-1 |
+| [DNS record](owner-dns-record.md) | The owner adds one text (TXT) record that names this exact scope | Built | Yes in `letter` mode, and in `internal` mode outside the free ranges, for each domain target, unless the next row is used; opens every class in a zone validated from the root, recon and scan only in an unsigned zone or one held through Secure Hash Algorithm 1 (SHA-1) |
 | [File on the owner's web server](owner-well-known-file.md) | The owner uploads a small text file to one host | Built | Instead of the DNS record, for one named host; opens recon and scan only |
 | [Public address proof](owner-address-proof.md) | A record in the address's reverse DNS zone, or the file served from the address | Built | Yes in `letter` mode, and in `internal` mode outside the free ranges, for each public address a call reaches, bare or behind a hostname |
 | [Co-signature](owner-co-signature.md) | The owner signs the scope with their own SSH key | Built | Never; recommended for technical clients |

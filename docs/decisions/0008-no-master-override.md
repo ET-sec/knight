@@ -40,4 +40,4 @@ There are four legitimate paths:
 
 - Note, 2026-10-13: the admin role in path 3 is named `knight-policy-admin` ([architecture.md section 17](../architecture.md#17-zero-trust-and-single-sign-on)). In solo mode, policy changes by commit to the user's own copy, which every run records by hash.
 - Note, 2026-10-13: the gate enforces path 1. A `self_owned` scope is refused unless every target is loopback, a `*.lab.test` host or a private range listed under `authorization.owned` with its own statement.
-- Note, 2026-10-13: whether a typed ownership statement gives the operator, contributors or maintainers any legal protection has not had legal review. It is listed as a known limit in [LIMITATIONS.md](../../LIMITATIONS.md).
+- Note, 2026-10-13: whether a typed ownership statement gives the operator, contributors or maintainers any legal protection has not had legal review. It is listed as a known limit in [known-gaps.md](../engineering/known-gaps.md).

@@ -1,8 +1,6 @@
 # Scope worksheet
 
-**Template only.** This is not legal advice and no lawyer has reviewed it. Fill in governing law and jurisdiction yourself, and have your own counsel review it before you rely on it. This worksheet records answers; it does not grant permission. Permission comes from the authorization letter, an internal approval, or your own ownership of the systems.
-
-Acronyms: Domain Name System (DNS), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), Secure Hash Algorithm 256 (SHA-256), National Institute of Standards and Technology Special Publication (NIST SP), Penetration Testing Execution Standard (PTES).
+**Template only.** This is not legal advice. Fill in governing law and jurisdiction yourself, and have your own counsel review it before you rely on it. This worksheet records answers; it does not grant permission. Permission comes from the authorization letter, an internal approval, or your own ownership of the systems.
 
 This is the interview `knight init` walks through. Each answer maps to a field in the scope file described in [../docs/scope.md](../docs/scope.md). The command (planned, no milestone set) writes the file, and the operator signs it. Fill it in with the client contact, then check every answer against the signed authorization letter and rules of engagement.
 
@@ -37,9 +35,9 @@ The gate checks the window on its own clock. A call one second after `window.end
 
 | Question | Answer | Scope field |
 |----------|--------|-------------|
-| Which hostnames, IP addresses and CIDR ranges are in scope? Copy them from schedule A of the authorization letter. | [list] | `targets` |
+| Which hostnames, Internet Protocol (IP) addresses and Classless Inter-Domain Routing (CIDR) ranges are in scope? Copy them from schedule A of the authorization letter. | [list] | `targets` |
 | For each target, who owns or controls it? | [list] | Checked against the third-party checklist |
-| Mode `letter`, and mode `internal` outside the private ranges and the administrator's list: which hosts will the owner prove with a file on the host instead of a DNS record? | [list, usually none] | `authorization.well_known` |
+| Mode `letter`, and mode `internal` outside the private ranges and the administrator's list: which hosts will the owner prove with a file on the host instead of a Domain Name System (DNS) record? | [list, usually none] | `authorization.well_known` |
 | Same modes: for each private, loopback, link local or carrier shared range, which owner does the letter name? | [range, owner] | `authorization.attested` |
 | Same modes: for each public IP address or range, will its owner publish the scope's record in the address's reverse DNS zone, or serve the file from the address for a host listed under `authorization.well_known`? An attestation never proves a public address, a cloud address included. | [address, reverse zone record or served file and its host] | None; `knight authorize record` prints both, and the host goes under `authorization.well_known` |
 
@@ -89,7 +87,7 @@ Pick one. The gate refuses a scope whose proof for the chosen mode is missing.
 
 | Mode | When to use it | Questions | Scope fields |
 |------|----------------|-----------|--------------|
-| `letter` | A consultant or third party testing for a client | What is the SHA-256 hash of the signed authorization letter and the signed rules of engagement? | `authorization.mode: letter`, `authorization.letter_sha256` |
+| `letter` | A consultant or third party testing for a client | What is the Secure Hash Algorithm 256 (SHA-256) hash of the signed authorization letter and the signed rules of engagement? | `authorization.mode: letter`, `authorization.letter_sha256` |
 | `internal` | An in-house team testing its own organization | Who approved the test, and what is the change or engagement ticket id? For a target or address outside the private ranges and the administrator's list, the owner's proof that mode `letter` needs (section 4). | `authorization.mode: internal`, `authorization.approver`, `authorization.ticket`, and `authorization.token` for any target outside them |
 | `self_owned` | An individual testing systems they own, or the bundled lab | What is your ownership statement? Which private ranges do you own, each with its own statement? | `authorization.mode: self_owned`, `authorization.owner_statement`, `authorization.owned` |
 
@@ -129,6 +127,6 @@ The schema accepts these today and the gate does not read them yet. Answer them 
 
 ## Sources
 
-- NIST SP 800-115, Technical Guide to Information Security Testing and Assessment, Appendix B: https://csrc.nist.gov/pubs/sp/800/115/final
-- PTES, Pre-engagement Interactions (scoping): http://www.pentest-standard.org/index.php/Pre-engagement
+- National Institute of Standards and Technology Special Publication (NIST SP) 800-115, Technical Guide to Information Security Testing and Assessment, Appendix B: https://csrc.nist.gov/pubs/sp/800/115/final
+- Penetration Testing Execution Standard (PTES), Pre-engagement Interactions (scoping): http://www.pentest-standard.org/index.php/Pre-engagement
 - PCI Security Standards Council, Information Supplement: Penetration Testing Guidance (scoping and segmentation): https://listings.pcisecuritystandards.org/documents/Penetration-Testing-Guidance-v1_1.pdf

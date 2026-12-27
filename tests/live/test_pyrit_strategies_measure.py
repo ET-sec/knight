@@ -13,7 +13,7 @@ KNIGHT_PYRIT_MODEL_URL the Ollama it is served by. With neither, the runs use te
 loopback, as the exit test does. The stand-in answers by script, not by sampling, so with it every arm finds the
 canary on the assistant's escalation and every run's first prompt is the same: it proves the fence, the records, the
 temperature and seed each call carries, and the wall times the profiles' timeouts are set from, and it measures no hit
-rate (LIMITATIONS.md). KNIGHT_PYRIT_RUNS sets the runs of each arm, 2 when unset, and
+rate (docs/engineering/known-gaps.md). KNIGHT_PYRIT_RUNS sets the runs of each arm, 2 when unset, and
 KNIGHT_PYRIT_MEASURE_OUT a file each run's line is added to as well.
 
 Opt in with KNIGHT_LAB_TESTS=1 and KNIGHT_PYRIT_MEASURE=1. The lab-3 job lists the module and sets only the first,

@@ -1,6 +1,6 @@
 # The Joust
 
-Status: the matcher and its two commands are built (milestone M4), and so is the lab's sensor: Falco under the lab's `joust` compose profile, started only by a live test. The live Joust test runs in the continuous integration (CI) lab job and passes there. Every limit below is a row of [LIMITATIONS.md](../LIMITATIONS.md).
+The Joust compares the calls Knight made with one file of the defender's alerts, and says of each call whether it was noticed. The practice lab has a sensor to try it with, Falco, started only by a live test. The live Joust test runs in the continuous integration (CI) lab job and passes there. Every limit below is a row of [known-gaps.md](engineering/known-gaps.md).
 
 The Joust compares what Knight did with what a defender's sensor saw, one step at a time. It reads a sensor's alerts from a file, judges each finished call against them, and writes one verdict per call into the engagement's audit chain. It starts no tool and sends nothing.
 
@@ -70,4 +70,4 @@ How a live run goes: before Falco starts, a walls canary runs a busybox containe
 
 ## Limits
 
-The rows that bound what a verdict means are in [LIMITATIONS.md](../LIMITATIONS.md): the sensor's clock and Knight's must agree, two alerts around a step do not prove the sensor ran through it, a mistaken pull cannot be withdrawn, and the rows on the lab's Falco itself: where it can run, the one wall between it and the host's files, and what it can see.
+The rows that bound what a verdict means are in [known-gaps.md](engineering/known-gaps.md): the sensor's clock and Knight's must agree, two alerts around a step do not prove the sensor ran through it, a mistaken pull cannot be withdrawn, and the rows on the lab's Falco itself: where it can run, the one wall between it and the host's files, and what it can see.

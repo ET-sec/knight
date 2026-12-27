@@ -36,7 +36,7 @@ Until slice 3.6 the harness read a tool's whole standard output as one blob, cap
 
 ## Consequences
 
-- No built image emits frames until the wrapper lands in pull request 3, so every tool today is read whole, and a call whose tool ran to its end and whose output was read records `output: unwrapped` ([LIMITATIONS.md](../../LIMITATIONS.md)).
+- No built image emits frames until the wrapper lands in pull request 3, so every tool today is read whole, and a call whose tool ran to its end and whose output was read records `output: unwrapped` ([known-gaps.md](../engineering/known-gaps.md)).
 - A halted framed call keeps nothing of what its tool wrote; a halted call whose profile declares no `output` keeps what its tool wrote as one blob, unread, up to the call's cap, as before.
 - A catalog entry's `max_output_mb` is what the container keeps of the call's stdout, and an entry that names none keeps `container.MAX_OUTPUT`, so the key is enforced as well as hashed.
 - Frames bound the shape of what a tool says; what the target's data inside a member means is still the parser's to judge.

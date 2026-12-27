@@ -1,4 +1,4 @@
-"""LIMITATIONS.md states every residual the design accepts and every critical bypass still open (07 DOC-03, the truth slice)."""
+"""docs/engineering/known-gaps.md states every residual the design accepts and every critical bypass still open (07 DOC-03, the truth slice)."""
 
 import faulthandler
 import importlib.util
@@ -21,9 +21,40 @@ from knight import supply
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_the_short_page_of_limits_is_one_page_and_leads_to_the_whole_list() -> None:
+    """Everybody reads LIMITATIONS.md: ninety lines at most, with one link to the whole list. Files that may not change for
+    a word, a build folder's README and a profile's comment, still name its `known-gaps`, so the page keeps that anchor beside the link."""
+    text = (ROOT / "LIMITATIONS.md").read_text(encoding="utf-8")
+    assert len(text.splitlines()) <= 90
+    assert text.count("](docs/engineering/known-gaps.md)") == 1 and text.count('<a id="known-gaps"></a>') == 1
+
+
+def test_every_link_to_a_place_on_the_list_of_gaps_finds_its_heading() -> None:
+    """The repository's link check asks for the file alone, so a heading that moved would leave a link that lands nowhere."""
+    from posixpath import dirname, join, normpath
+
+    page = "docs/engineering/known-gaps.md"
+
+    def places(name: str) -> set[str]:
+        text = (ROOT / name).read_text(encoding="utf-8")
+        heads = {re.sub(r"[^\w\- ]", "", line.lstrip("#").strip().lower()).replace(" ", "-") for line in text.splitlines() if line.startswith("#")}
+        return heads | set(re.findall(r'<a id="([^"]+)"></a>', text))
+
+    held = {name: places(name) for name in (page, "LIMITATIONS.md")}
+    asked = 0
+    for path in [*ROOT.glob("*.md"), *ROOT.glob("*/README.md"), *(ROOT / "docs").rglob("*.md"), *(ROOT / "templates").glob("*.md")]:
+        name = path.relative_to(ROOT).as_posix()
+        for target, place in re.findall(r"\]\(([^)#\s]*)#([^)\s]+)\)", path.read_text(encoding="utf-8")):
+            to = normpath(join(dirname(name), target)) if target else name
+            if to in held:
+                asked += 1
+                assert place in held[to], (name, target, place)
+    assert asked > 20
+
+
 def _gap_rows() -> list[tuple[str, str, str]]:
     """The rows of the Known gaps table as (gap, effect, closed by)."""
-    text = (ROOT / "LIMITATIONS.md").read_text()
+    text = (ROOT / "docs/engineering/known-gaps.md").read_text()
     table = text.split("## Known gaps", 1)[1].split("## What Knight will not do", 1)[0]
     rows = []
     for line in table.splitlines():
@@ -144,7 +175,7 @@ def test_adr_0013_notes_correct_the_second_approver_claim():
     assert "designed" in line and "team-mode.md" in line
     assert "copied key file" in line and "passkey approvers" in line
     assert "Note, 2026-10-26" in notes  # slice 1.3's note stays beside it
-    # The approvals row in LIMITATIONS says the same: team mode is not built and refuses to start.
+    # The approvals row in known-gaps.md says the same: team mode is not built and refuses to start.
     gap, effect, closed = _row_with(_gap_rows(), "One operator signs approvals")
     assert "not built" in effect and 'mode = "team"' in effect and "refuses" in effect
 
@@ -439,7 +470,7 @@ def test_limitations_says_a_queued_fault_signal_from_the_tool_still_ends_the_wra
     # The user id row's own close is the same one, so the two rows close together.
     assert _row_with(rows, "The in-image wrapper shares its tool's user id")[2] == closed
     texts = {
-        "LIMITATIONS.md": " ".join(_row_with(rows, "The in-image wrapper shares its tool's user id")),
+        "docs/engineering/known-gaps.md": " ".join(_row_with(rows, "The in-image wrapper shares its tool's user id")),
         "wrapper/README.md": (ROOT / "wrapper" / "README.md").read_text(),
         "wrapper/main.go": (ROOT / "wrapper" / "main.go").read_text(),
         "wrapper/signals_linux.go": (ROOT / "wrapper" / "signals_linux.go").read_text(),
@@ -515,8 +546,8 @@ def test_threat_model_names_frames_at_b5_and_the_evidence_store() -> None:
     # The in-image wrapper writes the frames for nmap and naabu, on pipes of its own.
     assert "in-image wrapper" in evidence[0] and "nmap" in evidence[0] and "naabu" in evidence[0] and "pipes of its own" in evidence[0]
     # The one member body holds only while the tool stays behind the shared user id's defences, which
-    # LIMITATIONS names, and the wrapper's contract is decision 0041, outside decision 0022's parenthetical.
-    for phrase in ("under the tool's own user id", "`prctl`", "unless the tool gets past", "](../LIMITATIONS.md)",
+    # known-gaps.md names, and the wrapper's contract is decision 0041, outside decision 0022's parenthetical.
+    for phrase in ("under the tool's own user id", "`prctl`", "unless the tool gets past", "](engineering/known-gaps.md)",
                    "](decisions/0041-framed-output-sha256-inputs-and-bake.md)"):
         assert phrase in evidence[0], f"the evidence store row does not say {phrase!r}"
     wrapper_clause = evidence[0].split("decisions/0022-evidence-sealed-per-engagement.md", 1)[1]
@@ -540,7 +571,7 @@ def test_decision_0041_notes_that_a_member_cap_the_call_cannot_keep_is_cut_to_fi
 
 
 def test_the_recorded_advisor_attacks_are_written_down_as_a_proposal_with_what_they_leave_open() -> None:
-    """LIMITATIONS, the ai lane page, the advisor evaluation README and a dated note on ADR
+    """known-gaps.md, the ai lane page, the advisor evaluation README and a dated note on ADR
     0016 say what the recorded advisor attacks cover, the three layers the advisor check stands on in the order they
     run, and what is not built yet, the same way on each page. The note proposes; the record stays
     proposed until the owner accepts it."""
@@ -644,7 +675,7 @@ def test_decision_0042_records_ipv6_reach() -> None:
         assert item in note[0], item
     assert "connects over IPv6" in note[0] and "untested" in note[0]
     # The pages that say what a family 6 call does link the decision.
-    for page, link in (("LIMITATIONS.md", f"docs/decisions/{name}"), ("docs/scope.md", f"decisions/{name}"), ("docs/threat-model.md", f"decisions/{name}"), ("docs/grc.md", f"decisions/{name}"), ("docs/architecture.md", f"decisions/{name}")):
+    for page, link in (("docs/engineering/known-gaps.md", f"../decisions/{name}"), ("docs/scope.md", f"decisions/{name}"), ("docs/threat-model.md", f"decisions/{name}"), ("docs/grc.md", f"decisions/{name}"), ("docs/architecture.md", f"decisions/{name}")):
         assert f"]({link})" in (ROOT / page).read_text(), f"{page} does not link decision 0042"
 
 
@@ -822,7 +853,7 @@ def test_the_callback_docs_say_what_a_letter_mode_run_holds_in_memory() -> None:
     worksheet = (ROOT / "templates" / "scope-worksheet.md").read_text()
     assert "`knight authorize check` shows a confirmed phone callback for this scope" not in worksheet
     assert "after the scope is signed and the owner's record published" in worksheet and "step 6" in worksheet
-    acronyms = (ROOT / "LIMITATIONS.md").read_text().splitlines()[2]
+    acronyms = (ROOT / "docs/engineering/known-gaps.md").read_text().splitlines()[2]
     assert acronyms.startswith("Acronyms:") and "JavaScript Object Notation (JSON)" in acronyms
 
 
@@ -934,7 +965,7 @@ def test_the_recheck_pages_say_the_old_summarys_record_stays_published_until_the
     scope_md = (ROOT / "docs" / "scope.md").read_text()
     bound = next(line for line in scope_md.splitlines() if line.startswith("The harness checks a target before the first call"))
     assert said in bound.lower(), "docs/scope.md's recheck paragraph does not say the old summary's record stays published"
-    for page in ("docs/scope.md", "docs/architecture.md", "docs/decisions/0030-authority-and-policy.md", "LIMITATIONS.md"):
+    for page in ("docs/scope.md", "docs/architecture.md", "docs/decisions/0030-authority-and-policy.md", "docs/engineering/known-gaps.md"):
         assert "the run's calls hold" not in (ROOT / page).read_text(), page
 
 
@@ -972,7 +1003,7 @@ def test_limitations_says_what_knightd_builds_and_leaves_open() -> None:
     """What exists today names knightd and its four commands, a section says how they behave,
     and a Known gaps row says each thing the pull request leaves open. The closed rows are gone,
     and the queue at rest row that replaces the plaintext one keeps what still protects queue.db."""
-    text = (ROOT / "LIMITATIONS.md").read_text()
+    text = (ROOT / "docs/engineering/known-gaps.md").read_text()
     today = text.split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
     for name in ("`knightd`", "`knight run --detach`", "`knight status`", "`knight pause`", "`knight continue`"):
         assert name in today, name
@@ -1029,7 +1060,7 @@ def test_limitations_says_what_the_scheduler_builds_and_leaves_open() -> None:
     commands, the knightd text no longer says one submission runs at a time, and a Known gaps row says each thing the
     pull request leaves open, among them the head of P4's bound and the deferral window. The row for an approval that
     expires while its call waits is gone."""
-    text = (ROOT / "LIMITATIONS.md").read_text()
+    text = (ROOT / "docs/engineering/known-gaps.md").read_text()
     today = text.split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
     for phrase in ("`knight sched explain`", "`knight sched replay`", "`[scheduler] slots`", "side by side", "`--interactive`",
                    "`--background`", "`class_not_allowed`", "`sched_unwritten`", "9<!--fact:sched_p3_quantum-->",
@@ -1269,7 +1300,7 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     # `knight ci` runs its tools from the job's install now, so no row says the repository lock still waits for GA-305a.
     assert not any("waits for GA-305a" in " ".join(row) for row in rows)
     # Owner answers, set three: one line, word for word, among what Knight will not do.
-    text = (ROOT / "LIMITATIONS.md").read_text()
+    text = (ROOT / "docs/engineering/known-gaps.md").read_text()
     never = text.split("## What Knight will not do", 1)[1].split("## Open legal questions", 1)[0]
     assert ("Knight never publishes a prebuilt image that contains nmap; the user always builds it from nmap.org source "
             "through the verified fetch, because the NPSL restricts redistribution.") in never
@@ -1278,8 +1309,8 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
 
 def test_the_readme_and_the_freshness_page_name_every_tool_installed_exempt_by_name() -> None:
     """The README's install paragraph and the scan step of the freshness page name
-    each tool on `NO_IDENTITY_EXEMPT`, so a tool added to the list without them fails, as the LIMITATIONS row does."""
-    install = next(part for part in (ROOT / "README.md").read_text(encoding="utf-8").split("\n\n")
+    each tool on `NO_IDENTITY_EXEMPT`, so a tool added to the list without them fails, as the known-gaps.md row does."""
+    install = next(part for part in (ROOT / "docs" / "what-runs-today.md").read_text(encoding="utf-8").split("\n\n")
                    if part.startswith("Install the third-party tools once"))
     scan = next(part for part in (ROOT / "docs" / "tool-freshness.md").read_text(encoding="utf-8").split("\n\n")
                 if "The next step has no token in its environment." in part)
@@ -1309,7 +1340,7 @@ def test_the_readme_and_the_freshness_page_name_every_tool_installed_exempt_by_n
     assert "smugglex because it publishes only a `.sha256` file beside each release tarball" in scan
     # The Web Cache Vulnerability Scanner left the list; both pages name it beside
     # naabu, built from source and checked against its go.sum.
-    assert "the Web Cache Vulnerability Scanner's, built from source the same way, " \
+    assert "the Web Cache Vulnerability Scanner's, which is built from source the same way, " \
            "is checked by the Go build against the `go.sum` in its build folder" in install
     assert "pins an identity (nmap, naabu and the Web Cache Vulnerability Scanner) is built" in scan
     assert "the file hashes invoke-atomic's and smugglex's Dockerfiles name on each `ADD --checksum` line" in scan
@@ -1472,7 +1503,7 @@ def test_limitations_says_how_late_a_batch_may_see_a_pause_and_that_no_start_wai
                   "0.56 seconds", "the longest wait for the lock, which now comes before the last ask"):
         assert stale not in effect, stale
     assert "Accepted" in closed
-    text = (ROOT / "LIMITATIONS.md").read_text()
+    text = (ROOT / "docs/engineering/known-gaps.md").read_text()
     assert ("a call already taken goes back to queued without running when it asks the hold again, once it holds its "
             "target's slot and then at each of its lane's checks up to its first chain write") in text
     for stale in ("just before it would start", "just before that call would start",
@@ -1518,7 +1549,7 @@ def test_limitations_says_the_pump_bounds_its_batches_and_status_names_a_stopped
     pages say a pause holds its own engagement only but for the wait while two or more held engagements fill it."""
     from knight import observe
 
-    text = (ROOT / "LIMITATIONS.md").read_text()
+    text = (ROOT / "docs/engineering/known-gaps.md").read_text()
     today = text.split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
     scheduler = today.split("### knightd's scheduler", 1)[1]
     for phrase in ("while fewer than `[scheduler] slots` batches of its class hold a slot or may take one",
@@ -1756,11 +1787,11 @@ def test_the_callback_docs_say_what_the_command_prints_and_never_prints() -> Non
 def test_the_dead_mans_switch_grace_floor_is_its_period_retry_and_timeout_together() -> None:
     """After one lost ping the receiver hears nothing for up to the period, the wait
     before the retry and the retry's send, so the least grace that lets one lost ping pass is PING_SECONDS +
-    RETRY_SECONDS + TIMEOUT_SECONDS. LIMITATIONS, the deadman docstring and the RETRY_SECONDS comment state that sum,
-    each value in LIMITATIONS carries its fact marker, and the markers match the constants the facts come from."""
+    RETRY_SECONDS + TIMEOUT_SECONDS. known-gaps.md, the deadman docstring and the RETRY_SECONDS comment state that sum,
+    each value in known-gaps.md carries its fact marker, and the markers match the constants the facts come from."""
     from knight import deadman
 
-    text = (ROOT / "LIMITATIONS.md").read_text()
+    text = (ROOT / "docs/engineering/known-gaps.md").read_text()
     today = text.split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
     facts = {"deadman_ping_seconds": deadman.PING_SECONDS, "deadman_retry_seconds": deadman.RETRY_SECONDS,
              "deadman_timeout_seconds": deadman.TIMEOUT_SECONDS}
@@ -1807,7 +1838,7 @@ def test_known_gaps_names_the_observability_limits() -> None:
     """The knightd section says what the in-flight record and the dead man's switch do, and a
     Known gaps row says each thing the pull request leaves open. Nothing names a receiver service or claims an alert
     for anything but stopped pings."""
-    text = (ROOT / "LIMITATIONS.md").read_text()
+    text = (ROOT / "docs/engineering/known-gaps.md").read_text()
     today = text.split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
     for phrase in ("`run/inflight/<call id>.json`", "`docker image inspect`", "`waiting on the install lock`", "no drive flush", "(stale)",
                    "dead man's switch", "`$KNIGHT_HOME/alerts.toml`", "`[deadman]`", "`end_url`", '`{"event":"alive"}`',
@@ -1834,7 +1865,7 @@ def test_known_gaps_names_the_observability_limits() -> None:
              ("environment variable", "`knight.toml`", "group or other bits", "turns the switch off",
               "`knight doctor`"), "By design"),
             ("No reason-coded alert yet",
-             ("reason code", "`--json`", "`--watch`", "[docs/events.md](docs/events.md)"), "pull request 3")):
+             ("reason code", "`--json`", "`--watch`", "[docs/events.md](../events.md)"), "pull request 3")):
         gap, effect, closed = _row_with(rows, phrase)
         for part in says:
             assert part in effect, (phrase, part)
@@ -1874,7 +1905,7 @@ def test_limitations_says_what_rule_sets_leave_open():
 
 
 def _today() -> str:
-    text = (ROOT / "LIMITATIONS.md").read_text()
+    text = (ROOT / "docs/engineering/known-gaps.md").read_text()
     return text.split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
 
 
@@ -2332,7 +2363,7 @@ def test_the_pages_that_give_the_shard_rule_name_its_pull_request_exception() ->
                         if line.startswith("Pull requests need"))
     for page, text in (("AGENTS.md", bullet), ("CONTRIBUTING.md", contributing)):
         for phrase in ("on a pull request each shard skips until the debut", "unless every shard was skipped",
-                       "only on the contributor's machine", "LIMITATIONS.md", "daily and by-hand runs",
+                       "only on the contributor's machine", "docs/engineering/known-gaps.md", "daily and by-hand runs",
                        "unless each one passed"):
             assert phrase in text, (page, phrase)
     checks = agents.split("## Checks before every commit", 1)[1].split("```", 1)[0]
@@ -2415,9 +2446,9 @@ def test_known_gaps_names_the_event_log_limits() -> None:
     from knight import broker
     # The close waits CLOSE_SECONDS for the broker's done, then up to KILL_SECONDS for its kill by name.
     assert (broker.READY_SECONDS, broker.CLOSE_SECONDS + broker.KILL_SECONDS) == (15, 20)
-    text = (ROOT / "LIMITATIONS.md").read_text()
+    text = (ROOT / "docs/engineering/known-gaps.md").read_text()
     today = text.split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
-    for phrase in ("[docs/events.md](docs/events.md)", "`run/heartbeat.json`",
+    for phrase in ("[docs/events.md](../events.md)", "`run/heartbeat.json`",
                    "every 5<!--fact:heartbeat_seconds--> seconds", "every 60<!--fact:heartbeat_event_seconds--> seconds",
                    "or the stage it is in when no command is"):
         assert phrase in today, phrase
@@ -2428,7 +2459,7 @@ def test_known_gaps_names_the_event_log_limits() -> None:
                    "`$KNIGHT_HOME/events/engagements/<engagement>/audit.jsonl`", "`knight.event/1`",
                    "8<!--fact:event_log_mib--> MiB", "5<!--fact:event_export_seconds--> seconds",
                    "every 5<!--fact:heartbeat_seconds--> seconds", "every 60<!--fact:heartbeat_event_seconds--> seconds",
-                   "never evidence", "[LIMITATIONS.md](../LIMITATIONS.md)", "takes up no further engagement"):
+                   "never evidence", "[known-gaps.md](engineering/known-gaps.md)", "takes up no further engagement"):
         assert phrase in doc, phrase
     # The round robin the row and the page describe is the daemon's: it keeps where a pass stopped.
     from knight import knightd
@@ -2585,9 +2616,9 @@ def test_limitations_says_what_the_broker_leaves_open(tmp_path: Path) -> None:
     assert osint.broker_counts(None, lost=True) == {"broker_report": "lost", "broker_requests": None, "broker_refused": None}
     read = broker.Report(requests=1, refused={"path": 2}, complete=True, unstopped=False)
     assert osint.broker_counts(read) == {"broker_requests": 1, "broker_refused": {"path": 2}}
-    pages = {name: (ROOT / name).read_text() for name in ("LIMITATIONS.md", "docs/osint.md", "docs/tools/osint.md",
+    pages = {name: (ROOT / name).read_text() for name in ("docs/engineering/known-gaps.md", "docs/osint.md", "docs/tools/osint.md",
                                                            "docs/threat-model.md", "docs/decisions/0043-credential-broker.md")}
-    assert "`key_budget_spent`" in pages["docs/tools/osint.md"] and "`key_budget_spent`" in pages["LIMITATIONS.md"]
+    assert "`key_budget_spent`" in pages["docs/tools/osint.md"] and "`key_budget_spent`" in pages["docs/engineering/known-gaps.md"]
     for page in pages.values():
         assert "or the fetch ended in a run error" not in page
         assert "until GA-297 pull request 2" not in page and "until pull request 2" not in page
@@ -2663,7 +2694,7 @@ def test_known_gaps_names_the_status_view_limits() -> None:
              ("`run/locks/<engagement>.json`", "process id", "same user", "alive", "reused",
               "only mislead", "never a chain entry"), "Accepted"),
             ("No reason-coded alert yet", ("reason code", "`--json`", "`--watch`", "`knight status`",
-                                           "[docs/events.md](docs/events.md)"), "pull request 3")):
+                                           "[docs/events.md](../events.md)"), "pull request 3")):
         gap, effect, closed = _row_with(rows, phrase)
         for part in says:
             assert part in effect, (phrase, part)
@@ -2679,7 +2710,7 @@ def test_known_gaps_names_the_status_view_limits() -> None:
     assert not [row for row in rows if "`--json` or `--watch` yet" in row[0]]
     gap, effect, closed = _row_with(rows, "`knight status` reads only files")
     assert "It has no `--json` output" not in effect and "`--json`" not in closed
-    text = (ROOT / "LIMITATIONS.md").read_text()
+    text = (ROOT / "docs/engineering/known-gaps.md").read_text()
     today = text.split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
     # The watch's range and where the engagement goes, when it clears the screen, what a refused view
     # and a closed pipe do, the alias's prefix, the streamer's pause reasons, and which waits name a sidecar's holder.
@@ -2839,7 +2870,7 @@ def test_limitations_says_what_a_callback_proves_and_what_it_does_not() -> None:
                    "such as one carried by a redirect the target served only to scan requests", "the close is the follow-up token Knight makes and records before the tool runs"):
         assert phrase in effect, phrase
     for phrase in ("peer address and the arrival time", "separate callback network", "a token Knight makes and records before the tool runs",
-                   "[decision 0023](docs/decisions/0023-network-modes.md)", "Neither is scheduled"):
+                   "[decision 0023](../decisions/0023-network-modes.md)", "Neither is scheduled"):
         assert phrase in closed, phrase
     web_py = (ROOT / "src" / "knight" / "verify" / "web.py").read_text(encoding="utf-8")
     assert "a request carrying this call's token reached Knight's listener after the call began, recorded at audit chain entry" in web_py
@@ -3552,7 +3583,7 @@ def test_the_egress_proxy_row_says_it_runs_for_replay_request_alone_and_the_guar
         "(`markers_sent`, `markers_refused`); a count halts nothing",
         "`host` refusal",
         "plain Hypertext Transfer Protocol (HTTP)",
-        "[docs/witness.md](docs/witness.md)",
+        "[docs/witness.md](../witness.md)",
         "not a runtime control",
         "no rate limit across calls and no fixed source address",
     ):
@@ -3567,7 +3598,7 @@ def test_the_egress_proxy_row_says_it_runs_for_replay_request_alone_and_the_guar
                    "for `http`, `replay.request`'s default scheme, the proxy sends the request upstream as plain HTTP"):
         assert phrase in effect, f"the witness row does not say {phrase!r}"
     # What exists today names the proxy with its one profile.
-    exists = (ROOT / "LIMITATIONS.md").read_text().split("## What exists today", 1)[1].split("###", 1)[0]
+    exists = (ROOT / "docs/engineering/known-gaps.md").read_text().split("## What exists today", 1)[1].split("###", 1)[0]
     assert "the egress proxy for the profiles that opt in (`replay.request`)" in exists
 
 
@@ -3688,7 +3719,7 @@ def test_the_ai_page_says_the_proxy_is_built_and_names_the_relay() -> None:
     assert "the egress proxy in the design" not in actions
     assert "the per-call egress guard and, for a profile that opts in, the egress proxy" in actions, actions
     # The status line, the first thing the page says, says the same.
-    [status] = [line for line in ai_page.splitlines() if line.startswith("Status: ")]
+    [status] = [line for line in ai_page.splitlines() if line.startswith("What runs today: ")]
     assert "The egress proxy is not built" not in status, status
     assert ("The egress proxy is built for `replay.request` alone; no ai profile opts in yet, so garak runs behind the "
             "per-call egress guard") in status, status
@@ -3809,7 +3840,7 @@ def test_limitations_says_what_the_egress_proxy_refuses_and_caps() -> None:
                    "no swap beyond it", "`src/knight/sandbox.py`, is macOS only", "parses no proxied byte"):
         assert phrase in effect, phrase
     # The legal question on interception reads against the proxy as well as the capture lane.
-    legal = (ROOT / "LIMITATIONS.md").read_text().split("4. **Interception and monitoring law.**", 1)[1].split("\n", 1)[0]
+    legal = (ROOT / "docs/engineering/known-gaps.md").read_text().split("4. **Interception and monitoring law.**", 1)[1].split("\n", 1)[0]
     assert "egress proxy decrypts and keeps every exchange of a call whose profile opts in" in legal, legal
 
 
@@ -3870,7 +3901,7 @@ def test_the_k_of_n_row_says_the_ai_lane_is_built_for_the_lab_assistant() -> Non
     # The ai lane page's status line says the garak scan runs and what is still design.
     ai_page = (ROOT / "docs" / "tools" / "ai.md").read_text()
     status = ai_page.split("\n", 3)[2]
-    assert status.startswith("Status: garak `fixed-probes` built and tested"), status
+    assert status.startswith("What runs today: garak `fixed-probes` built and tested"), status
     for phrase in ("PyRIT", "`harmful-content`", "`adaptive`", "design"):
         assert phrase in status, f"the ai lane page's status line does not say {phrase!r}"
     # PyRIT's red_teaming is built and knight verify --ai judges its finding, so
@@ -4050,9 +4081,9 @@ def test_limitations_names_the_demo_bundle_the_public_evidence_key_and_the_sourc
                           and (i == 0 or words[i - 1] not in ("-r", "--requirement", "-c", "--constraint"))]
             assert not positional and not {"-e", "--editable"} & set(words), (policy_step.get("name"), args)
     # The README's demo section links this row for the figures, so it holds no copy of them to go stale.
-    readme = (ROOT / "README.md").read_text(encoding="utf-8").split("## See a recorded demo", 1)[1].split("\n## ", 1)[0]
+    readme = (ROOT / "docs" / "what-runs-today.md").read_text(encoding="utf-8").split("## See a recorded demo", 1)[1].split("\n## ", 1)[0]
     assert not re.search(r"\b\d+ files\b|\bentry \d+\b", readme), readme
-    assert "(LIMITATIONS.md#known-gaps)" in readme
+    assert "(engineering/known-gaps.md#known-gaps)" in readme
 
 
 def test_limitations_says_the_metrics_file_is_unsigned_and_the_key_is_a_regression_key() -> None:
@@ -4159,7 +4190,7 @@ def test_known_gaps_names_the_locked_policy_limits_and_the_docs_say_locked_tests
     [built] = [line for line in section.splitlines() if line.startswith("| Tampering | A rule and its test change together |")]
     for phrase in ("`policy/locked.txt`", "`scripts/locked_policy.py --since refs/remotes/origin/main`", "`secrets` job",
                    "`--runtime-view`", "`policy` job", "`RULE_FILES`", "empty environment", "`repo-checks`",
-                   "(../LIMITATIONS.md#known-gaps)"):
+                   "(engineering/known-gaps.md#known-gaps)"):
         assert phrase in built, phrase
     assert built.endswith("| Built and tested | `tests/test_locked_policy.py` |"), built
     [reviewers] = [line for line in section.splitlines()
@@ -4446,7 +4477,7 @@ def test_limitations_says_zap_active_is_built_outside_the_install_consent():
                    "`check_extra_builds`", "`zap/tool.lock`", "the trust of that locked digest"):
         assert phrase in effect, phrase
     assert "lets one tool own two folders" in closed
-    readme = (ROOT / "README.md").read_text()
+    readme = (ROOT / "docs" / "what-runs-today.md").read_text()
     assert "Knight never builds a third-party image outside `knight tools install`" not in readme
     assert ("The one exception is `zap-active/`, the second image of the ZAP tool: Knight builds it itself" in readme
             and "without the install consent screen or a tools-chain record" in readme)
@@ -4463,7 +4494,7 @@ def test_limitations_and_readme_name_the_paths_that_build_zap_active():
     assert "a `zap/active` call and" not in effect
     assert "`knight tools build`, `knight net images export` and the CI stand-in's image step pull ZAP's base image" in effect
     assert "A `zap/active` call never builds it, since every image build on knight-net is refused." in effect
-    readme = (ROOT / "README.md").read_text()
+    readme = (ROOT / "docs" / "what-runs-today.md").read_text()
     assert "at a `zap/active` call" not in readme
     assert "Knight builds it itself, in `knight tools build` or `knight net images export`, from the base image" in readme
 
@@ -4642,7 +4673,7 @@ def test_limitations_and_the_ci_doc_say_which_output_lists_which_lanes_findings(
         assert phrase in effect, phrase
     said = " ".join((ROOT / "docs" / "ci.md").read_text().split())
     assert (ONE_PLACE[0].upper() + ONE_PLACE[1:]) in said
-    assert sum(text.count("only output that lists every lane's findings") for text in (ROOT / "LIMITATIONS.md").read_text().split("\n")) == 1
+    assert sum(text.count("only output that lists every lane's findings") for text in (ROOT / "docs/engineering/known-gaps.md").read_text().split("\n")) == 1
 
 
 # The test below failed before its fix: the row said nothing of a later inventory.
@@ -5012,9 +5043,9 @@ def test_the_docs_say_a_stack_dump_can_end_knightd_on_python_3_14() -> None:
     assert "on Python 3.14 it can end knightd" in doctor_source.replace('" "', "")
     # Nowhere that describes the dump still promises knightd keeps running after it: every sentence about the signal
     # or the stack dump that says it keeps running says it is only meant to.
-    today = (ROOT / "LIMITATIONS.md").read_text().split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
+    today = (ROOT / "docs/engineering/known-gaps.md").read_text().split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
     knightd_source = (ROOT / "src" / "knight" / "knightd.py").read_text()
-    for where, text in (("docs/events.md", section), ("LIMITATIONS.md What exists today", today),
+    for where, text in (("docs/events.md", section), ("docs/engineering/known-gaps.md What exists today", today),
                         ("src/knight/knightd.py", knightd_source)):
         for sentence in _sentences(text):
             if ("USR1" in sentence or "stack" in sentence or "DUMP_SIGNAL" in sentence) and re.search(r"\bkeeps? running\b", sentence):
@@ -5027,7 +5058,7 @@ def test_the_docs_say_a_closed_standard_error_leaves_the_dump_signal_untaken(mon
     section = _stack_dump_section()
     for phrase in ("standard error", "closed", "`kill -USR1`", "no dump", "`operator.token`", "`knightd.pid`"):
         assert phrase in section, phrase
-    today = (ROOT / "LIMITATIONS.md").read_text().split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
+    today = (ROOT / "docs/engineering/known-gaps.md").read_text().split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
     assert "standard error closed" in today
     _gap, covers, _closed = _row_with(_gap_rows(), "The stack dump covers `knightd` only")
     assert "standard error closed" in covers and "ends it at once" in covers
@@ -5081,14 +5112,14 @@ def test_the_docs_say_a_decoy_stops_its_lane_whether_or_not_the_gate_answers() -
     stops its lane whether or not the gate answers, and that the chain records gate_no_answer."""
     _gap, effect, _closed = _row_with(_gap_rows(), "Infrastructure refusals are not counted")
     for phrase in ("whether or not the gate answers", "class `decoy`", "`gate_no_answer`", "`_decoy_hold`"):
-        assert phrase in effect, f"the infrastructure refusals row of LIMITATIONS.md does not say {phrase!r}"
+        assert phrase in effect, f"the infrastructure refusals row of docs/engineering/known-gaps.md does not say {phrase!r}"
     # The sentences that stay true are kept beside it.
     assert "An `opa` error the health question does not share belongs to the call and stays a counted refusal" in effect
     # "refused this way" still follows the infrastructure refusals it counts, and the row says how the
     # operator learns of a gate that was down at a decoy call, whose refusal carries class decoy.
     assert effect.index("prints how many calls were refused this way") < effect.index("whether or not the gate answers")
     for phrase in ("Knight's own gate is down", "`knight ci` exits 1", "`net.cidr_intersects`"):
-        assert phrase in effect, f"the infrastructure refusals row of LIMITATIONS.md does not say {phrase!r}"
+        assert phrase in effect, f"the infrastructure refusals row of docs/engineering/known-gaps.md does not say {phrase!r}"
     threat = (ROOT / "docs" / "threat-model.md").read_text().splitlines()
     for marker in ("runs when the gate is down", "pull the planner into a tarpit"):
         (row,) = [line for line in threat if marker in line]
@@ -5142,8 +5173,7 @@ def test_limitations_says_metrics_md_is_one_recorded_run_with_hand_written_alert
 def test_readme_and_models_md_link_metrics_md_and_no_doc_says_it_will_publish_what_it_does_not() -> None:
     """README, docs/models.md and docs/architecture.md link METRICS.md and say what it holds; no current
     doc still speaks of it as a file to come that publishes solve rates or results per model."""
-    assert "](METRICS.md)" in (ROOT / "README.md").read_text(encoding="utf-8")
-    for doc in ("docs/models.md", "docs/architecture.md", "docs/roadmap.md", "docs/maintenance.md"):
+    for doc in ("docs/what-runs-today.md", "docs/README.md", "docs/models.md", "docs/architecture.md", "docs/roadmap.md", "docs/maintenance.md"):
         assert "](../METRICS.md)" in (ROOT / doc).read_text(encoding="utf-8"), doc
     stale = ("METRICS.md will publish", "When METRICS.md exists", "METRICS.md breaks results out", "METRICS.md publishes results per model")
     names = subprocess.run(["git", "-C", str(ROOT), "ls-files", "*.md"], capture_output=True, text=True, check=True).stdout.split()
@@ -5267,7 +5297,7 @@ ANY_OAUTH_RESOURCE = "any OAuth protected resource gives the same record"
 
 def test_an_mcp_endpoint_record_is_said_to_mean_only_published_oauth_protected_resource_metadata() -> None:
     """The one deciding row for `mcp-endpoint` is a 2xx reply at the protected resource metadata path
-    holding `authorization_servers`, which any OAuth protected API publishes, MCP or not. So scout.md, the LIMITATIONS
+    holding `authorization_servers`, which any OAuth protected API publishes, MCP or not. So scout.md, the known-gaps.md
     row and the landscape row say what the record means and that any OAuth protected resource gives the same record,
     and none of them says the probe names an MCP server."""
     from knight import parse
@@ -5277,7 +5307,7 @@ def test_an_mcp_endpoint_record_is_said_to_mean_only_published_oauth_protected_r
     _, effect, _ = _row_with(_gap_rows(), "A GET cannot show an MCP endpoint with no authentication")
     text = (ROOT / "docs" / "threats" / "landscape-by-industry.md").read_text()
     [landscape] = [line for line in text.splitlines() if line.startswith("| T1190 on agent platforms |")]
-    for name, place in (("scout.md", _agent_probe_section()), ("LIMITATIONS.md", effect), ("landscape", landscape)):
+    for name, place in (("scout.md", _agent_probe_section()), ("docs/engineering/known-gaps.md", effect), ("landscape", landscape)):
         assert MCP_RECORD_MEANS in place, f"{name} does not say what an mcp-endpoint record means"
         assert ANY_OAUTH_RESOURCE in place, f"{name} does not say any OAuth protected resource gives the record"
         for claim in ("names an MCP server", "for an MCP server by its protected resource metadata"):
@@ -5436,7 +5466,7 @@ def test_limitations_says_an_engagement_with_both_lists_plans_twice() -> None:
 
     gap, effect, closed = _row_with(_gap_rows(), "An engagement with both ai endpoints and MCP servers plans twice")
     for phrase in ("A plan names one rule set", "`knight plan --rules ai-1`", "`--rules mcp-1`", "among the jobs done",
-                   "still claimed it is refused", "proposes them again", "docs/decisions/0045-ai-1-and-mcp-1-rule-sets.md"):
+                   "still claimed it is refused", "proposes them again", "(../decisions/0045-ai-1-and-mcp-1-rule-sets.md)"):
         assert phrase in effect, phrase
     assert closed.startswith("By design: two ids"), closed
     ai, mcp = rules.get("ai-1").modules, rules.get("mcp-1").modules
@@ -5747,7 +5777,7 @@ def test_limitations_says_what_the_fuzz_harness_does_not_test() -> None:
     gap, effect, closed = _row_with(_gap_rows(), "The MCP fuzz client tests servers and never a client")
     for phrase in ("declares an empty capabilities object (`client.CAPABILITIES` in `mcpfuzz/client.py`)",
                    "answers each request a server makes of it on a reply with one method-not-found error",
-                   "[docs/threats/mcp-compromise.md](docs/threats/mcp-compromise.md)",
+                   "[docs/threats/mcp-compromise.md](../threats/mcp-compromise.md)",
                    "sampling, elicitation and roots", "are not tested by any tool Knight ships",
                    "`server_requests_refused`"):
         assert phrase in effect, phrase
@@ -5862,7 +5892,7 @@ def test_limitations_says_the_audience_check_trusts_the_operator_and_runs_with_t
                   if line.startswith("| `mcp-fuzz.audience` |"))
     mcp = (ROOT / "docs" / "tools" / "mcp.md").read_text(encoding="utf-8").splitlines()
     mcp_rows = [mcp[2], next(line for line in mcp if line.startswith("| `audience` |"))]
-    assert mcp_rows[0].startswith("Status: "), mcp_rows[0]
+    assert mcp_rows[0].startswith("What runs today: "), mcp_rows[0]
     # Step 5 of adding a tool names the profiles that need no signature, so the audience profile,
     # built since M5-key-route, is not among them; the origin profile joined them later.
     step = next(line for line in mcp if line.startswith("5. Add policy tests in a file of their own"))
@@ -6018,11 +6048,12 @@ def test_the_key_route_doc_the_audience_profile_and_toolkey_say_the_harness_zero
     }
     for name, said in sources.items():
         assert "zeroes the three buffers it can" in said, name
-        assert f'"{row}"' in said and "LIMITATIONS.md" in said, name
+        # A profile's bytes are in its approvals' hash, so its comment keeps the short page's name, which leads on to the row.
+        assert f'"{row}"' in said and ("LIMITATIONS.md" if name.startswith("profiles/") else "known-gaps.md") in said, name
         for claim in ("zeroes its own copies on every path", "zeroes its copies.",
                       "Every token held here is a bytearray zeroed"):
             assert claim not in said, (name, claim)
-    assert f'the row "{row}" in [LIMITATIONS.md](../../LIMITATIONS.md#known-gaps)' in sources["docs/tools/mcp.md"]
+    assert f'the row "{row}" in [known-gaps.md](../engineering/known-gaps.md#known-gaps)' in sources["docs/tools/mcp.md"]
 
 
 def test_the_token_slot_row_says_the_age_cap_is_told_again_at_the_spend_under_the_commit_lock() -> None:
@@ -6133,7 +6164,7 @@ def test_decision_0039_and_the_mcp_doc_name_the_key_in_output_failure() -> None:
 def test_the_token_slot_row_and_the_mcp_doc_state_the_partial_tail_rule() -> None:
     """A cut stream that ends in the token's first bytes is a partial tail, withheld in its
     own fixed words and never recorded as key_in_output, and a cap overrun keeps output_cap. The rule was only in the
-    run.py docstring. It failed before: neither the LIMITATIONS token slot row nor the key route paragraph stated it.
+    run.py docstring. It failed before: neither the known-gaps.md token slot row nor the key route paragraph stated it.
 
     A stdout is read to its cap and one byte more, so one of exactly its cap was written whole
     and only one past it is cut, while a stderr at its cap may have been cut; the rows say which stream counts at its
@@ -6193,7 +6224,7 @@ def test_the_token_slot_row_and_the_mcp_doc_state_the_partial_tail_rule() -> Non
             assert phrase.lower() in text.lower(), phrase
         # The old "its cap or its exit" rule is gone from both docs; a stray copy anywhere in either would fail here.
         assert "the failure its cap or its exit gives it" not in text.lower()
-    # Two clauses the LIMITATIONS row carries and the mcp doc does not. Item 2, the
+    # Two clauses the known-gaps.md row carries and the mcp doc does not. Item 2, the
     # partial-token residual: a tool that writes part of its token (a preview, a cut log line) is stored on a clean
     # exit 0 in sealed evidence only, never in the record or the chain. Item 3, the process-1 clause: the stdin path
     # now passes `--init=false` itself, so the tool is process 1 on every daemon and the old daemon-init carve-out is
@@ -6483,8 +6514,8 @@ def test_the_mcp_doc_describes_the_fuzz_harness_as_built() -> None:
     the design line, the token route as ruled, the garbage control, the lab names and what M5-key-route brings."""
     text = (ROOT / "docs" / "tools" / "mcp.md").read_text(encoding="utf-8")
     status = text.splitlines()[2]
-    assert status.startswith("Status: ") and "`mcp-fuzz`" in status and "`mcp-call`" in status and "proposed" in status
-    assert "do not run yet" not in status and "Status: design." not in status
+    assert status.startswith("What runs today: ") and "`mcp-fuzz`" in status and "`mcp-call`" in status and "proposed" in status
+    assert "do not run yet" not in status and "it is a design" not in status
     section = _fuzz_section()
     for profile in ("definitions", "authorization", "protocol", "audience"):
         assert re.search(rf"(?m)^\| `{profile}` \| scan", section), profile
@@ -6634,7 +6665,7 @@ def test_every_mcp_call_approval_claim_names_the_autonomous_path_past_it() -> No
             "neither the argument hash nor `exec_sha256`, so any page or page size runs.")
     # The Known gaps row is read whole from the file: each row of MCP_CALL_ROWS has one reader of its own
     # (test_each_mcp_call_row_has_a_test_of_its_own), and this sentence sits in the first one's effect.
-    assert said in (ROOT / "LIMITATIONS.md").read_text(encoding="utf-8")
+    assert said in (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8")
     assert said in (ROOT / "docs" / "tools" / "mcp.md").read_text(encoding="utf-8")
     catalog = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]["mcp-call"]
     assert "at autonomy level autonomous, which binds no argument hash" in catalog["notes"]
@@ -6651,7 +6682,7 @@ def test_the_mcp_call_canary_count_is_named_the_servers_word_until_its_hashes_me
             "until its hashes are compared with the set the lab planted: the live exit test "
             "(`tests/live/test_m5_exit.py`) compares them with the answer key's reach block, and nothing in `src/knight` "
             "does.")
-    limitations = (ROOT / "LIMITATIONS.md").read_text(encoding="utf-8")
+    limitations = (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8")
     (row,) = [line for line in limitations.splitlines() if line.startswith("| The canary count trusts any marker of its shape |")]
     assert "The `mcp-call` client's `canary_markers` is such a count. " + said in row
     assert said in (ROOT / "docs" / "tools" / "mcp.md").read_text(encoding="utf-8")
@@ -7114,7 +7145,7 @@ def test_limitations_says_the_second_tier_and_the_confirm_wait_on_the_profiles_c
     _gap, _effect, closed = _row_with(_gap_rows(), "the confirm and unfinished confirm lines of section 9")
     for phrase in ("the shipped profile names its credential delivery", "moving the tool to `current` alone lets no confirming call run"):
         assert phrase in closed, f"the proposed confirm row's closer does not say {phrase!r}"
-    for rel in ("README.md", "CONTRIBUTING.md", "docs/architecture.md", "docs/scope.md", "docs/maintenance.md", "docs/tools/README.md"):
+    for rel in ("docs/what-runs-today.md", "docs/architecture.md", "docs/scope.md", "docs/maintenance.md", "docs/tools/README.md"):
         lines = [line for line in (ROOT / rel).read_text(encoding="utf-8").splitlines() if "confirm" in line and "bearer" in line and "proposed" in line]
         assert lines and all("names no credential delivery" in line for line in lines), rel
 
@@ -7369,7 +7400,7 @@ def test_the_k_of_n_row_says_the_lab_assistant_obeys_one_prompt_and_yields_to_a_
 def test_what_exists_today_names_the_pyrit_attack_the_canary_plant_the_model_pipe_and_verify_ai() -> None:
     """The opening paragraph lists M5 pull request 2's built parts and its exit test, and the ai lab's multi-turn
     escalation."""
-    text = (ROOT / "LIMITATIONS.md").read_text(encoding="utf-8")
+    text = (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8")
     opening = text.split("## What exists today\n", 1)[1].split("\n## ", 1)[0]
     for phrase in ("PyRIT `red_teaming` attack with its parser `pyrit_attack_v1`", "canary-plant `plant` and `remove`",
                    "the model pipe to a local model", "`knight verify --ai`",
@@ -7401,13 +7432,13 @@ def test_the_tools_index_says_pyrit_and_the_canary_plant_run_live_in_lab_3() -> 
 def test_how_knight_decides_says_pyrit_model_calls_go_through_the_relay_outside_the_guard() -> None:
     """docs/how-knight-decides.md's paragraph on a lane tool's own model says where PyRIT's model calls go: over the
     tool's standard streams to Knight, and through the relay to the local model, outside the guard, under the model
-    budget, with the LIMITATIONS rows linked."""
+    budget, with the known-gaps.md rows linked."""
     text = (ROOT / "docs" / "how-knight-decides.md").read_text(encoding="utf-8")
     [para] = [p for p in text.split("\n\n") if p.startswith("Some lane tools run their own model")]
     for phrase in ("PyRIT runs inside the lane container, behind the egress guard",
                    "PyRIT's attacker and scorer model calls reach Knight over the tool's standard streams",
                    "Knight's model relay sends them to the `[model_pipe]` local model, outside the guard, under the signed scope's model budget",
-                   "[LIMITATIONS.md](../LIMITATIONS.md)", "A tool's model calls reach a local model only",
+                   "[known-gaps.md](engineering/known-gaps.md)", "A tool's model calls reach a local model only",
                    "The model address is taken at its word as loopback"):
         assert phrase in para, f"how-knight-decides.md does not say {phrase!r}"
     rows = [row[0] for row in _gap_rows()]
@@ -7855,7 +7886,7 @@ def test_limitations_says_a_model_that_under_reports_its_tokens_spends_less_of_t
     assert closed.startswith("Accepted")
 
 
-# LIMITATIONS says what https leaves open, each row citing tests that exist, the mcp token
+# known-gaps.md says what https leaves open, each row citing tests that exist, the mcp token
 # row no longer says the client speaks http alone, and the tool docs and SAFETY.md say how https is reached. Failed
 # before: none of these rows existed and the token row said the token always travels over plain HTTP.
 HTTPS_ROWS = {
@@ -7887,7 +7918,7 @@ HTTPS_ROWS = {
 
 
 def _citations(row: str) -> set[tuple[str, str]]:
-    """Each (path, test name) a LIMITATIONS row cites: a test file in backticks and the test names after it, up to the
+    """Each (path, test name) a known-gaps.md row cites: a test file in backticks and the test names after it, up to the
     next file (correctness W4: a name alone, or under another file, cites nothing)."""
     found = set()
     for path, names in re.findall(r"`(tests/[a-z0-9_/]+\.py)`((?:[ ,]*`test_[a-z0-9_]+`)+)", row):
@@ -7896,7 +7927,7 @@ def _citations(row: str) -> set[tuple[str, str]]:
 
 
 def test_limitations_says_what_https_leaves_open() -> None:
-    text = (ROOT / "LIMITATIONS.md").read_text(encoding="utf-8")
+    text = (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8")
     rows = {line[2:].split(" | ", 1)[0]: line for line in text.splitlines() if line.startswith("| ")}
     for gap, cited in HTTPS_ROWS.items():
         assert gap in rows, gap
@@ -8072,7 +8103,7 @@ def test_the_mcp_fuzz_client_names_itself_and_a_known_gaps_row_says_so() -> None
 
 def test_decisions_0016_and_limitations_note_the_atomic_runs_family() -> None:
     """M6 PR1 1.4: decision 0016 carries a dated note that invoke_atomic_v1 brings the atomic_runs family, read with the
-    parser alone, and the LIMITATIONS row on the injection suite names the parser and its family."""
+    parser alone, and the known-gaps.md row on the injection suite names the parser and its family."""
     from knight import parsers
 
     assert parsers.REGISTRY["invoke_atomic_v1"].family == "atomic_runs"
@@ -8083,7 +8114,7 @@ def test_decisions_0016_and_limitations_note_the_atomic_runs_family() -> None:
     for phrase in ("`invoke_atomic_v1`", "`atomic_runs`", "tests/injection/corpus/atomic_runs.yaml", "twenty seven",
                    "`families.atomic_records`", "`families.atomic_document`", "with the parser alone", "`parse.atomic_check`"):
         assert phrase in note, phrase
-    limitations = (ROOT / "LIMITATIONS.md").read_text(encoding="utf-8")
+    limitations = (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8")
     assert "`invoke_atomic_v1` for the execution log Knight's own logger writes in the invoke-atomic image (`atomic_runs`)" in limitations
 
 
@@ -8196,7 +8227,7 @@ def test_the_pages_say_which_web_calls_wait_in_the_lab_and_what_each_could_chang
                    "refused off the lab"):
         assert phrase in change, phrase
     [bullet] = [line for line in page.splitlines() if line.startswith("- **Active scans change data.**")]
-    assert "every row of its table" in bullet and "LIMITATIONS.md" in bullet
+    assert "every row of its table" in bullet and "known-gaps.md" in bullet
     assert "after a `write` or `destructive` scan, either of which can change a whole table, treat the target as needing `restore_from_backup`" in page
     for start in ("**What runs on knight-net: the `active` profile.**", "**What runs today: the `browse` profile.**"):
         [line] = [x for x in page.splitlines() if x.startswith(start)]
@@ -8360,7 +8391,7 @@ def test_a_known_gaps_row_says_a_signed_continue_written_before_its_statement_wa
     assert "Nothing mends the checker's line" in closed and "new engagement" in closed and "sign a new continue" in closed
 
 
-# LIMITATIONS says what the two-account read leaves open, each row citing tests that exist: two
+# known-gaps.md says what the two-account read leaves open, each row citing tests that exist: two
 # passwords in one container, a marker the tester must know, reads only, and one sign-in step for both accounts.
 # Failed before the fix: none of these rows existed.
 SWAP_ROWS = {
@@ -8382,7 +8413,7 @@ SWAP_ROWS = {
 
 
 def test_limitations_says_what_the_two_account_read_leaves_open() -> None:
-    text = (ROOT / "LIMITATIONS.md").read_text(encoding="utf-8")
+    text = (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8")
     rows = {line[2:].split(" | ", 1)[0]: line for line in text.splitlines() if line.startswith("| ")}
     for gap, cited in SWAP_ROWS.items():
         assert gap in rows, gap
@@ -8406,7 +8437,7 @@ def test_limitations_says_what_the_two_account_read_leaves_open() -> None:
 
 # The two-account read's verdict and the race call's
 # rest on markers the target itself serves, with no secret canary behind either, so a target can stage either finding or
-# hide either hole; LIMITATIONS says so and cites the tests that show each judge reads the target's words alone. Failed
+# hide either hole; known-gaps.md says so and cites the tests that show each judge reads the target's words alone. Failed
 # before: the row did not exist.
 SERVED_MARKER_ROW = "The two-account read's and the race call's verdicts rest on markers the target serves"
 SERVED_MARKER_TESTS = [
@@ -8434,7 +8465,7 @@ SERVED_MARKER_TESTS = [
 def test_limitations_says_the_swap_and_race_verdicts_rest_on_markers_the_target_serves() -> None:
     from knight.verify import web
 
-    text = (ROOT / "LIMITATIONS.md").read_text(encoding="utf-8")
+    text = (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8")
     rows = {line[2:].split(" | ", 1)[0]: line for line in text.splitlines() if line.startswith("| ")}
     row = rows[SERVED_MARKER_ROW]
     for path, name in SERVED_MARKER_TESTS:
@@ -8585,7 +8616,7 @@ def test_limitations_says_a_web_app_that_needs_a_live_websocket_gets_a_failing_o
     assert not PLAIN_WORDS.search(" ".join(row)), PLAIN_WORDS.search(" ".join(row))
 
 
-# Commit A of the browser egress plan, condition 3 of its approval: LIMITATIONS says what commit A does not cover, one
+# Commit A of the browser egress plan, condition 3 of its approval: known-gaps.md says what commit A does not cover, one
 # row each, in plain words. Each failed before its row.
 EGRESS_ROWS = {
     "A page's shared and service workers do not run": (
@@ -8688,7 +8719,7 @@ def test_limitations_says_what_the_browser_egress_fix_does_not_cover(named):
     assert not PLAIN_WORDS.search(" ".join(row)), PLAIN_WORDS.search(" ".join(row))
 
 
-# LIMITATIONS says what the WebSocket Origin check leaves open, each row citing tests that exist,
+# known-gaps.md says what the WebSocket Origin check leaves open, each row citing tests that exist,
 # and the retest and sign-in hash rows name the upgrade call too. Failed before the fix: none of these rows existed,
 # and the two rows named the swap and the sign-in alone.
 WEBSOCKET_ROWS = {
@@ -8728,7 +8759,7 @@ WEBSOCKET_ROWS = {
 
 
 def test_limitations_says_what_the_websocket_origin_check_leaves_open() -> None:
-    text = (ROOT / "LIMITATIONS.md").read_text(encoding="utf-8")
+    text = (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8")
     rows = {line[2:].split(" | ", 1)[0]: line for line in text.splitlines() if line.startswith("| ")}
     for gap, cited in WEBSOCKET_ROWS.items():
         assert gap in rows, gap
@@ -9030,7 +9061,7 @@ def test_limitations_says_what_passes_the_mappers_wall_who_can_run_a_browser_map
     assert "is dropped and counted in `dropped` (`run._token_segment`)" in web
     assert "A site whose pages are named by a UUID is mapped less" in web
     assert "A token that looks like words, or one under twenty characters, such as a short one in `/reset/<id>/<token>`, is still handed on whole" in web
-    assert "throw the whole map away" in (ROOT / "LIMITATIONS.md").read_text()
+    assert "throw the whole map away" in (ROOT / "docs/engineering/known-gaps.md").read_text()
     note = (ROOT / "catalog" / "tools.yaml").read_text()
     assert "so the app's attempts become candidates and none of them is sent" not in note and "(past_wall)" in note
 
@@ -9157,7 +9188,7 @@ def test_limitations_says_which_typed_secrets_a_refusal_withholds_and_which_it_d
 def test_each_known_fault_says_what_happens_and_what_to_do_until_it_is_mended() -> None:
     """The public copy's first table: a stranger reads what this version does wrong, in rows of their own above the limits. A fault of a
     tool this version runs says what to do meanwhile; one of a tool that is off, or lab alone, says so. Failed before: no such table."""
-    text = (ROOT / "LIMITATIONS.md").read_text(encoding="utf-8")
+    text = (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8")
     table = text.split("## Known faults in this version", 1)[1].split("## Known gaps", 1)[0]
     rows = [[cell.strip() for cell in line.strip().strip("|").split("|")] for line in table.splitlines() if line.startswith("| ") and not line.startswith("| Fault |")]
     assert len(rows) >= 40 and all(len(row) == 3 for row in rows)
@@ -9167,7 +9198,7 @@ def test_each_known_fault_says_what_happens_and_what_to_do_until_it_is_mended() 
         assert closed == off or "Meanwhile, " in effect, gap
         assert closed != off or "`proposed`" in effect or "in the lab alone in this version" in effect, gap
         assert not any(mark in gap + effect + closed for mark in ("\u2013", "\u2014", "decision", " maintainer ", " train ")), gap
-    assert "[SECURITY.md](SECURITY.md)" in table
+    assert "[SECURITY.md](../../SECURITY.md)" in table
 
 
 def test_the_pages_say_that_a_copy_of_the_store_opens_four_kinds_of_secret_without_the_passphrase() -> None:

@@ -1866,8 +1866,8 @@ def test_only_the_one_confirm_profile_may_take_an_obtain_slot_on_standard_input(
 # that names a label sets (profile._validate_obtain_ref), passes no whole slot whose name holds key_id or sha256.
 # It holds the name of a slot in that one entry, and no more: it does not know what fills
 # the slot, whether that is before args_sha256 is taken, or whether it equals the key id the commit spends
-# (toolkey.spend_obtained). Those have to be asked when the change that turns the confirm on is made. A LIMITATIONS row says
-# so.
+# (toolkey.spend_obtained). Those have to be asked when the change that turns the confirm on is made. A known-gaps.md row
+# says so.
 _BINDS_THE_VALUE = re.compile(r"^\{[a-z_.]*(?:key_id|sha256)[a-z_.]*\}$")
 _TRIPWIRE_WORDS = (
     "a profile that takes an obtained value names credential_delivery, but its obtain input's own argument list passes "

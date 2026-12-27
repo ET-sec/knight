@@ -1,16 +1,14 @@
 # Passkeys (WebAuthn)
 
-Status: built, [decision 0013](../decisions/0013-passkey-approvals.md). The full guide to setting one up is [passkeys.md](../passkeys.md); this page places passkeys beside the other options.
-
-Acronyms: Web Authentication (WebAuthn), Fast Identity Online 2 (FIDO2), Universal Serial Bus (USB), backup eligible (BE), multi-factor authentication (MFA), authenticator assurance level (AAL), National Institute of Standards and Technology (NIST), Cybersecurity and Infrastructure Security Agency (CISA), Office of Management and Budget (OMB), Elliptic Curve Digital Signature Algorithm (ECDSA), RSA (Rivest, Shamir and Adleman, the algorithm's authors), Secure Hash Algorithm 256 (SHA-256), personal identification number (PIN), identifier (ID).
+Passkeys work today: [decision 0013](../decisions/0013-passkey-approvals.md). The full guide to setting one up is [passkeys.md](../passkeys.md); this page places passkeys beside the other options.
 
 ## What it is
 
-A passkey is a key pair kept inside an authenticator: a security key, Windows Hello's chip, or a phone or laptop's secure hardware. The private key never leaves it, and each signature needs a touch and, with user verification, a fingerprint, face or PIN on that device. Knight asks the passkey to sign the SHA-256 hash of the exact scope, approval or plan batch.
+A passkey is a key pair kept inside an authenticator: a security key, Windows Hello's chip, or a phone or laptop's secure hardware. The private key never leaves it, and each signature needs a touch and, with user verification, a fingerprint, face or personal identification number (PIN) on that device. Knight asks the passkey to sign the Secure Hash Algorithm 256 (SHA-256) hash of the exact scope, approval or plan batch.
 
 ## Who uses it
 
-Almost everyone now: Touch ID and iCloud Keychain on Apple devices, Windows Hello, Google Password Manager, and FIDO2 security keys such as YubiKeys. Major sites use the same standard for sign-in.
+Almost everyone now: Touch ID and iCloud Keychain on Apple devices, Windows Hello, Google Password Manager, and Fast Identity Online 2 (FIDO2) security keys such as YubiKeys. Major sites use the same standard for sign-in.
 
 ## How Knight verifies it
 
@@ -18,7 +16,7 @@ Offline, with the `cryptography` library only, in `src/knight/passkey.py`: the s
 
 ## Phishing resistant
 
-Yes. CISA and OMB M-22-09 both name WebAuthn as phishing resistant, and NIST SP 800-63B-4 counts it as phishing resistant because the signature is bound to the site it was made for. Synced passkeys (iCloud Keychain, Google Password Manager) are phishing resistant but can be copied to other devices, so NIST allows them up to AAL2 only. Device-bound passkeys (a security key, Windows Hello) keep a non-exportable key and meet the AAL3 key rule. In Knight the signature is also bound to the exact document, so a signature made for one approval cannot be used for another. One limit applies inside Knight: the relying party is `localhost` on the operator's own machine, so the origin binding keeps a remote website from collecting a usable signature, while a program already running as the operator could still ask the authenticator for a touch. That is the local malware limit in decision 0013, and the summary shown before every touch is what tells the person what they are signing.
+Yes. Cybersecurity and Infrastructure Security Agency (CISA) and Office of Management and Budget (OMB) M-22-09 both name WebAuthn as phishing resistant, and National Institute of Standards and Technology (NIST) SP 800-63B-4 counts it as phishing resistant because the signature is bound to the site it was made for. Synced passkeys (iCloud Keychain, Google Password Manager) are phishing resistant but can be copied to other devices, so NIST allows them up to AAL2 only. Device-bound passkeys (a security key, Windows Hello) keep a non-exportable key and meet the AAL3 key rule. In Knight the signature is also bound to the exact document, so a signature made for one approval cannot be used for another. One limit applies inside Knight: the relying party is `localhost` on the operator's own machine, so the origin binding keeps a remote website from collecting a usable signature, while a program already running as the operator could still ask the authenticator for a touch. That is the local malware limit in decision 0013, and the summary shown before every touch is what tells the person what they are signing.
 
 ## Modes and default
 
@@ -41,7 +39,7 @@ Nothing. Knight stores the public key, credential ID, authenticator model and at
 
 ## Key strength
 
-ECDSA on the P-256 curve, RSA of at least 2048 bits with exponent 65537, and Ed25519 with the small-order public keys refused. Any other algorithm is refused, with the reason.
+Elliptic Curve Digital Signature Algorithm (ECDSA) on the P-256 curve, RSA (Rivest, Shamir and Adleman, the algorithm's authors) of at least 2048 bits with exponent 65537, and Ed25519 with the small-order public keys refused. Any other algorithm is refused, with the reason.
 
 ## Sources
 

@@ -47,6 +47,7 @@ Note, 2026-11-06: enterprise may take a source's API key from the client's own s
 - The Helm chart that [decision 0007](0007-rootless-containers.md) and [team-mode.md](../team-mode.md#kubernetes-and-stronger-isolation) place in team mode moves to enterprise mode. Team mode runs on Docker Compose.
 - The roadmap keeps its milestone table. Track B appears as one line beside it, and the "Later" row's exit test (the full suite passes in both solo and team mode) still decides when team mode counts as done.
 - Nothing is published before the Release row, in either track.
+  - Later note: the owner chose to publish Knight before the Release row.
 - The test instance already runs other services, so Track B containers run with memory and CPU limits, and a Track B failure there must not take down those services.
 - Track B adds CI time once its tests exist. Those jobs run on every PR that touches team or enterprise code, and the solo suite must stay green on every PR whatever Track B's state.
 - Each Track B claim follows the same rule as the rest of the docs: it is described as design until a named test passes.

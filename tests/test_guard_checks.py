@@ -247,7 +247,7 @@ def test_after_a_failed_step_it_waits_out_the_grace_window_then_fails_at_once(gc
 
 
 def test_a_run_that_starts_after_the_guard_decides_is_not_seen(gc):
-    # LIMITATIONS.md, the workflow guard row: once the guard has decided it stops looking, so a user with write
+    # docs/engineering/known-gaps.md, the workflow guard row: once the guard has decided it stops looking, so a user with write
     # access who re-runs a colliding workflow after the guard finished posts a check the guard never sees.
     api = _Api(["clean", "clean", "second-guard"])
     clock = [T0 + 600]
@@ -536,12 +536,12 @@ def test_an_error_in_the_command_fails_the_step_and_names_no_token(gc, monkeypat
 
 
 def test_the_limitations_row_names_the_jobs_time_limit(gc):
-    # LIMITATIONS.md, the workflow guard row: a collider that runs longer than the guard's job wins, so the row names
+    # docs/engineering/known-gaps.md, the workflow guard row: a collider that runs longer than the guard's job wins, so the row names
     # the job's timeout-minutes.
     import yaml
 
     job = yaml.safe_load((REPO / ".github/workflows/workflow-guard.yml").read_text(encoding="utf-8"))["jobs"]["workflow-guard"]
-    row = next(line for line in (REPO / "LIMITATIONS.md").read_text(encoding="utf-8").splitlines()
+    row = next(line for line in (REPO / "docs/engineering/known-gaps.md").read_text(encoding="utf-8").splitlines()
                if line.startswith("| The workflow guard sees only the checks posted before it decides |"))
     assert f"outlasts the guard's job, which GitHub stops after {job['timeout-minutes']} minutes" in row
 

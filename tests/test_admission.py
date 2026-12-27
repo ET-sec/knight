@@ -295,7 +295,7 @@ def test_no_call_that_needs_the_runs_reader_is_admitted_once_its_tool_leaves_pro
     """A tripwire. Admission refuses a replay call with `needs_reader` and still admits an API map
     call, which reads sealed evidence the same way; that is safe only while api-map's catalog row is proposed, since
     the gate refuses every call to a proposed tool. The day the row leaves proposed with admission as it is, this
-    fails: admission then refuses the call as it does a replay (admission.py, intake.py, the LIMITATIONS row)."""
+    fails: admission then refuses the call as it does a replay (admission.py, intake.py, the known-gaps.md row)."""
     catalog = tools.catalog()
     assert admitted_without_a_reader(catalog) == []
     # The wire is live: api-map's status alone holds it back today. When admission refuses the call, drop this half.

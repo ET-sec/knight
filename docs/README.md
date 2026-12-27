@@ -1,71 +1,95 @@
-# Knight documentation
+# Knight's documents
 
-Status: partly built. The policy gate, scope and approval signing, batch approvals, `knight doctor`, the bundled lab, `knight run` for the nmap scout profile, the Scrapling fetch crawl and the ZAP baseline scan in the web lane, candidate findings (`knight findings`), the audit chain and halt, the attack graph and the selector (`knight plan`) run today, and the rest is design; the milestone table in the [roadmap](roadmap.md) is the record of what is built.
+The [front page](../README.md) says what Knight is for, shows a demo and gets you started. This page lists every document once, under the reader it serves first. Paths are relative to `docs/`.
 
-## Read in this order
+## You have two minutes
 
-| If you have | Read |
-|-------------|------|
-| A first lab scan to run | The [quickstart](quickstart.md): install, sign the lab scope, install the anchor and the tools, then scan the bundled lab and read the results |
-| 5 minutes | [How Knight decides](how-knight-decides.md), then the policy gate rows of the [threat model](threat-model.md), where each row names the test that proves it |
-| 30 minutes | The [diagrams](diagrams/README.md) 01 to 04, [architecture](architecture.md) sections 1 to 4, then the [decision records](decisions/README.md) |
-| A lane in mind | The [tool page](tools/README.md) for that lane, then the [threat pages](threats/README.md) for the attacks it tests |
-| A scope to write | The [scope file specification](scope.md) and the [example scope](../examples/scope/lab.yaml) |
-| A model to choose | [Choosing a model](models.md), before a first run |
-| A change to make | The [security checklist](security-checklist.md) and [maintenance](maintenance.md) |
-| Wondering why something is built the way it is | [Build lessons](lessons.md): every problem found so far, its fix and the principle behind it |
-| Curious what Knight chose not to wire in, and why | [The Red Armory](red-armory.md): proxy rotation, out-of-scope stealth, the Scrapling MCP server and other shelved capabilities |
-| A governance or audit review | The [GRC overview](grc.md), then [LIMITATIONS.md](../LIMITATIONS.md) |
-| A layer that is new to you | The [concepts primer](concepts/README.md), in the order its index gives |
-| A choice of how approvals are signed in your organization | The [trust pages](trust/README.md), then [decision 0015](decisions/0015-pluggable-signers.md) |
+| Page | What it gives you |
+|---|---|
+| [example-report.md](example-report.md) | The report `knight demo` writes from a recorded test of the practice lab |
+| [../README.md](../README.md) | What Knight is for, its tools, a demo and the first steps |
+| [../METRICS.md](../METRICS.md) | The numbers of that recorded test. A script writes this page. |
+| [../LIMITATIONS.md](../LIMITATIONS.md) | What to mind before you use Knight on a real test |
 
-## All documents
+## You want to try Knight
 
-| Document | Contents |
-|----------|----------|
-| [quickstart.md](quickstart.md) | From install to the first scan of the bundled lab: every command in order, the anchor's sudo step, the tools install, a dry run before the scan, a read of the results, and the forms a continuous integration job runs in place of three steps |
-| [roadmap.md](roadmap.md) | Milestones, exit tests, quality system, engagement kit |
-| [how-knight-decides.md](how-knight-decides.md) | Which decisions are code, formula, model or person; the priority formula |
-| [architecture.md](architecture.md) | Components, trust layers, scope and authorization, approvals, lanes, data, telemetry |
-| [team-mode.md](team-mode.md) | The team-mode design: single sign-on, workload identity, Vault, Kubernetes |
-| [threat-model.md](threat-model.md) | STRIDE by component, misuse cases and residual risks; each control labeled built and tested, or designed with its milestone |
-| [scope.md](scope.md) | Every field of the scope file, which ones the gate reads today, and which are planned |
-| [SAFETY.md](SAFETY.md) | What each profile Knight can run does to a target, its never-auto effects and default rate, and what each --dry-run shows before a run |
-| [passkeys.md](passkeys.md) | Optional passkey signatures on scopes, approvals and plan batches: setup, synced or device-bound, the pin, and what a passkey does not prove |
-| [trust/](trust/README.md) | Every way to approve, sign in and prove the target's owner agreed: what each method proves, whether it is phishing resistant, what leaves the machine, and which are built or planned |
-| [osint.md](osint.md) | Design for the organization-level open source intelligence (OSINT) lane, and what is built: sources, terms, hard lines on personal data, and how findings stay candidates until signed into scope |
-| [report.md](report.md) | The findings report: `knight report render`, `lint` and `sign`, the full and sanitized tiers, what lint checks, the tester's notes file, the Static Analysis Results Interchange Format (SARIF) export, and the HyperText Markup Language (HTML) and Portable Document Format (PDF) formats named but not built |
-| [bundle.md](bundle.md) | The engagement bundle: `knight bundle export` and `knight bundle witness`, what a bundle holds, how its reader checks it with the stand-alone checker, and what that checker cannot check |
-| [ci.md](ci.md) | `knight ci` and `knight report sarif`: the run a continuous integration (CI) job makes under a signed scope, its exit codes, what it refuses before any call, the pull request diff, the job's evidence key, and what the SARIF file holds and never holds |
-| [decisions/](decisions/README.md) | Why each major choice was made and what lost |
-| [security-checklist.md](security-checklist.md) | Every security property, how it is verified, and from which milestone |
-| [standards.md](standards.md) | Standards Knight supports and claims it never makes |
-| [data-handling.md](data-handling.md) | For a client's security lead: what Knight keeps in six classes, how each is protected and how long it lives, what leaves the tester's machine, what close leaves, and the gaps marked "Not yet" |
-| [grc.md](grc.md) | Governance, risk register and control catalog for a governance, risk and compliance (GRC) reviewer, with each control's status and evidence |
-| [models.md](models.md) | Choosing a model per role; provider policies and refusals |
-| [tools/](tools/README.md) | One page per lane: tools, paid alternatives, risk class, swapping |
-| [threats/](threats/README.md) | Threats by industry, MCP compromise, attacks on AI agents |
-| [concepts/](concepts/README.md) | Primers on networking, web, identity, artificial intelligence (AI), Model Context Protocol (MCP) and red team methodology |
-| [maintenance.md](maintenance.md) | Where facts live, tool reviews, versioning |
-| [tool-freshness.md](tool-freshness.md) | How stale pins and known vulnerabilities in pinned tools are found, and how an update reaches `main` with no automatic merge |
-| [joust.md](joust.md) | The Joust: what each verdict means, how a pull of a sensor's alerts judges a step, and what the lab's Falco can and cannot see |
-| [witness.md](witness.md) | The capture witness: an independent measurement of what crossed the lab's wire in the continuous integration (CI) lab job, judged against the audit chain; its three assertions, CI steps, controls, limits and how to read a failure |
-| [events.md](events.md) | The event logs `knightd` writes: where they are, the one schema, the heartbeat, the audit export and why no event is evidence |
-| [data-status.md](data-status.md) | `knight data status`: per engagement and per data class, how much Knight keeps on this machine and where, read by stat alone |
-| [diagrams/](diagrams/README.md) | Rendered views of the system, harness, decisions and each lane |
-| [lessons.md](lessons.md) | Problems found while building Knight, the principle each one taught, and why the code looks the way it does |
-| [glossary.md](glossary.md) | Knight's own terms: lane, Joust, Squire, harness, gate |
+| Page | What it gives you |
+|---|---|
+| [quickstart.md](quickstart.md) | From `git clone` to a first scan of the practice lab, every command whole |
+| [what-runs-today.md](what-runs-today.md) | The core and the port and web scans at more length, then daily use: approvals, plans and tools |
+| [SAFETY.md](SAFETY.md) | What each tool profile does to a target, one row a profile |
+| [scope.md](scope.md) | Every field of the scope file, and the signed approvals |
+| [passkeys.md](passkeys.md) | Signing with a passkey |
+| [trust/](trust/) | Ways to sign, and ways for a target's owner to show consent |
+| [tools/](tools/) | One page for each area of testing |
+| [models.md](models.md) | Choosing a model |
+| [report.md](report.md) | The report, whole and in a copy with the target's names replaced by handles |
+| [bundle.md](bundle.md) | What a client receives, and how the client checks a report without Knight |
+| [ci.md](ci.md) | Running Knight inside a build pipeline |
+| [../demo/README.md](../demo/README.md) | What the recorded demo holds |
+| [../examples/scope/lab.yaml](../examples/scope/lab.yaml) | A ready scope for the practice lab |
+| [../templates/](../templates/) | Authorization letter, rules of engagement and forms for a real test |
+| [../DISCLAIMER.md](../DISCLAIMER.md) | Authorized use only, no warranty, no legal advice |
+
+## You want to judge the design
+
+| Page | What it gives you |
+|---|---|
+| [how-knight-decides.md](how-knight-decides.md) | Which choices belong to code, a formula, a model or a person, and the planner's printed formula |
+| [threat-model.md](threat-model.md) | What can go wrong, what stops it, and what remains |
+| [security-checklist.md](security-checklist.md) | Each security property and the check behind it |
+| [architecture.md](architecture.md) | How Knight works today |
+| [runtime.md](runtime.md) | Containers, and the virtual machines on a Mac |
+| [decisions/README.md](decisions/README.md) | Why each large choice was made, one record a choice. Three to start with: 0008 (no override), 0022 (evidence sealed for each engagement), 0023 (network modes). |
+| [osint.md](osint.md) | Public record lookups: the design and what is built |
+| [joust.md](joust.md) | Comparing Knight's calls with what a sensor logged |
+| [witness.md](witness.md) | A second, independent measurement of lab traffic |
+| [red-armory.md](red-armory.md) | What Knight leaves out on purpose, and why |
+| [team-mode.md](team-mode.md) | The team edition. Design only: it refuses to start. |
+
+### For audit and risk review
+
+| Page | What it gives you |
+|---|---|
+| [grc.md](grc.md) | Roles, risk register and control catalog |
+| [standards.md](standards.md) | Standards used, and claims never made |
+| [data-handling.md](data-handling.md) | What Knight stores, written for a client |
+| [data-map.md](data-map.md) | Every file Knight writes. A script makes this page. |
+| [data-status.md](data-status.md) | The command that counts stored data |
+| [engineering/known-gaps.md](engineering/known-gaps.md) | Every known gap and the open legal questions, in full. It is long, so search it. |
+
+## You want to change Knight
+
+| Page | What it gives you |
+|---|---|
+| [../CONTRIBUTING.md](../CONTRIBUTING.md) | How to send a change |
+| [code-map.md](code-map.md) | Where each part of the code is, the file to open first, and the names that mislead |
+| [glossary.md](glossary.md) | Knight's own words, each with a plain one |
+| [maintenance.md](maintenance.md) | The maintainer's handbook |
+| [tool-freshness.md](tool-freshness.md) | How old tool versions are found |
+| [events.md](events.md) | The event log of the background service |
+| [roadmap.md](roadmap.md) | Ground rules, what is built and what comes next |
+| [lessons.md](lessons.md) | Problems met while building, and their fixes |
+| [../GOVERNANCE.md](../GOVERNANCE.md) | Who decides |
+| [../CODE_OF_CONDUCT.md](../CODE_OF_CONDUCT.md) | Expected behavior |
+| [../SECURITY.md](../SECURITY.md) | How to report a hole in Knight, in private |
+| [../AGENTS.md](../AGENTS.md) | Rules for automated coding tools that work on this repository |
+
+## Background reading
+
+| Page | What it gives you |
+|---|---|
+| [concepts/](concepts/) | Primers on networks, web, identity and AI |
+| [threats/](threats/) | Attacks by topic and by industry |
+| [research/README.md](research/README.md) | Reading done before the build, and a check of its citations |
+
+## Licenses and credits
+
+| Page | What it gives you |
+|---|---|
+| [../LICENSE](../LICENSE) | Apache License 2.0 |
+| [../NOTICE](../NOTICE) | Each file in the repository that others wrote, with its maker, license and link |
 | [credits.md](credits.md) | The tools, images, libraries and lists Knight stands on, each with its maker, license and link |
-| [research/](research/) | The market, threat, regulatory and agent-security research behind the design (reports 01 to 05 and the synthesis) |
+| [credits-packages.md](credits-packages.md) | The Python packages and Go modules from the lock files, each with its license |
 
-## Repository files
-
-| File | Contents |
-|------|----------|
-| [LICENSE](../LICENSE) and [NOTICE](../NOTICE) | Apache License 2.0 and the copyright notice |
-| [DISCLAIMER.md](../DISCLAIMER.md) | Authorized use only, no warranty, not legal advice |
-| [LIMITATIONS.md](../LIMITATIONS.md) | What Knight does not do, known gaps, and open legal questions |
-| [SECURITY.md](../SECURITY.md) | How to report a vulnerability in Knight |
-| [CONTRIBUTING.md](../CONTRIBUTING.md) | How to contribute, with the Developer Certificate of Origin sign-off |
-| [CODE_OF_CONDUCT.md](../CODE_OF_CONDUCT.md) | Expected behavior in the project |
-| [GOVERNANCE.md](../GOVERNANCE.md) | Who decides, and how |
+If a document is missing from this page, that is a fault in the page. Please open an issue.

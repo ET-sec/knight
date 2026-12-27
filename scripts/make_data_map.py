@@ -17,10 +17,6 @@ OUT = ROOT / "docs/data-map.md"
 HEADER = """\
 # Data map
 
-Acronyms: open source intelligence (OSINT), module lattice digital signature algorithm (ML-DSA), application programming interface (API), Hypertext Transfer Protocol
-Secure (HTTPS), JavaScript Object Notation (JSON), Open Policy Agent (OPA), process id (pid), Static Analysis Results
-Interchange Format (SARIF), Uniform Resource Locator (URL).
-
 Every kind of file Knight writes, one row each: its class, where it lives, what it holds, what bounds it, how it ends,
 and the functions that write it. This page is printed from `src/knight/datamap.py` by `scripts/make_data_map.py`;
 edit the table there and run the script, never this page. `scripts/check_repo.py` `check_data_map` fails when a
@@ -28,13 +24,17 @@ function in `src/knight` writes a file and no row lists it, when two rows list o
 function that writes nothing, and when this page differs from what the script prints. The check proves that every
 writer is listed. It does not prove that a row's class is right.
 
+Three short words stand in the rows below. OSINT is open source intelligence, what public sources show of an
+organization. ML-DSA, the module lattice digital signature algorithm, is the second of the two signatures an operator's
+key makes. SARIF is a file of results that code hosts can read.
+
 In a path, H is the Knight home (`$KNIGHT_HOME`, by default `.knight` in the user's home folder). `operator path` is a path the operator
 names, and `temp` a folder in the system's temporary folder. A row whose place starts `not a file` or `not a write` is
 a call the check counts as a write that keeps nothing on disk: a pipe, a request that leaves the machine, or a read
 whose flags the check cannot read. It is listed so that nothing is skipped in silence.
 
 A gap written `method N` is gap N in the data method's list of gaps, the planning note this map came from; a gap
-written `LIMITATIONS:` names a row of [LIMITATIONS.md](../LIMITATIONS.md). A row of class A, C or D with no cap, or
+written `known-gaps:` names a row of [known-gaps.md](engineering/known-gaps.md). A row of class A, C or D with no cap, or
 one that is kept, names its gap.
 
 Class F rows are the writes the check finds that send data off the machine. They are not the list of what leaves the

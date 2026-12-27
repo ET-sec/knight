@@ -15,7 +15,7 @@ You will get an acknowledgment within 7 days. Fixes for confirmed issues are rel
 - Leaks of secrets, loot or evidence outside their stores
 - Weaknesses in Knight's own build, release and continuous integration (CI) pipeline
 
-Gaps already listed in [LIMITATIONS.md](LIMITATIONS.md), such as the gate trusting `signature_verified`, are known; report new ways around them.
+Gaps already listed in [known-gaps.md](docs/engineering/known-gaps.md), such as the gate trusting `signature_verified`, are known; report new ways around them.
 
 ## Out of scope
 

@@ -2659,7 +2659,7 @@ def test_a_provider_s_token_counts_past_the_reserved_worst_case_are_counted_at_t
 
 
 def test_a_provider_that_reports_no_tokens_is_counted_at_what_it_reports(home, model):
-    # A floor cannot be read from the reply; LIMITATIONS says what an under-report spends.
+    # A floor cannot be read from the reply; known-gaps.md says what an under-report spends.
     model.tokens = (0, 0)
     _, _, reply = called(pipe(), home)
     assert (reply["counted"], reply["input_tokens"], reply["output_tokens"]) == ("provider", 0, 0)

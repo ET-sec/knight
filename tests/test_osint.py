@@ -5209,7 +5209,7 @@ def test_a_fetch_docker_run_ended_in_its_own_exit_never_keeps_a_fact_whatever_it
     Known and not pinned: the three clean-record-with-reply shapes, a fetch whose docker run ended 125, 126 or 127
     with a clean record and a well-formed reply. Such a lookup is kept, with its facts, as every osint fetch with a
     clean record and a well-formed reply is kept today, whatever the fetcher exited, since _record reads no exit once
-    a reply came back. Whether that wider rule changes is the owner's call (LIMITATIONS.md).
+    a reply came back. Whether that wider rule changes is the owner's call (docs/engineering/known-gaps.md).
     """
     assert code in run.DOCKER_EXITS
     out, inspect_exit = {"clean": (dockerinfo.state(code), 0), "kill": (dockerinfo.state(code, oom=True), 0), "unreadable": (b"", 1)}[record]

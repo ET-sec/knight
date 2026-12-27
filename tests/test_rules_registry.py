@@ -136,7 +136,7 @@ def capped_rule_sets() -> list[str]:
 
 def test_the_capped_rule_sets_are_ai_1_ai_2_and_mcp_1_and_the_advisor_is_refused_under_each():
     # The advisor's view and intake read web-1 whatever set a plan names, so its own checks ignore a set's cap
-    # (LIMITATIONS, "The advisor does not read a rule set's failure cap"). ai-1, ai-2 and mcp-1 ship a cap, so no
+    # (known-gaps.md, "The advisor does not read a rule set's failure cap"). ai-1, ai-2 and mcp-1 ship a cap, so no
     # advisor round runs under any of them: plan.make refuses one before anything is read, and plan.check refuses a
     # plan that records one.
     from knight import plan

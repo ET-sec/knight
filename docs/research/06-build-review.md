@@ -185,7 +185,7 @@ Today an approval binds only the argv template hash ([approval.py:43](../../src/
 - `knight resume` follows the scope's signer policy, so pinned passkey approvers are needed to lift a halt ([audit.py:233-246](../../src/knight/audit.py#L233-L246) accepts the key file alone today).
 - **One `moved()`** in `decision.py` serves plan check, estimate and claims. This fixes the confirmed false stale in letter mode, where `knight plan --check` exits 3 right after planning.
 - **`engagement_closed` is a fact and terminal.** It stales every plan, sets the gate's halted input, and makes the key store refuse to create a key. Reopening needs a new engagement id.
-- The signed report carries the chain head seq and hash, a fixed point until an outside anchor exists ([LIMITATIONS.md](../../LIMITATIONS.md)).
+- The signed report carries the chain head seq and hash, a fixed point until an outside anchor exists ([known-gaps.md](../engineering/known-gaps.md)).
 
 ### Evidence store: what the build needs from 07
 
@@ -556,7 +556,7 @@ If time runs short, slices 1.5 and 2.2 and the OSINT backfill inside 3.5 can mov
 8. **No mount into a tool container.** Executable code reaches a sandbox only through the image root, the builder's declared exec scratch, or an emulator path ADR 0020 records. Reason: [threat-model.md](../threat-model.md) line 124.
 9. **No similarity search over the KB for decisions, no exploit code in the KB, and the gate never reads the KB.** Reason: [ADR 0004](../decisions/0004-database.md) and the poisoning results in C24.
 10. **No decision input plan check cannot replay offline.** Fuzzers, solvers, tools and model replies enter only as recorded evidence. Reason: [ADR 0010](../decisions/0010-deterministic-selector.md) point 6.
-11. **No scope widening from inside a lane.** Lineage never widens classes or basis, a URL found in a binary is never a target, and a banner-inferred version is never ranked against CVEs. Reason: [LIMITATIONS.md](../../LIMITATIONS.md) and [how-knight-decides.md](../how-knight-decides.md).
+11. **No scope widening from inside a lane.** Lineage never widens classes or basis, a URL found in a binary is never a target, and a banner-inferred version is never ranked against CVEs. Reason: [known-gaps.md](../engineering/known-gaps.md) and [how-knight-decides.md](../how-knight-decides.md).
 12. **No standing or autonomous approval runs a tester exploit, a shell or model-authored code.** No RE exploit reaches a live target before M6, and no command and control, implants or persistence ever. Reason: [roadmap.md](../roadmap.md) out-of-scope list.
 13. **No target code goes to a hosted model.** `send_target_code` stays out of the schema until ADR 0025 and a threat-model row exist, and `model_policy` stays `local_only` by default. Reason: [ADR 0017](../decisions/0017-model-providers-and-advisor.md) point 7.
 14. **No exploit, crash or binary bytes in plaintext at rest on the Mac, no container logs, and no artifact bytes in the sanitized tier.** The VM disk residual is stated in ADR 0020. Reason: [ADR 0012](../decisions/0012-team-queue-and-runner-transport.md) item 13.

@@ -1,0 +1,549 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>How a run works</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&family=Grenze+Gotisch:wght@500;600;700&display=swap" rel="stylesheet">
+<style>
+  html,body{margin:0;padding:0;background:#F1E3C3}
+  svg{display:block}
+  .o{stroke:#38210F;stroke-width:2.2;stroke-linejoin:round;stroke-linecap:round}
+  .t{fill:none;stroke:#38210F;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round}
+  .tg{fill:none;stroke:#DDA51E;stroke-width:2.4;stroke-linecap:round;stroke-linejoin:round}
+  .r{fill:#C4351F}.g{fill:#DDA51E}.gn{fill:#2E6A3B}.lf{fill:#5B8F3A}.p{fill:#6A2B72}
+  .or{fill:#CE6A1E}.c{fill:#FBF2DC}.s{fill:#DCC292}.s2{fill:#C4A06A}.w{fill:#96592B}
+  .k{fill:#38210F}.dk{fill:#43223A}.sk{fill:#EEC79E}.hb{fill:#7C4727}.hd{fill:#5A321B}.ml{fill:#E8D9B0}
+  .title{font-family:'Grenze Gotisch',serif;font-weight:700;font-size:88px;fill:#38210F;letter-spacing:.5px}
+  .nm{font-family:'Grenze Gotisch',serif;font-weight:700;font-size:46px;fill:#38210F;letter-spacing:.4px}
+  .num{font-family:'Grenze Gotisch',serif;font-weight:700;font-size:38px;fill:#FBF2DC;text-anchor:middle}
+  .cap{font-family:'Atkinson Hyperlegible',sans-serif;font-weight:400;font-size:29px;fill:#40230F;text-anchor:middle}
+  .tagt{font-family:'Atkinson Hyperlegible',sans-serif;font-weight:700;font-size:26px}
+  .leg{font-family:'Atkinson Hyperlegible',sans-serif;font-weight:700;font-size:28px;fill:#38210F}
+</style>
+</head>
+<body>
+<svg id="art" xmlns="http://www.w3.org/2000/svg" width="1760" height="1100" viewBox="0 0 1760 1100">
+<defs>
+  <!-- parchment mottling and grain -->
+  <filter id="mottle" filterUnits="userSpaceOnUse" x="0" y="0" width="1760" height="1100" color-interpolation-filters="sRGB">
+    <feTurbulence type="fractalNoise" baseFrequency="0.006 0.009" numOctaves="4" seed="11" result="n"/>
+    <feColorMatrix in="n" type="matrix" values="0 0 0 0 0.60  0 0 0 0 0.40  0 0 0 0 0.16  0 0 0 0.46 -0.17"/>
+  </filter>
+  <filter id="grain" filterUnits="userSpaceOnUse" x="0" y="0" width="1760" height="1100" color-interpolation-filters="sRGB">
+    <feTurbulence type="fractalNoise" baseFrequency="0.55" numOctaves="1" seed="4" result="n"/>
+    <feColorMatrix in="n" type="matrix" values="0 0 0 0 0.35  0 0 0 0 0.22  0 0 0 0 0.10  0 0 0 5 -2.45"/>
+    <feComponentTransfer><feFuncA type="discrete" tableValues="0 0 0.09 0.09"/></feComponentTransfer>
+  </filter>
+  <!-- laid thread texture that sits on every stitched fill -->
+  <filter id="thread" filterUnits="userSpaceOnUse" x="0" y="0" width="1760" height="1100" color-interpolation-filters="sRGB">
+    <feTurbulence type="fractalNoise" baseFrequency="0.010 0.62" numOctaves="2" seed="7" result="n"/>
+    <feColorMatrix in="n" type="matrix" values="0 0 0 0 0.20  0 0 0 0 0.11  0 0 0 0 0.05  0 0 0 1.25 -0.56" result="d"/>
+    <feTurbulence type="fractalNoise" baseFrequency="0.03" numOctaves="2" seed="21" result="w"/>
+    <feDisplacementMap in="SourceGraphic" in2="w" scale="3.2" xChannelSelector="R" yChannelSelector="G" result="hand"/>
+    <feComposite in="d" in2="hand" operator="in" result="dd"/>
+    <feMerge><feMergeNode in="hand"/><feMergeNode in="dd"/></feMerge>
+  </filter>
+  <pattern id="mas" width="28" height="22" patternUnits="userSpaceOnUse">
+    <path d="M0 .6H28M0 11.6H28M7 .6V11.6M21 11.6V22" stroke="#38210F" stroke-width="1" opacity=".5" fill="none"/>
+  </pattern>
+  <pattern id="checky" width="16" height="16" patternUnits="userSpaceOnUse" x="130" y="-118">
+    <rect width="16" height="16" fill="#C4351F"/><rect width="8" height="8" fill="#FBF2DC"/><rect x="8" y="8" width="8" height="8" fill="#FBF2DC"/>
+  </pattern>
+  <pattern id="diaper" width="20" height="20" patternUnits="userSpaceOnUse" x="156" y="-182">
+    <rect width="20" height="20" fill="#C4351F"/><path d="M10 3L16 10L10 17L4 10Z" fill="none" stroke="#DDA51E" stroke-width="1.6"/><circle cx="0" cy="0" r="1.6" fill="#DDA51E"/><circle cx="20" cy="0" r="1.6" fill="#DDA51E"/><circle cx="0" cy="20" r="1.6" fill="#DDA51E"/><circle cx="20" cy="20" r="1.6" fill="#DDA51E"/>
+  </pattern>
+  <pattern id="mail" width="6" height="6" patternUnits="userSpaceOnUse">
+    <rect width="6" height="6" fill="#E8D9B0"/><path d="M0 2a1.6 1.6 0 0 0 3 0M3 5a1.6 1.6 0 0 0 3 0" stroke="#38210F" stroke-width=".8" fill="none" opacity=".75"/>
+  </pattern>
+
+  <!-- KNIGHT, authored in a 240 by 300 box, hooves on y = 251 -->
+  <g id="k-legsA">
+    <path class="o hd" d="M86 172 C88 186 92 198 96 206 L99 236 L95 244 H114 L110 236 L108 204 C106 192 104 182 104 172Z"/><path class="k" d="M94 244 H115 L117 251 H91Z"/>
+    <path class="o hd" d="M182 150 L210 157 C218 159 221 166 218 172 L208 202 L197 199 L203 177 L182 170Z"/><path class="k" d="M196 198 L209 202 L206 213 L191 209Z"/>
+    <path class="o hb" d="M49 172 C47 186 48 196 51 204 L56 236 L51 244 H70 L67 236 L65 206 C66 194 67 184 67 172Z"/><path class="k" d="M50 244 H71 L73 251 H47Z"/>
+    <path class="o hb" d="M160 172 C160 186 161 198 163 206 L164 236 L160 244 H179 L175 236 L175 206 C176 196 177 184 177 172Z"/><path class="k" d="M159 244 H180 L182 251 H156Z"/>
+    <path class="t" d="M52 205 H65 M163 206 H175 M97 205 H108 M56 236 H67 M164 236 H175 M99 236 H110" opacity=".8"/>
+  </g>
+  <g id="k-legsB">
+    <path class="o hd" d="M78 172 C82 186 90 198 96 206 L104 242 L100 250 H119 L115 242 L110 204 C106 192 100 182 96 172Z"/><path class="k" d="M99 250 H120 L122 257 H96Z"/>
+    <path class="o hd" d="M180 150 L212 152 C220 153 224 160 221 166 L214 192 L203 190 L207 170 L180 168Z"/><path class="k" d="M202 189 L215 192 L213 203 L198 200Z"/>
+    <path class="o hb" d="M49 172 C45 186 40 196 38 206 L34 234 L28 242 H47 L46 234 L52 208 C58 196 64 184 67 172Z"/><path class="k" d="M27 242 H48 L50 249 H24Z"/>
+    <path class="o hb" d="M160 166 L194 173 C202 175 205 182 202 188 L193 216 L182 213 L187 193 L160 186Z"/><path class="k" d="M181 212 L194 216 L191 227 L176 223Z"/>
+    <path class="t" d="M39 207 H51 M97 206 H109 M34 234 H46 M104 242 H115" opacity=".8"/>
+  </g>
+  <g id="k-lance">
+    <path class="o w" d="M115 122 L119 121 L158 -26 L154 -27Z"/>
+    <path class="o g" d="M151.5 -26 L160.5 -24 L161 -50Z"/>
+    <path class="o r" d="M154 -22 C138 -30 124 -18 104 -26 L116 -12 L102 0 C122 6 136 -6 150 0Z"/>
+    <path class="tg" d="M150 -11 C136 -16 124 -8 114 -12"/>
+  </g>
+  <g id="k-body">
+    <!-- tail -->
+    <path class="o hd" d="M46 108 C24 102 10 122 13 148 C15 166 10 182 3 196 C19 192 31 177 33 157 C34 141 39 129 47 124Z"/>
+    <path class="t" d="M36 112 C24 122 22 140 23 154 M28 150 C28 168 22 180 14 188" opacity=".7"/>
+    <!-- cape -->
+    <path class="o p" d="M106 36 C90 42 74 58 62 86 C76 80 88 82 98 92 L104 62Z"/>
+    <path class="t" d="M98 46 C88 56 80 68 76 80 M102 54 C96 64 92 76 92 86"/>
+    <!-- trapper -->
+    <path class="o r" d="M176 52 C162 62 150 82 142 96 C120 102 92 100 70 96 C54 96 43 108 42 126 L38 188 q7.4 11 14.8 0 q7.4 11 14.8 0 q7.4 11 14.8 0 q7.4 11 14.8 0 q7.4 11 14.8 0 q7.4 11 14.8 0 q7.4 11 14.8 0 q7.4 11 14.8 0 q7.4 11 14.8 0 q7.4 11 14.8 0 L190 150 C192 130 190 112 194 100 C188 84 182 66 176 52Z"/>
+    <path class="o g" d="M38.8 174 L38 188 q7.4 11 14.8 0 q7.4 11 14.8 0 q7.4 11 14.8 0 q7.4 11 14.8 0 q7.4 11 14.8 0 q7.4 11 14.8 0 q7.4 11 14.8 0 q7.4 11 14.8 0 q7.4 11 14.8 0 q7.4 11 14.8 0 L187.5 174Z"/>
+    <path class="t" d="M58 108 C55 134 54 156 53 173 M152 100 C158 126 162 152 163 173 M177 96 C181 124 182 150 181 173 M97 110 C95 132 94 152 94 173 M128 110 C130 132 131 152 131 173" opacity=".75"/>
+    <g class="g" stroke="#38210F" stroke-width="1.3">
+      <circle cx="68" cy="126" r="5"/><circle cx="78" cy="152" r="5"/><circle cx="112" cy="130" r="5"/><circle cx="114" cy="158" r="5"/>
+      <circle cx="145" cy="124" r="5"/><circle cx="147" cy="154" r="5"/><circle cx="171" cy="132" r="5"/><circle cx="168" cy="92" r="5"/><circle cx="172" cy="160" r="4.5"/>
+    </g>
+    <!-- head -->
+    <path class="o hd" d="M171 52 L172 34 L181 47Z"/>
+    <path class="o hb" d="M174 52 L180 31 L189 47 C203 55 220 74 232 94 C237 103 232 113 222 112 C213 111 206 107 199 105 C192 104 186 98 183 89Z"/>
+    <path class="k" d="M191 63 a3.8 3 24 1 0 7.2 2 a3.8 3 24 1 0 -7.2 -2Z"/>
+    <path class="t" d="M226 99 l3 3.6 M218 111 C213 109 210 107 207 104" stroke-width="1.6"/>
+    <path class="tg" d="M182 53 L198 59 M185 59 L217 104 M211 80 L204 104"/>
+    <path class="tg" d="M217 107 C203 121 178 108 150 86"/>
+    <circle class="g" cx="217" cy="105.5" r="3.8" stroke="#38210F" stroke-width="1.3"/>
+    <!-- saddle -->
+    <path class="o p" d="M92 100 C90 88 93 79 100 76 C103 86 110 94 120 96 C128 96 134 90 137 82 C144 84 147 94 145 103 C130 109 108 108 92 100Z"/>
+    <!-- rider torso -->
+    <path class="o g" d="M100 84 C98 66 100 48 106 36 L134 34 C140 48 140 68 136 84Z"/>
+    <!-- helm -->
+    <path class="o" fill="url(#mail)" d="M105 30 H133 L135 40 H103Z"/>
+    <path class="o c" d="M105 32 L104 12 C104 4 111 0 119 0 C127 0 133 4 133 12 L134 32Z"/>
+    <path class="k" d="M117 13 H134 V17 H117Z"/>
+    <path class="tg" d="M125 1 V31 M105 22 H133"/>
+    <path class="t" d="M127 24 v.1 M130 24 v.1 M127 28 v.1 M130 28 v.1" stroke-width="2"/>
+    <path class="o g" d="M116 1 C112 -14 98 -18 86 -10 C96 -8 102 -2 104 8Z"/>
+    <path class="o or" d="M118 0 C120 -12 112 -22 100 -22 C108 -16 110 -8 110 2Z"/>
+    <!-- skirt and leg -->
+    <path class="o g" d="M100 80 L136 80 C142 94 148 108 150 122 L135 128 C129 118 121 110 112 106 L99 114 C95 102 96 90 100 80Z"/>
+    <path class="t" d="M118 84 C122 94 126 104 130 116 M108 84 C108 94 108 100 110 106"/>
+    <path class="o" fill="url(#mail)" d="M118 106 C130 110 142 118 148 128 L155 162 L171 168 C173 173 168 177 164 177 L146 177 L142 168 L136 138 C128 128 118 120 108 114Z"/>
+    <path class="o g" d="M138 126 C144 122 150 124 152 130 C148 136 142 136 138 132Z"/>
+    <path class="o g" d="M143 171 L130 176 L143 177Z"/>
+    <path d="M140 181 H170" fill="none" stroke="#38210F" stroke-width="2.2" stroke-linecap="round"/>
+    <!-- shield -->
+    <path class="o r" d="M106 40 H148 C148 66 141 82 127 94 C113 82 106 66 106 40Z"/>
+    <path class="g" stroke="#38210F" stroke-width="1.3" stroke-linejoin="round" d="M108 62 L127 47 L146 62 L144 72 L127 58 L110 72Z"/>
+    <path class="o k" d="M98 82 H138 V86 H98Z"/>
+  </g>
+  <g id="knightA"><use href="#k-legsA"/><use href="#k-lance" transform="rotate(16 128 74)"/><use href="#k-body"/></g>
+  <g id="knightB"><g transform="rotate(-6 60 170)"><use href="#k-legsB"/><use href="#k-lance" transform="rotate(34 128 74)"/><use href="#k-body"/></g></g>
+
+  <!-- trees -->
+  <g id="treeA">
+    <path class="o w" d="M-5 0 C-4 -18 -7 -34 -3 -54 L3 -54 C7 -34 4 -18 6 0Z"/>
+    <path class="t" d="M-1 -40 C-8 -48 -12 -52 -16 -56 M2 -38 C8 -46 12 -50 16 -56"/>
+    <circle class="o gn" cx="-17" cy="-64" r="17"/><circle class="o gn" cx="17" cy="-66" r="17"/><circle class="o lf" cx="0" cy="-86" r="20"/>
+    <path class="t" d="M-26 -66 c4 -6 10 -8 16 -6 M8 -68 c4 -6 10 -8 16 -6 M-10 -90 c5 -7 13 -9 20 -6" opacity=".8"/>
+    <g class="r" stroke="#38210F" stroke-width="1.1"><circle cx="-20" cy="-58" r="3.2"/><circle cx="20" cy="-60" r="3.2"/><circle cx="-4" cy="-80" r="3.2"/><circle cx="9" cy="-92" r="3.2"/></g>
+  </g>
+  <g id="treeB">
+    <path class="o w" d="M-3.5 0 V-30 H3.5 V0Z"/>
+    <path class="o gn" d="M0 -124 C15 -98 19 -62 13 -32 C9 -22 -9 -22 -13 -32 C-19 -62 -15 -98 0 -124Z"/>
+    <path class="t" d="M0 -110 C5 -90 6 -60 3 -34 M-6 -84 C-8 -66 -8 -50 -6 -38 M7 -92 C10 -72 10 -54 8 -40" opacity=".8" stroke="#FBF2DC"/>
+  </g>
+  <g id="treeC">
+    <path d="M0 0 C1 -16 -1 -28 0 -40 M0 -40 C-6 -52 -16 -58 -22 -66 M0 -40 C8 -50 16 -58 22 -70 M0 -40 C-1 -60 1 -74 2 -90" fill="none" stroke="#38210F" stroke-width="7" stroke-linecap="round"/>
+    <path d="M0 0 C1 -16 -1 -28 0 -40 M0 -40 C-6 -52 -16 -58 -22 -66 M0 -40 C8 -50 16 -58 22 -70 M0 -40 C-1 -60 1 -74 2 -90" fill="none" stroke="#96592B" stroke-width="3.4" stroke-linecap="round"/>
+    <path class="o or" d="M-22 -62 C-36 -66 -40 -84 -30 -94 C-18 -90 -14 -74 -22 -62Z"/>
+    <path class="o g" d="M22 -66 C14 -80 22 -96 36 -98 C42 -84 36 -70 22 -66Z"/>
+    <path class="o gn" d="M2 -86 C-10 -98 -8 -116 4 -124 C16 -114 14 -96 2 -86Z"/>
+    <path class="t" d="M-24 -66 C-28 -76 -30 -84 -30 -92 M24 -70 C28 -80 32 -88 35 -96 M2 -90 C2 -100 3 -112 4 -122"/>
+  </g>
+  <g id="bush">
+    <path class="o gn" d="M-22 0 C-28 -14 -16 -24 -8 -18 C-6 -30 10 -30 12 -18 C22 -24 30 -12 24 0Z"/>
+    <g class="g" stroke="#38210F" stroke-width="1"><circle cx="-10" cy="-10" r="2.8"/><circle cx="4" cy="-18" r="2.8"/><circle cx="14" cy="-8" r="2.8"/></g>
+  </g>
+  <g id="bird">
+    <path class="o c" d="M0 0 L-13 -5 L-10 4Z"/>
+    <path class="o c" d="M0 0 C6 -8 20 -8 28 -3 L35 -3 L29 2 C22 8 8 8 0 0Z"/>
+    <path class="o c" d="M8 -4 C8 -20 20 -27 31 -24 C25 -17 21 -10 19 -4Z"/>
+    <circle class="k" cx="25.5" cy="-2" r="1.4"/>
+    <path class="g" d="M31 -4 L37 -3 L31 0Z" stroke="#38210F" stroke-width="1"/>
+  </g>
+
+  <!-- STATION 1 Scope: pavilion, charter, seal -->
+  <g id="s1">
+    <path class="t" d="M38 -96 L16 0 M198 -96 L214 -30"/>
+    <path class="o c" d="M50 -96 L186 -96 L194 0 L42 0Z"/>
+    <path class="o r" d="M50 -96 L67 -96 L61 0 L42 0Z"/><path class="o r" d="M84 -96 L101 -96 L99 0 L80 0Z"/>
+    <path class="o r" d="M118 -96 L135 -96 L137 0 L118 0Z"/><path class="o r" d="M152 -96 L169 -96 L175 0 L156 0Z"/>
+    <path class="o dk" d="M118 -90 C112 -58 100 -24 86 0 L150 0 C136 -24 124 -58 118 -90Z"/>
+    <path class="o c" d="M118 -90 C112 -58 100 -24 86 0 L74 0 C92 -26 108 -58 118 -90Z"/>
+    <path class="o c" d="M118 -90 C124 -58 136 -24 150 0 L162 0 C144 -26 128 -58 118 -90Z"/>
+    <path class="o g" d="M104 -10 h28 v10 h-28Z"/><path class="t" d="M110 -10 v10 M126 -10 v10"/>
+    <path class="o g" d="M40 -96 H196 V-85 q-9.75 10 -19.5 0 q-9.75 10 -19.5 0 q-9.75 10 -19.5 0 q-9.75 10 -19.5 0 q-9.75 10 -19.5 0 q-9.75 10 -19.5 0 q-9.75 10 -19.5 0 q-9.75 10 -19.5 0Z"/>
+    <path class="o r" d="M36 -96 C80 -112 104 -150 118 -190 C132 -150 156 -112 200 -96Z"/>
+    <path class="tg" d="M118 -188 C108 -150 94 -118 76 -98 M118 -188 V-97 M118 -188 C128 -150 142 -118 160 -98"/>
+    <path class="t" d="M118 -192 V-218" stroke-width="2.4"/>
+    <circle class="o g" cx="118" cy="-193" r="6"/>
+    <path class="o p" d="M118 -218 L152 -212 L140 -206 L152 -199 L118 -202Z"/>
+    <!-- desk -->
+    <path class="o w" d="M218 -46 h9 v46 h-9Z"/><path class="o w" d="M291 -46 h9 v46 h-9Z"/><path class="o w" d="M227 -22 h64 v7 h-64Z"/>
+    <path class="o w" d="M210 -56 h98 v11 h-98Z"/>
+    <path class="o or" d="M220 -102 L298 -102 L308 -56 L210 -56Z"/>
+    <path class="o c" d="M232 -97 L286 -97 L293 -60 L225 -60Z"/>
+    <path class="t" d="M237 -89 H282 M236 -82 H284 M235 -75 H270 M234 -68 H262"/>
+    <path class="t" d="M268 -67 c4 -5 7 3 11 -2 c3 -3 5 1 8 -1" stroke-width="1.7"/>
+    <path class="o p" d="M254 -60 L250 -30 H268 L264 -60Z"/>
+    <circle class="o r" cx="259" cy="-30" r="11"/><circle class="t" cx="259" cy="-30" r="6.5"/><path class="t" d="M259 -34 v8 M255 -30 h8"/>
+    <path class="o k" d="M294 -112 h12 v10 h-12Z"/>
+    <path class="o c" d="M300 -110 C303 -134 312 -154 327 -170 C330 -152 322 -128 306 -110Z"/>
+    <path class="t" d="M300 -110 C308 -130 316 -150 327 -170 M308 -128 l8 -2 M312 -138 l8 -3 M305 -120 l7 -1"/>
+  </g>
+
+  <!-- STATION 2 Proof: market cross with posted charter, messenger birds -->
+  <g id="s2">
+    <path class="o s2" d="M94 -14 H254 V0 H94Z"/><path class="o s" d="M110 -28 H238 V-14 H110Z"/><path class="o s2" d="M126 -42 H222 V-28 H126Z"/>
+    <path class="t" d="M134 -14 V0 M174 -14 V0 M214 -14 V0 M150 -28 V-14 M198 -28 V-14 M174 -42 V-28" opacity=".7"/>
+    <path class="o s" d="M152 -52 H196 V-42 H152Z"/>
+    <path class="o s" d="M162 -118 H186 V-52 H162Z"/>
+    <path class="t" d="M168 -116 V-54 M180 -116 V-54" opacity=".6"/>
+    <path class="o g" d="M156 -118 H192 L198 -130 H150Z"/>
+    <path class="o w" d="M116 -200 H232 V-130 H116Z"/>
+    <path class="o c" d="M128 -192 H220 V-140 H128Z"/>
+    <path class="o r" d="M136 -185 h14 v12 h-14Z"/>
+    <path class="t" d="M156 -182 H212 M156 -175 H206 M136 -166 H212 M136 -159 H212 M136 -152 H190"/>
+    <path class="k" d="M131 -189 h.1 M217 -189 h.1 M131 -143 h.1 M217 -143 h.1" stroke="#38210F" stroke-width="3.4" stroke-linecap="round"/>
+    <path class="o p" d="M134 -140 h9 l-1 30 h-7Z"/><path class="o p" d="M205 -140 h9 l-1 30 h-7Z"/>
+    <circle class="o r" cx="138.5" cy="-104" r="11"/><circle class="t" cx="138.5" cy="-104" r="6.5"/>
+    <circle class="o gn" cx="209.5" cy="-104" r="11"/><circle class="t" cx="209.5" cy="-104" r="6.5" stroke="#FBF2DC"/>
+    <path class="o or" d="M104 -198 L174 -232 L244 -198 L244 -192 L104 -192Z"/>
+    <path class="t" d="M139 -215 l8 5 M157 -224 l8 5 M183 -224 l8 -5 M201 -215 l8 -5 M124 -204 l8 5 M216 -204 l8 -5 M174 -230 v8" opacity=".8"/>
+    <g transform="translate(262 -150) rotate(-14)"><use href="#bird"/><path class="o c" d="M8 8 h14 v6 h-14Z"/><circle class="r" cx="15" cy="15" r="3.4" stroke="#38210F" stroke-width="1"/></g>
+    <g transform="translate(40 -168) rotate(-8) scale(.82)"><use href="#bird"/></g>
+  </g>
+
+  <!-- STATION 3 Plan: map table and a ranked signpost -->
+  <g id="s3">
+    <path class="o w" d="M34 -44 h9 v44 h-9Z"/><path class="o w" d="M153 -44 h9 v44 h-9Z"/><path class="o w" d="M43 -24 h110 v7 h-110Z"/>
+    <path class="o w" d="M20 -54 H178 V-43 H20Z"/>
+    <path class="o or" d="M36 -96 L162 -96 L180 -54 L18 -54Z"/>
+    <path class="o c" d="M50 -91 L150 -91 L163 -60 L37 -60Z"/>
+    <path class="o c" d="M50 -91 C44 -92 41 -86 44 -82 L37 -60 C30 -60 28 -68 32 -72Z"/>
+    <path class="o c" d="M150 -91 C156 -92 159 -86 156 -82 L163 -60 C170 -60 172 -68 168 -72Z"/>
+    <path class="t" d="M52 -66 C66 -82 82 -64 98 -74 C114 -84 126 -68 146 -82" stroke-dasharray="4 4" stroke-width="1.8"/>
+    <path class="t" d="M68 -72 V-92 M98 -74 V-96 M130 -76 V-100" stroke-width="1.8"/>
+    <path class="g" d="M68 -92 l12 4 l-12 4Z" stroke="#38210F" stroke-width="1.1"/><path class="r" d="M98 -96 l12 4 l-12 4Z" stroke="#38210F" stroke-width="1.1"/><path class="gn" d="M130 -100 l12 4 l-12 4Z" stroke="#38210F" stroke-width="1.1"/>
+    <circle class="o c" cx="86" cy="-9" r="8"/><circle class="o c" cx="104" cy="-9" r="8"/><circle class="o c" cx="95" cy="-23" r="8"/>
+    <path class="t" d="M86 -9 m-3.5 0 a3.5 3.5 0 1 0 3.5 -3.5 M104 -9 m-3.5 0 a3.5 3.5 0 1 0 3.5 -3.5 M95 -23 m-3.5 0 a3.5 3.5 0 1 0 3.5 -3.5"/>
+    <path class="o gn" d="M212 0 C220 -14 262 -14 270 0Z"/>
+    <path class="o w" d="M234 -198 h12 V-6 h-12Z"/>
+    <circle class="o g" cx="240" cy="-204" r="7.5"/>
+    <path class="o g" d="M222 -190 H314 L332 -176 L314 -162 H222Z"/>
+    <path class="o r" d="M222 -154 H294 L310 -141 L294 -128 H222Z"/>
+    <path class="o gn" d="M222 -120 H274 L288 -108.5 L274 -97 H222Z"/>
+    <g class="c" stroke="#38210F" stroke-width="1.3"><circle cx="280" cy="-176" r="5"/><circle cx="262" cy="-141" r="5"/><circle cx="278" cy="-141" r="5"/><circle cx="252" cy="-108.5" r="4.6"/><circle cx="263.5" cy="-108.5" r="4.6"/><circle cx="275" cy="-108.5" r="4.6"/></g>
+    <path class="t" d="M228 -186 v20 M228 -150 v18 M228 -116 v15"/>
+  </g>
+
+  <!-- STATION 4 Gate: gatehouse with portcullis -->
+  <g id="s4">
+    <path class="o s" d="M70 0 V-168 H130 V0Z"/><path class="o s" d="M218 0 V-168 H278 V0Z"/>
+    <path d="M70 0 V-168 H130 V0Z M218 0 V-168 H278 V0Z" fill="url(#mas)"/>
+    <path class="o s2" d="M64 -182 H136 V-168 H64Z"/><path class="o s2" d="M212 -182 H284 V-168 H212Z"/>
+    <path class="o s" d="M64 -196 h16 v14 h-16Z M92 -196 h16 v14 h-16Z M120 -196 h16 v14 h-16Z M212 -196 h16 v14 h-16Z M240 -196 h16 v14 h-16Z M268 -196 h16 v14 h-16Z"/>
+    <path class="o s" d="M130 0 V-146 H144 V-138 H156 V-146 H168 V-138 H180 V-146 H192 V-138 H204 V-146 H218 V0Z"/>
+    <path d="M130 0 V-126 H218 V0Z" fill="url(#mas)"/>
+    <rect class="o" x="130" y="-118" width="88" height="16" fill="url(#checky)"/>
+    <path class="o s2" d="M139 0 V-62 A35 35 0 0 1 209 -62 V0Z"/>
+    <path class="t" d="M139 -62 h8 M201 -62 h8 M146 -84 l6 4 M202 -84 l-6 4 M160 -94 l3 6 M188 -94 l-3 6 M174 -97 v7 M139 -30 h8 M201 -30 h8" opacity=".8"/>
+    <path class="o dk" d="M147 0 V-62 A27 27 0 0 1 201 -62 V0Z"/>
+    <path d="M154 -80 V-28 M164 -87 V-28 M174 -89 V-28 M184 -87 V-28 M194 -80 V-28 M148 -64 H200 M148 -46 H200 M148 -31 H200" fill="none" stroke="#DDA51E" stroke-width="3.2"/>
+    <path class="g" d="M150.5 -28 h7 l-3.5 10Z M160.5 -28 h7 l-3.5 10Z M170.5 -28 h7 l-3.5 10Z M180.5 -28 h7 l-3.5 10Z M190.5 -28 h7 l-3.5 10Z"/>
+    <path class="k" d="M97 -150 v-9 a5.5 5.5 0 0 1 11 0 v9Z M243 -150 v-9 a5.5 5.5 0 0 1 11 0 v9Z"/>
+    <path d="M100 -124 v30 M93 -110 h14 M248 -124 v30 M241 -110 h14" fill="none" stroke="#38210F" stroke-width="3.2" stroke-linecap="round"/>
+    <path class="t" d="M100 -196 V-232 M248 -196 V-232" stroke-width="2.4"/>
+    <path class="o r" d="M100 -232 L132 -225 L100 -216Z"/><path class="o p" d="M248 -232 L280 -225 L248 -216Z"/>
+  </g>
+
+  <!-- STATION 5 Approve: a person signs at a desk under an arch -->
+  <g id="s5">
+    <path class="o s" d="M58 -146 H72 V-8 H58Z"/><path class="o s2" d="M52 -8 H78 V0 H52Z"/><path class="o g" d="M52 -158 H78 L74 -146 H56Z"/>
+    <path class="o s" d="M276 -146 H290 V-8 H276Z"/><path class="o s2" d="M270 -8 H296 V0 H270Z"/><path class="o g" d="M270 -158 H296 L292 -146 H274Z"/>
+    <path class="t" d="M65 -144 V-10 M283 -144 V-10" opacity=".55"/>
+    <path class="o p" d="M52 -158 A122 66 0 0 1 296 -158 L278 -158 A104 50 0 0 0 70 -158Z"/>
+    <g class="g" stroke="#38210F" stroke-width="1.2"><circle cx="76" cy="-187" r="4.6"/><circle cx="117.5" cy="-208.5" r="4.6"/><circle cx="174" cy="-216" r="4.6"/><circle cx="230.5" cy="-208.5" r="4.6"/><circle cx="272" cy="-187" r="4.6"/><circle cx="95" cy="-199.5" r="3"/><circle cx="145" cy="-214" r="3"/><circle cx="203" cy="-214" r="3"/><circle cx="253" cy="-199.5" r="3"/></g>
+    <!-- lamp -->
+    <path class="t" d="M240 -198 L231 -180 M240 -198 L249 -180"/>
+    <path class="o g" d="M229 -180 H251 C249 -170 231 -170 229 -180Z"/>
+    <path class="o or" d="M240 -181 C236 -186 239 -190 240 -194 C243 -190 244 -186 240 -181Z"/>
+    <!-- bench -->
+    <path class="o w" d="M82 -56 H150 V0 H82Z"/><path class="t" d="M90 -48 H142 V-8 H90Z"/>
+    <path class="o r" d="M78 -67 H154 C159 -64 159 -59 154 -56 H78 C73 -59 73 -64 78 -67Z"/>
+    <!-- robe -->
+    <path class="o p" d="M110 -150 C98 -142 92 -118 93 -92 L90 -66 L98 -10 L102 0 L188 0 C186 -22 182 -50 176 -72 C166 -82 150 -86 140 -88 C144 -110 142 -132 134 -148Z"/>
+    <path class="t" d="M104 -60 C108 -40 110 -22 112 -8 M128 -82 C134 -58 138 -32 140 -8 M156 -80 C162 -56 166 -30 168 -8" opacity=".8"/>
+    <path class="tg" d="M100 -6 H187"/>
+    <path class="k" d="M176 0 C178 -9 190 -9 202 -2 L202 0Z"/>
+    <path class="tg" d="M113 -150 C120 -144 128 -144 134 -149" stroke-width="3"/>
+    <path class="o p" d="M118 -140 C138 -138 162 -122 188 -108 L184 -92 C164 -98 142 -108 124 -116Z"/>
+    <path class="o g" d="M184 -111 L192 -107 L188 -90 L180 -94Z"/>
+    <path class="o sk" d="M191 -106 C199 -106 205 -102 205 -98 C205 -94 199 -91 190 -92Z"/>
+    <path class="o c" d="M201 -100 C203 -120 207 -138 217 -154 C221 -138 217 -118 207 -100Z"/>
+    <path class="t" d="M203 -98 L207 -90 M203 -102 C207 -120 211 -138 217 -154" stroke-width="1.6"/>
+    <path class="o sk" d="M116 -166 C116 -180 124 -188 133 -187 C141 -186 145 -178 144 -171 L149 -164 L144 -162 C144 -156 140 -151 132 -151 C122 -151 116 -157 116 -166Z"/>
+    <circle class="k" cx="137.5" cy="-172" r="1.7"/><path class="t" d="M139 -159 h4 M134 -176 h6"/>
+    <path class="o gn" d="M113 -164 C110 -186 126 -197 141 -188 C134 -185 128 -180 126 -172 C124 -162 120 -154 114 -149 C112 -154 112 -160 113 -164Z"/>
+    <!-- desk -->
+    <path class="o w" d="M214 -8 H260 V0 H214Z"/><path class="o w" d="M230 -76 H244 V-8 H230Z"/>
+    <path class="o or" d="M204 -120 L268 -120 L278 -82 L194 -82Z"/><path class="o w" d="M194 -82 H278 V-74 H194Z"/>
+    <path class="o c" d="M214 -116 L260 -116 L267 -87 L207 -87Z"/>
+    <path class="t" d="M217 -110 H258 M216 -104 H259 M215 -98 H250"/>
+    <path class="t" d="M214 -92 C220 -97 224 -88 231 -93 C235 -96 238 -90 242 -92" stroke-width="1.8"/>
+    <circle class="o r" cx="256" cy="-93" r="5.5"/>
+  </g>
+
+  <!-- STATION 6 Verify: assay booth, level scales, two matching tokens -->
+  <g id="s6">
+    <path class="o w" d="M78 -152 h8 V-66 h-8Z"/><path class="o w" d="M262 -152 h8 V-66 h-8Z"/>
+    <path class="o c" d="M60 -150 L84 -202 H264 L288 -150Z"/>
+    <path class="o gn" d="M84 -202 H104 L85.3 -150 H60Z"/><path class="o gn" d="M124 -202 H144 L136 -150 H110.7Z"/><path class="o gn" d="M164 -202 H184 L186.7 -150 H161.3Z"/><path class="o gn" d="M204 -202 H224 L237.3 -150 H212Z"/><path class="o gn" d="M244 -202 H264 L288 -150 H262.7Z"/>
+    <path class="o g" d="M60 -150 H288 V-141 q-12.67 12 -25.33 0 q-12.67 12 -25.33 0 q-12.67 12 -25.33 0 q-12.67 12 -25.33 0 q-12.67 12 -25.33 0 q-12.67 12 -25.33 0 q-12.67 12 -25.33 0 q-12.67 12 -25.33 0 q-12.67 12 -25.33 0Z"/>
+    <path class="o w" d="M72 -58 H276 V0 H72Z"/><path class="o or" d="M66 -67 H282 V-58 H66Z"/>
+    <path class="t" d="M84 -48 H164 V-10 H84Z M184 -48 H264 V-10 H184Z"/>
+    <path class="o g" d="M124 -42 L140 -29 L124 -16 L108 -29Z"/><path class="o g" d="M224 -42 L240 -29 L224 -16 L208 -29Z"/>
+    <!-- scales -->
+    <path class="o g" d="M156 -67 h36 v-7 h-36Z"/><path class="o g" d="M171 -74 h6 V-140 h-6Z"/>
+    <path class="o g" d="M110 -140 H238 v6 H110Z"/><circle class="o g" cx="174" cy="-146" r="7"/><circle class="k" cx="174" cy="-146" r="2"/>
+    <path class="t" d="M116 -134 L101 -103 M116 -134 L131 -103 M232 -134 L217 -103 M232 -134 L247 -103"/>
+    <circle class="o r" cx="116" cy="-110" r="9"/><path class="t" d="M116 -115 v10 M111 -110 h10" stroke="#FBF2DC" stroke-width="1.8"/>
+    <circle class="o r" cx="232" cy="-110" r="9"/><path class="t" d="M232 -115 v10 M227 -110 h10" stroke="#FBF2DC" stroke-width="1.8"/>
+    <path class="o g" d="M96 -103 H136 C132 -90 100 -90 96 -103Z"/><path class="o g" d="M212 -103 H252 C248 -90 216 -90 212 -103Z"/>
+  </g>
+
+  <!-- STATION 7 Report: signed and sealed scroll on a lectern, banner of arms -->
+  <g id="s7">
+    <path class="o w" d="M70 -214 h7 V0 h-7Z"/><circle class="o g" cx="73.5" cy="-220" r="6.5"/>
+    <path class="o p" d="M77 -208 H136 V-118 L121.2 -134 L106.5 -118 L91.8 -134 L77 -118Z"/>
+    <path class="g" stroke="#38210F" stroke-width="1.3" stroke-linejoin="round" d="M77 -176 L106.5 -196 L136 -176 V-162 L106.5 -182 L77 -162Z"/>
+    <g class="g" stroke="#38210F" stroke-width="1.2"><circle cx="93" cy="-150" r="5"/><circle cx="120" cy="-150" r="5"/></g>
+    <path class="o w" d="M148 -188 h8 V0 h-8Z"/><path class="o w" d="M290 -188 h8 V0 h-8Z"/>
+    <rect class="o" x="156" y="-182" width="134" height="162" fill="url(#diaper)"/>
+    <path class="o g" d="M156 -26 H290 V-18 H156Z"/>
+    <path class="o w" d="M142 -196 H304 V-184 H142Z"/><circle class="o g" cx="152" cy="-201" r="6"/><circle class="o g" cx="294" cy="-201" r="6"/>
+    <path class="o w" d="M190 -10 H258 V0 H190Z"/><path class="o w" d="M202 -20 H246 V-10 H202Z"/><path class="o w" d="M218 -112 H230 V-20 H218Z"/>
+    <path class="o or" d="M172 -154 L276 -154 L288 -110 L160 -110Z"/><path class="o w" d="M160 -110 H288 V-102 H160Z"/>
+    <path class="o c" d="M182 -148 L266 -148 L272 -108 L267 -38 H181 L176 -108Z"/>
+    <path class="o c" d="M178 -159 H270 a5 6 0 0 1 0 12 H178 a5 6 0 0 1 0 -12Z"/>
+    <path class="o c" d="M176 -40 H272 a5 7 0 0 1 0 14 H176 a5 7 0 0 1 0 -14Z"/>
+    <path class="t" d="M182 -153 h84 M180 -33 h88" opacity=".6"/>
+    <path class="t" d="M190 -137 H258 M189 -127 H260 M188 -117 H252 M186 -107 H262 M186 -97 H258 M186 -87 H244"/>
+    <path class="t" d="M188 -64 C196 -78 201 -54 210 -66 C216 -74 220 -56 228 -64 M186 -54 H232" stroke-width="2"/>
+    <path class="o p" d="M244 -62 L239 -16 L248 -22 L255 -14 L258 -62Z"/>
+    <circle class="o r" cx="251" cy="-64" r="12"/><circle class="t" cx="251" cy="-64" r="7.5"/><path class="t" d="M247 -68 h8 c0 5 -2 7 -4 9 c-2 -2 -4 -4 -4 -9Z"/>
+  </g>
+
+  <!-- STATION 8 Score: watchtower, archery butt -->
+  <g id="s8">
+    <path class="o w" d="M46 0 L62 -46 h7 L54 0Z"/><path class="o w" d="M98 0 L82 -46 h-7 L90 0Z"/>
+    <circle class="o c" cx="72" cy="-68" r="43"/><circle class="o r" cx="72" cy="-68" r="32"/><circle class="o g" cx="72" cy="-68" r="21"/><circle class="o gn" cx="72" cy="-68" r="9.5"/>
+    <path d="M22 -132 L66 -75 M6 -98 L54 -62 M44 -146 L77 -72" fill="none" stroke="#38210F" stroke-width="2.4" stroke-linecap="round"/>
+    <path class="o p" d="M22 -132 l-7 -3 l3 10 l6 4Z M22 -132 l2 -8 l8 6 l-2 8Z"/>
+    <path class="o p" d="M6 -98 l-8 -1 l5 9 l7 2Z M6 -98 l0 -8 l9 4 l0 8Z"/>
+    <path class="o p" d="M44 -146 l-7 -1 l2 10 l7 4Z M44 -146 l4 -7 l6 8 l-3 8Z"/>
+    <!-- tower -->
+    <path class="o s" d="M150 0 V-170 H214 V0Z"/>
+    <path d="M150 0 V-168 H214 V0Z" fill="url(#mas)"/>
+    <path class="o s2" d="M144 -183 H220 V-170 H144Z"/>
+    <path class="t" d="M179 -183 V-224 M210 -183 V-220" stroke-width="2.2"/><path class="o g" d="M176 -222 L179 -233 L182 -222Z M207 -218 L210 -229 L213 -218Z"/>
+    <path class="o sk" d="M159 -183 v-13 a7.5 7.5 0 0 1 15 0 v13Z M190 -183 v-13 a7.5 7.5 0 0 1 15 0 v13Z"/>
+    <path class="o g" d="M157.5 -197 C158 -207 162 -213 166.5 -215 C171 -213 175 -207 175.5 -197Z M188.5 -197 C189 -207 193 -213 197.5 -215 C202 -213 206 -207 206.5 -197Z"/>
+    <path d="M163 -197 v8 M194 -197 v8" fill="none" stroke="#38210F" stroke-width="2.2" stroke-linecap="round"/>
+    <path d="M160.6 -192 h.1 M166.4 -192 h.1 M191.6 -192 h.1 M197.4 -192 h.1" stroke="#38210F" stroke-width="2.4" stroke-linecap="round"/>
+    <path class="o s" d="M144 -197 h14 v14 h-14Z M175 -197 h14 v14 h-14Z M206 -197 h14 v14 h-14Z"/>
+    <path class="o dk" d="M186 0 V-36 A14 14 0 0 1 214 -36 V0Z"/>
+    <path class="k" d="M192 -106 v-12 a8 8 0 0 1 16 0 v12Z"/>
+    <path d="M172 -90 v26 M166 -78 h12" fill="none" stroke="#38210F" stroke-width="3" stroke-linecap="round"/>
+  </g>
+
+  <g id="hand">
+    <path class="o r" d="M-34 2 C-12 -2 12 4 36 8 V52 C12 56 -12 62 -34 58Z"/>
+    <path class="t" d="M-20 6 C-18 22 -18 40 -20 56 M-4 6 C-2 22 -2 40 -4 58 M12 8 C14 22 14 40 12 54" opacity=".7"/>
+    <path class="o g" d="M30 6 H40 V54 H30Z"/>
+    <path class="o sk" d="M40 12 C54 8 68 8 82 12 L132 16 C141 17 141 30 132 30 L98 30 C103 34 102 40 97 42 C101 46 99 52 93 52 C94 57 89 60 84 59 L62 55 C52 55 46 53 40 51Z"/>
+    <path class="o sk" d="M52 10 C62 3 76 5 88 12 C80 17 70 18 60 17Z"/>
+    <path class="t" d="M98 30 H84 M97 42 H82 M93 52 H80 M126 19 v8"/>
+  </g>
+  <g id="sun">
+    <path class="o g" d="M0 -40 L6 -22 L20 -35 L18 -16 L37 -15 L24 -3 L40 6 L22 10 L28 28 L12 20 L8 39 L0 22 L-8 39 L-12 20 L-28 28 L-22 10 L-40 6 L-24 -3 L-37 -15 L-18 -16 L-20 -35 L-6 -22Z"/>
+    <circle class="o or" cx="0" cy="0" r="16"/><circle class="t" cx="0" cy="0" r="10.5" stroke="#FBF2DC"/>
+  </g>
+  <g id="moon">
+    <path class="o g" d="M8 -26 A27 27 0 1 0 8 26 A21 21 0 1 1 8 -26Z"/>
+    <path class="o g" d="M34 -22 l3 7 l7 1 l-5 5 l1 7 l-6 -4 l-6 4 l1 -7 l-5 -5 l7 -1Z"/>
+    <path class="o g" d="M52 12 l2.4 5.4 l5.6 .8 l-4 4 l.8 5.6 l-4.8 -3 l-4.8 3 l.8 -5.6 l-4 -4 l5.6 -.8Z"/>
+  </g>
+  <g id="flagB"><path d="M0 -6 V34" stroke="#38210F" stroke-width="3" stroke-linecap="round"/><circle cx="0" cy="-8" r="3.6" fill="#DDA51E" stroke="#38210F" stroke-width="1.2"/><path d="M1.5 -2 H46 L36 9 L46 20 H1.5Z" fill="#2E6A3B" stroke="#38210F" stroke-width="2" stroke-linejoin="round"/></g>
+  <g id="flagP"><path d="M0 -6 V34" stroke="#38210F" stroke-width="3" stroke-linecap="round"/><circle cx="0" cy="-8" r="3.6" fill="#DDA51E" stroke="#38210F" stroke-width="1.2"/><path d="M1.5 -2 H46 L36 9 L46 20 H1.5Z" fill="#E58A2B" stroke="#38210F" stroke-width="2" stroke-linejoin="round" stroke-dasharray="6 4"/></g>
+</defs>
+
+<!-- ground cloth -->
+<rect width="1760" height="1100" fill="#F1E3C3"/>
+<rect width="1760" height="1100" filter="url(#mottle)"/>
+<rect width="1760" height="1100" filter="url(#grain)"/>
+
+<g filter="url(#thread)">
+  <!-- roads run under the frame on both sides: one strip, wrapped -->
+  <g id="roads">
+    <path d="M40 404 H1720 V440 H40Z" fill="#D2A560" stroke="#38210F" stroke-width="2.2"/>
+    <path d="M40 852 H1720 V888 H40Z" fill="#D2A560" stroke="#38210F" stroke-width="2.2"/>
+  </g>
+  <g id="roadbits"></g>
+  <g id="verge"></g>
+
+  <!-- row one -->
+  <use href="#knightA" transform="translate(80 190.6) scale(.93)"/>
+  <use href="#sun" transform="translate(1092 232)"/>
+  <use href="#s1" transform="translate(296 404)"/>
+  <use href="#treeB" transform="translate(668 404) scale(.9)"/>
+  <use href="#s2" transform="translate(644 404)"/>
+  <use href="#bush" transform="translate(986 404)"/>
+  <use href="#s3" transform="translate(992 404)"/>
+  <use href="#treeA" transform="translate(1372 404)"/>
+  <use href="#s4" transform="translate(1340 404)"/>
+  <use href="#treeC" transform="translate(1662 404) scale(.9)"/>
+
+  <!-- row two -->
+  <use href="#knightB" transform="translate(74 638.6) scale(.93)"/>
+  <use href="#moon" transform="translate(1406 676)"/>
+  <use href="#s5" transform="translate(296 852)"/>
+  <use href="#treeC" transform="translate(644 852)"/>
+  <use href="#s6" transform="translate(644 852)"/>
+  <use href="#treeB" transform="translate(982 852) scale(.92)"/>
+  <use href="#s7" transform="translate(976 852)"/>
+  <use href="#s8" transform="translate(1356 852)"/>
+
+  <g id="tufts"></g>
+
+  <!-- frame -->
+  <path fill="#DDA51E" fill-rule="evenodd" stroke="#38210F" stroke-width="2.2" d="M18 18 H1742 V1082 H18Z M54 54 V1046 H1706 V54Z"/>
+  <path class="t" d="M23 23 H1737 V1077 H23Z M49 49 H1711 V1051 H49Z" opacity=".75"/>
+  <g id="gems"></g>
+  <g id="corners"></g>
+  <!-- divider between the two rows -->
+  <path d="M54 592 H1706 V606 H54Z" fill="#DDA51E" stroke="#38210F" stroke-width="2"/>
+  <g id="cord"></g>
+
+  <!-- vine in the title strip -->
+  <path id="vine" d="M728 122 C762 88 798 88 836 112 S910 142 948 114 S1020 84 1058 112 S1132 142 1170 114 S1230 90 1264 108" fill="none" stroke="#2E6A3B" stroke-width="3.4" stroke-linecap="round"/>
+  <g id="leaves"></g>
+
+  <!-- illuminated initial -->
+  <rect x="72" y="62" width="92" height="92" fill="#C4351F" stroke="#38210F" stroke-width="2.2"/>
+  <rect x="79" y="69" width="78" height="78" fill="none" stroke="#DDA51E" stroke-width="2.4"/>
+  <g fill="#DDA51E" stroke="#38210F" stroke-width="1"><circle cx="118" cy="69" r="3"/><circle cx="118" cy="147" r="3"/><circle cx="79" cy="108" r="3"/><circle cx="157" cy="108" r="3"/></g>
+  <!-- milestones -->
+  <g id="miles"></g>
+</g>
+
+<!-- lettering sits above the thread texture so it stays crisp -->
+<text class="title" x="118" y="138" text-anchor="middle" style="fill:#FBF2DC">H</text>
+<text class="title" x="171" y="139">ow a run works</text>
+
+
+<g filter="url(#thread)"><use href="#hand" transform="translate(112 488) scale(.9)"/><use href="#hand" transform="translate(112 936) scale(.9)"/></g>
+<g id="tagart" filter="url(#thread)"></g>
+<g id="nums"></g>
+<g id="labels"></g>
+
+
+</svg>
+<script>
+(function(){
+  const NS='http://www.w3.org/2000/svg';
+  const $=id=>document.getElementById(id);
+  function el(n,a,p,txt){const e=document.createElementNS(NS,n);for(const k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;p.appendChild(e);return e;}
+  let seed=20261111;function rnd(){seed=(seed*1664525+1013904223)%4294967296;return seed/4294967296;}
+  const INK='#38210F',RED='#C4351F',GOLD='#DDA51E',GREEN='#2E6A3B',PURPLE='#6A2B72',CREAM='#FBF2DC',ORANGE='#E58A2B';
+
+  /* frame gems */
+  const gems=$('gems'),cols=[RED,GREEN,PURPLE];
+  function gem(x,y,i,v){const a=v?8.5:11,b=v?11:8.5;el('path',{d:`M${x-a} ${y}L${x} ${y-b}L${x+a} ${y}L${x} ${y+b}Z`,fill:cols[i%3],stroke:INK,'stroke-width':1.5,'stroke-linejoin':'round'},gems);}
+  function dot(x,y){el('circle',{cx:x,cy:y,r:2.6,fill:CREAM,stroke:INK,'stroke-width':1},gems);}
+  const nH=40,sH=1652/nH;for(let i=0;i<nH;i++){const x=54+(i+.5)*sH;gem(x,36,i,false);gem(x,1064,i+1,false);if(i<nH-1){dot(x+sH/2,36);dot(x+sH/2,1064);}}
+  const nV=24,sV=992/nV;for(let j=0;j<nV;j++){const y=54+(j+.5)*sV;gem(36,y,j+2,true);gem(1724,y,j,true);if(j<nV-1){dot(36,y+sV/2);dot(1724,y+sV/2);}}
+  const cg=$('corners');[[18,18],[1706,18],[18,1046],[1706,1046]].forEach(([x,y])=>{
+    el('rect',{x:x,y:y,width:36,height:36,fill:PURPLE,stroke:INK,'stroke-width':2.2},cg);
+    const cx=x+18,cy=y+18;
+    el('path',{d:`M${cx} ${cy-12}C${cx+7} ${cy-7} ${cx+7} ${cy-7} ${cx+12} ${cy}C${cx+7} ${cy+7} ${cx+7} ${cy+7} ${cx} ${cy+12}C${cx-7} ${cy+7} ${cx-7} ${cy+7} ${cx-12} ${cy}C${cx-7} ${cy-7} ${cx-7} ${cy-7} ${cx} ${cy-12}Z`,fill:GOLD,stroke:INK,'stroke-width':1.4},cg);
+    el('circle',{cx:cx,cy:cy,r:3.4,fill:RED,stroke:INK,'stroke-width':1},cg);
+  });
+
+  /* twisted cord on the divider */
+  const cord=$('cord');let d='';for(let x=62;x<1700;x+=12){d+=`M${x} 604L${x+7} 594`;}
+  el('path',{d:d,fill:'none',stroke:INK,'stroke-width':1.5,'stroke-linecap':'round',opacity:.8},cord);
+
+  /* road: pebbles, hoofprints, tufts */
+  const rb=$('roadbits'),tf=$('tufts'),vg=$('verge');
+  const centers=[470,818,1166,1514];
+  [404,852].forEach(g=>{
+    let v=`M54 ${g+1}V${g-5}`;for(let x=54;x<1706;){const w=Math.min(10+rnd()*10,1706-x);v+=`q${(w/2).toFixed(1)} ${(-3-rnd()*4).toFixed(1)} ${w.toFixed(1)} 0`;x+=w;}
+    v+=`V${g+1}Z`;el('path',{d:v,fill:'#5B8F3A',stroke:INK,'stroke-width':1.6,'stroke-linejoin':'round'},vg);
+    for(let i=0;i<95;i++){const x=62+rnd()*1640,y=g+7+rnd()*22,rx=2.5+rnd()*4,ry=1.3+rnd()*1.4;
+      el('ellipse',{cx:x.toFixed(1),cy:y.toFixed(1),rx:rx.toFixed(1),ry:ry.toFixed(1),fill:rnd()>.5?'#EBCB8E':'#B5853F',stroke:INK,'stroke-width':.8,opacity:.85},rb);}
+    let hp='';for(let x=300,i=0;x<1690;x+=38,i++){const y=g+(i%2?25:12);hp+=`M${x-4} ${y-4.5}a6 4.5 0 0 1 0 9`;}
+    el('path',{d:hp,fill:'none',stroke:INK,'stroke-width':1.7,'stroke-linecap':'round',opacity:.75},rb);
+    for(let x=66;x<1700;x+=30+rnd()*44){
+      if(centers.some(c=>Math.abs(c-x)<34))continue;
+      const h=8+rnd()*6;
+      el('path',{d:`M${x} ${g+1}l-5 ${-h*.8}M${x} ${g+1}l0 ${-h}M${x} ${g+1}l5 ${-h*.75}`,fill:'none',stroke:GREEN,'stroke-width':2,'stroke-linecap':'round'},tf);
+      if(rnd()>.62){el('path',{d:`M${x+9} ${g+1}v-11`,fill:'none',stroke:GREEN,'stroke-width':1.6},tf);el('circle',{cx:x+9,cy:g-12,r:3.2,fill:rnd()>.5?RED:GOLD,stroke:INK,'stroke-width':1},tf);}
+    }
+  });
+
+  /* vine leaves */
+  const vine=$('vine'),lv=$('leaves'),L=vine.getTotalLength();let n=0;
+  for(let s=26;s<L-10;s+=40,n++){const p=vine.getPointAtLength(s),q=vine.getPointAtLength(s+2);
+    const ang=Math.atan2(q.y-p.y,q.x-p.x)*180/Math.PI,side=n%2?1:-1;
+    const g=el('g',{transform:`translate(${p.x.toFixed(1)} ${p.y.toFixed(1)}) rotate(${(ang+side*58).toFixed(1)})`},lv);
+    el('path',{d:'M0 0C5 -10 18 -12 28 -5C21 4 9 6 0 0Z',fill:[GREEN,GOLD,'#5B8F3A',RED][n%4],stroke:INK,'stroke-width':1.5,'stroke-linejoin':'round'},g);
+    el('path',{d:'M2 -1C10 -4 18 -5 26 -5',fill:'none',stroke:n%4==0||n%4==3?CREAM:INK,'stroke-width':1,opacity:.8},g);
+    if(n%3==1){const b=vine.getPointAtLength(s+20);el('circle',{cx:b.x.toFixed(1),cy:(b.y-side*8).toFixed(1),r:4,fill:PURPLE,stroke:INK,'stroke-width':1.1},lv);}
+  }
+  const pe=vine.getPointAtLength(L);el('path',{d:`M${pe.x} ${pe.y}c10 4 18 -2 16 -10c-2 -7 -12 -6 -11 1`,fill:'none',stroke:GREEN,'stroke-width':3,'stroke-linecap':'round'},lv);
+
+  /* stations */
+  const S=[
+    ['Scope',['You sign the list of','what may be tested'],'b'],
+    ['Proof',['The system owner','confirms permission'],'b'],
+    ['Plan',['A planner ranks','the next steps'],'b'],
+    ['Gate',['Code checks','every tool call'],'b'],
+    ['Approve',['Attacks wait for','a person to approve'],'b'],
+    ['Verify',['Knight repeats results','to confirm them'],'b'],
+    ['Report',['A named tester','signs the report'],'b'],
+    ['Score',['See which steps your','defenses caught'],'b']
+  ];
+  const miles=$('miles'),nums=$('nums'),labs=$('labels'),tagart=$('tagart'),rows=[];
+  S.forEach((s,i)=>{
+    const cx=centers[i%4],g=i<4?404:852,cy=g+18;
+    el('circle',{cx:cx,cy:cy,r:25,fill:GOLD,stroke:INK,'stroke-width':2.2},miles);
+    el('circle',{cx:cx,cy:cy,r:19.5,fill:RED,stroke:INK,'stroke-width':1.5},miles);
+    el('text',{class:'num',x:cx,y:cy+12.5},nums,String(i+1));
+    const nm=el('text',{class:'nm',x:cx,y:g+86},labs,s[0]);
+    const tg=el('g',{},tagart),tx=el('g',{},labs);
+    const built=s[2]==='b';
+    el('path',{d:'M0 -5 V40',stroke:INK,'stroke-width':3,'stroke-linecap':'round'},tg);
+    const flag=el('path',{fill:built?GREEN:ORANGE,stroke:INK,'stroke-width':2,'stroke-linejoin':'round'},tg);
+    if(!built)flag.setAttribute('stroke-dasharray','7 4');
+    const tt=el('text',{class:'tagt',x:13,y:23,fill:built?CREAM:INK},tx,built?'built':'in progress');
+    const cap=el('text',{class:'cap',x:cx,y:g+124},labs);
+    s[1].forEach((ln,j)=>el('tspan',{x:cx,dy:j?35:0},cap,ln));
+    rows.push({cx,g,nm,tg,tx,flag,tt});
+  });
+  function layout(){
+    rows.forEach(r=>{
+      const nw=r.nm.getComputedTextLength(),tw=r.tt.getComputedTextLength(),fw=tw+13+24;
+      r.flag.setAttribute('d',`M1.5 -3 H${fw.toFixed(1)} L${(fw-12).toFixed(1)} 14.5 L${fw.toFixed(1)} 32 H1.5Z`);
+      const x0=r.cx-nw/2;r.tg.setAttribute('display','none');r.tx.setAttribute('display','none');
+      r.nm.setAttribute('x',x0.toFixed(1));
+      const tr=`translate(${(x0+nw+18).toFixed(1)} ${r.g+55})`;r.tg.setAttribute('transform',tr);r.tx.setAttribute('transform',tr);
+    });
+  }
+  layout();
+  if(document.fonts&&document.fonts.ready){document.fonts.ready.then(layout);}
+  window.addEventListener('load',layout);
+})();
+</script>
+</body>
+</html>

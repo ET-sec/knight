@@ -1,10 +1,8 @@
 # Engagement kit
 
-**Template only.** This is not legal advice and no lawyer has reviewed these templates. Fill in governing law and jurisdiction yourself, and have your own counsel review every document before you rely on it.
+**Template only.** This is not legal advice. Fill in governing law and jurisdiction yourself, and have your own counsel review every document before you rely on it.
 
-Acronyms: Domain Name System (DNS), National Institute of Standards and Technology Special Publication (NIST SP), Penetration Testing Execution Standard (PTES), Payment Card Industry Data Security Standard (PCI DSS), Federal Risk and Authorization Management Program (FedRAMP), Threat Intelligence-Based Ethical Red Teaming (TIBER-EU), Secure Hash Algorithm 256 (SHA-256), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR).
-
-These templates are the paperwork around a Knight engagement. They are written in plain English and drafted with reference to public testing guidance: NIST SP 800-115, PTES, the PCI DSS penetration testing guidance, the FedRAMP penetration test guidance and TIBER-EU. None of them satisfies any regulation by itself. Whether an engagement meets a given regime is decided by the organization, its assessor and its regulator ([../docs/standards.md](../docs/standards.md)).
+These templates are the paperwork around a Knight engagement. They are written in plain English and drafted with reference to public testing guidance: National Institute of Standards and Technology Special Publication (NIST SP) 800-115, Penetration Testing Execution Standard (PTES), the Payment Card Industry Data Security Standard (PCI DSS) penetration testing guidance, the Federal Risk and Authorization Management Program (FedRAMP) penetration test guidance and Threat Intelligence-Based Ethical Red Teaming (TIBER-EU). None of them satisfies any regulation by itself. Whether an engagement meets a given regime is decided by the organization, its assessor and its regulator ([../docs/standards.md](../docs/standards.md)).
 
 Every template leaves governing law and jurisdiction blank as [governing law: ________]. Fill-in fields look like [Client legal name]. Example parties are called Example Corp.
 
@@ -32,7 +30,7 @@ Every template leaves governing law and jurisdiction blank as [governing law: __
 3. Rules of engagement and data handling, agreed and signed.
 4. Authorization letter, signed by someone with authority over every target, or the internal approval for an in-house test.
 5. `knight init` builds the scope file from the worksheet, with a fresh token from `knight authorize token`. The operator signs it.
-6. In mode `letter`, `knight authorize record` prints the DNS record (or the well-known file line) for each target, and the client publishes it. `knight authorize check` confirms it and prints the confirmation message the operator sends through the client's published contact. The operator makes the engagement's evidence key with `knight evidence migrate <engagement> --scope <scope> --pub <key>` (under passphrase custody, the default, which asks for the passphrase that guards the key; letter mode refuses file custody), since the call's personal details are sealed under it, then calls the client back on a number the client publishes and records the call with `knight authorize callback`, which reads who confirmed, their title, who called, the number and where it is published from `--fields-fd N` or asks for each on the terminal, never on the command line; `knight authorize check` must show a confirmed callback before any letter mode call runs.
+6. In mode `letter`, `knight authorize record` prints the Domain Name System (DNS) record (or the well-known file line) for each target, and the client publishes it. `knight authorize check` confirms it and prints the confirmation message the operator sends through the client's published contact. The operator makes the engagement's evidence key with `knight evidence migrate <engagement> --scope <scope> --pub <key>` (under passphrase custody, the default, which asks for the passphrase that guards the key; letter mode refuses file custody), since the call's personal details are sealed under it, then calls the client back on a number the client publishes and records the call with `knight authorize callback`, which reads who confirmed, their title, who called, the number and where it is published from `--fields-fd N` or asks for each on the terminal, never on the command line; `knight authorize check` must show a confirmed callback before any letter mode call runs.
 7. The engagement runs.
 8. Cleanup attestation, then the findings report.
 
@@ -47,12 +45,12 @@ The scope file is described in [../docs/scope.md](../docs/scope.md) and checked 
 | `halted` | Set to `false` by `knight init`; the kill switch | Yes. Anything other than a literal `false` halts every call |
 | `window.start`, `window.end` | Rules of engagement, section 4; scope worksheet, section 3 | Yes, on the gate's own clock |
 | `authorization.mode` | Scope worksheet, section 9 | Yes |
-| `authorization.letter_sha256` | SHA-256 hash of the signed authorization letter together with the signed rules of engagement (mode `letter`) | Yes. Must be present for mode `letter` |
+| `authorization.letter_sha256` | Secure Hash Algorithm 256 (SHA-256) hash of the signed authorization letter together with the signed rules of engagement (mode `letter`) | Yes. Must be present for mode `letter` |
 | `authorization.token` | `knight authorize token`; the client publishes the record built from it (mode `letter`, optional for `internal`) | Not directly. The harness checks the owner's record with it and gives the gate the result |
 | `authorization.well_known`, `authorization.attested` | Scope worksheet, section 4: hosts whose owner serves a file instead of a DNS record, and for each private, loopback, link local or carrier shared range the owner the letter names (mode `letter`, and mode `internal` outside the private ranges and the administrator's list). A public address is proven by its reverse DNS zone record or the file served from it, never by an attestation | Not directly. The harness checks them and gives the gate the result; in mode `letter`, and in mode `internal` outside the private ranges and the administrator's list, the gate refuses a target or address without a verified proof |
 | `authorization.approver`, `authorization.ticket` | Internal approval: the approver's name and title, and the reference number from any system (mode `internal`) | Yes. Both must be present for mode `internal` |
 | `authorization.owner_statement`, `authorization.owned` | Ownership statement and owned private ranges (mode `self_owned`) | Yes. Every target must be loopback, the bundled lab, or a listed private range no larger than a /24 (IPv4) or /120 (IPv6) |
-| `targets` | Authorization letter, schedule A; scope worksheet, section 4 | Yes. Hostnames, IP addresses or CIDR ranges; each call names one host |
+| `targets` | Authorization letter, schedule A; scope worksheet, section 4 | Yes. Hostnames, Internet Protocol (IP) addresses or Classless Inter-Domain Routing (CIDR) ranges; each call names one host |
 | `excluded` | Authorization letter, schedule B; rules of engagement, section 3; scope worksheet, section 5 | Yes. Wins over `targets` |
 | `flagged_decoys` | Scope worksheet, section 6 | Yes. The lane stops at a decoy |
 | `capture` | Authorization letter, section 4; scope worksheet, section 7 | Yes. A capture class call needs an approval and a target inside a listed segment. Joins the owner's summary |
@@ -69,7 +67,7 @@ The scope file never vouches for itself. The harness verifies the operator's sig
 
 ## Open legal questions
 
-The questions a lawyer would need to answer about these templates, including interception law for capture, safe harbor wording, data protection roles and export controls, are listed in [../LIMITATIONS.md](../LIMITATIONS.md).
+The questions a lawyer would need to answer about these templates, including interception law for capture, safe harbor wording, data protection roles and export controls, are listed in [the known gaps](../docs/engineering/known-gaps.md#open-legal-questions).
 
 ## Sources
 

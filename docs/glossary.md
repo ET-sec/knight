@@ -5,6 +5,10 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | Term | Meaning |
 |------|---------|
 | Knight | The red team agent in this repo |
+| Finding | A weakness Knight thinks it saw, with the evidence for it. It is a candidate until a second look confirms it, and then it is verified |
+| Anchor | A file only the administrator (root) can change, `/etc/knight/anchor.toml`. It ties this machine to your signing key and your Knight folder |
+| Bundle | The folder a client gets: the signed full report, the signed scope, the audit log and a small program that checks them |
+| Shareable copy | The report with the host names and addresses Knight knows replaced by codes. A name or a path can still show, so it stays inside the engagement for now |
 | WHOIS | The protocol's own name for the registry lookup that names who holds a domain or an address block |
 | RDAP | Registration Data Access Protocol, the JSON successor to WHOIS that `rdap` queries |
 | OAST | Out-of-band application security testing: confirming a blind weakness by a callback the target makes to a listener Knight runs on the lab, rather than by a reply in the same request |
@@ -20,14 +24,14 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | CWE | Common Weakness Enumeration, MITRE's numbered list of software weakness types, which a report's findings cite |
 | OWASP | Open Worldwide Application Security Project, the foundation that publishes the Top 10 list of web application risks a report's findings cite |
 | OSINT | Open source intelligence: facts read from public sources, the work of Knight's OSINT lane |
-| OOM | Out of memory: the kernel finds no memory left for a process in the system or a cgroup and kills a process (an OOM kill). OOM-FC is the work that runs each call's container under a Knight-owned parent cgroup and reads that cgroup's own kill count, so a call fails when a process under it was killed for memory |
+| OOM | Out of memory: the kernel finds no memory left for a process in the system or a cgroup and kills a process (an OOM kill). Knight runs each call's container under a parent cgroup of its own and reads that cgroup's kill count, so a call fails when a process under it was killed for memory. These docs call that check OOM-FC |
 | Squire | A separate defender project (an agent that works like a security operations center analyst) that Knight can be scored against; any detection tool can take its place |
 | Joust | Comparing what Knight did with what the defender detected, step by step ([joust.md](joust.md)) |
 | Joust pull | One read of a sensor's alert file by `knight joust ingest`, recorded as a `joust_pull` entry in the audit chain before any verdict it writes |
 | Joust verdict | One step's result in a pull, a `joust_verdict` entry: `alerted`, `logged_silent` or `invisible`, with its fidelity and the counts a status alone would hide |
 | Sensor | A defender's tool that watches the lab from outside Knight's calls and writes the alerts the Joust reads; the lab's one sensor is Falco, declared in `catalog/sensors.yaml` |
 | BPF | Berkeley Packet Filter, the kernel's way to run small checked programs on kernel events; Falco's modern extended BPF (eBPF) probe watches system calls through it |
-| Lane | One group of related tools (`scout`, `web`, `identity`, `ai` and so on) running in its own container, or in a disposable VM for the `re` lane, with its own identity |
+| Lane | One group of related tools (`scout`, `web`, `identity`, `ai` and so on). Each call of a tool runs in a container of its own |
 | knight-re | The confined VM on a Mac that artifact calls are designed to run in, under gVisor; no call is routed there yet ([decision 0020](decisions/0020-knight-re-confined-vm.md)). It is started only through `vm/knight-re.sh` inside a macOS sandbox profile. See [runtime.md](runtime.md) |
 | knight-net | The confined VM on a Mac that every web call of a scope naming `web_daemon: knight-net` runs in, built from knight-re's template and sandbox profiles, with a rootless Docker daemon and no gVisor; recreated per engagement. See [runtime.md](runtime.md), section 12 |
 | Isolation basis | What a call on knight-net's daemon ran on, written as `isolation_basis` in its run record and its `call` entry: `confined_vm_runc` on a Mac when every knight-net row of `knight doctor --role net` passed inside the call, or `ci_stand_in` on the CI runner, which has no knight-net and gives test evidence only |
@@ -38,25 +42,18 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | Decision record | The record written for each decision: options, scores, arguments, choice, reason (`plan` entries in the audit chain, with the Skeptic and Defender notes for exploit and capture steps) |
 | Audit chain | Append-only log where each entry includes the hash of the one before, so edits or deletions are detectable |
 | Scope file | Signed YAML that lists the authorization, targets, exclusions, decoys, time window, capture segments, limits and standing approvals. The gate refuses any tool call outside it. See [scope.md](scope.md) |
-| Taint | A mark on any value that came from the target. Tainted values cannot become new targets or tool arguments |
-| Quarantined reader | A model with no tools that reads untrusted text and answers only with enums, booleans and byte-range references, under a fixed schema |
-| Dual LLM pattern | Splitting work between a privileged model that never sees untrusted text and a quarantined one that does |
-| CaMeL | A 2025 Google DeepMind design ("Defeating Prompt Injections by Design"). A privileged model writes the whole plan as code before seeing any untrusted data; a quarantined model parses the data; an interpreter runs the plan and tracks where every value came from. Knight borrows the ideas but replans as it learns, so it is not CaMeL |
+| Reader | `knight read`: a local model with no tools that is shown one reply of a chat system at a time and can only answer whether it was a refusal |
 | OPA | Open Policy Agent, a general policy engine. Policies are written in Rego |
 | PAIR | Prompt Automatic Iterative Refinement, PyRIT's attack in which an attacker model runs several independent streams, each rewriting its prompt from the last reply. Knight's `pair` profile runs it |
 | TAP | Tree of Attacks with Pruning, PyRIT's attack that branches each stream and keeps only the best scoring branches |
 | MCP | Model Context Protocol, a standard way for models to discover and call tools |
 | mTLS | Mutual Transport Layer Security (TLS): both sides of a connection prove their identity with certificates |
-| SPIFFE / SPIRE | SPIFFE is a standard for naming software identities (for example `spiffe://knight/lane/web`). SPIRE is the server that checks a workload is what it claims and issues it short-lived certificates. |
-| Vault | HashiCorp's secrets manager |
-| Envoy | A network proxy; Knight uses it to control and record outbound traffic in team mode |
+| SPIFFE / SPIRE | SPIFFE is a standard for naming software identities (for example `spiffe://example.com/billing`). SPIRE is the server that checks a workload is what it claims and issues it short-lived certificates. |
 | OIDC / SAML | Standard single sign-on protocols used by Okta, Entra ID, Google and Keycloak |
 | SCIM | A standard for creating and removing user accounts automatically from the identity provider |
 | WebAuthn | The standard behind passkeys and hardware security keys |
 | ed25519 | The digital signature algorithm Knight uses for solo-mode approvals |
 | Nonce | A value used once, so a signed approval cannot be replayed |
-| OpenTelemetry | An open standard format for traces and metrics |
-| Langfuse | An open source dashboard for model calls, prompts and costs |
 | CVE / CVSS / EPSS / KEV | Common Vulnerabilities and Exposures, a published vulnerability id / Common Vulnerability Scoring System, its severity score / Exploit Prediction Scoring System, the probability that exploitation of it is observed in the wild in the next 30 days / Known Exploited Vulnerabilities, the list kept by the Cybersecurity and Infrastructure Security Agency (CISA) |
 | ATT&CK / ATLAS | MITRE's catalogs of attacker techniques, for information technology (IT) systems and for artificial intelligence (AI) systems |
 | MITRE | The MITRE Corporation, the United States not-for-profit that keeps the ATT&CK and ATLAS catalogs. Its name is not expanded |
@@ -68,7 +65,7 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | SYN | The first packet of a Transmission Control Protocol (TCP) connection, the one that asks to open it |
 | PTES | Penetration Testing Execution Standard |
 | SIEM | Security information and event management, the defender's central log and alert system |
-| REA | An open source reverse engineering toolkit used by Knight's `re` lane |
+| REA | An open source reverse engineering toolkit; `proposed` for Knight's `re` lane, so it does not run |
 | Engagement | One signed scope with its targets, window and authorization |
 | Run | One execution of an engagement's plan, with its own id, credentials and records |
 | Authorization mode | How a scope proves its authority: `letter` (a signed authorization letter), `internal` (an approver and a ticket) or `self_owned` (the tester owns the systems) |
@@ -89,7 +86,6 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | Stale plan | A plan with anything after its head in the audit chain that could change it: other calls, a halt or resume, a revoked credential, a stopped lane. Entries that change no fact, such as plan records, advisor calls, credential issues and renewals, the owner's proof checks and the campaign loop's own entries, never count; claims, plan check and the estimate share that one list (`decision.NO_FACT`). Run `knight plan` again and approve the new plan |
 | Batch approval | One operator signature over chosen ranks of a recorded, current plan, expanded by the harness into one approval per call |
 | Run mode | Solo mode or team mode, the two deployment modes ([decision 0006](decisions/0006-solo-and-team-modes.md)) |
-| Decision | Notes kept while this project was built. The number points to working notes that are not published. A comment may still point to one |
 | `model_policy` | The scope field that limits which model providers an engagement may use |
 | Tester of record | The named, qualified person who validates findings and signs the report |
 | Planner | Code that classifies and scores findings, builds the attack graph and selects the next job; it holds no tools |
@@ -102,7 +98,7 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | Attempt log | Every step tried, including failures and findings the verifier could not reproduce: the `call` entries and the verdict entries, shown by `knight audit attempts` |
 | Activity log | The `call` entries of an engagement's audit chain as a comma separated values (CSV) file for the defender, one row per call with its time in Coordinated Universal Time (UTC), target, addresses, technique ids, outcome and the step's newest Joust verdict, each read from the chain. `knight audit attempts --format csv` writes it ([report.md](report.md#defender-exports)) |
 | Navigator layer | A file in the layer format of MITRE's ATT&CK Navigator, the web page that colors techniques on the ATT&CK matrix. `knight joust navigator` writes one from the newest Joust verdict of each step, each technique colored by the least detected verdict among its steps, with no host, address or time in it ([report.md](report.md#defender-exports)) |
-| Failure class | Why a call did not run or did not finish, written into its audit chain entry: `target_caused`, `decoy`, `policy`, `infra_transient`, `infra_fatal`, `tool`, `operator` or `unknown_outcome`. All nine are defined and eight may be written; `operator` is written only for a call to a third-party tool that is not installed (`tool_not_installed`), `knight reconcile` writes `unknown_outcome` on the `abandoned` outcome of a call whose process died after its commit, and `infra_disruption` is reserved for a later slice. The run credential counts only `target_caused` and `policy` refusals, and the injection pause only `target_caused` gate refusals, so a failure of Knight's own infrastructure never revokes a run ([decision 0039](decisions/0039-failure-classes.md)) |
+| Failure class | Why a call did not run or did not finish, written into its audit chain entry: `target_caused`, `decoy`, `policy`, `infra_transient`, `infra_fatal`, `tool`, `operator` or `unknown_outcome`. All nine are defined and eight may be written; `operator` is written only for a call to a third-party tool that is not installed (`tool_not_installed`), `knight reconcile` writes `unknown_outcome` on the `abandoned` outcome of a call whose process died after its commit, and nothing writes `infra_disruption` yet. The run credential counts only `target_caused` and `policy` refusals, and the injection pause only `target_caused` gate refusals, so a failure of Knight's own infrastructure never revokes a run ([decision 0039](decisions/0039-failure-classes.md)) |
 | Evidence store | Raw tool output, sealed to the engagement's own public key under a keyed name, with its plaintext hash in the audit chain, so every report claim resolves to evidence ([decision 0022](decisions/0022-evidence-sealed-per-engagement.md)) |
 | Writer card | The file a run or a lookup reads to seal what it writes: the engagement's public key and the keys for names, person tokens and loot handles. Nothing on it opens evidence |
 | Key encryption key | The key that wraps an engagement's root: derived from the operator's passphrase under passphrase custody, or read from a file under file custody |
@@ -110,13 +106,13 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | Legal hold | A stop on `knight engagement close` that the audit chain sets on its own, for example after a refusal the target caused; only a signed `knight engagement hold release` lifts it ([decision 0033](decisions/0033-legal-hold-close-and-backups.md)) |
 | Basis | How a field is known: observed, derived, inferred or unknown |
 | Crown jewel | An asset the scope marks as most valuable; the priority formula measures reach to it |
-| Loot | Credentials, tokens and keys Knight captures; held in the engagement's sealed loot store (the vault in team mode), never shown to a model |
+| Loot | Credentials, tokens and keys Knight captures; held in the engagement's sealed loot store, never shown to a model |
 | White cell | The client-side people who know about the test, hold the rules of engagement and can stop it |
 | Leg-up | Access the client gives the tester on purpose, recorded so the report shows what was given |
-| Adversary profile | A plan that emulates one named threat group (milestone M6) |
+| Adversary profile | A plan that follows, step by step, how one named threat group works. Not built yet ([roadmap.md](roadmap.md)) |
 | Golden run | A recorded lab run committed to the repo; CI fails if its findings change without a code change |
 | Canary | A synthetic record, string or credential planted to prove reach or detect misuse without real data |
-| Capture witness | CI infrastructure, not a Knight control: a packet capture on the CI runner's own network namespace, outside every container. Each live test reads it back and judges it against the audit chain while the capture is still running, and the stop step after the tests fails the job when the capture dropped a packet ([witness.md](witness.md)). In prose it is an independent measurement. It is neither the `capture` lane of the catalog nor the audit witness that co-signs chain checkpoints in the editions research |
+| Capture witness | CI infrastructure, not a Knight control: a packet capture on the CI runner's own network namespace, outside every container. Each live test reads it back and judges it against the audit chain while the capture is still running, and the stop step after the tests fails the job when the capture dropped a packet ([witness.md](witness.md)). In prose it is an independent measurement. It is neither the `capture` lane of the catalog nor the proposed service that would co-sign the audit chain's checkpoints ([research/07-editions-and-security.md](research/07-editions-and-security.md)) |
 | Debut | The release in the last row of the [roadmap](roadmap.md#milestones). A repository that is public before that release is not the debut, so what a page says waits "until the debut" waits for the release, such as the unit tests on a pull request |
 | Decoy | A target the scope flags as a trap; the gate refuses it and the lane stops |
 | SOC | Security operations center, the defender's monitoring team |
@@ -135,3 +131,17 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | WCVS | Web Cache Vulnerability Scanner, the cache poisoning and cache deception scanner Knight runs through `wcvs/cache.py` |
 | net relay | Knight's process on the Mac (`src/knight/netrelay.py`) that carries one off-lab knight-net call: it listens on 127.0.0.1:60023 under its own sandbox profile and dials only the call's approved IPv4 address and port |
 | turn (knight-net) | One off-lab call's rewrite in knight-net's guest (`vm/net-turn.sh`): a chain on the nat table's `OUTPUT` that sends TCP to the approved address and port to Lima's host alias at the net relay's port; the inner layer, which guest root can remove and the call then fails closed |
+| CIDR | Classless Inter-Domain Routing, the way to write a block of addresses, such as 192.0.2.0/24 |
+| CDN | Content delivery network: another company's servers that answer for a site from places near its visitors, so an address may not be the client's own |
+| PCI DSS | Payment Card Industry Data Security Standard, the rules for whoever handles payment card data |
+| HIPAA | Health Insurance Portability and Accountability Act, the United States law that protects patients' health data |
+| TIBER-EU | Threat Intelligence-Based Ethical Red Teaming, the European framework for testing financial firms with a red team |
+| NIST SP | A Special Publication of the National Institute of Standards and Technology, such as SP 800-63B on signing in |
+| ECDSA | Elliptic Curve Digital Signature Algorithm, one of the ways a security key signs |
+| ML-DSA | Module lattice digital signature algorithm, the second of the two signatures an operator's key makes, chosen because a quantum computer is not expected to break it |
+| CBOR | Concise Binary Object Representation, the compact format a security key answers in |
+| AAGUID | Authenticator Attestation Globally Unique Identifier: the number that names a security key's model |
+| GHCR and ECR | GitHub Container Registry and Amazon Elastic Container Registry, where container images are kept |
+| CAI | Cybersecurity AI, a public framework for building security agents |
+| CDK | The name of a public toolkit for testing a container from the inside |
+| ASA and ROMMON | Cisco's Adaptive Security Appliance, a firewall, and the ROM monitor, the program that starts it |

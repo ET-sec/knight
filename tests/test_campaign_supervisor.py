@@ -634,7 +634,7 @@ def test_the_supervisor_compares_a_childs_exit_with_names_alone():
 
 def test_the_exits_people_read_keep_their_numbers():
     # The numbers knight run, knight verify, knight plan and knight findings --goal-check have always exited with, and
-    # the decision record and LIMITATIONS.md name.
+    # the decision record and docs/engineering/known-gaps.md name.
     assert (campaign.RUN_DONE, campaign.RUN_FAILED, campaign.RUN_REFUSED, campaign.RUN_HALTED) == (0, 1, 2, 3)
     # Outside 0 to 3, which run_step reads as a failed step.
     assert campaign.RUN_ERROR == 4

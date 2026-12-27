@@ -70,7 +70,6 @@ def checker(monkeypatch: pytest.MonkeyPatch, root: Path) -> ModuleType:
     mod = load()
     monkeypatch.setattr(mod, "LOCKED_MODULES", {**getattr(mod, "LOCKED_MODULES", {}), **FIXTURE_ROWS}, raising=False)
     monkeypatch.setattr(mod, "ROOT", root)
-    monkeypatch.setattr(mod, "DIAGRAMS", root / "docs" / "diagrams")
     monkeypatch.setattr(mod, "AUTHORIZATION_DATA", root / "config" / "authorization")
     return mod
 
@@ -129,28 +128,28 @@ def test_an_ignored_markdown_file_is_never_writing_checked(tmp_path, monkeypatch
     assert errors == ["docs/a.md:1: em or en dash"]
 
 
-def test_a_lane_view_git_does_not_track_is_missing_even_when_it_matches_the_generator(tmp_path, monkeypatch):
-    root = gitrepo.init(tmp_path / "repo")
-    (root / "scripts").mkdir()
-    shutil.copy(REPO / "scripts" / "make_lane_views.py", root / "scripts" / "make_lane_views.py")
-    (root / "docs" / "diagrams" / "src").mkdir(parents=True)
-    env = {**os.environ, **childenv.child_env(os.environ["KNIGHT_HOME"])}
-    subprocess.run([sys.executable, str(root / "scripts" / "make_lane_views.py")], check=True, timeout=60, env=env)
-    views = sorted(p.name for p in (root / "docs" / "diagrams" / "src").glob("*.html"))
-    assert "10-lane-scout.html" in views
-    # Every view on disk matches the generator; one of them was never added.
-    gitrepo.stage(root, "scripts", *(f"docs/diagrams/src/{v}" for v in views if v != "10-lane-scout.html"))
+def test_the_text_of_a_picture_under_docs_is_writing_checked_wherever_it_stands(tmp_path, monkeypatch):
+    # The check read one folder of docs/ alone, and that folder is gone. Failed before: a picture beside a page,
+    # or one drawn as SVG, was read by nobody.
+    svg = '<svg>\n<text>one \u2014 two</text>\n<text data-x="a \u2014 b">Knight is SOC 2 compliant</text>\n</svg>\n'
+    root = repo(tmp_path / "repo", {"docs/images/a.svg": svg, "docs/b.html": "<p>three &mdash; four</p>\n", "lab/c.html": "<p>five \u2014 six</p>\n"}, {"build/docs/d.svg": svg})
     mod = checker(monkeypatch, root)
     errors = []
-    mod.check_lane_views(errors)
-    assert errors == ["diagrams: src/10-lane-scout.html is not tracked; run scripts/make_lane_views.py and git add it"]
-    # A tracked view that drifts from the generator is still reported as different.
-    with (root / "docs" / "diagrams" / "src" / "11-lane-web.html").open("a") as f:
-        f.write("<!-- edited by hand -->\n")
-    errors = []
-    mod.check_lane_views(errors)
-    assert errors == ["diagrams: src/10-lane-scout.html is not tracked; run scripts/make_lane_views.py and git add it",
-                      "diagrams: src/11-lane-web.html differs from scripts/make_lane_views.py output; run it"]
+    mod.check_writing(errors)
+    assert errors == ["docs/b.html:1: em or en dash", "docs/images/a.svg:2: em or en dash", "docs/images/a.svg:3: compliance claim 'SOC 2 compliant'"]
+
+
+def test_no_page_or_script_names_the_pictures_that_left():
+    """The old pictures, their sources and what drew them are gone, and nothing tracked points at them. The research
+    and the decisions are dated records and are not read here."""
+    names = load().tracked.files(REPO)
+    assert [n for n in names if n.startswith("docs/diagrams/") or n in ("scripts/make_lane_views.py", "scripts/render-diagrams.mjs")] == []
+    here = Path(__file__).name
+    for n in names:
+        if n.endswith((".md", ".py", ".yml", ".yaml", ".toml", ".json", ".mjs")) and not n.startswith(("docs/research/", "docs/decisions/", "tests/fixtures/")) and Path(n).name != here:
+            text = (REPO / n).read_bytes()
+            for gone in ("docs/diagrams", "diagrams/README", "make_lane_views", "render-diagrams", "npm run diagrams", "record-renders", "knight-overview"):
+                assert gone.encode() not in text, (n, gone)
 
 
 def test_a_tracked_symlink_to_a_file_outside_the_repository_is_never_read(tmp_path, monkeypatch):
@@ -1182,12 +1181,12 @@ def test_every_optional_import_of_an_installed_locked_distribution_has_a_row_or_
     assert sorted((set(mod.OPTIONAL_IMPORTS) | OPTIONAL_LEFT_OUT) - set(found)) == []
 
 
-# LIMITATIONS.md, Known gaps: what the committed extra set cannot know (pipeline rule 12). It names only the optional
+# docs/engineering/known-gaps.md, Known gaps: what the committed extra set cannot know (pipeline rule 12). It names only the optional
 # imports read from the locked releases, so a module named like one a later release starts to import passes until a
 # row names it.
 def test_limitations_says_the_extra_set_cannot_know_an_optional_import_a_later_release_adds(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    text = (REPO / "LIMITATIONS.md").read_text(encoding="utf-8").split("## Known gaps", 1)[1]
+    text = (REPO / "docs/engineering/known-gaps.md").read_text(encoding="utf-8").split("## Known gaps", 1)[1]
     rows = [line for line in text.split("## What Knight will not do", 1)[0].splitlines()
             if "`OPTIONAL_IMPORTS`" in line]
     assert len(rows) == 1, rows
@@ -1205,7 +1204,7 @@ def test_limitations_says_the_extra_set_cannot_know_an_optional_import_a_later_r
 # or to a slice of it, each of these through a name bound to sys.path, site.addsitedir, pytest's
 # monkeypatch.syspath_prepend, and `PYTHONPATH` as a mapping key, a keyword, an item set by subscript or the name
 # setenv, putenv or setdefault sets. A `PYTHONPATH` that is only read, compared or removed puts nothing there. Code
-# inside a string, such as a fixture tree's file, is no place the tracked tree builds a path. LIMITATIONS.md names the
+# inside a string, such as a fixture tree's file, is no place the tracked tree builds a path. docs/engineering/known-gaps.md names the
 # ways this does not read.
 SYS_PATH_CALLS = {"insert": 1, "append": 0, "extend": 0}
 ENV_SETTERS = ("setenv", "putenv", "setdefault", "__setitem__")
@@ -2092,7 +2091,7 @@ def test_one_whole_run_of_check_repo_looks_up_nothing_outside_its_list_in_script
     # Before the checker's first line, python -m looks up the package scripts and the standard library modules runpy
     # needs that are not frozen in src, which `PYTHONPATH` puts first, and in the root, then the checker in scripts/.
     # check_src_layout refuses each such name in src and check_shadowing in the root, though under python -m a planted
-    # one runs before the refusal (LIMITATIONS.md).
+    # one runs before the refusal (docs/engineering/known-gaps.md).
     first = {(folder, name) for phase, folder, name in lookups if phase == "before" and folder in (top, scripts, src)}
     assert (top, "scripts") in first if argv[0] == "-m" else first == set()
     refused = mod.STDLIB_NAMES | set(sys.stdlib_module_names) | {"scripts"}
@@ -2454,9 +2453,9 @@ def test_the_commit_hook_runs_check_repo_so_a_planted_src_sitecustomize_never_ru
 
 def test_python_m_runs_a_planted_scripts_package_init_before_the_checker_and_the_checker_refuses_it(
         tmp_path: Path) -> None:
-    # python -m scripts.check_repo imports the package scripts from the repository root before the checker's first
-    # line, so a tracked scripts/__init__.py runs there whatever the checker does, which LIMITATIONS.md says; the run
-    # ended "0 errors" with exit 0. The checker now refuses the file, so the run fails once it is planted. The
+    # python -m scripts.check_repo imports the package scripts from the repository root before the checker's first line, so a
+    # tracked scripts/__init__.py runs there whatever the checker does, which docs/engineering/known-gaps.md says; the run ended
+    # "0 errors" with exit 0. The checker now refuses the file, so the run fails once it is planted. The
     # forced exit 0 body would erase that refusal under python -m, which is why the promise holds for
     # python scripts/check_repo.py alone (the test above).
     root = checker_tree(tmp_path / "repo")
@@ -2513,10 +2512,10 @@ STOPPED = ("stopped after check_src_layout and check_shadowing, before any other
 
 
 @pytest.mark.parametrize("refusing", ["check_src_layout", "check_shadowing", None])
-@pytest.mark.parametrize("record_renders", [False, True], ids=["checks", "record-renders"])
+@pytest.mark.parametrize("recording", [False, True], ids=["checks", "record-long-functions"])
 def test_check_repo_runs_the_layout_and_shadowing_checks_first_and_stops_when_either_refuses(
         monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], refusing: str | None,
-        record_renders: bool) -> None:
+        recording: bool) -> None:
     # check_src_layout and check_shadowing run before anything else a run does, and a refusal from either ends the
     # run there, before any later check's lazy import of knight. A second wall behind the guest list, kept because
     # it is cheap.
@@ -2533,17 +2532,17 @@ def test_check_repo_runs_the_layout_and_shadowing_checks_first_and_stops_when_ei
 
     for name in [n for n in vars(mod) if n.startswith("check_")]:
         monkeypatch.setattr(mod, name, stub(name))
-    monkeypatch.setattr(mod, "record_renders", stub("record_renders"))
-    code = mod.run(argparse.Namespace(record_renders=record_renders, strict_freshness=False))
+    monkeypatch.setattr(mod, "record_long_functions", lambda: ran.append("record_long_functions") or 0)
+    code = mod.run(argparse.Namespace(record_long_functions=recording, strict_freshness=False))
     assert ran[:2] == ["check_src_layout", "check_shadowing"]
     out = capsys.readouterr().out.splitlines()
     if refusing is not None:
         assert (code, ran, out) == (1, ["check_src_layout", "check_shadowing"],
                                     [f"error: {refusing} refuses", STOPPED, "1 errors, 0 warnings"])
-    elif record_renders:
-        assert (code, ran) == (0, ["check_src_layout", "check_shadowing", "record_renders"])
+    elif recording:
+        assert (code, ran) == (0, ["check_src_layout", "check_shadowing", "record_long_functions"])
     else:
-        assert code == 0 and len(ran) > 2 and "record_renders" not in ran
+        assert code == 0 and len(ran) > 2 and "record_long_functions" not in ran
 
 
 @pytest.mark.parametrize("planted, refusal", [
@@ -3006,7 +3005,7 @@ def test_the_committed_names_hold_every_name_only_python_3_11_has():
 
 
 def test_a_link_to_a_folder_holding_a_tracked_file_passes():
-    # README.md, LIMITATIONS.md and others link to folders, such as docs/decisions/; each holds tracked files.
+    # README.md, docs/engineering/known-gaps.md and others link to folders, such as docs/decisions/; each holds tracked files.
     mod = load()
     folders = []
     for path in sorted(REPO.glob("*.md")) + sorted((REPO / "docs").glob("*.md")):

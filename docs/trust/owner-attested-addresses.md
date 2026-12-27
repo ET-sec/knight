@@ -1,18 +1,16 @@
 # Attested addresses
 
-Status: built, [decision 0014](../decisions/0014-proof-of-authorization.md) item 9 as narrowed by its dated note of 2026-10-30 and [decision 0030](../decisions/0030-authority-and-policy.md).
-
-Acronyms: Internet Protocol (IP), IP version 4 and 6 (IPv4, IPv6), Registration Data Access Protocol (RDAP), Domain Name System (DNS), Network Address Translation between IPv6 and IPv4 (NAT64), Request for Comments (RFC).
+Knight checks this today: [decision 0014](../decisions/0014-proof-of-authorization.md) item 9 as narrowed by its dated note of 2026-10-30 and [decision 0030](../decisions/0030-authority-and-policy.md).
 
 ## What it is
 
 An address in a private, loopback, link local or carrier shared range has no registry owner and no public DNS of its own to check. So for those ranges the operator attests in the scope, under `authorization.attested`, that the client's letter names the range's owner, and the attestation proves the range. The ranges are 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 127.0.0.0/8, ::1/128, fe80::/10 and fc00::/7.
 
-A public range can still be listed under `attested`. Knight then asks the regional internet registry over RDAP who holds the block and records a match as supporting evidence beside the address's own proof. It never proves the range or an address in it: a public address needs a record in its reverse DNS zone or the scope's file served from it ([owner-address-proof.md](owner-address-proof.md)).
+A public range can still be listed under `attested`. Knight then asks the regional internet registry over Registration Data Access Protocol (RDAP) who holds the block and records a match as supporting evidence beside the address's own proof. It never proves the range or an address in it: a public address needs a record in its reverse DNS zone or the scope's file served from it ([owner-address-proof.md](owner-address-proof.md)).
 
 ## How Knight verifies it
 
-A private range stands on the attestation alone and is recorded as attested by a person, with strength `attested_private`, which opens every class. For a public range, the attested range must sit inside the block the registry returns and be no wider than the size cap, and the owner named in the scope must match the registry's network or registrant name as whole words; the result is kept under `supporting`. Ranges that carry or translate other addresses, such as 6to4 and NAT64 prefixes, are refused. The exact rules are in [scope.md](../scope.md#the-owners-proof).
+A private range stands on the attestation alone and is recorded as attested by a person, with strength `attested_private`, which opens every class. For a public range, the attested range must sit inside the block the registry returns and be no wider than the size cap, and the owner named in the scope must match the registry's network or registrant name as whole words; the result is kept under `supporting`. Ranges that carry or translate other addresses, such as 6to4 and Network Address Translation between IPv6 and IPv4 (NAT64) prefixes, are refused. The exact rules are in [scope.md](../scope.md#the-owners-proof).
 
 ## Modes and default
 

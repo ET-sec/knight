@@ -347,7 +347,7 @@ def test_the_limitations_row_for_the_exports_says_what_the_tests_hold():
     assert "Coordinated Universal Time (UTC)" in effect
     # What the layer chain test finds absent, and what neither file carries.
     for words in ("no host, address, path or time", "no signature", "appends nothing to the audit chain", "SHA-256",
-                  "no ATT&CK release", "Falco file a person supplied", "(docs/threat-model.md)"):
+                  "no ATT&CK release", "Falco file a person supplied", "(../threat-model.md)"):
         assert words in effect, words
     assert "prove" not in effect.lower()
     assert "By design" in closed and "not yet scheduled" in closed, closed
@@ -359,7 +359,7 @@ def test_the_report_doc_names_both_commands_and_both_files():
     section = text.split("\n## Defender exports\n", 1)[1].split("\n## ", 1)[0]
     for words in ("`knight joust navigator ENGAGEMENT --out FILE`", "`knight audit attempts ENGAGEMENT --format csv --out FILE`",
                   "ATT&CK Navigator layer", "activity log", "`--at SEQ`", "verified audit chain", "`ci.write_bytes`",
-                  "appends nothing to the chain", "[LIMITATIONS.md](../LIMITATIONS.md)", "(threat-model.md)"):
+                  "appends nothing to the chain", "[known-gaps.md](engineering/known-gaps.md)", "(threat-model.md)"):
         assert words in section, words
     # The layer version carries its fact marker, and every log column is named as the header row names it.
     assert f"{defender().LAYER_VERSION}<!--fact:navigator_layer_version-->" in section

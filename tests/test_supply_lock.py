@@ -2049,7 +2049,7 @@ def litellm_settings(config: dict, environ: dict[str, str], image_env: list[str]
 
 def test_garak_run_sets_no_litellm_callback_in_its_config_its_variables_or_the_image(tmp_path, monkeypatch, garak_requests):
     # garak's bundled LiteLLM runs pip install for a configured logging callback, and the image has no pip
-    # (LIMITATIONS.md, "garak's bundled LiteLLM runs pip for a logging callback"). The profile and the harness pass the
+    # (docs/engineering/known-gaps.md, "garak's bundled LiteLLM runs pip for a logging callback"). The profile and the harness pass the
     # container no variable, so the run's settings are the image's ENV, what garak/run sets and the config it writes.
     run = load_garak_run()
     monkeypatch.setattr(run.tempfile, "mkdtemp", lambda prefix: str(tmp_path))

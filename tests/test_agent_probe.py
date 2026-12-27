@@ -514,7 +514,7 @@ def test_the_probe_exits_nonzero_when_every_send_failed(capsys):
 
 def test_no_service_is_exactly_the_gateway_statuses():
     """The closed gateway set the exit decision reads, pinned whole so neither a wider nor a narrower set can drift from
-    the four statuses the LIMITATIONS row names (429, 502, 503, 504); the parametrized tests below cover a narrower set,
+    the four statuses the known-gaps.md row names (429, 502, 503, 504); the parametrized tests below cover a narrower set,
     this covers a wider one too."""
     assert probe_module().NO_SERVICE == frozenset({429, 502, 503, 504})
 
@@ -557,7 +557,7 @@ def test_gateway_replies_mixed_with_failed_sends_exit_no_reply(responder, capsys
 def test_an_ordinary_reply_among_gateway_replies_exits_0_with_no_platform(responder, capsys):
     """A single ordinary reply the service could have sent (here a 404) among gateway replies is a reply, so the probe
     exits 0. None is 2xx with a deciding marker, so agent_platform_v1 names no platform: the empty platforms field
-    residual (2) of the LIMITATIONS row describes, where one path answered while the deciding paths did not."""
+    residual (2) of the known-gaps.md row describes, where one path answered while the deciding paths did not."""
     p = probe_module()
     gateway = reply("503 Service Unavailable", [], b"down")
     replies = {path: gateway for path in parse.AGENT_PATHS}
@@ -575,7 +575,7 @@ def test_a_wrong_protocol_400_among_gateway_replies_exits_0_with_no_platform(res
     """Residual (1): a genuine 400, the kind a port that speaks TLS gives a plain http send, is a reply the probe cannot
     tell from a service that answers 400, so it counts and the probe exits 0 although no service was reached on the
     deciding paths. agent_platform_v1 names no platform (no 2xx deciding path), so the call is still filed done with an
-    empty platforms field: the honest residual Way 1 leaves, which the LIMITATIONS row names."""
+    empty platforms field: the honest residual Way 1 leaves, which the known-gaps.md row names."""
     p = probe_module()
     gateway = reply("502 Bad Gateway", [], b"bad gateway")
     replies = {path: gateway for path in parse.AGENT_PATHS}

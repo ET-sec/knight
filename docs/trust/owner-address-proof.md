@@ -1,19 +1,17 @@
 # The owner's proof for a public address
 
-Status: built, [decision 0030](../decisions/0030-authority-and-policy.md) and the dated note of 2026-10-30 on [decision 0014](../decisions/0014-proof-of-authorization.md). The exact names, values and refusals are in [scope.md](../scope.md#the-owners-proof).
-
-Acronyms: Internet Protocol (IP), IP version 4 and 6 (IPv4, IPv6), Domain Name System (DNS), text record (TXT), DNS Security Extensions (DNSSEC), Secure Hash Algorithm 1 (SHA-1), Hypertext Transfer Protocol Secure (HTTPS), Transport Layer Security (TLS), Registration Data Access Protocol (RDAP), Request for Comments (RFC).
+Knight checks this today: [decision 0030](../decisions/0030-authority-and-policy.md) and the dated note of 2026-10-30 on [decision 0014](../decisions/0014-proof-of-authorization.md). The exact names, values and refusals are in [scope.md](../scope.md#the-owners-proof).
 
 ## What it is
 
 A hostname can point at anyone's server, and a registry record says who holds an address block, not who agreed to a test. So a public address a call reaches, as a target or as the address a name resolves to, needs a proof the address's owner publishes. There are two:
 
-- **A record in the address's reverse DNS zone.** The same TXT value as the [DNS record](owner-dns-record.md), at `_<token>._knight-authorization.` under the address's reverse name, or under its /24<!--fact:reverse_zone_prefix_v4--> zone for IPv4 or /48<!--fact:reverse_zone_prefix_v6--> zone for IPv6, where one record covers every address in the zone. Whoever runs the reverse zone controls the address: the hosting provider for most cloud and shared addresses, the client for their own allocation.
+- **A record in the address's reverse DNS zone.** The same text record (TXT) value as the [DNS record](owner-dns-record.md), at `_<token>._knight-authorization.` under the address's reverse name, or under its /24<!--fact:reverse_zone_prefix_v4--> zone for IPv4 or /48<!--fact:reverse_zone_prefix_v6--> zone for IPv6, where one record covers every address in the zone. Whoever runs the reverse zone controls the address: the hosting provider for most cloud and shared addresses, the client for their own allocation.
 - **The scope's file served from the address.** For a host the scope lists under `well_known`, Knight connects to the address itself and asks for the [owner's file](owner-well-known-file.md), naming the host in TLS and in the Host header.
 
 ## How Knight verifies it
 
-The reverse zone is asked first, through every configured resolver, which must agree, with DNSSEC validated from the root as for any record. An alias at either name is refused, so a reverse zone delegated under RFC 2317 classless names cannot carry the proof. The served file is fetched over HTTPS on port 443 from the address, trusting only the certificate authorities Knight pins, following no redirect. Knight fetches it when the reverse zone gives no proof, and also when the reverse zone's proof is weak (an unsigned zone or one held through SHA-1), so a stronger file is never hidden behind a weak record. Knight never looks up or dials an address on the never-connect list.
+The reverse zone is asked first, through every configured resolver, which must agree, with DNS Security Extensions (DNSSEC) validated from the root as for any record. An alias at either name is refused, so a reverse zone delegated under Request for Comments (RFC) 2317 classless names cannot carry the proof. The served file is fetched over HTTPS on port 443 from the address, trusting only the certificate authorities Knight pins, following no redirect. Knight fetches it when the reverse zone gives no proof, and also when the reverse zone's proof is weak (an unsigned zone or one held through Secure Hash Algorithm 1 (SHA-1)), so a stronger file is never hidden behind a weak record. Knight never looks up or dials an address on the never-connect list.
 
 ## What each proof opens
 

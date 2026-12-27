@@ -22,7 +22,7 @@ The files are volatile (`paths.replace_volatile`, no drive flush): a crash may l
 status, and nothing decides from them. A write or a remove that fails is reported once as a `knightd: warning:`
 line on standard error and never reaches the caller, so observing a call never fails it. This module is one of
 knightd's own (scripts/check_repo.py `KNIGHTD_MODULES`): it never writes the chain or the queue, and it runs no
-command and opens no socket. LIMITATIONS.md says what the record leaves open: the sites that name a stage or a command
+command and opens no socket. docs/engineering/known-gaps.md says what the record leaves open: the sites that name a stage or a command
 are only those run.py, osint.py, container.py, guard.py, images.py, doh.py and supply.py hold, and any same-user code
 can forge a file, which can only mislead knight status.
 

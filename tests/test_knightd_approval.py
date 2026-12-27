@@ -5,7 +5,7 @@ Admission refuses a submission whose approved calls cannot start before their ap
 work. The pump withdraws such a call before any worker takes it: one `sched` withdraw entry, the row `refused`
 waiting `approval_expired`, and no `call` entry, so `run.execute` never sees it and no run credential counts it at
 renewal (`credential.refused_since`). This test pins that; it replaces the one that pinned the refusal of class
-`policy` that `run.execute` wrote, and counted, before this commit. LIMITATIONS.md states what is left.
+`policy` that `run.execute` wrote, and counted, before this commit. docs/engineering/known-gaps.md states what is left.
 
 knightd runs with the real `run.execute` behind a recorder, and the gate is answered allow, as tests/test_run.py does
 for an approved call, so the call would reach no Docker even if it ran. The clock that moves is `approval._now`, the

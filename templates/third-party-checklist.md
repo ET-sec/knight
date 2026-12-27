@@ -1,8 +1,6 @@
 # Third-party checklist
 
-**Template only.** This is not legal advice and no lawyer has reviewed it. Fill in governing law and jurisdiction yourself, and have your own counsel review it before you rely on it. Provider policies change. Read each provider's current page on the day you fill this in, and record the date you read it.
-
-Acronyms: infrastructure as a service (IaaS), platform as a service (PaaS), software as a service (SaaS), content delivery network (CDN), Domain Name System (DNS), Internet Protocol (IP), application programming interface (API), National Institute of Standards and Technology Special Publication (NIST SP), Penetration Testing Execution Standard (PTES).
+**Template only.** This is not legal advice. Fill in governing law and jurisdiction yourself, and have your own counsel review it before you rely on it. Provider policies change. Read each provider's current page on the day you fill this in, and record the date you read it.
 
 A client can authorize testing of what it owns. It cannot authorize testing of a provider's infrastructure, and a provider's terms can forbid techniques the client is happy to allow. Fill in one section per provider that hosts, fronts or serves any target. Targets that fail this checklist stay out of the scope file.
 
@@ -12,7 +10,7 @@ A client can authorize testing of what it owns. It cannot authorize testing of a
 
 ## 1. Who controls each target
 
-| Target | Hosted by | Fronted by (CDN, web application firewall, DNS) | Managed by (managed service provider, parent company) | Client controls it? | Other party's consent needed? |
+| Target | Hosted by | Fronted by (CDN, web application firewall, Domain Name System (DNS)) | Managed by (managed service provider, parent company) | Client controls it? | Other party's consent needed? |
 |--------|-----------|---------------------------------------------------|-------------------------------------------------------|---------------------|-------------------------------|
 | [app.example.com] | [provider] | [provider] | [party] | [yes / no] | [yes / no, reference] |
 
@@ -41,7 +39,7 @@ For each provider used:
 
 ## 3. SaaS, hosting and shared services
 
-Many SaaS vendors forbid customer testing or allow it only under a written process. Shared hosting, CDNs and DNS providers serve other customers from the same infrastructure, so a test against them can touch third parties.
+Many software as a service (SaaS) vendors forbid customer testing or allow it only under a written process. Shared hosting, CDNs and DNS providers serve other customers from the same infrastructure, so a test against them can touch third parties.
 
 | Service | Vendor testing policy (URL or "none published") | Testing allowed? | Conditions | Reference |
 |---------|--------------------------------------------------|------------------|------------|-----------|
@@ -49,8 +47,8 @@ Many SaaS vendors forbid customer testing or allow it only under a written proce
 
 - [ ] Where no policy is published, the vendor has given written permission, or the service is out of scope.
 - [ ] Only the client's own tenant, configuration and data are tested.
-- [ ] Shared IP addresses (CDN edges, shared hosting) are not listed as targets. Test the client's origin instead, if the client controls it.
-- [ ] Read-only configuration audits use the client's own credentials and the vendor's documented APIs.
+- [ ] Shared Internet Protocol (IP) addresses (CDN edges, shared hosting) are not listed as targets. Test the client's origin instead, if the client controls it.
+- [ ] Read-only configuration audits use the client's own credentials and the vendor's documented application programming interfaces (APIs).
 
 ## 4. Model providers
 
@@ -98,8 +96,8 @@ Signed: [name], [role], [date]
 
 ## Sources
 
-- NIST SP 800-115, Technical Guide to Information Security Testing and Assessment (planning and legal considerations): https://csrc.nist.gov/pubs/sp/800/115/final
-- PTES, Pre-engagement Interactions (third parties and cloud): http://www.pentest-standard.org/index.php/Pre-engagement
+- National Institute of Standards and Technology Special Publication (NIST SP) 800-115, Technical Guide to Information Security Testing and Assessment (planning and legal considerations): https://csrc.nist.gov/pubs/sp/800/115/final
+- Penetration Testing Execution Standard (PTES), Pre-engagement Interactions (third parties and cloud): http://www.pentest-standard.org/index.php/Pre-engagement
 - PCI Security Standards Council, Information Supplement: Penetration Testing Guidance (third-party hosted and cloud environments): https://listings.pcisecuritystandards.org/documents/Penetration-Testing-Guidance-v1_1.pdf
 - FedRAMP Penetration Test Guidance: https://www.fedramp.gov/resources/documents/CSP_Penetration_Test_Guidance.pdf
 - The provider pages listed in sections 2 and 4.

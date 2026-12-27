@@ -21,7 +21,7 @@ These terms are often used loosely. In practice they describe different goals.
 
 A Common Vulnerabilities and Exposures (CVE) identifier names one published vulnerability. A scan that reports one has not proved it can be exploited; a pentest or red team tries to.
 
-> **In Knight:** Knight is designed to cover all four test types. Recon, scan, analyze and verify steps cover scanning and non-destructive testing and run without asking; exploit-class steps, each with a signed approval for the exact call or a plan batch (or, for a planned call, a standing approval or level `autonomous` set in the signed scope), cover penetration testing; adversary profiles (roadmap milestone M6) cover red team emulation; and the Joust, which compares each Knight step with what the defender detected, is a purple team measurement ([glossary](../glossary.md), "Joust"; architecture.md section 21).
+> **In Knight:** Knight scans and it runs a few attacks that need your signature. It does not run a full red team exercise: it has no adversary profiles, and it plays no attacker on a host. The Joust compares each step Knight took with one file of the defender's alerts ([glossary](../glossary.md), "Joust").
 
 ## Rules of engagement
 
@@ -46,7 +46,7 @@ Before any test, three documents set the boundaries.
 | Contacts | The white cell, the system owners, an emergency contact reachable at all hours |
 | Source addresses | The addresses the tester will test from, announced in advance |
 
-> **In Knight:** `knight init` walks through a scope worksheet and records the authorization letter's hash, the rules of engagement, white cell contacts and the announced source addresses (architecture.md section 13). The result is a signed scope file, and the policy gate refuses every call outside it: targets, exclusions, time window on the gate's own clock, limits and approvals (glossary, "Scope file"; roadmap milestone M0). The engagement kit has templates for the authorization letter and the rules of engagement (roadmap, "Engagement kit").
+> **In Knight:** You write the scope file from a [worksheet](../../templates/scope-worksheet.md), with the hash of the authorization letter in it, and sign it with `knight scope sign`. The policy gate refuses every call outside it: targets, exclusions, time window on the gate's own clock, limits and approvals (glossary, "Scope file"; roadmap milestone M0). The engagement kit has templates for the authorization letter and the rules of engagement (roadmap, "Engagement kit").
 
 ## Kill chain and ATT&CK tactics
 
@@ -98,7 +98,7 @@ The Enterprise matrix has 15 tactics as of ATT&CK v19 (April 2026), which split 
 
 ATT&CK gives attackers and defenders a shared vocabulary. A finding tagged T1078 tells a detection engineer exactly which detection guidance to look up. MITRE ATLAS (Adversarial Threat Landscape for Artificial-Intelligence Systems) does the same for attacks on artificial intelligence (AI) systems, such as prompt injection.
 
-> **In Knight:** Every step and finding carries ATT&CK or ATLAS technique ids, and reports export an ATT&CK Navigator layer (standards.md, "Methodology references"; roadmap milestone M4). ATT&CK and ATLAS are mirrored locally in the knowledge base, pinned to a release, so a run records exactly which version Knight used (architecture.md section 9). Some tactics are deliberately out of bounds: Knight builds no command and control framework or implants, and never tampers with the defender's telemetry, which rules out Defense Impairment against the client's monitoring (architecture.md section 16; roadmap, "Ground rules").
+> **In Knight:** A tool profile names the ATT&CK techniques it uses, or in the ai and mcp lanes the ATLAS ones, and a call records them. `knight joust navigator` writes the ATT&CK ones as a Navigator layer. Knight pins no release of ATT&CK or ATLAS, and its report says so. Some tactics are deliberately out of bounds: Knight builds no command and control framework or implants, and never tampers with the defender's telemetry, which rules out Defense Impairment against the client's monitoring (architecture.md section 16; roadmap, "Ground rules").
 
 ## Assumed breach
 
@@ -112,7 +112,7 @@ Why organizations choose it:
 
 The starting point is given by the client and recorded. In the European Threat Intelligence-based Ethical Red Teaming (TIBER-EU) framework this kind of help is called a **leg-up**, and every leg-up is documented so the final report shows what the testers achieved on their own and what they were given.
 
-> **In Knight:** An assumed-breach start state is part of milestone M6 (roadmap). Starting credentials come from the scope's `accounts:` block as vault handles, never as plain secrets, and leg-ups are recorded for regimes that require them (architecture.md section 10; standards.md, "Regulated industries").
+> **In Knight:** Knight starts from the outside. It cannot start from an account or a host the client gives you: the tool that signs in is `proposed`, so the gate refuses it.
 
 ## Deconfliction and the white cell
 
@@ -129,7 +129,7 @@ During a red team, most defenders do not know a test is running. That is the poi
 
 It works both ways. If the red team finds signs of a real attacker during the test (unknown malware, accounts it did not create, data already staged for theft), it stops and escalates to the white cell at once.
 
-> **In Knight:** The egress proxy gives every run fixed, announced source addresses for white cell deconfliction (architecture.md section 8). "Real attacker found" is a stop condition that halts the run and escalates (architecture.md section 13), and the audit chain gives the white cell a tamper-evident log of every call to match alerts against ([glossary](../glossary.md), "Audit chain").
+> **In Knight:** Knight's traffic comes from the address of the machine it runs on, so give the white cell that address. Knight does not notice a real attacker. If you see signs of one, stop with `knight halt` and call the client. The audit chain gives the white cell a log of every call, with its time and target, to hold their alerts against ([glossary](../glossary.md), "Audit chain").
 
 ## Reporting
 
@@ -154,7 +154,7 @@ Quality marks of a good report: every claim backed by evidence, every finding re
 
 After the fixes, a **retest** confirms each finding is closed with fresh evidence.
 
-> **In Knight:** Findings are ranked by a published formula of reach, impact (from CVSS), likelihood (from the Exploit Prediction Scoring System, EPSS, and the Cybersecurity and Infrastructure Security Agency's Known Exploited Vulnerabilities catalog, CISA KEV) and confidence ([how-knight-decides.md](../how-knight-decides.md), "The priority formula"). Every finding is reproduced by the verifier with a second tool, marked valid by a human reviewer, and written up only from stored evidence; the named tester of record signs the report hash (how-knight-decides.md, steps 6 to 8). Reports include ATT&CK and ATLAS mapping, the Joust score, a "not tested and why" section, a cleanup attestation, and full and sanitized tiers, with a retest command for single findings (architecture.md section 13; roadmap milestone M3).
+> **In Knight:** The jobs of a plan are ranked by a published formula; findings carry no score from CVSS, EPSS or the CISA list of exploited holes yet ([how-knight-decides.md](../how-knight-decides.md), "The priority formula"). A finding is called verified only when a second tool repeated it. The rest stand in the report as not verified. You can drop a finding with a signed reason, and the named tester signs the report. It comes in a full and a shareable copy, with a list of what was not tested; the cleanup attestation is a form you fill in.
 
 ## Sources
 

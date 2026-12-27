@@ -1442,7 +1442,7 @@ def test_scrub_allows_exactly_the_rounds_the_cap_names(monkeypatch):
 
 def test_scrub_writes_no_loot_object_when_it_refuses_a_flood():
     """Handles are kept in memory through the fixed point and sealed only once it is reached, so a refused
-    flood (the round-7 exposed-JWT flood, one past the cap) writes no loot object, as run.py and LIMITATIONS say."""
+    flood (the round-7 exposed-JWT flood, one past the cap) writes no loot object, as run.py and known-gaps.md say."""
     sess = "SESSIONVALUE98765"
     rows = [{"evidence": f"Set-Cookie: s={sess}", "path": f"/x?token={sess}"}]
     for i in range(loot.MAX_SECRETS):
@@ -1531,7 +1531,7 @@ def test_scrub_does_not_seal_a_phantom_that_spans_a_masked_handle():
     from any real occurrence the scrub can replace; counting and sealing it would leave a phantom store object. `_worth`
     rejects a value that holds handle text or the mask byte, so no phantom is kept. Assert no loot object is
     written rather than byte-equality of the evidence, so a later fix that redacts the key body is not blocked (the bare
-    key body is an accepted limitation, see LIMITATIONS.md)."""
+    key body is an accepted limitation, see docs/engineering/known-gaps.md)."""
     handle = "{loot:private_key:L-0123456789ab}"
     block = "-----BEGIN RSA PRIVATE KEY-----\n" + handle + "\nREALKEYBODYCANARY0009\n-----END RSA PRIVATE KEY-----"
     rows = [{"evidence": block, "path": "/"}]

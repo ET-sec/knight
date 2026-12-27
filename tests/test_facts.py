@@ -598,7 +598,7 @@ LOOKUP_FACTS = ("target_lookup_seconds", "cname_hop_limit", "doh_request_deadlin
 
 
 def test_the_limits_of_a_target_lookup_are_facts_read_from_the_code():
-    # LIMITATIONS.md tells the operator how long a lookup of a target name off the lab may send requests, how many
+    # docs/engineering/known-gaps.md tells the operator how long a lookup of a target name off the lab may send requests, how many
     # CNAME hops it follows and how long one request may take. Each number lives in code, so a change there must fail
     # the docs that repeat it.
     from knight import authorize, doh

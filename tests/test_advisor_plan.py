@@ -317,9 +317,9 @@ PAST_CAP = "advisor proposal 1 crawls an origin past the crawl cap, which its re
 )
 @needs_opa
 def test_an_advisor_plan_that_planned_a_crawl_past_the_cap_before_the_fix_does_not_check(tmp_path, keys, monkeypatch, facts, port, old_ports, problems):
-    # LIMITATIONS.md says so; the plan is made with the view the advisor was asked from before the fix, which held no failed crawls.
+    # docs/engineering/known-gaps.md says so; the plan is made with the view the advisor was asked from before the fix, which held no failed crawls.
     gap = "An advisor plan made before the advisor read the failed crawls does not check"
-    assert sum(line.startswith(f"| {gap} |") for line in (ROOT / "LIMITATIONS.md").read_text().splitlines()) == 1
+    assert sum(line.startswith(f"| {gap} |") for line in (ROOT / "docs/engineering/known-gaps.md").read_text().splitlines()) == 1
     facts()
     capped = 8000 if port == 8016 else port
     failed_crawl(port=capped)

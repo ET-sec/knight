@@ -54,7 +54,7 @@ MARKER = re.compile(r"<!--fact:([a-z0-9_]+)-->")
 # Anything that looks like a marker. One not written exactly as MARKER is refused.
 LOOSE = re.compile(r"<!--\s*fact\s*:.*?-->", re.IGNORECASE | re.DOTALL)
 FENCE = re.compile(r"[ ]{0,3}(```|~~~)")
-# Prose that may carry markers: every Markdown file and diagram source git
+# Prose that may carry markers: every Markdown file and picture source git
 # tracks. Dated history keeps the values that were true at the time: the
 # research reports, the lessons log and the decision records.
 SKIP_PARTS = {"research", "decisions", "node_modules"}
@@ -175,12 +175,12 @@ def load_ci() -> dict:
 
 
 def prose_files() -> list[Path]:
-    """Markdown files and diagram sources that git tracks; a new one is read once it is staged."""
+    """Markdown files and picture sources under docs/ that git tracks; a new one is read once it is staged."""
     files = []
     for n in tracked.files(ROOT):
         if SKIP_PARTS & set(Path(n).parts) or n in SKIP_FILES or not (ROOT / n).is_file():
             continue
-        if n.endswith(".md") or (n.startswith("docs/diagrams/src/") and n.endswith(".html")):
+        if n.endswith(".md") or (n.startswith("docs/") and n.endswith(".html")):
             files.append(ROOT / n)
     return files
 

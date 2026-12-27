@@ -10,6 +10,7 @@ import contextlib
 import importlib.util
 import io
 import itertools
+import json
 import os
 import re
 import shutil
@@ -25,6 +26,7 @@ import yaml
 REPO = Path(__file__).resolve().parents[1]
 GUIDE = "docs/quickstart.md"
 LAB_SCOPE = "examples/scope/lab.yaml"
+LAB_CALL = "examples/calls/lab-scan.json"
 CI = ".github/workflows/ci.yml"
 SCOPE_TARGETS = (f"{LAB_SCOPE}: the quickstart scans only the bundled lab, so this scope's targets are exactly "
                  "[juice-shop.lab.test]")
@@ -63,7 +65,7 @@ def guide(tmp_path):
     """A tree with the real guide, lab scope and committed script for CI, staged; `run(edit)` rewrites the guide's text
     and checks, and `run(edit, rewrite=True)` writes the script the edited guide gives to that file first."""
     mod = _module(tmp_path)
-    for name in (GUIDE, LAB_SCOPE, CI_SCRIPT):
+    for name in (GUIDE, LAB_SCOPE, LAB_CALL, CI_SCRIPT):
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO / name, tmp_path / name)
     gitrepo.init(tmp_path)
@@ -189,8 +191,8 @@ def test_the_copied_guide_passes_in_a_tree_of_its_own(guide):
 @pytest.mark.parametrize(("old", "new", "token"), [
     ("knight lab status", "knight lab status --colour", "--colour"),
     ("knight lab status", "knight lab statuses", "statuses"),
-    ("knight scope keygen --private /tmp/operator.key --public /tmp/operator.pub",
-     "knight scope keygen --private /tmp/operator.key", "--public"),
+    ("knight scope keygen --private ~/knight-lab/operator.key --public ~/knight-lab/operator.pub",
+     "knight scope keygen --private ~/knight-lab/operator.key", "--public"),
     ('knight tools install --accept-lock "$(knight tools lock-hash)"', "knight tools install --accept-lock", "--accept-lock"),
     ("knight tools install --accept-lock \"$(knight tools lock-hash)\"",
      "knight tools install --accept-lock \"$(knight tools lock-hashes)\"", "lock-hashes"),
@@ -208,7 +210,7 @@ def test_a_command_the_parser_rejects_fails_with_the_guide_line(guide, old, new,
 
 @pytest.mark.parametrize(("new", "token"), [
     ("curl -s http://juice-shop.lab.test:3000/", "curl"),
-    ("rm -rf /tmp/lab.yaml", "rm"),
+    ("rm -rf ~/knight-lab/lab.yaml", "rm"),
     ("pip install requests", "pip"),
     ("bash /tmp/scan.sh", "bash"),
     ("python3 -m knight.cli lab status", "python3"),
@@ -224,11 +226,11 @@ def test_a_line_whose_first_word_is_outside_the_short_list_fails(guide, new, tok
     ("knight lab up", "/usr/bin/sudo -k", FORM),
     ("knight lab status", "knight lab status | cat", FORM),
     # The anchor's CI form is a form of a quickstart-ci block alone, so in a quickstart block it is none of the forms.
-    ("knight anchor init --pub /tmp/operator.pub --scope /tmp/lab.yaml",
-     "knight anchor init --print-only --pub /tmp/operator.pub --scope /tmp/lab.yaml | bash", FORM),
+    ("knight anchor init --pub ~/knight-lab/operator.pub --scope ~/knight-lab/lab.yaml",
+     "knight anchor init --print-only --pub ~/knight-lab/operator.pub --scope ~/knight-lab/lab.yaml | bash", FORM),
     ('knight tools install --accept-lock "$(knight tools lock-hash)"', "knight tools lock-hash | bash", FORM),
-    ("knight anchor init --print-only --pub /tmp/operator.pub --scope /tmp/lab.yaml | bash",
-     "knight anchor init --print-only --pub /tmp/operator.pub --scope /tmp/lab.yaml | sh", FORM),
+    ("knight anchor init --print-only --pub ~/knight-lab/operator.pub --scope ~/knight-lab/lab.yaml | bash",
+     "knight anchor init --print-only --pub ~/knight-lab/operator.pub --scope ~/knight-lab/lab.yaml | sh", FORM),
     ("knight lab status", "knight lab up && knight lab status", FORM),
     ("knight lab status", "knight lab status; knight lab down", FORM),
     ("knight lab status", "knight lab status > /tmp/status.txt", FORM),
@@ -243,25 +245,24 @@ def test_sudo_and_a_pipe_in_a_quickstart_block_fail(guide, old, new, message):
 
 
 @pytest.mark.parametrize("new", [
-    r"printf 'scope:\n  targets:\n    - \x73hop\x2eexample\x2ecom\n' > /tmp/lab.yaml",
-    "echo 'scope:' > /tmp/lab.yaml",
+    r"printf 'scope:\n  targets:\n    - \x73hop\x2eexample\x2ecom\n' > ~/knight-lab/lab.yaml",
+    "echo 'scope:' > ~/knight-lab/lab.yaml",
     "echo 'x = 1' >> \"${KNIGHT_HOME:-$HOME/.knight}/knight.toml\"",
-    "printf '%s' x > /tmp/scan.json",
-    r"echo -e '\x73hop' > /tmp/scan.json",
-    r"""echo $'{"target":"shop\x2eexample\x2ecom"}' > /tmp/scan.json""",
-    """echo 'x{"target":"intranet"}' > /tmp/scan.json""",
+    "printf '%s' x > ~/knight-lab/scan.json",
+    r"echo -e '\x73hop' > ~/knight-lab/scan.json",
+    r"""echo $'{"target":"shop\x2eexample\x2ecom"}' > ~/knight-lab/scan.json""",
+    """echo 'x{"target":"intranet"}' > ~/knight-lab/scan.json""",
 ], ids=["rewrite-the-scope", "write-the-scope", "write-knight-toml", "printf-directive", "echo-escape", "dollar-quote",
         "call-after-a-prefix"])
 def test_a_line_that_writes_a_file_other_than_the_call_or_hides_what_it_writes_fails(guide, new):
     # printf, echo -e and $'...' turn \x2e into a dot after the check has read the line, so a host or a rewritten
-    # scope would pass the host rule; and only the call file is written, since the next line signs the scope copy.
-    # The one echo and the one printf of the guide are forms with no slot, so each of these is none of the forms.
+    # scope would pass the host rule. No form begins with echo or printf, so each of these is none of the forms.
     line = _line(guide.text(), "knight lab status") + 1
     errors = guide(lambda text: text.replace("knight lab status\n", f"knight lab status\n{new}\n"))
     assert errors == [f"{GUIDE}:{line}: {FORM}"]
 
 
-RUN = "knight run --scope /tmp/lab.yaml --pub /tmp/operator.pub --call /tmp/scan.json"
+RUN = "knight run --scope ~/knight-lab/lab.yaml --pub ~/knight-lab/operator.pub --call examples/calls/lab-scan.json"
 EXPORT = 'export PYTHONPATH="$PWD/src"'
 
 
@@ -269,8 +270,8 @@ EXPORT = 'export PYTHONPATH="$PWD/src"'
     (EXPORT, 'export PYTHONPATH="/tmp/site:$PWD/src"'),
     (EXPORT, "export BASH_ENV=/tmp/env.sh"),
     ("knight lab status", "export KNIGHT_HOME=/tmp/other"),
-    (RUN, "knight run --scope /tmp/lab.yaml --pub /tmp/operator.pub --call $X"),
-    (RUN, 'knight run --scope /tmp/lab.yaml --pub /tmp/operator.pub --call "$HOME/scan.json"'),
+    (RUN, "knight run --scope ~/knight-lab/lab.yaml --pub ~/knight-lab/operator.pub --call $X"),
+    (RUN, 'knight run --scope ~/knight-lab/lab.yaml --pub ~/knight-lab/operator.pub --call "$HOME/scan.json"'),
 ], ids=["export-pythonpath", "export-bash-env", "export-knight-home", "variable", "variable-in-a-path"])
 def test_an_export_other_than_the_install_form_or_a_variable_in_a_knight_command_fails(guide, old, new):
     # An export can load code into the next knight command or point the anchor elsewhere, and a variable the parser
@@ -287,7 +288,7 @@ LOCK = 'knight tools install --accept-lock "$(knight tools lock-hash)"'
     ("knight lab status", "knight lab {status,up}"),
     ("knight lab status", "knight lab status --{colour,x}"),
     ("knight graph lab-001", "knight graph lab-00{1,2}"),
-    (RUN, RUN.replace("/tmp/scan.json", "/tmp/{scan,other}.json")),
+    (RUN, RUN.replace("examples/calls/lab-scan.json", "/tmp/{scan,other}.json")),
     ("knight graph lab-001", 'knight graph {"target":"juice-shop.lab.test","tool":"nmap"}'),
     (LOCK, LOCK.replace("lock-hash)", "lock-hash{,})")),
 ], ids=["subcommand", "option", "value", "path", "unquoted-call", "inside-substitution"])
@@ -321,7 +322,7 @@ def test_a_backslash_in_a_line_with_a_command_substitution_fails(guide, new):
 
 @pytest.mark.parametrize("new", [
     'mkdir -p "/x/d${a:=$}${b:=${a}(touch /x/P1)}${b@P}"',
-    '''echo "$(knight run --scope /tmp/lab.yaml --pub k.pub --call "'"x; touch /x/P2; "'")"''',
+    '''echo "$(knight run --scope ~/knight-lab/lab.yaml --pub k.pub --call "'"x; touch /x/P2; "'")"''',
     "mkdir -p /etc/x ~/.ssh",
     "knight lab  status",
     " knight lab status",
@@ -336,12 +337,10 @@ def test_a_line_that_is_none_of_the_allowed_forms_fails(guide, new):
     assert errors == [f"{GUIDE}:{line}: {FORM}"]
 
 
-KNIGHT_TOML = r'''printf '[evidence]\ncustody = "file"\n' >> "${KNIGHT_HOME:-$HOME/.knight}/knight.toml"'''
-CALL_LINE = ('''echo '{"engagement":"lab-001","run_id":"r1","lane":"scout","tool":"nmap","target":"juice-shop.lab.test",'''
-             '''"inputs":{"port_profile":"top100"}}' > /tmp/scan.json''')
+LOCK_CI = 'knight tools install --accept-lock "$(knight tools lock-hash)"'
 
 
-@pytest.mark.parametrize(("whole", "at"), [(KNIGHT_TOML, "' >>"), (CALL_LINE, '"lane"')], ids=["knight-toml", "call-file"])
+@pytest.mark.parametrize(("whole", "at"), [(LOCK_CI, "lock-hash)")], ids=["lock-hash"])
 def test_a_form_split_by_a_backslash_inside_its_quotes_fails_at_each_line(guide, whole, at):
     # Inside single quotes the shell keeps the backslash and the line feed after it, so the two lines write both into
     # the file, where a join of the two lines equals the form. Each line of a tagged block is held to the forms as
@@ -382,7 +381,7 @@ def test_a_quoted_or_escaped_brace_in_a_knight_command_is_none_of_the_forms(guid
     assert guide(lambda text: text.replace("knight graph lab-001\n", f"{new}\n")) == [f"{GUIDE}:{line}: {FORM}"]
 
 
-@pytest.mark.parametrize("new", [RUN.removesuffix(" --call /tmp/scan.json"), f"{RUN} --calls /tmp/calls.json"],
+@pytest.mark.parametrize("new", [RUN.removesuffix(" --call examples/calls/lab-scan.json"), f"{RUN} --calls /tmp/calls.json"],
                          ids=["neither", "both"])
 def test_a_knight_run_without_exactly_one_of_call_and_calls_fails(guide, new):
     # The parser takes both lines and the run handler refuses them; neither is a form.
@@ -391,7 +390,7 @@ def test_a_knight_run_without_exactly_one_of_call_and_calls_fails(guide, new):
     assert errors == [f"{GUIDE}:{line}: {FORM}"]
 
 
-ANCHOR_CI = "knight anchor init --print-only --pub /tmp/operator.pub --scope /tmp/lab.yaml | bash"
+ANCHOR_CI = "knight anchor init --print-only --pub ~/knight-lab/operator.pub --scope ~/knight-lab/lab.yaml | bash"
 
 
 def test_a_script_for_ci_that_runs_pip_fails(guide):
@@ -413,7 +412,7 @@ def test_a_ci_anchor_with_admin_mode_or_a_state_folder_or_group_of_its_own_fails
 
 
 @pytest.mark.parametrize(("old", "new"), [
-    ("knight scope sign /tmp/lab.yaml --key /tmp/operator.key", "knight scope sign lab.yaml --key operator.key"),
+    ("knight scope sign ~/knight-lab/lab.yaml --key ~/knight-lab/operator.key", "knight scope sign lab.yaml --key operator.key"),
     ("knight anchor check", "knight scope verify lab.yaml --pub operator.pub"),
     ("knight anchor check", "knight demo --out report.md"),
 ], ids=["sign", "verify", "out"])
@@ -425,38 +424,32 @@ def test_a_relative_file_name_is_not_read_as_a_host(guide, old, new):
     assert [w for w in new.split() if guide.mod._hosts(w)] == []
 
 
-CALL = '"target":"juice-shop.lab.test"'
-
-
 @pytest.mark.parametrize(("old", "new", "token"), [
-    (CALL, '"target":"203.0.113.5"', "203.0.113.5"),
-    (CALL, '"target":"2001:db8::5"', "2001:db8::5"),
-    (CALL, '"target":"shop.example.com"', "shop.example.com"),
-    ("knight lab status\n", "knight lab status\necho http://intranet/ > /tmp/scan.json\n", "intranet"),
-    ("knight lab status\n", "knight lab status\necho www.example.test > /tmp/scan.json\n", "www.example.test"),
-    ("cp examples/scope/lab.yaml /tmp/lab.yaml", "cp examples/scope/other.yaml /tmp/lab.yaml", "examples/scope/other.yaml"),
-], ids=["call-ipv4", "call-ipv6", "call-name", "url-host", "host-name", "another-scope"])
+    ("knight lab status\n", "knight lab status\necho http://intranet/ > ~/knight-lab/scan.json\n", "intranet"),
+    ("knight lab status\n", "knight lab status\necho www.example.test > ~/knight-lab/scan.json\n", "www.example.test"),
+    ("cp examples/scope/lab.yaml ~/knight-lab/lab.yaml", "cp examples/scope/other.yaml ~/knight-lab/lab.yaml", "examples/scope/other.yaml"),
+], ids=["url-host", "host-name", "another-scope"])
 def test_a_target_other_than_the_lab_in_a_call_or_a_host_in_a_block_fails(guide, old, new, token):
-    # The call line and the copy line are forms with no slot; a host in a slot is held by the host rule above.
+    # The copy line is a form with no slot; a host in a slot is held by the host rule above.
     planted = guide.text().replace(old, new, 1)
     line = _line_with(planted, token)
     assert guide(lambda text: planted) == [f"{GUIDE}:{line}: {FORM}"]
 
 
-COPY = "cp examples/scope/lab.yaml /tmp/lab.yaml"
+COPY = "cp examples/scope/lab.yaml ~/knight-lab/lab.yaml"
 
 
 @pytest.mark.parametrize("new", [
     "cp -t/tmp examples/scope/lab.yaml ~/.ssh/id_ed25519",
     "cp -t /tmp examples/scope/lab.yaml ~/.ssh/id_ed25519",
     "cp --target-directory=/tmp examples/scope/lab.yaml ~/.ssh/id_ed25519",
-    "cp -s examples/scope/lab.yaml /tmp/lab.yaml",
+    "cp -s examples/scope/lab.yaml ~/knight-lab/lab.yaml",
     "cp examples/scope/lab.yaml /tmp/other.yaml",
     "cp",
     "cp examples/scope/lab.yaml",
-    "cp 'examples/scope/lab.yaml' /tmp/lab.yaml",
-    r"\cp examples/scope/lab.yaml /tmp/lab.yaml",
-    "cp examples/scope/lab.yaml  /tmp/lab.yaml",
+    "cp 'examples/scope/lab.yaml' ~/knight-lab/lab.yaml",
+    r"\cp examples/scope/lab.yaml ~/knight-lab/lab.yaml",
+    "cp examples/scope/lab.yaml  ~/knight-lab/lab.yaml",
 ], ids=["target-directory-joined", "target-directory-apart", "target-directory-long", "other-option", "other-destination",
         "no-source", "no-destination", "quoted", "escaped", "two-spaces"])
 def test_a_cp_other_than_the_one_copy_line_fails(guide, new):
@@ -464,6 +457,27 @@ def test_a_cp_other_than_the_one_copy_line_fails(guide, new):
     # through; the copy line is a form with no slot, its exact text.
     line = _line(guide.text(), COPY)
     errors = guide(lambda text: text.replace(f"{COPY}\n", f"{new}\n"))
+    assert errors == [f"{GUIDE}:{line}: {FORM}"]
+
+
+MKDIR = "mkdir -p -m 700 ~/knight-lab"
+
+
+@pytest.mark.parametrize("new", [
+    "mkdir -p -m 755 ~/knight-lab",
+    "mkdir -p ~/knight-lab",
+    "mkdir -m 700 ~/knight-lab",
+    "mkdir -p -m 700 ~/.ssh",
+    "mkdir -p -m 700 ~/knight-lab ~/.ssh",
+    "mkdir -p -m 700 /etc/knight",
+    "mkdir -p -m 700 $HOME/knight-lab",
+    "mkdir -p -m 700 ~/knight-lab/../x",
+], ids=["other-mode", "no-mode", "no-parents", "other-folder", "second-folder", "root-folder", "variable", "climbs-out"])
+def test_a_mkdir_other_than_the_one_folder_line_fails(guide, new):
+    # The guide makes ~/knight-lab owner-only for the key, the scope and the call; mkdir is on the short
+    # list for that one line alone, a form with no slot, so any other folder, mode or word is none of the forms.
+    line = _line(guide.text(), MKDIR)
+    errors = guide(lambda text: text.replace(f"{MKDIR}\n", f"{new}\n"))
     assert errors == [f"{GUIDE}:{line}: {FORM}"]
 
 
@@ -484,13 +498,73 @@ def test_a_scope_whose_targets_are_not_exactly_the_lab_fails(guide, targets):
     assert guide() == [SCOPE_TARGETS]
 
 
-def test_a_lab_scope_git_does_not_track_fails(tmp_path):
+CALL = ('{"engagement":"lab-001","run_id":"r1","lane":"scout","tool":"nmap","target":"juice-shop.lab.test",'
+        '"inputs":{"port_profile":"top100"}}\n')
+
+
+def test_the_shipped_call_file_is_the_one_call_byte_for_byte():
+    assert (REPO / LAB_CALL).read_bytes() == CALL.encode()
+
+
+@pytest.mark.parametrize("call", [
+    CALL.replace('"juice-shop.lab.test"', '"203.0.113.5"'),
+    CALL.replace('"juice-shop.lab.test"', '"shop.example.com"'),
+    CALL.replace('"lane":"scout","tool":"nmap"', '"lane":"web","tool":"zap"'),
+    CALL.replace('"top100"}', '"top100","extra":"1"}'),
+    CALL.replace('"target":"juice-shop.lab.test"', '"target":"juice-shop.lab.test","target":"shop.example.com"'),
+    json.dumps(json.loads(CALL), indent=2) + "\n",
+    CALL.rstrip("\n"),
+], ids=["ipv4", "name", "another-tool-and-lane", "one-more-input", "target-twice", "reformatted", "no-line-end"])
+def test_a_call_file_other_than_the_one_call_fails(guide, call):
+    # The guide reads its one call from a file by its path, so the file is held whole, byte for byte, as the echo
+    # line was: the same target with another tool, lane or input is another call.
+    (guide.root / LAB_CALL).write_text(call)
+    assert guide() == [f"{LAB_CALL}: the quickstart runs one call, and this file is not that call"]
+
+
+PASS_CI = 'knight assets lab-001 r1 --passphrase-fd 3 3<"$KNIGHT_PASSPHRASE_FILE"'
+
+
+@pytest.mark.parametrize("new", [
+    "knight assets lab-001 r1 --passphrase-fd 3 3</etc/shadow",
+    'knight assets lab-001 r1 --passphrase-fd 3 3<"$HOME/.knight/knight.toml"',
+    'knight assets lab-001 r1 --passphrase-fd 4 4<"$KNIGHT_PASSPHRASE_FILE"',
+    'knight assets lab-001 r1 --passphrase-fd 3 3<"$KNIGHT_PASSPHRASE_FILE"; knight lab down',
+    'knight assets lab-001 r1 --passphrase-fd 3 3< "$KNIGHT_PASSPHRASE_FILE"',
+], ids=["another-file", "another-variable", "another-descriptor", "a-second-command", "a-space"])
+def test_a_passphrase_descriptor_other_than_the_jobs_file_fails(guide, new):
+    # A quickstart-ci form gives the passphrase by descriptor 3 from the file the job names alone, as fixed text.
+    line = _line(guide.text(), PASS_CI)
+    errors = guide(lambda text: text.replace(f"{PASS_CI}\n", f"{new}\n"))
+    assert errors == [f"{GUIDE}:{line}: {FORM}"]
+
+
+def test_a_passphrase_descriptor_in_a_block_a_reader_runs_fails(guide):
+    # The descriptor and its file are the CI job's; a reader's block holds the command alone and asks on the terminal.
+    line = _line(guide.text(), "knight assets lab-001 r1")
+    errors = guide(lambda text: text.replace("knight assets lab-001 r1\n", f"{PASS_CI}\n", 1))
+    assert errors == [f"{GUIDE}:{line}: {FORM}"]
+
+
+def test_a_call_file_git_does_not_track_fails(tmp_path):
     mod = _module(tmp_path)
-    for name in (GUIDE, LAB_SCOPE):
+    for name in (GUIDE, LAB_SCOPE, LAB_CALL):
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO / name, tmp_path / name)
     gitrepo.init(tmp_path)
-    gitrepo.stage(tmp_path, GUIDE)
+    gitrepo.stage(tmp_path, GUIDE, LAB_SCOPE)
+    errors: list[str] = []
+    mod.check_quickstart(errors)
+    assert errors == [f"{LAB_CALL}: missing or not tracked; the quickstart runs it as its only call"]
+
+
+def test_a_lab_scope_git_does_not_track_fails(tmp_path):
+    mod = _module(tmp_path)
+    for name in (GUIDE, LAB_SCOPE, LAB_CALL):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO / name, tmp_path / name)
+    gitrepo.init(tmp_path)
+    gitrepo.stage(tmp_path, GUIDE, LAB_CALL)
     errors: list[str] = []
     mod.check_quickstart(errors)
     assert errors == [f"{LAB_SCOPE}: missing or not tracked; the quickstart copies it as its only scope"]
@@ -521,8 +595,8 @@ def test_each_ci_form_names_the_one_quickstart_form_it_may_replace():
 
 
 PIN = "a quickstart-ci block whose forms do not stand in for the quickstart block just before it"
-DOCTOR = "knight doctor --role lanes --key /tmp/operator.key"
-ANCHOR = "knight anchor init --pub /tmp/operator.pub --scope /tmp/lab.yaml"
+DOCTOR = "knight doctor --role lanes --key ~/knight-lab/operator.key"
+ANCHOR = "knight anchor init --pub ~/knight-lab/operator.pub --scope ~/knight-lab/lab.yaml"
 
 
 @pytest.mark.parametrize(("edit", "after"), [
@@ -545,7 +619,7 @@ def test_a_quickstart_ci_block_that_stands_in_for_other_forms_fails(guide, edit,
 
 ANCHOR_CI_BLOCK = f"```sh quickstart-ci\n{ANCHOR_CI}\n```\n"
 ANCHOR_PAIR = f"```sh quickstart\n{ANCHOR}\n```\n\n{ANCHOR_CI_BLOCK}"
-TOML_BLOCK = f"```sh quickstart\n{KNIGHT_TOML}\n```\n"
+OPA_BLOCK = "```sh quickstart\nknight opa install\n```\n"
 
 
 @pytest.mark.parametrize(("edit", "pinned"), [
@@ -553,9 +627,9 @@ TOML_BLOCK = f"```sh quickstart\n{KNIGHT_TOML}\n```\n"
     (lambda text: text.replace(ANCHOR_CI_BLOCK, f"{ANCHOR_CI_BLOCK}\n{ANCHOR_PAIR}\n{ANCHOR_PAIR}"), True),
     (lambda text: text.replace("## 1. Install Knight\n", "```sh quickstart\nknight lab status\n```\n\n## 1. Install Knight\n"),
      True),
-    (lambda text: text.replace(TOML_BLOCK, f"{TOML_BLOCK}\n{TOML_BLOCK}"), True),
+    (lambda text: text.replace(OPA_BLOCK, f"{OPA_BLOCK}\n{OPA_BLOCK}"), True),
 ], ids=["export-after-the-doctor-with-the-pin-removed", "the-anchor-step-twice-more", "a-new-first-block",
-        "a-second-knight-toml-append"])
+        "a-second-opa-install"])
 def test_a_guide_whose_script_for_ci_differs_from_the_committed_file_fails(guide, monkeypatch, edit, pinned):
     # Every line passes its own rules, so only the committed file holds what CI runs: a line swapped, added, repeated
     # or moved shows as that file's own diff. The first case is the pin's own, with the pin taken out.
@@ -600,11 +674,11 @@ def test_the_check_holds_what_quickstart_main_prints_to_the_committed_file(guide
 
 def test_a_committed_script_for_ci_git_does_not_track_fails(tmp_path):
     mod = _module(tmp_path)
-    for name in (GUIDE, LAB_SCOPE, CI_SCRIPT):
+    for name in (GUIDE, LAB_SCOPE, LAB_CALL, CI_SCRIPT):
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO / name, tmp_path / name)
     gitrepo.init(tmp_path)
-    gitrepo.stage(tmp_path, GUIDE, LAB_SCOPE)
+    gitrepo.stage(tmp_path, GUIDE, LAB_SCOPE, LAB_CALL)
     errors: list[str] = []
     mod.check_quickstart(errors)
     assert errors == [f"{CI_SCRIPT}: missing or not tracked; it holds the script a CI job runs for the guide"]
@@ -948,7 +1022,7 @@ def test_the_lab_job_runs_the_check_before_it_writes_or_runs_the_guide_script():
 def test_the_ci_form_is_a_quickstart_ci_block_in_the_guide(capsys):
     lines = _ci_script(capsys)
     assert 'knight tools install --accept-lock "$(knight tools lock-hash)"' in lines
-    assert "knight anchor init --print-only --pub /tmp/operator.pub --scope /tmp/lab.yaml | bash" in lines
+    assert "knight anchor init --print-only --pub ~/knight-lab/operator.pub --scope ~/knight-lab/lab.yaml | bash" in lines
     assert 'export PYTHONPATH="$PWD/src"' in lines
     assert not [line for line in lines if "--admin" in line or line in ("knight tools install", "pip install -e .")]
     # The job takes every CI form from the guide: its own step installs nothing, writes no anchor and consents to no

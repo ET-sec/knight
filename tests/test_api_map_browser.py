@@ -810,7 +810,7 @@ def test_in_the_image_a_replys_cookie_never_rides_a_load_and_the_cookie_store_ra
     # Page 2's cookie is set before its images are asked for, so each clear
     # before a request is let through removes it, and none of its requests may carry a cookie. Page 1 writes the jar in a
     # loop that does not wait for its images, so a write can land between a clear and its send: that is the race the
-    # mapper's docstring and LIMITATIONS name, which only the read-only relay holds. Page 1 is held here to what the
+    # mapper's docstring and known-gaps.md name, which only the read-only relay holds. Page 1 is held here to what the
     # first wall promises (its load reached the origin and its page line is printed), and the count of its requests
     # that carried the token is printed, not asserted: "no request carries a cookie" is asserted behind the relay, in the
     # commit that wires it. The mapper sends every http URL to the relay's address, so the stand-in

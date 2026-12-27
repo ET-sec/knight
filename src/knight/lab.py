@@ -24,7 +24,7 @@ in a wording Knight has captured (daemons.IPV6_REFUSED: a daemon or runner
 with no IPv6 address pool, or IPv6 not supported or off), `up` brings the
 lab up from `lab/compose.yaml` alone and says it carries IPv4 only, so
 every IPv4 test still runs. Docker Desktop's wording in its IPv4 only mode
-was never captured, so there the up may fail instead (LIMITATIONS.md). Knight reads the families the
+was never captured, so there the up may fail instead (docs/engineering/known-gaps.md). Knight reads the families the
 lab carries from the network's subnets (container.Backend.lab_subnets).
 
 On knight-net the lab is Juice Shop alone, started by

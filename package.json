@@ -1,8 +1,7 @@
 {
-  "name": "knight-docs-tooling",
+  "name": "knight-passkey-browser-test",
   "private": true,
-  "description": "Renders the diagrams in docs/diagrams",
+  "description": "The browser of the opt-in passkey test (tests/test_passkey_browser.py)",
   "type": "module",
-  "scripts": { "diagrams": "node scripts/render-diagrams.mjs" },
   "devDependencies": { "playwright": "1.65.0" }
 }

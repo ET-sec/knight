@@ -21,7 +21,7 @@ under the record field the parser names, so no body field is named here. The fix
 shape keeper: each string leaf becomes a marker, except an empty one, a number, a time, a hash, an address (added to
 the ledger as itself), a word of Knight's vocabulary (`vocabulary`), and a URL or a path, whose scheme, host and port
 are kept and whose path and each query name and value become markers. A path is marked as one segment, so a marker
-is a whole value; the sanitized tier learns values whole, and LIMITATIONS says a part of one quoted alone is not caught.
+is a whole value; the sanitized tier learns values whole, and known-gaps.md says a part of one quoted alone is not caught.
 
 `build` records what `report.build` was handed through spies on its readers (`SPIED`) and its own arguments, so a
 reader it starts calling later is walked too once it is spied on. The quoting step then writes every S marker, each
@@ -338,7 +338,7 @@ class Marker:
 
 AWKWARD_KINDS = ("path", "param", "query_value", "excerpt", "owner")
 AWKWARD_SHAPES = ("markdown", "upper", "space", "non_ascii", "percent", "prefix", "three")
-SHORT = "short: a value under 4 characters is left alone unless it is shaped like a path, URL, address or host (LIMITATIONS)"
+SHORT = "short: a value under 4 characters is left alone unless it is shaped like a path, URL, address or host (known-gaps.md)"
 STATEMENT = "the report prints no attestation statement"
 VERSION = "version: the digits and dots a platform wrote about itself, which the scout parser keeps and the report prints in both tiers by design"
 PROBE = ("probe: a garak probe name garak_report_v1 keeps only from its class table (parse.GARAK_PROBE_CLASSES), so it holds no "

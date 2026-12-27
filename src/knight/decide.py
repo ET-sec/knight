@@ -33,7 +33,7 @@ what its rounds earned, and serving it first keeps bound A, which the owner set 
 section 9.5 of the system design: the head of P4 starts within its expected slot-seconds over P4's share of the slots,
 plus one full turn of the busy slots, the time until every slot busy when it became the head has freed once
 (tests/property/test_decide_properties.py). The design's first bound, which added only the time for the next slot to
-free, is not met: P4 may have no credit ready when that slot frees (LIMITATIONS.md). When neither can pay,
+free, is not met: P4 may have no credit ready when that slot frees (docs/engineering/known-gaps.md). When neither can pay,
 whole rounds run until one can, and each round pays its quantum to each class that has a head; a class whose every
 waiting call is blocked earns nothing, so it banks no credit to burst with once it is free. A class with no waiting
 call, at the start of a tick or once its last call starts, carries no credit. The new credits come back in

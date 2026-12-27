@@ -2,9 +2,6 @@
 
 Each check prints the file and line it objects to. Exit code is non-zero if
 any check fails. Run locally with: python scripts/check_repo.py
-
-After `npm run diagrams`, record what was rendered with:
-python scripts/check_repo.py --record-renders
 """
 import os
 import sys
@@ -134,7 +131,6 @@ import posixpath  # noqa: E402
 import re  # noqa: E402
 import shlex  # noqa: E402
 import subprocess  # noqa: E402
-import tempfile  # noqa: E402
 import tomllib  # noqa: E402
 import unicodedata  # noqa: E402
 from collections.abc import Callable, Iterable, Iterator  # noqa: E402
@@ -180,8 +176,6 @@ if __name__ == "__main__":
 ROOT = Path(__file__).resolve().parent.parent
 # images.py, whose `STAGED` table check_extra_builds reads without importing the module.
 IMAGES_SOURCE = ROOT / "src" / "knight" / "images.py"
-DIAGRAMS = ROOT / "docs/diagrams"
-RENDERED = DIAGRAMS / ".rendered.json"
 SCHEMA = ROOT / "schemas/scope.schema.json"
 # The injection suite asks the gate on the real clock (tests/injection/mutate.py), so its window is checked too.
 INJECTION_SCOPE = "tests/injection/data/scope.yaml"
@@ -257,8 +251,8 @@ def check_writing(errors: list[str]) -> None:
                 errors.append(f"{rel(path)}:{n}: banned word '{m.group(0)}'")
             if m := CLAIMS.search(prose):
                 errors.append(f"{rel(path)}:{n}: compliance claim '{m.group(0)}'")
-    # Diagram sources carry visible text too.
-    for path in under(DIAGRAMS / "src", "*.html"):
+    # A picture's source carries visible text too, wherever it stands under docs/.
+    for path in [ROOT / n for n in tracked.files(ROOT) if n.startswith("docs/") and n.endswith((".html", ".svg"))]:
         for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             text = html.unescape(re.sub(r"<[^>]+>", " ", line))
             if DASHES.search(text):
@@ -1275,64 +1269,6 @@ def check_lane_index(errors: list[str], lanes: set[str]) -> None:
                 errors.append(f"docs/tools/README.md:{n}: lane '{lane}' is not in catalog/tools.yaml")
     for lane in sorted(lanes - seen):
         errors.append(f"docs/tools/README.md: catalog lane '{lane}' is missing from the index table")
-
-
-# --- diagrams --------------------------------------------------------------
-
-
-def diagram_sources() -> dict[str, str]:
-    src = DIAGRAMS / "src"
-    files = under(src, "*.html") + under(src, "*.css")
-    return {rel(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
-
-
-def record_renders() -> None:
-    sources = diagram_sources()
-    RENDERED.write_text(json.dumps({"sources": sources}, indent=2) + "\n", encoding="utf-8")
-    print(f"recorded {len(sources)} diagram sources in {rel(RENDERED)}")
-
-
-def check_diagrams(errors: list[str], warnings: list[str]) -> None:
-    current = diagram_sources()
-    if not RENDERED.exists():
-        warnings.append(
-            f"diagrams: {rel(RENDERED)} does not exist yet, so renders cannot be compared with their sources; "
-            "run npm run diagrams, then python scripts/check_repo.py --record-renders"
-        )
-    else:
-        recorded = json.loads(RENDERED.read_text(encoding="utf-8")).get("sources", {})
-        for path, digest in current.items():
-            if recorded.get(path) != digest:
-                errors.append(f"diagrams: {path} changed since the last render (npm run diagrams, then --record-renders)")
-        for path in sorted(set(recorded) - set(current)):
-            errors.append(f"diagrams: {path} was rendered but no longer exists; re-render")
-    check_lane_views(errors)
-
-
-def check_lane_views(errors: list[str]) -> None:
-    """The lane view sources equal what scripts/make_lane_views.py writes."""
-    generator = ROOT / "scripts/make_lane_views.py"
-    if not generator.exists():
-        return
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        (root / "scripts").mkdir()
-        (root / "docs/diagrams/src").mkdir(parents=True)
-        copy = root / "scripts" / generator.name
-        copy.write_bytes(generator.read_bytes())
-        run = subprocess.run([sys.executable, str(copy)], capture_output=True, text=True, timeout=120, check=False)
-        if run.returncode != 0:
-            errors.append(f"diagrams: scripts/make_lane_views.py failed: {run.stderr.strip()[-200:]}")
-            return
-        # This reads the generator's own output in its temporary folder, which git does not track by design.
-        # The copy in the repository counts only when git tracks it.
-        have = set(tracked.files(ROOT))
-        for out in sorted((root / "docs/diagrams/src").glob("*.html")):
-            mine = DIAGRAMS / "src" / out.name
-            if mine.relative_to(ROOT).as_posix() not in have:
-                errors.append(f"diagrams: src/{out.name} is not tracked; run scripts/make_lane_views.py and git add it")
-            elif mine.read_bytes() != out.read_bytes():
-                errors.append(f"diagrams: src/{out.name} differs from scripts/make_lane_views.py output; run it")
 
 
 # --- scope files -----------------------------------------------------------
@@ -3065,7 +3001,7 @@ INSTALLS_ITSELF = "tests/live/test_tools_install_live.py"
 # lab whole and in order.
 LAB_ONLY_STEPS = {
     "gVisor runtime tests": "the gVisor runtime tests (tests/test_runsc.py under KNIGHT_RUNSC_TESTS) run in lab only",
-    "The quickstart guide's commands, with its three CI forms, from a fresh Knight home through the first lab scan": "the quickstart step (scripts/check_quickstart.py then the guide's commands through the first lab scan) runs in lab only",
+    "The quickstart guide's commands, with its CI forms, from a fresh Knight home through the first lab scan": "the quickstart step (scripts/check_quickstart.py then the guide's commands through the first lab scan) runs in lab only",
 }
 
 
@@ -3193,7 +3129,7 @@ LAB_LISTING_STEP = {
 
 LAB_RUN_10 = 'dir=/var/lib/knight-witness\npid="$(sudo cat "$dir/tcpdump.pid" 2>/dev/null || true)"\nif [ -z "$pid" ]; then echo "no capture was started, so there is no witness"; exit 1; fi\nsudo kill -INT "$pid" || true\nfor _ in $(seq 1 50); do sudo kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done\nsudo ls -l "$dir"\nsudo cat "$dir/tcpdump.log"\nif sudo grep -Eq \'^[1-9][0-9]* packets dropped by kernel\' "$dir/tcpdump.log"; then echo "the capture dropped packets, so it cannot witness"; exit 1; fi\nif ! sudo grep -Eq \'^0 packets dropped by kernel\' "$dir/tcpdump.log"; then echo "the capture printed no drop count, so it cannot vouch for what it saw"; exit 1; fi\n'
 
-LAB_RUN_QUICKSTART = 'set -euo pipefail\nPYTHONPATH=src python scripts/check_quickstart.py\nwork="$(mktemp -d)"\nexport KNIGHT_HOME="$work/home"\nmkdir "$work/bin"\nprintf \'#!/bin/sh\\nexec %s -m knight.cli "$@"\\n\' "$(command -v python)" > "$work/bin/knight"\nchmod 0755 "$work/bin/knight"\nexport PATH="$work/bin:$PATH"\npython scripts/quickstart.py docs/quickstart.md --ci > "$work/quickstart.sh"\ncat "$work/quickstart.sh"\nstart=$(date +%s)\ncode=0\nbash -euo pipefail "$work/quickstart.sh" 2>&1 | tee "$work/quickstart.log" || code=$?\necho "the quickstart script exited ${code} after $(( $(date +%s) - start )) seconds"\ntest "$code" -eq 0\ngrep -qx done "$work/quickstart.log" || { echo "the scan printed no done line, so it did not finish"; exit 1; }\ngrep -Eq \'^chain intact: [1-9][0-9]* entries$\' "$work/quickstart.log" || { echo "knight audit verify printed no intact chain"; exit 1; }\n'
+LAB_RUN_QUICKSTART = 'set -euo pipefail\nPYTHONPATH=src python scripts/check_quickstart.py\nwork="$(mktemp -d)"\nexport KNIGHT_HOME="$work/home"\nmkdir "$work/bin"\nprintf \'#!/bin/sh\\nexec %s -m knight.cli "$@"\\n\' "$(command -v python)" > "$work/bin/knight"\nchmod 0755 "$work/bin/knight"\nexport PATH="$work/bin:$PATH"\n( umask 077 && od -An -N24 -tx1 /dev/urandom | tr -d \' \\n\' > "$work/passphrase" && echo >> "$work/passphrase" )\nexport KNIGHT_PASSPHRASE_FILE="$work/passphrase"\npython scripts/quickstart.py docs/quickstart.md --ci > "$work/quickstart.sh"\ncat "$work/quickstart.sh"\nstart=$(date +%s)\ncode=0\nbash -euo pipefail "$work/quickstart.sh" 2>&1 | tee "$work/quickstart.log" || code=$?\necho "the quickstart script exited ${code} after $(( $(date +%s) - start )) seconds"\ntest "$code" -eq 0\ngrep -qx done "$work/quickstart.log" || { echo "the scan printed no done line, so it did not finish"; exit 1; }\ngrep -Eq \'^chain intact: [1-9][0-9]* entries$\' "$work/quickstart.log" || { echo "knight audit verify printed no intact chain"; exit 1; }\n'
 
 LAB_RUN_FALCO = 'root="$(python -c \'import getpass, pathlib, tempfile; print(pathlib.Path(tempfile.gettempdir(), "pytest-of-" + getpass.getuser()))\')"\nmkdir -p "$RUNNER_TEMP/joust"\nfind "$root" -name falco-alerts.json -type f -exec cp {} "$RUNNER_TEMP/joust/" \\; || true\n'
 
@@ -3299,7 +3235,7 @@ LAB_STEPS = [
         'run': 'python -m pytest -q -rs tests/test_runsc.py',
     },
     {
-        'name': "The quickstart guide's commands, with its three CI forms, from a fresh Knight home through the first lab scan",
+        'name': "The quickstart guide's commands, with its CI forms, from a fresh Knight home through the first lab scan",
         'run': LAB_RUN_QUICKSTART,
     },
     LAB_LISTING_STEP,
@@ -5493,7 +5429,7 @@ _REF = rf"(?:\d+\.\d+[a-z]?|\d+[A-Z])\b(?:/\d+\b)?{_PR}"
 _REFS = rf"{_REF}(?:(?:,\s*|,?\s+and\s+){_REF})*"
 # The shapes that speak of a slice as still to come: a verb before it ("until slice N.M", "a later step of", "waits
 # for", "planned for", "reserved for", "deferred to", "lands in", "left for"; the item form needs no "slice"), a verb
-# after it ("slice N.M adds", "will add", "lands", "merges"), and the closer cell of a LIMITATIONS.md row
+# after it ("slice N.M adds", "will add", "lands", "merges"), and the closer cell of a docs/engineering/known-gaps.md row
 # ("| Slice N.M: what closes it", or after a semicolon in that cell).
 STALE_SLICE = re.compile(
     r"\b(?i:until|(?:a\s+)?later\s+steps?\s+of|waits?\s+for|planned\s+for|reserved\s+for|deferred\s+to|lands?\s+in"
@@ -5699,7 +5635,7 @@ IMPORT_PATH_UNCHECKED = {
 # check_shadowing in `enforce`, makes a locked distribution this Python lacks an error unless its marker leaves it out
 # on this platform, and a row that differs from the installed distribution's modules an error. The unit test shards
 # install requirements-dev.txt and tests/test_check_repo_tracked.py enforces it, though until the debut the shards
-# skip on a pull request, which leaves that proof to the developer's own run of the suite there (LIMITATIONS.md, Known
+# skip on a pull request, which leaves that proof to the developer's own run of the suite there (docs/engineering/known-gaps.md, Known
 # gaps); repo-checks installs scripts/requirements.txt and run() enforces it on a GitHub runner. In the plain mode, as
 # in the pre-commit hook, each locked distribution this Python lacks is named in one warning that says which job proves
 # its row.
@@ -5818,7 +5754,7 @@ STDLIB_NAMES = frozenset("""
 # cffi/lock.py, cffi/cparser.py and sortedcontainers/sortedlist.py import only on Python 2 or with no _thread;
 # importlib_resources, which jsonschema_specifications/_core.py imports only when importlib.resources has no files;
 # and execnet's import from __main__, the program already running. What this cannot know, such as an optional import
-# a later release adds, is in LIMITATIONS.md, Known gaps.
+# a later release adds, is in docs/engineering/known-gaps.md, Known gaps.
 OPTIONAL_IMPORTS: dict[str, tuple[str, str]] = {
     "bcrypt": ("cryptography", "cryptography/hazmat/primitives/serialization/ssh.py"),
     "setuptools": ("cffi", "cffi/_shimmed_dist_utils.py"),
@@ -7006,7 +6942,7 @@ def check_data_map(errors: list[str]) -> None:
             found_errors.append(f"{at}: row {rid} has class {cls!r}; the classes are A to F")
         if (cls in DATA_GAP_CLASSES and (cap == "none" or str(lifetime).startswith("kept")) and not row.get("gap")):
             found_errors.append(f"{at}: row {rid} is class {cls} with cap {cap!r} and lifetime {lifetime!r} and names no gap;"
-                          " name the data method gap or the LIMITATIONS.md entry it falls under")
+                          " name the data method gap or the docs/engineering/known-gaps.md entry it falls under")
         sites = row.get("sites", ())
         for site in sites if isinstance(sites, tuple) else [sites]:
             if isinstance(site, tuple) and len(site) == 2 and all(isinstance(part, str) for part in site):
@@ -7035,8 +6971,7 @@ def check_data_map(errors: list[str]) -> None:
 
 
 def _check_data_map_page(errors: list[str]) -> None:
-    """docs/data-map.md equals what scripts/make_data_map.py prints from the data map, as check_lane_views holds the
-    lane views to their generator. The printer runs isolated (python -I) and loads the table by path; a tree that
+    """docs/data-map.md equals what scripts/make_data_map.py prints from the data map. The printer runs isolated (python -I) and loads the table by path; a tree that
     tracks no printer is not held to a page."""
     names = tracked.files(ROOT)
     if DATA_MAP_PRINTER not in names:
@@ -8196,7 +8131,6 @@ def main() -> int:
         action="store_true",
         help="fail on tools and bundled authorization data past their review date, and on example scopes and the injection suite's scope whose window has ended",
     )
-    ap.add_argument("--record-renders", action="store_true", help="record diagram source hashes after npm run diagrams")
     ap.add_argument("--record-long-functions", action="store_true",
                     help=f"write {LONG_FUNCTIONS} as the tree stands, only when changes are merged")
     args = ap.parse_args()
@@ -8231,9 +8165,6 @@ def run(args: argparse.Namespace) -> int:
         print(STOPPED)
         print(f"{len(errors)} errors, {len(lock_lines)} warnings")
         return 1
-    if args.record_renders:
-        record_renders()
-        return 0
     # Read with a default: a caller that builds the arguments by hand, as the checker's own tests do, names only the
     # flags it uses.
     if getattr(args, "record_long_functions", False):
@@ -8247,7 +8178,6 @@ def run(args: argparse.Namespace) -> int:
     check_key_delivery(errors)
     check_parsers(errors)
     check_verification(errors)
-    check_diagrams(errors, warnings)
     check_scopes(errors, warnings, args.strict_freshness)
     check_authorization_data(errors, warnings, args.strict_freshness)
     check_trust_pins(errors)

@@ -227,7 +227,7 @@ def test_ai_1_plans_each_garak_module_on_each_listed_endpoint_and_none_for_an_un
 
 # ai-1 is frozen, and it keys a finished garak call by its probes module and port alone,
 # so a finished fixed-probes call that names a suffix counts its module done on that endpoint and ai-1 plans no plain run
-# of that module there. This shows the behaviour as it is; LIMITATIONS.md names it, and the owner decides whether a later
+# of that module there. This shows the behaviour as it is; docs/engineering/known-gaps.md names it, and the owner decides whether a later
 # rule set changes it.
 def test_ai_1_counts_a_finished_suffixed_garak_call_as_its_module_done_and_plans_no_plain_run_of_it():
     nodes = [lists_node(ai_endpoints=[GARAK_ENDPOINT])]

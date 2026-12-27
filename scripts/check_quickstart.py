@@ -9,7 +9,7 @@ of the forms of its block fails in fixed words. A form is fixed text with named 
 letters, digits, dot, underscore, slash and hyphen alone, [A-Za-z0-9._/-]+, so no quote, dollar, brace, backslash or
 other character the shell reads differently can stand in one. A form holds single spaces, and no line is stripped to
 match one. Each non-blank line of a block is held to the forms as written, so a line that ends in a backslash, which
-the shell joins to the next, equals none. The cp line, the export, the echo and printf lines and the one word with a
+the shell joins to the next, equals none. The mkdir line, the cp line, the export, the passphrase file a quickstart-ci form reads and the one word with a
 $ a knight command holds, "$(knight tools lock-hash)", are fixed text in their forms.
 A line that equals a form is then read by the rules below, Knight's own parser among them, as a second layer. The
 check fails on:
@@ -17,23 +17,24 @@ check fails on:
 - a knight command that Knight's own parser, build_parser in src/knight/cli.py, does not take, and a --help or
   --version token, since each prints and exits before the parser reads the rest, and a knight run without exactly
   one of --call and --calls, which its handler refuses after the parser has taken it;
-- a first word other than knight, cp, echo, printf and export, with one exception, the install line
+- a first word other than knight, mkdir, cp and export, with one exception, the install line
   `pip install -e .`, and an export other than the install's CI form, export PYTHONPATH="$PWD/src";
-- sudo, a backtick, and every shell operator, with three exceptions: an echo or printf line may write the call file,
-  /tmp/scan.json, the printf line of step 3, a form with no slot, may append file custody to knight.toml, and a
-  quickstart-ci block may pipe what knight anchor init --print-only prints into bash, with no --admin, --state or
-  --group;
+- sudo, a backtick, and every shell operator, with two exceptions, both in quickstart-ci blocks alone: a block may
+  pipe what knight anchor init --print-only prints into bash, with no --admin, --state or --group, and a knight
+  command may end in --passphrase-fd 3 with descriptor 3 read from the file KNIGHT_PASSPHRASE_FILE names, the job's
+  throwaway passphrase, so a CI job keeps the evidence key under passphrase custody with no terminal;
 - pip anywhere in the script a CI job runs, scripts/quickstart.py --ci, so the install has its quickstart-ci form;
 - a quickstart-ci block whose lines' forms do not name, in order, the forms of the quickstart block just before it,
   which it replaces in that script: each form of quickstart-ci blocks alone names the one quickstart form it may
   replace, so a CI form cannot stand in for a step the guide shows and CI would then never run;
-- a $' quote, and a % in a printf line other than the one that writes knight.toml, since each can stand for a
-  character the check never read;
+- a $' quote, since it can stand for a character the check never read;
 - a command substitution other than "$(knight ...)" around one command the parser takes;
 - a host name (a dotted name whose last label is no file suffix such as yaml or json), an address or the host of a
   link other than juice-shop.lab.test and localhost, a call written as
   JavaScript Object Notation (JSON) whose target is not the lab;
 - a lab scope, examples/scope/lab.yaml, whose targets are not exactly juice-shop.lab.test;
+- a call file, examples/calls/lab-scan.json, the one call the guide runs, other than CALL byte for byte, its line
+  end included, so its tool, lane and inputs are held as its target is;
 - once nothing else fails, a script other than the committed file tests/fixtures/quickstart/ci-script.sh, byte for
   byte, as scripts/quickstart.py --ci prints it for the guide, its main run in process with the lab job's arguments,
   and a main that exits nonzero. That file is the script a CI job runs, so a change to it is a change to what CI runs:
@@ -79,20 +80,22 @@ ROOT = HERE.parent
 CLI_SRC = HERE.parent / "src"
 GUIDE = quickstart.GUIDE
 LAB_SCOPE = "examples/scope/lab.yaml"
+# The one call the guide runs, a file the guide reads by its path and never writes.
+LAB_CALL = "examples/calls/lab-scan.json"
 # The script a CI job runs for the guide, as scripts/quickstart.py --ci prints it, committed so that a change to it
 # is reviewed as its own diff.
 CI_SCRIPT = "tests/fixtures/quickstart/ci-script.sh"
 LAB_TARGET = "juice-shop.lab.test"
 HOSTS = frozenset({LAB_TARGET, "localhost"})
-FIRST_WORDS = ("knight", "cp", "echo", "printf", "export")
+FIRST_WORDS = ("knight", "mkdir", "cp", "export")
 INSTALL = ["pip", "install", "-e", "."]
-WRITERS = ("echo", "printf")
-REDIRECTS = (">", ">>")
-# The one file a writer line may write, and the one line that may write knight.toml, held to its exact text.
-CALL_FILE = "/tmp/scan.json"
+# The one call the guide runs, the whole of examples/calls/lab-scan.json, held byte for byte with its line end.
+CALL = '{"engagement":"lab-001","run_id":"r1","lane":"scout","tool":"nmap","target":"juice-shop.lab.test","inputs":{"port_profile":"top100"}}\n'
+# How a quickstart-ci form gives a command the passphrase: descriptor 3, read from the file the CI job names.
+PASSPHRASE_FD = '--passphrase-fd 3 3<"$KNIGHT_PASSPHRASE_FILE"'
+FROM_FILE = ["--passphrase-fd", "3", "3", "<", "$KNIGHT_PASSPHRASE_FILE"]
 # The one cp line, a form with no slot, so no option, other source or other destination passes.
-COPY = f"cp {LAB_SCOPE} /tmp/lab.yaml"
-KNIGHT_TOML = r'''printf '[evidence]\ncustody = "file"\n' >> "${KNIGHT_HOME:-$HOME/.knight}/knight.toml"'''
+COPY = f"cp {LAB_SCOPE} ~/knight-lab/lab.yaml"
 # The one export, the install's CI form, and the one word with a $ a knight command holds, fixed text in its form.
 EXPORT = 'export PYTHONPATH="$PWD/src"'
 LOCK_HASH = "$(knight tools lock-hash)"
@@ -133,9 +136,8 @@ Parse = Callable[[list[str]], Any]
 # A slot takes one value of these characters and no other; the shell reads none of them as more than itself.
 SLOT = "[A-Za-z0-9._/-]+"
 FORM = "a command line that is none of the allowed forms"
-CALL_LINE = ('''echo '{"engagement":"lab-001","run_id":"r1","lane":"scout","tool":"nmap","target":"juice-shop.lab.test",'''
-             '''"inputs":{"port_profile":"top100"}}' > /tmp/scan.json''')
-SCAN = "knight run --scope /tmp/lab.yaml --pub /tmp/operator.pub --call /tmp/scan.json"
+SCAN = "knight run --scope ~/knight-lab/lab.yaml --pub ~/knight-lab/operator.pub --call examples/calls/lab-scan.json"
+EVIDENCE = "knight evidence migrate lab-001 --scope ~/knight-lab/lab.yaml --pub ~/knight-lab/operator.pub"
 
 
 class Slot(NamedTuple):
@@ -157,7 +159,7 @@ class Form(NamedTuple):
 
 ENGAGEMENT, RUN_ID = Slot("engagement"), Slot("run_id")
 # The allow list. A slot stands only where the guide has a value a reader may change and any value of SLOT's
-# characters is safe from the shell there: the engagement and the run the read only commands of step 11 name. Such a
+# characters is safe from the shell there: the engagement and the run the read only commands of step 10 name. Such a
 # value can still be an option, a help token, a host or an address, which the parser, exits and host rules after the
 # match refuse. Every other line is fixed text, its paths included, since another path could sign, copy or run another
 # scope or key.
@@ -165,28 +167,33 @@ FORMS = (
     Form("step 1, the install", ("pip install -e .",)),
     Form("step 1, the install's CI form", (EXPORT,), (quickstart.CI,), "step 1, the install"),
     Form("step 2, the OPA release", ("knight opa install",)),
-    Form("step 3, file custody in knight.toml", (KNIGHT_TOML,)),
-    Form("step 4, the copy of the lab scope", (COPY,)),
-    Form("step 4, the operator key pair", ("knight scope keygen --private /tmp/operator.key --public /tmp/operator.pub",)),
-    Form("step 4, the signature of the copy", ("knight scope sign /tmp/lab.yaml --key /tmp/operator.key",)),
-    Form("step 5, the check of the machine", ("knight doctor --role lanes --key /tmp/operator.key",)),
-    Form("step 6, the anchor", ("knight anchor init --pub /tmp/operator.pub --scope /tmp/lab.yaml",)),
-    Form("step 6, the anchor's CI form",
-         ("knight anchor init --print-only --pub /tmp/operator.pub --scope /tmp/lab.yaml | bash",), (quickstart.CI,),
-         "step 6, the anchor"),
-    Form("step 6, the check of the anchor", ("knight anchor check",)),
-    Form("step 7, the tools install", ("knight tools install",)),
-    Form("step 7, the tools install's CI form", (f'knight tools install --accept-lock "{LOCK_HASH}"',), (quickstart.CI,),
-         "step 7, the tools install"),
-    Form("step 8, the lab's start", ("knight lab up",)),
-    Form("step 8, the lab's status", ("knight lab status",)),
-    Form("step 9, the call file", (CALL_LINE,)),
-    Form("step 9, the dry run", (f"{SCAN} --dry-run",)),
-    Form("step 10, the scan", (SCAN,)),
-    Form("step 11, the assets", ("knight assets ", ENGAGEMENT, " ", RUN_ID)),
-    Form("step 11, the graph", ("knight graph ", ENGAGEMENT)),
-    Form("step 11, the check of the audit chain", ("knight audit verify ", ENGAGEMENT)),
-    Form("step 12, the lab's end", ("knight lab down",)),
+    Form("step 3, the folder of your own", ("mkdir -p -m 700 ~/knight-lab",), (quickstart.RUN, quickstart.CI)),
+    Form("step 3, the copy of the lab scope", (COPY,), (quickstart.RUN, quickstart.CI)),
+    Form("step 3, the operator key pair", ("knight scope keygen --private ~/knight-lab/operator.key --public ~/knight-lab/operator.pub",),
+         (quickstart.RUN, quickstart.CI)),
+    Form("step 3, the signature of the copy", ("knight scope sign ~/knight-lab/lab.yaml --key ~/knight-lab/operator.key",), (quickstart.RUN, quickstart.CI)),
+    Form("step 3, the evidence key", (EVIDENCE,)),
+    Form("step 3, the evidence key's CI form", (f"{EVIDENCE} {PASSPHRASE_FD}",), (quickstart.CI,), "step 3, the evidence key"),
+    Form("step 4, the check of the machine", ("knight doctor --role lanes --key ~/knight-lab/operator.key",)),
+    Form("step 5, the anchor", ("knight anchor init --pub ~/knight-lab/operator.pub --scope ~/knight-lab/lab.yaml",)),
+    Form("step 5, the anchor's CI form",
+         ("knight anchor init --print-only --pub ~/knight-lab/operator.pub --scope ~/knight-lab/lab.yaml | bash",), (quickstart.CI,),
+         "step 5, the anchor"),
+    Form("step 5, the check of the anchor", ("knight anchor check",)),
+    Form("step 6, the tools install", ("knight tools install",)),
+    Form("step 6, the tools install's CI form", (f'knight tools install --accept-lock "{LOCK_HASH}"',), (quickstart.CI,),
+         "step 6, the tools install"),
+    Form("step 7, the lab's start", ("knight lab up",)),
+    Form("step 7, the lab's status", ("knight lab status",)),
+    Form("step 8, the dry run", (f"{SCAN} --dry-run",)),
+    Form("step 9, the scan", (SCAN,)),
+    Form("step 10, the assets", ("knight assets ", ENGAGEMENT, " ", RUN_ID)),
+    Form("step 10, the assets' CI form", ("knight assets ", ENGAGEMENT, " ", RUN_ID, f" {PASSPHRASE_FD}"), (quickstart.CI,),
+         "step 10, the assets"),
+    Form("step 10, the graph", ("knight graph ", ENGAGEMENT)),
+    Form("step 10, the graph's CI form", ("knight graph ", ENGAGEMENT, f" {PASSPHRASE_FD}"), (quickstart.CI,), "step 10, the graph"),
+    Form("step 10, the check of the audit chain", ("knight audit verify ", ENGAGEMENT), (quickstart.RUN, quickstart.CI)),
+    Form("step 11, the lab's end", ("knight lab down",)),
 )
 PATTERNS = tuple(re.compile("".join(SLOT if isinstance(part, Slot) else re.escape(part) for part in form.parts))
                  for form in FORMS)
@@ -222,6 +229,7 @@ def check_quickstart(errors: list[str]) -> None:
         errors.append(str(exc))
         return
     _check_scope(errors, names)
+    _check_call(errors, names)
     if GUIDE not in names:
         errors.append(f"{GUIDE}: missing or not tracked; the quickstart guide is checked here")
         return
@@ -313,6 +321,14 @@ def _check_scope(errors: list[str], names: set[str]) -> None:
                       f"[{LAB_TARGET}]")
 
 
+def _check_call(errors: list[str], names: set[str]) -> None:
+    if LAB_CALL not in names:
+        errors.append(f"{LAB_CALL}: missing or not tracked; the quickstart runs it as its only call")
+        return
+    if (ROOT / LAB_CALL).read_bytes() != CALL.encode("utf-8"):
+        errors.append(f"{LAB_CALL}: the quickstart runs one call, and this file is not that call")
+
+
 def _cli() -> tuple[Parse | None, str | None]:
     """This checkout's parse_args, or None and the reason it cannot be had. Any failure to import or build the parser
     fails the check, so a missing package never lets the guide through unchecked."""
@@ -347,7 +363,6 @@ def command_errors(tag: str, line: str, parse: Parse | None) -> list[str]:
         return [FORM]
     if "`" in line:
         return [f"a backtick in a {tag} block"]
-    fixed = line.strip() == KNIGHT_TOML
     if "$'" in line:
         return [f"a $' quote in a {tag} block, which the shell reads as escapes"]
     try:
@@ -362,12 +377,9 @@ def command_errors(tag: str, line: str, parse: Parse | None) -> list[str]:
     into_bash = tag == quickstart.CI and words[-2:] == INTO_BASH
     if into_bash:
         words = words[:-2]
-    if words[0] == "printf" and not fixed and "%" in line:
-        return ["a % in a printf line, which printf can turn into any text"]
-    if words[0] in WRITERS and len(words) >= 3 and words[-2] in REDIRECTS and not _operator(words[-1]):
-        if words[-1] != CALL_FILE and not fixed:
-            return [f"a file written other than {CALL_FILE}: {words[-1]}"]
-        words = words[:-2]
+    # A quickstart-ci form's passphrase: descriptor 3 opened on the job's throwaway file, the redirect fixed text.
+    if tag == quickstart.CI and words[-len(FROM_FILE):] == FROM_FILE:
+        words = words[:-3]
     for w in words:
         if w == "|":
             return [CI_PIPE if tag == quickstart.CI else f"a pipe in a {tag} block"]
@@ -401,9 +413,8 @@ def command_errors(tag: str, line: str, parse: Parse | None) -> list[str]:
     elif into_bash:
         return [CI_PIPE]
     found = []
-    written = set(words[1:]) if words[0] in WRITERS else set()
     for w in every:
-        found += _hosts(w) + _calls(w, w in written)
+        found += _hosts(w) + _calls(w)
     return list(dict.fromkeys(found))
 
 
@@ -471,11 +482,10 @@ def _hosts(word: str) -> list[str]:
     return found
 
 
-def _calls(word: str, written: bool = False) -> list[str]:
-    """A message for each call in `word`, read as JSON, whose target is not the lab. A word an echo or printf writes
-    is read whole once it holds a brace anywhere, so a prefix cannot hide a call."""
+def _calls(word: str) -> list[str]:
+    """A message for each call in `word`, read as JSON, whose target is not the lab."""
     text = word.strip()
-    braced = text.startswith("{") or (written and "{" in text)
+    braced = text.startswith("{")
     if not braced and not text.startswith("["):
         return []
     try:

@@ -18,7 +18,7 @@ A sensor alert (a `parse.falco_json_v1` record) matches a step when its time is 
 its destination address is the step's address and its source address is the address the step's guard gave the tool,
 each in the one spelling `addresses.canonical` gives. No command and no scope key sets a clock tolerance today:
 `ingest` passes none, so `skew_seconds` is recorded as 0 in every verdict, the sensor's clock and Knight's must agree,
-and an alert stamped outside a step's window is not matched to it (LIMITATIONS.md). Only `judge`, called directly,
+and an alert stamped outside a step's window is not matched to it (docs/engineering/known-gaps.md). Only `judge`, called directly,
 takes a widening; a signed `joust.skew_seconds` is later work. An alert with either
 address missing matches nothing. The most severe matched priority, the verdict's `highest_priority`, against the
 threshold the signed scope names, makes the step `alerted` (at or above it) or `logged_silent` (below it); no match
@@ -58,7 +58,7 @@ watching the step's address: an alert whose destination is that address at or be
 after its outcome, from any source (`_watched`). A rotated, partial or aggregated file whose alerts do not name a step's
 address on both sides of its window, or a file from one host's sensor that does not name another host's address, never
 writes `invisible` for such a step; one whose host alerts on its own connections to another host does name it, and
-can (LIMITATIONS.md). An alert dated after the pull's own time is on neither side: a sensor clock that runs
+can (docs/engineering/known-gaps.md). An alert dated after the pull's own time is on neither side: a sensor clock that runs
 ahead, or a forged line, cannot stretch a file over a step, and the span the pull entry records counts none. A step
 whose window lies outside the pull's span, from its first alert's time to its last, is listed as not judged under NOT_COVERED, and any other step with no match and no such
 alerts under NOT_WATCHED; a file with no alert is refused. A pull never lowers a step's verdict: `write` compares

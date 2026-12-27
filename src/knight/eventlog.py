@@ -35,7 +35,7 @@ holds where it was read, exports the chain again from its start, so the mirror m
 the chain is. A chain that cannot be read warns once, as a write does. `behind()` names the engagements whose cursor
 stops short of their chain's end, which knightd exports from its start, so a chain one knightd left behind is taken up
 by the next. This module is one of knightd's own (scripts/check_repo.py `KNIGHTD_MODULES`): it never writes the chain or
-the queue, and it runs no command and opens no socket. docs/events.md describes the logs for operators; LIMITATIONS.md,
+the queue, and it runs no command and opens no socket. docs/events.md describes the logs for operators; docs/engineering/known-gaps.md,
 Known gaps, says what they leave open: a log keeps real engagement ids, and `knight engagement close` purges none.
 """
 

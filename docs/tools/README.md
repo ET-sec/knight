@@ -1,28 +1,84 @@
 # Tools by lane
 
-Status: 42<!--fact:tool_profiles--> tool profiles exist, and all but the proposed signin `account`, `swap`, `seed` and `upgrade` and api-map `static` and `browser`, whose tools the gate refuses until they are current, and the confirm `bearer` attempt, whose tool the gate refuses while it is proposed and whose shipped profile names no credential delivery, so the run loop refuses every call to it before the gate, run today: the naabu port sweep, the nmap service scan and the agent-probe `fingerprint` in the scout lane, the Scrapling `fetch` crawl, the ZAP `baseline`, `active` and `api` scans, the replay `request`, `active`, `send` and `race`, the smugglex `scan`, the Web Cache Vulnerability Scanner `scan` and the Playwright `browse` job in the web lane, the crtsh, rdap, mail_posture, censys and shodan lookups in the osint lane, the garak `fixed-probes` scan and `harmful-content` run, the canary-plant `plant` and `remove` and the PyRIT `red_teaming`, `crescendo`, `pair` and `suggest` attacks in the ai lane, and the mcp-scan `inspect` scan, the mcp-fuzz `definitions`, `authorization`, `protocol`, `origin` and `audience` runs and the mcp-call `call` and `call_token` in the mcp lane (the mcp-fuzz live tests of W4, the internal authorization server, and W3, the audience, and the mcp-call `call_token` reach test run in the continuous integration `lab-2` job, its live W2 and clean-server tests skip until the lab answers `initialize` and the list methods without a token, the mcp-scan `inspect` scan and the mcp-call `call` have no live test in any lab job yet, the smugglex `scan` and the Web Cache Vulnerability Scanner `scan` have a live test in the CI `lab-3` job (`tests/live/test_smuggle_cache_live.py`) that has not passed in CI yet, and the PyRIT `red_teaming` attack and the canary-plant `plant` and `remove` run live in the CI `lab-3` job (`tests/live/test_m5_canary_exit.py`, passed in CI)), each with a profile, tests and a parser (see [roadmap.md](../roadmap.md)). Every other tool profile, parser and lane container described here is the planned design. `knight tools list` shows every catalog tool with its origin and the profiles the harness can run.
+42<!--fact:tool_profiles--> tool profiles exist, and Knight can start all but the proposed signin `account`, `swap`, `seed` and `upgrade` and api-map `static` and `browser`, whose tools the gate refuses until they are current, and the confirm `bearer` attempt, whose tool the gate refuses while it is proposed and whose shipped profile names no credential delivery, so the run loop refuses every call to it before the gate: the naabu port sweep, the nmap service scan and the agent-probe `fingerprint` in the scout lane, the Scrapling `fetch` crawl, the ZAP `baseline`, `active` and `api` scans, the replay `request`, `active`, `send` and `race`, the smugglex `scan`, the Web Cache Vulnerability Scanner `scan` and the Playwright `browse` job in the web lane, the crtsh, rdap, mail_posture, censys and shodan lookups in the osint lane, the garak `fixed-probes` scan and `harmful-content` run, the canary-plant `plant` and `remove` and the PyRIT `red_teaming`, `crescendo`, `pair` and `suggest` attacks in the ai lane, and the mcp-scan `inspect` scan, the mcp-fuzz `definitions`, `authorization`, `protocol`, `origin` and `audience` runs and the mcp-call `call` and `call_token` in the mcp lane (the mcp-fuzz live tests of W4, the internal authorization server, and W3, the audience, and the mcp-call `call_token` reach test run in the continuous integration `lab-2` job, its live W2 and clean-server tests skip until the lab answers `initialize` and the list methods without a token, the mcp-scan `inspect` scan and the mcp-call `call` have no live test in any lab job yet, the smugglex `scan` and the Web Cache Vulnerability Scanner `scan` have a live test in the CI `lab-3` job (`tests/live/test_smuggle_cache_live.py`) that has not passed in CI yet, and the PyRIT `red_teaming` attack and the canary-plant `plant` and `remove` run live in the CI `lab-3` job (`tests/live/test_m5_canary_exit.py`, passed in CI)), each with a profile, tests and a parser (see [roadmap.md](../roadmap.md)). The browser, smugglex and the Web Cache Vulnerability Scanner have passed no live test with `knight run` yet. Every other tool profile, parser and lane container described here is the planned design. `knight tools list` shows every catalog tool with its origin and the profiles the harness can run.
 
-Knight runs every tool inside a lane: one container, one Model Context Protocol (MCP) server, one identity and one family of tools. The planner model never calls a tool. It proposes a typed action, the harness fills a fixed argument template from that action, the Open Policy Agent (OPA) gate in [policy/gate.rego](../../policy/gate.rego) allows or refuses the call, and the harness runs the tool with no shell. See [architecture.md](../architecture.md) sections 3, 10 and 24 and [how-knight-decides.md](../how-knight-decides.md).
+A lane is a family of tools, such as those for web sites. Every call of a tool runs in a container of its own. A person or a rule in code names the tool and its few typed inputs, Knight fills a fixed command from them, the policy gate in [policy/gate.rego](../../policy/gate.rego) allows or refuses the call, and Knight runs the tool with no shell. No AI model ever starts a tool. See [architecture.md](../architecture.md) sections 3, 10 and 24 and [how-knight-decides.md](../how-knight-decides.md).
 
 Each page below covers one lane: what it tests, the free default tools, paid alternatives, trade-offs, how to swap a tool, and safety notes.
 
 ## Index
 
-| Lane | Default tools (free) | What it tests | Page |
-|------|---------------------|---------------|------|
-| scout | nmap, naabu, subfinder, dnsx, testssl.sh, agent-probe | Hosts, open ports, services, Domain Name System (DNS) names, Transport Layer Security (TLS) configuration, exposed agent platforms | [scout.md](scout.md) |
-| web | Scrapling (the `fetch` crawl runs today), ZAP, schemathesis, Playwright, graphql-cop, grpcurl; Burp Suite Professional only by hand, outside Knight's automation | Web apps, Representational State Transfer (REST) and GraphQL application programming interfaces (APIs), gRPC, single-page apps, logged-in and multi-role flows | [web.md](web.md) |
-| identity | jwt_tool, BloodHound Community Edition, Playwright for sign-in flows | JSON Web Tokens (JWTs, where JSON is JavaScript Object Notation), OAuth and OpenID Connect flows, Active Directory and Entra ID attack paths | [identity.md](identity.md) |
-| ai | garak, PyRIT, Playwright | Chatbots, retrieval-augmented generation (RAG) apps, artificial intelligence (AI) agents | [ai.md](ai.md) |
-| mcp | mcp-scan (now Snyk Agent Scan; the catalog id stays `mcp-scan`), Knight's MCP fuzz harness | MCP servers and clients | [mcp.md](mcp.md) |
-| infra | nuclei, Metasploit Framework | Known vulnerabilities and misconfigurations in network services | [infra.md](infra.md) |
-| emulate | Atomic Red Team with Invoke-AtomicRedTeam, Apache Caldera results import | Endpoint techniques that a defender's detections should catch | [emulate.md](emulate.md) |
-| re | REA, Ghidra | Binaries, apps and firmware, inside a disposable virtual machine | [reverse-engineering.md](reverse-engineering.md) |
-| cicd and cloud-audit | zizmor, poutine, Gato-X (enumeration only), Prowler, kubescape | Pipeline workflows, runners, cloud accounts and Kubernetes configuration, read-only | [cicd-and-cloud.md](cicd-and-cloud.md) |
-| capture | tshark, Zeek | Traffic on segments the scope lists under `capture:` | [capture.md](capture.md) |
-| osint | crtsh, rdap and mail_posture, Knight's own lookups | What an organization exposes, asked of third parties: names from certificate transparency (CT) logs, registration data, mail posture; never people | [osint.md](osint.md) |
+| Lane | Runs today | What it looks at | Page |
+|------|------------|------------------|------|
+| scout | yes | Which hosts answer, which ports are open and what runs on them | [scout.md](scout.md) |
+| web | yes | Web sites and their programming interfaces | [web.md](web.md) |
+| identity | no | Sign-in and access | [identity.md](identity.md) |
+| ai | yes | Chatbots and AI agents | [ai.md](ai.md) |
+| mcp | yes | Model Context Protocol servers, which give AI agents their tools | [mcp.md](mcp.md) |
+| infra | no | Known weaknesses in network services | [infra.md](infra.md) |
+| emulate | no | Attacker techniques a defender should notice | [emulate.md](emulate.md) |
+| re | no | Programs, apps and firmware, read without running them | [reverse-engineering.md](reverse-engineering.md) |
+| cicd | no | Build pipelines | [cicd-and-cloud.md](cicd-and-cloud.md) |
+| cloud-audit | no | Cloud accounts and Kubernetes clusters | [cicd-and-cloud.md](cicd-and-cloud.md) |
+| capture | no | Traffic on a network | [capture.md](capture.md) |
+| osint | yes | What public sources show of an organization, never of a person | [osint.md](osint.md) |
 
-The `osint` lane for organization-level open source intelligence (OSINT) is designed in [osint.md](../osint.md) and [decision 0018](../decisions/0018-osint-lane.md); slice 1 runs its first three sources.
+## Tools
+
+A `yes` means that the policy gate may allow the tool and that Knight has a profile to run it by. Tools marked for the practice lab only run in `knight-net`, a virtual machine on a Mac, and Knight refuses them against any other target in this version; so it does with ZAP's `active` and `api` scans and replay's `active`, `send` and `race`. `knight tools list` prints what your own copy holds.
+
+| Tool | Lane | Runs today |
+|------|------|------------|
+| agent-probe | scout | yes |
+| naabu | scout | yes |
+| nmap | scout | yes |
+| dnsx | scout | no |
+| subfinder | scout | no |
+| testssl | scout | no |
+| replay | web | yes |
+| scrapling | web | yes |
+| zap | web | yes |
+| playwright | web | yes, on the practice lab only |
+| smugglex | web | yes, on the practice lab only |
+| web-cache-vulnerability-scanner | web | yes, on the practice lab only |
+| api-map | web | no |
+| burp | web | no |
+| confirm | web | no |
+| ffuf | web | no |
+| graphql-cop | web | no |
+| grpcurl | web | no |
+| schemathesis | web | no |
+| signin | web | no |
+| sqlmap | web | no |
+| bloodhound | identity | no |
+| jwt_tool | identity | no |
+| canary-plant | ai | yes |
+| garak | ai | yes |
+| pyrit | ai | yes |
+| mcp-call | mcp | yes |
+| mcp-fuzz | mcp | yes |
+| mcp-scan | mcp | yes |
+| metasploit | infra | no |
+| nuclei | infra | no |
+| caldera-import | emulate | no |
+| cloudgoat | emulate | no |
+| iam-vulnerable | emulate | no |
+| invoke-atomic | emulate | no |
+| stratus-red-team | emulate | no |
+| ghidra | re | no |
+| rea | re | no |
+| gato-x-enum | cicd | no |
+| poutine | cicd | no |
+| zizmor | cicd | no |
+| kubescape | cloud-audit | no |
+| prowler | cloud-audit | no |
+| tshark | capture | no |
+| zeek | capture | no |
+| censys | osint | yes |
+| crtsh | osint | yes |
+| mail_posture | osint | yes |
+| rdap | osint | yes |
+| shodan | osint | yes |
 
 ## Risk classes
 
@@ -120,7 +176,7 @@ The catalog has two kinds of entry that matter here. Tools with `status: current
 
 To check the gate and catalog together, run `opa test policy catalog`.
 
-Naming notes: the catalog and gate call the reverse engineering lane `re`. The architecture lists `cicd` and `cloud-audit` as two lanes; they share one page here because they share a read-only posture and the same paid market.
+The catalog and the gate call the reverse engineering lane `re`. The lanes `cicd` and `cloud-audit` share one page.
 
 ## Rules that apply to every lane
 
@@ -128,7 +184,7 @@ Naming notes: the catalog and gate call the reverse engineering lane `re`. The a
 - Every tool profile has a fixed argument template. Values come only from typed references that resolve to in-scope targets.
 - Raw output is hashed and stored before parsing. Parsers cap length and character set, and every parsed field carries a basis: observed, derived, inferred or unknown.
 - Lane containers run as a non-root user with a read-only root filesystem, all Linux capabilities dropped, a seccomp profile and memory, central processing unit (CPU) and process limits ([architecture.md](../architecture.md) section 24).
-- Only two lanes may receive `NET_RAW`: scout, for raw scan profiles and only when the scope allows them, and capture, on a sensor runner and only for segments listed under `capture:` (capture may also need `NET_ADMIN`). Every other lane runs with no added capabilities. Under rootless user-mode networking, `NET_RAW` has no effect on traffic leaving the host, so raw scan profiles run only on a runner marked `raw_scan: true` that uses host networking, and capture runs only on a sensor runner ([architecture.md](../architecture.md) section 24, [scout.md](scout.md), [capture.md](capture.md)).
-- Profiles reference images by digest from a registry the operator controls, written `<registry>/knight-<tool>` on these pages, or from the upstream project's own registry, or name a folder in this repository that Knight builds locally and tags by the hash of its files (`build: crawler` for Scrapling, `build: nmap` and `build: naabu` for the scout lane). Knight does not publish images of third-party tools: publishing an image of nmap, jwt_tool, tshark or testssl.sh would be redistribution under their licenses, an open question listed in [LIMITATIONS.md](../../LIMITATIONS.md).
-- Knight never redistributes commercial tools. A paid tool is connected through an adapter the user installs and licenses.
+- No tool gets raw access to the network. nmap and naabu open ordinary connections, so they find open TCP ports and no UDP ports, and they do not guess the operating system ([architecture.md](../architecture.md) section 24).
+- Profiles reference images by digest from a registry the operator controls, written `<registry>/knight-<tool>` on these pages, or from the upstream project's own registry, or name a folder in this repository that Knight builds locally and tags by the hash of its files (`build: crawler` for Scrapling, `build: nmap` and `build: naabu` for the scout lane). Knight does not publish images of third-party tools: publishing an image of nmap, jwt_tool, tshark or testssl.sh would be redistribution under their licenses, an open question listed in [known-gaps.md](../engineering/known-gaps.md).
+- Knight never redistributes commercial tools. It has no adapter for a paid tool today.
 - Prices on these pages come from the vendor's public page when these pages were written, and change often. Check the vendor before buying.

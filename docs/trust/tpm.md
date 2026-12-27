@@ -1,17 +1,15 @@
 # Keys held by the Trusted Platform Module
 
-Status: planned, second in the build order of [decision 0015](../decisions/0015-pluggable-signers.md) (accepted). Nothing on this page is built.
-
-Acronyms: Trusted Platform Module (TPM), Trusted Computing Group (TCG), Cryptography API: Next Generation (CNG), key storage provider (KSP), Public-Key Cryptography Standards (PKCS), Elliptic Curve Digital Signature Algorithm (ECDSA), RSA (Rivest, Shamir and Adleman, the algorithm's authors), multi-factor authentication (MFA), Cybersecurity and Infrastructure Security Agency (CISA), National Institute of Standards and Technology (NIST), Fast Identity Online (FIDO), Web Authentication (WebAuthn), personal identification number (PIN), elliptic curve cryptography (ECC), personal computer (PC).
+**Nothing on this page is built.** It is the second method [decision 0015](../decisions/0015-pluggable-signers.md) chose to add.
 
 ## What it is
 
-Most laptops and desktops sold in the last several years carry a TPM 2.0, a chip that can create a key and sign with it without ever letting the private key out. Knight would create an approval key inside the TPM and ask the TPM to sign each document hash, gated by a PIN or the operating system's sign-in.
+Most laptops and desktops sold in the last several years carry a Trusted Platform Module (TPM) 2.0, a chip that can create a key and sign with it without ever letting the private key out. Knight would create an approval key inside the TPM and ask the TPM to sign each document hash, gated by a personal identification number (PIN) or the operating system's sign-in.
 
-- **Windows:** the Microsoft Platform Crypto Provider, a CNG key storage provider backed by the TPM.
-- **Linux:** `tpm2-tools`, or `tpm2-pkcs11`, which exposes the TPM as a PKCS #11 token and supports RSA 2048 and ECDSA P-256 keys.
+- **Windows:** the Microsoft Platform Crypto Provider, a Cryptography API: Next Generation (CNG) key storage provider backed by the TPM.
+- **Linux:** `tpm2-tools`, or `tpm2-pkcs11`, which exposes the TPM as a Public-Key Cryptography Standards (PKCS) #11 token and supports RSA (Rivest, Shamir and Adleman, the algorithm's authors) 2048 and Elliptic Curve Digital Signature Algorithm (ECDSA) P-256 keys.
 
-The TCG PC Client profile makes RSA 2048 and ECC P-256 mandatory for a TPM 2.0 in a PC.
+The Trusted Computing Group (TCG) PC Client profile makes RSA 2048 and elliptic curve cryptography (ECC) P-256 mandatory for a TPM 2.0 in a personal computer (PC).
 
 ## Who uses it
 
@@ -23,7 +21,7 @@ Offline, against the public key recorded in the signed scope at enrollment, with
 
 ## Phishing resistant
 
-No by default. The key cannot be copied off the chip, which meets the non-exportable part of NIST's highest level. Phishing resistance is a separate property, of the protocol around the key. Neither CISA, the Office of Management and Budget nor NIST names a raw TPM signing key as phishing resistant, and any program running as the operator can ask the TPM to sign whatever it chooses once the PIN is entered. Windows Hello already uses the same chip as a FIDO platform authenticator, and Knight reaches that today through [passkeys](passkeys.md), which is the phishing-resistant way to use a TPM with Knight.
+No by default. The key cannot be copied off the chip, which meets the non-exportable part of NIST's highest level. Phishing resistance is a separate property, of the protocol around the key. Neither Cybersecurity and Infrastructure Security Agency (CISA), the Office of Management and Budget nor National Institute of Standards and Technology (NIST) names a raw TPM signing key as phishing resistant, and any program running as the operator can ask the TPM to sign whatever it chooses once the PIN is entered. Windows Hello already uses the same chip as a Fast Identity Online (FIDO) platform authenticator, and Knight reaches that today through [passkeys](passkeys.md), which is the phishing-resistant way to use a TPM with Knight.
 
 ## Modes and default
 

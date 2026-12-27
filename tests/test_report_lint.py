@@ -1073,7 +1073,7 @@ def test_lint_refuses_a_raw_host_in_a_link_of_any_scheme(home: Path, signed: tup
 
 
 def test_a_link_to_a_host_the_engagement_holds_keeps_what_follows_as_it_stands(home: Path, signed: tuple[Path, Path]) -> None:
-    # Its learned path and query are handles already, and LIMITATIONS says a part of one stands.
+    # Its learned path and query are handles already, and known-gaps.md says a part of one stands.
     lab()
     refused_call(run_id="held", reasons=("it went to http://juice-shop.lab.test:3000/never/seen and ftp://juice-shop.lab.test/not/seen and stopped",))
     _full, clean = rendered_at(signed, report().RENDERER)
@@ -1110,14 +1110,14 @@ def test_a_character_that_does_not_print_makes_no_report_lint_refuses(home: Path
 
 
 def test_a_report_full_of_made_up_words_is_never_refused_for_a_link(home: Path, signed: tuple[Path, Path]) -> None:
-    # A held name stuck to a word shaped like a handle is left out: lint refuses it behind a slash, which LIMITATIONS says.
+    # A held name stuck to a word shaped like a handle is left out: lint refuses it behind a slash, which known-gaps.md says.
     rng = random.Random(490)
     pieces = ["http:", "https:", "ftp:", "/", "/", "//", "\\", "\\/", *UNPRINTED, ":", ":80", "@", "'", ".", " ", "x", "raw.example", "juice-shop.lab.test", "idp.juice-shop.lab.test", "?a=", "H-0123456789ab", "%2F"]
     lab()
     refused_call(run_id="many", reasons=tuple(f"no {n} " + "".join(rng.choice(pieces) for _ in range(rng.randint(2, 9))).replace("lab.testH-", "lab.test H-") for n in range(200)))
     _full, clean = rendered_at(signed, report().RENDERER)
     shown = clean.read_text()
-    # A name after one slash reads as a path, which LIMITATIONS says; it stands nowhere else.
+    # A name after one slash reads as a path, which known-gaps.md says; it stands nowhere else.
     assert "no 199 " in shown and shown.count("raw.example") == len(re.findall(r"(?<!/)/raw\.example", shown))
     # An address may be asked about, since "::80" could be one; nothing else may.
     assert [said for said in lint(clean, signed) if "could be an address, which Knight did not hide" not in said] == []
@@ -1168,7 +1168,7 @@ def test_a_long_word_of_a_reason_is_read_once_for_links() -> None:
 
 def test_limitations_names_the_links_the_sanitizer_and_lint_do_not_read() -> None:
     r = report()
-    row = next(line for line in (Path(__file__).resolve().parents[1] / "LIMITATIONS.md").read_text(encoding="utf-8").splitlines() if line.startswith("| The sanitized tier finds a value only whole |"))
+    row = next(line for line in (Path(__file__).resolve().parents[1] / "docs/engineering/known-gaps.md").read_text(encoding="utf-8").splitlines() if line.startswith("| The sanitized tier finds a value only whole |"))
     known = (lambda _value: "H-0123456789ab", lambda _value: "P-0123456789ab", frozenset({"H-0123456789ab"}), r.RENDERER)
     for text in ("https:/host/x", "http//host/x", "file:////host/share", "//host/x", "x//www.example.com/y", "///www.example.com/y", "..www.example.com", "https%3A%2F%2Fhost%2Fx"):
         assert f"`{text}`" in row and r._shapes(text, *known) == text, text
@@ -1563,14 +1563,14 @@ def test_a_short_name_in_another_script_is_no_name_written_out_and_is_said_to_be
     full, _clean = models(signed)
     table, _found = r._token_table(dataclasses.replace(full, hidden=(*full.hidden, r.Value("\u044f", "param"))), r._Handles(ENGAGEMENT))
     assert "\u044f" not in table and urllib.parse.quote("\u044f").lower() in table
-    row = next(line for line in (Path(__file__).resolve().parents[1] / "LIMITATIONS.md").read_text(encoding="utf-8").splitlines()
+    row = next(line for line in (Path(__file__).resolve().parents[1] / "docs/engineering/known-gaps.md").read_text(encoding="utf-8").splitlines()
                if line.startswith("| The sanitized tier leaves a short value alone |"))
     assert r.SHORT_VALUE == 4 and "a parameter and a query name too only from four characters or as a path" in row and "a short one stands as written" in row
     assert "In Chinese, Japanese and Korean two or three signs are a whole word, and most people's names" in row
 
 
 def test_limitations_says_which_spellings_of_an_address_lint_does_not_ask_about() -> None:
-    row = next(line for line in (Path(__file__).resolve().parents[1] / "LIMITATIONS.md").read_text(encoding="utf-8").splitlines()
+    row = next(line for line in (Path(__file__).resolve().parents[1] / "docs/engineering/known-gaps.md").read_text(encoding="utf-8").splitlines()
                if line.startswith("| The sanitized tier can hold an address written in a way lint does not ask about |"))
     r = report()
     for text in ("3405803853", "0xCB00714D", "203.0.29005", "203-0-113-77", "203,0,113,77", "203.0.113", "www[.]example[.]com", "www%2Eexample%2Ecom"):
@@ -3029,7 +3029,7 @@ def test_a_paraphrase_or_a_part_of_a_line_passes_and_the_limit_row_says_so(home,
         mine = said(tmp_path, summary)
         for tier, model, raw in both(verified, mine):
             assert judged(verified, model, tier, raw, mine) == [], (tier, summary)
-    (row,) = [line for line in (Path(__file__).resolve().parents[1] / "LIMITATIONS.md").read_text(encoding="utf-8").split("\n") if line.startswith(f"| {LIMIT} |")]
+    (row,) = [line for line in (Path(__file__).resolve().parents[1] / "docs/engineering/known-gaps.md").read_text(encoding="utf-8").split("\n") if line.startswith(f"| {LIMIT} |")]
     for phrase in ("Part of a sentence, or the same thing in other words, passes", "a line under 8 characters (`report.MIN_EXCERPT`) only as a whole code span",
                    "a whole sentence of 24 characters or more (`report.MIN_SENTENCE`)", "any string value of mcp-scan's output, whatever key the server put it under",
                    "a parameter's name it lists as required", "a JSON key of mcp-scan's output", "a title that is that name with its separators folded",
@@ -3045,13 +3045,13 @@ def test_a_paraphrase_or_a_part_of_a_line_passes_and_the_limit_row_says_so(home,
 
 def test_the_rule_10_docs_read_a_done_garak_call_under_its_keys_and_name_the_pyrit_row():
     # Both garak profiles name garak_report_v1 since 20c6fbad2, so a done garak
-    # call is vouched and rule 10 reads it under garak's row alone, yet docs/report.md, the LIMITATIONS row and the
+    # call is vouched and rule 10 reads it under garak's row alone, yet docs/report.md, the known-gaps.md row and the
     # comment over AGENT_TEXT still said a garak call names no parser and is read by whole lines, and neither doc named
     # the PyRIT row. Failed before the fix: the old sentence was in each place, and no PyRIT key in either doc.
     r = report()
     root = Path(__file__).resolve().parents[1]
     page = (root / "docs" / "report.md").read_text(encoding="utf-8").split("## What lint checks", 1)[1].split("## Signing", 1)[0]
-    (row,) = [line for line in (root / "LIMITATIONS.md").read_text(encoding="utf-8").split("\n") if line.startswith(f"| {LIMIT} |")]
+    (row,) = [line for line in (root / "docs/engineering/known-gaps.md").read_text(encoding="utf-8").split("\n") if line.startswith(f"| {LIMIT} |")]
     for text in (" ".join(page.split()), row):
         assert "(a garak call" not in text and "since its profile names none" not in text
         assert "both garak profiles `garak_report_v1`" in text

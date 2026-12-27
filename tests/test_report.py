@@ -2111,8 +2111,10 @@ def test_render_warns_on_stderr_when_it_writes_the_sanitized_tier(home, tmp_path
 
 
 def test_the_sanitized_warning_names_the_known_gaps_row_that_says_so():
-    (name,) = re.findall(r'the LIMITATIONS row "([^"]+)"', cli.SANITIZED_WARNING)
-    gaps = (ROOT / "LIMITATIONS.md").read_text().split("## Known gaps", 1)[1].split("\n## ", 1)[0]
+    # The message sends the reader to the short page, and the row below holds the whole of it.
+    assert "do not forward it until that is mended (LIMITATIONS.md)" in cli.SANITIZED_WARNING
+    name = "The sanitized tier still prints some target values"
+    gaps = (ROOT / "docs/engineering/known-gaps.md").read_text().split("## Known gaps", 1)[1].split("\n## ", 1)[0]
     (row,) = [line for line in gaps.splitlines() if line.startswith(f"| {name} |")]
     for phrase in ("`knight report lint` does not catch", "query values", "parameter names", "excerpts and attacks",
                    "owner names", "run record", "OSINT record", "the owner name the operator writes in the signed scope",
@@ -3380,7 +3382,7 @@ def test_every_fixed_word_the_har_parser_writes_is_a_record_word():
 
 def test_a_short_value_only_a_record_holds_is_left_alone_unless_it_reads_as_a_path(home, signed):
     # The short value rule (option A, until the owner rules): a record-only value under four characters is left alone in
-    # free text, so "sid" stays as written; one that reads as a path, "/sid", is replaced. LIMITATIONS names the limit.
+    # free text, so "sid" stays as written; one that reads as a path, "/sid", is replaced. known-gaps.md names the limit.
     report = importlib.import_module("knight.report")
     scan()
     record_of("c1", pages=[{"path": "/sid", "status": 200, "title": "sid"}])
@@ -6726,7 +6728,7 @@ def test_a_tool_named_a_short_or_ordinary_word_is_replaced_in_its_title(verified
     # The token table has no length floor for a tool name, so a one-letter name is replaced too. The title is rebuilt
     # from its template with the handle in the name's place (A1), so a name that is also a word of it, "tool" or
     # "MCP", leaves Knight's own word as written; in other free text the name is replaced wherever it stands whole
-    # (LIMITATIONS: a tool named like an ordinary word).
+    # (known-gaps: a tool named like an ordinary word).
     kept, _gone, _still = mcp_three(verified, monkeypatch, tools=mcp_named(name), pick=name)
     assert kept["title"] == findings.mcp_title(name)
     _full, clean = mcp_both_tiers(verified)

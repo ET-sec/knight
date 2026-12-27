@@ -52,7 +52,7 @@ or not anything removes it. That drop is the safety argument for releasing
 such a call's slot five minutes after its hard deadline while the in-image
 wrapper that would kill the tool itself is not built (the release stays
 off, `DEADLINE_RELEASE` in src/knight/reconcile.py, until the live guard
-test in tests/test_guard.py passes on the lab job; see LIMITATIONS.md). The
+test in tests/test_guard.py passes on the lab job; see docs/engineering/known-gaps.md). The
 deadline is read against the wall clock each time, so a sleep of the host
 does not stretch it, as it would one long relative sleep. A guard started
 for no call waits for good as before; an osint fetcher's guard is started
@@ -84,7 +84,7 @@ network IPv4 only with the label FALLBACK_LABEL, and the IPv4 calls run on
 it as before. Any other failed create leaves the network missing and
 raises, so the next call asks for --ipv6 again; Docker Desktop's words in
 its IPv4 only mode were never captured, so whether they fall back is not
-known (LIMITATIONS.md). A network with that label is never removed or
+known (docs/engineering/known-gaps.md). A network with that label is never removed or
 replaced, so the screen of a call and its guard meet the same network and
 subnet, and no call removes and creates it again. An operator whose daemon
 later gives IPv6 removes the network while no run uses it, and the next call
@@ -309,7 +309,7 @@ _CARRIES_NOT = ipaddress.ip_network("::/127")
 # SIIT's IPv4-translated form (RFC 2765 section 2.1), which the gate's list leaves out and ipaddress's ipv4_mapped does
 # not read: a translator takes ::ffff:0:a.b.c.d to the IPv4 host a.b.c.d. Other
 # forms that carry an IPv4 address, an ISATAP interface identifier or a network-specific NAT64 prefix (RFC 6052), are
-# not refused here; LIMITATIONS.md says so.
+# not refused here; docs/engineering/known-gaps.md says so.
 _TRANSLATED_V4 = ipaddress.ip_network("::ffff:0:0:0/96")
 # The IPv4 side of 6to4, the relay anycast block the gate never connects to (policy/gate.rego): a rule open to an
 # address in it lets protocol 41 out to a relay, which takes it on to an IPv6 host the rule does not name.

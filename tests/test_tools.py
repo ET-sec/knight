@@ -207,6 +207,39 @@ def test_every_catalog_tool_says_where_it_comes_from():
     assert s["origin"] == "third_party" and s["upstream"] == "https://github.com/D4Vinci/Scrapling" and s["wrapper"] == "crawler/"
 
 
+def test_the_tools_index_says_which_tools_and_lanes_run_today_as_the_catalog_has_it():
+    """docs/tools/README.md set nmap, which runs, beside Metasploit and tshark, which do not, with no word on which is
+    which. Its two tables say yes only for a tool the gate may allow and Knight holds a profile to run, and for a lane
+    with one such tool. A tool the gate allows and knight run refuses, such as nuclei, is a no. A tool whose every profile
+    is exploit class web work or a browser runs on knight-net alone, which reaches only the practice lab while
+    run.NET_OFF_LAB_SHOWN is False, so its row says that."""
+    page = (ROOT / "docs" / "tools" / "README.md").read_text(encoding="utf-8")
+    rows = tools.rows(ROOT)
+    held = "yes" if run.NET_OFF_LAB_SHOWN else "yes, on the practice lab only"
+
+    def says(r):
+        if r["status"] != "current" or not r["runnable"]:
+            return "no"
+        marks = tools.catalog()[r["tool"]].get("browser_profiles") or []
+        loaded = [profile.load(*name.split("/")[:2], catalog_profile=(name.split("/")[2:] or [None])[0]).data for name in r["runnable"]]
+        on_net = all(d["lane"] == "web" and (d["class"] == "exploit" or d.get("catalog_profile") in marks) for d in loaded)
+        return held if on_net else "yes"
+
+    runs = {r["tool"]: says(r) for r in rows}
+    assert runs["nmap"] == runs["zap"] == "yes" and runs["smugglex"] == runs["playwright"] == held and runs["nuclei"] == runs["tshark"] == runs["signin"] == "no"
+
+    def cells(head):
+        assert page.count(head) == 1, head
+        table = page.split(head, 1)[1].split("\n\n", 1)[0].splitlines()[2:]
+        return [[c.strip() for c in line.strip("|").split("|")] for line in table]
+
+    listed = cells("| Tool | Lane | Runs today |")
+    assert sorted(listed) == sorted([r["tool"], ", ".join(r["lanes"]), runs[r["tool"]]] for r in rows)
+    lanes = {lane for r in rows for lane in r["lanes"]}
+    said = {row[0]: row[1] for row in cells("| Lane | Runs today | What it looks at | Page |")}
+    assert said == {lane: "yes" if any(lane in r["lanes"] and runs[r["tool"]] == "yes" for r in rows) else "no" for lane in lanes}
+
+
 def test_tools_list_shows_origin_and_runnable_profiles(capsys):
     assert cli.main(["tools", "list"]) == 0
     out = capsys.readouterr().out
@@ -273,7 +306,7 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     # dates one by a step of an internal plan.
     exploit = sorted(name for name, klass in classes.items() if klass == "exploit")
     lead = "The exploit class profiles with a file today are "
-    readme = (ROOT / "README.md").read_text(encoding="utf-8").split(lead, 1)[1].split(", and `/tmp/exploit.json`", 1)[0]
+    readme = (ROOT / "docs" / "what-runs-today.md").read_text(encoding="utf-8").split(lead, 1)[1].split(", and `/tmp/exploit.json`", 1)[0]
     # replay's send joined at the fold onto main, where it is an exploit class profile with a file; garak's
     # harmful-content joined later, and so did confirm's bearer, smugglex's and the cache scanner's scans, and the sign-in tool's seed.
     owners = {"mcp-call": "mcp-call's", "zap": "ZAP's", "replay": "replay's", "canary-plant": "canary-plant's", "pyrit": "PyRIT's",

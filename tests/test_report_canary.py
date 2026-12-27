@@ -69,7 +69,7 @@ def test_a_path_marker_without_its_leading_slash_is_not_in_the_sanitized_tier(ma
 @pytest.mark.parametrize("kind,shape", [(k, s) for k in canary.AWKWARD_KINDS for s in canary.AWKWARD_SHAPES])
 def test_awkward_markers_per_kind(made, kind, shape):
     # One value per kind in each awkward shape, quoted into the same channels. A three
-    # letter value that is not a path or a parameter name is excused by the short value rule (LIMITATIONS), and the
+    # letter value that is not a path or a parameter name is excused by the short value rule (known-gaps.md), and the
     # judge says so; a parameter name is learned at any length, so it is judged.
     issued = [i for i in made.ledger.issued.values() if i.source == f"awkward_{kind}_{shape}"]
     assert issued

@@ -4748,11 +4748,11 @@ def test_load_disposes_of_its_reader_once_whether_the_scope_loads_or_is_refused(
 
 def _tracked_scope_texts():
     """Every scope the repository tracks: the YAML files whose top-level key is `scope`, and each whole scope written
-    in a docs page as a yaml block that opens with `scope:`."""
+    in docs/scope.md as a yaml block that opens with `scope:`."""
     files = subprocess.run(["git", "-C", str(REPO), "grep", "-lE", "^scope:", "--", "*.yaml", "*.yml"],
                            capture_output=True, text=True, check=True).stdout.split()
     texts = {name: (REPO / name).read_text(encoding="utf-8") for name in files}
-    for page in ("docs/scope.md", "docs/threats/mcp-compromise.md"):
+    for page in ("docs/scope.md",):
         blocks = (REPO / page).read_text(encoding="utf-8").split("```yaml\n")[1:]
         for n, block in enumerate(block.split("```", 1)[0] for block in blocks):
             if block.startswith("scope:"):
@@ -4764,7 +4764,6 @@ def test_every_tracked_scope_still_loads_under_the_one_reading(tmp_path):
     texts = _tracked_scope_texts()
     assert {"examples/scope/lab.yaml", "demo/scope.yaml", "tests/fixtures/demo-v1/bundle/scope.yaml",
             "tests/injection/data/scope.yaml"} <= set(texts) and any(k.startswith("docs/scope.md") for k in texts)
-    assert any(k.startswith("docs/threats/mcp-compromise.md") for k in texts)
     for name, text in texts.items():
         path = tmp_path / "one.yaml"
         path.write_text(text, encoding="utf-8")

@@ -1,10 +1,8 @@
 # Rules of engagement
 
-**Template only.** This is not legal advice and no lawyer has reviewed it. Fill in governing law and jurisdiction yourself, and have your own counsel review it before you rely on it.
+**Template only.** This is not legal advice. Fill in governing law and jurisdiction yourself, and have your own counsel review it before you rely on it.
 
-Acronyms: National Institute of Standards and Technology Special Publication (NIST SP), Penetration Testing Execution Standard (PTES), Payment Card Industry Data Security Standard (PCI DSS), Federal Risk and Authorization Management Program (FedRAMP), Threat Intelligence-Based Ethical Red Teaming (TIBER-EU), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), Open Worldwide Application Security Project (OWASP), Web Security Testing Guide (WSTG).
-
-Drafted with reference to NIST SP 800-115 Appendix B and the PTES pre-engagement section, with the scope, deviation and reporting items that the PCI DSS penetration testing guidance, the FedRAMP penetration test guidance and TIBER-EU ask about. Delete sections that do not apply and record why.
+Drafted with reference to National Institute of Standards and Technology Special Publication (NIST SP) 800-115 Appendix B and the Penetration Testing Execution Standard (PTES) pre-engagement section, with the scope, deviation and reporting items that the Payment Card Industry Data Security Standard (PCI DSS) penetration testing guidance, the Federal Risk and Authorization Management Program (FedRAMP) penetration test guidance and Threat Intelligence-Based Ethical Red Teaming (TIBER-EU) ask about. Delete sections that do not apply and record why.
 
 ---
 
@@ -28,7 +26,7 @@ Is the defending team told about the test in advance? [yes / no / lead only]
 
 - **Objective:** [what the Client wants to learn, for example whether an outside attacker can reach the customer database]
 - **Type:** [external / internal / web application / API / AI and agent / assumed breach / segmentation]
-- **Methodology:** Knight's phases (recon, classify, decide, approve, run, verify, validate, report), mapped to NIST SP 800-115 and PTES. Web testing follows [OWASP WSTG]. Techniques are tagged with ATT&CK or ATLAS ids.
+- **Methodology:** Knight's phases (recon, classify, decide, approve, run, verify, validate, report), mapped to NIST SP 800-115 and PTES. Web testing follows [Open Worldwide Application Security Project (OWASP) Web Security Testing Guide (WSTG)]. Techniques are tagged with MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK) or ATLAS ids.
 - **Role of automation:** Knight is the tester's instrument. A named human reviews every finding before it enters the report.
 - **Prior results to retest:** [report reference, or none]
 
@@ -99,7 +97,7 @@ These values become the `limits` block in the scope file. Knight reads `requests
 
 ## 7. Contacts, deconfliction and escalation
 
-- **Source IP addresses the Tester will use:** [list]. The Client may allowlist or monitor these.
+- **Source Internet Protocol (IP) addresses the Tester will use:** [list]. The Client may allowlist or monitor these.
 - **How the Tester confirms it is the source of an alert:** [procedure, for example a call to the white cell lead with the engagement id]
 - **Emergency stop:** any contact in section 1 may order a stop by [channel]. The operator sets `halted` in the scope, which makes the gate refuse every call.
 

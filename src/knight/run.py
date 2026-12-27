@@ -876,7 +876,7 @@ class MemoryVerdict:
     A disagreement, Docker recording a kill the parent did not count (docker True, count False), is a fault in the new
     source to be seen; it is sealed in the record through the reason phrase itself (`MEM_DISAGREE`, which names it), so
     the verdict carries no separate flag. A fixed memory object in every run record (the count beside Docker's record on
-    a done call too) is not yet built (LIMITATIONS).
+    a done call too) is not yet built (known-gaps.md).
     """
 
     outcome: str
@@ -1970,7 +1970,7 @@ def contact_possible(record: dict[str, Any]) -> bool:
     A body past parse.BODY_HASH_MAX leaves no sign in the record, no hash and no length, so beside the no-response
     status it reads as no body. An honest browser writes that status only when no response head came, and then there
     is no body; only a forged capture can pair them, and a forged capture can write the no-contact shape anyway
-    (LIMITATIONS, the row on a silent connection off the origin).
+    (known-gaps.md, the row on a silent connection off the origin).
     """
     other = record.get("status_other")
     no_contact = (
@@ -2290,7 +2290,7 @@ def replay_request(call: dict[str, Any], prof: profile.Profile, values: dict[str
     # file, so it cannot check an https certificate; the in-image tool would exit before it connected. Knight refuses
     # an https origin for replay.active here, before the container starts, with a fixed reason, and the finding's
     # verdict stays inconclusive. An active-scan finding on https is not replay-verified until replay.active has a
-    # trust source (LIMITATIONS; option A, a trust anchor in the image, is the owner's).
+    # trust source (known-gaps.md; option A, a trust anchor in the image, is the owner's).
     if call.get("tool") == "replay" and call.get("profile") == "active" and values.get("scheme") == "https":
         raise findings.FindingError("replay.active has no trust source for an https certificate, so Knight refuses an "
                                     "https origin for it before the call connects; an active-scan finding on https is "
@@ -2915,7 +2915,7 @@ def net_route_blockers(entries: list[dict[str, Any]], spend: bool, generation: s
     nothing; one that names this `generation`, or names no generation at all (written before starts named it), blocks;
     a start that says its knight-net had no generation file (NO_GENERATION_WORD) names that word, and blocks nothing,
     since no off-lab route opens on a knight-net with none. The daemon id alone never decides it, since the guest reports it. Only this
-    engagement's committed starts are read (`entries`): a row of LIMITATIONS.md."""
+    engagement's committed starts are read (`entries`): a row of docs/engineering/known-gaps.md."""
     running = {e["seq"]: e["data"] for e in audit.open_starts(entries) if isinstance(e.get("data"), dict) and _ran_on_knight_net(e["data"].get("daemon"))}
     running |= _unanswered_net_starts(entries)
     running = {seq: data for seq, data in running.items() if "generation" not in data or data["generation"] == generation}
@@ -4022,7 +4022,7 @@ def execute(
     ends the call there, with no record and no chain entry of its own,
     in a Result marked `held_back`, which the dispatcher hands back, unless the tool's guard was up and its removal is
     not confirmed: that call is refused and recorded, class infra_transient. It is never asked once the commit is written: a hold that lands after it lets the tool
-    start (LIMITATIONS.md, Known gaps).
+    start (docs/engineering/known-gaps.md, Known gaps).
     `at_decoy`, when given, is called once the call is refused at a flagged decoy and before that refusal is written, so
     the caller's lane stop waits for no lock (record_refusal). It must not raise.
     """
@@ -4614,7 +4614,7 @@ def token_cut(proc: subprocess.CompletedProcess[bytes], output_cap: int, stoppin
     verdict cannot rule a kill out. A cut stream ending in the token's first bytes may be the token cut there, so it is a
     tail and nothing the tool wrote is kept. A stream Knight saw no cut in (a clean exit 0, a clean verdict, no stop, under
     its cap) is stored and treated as written whole; a tool that exits 0 without flushing a buffered write that held the
-    token is the residual Knight cannot see (LIMITATIONS), which no token tool it ships can reach."""
+    token is the residual Knight cannot see (known-gaps.md), which no token tool it ships can reach."""
     killed = stopping or proc.returncode != 0 or mem_cut
     return killed or len(proc.stdout or b"") > output_cap, killed or len(proc.stderr or b"") >= container.MAX_STDERR
 
@@ -6572,7 +6572,7 @@ def _execute(
                     # failed rows as its first reason, so net_chain_refusal refuses this engagement's next call on the
                     # daemon even once its rows pass, and that call retries the mark. It covers this engagement only:
                     # this call bound no stamp, so on a daemon no stamp names yet, another engagement's call is not
-                    # refused once its rows pass (LIMITATIONS.md).
+                    # refused once its rows pass (docs/engineering/known-gaps.md).
                     unmarked = mark_knight_net_spent(ident["id"], call["engagement"], SPENT_ROWS.format(engagement=call["engagement"]))
                     reasons += [unmarked] if unmarked else []
                 return refuse(reasons, failure.INFRA_FATAL, run_wide=True)

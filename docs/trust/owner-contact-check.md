@@ -1,12 +1,10 @@
 # The owner's security contact
 
-Status: built, [decision 0014](../decisions/0014-proof-of-authorization.md) item 8. Recorded when found, never required; the phone callback that `letter` mode requires is a separate record ([scope.md](../scope.md#the-owners-proof)).
-
-Acronyms: Request for Comments (RFC), Hypertext Transfer Protocol Secure (HTTPS).
+Knight checks this today: [decision 0014](../decisions/0014-proof-of-authorization.md) item 8. Recorded when found, never required; the phone callback that `letter` mode requires is a separate record ([scope.md](../scope.md#the-owners-proof)).
 
 ## What it is
 
-Many organizations publish a `security.txt` file at `https://<host>/.well-known/security.txt`, defined in RFC 9116 with a required `Contact` and `Expires` field. Knight reads it for each target, records each contact by its hash and whether the file is current, and prints a confirmation message for the operator to send through that contact. Knight never sends anything itself.
+Many organizations publish a `security.txt` file at `https://<host>/.well-known/security.txt`, defined in Request for Comments (RFC) 9116 with a required `Contact` and `Expires` field. Knight reads it for each target, records each contact by its hash and whether the file is current, and prints a confirmation message for the operator to send through that contact. Knight never sends anything itself.
 
 The host writes the file, so Knight keeps and prints none of it as text. The `contact_check` entry records each contact and the `Expires` value by its length and Secure Hash Algorithm 256 (SHA-256) hash. The terminal prints the contacts the same way, and for `Expires` only whether the file is current. Past 8 contacts, the entry and the terminal give one line with their count, their total length and one hash of them all. When the file is served with a `Content-Type` other than `text/plain`, the reason in the entry and on the terminal names that content type by its length and hash. The operator reads the contacts in the file itself, at the address the entry records.
 

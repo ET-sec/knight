@@ -1,14 +1,12 @@
 # Push approval through the organization's identity provider
 
-Status: on hold, owner decision on 2026-10-15 in [decision 0015](../decisions/0015-pluggable-signers.md) item 8. Not in the build order. Reason: the vendor check below found no CIBA support in Microsoft Entra ID or Duo, CIBA in Okta only through a custom app built on the Okta Devices SDK, and no provider that confirmed binding its signed token to one exact approval. The findings and the design are kept here for when that changes.
-
-Acronyms: identity provider (IdP), OpenID Connect (OIDC), Client Initiated Backchannel Authentication (CIBA), JSON Web Token (JWT), JavaScript Object Notation (JSON), JSON Web Key Set (JWKS), application programming interface (API), multi-factor authentication (MFA), Cybersecurity and Infrastructure Security Agency (CISA), National Institute of Standards and Technology (NIST), software development kit (SDK), identity token (ID token), Hypertext Transfer Protocol Secure (HTTPS), Secure Hash Algorithm 256 (SHA-256).
+**Nothing on this page is built.** It was put on hold on 2026-10-15 in [decision 0015](../decisions/0015-pluggable-signers.md) item 8. Not in the build order. Reason: the vendor check below found no Client Initiated Backchannel Authentication (CIBA) support in Microsoft Entra ID or Duo, CIBA in Okta only through a custom app built on the Okta Devices software development kit (SDK), and no provider that confirmed binding its signed token to one exact approval. The findings and the design are kept here for when that changes.
 
 ## What it is
 
-Knight asks the organization's identity provider to send a push to the approver's phone. The phone shows what is being approved, the approver taps approve, and the IdP tells Knight the answer. The approver never touches the machine running Knight.
+Knight asks the organization's identity provider to send a push to the approver's phone. The phone shows what is being approved, the approver taps approve, and the identity provider (IdP) tells Knight the answer. The approver never touches the machine running Knight.
 
-The open standard for this is OIDC CIBA (Client Initiated Backchannel Authentication), approved by the OpenID Foundation in 2021. Knight sends the request with a `binding_message` that carries a short form of the approval, and receives a signed ID token when the person approves.
+The open standard for this is OpenID Connect (OIDC) CIBA (Client Initiated Backchannel Authentication), approved by the OpenID Foundation in 2021. Knight sends the request with a `binding_message` that carries a short form of the approval, and receives a signed ID token when the person approves.
 
 ## Who uses it
 
@@ -24,11 +22,11 @@ Most enterprises use push for sign-in already. Support for the CIBA flow Knight 
 
 ## How Knight would verify it, if taken off hold
 
-Knight checks the IdP's ID token offline against the IdP's signing keys (JWKS), fetched and pinned when the IdP is enrolled: issuer, audience, expiry, the approver's subject, and a claim that ties the token to this request. Knight records the token and the request ID in the audit chain. The binding message is short (Auth0 allows 64 characters from a small character set), so it carries a brief summary and the first characters of the approval's SHA-256 for the person to compare, and the request binds the full hash where the IdP accepts extra request data. Which IdPs return that binding inside the signed token is unverified, so each IdP path needs a test showing a token issued for one approval cannot be used for another before it ships. What the IdP checked on the phone is the IdP's word: Knight cannot see it.
+Knight checks the IdP's ID token offline against the IdP's signing keys (JWKS), fetched and pinned when the IdP is enrolled: issuer, audience, expiry, the approver's subject, and a claim that ties the token to this request. Knight records the token and the request ID in the audit chain. The binding message is short (Auth0 allows 64 characters from a small character set), so it carries a brief summary and the first characters of the approval's Secure Hash Algorithm 256 (SHA-256) for the person to compare, and the request binds the full hash where the IdP accepts extra request data. Which IdPs return that binding inside the signed token is unverified, so each IdP path needs a test showing a token issued for one approval cannot be used for another before it ships. What the IdP checked on the phone is the IdP's word: Knight cannot see it.
 
 ## Phishing resistant
 
-No, even with number matching. NIST SP 800-63B-4 says authenticators that involve manual entry of an output, such as out-of-band and one-time code authenticators, shall not be considered phishing resistant. CISA ranks push with number matching as an interim step for organizations that cannot yet use phishing-resistant MFA. So even off hold it could not meet the enterprise default for exploit approvals; see [decision 0015](../decisions/0015-pluggable-signers.md).
+No, even with number matching. National Institute of Standards and Technology (NIST) SP 800-63B-4 says authenticators that involve manual entry of an output, such as out-of-band and one-time code authenticators, shall not be considered phishing resistant. Cybersecurity and Infrastructure Security Agency (CISA) ranks push with number matching as an interim step for organizations that cannot yet use phishing-resistant multi-factor authentication (MFA). So even off hold it could not meet the enterprise default for exploit approvals; see [decision 0015](../decisions/0015-pluggable-signers.md).
 
 ## Modes and default
 

@@ -22,7 +22,7 @@ in the test output, for the lab-4 job's log; no test here reads a clock.
 
 The live exercise asks for the real_sandbox fixture, so every parse goes through the real sandbox.backend, and each
 probe record names what that gives on the machine: `none` on CI and the Linux test machine, which run the parser in the harness
-process (LIMITATIONS.md, the parser sandbox row), and the live checks hold every record to it. The in-process
+process (docs/engineering/known-gaps.md, the parser sandbox row), and the live checks hold every record to it. The in-process
 counterparts below keep the stand-in every unit test gets (tests/inprocess_sandbox.py), so their records say `none`
 because the stand-in answers it, on any platform.
 

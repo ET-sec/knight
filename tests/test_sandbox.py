@@ -1339,7 +1339,7 @@ def test_the_widest_agent_probe_output_answers_under_the_wire_cap(sandbox):
 
 @darwin
 def test_a_hostile_nmap_report_that_answers_past_the_cap_fails_as_the_sandbox(confined):
-    # The residual LIMITATIONS.md names: the host's address and state repeat in every port's record.
+    # The residual docs/engineering/known-gaps.md names: the host's address and state repeat in every port's record.
     data = reports.nmap_over_cap()
     # The control: in process the report parses, its records pass their check, and their answer is past the cap.
     expected = parsers.parse("nmap_xml_v1", data)

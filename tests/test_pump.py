@@ -48,7 +48,7 @@ pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home"
 
 ENG = kf.ENGAGEMENT
 # How long after a pause's hold is set a batch of the pump may first see it, with room for a loaded machine, where
-# each worker's next look waits behind the commit thread (LIMITATIONS.md, Known gaps). No start depends on it.
+# each worker's next look waits behind the commit thread (docs/engineering/known-gaps.md, Known gaps). No start depends on it.
 SEES_PAUSE_SECONDS = 10.0
 
 
@@ -187,10 +187,10 @@ def test_pause_stops_new_starts_within_one_second_during_a_5000_call_submission(
     engagement held. A call let go before the hold may still start after it, at run.execute's entry or at its tool:
     one a worker at most, and none more than the exit clause's one second after the hold, at either point, with no
     margin added. The stub starts its tool straight after its last ask; the real lanes' window from that ask to the
-    tool process start is measured on its own (LIMITATIONS.md, Known gaps).
+    tool process start is measured on its own (docs/engineering/known-gaps.md, Known gaps).
 
     Only the time from the hold to a batch of the pump first seeing it ("held") is bounded with room for a loaded
-    machine, `SEES_PAUSE_SECONDS`, since it waits for a worker's next look, behind the commit thread (LIMITATIONS.md,
+    machine, `SEES_PAUSE_SECONDS`, since it waits for a worker's next look, behind the commit thread (docs/engineering/known-gaps.md,
     Known gaps). Each measured interval goes in the test's report properties."""
     paths.private_dir(paths.home())
     (paths.home() / "knight.toml").write_text("[queue]\ncap = 10000\n", encoding="utf-8")
@@ -575,7 +575,7 @@ def test_a_call_that_ended_unknown_settles_failed_and_completes_no_submission(mo
 
 
 def test_the_window_from_a_calls_last_ask_to_its_tool_start_is_measured(monkeypatch, signed, record_property):
-    """The window LIMITATIONS.md names in Known gaps: once a call's lane has asked the hold for the last time, under
+    """The window docs/engineering/known-gaps.md names in Known gaps: once a call's lane has asked the hold for the last time, under
     the engagement's chain lock once the commit's check has passed (run.execute) or as its start is appended
     (osint.execute), a pause that lands lets its tool start. Calls run through their real lanes on the fake daemon,
     so the window covers Knight's own work from that ask to the tool's start (the rest of the commit's append and its

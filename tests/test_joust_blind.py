@@ -285,8 +285,8 @@ def test_the_threat_model_names_the_evasion_trainer_row_and_every_test_it_cites_
     match, blind = top_level_tests("test_joust_match.py"), top_level_tests("test_joust_blind.py")
     assert cited and cited <= match | blind, sorted(cited - match - blind)
     assert cited & match and cited & blind
-    # The translation the row names is spelled out on the page before the row.
-    assert text.index("network address translation (NAT)") < text.index(row)
+    # The translation the row names is spelled out where the page first names it.
+    assert text.index("network address translation (NAT)") + len("network address translation (") == re.search(r"\bNAT\b", text).start()
 
 
 def test_how_knight_decides_names_the_chain_entry_not_a_joust_file():

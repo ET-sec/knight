@@ -30,7 +30,7 @@ Messages use JSON-RPC 2.0, a simple format for requests and responses written in
 
 The security boundary that matters most is between host and server. A server should not be able to read the conversation, see other servers' data, or act beyond what the user approved. The host is responsible for that isolation and for asking the user before tools run.
 
-> **In Knight:** Knight uses MCP internally. Each lane is one container running one MCP server, and the harness acts as the host and client (architecture.md sections 2 and 19). The mcp lane tests other people's MCP servers and clients as targets (architecture.md section 10).
+> **In Knight:** Knight does not use MCP between its own parts. The mcp lane tests other people's MCP servers: mcp-scan and mcp-fuzz list what a server offers and check its rules, and mcp-call makes one tool call under a signed approval ([tools/mcp.md](../tools/mcp.md)).
 
 ## Transports
 
@@ -61,7 +61,7 @@ Differences from earlier revisions that a tester will meet in the field:
 
 The older HTTP+SSE transport from 2024-11-05 is deprecated but still found in old servers.
 
-> **In Knight:** The harness talks to local lanes over stdio and to remote runners over Streamable HTTP (architecture.md section 19). Remote lane servers authenticate callers with Knight's workload identities over mutual Transport Layer Security (TLS) (architecture.md section 17).
+> **In Knight:** Knight tests servers that speak Streamable HTTP, over plain HTTP or TLS. It refuses a stdio server, since testing one means running its program.
 
 ## Tools
 
@@ -91,7 +91,7 @@ The description is written for the model, and the model reads all of it. That is
 - **Untrusted annotations.** The specification says annotations such as "read-only" must be treated as untrusted unless they come from a trusted server. A server can label a destructive tool as read-only.
 - **Ordinary injection.** Tool arguments often end up in shell commands, Structured Query Language (SQL) queries or file paths inside the server. The bug classes in [web-and-apis.md](web-and-apis.md) all apply.
 
-> **In Knight:** The mcp lane uses mcp-scan (now Snyk Agent Scan, in its local `inspect` mode) to list tool definitions, Knight's parser to check them for poisoning, and Knight's own MCP client, `mcp-fuzz`, to hash definitions, catch changes, check the authorization metadata and send malformed protocol messages; calling a target's tools is the separate exploit-class tool `mcp-call` ([../tools/mcp.md](../tools/mcp.md)). Milestone M5 adds a deliberately hostile MCP server to the lab (roadmap). Knight's own lane tool catalogs are fixed per engagement: tool and template versions are frozen, and the gate decides which tools each lane may call (architecture.md sections 6 and 15).
+> **In Knight:** The mcp lane uses mcp-scan (now Snyk Agent Scan, in its local `inspect` mode) to list tool definitions, Knight's parser to check them for poisoning, and Knight's own MCP client, `mcp-fuzz`, to hash definitions, catch changes, check the authorization metadata and send malformed protocol messages; calling a target's tools is the separate exploit-class tool `mcp-call` ([../tools/mcp.md](../tools/mcp.md)). `knight lab up --mcp` starts a server with these weaknesses planted, to try the checks on.
 
 ## Resources
 
@@ -101,7 +101,7 @@ Where tools are for the model to invoke, resources are usually chosen by the hos
 
 What a tester checks: whether a server lets the client read URIs outside what it should (path traversal through a file URI, for example), and whether resource content is treated as untrusted when it reaches the model.
 
-> **In Knight:** Resource content from a target server is target data, so it reaches the planner only through parsers and the quarantined reader (architecture.md section 4).
+> **In Knight:** `mcp-fuzz` lists a server's resources and never reads their content.
 
 ## Prompts
 
@@ -126,7 +126,7 @@ Elicitation's risks are phishing-shaped: a server that asks for secrets in form 
 
 The 2026-07-28 revision also deprecates **roots**, which let a client tell a server which directories it considers relevant. Roots were guidance, never access control: the protocol never enforced that a server stays inside them.
 
-> **In Knight:** Knight's lanes do not need sampling or elicitation: lanes never call a model, and anything that needs a person goes through Knight's own signed approval flow (architecture.md section 21). When the mcp lane tests a target, sampling requests that try to steer the client's model and elicitation requests that ask for secrets are findings.
+> **In Knight:** Knight's own MCP clients offer a server neither sampling nor elicitation, and answer such a request with an error ([tools/mcp.md](../tools/mcp.md)).
 
 ## The authorization spec
 
@@ -150,7 +150,7 @@ The rules that matter most for security:
 
 What testers look for: servers that accept any well-formed token without checking audience, servers that pass client tokens upstream, authorization metadata URLs that can be pointed at internal addresses (a server-side request forgery path during discovery), open redirects in the flow, and remote MCP servers with no authentication at all.
 
-> **In Knight:** Each lane's MCP server accepts only the identity of the run and lane it belongs to, so a credential issued for one lane is refused by every other lane, which prevents token passthrough (architecture.md section 17, "Workload identity"). Team mode adds OAuth 2.1 with resource indicators on the same rule ([team-mode.md](../team-mode.md), "Workload identity"). The mcp lane tests target servers for token passthrough and missing authorization (architecture.md section 19, "What Knight tests on targets").
+> **In Knight:** `mcp-fuzz` checks whether a server takes a token that was made for another server. You add the token first, and the call needs a signed approval, unless the signed scope allows `credential_use` by name ([tools/mcp.md](../tools/mcp.md)). When the server takes the token, the check also sends it once in the address line, where a server's log can keep it, so use a test token. Whether the server passes that token on, Knight cannot see; the server's owner can.
 
 ## Sources
 

@@ -1127,7 +1127,7 @@ def test_a_runc_profile_that_takes_a_finding_names_a_seccomp_profile_when_it_is_
 # guard or the verifier enforces this; it was true by hand on 2026-11-29 and is pinned here.
 # This test fails the day any profile input lets a caller choose a path, a query, a header, a link
 # or a body, but for the two exceptions the test names: the send profile's pinned body, which the
-# verifier's check does not see either (LIMITATIONS.md), and the active scan's seeds, a path
+# verifier's check does not see either (docs/engineering/known-gaps.md), and the active scan's seeds, a path
 # with its query the caller writes, which this pin met when the callback listener came.
 
 # The input types a profile may declare whose value a caller sets (profile.values). None of these carries request

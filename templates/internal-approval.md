@@ -1,8 +1,6 @@
 # Internal test approval
 
-**Template only.** This is not legal advice and no lawyer has reviewed it. Fill in governing law and company policy references yourself, and have your own counsel or policy owner review it before you rely on it. An approval does not by itself make testing lawful; the approver must actually have authority over every listed system.
-
-Acronyms: Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), security operations center (SOC), software as a service (SaaS).
+**Template only.** This is not legal advice. Fill in governing law and company policy references yourself, and have your own counsel or policy owner review it before you rely on it. An approval does not by itself make testing lawful; the approver must actually have authority over every listed system.
 
 Use this when an in-house team tests its own organization's systems and there is no outside client. It replaces the authorization letter for authorization mode `internal`.
 
@@ -26,7 +24,7 @@ How Knight uses this approval: the approver's name and title go into the scope f
 The approver confirms that:
 
 1. They have the authority, under [policy or delegation reference], to approve security testing of every system in schedule A.
-2. Every system in schedule A is owned or controlled by the organization. Systems run for the organization by an outside party (a cloud provider, hosting company, managed service provider or SaaS vendor) are listed in section 5 with that party's testing rules.
+2. Every system in schedule A is owned or controlled by the organization. Systems run for the organization by an outside party (a cloud provider, hosting company, managed service provider or software as a service (SaaS) vendor) are listed in section 5 with that party's testing rules.
 3. The owners of each system in schedule A have been told, or their notification is deliberately withheld for this exercise, as recorded here: [system owner, told or withheld, date].
 
 ## 3. What is approved
@@ -77,7 +75,7 @@ Recording network traffic, even on the organization's own network, can fall unde
 
 ## Schedule A: systems in scope
 
-| # | Host, IP address or CIDR range | System owner | Environment (production, staging, test) | Notes |
+| # | Host, Internet Protocol (IP) address or Classless Inter-Domain Routing (CIDR) range | System owner | Environment (production, staging, test) | Notes |
 |---|--------------------------------|--------------|-----------------------------------------|-------|
 | 1 | [app.example.com] | [team or person] | [production] | [notes] |
 

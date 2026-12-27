@@ -382,7 +382,7 @@ def test_scope_md_and_limitations_say_the_owners_record_covers_the_second_tiers_
     for phrase in ("the `obtain` block when the scope has one", "each `ai_endpoints` entry that sets `provider_risk_accepted` to true",
                    "a scope that gains an `obtain` block or accepts a provider's risk"):
         assert phrase in proof, phrase
-    [row] = [line for line in (root / "LIMITATIONS.md").read_text(encoding="utf-8").splitlines()
+    [row] = [line for line in (root / "docs/engineering/known-gaps.md").read_text(encoding="utf-8").splitlines()
              if line.startswith("| The owner's record binds the second tier's consent |")]
     for phrase in ("published before this change no longer matches", "confirmed again", "A withdrawal"):
         assert phrase in row, phrase

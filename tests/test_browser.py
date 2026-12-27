@@ -764,7 +764,7 @@ def test_a_har_entry_the_browser_blocked_never_credits_a_request(browse):
     HAR still holds each one, failed with net::ERR_BLOCKED_BY_CLIENT. Such an entry never left the browser, so it never
     stands for a request in the ledger, by the browser level session's failRequest or by Playwright's own handler,
     which writes the same failure text. Any other failure, net::ERR_ABORTED for one, still credits: the record holds
-    its URL and body, and the request may have left (LIMITATIONS.md). Failed first at 68783d0e: the blocked entry
+    its URL and body, and the request may have left (docs/engineering/known-gaps.md). Failed first at 68783d0e: the blocked entry
     credited the hidden POST and the job passed."""
     save = ("POST", f"{ORIGIN}/api/save", b"HIDDEN0")
     blocked = _entry("POST", f"{ORIGIN}/api/save", "HIDDEN0", failure=BLOCKED)

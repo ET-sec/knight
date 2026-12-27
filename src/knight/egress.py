@@ -21,7 +21,7 @@ the evidence root or the writer card. Core dumps are switched off for the proces
 (keystore._no_core). An `Authority` or `Leaf` shows a certificate hash and never a key, and neither is pickled or
 copied. What cannot be zeroed: the integers and the `cryptography` key objects Python and OpenSSL build while a
 certificate is signed hold copies of the scalar Knight does not reach, and no page is locked in memory, so a copy can
-reach swap; LIMITATIONS.md says so. The window is the instant of one signature.
+reach swap; docs/engineering/known-gaps.md says so. The window is the instant of one signature.
 
 The leaf's key goes to the proxy, which needs it for the whole call; `Leaf.zero` clears the harness's copy once it is
 handed over.
@@ -364,7 +364,7 @@ class Leaf:
 
     `zero` clears this bytearray, the one copy the harness keeps for any length of time; the immutable bytes
     private_bytes returned before it was copied, and the attach stream that carries the key to the proxy, cannot be
-    zeroed and are left to the garbage collector (LIMITATIONS). Its repr and str show the certificate's
+    zeroed and are left to the garbage collector (known-gaps.md). Its repr and str show the certificate's
     hash and never the key, and it is never pickled or copied.
     """
 
@@ -552,7 +552,7 @@ class Authority:
         cert = self._sign(builder)
         # private_bytes returns immutable bytes that bytearray copies; those bytes, and the attach stream that later
         # carries the key to the proxy, cannot be zeroed, so Leaf.zero clears only this bytearray, the one copy the
-        # harness keeps for any length of time (LIMITATIONS). The key is the proxy's for the whole call.
+        # harness keeps for any length of time (known-gaps.md). The key is the proxy's for the whole call.
         pem = bytearray(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                           serialization.NoEncryption()))
         del key

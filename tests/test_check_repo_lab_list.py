@@ -115,7 +115,7 @@ def _add_lab_job(doc, name, modules, break_step=None):
             s.setdefault("with", {})["name"] = f"capture-witness-{name}"
     lab_only = {
         "gVisor runtime tests",
-        "The quickstart guide's commands, with its three CI forms, from a fresh Knight home through the first lab scan",
+        "The quickstart guide's commands, with its CI forms, from a fresh Knight home through the first lab scan",
     }
     job["steps"] = [s for s in job["steps"] if s.get("name") not in lab_only]
     if break_step is not None:

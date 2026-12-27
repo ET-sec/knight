@@ -1,8 +1,5 @@
 # Data status
 
-Acronyms: JavaScript Object Notation (JSON), Static Analysis Results Interchange Format (SARIF), Structured Query
-Language (SQL).
-
 `knight data status` says, per engagement and per data class, how much Knight keeps on this machine and where. It
 reports and judges nothing: it deletes no file, runs no tool, reaches no network and asks `knightd` nothing. The
 classes are the six of [the data map](data-map.md); five of them are files, and class F, what leaves the machine, is
@@ -94,6 +91,6 @@ folders engagements are found in that can name no engagement, such as a folder w
 
 `not_counted` lists, on every run, what close cannot reach (`close.UNREACHED` in `src/knight/close.py`: backups,
 snapshots, transcripts, copies made by hand, and the event log close leaves in place) and every row of the data map
-whose place is an operator path: report copies written with `-o`, SARIF files, `--calls-out` files, scope files and
+whose place is an operator path: report copies written with `-o`, Static Analysis Results Interchange Format (SARIF) files, `--calls-out` files, scope files and
 their summaries and signatures, approval files and the operator's signing keys. Knight keeps no record of where those
 went, so the count cannot find them.

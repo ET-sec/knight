@@ -5213,7 +5213,7 @@ def test_a_parser_that_crashes_in_its_sandbox_fails_the_call_as_harness_and_keep
 
 @darwin
 def test_a_hostile_nmap_report_that_answers_past_the_cap_fails_the_call_as_harness_and_keeps_the_evidence(verified, home, real_sandbox, monkeypatch):
-    # The residual LIMITATIONS.md names: one call fails, as Knight's own, and its evidence stands.
+    # The residual docs/engineering/known-gaps.md names: one call fails, as Knight's own, and its evidence stands.
     assert sandbox.available(), sandbox.selftest()
     stdout = reports.nmap_over_cap()
     # The control: in process the report parses.
@@ -5749,7 +5749,7 @@ FRAMED_STARTED_SHAPES = [
     ("fault-after-a-member", _shape_capture(end=frames.End(127, 1), fault=RuntimeError("staging blew up")), 127, None),
     # An empty member whose measured exit is not the container exit (a shape the wrapper never writes) is not proven.
     ("empty-member-exit-mismatch", _shape_capture(error=_EMPTY_127), 126, None),
-    # A may-not-be-empty member refused before its exit is read carries no typed exit (still Docker's; named in LIMITATIONS).
+    # A may-not-be-empty member refused before its exit is read carries no typed exit (still Docker's; named in known-gaps.md).
     ("empty-may-not-be-empty", _shape_capture(error=frames.FrameError("empty", "member 'scan.xml' may not be empty")), 127, None),
     # The exit is read as a typed number, never parsed from the message: an `empty` refusal whose message names the exit
     # but carries no typed exit_status is not proof (this kills a mutant that reads the code out of the message text).
@@ -6514,7 +6514,7 @@ def test_a_member_cap_the_call_can_keep_is_not_cut_and_the_record_says_nothing_o
 @pytest.mark.parametrize(("cap", "cut"), [(CUT + 1, True), (CUT, False)], ids=["cut", "not-cut"])
 def test_a_cut_call_records_member_caps_and_an_uncut_call_does_not(verified, home, monkeypatch, cap, cut):
     # A record holds member_caps only when the call's cap cut a member's, so an absent member_caps
-    # means each member ran under the cap its profile declares, as LIMITATIONS.md, the threat model's row B5 and
+    # means each member ran under the cap its profile declares, as docs/engineering/known-gaps.md, the threat model's row B5 and
     # decision 0041's note of 2026-11-05 say. One byte of cap is the whole difference between the two calls.
     fake = _framed_nmap(monkeypatch, cap=cap)
     fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
@@ -11506,7 +11506,7 @@ def test_a_hold_that_lands_once_the_tools_guard_is_up_hands_the_call_back_before
 
 
 def test_a_hold_that_lands_after_the_commit_lets_the_tool_start(verified, home, monkeypatch):
-    # The window LIMITATIONS.md names: once the commit is written the call's start must close, so the hold is no
+    # The window docs/engineering/known-gaps.md names: once the commit is written the call's start must close, so the hold is no
     # longer asked and the tool runs. Its last ask is the one under the chain lock, the fourth once the guard is up (the
     # holder's start asks it once before the commit too).
     fake = _held_scan(monkeypatch)
@@ -15996,7 +15996,7 @@ def test_a_failed_row_whose_mark_cannot_be_written_leaves_its_daemon_taking_no_f
 
 @needs_opa
 def test_a_failed_row_whose_mark_cannot_be_written_does_not_refuse_another_engagement(net_scope, home, tmp_path, monkeypatch):
-    # A pin of the gap LIMITATIONS.md names: a call refused for its rows binds no stamp, so with the
+    # A pin of the gap docs/engineering/known-gaps.md names: a call refused for its rows binds no stamp, so with the
     # mark unwritten nothing on disk names the daemon, and another engagement's chain holds no entry of it. Once the
     # mark can be written and the rows pass, the other engagement's first call binds the daemon and runs.
     lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
@@ -16027,7 +16027,8 @@ def test_a_failed_row_whose_mark_cannot_be_written_does_not_refuse_another_engag
 # test_a_batch_that_holds_an_osint_lookup_prints_its_rows_and_its_counts failed first only at 15c3e182, and
 # test_a_failed_knight_net_call_whose_kill_was_not_confirmed_and_whose_mark_is_unwritten_refuses_the_next_call failed
 # first only at e7920429, where it guards the mutant whose chain refusal reads only done entries. The exit status of
-# every call is today's: a done call exits 0 whatever it left standing, until the owner picks its exit (LIMITATIONS.md).
+# every call is today's: a done call exits 0 whatever it left standing, until the owner picks its exit
+# (docs/engineering/known-gaps.md).
 
 
 def _net_cli(path, public, tmp_path, call, *more):
@@ -16498,7 +16499,7 @@ def test_an_unrecorded_knight_net_lookup_says_whether_anything_refuses_its_daemo
             f"knight-net's daemon net-1 is marked for recreate: {SPENT_UNSTOPPED_LAB}; {RECREATE} before its next call"]
         assert net.tools == []
     else:
-        # LIMITATIONS.md, "An unstopped knight-net lookup whose mark and call entry are unwritten refuses nothing".
+        # docs/engineering/known-gaps.md, "An unstopped knight-net lookup whose mark and call entry are unwritten refuses nothing".
         assert _stamp(home, "net-1") == {"daemon_id": "net-1", "engagement": "lab-001", "spent": None}
         assert later.status == "done", later.reasons
         assert [r.profile_id for r in net.tools] == ["zap.baseline"]
@@ -16550,7 +16551,7 @@ def test_an_unrecorded_refusal_for_failed_knight_net_rows_names_its_daemon_and_t
     if writable:
         _refused_by_stamp(later, f"knight-net's daemon net-1 is marked for recreate: {SPENT_ROWS_LAB}; {RECREATE} before its next call", net)
     else:
-        # LIMITATIONS.md, "Failed knight-net rows whose mark is unwritten refuse only their own engagement": with the
+        # docs/engineering/known-gaps.md, "Failed knight-net rows whose mark is unwritten refuse only their own engagement": with the
         # entry unwritten too, they refuse not even that.
         assert _stamp(home, "net-1") == {"daemon_id": "net-1", "engagement": "lab-001", "spent": None}
         assert later.status == "done", later.reasons

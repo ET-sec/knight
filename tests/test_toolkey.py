@@ -493,7 +493,7 @@ def test_doctor_names_no_aged_token_slot_as_an_osint_key_and_still_names_the_age
     assert named == [], named
     assert [p for p in problems if "source crtsh" in p], problems
     if table == "no row":
-        # What LIMITATIONS says of the veto: no mcp command names the slot left on the chain, and the osint list prints it.
+        # What known-gaps.md says of the veto: no mcp command names the slot left on the chain, and the osint list prints it.
         assert cli.main(["mcp", "key", "list", ENGAGEMENT]) == 0
         assert capsys.readouterr().out == ""
         assert cli.main(["osint", "key", "list", ENGAGEMENT]) == 0

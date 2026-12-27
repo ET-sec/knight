@@ -77,7 +77,7 @@ target slots stay as the backstop behind the scheduler's. It hands the dispatche
   ask comes under that lock, once a call's commit check has passed or as a lookup's start is appended
   (run.ask_under_lock), and there the hold reads only what takes no lock the scheduler may hold (`held_unlocked`). A
   pause that lands after the last ask still lets the tool start: the window from that ask to the tool process
-  starting is in LIMITATIONS.md, Known gaps.
+  starting is in docs/engineering/known-gaps.md, Known gaps.
 - `on_take`: leases the row through the commit service before the call's stops are read.
 - `on_result`: finishes the row in the state its result names (done, failed, halted or refused), which drops its
   call document. A call handed back (`dispatch.HeldBack`) is put back to queued instead, with its document, so a
@@ -100,7 +100,7 @@ target slots stay as the backstop behind the scheduler's. It hands the dispatche
   lane (control.chain_lanes), before any call of the engagement runs. A call of another batch reads the hold at each stop check run.py and container.py
   make, the last once its guard is up and its commit written, as a call of the stopping batch reads the stop, so
   one that passed that check before the stop has the window a call of one batch has: its tool may start after the
-  sweep, inside a guard the sweep killed (LIMITATIONS.md).
+  sweep, inside a guard the sweep killed (docs/engineering/known-gaps.md).
 
 An engagement whose halt file or closed marker is on disk (`audit.halted`) is held too, with reason `halted`: by the
 pump when it looks at a submission or a worker asks `hold`, and by knightd's poll for every engagement with unfinished
@@ -161,7 +161,7 @@ These holds live in memory and are named in run/knightd.log; knight status, whic
 Continue lets them go as it lets a pause go. Each hold of a fault, and a `sched_unwritten` hold the pump places, is
 logged as an `engagement_held` error event in the engagement's event log (eventlog.py) with its reason code and the
 failure class `ERROR_CODES` maps it to, and never the fault's words or a target; the operator's halt and an injection
-pause have no row there and log none (LIMITATIONS.md, Known gaps). A batch logs `run_started`, with its calls, as it is
+pause have no row there and log none (docs/engineering/known-gaps.md, Known gaps). A batch logs `run_started`, with its calls, as it is
 handed to the dispatcher, and `run_ended`, with the calls it answered, once it has ended, both notice events. An event
 that cannot be logged changes nothing of the batch or the hold.
 

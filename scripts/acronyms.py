@@ -50,6 +50,7 @@ ALLOWED = frozenset({
     "ENOTDIR", "ENOTEMPTY", "EPERM", "EPIPE", "EROFS", "ESRCH", "ETIMEDOUT", "EXDEV", "ECONNREFUSED",
     "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "CONNECT", "SELECT", "INSERT", "UPDATE", "FROM",
     "ADD", "CMD", "COPY", "ENTRYPOINT", "ENV", "RUN", "WORKDIR",
+    "BRICKSTORM", "INCOMPLETE", "MIT", "NVIDIA", "SAP",  # names, and a word knight halt prints
 })
 WORD = re.compile(r"\w+")
 CAPS = re.compile(r"[A-Z][A-Z0-9]*s?")

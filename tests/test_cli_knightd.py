@@ -1638,7 +1638,7 @@ def test_status_text_passes_a_rank_and_a_state_read_from_queue_db_through_the_te
 
 
 def test_the_status_object_shares_only_schema_with_an_event(signed, tmp_path, monkeypatch, capsys):
-    """docs/events.md and LIMITATIONS.md say the status object has, of an event's fields, only `schema`; a real view,
+    """docs/events.md and docs/engineering/known-gaps.md say the status object has, of an event's fields, only `schema`; a real view,
     with knightd running and calls queued, holds that."""
     from knight import events
 

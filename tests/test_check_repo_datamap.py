@@ -26,7 +26,7 @@ UNLISTED = ("{qual} writes a file ({form}) and no row of src/knight/datamap.py l
 STALE = "row {id} lists ('{module}', '{qual}'), which writes no file; follow the rename or take the site out of the row"
 TWICE = "rows {a} and {b} both list ('{module}', '{qual}'); a write site belongs to one row"
 NO_GAP = ("row {id} is class {cls} with cap {cap!r} and lifetime {lifetime!r} and names no gap; name the data method gap"
-          " or the LIMITATIONS.md entry it falls under")
+          " or the docs/engineering/known-gaps.md entry it falls under")
 EMPTY = "row {id} has an empty or missing {field}"
 CLASS = "row {id} has class {cls!r}; the classes are A to F"
 MODULE = "src/knight/m.py"
@@ -302,9 +302,9 @@ def test_the_gate_input_row_names_both_places_the_kill_and_its_gaps():
     gate = _real_row("gate-input")
     assert "system temp folder" in gate.where and "H/tmp" in gate.where and "knightd" in gate.where, gate.where
     assert "kill" in gate.lifetime and "nothing sweeps" in gate.lifetime, gate.lifetime
-    assert "method 12" in gate.gap and "LIMITATIONS: " in gate.gap, gate.gap
-    title = gate.gap.split("LIMITATIONS: ", 1)[1]
-    assert f"| {title} |" in (REPO / "LIMITATIONS.md").read_text(encoding="utf-8")
+    assert "method 12" in gate.gap and "known-gaps: " in gate.gap, gate.gap
+    title = gate.gap.split("known-gaps: ", 1)[1]
+    assert f"| {title} |" in (REPO / "docs/engineering/known-gaps.md").read_text(encoding="utf-8")
     tmp = _real_row("knightd-tmp")
     assert "gate" in tmp.holds, tmp.holds
 

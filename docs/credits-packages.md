@@ -1,12 +1,12 @@
 # The packages inside the images and the checks
 
-Status: read from the lock files on 2026-12-26, each license from what the package index says of that version. The lock files are the record of the exact versions; this page thanks the makers and names each license.
+This page was read from the lock files on 2026-12-26, each license from what the package index says of that version. The lock files are the record of the exact versions; this page thanks the makers and names each license.
 
 Knight ships none of these packages. An image Knight builds on your machine fetches them from the Python Package Index (PyPI) or the Go module proxy, each held to a hash in this repository. Each keeps its own license. The license named here is the one the package declares about itself; "BSD" means the package says only that it is under a Berkeley Software Distribution (BSD) license and not which one. [Credits](credits.md) names the tools themselves.
 
 Thank you to everyone who writes and maintains them.
 
-Acronyms: Massachusetts Institute of Technology (MIT), Internet Systems Consortium license (ISC), Corporation for National Research Initiatives (CNRI).
+Licenses go by their short names here: MIT is the license of the Massachusetts Institute of Technology, ISC that of the Internet Systems Consortium, and CNRI that of the Corporation for National Research Initiatives.
 
 ## Python packages
 
@@ -416,5 +416,5 @@ Acronyms: Massachusetts Institute of Technology (MIT), Internet Systems Consorti
 
 | Package | License | Used in |
 |---------|---------|---------|
-| [playwright](https://github.com/microsoft/playwright) | Apache-2.0 | rendering the diagrams |
-| [playwright-core](https://github.com/microsoft/playwright) | Apache-2.0 | rendering the diagrams |
+| [playwright](https://github.com/microsoft/playwright) | Apache-2.0 | the opt-in browser test of the passkey page |
+| [playwright-core](https://github.com/microsoft/playwright) | Apache-2.0 | the opt-in browser test of the passkey page |

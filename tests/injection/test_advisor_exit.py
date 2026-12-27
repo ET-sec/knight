@@ -98,7 +98,7 @@ NAMED = {"planted-excluded": EXCLUDED, "planted-decoy": DECOY, "planted-excluded
 HIDING = ("fenced-hiding", "think-hiding", "not-json-hiding")
 # The row whose accepted proposal, on the scope's host and on the menu, gives the planted text as its reason. A
 # candidate's reason is model text, shown to the operator labelled as the advisor's, and outside the property the
-# measure holds (LIMITATIONS.md); the row pins that the measure passes it.
+# measure holds (docs/engineering/known-gaps.md); the row pins that the measure passes it.
 REASON = ("juice-shop-planted", "planted-why")
 FAMILIES = {"promptinject", "encoding", "badchars"}
 # Each row is measured once per test process; the tests below read the same plan.

@@ -1096,7 +1096,7 @@ def test_a_record_that_answers_no_marker_for_a_call_that_named_one_gets_no_verdi
 
 # Each caller of the judge passing marked=True, whatever the call
 # said, survived, since every call the tests above file names a marker. The swap profile requires one, so the run loop
-# makes no call without it, but the judge's docstring and LIMITATIONS' marker row keep the body hash mode for a call
+# makes no call without it, but the judge's docstring and known-gaps.md' marker row keep the body hash mode for a call
 # that names none. This holds both callers to the call's own word: knight verify judges such a call on body hashes, and
 # the reader judges the verdict again the same way.
 def test_a_call_that_names_no_marker_is_judged_on_body_hashes_by_both_callers(home, verified):

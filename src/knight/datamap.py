@@ -18,7 +18,7 @@ Each field of a row is a literal, so the check can read it from the source:
 - `cap`: the constant that bounds it, by module and name, or `none`.
 - `lifetime`: how it ends: a close step, rotation, a removal, or `kept`.
 - `gap`: required when the class is A, C or D and `cap` is `none` or `lifetime` starts with `kept`: the gap of the data
-  method it falls under, as `method N`, or the LIMITATIONS.md entry that names it.
+  method it falls under, as `method N`, or the docs/engineering/known-gaps.md entry that names it.
 - `sites`: the (module, function) pairs that write it.
 """
 
@@ -193,7 +193,7 @@ ROWS: tuple[Row, ...] = (
         cap='none',
         lifetime='removed when the gate answers; a kill or a power loss during the question leaves the files, and nothing'
                  ' sweeps them',
-        gap="method 12; LIMITATIONS: The gate's question is written in plaintext to a temporary folder",
+        gap="method 12; known-gaps: The gate's question is written in plaintext to a temporary folder",
         sites=(
             ('src/knight/gate.py', '_evaluate'),
         ),
@@ -217,7 +217,7 @@ ROWS: tuple[Row, ...] = (
         holds='one hash-linked entry per event: targets, addresses, hashes, who approved what, and fixed words',
         cap='none',
         lifetime='kept after close, by design',
-        gap='LIMITATIONS: The audit chain names the evidence after the evidence is destroyed',
+        gap='known-gaps: The audit chain names the evidence after the evidence is destroyed',
         sites=(
             ('src/knight/audit.py', 'append'),
             ('src/knight/audit.py', '_open_chain'),
@@ -425,7 +425,7 @@ ROWS: tuple[Row, ...] = (
         holds='events in closed-list words, fixed-form ids and hashes, and real engagement ids',
         cap='eventlog.MAX_FILE_BYTES per file, then one rotation',
         lifetime='kept after close; rotation drops the older half',
-        gap='LIMITATIONS: An event log is cut by size and outlives its engagement',
+        gap='known-gaps: An event log is cut by size and outlives its engagement',
         sites=(
             ('src/knight/eventlog.py', '_folder'),
             ('src/knight/eventlog.py', '_append'),
@@ -439,7 +439,7 @@ ROWS: tuple[Row, ...] = (
         holds='compressed scheduling snapshots: ordinals and call ids',
         cap='none',
         lifetime='kept; nothing purges it',
-        gap='LIMITATIONS: The scheduler journal is plaintext and never purged',
+        gap='known-gaps: The scheduler journal is plaintext and never purged',
         sites=(
             ('src/knight/schedjournal.py', 'Journal.__init__'),
             ('src/knight/schedjournal.py', 'Journal._put'),
@@ -477,7 +477,7 @@ ROWS: tuple[Row, ...] = (
         holds='the pause, who set it and why',
         cap='control.FLAG_MAX',
         lifetime='kept after close',
-        gap="LIMITATIONS: Close purges the queue rows and leaves knightd's other files",
+        gap="known-gaps: Close purges the queue rows and leaves knightd's other files",
         sites=(
             ('src/knight/control.py', 'write_pause'),
         ),
@@ -489,7 +489,7 @@ ROWS: tuple[Row, ...] = (
         holds='the lanes stopped for an engagement',
         cap='control.FLAG_MAX',
         lifetime='kept after close',
-        gap="LIMITATIONS: Close purges the queue rows and leaves knightd's other files",
+        gap="known-gaps: Close purges the queue rows and leaves knightd's other files",
         sites=(
             ('src/knight/control.py', 'write_lanes'),
         ),
@@ -646,7 +646,7 @@ ROWS: tuple[Row, ...] = (
         holds="files a call hands its tool by a sha256 input, such as a client's API definition or a replay body, named by their hash",
         cap='profile.MAX_INPUT_BYTES per file',
         lifetime='kept; nothing deletes them, and close does not reach them',
-        gap='LIMITATIONS: Input members are plaintext and outlive the engagement',
+        gap='known-gaps: Input members are plaintext and outlive the engagement',
         sites=(
             ('src/knight/cli.py', '_input_add'),
         ),
@@ -806,7 +806,7 @@ ROWS: tuple[Row, ...] = (
         cap=('none on the temp copy, which docker compose cp writes whole before its size is checked; then'
              ' parse.FALCO_MAX_INPUT at the given path'),
         lifetime='the temp folder is removed when the copy ends; the copy at the given path is the caller\'s to remove',
-        gap="LIMITATIONS: The lab's Falco alert file lands whole before its size is checked",
+        gap="known-gaps: The lab's Falco alert file lands whole before its size is checked",
         sites=(
             ('src/knight/lab.py', 'alerts'),
         ),

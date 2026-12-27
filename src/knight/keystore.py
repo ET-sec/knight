@@ -44,7 +44,7 @@ limit included) and the root's bytes live in a bytearray that is zeroed after us
 kernel writes itself; it does not stop a dump the kernel pipes to a collector, as a `core_pattern` that starts a
 program does, since the kernel does not apply a limit of 0 there (core(5)). The collector's own rules decide whether
 the dump is kept: Ubuntu's apport keeps the core of a packaged program, so a root can be left in /var/crash
-(LIMITATIONS.md). Making a root sets the limit to 0 first too, before the root exists and before a passphrase is read. A passphrase read from a descriptor is held in a bytearray zeroed once the command has unwrapped
+(docs/engineering/known-gaps.md). Making a root sets the limit to 0 first too, before the root exists and before a passphrase is read. A passphrase read from a descriptor is held in a bytearray zeroed once the command has unwrapped
 its key (`FdPassphrase.drop`). Python and the cryptography library make copies of key and passphrase bytes that cannot
 be zeroed, such as the `bytes` a passphrase source returns and the copy Argon2id derives from, so this narrows what a
 memory dump could hold; it does not promise a key or a passphrase is never copied.

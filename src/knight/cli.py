@@ -404,7 +404,7 @@ def _sign_checked(path: Path, key: Path, signer: Callable[[], Any], change_appro
     The file is read once into a copy in an owner-only temporary folder, and every step runs on the copy, which no
     other process can swap: the canonical bytes, which refuse a value that is not plain JSON with verify's words; the
     schema check, so the command never signs what verify would refuse, such as a file made of exactly a callback
-    statement's seven keys, which the same key signs with no domain prefix (LIMITATIONS.md); verify's check of the
+    statement's seven keys, which the same key signs with no domain prefix (docs/engineering/known-gaps.md); verify's check of the
     ai_endpoints targets, an entry whose target names no one host or two entries for one host
     (scope.ai_endpoint_problem), its check of the mcp_servers entries (scope.mcp_server_problem), its check of the
     campaign block (scope.campaign_problem) and its check of the briefs (scope.brief_problem) and of the obtain block (scope.obtain_problem), for the same reason, and sign's own check that no value the summary
@@ -2194,7 +2194,7 @@ def _pump_text(pump: dict[str, Any]) -> str:
         return "pump: a stopped pump record is not the running knightd's (stale)"
     if pump["whose"] == WHOSE_NOT_KNOWN:
         return f"pump: stopped ({pump['reason']}) ({NOT_KNOWN_WHOSE})"
-    # One literal, so the words LIMITATIONS.md quotes are found as knight status prints them.
+    # One literal, so the words docs/engineering/known-gaps.md quotes are found as knight status prints them.
     restart = "takes up no more submissions until it is restarted"
     return f"pump: stopped ({pump['reason']}); knightd (pid {pump['pid']}) {restart}"
 
@@ -3580,8 +3580,8 @@ def _findings_reject_parser() -> argparse.ArgumentParser:
 # X-sanitized-tier closes. It goes to no file and to no line of standard output, so no golden and no signed byte changes.
 SANITIZED_WARNING = ("knight: the sanitized tier is known to print some target values (web query values, parameter names, "
                      "excerpts, registry owner names, the owner name attested in the signed scope, paths from run records, "
-                     "values from OSINT records); do not forward it until the LIMITATIONS row "
-                     "\"The sanitized tier still prints some target values\" is closed")
+                     "values from OSINT records); do not forward it until that is mended "
+                     "(LIMITATIONS.md)")
 
 
 def _report_render(args: argparse.Namespace) -> int:

@@ -1,20 +1,18 @@
 # Secure Enclave keys on macOS
 
-Status: not planned (considered). Owner decision on 2026-10-15, recorded in [decision 0015](../decisions/0015-pluggable-signers.md).
-
-Acronyms: Secure Shell (SSH), Elliptic Curve Digital Signature Algorithm (ECDSA), Web Authentication (WebAuthn), Cybersecurity and Infrastructure Security Agency (CISA), National Institute of Standards and Technology (NIST), RSA (Rivest, Shamir and Adleman, the algorithm's authors), Fast Identity Online 2 (FIDO2).
+**Knight does not do this.** It was looked at and set aside on 2026-10-15, recorded in [decision 0015](../decisions/0015-pluggable-signers.md).
 
 ## What it is
 
-Every recent Mac has a Secure Enclave, a separate processor that can hold a key that never leaves it and never syncs to iCloud. Apps such as Secretive (MIT license) keep SSH keys there and ask for Touch ID or an Apple Watch before each use. The Secure Enclave only supports 256-bit elliptic curve keys (ECDSA on P-256), so RSA is not possible there.
+Every recent Mac has a Secure Enclave, a separate processor that can hold a key that never leaves it and never syncs to iCloud. Apps such as Secretive (MIT license) keep SSH keys there and ask for Touch ID or an Apple Watch before each use. The Secure Enclave only supports 256-bit elliptic curve keys (ECDSA on P-256), so RSA (Rivest, Shamir and Adleman, the algorithm's authors) is not possible there.
 
 ## Why it is not planned
 
-macOS only, and Touch ID is already reachable through [passkeys](passkeys.md). The difference is that a Touch ID passkey through iCloud Keychain is synced, while a Secure Enclave key is device-bound. A Mac user who needs device-bound approval can use a FIDO2 security key as a passkey today.
+macOS only, and Touch ID is already reachable through [passkeys](passkeys.md). The difference is that a Touch ID passkey through iCloud Keychain is synced, while a Secure Enclave key is device-bound. A Mac user who needs device-bound approval can use a Fast Identity Online 2 (FIDO2) security key as a passkey today.
 
 ## Phishing resistant
 
-No by default. A raw Secure Enclave key is not named by CISA or NIST as phishing resistant, and any program running as the user can ask it to sign once Touch ID is given.
+No by default. A raw Secure Enclave key is not named by Cybersecurity and Infrastructure Security Agency (CISA) or National Institute of Standards and Technology (NIST) as phishing resistant, and any program running as the user can ask it to sign once Touch ID is given.
 
 ## What would bring it back
 

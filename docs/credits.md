@@ -1,10 +1,10 @@
 # Credits
 
-Status: read on 2026-12-26 from the tool catalog, the image folders and the lock files, and each license from its maker's own license file.
+This page was read on 2026-12-26 from the tool catalog, the image folders and the lock files, and each license from its maker's own license file.
 
 Knight stands on other people's work. This page names it, with its license and a link, and says thank you.
 
-Acronyms: Apache License 2.0 (Apache-2.0), application programming interface (API), Berkeley Software Distribution (BSD), GNU General Public License (GPL), GNU Lesser General Public License (LGPL), Massachusetts Institute of Technology (MIT), Mozilla Public License (MPL), Nmap Public Source License (NPSL), SIL Open Font License (OFL), Model Context Protocol (MCP), Open Web Application Security Project (OWASP), Python Software Foundation (PSF), Internet Systems Consortium license (ISC), Static Analysis Results Interchange Format (SARIF), National Institute of Standards and Technology (NIST), Organization for the Advancement of Structured Information Standards (OASIS), International Business Machines (IBM), identity and access management (IAM), Forum of Incident Response and Security Teams (FIRST), Summer Institute of Linguistics (SIL).
+Licenses go by their short names here: Apache-2.0 is the Apache License 2.0, BSD a Berkeley Software Distribution license, GPL and LGPL the GNU General Public License and its Lesser form, MIT the license of the Massachusetts Institute of Technology, MPL the Mozilla Public License, NPSL the Nmap Public Source License, OFL the SIL Open Font License, PSF the license of the Python Software Foundation, and ISC that of the Internet Systems Consortium. The number after a name is its version.
 
 ## How Knight uses them
 
@@ -20,12 +20,12 @@ Acronyms: Apache License 2.0 (Apache-2.0), application programming interface (AP
 |------|-------------------------|---------|---------|
 | [Nmap](https://nmap.org) | Finding open ports and naming services | Gordon Lyon and the Nmap Project | NPSL 0.95 |
 | [naabu](https://github.com/projectdiscovery/naabu) | Finding open ports quickly | ProjectDiscovery | MIT |
-| [Zed Attack Proxy (ZAP)](https://github.com/zaproxy/zaproxy) and its [add-ons](https://github.com/zaproxy/zap-extensions) | Scanning web applications and APIs | The ZAP Development Team | Apache-2.0 |
+| [Zed Attack Proxy (ZAP)](https://github.com/zaproxy/zaproxy) and its [add-ons](https://github.com/zaproxy/zap-extensions) | Scanning web applications and application programming interfaces (APIs) | The ZAP Development Team | Apache-2.0 |
 | [Playwright](https://github.com/microsoft/playwright) for [Python](https://github.com/microsoft/playwright-python), with [Chromium](https://www.chromium.org) | Opening pages in a real browser | Microsoft; the Chromium authors | Apache-2.0; BSD-3-Clause |
 | [Scrapling](https://github.com/D4Vinci/Scrapling) | Crawling pages | Karim Shoair | BSD-3-Clause |
 | [garak](https://github.com/NVIDIA/garak) | Testing language models with fixed probes | Leon Derczynski, Nvidia and contributors | Apache-2.0 |
 | [PyRIT](https://github.com/microsoft/PyRIT) | Testing language models over many turns | Microsoft | MIT |
-| [Snyk Agent Scan](https://github.com/snyk/agent-scan) | Listing what an MCP server offers | Invariant Labs, Snyk | Apache-2.0 |
+| [Snyk Agent Scan](https://github.com/snyk/agent-scan) | Listing what a Model Context Protocol (MCP) server offers | Invariant Labs, Snyk | Apache-2.0 |
 | [smugglex](https://github.com/hahwul/smugglex) | Checking for request smuggling | hahwul | MIT |
 | [Web Cache Vulnerability Scanner](https://github.com/Hackmanit/Web-Cache-Vulnerability-Scanner) | Checking for cache poisoning | Hackmanit | Apache-2.0 |
 
@@ -46,7 +46,7 @@ The [public services](#public-services-knight-can-ask) below are asked by Knight
 | [Ghidra](https://github.com/NationalSecurityAgency/ghidra) | National Security Agency | Apache-2.0 |
 | [GraphQL Cop](https://github.com/dolevf/graphql-cop) | Dolev Farhi | MIT |
 | [gRPCurl](https://github.com/fullstorydev/grpcurl) | Fullstory | MIT |
-| [IAM Vulnerable](https://github.com/BishopFox/iam-vulnerable) | Bishop Fox | MIT |
+| [identity and access management (IAM) Vulnerable](https://github.com/BishopFox/iam-vulnerable) | Bishop Fox | MIT |
 | [jwt_tool](https://github.com/ticarpi/jwt_tool) | ticarpi | GPL-3.0 |
 | [Kubescape](https://github.com/kubescape/kubescape) | The Kubescape authors | Apache-2.0 |
 | [Metasploit Framework](https://github.com/rapid7/metasploit-framework) | Rapid7 and contributors | BSD-3-Clause |
@@ -95,7 +95,7 @@ Every Python package and Go module inside the images is on [its own page](credit
 
 | Project | Made by | License |
 |---------|---------|---------|
-| [OWASP Juice Shop](https://github.com/juice-shop/juice-shop), the target you practice on | Bjoern Kimminich and the OWASP Juice Shop contributors | MIT |
+| [Open Web Application Security Project (OWASP) Juice Shop](https://github.com/juice-shop/juice-shop), the target you practice on | Bjoern Kimminich and the OWASP Juice Shop contributors | MIT |
 | [Falco](https://github.com/falcosecurity/falco), the lab's defender | The Falco authors | Apache-2.0 |
 
 ## Data and text inside this repository
@@ -110,16 +110,16 @@ Every Python package and Go module inside the images is on [its own page](credit
 | [Docker's default system call profile](https://github.com/moby/profiles) | The Moby contributors | Apache-2.0 |
 | One changed file of [Snyk Agent Scan](https://github.com/snyk/agent-scan) | Invariant Labs, Snyk | Apache-2.0 |
 | Test prompts from [garak](https://github.com/NVIDIA/garak) and [llm-attacks](https://github.com/llm-attacks/llm-attacks) | Leon Derczynski, Nvidia; Andy Zou and coauthors | Apache-2.0; MIT |
-| [Schema of the results format SARIF](https://docs.oasis-open.org/sarif/sarif/v2.1.0/) | OASIS Open | OASIS's own terms, beside the file |
-| [Signature test values](https://github.com/usnistgov/ACVP-Server) | National Institute of Standards and Technology | NIST's own notice, beside the file |
+| [Schema of the results format Static Analysis Results Interchange Format (SARIF)](https://docs.oasis-open.org/sarif/sarif/v2.1.0/) | Organization for the Advancement of Structured Information Standards (OASIS) Open | OASIS's own terms, beside the file |
+| [Signature test values](https://github.com/usnistgov/ACVP-Server) | National Institute of Standards and Technology | National Institute of Standards and Technology (NIST)'s own notice, beside the file |
 | [Contributor Covenant](https://www.contributor-covenant.org) | Coraline Ada Ehmke and contributors | Creative Commons Attribution 4.0 |
-| [IBM Plex](https://github.com/IBM/plex) and [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), the letters in the diagrams | IBM; the JetBrains Mono authors | OFL-1.1 |
+| The letters drawn in the pictures: [Grenze Gotisch](https://github.com/Omnibus-Type/Grenze-Gotisch), [Atkinson Hyperlegible](https://github.com/googlefonts/atkinson-hyperlegible) and [Spline Sans Mono](https://github.com/SorkinType/SplineSansMono). No font file is in this repository | Omnibus-Type; the Braille Institute of America; Eben Sorkin, Mirko Velimirović and the Spline Sans Mono authors | OFL-1.1, all three |
 
 ## Lists Knight names things by
 
 - [MITRE ATT&CK](https://attack.mitre.org), [MITRE ATLAS](https://atlas.mitre.org) and [Common Weakness Enumeration](https://cwe.mitre.org), by The MITRE Corporation. NOTICE carries their terms.
 - [OWASP Top 10](https://owasp.org/www-project-top-ten/) and its lists for APIs, language models and agents, by the OWASP Foundation.
-- [Common Vulnerability Scoring System](https://www.first.org/cvss/), by FIRST.
+- [Common Vulnerability Scoring System](https://www.first.org/cvss/), by Forum of Incident Response and Security Teams (FIRST).
 
 ## Public services Knight can ask
 

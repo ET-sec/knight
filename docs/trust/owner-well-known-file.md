@@ -1,12 +1,10 @@
 # The owner's file on a single web server
 
-Status: built, [decision 0014](../decisions/0014-proof-of-authorization.md) item 4.
-
-Acronyms: Domain Name System (DNS), text record (TXT), Hypertext Transfer Protocol Secure (HTTPS), Hypertext Transfer Protocol (HTTP), Automatic Certificate Management Environment (ACME), information technology (IT).
+Knight checks this today: [decision 0014](../decisions/0014-proof-of-authorization.md) item 4.
 
 ## What it is
 
-For a client who can put files on their website but cannot easily add a DNS record. Say the target is `shop.example.com`, and the company's DNS is run by a parent company's IT team that takes weeks to add a record. The shop's web developer can still upload a file. So the client uploads a small text file to:
+For a client who can put files on their website but cannot easily add a DNS record. Say the target is `shop.example.com`, and the company's DNS is run by a parent company's information technology (IT) team that takes weeks to add a record. The shop's web developer can still upload a file. So the client uploads a small text file to:
 
 ```
 https://shop.example.com/.well-known/knight-authorization.txt

@@ -5,7 +5,7 @@ OVER_CAP_PORTS = 12_000
 
 
 def nmap_over_cap(ports: int = OVER_CAP_PORTS) -> bytes:
-    """An nmap report whose parse answers past sandbox.MAX_WIRE: the residual LIMITATIONS.md names.
+    """An nmap report whose parse answers past sandbox.MAX_WIRE: the residual docs/engineering/known-gaps.md names.
 
     nmap_xml_v1 copies the host's address and state, each up to 256 characters, into every port's record. Here both
     are 256 astral characters, 4 bytes each in the report and 12 in the answer, which writes every character past

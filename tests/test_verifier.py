@@ -6672,7 +6672,7 @@ def test_the_confirm_runs_on_its_own_signed_approval_and_never_on_a_level_or_a_s
 @needs_opa
 def test_a_second_tier_verification_plan_is_refused_while_the_confirm_is_proposed(verified, home, monkeypatch, tmp_path):
     # Point (3): the real gate refuses the confirm while the catalog holds it proposed, so plan.preflight refuses the
-    # second tier's plan naming it, and no plan entry is written (LIMITATIONS.md, Known gaps).
+    # second tier's plan naming it, and no plan entry is written (docs/engineering/known-gaps.md, Known gaps).
     from test_run import PIPE_CONFIG, _confirm_copy
 
     _confirm_copy(tmp_path, monkeypatch)
@@ -6687,7 +6687,7 @@ def test_a_second_tier_verification_plan_is_refused_while_the_confirm_is_propose
 def test_the_second_tier_stops_before_any_call_on_the_shipped_confirm_profile(verified, home, monkeypatch, tmp_path):
     # The shipped confirm profile names no credential delivery, so the confirm's
     # dry run is refused in run.NO_CONFIRM_KEY's words and knight verify --ai --obtain stops before any call, a dry run
-    # too, and --record-plan records no plan. docs/tools/ai.md, docs/report.md and LIMITATIONS.md say the second tier
+    # too, and --record-plan records no plan. docs/tools/ai.md, docs/report.md and docs/engineering/known-gaps.md say the second tier
     # is wired and cannot run in this release; every test that runs it reads a copy of the profile that names one.
     from knight import profile
     from test_run import PIPE_CONFIG
@@ -6745,7 +6745,7 @@ def test_the_remove_a_dry_run_printed_before_the_batch_removes_the_plant_an_expi
     # another plant (plant_call_id hashes the run id), so the remove the operator signs after the batch expired is the
     # line a dry run printed for the same run id before --batch. knight run --dry-run gives that call its two hashes,
     # knight approve --call signs it and knight run makes it, and the chain then shows the plant removed. This is the
-    # order docs/tools/ai.md, LIMITATIONS.md and cli.AI_PAUSED_PLANT give.
+    # order docs/tools/ai.md, docs/engineering/known-gaps.md and cli.AI_PAUSED_PLANT give.
     from knight import batch
 
     scope_, path = ai_scope_file(verified, tmp_path)

@@ -142,7 +142,7 @@ MAX_LINE = 200
 MAX_PAIRS = 100
 MODES = (b"100644", b"100755")
 # The files RULE_FILES names in src/knight/gate.py, which the gate loads beside the signed scope for as long as the
-# rest of gate.py builds OPA's file list from them alone; the checks never read that code (LIMITATIONS.md). The
+# rest of gate.py builds OPA's file list from them alone; the checks never read that code (docs/engineering/known-gaps.md). The
 # runtime view loads these and the files of the locked test packages alone, and runs only when the RULE_FILES of GATE_MODULE at HEAD, parsed with
 # gate_rule_files, names these; scripts/check_repo.py check_locked_policy holds the checkout's RULE_FILES to them on
 # every event.

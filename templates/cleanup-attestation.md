@@ -1,12 +1,10 @@
 # Cleanup attestation
 
-**Template only.** This is not legal advice and no lawyer has reviewed it. Fill in governing law and jurisdiction yourself, and have your own counsel review it before you rely on it.
-
-Acronyms: Secure Hash Algorithm 256 (SHA-256), National Institute of Standards and Technology Special Publication (NIST SP), Penetration Testing Execution Standard (PTES), Payment Card Industry Data Security Standard (PCI DSS).
+**Template only.** This is not legal advice. Fill in governing law and jurisdiction yourself, and have your own counsel review it before you rely on it.
 
 Knight writes each call that can change data on a target to its change log as the call starts: a `change` object in the call's commit entry in the audit chain, written before the tool starts, naming the target and, for a replay, the method, the path and the request's hash, with a word for how to undo it (`delete_created`, `restore_prior`, `restore_from_backup` or `see_evidence`). The call's closing entry says whether the request went out (`change_outcome`); a null there, or no outcome at all, means Knight cannot tell, so treat the target as changed. Knight undoes nothing itself. At the end of the engagement each change is reverted and the reversal is checked. This attestation lists both. Generating the change table from the log is planned; until then, fill it in by hand from the log's `change` entries and the tester's notes.
 
-Drafted with reference to the cleanup and post-test items in NIST SP 800-115, PTES and the PCI DSS penetration testing guidance.
+Drafted with reference to the cleanup and post-test items in National Institute of Standards and Technology Special Publication (NIST SP) 800-115, Penetration Testing Execution Standard (PTES) and the Payment Card Industry Data Security Standard (PCI DSS) penetration testing guidance.
 
 ---
 
@@ -14,7 +12,7 @@ Drafted with reference to the cleanup and post-test items in NIST SP 800-115, PT
 **Client:** [Client legal name]
 **Tester:** [Tester legal name]
 **Testing window:** [start] to [end]
-**Change log hash:** [SHA-256 of the change log or audit chain export]
+**Change log hash:** [Secure Hash Algorithm 256 (SHA-256) of the change log or audit chain export]
 **Governing law:** [governing law: ________]
 
 ## 1. Changes and their reversal

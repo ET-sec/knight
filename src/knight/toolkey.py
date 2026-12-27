@@ -42,7 +42,7 @@ known, the slot; a refusal from keystore.scope_refusal keeps keystore's words. N
 of text a server wrote is quoted, and a tool or a server id that is refused is not repeated. Every bytearray this
 module holds a token in is zeroed in a `finally` unless it is handed on in a broker.Credential, which the caller
 zeroes. Of the copies a call makes, the harness zeroes the three buffers it can; the row "An MCP token slot's token is
-the operator's word" in LIMITATIONS.md names them and the three plaintext copies that are never zeroed, among them the
+the operator's word" in docs/engineering/known-gaps.md names them and the three plaintext copies that are never zeroed, among them the
 immutable bytes `AESGCM.decrypt` returns inside records.open_tool_key.
 """
 

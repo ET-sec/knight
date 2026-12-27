@@ -1,16 +1,14 @@
 # The owner's co-signature
 
-Status: built, [decision 0014](../decisions/0014-proof-of-authorization.md) item 7. Recommended for technical clients, never required.
-
-Acronyms: Secure Shell (SSH), Domain Name System (DNS), text record (TXT), Elliptic Curve Digital Signature Algorithm (ECDSA), RSA (Rivest, Shamir and Adleman, the algorithm's authors).
+Knight checks this today: [decision 0014](../decisions/0014-proof-of-authorization.md) item 7. Recommended for technical clients, never required.
 
 ## What it is
 
-A client who is comfortable with a terminal can sign the scope's authorization summary with their own SSH key, using `ssh-keygen -Y sign -n knight-scope`, which ships with Windows 10 and later, macOS and Linux. They publish the public key in a second TXT record next to the first one. Knight then has both the owner's DNS record and the owner's own signature over the same summary.
+A client who is comfortable with a terminal can sign the scope's authorization summary with their own SSH key, using `ssh-keygen -Y sign -n knight-scope`, which ships with Windows 10 and later, macOS and Linux. They publish the public key in a second text (TXT) record next to the first one. Knight then has both the owner's DNS record and the owner's own signature over the same summary.
 
 ## How Knight verifies it
 
-`ssh-keygen -Y verify` against the published key, with the namespace pinned to `knight-scope`. Each published key is parsed first, and only these are accepted: Ed25519 (`ssh-ed25519`, and the security key type `sk-ssh-ed25519`, which OpenSSH names with an `@openssh.com` suffix), ECDSA P-256 (`ecdsa-sha2-nistp256`), and RSA (`ssh-rsa`) with at least 2048 bits and exponent 65537. OpenSSH itself accepts RSA down to 1024 bits, so Knight's floor is stricter. Every refused key is recorded with its reason, and past 8 refused keys one line gives their count, their total length and one Secure Hash Algorithm 256 (SHA-256) hash, since the zone chooses how many it publishes. When `ssh-keygen` refuses the signature, the record gives the one of its own fixed phrases Knight knows, such as `incorrect signature`, or its exit status, and never its output, since the client wrote the signature file.
+`ssh-keygen -Y verify` against the published key, with the namespace pinned to `knight-scope`. Each published key is parsed first, and only these are accepted: Ed25519 (`ssh-ed25519`, and the security key type `sk-ssh-ed25519`, which OpenSSH names with an `@openssh.com` suffix), Elliptic Curve Digital Signature Algorithm (ECDSA) P-256 (`ecdsa-sha2-nistp256`), and RSA (`ssh-rsa`) with at least 2048 bits and exponent 65537. OpenSSH itself accepts RSA down to 1024 bits, so Knight's floor is stricter. Every refused key is recorded with its reason, and past 8 refused keys one line gives their count, their total length and one Secure Hash Algorithm 256 (SHA-256) hash, since the zone chooses how many it publishes. When `ssh-keygen` refuses the signature, the record gives the one of its own fixed phrases Knight knows, such as `incorrect signature`, or its exit status, and never its output, since the client wrote the signature file.
 
 ## Modes and default
 

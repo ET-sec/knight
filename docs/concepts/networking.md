@@ -33,7 +33,7 @@ Some ranges are reserved for particular uses. The ones a tester meets most often
 | `fc00::/7` | IPv6 unique local addresses (RFC 4193), the IPv6 cousin of private ranges | Internal IPv6 networks |
 | `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32` | Documentation only (RFC 5737, RFC 3849) | Used in every example on these pages |
 
-> **In Knight:** The scope file lists targets as addresses, ranges and hostnames, and the policy gate refuses any call to anything else; scope matching by address range and hostname shipped in roadmap milestone M0. Loopback, link-local and private ranges are exactly what server-side request forgery aims for, which is why the web lane checks for it; see [web-and-apis.md](web-and-apis.md).
+> **In Knight:** The scope file lists targets as addresses, ranges and hostnames, and the policy gate refuses any call to anything else; scope matching by address range and hostname shipped in roadmap milestone M0. Loopback, link-local and private ranges are what server-side request forgery aims for; see [web-and-apis.md](web-and-apis.md).
 
 ## CIDR notation
 
@@ -72,7 +72,7 @@ Quick reference:
 
 A one-character typo in a CIDR range can widen a scope by thousands of addresses. Writing `/16` where `/26` was meant turns 64 addresses into 65,536.
 
-> **In Knight:** CIDR ranges in the scope file are matched by the gate, and exclusions are matched the same way, so an excluded `/32` inside an allowed `/24` is still refused. The same ranges are compiled into the runner firewall (nftables) so a hijacked lane cannot reach anything the gate would have refused. See architecture.md sections 4 and 8.
+> **In Knight:** CIDR ranges in the scope file are matched by the gate, and exclusions are matched the same way, so an excluded `/32` inside an allowed `/24` is still refused. Then the firewall of the call opens the one approved address and drops everything else, so a tool that was taken over cannot reach the rest of the range. See architecture.md sections 4 and 8.
 
 ## Ports
 
@@ -112,7 +112,7 @@ The two main transport protocols make different promises.
 
 UDP scanning is slow and uncertain. A closed UDP port usually answers with an Internet Control Message Protocol (ICMP) "port unreachable" message, but an open port often says nothing unless the probe is a valid request for that service, and many systems rate limit ICMP replies. Scanners therefore report many UDP ports as "open or filtered".
 
-> **In Knight:** HTTP traffic from the web, identity, ai and mcp lanes passes through the egress proxy, which can see and record it. Raw TCP and UDP from the scout and infra lanes cannot be seen by an HTTP proxy, so the runner firewall enforces the same allowlist at the packet level (architecture.md section 8, "Proxies").
+> **In Knight:** Every call has a firewall of its own that opens the one approved address, whatever the tool speaks. It sees addresses and ports, not requests. Only the replay of a web finding goes through a proxy that can read and keep the exchange (architecture.md section 8, "Proxies").
 
 ## The TCP handshake and why SYN scans need raw sockets
 
@@ -139,7 +139,7 @@ A **connect scan** asks the operating system to open a normal connection with th
 
 A **SYN scan**, sometimes called a half-open scan, sends only the SYN, reads the reply, and never sends the final ACK. The normal socket interface cannot do this, because the kernel insists on managing the handshake itself. The scanner must build the packets by hand and read raw replies through a **raw socket**. Operating systems restrict raw sockets to privileged users because they can forge any packet. On Linux that means root or the `CAP_NET_RAW` capability.
 
-> **In Knight:** Lane containers drop all Linux capabilities. Only the scout and capture lanes may receive `NET_RAW` (and `NET_ADMIN` for capture): scout only when the scope allows raw scans, capture only on segments listed under `capture:`. Under rootless user-mode networking `NET_RAW` has no effect on traffic leaving the host, so raw scan profiles run only on a runner that uses host networking (architecture.md section 24). On macOS, containers run inside a virtual machine, so raw SYN and Address Resolution Protocol (ARP) scans cannot see the local network; Knight falls back to connect scans or a Linux runner (architecture.md section 12).
+> **In Knight:** The container of a tool holds no Linux capabilities, so it cannot send raw packets. nmap and naabu open full TCP connections. Knight has no SYN scan, no UDP scan and no guess at the operating system (architecture.md section 24).
 
 ## DNS
 
@@ -164,7 +164,7 @@ Why an attacker cares:
 - **Zone transfers.** A misconfigured name server may hand its whole zone to anyone who asks.
 - **DNS rebinding.** A name can resolve to a public address on the first lookup and to `127.0.0.1` on the next, which tricks a browser into talking to services on the user's own machine. This is why local MCP servers must check the `Origin` header; see [mcp.md](mcp.md).
 
-> **In Knight:** The scout lane uses subfinder for passive subdomain discovery and dnsx to resolve names. A name discovered on the target is tainted: it cannot become a new target unless the scope already includes it (glossary, "Taint"; architecture.md section 4, layer 3). Every web address (URL) the web lane's browser opens must resolve to an in-scope target, and all of its traffic passes through the egress proxy (architecture.md section 10).
+> **In Knight:** `knight osint run` can ask public certificate logs which names a domain has. A name found there is a candidate; it becomes a target only when you add it to the scope and sign again. Knight looks up a target's name itself, through two public DNS services, and hands the tool the address (architecture.md section 8).
 
 ## NAT
 
@@ -177,7 +177,7 @@ What NAT means for testing:
 - NAT is not a firewall, but it often behaves like one, because unsolicited inbound packets have no table entry and are dropped.
 - Container platforms use NAT too. A container's traffic usually leaves through its host's address.
 
-> **In Knight:** The defender needs to recognize the tester's traffic, so the egress proxy gives every run fixed, announced source addresses for white cell deconfliction (architecture.md section 8; see [red-team-methodology.md](red-team-methodology.md)). Runners pull jobs over outbound connections and expose no listening ports, so NAT in front of a runner never needs a forwarding rule (architecture.md section 2).
+> **In Knight:** Knight's traffic comes from the address of the machine it runs on, behind whatever NAT stands in front of it. Tell the client that public address before you start. Knight opens no port to the outside.
 
 ## Layers: OSI and TCP/IP
 
@@ -185,17 +185,17 @@ Network protocols are described in layers. Each layer uses the one below it and 
 
 | OSI layer | TCP/IP layer | Examples | Knight lanes and controls that act here |
 |-----------|-------------|----------|------------------------------------------|
-| 7 Application | Application | HTTP, DNS, SSH, LDAP, OAuth, MCP | web, identity, ai, mcp, cicd, cloud-audit; the egress proxy (Envoy in team mode, Knight's forward proxy in solo mode) |
-| 6 Presentation | Application | TLS encryption, character encoding, serialization | scout (testssl.sh); mutual TLS between Knight's own parts |
+| 7 Application | Application | HTTP, DNS, SSH, LDAP, OAuth, MCP | web, ai, mcp; the proxy that carries the replay of a web finding |
+| 6 Presentation | Application | TLS encryption, character encoding, serialization | none; Knight does not grade a server's TLS yet |
 | 5 Session | Application | Session setup and teardown | Folded into the application in practice |
-| 4 Transport | Transport | TCP, UDP, ports | scout (nmap), infra (nuclei); the runner firewall |
-| 3 Network | Internet | IPv4, IPv6, ICMP, routing | scout (host discovery); scope matching by CIDR; the runner firewall |
-| 2 Data link | Link | Ethernet, Wi-Fi, ARP, media access control (MAC) addresses | Out of reach on macOS runners; no lane targets it by default |
+| 4 Transport | Transport | TCP, UDP, ports | scout (nmap, naabu); the firewall of each call |
+| 3 Network | Internet | IPv4, IPv6, ICMP, routing | scope matching by CIDR; the firewall of each call |
+| 2 Data link | Link | Ethernet, Wi-Fi, ARP, media access control (MAC) addresses | No tool of Knight's works here |
 | 1 Physical | Link | Cables, radio | Out of scope |
 
 The model is a simplification. TLS, for example, sits between TCP and HTTP and does not fit neatly in one row. Its value is in asking the right question: "at which layer does this control act, and what can pass beneath it?" An HTTP proxy cannot see raw TCP, and a packet firewall cannot read a URL.
 
-> **In Knight:** Knight puts a control at more than one layer on purpose. The policy gate decides at the application level, the egress proxy enforces rules on HTTP traffic, and the runner firewall enforces rules on packets. Each layer is meant to hold if the one above it fails (architecture.md section 4).
+> **In Knight:** Two controls stand behind each other. The policy gate decides which call may run, and the firewall of that call drops every packet to another address. The second holds even if the first was wrong (architecture.md section 4).
 
 ## TLS basics
 
@@ -217,7 +217,7 @@ What a tester learns from TLS:
 
 **Mutual TLS (mTLS)** adds a client certificate, so the server also checks who the client is. It is common between services inside a system.
 
-> **In Knight:** The scout lane runs testssl.sh to grade TLS configuration. Knight's own components talk to each other only over mTLS with short-lived certificates, and runners pull jobs over mTLS (architecture.md section 17, "Workload identity"; glossary, "mTLS").
+> **In Knight:** Knight does not grade TLS yet: testssl.sh is `proposed` in the catalog, so the gate refuses it. Test it by hand if the client asks.
 
 ## Sources
 

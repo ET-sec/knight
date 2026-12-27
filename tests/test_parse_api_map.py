@@ -481,7 +481,7 @@ def test_a_browser_line_that_writes_a_key_twice_or_names_no_word_as_its_kind_ref
     ("/api/users/alice@example.test/roles", "/api/users/{}/roles"),
     ("/api/session/Ab3dEf6hIj9kLm2nOp5q", "/api/session/{}"),
     ("/api/7/x/8?page=9", "/api/{}/x/{}"),
-    # A value that looks like a word is not seen by a shape, and is kept (LIMITATIONS says so).
+    # A value that looks like a word is not seen by a shape, and is kept (known-gaps.md says so).
     ("/api/users/alice", "/api/users/alice"),
     ("/api/v2/items", "/api/v2/items"),
     ("/api/oauth2/token", "/api/oauth2/token"),
@@ -502,7 +502,7 @@ def test_a_browser_path_writes_each_segment_that_is_a_value_by_its_shape_as_a_va
     ("/api/cards/1234-5678-9012-3456-7890", "/api/cards/{}"),
     ("/api/reports/2026-12-12", "/api/reports/{}"),
     ("/api/rates/1.5", "/api/rates/{}"),
-    # What a shape still cannot see is kept, as LIMITATIONS says: a short id that mixes letters and digits, fewer than
+    # What a shape still cannot see is kept, as known-gaps.md says: a short id that mixes letters and digits, fewer than
     # sixteen hexadecimal digits, a number with an extension and a number written with escapes.
     ("/api/orders/ORD-12345", "/api/orders/ORD-12345"),
     ("/api/users/hunter2hunter2", "/api/users/hunter2hunter2"),

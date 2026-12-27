@@ -1521,7 +1521,7 @@ def _relay_models(chain: _Chain) -> dict[tuple[str, str, str], list[int]]:
 
 # The record fields an https client's tls facts are on (run.TLS_RECORD_FIELDS), read for the suite class alone: each a
 # field the report canary has a record of (tests/test_report_canary.py), so canary-plant's own field, which no
-# section reads, is not one (LIMITATIONS: canary-plant's legacy link is in its run record alone).
+# section reads, is not one (known-gaps: canary-plant's legacy link is in its run record alone).
 TLS_FACT_FIELDS = ("fuzz", "tool_calls", "pyrit_turns", "probes")
 
 
@@ -5223,7 +5223,7 @@ def _shareable(part: Value) -> Part:
 # "10.9.8.7.1", and a single large number such as "3232235777". The sanitized tier, whose job is to hide addresses and
 # whose lint does not search a version's span for one (rule 7, _kept), prints a version only when it is a short one to
 # three part number, each part with no leading zero and at most four digits (VERSION_SHOWN, _version_shown), and withholds
-# every other version (VERSION_WITHHELD); the full tier keeps every version. LIMITATIONS.md says what still prints.
+# every other version (VERSION_WITHHELD); the full tier keeps every version. docs/engineering/known-gaps.md says what still prints.
 VERSION_KIND = "version"
 VERSION_SHOWN = re.compile(r"(0|[1-9][0-9]{0,3})(\.(0|[1-9][0-9]{0,3})){0,2}")
 VERSION_WITHHELD = "withheld, not a short version number"
@@ -5659,7 +5659,7 @@ def _tool_pairs(model: Model, handles: _Handles) -> list[tuple[str, str]]:
 
 # A value shorter than this is left alone in free text unless it reads as a path, a URL, an address or a host
 # (`_short`): header values and service words are full of two and three letter tokens that are also English words, and
-# replacing each one across the tester's prose would leave the tier unreadable. LIMITATIONS.md names the limit.
+# replacing each one across the tester's prose would leave the tier unreadable. docs/engineering/known-gaps.md names the limit.
 SHORT_VALUE = 4
 
 
@@ -6221,7 +6221,7 @@ def _shaped(text: str, renderer: str) -> bool:
 # The wider question lint asks of the shareable copy, of the text as written and with the disguises of
 # `_opened` taken off: four numbers from 0 to 255, in decimal, octal or 0x form and with zeros in front or not, joined by dots,
 # whatever stands beside them, and whatever marks stand round each dot or the word dot in its place; or three such numbers and an
-# x, a star or a mask. Spellings have no end, so LIMITATIONS.md names what it reads and `_show_words` has the tester read the rest.
+# x, a star or a mask. Spellings have no end, so docs/engineering/known-gaps.md names what it reads and `_show_words` has the tester read the rest.
 _MARKS = r"(?:[^\w\s.,;:/=+-]|_){0,3}"
 _DECIMAL = r"0*(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?![0-9])"
 _NUMBER = rf"(?<![0-9])(?:0x[0-9a-f]{{1,2}}(?![0-9a-f])|0+[0-3]?[0-7]{{1,2}}(?![0-9])|{_DECIMAL})"
@@ -7743,7 +7743,7 @@ def _rule_12(model: Model | None, renderer: str, tier: str, lines: list[str], ma
       Request line names whose body is not so held is a problem, BODY_UNHELD, naming the fix, since the
       check could not run; in the full tier, which rule 12 does not search, it is a notice in `notices`.
 
-    A sign-in user name is not checked: the scope holds none, and lint opens no sealed credential (LIMITATIONS.md). One
+    A sign-in user name is not checked: the scope holds none, and lint opens no sealed credential (docs/engineering/known-gaps.md). One
     problem for each line and kind found, naming the line and the kind, never the value."""
     if model is None or renderer in NO_M3B_EVIDENCE:
         return []

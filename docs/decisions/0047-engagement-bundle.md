@@ -6,7 +6,7 @@ Acronyms: Request for Comments (RFC), Privacy Enhanced Mail (PEM), Distinguished
 
 ## Context
 
-A report Knight renders is self attested. Its header says so: Knight built it from its own audit chain, and someone who can rewrite that chain on the operator's machine can change what the report says ([LIMITATIONS.md](../../LIMITATIONS.md#known-gaps)). A client who receives the report can run `knight report lint` only with a Knight home that holds the chain, the scope and the engagement's key, which the client does not have.
+A report Knight renders is self attested. Its header says so: Knight built it from its own audit chain, and someone who can rewrite that chain on the operator's machine can change what the report says ([known-gaps.md](../engineering/known-gaps.md#known-gaps)). A client who receives the report can run `knight report lint` only with a Knight home that holds the chain, the scope and the engagement's key, which the client does not have.
 
 The client, or the client's lawyer, should be able to check what was handed over with one folder and one small program, with no Knight installed, no network and no trust in the operator's machine. The program should say in plain words what it could check and what it could not.
 

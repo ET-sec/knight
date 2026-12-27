@@ -19,7 +19,7 @@ These two words are often confused, and the difference drives how bugs are class
 
 A system can authenticate perfectly and still authorize badly. The broken object-level authorization example in [web-and-apis.md](web-and-apis.md), where Ana reads Ben's invoice, is an authorization failure by a correctly authenticated user.
 
-> **In Knight:** Knight applies the same split to itself. Operators, approvers and auditors authenticate through single sign-on, and each role is authorized for different actions: an auditor can read the audit chain but not loot, and an approver can approve but not start runs (architecture.md section 5).
+> **In Knight:** Knight has no sign-in and no roles. Whoever holds the operator's key signs the scope, approves and halts; no code checks a second person (architecture.md section 5).
 
 ## Passwords and MFA
 
@@ -44,7 +44,7 @@ MFA methods differ in strength:
 
 Phishable MFA protects only the login. An adversary-in-the-middle proxy that sits between the user and the real site can relay a password and a one-time code and then steal the session cookie. FIDO2 and WebAuthn stop this, because the signature is bound to the real site's origin; a session stolen after login, for example by malware on the user's machine, is still a risk.
 
-> **In Knight:** In solo mode the operator signs each approval with the signer pair, an Ed25519 key and a module lattice digital signature algorithm (ML-DSA) key, ML-DSA-65, that both sign, and can add a passkey signature from a security key, Windows Hello or Touch ID ([passkeys.md](../passkeys.md)). Team mode is designed to require a WebAuthn signature (hardware key or passkey) over the exact approval payload, with 15-minute idle sessions for approvers ([team-mode.md](../team-mode.md), "Human identity"). This is why "a stolen browser session cannot produce an approval" (architecture.md section 5).
+> **In Knight:** In solo mode the operator signs each approval with the signer pair, an Ed25519 key and a module lattice digital signature algorithm (ML-DSA) key, ML-DSA-65, that both sign, and can add a passkey signature from a security key, Windows Hello or Touch ID ([passkeys.md](../passkeys.md)). This is why "a stolen browser session cannot produce an approval" (architecture.md section 5).
 
 ## Sessions and tokens
 
@@ -59,7 +59,7 @@ After authentication, the system needs a way to recognize the caller on each lat
 
 A **bearer token** works for whoever bears it, the way cash does. That is why tokens are kept short-lived, sent only over Transport Layer Security (TLS), and never put in web addresses (URLs), which end up in logs and browser history. Refresh tokens, which obtain new access tokens, live longer and need more protection. Sender-constrained tokens fix the bearer problem by binding the token to a key the client holds: Demonstrating Proof of Possession (DPoP) and mutual TLS are the two standard ways.
 
-> **In Knight:** In team mode, Knight's own sessions are designed to last at most 8 hours, with refresh tokens rotated and tokens bound to the client with DPoP where the IdP supports it ([team-mode.md](../team-mode.md), "Human identity"). Lanes receive short-lived, run-scoped tokens that are useless outside their run (architecture.md section 5).
+> **In Knight:** Knight has no sessions. A batch of calls gets a credential that lives 15<!--fact:credential_lifetime_minutes--> minutes and is renewed every minute only while the scope still verifies, the window is open and nothing is halted (architecture.md section 17).
 
 ## JWT structure
 
@@ -106,7 +106,7 @@ Common JWT bugs a tester checks:
 - **Missing `aud` or `iss` checks**, so a token from another application or tenant works here.
 - **Untrusted key lookup**, where header fields like `kid` or `jku` point the server at a key the attacker controls.
 
-> **In Knight:** The identity lane tests JWT handling with jwt_tool (architecture.md section 10). Knight's own API server checks every token's signature, issuer, audience, expiry and role claims (architecture.md section 17, "Policy enforcement points").
+> **In Knight:** Knight does not test JWTs yet: jwt_tool is in the catalog and has no profile, so `knight run` refuses it ([tools/identity.md](../tools/identity.md)).
 
 ## OAuth 2 and OIDC
 
@@ -149,7 +149,7 @@ Some devices have no browser or keyboard: smart TVs, command-line tools on remot
 
 The risk is **device code phishing**. An attacker starts the flow themselves, then sends the victim the real IdP URL and the attacker's user code, with a pretext such as "enter this code to join the meeting." The victim signs in on the genuine IdP, with genuine MFA, and the attacker's polling device receives the victim's tokens. Organizations that do not need the flow often block it with conditional access policies.
 
-> **In Knight:** The identity lane walks OAuth, OIDC and SAML flows step by step with the same Playwright browser profile the web lane uses; the catalog lists Playwright for the identity lane (architecture.md section 10). Testing device code phishing against real people would be automated social engineering, which is an explicit non-goal (architecture.md section 16), so Knight checks whether the flow is enabled and how it is restricted. Humans sign in to Knight itself through OIDC (architecture.md section 17).
+> **In Knight:** Knight walks no sign-in flow yet. Testing device code phishing against real people would be social engineering, which Knight never does (architecture.md section 16). Ask the client whether the flow is allowed for their tenant, and for whom.
 
 ## SAML at a high level
 
@@ -162,13 +162,13 @@ Security Assertion Markup Language (SAML) 2.0 is an older single sign-on standar
 
 SAML bugs usually come from XML processing: **signature wrapping** (the SP checks the signature on one element but reads the user identity from another, unsigned one), accepting unsigned assertions, missing audience or expiry checks, XML external entity (XXE) parsing, and comments or whitespace that make different parsers read different user names.
 
-> **In Knight:** The identity lane covers SAML flows. In team mode, Knight itself accepts SAML only through the IdP's OIDC bridge, so its own code never parses SAML XML ([team-mode.md](../team-mode.md)).
+> **In Knight:** Knight does not test SAML.
 
 ## Directory services, briefly
 
 Inside many organizations, Microsoft Active Directory (AD) holds users, groups and computers, and authenticates them with Kerberos and the older NT LAN Manager (NTLM) protocol. AD is a graph of who is a member of what, who can log in where and who can change which object. Attackers map that graph to find a chain of small permissions that ends at domain admin, without exploiting any software.
 
-> **In Knight:** The identity lane uses BloodHound Community Edition (CE) to map AD relationships (architecture.md section 10), and Knight's planner reasons over its own attack graph with edges such as `authenticates_as` and `trusts` (architecture.md section 7).
+> **In Knight:** Knight does not read a directory. BloodHound Community Edition is `proposed` in the catalog, so the gate refuses it. Knight's own attack graph holds hosts, services and pages, and no accounts (architecture.md section 7).
 
 ## Service accounts and workload identity
 
@@ -178,12 +178,12 @@ Many identities belong to software. Services, scheduled jobs, build pipelines an
 
 - Cloud platforms give a virtual machine or container an identity from its environment, and it fetches short-lived credentials from the metadata service. (This is why server-side request forgery, SSRF, to `169.254.169.254` is so damaging.)
 - Workload identity federation lets an outside system exchange its own signed token for cloud credentials. A GitHub Actions job, for example, gets an OIDC token from GitHub and exchanges it for cloud credentials that last an hour, with trust pinned to one repository and branch.
-- The Secure Production Identity Framework for Everyone (SPIFFE) names workloads (`spiffe://knight/lane/web`) and its reference server, SPIRE, checks each workload and issues it certificates that last minutes.
+- The Secure Production Identity Framework for Everyone (SPIFFE) names workloads (`spiffe://example.com/billing`) and its reference server, SPIRE, checks each workload and issues it certificates that last minutes.
 - OAuth 2.0 Token Exchange, defined in Request for Comments (RFC) 8693, lets a service trade one token for another, narrower one for a specific downstream call.
 
 Attackers look for the old pattern (long-lived keys in code, CI variables and images) and for loose trust in the new one (a federation rule that accepts any repository, or any branch).
 
-> **In Knight:** In solo mode, every Knight component and lane run gets a short-lived certificate from Knight's built-in certificate authority (architecture.md section 17, "Workload identity"). In team mode, each gets a SPIFFE identity with minutes-long certificates and exchanges it for a run-scoped vault token through RFC 8693 token exchange ([team-mode.md](../team-mode.md), "Workload identity"). The cicd lane looks for weak pipeline identity with zizmor, poutine and Gato-X, and the cloud-audit lane reviews cloud identity configuration read-only with Prowler (architecture.md section 10).
+> **In Knight:** Knight is one program, so its parts have no identities of their own. It does not test the workload identity of a target yet: the tools for pipelines and cloud accounts are `proposed` ([tools/cicd-and-cloud.md](../tools/cicd-and-cloud.md)).
 
 ## Least privilege
 
@@ -201,7 +201,7 @@ In practice:
 
 Attackers measure their progress in privilege. A finding that grants read access to one user's data is serious; a path from that user to a role that can read every user's data is the story a report has to tell.
 
-> **In Knight:** "Least privilege per lane, per run" is design principle 5 (architecture.md section 1). Each lane can call only its own tools, against only in-scope targets, with credentials that name its run (architecture.md section 5). In team mode the two-person rule stops an operator from approving their own request (architecture.md sections 5 and 23). The priority formula's `reach` factor rewards findings that sit close to a crown jewel ([how-knight-decides.md](../how-knight-decides.md)).
+> **In Knight:** Each call gets what it needs and no more: one tool, one approved address, and at most the one key it was given (architecture.md section 1). The priority formula's `reach` factor puts a target close to a crown jewel first ([how-knight-decides.md](../how-knight-decides.md)).
 
 ## Sources
 

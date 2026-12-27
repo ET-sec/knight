@@ -136,7 +136,7 @@ RUNSC_UNSAFE = ("ignore-cgroups", "host-uds", "allow-flag-override")
 # it (a daemon or runner whose default address pools are IPv4 only), or IPv6 that cannot be turned on, is not supported
 # or is off. `knight lab up` (lab.up) and knight-egress (guard.ensure_egress_network) fall back on these words alone; any
 # other failure, one that names IPv6 included, fails as itself. Only these captured wordings fall back: Docker Desktop's
-# words in its IPv4 only mode were never captured (LIMITATIONS.md).
+# words in its IPv4 only mode were never captured (docs/engineering/known-gaps.md).
 IPV6_REFUSED = re.compile(
     r"non-overlapping IPv6 address pool"
     r"|\b(?:cannot|could not|unable to|failed to) enable IPv6\b"

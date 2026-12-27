@@ -446,7 +446,7 @@ db:
 # download and its update check out on a network that only goes out through a proxy; through TLS it can make that
 # download fail, and the scan then runs on the cached database, whose date the record names. A certificate name lets a
 # network that inspects TLS reach the database listing, so a caller who sets one chooses which certificate authority
-# vouches for the database download, and with it the database (LIMITATIONS.md).
+# vouches for the database download, and with it the database (docs/engineering/known-gaps.md).
 GRYPE_PASSED = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE",
                 "SSL_CERT_DIR")
 # Passed only for a docker: target, which the daily scan builds and scans by tag: they name the daemon that holds it.

@@ -362,7 +362,7 @@ def test_a_reference_to_work_still_to_come_or_done_passes(monkeypatch, tmp_path,
     assert stale(monkeypatch, planted(tmp_path, {"docs/x.md": text})) == []
 
 
-# A bare reference to a slice with a merged pull request, the closer cell of LIMITATIONS.md and the
+# A bare reference to a slice with a merged pull request, the closer cell of docs/engineering/known-gaps.md and the
 # verbs "lands", "merges", "deferred to", "left for", plural slices and the N.M/K item form were all passed.
 PARTLY = 'merged_slices: ["1.7", "3.3", "3.7a pull request 2", "3A", "3.4 pull request 1", "2.3 pull request 1"]\n'
 

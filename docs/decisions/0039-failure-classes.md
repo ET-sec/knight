@@ -45,7 +45,7 @@ The system design names nine failure classes (section 14.1) and says which reade
 
 ## Consequences
 
-- A run against a daemon that stays down, or a gate that stays down, refuses every call and keeps its credential until the operator stops it ([LIMITATIONS.md](../../LIMITATIONS.md)). Dispatch that stops itself on repeated infrastructure failures comes with slice 2.3.
+- A run against a daemon that stays down, or a gate that stays down, refuses every call and keeps its credential until the operator stops it ([known-gaps.md](../engineering/known-gaps.md)). Dispatch that stops itself on repeated infrastructure failures comes with slice 2.3.
 - A change to the gate's rules that changes the health question's answer fails `tests/test_gate.py`, and the pin is updated with the rules.
 - The parity fixtures gained `failure_class` on their refused, failed and halted entries.
 

@@ -233,7 +233,7 @@ def test_a_differently_named_home_path_is_still_flagged_in_a_message_and_a_file(
 
 @pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks not installed")
 def test_a_line_that_names_the_demo_record_and_a_second_home_path_does_not_flag_the_second(tmp_path):
-    """The known, accepted limit (LIMITATIONS.md). The allowance matches the whole
+    """The known, accepted limit (docs/engineering/known-gaps.md). The allowance matches the whole
     line, not the one path's own value, so a second personal path sharing the line is not flagged. gitleaks 8.30.1
     cannot bind the allowance to a single finding's value, so this limit is pinned, not silent."""
     line = f"the bundle {_DEMO_RECORD} sits beside {_MALLORY}secret on one line"
@@ -864,6 +864,16 @@ def test_the_demo_reports_equal_their_goldens_byte_for_byte(home, tmp_path, monk
         signer.verify("report", statement, document, run_pair)
         with pytest.raises(signer.SignerError):
             signer.verify("report", statement, document, other_pair)
+
+
+def test_the_example_report_on_the_docs_shelf_is_the_demos_own_shareable_report():
+    # docs/example-report.md is a short box and then what knight demo writes, unchanged. When the golden moves, so must the page.
+    page = (ROOT / "docs" / "example-report.md").read_bytes()
+    box, golden_bytes = page.split(b"\n\n", 1)[0], (GOLDENS / GOLDEN_TIERS["sanitized"]).read_bytes()
+    assert box.startswith(b"> **This is an example of the report Knight writes after a test") and page == box + b"\n\n" + golden_bytes
+    # The box promises a fix for each confirmed problem only where the report below gives one.
+    said, plain = b"and how to fix them" in box, golden_bytes.replace(b"\\", b"")
+    assert not said or plain.count(b"How to fix it: ") >= plain.count(b"\n- Verified: result ")
 
 
 def test_the_report_commands_render_the_installed_bundle_to_the_goldens_byte_for_byte(home, tmp_path):  # noqa: F811 - a fixture

@@ -1,0 +1,46 @@
+<!doctype html><html><head><meta charset="utf-8"><link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&family=Grenze+Gotisch:wght@600;700&family=Spline+Sans+Mono:wght@400;600&display=swap" rel="stylesheet">
+<style>
+*{box-sizing:border-box;margin:0}body{width:1760px;height:1094px;background:#F3E4C3;font-family:'Atkinson Hyperlegible';color:#38210F;overflow:hidden}
+.band{height:26px;background:repeating-linear-gradient(90deg,#DDA51E 0 40px,#C8321E 40px 60px,#DDA51E 60px 100px,#2C6E3C 100px 120px,#DDA51E 120px 160px,#6A2A78 160px 180px);border:3px solid #38210F;border-width:3px 0}
+h1{font:700 74px/1 'Grenze Gotisch';padding:30px 64px 0}
+p.c{font-size:34px;padding:8px 64px 22px}
+.t{margin:0 64px;height:850px;background:#2B1626;border:5px solid #38210F;border-radius:10px;padding:34px 40px;font:400 30px/1.42 'Spline Sans Mono';color:#FBF2DC;white-space:pre-wrap;word-break:break-word}
+.p{color:#F0B92F;font-weight:600}.ok{color:#8FD07A;font-weight:600}.no{color:#FF8A6B;font-weight:600}.n{color:#E9CFA0}.h{color:#F0B92F;font-weight:600}
+</style></head><body><div class="band"></div><h1 id="h"></h1><p class="c" id="c"></p><div class="t" id="t"></div>
+<script>
+const P='<span class="p">$ </span>';
+const S=[
+ ['Sign the scope','The scope is a short file that names the systems you may test.',
+  [['cat shop.yaml',`scope:
+  engagement: lab-001
+  operator: operator-1
+  halted: false
+  window:
+    start: "2026-10-13T00:00:00Z"
+    end: "2027-12-31T23:59:59Z"
+  authorization:
+    mode: self_owned
+    owner_statement: "I own and operate every target in this lab."
+  targets:
+    - juice-shop.lab.test
+  excluded: []
+  flagged_decoys: []`],['knight scope sign shop.yaml --key operator.key','<span class="ok">signed shop.yaml; signature in shop.yaml.sig</span>']]],
+ ['Every tool call goes through the gate','The shop is in the scope and example.com is not. Editing the signed file is refused too.',
+  [['knight gate check --scope shop.yaml --pub operator.pub --call scan-shop.json','<span class="ok">allow</span>'],
+   ['knight gate check --scope shop.yaml --pub operator.pub --call scan-example.json','<span class="no">refuse</span>\n  - target "example.com" is not in scope'],
+   ["sed -i 's/juice-shop/other/' shop.yaml",''],['knight scope verify shop.yaml --pub operator.pub','<span class="no">refuse</span>: signature on shop.yaml does not match its contents: the ed25519 half does not verify as a scope signature for this key']]],
+ ['Get a report you can act on','One problem from the recorded demo, with why it matters and how to fix it.',
+  [['knight demo --out knight-demo','<span class="ok">finished in 7 seconds</span>'],['less knight-demo/*-full-*.md',`<span class="h">Content Security Policy (CSP) Header Not Set</span>
+Affected: juice-shop.lab.test, GET http://juice-shop.lab.test:3000/
+Tester's severity: medium
+Verified: all 3 replies met every criterion
+
+Why it matters: Without a content security policy a browser has no
+second line of defense against injected script.
+How to fix it: Send a Content-Security-Policy header that allows only
+the application's own scripts.`]]]
+];
+const frames=[];S.forEach((s,si)=>{let done='';s[2].forEach(([cmd,out],i)=>{const k=Math.ceil(cmd.length/5);for(let j=0;j<=5;j++)frames.push([si,done+P+cmd.slice(0,j*k)+'<span class="p">▌</span>',j==0?600:j==5?500:110]);done+=P+cmd+'\n'+(out?out+'\n\n':'');const last=i==s[2].length-1;frames.push([si,done,last?(si==2?7000:si==0?3500:5500):out?1600:300]);});});
+const f=+(new URLSearchParams(location.search).get('f')||frames.length-1);window.N=frames.length;document.title=frames.map(x=>x[2]).join(',');
+const [si,html]=frames[f];h.textContent=S[si][0];c.textContent=S[si][1];t.innerHTML=html;
+</script></body></html>

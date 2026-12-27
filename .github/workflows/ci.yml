@@ -943,16 +943,19 @@ jobs:
       # pipefail from a fresh Knight home through the first lab scan, knight assets, knight graph, knight audit verify
       # and knight lab down; the step fails on the first command that exits nonzero, and unless the scan printed done
       # and knight audit verify printed an intact chain. It runs after every live test, since the anchor the guide
-      # installs stays on the runner and pins this Knight home. The guide's CI forms stand in for three of its steps:
+      # installs stays on the runner and pins this Knight home. The guide's CI forms stand in for five of its steps:
       # this job installs Knight's dependencies by hash and not Knight itself, so the knight command on the path is a
       # two line launcher for python -m knight.cli, and the install's CI form puts src on PYTHONPATH for it; the anchor
-      # goes in with admin mode off; and --accept-lock consents to the lock hash the marker step above wrote. The step
+      # goes in with admin mode off; --accept-lock consents to the lock hash the marker step above wrote; and the
+      # evidence key's passphrase, which knight evidence migrate, knight assets and knight graph would ask for on a
+      # terminal, comes by --passphrase-fd 3 from a throwaway owner-only file this step makes and names in
+      # KNIGHT_PASSPHRASE_FILE, so the key stays under passphrase custody. The step
       # sets no live test marker, so the live test step stays the job's one, and it reads no secret. It reads no event
       # either: CI mode refuses a fork's change (src/knight/ci.py event_refusal), so on a fork's pull request
       # --accept-lock refuses and this step fails the lab check; it is never skipped.
       # This job needs no other, so the step runs scripts/check_quickstart.py first and fails on a guide it refuses
       # before the script is written or run.
-      - name: The quickstart guide's commands, with its three CI forms, from a fresh Knight home through the first lab scan
+      - name: The quickstart guide's commands, with its CI forms, from a fresh Knight home through the first lab scan
         run: |
           set -euo pipefail
           PYTHONPATH=src python scripts/check_quickstart.py
@@ -962,6 +965,8 @@ jobs:
           printf '#!/bin/sh\nexec %s -m knight.cli "$@"\n' "$(command -v python)" > "$work/bin/knight"
           chmod 0755 "$work/bin/knight"
           export PATH="$work/bin:$PATH"
+          ( umask 077 && od -An -N24 -tx1 /dev/urandom | tr -d ' \n' > "$work/passphrase" && echo >> "$work/passphrase" )
+          export KNIGHT_PASSPHRASE_FILE="$work/passphrase"
           python scripts/quickstart.py docs/quickstart.md --ci > "$work/quickstart.sh"
           cat "$work/quickstart.sh"
           start=$(date +%s)
@@ -1903,7 +1908,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install --require-hashes -r scripts/requirements.txt
-      - name: Docs, catalog, scope schema, diagram and workflow pin checks
+      - name: Docs, catalog, scope schema and workflow pin checks
         run: python scripts/check_repo.py ${{ github.event_name == 'schedule' && '--strict-freshness' || '' }}
       # The in-image wrapper (wrapper/): Go, standard library only, which check_go_sources above enforces. Its checks
       # are steps of this job because every ci.yml job is a required check. Like setup-python, setup-go checks no

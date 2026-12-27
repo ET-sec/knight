@@ -5,14 +5,14 @@ line in `$KNIGHT_HOME/audit/<engagement>.jsonl`. Each entry carries the hash
 of the entry before it and its own hash over everything else in it, so an
 edited, deleted, reordered or inserted line breaks every hash after it.
 `verify` checks a chain without trusting the code that wrote it. Nothing yet
-anchors the newest hash outside this machine (LIMITATIONS.md).
+anchors the newest hash outside this machine (docs/engineering/known-gaps.md).
 
 Every append verifies before it writes: one given a `check` verifies the
 whole chain, and one without verifies its tail (`_tail`: the last line ends
 in a newline, and its seq, its digest and its link to the line before hold).
 A chain whose tail does not verify takes no new entry but a halt's, which is
 written on top of a last line that parses and not at all on a torn one. The
-recovery is a new engagement id (LIMITATIONS.md), except for a torn last line
+recovery is a new engagement id (docs/engineering/known-gaps.md), except for a torn last line
 that `repair` may cut (below). `entries` is the verified
 read. `read` is unverified, for display and tests, and so is the halt's own
 read (`_sweep_entries`), so a broken chain never stops a kill. Every write
@@ -375,7 +375,7 @@ def _tail(text: str) -> tuple[str, int]:
 def _broken_tail(text: str, why: AuditError) -> tuple[str, int]:
     """Where a halt writes on a tail that does not verify: on top of a last line that parses as an entry, or nowhere.
 
-    A torn last line, or one that names no whole seq and hash, still raises `why`, and the halt records nothing (LIMITATIONS.md).
+    A torn last line, or one that names no whole seq and hash, still raises `why`, and the halt records nothing (docs/engineering/known-gaps.md).
     """
     lines = text.splitlines()
     if not text.endswith("\n") or not lines:
@@ -456,7 +456,7 @@ def append(
     chained onto an edit, a missing line or a line cut short.
     `follow_broken_tail` is for the halt alone: it writes on top of a last line
     that parses as an entry but does not verify, so the halt is recorded where
-    it can be, and still refuses a torn last line (LIMITATIONS.md). It also
+    it can be, and still refuses a torn last line (docs/engineering/known-gaps.md). It also
     finds the chain as the kill switch does, in the pinned state folder whatever
     the environment names (paths.py `home`, strict=False).
     A chain that is a link, no ordinary file or another user's takes no entry from any writer (_open_chain), the halt's
@@ -2448,7 +2448,7 @@ def resume(
     resume the chain cannot take leaves the engagement halted, and a halt that lands at any point of it stands: the
     caller asks `halted` once more. A halt the chain does not record is not lifted: halt writes its
     file first and its entry last, so it may still be at work. A chain that does not verify refuses the resume; the
-    recovery is a new engagement id (LIMITATIONS.md), or `knight audit repair` first when only the last line is torn.
+    recovery is a new engagement id (docs/engineering/known-gaps.md), or `knight audit repair` first when only the last line is torn.
     """
     from knight import passkey
 

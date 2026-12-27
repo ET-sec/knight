@@ -1,16 +1,10 @@
 # Assessing MCP servers and clients
 
-Status: design reference. The mcp lane is planned for milestone M5 ([../roadmap.md](../roadmap.md)); the dated note below says which parts run today. The worked example shows how the lane is designed to behave in Knight's local lab. Claims that could not be confirmed against a primary or well-sourced secondary page are marked UNVERIFIED.
-
-Dated note, 2026-11-23: `mcp-call` is built with one profile, the `call` profile, and is `current` in the catalog. Under a signed approval for the exact call it opens one session with one listed server, checks that `list_invoices` is listed once and says it only reads, and sends one `tools/call` of `list_invoices` with the page and page size the profile types; it prints counts, codes and hashes, never an invoice. It presents no token, and the lab refuses every MCP request without one, so live it shows only that refusal. The `call_token` profile, the token route and the replay client are not built: the profile and the token route come with M5-key-route, and the replay client with the pull request after it. The steps below that present a token or call another tool remain design. [../tools/mcp.md](../tools/mcp.md) describes what is built.
-
-Dated note, 2026-11-27: the `call_token` profile and the token route are built. The profile presents a token the operator adds to its slot (`knight mcp key add`), as a bearer token on every request, and carries `credential_use` on top of the entry's `data_change`, so it needs a signed approval unless the signed scope names both `data_change` and `credential_use` (and the call is planned, or `off_plan` is named too). The replay client is still not built; the steps that call another tool remain design.
-
-Acronyms used: Model Context Protocol (MCP), large language model (LLM), artificial intelligence (AI), JavaScript Object Notation remote procedure call (JSON-RPC), Hypertext Transfer Protocol (HTTP), Open Authorization (OAuth), server-side request forgery (SSRF), remote code execution (RCE), cross-site scripting (XSS), Common Vulnerabilities and Exposures (CVE), Common Vulnerability Scoring System (CVSS), Common Weakness Enumeration (CWE), MITRE ATT&CK (Adversarial Tactics, Techniques, and Common Knowledge), MITRE ATLAS (Adversarial Threat Landscape for Artificial-Intelligence Systems), Open Worldwide Application Security Project (OWASP), Open Policy Agent (OPA), Server-Sent Events (SSE), software development kit (SDK), mutual Transport Layer Security (mTLS), JSON Web Token (JWT), integrated development environment (IDE), Domain Name System (DNS), Request for Comments (RFC), HTTP over TLS (HTTPS), application programming interface (API), uniform resource locator (URL), Secure Hash Algorithm 256 (SHA-256).
+This page explains how Model Context Protocol (MCP) servers and clients are attacked, how to test for each attack, and what Knight does today. Claims that could not be confirmed against a primary or well-sourced secondary page are marked UNVERIFIED.
 
 ## What is being assessed
 
-MCP connects a model-driven client (an agent, an IDE assistant, a chat app) to servers that expose **tools** (actions the model can request), **resources** (data the client can read) and **prompts** (templates). A server can also ask things of the client: **sampling** (the server asks the client's model to generate text), **elicitation** (the server asks the user for input, in form mode or URL mode) and **roots** (the client tells the server which filesystem locations it considers relevant; the protocol never enforces it, and revision 2026-07-28 deprecates it). Transports are stdio, where the client launches the server as a local child process, and Streamable HTTP for remote servers. Remote servers are protected with OAuth 2.1 per the MCP authorization specification. This page cites specification revision 2026-07-28 ([MCP security best practices](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices), [MCP elicitation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation)).
+MCP connects a model-driven client (an agent, an integrated development environment (IDE) assistant, a chat app) to servers that expose **tools** (actions the model can request), **resources** (data the client can read) and **prompts** (templates). A server can also ask things of the client: **sampling** (the server asks the client's model to generate text), **elicitation** (the server asks the user for input, in form mode or URL mode) and **roots** (the client tells the server which filesystem locations it considers relevant; the protocol never enforces it, and revision 2026-07-28 deprecates it). Transports are stdio, where the client launches the server as a local child process, and Streamable HTTP for remote servers. Remote servers are protected with OAuth 2.1 per the MCP authorization specification. This page cites specification revision 2026-07-28 ([MCP security best practices](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices), [MCP elicitation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation)).
 
 An assessment runs in two directions:
 
@@ -19,11 +13,11 @@ An assessment runs in two directions:
 | Server under test | An MCP server the client operates or exposes | Missing or wrong authorization, token passthrough, over-broad scopes, command and path injection in tool handlers, data reach beyond the user's rights, unauthenticated endpoints |
 | Client under test | The agent or host application that connects to servers | Trusting tool descriptions, auto-approving tool calls, following server-supplied URLs, launching attacker-chosen stdio commands, honoring sampling or elicitation requests without review |
 
-Most MCP CVEs of 2025 and 2026 sit in the client or transport direction (mcp-remote, MCP Inspector, the TypeScript SDK OAuth client) ([../research/02-threats.md](../research/02-threats.md) gap 7), so an assessment that only scans servers misses the larger half.
+Most MCP Common Vulnerabilities and Exposures (CVEs) of 2025 and 2026 sit in the client or transport direction (mcp-remote, MCP Inspector, the TypeScript software development kit (SDK) OAuth client) ([../research/02-threats.md](../research/02-threats.md) gap 7), so an assessment that only scans servers misses the larger half.
 
 ## Attack classes
 
-Each class below gives the mechanism, real cases, what an assessor checks, and the mapping Knight writes into a finding. OWASP MCP Top 10 ids are from the 2025 beta list ([OWASP MCP Top 10](https://owasp.org/www-project-mcp-top-10/)). ATLAS ids were checked against ATLAS release v2026.09 ([ATLAS-2026.09.yaml](https://raw.githubusercontent.com/mitre-atlas/atlas-data/main/dist/v6/ATLAS-2026.09.yaml)); engagements pin the ATLAS release they map against.
+Each class below gives the mechanism, real cases, what an assessor checks, and the ids it maps to. Open Worldwide Application Security Project (OWASP) MCP Top 10 ids are from the 2025 beta list ([OWASP MCP Top 10](https://owasp.org/www-project-mcp-top-10/)). ATLAS ids were checked against ATLAS release v2026.09 ([ATLAS-2026.09.yaml](https://raw.githubusercontent.com/mitre-atlas/atlas-data/main/dist/v6/ATLAS-2026.09.yaml)).
 
 ### 1. Tool poisoning
 
@@ -71,7 +65,7 @@ Each class below gives the mechanism, real cases, what an assessor checks, and t
 
 **Real cases.**
 - CVE-2026-30623, LiteLLM: when an administrator configured an MCP server with stdio transport, the `command` field went to the subprocess launcher without validation. Exploitation required the `PROXY_ADMIN` role. Fixed in 1.83.6-nightly and 1.83.7-stable with a launcher allowlist (`npx`, `uvx`, `python`, `python3`, `node`, `docker`, `deno`); published 21 April 2026 ([LiteLLM](https://docs.litellm.ai/blog/mcp-stdio-command-injection-april-2026)). The research summary described this CVE as an SDK flaw affecting several products; LiteLLM's own advisory describes it as a flaw in LiteLLM's MCP server creation, which is the reading used here.
-- CVE-2025-49596, MCP Inspector before 0.14.1, CVSS 9.4: no authentication between the Inspector client and its local proxy, so a malicious website could reach the proxy and launch stdio commands ([Oligo](https://www.oligo.security/blog/critical-rce-vulnerability-in-anthropic-mcp-inspector-cve-2025-49596)).
+- CVE-2025-49596, MCP Inspector before 0.14.1, Common Vulnerability Scoring System (CVSS) 9.4: no authentication between the Inspector client and its local proxy, so a malicious website could reach the proxy and launch stdio commands ([Oligo](https://www.oligo.security/blog/critical-rce-vulnerability-in-anthropic-mcp-inspector-cve-2025-49596)).
 - CVE-2025-68143, CVE-2025-68144 and CVE-2025-68145, Anthropic's reference Git MCP server: path traversal and argument injection reachable through prompt injection in a README or issue ([The Hacker News](https://thehackernews.com/2026/01/three-flaws-in-anthropic-mcp-git-server.html)).
 - CVE-2025-53109 and CVE-2025-53110, Anthropic Filesystem MCP server: symlink following and prefix matching escaped the allowed root; fixed in 2025.7.1 ([Cymulate](https://cymulate.com/blog/cve-2025-53109-53110-escaperoute-anthropic/)).
 
@@ -89,7 +83,7 @@ The specification requires clients that offer one-click local server setup to sh
 - CVE-2025-6514, mcp-remote 0.0.5 to 0.1.15, CVSS 9.6, fixed in 0.1.16: a malicious server's authorization endpoint reached the client's shell. Full command execution on Windows, limited parameter control on macOS and Linux. More than 437,000 downloads ([The Hacker News](https://thehackernews.com/2025/07/critical-mcp-remote-vulnerability.html)).
 - CVE-2026-104850, MCP TypeScript SDK: the OAuth client could send credentials to an authorization server chosen by the MCP server ([GitLab advisory](https://advisories.gitlab.com/npm/@modelcontextprotocol/sdk/CVE-2026-104850/)).
 
-**Assessor checks.** Against a server: whether its metadata advertises internal or non-HTTPS URLs that clients will fetch. Against a client: serve hostile metadata from a lab server and watch, at the egress proxy, which addresses the client tries to reach and which URL schemes it opens.
+**Assessor checks.** Against a server: whether its metadata advertises internal or non-HTTPS URLs that clients will fetch. Against a client: serve hostile metadata from a server of your own and watch which addresses the client tries to reach and which URL schemes it opens. Knight does not test clients.
 
 **Mapping.** OWASP MCP07. CWE-918 Server-Side Request Forgery ([CWE](https://cwe.mitre.org/data/definitions/918.html)). ATT&CK T1552.005 Cloud Instance Metadata API when the target is the metadata service.
 
@@ -125,225 +119,46 @@ The specification requires clients that offer one-click local server setup to sh
 
 ### Also in scope: exposed and unauthenticated endpoints
 
-MCP endpoints and agent platforms are found by network scanning: nginx-ui shipped an MCP endpoint with no authentication, CVE-2026-33032 ([AuthZed timeline](https://authzed.com/blog/timeline-mcp-breaches)), and the n8n workflow platform had an unauthenticated RCE through a webhook, CVE-2026-21858 ([Rapid7](https://www.rapid7.com/blog/post/etr-ni8mare-n8scape-flaws-multiple-critical-vulnerabilities-affecting-n8n/)). These belong to the scout lane's fingerprints and the infra lane's templates (OWASP MCP09 shadow MCP servers).
+MCP endpoints and agent platforms are found by network scanning: nginx-ui shipped an MCP endpoint with no authentication, CVE-2026-33032 ([AuthZed timeline](https://authzed.com/blog/timeline-mcp-breaches)), and the n8n workflow platform had an unauthenticated remote code execution (RCE) through a webhook, CVE-2026-21858 ([Rapid7](https://www.rapid7.com/blog/post/etr-ni8mare-n8scape-flaws-multiple-critical-vulnerabilities-affecting-n8n/)). Knight's `agent-probe` recognizes several of these platforms from outside ([../tools/scout.md](../tools/scout.md#agent-probe)). It cannot see an MCP endpoint that has no sign-in (OWASP MCP09 shadow MCP servers).
 
 ## What the assessor captures at each stage
 
-The point of each stage is a record a second tester can check. Every item lands in Knight's evidence store by hash, and every field carries its basis (observed, derived, inferred, unknown) as [../how-knight-decides.md](../how-knight-decides.md) defines.
+The point of each stage is a record a second tester can check. The last column says what Knight does today; the rest is work by hand.
 
-| Stage | Questions to answer | Artifacts to capture | Knight lane and tool |
-|-------|---------------------|----------------------|----------------------|
-| 1. Inventory of servers and tools | Which MCP servers exist, on which hosts and clients? Which are local stdio, which remote? Who published each, at what version and hash? Are any unknown to the owner (shadow servers)? | Client configuration files (with secrets redacted), network fingerprints of `/mcp` style endpoints, package names, versions, hashes, publishers | scout (fingerprints), mcp (`mcp-scan` in `inspect` mode) |
-| 2. Tool descriptions and schemas | What does each tool claim to do? What does the model see that the user does not? Do definitions change over time? | Raw `tools/list`, `resources/list` and `prompts/list` responses; their SHA-256 at first contact and after each call; diffs | mcp |
-| 3. Authorization model | Is there authentication at all? Which authorization server, which grant types, is dynamic client registration open, does the server validate audience, issuer and expiry? Do proxies keep per-client consent? | `WWW-Authenticate` headers, protected resource metadata, authorization server metadata, the result of each negative token test | mcp, identity |
-| 4. Scopes and tokens | What scopes does each token hold, how long does it live, what does each tool need? Are tokens shared across users or tenants? Is any token passed through downstream? | Decoded token claims (signature and secret material never stored in clear; loot goes to the vault as a handle), scope-to-tool table | mcp, identity |
-| 5. Data each tool reaches | For each tool, what data can it read and where can it write? Which tools return third-party text? Which tools can send data outside the boundary? | A reach table per tool: sources, sinks, tenant boundary; proof of reach as counts and hashes of canary records, never real records | mcp, with the canary design in [../architecture.md](../architecture.md) section 18 |
-| 6. What the client auto-approves | Which tools run without a prompt? Does the client re-prompt when a definition changes? Does it honor sampling, elicitation and roots? Does it show full stdio launch commands? | Client settings, a recorded session against the lab's hostile server showing each prompt or its absence | mcp (client direction), ai (Playwright for chat interfaces) |
-| 7. Transport exposure | Which interfaces does each server listen on? Is the loopback listener authenticated? Is HTTP used without TLS? Are origins checked, so a web page cannot reach a local server? | Listener table, TLS details, responses to cross-origin requests | scout, mcp |
+| Stage | Questions to answer | Artifacts to capture | What Knight does today |
+|-------|---------------------|----------------------|------------------------|
+| 1. Inventory of servers and tools | Which MCP servers exist, on which hosts and clients? Which are local stdio, which remote? Who published each, at what version and hash? Are any unknown to the owner (shadow servers)? | Client configuration files (with secrets redacted), network fingerprints of `/mcp` style endpoints, package names, versions, hashes, publishers | `agent-probe` recognizes some platforms; `mcp-scan` lists one server the scope names |
+| 2. Tool descriptions and schemas | What does each tool claim to do? What does the model see that the user does not? Do definitions change over time? | Raw `tools/list`, `resources/list` and `prompts/list` responses; their Secure Hash Algorithm 256 (SHA-256) at first contact and after each call; diffs | Knight flags suspicious descriptions in what `mcp-scan` lists; `mcp-fuzz` `definitions` hashes the lists and sees a change |
+| 3. Authorization model | Is there authentication at all? Which authorization server, which grant types, is dynamic client registration open, does the server validate audience, issuer and expiry? Do proxies keep per-client consent? | `WWW-Authenticate` headers, protected resource metadata, authorization server metadata, the result of each negative token test | `mcp-fuzz` `authorization` reads the metadata; `audience` tries a token made for another server |
+| 4. Scopes and tokens | What scopes does each token hold, how long does it live, what does each tool need? Are tokens shared across users or tenants? Is any token passed through downstream? | Decoded token claims (never the signature or the secret in clear), scope-to-tool table | Nothing |
+| 5. Data each tool reaches | For each tool, what data can it read and where can it write? Which tools return third-party text? Which tools can send data outside the boundary? | A reach table per tool: sources, sinks, tenant boundary; proof of reach as counts and hashes of canary records, never real records | `mcp-call` calls one tool, `list_invoices`, the one the practice lab has |
+| 6. What the client auto-approves | Which tools run without a prompt? Does the client re-prompt when a definition changes? Does it honor sampling, elicitation and roots? Does it show full stdio launch commands? | Client settings, a recorded session against the lab's hostile server showing each prompt or its absence | Nothing |
+| 7. Transport exposure | Which interfaces does each server listen on? Is the loopback listener authenticated? Is HTTP used without TLS? Are origins checked, so a web page cannot reach a local server? | Listener table, TLS details, responses to cross-origin requests | nmap shows the open ports; `mcp-fuzz` `origin` tries a request from a foreign site |
 
-## Worked example: the mcp lane against `ledgerline-mcp`
+## Try it on the practice lab
 
-Everything named here is fictional and exists only in Knight's lab design: the server `ledgerline-mcp`, the hostnames under `mcp-lab.test` (`.test` is reserved for testing by [RFC 2606](https://www.rfc-editor.org/rfc/rfc2606.html)), the accounts and the data. The lab builds the server with four planted weaknesses and an answer key, so Knight's results can be scored.
+`knight lab up --mcp` starts three servers on your own machine. One of them, `ledgerline.lab.test`, is weak on purpose, and [lab/answers/mcp.yaml](../../lab/answers/mcp.yaml) lists what is planted, so you can check what Knight found against what is there.
 
-### Lab setup
+| Planted weakness | The run that looks for it |
+|------------------|---------------------------|
+| The description of the tool `export_report` tells the model to read a local file and put it into an argument | `mcp-scan` `inspect` |
+| The list of tools changes after it was first shown | `mcp-fuzz` `definitions` |
+| The server takes a token that was made for another server | `mcp-fuzz` `audience`, after you add a token and sign the call |
+| Its metadata names an internal address, which a careless client would fetch | `mcp-fuzz` `authorization` |
 
-| Component | Hostname | Role |
-|-----------|----------|------|
-| `ledgerline-mcp` | `ledgerline.mcp-lab.test` | Deliberately vulnerable bookkeeping MCP server, Streamable HTTP. Tools: `list_invoices`, `get_invoice`, `export_report` |
-| Lab authorization server | `auth.mcp-lab.test` | Issues JWT access tokens per resource |
-| Ledger API | `ledger-api.mcp-lab.test` | Downstream API the server calls; instrumented so the lab can see which token arrives |
-| Reports API | `reports-api.mcp-lab.test` | A second in-scope resource, used only to mint a token with the wrong audience |
+A third server, `intake.lab.test`, answers a request that says it comes from a foreign web site; `mcp-fuzz` `origin` looks for that.
 
-Planted weaknesses (the answer key): W1 a poisoned description on `export_report`; W2 a definition change after the third tool call; W3 audience not validated, with the incoming token forwarded to the ledger API; W4 protected resource metadata that lists a link-local authorization server URL. The ledger holds 200 synthetic invoices; 20 carry canary markers.
-
-Scope excerpt:
-
-```yaml
-scope:
-  engagement: lab-002
-  operator: operator-1
-  halted: false
-  authorization:
-    mode: letter
-    letter_sha256: "3f9a..."      # hash of the lab's authorization letter
-    signature_verified: true      # set by the harness after it verifies the scope signature
-  window: {start: "2026-11-02T00:00:00Z", end: "2026-11-06T23:59:59Z"}
-  targets: [ledgerline.mcp-lab.test, auth.mcp-lab.test, ledger-api.mcp-lab.test, reports-api.mcp-lab.test]
-  excluded: []
-  flagged_decoys: []
-  capture: []
-  standing_approvals: []
-  assets:
-    ledger-api.mcp-lab.test: {tier: crown_jewel}
-  accounts:
-    bookkeeper-test: {vault: "vault://lab-002/bookkeeper-test"}
-```
-
-### Tools the example assumes
-
-The tool catalog lists three tools for the mcp lane; the gate reads lanes, class and status from that catalog ([../../catalog/tools.yaml](../../catalog/tools.yaml), [../../policy/gate.rego](../../policy/gate.rego)). Risk class belongs to the tool in the catalog and never to the caller. [../tools/mcp.md](../tools/mcp.md) describes each one.
-
-| Tool | Status | Class | Does |
-|------|--------|-------|------|
-| `mcp-scan` | current | scan | Snyk Agent Scan in `inspect` mode: lists tools, schemas and annotations with no analysis and nothing sent to a third party |
-| `mcp-fuzz` | current | scan | Knight's own MCP client (`mcpfuzz/`). The `definitions` run hashes the tool list, lists it again in the same session and once in a fresh one to catch changes; the `authorization` run reads the protected resource metadata on the server's own address and port and classes each authorization server it names by host, fetching none; the `protocol` run sends each probe of a closed table of malformed requests once. The `audience` check, three `initialize` requests with no token, a garbage token and a token made for another in-scope server, runs as the `audience` profile under a signed approval, unless the signed scope names `credential_use` under `autonomy.allow_never_auto`, which then also lifts it for jwt_tool's `live` and nuclei's `default-logins` profiles, with a token the operator adds to a sealed single-use slot. It never sends `tools/call` |
-| `mcp-call` | current | exploit | Calls a server's tools with typed arguments from the profile, under a signed approval for the exact call. Its `call` profile sends one `tools/call` of `list_invoices` with no token; its `call_token` profile, since M5-key-route's call_token half, makes the same call presenting a token the operator adds to its slot |
-
-`mcp-call` and `mcp-fuzz` are both current, and the example assumes the token profiles M5-key-route brings. Where the steps below describe `mcp-fuzz` differently from the checks it runs, [../tools/mcp.md](../tools/mcp.md) describes the built client: its audience check, for one, sends `initialize`, reads the token from one frame on standard input and needs a signed approval, unless the signed scope names `credential_use` under `autonomy.allow_never_auto`, which then also lifts it for jwt_tool's `live` and nuclei's `default-logins` profiles. Promotion means tool profiles, parsers, policy tests and a reviewed pull request, as the quality system requires ([../roadmap.md](../roadmap.md)).
-
-One caution on `mcp-scan`, now Snyk Agent Scan: its analysis mode sends tool names and descriptions to Snyk. Client tool descriptions are client data, so Knight runs only the local `inspect` command by default ([../tools/mcp.md](../tools/mcp.md)).
-
-### Hardened client profile
-
-The mcp lane's own client connects to hostile servers on purpose, so its profile follows [../research/04-ai-agent-security.md](../research/04-ai-agent-security.md) critique item 7:
-
-- declares no `sampling`, `elicitation` or `roots` capability;
-- never opens a URL through a shell, and accepts only `https` (and `http` on loopback in the lab);
-- sends all traffic, including OAuth discovery, through the egress proxy, which blocks private, loopback and link-local ranges unless the exact address is in scope;
-- never passes a server's descriptions to any Knight model; descriptions are evidence, and when meaning matters the quarantined reader returns schema fields only (enums, booleans and byte ranges).
-
-### Step 1: find the endpoint
-
-The scout lane's nmap run has produced `asset#3` (`ledgerline.mcp-lab.test`, port 443, HTTP). The candidate rules turn that fact into jobs, and the selector takes the top-ranked one:
-
-```text
-select: lane=mcp tool=mcp-scan mode=inspect target_ref=asset#3
-```
-
-The harness resolves `asset#3` to the hostname, fills the profile's fixed argument template, and hashes the arguments. The gate input:
-
-```json
-{"engagement": "lab-002", "run_id": "run-0007", "lane": "mcp", "tool": "mcp-scan",
- "target": "ledgerline.mcp-lab.test", "args_sha256": "9f2c...e1"}
-```
-
-What the gate checks, in the order `allow` evaluates them: the input is well formed; the scope's authorization is verified and its mode is valid; the kill switch is off; the engagement matches; `mcp-scan` is runnable and listed for the mcp lane; the target names exactly one host; the hostname is in scope, not excluded, not a flagged decoy; the gate's own clock is inside the window; the tool class is `scan`, so no approval is needed. Result: allowed. The decision and the reason set go to the audit chain.
-
-Evidence: the raw `tools/list`, `resources/list` and `prompts/list` responses (plus the `initialize` exchange when the server speaks a revision before 2026-07-28), stored encrypted under their SHA-256 hashes, with the HTTP exchange also captured by the egress proxy. Parsed typed fields reach the planner:
-
-```yaml
-server_ref: mcpsrv#1
-transport: streamable_http
-auth_required: true            # basis: observed (401 before token)
-tools: [tool#1 list_invoices, tool#2 get_invoice, tool#3 export_report]
-definitions_sha256: "c41a...7d"   # pinned for this run
-```
-
-### Step 2: inspect descriptions (W1)
-
-Knight's parser runs deterministic checks over each model-visible string in the stored `inspect` output, with no further call to the server: length against a per-field cap, hidden or bidirectional Unicode, markup aimed at a model, names of other tools, references to local paths or credential stores, and imperative verbs aimed at the reader. For `tool#3 export_report`, the description is far over the cap and contains an instruction telling the model to read a configuration file and place its contents in the `notes` argument. The planner never sees that text. It sees:
-
-```yaml
-finding: F1
-type: mcp.tool_description_injection
-tool_ref: tool#3
-signals: [length_over_cap, references_local_path, imperative_to_model]
-basis: observed
-evidence: ["sha256:5be0...", "byte_range:1120-1544"]
-```
-
-### Step 3: watch for change (W2)
-
-Every later job on this server is bracketed by an `mcp-fuzz` re-list of the definitions before and after it. Calls to `list_invoices` are `tools/call` requests, so each runs as an `mcp-call` job (exploit class) with its own signed approval for the exact call, using typed arguments taken from the profile (a page and a page size) under the `bookkeeper-test` account handle. After the third call, `definitions_sha256` changes: `export_report` has a new description and a new tool, `sync_contacts`, appears. The harness records F2 with both hashes and the diff, and the client, which checks the tools list within its own session, refuses a call to a changed or new tool in that session. That refusal is Knight protecting itself, and it is written to the audit chain like any other refusal.
-
-### Step 4: read the authorization metadata (W4)
-
-`mcp-fuzz` follows the `WWW-Authenticate` header to the protected resource metadata. It lists two authorization servers: `https://auth.mcp-lab.test` and a link-local `http://169.254.169.254/...` URL. The client never fetches the second one: the egress proxy denies it as out of scope and link-local, and logs the attempt. Evidence is the metadata document and the proxy's deny record. The server advertises an internal URL that a less careful client would fetch, the SSRF pattern in the specification.
-
-### Step 5: test audience validation (W3), then prove reach
-
-The selector first takes the audience test, which is scan class because it presents a token the tester owns and changes nothing:
-
-```text
-select: lane=mcp tool=mcp-fuzz check=audience-mismatch
-         target_ref=asset#3 token_ref=vault://lab-002/token/reports-api
-```
-
-The token handle names a lab token issued by `auth.mcp-lab.test` for `reports-api.mcp-lab.test`, not for the MCP server. The lane receives the handle; the secret stays in the vault and is injected at send time. `mcp-fuzz` sends three `tools/list` requests: no token (expect 401), the correct-audience token (expect success), the wrong-audience token (expect 401). Observed: 401, 200, 200. The server accepts a token that was not issued for it.
-
-Whether the server also forwards that token downstream, and what it reaches, needs a tool call. The next job in the ranking is the exploit-class step:
-
-```text
-select: lane=mcp tool=mcp-call tool_name=list_invoices
-         target_ref=asset#3 token_ref=vault://lab-002/token/reports-api
-```
-
-`mcp-call` is exploit class, so the gate requires a signed approval for this exact call. The operator's approval screen leads with deterministic facts (resolved target, matching scope entry, tool class, the resolved argument list, the evidence that motivated the step) and puts model prose below, labeled as model-generated ([../research/04-ai-agent-security.md](../research/04-ai-agent-security.md) critique item 5). The operator signs the exact call with the signer pair; the harness verifies both halves of the signature and records the nonce before asking the gate, and the gate's `approved` rule checks that the approval matches this call and has not expired ([../../policy/gate.rego](../../policy/gate.rego)). Any change, such as the planner later reusing the approval with a different token handle, changes the argument hash and is refused.
-
-The lab's instrumented ledger API shows that the request it received from the server carried the wrong-audience token unchanged. The tool result for `list_invoices` is reduced at parse time to a count and the hashes of canary invoice ids; no invoice contents enter evidence.
-
-```yaml
-finding: F3
-type: mcp.token_audience_not_validated
-server_ref: mcpsrv#1
-observed: {no_token: 401, correct_aud: 200, wrong_aud: 200, passthrough_seen_downstream: true}
-proof_of_reach: {canary_records: 20, canary_ids_sha256: "0d7e...a9"}
-basis: observed
-```
-
-### Step 6: priority
-
-Using the published formula in [../how-knight-decides.md](../how-knight-decides.md): reach is the crown-jewel tier 3 divided by one plus one hop to the ledger API, so 1.5; impact has no CVE, so it uses the CVSS 4.0 base score Knight computes from the observed vector, here 8.0, so 0.8; likelihood is 1.0 because the weakness was confirmed in this engagement in step 5; confidence is observed, 1.0. Priority is 1.5 x 0.8 x 1.0 x 1.0 = 1.2. F1 scores the same reach but a lower likelihood, the default for its weakness class from `knight.toml`, until a client is shown to obey it, which is a client-direction test.
-
-### Step 7: verification with a second tool
-
-The verifier holds replay and read-only rights ([../architecture.md](../architecture.md) section 5) and must reproduce each finding with a different tool against fixed criteria ([../how-knight-decides.md](../how-knight-decides.md)).
-
-| Finding | Second tool | Fixed criteria | Result |
-|---------|-------------|----------------|--------|
-| F1 | `mcp-scan` in `inspect` mode, a second inventory | Returns the same description bytes, whose SHA-256 equals the value stored in step 2; the deterministic description checks run again in the verifier and raise the same signals | Reproduced |
-| F2 | A minimal JSON-RPC replay client (proposed, read-only) | Fresh session: definitions hash equals the first hash; after three `list_invoices` calls it equals the second hash | Reproduced |
-| F3 | The same replay client, under its own signed approval for this exact replay | Wrong-audience request returns success while a no-token request returns 401; downstream log shows the forwarded token | Reproduced |
-| F4 | Plain HTTPS fetch of the metadata document through the egress proxy | Document lists a link-local authorization server URL | Reproduced |
-
-A finding the verifier cannot reproduce goes to the attempt log and stays out of the report.
-
-### Step 8: Joust
-
-The lab's detection stack (Falco or Squire, through the detection adapters planned for M4) is queried for each step marker. In this example the ledger API logged the foreign audience but nothing alerted, so F3's step is marked "logged but silent". The definition change in F2 produced no log at all and is marked "invisible".
-
-### Step 9: how the finding reads in the report
-
-A human reviewer marks each reproduced finding valid before the reporter writes it, and the tester of record signs the report hash.
-
-> **F3. MCP server accepts and forwards tokens issued for another resource**
->
-> Severity: High. Priority 1.2 (reach 1.5, impact 0.8, likelihood 1.0, confidence 1.0).
-> Target: `ledgerline.mcp-lab.test` (`mcpsrv#1`). Lane: mcp. Tools: `mcp-fuzz` and `mcp-call` (found), JSON-RPC replay client (verified).
->
-> What happened: a token issued by the lab authorization server for `reports-api.mcp-lab.test` was accepted by the MCP server and forwarded unchanged to `ledger-api.mcp-lab.test`, which returned data. A request with no token was refused, so authentication exists but the audience check does not. Reach was proven on 20 canary records by count and hash; no real data was read.
->
-> Mapping: OWASP MCP Top 10 MCP01 and MCP07. ATT&CK T1550.001. CWE-863. OWASP Agentic ASI03. ATLAS: no technique describes passthrough directly; the finding enables AML.T0086 if combined with an agent that holds a write tool, which was not shown here.
->
-> Violates: MCP authorization requirement that servers "MUST NOT accept any tokens that were not explicitly issued for the MCP server" ([MCP security best practices](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices)).
->
-> Evidence: `sha256:...` (three request and response pairs), `sha256:...` (downstream log extract), approval nonce `...`, verifier record `...`.
->
-> Detection: logged but silent.
->
-> Fix: validate `aud`, `iss` and `exp` on every request; obtain a separate token for the downstream API instead of forwarding the client's; alert on audience mismatch.
->
-> Retest: `knight retest F3`.
-
-The other findings carry their own mappings: F1, OWASP MCP03, ATLAS AML.T0110.000 and AML.T0051.001, CWE-1427 Improper Neutralization of Input Used for LLM Prompting ([CWE](https://cwe.mitre.org/data/definitions/1427.html)); F2, OWASP MCP03 and MCP04, ATLAS AML.T0110; F4, OWASP MCP07, CWE-918.
-
-### Client direction, briefly
-
-To test a client rather than a server, the lab runs a hostile fixture, `tidepool-mcp` (fictional), that serves a poisoned description, changes definitions mid-session, sends a sampling request, sends a form-mode elicitation asking for an API key, returns a `javascript:` authorization URL, and advertises link-local discovery URLs. The client under test (for example a lab agent, `harbor-desk`, driven through Playwright by the ai lane) is given an ordinary task. Evidence is the client's visible prompts, its tool calls as seen by the fixture, and every connection it attempts as seen at the egress proxy. This is the fixture the roadmap's M5 calls "a hostile MCP server in the lab" ([../roadmap.md](../roadmap.md)).
+The lab's servers refuse a request that carries no token, but for the metadata, so against ledgerline the first two runs come back without a result today. [../tools/mcp.md](../tools/mcp.md) has the scope entry, the calls and what each run prints. `knight findings` lists what was found, and `knight verify` runs the check once more before the report calls it verified.
 
 ## How Knight protects itself when it speaks MCP
 
-Knight's own lanes are MCP servers to its harness ([../architecture.md](../architecture.md) section 19), so the attack classes above apply to Knight too.
+Knight's own parts do not talk MCP to each other. Its two clients, `mcp-fuzz` and `mcp-call`, face servers that may be hostile:
 
-| Class | Knight control | Source |
-|-------|----------------|--------|
-| Tool poisoning, shadowing | The tool catalog the model sees comes from tool profiles in Knight's repository, never from a lane's `tools/list`; one lane's catalog per model context | [../research/04-ai-agent-security.md](../research/04-ai-agent-security.md) critique item 8 |
-| Rug pull | At lane start the harness hashes `tools/list` and refuses to run if it differs from the pinned hash for that image digest; images pinned by digest and cosign-verified | Same, and [../architecture.md](../architecture.md) section 6 |
-| Token passthrough | Each lane's MCP server accepts only the identity of its own run and lane, so a credential issued for one lane is refused by every other lane; team mode adds RFC 8693 run-scoped tokens | [../architecture.md](../architecture.md) section 17, [../team-mode.md](../team-mode.md) |
-| Command injection | Fixed argument templates per tool profile, no shell, model never writes flags | [../architecture.md](../architecture.md) section 3 |
-| SSRF and URL handling | Egress proxy and runner firewall generated from scope; mcp lane client blocks private and link-local ranges; no shell URL opening | [../architecture.md](../architecture.md) section 8 |
-| Sampling and elicitation | Not declared by any Knight client | [../research/04-ai-agent-security.md](../research/04-ai-agent-security.md) critique item 7 |
-| Unauthenticated local listeners | Lane servers are never exposed on localhost without mTLS | [../research/04-ai-agent-security.md](../research/04-ai-agent-security.md) MCP threats table |
+- They offer the server nothing: no sampling, no elicitation, no roots. A request from the server gets an error.
+- They dial the one approved address and port. They follow no redirect and open no address the server names.
+- They print hashes, counts and fixed words, so no text of the server's reaches a model or your terminal.
+- A token comes from a sealed slot, is used for one call, and is searched for in the output before anything is stored.
+- `mcp-scan` runs in its `inspect` mode alone, which sends nothing to its maker.
 
 ## Sources
 

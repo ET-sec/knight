@@ -2,7 +2,7 @@
 
 ## Who decides
 
-Knight has one maintainer today, listed in the [README](README.md) and in [.github/CODEOWNERS](.github/CODEOWNERS). The maintainer reviews and merges pull requests, sets the roadmap, and makes the final call when contributors disagree. The maintainer's own commits carry no Developer Certificate of Origin sign-off, as [CONTRIBUTING.md](CONTRIBUTING.md#developer-certificate-of-origin) says.
+The maintainer is listed in [.github/CODEOWNERS](.github/CODEOWNERS). The maintainer reviews and merges pull requests, sets the roadmap, and makes the final call when contributors disagree. The maintainer's own commits carry no Developer Certificate of Origin sign-off, as [CONTRIBUTING.md](CONTRIBUTING.md#developer-certificate-of-origin) says.
 
 ## How decisions are made
 
@@ -15,12 +15,12 @@ Knight has one maintainer today, listed in the [README](README.md) and in [.gith
 Some rules are not open to a vote, because removing them would make Knight unsafe for strangers to run:
 
 - No override of the policy gate, the scope, the approval or the kill switch ([decision 0008](docs/decisions/0008-no-master-override.md)).
-- The out-of-scope list in [LIMITATIONS.md](LIMITATIONS.md), "What Knight will not do".
+- The out-of-scope list in [known-gaps.md](docs/engineering/known-gaps.md), "What Knight will not do".
 - No claim that Knight makes anyone compliant or certified.
 
 ## Becoming a maintainer
 
-A contributor with a sustained record of reviewed, merged work, including at least one change to the gate or a lane with tests, may be invited to become a maintainer. Maintainers are added to CODEOWNERS. Changes to `policy/`, `catalog/` and `.github/` always need maintainer review. CODEOWNERS names the maintainer; the branch ruleset requires the nine<!--fact:required_checks--> checks but does not yet require that review, so it is a manual step until required reviewers are turned on.
+If you have had several changes merged, one of them in the gate or a lane with its tests, the maintainer may ask you to become a maintainer too. Maintainers are added to CODEOWNERS. Changes to `policy/`, `catalog/` and `.github/` always need maintainer review. CODEOWNERS names the maintainer; the branch ruleset requires the nine<!--fact:required_checks--> checks but does not yet require that review, so it is a manual step until required reviewers are turned on.
 
 ## Changes to this document
 

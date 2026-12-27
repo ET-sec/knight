@@ -53,6 +53,6 @@ One codebase, three setup modes ([decision 0011](0011-editions-one-package-three
 
 - An engagement with both ai endpoints and MCP servers plans twice, once under each id. The second plan finds the first's discovery, crawl and fingerprint jobs among the jobs done and proposes them nowhere.
 - No advisor round runs under `ai-1` or `mcp-1`. Their plans are made by rules and the formula alone, and the advisor sees the new nodes only once a later change threads the set's id through its view, its checks and its replay.
-- The gate's autonomy rule still lets a planned exploit call run unsigned at autonomy `autonomous` when no never-auto effect applies. These sets plan none, and a set that does must answer that first ([LIMITATIONS.md](../../LIMITATIONS.md)).
+- The gate's autonomy rule still lets a planned exploit call run unsigned at autonomy `autonomous` when no never-auto effect applies. These sets plan none, and a set that does must answer that first ([known-gaps.md](../engineering/known-gaps.md)).
 - An MCP endpoint or Ollama responder the probe finds waits for the operator to list it and sign the scope again.
 - The sets are frozen at their modules' hashes: a change to `knight.rules.agents`, to either set's modules or to a web-1 module they import fails their frozen table, and belongs in new sets with new ids.

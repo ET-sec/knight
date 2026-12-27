@@ -103,7 +103,7 @@ to 127) with a container that never started says the daemon could not start
 it (Row 13); it takes no address from a name
 lookup a kill names or that neither source can settle. osint.py fails a
 lookup a memory kill names or that cannot be settled, and keeps no facts
-from it (LIMITATIONS.md).
+from it (docs/engineering/known-gaps.md).
 
 A call handed a credential broker (broker.py) runs it between its
 guard and its tool: once the guard is up, the last stop asked, the commit
@@ -290,7 +290,7 @@ WRAPPER = "/usr/local/bin/knight-wrapper"
 # and the kill's own bound (KILL_SECONDS). The call is classed when daemons.bounded's timeout fires, and KILL_SECONDS
 # only bounds the docker kill after that, so a daemon VM's clock running ahead of the host's makes the call read as
 # the tool's exit only once it leads by more than about this grace. That room is all there is: no check compares the
-# two clocks (LIMITATIONS.md, the row on the daemon's clock).
+# two clocks (docs/engineering/known-gaps.md, the row on the daemon's clock).
 WRAPPER_GRACE_SECONDS = 30
 
 

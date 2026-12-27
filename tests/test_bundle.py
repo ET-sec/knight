@@ -1585,8 +1585,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _gap_row(first: str) -> str:
-    """The Known gaps row of LIMITATIONS.md whose first cell is `first`, whole."""
-    text = (ROOT / "LIMITATIONS.md").read_text(encoding="utf-8").split("## Known gaps", 1)[1].split("## What Knight will not do", 1)[0]
+    """The Known gaps row of docs/engineering/known-gaps.md whose first cell is `first`, whole."""
+    text = (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8").split("## Known gaps", 1)[1].split("## What Knight will not do", 1)[0]
     (row,) = [line for line in text.splitlines() if line.startswith(f"| {first} |")]
     return row
 

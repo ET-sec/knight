@@ -1913,7 +1913,7 @@ def _validate_replay_methods(data: dict[str, Any], specs: dict[str, Any], templa
     if not once_each or any(pair[0] in extra for extra in family for pair in pairs):
         raise ProfileError(f"a profile whose replay_methods is state passes {', '.join(' '.join(p) for p in pairs[:-1])} and {' '.join(pairs[-1])} "
                            "in every argument template")
-    # Such a profile runs on knight-net alone (gate.rego web_exploit), and a proxied call does not run there (LIMITATIONS).
+    # Such a profile runs on knight-net alone (gate.rego web_exploit), and a proxied call does not run there (known-gaps.md).
     if "proxy" in data:
         raise ProfileError("a profile whose replay_methods is state names no proxy map: it runs on knight-net alone, where a proxied call does not run")
 

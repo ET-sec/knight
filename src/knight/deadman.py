@@ -43,7 +43,7 @@ logs one line saying the switch pings again. `stop`, which knightd's close calls
 switch: it sends nothing more, the end ping included. close waits for a send in flight (`wait`), at most
 `TIMEOUT_SECONDS`, only after it has let the lock go.
 
-The switch tells the receiver only that pings stopped, with no reason code; LIMITATIONS.md, Known gaps, says what
+The switch tells the receiver only that pings stopped, with no reason code; docs/engineering/known-gaps.md, Known gaps, says what
 else it leaves open, a sleeping machine and a stop with calls still queued among them.
 """
 

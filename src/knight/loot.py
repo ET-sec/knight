@@ -318,7 +318,7 @@ def _shape(kind: str, pattern: re.Pattern[str]) -> Callable[[str], Found]:
     # anchor fails against those trailing word characters, so the shape does not match and the token stays bare, exactly as
     # a plain prefix of word characters would leave it. A leading `loot:` or `{loot:...}` fragment ends in a non-word
     # character, so the boundary does form and the token is detected and redacted (a word-boundary property of
-    # the shapes, not a handle-text weakness; see LIMITATIONS). A private key is not
+    # the shapes, not a handle-text weakness; see known-gaps.md). A private key is not
     # split either: a planted `{loot:...}` inside a key breaks the block, and splitting would redact the block's framing.
     if kind == "private_key":
         return lambda text: [(kind, m.group(0)) for m in pattern.finditer(text) if _worth(m.group(0))]

@@ -25,7 +25,7 @@
    this user's (`folders_problem`). A first in, first out special file (FIFO), a device, a symlink or another user's
    file is never read, so one there at the check cannot hang the intake or the pump. The batch approval is checked here though only
    the pump reads it. A swap between the check and the read, and the pump's renewal recheck, which verifies the scope
-   with no file check, are left to the user who owns the files (LIMITATIONS.md).
+   with no file check, are left to the user who owns the files (docs/engineering/known-gaps.md).
 6. The scope: `scope.verify` on the paths sent, read only, and the scope names the calls' engagement
    (`scope_invalid`). A scope that verifies and still needs its passkey pin, its fresh engagement note or its
    passkey settings written is `scope_unrecorded`: knightd writes none of them, and the refusal names the

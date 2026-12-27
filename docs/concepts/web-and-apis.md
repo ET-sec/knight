@@ -38,7 +38,7 @@ Location: /api/orders/88231
 
 HTTP/2 and HTTP/3 change how these messages are packed on the wire (binary frames, many requests over one connection, and QUIC over the User Datagram Protocol (UDP) for HTTP/3), but the methods, headers, status codes and meaning stay the same.
 
-> **In Knight:** Every request the web lane sends passes through the egress proxy, which records the request and response as evidence and rate limits per target (architecture.md section 8, "Proxies"). Response bodies are target data: they reach the planner only as parsed fields or through the quarantined reader (architecture.md section 4).
+> **In Knight:** Knight keeps the output of each tool under its hash. Only the replay of a finding goes through a proxy that keeps the whole request and reply; for every other tool you have what the tool itself wrote down (architecture.md section 8, "Proxies"). Page text never reaches a model.
 
 ## Methods
 
@@ -75,7 +75,7 @@ Two distinctions matter for testing:
 
 A rising rate of 5xx responses during a test can mean the target is struggling.
 
-> **In Knight:** A target showing distress is a hard stop that always interrupts a run (architecture.md section 21), and `requests_per_second_per_target` in the scope's `limits:` block caps the request rate (architecture.md section 20).
+> **In Knight:** `requests_per_second_per_target` in the scope's `limits:` block caps the port scans, the crawler, ZAP and the ai tools; nmap's version check and the browser keep their own pace. Two calls to one host each get the full rate. Knight does not notice that a site is failing. Watch it, and stop with `knight halt` (architecture.md section 20).
 
 ## Cookies and sessions
 
@@ -99,7 +99,7 @@ Cookie attributes that matter for security:
 
 Things a tester checks: missing attributes, session ids that are predictable, sessions that survive logout or a password change, and session ids that do not change at login (session fixation).
 
-> **In Knight:** The web lane logs in as each test account listed in the scope's `accounts:` block, with credentials held in the vault and handed to the browser as handles, never as plain secrets (architecture.md section 10, "Browser control"). Knight's own approvals never rely on a session cookie: a stolen browser session cannot produce an approval (architecture.md sections 5 and 17).
+> **In Knight:** Knight does not sign in to a site yet. A test account's password can be sealed under the scope's `accounts:` block, but the tool that would use it is `proposed`, so the gate refuses it. Knight's own approvals never rest on a session cookie (architecture.md section 5).
 
 ## REST
 
@@ -120,7 +120,7 @@ What a tester looks for:
 - **Function-level authorization.** Can an ordinary user call `DELETE` or an `/admin/` path just by sending the request?
 - **Mass assignment.** If the client sends `{"name": "Ana", "role": "admin"}` to a profile update, does the server copy the `role` field too?
 
-> **In Knight:** The web lane tests REST and OpenAPI with ZAP and schemathesis, which generates requests from the OpenAPI description (architecture.md section 19, "What Knight tests on targets").
+> **In Knight:** ZAP's `api` scan tries each path of an OpenAPI file you hand it, under a signed approval, in the practice lab only. On a client's API you have the crawl and ZAP's `baseline` scan.
 
 ## GraphQL
 
@@ -142,7 +142,7 @@ The server returns that shape and nothing more. This is convenient for clients a
 - **Batching.** Many operations in one request can slip past rate limits that count HTTP requests, for example a thousand login attempts in one POST.
 - **Authorization per field.** Each field needs its own access check; a check on the top-level object is not enough.
 
-> **In Knight:** The web lane checks GraphQL with ZAP and graphql-cop for introspection, depth abuse and batching (architecture.md section 19).
+> **In Knight:** ZAP's `api` scan takes a GraphQL schema too, in the practice lab only. The tool for introspection, depth and batches, graphql-cop, is `proposed`, so the gate refuses it.
 
 ## WebSockets
 
@@ -162,7 +162,7 @@ The server answers `101 Switching Protocols`, and from then on both sides send m
 
 Why it matters: the browser sends cookies with the upgrade request, and the same-origin policy (below) does not stop another site from opening a WebSocket. If the server does not check the `Origin` header, a malicious page can open a connection with the victim's cookies and read the replies. This is **cross-site WebSocket hijacking**. Testers also check whether authorization is enforced on each message, not only at the upgrade.
 
-> **In Knight:** The sign-in tool's upgrade mode is built to check one socket for cross-site WebSocket hijacking at the handshake, signed in as a test account with a session cookie ([tools/web.md](../tools/web.md)). The catalog lists the sign-in tool as `proposed`, so the gate refuses it, and no upgrade call runs until the tool is promoted to `current`. Missing authorization after the upgrade and message injection are not tested, since Knight sends and reads no frame and ZAP's WebSocket capture is not built ([LIMITATIONS.md](../../LIMITATIONS.md)). Knight's own live run view uses Server-Sent Events instead, a simpler one-way stream (architecture.md section 19, "How Knight's own parts talk").
+> **In Knight:** The sign-in tool's upgrade mode is built to check one socket for cross-site WebSocket hijacking at the handshake, signed in as a test account with a session cookie ([tools/web.md](../tools/web.md)). The catalog lists the sign-in tool as `proposed`, so the gate refuses it, and no upgrade call runs until the tool is promoted to `current`. Missing authorization after the upgrade and message injection are not tested, since Knight sends and reads no frame and ZAP's WebSocket capture is not built ([known-gaps.md](../engineering/known-gaps.md)).
 
 ## Webhooks
 
@@ -173,7 +173,7 @@ Two directions, two sets of risks:
 - **When the target receives webhooks**, anyone who learns the URL can send fake events. A receiver should check a signature, usually a hash-based message authentication code (HMAC) over the body with a shared secret, plus a timestamp to refuse replays.
 - **When the target sends webhooks to a URL the user chooses**, the target's server will make a request to wherever it is told. Point it at `http://169.254.169.254/` or an internal hostname and it may become a server-side request forgery (SSRF), described below.
 
-> **In Knight:** The web lane tests both directions; SSRF through a webhook is confirmed through Knight's canary listener (architecture.md section 19). Knight's own outbound webhooks to chat and ticketing tools are HMAC signed and timestamped, and inbound webhooks never carry authority: an approval happens only through a signature in Knight (ed25519 in solo mode, WebAuthn in team mode) (architecture.md section 19).
+> **In Knight:** Knight does not test webhooks. In the practice lab, ZAP's `active` scan can plant the address of Knight's own listener, and a request that arrives there proves SSRF. Knight sends no webhook and takes none.
 
 ## Same-origin policy
 
@@ -206,7 +206,7 @@ Common misconfigurations:
 
 CORS controls what browsers let pages read. It does nothing against a script or tool that sends requests directly, so it is never a substitute for authentication.
 
-> **In Knight:** CORS checks belong to the web lane's ZAP scans, and a candidate CORS finding is reproduced by the verifier with a second tool before it can reach a report (how-knight-decides.md, "How a step moves through Knight", step 6).
+> **In Knight:** ZAP's `baseline` scan reports a CORS header that lets any site read the answers, and `knight verify` sends the request again with a second tool before the report calls it verified (how-knight-decides.md, "How a step moves through Knight", step 6).
 
 ## Common bug classes
 
@@ -234,7 +234,7 @@ SSRF happens when an attacker can make the server send a request to a destinatio
 
 XSS happens when an application puts user input into a page without encoding it, so the browser runs it as script. A product review form saves text and later shows it to every visitor. An attacker submits a review containing `<script>` that sends `document.cookie` to the attacker's server. Every visitor who views the review runs that script in the shop's origin, with the shop's privileges. This is stored XSS; reflected XSS bounces input straight back in a response, and DOM-based XSS (Document Object Model, the browser's live model of the page) happens entirely in the page's own JavaScript. The fix is encoding output for the context it lands in, plus a Content Security Policy as a second layer. OWASP groups XSS under injection.
 
-> **In Knight:** The web lane covers these classes with ZAP, schemathesis and Playwright. Access control is tested by logging in as each scope account and replaying every role's requests as every other role. DOM-based XSS is confirmed in a real browser by the verifier. SSRF is confirmed through Knight's canary listener (architecture.md sections 10 and 19). Each finding's weakness class (its Common Weakness Enumeration, or CWE, id) sets the impact factor in the priority formula when there is no Common Vulnerabilities and Exposures (CVE) id ([how-knight-decides.md](../how-knight-decides.md)). Knight's own reports and views pass through one output-encoding layer so target data cannot become script in the browser (built for the terminal today in `src/knight/output.py`; the report renderers are planned).
+> **In Knight:** On a client's site Knight looks for missing headers and open settings (ZAP's `baseline`). It tests for SQL injection and SSRF in the practice lab only. It does not test access between accounts, cross-site scripting, or the other classes above; test those by hand. Each finding names its weakness class, its Common Weakness Enumeration (CWE) id. Knight cleans what a target wrote before it prints it in the terminal (`src/knight/output.py`) or in a report (`src/knight/report.py`), so it cannot become script in a reader's browser.
 
 ## Sources
 

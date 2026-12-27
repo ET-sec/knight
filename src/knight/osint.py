@@ -1361,7 +1361,7 @@ def execute(
     own, and last under the chain's lock as that entry is appended (run.py `ask_under_lock`). A True answer ends the
     lookup there, with no query entry and no start, in a Result marked `held_back`,
     which the dispatcher hands back. It is never asked once the start is written: a hold that lands after it lets the
-    fetch start (LIMITATIONS.md, Known gaps). An RDAP redirect's second fetch asks it again as a lookup of its own; a
+    fetch start (docs/engineering/known-gaps.md, Known gaps). An RDAP redirect's second fetch asks it again as a lookup of its own; a
     stop there cannot hand the lookup back, since its first fetch started, so that fetch is refused and recorded.
     """
     if call_id is None:
@@ -1714,7 +1714,7 @@ def _execute(
         # that in one place and records nothing then, as it does for every earlier refusal of this lookup, so a backup
         # restore has no fresh chain to overwrite. A refusal with no sealed store (passphrase custody with no key, say)
         # still records its one osint_query entry, as every refused lookup does; every later create still refuses, so
-        # nothing fails open (LIMITATIONS).
+        # nothing fails open (known-gaps.md).
         return refuse([str(exc)], cls=failure.INFRA_FATAL)
     # Before the start, the chain names the tools in force as run.execute records them (GA-305a). A lookup runs only
     # Knight's own images, and its entry names the same lock hash and tools, so a call after it at that lock writes none.

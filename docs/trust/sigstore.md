@@ -1,8 +1,6 @@
 # Sigstore keyless signing
 
-Status: rejected for approvals, [decision 0015](../decisions/0015-pluggable-signers.md).
-
-Acronyms: OpenID Connect (OIDC), multi-factor authentication (MFA).
+**Knight does not do this.** It was looked at and turned down for approvals: [decision 0015](../decisions/0015-pluggable-signers.md).
 
 ## What it is
 

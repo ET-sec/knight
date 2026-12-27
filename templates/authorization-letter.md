@@ -1,10 +1,8 @@
 # Authorization letter
 
-**Template only.** This is not legal advice and no lawyer has reviewed it. Fill in governing law and jurisdiction yourself, and have your own counsel review it before you rely on it. A signed letter does not by itself make testing lawful; the signer must actually have authority over every listed system.
+**Template only.** This is not legal advice. Fill in governing law and jurisdiction yourself, and have your own counsel review it before you rely on it. A signed letter does not by itself make testing lawful; the signer must actually have authority over every listed system.
 
-Acronyms: Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), Secure Hash Algorithm 256 (SHA-256), National Institute of Standards and Technology Special Publication (NIST SP), Penetration Testing Execution Standard (PTES).
-
-How Knight uses this letter: in authorization mode `letter`, the SHA-256 hash of this signed letter together with the signed rules of engagement goes into the scope file as `authorization.letter_sha256`. Schedule A becomes `targets`, schedule B becomes `excluded`, and section 4 decides whether `capture` may list any segment. See [README.md](README.md) for the full mapping.
+How Knight uses this letter: in authorization mode `letter`, the Secure Hash Algorithm 256 (SHA-256) hash of this signed letter together with the signed rules of engagement goes into the scope file as `authorization.letter_sha256`. Schedule A becomes `targets`, schedule B becomes `excluded`, and section 4 decides whether `capture` may list any segment. See [README.md](README.md) for the full mapping.
 
 ---
 
@@ -107,7 +105,7 @@ This statement binds only the Client. It does not bind any third party, regulato
 
 ## Schedule A: systems in scope
 
-| # | Host, IP address or CIDR range | Owner or controlling party | Environment (production, staging, test) | Notes |
+| # | Host, Internet Protocol (IP) address or CIDR range | Owner or controlling party | Environment (production, staging, test) | Notes |
 |---|--------------------------------|----------------------------|-----------------------------------------|-------|
 | 1 | [app.example.com] | [Example Corp] | [production] | [notes] |
 
@@ -121,8 +119,8 @@ This statement binds only the Client. It does not bind any third party, regulato
 
 ## Sources
 
-- NIST SP 800-115, Technical Guide to Information Security Testing and Assessment, Appendix B: https://csrc.nist.gov/pubs/sp/800/115/final
-- PTES, Pre-engagement Interactions: http://www.pentest-standard.org/index.php/Pre-engagement
+- National Institute of Standards and Technology Special Publication (NIST SP) 800-115, Technical Guide to Information Security Testing and Assessment, Appendix B: https://csrc.nist.gov/pubs/sp/800/115/final
+- Penetration Testing Execution Standard (PTES), Pre-engagement Interactions: http://www.pentest-standard.org/index.php/Pre-engagement
 - PCI Security Standards Council, Information Supplement: Penetration Testing Guidance: https://listings.pcisecuritystandards.org/documents/Penetration-Testing-Guidance-v1_1.pdf
 - FedRAMP Penetration Test Guidance: https://www.fedramp.gov/resources/documents/CSP_Penetration_Test_Guidance.pdf
 - disclose.io terms repository (safe harbor examples): https://github.com/disclose/dioterms

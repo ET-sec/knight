@@ -4488,7 +4488,7 @@ def test_a_home_seccomp_folder_that_is_a_link_to_a_private_folder_is_refused_and
 # into its place. With rename rights in the home the swap lands, and the file Docker is told to read sits in the
 # swapper's folder. Without them, here a home that grants no write (the case of a 0700 home for every other user), the
 # rename fails and the copy lands in the checked folder. The seccomp folder's only parent under the home is the home,
-# so the swap needs a home another user can write, which LIMITATIONS.md names; no code changed.
+# so the swap needs a home another user can write, which docs/engineering/known-gaps.md names; no code changed.
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root renames entries whatever the home's mode, so the closed home case cannot be shown")
@@ -4534,7 +4534,7 @@ def test_low6_probe_a_seccomp_folder_swap_after_its_check_lands_only_for_a_user_
     assert copy.is_file() and stat.S_IMODE(copy.stat().st_mode) == 0o600
 
 
-# LIMITATIONS.md says a user who can rename entries in a folder above the Knight home can
+# docs/engineering/known-gaps.md says a user who can rename entries in a folder above the Knight home can
 # make the same swap, and the probe above renamed only inside the home. This one stands in for that user the same way,
 # one level up: in the gap after the folder check it renames the Knight home itself aside, inside its parent, and a home
 # of the swapper's, holding a seccomp folder of its own, into its place. With rename rights in the parent the swap

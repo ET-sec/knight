@@ -743,7 +743,7 @@ def test_fetchlater_is_off_and_the_ledger_refuses_it_when_on():
     its one POST in view. Failed first at c6f1f366: fetchLater was a function, the page server logged 50 POSTs to
     /api/save past the one the HAR held, and the job exited 0. The second browse takes the switch out in the test's
     wrapper: the hidden POSTs leave, and the ledger, by count, refuses the capture. The same page pins what this build
-    cannot switch off (LIMITATIONS.md): WebTransport, RTCPeerConnection, sendBeacon and keepalive are there."""
+    cannot switch off (docs/engineering/known-gaps.md): WebTransport, RTCPeerConnection, sendBeacon and keepalive are there."""
     pages = lambda heard: {"/later": _page(TYPES + LATER, slow=True)}  # noqa: E731
     with _lab(pages) as (browse, _, _):
         off = browse("/later", scheme="https")
@@ -788,7 +788,7 @@ def test_bodies_sent_as_the_page_goes_refuse_the_capture(carrier):
     _refused_by_count(wire)
 
 
-# M1 on commit A: WebTransport cannot be switched off in this build (LIMITATIONS.md). Its connection resolves its
+# M1 on commit A: WebTransport cannot be switched off in this build (docs/engineering/known-gaps.md). Its connection resolves its
 # proxy as https, so the one proxy that never resolves fails it everywhere but the origin's own https URL, and over
 # QUIC a proxied connection fails. What is left goes to the origin's port number over UDP, which this test pins.
 WT = ("for(const p of [%d,%d]){try{const w=new WebTransport('https://%s:'+p+'/wt');w.ready.catch(()=>0);"
@@ -803,7 +803,7 @@ def test_webtransport_reaches_no_port_but_the_origins():
         wire = browse("/wt", scheme="https", settle=3)
     print(json.dumps({"quic_port": len(wire.datagrams(QUIC_PORT)), "tls_port": len(wire.datagrams(TLS_PORT))}))
     assert wire.datagrams(QUIC_PORT) == [], wire.served
-    assert wire.datagrams(TLS_PORT), "the residual changed: no datagram to the origin's port, update LIMITATIONS.md"
+    assert wire.datagrams(TLS_PORT), "the residual changed: no datagram to the origin's port, update docs/engineering/known-gaps.md"
     assert wire.upgrades() == [] and wire.unrecorded() == [], wire.requests
     wire.clean()
 
@@ -839,7 +839,7 @@ def test_webrtc_relay_over_tcp():
     assert plain.stun(PAGE_PORT) == [], plain.served
     plain.prove()
     plain.clean()
-    assert tls.stun(TLS_PORT), "the residual changed: no TURN to the origin's port, update LIMITATIONS.md"
+    assert tls.stun(TLS_PORT), "the residual changed: no TURN to the origin's port, update docs/engineering/known-gaps.md"
     assert tls.upgrades() == [] and tls.unrecorded() == [], tls.requests
     tls.clean()
 
@@ -853,7 +853,7 @@ WORKLETS = {"audio": ("try{new AudioContext().audioWorklet.addModule('/audio.js'
 
 
 def test_a_worklet_refuses_the_capture():
-    """An AudioWorklet and a paint worklet each refuse the capture with target_worklet. A pin, as LIMITATIONS.md
+    """An AudioWorklet and a paint worklet each refuse the capture with target_worklet. A pin, as docs/engineering/known-gaps.md
     says."""
     def pages(heard):
         return {**{f"/{kind}": _page(script, slow=True) for kind, (script, _) in WORKLETS.items()},

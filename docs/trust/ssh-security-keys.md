@@ -1,12 +1,10 @@
 # OpenSSH security keys
 
-Status: not planned (considered). Owner decision on 2026-10-15, recorded in [decision 0015](../decisions/0015-pluggable-signers.md): passkeys and WebAuthn security keys, YubiKeys included, already cover hardware-backed approval. The findings below are kept for reference.
-
-Acronyms: Secure Shell (SSH), Fast Identity Online (FIDO), Universal 2nd Factor (U2F), Elliptic Curve Digital Signature Algorithm (ECDSA), personal identification number (PIN), Web Authentication (WebAuthn), multi-factor authentication (MFA), Cybersecurity and Infrastructure Security Agency (CISA), Office of Management and Budget (OMB), National Institute of Standards and Technology (NIST), authenticator assurance level (AAL), RSA (Rivest, Shamir and Adleman, the algorithm's authors).
+**Knight does not do this.** It was looked at and set aside on 2026-10-15, recorded in [decision 0015](../decisions/0015-pluggable-signers.md): passkeys and WebAuthn security keys, YubiKeys included, already cover hardware-backed approval. The findings below are kept for reference.
 
 ## What it is
 
-OpenSSH 8.2 (February 2020) added two key types, `ecdsa-sk` and `ed25519-sk`, whose private key lives on a FIDO security key. OpenSSH 8.1 (October 2019) added `ssh-keygen -Y sign` and `-Y verify`, which sign any file under a namespace string. OpenSSH 8.4 (September 2020) added the `verify-required` option, which asks the key for its PIN as well as a touch. Had it been built, Knight would have asked `ssh-keygen -Y sign -n knight-approval` to sign the document hash with such a key.
+OpenSSH 8.2 (February 2020) added two key types, `ecdsa-sk` and `ed25519-sk`, whose private key lives on a Fast Identity Online (FIDO) security key. OpenSSH 8.1 (October 2019) added `ssh-keygen -Y sign` and `-Y verify`, which sign any file under a namespace string. OpenSSH 8.4 (September 2020) added the `verify-required` option, which asks the key for its personal identification number (PIN) as well as a touch. Had it been built, Knight would have asked `ssh-keygen -Y sign -n knight-approval` to sign the document hash with such a key.
 
 ## Who uses it
 
@@ -18,7 +16,7 @@ With `ssh-keygen -Y verify` against the public key recorded in the signed scope,
 
 ## Phishing resistant
 
-No by default, after checking the sources. The key sits on the same FIDO hardware a passkey uses and cannot be copied off it. But CISA and OMB M-22-09 name WebAuthn and smart cards, and neither names SSH signatures. NIST SP 800-63B-4 counts a protocol as phishing resistant when it binds the output to the channel or to a verified name of the verifier. In SSH login the signature covers the session, so login has channel binding. A file signature from `ssh-keygen -Y sign` binds only to the namespace string and the FIDO application string (usually `ssh:`), both of which any program can choose. So any program running as the operator could ask the key to sign a different document under the same labels, and the key shows nothing to the person but a blinking light. So it would not have met the enterprise phishing-resistant default.
+No by default, after checking the sources. The key sits on the same FIDO hardware a passkey uses and cannot be copied off it. But Cybersecurity and Infrastructure Security Agency (CISA) and Office of Management and Budget (OMB) M-22-09 name WebAuthn and smart cards, and neither names SSH signatures. National Institute of Standards and Technology (NIST) SP 800-63B-4 counts a protocol as phishing resistant when it binds the output to the channel or to a verified name of the verifier. In SSH login the signature covers the session, so login has channel binding. A file signature from `ssh-keygen -Y sign` binds only to the namespace string and the FIDO application string (usually `ssh:`), both of which any program can choose. So any program running as the operator could ask the key to sign a different document under the same labels, and the key shows nothing to the person but a blinking light. So it would not have met the enterprise phishing-resistant default.
 
 ## Why it is not planned
 
@@ -37,7 +35,7 @@ Nothing.
 
 ## Key strength
 
-`ed25519-sk` (Ed25519, small-order public keys refused) and `ecdsa-sk` (ECDSA on P-256). OpenSSH defines no RSA security key type.
+`ed25519-sk` (Ed25519, small-order public keys refused) and `ecdsa-sk` (ECDSA on P-256). OpenSSH defines no RSA (Rivest, Shamir and Adleman, the algorithm's authors) security key type.
 
 ## Sources
 

@@ -1,16 +1,14 @@
 # Smart cards (PIV and CAC)
 
-Status: not planned (considered). Owner decision on 2026-10-15, recorded in [decision 0015](../decisions/0015-pluggable-signers.md).
-
-Acronyms: Personal Identity Verification (PIV), Common Access Card (CAC), Federal Information Processing Standards (FIPS), National Institute of Standards and Technology (NIST), Public-Key Cryptography Standards (PKCS), Fast Identity Online 2 (FIDO2), Web Authentication (WebAuthn), Cybersecurity and Infrastructure Security Agency (CISA), Office of Management and Budget (OMB), multi-factor authentication (MFA), personal identification number (PIN).
+**Knight does not do this.** It was looked at and set aside on 2026-10-15, recorded in [decision 0015](../decisions/0015-pluggable-signers.md).
 
 ## What it is
 
-A PIV card is the United States federal government's identity card, defined by FIPS 201-3 with its card interface in NIST SP 800-73. The Department of Defense CAC follows the same model. The card carries a digital signature key that is generated on the card, never exported, and needs the PIN for every signature (the "PIN always" rule in SP 800-73). YubiKeys also carry a PIV application.
+A Personal Identity Verification (PIV) card is the United States federal government's identity card, defined by Federal Information Processing Standards (FIPS) 201-3 with its card interface in National Institute of Standards and Technology (NIST) SP 800-73. The Department of Defense Common Access Card (CAC) follows the same model. The card carries a digital signature key that is generated on the card, never exported, and needs the personal identification number (PIN) for every signature (the "PIN always" rule in SP 800-73). YubiKeys also carry a PIV application.
 
 ## Why it is not planned
 
-The owner decided not to build a card reader path. FIDO2 security keys used as device-bound passkeys already give phishing-resistant, hardware-bound approval, and Knight verifies them today. CISA and OMB M-22-09 name WebAuthn beside PIV as phishing resistant, and M-22-09 lets agencies use FIDO2 and WebAuthn authenticators where PIV is not supported. A smart card path would add a PKCS #11 or operating system smart card dependency, certificate chain handling and revocation checks for one more way to reach the same assurance.
+The owner decided not to build a card reader path. Fast Identity Online 2 (FIDO2) security keys used as device-bound passkeys already give phishing-resistant, hardware-bound approval, and Knight verifies them today. Cybersecurity and Infrastructure Security Agency (CISA) and Office of Management and Budget (OMB) M-22-09 name WebAuthn beside PIV as phishing resistant, and M-22-09 lets agencies use FIDO2 and WebAuthn authenticators where PIV is not supported. A smart card path would add a Public-Key Cryptography Standards (PKCS) #11 or operating system smart card dependency, certificate chain handling and revocation checks for one more way to reach the same assurance.
 
 ## Phishing resistant
 

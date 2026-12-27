@@ -196,7 +196,7 @@ def counts(reply: Any, worst: dict[str, Any], left: float) -> tuple[str, int, in
     None for a call that asked no model. The provider's counts only when each is at most the reservation's worst case,
     since they are numbers of the model server's choosing that consult.used sums into the budget; past it or missing,
     the worst case, counted bound. A count under what the model used cannot be told from the reply,
-    and LIMITATIONS says what it spends."""
+    and known-gaps.md says what it spends."""
     if reply.status == "not_called" or (reply.status == "error" and left <= 0):
         return "none", 0, 0
     tokens_in, tokens_out = reply.input_tokens, reply.output_tokens
