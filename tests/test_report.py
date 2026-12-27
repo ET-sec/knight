@@ -646,7 +646,8 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     path, pub = signed
     notes = report.load_notes(NOTES)
     assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5",
-                                "knight.report/6", "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10", "knight.report/11", "knight.report/12", "knight.report/13") and report.RENDERER == "knight.report/13"
+                                "knight.report/6", "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10",
+                                "knight.report/11", "knight.report/12", "knight.report/13", "knight.report/14") and report.RENDERER == "knight.report/14"
     old = report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/1")
     raws = {"full": report.render(old, "full"), "sanitized": report.render(report.sanitize(old, ENGAGEMENT), "sanitized")}
     assert b"Renderer\\: `knight.report/1`" in raws["full"] and b"Replay 1 of" not in raws["full"]
@@ -675,10 +676,10 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     assert json.loads(signature["data"]["statement"])["renderer"] == "knight.report/1"
     for tier in report.TIERS:
         assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES, signed=True) == [], tier
-    # The same chain under knight.report/13, the renderer new reports take, names every replay entry, and lints too.
+    # The same chain under knight.report/14, the renderer new reports take, names every replay entry, and lints too.
     new = report.build(ENGAGEMENT, scope.verify(*signed), None, notes)
     raw = report.render(new, "full")
-    assert b"Renderer\\: `knight.report/13`" in raw
+    assert b"Renderer\\: `knight.report/14`" in raw
     (ver,) = rows_with(raw, 4, "Verified: ")
     assert f", judged on replay entries {entries_said(seqs)}: " in ver[0] and seqs_of(raw, ver[1]) == {v["seq"], *seqs}
     (again,) = rows_with(raw, 4, "Reproduced again: ")
@@ -686,7 +687,7 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     (row,) = rows_with(raw, 6, f": the verifier could not decide at audit chain entry {stuck['seq']}: ")
     assert {r["seq"] for r in c["tried"]} <= seqs_of(raw, row[1])
     kept_new, entry = report.write(new, "full", raw)
-    assert entry["data"]["renderer"] == "knight.report/13"
+    assert entry["data"]["renderer"] == "knight.report/14"
     assert report.lint(kept_new, ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == []
     # A renderer this version does not hold renders nothing.
     with pytest.raises(report.ReportError, match="knight.report/99"):
@@ -762,14 +763,14 @@ def on_knight_net(monkeypatch, basis: str) -> list[int]:
 def test_renderer_4_is_the_default_and_3_still_renders_and_lints(home, signed):
     # New reports took knight.report/5, and /1 to /3 stay renderable, so a report any of them wrote
     # still lints. New reports moved to knight.report/6, and the started call line to /7; /5 and /6 stay
-    # renderable too, new reports to /8, then /9, /10, /11 and /12. A renderer this version does not hold
+    # renderable too, new reports to /8, then /9, /10, /11 and /12, and the counts of what was answered to /14. A renderer this version does not hold
     # renders nothing.
     report = importlib.import_module("knight.report")
-    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", FIVE, SIX, SEVEN, EIGHT, NINE, TEN, ELEVEN, TWELVE, THIRTEEN)
-    assert report.RENDERER == THIRTEEN
+    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", FIVE, SIX, SEVEN, EIGHT, NINE, TEN, ELEVEN, TWELVE, THIRTEEN, NEWEST)
+    assert report.RENDERER == NEWEST
     verified_csp()
     model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
-    assert model.renderer == THIRTEEN
+    assert model.renderer == NEWEST
     four, three_ = render_and_lint(signed, FIVE), render_and_lint(signed, "knight.report/3")
     for tier in report.TIERS:
         assert b"Renderer\\: `knight.report/5`" in four[tier] and b"Renderer\\: `knight.report/3`" in three_[tier]
@@ -854,12 +855,12 @@ def test_two_by_design_rows_are_true_under_report_12_and_the_older_renderers_kee
     was = dict(report.BY_DESIGN_6)[exploit]
     assert was.endswith(later)
     now = was.removesuffix(later) + " Exploit class web work that no signed approval named did not run. Knight reads callbacks from its own listener alone, so a blind weakness on a target that cannot reach that listener is not shown."
-    rows, sha = report.by_design(TWELVE)
-    assert rows == tuple({row[0]: row, exploit: (exploit, now)}.get(area, (area, reason)) for area, reason in report.BY_DESIGN_6)
+    rows, sha = report.by_design(NEWEST)
     assert (rows, sha) == (report.BY_DESIGN_12, report.BY_DESIGN_12_SHA256)
+    assert rows == tuple({row[0]: row, exploit: (exploit, now)}.get(area, (area, reason)) for area, reason in report.BY_DESIGN_6)
     assert sha == hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest() != report.BY_DESIGN_6_SHA256
     verified_csp()
-    new, ten = render_and_lint(signed, TWELVE), render_and_lint(signed, TEN)
+    new, ten = render_and_lint(signed, NEWEST), render_and_lint(signed, TEN)
     for tier in report.TIERS:
         after, before = text_of(section(new[tier], 7).encode()), text_of(section(ten[tier], 7).encode())
         assert f"By design: {row[0]}: {row[1]}" in after and old not in after and sha in after, tier
@@ -892,7 +893,7 @@ def test_report_write_records_the_by_design_sha256_of_the_renderer_it_used(home,
     # /6 its own, and a renderer this version does not hold compares with the newest.
     report = importlib.import_module("knight.report")
     want = {"knight.report/3": TABLE_3_SHA256, "knight.report/4": TABLE_3_SHA256, FIVE: report.BY_DESIGN_SHA256, SIX: report.BY_DESIGN_6_SHA256}
-    assert len(set(want.values())) == 3 and report.by_design("knight.report/99") == report.by_design(TWELVE)
+    assert len(set(want.values())) == 3 and report.by_design("knight.report/99") == report.by_design(NEWEST)
     verified_csp()
     for renderer, sha in want.items():
         model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=renderer)
@@ -2097,7 +2098,7 @@ def test_report_rendered_records_its_tier_and_stales_no_plan(home, tmp_path, sig
     (copy,) = [p for p in out.iterdir() if "-full-" in p.name]
     entry = entries[0]
     d = entry["data"]
-    assert d["tier"] == "full" and d["renderer"] == THIRTEEN
+    assert d["tier"] == "full" and d["renderer"] == NEWEST
     assert d["at"] == {"seq": plan_entry["seq"], "hash": plan_entry["hash"]}
     assert d["sha256"] == hashlib.sha256(copy.read_bytes()).hexdigest()
     assert d["notes_sha256"] == hashlib.sha256(NOTES.read_bytes()).hexdigest()
@@ -2255,8 +2256,10 @@ def test_section_7_says_a_platform_could_not_be_called_open_or_closed(home, sign
             "it may be open to anyone.")
     for tier, made in raws.items():
         ((shown, cid),) = rows_with(made, 7, "Open or closed not known: ")
-        assert said in shown and "ollama" not in made.decode().lower(), tier
+        assert said in shown and "ollama" not in shown.lower(), tier
         assert seqs_of(made, cid) == {call["seq"]}
+    # The full tier names the platform on its "Login not known" line. No finding names it here, so the sanitized tier holds it nowhere.
+    assert "ollama" not in raws["sanitized"].decode().lower()
     assert said not in text_of(render_and_lint(signed, "knight.report/9")["full"])
     # Another call settles it, so the finding stands in the report and the line claims nothing for Knight.
     probe_raw(raw(404), run_id="s2")
@@ -4149,7 +4152,7 @@ def test_sign_records_report_signed_with_both_hashes_and_the_set(home, tmp_path,
     assert set(said) == {"engagement", "at", "renderer", "tiers", "verified", "dropped", "candidates", "not_tested_sha256", "notes_sha256",
                          "tester", "operator", "time"}
     assert data["statement"] == json.dumps(said, sort_keys=True, separators=(",", ":"))
-    assert (said["engagement"], said["at"], said["renderer"], said["tiers"]) == (ENGAGEMENT, rendered_at, THIRTEEN, sha)
+    assert (said["engagement"], said["at"], said["renderer"], said["tiers"]) == (ENGAGEMENT, rendered_at, NEWEST, sha)
     # The statement names findings by their keyed ids, so neither signature file carries a raw id.
     keyed = importlib.import_module("knight.report").keyed_id
     assert said["verified"] == [keyed(ENGAGEMENT, f["id"])] and said["dropped"] == [keyed(ENGAGEMENT, others[0]["id"])]
@@ -5509,10 +5512,13 @@ def test_the_line_that_opens_section_4_is_the_rows(home, signed, monkeypatch):
     import dataclasses
 
     verified_csp()
-    monkeypatch.setitem(findings.LANES, "web", dataclasses.replace(findings.LANES["web"], section4_intro="An opening line of this test"))
+    monkeypatch.setitem(findings.LANES, "web", dataclasses.replace(findings.LANES["web"], section4_intro="An opening line of this test",
+                                                                   section4_intro_14="Another opening line"))
     # Section 4 is Markdown, which escapes a closing full stop, so the lines are matched without one.
     four = section(rendered(signed), 4)
-    assert "An opening line of this test" in four and "Only findings a second tool reproduced appear here" not in four
+    assert "Another opening line" in four and "Knight's verifier confirmed appear here" not in text_of(four.encode())
+    old = section(render_and_lint(signed, TEN)["full"], 4)
+    assert "An opening line of this test" in old and "Another opening line" not in old
 
 
 def test_section_6_refuses_two_rows_that_print_different_criteria_tables(home, signed, monkeypatch):
@@ -5664,6 +5670,14 @@ def test_each_call_whose_results_are_missing_is_counted_once_and_no_older_report
     assert report._results_missing(chain, seven, report.RENDERER) == 3
     assert report._results_missing(chain, report.Section(7, "", ()), report.RENDERER) == 1
     assert {report._results_missing(chain, seven, r) for r in report.BEFORE_13} == {0}
+
+
+@pytest.mark.parametrize(("opening", "counted"), [("Not judged: ", 1), ("Open or closed not known: ", 1), ("Login not known: ", 1), ("Failed: ", 0)])
+def test_each_opening_that_says_nobody_judged_a_call_counts_the_call(opening, counted):
+    report = importlib.import_module("knight.report")
+    chain = report._Chain([{"seq": 0, "hash": "0" * 64, "kind": "call", "data": {"lane": "ai", "tool": "agent-probe", "profile": "detect", "status": "done"}}])
+    seven = report.Section(7, "", (report._fact(chain.claim("call", [0]), opening, "one call"),))
+    assert report._results_missing(chain, seven, report.RENDERER) == counted
 
 
 @pytest.mark.parametrize(("tool", "counted"), [("zap", True), ("scrapling", False)])
@@ -8428,7 +8442,7 @@ def test_a_probe_that_drew_no_callback_is_in_no_section_of_either_tier_and_a_lin
     for text in (full, clean):
         for raw in ("zzprobepath", "zzprobeparam", "zzsecond", "zzother", "Blind server-side request forgery probe", *(f["id"] for f in found)):
             assert raw not in text, (case, raw)
-        assert "Verified findings: 0." in text and "Candidate findings no second tool has reproduced: 0." in text
+        assert "Verified findings: 0." in text and "Candidate findings Knight's verifier has not confirmed: 0." in text
         six = probe_section(text, 6)
         # How it does appear, in both tiers: each probe is counted under the one line whose words are
         # true of it, and a state no probe is in prints no line.
@@ -10720,17 +10734,17 @@ def test_a_chain_written_before_prints_its_places_as_fixed_words_at_report_8_and
             assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], (renderer, tier)
 
 
-# A new report renders at the newest renderer by default, knight.report/13, and its header and
-# its chain entry say so; /8 to /11 stay renderable.
+# A new report renders at the newest renderer by default, knight.report/14, and its header and
+# its chain entry say so; /8 to /13 stay renderable.
 def test_a_new_report_renders_at_the_newest_version_by_default(home, signed):
     report = importlib.import_module("knight.report")
     scan()
-    assert report.RENDERER == "knight.report/13" and report.RENDERERS[-1] == report.RENDERER and "knight.report/7" in report.NO_PLACES
-    assert "knight.report/8" in report.NO_M3B_EVIDENCE and "knight.report/9" in report.NO_KEYED_REASONS and "knight.report/10" in report.NO_WITHHELD and "knight.report/11" in report.NO_DISGUISE
+    assert report.RENDERER == "knight.report/14" and report.RENDERERS[-1] == report.RENDERER and "knight.report/7" in report.NO_PLACES
+    assert "knight.report/8" in report.NO_M3B_EVIDENCE and "knight.report/9" in report.NO_KEYED_REASONS and "knight.report/10" in report.NO_WITHHELD and "knight.report/11" in report.NO_DISGUISE and "knight.report/12" in report.BEFORE_13 and "knight.report/13" in report.NO_COUNTS
     model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
-    assert model.renderer == "knight.report/13"
+    assert model.renderer == "knight.report/14"
     _kept, entry = report.write(model, "full", report.render(model, "full"))
-    assert entry["data"]["renderer"] == "knight.report/13"
+    assert entry["data"]["renderer"] == "knight.report/14"
 
 
 # Lint rule 11 searches Knight's own words for a home folder's shape in the sanitized tier, so a
@@ -11095,16 +11109,19 @@ def test_a_refused_call_typed_with_no_odd_character_teaches_no_spelling(change, 
 def test_section_7_names_an_api_map_whose_script_list_the_cap_cut_in_both_tiers(home, signed):
     sealed.key(ENGAGEMENT)
     paths = [f"/s{i:02}.js" for i in range(64)]
-    for run_id, found in (("a1", 70), ("a2", 3)):
+    for run_id, found in (("a2", 3), ("a1", 70)):
         call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "api-map", "profile": "static", "target": SCAN["target"],
                 "inputs": {"scheme": "http", "port": 3000}, "resolved_address": APPROVED, "api_map_scripts": paths[:found]}
         ev = run.store_evidence(ENGAGEMENT, run_id.encode())
-        run.write_record(run.Result("done", call, evidence_sha256=ev, api_endpoints=[]), {"api_map": {"found": found, "cut": found > 64}})
+        run.write_record(run.Result("done", call, evidence_sha256=ev, api_endpoints=[]),
+                         {"api_map": {"found": found, "cut": found > 64}, "requests": {"asked": min(found, 64), "unanswered": 0}})
     full, clean = both_tiers(signed)
     said = "the crawl records named 70 script paths and the mapper was handed the first 64, so an endpoint only a later script names is not in the map."
     seven = text_of(section(full, 7).encode())
     assert f"Not mapped whole: target {SCAN['target']}, lane web, tool api-map, profile static, 1 call: {said}" in seven, seven
     assert seven.count("Not mapped whole: ") == 1, seven
+    # Section 1 called the cut map answered in full. It counts in part, and its own line is the only one that names it.
+    assert "Not fully tested: " not in seven and "1 was answered in full, 1 in part" in rows_with(full, 1, "Finished calls: ")[0][0]
     clean_seven = text_of(section(clean, 7).encode())
     assert f", lane web, tool api-map, profile static, 1 call: {said}" in clean_seven and clean_seven.count("Not mapped whole: ") == 1, clean_seven
     assert SCAN["target"] not in clean_seven
@@ -11381,6 +11398,192 @@ def test_a_fixed_finding_is_named_in_section_6_and_in_the_signed_statements_fixe
         assert report.lint(kept[tier], ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES, signed=True) == [], tier
 
 
+# What an old retest called a fix on, and today's rule does not: a filter's 403, a 404, three empty replies, and three good replies
+# beside a harmless page that is another than the proof's.
+OLD_FIXES = {
+    "a-filter": lambda d: d if d.get("control") else {**d, "status": 403},
+    "not-found": lambda d: d if d.get("control") else {**d, "status": 404},
+    "empty": lambda d: d if d.get("control") else {**d, "body_b64": ""},
+    "another-page": lambda d: {**d, "body_b64": base64.b64encode(b"<html><p>The shop has a new front page today.</p></html>").decode()} if d.get("control") else d,
+}
+
+
+def old_retest(monkeypatch, tmp_path, f, case="a-filter", run_id="r1"):
+    """The entry of a retest of `f` the older rule called fixed, on the replies OLD_FIXES names."""
+    import test_findings as tf
+    from knight.verify import web
+
+    lines = [json.loads(line) for line in (tf.REPLIES / "40018-negative.jsonl").read_text().splitlines()]
+    (tmp_path / "refused.jsonl").write_text("".join(json.dumps(OLD_FIXES[case](d)) + "\n" for d in lines))
+    real = web.judge_retest_replays
+    with monkeypatch.context() as m:
+        m.setattr(tf, "REPLIES", tmp_path)
+        m.setattr(web, "judge_retest_replays", lambda f, calls, *, first=None, settled_only=True: real(f, calls, settled_only=False))
+        return tf.retest("finding_retest_fixed", f, [tf.retested("refused.jsonl", run_id)])
+
+
+def older_fixed(monkeypatch, tmp_path, case="a-filter"):
+    """A verified finding and the entry of its one retest (old_retest). findings.collect's `older`, and no test, says that the
+    replies do not settle it."""
+    from test_findings import sql_verified
+
+    f = sql_verified()
+    e = old_retest(monkeypatch, tmp_path, f, case)
+    older: list[str] = []
+    assert [g["status"] for g in findings.collect(ENGAGEMENT, older=older)] == ["fixed"] and older == [f["id"]]
+    return f, e
+
+
+@pytest.mark.parametrize("case", OLD_FIXES)
+def test_an_old_fixed_whose_replies_settle_nothing_is_not_called_fixed_in_section_6(home, signed, monkeypatch, tmp_path, case):
+    # Three 403s of a filter read as a fix, and a report made today still told the client so. The last case
+    # may be a true fix: the words blame no reply, and tell the tester to look.
+    report = importlib.import_module("knight.report")
+    f, e = older_fixed(monkeypatch, tmp_path, case)
+    for raw, tier in zip(both_tiers(signed), ("full", "sanitized"), strict=True):
+        assert rows_with(raw, 6, "Fixed: ") == [], tier
+        (row,) = rows_with(raw, 6, "Not shown fixed: ")
+        assert f"knight verify called it fixed at audit chain entry {e['seq']} on replies that do not settle it today, by a rule Knight no longer uses" in row[0], (tier, row)
+        # What is known, and no order to the tester in the client's copy.
+        assert row[0].endswith(". Whether the weakness is still there is not known.") and e["seq"] in seqs_of(raw, row[1]), (tier, row)
+        assert "by hand" not in raw.decode() and rows_with(raw, 1, "Findings shown fixed: ") == [], tier
+        assert tier == "sanitized" or row[0].startswith(f"Not shown fixed: finding {f['id']}, "), row
+        # A summary with one weakness fewer, and not a word of it. Failed before: no such line.
+        (row,) = rows_with(raw, 1, "Findings called fixed, and not shown fixed: ")
+        assert row[0] == "Findings called fixed, and not shown fixed: 1." and e["seq"] in seqs_of(raw, row[1]), (tier, row)
+        assert rows_with(raw, 1, "Verified findings: ")[0][0] == "Verified findings: 0."
+    # A report an older renderer wrote reads the same for good.
+    old = report.render(report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=TEN), "full")
+    assert len(rows_with(old, 6, "Fixed: ")) == 1 and rows_with(old, 6, "Not shown fixed: ") == []
+    assert rows_with(old, 1, "Findings called fixed, ") == []
+
+
+def retest_again(f):
+    """The entry of a later retest of `f` that today's rule calls fixed: three good pages, and the harmless page is the proof's."""
+    from test_findings import by_id, retest, retested
+
+    return retest("finding_retest_fixed", by_id(f["id"]), [retested("40018-negative.jsonl", "r2")])
+
+
+def test_a_later_retest_that_shows_the_fix_takes_the_mark_off(home, signed, monkeypatch, tmp_path):
+    # No move leads from fixed to fixed, so the old entry stayed the finding's and "Retest it" led nowhere.
+    # Failed before: still "Not shown fixed", with the old entry.
+    report = importlib.import_module("knight.report")
+    f, e = older_fixed(monkeypatch, tmp_path)
+    new = retest_again(f)
+    older: list[str] = []
+    (got,) = findings.collect(ENGAGEMENT, older=older)
+    assert (got["status"], got["verification"]["chain_seq"], got["reproduce"], older) == ("fixed", new["seq"], f["reproduce"], [])
+    for raw, tier in zip(both_tiers(signed), ("full", "sanitized"), strict=True):
+        (row,) = rows_with(raw, 6, "Fixed: ")
+        assert f" at audit chain entry {new['seq']}: " in row[0] and new["seq"] in seqs_of(raw, row[1]), (tier, row)
+        assert rows_with(raw, 6, "Not shown fixed: ") == [] and rows_with(raw, 1, "Findings called fixed, ") == [], tier
+    # A reader that does not ask, and a report an older renderer wrote, read the first entry, as they did.
+    (plain,) = findings.collect(ENGAGEMENT)
+    assert plain["verification"]["chain_seq"] == e["seq"]
+    old = report.render(report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=TEN), "full")
+    (row,) = rows_with(old, 6, "Fixed: ")
+    assert f" at audit chain entry {e['seq']}: " in row[0], row
+
+
+def test_a_second_retest_by_the_older_rule_leaves_the_mark(home, monkeypatch, tmp_path):
+    # Two filters' pages show no more than one.
+    f, e = older_fixed(monkeypatch, tmp_path)
+    old_retest(monkeypatch, tmp_path, f, run_id="r2")
+    older: list[str] = []
+    (got,) = findings.collect(ENGAGEMENT, older=older)
+    assert (got["status"], got["verification"]["chain_seq"], older) == ("fixed", e["seq"], [f["id"]])
+
+
+def test_what_settles_a_retest_is_pinned_since_a_signed_report_12_asks_it_again(home):
+    # From knight.report/14 on, section 6's line of an old fixed is chosen by asking the judge again at each
+    # render. A change in these answers makes a signed report lint as changed, so it takes a new report version that keeps this
+    # judge for version 14 (docs/report.md). Passed before too: it holds today's answers still.
+    import test_findings as tf
+    from knight.verify import web
+
+    f = tf.sql_verified()
+    lines = [json.loads(line) for line in (tf.REPLIES / "40018-negative.jsonl").read_text().splitlines()]
+
+    def replies(change):
+        return parse.replay_v1("".join(json.dumps(d) + "\n" for d in map(change, lines) if d is not None).encode())
+
+    page = replies(lambda d: d)[-1]
+
+    def answer(change, first=page):
+        return web.judge_retest(f, replies(change), first=first).result
+
+    def harmless(**new):
+        return lambda d: {**d, **new} if d.get("control") else d
+
+    def says(words):
+        return harmless(body_b64=base64.b64encode(f"<html><p>{words}</p></html>".encode()).decode())
+
+    def status(n):
+        return lambda d: d if d.get("control") else {**d, "status": n}
+
+    assert {n: answer(status(n)) for n in (200, 201, 299, 301, 302, 304, 400, 403, 404, 410, 422, 429, 500, 503)} == {
+        200: "fixed", 201: "fixed", 299: "fixed", **dict.fromkeys((301, 302, 304, 400, 403, 404, 410, 422, 429, 500, 503), "cannot_confirm")}
+    assert {case: answer(change) for case, change in OLD_FIXES.items()} == dict.fromkeys(OLD_FIXES, "cannot_confirm")
+    # The harmless request's reply: refused, moved, empty, cut short, not there; and a proof that kept no page to hold it to.
+    bad = {"refused": harmless(status=403), "moved": harmless(status=302), "empty": harmless(body_b64=""),
+           "cut": harmless(body_truncated=True), "missing": lambda d: None if d.get("control") else d}
+    assert {case: answer(change) for case, change in bad.items()} == dict.fromkeys(bad, "cannot_confirm")
+    assert answer(lambda d: d, first=None) == "cannot_confirm"
+    # The proof's page by its second digest alone: a number may differ, a word may not. The fixture's own page
+    # is JSON, which has no such digest.
+    clock = replies(says("The shop opened at 10:41 today."))[-1]
+    assert "page_sha256" in clock and "page_sha256" not in page
+    assert answer(says("The shop opened at 10:42 today."), first=clock) == "fixed"
+    assert answer(says("The shop closed at 10:41 today."), first=clock) == "cannot_confirm"
+
+
+@pytest.mark.parametrize(("renderer", "again"), [(None, False), ("knight.report/10", False), (None, True)], ids=["report-12", "report-10", "shown-since"])
+def test_the_signed_statement_lists_an_old_fixed_whose_replies_settle_nothing_apart(home, keys, signed, monkeypatch, tmp_path, renderer, again):
+    report = importlib.import_module("knight.report")
+    f, _e = older_fixed(monkeypatch, tmp_path)
+    if again:
+        retest_again(f)
+    holds = again or renderer is not None
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=renderer or report.RENDERER)
+    kept = {}
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        kept[tier], _entry = report.write(m, tier, report.render(m, tier))
+    shown: list[str] = []
+    signature, _files = report.sign(ENGAGEMENT, kept["full"], kept["sanitized"], notes=NOTES, scope=signed[0], key=keys[0], pub=signed[1], show=shown.append)
+    said, keyed = json.loads(signature["data"]["statement"]), report.keyed_id(ENGAGEMENT, f["id"])
+    # In one list alone, and never in none: it was a verified weakness.
+    lists = ("verified", "dropped", "candidates", "fixed", "not_shown_fixed")
+    assert [k for k in lists if keyed in said.get(k, [])] == (["fixed"] if holds else ["not_shown_fixed"])
+    assert ("not_shown_fixed" in said, "fixed" in said) == ((False, True) if holds else (True, False))
+    line = f"fixed, 1: {f['id']}" if holds else f"called fixed on replies that do not settle it today, so not shown fixed, 1: {f['id']}"
+    assert line in shown, shown
+    # What to do is told to the person who signs.
+    assert [s for s in shown if s.startswith("before you sign: ")] == ([] if holds else [
+        "before you sign: a finding is called fixed and not shown fixed: retest it, or look at it by hand, before anyone is told that it is fixed"])
+    for tier in report.TIERS:
+        assert report.lint(kept[tier], ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES, signed=True) == [], tier
+
+
+def test_a_fix_that_holds_today_keeps_its_fixed_line_and_its_list(home, keys, signed):
+    # The mark is for the old rule's word alone: a true fix still reads as one.
+    from test_findings import retest, retested, sql_verified
+
+    f = sql_verified()
+    retest("finding_retest_fixed", f, [retested("40018-negative.jsonl", "r1")])
+    older: list[str] = []
+    findings.collect(ENGAGEMENT, older=older)
+    raw = both_tiers(signed)[0]
+    assert rows_with(raw, 1, "Findings called fixed, ") == []
+    assert older == [] and len(rows_with(raw, 6, "Fixed: ")) == 1 and rows_with(raw, 6, "Not shown fixed: ") == []
+    # Section 1 counted the doubtful fixes and never the true ones. Failed before.
+    (row,) = rows_with(raw, 1, "Findings shown fixed: ")
+    assert row[0] == "Findings shown fixed: 1."
+    report = importlib.import_module("knight.report")
+    old = report.render(report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=TEN), "full")
+    assert rows_with(old, 1, "Findings shown fixed: ") == []
+
+
 # The statement signs a fixed list, and `knight report sign`
 # printed what it signs but no fixed id, so the tester signed a claim they were not shown. It now prints the fixed ids
 # beside the dropped and candidate ones, and only when there is one, as the statement names the list. Failed before: no
@@ -11569,12 +11772,14 @@ def test_a_finding_fixed_then_reproduced_is_verified_again_in_section_4_and_the_
 # the sanitized tier the path and the hashes as keyed handles. No line prints a body byte.
 
 NINE = "knight.report/9"
-# The renderer that made a SHA-256 in free text a keyed handle in the sanitized tier.
+# The first renderer that hands a SHA-256 in free text a keyed handle in the sanitized tier.
 TEN = "knight.report/10"
 ELEVEN = "knight.report/11"
-# The renderer new reports take since a stealth call's disguise and a crawl not read whole are told.
+# The first renderer that tells a stealth call's disguise and a crawl not read whole.
 TWELVE = "knight.report/12"
 THIRTEEN = "knight.report/13"
+# The renderer new reports take since section 7 says how much of what a scan asked got an answer.
+NEWEST = "knight.report/14"
 SQL_FIXTURE = "40018-positive.jsonl"
 FORM = "application/x-www-form-urlencoded"
 
@@ -11667,9 +11872,10 @@ def test_renderer_9_follows_the_places_renderer_and_names_no_older_tuple():
     report = importlib.import_module("knight.report")
     assert report.NO_KEYED_REASONS == (*report.NO_M3B_EVIDENCE, NINE) and report.NO_WITHHELD == (*report.NO_KEYED_REASONS, TEN)
     assert report.NO_DISGUISE == (*report.NO_WITHHELD, ELEVEN)
-    assert report.BEFORE_13 == (*report.NO_DISGUISE, TWELVE) and report.RENDERER == THIRTEEN and report.RENDERERS == (*report.BEFORE_13, THIRTEEN)
+    assert report.BEFORE_13 == (*report.NO_DISGUISE, TWELVE) and report.NO_COUNTS == (*report.BEFORE_13, THIRTEEN)
+    assert report.RENDERER == NEWEST and report.RENDERERS == (*report.NO_COUNTS, NEWEST)
     assert report.NO_M3B_EVIDENCE == (*report.NO_PLACES, EIGHT)
-    assert report.by_design(TWELVE) != report.by_design(ELEVEN) == report.by_design(TEN) == report.by_design(NINE) == report.by_design(SIX)
+    assert report.by_design(NEWEST) == report.by_design(TWELVE) != report.by_design(ELEVEN) == report.by_design(TEN) == report.by_design(NINE) == report.by_design(SIX)
 
 
 def test_a_consistent_chains_request_line_names_the_get_it_replayed_with_no_body(home, signed, monkeypatch):
@@ -12450,7 +12656,7 @@ MEMBER_KIND = "a seeded read's member"
 DIGEST_KIND = "the raw SHA-256 of a replayed request, a sent body or an API definition"
 RUN_KIND = "a run of 16 or more characters of a sent body"
 HEADER_KIND = "a Cookie, Set-Cookie, Authorization, Proxy-Authorization or X-Api-Key header with a value"
-ACCOUNTS_UNSCRUBBED_WORDS = "rendered by an older Knight that did not scrub test account ids: render it again at /13"
+ACCOUNTS_UNSCRUBBED_WORDS = "rendered by an older Knight that did not scrub test account ids: render it again at /14"
 
 
 def in_section_9(raw: bytes, span: str) -> bytes:
@@ -13958,7 +14164,8 @@ def test_section_7_names_a_stealth_crawl_not_crawled_whole_from_report_12(home, 
     stealth_call("c5", note={"stopped": True, "reason": "request_cap"})
     stealth_call("c6", status="failed")
     stealth_call("c7", note=CUT, tool="crawler")
-    full, clean = both_tiers(signed)
+    raws = render_and_lint(signed, TWELVE)
+    full, clean = raws["full"], raws["sanitized"]
     said = ("3 of 12 typed pages got no page read; it stopped at its request cap; the relay refused 2 of the pages' own requests.",
             "1 of 5 typed pages got no page read; it stopped when its time ran out at its share of the rate.",
             "4 of 4 typed pages got no page read; it stopped when the relay's read-only wall refused a page; the relay refused 1 of the "
@@ -13971,6 +14178,10 @@ def test_section_7_names_a_stealth_crawl_not_crawled_whole_from_report_12(home, 
     clean_seven = text_of(section(clean, 7).encode())
     assert all(f", 1 call: {words}" in clean_seven for words in said) and clean_seven.count("Not crawled whole: ") == 4, clean_seven
     assert SCAN["target"] not in clean_seven
+    # From knight.report/14 on the later whole crawl of the same job answers for the three before it, and the one after it stands.
+    for raw in both_tiers(signed):
+        (row,) = rows_with(raw, 7, "Not crawled whole: ")
+        assert row[0].endswith(said[3]), row[0]
 
 
 def test_the_report_reads_a_crawls_record_by_part_9s_own_names_and_knows_each_stop_word():
@@ -14161,3 +14372,406 @@ def test_a_stopped_lanes_later_call_teaches_the_report_none_of_its_plain_inputs(
     problems = report.lint(written, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES)
     assert problems == []
     assert learned == []
+
+
+# A scan of a target that stopped answering finds nothing, and before
+# knight.report/14 the report took that target off section 7 and counted the call with every other. Each test below but the
+# one of the older renderers failed before.
+def asked_of(run_id, tool="nmap", lane="scout", profile=None, inputs=None, address=APPROVED, assets=(), **extra):
+    """A finished call's record as the run loop files one, with what it was asked and what came back."""
+    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": lane, "tool": tool, "profile": profile, "target": SCAN["target"],
+            "inputs": inputs or {"port_profile": "top100"}, "resolved_address": address}
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, run_id.encode())
+    run.write_record(run.Result("done", call, evidence_sha256=ev, assets=list(assets)), extra)
+
+
+OPEN_PORT = {"target": SCAN["target"], "address": APPROVED, "port": 3000, "protocol": "tcp", "state": "open"}
+NO_COUNT = "no sound count of the checks that got an answer is on record"
+NOT_SHOWN = ", so what did not match is not shown absent."
+
+
+def test_a_scan_the_target_left_checks_of_unanswered_is_named_in_both_tiers(home, signed):
+    asked_of("n1", requests={"asked": 100, "unanswered": 3})
+    full, clean = both_tiers(signed)
+    for raw in (full, clean):
+        (row,) = rows_with(raw, 7, "Not fully tested: ")
+        assert row[0].endswith(f"tool nmap, profile (empty), 1 call: 3 of 100 checks got no answer{NOT_SHOWN}"), row[0]
+        assert index_rows(raw)[row[1]][1] == "`call`"
+        # Some of it answered, so the target is no longer one nothing is known of.
+        assert rows_with(raw, 7, "No answer shown: ") == []
+    assert SCAN["target"] not in clean.decode()
+
+
+def nuclei_call(run_id, reasons, **count):
+    """A finished nuclei call's record: its own count and the reasons the run loop gives one that is not whole (run.nuclei_filed)."""
+    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "infra", "tool": "nuclei", "profile": "detect", "target": SCAN["target"],
+            "inputs": {"scheme": "http", "port": 3000}, "resolved_address": APPROVED}
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, run_id.encode())
+    run.write_record(run.Result("done", call, evidence_sha256=ev, reasons=reasons), {"nuclei_requests": {"asked": 14, "unanswered": 0, **count}})
+
+
+@pytest.mark.parametrize(("count", "reason", "said"), [
+    ({"unanswered": 3}, "not whole: 3 of 14 checks got no answer", "3 of 14 checks got no answer"),
+    ({"one_page": True}, "not whole: every address but the front page got one and the same reply",
+     "every address but the front page got one and the same reply, as a filter or a sign-in page gives"),
+    ({}, "not whole: what the target answered to 1 of 7 templates is not known", "what the target answered to some of the templates is not known"),
+], ids=["unanswered", "one-page", "unnamed"])
+def test_section_7_reads_nucleis_own_count_and_names_what_its_answers_leave_open(home, signed, count, reason, said):
+    nuclei_call("n1", [reason], **count)
+    for raw in both_tiers(signed):
+        (row,) = rows_with(raw, 7, "Not fully tested: ")
+        assert "tool nuclei, profile detect, 1 call" in row[0] and row[0].endswith(f": {said}{NOT_SHOWN}"), row[0]
+    # A whole call of the same job answers for it, and then no line is left.
+    nuclei_call("n2", [])
+    assert rows_with(rendered(signed), 7, "Not fully tested: ") == []
+
+
+def test_section_7_says_of_how_many_nuclei_calls_each_open_answer_is_true(home, signed):
+    unnamed = "not whole: what the target answered to 1 of 7 templates is not known"
+    nuclei_call("n1", [unnamed], one_page=True)
+    nuclei_call("n2", [unnamed])
+    for raw in both_tiers(signed):
+        (row,) = rows_with(raw, 7, "Not fully tested: ")
+        assert "tool nuclei, profile detect, 2 calls" in row[0] and "for 1 of them every address but the front page got one and the same reply" in row[0], row[0]
+        assert "what the target answered to some of the templates is not known" in row[0] and "of them what" not in row[0], row[0]
+
+
+def test_a_map_cut_at_the_cap_that_also_lost_answers_is_named_for_both(home, signed):
+    sealed.key(ENGAGEMENT)
+    call = {"engagement": ENGAGEMENT, "run_id": "a1", "lane": "web", "tool": "api-map", "profile": "static", "target": SCAN["target"],
+            "inputs": {"scheme": "http", "port": 3000}, "resolved_address": APPROVED, "api_map_scripts": [f"/s{i:02}.js" for i in range(64)]}
+    ev = run.store_evidence(ENGAGEMENT, b"a1")
+    run.write_record(run.Result("done", call, evidence_sha256=ev, api_endpoints=[]), {"api_map": {"found": 70, "cut": True}, "requests": {"asked": 64, "unanswered": 5}})
+    for raw in both_tiers(signed):
+        (row,) = rows_with(raw, 7, "Not fully tested: ")
+        assert "5 of 64 checks got no answer" in row[0] and len(rows_with(raw, 7, "Not mapped whole: ")) == 1, row[0]
+
+
+def test_a_whole_scan_gets_no_line_and_one_with_no_answer_leaves_its_target_untested(home, signed):
+    asked_of("n1", requests={"asked": 100, "unanswered": 0})
+    assert rows_with(rendered(signed), 7, "Not fully tested: ") == []
+    asked_of("n2", inputs={"port_profile": "top1000"}, requests={"asked": 1000, "unanswered": 1000})
+    raw = rendered(signed)
+    (row,) = rows_with(raw, 7, "Not fully tested: ")
+    assert f"1 call: 1000 of 1000 checks got no answer{NOT_SHOWN}" in row[0]
+    # The first scan was answered, so the target stays off the list of targets nothing is known of.
+    assert rows_with(raw, 7, "No answer shown: ") == []
+
+
+@pytest.mark.parametrize("tool, extra", [("naabu", {}), ("nmap", {}), ("nmap", {"requests": None}), ("nmap", {"requests": {"asked": 100, "unanswered": 100}})],
+                         ids=["naabu-that-cannot-say", "an-older-nmap-record", "a-count-nobody-can-read", "nothing-answered"])
+def test_a_target_no_call_shows_an_answer_of_stays_in_section_7(home, signed, tool, extra):
+    asked_of("n1", tool=tool, **extra)
+    raw = rendered(signed)
+    (row,) = rows_with(raw, 7, "No answer shown: ")
+    assert row[0] == f"No answer shown: target {SCAN['target']}: calls finished, and none of them shows that it answered."
+    assert rows_with(raw, 7, f"Target {SCAN['target']}: ") == []
+    (named,) = rows_with(raw, 7, "Not fully tested: ")
+    assert ("100 of 100 checks got no answer" if extra.get("requests") else NO_COUNT) in named[0]
+
+
+def test_an_open_port_shows_that_the_target_answered_though_naabu_cannot_say_how_much(home, signed):
+    asked_of("n1", tool="naabu", assets=[OPEN_PORT])
+    raw = rendered(signed)
+    assert rows_with(raw, 7, "No answer shown: ") == []
+    (row,) = rows_with(raw, 7, "Not fully tested: ")
+    assert row[0].endswith(NO_COUNT + NOT_SHOWN)
+
+
+def test_an_empty_naabu_sweep_tells_the_tester_to_run_nmap_until_a_sweep_of_nmaps_finished(home, signed):
+    # The planner counts the empty sweep as done and sends nmap only to ports a sweep found, so nobody asks.
+    report = importlib.import_module("knight.report")
+    asked_of("n1", tool="naabu")
+    asked_of("n2", inputs={"port_profile": "listed", "ports": [80]}, requests={"asked": 1, "unanswered": 1})
+    (row,) = [r for r in rows_with(rendered(signed), 7, "Not fully tested: ") if "tool naabu" in r[0]]
+    assert row[0].endswith(NOT_SHOWN + report.NMAP_OWED) and "so whether its ports are closed or silent is not known" in row[0]
+    # The order stood in the client's copy. The signing screen gives it (BEFORE_YOU_SIGN).
+    assert "by hand" not in rendered(signed).decode() and report.BEFORE_YOU_SIGN[0][0] == report.NMAP_OWED and "run nmap's top100 scan" in report.BEFORE_YOU_SIGN[0][1]
+    # The line of the nmap scan itself says nothing of the kind.
+    assert [r for r in rows_with(rendered(signed), 7, "Not fully tested: ") if "tool nmap" in r[0] and "not known" in r[0]] == []
+    asked_of("n3", requests={"asked": 100, "unanswered": 100})
+    (row,) = [r for r in rows_with(rendered(signed), 7, "Not fully tested: ") if "tool naabu" in r[0]]
+    assert row[0].endswith(NOT_SHOWN)
+
+
+def test_one_line_holds_every_count_of_one_place(home, signed):
+    # A line for each count gave the SARIF file two results with one fingerprint.
+    asked_of("n1", requests={"asked": 100, "unanswered": 3})
+    asked_of("n2", requests={"asked": 100, "unanswered": 40})
+    asked_of("n3", requests={"asked": 100, "unanswered": 3})
+    (row,) = rows_with(rendered(signed), 7, "Not fully tested: ")
+    assert f", 3 calls: 3 of 100 and 40 of 100 checks got no answer{NOT_SHOWN}" in row[0]
+    asked_of("n4")
+    (row,) = rows_with(rendered(signed), 7, "Not fully tested: ")
+    assert f", 4 calls: 3 of 100 and 40 of 100 checks got no answer and for 1 of them {NO_COUNT}{NOT_SHOWN}" in row[0]
+    for n in range(10):
+        asked_of(f"m{n}", requests={"asked": 100, "unanswered": 50 + n})
+    (row,) = rows_with(rendered(signed), 7, "Not fully tested: ")
+    assert "3 of 100, 40 of 100, 50 of 100, 51 of 100, 52 of 100, 53 of 100, 54 of 100 and 55 of 100 checks got no answer (4 more such counts are not listed)" in row[0]
+
+
+def test_a_scan_that_found_nothing_to_check_says_so_and_never_0_of_0(home, signed):
+    # A ZAP active scan of a page with no parameter sends no attack, and that is no clean target.
+    web = {"lane": "web", "tool": "zap", "profile": "active"}
+    asked_of("z1", **web, inputs={"scheme": "http", "port": 3000}, requests={"asked": 0, "unanswered": 0})
+    raw = rendered(signed)
+    (row,) = rows_with(raw, 7, "Not fully tested: ")
+    assert row[0].endswith(f", 1 call on port 3000: it found nothing to check{NOT_SHOWN}")
+    (row,) = rows_with(raw, 1, "Finished calls: ")
+    assert row[0].endswith("Of the 1 that looked for something, 0 were answered in full, 0 in part and 0 not at all, and 0 left no count of answers. "
+                           "1 found nothing to check.")
+    asked_of("z2", **web, inputs={"scheme": "http", "port": 3000}, requests={"asked": 40, "unanswered": 3})
+    asked_of("z3", **web, inputs={"scheme": "http", "port": 3000})
+    (row,) = rows_with(rendered(signed), 7, "Not fully tested: ")
+    assert row[0].endswith(f", 3 calls on port 3000: 3 of 40 checks got no answer, 1 of them found nothing to check and for 1 of them {NO_COUNT}{NOT_SHOWN}")
+
+
+def test_the_line_names_the_ports_its_calls_name(home, signed):
+    # A probe of port 3000 and one of 8080 share one line, and it did not say which to run again.
+    probe = {"tool": "agent-probe", "profile": "fingerprint", "requests": {"asked": 10, "unanswered": 9}}
+    for port in (8080, 3000):
+        asked_of(f"p{port}", inputs={"scheme": "http", "port": port}, **probe)
+    for raw in both_tiers(signed):
+        (row,) = rows_with(raw, 7, "Not fully tested: ")
+        assert row[0].endswith(f", 2 calls on ports 3000 and 8080: 9 of 10 checks got no answer{NOT_SHOWN}")
+    for port in range(1, 9):
+        asked_of(f"p{port}", inputs={"scheme": "http", "port": port}, **probe)
+    (row,) = rows_with(rendered(signed), 7, "Not fully tested: ")
+    assert ", 10 calls on ports 1, 2, 3, 4, 5, 6, 7, 8 and 2 more: " in row[0]
+
+
+def test_a_call_that_lost_connections_at_knights_relay_says_so_and_whose_side_it_was(home, signed):
+    # Such a call printed as an ordinary done one.
+    relay = {"connections": 100, "refused": 2, "failed": 4, "local": 3}
+    asked_of("n1", requests={"asked": 100, "unanswered": 0}, net_relay=relay)
+    lost = ("on Knight's side its relay refused 2 connections, on Knight's side this machine could not dial 3 connections and "
+            "1 connection could not be made, on the target's side, on the way to it or for a cause here its relay does not tell apart")
+    for raw in both_tiers(signed):
+        (row,) = rows_with(raw, 7, "Not fully tested: ")
+        assert row[0].endswith(f", 1 call: {lost}{NOT_SHOWN}")
+        assert "0 were answered in full, 1 in part" in rows_with(raw, 1, "Finished calls: ")[0][0]
+    asked_of("n2", requests={"asked": 100, "unanswered": 0}, net_relay={"connections": 100, "refused": 0, "failed": 0, "local": 0})
+    assert rows_with(rendered(signed), 7, "Not fully tested: ") == []
+
+
+def test_a_replay_that_lost_a_connection_at_the_relay_gets_a_line_of_its_own_words(home, signed):
+    asked_of("r1", lane="web", tool="replay", profile="request", inputs={"port": 443}, net_relay={"connections": 1, "refused": 1, "failed": 0, "local": 0})
+    (row,) = rows_with(rendered(signed), 7, "Not fully tested: ")
+    assert row[0].endswith(", 1 call on port 443: on Knight's side its relay refused 1 connection, so a silence it met is not shown to be the target's.")
+
+
+def test_a_confirm_that_got_no_answer_leaves_its_target_with_none_shown(verified, home):
+    # The start, the call and the record are the run loop's own forms, as section 9 reads them too.
+    asked()
+    confirm_done(confirm_start(), "no_answer")
+    assert len([s for s, _cid in rows_with(rendered_of(verified), 7, "No answer shown: ") if SCAN["target"] in s]) == 1
+
+
+def test_a_later_whole_run_of_the_same_job_takes_the_line_off_and_no_other_run_does(home, signed):
+    # The record stays, and the summary still counts the earlier call.
+    asked_of("n1", requests={"asked": 100, "unanswered": 3})
+    asked_of("n2", inputs={"port_profile": "listed", "ports": [3000]}, requests={"asked": 1, "unanswered": 0})
+    assert len(rows_with(rendered(signed), 7, "Not fully tested: ")) == 1
+    asked_of("n3", requests={"asked": 100, "unanswered": 0})
+    raw = rendered(signed)
+    assert rows_with(raw, 7, "Not fully tested: ") == []
+    (row,) = rows_with(raw, 1, "Finished calls: ")
+    assert "Of the 3 that looked for something, 2 were answered in full, 1 in part and 0 not at all, and 0 left no count of answers." in row[0]
+
+
+def test_the_summary_says_how_much_of_what_was_asked_got_an_answer(home, signed):
+    asked_of("n1", requests={"asked": 100, "unanswered": 0})
+    asked_of("n2", requests={"asked": 100, "unanswered": 3})
+    asked_of("n3", requests={"asked": 100, "unanswered": 100})
+    asked_of("n4", tool="naabu")
+    asked_of("n5", requests=None)
+    (row,) = rows_with(rendered(signed), 1, "Finished calls: ")
+    assert row[0] == ("Finished calls: 5, on 1 target. Of the 5 that looked for something, 1 was answered in full, 1 in part and 1 not at all, "
+                      "and 2 left no count of answers.")
+
+
+def test_the_renderers_before_14_say_nothing_of_counts(home, signed):
+    # A signed report reads the same for good: a report one of them wrote holds neither the lines nor the sentence.
+    report = importlib.import_module("knight.report")
+    asked_of("n1", requests={"asked": 100, "unanswered": 100})
+    notes = report.load_notes(NOTES)
+    assert report.NO_COUNTS == (*report.NO_DISGUISE, TWELVE) and report.RENDERERS == (*report.NO_COUNTS, NEWEST)
+    for renderer in report.NO_COUNTS:
+        raw = report.render(report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer=renderer), "full")
+        assert rows_with(raw, 7, "Not fully tested: ") == rows_with(raw, 7, "No answer shown: ") == [], renderer
+        assert rows_with(raw, 1, "Finished calls: ")[0][0] == "Finished calls: 1, on 1 target.", renderer
+
+
+def test_a_report_with_a_line_for_silence_lints_clean(home, signed, tmp_path):
+    asked_of("n1", requests={"asked": 100, "unanswered": 3})
+    asked_of("n2", tool="naabu")
+    path, pub = signed
+    for made in render_sign_lint(ENGAGEMENT, path, tmp_path / "op.key", pub, tmp_path / "out"):
+        assert len(rows_with(made.read_bytes(), 7, "Not fully tested: ")) == 2, made.name
+
+
+# What is true of a finding a callback proved. Each failed before.
+def test_report_14_opens_section_4_with_words_true_of_every_proof_and_the_older_renderers_keep_theirs(home, tmp_path, signed, monkeypatch):
+    import test_verifier
+
+    report = importlib.import_module("knight.report")
+    full, clean, problems, found = probe_report(tmp_path, signed, (("/zzprobepath", "zzprobeparam", CB),), test_verifier.listener_log(CB), monkeypatch=monkeypatch)
+    assert problems == [] and [f["status"] for f in found] == ["verified"]
+    now = ("Only findings Knight's verifier confirmed appear here, and each names its proof: a replay by a second tool, a callback to Knight's own "
+           "listener, or the repeated reads of the call that found it.")
+    was = "Only findings a second tool reproduced appear here."
+    for text in (full, clean):
+        assert now in probe_section(text, 4) and was not in text and "no second tool has reproduced" not in text
+        assert "Candidate findings Knight's verifier has not confirmed: 0." in probe_section(text, 1)
+    old = unescaped(render_and_lint(signed, TEN)["full"])
+    assert was in probe_section(old, 4) and now not in old and "Candidate findings no second tool has reproduced: 0." in old
+    assert report.NO_COUNTS[-1] == THIRTEEN
+
+
+@pytest.mark.parametrize("renderer", [None, "knight.report/10"], ids=["report-14", "report-10"])
+def test_no_signed_list_names_a_blind_probe_no_callback_confirmed(home, keys, tmp_path, signed, monkeypatch, renderer):
+    # The report lists such a probe in no section, and the statement signed over it named it among the candidates and the dropped.
+    report = importlib.import_module("knight.report")
+    _full, _clean, _problems, found = probe_report(tmp_path, signed, (("/zzprobepath", "zzprobeparam", CB), ("/zzsecond", "zzother", CB_OTHER)), verify=False,
+                                                   reject="/zzprobepath", monkeypatch=monkeypatch, keys=keys)
+    assert sorted(f["status"] for f in found) == ["candidate", "dropped"]
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=renderer or report.RENDERER, public_key=signed[1])
+    kept = {tier: report.write(m, tier, report.render(m, tier))[0] for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized"))}
+    shown: list[str] = []
+    signature, _files = report.sign(ENGAGEMENT, kept["full"], kept["sanitized"], notes=NOTES, scope=signed[0], key=keys[0], pub=signed[1], show=shown.append)
+    said, ids = json.loads(signature["data"]["statement"]), {f["status"]: f["id"] for f in found}
+    listed = [] if renderer is None else ["candidate", "dropped"]
+    assert said["candidates"] == [report.keyed_id(ENGAGEMENT, ids[s]) for s in listed if s == "candidate"]
+    assert said["dropped"] == [report.keyed_id(ENGAGEMENT, ids[s]) for s in listed if s == "dropped"]
+    assert [s for s, fid in sorted(ids.items()) if any(fid in line for line in shown)] == listed
+    for tier in report.TIERS:
+        assert report.lint(kept[tier], ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES, signed=True) == [], tier
+
+
+def old_verdict(monkeypatch, tmp_path, kind):
+    """A finding moved by one verdict of the older rule, and that entry: the missing header at / dropped on
+    three 403s, or the SQL finding verified on an error text in three 503s, which may be a gateway's own."""
+    import test_findings as tf
+    from knight.verify import web
+
+    drop = kind == "finding_dropped"
+    lines = [json.loads(line) for line in (tf.REPLIES / ("10038-negative.jsonl" if drop else "40018-positive.jsonl")).read_text().splitlines()]
+    (tmp_path / "old.jsonl").write_text("".join(json.dumps(d if d.get("control") else {**d, "status": 403 if drop else 503}) + "\n" for d in lines))
+    if drop:
+        tf.scan()
+        f = tf.csp_at_root()
+    else:
+        tf.scan_by("active", "za", json.dumps(tf.SQL_REPORT).encode())
+        (f,) = findings.collect(ENGAGEMENT)
+    with monkeypatch.context() as m:
+        m.setattr(tf, "REPLIES", tmp_path)
+        m.setattr(web, "_inconclusive_if_unsettled", lambda verdict, payload: verdict)
+        m.setattr(web, "_inconclusive_if_a_filters", lambda row, verdict, payload: verdict)
+        e = tf.verdict(kind, f, tf.replay(f, "old.jsonl") if drop else tf.replay(f, "old.jsonl", profile="active"))
+    return tf.by_id(f["id"]), e
+
+
+@pytest.mark.parametrize(("kind", "status", "section_n", "row_starts"), [
+    ("finding_replayed", "verified", 4, "Verified: result reproduced"), ("finding_dropped", "dropped", 6, "Dropped: ")], ids=["verified", "dropped"])
+def test_an_old_verdict_whose_replies_settle_nothing_says_so_beside_itself(home, signed, monkeypatch, tmp_path, kind, status, section_n, row_starts):
+    # The mark an old "fixed" got, for an old verified finding and an old drop: a report told the client of either as if it held
+    # today, and only the operator's screen said otherwise. Failed before: no such words.
+    f, e = old_verdict(monkeypatch, tmp_path, kind)
+    older: list[str] = []
+    assert [g["status"] for g in findings.collect(ENGAGEMENT, older=older) if g["id"] == f["id"]] == [status] and older == [f["id"]]
+    words = "The replies this verdict rests on do not settle it today: they were judged by a rule Knight no longer uses, so the weakness is not shown to be " + (
+        "there." if status == "verified" else "absent.")
+    for raw, tier in zip(both_tiers(signed), ("full", "sanitized"), strict=True):
+        (row,) = rows_with(raw, section_n, row_starts)
+        assert row[0].endswith(words) and e["seq"] in seqs_of(raw, row[1]), (tier, row)
+        marked = rows_with(raw, 1, "Verified findings that rest on replies that do not settle it today: ")
+        assert [r[0] for r in marked] == (["Verified findings that rest on replies that do not settle it today: 1."] if status == "verified" else []), tier
+    old = text_of(render_and_lint(signed, TEN)["full"])
+    assert "settle it today" not in old and row_starts in old
+
+
+def test_a_later_retest_that_reproduces_an_old_verified_finding_takes_its_mark_off(home, signed, monkeypatch, tmp_path):
+    # The way out: no move leads from verified to verified, so the first verdict stays the finding's and the mark goes.
+    import test_findings as tf
+
+    f, e = old_verdict(monkeypatch, tmp_path, "finding_replayed")
+    tf.retest("finding_retest_reproduced", f, [tf.retested("40018-positive.jsonl", "r1")])
+    older: list[str] = []
+    (got,) = [g for g in findings.collect(ENGAGEMENT, older=older) if g["id"] == f["id"]]
+    assert (got["status"], got["verification"]["chain_seq"], older) == ("verified", e["seq"], [])
+    assert "settle it today" not in text_of(both_tiers(signed)[0])
+
+
+def test_section_5_of_report_12_says_that_no_alert_was_pulled(home, signed):
+    # The older sentence says that scoring comes in milestone M4, which is built. Failed before.
+    verified_csp()
+    new, ten = render_and_lint(signed, NEWEST), render_and_lint(signed, TEN)
+    for tier in ("full", "sanitized"):
+        after, before = text_of(section(new[tier], 5).encode()), text_of(section(ten[tier], 5).encode())
+        assert "No alert was pulled in this engagement, so no detection was scored." in after and "milestone M4" not in after, tier
+        assert "Detection scoring comes in milestone M4; this report holds no detection results." in before, tier
+
+
+def test_section_10_counts_results_of_a_kind_it_has_no_name_for(home, signed):
+    # It said "no parsed results" of a crawl whose pages section 7 counts. Failed before.
+    report = importlib.import_module("knight.report")
+    asked_of("w1", lane="web", tool="smugglex", profile="scan", inputs={"port": 3000}, web_checks=[{"check": "clte", "normal_status": 200}] * 2)
+    asked_of("n1", requests={"asked": 1, "unanswered": 0}, assets=[OPEN_PORT])
+    asked_of("n2", requests={"asked": 1, "unanswered": 0})
+    ten = text_of(section(rendered(signed), 10).encode())
+    assert re.search(r"Run w1, record \S+: .*, 2 other results\.", ten), ten
+    assert re.search(r"Run n1, record \S+: .*: 1 port record; open ports ", ten) and re.search(r"Run n2, record \S+: .*: 0 port records\.", ten), ten
+    old = report.render(report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=TEN), "full")
+    assert re.search(r"Run w1, record \S+: .*: 0 port records\.", text_of(section(old, 10).encode()))
+
+
+def probed(monkeypatch, run_id, *rows, port=5678, unanswered=0):
+    """An agent probe's call, each of `rows` a platform and its login word. `unknown` is a word this tree's reader refuses."""
+    from knight.verify import scout
+
+    monkeypatch.setattr(scout, "AUTH_VALUES", ("yes", "no", "unknown"))
+    asked_of(run_id, tool="agent-probe", profile="fingerprint", inputs={"scheme": "http", "port": port}, requests={"asked": 9, "unanswered": unanswered},
+             origin={"scheme": "http", "port": port},
+             platforms=[{"platform": name, "version": None, "auth_required": auth, "basis": {"auth_required": "derived" if auth == "yes" else "inferred"}} for name, auth in rows])
+
+
+def test_a_later_probe_that_learned_nothing_leaves_the_login_not_known(home, signed, monkeypatch):
+    # The newest probe alone was read, so one with 1 answer of 9 took an open platform out of the report. Failed before.
+    def named():
+        return [row[0].partition(": the probe names ")[2].partition(", and a path")[0] for row in rows_with(rendered(signed), 7, "Login not known: ")]
+
+    probed(monkeypatch, "p1", ("n8n", "unknown"), ("langflow", "unknown"))
+    probed(monkeypatch, "p2", unanswered=8)
+    assert named() == ["langflow, n8n"]
+    # What such a probe does say counts, and of nothing else.
+    probed(monkeypatch, "p3", ("langflow", "yes"), unanswered=8)
+    assert named() == ["n8n"]
+    # One answered in full that names no platform found none there.
+    probed(monkeypatch, "p4")
+    assert named() == []
+
+
+def test_a_platform_whose_login_is_unknown_is_named_in_section_7(home, signed, monkeypatch):
+    # Such a record makes no finding, so an open platform whose login path answered 503 read as nothing to report.
+    # No parser of this tree writes the word, and the report reads it by the record's names alone. Failed before.
+    report = importlib.import_module("knight.report")
+    probed(monkeypatch, "p1", ("n8n", "unknown"), ("langflow", "yes"))
+    probed(monkeypatch, "p2", ("langflow", "unknown"), port=7860)
+    full, clean = both_tiers(signed)
+    # The sanitized tier prints a handle for each platform. No finding names either one, so no other line prints the name.
+    handles = report._Handles(ENGAGEMENT)
+    for raw, names in ((full, "langflow, n8n"), (clean, f"{handles.of('path', 'langflow')}, {handles.of('path', 'n8n')}")):
+        (row,) = rows_with(raw, 7, "Login not known: ")
+        assert row[0].endswith(f", tool agent-probe, profile fingerprint on ports 5678 and 7860: the probe names {names}, and a path that could ask "
+                               "for credentials did not say, so whether anyone can get in is not known."), row
+    assert not re.search("langflow|n8n", clean.decode(), re.IGNORECASE)
+    old = report.render(report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=TEN), "full")
+    assert rows_with(old, 7, "Login not known: ") == []
+    # A later probe of the same place that could tell takes its own word off, and no other.
+    probed(monkeypatch, "p3", ("n8n", "no"))
+    (row,) = rows_with(rendered(signed), 7, "Login not known: ")
+    assert " on port 7860: the probe names langflow, and " in row[0]
+    probed(monkeypatch, "p4", ("langflow", "yes"), port=7860)
+    assert rows_with(rendered(signed), 7, "Login not known: ") == []

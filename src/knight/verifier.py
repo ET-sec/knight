@@ -1768,6 +1768,9 @@ def _moved_problem(f: dict[str, Any], data: dict[str, Any], ref: int, entries: l
     """
     kind = kind or KINDS[data["result"]]
     to = [row[2] for row in findings.TRANSITIONS if row[:2] == (f["status"], kind)]
+    if (f["status"], kind) == ("fixed", findings.RETEST_FIXED):
+        # No row, but a reader may take this entry's block in place of a doubtful fix's (findings._verdicts).
+        to = ["fixed"]
     if not to:
         return None
     seq = entries[-1]["seq"] + 1 if entries else 0

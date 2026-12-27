@@ -270,7 +270,7 @@ import ipaddress
 
 import yaml
 
-from knight import accounts, accountsource, addresses, anchor, approval, audit, authorize, batch, binding, brief, broker, changelog, commit, confine, container, credential, daemons, decision, egress, evidence, failure, findings, gate, guard, images, lab, layout, loot, mac_ranges, modelpipe, observe, parse, parsers, passkey, paths, profile, reconcile, records, relaycall, scope, supply, tools, keystore, frames, sandbox, toolkey, wire
+from knight import accounts, accountsource, addresses, anchor, approval, audit, authorize, batch, binding, brief, broker, changelog, commit, confine, container, counting, credential, daemons, decision, egress, evidence, failure, findings, gate, guard, images, lab, layout, loot, mac_ranges, modelpipe, observe, parse, parsers, passkey, paths, profile, reconcile, records, relaycall, scope, supply, tools, keystore, frames, sandbox, toolkey, wire
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.verify import VerifyError, access, web
@@ -8169,6 +8169,7 @@ def _execute(
             with observe.stage("collect"):
                 said: dict[str, Any] = {}
                 records = sandbox.parse(entry, output, summary=said)
+                extra.update(counting.counted(entry.name, output, prof, values))  # how much of what it asked got an answer
             extra.update(nuclei_count(entry.name, output))
             _hold_to_call(entry.record_field, records, call, prof, values, slots, late, extra, signed_scope, (said or None, entry.name))
             _hold_tls_to_signed_scheme(entry.record_field, records, call.get("lane"), mcp, ai)

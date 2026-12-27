@@ -38,6 +38,10 @@ from defusedxml.ElementTree import DefusedXMLParser
 from knight import canary, output
 from knight.verify import VerifyError, web
 
+# The statuses a proxy or a gateway gives for a server that did not answer it, containers/agent-probe/probe.py's
+# NO_SERVICE. A reply that has one shows nothing of the target, so no count and no report takes it for its answer.
+GATEWAY = frozenset({429, 502, 503, 504})
+
 MAX_INPUT = 16 * 1024 * 1024
 MAX_FIELD = 256
 MAX_DIGITS = 10  # digits of a whole number nmap writes as text

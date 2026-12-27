@@ -2219,7 +2219,7 @@ def test_limitations_says_which_statuses_let_a_replay_drop_a_finding_and_what_th
                    "a retest on such a page cannot confirm", "a sign-in service in front may send its own header on a redirect",
                    "a true finding that shows only on an error page stays a candidate", "A verdict written before it stands as it was recorded",
                    "`knight findings` and `knight report render` name each finding",
-                   "the next `knight verify` replays each one it dropped", "One it verified stays verified until the tester rejects it"):
+                   "the next `knight verify` replays each one it dropped", "One it verified stays verified, and keeps that mark, until a retest"):
         assert phrase in effect, phrase
     assert closed == "By design; telling a block page by its body is not scheduled", closed
 
@@ -3012,25 +3012,19 @@ def test_limitations_says_a_lab_host_can_flood_or_stall_the_callback_listener() 
 
 
 def test_limitations_says_what_the_security_fix_round_left_open_in_the_callback_path() -> None:
-    """Three rows are new, each for something the round did not build (the signing code still lists a
-    probe no callback confirmed, two fixed sentences of the report are not yet true of a callback finding, and one read
-    seals the whole shared listener log), and three earlier rows say what the round changed. The code holds what the
-    rows name."""
+    """Rows for what the round did not build (the signing code listed a probe no callback confirmed, and
+    fixed sentences of the report were not true of a callback finding, both mended in knight.report/14, so one row says what an
+    older report keeps; and one read seals the whole shared listener log), and three earlier rows say what the round
+    changed. The code holds what the rows name."""
     rows = _gap_rows()
-    gap, effect, closed = _row_with(rows, "The signed statement and the signing screen still list a blind probe no callback confirmed")
-    for phrase in ("never a finding", "lists it in no section of either tier and counts it in section 6", "`metrics.score` counts it under no status",
-                   "`knight report sign` was not changed", "was not changed for it", "its `candidates` and `dropped` lists from every record `findings.collect` gives",
-                   "holds such a probe's keyed id among the candidates", "the signing screen prints its raw id", "Lint compares the `verified` list alone",
-                   "Nothing is confirmed that is not real"):
-        assert phrase in effect, phrase
-    assert "filters the two lists by the report's own rule (`report._unconfirmed_probe`)" in closed and "Not scheduled" in closed
-    gap, effect, closed = _row_with(rows, "Two fixed sentences of the report are not yet true of a finding a callback confirmed")
+    gap, effect, closed = _row_with(rows, "A report up to `knight.report/12` is not true of a finding a callback confirmed, or of a blind probe none did")
     for phrase in ("\"Only findings a second tool reproduced appear here.\"", "\"Candidate findings no second tool has reproduced\"",
                    "no second tool reproduced it: one read of Knight's callback listener confirmed it", "The finding's own lines state the real proof in both tiers",
-                   "\"Out of band callbacks, the two account replayer and the browser crawl come later in milestone M3b.\"",
-                   "a report up to `knight.report/11`", "understates what is built", "moves every golden report", "There are two"):
+                   "Up to `knight.report/11` the by-design table", "\"Out of band callbacks, the two account replayer and the browser crawl come later in milestone M3b.\"", "which understates what is built",
+                   "names a blind probe no callback confirmed among the candidates or the dropped findings", "counts it in section 6 and lists it in no section",
+                   "Lint compares the `verified` list alone", "Nothing is confirmed that is not real", "`knight.report/14` says and signs none of the four"):
         assert phrase in effect, phrase
-    assert "before a report that holds a callback finding is signed for a reader outside the lab" in closed and "Not scheduled" in closed
+    assert "Render and sign the report again" in closed and "Not scheduled" not in closed
     gap, effect, closed = _row_with(rows, "One read of the callback listener seals the whole shared log")
     for phrase in ("The lab has one callback listener, and every engagement that scans on its daemon shares it", "seals it whole as evidence of the engagement it runs for",
                    "`callback_read` chain entry (`verifier._read_listener`)", "holds the tokens of other engagements' scans",
@@ -3074,13 +3068,12 @@ def test_limitations_says_what_the_security_fix_round_left_open_in_the_callback_
     compose = yaml.safe_load((ROOT / "lab" / "compose.yaml").read_text(encoding="utf-8"))["services"]["oast-listener"]
     assert compose["mem_limit"] == "128m" and compose["restart"] == "no"
     assert "knight lab down" in run.OAST_NO_SNAPSHOT and "knight lab up --oast" in run.OAST_NO_SNAPSHOT
-    sign = inspect.getsource(report.sign)
-    assert "_unconfirmed_probe" not in sign and "candidates" in sign and "dropped" in sign
+    assert "if renderer in NO_COUNTS else [f for f in found if not _unconfirmed_probe(f)]" in inspect.getsource(report._lists_at)
     assert "report._unconfirmed_probe(f)" in inspect.getsource(metrics.score)
     assert "run.store_evidence(engagement, log)" in inspect.getsource(verifier._read_listener)
     assert 'section4_intro="Only findings a second tool reproduced appear here."' in inspect.getsource(findings)
     source = inspect.getsource(report)
-    assert 'f"Candidate findings no second tool has reproduced: {len(candidates)}."' in source
+    assert 'f"Candidate findings no second tool has reproduced: {len(candidates)}." if renderer in NO_COUNTS' in source
     assert any("come later in milestone M3b" in why for _area, why in report.by_design("knight.report/11")[0])
     assert not any("come later" in why for _area, why in report.by_design(report.RENDERER)[0])
 
@@ -5560,7 +5553,8 @@ def test_known_gaps_says_how_far_nucleis_detect_goes() -> None:
 
     _, effect, closed = _row_with(_gap_rows(), "nuclei's `detect` has met no real service yet")
     for phrase in ("seven reviewed templates against one port, 14 requests at most", "`nuclei_matches`", "No service of the bundled lab has answered it",
-                   "A match makes no finding", "`knight verify` does not check it", "no section of the report reads it", "`planned_profiles`",
+                   "A match makes no finding", "`knight verify` does not check it", "no section of the report reads it", "Section 7 of the report reads the call's count alone",
+                   "`planned_profiles`",
                    "`knight run` refuses both", "a filter that answers every address alike", "fails as turned away (`parse.nuclei_answered`)",
                    "the image holds none of their templates", "Knight runs seven, which recognize a product and test for no hole"):
         assert phrase in effect, phrase
@@ -5570,7 +5564,8 @@ def test_known_gaps_says_how_far_nucleis_detect_goes() -> None:
     assert entry["planned_profiles"] == ["default-logins", "kev-verify"] and "grandfathered" not in entry
     assert [p.name for p in (ROOT / "profiles").rglob("*nuclei*")] == ["nuclei.detect.yaml"]
     source = "".join((ROOT / "src" / "knight" / name).read_text(encoding="utf-8") for name in ("report.py", "findings.py", "verifier.py"))
-    assert "nuclei" not in source
+    # The report reads a nuclei call's count, through asked.py, and none of its matches.
+    assert "nuclei_matches" not in source and "nuclei_jsonl_v1" not in source and "asked.nuclei_left" in source
 
 
 def test_the_infra_page_says_what_detect_asks_and_when_it_says_less_than_it_seems() -> None:
@@ -9716,3 +9711,23 @@ def test_limitations_says_a_red_lab_job_beside_lab_stops_no_merge_by_itself() ->
     for phrase in ("`lab-2` to `lab-6`", "crash point", "agent", "API scan", "read by hand before each landing", "until the repository's rule names them too"):
         assert phrase in effect, phrase
     assert closed.startswith("The maintainer adding")
+
+
+def test_limitations_says_which_reports_still_print_that_callbacks_come_later() -> None:
+    """The row on the report's fixed sentences said the by-design table's was noted and not fixed, after
+    knight.report/12 mended it. Failed before."""
+    from knight import report
+
+    row = " ".join(_row_with(_gap_rows(), "A report up to `knight.report/12` is not true of a finding a callback confirmed, or of a blind probe none did"))
+    assert "`knight.report/14` says and signs none of the four" in row and "noted here, not fixed" not in row
+    assert any("come later in milestone M3b" in why for _area, why in report.by_design("knight.report/11")[0])
+    assert not any("come later" in why for version in ("knight.report/12", "knight.report/14") for _area, why in report.by_design(version)[0])
+
+
+def test_limitations_says_what_a_report_says_of_a_verdict_an_older_rule_gave() -> None:
+    """Version 14 marks each verdict that rests on replies which settle nothing today: a finding called fixed, one verified and
+    one dropped. The row said that it marked the first and no other. Failed before."""
+    effect = _row_with(_gap_rows(), "Only a 2xx, a 404 or a 410 lets a replay drop a finding")[1]
+    assert "from `knight.report/14` on the report itself says so beside each, whether it was called fixed, verified or dropped" in effect
+    assert "One it verified stays verified, and keeps that mark, until a retest reproduces it by today's rule or shows it fixed, or the tester rejects it" in effect
+    assert "and no other, since a client" not in effect

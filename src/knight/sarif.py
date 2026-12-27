@@ -17,7 +17,8 @@ What becomes a result:
   finding, is left out.
 - Each finding section 6 lists as fixed that a later scan reported again is one
   result of kind `open` and level `none` too. A fixed finding no scan reported
-  since is left out.
+  since is left out. From `knight.report/14` on each finding section 6 lists as
+  not shown fixed is such an open result too.
 - Each fact line of section 7, "Not tested and why", is one coverage result of
   kind `open` (a target or call that did not finish, or a Model Context
   Protocol (MCP) server whose tools were not judged or that lists no tools),
@@ -46,8 +47,8 @@ source alone (`SOURCE`): a finding other work reported, ZAP's active scan
 among them, is left out of the document. One coverage result,
 `knight/coverage/other_source`, says so in fixed text and counts in its
 properties each such finding that would otherwise be a result: verified in
-section 4, or in section 6 a candidate whose latest verdict is inconclusive or a
-fixed finding a later scan reported again.
+section 4, or in section 6 a candidate whose latest verdict is inconclusive, a
+fixed finding a later scan reported again or a finding not shown fixed.
 Like a baseline finding, a dropped one or a candidate with any other latest
 verdict is left out with no count. So the document and `knight ci` still read
 such an engagement.
@@ -121,6 +122,7 @@ INCONCLUSIVE = "finding_replay_inconclusive"
 # the endpoint's scope id is a name on it, as the server's is.
 COVERAGE: tuple[tuple[str, str, str, bool], ...] = (
     ("Target ", "target_not_finished", "open", True),
+    ("No answer shown: ", "target_unanswered", "open", True),
     ("Refused: ", "refused", "open", True),
     ("Cut short by a stop: ", "halted", "open", True),
     ("Failed: ", "failed", "open", True),
@@ -131,10 +133,15 @@ COVERAGE: tuple[tuple[str, str, str, bool], ...] = (
     ("Not judged: ", "mcp_not_judged", "open", True),
     ("No tool listed: ", "mcp_no_tools", "open", True),
     ("The site refused the crawl: ", "target_refused", "open", True),
+    ("Not fully tested: ", "not_whole", "open", True),
+    ("Not mapped whole: ", "not_whole", "open", True),
+    ("Not crawled whole: ", "not_whole", "open", True),
+    ("Login not known: ", "login_not_known", "open", True),
     ("Skipped by the planner", "planner_skipped", "notApplicable", True),
 )
 COVERAGE_TEXT = {
     "target_not_finished": "No call ran to completion on this scope target.",
+    "target_unanswered": "Calls finished on this scope target, and none of them shows that it answered.",
     "refused": "A call was refused, so it tested nothing.",
     "halted": "A call was cut short by a stop.",
     "failed": "A call failed before it finished.",
@@ -145,6 +152,8 @@ COVERAGE_TEXT = {
     "mcp_no_tools": "A Model Context Protocol (MCP) server lists no tools, so Knight had no tool of it to judge.",
     "target_refused": "The site refused a crawl, so finding nothing there does not mean that it is clean; section 7 says more.",
     "ai_not_judged": "An artificial intelligence (AI) endpoint's garak probes or PyRIT conversations were not judged; section 7 says why.",
+    "not_whole": "A call here is not shown to have tested its target in full; section 7 of the report says why.",
+    "login_not_known": "An agent platform is there, and whether it asks for credentials is not known.",
     "planner_skipped": "The planner skipped this area.",
     "by_design": "Knight does not test this area by design.",
     "not_tested": "The report's section 7 lists this as not tested.",
@@ -263,9 +272,11 @@ def _finding_rule(finding: dict[str, Any]) -> dict[str, Any]:
     return rule
 
 
-def _finding_result(sc: dict[str, Any], finding: dict[str, Any], kind: str, verdict: dict[str, Any]) -> dict[str, Any]:
-    """One finding's result: `fail` for a verified one, and `open` for one that needs review, a candidate the verifier could
-    not decide or a finding a retest showed fixed and a later scan reported again."""
+def _finding_result(sc: dict[str, Any], finding: dict[str, Any], kind: str, verdict: dict[str, Any], unshown: bool = False, doubtful: bool = False) -> dict[str, Any]:
+    """One finding's result: `fail` for a verified one, and `open` for one that needs review: a candidate the verifier could not
+    decide, or a finding a retest showed fixed and a later scan reported again. `unshown` is one a retest called fixed on replies
+    that do not settle it today: open too, so a code scanning view does not close its alert as fixed. `doubtful` is a verified
+    one whose own replies do not: it stays a result at its level, and its message says what the report says of it."""
     if _named(sc, finding["target"]) is None:
         raise SarifError(f"finding {finding['id']} is on a target the scope does not name")
     plugin, cwe = finding["standards"]["zap_plugin_id"], _cwe(finding)
@@ -273,6 +284,10 @@ def _finding_result(sc: dict[str, Any], finding: dict[str, Any], kind: str, verd
     text = (f"Knight verified {std} by replaying it with a second tool." if kind == "fail"
             else f"A retest showed {std} fixed, and a later scan reported it again; it needs review." if finding["status"] == "fixed"
             else f"{std} is a candidate Knight's verifier could not decide; it needs review.")
+    if doubtful:
+        text += report.DOUBTFUL["verified"]
+    if unshown:
+        text = f"Knight once verified {std}. A retest called it fixed on replies that do not settle it today, so it is not shown fixed."
     if findings.place_withheld(finding):
         text += f" Its place: {findings.WITHHELD}."
     d = verdict.get("data") or {}
@@ -291,7 +306,7 @@ def _finding_result(sc: dict[str, Any], finding: dict[str, Any], kind: str, verd
     out["properties"] = {
         "record_sha256": _hashes([*(s.get("record_sha256") for s in sources), d.get("record_sha256")]),
         "evidence_sha256": _hashes([*(s.get("evidence_sha256") for s in sources), d.get("evidence_sha256")]),
-        "verdict_result": findings.JUDGED_KINDS[str(verdict.get("kind"))],
+        "verdict_result": "not_shown_fixed" if unshown else findings.JUDGED_KINDS[str(verdict.get("kind"))],
     }
     return out
 
@@ -440,8 +455,9 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
         # The findings as the model's renderer read them: up to knight.report/5 with no ai finding (report.NO_AI), and
         # with the operator's public key the model was built with, so a rejection moves a finding here as it did there.
         ai = model.renderer not in report.NO_AI
+        older: list[str] | None = None if model.renderer in report.NO_COUNTS else []
         found = {f["id"]: f for f in findings.collect_complete(model.engagement, seq, ai=ai, public_key=model.public_key,
-                                                                    verified_scope=verified_scope, resettle=model.renderer not in report.DROP_STANDS)}
+                                                                    verified_scope=verified_scope, resettle=model.renderer not in report.DROP_STANDS, older=older)}
         life = findings.lifecycle(model.engagement, seq, ai=ai)
         chain = {e["seq"]: e.get("data") for e in audit.entries(model.engagement) if e["seq"] <= seq}
     except (findings.FindingError, records.RecordError, audit.AuditError) as exc:
@@ -470,7 +486,7 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
             left += 1
             continue
         rules.setdefault(rule_id(f), _finding_rule(f))
-        out.append(_finding_result(verified_scope, f, "fail", verdict))
+        out.append(_finding_result(verified_scope, f, "fail", verdict, doubtful=fid in (older or [])))
     for fid in _ids(_section(model, 6).lines, "fact", "Not verified:"):
         f = found.get(fid)
         verdicts = [e for e in life.get(fid, []) if e.get("kind") in findings.VERDICTS]
@@ -490,6 +506,18 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
             continue
         rules.setdefault(rule_id(f), _finding_rule(f))
         out.append(_finding_result(verified_scope, f, "open", [e for e in life[fid] if e.get("kind") == findings.RETEST_FIXED][-1]))
+    for fid in _ids(_section(model, 6).lines, "fact", "Not shown fixed:"):
+        f = found.get(fid)
+        entry = next((e for e in life.get(fid, []) if f is not None and e.get("seq") == (f.get("verification") or {}).get("chain_seq")), None)
+        if f is None or f["status"] != "fixed" or entry is None:
+            raise SarifError(f"section 6 lists finding {fid} as not shown fixed, and no retest of it is at audit chain entry {seq}")
+        if f["lane"] != WEB_LANE:
+            continue
+        if not exported(f):
+            left += 1
+            continue
+        rules.setdefault(rule_id(f), _finding_rule(f))
+        out.append(_finding_result(verified_scope, f, "open", entry, unshown=True))
     design = report.by_design(model.renderer)
     for line in _section(model, 7).lines:
         result = _coverage(verified_scope, line, chain, design)

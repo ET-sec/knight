@@ -1,0 +1,252 @@
+"""How many of a call's checks got an answer, and what that says of its target.
+
+A scanner that asks a target which stopped answering finds nothing, and so does one that asked a target with nothing
+to find. A run record tells the two apart by one key, `requests`: how many checks the tool sent and how many of them got
+no answer, `{"asked": 100, "unanswered": 3}`, or None when the tool should have counted and nobody can read its count.
+A record with no such key is an older one, or one of a tool that cannot say.
+
+`state` turns the pair into one of four words, and no share of answers moves a call from one to another:
+
+- `whole`: every check was answered;
+- `partial`: some were and some were not, so what did not match is not shown absent;
+- `inconclusive`: none was, or the count could not be read;
+- `not_known`: the record holds no count. A tool this module has never heard of reads so, never as whole.
+
+Two tables name the tools a missing count says nothing against, each with its reason beside it, and one names the tools
+whose finished call shows that the target answered at least once. A profile in none of them is a scan that must count.
+This module reads records alone and runs nothing.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from typing import Any
+
+from knight import parse
+
+STATES = ("whole", "partial", "inconclusive", "not_known")
+# A row of the three tables below is a lane and a tool, or a lane, a tool and one of its catalog profiles, for a tool whose
+# profiles differ: ZAP scans, and a profile of it may look for nothing.
+Table = frozenset[tuple[str, ...]]
+# The tools whose run fails when one of its checks gets no answer, so a finished call was answered in full: containers/garak/run
+# ends with UNANSWERED_EXIT, containers/pyrit/run with STOPPED_EXIT.
+FAILS_ON_ONE_SILENCE: Table = frozenset({("ai", "garak"), ("ai", "pyrit")})
+# The tools section 7 already names each unread target of in a line of its own: agent-scan, with Knight's patch, gives a
+# tool list that got no answer as the server's error (report._not_judged), so a count would say it twice.
+NAMED_APART: Table = frozenset({("mcp", "mcp-scan")})
+# The tools that look for nothing, so none of their calls is ever read as a clean target: a replay's replies are judged by
+# the verifier, which calls a silent one inconclusive, and the others do the one thing they were asked and say how it ended.
+# The two-account reads (`swap`, `swaplist`, `seed`) do look for something, and each finished one files its candidate whatever it read, so
+# none is read as clean either. Each profile is named, so a new one of these tools has to be judged.
+LOOKS_FOR_NOTHING: Table = frozenset({
+    ("web", "replay", "request"), ("web", "replay", "active"), ("web", "replay", "race"), ("web", "replay", "send"),
+    ("web", "signin", "account"), ("web", "signin", "swap"), ("web", "signin", "swaplist"), ("web", "signin", "seed"), ("web", "signin", "upgrade"),
+    ("web", "confirm", "bearer"), ("mcp", "mcp-call", "call"), ("mcp", "mcp-call", "call_token"),
+    ("ai", "canary-plant", "plant"), ("ai", "canary-plant", "remove"),
+})
+# The profiles whose run fails when nothing at all came back, by lane, tool and profile (None for a tool with no catalog
+# profile): the call finished, so the target answered at least once, whatever it did later. ZAP's active profile is not
+# one of them: its own check counts ZAP's messages, which hold entries ZAP never sent.
+FAILS_WHEN_DEAD = frozenset({
+    ("scout", "agent-probe", "fingerprint"), ("web", "scrapling", "fetch"), ("web", "zap", "baseline"), ("web", "zap", "api"),
+    ("web", "playwright", "browse"), ("web", "api-map", "static"), ("web", "web-cache-vulnerability-scanner", "scan"),
+})
+
+# What the harness adds to a call beside its inputs that decides what is asked, or of whom (run.HARNESS_ONLY holds the
+# rest, which do not): the port, the accounts, the AI endpoint, the MCP server and the API map's list of scripts.
+GIVEN = ("egress_port", "account", "owner_account", "ai_endpoint", "mcp_server", "api_map_scripts")
+
+
+def _stands_in(data: dict[str, Any], table: Table) -> bool:
+    """Whether a call's tool, or its tool under its profile, is a row of `table`."""
+    tool = (data.get("lane"), data.get("tool"))
+    return tool in table or (*tool, data.get("profile")) in table
+
+
+def _pair(asked: Any, unanswered: Any) -> dict[str, int] | None:
+    """The two counts as a pair, or None when they are not two whole numbers with no more unanswered than asked."""
+    if type(asked) is not int or type(unanswered) is not int or not 0 <= unanswered <= asked:
+        return None
+    return {"asked": asked, "unanswered": unanswered}
+
+
+def held(body: dict[str, Any]) -> tuple[bool, dict[str, int] | None]:
+    """Whether a run record says anything of its count, and the pair it holds, None for one nobody can read.
+
+    The disguised crawl keeps its pair in its `stealth` note, whose word is None when it holds no sound one.
+    The Web Cache Vulnerability Scanner's records have held its proxy's own two counts since before the key, the same
+    two on each (parse.wcvs_json_v1), so they are read here and never written twice."""
+    if "requests" in body:
+        given = body["requests"]
+        return True, _pair(given.get("asked"), given.get("unanswered")) if isinstance(given, dict) else None
+    if "nuclei_requests" in body:  # nuclei's count stands under a key of its own (run.nuclei_count)
+        given = body["nuclei_requests"]
+        return True, _pair(given.get("asked"), given.get("unanswered")) if isinstance(given, dict) else None
+    note = body.get("stealth")
+    if isinstance(note, dict):
+        given = note.get("requests")
+        return True, _pair(given.get("asked"), given.get("unanswered")) if isinstance(given, dict) else None
+    checks = body.get("web_checks")
+    if isinstance(checks, list) and checks and all(isinstance(c, dict) and "proxy_forwarded" in c for c in checks):
+        counts = {(c.get("proxy_forwarded"), c.get("proxy_upstream_failed")) for c in checks
+                  if type(c.get("proxy_forwarded")) is int and type(c.get("proxy_upstream_failed")) is int}
+        return True, _pair(*counts.pop()) if len(counts) == 1 else None
+    return False, None
+
+
+def looks(data: dict[str, Any]) -> bool:
+    """Whether a finished call looked for something, so that finding nothing could be read as a clean target, and no other
+    line of section 7 says what it could not read."""
+    return not _stands_in(data, LOOKS_FOR_NOTHING | NAMED_APART)
+
+
+def lost(body: dict[str, Any]) -> dict[str, int]:
+    """How many of a call's connections Knight's net relay did not carry to the target, by whose side lost them:
+    `relay`, those it refused, `machine`, the dials this machine had no route, network or source address
+    for, and `target`, every other dial that failed: on the target's side, on the way to it, or for a cause here the
+    relay does not tell apart, such as a machine out of sockets. The tool saw each as a closed connection, so its own output cannot tell them from the target's word. {} for a call with no relay and for one
+    whose every connection was carried; `unread` alone for a relay whose counts nobody can read."""
+    relay = body.get("net_relay")
+    if not isinstance(relay, dict):
+        return {}
+    refused, failed, local = (relay.get(key, 0) for key in ("refused", "failed", "local"))
+    if type(relay.get("connections")) is not int or any(type(n) is not int or n < 0 for n in (refused, failed, local)) or local > failed:
+        return {"unread": 1}
+    return {side: n for side, n in (("relay", refused), ("machine", local), ("target", failed - local)) if n}
+
+
+def counted(data: dict[str, Any], body: dict[str, Any]) -> str:
+    """What a finished call's own count says of it, one of STATES, whatever its relay lost."""
+    says, pair = held(body)
+    if not says:
+        return "whole" if _stands_in(data, FAILS_ON_ONE_SILENCE) else "not_known"
+    if pair is None or pair["unanswered"] >= pair["asked"]:
+        return "inconclusive"
+    return "partial" if pair["unanswered"] else "whole"
+
+
+def state(data: dict[str, Any], body: dict[str, Any]) -> str:
+    """What is known of a finished call, one of STATES: its own count's word, and never `whole` when its relay lost a
+    connection, for a disguised crawl that stopped or whose pages' own requests the relay refused, for
+    an API map handed only the first of its scripts or with a script its reader left part of (map_short), or for a nuclei call
+    whose answers leave something open (nuclei_left)."""
+    word = counted(data, body)
+    return "partial" if word == "whole" and (lost(body) or crawl_short(body) or map_short(body) or nuclei_left(body)) else word
+
+
+def map_short(body: dict[str, Any]) -> bool:
+    """Whether an API map's note says that the cap cut its list of scripts, or that its reader left part of one unread (`unread`),
+    however many of those it was handed were answered. One call was counted as answered in full and named as not mapped whole."""
+    note = body.get("api_map")
+    return isinstance(note, dict) and (note.get("cut") is True or bool(note.get("unread")))
+
+
+# How the reason opens that the run loop gives a nuclei call when nuclei names no status for some of its templates (parse.nuclei_answered).
+NUCLEI_UNNAMED = "not whole: what the target answered to "
+
+
+def nuclei_left(body: dict[str, Any]) -> tuple[str, ...]:
+    """What the answers of a finished nuclei call leave open though each of its requests got one: `one_page` when every address but the
+    front page got one and the same reply, `unnamed` when nuclei names no status for some of the templates, both, or neither. The
+    second stands in the call's reasons alone (NUCLEI_UNNAMED), beside any other the run loop gives, such as one on its daemon."""
+    count, reasons = body.get("nuclei_requests"), body.get("reasons")
+    if not isinstance(count, dict) or count.get("unanswered") != 0:
+        return ()
+    unnamed = isinstance(reasons, list) and any(isinstance(why, str) and why.startswith(NUCLEI_UNNAMED) for why in reasons)
+    return (*(["one_page"] if count.get("one_page") is True else []), *(["unnamed"] if unnamed else []))
+
+
+def crawl_short(body: dict[str, Any]) -> bool:
+    """Whether a disguised crawl's note says that something was left out of it, however many of its pages were read."""
+    note = body.get("stealth")
+    if not isinstance(note, dict):
+        return False
+    refused = note.get("refused_requests", 0)
+    return note.get("stopped") is True or type(refused) is not int or refused != 0
+
+
+def _rows(body: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Each row the record's tool left, with the name of its result field."""
+    kept = ((field, body.get(field)) for field in set(parse.RECORD_FIELD.values()))
+    return [(field, row) for field, rows in kept if isinstance(rows, list) for row in rows if isinstance(row, dict)]
+
+
+def _gateways(row: dict[str, Any]) -> bool:
+    """Whether the reply a row keeps the status of was a gateway's (parse.GATEWAY), never the target's word."""
+    return any(type(row.get(key)) is int and row[key] in parse.GATEWAY for key in ("status", "normal_status", "http_status"))
+
+
+def _came_back(body: dict[str, Any]) -> bool:
+    """Whether a run record holds something only the target's answer can have put there. A port nmap calls filtered got
+    none, a replay keeps a line for a send that got none, smugglex and the MCP fuzz client keep one for a check that
+    failed, a confirm keeps one that says no_answer, and a gateway answers for a target that is gone.
+    A web check keeps the status it met as `normal_status`, or as `status`; and an MCP fuzz check that ended as an
+    error keeps the status of the reply it could not use, a 403 to everyone among them, which is an answer."""
+    def met(r: dict[str, Any], key: str) -> bool:
+        return type(r.get(key)) is int and r[key] > 0
+
+    told: dict[str, Callable[[dict[str, Any]], bool]] = {
+            "assets": lambda r: r.get("state") in ("open", "closed"),
+            "responses": lambda r: met(r, "status"),
+            "disguised_pages": lambda r: met(r, "status"),
+            "exchanges": lambda r: met(r, "status"),
+            "web_checks": lambda r: met(r, "normal_status") or met(r, "status"),
+            "confirm_results": lambda r: r.get("state") != "no_answer",
+            "inventory": lambda r: r.get("record") == "tool" or (r.get("record") == "server" and r.get("error") is None),
+            "fuzz": lambda r: r.get("status") == "ok" or r.get("state") in ("pass", "fail") or met(r, "http_status")}
+    return any(not _gateways(row) and (field not in told or told[field](row)) for field, row in _rows(body))
+
+
+def answered(data: dict[str, Any], body: dict[str, Any]) -> bool:
+    """Whether a finished call shows that its target answered at least once, or is one section 7 names by itself. A count
+    that says every check went unanswered wins over every row and over FAILS_WHEN_DEAD, and so do rows a gateway alone
+    answered for over the latter: a run whose every reply was a gateway's finishes too. The disguised crawl alone counts a page
+    it did not read as unanswered, a bot wall's 403 among them, so its rows speak for it."""
+    if _stands_in(data, NAMED_APART):
+        return True
+    _says, pair = held(body)
+    if pair is not None and 0 < pair["asked"] == pair["unanswered"]:
+        return isinstance(body.get("stealth"), dict) and _came_back(body)
+    if state(data, body) in ("whole", "partial") or _came_back(body):
+        return True
+    return (data.get("lane"), data.get("tool"), data.get("profile")) in FAILS_WHEN_DEAD and not any(_gateways(row) for _field, row in _rows(body))
+
+
+def job(data: dict[str, Any], body: dict[str, Any]) -> tuple[str, ...]:
+    """What two calls must share for the later one to answer for the earlier: lane, tool, profile,
+    target, the address the gate approved, every input and what the harness gave the call (GIVEN). nmap and naabu have no catalog profile and take their port
+    list as an input, so by lane, tool and profile alone one answered port would clear a thousand silent ones."""
+    call = body.get("call")
+    call = call if isinstance(call, dict) else {}
+    named = tuple(json.dumps(data.get(key)) for key in ("lane", "tool", "profile", "target"))
+    given = {key: call.get(key) for key in GIVEN}
+    return (*named, json.dumps(call.get("resolved_address")), json.dumps([call.get("inputs") or {}, given], sort_keys=True))
+
+
+def nmap_owed(group: list[tuple[dict[str, Any], dict[str, Any]]], calls: list[tuple[dict[str, Any], dict[str, Any]]]) -> bool:
+    """Whether naabu's finished calls on one place, `group`, found no port and one of the addresses they swept had no sweep
+    of nmap's own finish on it, among all finished `calls`. naabu cannot tell a quiet port from a closed
+    one, nmap can, and the planner sends nmap only to ports a sweep found, so on a silent target nobody asks unless the
+    tester does. A scan of listed ports is no sweep, and one of a target's IPv4 address says nothing of its IPv6 one."""
+    if not group or any((data.get("lane"), data.get("tool")) != ("scout", "naabu") or body.get("assets") for data, body in group):
+        return False
+    swept = {(data.get("target"), (body.get("call") or {}).get("resolved_address")) for data, body in calls
+             if (data.get("lane"), data.get("tool")) == ("scout", "nmap")
+             and ((body.get("call") or {}).get("inputs") or {}).get("port_profile") != "listed"}
+    return any((data.get("target"), (body.get("call") or {}).get("resolved_address")) not in swept for data, body in group)
+
+
+def left_open(calls: list[tuple[int, dict[str, Any], dict[str, Any]]]) -> list[int]:
+    """The chain entries of the finished calls, each given as its entry's number, its entry's data and its record, that
+    looked for something and were not answered in full, or that lost a connection at Knight's relay whatever they did
+    (`lost`), less every one a later call of the same job was answered in full for (`job`). A call that looks for nothing
+    keeps no count, so a later one clears it when its own relay lost nothing."""
+    def is_open(data: dict[str, Any], body: dict[str, Any]) -> bool:
+        return state(data, body) != "whole" if looks(data) else bool(lost(body))
+
+    last_whole: dict[tuple[str, ...], int] = {}
+    for seq, data, body in calls:
+        if not is_open(data, body):
+            last_whole[job(data, body)] = max(seq, last_whole.get(job(data, body), seq))
+    return [seq for seq, data, body in calls if is_open(data, body) and seq > last_whole.get(job(data, body), -1)]

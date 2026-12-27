@@ -1936,7 +1936,7 @@ def _named_everywhere(start: dict, again: Made, tmp_path, capsys) -> None:
     report = importlib.import_module("knight.report")
     for path in (again.full, again.sanitized):
         raw = path.read_text(encoding="utf-8")
-        assert "Renderer\\: `knight.report/13`" in raw
+        assert "Renderer\\: `knight.report/14`" in raw
         said = [ln for ln in _section7(raw) if STARTED in ln]
         assert len(said) == 1 and STARTED_WORDS in said[0] and "1 call\\:" in said[0] and "`zap`" in said[0], said
     assert "`juice-shop.lab.test`" in [ln for ln in _section7(again.full.read_text(encoding="utf-8")) if STARTED in ln][0]

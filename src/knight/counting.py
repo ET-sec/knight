@@ -1,0 +1,101 @@
+"""Runs a finished call's counter (counts.py) in the parser sandbox and gives what the run record keeps of it.
+
+`requests` is the pair asked.py reads, or None when the output holds no sound count, and `extraports` what nmap folded
+together; `count_failed`, true, stands beside a None that is Knight's own failure. A tool with no counter adds no key, so its record says nothing and asked.state calls it not known.
+
+The counters are no entries of parsers.REGISTRY, as modelpipe's request decoder is none: no profile can name one, and
+their record is no result field. Each runs over bytes its call's parser has taken already, in a child of its own where
+the platform has a sandbox, and the parent holds what comes back to the counter's one shape.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from knight import counts, parse, parsers, profile, sandbox
+
+# The counter for each parser, by the parser's name.
+COUNTERS: dict[str, parsers.Parser] = {
+    "nmap_xml_v1": parsers.Parser("nmap_counts_v1", "tool", counts.nmap_counts_v1, "requests", None, {}),
+    "agent_platform_v1": parsers.Parser("agent_counts_v1", "tool", counts.agent_counts_v1, "requests", None, {}),
+    "api_map_v1": parsers.Parser("api_map_counts_v1", "tool", counts.api_map_counts_v1, "requests", None, {}),
+}
+
+
+def _checked(name: str, records: object) -> dict[str, Any]:
+    """The one record a counter returns, held to its shape whoever returned it, or parsers.FieldError."""
+    record = records[0] if type(records) is list and len(records) == 1 else None
+    if type(record) is not dict or set(record) != {"asked", "unanswered", "extraports"}:
+        raise parsers.FieldError(f"{name} did not return one count")
+    asked, unanswered, groups = record["asked"], record["unanswered"], record["extraports"]
+    if type(asked) is not int or type(unanswered) is not int or not 0 <= unanswered <= asked <= counts.MAX_ASKED:
+        raise parsers.FieldError(f"{name} returned counts that are not two whole numbers in order")
+    if groups is not None:
+        if type(groups) is not list or len(groups) > counts.MAX_GROUPS:
+            raise parsers.FieldError(f"{name} returned extraports that are not a short list")
+        for group in groups:
+            if (type(group) is not dict or set(group) != {"state", "reason", "count"} or group["state"] not in counts.NMAP_STATES
+                    or not (group["reason"] is None or (type(group["reason"]) is str and counts.NMAP_REASON.fullmatch(group["reason"])))
+                    or type(group["count"]) is not int or not 0 <= group["count"] <= counts.MAX_ASKED):
+                raise parsers.FieldError(f"{name} returned an extraports group out of its shape")
+    return record
+
+
+class _Count(sandbox.Session):
+    """The parser sandbox's session for one counter, in the child where a backend exists."""
+
+    def finish(self) -> list[dict[str, Any]]:
+        name = self.entry.name
+        if self._child is None:
+            return [_checked(name, self.entry.function(bytes(self._held)))]
+        answer = sandbox.decode(self._child.answer())
+        if answer["kind"] == "ok":
+            return [_checked(name, answer["records"])]
+        if answer["kind"] == "parse":
+            raise parse.ParseError(f"{name} found no sound count")
+        if answer["kind"] == "field":
+            raise parsers.FieldError(f"{name} returned records that are not plain JSON values")
+        if answer["kind"] == "denied":
+            raise sandbox.SandboxViolation(f"the {name} counter tried something its sandbox denies")
+        raise sandbox.SandboxError(f"the {name} counter failed in its sandbox")
+
+
+def _read(entry: parsers.Parser, data: bytes) -> dict[str, Any]:
+    session = _Count.open(entry)
+    try:
+        for start in range(0, len(data), sandbox.CHUNK):
+            session.feed(data[start:start + sandbox.CHUNK])
+        return session.finish()[0]
+    finally:
+        session.close()
+
+
+def due(prof: profile.Profile, values: dict[str, Any]) -> int | None:
+    """How many ports an nmap call's profile asks for, from the floor its estimate gives the call's mode: a number, or the
+    name of the input that lists them. None for a profile whose estimate says nothing of the mode."""
+    floors = (prof.data.get("estimate") or {}).get("requests_at_least") or {}
+    floor = floors.get(values.get(prof.data.get("mode_input", "port_profile")))
+    return len(values[floor]) if isinstance(floor, str) else floor
+
+
+def counted(parser: str, data: bytes, prof: profile.Profile, values: dict[str, Any]) -> dict[str, Any]:
+    """What the run record of a call whose output `parser` read keeps of its count; {} for a tool with no counter.
+
+    An output with no sound count, and an nmap scan that says of fewer or more ports than its call asked for, give None:
+    nobody can say what the rest did. So does a counter that fails or runs out of time in its sandbox:
+    what the parser read stands, the call reads as inconclusive, and `count_failed` says that Knight's counter failed and
+    not the output. A counter that tries what its sandbox denies, or breaks its shape, raises, as a parser that does, so the run loop files the call as it files that parser's."""
+    entry = COUNTERS.get(parser)
+    if entry is None:
+        return {}
+    try:
+        record = _read(entry, data)
+    except (sandbox.SandboxViolation, parsers.FieldError):
+        raise
+    except sandbox.SandboxError:
+        return {"requests": None, "count_failed": True}
+    except parse.ParseError:
+        return {"requests": None}
+    sound = parser != "nmap_xml_v1" or record["asked"] == due(prof, values)
+    pair = {"asked": record["asked"], "unanswered": record["unanswered"]} if sound else None
+    return {"requests": pair, **({"extraports": record["extraports"]} if record["extraports"] is not None else {})}

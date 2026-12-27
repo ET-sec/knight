@@ -1,0 +1,412 @@
+"""asked.py: what a finished call's count of answers says of its target.
+
+Each test imports the module itself, so before it exists each one fails by its own name."""
+
+import importlib
+import json
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+NMAP = {"lane": "scout", "tool": "nmap", "profile": None, "target": "juice-shop.lab.test"}
+
+
+def asked():
+    return importlib.import_module("knight.asked")
+
+
+def parse():
+    return importlib.import_module("knight.parse")
+
+
+def body(requests=..., inputs=None, address="172.18.0.2", **more):
+    call = {"inputs": inputs if inputs is not None else {"port_profile": "top100"}, "resolved_address": address}
+    return {"call": call, **({} if requests is ... else {"requests": requests}), **more}
+
+
+@pytest.mark.parametrize(("requests", "word"), [
+    ({"asked": 100, "unanswered": 0}, "whole"),
+    ({"asked": 100, "unanswered": 1}, "partial"),
+    ({"asked": 1300, "unanswered": 1299}, "partial"),
+    ({"asked": 100, "unanswered": 100}, "inconclusive"),
+    ({"asked": 0, "unanswered": 0}, "inconclusive"),
+    (None, "inconclusive"),
+    ({"asked": 100, "unanswered": 101}, "inconclusive"),
+    ({"asked": 100, "unanswered": -1}, "inconclusive"),
+    ({"asked": True, "unanswered": False}, "inconclusive"),
+    ({"asked": 100}, "inconclusive"),
+    ("100 of 100", "inconclusive"),
+    (..., "not_known"),
+])
+def test_a_count_gives_one_of_the_states_and_no_share_moves_it(requests, word):
+    # Four states: one lost answer in 1300 and 1299 lost ones are the same word.
+    assert asked().state(NMAP, body(requests)) == word and word in asked().STATES
+
+
+def test_a_tool_nobody_has_heard_of_is_never_read_as_whole():
+    assert asked().state({"lane": "web", "tool": "tomorrow", "profile": "scan"}, body()) == "not_known"
+    assert asked().looks({"lane": "web", "tool": "tomorrow"}) is True
+
+
+def test_a_done_garak_or_pyrit_call_was_answered_in_full_until_its_record_says_otherwise():
+    for tool in ("garak", "pyrit"):
+        assert asked().state({"lane": "ai", "tool": tool}, body()) == "whole"
+        assert asked().state({"lane": "ai", "tool": tool}, body({"asked": 9, "unanswered": 1})) == "partial"
+
+
+def test_the_cache_scanners_own_proxy_counts_are_read_from_a_record_written_before_the_key():
+    row = {"technique": "headers", "proxy_forwarded": 40, "proxy_upstream_failed": 2}
+    wcvs = {"lane": "web", "tool": "web-cache-vulnerability-scanner", "profile": "scan"}
+    assert asked().held(body(web_checks=[row, dict(row, technique="dos")])) == (True, {"asked": 40, "unanswered": 2})
+    assert asked().state(wcvs, body(web_checks=[row])) == "partial"
+    # Two rows that disagree, or a count that is no whole number, leave no sound count; no row at all says nothing.
+    assert asked().held(body(web_checks=[row, dict(row, proxy_upstream_failed=3)])) == (True, None)
+    assert asked().held(body(web_checks=[dict(row, proxy_forwarded=True)])) == (True, None)
+    assert asked().held(body(web_checks=[])) == (False, None)
+    # A smugglex check holds no such count.
+    assert asked().held(body(web_checks=[{"check": "cl-te", "run": "ran"}])) == (False, None)
+
+
+@pytest.mark.parametrize(("kept", "came"), [
+    ({"assets": []}, False),
+    ({"assets": [{"state": "filtered", "port": 80}]}, False),
+    ({"assets": [{"state": "closed", "port": 80}]}, True),
+    ({"assets": [{"state": "open", "port": 80}]}, True),
+    ({"alerts": []}, False),
+    ({"alerts": [{"alert": "x"}]}, True),
+    ({"responses": [{"status": None}, {"status": 0}]}, False),
+    ({"responses": [{"status": 500}]}, True),
+    # A proxy in front of a dead site answers for it, and nothing it says is the target's word.
+    ({"responses": [{"status": 503}]}, False),
+    ({"responses": [{"status": 503}, {"status": 200}]}, True),
+    ({"exchanges": [{"status": 429}, {"status": 504}]}, False),
+    ({"pages": [{"path": "/", "status": 502}]}, False),
+    ({"pages": [{"path": "/", "status": 502}, {"path": "/a", "status": 404}]}, True),
+    ({"web_checks": [{"run": "ran", "normal_status": 503}]}, False),
+    ({"confirm_results": [{"record": "bearer", "state": "other", "http_status": 503}]}, False),
+    ({"confirm_results": [{"record": "bearer", "state": "other", "http_status": 500}]}, True),
+    ({"exchanges": [{"status": None}]}, False),
+    ({"web_checks": [{"run": "failed", "normal_status": None}]}, False),
+    ({"web_checks": [{"run": "ran", "normal_status": 200}]}, True),
+    ({"fuzz": [{"record": "server"}, {"record": "check", "state": "error"}]}, False),
+    ({"fuzz": [{"record": "check", "state": "pass"}]}, True),
+    ({"inventory": [{"record": "server", "error": "timeout"}]}, False),
+    ({"inventory": [{"record": "server", "error": None}]}, True),
+    # A confirm nothing answered is done, with a row that says so.
+    ({"confirm_results": [{"record": "bearer", "state": "no_answer", "status": None}]}, False),
+    ({"confirm_results": [{"record": "bearer", "state": "refused", "status": 401}]}, True),
+])
+def test_only_what_an_answer_put_in_a_record_shows_that_the_target_answered(kept, came):
+    # ZAP's active profile is the call: it finishes on a target dead from the start, so nothing but its record tells.
+    zap = {"lane": "web", "tool": "zap", "profile": "active"}
+    assert asked().answered(zap, body(**kept)) is came
+
+
+def test_a_call_whose_run_fails_on_a_dead_target_shows_that_it_answered_and_others_do_not():
+    assert asked().answered({"lane": "web", "tool": "zap", "profile": "baseline"}, body(alerts=[])) is True
+    for profile in ("active", None, "tomorrow"):
+        assert asked().answered({"lane": "web", "tool": "zap", "profile": profile}, body(alerts=[])) is False
+    assert asked().answered({"lane": "scout", "tool": "naabu", "profile": None}, body(assets=[])) is False
+    assert asked().answered(NMAP, body({"asked": 100, "unanswered": 97}, assets=[])) is True
+    assert asked().answered(NMAP, body({"asked": 100, "unanswered": 100}, assets=[])) is False
+    # A server that answered inspect with an error has a line of its own in section 7, so no second one names its target.
+    assert asked().answered({"lane": "mcp", "tool": "mcp-scan", "profile": "inspect"}, body(inventory=[{"record": "server", "error": "timeout"}])) is True
+
+
+def test_a_count_of_silence_alone_wins_over_a_run_that_fails_on_a_dead_target():
+    # A map whose every script a gateway answered 503 finishes, and nothing of it is the target's answer.
+    api_map = {"lane": "web", "tool": "api-map", "profile": "static"}
+    assert asked().answered(api_map, body({"asked": 3, "unanswered": 3})) is False
+    # A count nobody can read, or one of a run that found nothing to check, takes nothing from what finishing shows.
+    for requests in (..., None, {"asked": 0, "unanswered": 0}, {"asked": 3, "unanswered": 2}):
+        assert asked().answered(api_map, body(requests)) is True
+
+
+def test_a_call_a_gateway_alone_answered_shows_no_answer_though_it_finished():
+    # The crawler and the browser finish on a proxy's page, so finishing alone showed a dead site alive.
+    for tool, profile, field in (("scrapling", "fetch", "pages"), ("playwright", "browse", "exchanges")):
+        call = {"lane": "web", "tool": tool, "profile": profile}
+        for status in sorted(parse().GATEWAY):
+            assert asked().answered(call, body(**{field: [{"status": status}, {"status": status}]})) is False, (tool, status)
+        assert asked().answered(call, body(**{field: [{"status": 502}, {"status": 403}]})) is True
+        assert asked().answered(call, body(**{field: []})) is True
+
+
+def test_a_count_of_silence_alone_wins_over_every_row_the_record_holds():
+    # The rows were asked first, so one a gateway's page left stood against a count of no answer at all.
+    probe = {"lane": "scout", "tool": "agent-probe", "profile": "fingerprint"}
+    rows = [{"platform": "x", "status": 200}]
+    assert asked().answered(probe, body({"asked": 9, "unanswered": 9}, platforms=rows)) is False
+    assert asked().answered(probe, body({"asked": 9, "unanswered": 8}, platforms=rows)) is True
+
+
+def test_a_map_whose_reader_left_part_of_a_script_is_answered_in_part():
+    # Every script was answered and the reader stopped in the second: paths past that place are not in the map.
+    data = {"lane": "web", "tool": "api-map", "profile": "static", "target": "a.lab.test"}
+    note = {"found": 3, "cut": False, "stopped": False, "reason": None, "done": 3, "listed": 3}
+    assert asked().state(data, {**body({"asked": 3, "unanswered": 0}), "api_map": {**note, "unread": [2]}}) == "partial"
+    assert asked().state(data, {**body({"asked": 3, "unanswered": 0}), "api_map": note}) == "whole"
+
+
+@pytest.mark.parametrize(("count", "reasons", "word", "left"), [
+    ({"asked": 14, "unanswered": 0}, [], "whole", ()),
+    ({"asked": 14, "unanswered": 3}, ["not whole: 3 of 14 checks got no answer"], "partial", ()),
+    ({"asked": 14, "unanswered": 0, "one_page": True}, ["not whole: every address but the front page"], "partial", ("one_page",)),
+    ({"asked": 14, "unanswered": 0}, ["not whole: what the target answered to 1 of 7 templates is not known"], "partial", ("unnamed",)),
+    ({"asked": 14, "unanswered": 0, "one_page": True}, ["not whole: what the target answered to 1 of 7 templates is not known"], "partial", ("one_page", "unnamed")),
+    # A reason the run loop adds for something else, such as a daemon it could not mark, says nothing of the answers.
+    ({"asked": 14, "unanswered": 0}, ["the daemon could not be marked spent"], "whole", ()),
+    (None, ["inconclusive: nuclei's log of the requests it sent could not be read"], "inconclusive", ()),
+])
+def test_nucleis_own_count_is_read_and_a_call_it_calls_not_whole_never_is(count, reasons, word, left):
+    detect = {"lane": "infra", "tool": "nuclei", "profile": "detect"}
+    held = body(nuclei_requests=count, reasons=reasons)
+    assert asked().held(held) == (True, None if count is None else {"asked": 14, "unanswered": count["unanswered"]})
+    assert asked().state(detect, held) == word and asked().nuclei_left(held) == left
+
+
+@pytest.mark.parametrize(("answers", "one_page", "left"), [
+    ({"a": {"200": 1}, "b": None}, {}, ("unnamed",)), ({"a": {"200": 1}, "b": None}, {"one_page": True}, ("one_page", "unnamed")),
+    ({"a": {"200": 1}, "b": {"200": 1}}, {"one_page": True}, ("one_page",)), ({"a": {"200": 1}, "b": {"404": 1}}, {}, ())])
+def test_what_nucleis_answers_leave_open_is_read_from_the_parsers_own_words(answers, one_page, left):
+    from knight import parse
+
+    count = {"asked": 14, "unanswered": 0, **one_page}
+    told, why = parse.nuclei_answered([{"template": None, "answers": answers}], count)
+    assert (told == "partial") is bool(left)
+    assert asked().nuclei_left(body(nuclei_requests=count, reasons=[why] if why else [])) == left
+
+
+def test_nmap_is_owed_until_it_swept_the_address_naabu_swept():
+    # A sweep of the target's IPv4 address stood for the IPv6 one naabu had found nothing on.
+    naabu, six, four = {**NMAP, "tool": "naabu"}, body(address="2001:db8::5", assets=[]), body(address="192.0.2.5")
+    assert asked().nmap_owed([(naabu, six)], [(naabu, six), (NMAP, four)]) is True
+    assert asked().nmap_owed([(naabu, six)], [(naabu, six), (NMAP, body(address="2001:db8::5"))]) is False
+    both = [(naabu, six), (naabu, body(address="192.0.2.5", assets=[]))]
+    assert asked().nmap_owed(both, [*both, (NMAP, four)]) is True
+
+
+def test_every_table_names_only_what_the_catalog_and_the_profiles_hold():
+    # A tool or a profile that is renamed falls out of its table and reads as not known, so the table must follow it.
+    from knight import profile, tools
+
+    catalog = tools.catalog()
+    for lane, tool, *name in asked().FAILS_ON_ONE_SILENCE | asked().NAMED_APART | asked().LOOKS_FOR_NOTHING:
+        assert lane in catalog[tool]["lanes"], tool
+        if name:
+            assert profile.load(lane, tool, catalog_profile=name[0]).data["lane"] == lane, (tool, name)
+    for lane, tool, name in asked().FAILS_WHEN_DEAD:
+        assert profile.load(lane, tool, catalog_profile=name).data["lane"] == lane, tool
+    tables = (asked().FAILS_ON_ONE_SILENCE, asked().NAMED_APART, asked().LOOKS_FOR_NOTHING)
+    assert sum(map(len, tables)) == len(frozenset().union(*tables)), "a tool is in two tables"
+    # A row by profile beside one of the whole tool would say nothing, or the opposite.
+    whole = {row for table in tables for row in table if len(row) == 2}
+    assert not [row for table in tables for row in table if len(row) == 3 and row[:2] in whole]
+
+
+WHOLE, PART = {"asked": 100, "unanswered": 0}, {"asked": 100, "unanswered": 3}
+
+
+@pytest.mark.parametrize(("change", "cleared"), [
+    ({}, True),
+    ({"inputs": {"port_profile": "listed", "ports": [80]}}, False),
+    ({"inputs": {"port_profile": "top1000"}}, False),
+    ({"address": "172.18.0.3"}, False),
+    ({"data": {"tool": "naabu"}}, False),
+    ({"data": {"profile": "other"}}, False),
+    ({"data": {"target": "other.lab.test"}}, False),
+    ({"data": {"lane": "web"}}, False),
+    ({"requests": PART}, False),
+    ({"requests": ...}, False),
+], ids=lambda v: json.dumps(v, default=str)[:60] if isinstance(v, dict) else str(v))
+def test_only_a_later_whole_run_of_the_same_job_clears_an_earlier_call(change, cleared):
+    # Every input is part of the job. nmap has no catalog profile and takes its ports as an input, so by lane,
+    # tool and profile alone one answered port would clear a hundred silent ones.
+    first = (7, NMAP, body(PART))
+    later = (9, {**NMAP, **change.get("data", {})}, body(change.get("requests", WHOLE), change.get("inputs"), change.get("address", "172.18.0.2")))
+    left = asked().left_open([first, later])
+    assert (7 not in left) is cleared
+    # The order the calls are handed in decides nothing: the chain's numbers do.
+    assert asked().left_open([later, first]) == [n for n in (9, 7) if n in left]
+
+
+@pytest.mark.parametrize("key", ["egress_port", "account", "owner_account", "ai_endpoint", "mcp_server", "api_map_scripts"])
+def test_what_the_harness_gave_a_call_is_part_of_its_job(key):
+    # An API map's scripts are no input: the harness lists them from the crawls, so a map of other scripts clears nothing.
+    def given(value, requests):
+        made = body(requests)
+        made["call"][key] = value
+        return made
+
+    assert asked().left_open([(7, NMAP, given("a", PART)), (9, NMAP, given("b", WHOLE))]) == [7]
+    assert asked().left_open([(7, NMAP, given("a", PART)), (9, NMAP, given("a", WHOLE))]) == []
+    assert key in asked().GIVEN
+
+
+def test_a_map_whose_list_was_cut_is_answered_in_part_and_clears_nothing():
+    # Failed before: 64 of 64 read, of 90 the crawls named, was `whole`.
+    data = {"lane": "web", "tool": "api-map", "profile": "static", "target": "a.lab.test"}
+    cut, full = ({**body(WHOLE), "api_map": {"found": n, "cut": n > 64}} for n in (90, 64))
+    assert asked().state(data, cut) == "partial" and asked().state(data, full) == "whole"
+    assert asked().left_open([(3, data, body(PART)), (5, data, cut)]) == [3, 5]
+
+
+def test_a_whole_run_clears_nothing_that_came_after_it():
+    assert asked().left_open([(7, NMAP, body(WHOLE)), (9, NMAP, body(PART))]) == [9]
+    assert asked().left_open([(7, NMAP, body()), (8, NMAP, body(WHOLE)), (9, NMAP, body(None))]) == [9]
+
+
+def test_a_call_that_looks_for_nothing_is_never_left_open():
+    for lane, tool, *name in asked().LOOKS_FOR_NOTHING | asked().NAMED_APART:
+        assert asked().left_open([(3, {"lane": lane, "tool": tool, "profile": name[0] if name else None}, body())]) == [], tool
+
+
+@pytest.mark.parametrize("table", ["LOOKS_FOR_NOTHING", "NAMED_APART", "FAILS_ON_ONE_SILENCE"])
+def test_a_table_can_name_one_profile_of_a_tool_whose_others_scan(monkeypatch, table):
+    # ZAP scans, and its WebSocket capture looks for nothing. By tool alone the capture read as not fully tested for
+    # good, or every ZAP scan as one that looks for nothing. Failed before: a row of three was no row.
+    monkeypatch.setattr(asked(), table, getattr(asked(), table) | {("web", "zap", "capture")})
+    capture, scan = ({"lane": "web", "tool": "zap", "profile": name, "target": "a.lab.test"} for name in ("capture", "active"))
+    assert asked().left_open([(3, capture, body())]) == []
+    assert asked().left_open([(3, scan, body())]) == [3] and asked().state(scan, body()) == "not_known" and asked().looks(scan) is True
+
+
+@pytest.mark.parametrize(("field", "row", "came"), [
+    ("web_checks", {"record": "page", "status": 200}, True),
+    ("web_checks", {"record": "name", "status": 403, "control_status": 200}, True),
+    ("web_checks", {"record": "page", "status": 503}, False),
+    ("web_checks", {"record": "page", "status": 0}, False),
+    ("web_checks", {"record": "page", "status": None}, False),
+    ("web_checks", {"check": "clte", "normal_status": 0}, False),
+    ("fuzz", {"record": "check", "state": "error", "reason": "refused_all", "http_status": 403}, True),
+    ("fuzz", {"record": "check", "state": "error", "reason": "status", "http_status": 200}, True),
+    ("fuzz", {"record": "check", "state": "error", "reason": "server_error", "http_status": 503}, False),
+    ("fuzz", {"record": "check", "state": "error", "reason": "reset", "http_status": None}, False),
+], ids=["the-finders-page", "the-finders-name", "a-gateways-page", "no-status-0", "no-status", "smugglex-0", "a-403-to-everyone", "a-sign-in-page",
+        "a-gateways-503", "a-reset"])
+def test_a_status_a_check_met_is_an_answer_whatever_word_the_check_ended_in(field, row, came):
+    # The parameter finder keeps `status` where smugglex keeps `normal_status`, and an Origin check whose server
+    # said 403 to everyone ended as an error; both read as a target that never answered. The first two and the 403 and 200 failed before.
+    assert asked()._came_back(body(**{field: [row]})) is came
+
+
+# Part 13's relay refuses a connection past its cap, and a dial can fail on this
+# machine. The tool saw each as a closed connection, the record counted them, and the report read neither.
+CARRIED = {"connections": 9, "refused": 0, "failed": 0, "local": 0}
+
+
+@pytest.mark.parametrize(("relay", "sides"), [
+    (CARRIED, {}),
+    ({**CARRIED, "refused": 2}, {"relay": 2}),
+    ({**CARRIED, "failed": 5, "local": 3}, {"machine": 3, "target": 2}),
+    ({**CARRIED, "failed": 5, "local": 5}, {"machine": 5}),
+    ({**CARRIED, "refused": 1, "failed": 1}, {"relay": 1, "target": 1}),
+    ({"connections": 9}, {}),
+    ({"refused": 2}, {"unread": 1}),
+    ({**CARRIED, "refused": "2"}, {"unread": 1}),
+    ({**CARRIED, "refused": True}, {"unread": 1}),
+    ({**CARRIED, "failed": 1, "local": 2}, {"unread": 1}),
+])
+def test_what_the_relay_did_not_carry_is_told_by_whose_side_it_was(relay, sides):
+    assert asked().lost(body(net_relay=relay)) == sides
+    # A count of answers in full is no longer whole; every other word stands.
+    assert asked().state(NMAP, body(WHOLE, net_relay=relay)) == ("partial" if sides else "whole")
+    assert asked().state({"lane": "ai", "tool": "garak"}, body(net_relay=relay)) == ("partial" if sides else "whole")
+    assert asked().state(NMAP, body(net_relay=relay)) == "not_known" and asked().state(NMAP, body(None, net_relay=relay)) == "inconclusive"
+
+
+def test_a_call_with_no_relay_lost_nothing():
+    assert asked().lost(body()) == asked().lost(body(net_relay=None)) == {}
+
+
+def test_a_replay_that_lost_a_connection_is_left_open_until_one_that_lost_none():
+    replay = {"lane": "web", "tool": "replay", "profile": "request", "target": "juice-shop.lab.test"}
+    cut, clean = body(net_relay={**CARRIED, "refused": 1}), body(net_relay=CARRIED)
+    assert asked().left_open([(3, replay, cut)]) == [3]
+    assert asked().left_open([(3, replay, cut), (5, replay, clean)]) == [] and asked().left_open([(3, replay, clean), (5, replay, cut)]) == [5]
+
+
+# --- the disguised crawl, whose record keeps its pair in its `stealth` note ------------------------------
+CRAWL = {"lane": "web", "tool": "stealth", "profile": "crawl", "target": "juice-shop.lab.test", "status": "done"}
+
+
+def crawl(unanswered=None, **more):
+    note = {"disguised": True, **({} if unanswered is None else {"requests": {"asked": 12, "unanswered": unanswered}}), **more}
+    return body(inputs={"paths": "/,/about"}, stealth=note, disguised_pages=[{"path": "/", "status": 200}])
+
+
+def test_a_disguised_crawls_own_pair_is_its_count():
+    # The pair sits inside the note, so a crawl that read every page had "no sound count" in the report. Failed
+    # before.
+    assert asked().held(crawl(0)) == (True, {"asked": 12, "unanswered": 0}) and asked().state(CRAWL, crawl(0)) == "whole"
+    assert asked().state(CRAWL, crawl(3)) == "partial" and asked().state(CRAWL, crawl(12)) == "inconclusive"
+    assert asked().held(crawl(stopped=True)) == (True, None)
+    assert asked().held(crawl(13)) == (True, None)
+    # A pair at the top of the record is read first, and a note that is no mapping says nothing.
+    assert asked().held({**crawl(3), "requests": {"asked": 5, "unanswered": 0}}) == (True, {"asked": 5, "unanswered": 0})
+    assert asked().held(body(stealth="x")) == (False, None)
+
+
+@pytest.mark.parametrize(("status", "came"), [(200, True), (404, True), (None, False), (503, False)])
+def test_a_page_with_no_status_shows_no_answer(monkeypatch, status, came):
+    # A row of a field this module does not know was taken for an answer. Failed before for None.
+    monkeypatch.setitem(parse().RECORD_FIELD, "disguised_pages_v1", "disguised_pages")
+    assert asked()._came_back(body(disguised_pages=[{"path": "/", "status": status}])) is came
+
+
+@pytest.mark.parametrize(("statuses", "came"), [((403, 403), True), ((None, None), False), ((503, 503), False), ((None, 403), True)])
+def test_a_crawl_every_page_of_which_was_refused_was_answered_though_no_page_was_read(monkeypatch, statuses, came):
+    # A crawl counts a page as unanswered when it was not read, and a bot wall's 403 is an answer. A pair that is all
+    # unanswered wins over every row for other tools, so a site that refused twelve pages read as one that never answered.
+    monkeypatch.setitem(parse().RECORD_FIELD, "disguised_pages_v1", "disguised_pages")
+    pages = [{"path": f"/{n}", "status": status} for n, status in enumerate(statuses)]
+    kept = body(stealth={"requests": {"asked": 2, "unanswered": 2}}, disguised_pages=pages)
+    assert asked().answered(CRAWL, kept) is came
+    # It is never whole for that, and the summary never says "not at all" of a site that answered.
+    assert asked().state(CRAWL, kept) == "inconclusive"
+    (said,) = importlib.import_module("knight.report")._answers_said([({"seq": 1}, CRAWL, kept)])
+    assert ("0 were answered in full, 1 in part and 0 not at all, and 0 left no count" if came else "0 in part and 1 not at all, and 0 left no count") in said, said
+
+
+def crawl_lines(*bodies, renderer="knight.report/14"):
+    """Section 7's lines on whether these done crawls, in chain order, were answered in full, as `renderer` prints them."""
+    report = importlib.import_module("knight.report")
+    entries = [{"seq": n, "kind": "call", "hash": "0" * 64, "data": {**CRAWL, "record_sha256": f"{n:064x}"}} for n, _b in enumerate(bodies, 1)]
+    chain = report._Chain(entries, dict(enumerate(bodies, 1)))
+    lines = report._answered_lines(chain, [(e, e["data"], b) for e, b in zip(entries, bodies, strict=True)], renderer)
+    return ["".join(part if isinstance(part, str) else part.text for part in line.parts) for line in lines]
+
+
+@pytest.mark.parametrize(("bodies", "said"), [
+    ([crawl(0)], []),
+    ([crawl(3)], ["Not crawled whole: "]),
+    ([crawl(12)], ["Not crawled whole: "]),
+    ([crawl(stopped=True)], ["Not crawled whole: "]),
+    # A later whole run of the same job takes the line off; one before it does not.
+    ([crawl(3), crawl(0)], []),
+    ([crawl(0), crawl(3)], ["Not crawled whole: "]),
+    # A record with no count and no word that it stopped is still named.
+    ([crawl()], ["Not fully tested: "]),
+    # What Knight's net relay lost is in no crawl line, so that line stands beside it.
+    ([{**crawl(3), "net_relay": {"connections": 9, "refused": 2, "failed": 0, "local": 0}}], ["Not crawled whole: ", "Not fully tested: "]),
+    ([{**crawl(0), "net_relay": {"connections": 9, "refused": 2, "failed": 0, "local": 0}}], ["Not fully tested: "]),
+    # Every page read, and still not whole; nor does such a run take an earlier cut one's line off.
+    ([crawl(0, refused_requests=40)], ["Not crawled whole: "]),
+    ([crawl(0, stopped=True)], ["Not crawled whole: "]),
+    ([crawl(3), crawl(0, refused_requests=40)], ["Not crawled whole: ", "Not crawled whole: "]),
+], ids=["whole", "cut", "nothing-read", "stopped-uncounted", "cut-then-whole", "whole-then-cut", "no-word", "cut-and-lost", "whole-and-lost",
+        "read-with-refusals", "read-and-stopped", "refusals-clear-nothing"])
+def test_report_12_says_one_thing_of_one_crawl(bodies, said):
+    # "3 of 12 typed pages got no page read" stood beside "no sound count" for the same crawl, and both stayed for
+    # good after a whole run. Failed before.
+    lines = crawl_lines(*bodies)
+    assert [line[: line.index(": ") + 2] for line in lines] == said, lines
+    assert all("no sound count" not in line for line in lines) or bodies == [crawl()], lines
+
+
+def test_report_11_keeps_the_line_of_every_cut_crawl():
+    assert [line.partition(": ")[0] for line in crawl_lines(crawl(3), crawl(0), renderer="knight.report/12")] == ["Not crawled whole"]
+    assert crawl_lines(crawl(3), renderer="knight.report/10") == []
+    # What version 12 did not say of a crawl it goes on not saying.
+    assert crawl_lines(crawl(0, refused_requests=40), renderer="knight.report/12") == []

@@ -27394,3 +27394,51 @@ def test_a_nuclei_match_of_a_template_outside_the_calls_set_fails_the_call_as_th
     assert result.detail == ["parser refused the output: nuclei output line 2: template-id is not a template of the image's reviewed sets"], result.detail
     assert result.failure_class == failure.TARGET_CAUSED and _failure(result) == "parser"
     assert result.nuclei_matches is None and sealed.body(result.record).get("nuclei_matches") is None
+
+
+# The run record keeps how much of what nmap asked got an answer. Each test failed before.
+JUICE_SHOP_XML = Path(__file__).resolve().parent / "fixtures" / "nmap" / "juice-shop.xml"
+
+
+@needs_opa
+def test_an_nmap_calls_record_keeps_how_many_ports_answered(verified, home, docker):
+    docker.stdout = JUICE_SHOP_XML.read_bytes()
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    body = sealed.body(result.record)
+    assert result.status == "done" and body["requests"] == {"asked": 100, "unanswered": 0}
+    assert body["extraports"] == [{"state": "closed", "reason": "conn-refused", "count": 99}]
+
+
+@needs_opa
+def test_an_nmap_scan_nothing_answered_is_done_and_its_record_says_so(verified, home, docker):
+    # Done, for nmap alone, since the planner leaves out only a done scan of listed ports and would plan a failed
+    # one again at every plan. The report calls its target not tested (asked.py).
+    docker.stdout = JUICE_SHOP_XML.read_bytes().replace(b'state="closed" count="99"', b'state="filtered" count="100"').replace(
+        b'reason="conn-refused" count="99"', b'reason="no-response" count="100"')
+    docker.stdout = re.sub(rb'<port protocol="tcp" portid="3000">.*?</port>', b"", docker.stdout, flags=re.S)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done" and result.assets == [], result.reasons
+    assert sealed.body(result.record)["requests"] == {"asked": 100, "unanswered": 100}
+
+
+@needs_opa
+def test_a_scan_whose_count_cannot_be_read_is_done_with_no_count(verified, home, docker):
+    # NMAP_XML names one port of the hundred asked for.
+    docker.stdout = NMAP_XML
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done" and len(result.assets) == 1 and sealed.body(result.record)["requests"] is None
+
+
+@needs_opa
+def test_an_agent_probes_record_keeps_how_many_paths_answered(verified, home, monkeypatch):
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["agent-probe.fingerprint"] = lambda r: (AGENT_PROBE_FIXTURES / "langflow.jsonl").read_bytes()
+    scout = {"engagement": "lab-001", "run_id": "s1", "lane": "scout", "tool": "agent-probe", "profile": "fingerprint",
+             "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000}}
+    result = run.execute(scout, verified[0], verified[2])
+    lines = [json.loads(line) for line in (AGENT_PROBE_FIXTURES / "langflow.jsonl").read_text().splitlines() if line.strip()]
+    answered = sum(line["status"] not in (0, 429, 502, 503, 504) for line in lines)
+    asked = len(run.parse.AGENT_PATHS)
+    assert result.status == "done", result.reasons
+    assert answered and sealed.body(result.record)["requests"] == {"asked": asked, "unanswered": asked - answered}
+    assert "extraports" not in sealed.body(result.record)

@@ -1,0 +1,129 @@
+"""The counters: how many of a finished call's checks got an answer, read from the tool's own output.
+
+Each function takes the bytes a call's parser read and returns one record, `asked`, `unanswered` and `extraports`, or
+raises parse.ParseError when the output holds no sound count. It holds numbers and closed words alone, never a text a
+target sent. The run loop calls none of them itself: counting.py runs each in the parser sandbox, whose child imports
+this module by its name, so it imports knight.parse and nothing else of Knight.
+
+nmap folds the ports of one state into one `extraports` element with their count and their reason once there are many,
+which parse.nmap_xml_v1 does not read: a hundred silent ports and a hundred closed ones gave the same empty record.
+`extraports` keeps each state, reason and count; it is None for every other tool.
+"""
+
+from __future__ import annotations
+
+import re
+import xml.etree.ElementTree as ET
+from typing import Any
+
+import defusedxml
+
+from knight import parse
+
+# The states nmap gives a port (portlist.cc statenum2str), and the two that count as an answer: a connection taken, or one
+# refused, by the target or by a firewall that rejects for it, which nobody can tell apart from outside. Every other one
+# is a silence, or somebody else's word, such as a router's unreachable.
+NMAP_STATES = ("open", "closed", "filtered", "unfiltered", "open|filtered", "closed|filtered", "unknown")
+NMAP_ANSWERED = ("open", "closed")
+NMAP_REASON = re.compile(r"[a-z0-9-]{1,32}")
+# A port, or a count of ports: held to five digits before int reads it, since Python raises on one of 4300 and more.
+NMAP_NUMBER = re.compile(r"[0-9]{1,5}")
+MAX_GROUPS = 64
+MAX_ASKED = 65535
+
+
+def _record(asked: int, unanswered: int, extraports: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    return [{"asked": asked, "unanswered": unanswered, "extraports": extraports}]
+
+
+def _nmap_state(value: str | None) -> str:
+    if value not in NMAP_STATES:
+        raise parse.ParseError("nmap output holds a port state nmap does not write")
+    return value
+
+
+def _nmap_number(value: str | None) -> int:
+    if value is None or not NMAP_NUMBER.fullmatch(value):
+        raise parse.ParseError("nmap output holds a port or a count of ports nmap does not write")
+    return int(value)
+
+
+def _nmap_group(element: ET.Element) -> list[dict[str, Any]]:
+    """One extraports element as a group for each of its reasons; one with no reason when nmap wrote none."""
+    state, count = _nmap_state(element.get("state")), _nmap_number(element.get("count"))
+    groups: list[dict[str, Any]] = []
+    for told in element.findall("extrareasons"):
+        reason = told.get("reason")
+        if reason is not None and not NMAP_REASON.fullmatch(reason):
+            raise parse.ParseError("nmap output holds an extraports reason nmap does not write")
+        groups.append({"state": state, "reason": reason, "count": _nmap_number(told.get("count"))})
+    groups = groups or [{"state": state, "reason": None, "count": count}]
+    if sum(g["count"] for g in groups) != count:
+        raise parse.ParseError("nmap output holds extraports whose reasons do not add up to their count")
+    return groups
+
+
+def nmap_counts_v1(data: bytes) -> list[dict[str, Any]]:
+    """The ports of nmap's one host: those it lists one by one, and those it folded into extraports."""
+    if len(data) > parse.MAX_INPUT:
+        raise parse.ParseError(f"nmap output is larger than {parse.MAX_INPUT} bytes")
+    try:
+        root = parse._xml(parse._utf8(data))
+    except (ET.ParseError, defusedxml.DefusedXmlException) as exc:
+        raise parse.ParseError("nmap output is not XML this parser reads") from exc
+    hosts = list(root.iter("host"))
+    if len(hosts) != 1:
+        raise parse.ParseError("nmap output does not hold exactly one host")
+    states = []
+    named: set[tuple[str | None, int]] = set()
+    for port in hosts[0].iter("port"):
+        found = port.find("state")
+        states.append(_nmap_state(found.get("state") if found is not None else None))
+        named.add((port.get("protocol"), _nmap_number(port.get("portid"))))
+    # One port listed twice would stand for one the scan never said a word of.
+    if len(named) != len(states):
+        raise parse.ParseError("nmap output lists one port twice")
+    groups = [group for element in hosts[0].iter("extraports") for group in _nmap_group(element)]
+    if len(groups) > MAX_GROUPS:
+        raise parse.ParseError(f"nmap output holds more than {MAX_GROUPS} extraports reasons")
+    asked = len(states) + sum(g["count"] for g in groups)
+    if asked > MAX_ASKED:
+        raise parse.ParseError("nmap output holds more ports than one host has")
+    silent = sum(s not in NMAP_ANSWERED for s in states) + sum(g["count"] for g in groups if g["state"] not in NMAP_ANSWERED)
+    return _record(asked, silent, groups)
+
+
+def agent_counts_v1(data: bytes) -> list[dict[str, Any]]:
+    """The agent probe's paths: it prints one line for each, with status 0 for one that got no whole reply."""
+    if len(data) > parse.MAX_INPUT:
+        raise parse.ParseError(f"agent probe output is larger than {parse.MAX_INPUT} bytes")
+    answered: set[int] = set()
+    # Only a line feed ends a line, as parse.agent_platform_v1 reads them.
+    for n, raw in enumerate(parse.utf8(data, "agent probe output").split("\n"), 1):
+        if raw.strip(" \t\r"):
+            line = parse._agent_line(parse.loads(raw, f"agent probe line {n}", unique_keys=True), f"agent probe line {n}")
+            if line["status"] != 0 and line["status"] not in parse.GATEWAY:
+                answered.add(line["index"])
+    return _record(len(parse.AGENT_PATHS), len(parse.AGENT_PATHS) - len(answered))
+
+
+def api_map_counts_v1(data: bytes) -> list[dict[str, Any]]:
+    """The API mapper's scripts: its last line counts those it was handed, and it prints a line for each it asked for. The
+    summary's own `answered` counts any status, a gateway's among them, so the script lines are read instead:
+    a script got its answer when the target gave it a status and its body came whole. One a gateway answered for, one
+    that broke off or ran past the mapper's cap (`truncated`), and one its deadline left unasked got none. A mapper that
+    met its cap on endpoints read some scripts no further, and says not which, so it leaves no sound count."""
+    if len(data) > parse.MAX_INPUT:
+        raise parse.ParseError(f"api map output is larger than {parse.MAX_INPUT} bytes")
+    lines = [parse.loads(raw, f"api map line {n}", unique_keys=True)
+             for n, raw in enumerate(parse.utf8(data, "api map output").splitlines(), 1) if raw.strip()]
+    doc = lines[-1] if lines else None
+    if not isinstance(doc, dict) or doc.get("kind") != "summary":
+        raise parse.ParseError("api map output has no summary")
+    asked, answered = doc.get("scripts"), doc.get("answered")
+    if type(asked) is not int or type(answered) is not int or not 0 <= answered <= asked <= parse.MAX_API_SCRIPTS:
+        raise parse.ParseError("api map output's summary holds no sound count of its scripts")
+    replied = [line for line in lines if isinstance(line, dict) and line.get("kind") == "script" and type(line.get("status")) is int]
+    if len(replied) != answered or doc.get("stopped") == "cap":
+        raise parse.ParseError("api map output does not say which of its scripts were read whole")
+    return _record(asked, asked - sum(line["status"] not in parse.GATEWAY and line.get("truncated") is False for line in replied))

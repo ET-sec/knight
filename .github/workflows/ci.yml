@@ -519,6 +519,8 @@ jobs:
           tests/test_advisor_channels.py
           tests/test_agent_scan_image.py
           tests/test_approval.py
+          tests/test_asked.py
+          tests/test_counts.py
           tests/test_authorize.py
           tests/test_batch.py
           tests/test_campaign_stops.py

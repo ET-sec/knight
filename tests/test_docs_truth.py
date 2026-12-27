@@ -1498,9 +1498,10 @@ def test_report_md_describes_knight_report_4():
     # New reports moved to knight.report/6, and the started call line of section 7 to /7; the /5 sentences
     # below still hold for both, for knight.report/8, which writes the machine's places as fixed words, and for
     # knight.report/9, which adds the Request line of an exploit class finding, for knight.report/10 (row X14),
-    # for knight.report/11, which withholds what a person typed, for knight.report/12
-    # and for knight.report/13, which goes by whose text a value is.
-    assert report.RENDERER == "knight.report/13"
+    # for knight.report/11, which withholds what a person typed, for knight.report/12,
+    # for knight.report/13, which goes by whose text a value is,
+    # and for knight.report/14, which says how much of what a scan asked got an answer.
+    assert report.RENDERER == "knight.report/14"
     assert "`knight.report/3`, the renderer new reports take" not in flat
     sections = flat.split("## What each section holds", 1)[1].split("## The notes file", 1)[0]
     section4 = sections.split("**Section 4, findings.**", 1)[1].split("**Section 6,", 1)[0]
@@ -1544,7 +1545,7 @@ def test_report_md_describes_knight_report_6():
     assert "\"Model relay calls for a tool to provider P, model M, digest D: N calls.\"" in section3
     assert "\"MITRE ATLAS techniques: <ids>.\"" in section4 and "\"No MITRE ATLAS technique was recorded.\"" in section4
     assert "`knight.report/6` prints `BY_DESIGN_6`" in section7
-    assert "`knight.report/12` prints `BY_DESIGN_12`" in section7 and "signs in only with a test account the signed scope names" in section7
+    assert re.search(r"`knight\.report/12` to `/14` print `BY_DESIGN_12`", section7) and "signs in only with a test account the signed scope names" in section7
     assert [area for area, _reason in report.BY_DESIGN_12] == [area for area, _reason in report.BY_DESIGN_6]
     for area, _reason in report.BY_DESIGN_6[len(report.BY_DESIGN):]:
         assert area in section7, area
@@ -1569,7 +1570,7 @@ def test_report_md_describes_knight_report_7():
     from knight import audit, defender, report
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
-    assert report.RENDERER == "knight.report/13" and report.NO_PLACES[-1] == "knight.report/7" and report.NO_OPEN_STARTS[-1] == "knight.report/6"
+    assert report.RENDERER == "knight.report/14" and report.NO_PLACES[-1] == "knight.report/7" and report.NO_OPEN_STARTS[-1] == "knight.report/6"
     section7 = flat.split("**Section 7,", 1)[1].split("**Section 8,", 1)[0]
     assert "from `knight.report/7` on, a \"Started, no outcome recorded at this head\" line" in section7
     assert "may have reached the target" in audit.NO_OUTCOME_WORDS and "`audit.no_outcome_starts`" in section7
@@ -1970,16 +1971,16 @@ def test_web_md_says_each_zap_image_allows_its_own_wrapper_alone():
 
 def test_ci_md_and_sarif_say_the_other_source_note_counts_only_what_would_otherwise_be_a_result():
     """sarif.document counts a finding from other work only when it
-    would otherwise be a result, verified in section 4 or a candidate whose latest verdict is inconclusive in section 6.
-    docs/ci.md said such a finding is counted verified or not, and the sarif module docstring said every one is counted.
-    Failed before its fix. A fixed finding a later scan reported again would be one too, and both say so."""
+    would otherwise be a result: verified in section 4, or in section 6 a candidate whose latest verdict is inconclusive, a fixed
+    finding a later scan reported again or, from knight.report/14 on, a finding not shown fixed. docs/ci.md said such a finding is
+    counted verified or not, and the sarif module docstring said every one is counted. Failed before its fix."""
     from knight import sarif
 
     ci = (ROOT / "docs" / "ci.md").read_text(encoding="utf-8")
     row = next(line for line in ci.splitlines() if line.startswith("| Findings from other work |"))
     left = next(line for line in ci.splitlines() if line.startswith("Left out: "))
-    when = ("verified in section 4, or in section 6 a candidate whose latest verdict is inconclusive or a fixed finding a later scan "
-            "reported again")
+    when = ("verified in section 4, or in section 6 a candidate whose latest verdict is inconclusive, a fixed finding a later scan "
+            "reported again or a finding not shown fixed")
     assert when in row and when in left and when in sarif.__doc__.replace("\n", " ")
     assert "verified or not" not in left
     assert ("like a baseline finding, a dropped one or a candidate with any other latest verdict is left out with no count"
@@ -3419,9 +3420,11 @@ def test_report_md_describes_knight_report_12():
     from knight import report
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
-    assert report.NO_DISGUISE == (*report.NO_WITHHELD, "knight.report/11") and report.BEFORE_13 == (*report.NO_DISGUISE, "knight.report/12") and report.RENDERER == "knight.report/13"
+    assert report.NO_DISGUISE == (*report.NO_WITHHELD, "knight.report/11") and report.BEFORE_13 == (*report.NO_DISGUISE, "knight.report/12")
+    assert report.NO_COUNTS == (*report.BEFORE_13, "knight.report/13")
+    assert report.RENDERER == "knight.report/14"
     assert "So is the reason a tester confirmed a business logic finding with, which no report before `knight.report/12` holds." in flat
-    assert "A new report renders at `knight.report/13`." in flat and "a report `knight.report/1` to `knight.report/12` wrote renders and lints as before" in flat
+    assert "A new report renders at `knight.report/14`." in flat and "a report `knight.report/1` to `knight.report/13` wrote renders and lints as before" in flat
     seven = flat.split("**Section 7,", 1)[1].split("**Section 8,", 1)[0]
     nine = flat.split("**Section 9,", 1)[1].split("## ", 1)[0]
     assert "from `knight.report/12` on, a \"Not crawled whole\" line for each done stealth crawl" in seven
@@ -3429,6 +3432,44 @@ def test_report_md_describes_knight_report_12():
                                               "a page it could not leave with no fresh one to go on in"))
     assert "From `knight.report/12` on, after the lines of the calls the egress proxy and the recording relay carried, one \"Disguised call\" line" in nine
     assert "From `knight.report/12` on, a stealth call's fingerprint SHA-256 and disguise seed are keyed `P-` handles too" in flat
+
+
+def test_report_md_says_which_renderer_prints_the_sign_in_row():
+    from knight import report
+
+    flat = " ".join((ROOT / "docs" / "report.md").read_text(encoding="utf-8").split())
+    section7 = flat.split("**Section 7,", 1)[1].split("**Section 8,", 1)[0]
+    assert re.search(r"`knight\.report/12` to `/14` print `BY_DESIGN_12`", section7) and "signs in only with a test account the signed scope names" in section7
+    assert "says that exploit class web work no signed approval named did not run" in section7
+    assert [area for area, _reason in report.BY_DESIGN_12] == [area for area, _reason in report.BY_DESIGN_6]
+
+
+def test_report_md_describes_knight_report_14():
+    """Section 7 and the summary say how much of what a scan asked got an answer, and only
+    a later whole run of the same job takes the line off. docs/report.md and docs/ci.md say so. Failed before."""
+    from knight import asked, report
+
+    flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
+    assert report.RENDERER == "knight.report/14" and report.NO_COUNTS[-1] == "knight.report/13"
+    assert "`knight.report/14` says how much of what a scan asked got an answer" in flat
+    assert "a report `knight.report/1` to `knight.report/12` wrote renders and lints as before" in flat and "A new report renders at `knight.report/14`." in flat
+    section7 = flat.split("**Section 7,", 1)[1].split("**Section 8,", 1)[0]
+    for said in ('from `knight.report/14` on, a "Not fully tested" line', 'a "No answer shown" line', "the same lane, tool, profile, target, resolved address and every input",
+                 "a firewall that drops a packet and a target that stopped answering look the same", "`asked.left_open`"):
+        assert said in section7, said
+    assert callable(asked.left_open) and callable(asked.state)
+    # The page named knight.report/10 as the renderer new reports take in one place and /12 in another.
+    assert re.findall(r"\(`(knight\.report/[0-9]+)` is the renderer new reports take\)", flat) == [report.RENDERER]
+    for said in ("From `knight.report/14` on the web lane's findings open with a line that names all three proofs",
+                 "From `knight.report/14` on that sentence says that no alert was pulled", 'a "Login not known" line', "in one count as other results",
+                 "no list names a blind probe no callback confirmed", "`BEFORE_YOU_SIGN`", "counts the findings shown fixed and those not shown fixed",
+                 "takes it off, and such a crawl gets no \"Not fully tested\" line beside it"):
+        assert said in flat, said
+    assert report.BEFORE_YOU_SIGN and "tells the tester to run nmap" not in flat
+    # An old fixed that rested on a refusal is marked in section 6 and signed in a list of its own.
+    assert 'is listed as "Not shown fixed"' in flat and "`not_shown_fixed`" in flat
+    ci = " ".join((ROOT / "docs" / "ci.md").read_text().split())
+    assert "`knight/coverage/not_whole`" in ci and "`knight/coverage/target_unanswered`" in ci and "`knight/coverage/login_not_known`" in ci
 
 
 def _browser_isolation_adr() -> str:

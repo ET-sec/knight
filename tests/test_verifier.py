@@ -340,7 +340,7 @@ def test_a_report_names_an_older_drop_that_a_no_of_a_signer_no_longer_listed_wou
 
 
 @needs_opa
-def test_a_report_of_an_older_drop_names_it_on_standard_error_alone(verified, home, docker, monkeypatch, tmp_path, capsys):
+def test_a_report_of_an_older_drop_names_it_on_standard_error_and_beside_the_drop(verified, home, docker, monkeypatch, tmp_path, capsys):
     dropped = dropped_on_blocks(verified, docker, monkeypatch)
     (tmp_path / "out").mkdir()
     notes = Path(__file__).parent / "fixtures" / "report" / "notes-lab.yaml"
@@ -350,7 +350,8 @@ def test_a_report_of_an_older_drop_names_it_on_standard_error_alone(verified, ho
     out, err = capsys.readouterr()
     assert {line.split()[1] for line in err.splitlines() if " on replies that do not settle it today" in line} == dropped
     (kept,) = [path for path in (tmp_path / "out").iterdir() if path.suffix == ".md"]
-    assert "settle it today" not in out + kept.read_text(encoding="utf-8")
+    # From knight.report/14 on the report says it too, once for each. Before, a client read a drop on three refusals as one that held.
+    assert "settle it today" not in out and kept.read_text(encoding="utf-8").count("do not settle it today") == len(dropped)
 
 
 @needs_opa

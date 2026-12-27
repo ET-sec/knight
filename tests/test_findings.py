@@ -2776,7 +2776,7 @@ def test_a_pyrit_verdict_fills_a_pyrit_reproduce_block_and_no_other_work_is_fill
 # --- the lane table: one row per lane a finding can have ---------------------------------------
 
 LANE_PARTS = ("name", "field", "parsers", "build", "fold", "problems", "replay_call", "replay_calls", "judged_again", "blocks", "reported_after", "replayable", "listing", "section4_intro", "section4", "section6",
-              "section10", "replay_seqs", "verify", "replay_by", "part_by")
+              "section10", "replay_seqs", "verify", "replay_by", "part_by", "section4_intro_14")
 
 
 def test_the_lane_table_holds_exactly_the_lanes_the_finding_schema_allows():
@@ -2802,6 +2802,7 @@ def test_each_row_of_the_lane_table_has_every_part():
         assert callable(row.section10) and callable(row.replay_seqs), lane
         assert callable(row.listing), lane
         assert isinstance(row.section4_intro, str) and row.section4_intro, lane
+        assert row.section4_intro_14 is None or (row.section4_intro_14 and row.section4_intro_14 != row.section4_intro), lane
         # A lane knight verify does not replay has no hook.
         assert row.replayable is None or callable(row.replayable), lane
         # A row that chooses its replay call or part by the finding's source has a function for it (the mcp row).
@@ -8842,6 +8843,23 @@ def test_a_reproduced_retest_of_a_verified_finding_and_a_fixed_retest_of_a_fixed
     retest("finding_retest_fixed", by_id(f["id"]), [retested("40018-negative.jsonl", "r3")])
     got = by_id(f["id"])
     assert got["status"] == "fixed" and got["verification"]["chain_seq"] == first["seq"]
+    # A reader that asks for `older` keeps the first of two sound fixes too.
+    older: list[str] = []
+    (got,) = findings.collect(ENGAGEMENT, older=older)
+    assert (got["verification"]["chain_seq"], older) == (first["seq"], [])
+
+
+def test_a_fixed_retest_of_a_fixed_finding_is_held_to_the_schema_before_it_is_written(home):
+    # knight findings and report 12 may take the later entry's block, and a block that breaks the schema stops
+    # every listing for good. Failed before: the writer found no move from fixed to fixed and checked nothing.
+    f = sql_verified()
+    retest("finding_retest_fixed", f, [retested("40018-negative.jsonl", "r1")])
+    held = by_id(f["id"])
+    e = retest("finding_retest_fixed", held, [retested("40018-negative.jsonl", "r2")])
+    ref, entries = e["data"]["replay_entry"], audit.entries(ENGAGEMENT)
+    assert verifier._moved_problem(held, e["data"], ref, entries, None, "finding_retest_fixed") is None
+    wrong = verifier._moved_problem(held, {**e["data"], "reason": "x" * 513}, ref, entries, None, "finding_retest_fixed")
+    assert wrong is not None and wrong.startswith(f"finding {f['id']} would break ")
 
 
 @pytest.mark.parametrize("before", ["verified", "fixed"])

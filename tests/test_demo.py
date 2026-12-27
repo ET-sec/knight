@@ -1579,7 +1579,7 @@ def test_the_golden_demo_reports_hold_the_joust_section_in_both_tiers():
     fidelities = list(dict.fromkeys(e["data"]["fidelity"] for e in recorded))
     claims = {}
     for tier, raw in _golden_tiers().items():
-        assert b"Renderer\\: `knight.report/13`" in raw, tier
+        assert b"Renderer\\: `knight.report/14`" in raw, tier
         text = text_of(section(raw, 5).encode())
         assert "Detection scoring comes in milestone M4" not in text and "Falco alerts Knight read from a file" in text, tier
         rows = index_rows(raw)

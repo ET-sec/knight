@@ -921,6 +921,7 @@ ROWS: tuple[Row, ...] = (
         sites=(
             ('src/knight/cli.py', '_quiet_stdout'),
             ('src/knight/modelpipe.py', 'decoded'),
+            ('src/knight/counting.py', '_read'),
             ('src/knight/parserchild.py', 'canary_shut_in'),
             ('src/knight/reader.py', 'decoded'),
             ('src/knight/sandbox.py', 'parse'),

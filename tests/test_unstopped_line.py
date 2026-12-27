@@ -166,10 +166,10 @@ SECOND_XML = NMAP_XML.replace(b"172.18.0.2", b"172.18.0.3")
 # The keys of a stalled call's run record and of its chain entry's data, as main writes them: this branch adds a
 # terminal line and must add no key to either. Read from main eb1e88a5 running this same stalled call
 # (knight.__file__ a worktree at eb1e88a5); The Joust adds attack_ids and
-# source_address to both.
+# source_address to both. What a call says of how much of it got an answer adds extraports and requests to the record.
 RECORD_KEYS = {"approval_basis", "argv", "assets", "attack_ids", "call", "call_id", "cleanup", "daemon", "egress", "evidence_sha256",
-               "exec_sha256", "exit_code", "guard_image_id", "image", "image_id", "members", "output", "pages", "parser",
-               "parser_sandbox", "plan", "profile_id", "reasons", "resolve", "resolve_image", "resolve_image_id",
+               "exec_sha256", "exit_code", "extraports", "guard_image_id", "image", "image_id", "members", "output", "pages", "parser",
+               "parser_sandbox", "plan", "profile_id", "reasons", "requests", "resolve", "resolve_image", "resolve_image_id",
                "runtime", "seconds", "source_address", "start_entry", "status", "time", "unstopped"}
 ENTRY_KEYS = {"approval_basis", "args_sha256", "attack_ids", "call_id", "claim_refused", "cleanup", "daemon", "decoy",
               "evidence_sha256", "lane", "lane_stopped", "plan", "profile", "reasons", "record", "record_sha256",

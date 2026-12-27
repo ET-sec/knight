@@ -41,6 +41,8 @@ TARGET = "juice-shop.lab.test"
 OLDER = ("knight.report/1", "knight.report/2", "knight.report/3")
 # Section 5 as those renderers write it, and as knight.report/4 writes it for a chain with no verdict.
 FIXED = "Detection scoring comes in milestone M4; this report holds no detection results."
+# The same from knight.report/14 on.
+NO_PULL = "No alert was pulled in this engagement, so no detection was scored."
 # The file a second pull read, by its SHA-256.
 # The files two pulls read, by their SHA-256: the first pull's, and a later one's.
 PULL_SHA, LATER_SHA = "a" * 64, "b" * 64
@@ -210,8 +212,9 @@ def test_report_4_section_5_names_pulls_that_wrote_no_verdict_and_counts_their_s
     # A renderer written before the Joust keeps its fixed sentence, and a report pinned before the pull keeps it too.
     for renderer in OLDER:
         assert fact_lines(r.render(r.build(ENGAGEMENT, scoped[0], None, r.load_notes(NOTES), renderer=renderer), "full"), 5) == []
-    before = r.render(r.build(ENGAGEMENT, scoped[0], blind["seq"] - 1, r.load_notes(NOTES)), "full")
-    assert text_of(section(before, 5).encode()).split("\n", 1)[1].strip() == FIXED
+    for renderer, said in ((r.RENDERER, NO_PULL), (r.NO_COUNTS[-1], FIXED)):
+        before = r.render(r.build(ENGAGEMENT, scoped[0], blind["seq"] - 1, r.load_notes(NOTES), renderer=renderer), "full")
+        assert text_of(section(before, 5).encode()).split("\n", 1)[1].strip() == said, renderer
 
 
 @needs_opa
@@ -587,7 +590,7 @@ def joust_lab(tmp_path, keys, signed, docker, monkeypatch) -> tuple[Path, Path, 
 def joust_section(raw: bytes, written: list[dict]) -> None:
     """Section 5 of a tier is the Joust section over `written`: one step line per verdict in chain order, each a claim
     on its verdict entry and its call entry, one count line per fidelity and the line of steps no verdict names."""
-    assert FIXED not in text_of(section(raw, 5).encode())
+    assert FIXED not in text_of(section(raw, 5).encode()) and NO_PULL not in text_of(section(raw, 5).encode())
     assert [seqs_of(raw, cid) for _shown, cid in steps_shown(raw)] == [{e["seq"], e["data"]["call_entry"]} for e in written]
     fidelities = list(dict.fromkeys(e["data"]["fidelity"] for e in written))
     counts = rows_with(raw, 5, "Fidelity ")
@@ -606,14 +609,14 @@ def alert_words(alert: str) -> list[str]:
 def test_the_golden_lab_joust_reports_match(home, tmp_path, keys, signed, docker, monkeypatch):  # noqa: F811
     assert not set(JOUST_GOLDEN.values()) & MAIN_RENDERS
     path, pub, _before, written = joust_lab(tmp_path, keys, signed, docker, monkeypatch)
-    # The committed pair is the default renderer's, since knight report render (test below) names no renderer: that is knight.report/13, which lists
+    # The committed pair is the default renderer's, since knight report render (test below) names no renderer: that is knight.report/14, which lists
     # the Joust's verdicts in section 5 as knight.report/4 does and adds no isolation basis line over a chain with no knight-net call.
     full, clean = render_sign_lint(ENGAGEMENT, path, keys[0], pub, tmp_path / "out")
     golden(JOUST_GOLDEN["full"], full.read_bytes())
     golden(JOUST_GOLDEN["sanitized"], clean.read_bytes())
     full, clean = full.read_bytes(), clean.read_bytes()
     for raw in (full, clean):
-        assert b"Renderer\\: `knight.report/13`" in raw
+        assert b"Renderer\\: `knight.report/14`" in raw
         joust_section(raw, written)
     assert [cid for _shown, cid in fact_lines(clean, 5)] == [cid for _shown, cid in fact_lines(full, 5)]
     # The sanitized tier names no target or address a verdict holds, and no tier holds text an alert carried.

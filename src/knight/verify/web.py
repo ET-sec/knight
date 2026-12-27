@@ -890,6 +890,10 @@ def judge_retest(finding: Mapping[str, Any], responses: Sequence[Any], *, settle
     doubled, failed, cut short, a redirect, an error or an empty page, or the row takes no control send at all (decision
     R2: nothing then shows the target answered normally). One failed request never means fixed. `judge` is not used
     for the control: it reads one only on a reproduced payload, and a fix is a payload that did not reproduce.
+
+    From knight.report/14 on a report asks this again at each render, to say whether an old fix is shown. So a change in
+    what settles a retest takes a new report version, and the older versions must keep the judge they were signed under, or a
+    signed report lints as changed (docs/report.md).
     """
     why = replayable(finding)
     row = _row(finding) if why is None else None

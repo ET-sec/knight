@@ -160,6 +160,51 @@ def test_a_finding_that_came_back_refuses_no_document(home, signed, tmp_path):
     assert one["properties"]["verdict_result"] == "reproduced"
 
 
+def test_a_finding_called_fixed_and_not_shown_fixed_is_an_open_result(home, signed, monkeypatch, tmp_path):
+    # A code scanning view closes an alert that is missing from the next file as fixed. SARIF names no rule for a
+    # finding of ZAP's active scan, so this one is in the count of those it left out. Failed before: nothing in the file said it.
+    from test_report import older_fixed
+
+    older_fixed(monkeypatch, tmp_path)
+    (left,) = [r for r in results(document(signed)) if r["ruleId"] == "knight/coverage/other_source"]
+    assert left["kind"] == "open" and left["properties"] == {"findings_left_out": 1}
+
+
+def test_a_verified_finding_whose_replies_settle_nothing_today_says_so_in_its_message(home, signed, monkeypatch, tmp_path):
+    # The report said it beside the finding, and a dashboard that reads this file was told it was verified. Failed before.
+    from knight import report
+    from test_report import old_verdict
+
+    monkeypatch.setattr(sarif(), "exported", lambda f: True)
+    old_verdict(monkeypatch, tmp_path, "finding_replayed")
+    (got,) = finding_results(document(signed))
+    assert got["kind"] == "fail" and got["message"]["text"].endswith("by replaying it with a second tool." + report.DOUBTFUL["verified"])
+    twelve = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer="knight.report/12")
+    (was,) = finding_results(sarif().document(twelve, scope.verify(*signed)))
+    assert was["message"]["text"].endswith("by replaying it with a second tool.") and {**was, "message": None, "ruleIndex": None} == {**got, "message": None, "ruleIndex": None}
+
+
+def test_a_finding_a_later_retest_shows_fixed_is_no_open_result(home, signed, monkeypatch, tmp_path):
+    # The way out of the mark. Passed before this commit too, when nothing was marked.
+    from test_report import older_fixed, retest_again
+
+    retest_again(older_fixed(monkeypatch, tmp_path)[0])
+    assert [r for r in results(document(signed)) if r["ruleId"] == "knight/coverage/other_source"] == []
+
+
+def test_an_exported_finding_not_shown_fixed_keeps_its_own_rule_and_place(home, signed, monkeypatch, tmp_path):
+    from test_report import older_fixed
+
+    # As above, with the finding's rule taken for one SARIF names.
+    monkeypatch.setattr(sarif(), "exported", lambda f: True)
+    f, _e = older_fixed(monkeypatch, tmp_path)
+    (got,) = finding_results(document(signed))
+    assert (got["kind"], got["level"], got["ruleId"]) == ("open", "none", sarif().rule_id(f))
+    assert got["message"]["text"].endswith("A retest called it fixed on replies that do not settle it today, so it is not shown fixed.")
+    assert got["properties"]["verdict_result"] == "not_shown_fixed"
+    assert got["partialFingerprints"][sarif().PRIMARY] == sarif().fingerprints(f)["primary"]
+
+
 def test_an_inconclusive_candidate_is_an_open_result(home, signed):
     f, _rep, _v, ftp, rep2, v2, _refused = mixed()
     # A third finding the verifier dropped is left out of SARIF.
@@ -247,14 +292,14 @@ def test_sarif_reads_the_by_design_table_of_the_models_renderer(home, signed):
     # table /1 to /4 printed for a model of one of them.
     scan()
     for renderer in ("knight.report/3", "knight.report/5", "knight.report/6", "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10",
-                     "knight.report/11", "knight.report/12", "knight.report/13"):
+                     "knight.report/11", "knight.report/12", "knight.report/13", "knight.report/14"):
         model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=renderer)
         rows, sha = report.by_design(renderer)
         design = [r for r in coverage_results(sarif().document(model, scope.verify(*signed))) if r["kind"] == "notApplicable"]
         assert [r["message"]["text"] for r in design] == [f"Not tested by design: {area}: {reason}" for area, reason in rows], renderer
         assert all(r["properties"] == {"by_design_sha256": sha} for r in design), renderer
     assert len(report.by_design("knight.report/6")[0]) == len(report.BY_DESIGN) + 2
-    assert report.by_design("knight.report/7") == report.by_design("knight.report/8") == report.by_design("knight.report/9") == report.by_design("knight.report/10") == report.by_design("knight.report/11") == report.by_design("knight.report/6") != report.by_design("knight.report/12")
+    assert report.by_design("knight.report/7") == report.by_design("knight.report/8") == report.by_design("knight.report/9") == report.by_design("knight.report/10") == report.by_design("knight.report/11") == report.by_design("knight.report/6") != report.by_design("knight.report/12") == report.by_design("knight.report/14")
 
 
 def coverage_prints(signed, rule="knight/coverage/refused"):
@@ -582,7 +627,7 @@ def test_a_finding_on_a_target_the_scope_does_not_name_raises_and_a_decoy_gets_n
     design = report.by_design(model.renderer)
     named = [r for r in (sarif()._coverage(sc, line, {}, design) for line in seven.lines) if r is not None and r["kind"] == "open"]
     hidden = [r for r in (sarif()._coverage(decoy, line, {}, design) for line in seven.lines) if r is not None and r["kind"] == "open"]
-    assert [r["ruleId"] for r in named] == [r["ruleId"] for r in hidden] == ["knight/coverage/refused"]
+    assert [r["ruleId"] for r in named] == [r["ruleId"] for r in hidden] == ["knight/coverage/refused", "knight/coverage/not_whole"]
     assert all("locations" in r for r in named) and not any("locations" in r for r in hidden)
 
 
@@ -916,6 +961,9 @@ WEB_ONLY_6 = {"verified_csp": "24ca0832e885fed30db79e53274661f11f0277c2fffda187a
 # Of a knight.report/12 model, whose by-design rows on exploit class work and on signing in say what is true.
 WEB_ONLY_12 = {"verified_csp": "557a51b3383ce3a6a0cea2e584a3596a215e31fc652d260fac7cab38f9f6fcf5",
                "mixed": "70adf72a49316831ab868cc5bbae1bbcc5ae93189892df3413de179f2f2a9fd6"}
+# Of a knight.report/14 model, whose section 7 also names the calls with no sound count of answers and holds newer by-design rows.
+WEB_ONLY_14 = {"verified_csp": "cdef91b1ba618ab9c5d67583cbd06bbbf0df4e2ff0121b1b84b09df079775798",
+               "mixed": "64f7c3ed8ceeddaabf8312e8e2dde49dc78af6a8f6e39fb8002a94ac38fd5495"}
 
 
 def normal_bytes(doc):
@@ -956,12 +1004,17 @@ def test_with_no_other_lane_the_web_sarif_is_byte_for_byte_what_it_was(home, sig
     assert hashlib.sha256(normal_bytes(sarif().document(five, scope.verify(*signed)))).hexdigest() == WEB_ONLY[fixture]
     ten = sarif().document(report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer="knight.report/10"), scope.verify(*signed))
     assert hashlib.sha256(normal_bytes(ten)).hexdigest() == WEB_ONLY_6[fixture]
-    doc = document(signed)
-    assert hashlib.sha256(normal_bytes(doc)).hexdigest() == WEB_ONLY_12[fixture]
+    twelve = sarif().document(report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer="knight.report/12"), scope.verify(*signed))
+    assert hashlib.sha256(normal_bytes(twelve)).hexdigest() == WEB_ONLY_12[fixture]
     # Two by-design rows are all that knight.report/12 moves.
-    moved = [(old["message"]["text"], new["message"]["text"]) for old, new in zip(results(ten), results(doc), strict=True) if old["message"] != new["message"]]
+    moved = [(old["message"]["text"], new["message"]["text"]) for old, new in zip(results(ten), results(twelve), strict=True) if old["message"] != new["message"]]
     assert [new.split(":")[1].strip() for _old, new in moved] == ["Exploit class web work", "Authenticated testing"]
-    assert [r for r in results(ten) if r["ruleId"] != "knight/coverage/by_design"] == [r for r in results(doc) if r["ruleId"] != "knight/coverage/by_design"]
+    assert [r for r in results(ten) if r["ruleId"] != "knight/coverage/by_design"] == [r for r in results(twelve) if r["ruleId"] != "knight/coverage/by_design"]
+    doc = document(signed)
+    assert hashlib.sha256(normal_bytes(doc)).hexdigest() == WEB_ONLY_14[fixture]
+    # The calls not shown to have tested their target in full are all that knight.report/14 adds.
+    old, new = ([r for r in results(d) if r["kind"] != "notApplicable"] for d in (twelve, doc))
+    assert {r["ruleId"] for r in new if r["ruleId"] not in {o["ruleId"] for o in old}} == {"knight/coverage/not_whole"}
     assert set(doc["runs"][0]["properties"]) == {"head", "scope_sha256"} and other_lane_results(doc) == []
 
 
@@ -1311,3 +1364,65 @@ def test_sarif_reads_a_garak_candidate_under_report_6_alone(verified, home, monk
     assert seen and set(seen) == {True}, seen
     assert doc["runs"][0]["properties"]["other_lanes"] == {"ai": {"findings": 1, "verified": 0}}
 
+
+
+def test_a_target_that_left_checks_unanswered_is_one_open_result_for_each_place(home, signed):
+    # Before, SARIF knew neither line's first words, so each would have fallen through to
+    # not_tested with no place, and two counts of one place were two results with one fingerprint.
+    from test_report import asked_of
+
+    asked_of("n1", requests={"asked": 100, "unanswered": 3})
+    asked_of("n2", requests={"asked": 100, "unanswered": 40})
+    asked_of("n3", tool="naabu")
+    open_ = [r for r in coverage_results(document(signed)) if r["ruleId"] == "knight/coverage/not_whole"]
+    assert len(open_) == 2 and len({r["partialFingerprints"]["knight/primary/v1"] for r in open_}) == 2
+    assert all((r["kind"], r["level"]) == ("open", "none") and r["locations"] for r in open_)
+    assert [len(r["properties"]["chain_entries"]) for r in open_] == [2, 1]
+    assert {r["message"]["text"] for r in open_} == {sarif().COVERAGE_TEXT["not_whole"]}
+
+
+@pytest.mark.parametrize("kept", [
+    {"requests": {"asked": 100, "unanswered": 0}, "net_relay": {"connections": 100, "refused": 2, "failed": 0, "local": 0}},
+    {"requests": {"asked": 0, "unanswered": 0}},
+    {"requests": {"asked": 100, "unanswered": 3}},
+], ids=["a-loss-on-knights-side", "nothing-to-check", "checks-unanswered"])
+def test_the_text_of_a_place_not_fully_tested_is_true_whoever_lost_the_answer(home, signed, kept):
+    # It said the target had left checks unanswered, of a connection Knight's own relay refused too.
+    from test_report import asked_of
+
+    asked_of("n1", **kept)
+    (open_,) = [r for r in coverage_results(document(signed)) if r["ruleId"] == "knight/coverage/not_whole"]
+    assert open_["message"]["text"] == "A call here is not shown to have tested its target in full; section 7 of the report says why."
+
+
+@pytest.mark.parametrize("prefix", ["Not mapped whole: ", "Not crawled whole: "])
+def test_a_map_or_crawl_not_whole_names_its_target_in_a_result_of_its_own(prefix):
+    # SARIF knew neither line's first words, so each fell through to not_tested with no place, and two sites shared
+    # one fingerprint: a dashboard showed one alert, for nobody.
+    from knight import report
+
+    sc = {"targets": ["one.lab.test", "two.lab.test"]}
+    got = []
+    for seq, host in enumerate(sc["targets"], 1):
+        line = report.Line("fact", (f"{prefix}target ", report.Value(host, "host"), ", lane web, 1 call: x."), report.Claim("call", ((seq, "0" * 64),), ()))
+        got.append(sarif()._coverage(sc, line, {seq: {}}, ((), "")))
+    assert [r["ruleId"] for r in got] == ["knight/coverage/not_whole"] * 2
+    assert [r["locations"][0]["logicalLocations"][0]["fullyQualifiedName"] for r in got] == sc["targets"]
+    assert len({r["partialFingerprints"][sarif().PRIMARY] for r in got}) == 2
+
+
+def test_a_target_no_call_shows_an_answer_of_is_an_open_result_of_its_own_rule(home, signed):
+    from test_report import asked_of
+
+    asked_of("n1", tool="naabu")
+    rules = [r["ruleId"] for r in coverage_results(document(signed))]
+    assert "knight/coverage/target_unanswered" in rules and "knight/coverage/target_not_finished" not in rules
+
+
+def test_a_platform_whose_login_is_unknown_is_an_open_result_of_its_own_rule(home, signed, monkeypatch):
+    # Failed before: no such line, and with the line alone it would have been not_tested with no place.
+    from test_report import probed
+
+    probed(monkeypatch, "p1", ("n8n", "unknown"))
+    (got,) = [r for r in coverage_results(document(signed)) if r["ruleId"] == "knight/coverage/login_not_known"]
+    assert got["kind"] == "open" and got["locations"][0]["logicalLocations"][0]["fullyQualifiedName"] == "juice-shop.lab.test"

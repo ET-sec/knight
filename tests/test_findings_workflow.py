@@ -710,8 +710,10 @@ def test_version_12_is_the_first_report_to_say_a_rejection_stands_by_knights_own
     """Failed before its fix: lint told of such a rejection, and no version of the report did."""
     from knight import report
 
-    assert report._told_stands(report.RENDERER) == (audit.BY_CHAIN, audit.BY_NOTE)
-    assert {report._told_stands(r) for r in report.NO_DISGUISE} == {(audit.BY_CHAIN,)}
+    # From version 12 on, a report tells both ways a rejection can stand.
+    told = {int(r.rpartition("/")[2]): report._told_stands(r) for r in report.RENDERERS}
+    assert {11, 12, 13} < set(told) and report._told_stands(report.RENDERER) == (audit.BY_CHAIN, audit.BY_NOTE)
+    assert told == {n: (audit.BY_CHAIN,) if n < 12 else (audit.BY_CHAIN, audit.BY_NOTE) for n in told}
 
 
 def test_the_chain_records_each_pin_as_it_is_set_and_whom_one_took_off(home, verified):
