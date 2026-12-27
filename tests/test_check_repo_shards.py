@@ -249,13 +249,13 @@ def test_a_shard_job_key_that_could_change_what_it_runs_is_reported(shards, key,
     def soften(doc):
         doc["jobs"]["unit-3"][key] = value
 
-    assert shards(soften) == [f"{CI}: shard unit-3 sets {key}; a shard job has only runs-on, timeout-minutes, outputs,"
-                              " steps and the one if that skips it on a pull request, so nothing around its steps changes"
+    assert shards(soften) == [f"{CI}: shard unit-3 sets {key}; a shard job has only runs-on, timeout-minutes, outputs"
+                              " and steps, so nothing around its steps changes"
                               " what they run"]
 
 
-# The shards run on every event. The rule still accepts the form ci.yml had before, where each skipped on a pull request
-# through this one `if` and policy's first step passed one only when every shard was skipped.
+# The shards run on every event. Once each skipped on a pull request through this one `if`, and policy's first step passed one
+# only when every shard was skipped.
 SKIP_ON_PULL_REQUEST = "github.event_name != 'pull_request'"
 
 
@@ -284,33 +284,23 @@ def test_an_if_on_one_shard_is_refused_whatever_it_says(shards, value):
     def one(doc):
         doc["jobs"]["unit-1"]["if"] = value
 
-    errors = shards(one)
-    assert any("first step of the policy job must be exactly this" in e for e in errors), errors
-    assert sum("differs from the shard template at if" in e for e in errors) == len(SHARDS) - (value == SKIP_ON_PULL_REQUEST), errors
+    assert shards(one) == [f"{CI}: shard unit-1 sets if; a shard job has only runs-on, timeout-minutes, outputs and steps, so nothing"
+                           " around its steps changes what they run"]
 
 
-def _skips(doc, shards=SHARDS, policy=True):
-    """ci.yml in the form it had before: the one `if` on `shards`, and policy's first step with its pull request branch."""
-    for shard in shards:
-        doc["jobs"][shard]["if"] = SKIP_ON_PULL_REQUEST
-    if policy:
-        doc["jobs"]["policy"]["steps"][0] = check_repo_facts().gate_step(list(SHARDS), skips=True)
+def test_the_form_where_the_shards_skip_a_pull_request_is_refused_whole(shards):
+    """It was accepted while ci.yml changed over. Failed before: that form passed, so a pull request could have brought the skip back."""
+    def before(doc):
+        for shard in SHARDS:
+            doc["jobs"][shard]["if"] = SKIP_ON_PULL_REQUEST
+        step = doc["jobs"]["policy"]["steps"][0]
+        step["name"] += ", or on a pull request every shard was skipped"
+        step["env"] = {"EVENT_NAME": "${{ github.event_name }}", **step["env"]}
+        step["run"] = 'if [ "$EVENT_NAME" = pull_request ]; then\n  exit 0\nfi\n' + step["run"]
 
-
-def test_the_form_before_is_still_accepted_whole(shards):
-    assert shards(_skips) == []
-
-
-@pytest.mark.parametrize("change, count", [
-    (lambda doc: _skips(doc, shards=()), 1),
-    (lambda doc: _skips(doc, policy=False), 1),
-    (lambda doc: _skips(doc, shards=SHARDS[1:]), 1),
-    (lambda doc: _skips(doc, shards=SHARDS[:1], policy=False), 5),
-], ids=["policy-still-lets-a-skip-through", "the-shards-still-skip", "one-shard-runs-alone", "one-shard-still-skips"])
-def test_the_two_forms_never_mix(shards, change, count):
-    errors = shards(change)
-    assert len(errors) == count, errors
-    assert all("first step of the policy job must be exactly this" in e or "differs from the shard template at if" in e for e in errors), errors
+    errors = shards(before)
+    assert len(errors) == len(SHARDS) + 1 and sum("sets if;" in e for e in errors) == len(SHARDS), errors
+    assert "first step of the policy job must be exactly this" in errors[0] and "on every event" in errors[0], errors[0]
 
 
 @pytest.mark.parametrize("change", [
@@ -618,8 +608,8 @@ def test_a_fourth_shard_off_the_template_is_reported(shards, key, value):
         _reshape(doc, 4, SHAPES[4])
         doc["jobs"]["unit-4"][key] = value
 
-    assert shards(soften) == [f"{CI}: shard unit-4 sets {key}; a shard job has only runs-on, timeout-minutes, outputs,"
-                              " steps and the one if that skips it on a pull request, so nothing around its steps changes"
+    assert shards(soften) == [f"{CI}: shard unit-4 sets {key}; a shard job has only runs-on, timeout-minutes, outputs"
+                              " and steps, so nothing around its steps changes"
                               " what they run"]
 
 

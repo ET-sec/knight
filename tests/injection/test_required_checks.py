@@ -166,7 +166,6 @@ def test_a_gate_step_that_misses_a_shard_or_lets_one_through_fails_the_check() -
         "a skipped shard let through": [{**first, "run": first["run"].replace(f'test "${last}" = success', f'test "${last}" != failure')}, *steps[1:]],
         "one shard's result left out": [{**first, "run": first["run"].replace(f'test "${last}" = success', f'true "${last}" = success')}, *steps[1:]],
         "the event given to the step": [{**first, "env": {**first["env"], "EVENT_NAME": "${{ github.event_name }}"}}, *steps[1:]],
-        "the form from before, over shards that run": [facts.gate_step(list(SHARDS), skips=True), *steps[1:]],
     }
     for what, changed in mutants.items():
         assert changed != steps, what
@@ -246,12 +245,10 @@ def test_the_floor_is_read_from_its_own_file(tmp_path: Path) -> None:
     assert len(errors) == 1 and errors[0].startswith("scripts/ci-floor.toml: "), errors
 
 
-def _gate_run(facts: ModuleType, counts: list[str], results: list[str] | None = None,
-              event: str | None = None) -> subprocess.CompletedProcess[str]:
-    """The gate step's script, run by bash -e as GitHub runs a step, for these shard outputs. Given an `event`, it is the script
-    of the form from before, which reads one."""
-    step = facts.gate_step(list(SHARDS), floor=30, skips=event is not None)
-    env = {"PATH": os.environ.get("PATH", "")} | ({} if event is None else {"EVENT_NAME": event})
+def _gate_run(facts: ModuleType, counts: list[str], results: list[str] | None = None) -> subprocess.CompletedProcess[str]:
+    """The gate step's script, run by bash -e as GitHub runs a step, for these shard outputs."""
+    step = facts.gate_step(list(SHARDS), floor=30)
+    env = {"PATH": os.environ.get("PATH", "")}
     for shard, count, result in zip(SHARDS, counts, results or ["success"] * len(SHARDS), strict=True):
         env[facts.result_variable(shard)] = result
         env[facts.collected_variable(shard)] = count
@@ -260,38 +257,18 @@ def _gate_run(facts: ModuleType, counts: list[str], results: list[str] | None = 
                           check=False)
 
 
-def _gate_script(facts: ModuleType, counts: list[str], results: list[str] | None = None,
-                 event: str | None = None) -> int:
-    """The exit status of the gate step's script for these shard outputs, and on this event in the form from before."""
-    return _gate_run(facts, counts, results, event).returncode
+def _gate_script(facts: ModuleType, counts: list[str], results: list[str] | None = None) -> int:
+    """The exit status of the gate step's script for these shard outputs."""
+    return _gate_run(facts, counts, results).returncode
 
 
 SKIPPED = ["skipped"] * len(SHARDS)
 
 
-def test_the_form_from_before_passes_a_pull_request_only_when_every_shard_was_skipped() -> None:
-    facts = facts_module()
-    passed = _gate_run(facts, ["", "", "", "", ""], SKIPPED, "pull_request")
-    assert passed.returncode == 0
-    assert passed.stdout == ("On a pull request every unit test shard is skipped: the unit tests run in the daily run on"
-                             " main and on the developer's machine\n")
-    # A shard that ran on a pull request fails the step, whatever it ended in and whatever count it published.
-    for result in ("failure", "cancelled", "success", ""):
-        for i, shard in enumerate(SHARDS):
-            results = [*SKIPPED[:i], result, *SKIPPED[i + 1:]]
-            failed = _gate_run(facts, ["10", "10", "5", "3", "2"], results, "pull_request")
-            assert failed.returncode == 1, (result, shard)
-            assert failed.stdout == f"{shard} ended {result} on a pull request, where every unit test shard is skipped\n"
-    # On every other event a skipped shard fails the step, as before.
-    for event in ("schedule", "workflow_dispatch", "push", "", "pull_request_target", "Pull_Request"):
-        assert _gate_script(facts, ["", "", "", "", ""], SKIPPED, event) == 1, event
-        assert _gate_script(facts, ["10", "10", "5", "3", "2"], None, event) == 0, event
-
-
 def test_the_gate_script_of_shards_that_run_everywhere_passes_no_skip_on_any_event() -> None:
-    """The form where the shards run on a pull request too: the script reads no event, so nothing about one lets a shard through."""
+    """The script reads no event, so nothing about one lets a shard through."""
     facts = facts_module()
-    step = facts.gate_step(list(SHARDS), floor=30, skips=False)
+    step = facts.gate_step(list(SHARDS), floor=30)
     assert "EVENT_NAME" not in step["env"] and "skipped" not in step["run"] and "EVENT_NAME" not in step["run"]
     assert "skipped" not in step["name"] and step["run"].count("exit 1") == 2 * len(SHARDS) + 1 and "exit 0" not in step["run"]
 

@@ -3799,12 +3799,9 @@ SHARD_MODULE = re.compile(r"tests/[A-Za-z0-9_/]+\.py")
 # writes to GITHUB_OUTPUT when KNIGHT_SHARD_COUNT is 1 (tests/shardcount.py); the policy job fails when the shards
 # between them passed fewer than the floor (scripts/facts.py gate_step, GA-314).
 SHARD_STEP_ID = "pytest"
-# The shards have no `if`, so each runs on every event. The rule still accepts the form ci.yml had before, where each shard
-# skipped on a pull request through this one `if`, fixed in value, and the policy job's gate step passed one only when every
-# shard was skipped (scripts/facts.py shards_skip, gate_step); a change of its own takes it out.
-SHARD_IF = "github.event_name != 'pull_request'"
+# The shards have no `if`, so each runs on every event, a pull request too.
 SHARD_JOB = {"runs-on": "ubuntu-latest",
-             "outputs": {"collected": f"${{{{ steps.{SHARD_STEP_ID}.outputs.collected }}}}"}, "if": SHARD_IF}
+             "outputs": {"collected": f"${{{{ steps.{SHARD_STEP_ID}.outputs.collected }}}}"}}
 # The shapes the shards may take: how many shards the policy job needs, and the timeout-minutes every one of them has.
 # Three of 30 is the shape ci.yml held until the unit suite outgrew it (CI run 46540025582, 2026-11-30: unit-3 ran for
 # 46 minutes 36 seconds, and one runner took up to 1.72 times as long as another over the same modules). Four of 45
@@ -3885,11 +3882,10 @@ def is_test_module(name: str) -> bool:
 
 
 def shard_job(policy: dict, number: int, count: int, modules: list[str],
-              setup: tuple[dict, ...] | None = None, skips: bool = False) -> dict | str:
+              setup: tuple[dict, ...] | None = None) -> dict | str:
     """The one job unit test shard `number` of `count` may be: the `setup` steps, by default this repository's
     shard_setup, each action at the ref the policy job pins, then one pytest step over `modules`, with the
-    timeout-minutes SHARD_SHAPES gives `count` (None for a count it does not hold), and SHARD_IF only where the shards
-    skip on a pull request (`skips`, scripts/facts.py shards_skip). Only the module list differs from
+    timeout-minutes SHARD_SHAPES gives `count` (None for a count it does not hold). Only the module list differs from
     shard to shard. The policy job's own setup steps must equal `setup` too; a string names one it lacks, has twice, or
     has changed."""
     steps = []
@@ -3909,10 +3905,7 @@ def shard_job(policy: dict, number: int, count: int, modules: list[str],
     run = " ".join([*SHARD_RUN, *modules])
     steps.append({"name": f"Python unit tests, shard {number} of {count}", "id": SHARD_STEP_ID, "env": dict(SHARD_ENV),
                   "run": run})
-    job = {**SHARD_JOB, "timeout-minutes": SHARD_SHAPES.get(count), "outputs": dict(SHARD_JOB["outputs"]), "steps": steps}
-    if not skips:
-        del job["if"]
-    return job
+    return {**SHARD_JOB, "timeout-minutes": SHARD_SHAPES.get(count), "outputs": dict(SHARD_JOB["outputs"]), "steps": steps}
 
 
 def shard_shape(shards: list[str], jobs: dict) -> tuple[int | None, str | None]:
@@ -3991,7 +3984,7 @@ def check_shards(errors: list[str], tree: facts.Tree | None = None) -> None:
                 or not all(SHARD_MODULE.fullmatch(w) and is_test_module(w) for w in files)):
             errors.append(f"{CI}: shard {shard} runs pytest some other way; a shard runs `{' '.join(SHARD_RUN)}` followed only by test modules")
             continue
-        want = shard_job(ci["jobs"][facts.GATE], int(shard.split("-")[1]), len(shards), files, setup, facts.shards_skip(ci))
+        want = shard_job(ci["jobs"][facts.GATE], int(shard.split("-")[1]), len(shards), files, setup)
         if isinstance(want, str):
             errors.append(want)
             return
@@ -4000,12 +3993,12 @@ def check_shards(errors: list[str], tree: facts.Tree | None = None) -> None:
             if "timeout-minutes" in job:
                 want["timeout-minutes"] = job["timeout-minutes"]
         # Job keys reach every step: a job that may fail reports success to the job that needs it, a matrix changes
-        # how it runs and an if other than SHARD_IF whether it runs, env and defaults change what the pytest step runs,
+        # how it runs and an if whether it runs, env and defaults change what the pytest step runs,
         # a container or services change where, and a name of its own could be a second check called policy.
         extra = sorted(set(job) - set(want))
         if extra:
             errors.append(f"{CI}: shard {shard} sets {', '.join(extra)}; a shard job has only runs-on, timeout-minutes,"
-                          " outputs, steps and the one if that skips it on a pull request, so nothing around its steps"
+                          " outputs and steps, so nothing around its steps"
                           " changes what they run")
         # Every step is held to the template too, so no step may set the environment of the next, soften the pytest
         # step, or run an unpinned action or an unchecked OPA.
