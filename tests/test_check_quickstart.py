@@ -939,7 +939,7 @@ def test_the_check_runs_nothing(guide, monkeypatch):
 
 
 def test_the_policy_job_runs_the_check_after_the_demo_and_before_semgrep():
-    # The unit tests skip on a pull request, so only a CI step makes the check gate one; the policy job installs
+    # The policy job runs the check itself, so it gates a pull request whatever the shards run; the job installs
     # requirements-dev.txt, which knight.cli needs.
     steps = yaml.safe_load((REPO / CI).read_text())["jobs"]["policy"]["steps"]
     runs = [i for i, s in enumerate(steps) if "python scripts/check_quickstart.py" in str(s.get("run", ""))]

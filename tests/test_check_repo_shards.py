@@ -254,82 +254,63 @@ def test_a_shard_job_key_that_could_change_what_it_runs_is_reported(shards, key,
                               " what they run"]
 
 
-# The Actions minutes trim (2026-11-05): until the repository's debut the shards run in the daily run on main and in a
-# run by hand, and skip on a pull request. The policy job's gate step passes a pull request only when every shard
-# was skipped (tests/injection/test_required_checks.py).
+# The shards run on every event. The rule still accepts the form ci.yml had before, where each skipped on a pull request
+# through this one `if` and policy's first step passed one only when every shard was skipped.
 SKIP_ON_PULL_REQUEST = "github.event_name != 'pull_request'"
 
 
-def test_each_shard_skips_on_a_pull_request_with_the_one_if_the_template_holds():
+def test_each_shard_runs_on_a_pull_request_since_none_has_an_if():
+    """Failed before: each shard skipped on a pull request, and policy was green there with no unit test run."""
     doc = yaml.safe_load((REPO / CI).read_text())
-    assert _module(REPO).SHARD_JOB["if"] == SKIP_ON_PULL_REQUEST
     want = _module(REPO).shard_job(doc["jobs"]["policy"], 1, 3, ["tests/test_x.py"])
-    assert set(want) == {"runs-on", "timeout-minutes", "outputs", "steps", "if"}
-    assert want["if"] == SKIP_ON_PULL_REQUEST
+    assert set(want) == {"runs-on", "timeout-minutes", "outputs", "steps"}
     for shard in SHARDS:
-        assert doc["jobs"][shard]["if"] == SKIP_ON_PULL_REQUEST, shard
+        assert "if" not in doc["jobs"][shard], shard
+    assert "pull_request" in doc[True]
 
 
 @pytest.mark.parametrize("value", [
     None,
+    True,
     "false",
     "always()",
+    SKIP_ON_PULL_REQUEST,
     "github.event_name == 'pull_request'",
     "github.event_name != 'schedule'",
     "${{ github.event_name != 'pull_request' }}",
     "github.event_name != 'pull_request' || true",
-    "github.event_name != 'pull_request' && false",
-], ids=["dropped", "false", "always", "only-on-pull-requests", "skips-the-daily-run", "wrapped", "or-true",
-        "and-false"])
-def test_a_shard_if_other_than_the_one_that_skips_it_on_a_pull_request_is_reported(shards, value):
-    # The value is fixed, a wrapped form of the same test included, so no shard can skip the daily run, run on a pull
-    # request alone or never run.
-    def other(doc):
-        job = doc["jobs"]["unit-1"]
-        if value is None:
-            job.pop("if")
-        else:
-            job["if"] = value
-
-    assert shards(other) == [f"{CI}: shard unit-1 differs from the shard template at if; only its module list may"
-                             " change (scripts/check_repo.py shard_job)"]
-
-
-def _runs_everywhere(doc, shards=SHARDS, policy=True):
-    """ci.yml as it is once the shards run on a pull request too: no `if` on `shards`, and policy's first step without a skip."""
-    for shard in shards:
-        doc["jobs"][shard].pop("if")
-    if policy:
-        doc["jobs"]["policy"]["steps"][0] = check_repo_facts().gate_step(list(SHARDS), skips=False)
-
-
-def test_the_shards_may_run_on_a_pull_request_when_policy_wants_each_of_them_passed(shards):
-    """The workflow guard judges with main's copy of this check, so main has to take the new form before ci.yml has it.
-    Failed before: each shard differed from the template at `if`."""
-    assert shards(_runs_everywhere) == []
-
-
-@pytest.mark.parametrize("change, count", [
-    (lambda doc: _runs_everywhere(doc, policy=False), 1),
-    (lambda doc: _runs_everywhere(doc, shards=()), 1),
-    (lambda doc: _runs_everywhere(doc, shards=SHARDS[1:]), 5),
-    (lambda doc: _runs_everywhere(doc, shards=SHARDS[:1], policy=False), 1),
-], ids=["policy-still-lets-a-skip-through", "the-shards-still-skip", "one-shard-still-skips", "one-shard-runs-alone"])
-def test_the_two_forms_never_mix(shards, change, count):
-    errors = shards(change)
-    assert len(errors) == count, errors
-    assert all("first step of the policy job must be exactly this" in e or "differs from the shard template at if" in e for e in errors), errors
-
-
-@pytest.mark.parametrize("value", [SKIP_ON_PULL_REQUEST, "always()", "false", True, None])
-def test_with_the_shards_running_everywhere_an_if_on_one_is_refused_whatever_it_says(shards, value):
+], ids=["empty", "true", "false", "always", "the-old-skip", "only-on-pull-requests", "skips-the-daily-run", "wrapped", "or-true"])
+def test_an_if_on_one_shard_is_refused_whatever_it_says(shards, value):
     def one(doc):
-        _runs_everywhere(doc)
-        doc["jobs"]["unit-2"]["if"] = value
+        doc["jobs"]["unit-1"]["if"] = value
 
     errors = shards(one)
     assert any("first step of the policy job must be exactly this" in e for e in errors), errors
     assert sum("differs from the shard template at if" in e for e in errors) == len(SHARDS) - (value == SKIP_ON_PULL_REQUEST), errors
+
+
+def _skips(doc, shards=SHARDS, policy=True):
+    """ci.yml in the form it had before: the one `if` on `shards`, and policy's first step with its pull request branch."""
+    for shard in shards:
+        doc["jobs"][shard]["if"] = SKIP_ON_PULL_REQUEST
+    if policy:
+        doc["jobs"]["policy"]["steps"][0] = check_repo_facts().gate_step(list(SHARDS), skips=True)
+
+
+def test_the_form_before_is_still_accepted_whole(shards):
+    assert shards(_skips) == []
+
+
+@pytest.mark.parametrize("change, count", [
+    (lambda doc: _skips(doc, shards=()), 1),
+    (lambda doc: _skips(doc, policy=False), 1),
+    (lambda doc: _skips(doc, shards=SHARDS[1:]), 1),
+    (lambda doc: _skips(doc, shards=SHARDS[:1], policy=False), 5),
+], ids=["policy-still-lets-a-skip-through", "the-shards-still-skip", "one-shard-runs-alone", "one-shard-still-skips"])
+def test_the_two_forms_never_mix(shards, change, count):
+    errors = shards(change)
+    assert len(errors) == count, errors
+    assert all("first step of the policy job must be exactly this" in e or "differs from the shard template at if" in e for e in errors), errors
 
 
 @pytest.mark.parametrize("change", [

@@ -13,10 +13,8 @@ The shards are not required checks of their own, so `policy` stands for them:
 it runs with `if: always()`, since a job skipped because a job it needs failed
 is a skipped check, which GitHub counts as passed, and its first step fails
 unless every shard's result is exactly success (scripts/facts.py
-`gate_errors`). Until the repository's debut the shards skip on a pull
-request (the Actions minutes trim, 2026-11-05), and there the first step
-fails unless every shard's result is exactly skipped, so a shard that ran and
-failed still fails it.
+`gate_errors`), on a pull request as on every other run: the step reads no
+event, so a shard that was skipped fails it.
 
 The count alone would miss a check that comes from another workflow, since a
 pull request waits on every workflow it triggers. So these tests also hold
@@ -26,10 +24,7 @@ every other workflow to the triggers `schedule` and `workflow_dispatch`, as
 pull_request_target and scripts/check_repo.py holds byte for byte, and keep ci.yml's jobs from being
 switched on or off by the event that started the run, the daily schedule
 above all, whether an expression or a step's shell reads it, apart from the
-one freshness flag that `repo-checks` passes to scripts/check_repo.py, the
-one `if` each shard carries to skip on a pull request, and the policy gate
-step's read of the event, which scripts/check_repo.py `shard_job` and
-scripts/facts.py `gate_step` hold exactly. A job
+one freshness flag that `repo-checks` passes to scripts/check_repo.py. A job
 with a `strategy` matrix would add one check per entry under the same count,
 so no ci.yml job has one; a job that calls a reusable workflow gets the
 checks of that workflow's jobs, so no ci.yml job calls one. A required check
@@ -68,10 +63,6 @@ WORDS = {"ten": 10}
 
 # The one place a ci.yml job reads the schedule: the freshness flag of check_repo.py.
 FRESHNESS_FLAG = ("repo-checks", "${{ github.event_name == 'schedule' && '--strict-freshness' || '' }}")
-# The Actions minutes trim (2026-11-05): until the debut each shard skips on a pull request through this one if, and the
-# policy job's gate step reads the event to pass a pull request only when every shard was skipped.
-SKIP_ON_PULL_REQUEST = "github.event_name != 'pull_request'"
-GATE_EVENT = "${{ github.event_name }}"
 
 
 def facts_module() -> ModuleType:
@@ -118,28 +109,10 @@ def test_policy_passes_only_when_every_shard_passed() -> None:
         variable = facts.result_variable(shard)
         assert first["env"][variable] == "${{ needs.%s.result }}" % shard
         assert f'test "${variable}" = success ||' in first["run"]
-        assert f'  test "${variable}" = skipped ||' in first["run"]
-    # On a pull request one exit for each shard's result unless it was skipped; on any other event one for each shard's
-    # result, one for each shard's count, and one for the floor.
-    assert first["run"].count("exit 1") == 3 * len(SHARDS) + 1
-
-
-def test_policy_on_a_pull_request_passes_only_when_every_shard_was_skipped() -> None:
-    ci = workflows.load(CI)
-    first = ci["jobs"]["policy"]["steps"][0]
-    assert first["env"]["EVENT_NAME"] == GATE_EVENT
-    lines = first["run"].splitlines()
-    assert lines[0] == 'if [ "$EVENT_NAME" = pull_request ]; then'
-    block = lines[1:lines.index("fi")]
-    assert block[:len(SHARDS)] == [
-        f'  test "${facts_module().result_variable(s)}" = skipped || {{ echo "{s} ended'
-        f' ${facts_module().result_variable(s)} on a pull request, where every unit test shard is skipped"; exit 1; }}'
-        for s in SHARDS]
-    assert block[len(SHARDS):] == [
-        "  echo \"On a pull request every unit test shard is skipped: the unit tests run in the daily run on main and"
-        " on the developer's machine\"", "  exit 0"]
-    for shard in SHARDS:
-        assert ci["jobs"][shard]["if"] == SKIP_ON_PULL_REQUEST, shard
+        assert "if" not in ci["jobs"][shard], shard
+    # One exit for each shard's result, one for each shard's count, and one for the floor, whatever started the run.
+    assert first["run"].count("exit 1") == 2 * len(SHARDS) + 1
+    assert "exit 0" not in first["run"] and "skipped" not in first["run"] and "github.event" not in str(first)
 
 
 def _policy(ci: dict, **change: object) -> dict:
@@ -187,21 +160,13 @@ def test_a_gate_step_that_misses_a_shard_or_lets_one_through_fails_the_check() -
         "allowed to fail": [{**first, "continue-on-error": True}, *steps[1:]],
         "allowed to fail by an expression": [{**first, "continue-on-error": "${{ true }}"}, *steps[1:]],
         "switched off": [{**first, "if": "false"}, *steps[1:]],
-        # On a pull request the shards are skipped, and the step passes only then.
-        "a failed shard let through on a pull request":
-            [{**first, "run": first["run"].replace("= skipped ||", "!= success ||")}, *steps[1:]],
-        "any result let through on a pull request":
-            [{**first, "run": "".join(line for line in first["run"].splitlines(keepends=True)
-                                      if not line.startswith('  test "$RESULT_'))}, *steps[1:]],
-        "one shard's result left out on a pull request":
-            [{**first, "run": first["run"].replace(f'  test "${last}" = skipped', f'  true "${last}" = skipped')},
-             *steps[1:]],
-        "the event given as a literal": [{**first, "env": {**first["env"], "EVENT_NAME": "pull_request"}}, *steps[1:]],
-        "the event read from elsewhere":
-            [{**first, "env": {**first["env"], "EVENT_NAME": "${{ github.event.action }}"}}, *steps[1:]],
-        "the pull request branch taken on every event but the daily run":
-            [{**first, "run": first["run"].replace('[ "$EVENT_NAME" = pull_request ]', '[ "$EVENT_NAME" != schedule ]')},
-             *steps[1:]],
+        # The step reads no event, so no run is let off: a skipped shard fails it on a pull request too.
+        "a pull request let through before a result is read":
+            [{**first, "run": 'if [ "$GITHUB_EVENT_NAME" = pull_request ]; then exit 0; fi\n' + first["run"]}, *steps[1:]],
+        "a skipped shard let through": [{**first, "run": first["run"].replace(f'test "${last}" = success', f'test "${last}" != failure')}, *steps[1:]],
+        "one shard's result left out": [{**first, "run": first["run"].replace(f'test "${last}" = success', f'true "${last}" = success')}, *steps[1:]],
+        "the event given to the step": [{**first, "env": {**first["env"], "EVENT_NAME": "${{ github.event_name }}"}}, *steps[1:]],
+        "the form from before, over shards that run": [facts.gate_step(list(SHARDS), skips=True), *steps[1:]],
     }
     for what, changed in mutants.items():
         assert changed != steps, what
@@ -282,10 +247,11 @@ def test_the_floor_is_read_from_its_own_file(tmp_path: Path) -> None:
 
 
 def _gate_run(facts: ModuleType, counts: list[str], results: list[str] | None = None,
-              event: str = "schedule") -> subprocess.CompletedProcess[str]:
-    """The gate step's script, run by bash -e as GitHub runs a step, for these shard outputs on this event."""
-    step = facts.gate_step(list(SHARDS), floor=30)
-    env = {"PATH": os.environ.get("PATH", ""), "EVENT_NAME": event}
+              event: str | None = None) -> subprocess.CompletedProcess[str]:
+    """The gate step's script, run by bash -e as GitHub runs a step, for these shard outputs. Given an `event`, it is the script
+    of the form from before, which reads one."""
+    step = facts.gate_step(list(SHARDS), floor=30, skips=event is not None)
+    env = {"PATH": os.environ.get("PATH", "")} | ({} if event is None else {"EVENT_NAME": event})
     for shard, count, result in zip(SHARDS, counts, results or ["success"] * len(SHARDS), strict=True):
         env[facts.result_variable(shard)] = result
         env[facts.collected_variable(shard)] = count
@@ -295,15 +261,15 @@ def _gate_run(facts: ModuleType, counts: list[str], results: list[str] | None = 
 
 
 def _gate_script(facts: ModuleType, counts: list[str], results: list[str] | None = None,
-                 event: str = "schedule") -> int:
-    """The exit status of the gate step's script for these shard outputs on this event."""
+                 event: str | None = None) -> int:
+    """The exit status of the gate step's script for these shard outputs, and on this event in the form from before."""
     return _gate_run(facts, counts, results, event).returncode
 
 
 SKIPPED = ["skipped"] * len(SHARDS)
 
 
-def test_the_gate_script_on_a_pull_request_passes_only_when_every_shard_was_skipped() -> None:
+def test_the_form_from_before_passes_a_pull_request_only_when_every_shard_was_skipped() -> None:
     facts = facts_module()
     passed = _gate_run(facts, ["", "", "", "", ""], SKIPPED, "pull_request")
     assert passed.returncode == 0
@@ -466,11 +432,8 @@ def test_no_other_workflow_runs_on_a_pull_request() -> None:
 
 
 def test_no_ci_job_is_switched_by_the_schedule_but_the_freshness_flag() -> None:
-    # Besides the freshness flag, only each shard's skip on a pull request and the gate step's read of the event, which
-    # the shard template and the gate step hold exactly.
     ci = workflows.load(CI)
-    assert workflows.schedule_switches(ci) == [*((s, SKIP_ON_PULL_REQUEST) for s in SHARDS), ("policy", GATE_EVENT),
-                                               FRESHNESS_FLAG]
+    assert workflows.schedule_switches(ci) == [FRESHNESS_FLAG]
     switched = {"jobs": {"live": {"if": "github.event_name == 'schedule'", "steps": [{"run": "true"}]}}}
     assert workflows.schedule_switches(switched) == [("live", "github.event_name == 'schedule'")]
     step = {"jobs": {"policy": {"steps": [{"if": "${{ github.event_name != 'schedule' }}", "run": "true"}]}}}

@@ -3637,10 +3637,9 @@ SHARD_MODULE = re.compile(r"tests/[A-Za-z0-9_/]+\.py")
 # writes to GITHUB_OUTPUT when KNIGHT_SHARD_COUNT is 1 (tests/shardcount.py); the policy job fails when the shards
 # between them passed fewer than the floor (scripts/facts.py gate_step, GA-314).
 SHARD_STEP_ID = "pytest"
-# Until the debut each shard skips on a pull request through this one `if`, fixed in value (owner, 2026-11-05, the
-# Actions minutes trim); the policy job's gate step passes a pull request only when every shard was skipped
-# (scripts/facts.py gate_step), so a shard that ran and failed there still fails it. The other form accepted has no `if` on
-# any shard, which then runs on every event (scripts/facts.py shards_skip).
+# The shards have no `if`, so each runs on every event. The rule still accepts the form ci.yml had before, where each shard
+# skipped on a pull request through this one `if`, fixed in value, and the policy job's gate step passed one only when every
+# shard was skipped (scripts/facts.py shards_skip, gate_step); a change of its own takes it out.
 SHARD_IF = "github.event_name != 'pull_request'"
 SHARD_JOB = {"runs-on": "ubuntu-latest",
              "outputs": {"collected": f"${{{{ steps.{SHARD_STEP_ID}.outputs.collected }}}}"}, "if": SHARD_IF}
@@ -3724,7 +3723,7 @@ def is_test_module(name: str) -> bool:
 
 
 def shard_job(policy: dict, number: int, count: int, modules: list[str],
-              setup: tuple[dict, ...] | None = None, skips: bool = True) -> dict | str:
+              setup: tuple[dict, ...] | None = None, skips: bool = False) -> dict | str:
     """The one job unit test shard `number` of `count` may be: the `setup` steps, by default this repository's
     shard_setup, each action at the ref the policy job pins, then one pytest step over `modules`, with the
     timeout-minutes SHARD_SHAPES gives `count` (None for a count it does not hold), and SHARD_IF only where the shards
@@ -5646,15 +5645,13 @@ IMPORT_PATH_UNCHECKED = {
 # the metadata of what it installs in the job that installs it: the full mode, a lock passed to
 # check_shadowing in `enforce`, makes a locked distribution this Python lacks an error unless its marker leaves it out
 # on this platform, and a row that differs from the installed distribution's modules an error. The unit test shards
-# install requirements-dev.txt and tests/test_check_repo_tracked.py enforces it, though until the debut the shards
-# skip on a pull request, which leaves that proof to the developer's own run of the suite there (docs/engineering/known-gaps.md, Known
-# gaps); repo-checks installs scripts/requirements.txt and run() enforces it on a GitHub runner. In the plain mode, as
+# install requirements-dev.txt and tests/test_check_repo_tracked.py enforces it, on every pull request too;
+# repo-checks installs scripts/requirements.txt and run() enforces it on a GitHub runner. In the plain mode, as
 # in the pre-commit hook, each locked distribution this Python lacks is named in one warning that says which job proves
 # its row.
 LOCK_PROVER = {
     "requirements-dev.txt": "the unit test shards install that lock and prove its rows against what it installs"
-                            " (tests/test_check_repo_tracked.py), but until the debut they skip on a pull request,"
-                            " where only the developer's own run of the suite proves them",
+                            " (tests/test_check_repo_tracked.py)",
     "scripts/requirements.txt": "the repo-checks job installs that lock and check_repo.py proves its rows against what"
                                 " it installs on a GitHub runner",
 }

@@ -424,7 +424,7 @@ def test_the_gate_check_runs_with_the_facts_check(repo):
 
 
 def test_the_gate_step_without_its_pull_request_branch_is_refused(repo):
-    """The Actions minutes trim (2026-11-05): the shards skip on a pull request, so the gate step passes one only when
+    """In the form ci.yml had before, the shards skip on a pull request, so the gate step passes one only when
     every shard was skipped. The step from before, which failed every pull request, and one whose pull request branch
     lets a shard that ran through, are both refused with the step it expects."""
     ci = repo / ".github/workflows/ci.yml"

@@ -2948,8 +2948,7 @@ def test_check_repo_on_a_github_runner_enforces_the_scripts_lock(tmp_path, monke
     assert err.splitlines() == [
         f"warning: requirements-dev.txt: not-in-the-dev-env is not installed in the Python running this check, {FROM_THE_TABLE};"
         " the unit test shards install that lock and prove its rows against what it installs"
-        " (tests/test_check_repo_tracked.py), but until the debut they skip on a pull request, where only the"
-        " developer's own run of the suite proves them",
+        " (tests/test_check_repo_tracked.py)",
         "warning: scripts/check_repo.py: LOCKED_MODULES has a row for"
         f" {', '.join(sorted(set(mod.LOCKED_MODULES) - {'no-such-dist-here', 'not-in-the-dev-env'}))}, which no lock"
         " pins; check_shadowing refuses the names of every row all the same, and a row no lock needs any longer is"

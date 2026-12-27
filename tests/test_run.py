@@ -5009,7 +5009,7 @@ def test_every_refusal_arm_gives_a_code_in_detail_codes_with_its_detail(verified
 
 # --- no shipped profile or catalog entry names a parser whose record field has no branch -------
 # scripts/check_repo.py check_parsers holds the same rule for the pre-commit hook, but it stops when knight.run cannot be
-# imported, and its own test file runs in a unit shard that skips on a pull request. This file runs in the lab job on
+# imported, and its own test file runs in a unit shard alone. This file runs in the lab job too, on
 # every pull request, so the rule is held here too. The route is decided by the real branches of execute: each field a
 # shipped parser has runs through run.execute, never through ROUTED_FIELDS. The real tree test failed first on a copy of
 # the tree with a profile under profiles/web/ that names playwright_har_v1.

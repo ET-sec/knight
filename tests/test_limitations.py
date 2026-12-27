@@ -2354,22 +2354,12 @@ def test_limitations_says_an_on_path_router_can_shrink_the_path_mtu() -> None:
     assert "mtu=fragmentation-needed" in script and "mtu=packet-too-big" in script
 
 
-def test_known_gaps_says_ci_runs_no_unit_tests_on_a_pull_request_until_the_debut() -> None:
-    """The Actions minutes trim (2026-11-05): the unit test shards skip on a pull request, so a unit failure seen only
-    on Linux reaches main and shows in the next daily run. The row says what still runs and what closes it, and
-    ci.yml is as the row says."""
-    gap, effect, closed = _row_with(_gap_rows(), "CI runs no unit tests")
-    for phrase in ("`unit-1`, `unit-2`, `unit-3`, `unit-4` and `unit-5`", "skip on a pull request", "only when every shard was skipped",
-                   "daily run on main", "full suite", "before it pushes", "seen only on Linux reaches main",
-                   "next daily run", "`lab`, `lab-2`, `lab-3`, `lab-4`, `lab-5`, `lab-6`, `repo-checks`, `secrets` and `workflow-audit`",
-                   "Semgrep"):
-        assert phrase in effect, phrase
-    assert closed.startswith("The debut") and "run on pull requests again" in closed
+def test_every_job_runs_on_a_pull_request_and_no_row_says_the_unit_tests_do_not() -> None:
+    """The unit test shards once skipped on a pull request, and two rows said what that left open."""
+    assert not [gap for gap, _effect, _closed in _gap_rows() if gap.startswith("On a pull request")]
     ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
-    for shard in ("unit-1", "unit-2", "unit-3", "unit-4", "unit-5"):
-        assert ci["jobs"][shard]["if"] == "github.event_name != 'pull_request'", shard
-    for job in ("lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "repo-checks", "secrets", "workflow-audit", "policy"):
-        assert "if" not in ci["jobs"][job] or ci["jobs"][job]["if"] == "always()", job
+    for name, job in ci["jobs"].items():
+        assert job.get("if", "always()") == "always()", name
 
 
 def test_contributing_says_that_a_forks_pull_request_never_passes_the_lab_check(tmp_path) -> None:
@@ -2386,28 +2376,23 @@ def test_contributing_says_that_a_forks_pull_request_never_passes_the_lab_check(
     assert guide == ["lab"] and "from a fork" in str(refusal)
 
 
-def test_the_pages_that_give_the_shard_rule_name_its_pull_request_exception() -> None:
-    """AGENTS.md, CONTRIBUTING.md, the config/facts.yaml required_checks comment
-    and the facts.py docstring said the policy job fails unless each shard passed, with no word of the pull request,
-    where until the debut it fails unless every shard was skipped. A reader who took a green policy check on a pull
-    request for a unit test run would skip the local full suite the Known gaps row counts on."""
+def test_the_pages_that_give_the_shard_rule_say_it_holds_on_a_pull_request() -> None:
+    """AGENTS.md, CONTRIBUTING.md, the config/facts.yaml required_checks comment and the facts.py docstring each give the rule
+    that policy fails unless every shard passed, and none leaves a pull request out of it."""
     agents = (ROOT / "AGENTS.md").read_text()
     bullet = next(line for line in agents.splitlines() if line.startswith("- Pull requests need all"))
     contributing = next(line for line in (ROOT / ".github/CONTRIBUTING.md").read_text().splitlines()
                         if line.startswith("Pull requests need"))
-    for page, text in (("AGENTS.md", bullet), (".github/CONTRIBUTING.md", contributing)):
-        for phrase in ("on a pull request each shard skips until the debut", "unless every shard was skipped",
-                       "only on the contributor's machine", "docs/engineering/known-gaps.md", "daily and by-hand runs",
-                       "unless each one passed"):
-            assert phrase in text, (page, phrase)
+    comment = (ROOT / "config/facts.yaml").read_text().split("  required_checks:\n", 1)[1].split("    format: word", 1)[0]
+    for page, text in (("AGENTS.md", bullet), (".github/CONTRIBUTING.md", contributing), ("config/facts.yaml", comment)):
+        said = " ".join(text.replace("#", " ").split())
+        assert "fails unless each one passed, on a pull request as on every other run" in said, page
+        assert "skip" not in said and "debut" not in said, page
     checks = agents.split("## Checks before every commit", 1)[1].split("```", 1)[0]
-    assert "except the unit test line" in checks and "before every push" in checks, checks
-    registry = (ROOT / "config/facts.yaml").read_text()
-    comment = registry.split("  required_checks:\n", 1)[1].split("    format: word", 1)[0]
-    assert "on a pull request" in comment and "unless every shard was skipped" in comment, comment
+    assert "the unit tests in five shard jobs" in checks and "before every push" in checks, checks
     docstring = (ROOT / "scripts" / "facts.py").read_text().split('"""', 2)[1]
     ruleset = " ".join(docstring.split("--ruleset", 1)[1].split("scripts/check_repo.py", 1)[0].split())
-    assert "on a pull request" in ruleset and "every one was skipped" in ruleset, ruleset
+    assert "on a pull request as on every other run" in ruleset and "skipped" not in ruleset, ruleset
 
 
 def test_known_gaps_names_a_run_of_ci_by_hand_on_a_pull_requests_branch(monkeypatch) -> None:

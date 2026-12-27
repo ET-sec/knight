@@ -602,9 +602,8 @@ facts:
       - '\b(\d+) policy tests'
   required_checks:
     # Every job in ci.yml is either a required check in the protect-main ruleset or a unit test shard that the
-    # required policy job needs. The policy job runs whatever the shards ended in. On the daily and by-hand runs its
-    # first step fails unless each one passed; on a pull request each shard skips until the debut and the step fails
-    # unless every shard was skipped. So the shards are not required checks of their own, and this counts only the
+    # required policy job needs. The policy job runs whatever the shards ended in, and its first step fails unless
+    # each one passed, on a pull request as on every other run. So the shards are not required checks of their own, and this counts only the
     # required jobs (scripts/facts.py gate_errors, check_ruleset).
     format: word
     source: {count: required_ci_jobs}

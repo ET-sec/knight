@@ -21,8 +21,7 @@ python scripts/facts.py --ruleset compare the ci.yml jobs with the required
                                   (needs gh; the ruleset lives outside the repo);
                                   the jobs the policy job needs are not required
                                   checks, since policy fails unless each passed,
-                                  or on a pull request, where each skips until
-                                  the debut, unless every one was skipped
+                                  on a pull request as on every other run
 
 scripts/check_repo.py runs the check on every pull request and commit.
 """
@@ -547,14 +546,13 @@ def run(fix: bool = False, tag: bool = False) -> list[str]:
 # The required job that stands for the unit test shards: it needs them, runs whatever they ended in, and its first
 # step fails unless each ended in success and between them they ran at least the floor of tests in FLOOR_FILE. The
 # jobs it needs are not required checks of their own (owner, 2026-11-04: "a final check still called policy, so your
-# GitHub merge protection doesn't change"). Until the debut the shards skip on a pull request (owner, 2026-11-05, the
-# Actions minutes trim), and there the first step passes only when every shard was skipped.
+# GitHub merge protection doesn't change"). The step reads no event: the shards run on a pull request as on every other run.
 GATE = "policy"
 GATE_STEP_NAME = "Every unit test shard this job needs passed, and between them they ran at least the floor of tests"
 GATE_STEP_NAME_SKIPS = GATE_STEP_NAME + ", or on a pull request every shard was skipped"
-# Two forms of the shards and this step are accepted while the shards come to run on every pull request: the one above, and the
-# one where no shard has an `if` and the step wants each of them passed on every event (`shards_skip`). The workflow guard
-# judges with main's copy, so this widening merges first, and the change to ci.yml narrows it to the second form.
+# Two forms of the shards and this step are accepted: the one ci.yml has, where no shard has an `if` and the step wants each of
+# them passed on every event, and the one it had, where each skipped on a pull request (`shards_skip`). The older one goes out
+# of the rule in a change of its own, once main's ci.yml no longer has it.
 # The one place the gate step reads the event that started the run, through its own env, since a job or workflow env
 # is refused. Each shard skips on that event through scripts/check_repo.py SHARD_JOB's one `if`.
 GATE_EVENT_VARIABLE = "EVENT_NAME"
@@ -629,7 +627,7 @@ def shards_skip(ci: dict) -> bool:
     return any(isinstance(jobs.get(j), dict) and "if" in jobs[j] for j in gate_needs(ci))
 
 
-def gate_step(needs: list[str], floor: int | None = None, skips: bool = True) -> dict:
+def gate_step(needs: list[str], floor: int | None = None, skips: bool = False) -> dict:
     """The one first step the policy job may have when it needs other jobs, with the floor from FLOOR_FILE unless
     one is given. Without `skips`, for shards that run on every event (`shards_skip`), it reads no event and has only the
     lines that want each shard passed and the floor met.
