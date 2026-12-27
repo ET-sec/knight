@@ -183,7 +183,7 @@ def test_each_open_critical_bypass_has_a_row_that_names_its_closing_slice():
     bypasses = {
         "certificate bundle": "slice 3A",
         "what the operator types": "slice 3A",
-        "mint its own key pair": "slice 3B",
+        "mint its own key pair": "the anchor closes part of it",
         "need proof tied to them": "slice 3A",
     }
     for phrase, closing in bypasses.items():
@@ -1321,7 +1321,7 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     # the install covers Playwright, and what stays open is Chromium, held by the base image's digest alone.
     assert not [row for row in rows if "Playwright and Chromium are not installed" in row[0]]
     gap, effect, closed = _row_with(rows, "Playwright's Chromium")
-    for named in ("`knight tools install`", "nmap, naabu, ZAP, Scrapling and Playwright", "`containers/browser/tool.lock`",
+    for named in ("`knight tools install`", "every tool that has a row in `config/supply/trust.yaml`, Playwright among them", "`containers/browser/tool.lock`",
                   "two Linux wheels", "`containers/browser/requirements.txt`", "`NO_IDENTITY_EXEMPT`", "pinned by digest",
                   "`containers/browser/Dockerfile`"):
         assert named in effect, named
@@ -5652,7 +5652,7 @@ def test_limitations_says_the_agent_sets_plan_no_exploit_work_and_why() -> None:
                    "at autonomy `autonomous` it is approved with no signature unless the tool carries a never-auto effect",
                    "frozen once shipped", "item 4"):
         assert phrase in effect, phrase
-    assert closed.startswith("By design for M5:") and "always needs a signature" in closed, closed
+    assert closed.startswith("By design for `ai-1` and `mcp-1`.") and "under signed standing approvals" in closed, closed
     planned = {
         (agents.FINGERPRINT_LANE, agents.FINGERPRINT_TOOL, agents.FINGERPRINT_PROFILE): "recon",
         (agents.GARAK_LANE, agents.GARAK_TOOL, agents.GARAK_PROFILE): "scan",
@@ -7077,7 +7077,7 @@ def test_the_rows_that_count_the_causes_of_tool_not_installed_name_the_second_im
     """Two rows and decision 0039 listed the causes for a tool's own image as the only ones."""
     _gap, effect, _closed = _row_with(_gap_rows(), "Counting a supply refusal assumes the agent loop cannot write the Knight home")
     assert "for a tool's second image also a yes to the tool that does not stand" in effect and "`supply.second_image_refusal`" in effect
-    _gap, effect, _closed = _row_with(_gap_rows(), "A pause or cancel by the operator writes no failure class")
+    _gap, effect, _closed = _row_with(_gap_rows(), "A pause by the operator seldom writes a failure class")
     assert "a tool's second image that may not be built or run now" in effect
     record = (ROOT / "docs" / "decisions" / "0039-failure-classes.md").read_text(encoding="utf-8")
     [note] = [line for line in record.splitlines() if line.startswith("- Note, 2026-12-22,")]
@@ -7169,7 +7169,7 @@ def test_the_own_call_row_names_the_send_profiles_pinned_body_as_the_one_excepti
     # OAST call; a send that targets the listener resolves to its address, and the check counts it. Only outside
     # the three unseen kinds, only over a verdict that would be reproduced, and a
     # body sent straight to the listener records no token.
-    for phrase in ("`replay.send`", "The fact has two named exceptions", "pinned body", "a send resolves to the target it names",
+    for phrase in ("`replay.send`", "The fact has named exceptions, the inputs that test lists by name", "pinned body", "a send resolves to the target it names",
                    "the gate's listener rule binds only an OAST call",
                    "the check counts it, unless it is one of the two kinds above, and turns a verdict that would be "
                    "`reproduced` into inconclusive",
@@ -7180,18 +7180,19 @@ def test_the_own_call_row_names_the_send_profiles_pinned_body_as_the_one_excepti
     assert "never the listener" not in effect
     assert "So an unseen call cannot plant the token" not in effect
     # The active scan's seeds are the second named exception,
-    # and the row says what the check sees of a seeded scan, what it does not, and whose decision the refusal is.
+    # and the row says what the check sees of a seeded scan, what it does not, and that the profile refuses a
+    # seed that holds a token whole.
     for phrase in ("The second is the seeds of `zap.active`", "signs the exact call, since the profile is exploit class",
-                   "a seeded scan of a target that fetches what a query names could carry a scan's token to the listener, "
+                   "a seeded scan of a target that fetches what a query names and joins the parts could carry a scan's token to the listener, "
                    "and the address check does not see it",
                    "it resolves to the listener's address, so the check counts it, unless it is one of the two kinds above",
-                   "does not refuse a seed that holds one; whether it should is the owner's decision",
-                   "Outside those two exceptions an unseen call cannot plant the token"):
+                   "refuses a seed that holds one whole before the call",
+                   "Outside the named exceptions an unseen call cannot plant the token"):
         assert phrase in effect, phrase
     assert "Outside that exception" not in effect and "one named exception" not in effect
-    assert "its two exceptions aside" in closed and "would close the first exception" in closed
+    assert "its named exceptions aside" in closed and "would close the first exception" in closed
     # The row says what the round closes and what stays open, and the closing column names the
-    # owner's decision. Failed before the row said it.
+    # profile's refusal. Failed before the row said it.
     for phrase in ("by the address its start entry records, which the run loop writes before the tool starts",
                    "a call that committed after the scan's own start entry is seen by its start, even while it still runs "
                    "when the verify runs or once it ended abandoned with no resolved address",
@@ -7214,8 +7215,7 @@ def test_the_own_call_row_names_the_send_profiles_pinned_body_as_the_one_excepti
                    "closing a call that committed before the scan's start entry and has not closed with an address needs the "
                    "check to count every call still open at that entry, which is not yet ruled",
                    "Closing the gap needs the scan to record the chain head",
-                   "The second is closed for a seed that holds a token whole;",
-                   "refusing a seed that holds a token's shape at all is the owner's decision"):
+                   "The second is closed for a seed that holds a token whole, which the profile refuses before the call"):
         assert phrase in closed, phrase
     # The two rows that said a call of Knight's own cannot plant a token name the same two exceptions.
     _, shares, _ = _row_with(_gap_rows(), "The callback listener shares the lab network")
@@ -8548,7 +8548,7 @@ def test_a_known_gaps_row_says_a_second_tier_verification_cannot_be_planned_whil
     and plan.preflight asks the real gate about each candidate, so a second tier plan, which holds the confirm, is
     refused while the catalog lists the confirm tool as proposed. A Known gaps row says so, names the rule set and the
     catalog status, and says when it closes. Failed before: no row named verify-ai-1."""
-    gap, effect, closed = _row_with(_gap_rows(), "`verify-ai-1`")
+    gap, effect, closed = _row_with([row for row in _gap_rows() if "`verify-ai-1`" in row[1]], "second tier")
     assert "second tier" in gap and "proposed" in effect and "plan.preflight" in effect
     assert "status: proposed" in effect and "`current`" in closed
 
@@ -9723,7 +9723,7 @@ def test_the_rows_on_a_scope_signed_again_and_on_the_key_file_alone_say_what_is_
     _gap, effect, closed = _row_with(_gap_rows(), "`knight approve` with the key file alone prints the call and signs it at once")
     for phrase in ("nobody is asked", "`knight run --dry-run`", "8192 bytes", "`inputs/<hash>`"):
         assert phrase in effect, phrase
-    _gap, effect, _closed = _row_with(_gap_rows(), "A pause or cancel by the operator writes no failure class, and one class is never written")
+    _gap, effect, _closed = _row_with(_gap_rows(), "A pause by the operator seldom writes a failure class, and one class is never written")
     assert "whose scope was signed again while it got ready" in effect
 
 
@@ -9777,3 +9777,26 @@ def test_the_pages_say_what_a_races_verdict_rests_on_and_what_it_leaves_open() -
     assert "No command records it" not in race and "both refuse a finding of the API scan" not in race
     told = (ROOT / "docs" / "report.md").read_text(encoding="utf-8")
     assert "`report.NO_RACES`" in told and "a race not shown is not a race ruled out" in told and report.NO_RACES[-1] == "knight.report/13"
+
+
+def test_the_known_gaps_name_the_inputs_the_jobs_and_the_attacks_the_code_does():
+    # Failed before: the row named two of the inputs a caller's text can enter by, and the proxy's exit test in another job.
+    import inspect
+
+    import test_profile
+
+    from knight import parse, toolkey
+
+    text = (ROOT / "docs" / "engineering" / "known-gaps.md").read_text(encoding="utf-8")
+    (listed,) = [x for x in text.split(". ") if x.startswith("The fact has named exceptions, the inputs that test lists by name: ")]
+    source = inspect.getsource(test_profile.test_no_profile_input_lets_a_caller_place_free_text_in_a_request)
+    profiles = set(re.findall(r'"profiles/web/([a-z.-]+)\.yaml', source.split("free_text, replay_finding = {}, {}", 1)[0]))
+    assert len(profiles) >= 12 and not [name for name in profiles if f"`{name}`" not in listed]
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    jobs = dict(re.findall(r"(?ms)^  ([a-z0-9-]+):\n(.*?)(?=^  [a-z0-9-]+:\n|\Z)", ci))
+    for test in ("tests/live/test_m5_proxy_exit.py", "tests/live/test_m5_canary_exit.py"):
+        (job,) = [name for name, body in jobs.items() if name.startswith("lab") and test in body]
+        assert f"`{test}`, in the CI `{job}` job" in text, test
+    assert "`tests/live/test_m5_proxy_exit.py`, runs in the CI `lab-2` job" in (ROOT / "docs" / "roadmap.md").read_text(encoding="utf-8")
+    assert all(f"`{attack}`" in text for attack in parse.PYRIT_ATTACKS)
+    assert {(row.tool, row.profile) for row in toolkey.PROFILES} == {("mcp-fuzz", "audience"), ("mcp-call", "call_token")}
