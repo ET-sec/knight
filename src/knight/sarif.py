@@ -129,6 +129,7 @@ COVERAGE: tuple[tuple[str, str, str, bool], ...] = (
     ("Not judged: AI endpoint ", "ai_not_judged", "open", True),
     ("Not judged: ", "mcp_not_judged", "open", True),
     ("No tool listed: ", "mcp_no_tools", "open", True),
+    ("The site refused the crawl: ", "target_refused", "open", True),
     ("Skipped by the planner", "planner_skipped", "notApplicable", True),
 )
 COVERAGE_TEXT = {
@@ -140,6 +141,7 @@ COVERAGE_TEXT = {
     "osint_unfinished": "An open source intelligence (OSINT) query did not finish.",
     "mcp_not_judged": "A Model Context Protocol (MCP) server's tools were not judged; section 7 says why.",
     "mcp_no_tools": "A Model Context Protocol (MCP) server lists no tools, so Knight had no tool of it to judge.",
+    "target_refused": "The site refused a crawl, so finding nothing there does not mean that it is clean; section 7 says more.",
     "ai_not_judged": "An artificial intelligence (AI) endpoint's garak probes or PyRIT conversations were not judged; section 7 says why.",
     "planner_skipped": "The planner skipped this area.",
     "by_design": "Knight does not test this area by design.",

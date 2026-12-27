@@ -180,6 +180,21 @@ def test_an_inconclusive_candidate_is_an_open_result(home, signed):
     assert sarif().fingerprints(other)["primary"] not in primaries
 
 
+def test_a_crawl_its_target_refused_is_a_coverage_result_that_names_the_target(home, signed):
+    # Without a row of its own the line would be a general one that names no place, so two sites that refuse
+    # everything would share one fingerprint.
+    from test_report import crawled
+
+    entry = crawled("c1", [("/", 403)])
+    doc = document(signed)
+    (r,) = [x for x in coverage_results(doc) if x["ruleId"] == "knight/coverage/target_refused"]
+    assert (r["kind"], r["level"]) == ("open", "none")
+    assert r["locations"] == [{"logicalLocations": [{"fullyQualifiedName": "juice-shop.lab.test", "kind": "resource"}]}]
+    assert r["message"]["text"] == sarif().COVERAGE_TEXT["target_refused"]
+    assert r["properties"]["chain_entries"] == [{"seq": entry["seq"], "hash": entry["hash"]}]
+    assert "knight/coverage/not_tested" not in {x["ruleId"] for x in results(doc)}
+
+
 def test_the_coverage_gaps_become_coverage_results_from_chain_entries(home, signed):
     # No call finished on the scope's one target: it and the refused call are open coverage results that name it.
     refused = refused_call()

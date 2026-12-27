@@ -196,6 +196,9 @@ cap cut its script or page list (`_map_cut`), with the count of paths found
 and the count handed to the mapper, or that the count was not recorded,
 a "Not scanned whole" line for each done ZAP call whose record says its
 passive scan left pages unexamined or its spider was cut (`_zap_cut`),
+from `knight.report/11` on a "The site refused the crawl" line for each done
+crawl whose target refused its home page, or refused pages and opened none
+but the site's files for crawlers (`_refused_crawls`),
 what the latest plan skipped (from `knight.report/7` on, what the newest
 plan of each rule set skipped, `_newest_plans`), the tester's
 own rows from the notes, and what Knight does not test by design. The
@@ -555,6 +558,8 @@ SEEN_AGAIN = (" A scan at audit chain entry {seq} reported it again after that r
 NO_WITHHELD = (*NO_KEYED_REASONS, "knight.report/10")
 # None of them learned a refused call's target, profile, lane and tool as its reasons spell them either (_odd_names).
 NO_SPELLED = NO_WITHHELD
+# Nor does one of them say in section 7 that a crawl's target refused it (_refused_crawls).
+NO_REFUSED = NO_WITHHELD
 # A MITRE ATLAS technique id, as a call entry's atlas_ids holds it: a second spelling of profile.ATLAS_ID, which the
 # profile loader holds a profile's atlas list to, so the report checks what the chain holds without trusting the writer.
 ATLAS_ID = re.compile(r"AML\.T[0-9]{4}(\.[0-9]{3})?")
@@ -4513,6 +4518,8 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
         lines += _platform_untold(chain, calls)
     lines += _map_cut(chain, calls)
     lines += _zap_cut(chain, calls)
+    if renderer not in NO_REFUSED:
+        lines += _refused_crawls(chain, calls)
     lost = [e for e in calls_at if e["data"].get("status") == ABANDONED]
     for egroup in _by_place(lost).values():
         lines.append(_fact(chain.claim("call", [e["seq"] for e in egroup], [e["data"].get("record_sha256") for e in egroup]), "Outcome unknown: ",
@@ -4979,6 +4986,54 @@ def _zap_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
         if note.get("spider_cut") is True:
             groups.setdefault((*place, "the spider stopped at its time limit, so a page past it was never fetched or examined."), []).append(c)
     return [_fact(chain.claim("call", _done(group), _call_hashes(group)), "Not scanned whole: ", *_where(group[0][1]),
+                  f", {_plural(len(group), 'call', 'calls')}: {key[4]}")
+            for key, group in groups.items()]
+
+
+# The files a site keeps for crawlers, which a crawl asks for before the home page (crawler/crawl.py SEEDS): one of them
+# opened shows no page of the site. Named without the leading slash, so a crawled path is never a word of Knight's own to the
+# report's canary (tests/canary.py `vocabulary`), which goes on judging it as the target's.
+CRAWLER_FILES = frozenset({"robots.txt", "sitemap.xml", ".well-known/security.txt"})
+
+
+def _turned_down(status: int) -> bool:
+    """Whether a page's status is a refusal or an error, so that the page itself was not seen."""
+    return status in (401, 403, 407, 429) or 500 <= status <= 599
+
+
+def _refused_said(body: dict[str, Any]) -> str | None:
+    """How many of the pages a crawl's record keeps its target refused, by status, when it refused the home page or when no
+    page but CRAWLER_FILES opened; None for any other crawl. A page that sends the crawl elsewhere opened nothing."""
+    pages = body.get("pages")
+    kept = [(page.get("path"), page["status"]) for page in (pages if isinstance(pages, list) else [])
+            if isinstance(page, dict) and type(page.get("status")) is int]
+    refused = [status for _path, status in kept if _turned_down(status)]
+    home = any(path == "/" and _turned_down(status) for path, status in kept)
+    opened = any(not _turned_down(status) and not 300 <= status <= 399 for path, status in kept
+                 if not isinstance(path, str) or path.removeprefix("/") not in CRAWLER_FILES)
+    if not refused or (opened and not home):
+        return None
+    if len(refused) == len(kept):
+        many = "the only page the crawl recorded" if len(kept) == 1 else f"each of the {len(kept)} pages the crawl recorded"
+    else:
+        many = f"{len(refused)} of the {len(kept)} pages the crawl recorded" + (
+            ", its home page among them" if home else ", and no page of the site itself opened")
+    kinds = ", ".join(f"status {status} on {_plural(refused.count(status), 'page', 'pages')}" for status in sorted(set(refused)))
+    return (f"the site answered with a refusal or an error for {many} ({kinds}). A sign-in page, a firewall or a failing server does that. This "
+            "crawl did not see what is behind it, so finding nothing there does not mean that the site is clean.")
+
+
+def _refused_crawls(chain: _Chain, calls: list[Ran]) -> list[Line]:
+    """Section 7's lines, from knight.report/11 on, for each done crawl whose target refused it (`_refused_said`),
+    one per place and saying, so a site that refuses every page never reads as one with nothing to report. Each
+    speaks of the calls it names alone: a later crawl that got in takes no line away. It reads the paths and statuses the
+    record keeps and prints counts alone. A scan of another tool keeps no status of a page it was refused, so it gets none."""
+    groups: dict[tuple[str, ...], list[Ran]] = {}
+    for c in calls:
+        d, said = c[1], _refused_said(c[2])
+        if said is not None:
+            groups.setdefault((str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")), said), []).append(c)
+    return [_fact(chain.claim("call", _done(group), _call_hashes(group)), "The site refused the crawl: ", *_where(group[0][1]),
                   f", {_plural(len(group), 'call', 'calls')}: {key[4]}")
             for key, group in groups.items()]
 

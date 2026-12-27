@@ -10830,6 +10830,78 @@ def test_section_7_names_a_zap_scan_that_was_not_whole_in_both_tiers(home, signe
     assert SCAN["target"] not in text_of(section(clean, 7).encode())
 
 
+# A crawl of a site that refused its every page ended done and got no line, so a site behind a filter, or one
+# that wants to look clean, read as tested. From knight.report/11 on section 7 names such a crawl, in both tiers, from the
+# statuses its record keeps. Each case failed before for want of the line.
+FILES = [("/robots.txt", 404), ("/sitemap.xml", 404), ("/.well-known/security.txt", 404)]
+REFUSED_LEAD = "The site refused the crawl: "
+NONE_OPENED = ", and no page of the site itself opened"
+
+
+def crawled(run_id: str, pages: list[tuple[str, int]]) -> dict:
+    """A done crawl whose site answered each path with its status, read by the crawl's own parser; its call entry."""
+    lines = [json.dumps({"kind": "page", "path": path, "status": status}) for path, status in pages]
+    lines.append(json.dumps({"kind": "summary", "origin_port": 3000, "pages": len(pages), "scheme": "http", "reached": True}))
+    record_of(run_id, pages=[{"target": SCAN["target"], **p} for p in parse.scrapling_crawl_v1(("\n".join(lines) + "\n").encode())])
+    return last_call()
+
+
+@pytest.mark.parametrize("pages, many, kinds", [
+    ([(path, 403) for path, _ in FILES] + [("/", 403)], "each of the 4 pages the crawl recorded", "status 403 on 4 pages"),
+    ([("/", 403)], "the only page the crawl recorded", "status 403 on 1 page"),
+    ([*FILES, ("/", 403)], "1 of the 4 pages the crawl recorded, its home page among them", "status 403 on 1 page"),
+    ([*FILES, ("/", 403), ("/block.css", 200)], "1 of the 5 pages the crawl recorded, its home page among them", "status 403 on 1 page"),
+    ([("/robots.txt", 200), ("/", 302), ("/login", 401), ("/shop", 503)], f"2 of the 4 pages the crawl recorded{NONE_OPENED}", "status 401 on 1 page, status 503 on 1 page"),
+    ([("/robots.txt", 403), ("/sitemap.xml", 404)], f"1 of the 2 pages the crawl recorded{NONE_OPENED}", "status 403 on 1 page"),
+    ([("/", 500), ("/a", 599), ("/b", 407), ("/c", 429)], "each of the 4 pages the crawl recorded", ", ".join(f"status {s} on 1 page" for s in (407, 429, 500, 599))),
+], ids=["every page", "one page alone", "the home page behind crawler files", "a filter's page with an open style sheet",
+        "a home page that sends on to a refusal", "a home page that never came", "errors count too"])
+def test_section_7_names_a_crawl_whose_target_refused_it(home, signed, pages, many, kinds):
+    call = crawled("c1", pages)
+    said = (f", lane web, tool scrapling, profile fetch, 1 call: the site answered with a refusal or an error for {many} ({kinds}). "
+            "A sign-in page, a firewall or a failing server does that. This crawl did not see what is behind it, so finding nothing there does not "
+            "mean that the site is clean.")
+    report = importlib.import_module("knight.report")
+    for tier, made in render_and_lint(signed, report.RENDERER).items():
+        ((shown, cid),) = rows_with(made, 7, REFUSED_LEAD)
+        assert shown.startswith(REFUSED_LEAD) and shown.endswith(said), (tier, shown)
+        assert (SCAN["target"] in shown) == (tier == "full"), shown
+        assert seqs_of(made, cid) == {call["seq"]}
+    for tier, made in render_and_lint(signed, "knight.report/10").items():
+        assert REFUSED_LEAD not in text_of(made), tier
+
+
+@pytest.mark.parametrize("pages", [
+    [*FILES, ("/", 200), ("/admin", 403), ("/ftp/x.bak", 500)],
+    [("/robots.txt", 403), ("/", 302), ("/shop", 200)],
+    [("/robots.txt", 403), ("/", 404)],
+    [*FILES, ("/", 302)],
+    [],
+], ids=["some pages refused", "a home page that sends on to an open one", "a home page that is not there", "nothing refused", "no page"])
+def test_section_7_says_nothing_of_a_refusal_where_the_site_opened(home, signed, pages):
+    crawled("c1", pages)
+    for tier in both_tiers(signed):
+        assert REFUSED_LEAD not in text_of(tier)
+
+
+def test_a_refused_crawl_is_named_once_for_each_story_and_a_later_open_crawl_does_not_hide_it(home, signed):
+    # The line speaks of the calls it names alone, so a crawl that got in later takes nothing back and gets no line.
+    same = [crawled(run_id, [("/", 403)]) for run_id in ("c1", "c2")]
+    other = crawled("c3", [("/", 401)])
+    crawled("c4", [("/", 200)])
+    raw = rendered(signed)
+    rows = rows_with(raw, 7, REFUSED_LEAD)
+    assert [seqs_of(raw, cid) for _shown, cid in rows] == [{e["seq"] for e in same}, {other["seq"]}]
+    assert "2 calls: " in rows[0][0] and "(status 403 on 1 page)" in rows[0][0] and "(status 401 on 1 page)" in rows[1][0]
+
+
+@pytest.mark.parametrize("pages", [None, "403", ["403"], [{"path": "/"}], [{"path": "/", "status": "403"}], [{"path": "/", "status": True}],
+                                   [{"path": ["/"], "status": 200}]])
+def test_a_crawl_record_out_of_form_stops_no_report_over_a_refusal(pages):
+    report = importlib.import_module("knight.report")
+    assert report._refused_said({"pages": pages}) is None
+
+
 # A browser map (profile browser) notes its cut on the page list (api_map_pages), and section 7 read
 # only api_map_scripts, so a browser map cut at the page cap printed no line and a map of the first pages read as a map
 # of the origin. Section 7 now reads the page list of such a call, worded as page paths, and a cut note whose call holds
