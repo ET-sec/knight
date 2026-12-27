@@ -2762,7 +2762,7 @@ def test_section_9_says_what_closed_an_unstopped_start_and_a_replaced_daemon_sti
     closers = [entry(9, audit.SLOT_RELEASE, {"start_entry": 1, "how": reconcile.KILL_CONFIRMED}),
                entry(10, audit.SLOT_RELEASE, {"start_entry": 2, "how": reconcile.DEADLINE_PASSED}),
                entry(11, audit.SLOT_RELEASE, {"start_entry": 3, "how": "odd"}),
-               entry(12, "halt", {"daemons": [{"id": "d1", "reached": True}]})]
+               entry(12, "halt", {"daemons": [{"host": "unix:///run/lab.sock", "id": "d1", "reached": True}]})]
     ends = [text_of_parts(line).split("were removed", 1)[1] for line in report._unstopped(report._Chain([*started, *unstopped, *closers]))]
     assert ends == [
         "; entry 9 found its daemon listing none of its containers and released its slot.",
@@ -2782,16 +2782,16 @@ def test_section_9_says_what_closed_an_unstopped_start_and_a_replaced_daemon_sti
     # A halt that reached the daemon but listed an id it could not confirm stopped, or that a
     # halt_incomplete names, confirms nothing either; the clause says so, keeps "may still run" and cites the entry.
     # Failed before: both read "entry 12, a halt, reached its daemon." and nothing more.
-    listed = {"daemons": [{"id": "d1", "reached": True, "unconfirmed": ["c0ffee"]}]}
+    listed = {"daemons": [{"host": "unix:///run/lab.sock", "id": "d1", "reached": True, "unconfirmed": ["c0ffee"]}]}
     held = report._unstopped(report._Chain([*started, *unstopped, entry(9, "halt", listed)]))
     assert text_of_parts(held[0]).split("were removed", 1)[1] == (
         "; entry 9, a halt, reached its daemon but listed containers it could not confirm stopped, so a container of the call may still run.")
-    named = report._unstopped(report._Chain([*started, *unstopped, entry(9, "halt", {"daemons": [{"id": "d1", "reached": True}]}),
+    named = report._unstopped(report._Chain([*started, *unstopped, entry(9, "halt", {"daemons": [{"host": "unix:///run/lab.sock", "id": "d1", "reached": True}]}),
                                              entry(10, audit.HALT_INCOMPLETE, {"halt_entry": 9, "daemons": [], "reason": "r"})]))
     assert text_of_parts(named[0]).split("were removed", 1)[1] == (
         "; entry 9, a halt, reached its daemon, and entry 10 says it did not confirm every container stopped, so a container of the call may still run.")
     assert [s for s, _h in named[0].claim.entries] == [5, 9, 10]
-    other = report._unstopped(report._Chain([*started, *unstopped, entry(9, "halt", {"daemons": [{"id": "d1", "reached": True}]}),
+    other = report._unstopped(report._Chain([*started, *unstopped, entry(9, "halt", {"daemons": [{"host": "unix:///run/lab.sock", "id": "d1", "reached": True}]}),
                                              entry(10, audit.HALT_INCOMPLETE, {"halt_entry": 3, "daemons": [], "reason": "r"})]))
     assert text_of_parts(other[0]).split("were removed", 1)[1] == "; entry 9, a halt, reached its daemon."
 
@@ -9441,7 +9441,7 @@ def test_a_halt_before_a_plant_started_does_not_close_its_start():
     # A halt that reached the plant's daemon before the plant started, as before a resume, closes no later start, nor
     # does the start close itself; the halt after it does.
     daemon = {"name": "default", "host": "unix:///var/run/docker.sock", "id": "daemon-1"}
-    halt = ("halt", {"daemons": [{"id": "daemon-1", "reached": True}]})
+    halt = ("halt", {"daemons": [{"host": daemon["host"], "id": "daemon-1", "reached": True}]})
     entries = chain_of(halt, plant_start(daemon=daemon), halt)
     report = report_module()
     assert report.closing_entry(entries, entries[1]) == 3

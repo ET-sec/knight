@@ -1312,7 +1312,7 @@ def test_a_halt_typed_in_the_words_of_the_line_on_containers_left_refuses_no_rep
 
     daemon = {"id": "d1", "name": "lab", "host": "unix:///run/lab.sock"}
     entries = [entry(1, audit.CALL_STARTED, {"daemon": daemon}), entry(2, "call", {"status": "halted", "start_entry": 1, "unstopped": True}),
-               entry(3, "halt", {"by": "tester", "reason": typed, "daemons": [{"id": "d1", "reached": True, "unconfirmed": ["c1"]}]})]
+               entry(3, "halt", {"by": "tester", "reason": typed, "daemons": [{"host": "unix:///run/lab.sock", "id": "d1", "reached": True, "unconfirmed": ["c1"]}]})]
     lines = r._unstopped(r._Chain(entries))
     assert [3 in [seq for seq, _hash in line.claim.entries] for line in lines] == [True]
     assert typed in "".join(part for part in lines[0].parts if isinstance(part, str))
