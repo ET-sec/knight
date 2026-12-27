@@ -334,6 +334,21 @@ def _steps_shown(job: Any) -> str:
     """`  steps <word>` for each step list a call or a plan candidate carries, and `  pages <word>` for each typed page
     list a disguised crawl carries, in the one ASCII form its argv passes and its hashes bind
     (profile.steps_word, profile.paths_word), or "" for a job with none or one its profile refuses, which never runs."""
+    # A workflow's step list is shown as a browse job's is (profile.STEPS_TYPES).
+    return _typed_shown(job, (*profile.STEPS_TYPES, "paths"))
+
+
+def _signed_shown(job: Any) -> str:
+    """What knight approve shows of a call or a plan candidate before anything is signed, since the signature binds it by
+    hash alone: its step lists, then `  <input> <path>` for every path it asks (each object_path input, such as the
+    parameter finder's page and the socket of a sign-in upgrade). A two-account read's object is not among them: it stands
+    right before the signature, with its marker (_read_lines)."""
+    two = isinstance(job, dict) and "owner_account" in job
+    return _steps_shown(job) + ("" if two else _typed_shown(job, ("object_path",)))
+
+
+def _typed_shown(job: Any, types: tuple[str, ...]) -> str:
+    """`  <input> <value>` for each input of `types` the job's profile takes, as its hashes bind it, in the inputs' order by name."""
     if not isinstance(job, dict) or not isinstance(job.get("inputs"), dict):
         return ""
     try:
@@ -341,8 +356,7 @@ def _steps_shown(job: Any) -> str:
         values = prof.values(job["inputs"])
     except (profile.ProfileError, TypeError, ValueError):
         return ""
-    # A workflow's step list is shown as a browse job's is (profile.STEPS_TYPES).
-    return "".join(f"  {name} {values[name]}" for name, spec in sorted(prof.data["inputs"].items()) if spec["type"] in (*profile.STEPS_TYPES, "paths"))
+    return "".join(f"  {name} {values[name]}" for name, spec in sorted(prof.data["inputs"].items()) if spec["type"] in types)
 
 
 def _accounts_shown(job: dict[str, Any]) -> str:
@@ -696,10 +710,10 @@ def _approve(args: argparse.Namespace) -> int:
                 shown = [f"estimate unavailable: {exc}"]
             for line in shown:
                 print(t(line))
-            # A step list is shown whole before anything is signed: its hashes alone tell a person nothing.
+            # A step list and each path a call asks are shown whole before anything is signed: hashes alone tell a person nothing.
             for c in doc.get("candidates") or []:
-                if isinstance(c, dict) and c.get("rank") in ranks and _steps_shown(c):
-                    print(f"  rank {c['rank']}:{t(_steps_shown(c))}")
+                if isinstance(c, dict) and c.get("rank") in ranks and _signed_shown(c):
+                    print(f"  rank {c['rank']}:{t(_signed_shown(c))}")
                 # So is what a seeded read writes.
                 if isinstance(c, dict) and c.get("rank") in ranks and (writes := profile.seed_words(c)):
                     print(f"  rank {c['rank']}: this call {t(writes)}")
@@ -757,10 +771,10 @@ def _approve(args: argparse.Namespace) -> int:
     if "exec_sha256" in call and call["exec_sha256"] != dry.call["exec_sha256"]:
         raise approval.ApprovalError(f"call exec_sha256 {call['exec_sha256']!r} does not match the harness's {dry.call['exec_sha256']!r} for this call")
     call["exec_sha256"] = dry.call["exec_sha256"]
-    # A step list is shown whole before anything is signed: the approval binds it by hash alone.
-    steps = _steps_shown(call)
-    if steps:
-        print(f"{t(call['tool'])} on {t(call['target'])}:{t(steps)}")
+    # A step list and each path the call asks are shown whole before anything is signed: the approval binds them by hash alone.
+    shown = _signed_shown(call)
+    if shown:
+        print(f"{t(call['tool'])} on {t(call['target'])}:{t(shown)}")
     # So is what a seeded read writes, on every route that signs, the key file alone among them.
     if writes := profile.seed_words(call):
         print(f"{t(call['tool'])}/{t(call['profile'])} on {t(call['target'])}: this call {t(writes)}")
@@ -1206,6 +1220,30 @@ def _typed_line(result: run.Result | osint.Result) -> list[str]:
     return [TYPED_LINE] if secrets and not any(result.call.get(field) in secrets for field in ("lane", "tool", "run_id")) else []
 
 
+def _finder_lines(result: run.Result | osint.Result) -> list[str]:
+    """The lines beneath a finished parameter finder call: the page it asked, its length as it is and with a random name, the
+    run's counts, where a name may still be hidden, and each name that changed the page. No other command shows them, and the
+    records name no page, so the call's own stands here. The last line is always there: a filter's one page for everything,
+    or a sign-in form that honours a name of its own, reads as the page (parse.param_finder_v1)."""
+    records = getattr(result, "web_checks", None)
+    if result.call.get("tool") != "param-finder" or not records:
+        return []
+    page, *names = records
+    inputs = result.call.get("inputs")
+    asked = t(inputs.get("page", "?") if isinstance(inputs, dict) else "?")
+    both = f"{page['length']} bytes, and {page['control_length']} with a random name"
+    lines = [f"{asked} answered {page['status']} with {both}; {page['names']} names tried in {page['requests']} requests, "
+             f"{len(names)} change it, {page['unresolved']} groups unexplained"]
+    if {"length", "body"} & set(page["changed"]):  # a page that only repeats the values it was sent hides nothing
+        lines.append(f"random names alone change its {', '.join(page['changed'])}, so a name may be hidden behind that")
+    if page["unresolved"]:
+        groups = "1 group" if page["unresolved"] == 1 else f"{page['unresolved']} groups"
+        lines.append(f"{groups} changed it while no single name did, so a name may be hidden there")
+    lines += [f"{t(one['name'])} changes {', '.join(one['changed'])} (status {one['status']}, {one['length']} bytes; without it "
+              f"{one['control_status']}, {one['control_length']} bytes)" for one in names]
+    return [*lines, f"check that {both}, is the page you meant: a block page or a sign-in form that answers 200 reads the same"]
+
+
 def _cleanup_lines(result: run.Result | osint.Result) -> list[str]:
     """The lines beneath a call's status when its daemon did not confirm its containers were removed: the record's
     `cleanup` text, cleaned through t(), then the two commands that clear what may still run. A call that finished
@@ -1403,7 +1441,7 @@ def _run(args: argparse.Namespace) -> int:
                 print(f"{n:>3}  {'held':<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {HEED_HELD}")
                 continue
             print(f"{n:>3}  {r.status:<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {t('; '.join(r.reasons))}")
-            for line in [*_note_lines(r), *_cleanup_lines(r), *_earlier_left_lines(r, chains)]:
+            for line in [*_note_lines(r), *_finder_lines(r), *_cleanup_lines(r), *_earlier_left_lines(r, chains)]:
                 print(f"       {line}")
             # A call that ended unstopped on knight-net's daemon: what may still stand there, beneath its row and the
             # cleanup lines above, in their indent. An osint lookup's result has no standing, since it runs no container.
@@ -1464,7 +1502,7 @@ def _run(args: argparse.Namespace) -> int:
         print(f"  - {t(reason)}")
     if gate.down(result.gate_no_answer):
         print(gate.DOWN_LINE)
-    for line in [*_note_lines(result), *_cleanup_lines(result), *_earlier_left_lines(result)]:
+    for line in [*_note_lines(result), *_finder_lines(result), *_cleanup_lines(result), *_earlier_left_lines(result)]:
         print(f"  - {line}")
     # A call that ended unstopped on knight-net's daemon: after the cleanup text above, the daemon, and that the daemon
     # takes no further call until it is recreated, in the same list. The status and the exit below are the call's as before.

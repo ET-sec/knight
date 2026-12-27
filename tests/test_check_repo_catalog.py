@@ -63,6 +63,7 @@ def _checker(tmp_path, monkeypatch, dirs):
     # profile builds from it, a browser folder by the image its Dockerfile names.
     (tmp_path / "containers/stealth").mkdir(parents=True)
     shutil.copy(REPO / "containers/stealth" / "Dockerfile", tmp_path / "containers/stealth" / "Dockerfile")
+    (tmp_path / "containers/param-finder").mkdir(parents=True)
     gitrepo.init(tmp_path)
     gitrepo.stage(tmp_path, ".")
     spec = importlib.util.spec_from_file_location("check_repo_under_test", REPO / "scripts" / "check_repo.py")

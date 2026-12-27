@@ -42,7 +42,7 @@ def made(home, tmp_path, keys, monkeypatch):
 SOURCES = ("zap_path", "zap_query_name", "zap_query_value", "zap_param", "zap_other_name", "zap_excerpt", "zap_attack", "zap_alert", "zap_title", "channel_path",
            "awkward_other_path", "awkward_other_query_name", "crawl", "browse", "nmap", "naabu", "replay", "detail", "osint", "chain_host", "rdap_owner",
            "rdap_url", "attested_owner", "mcp_tool", "mcp_description", "mcp_server", "garak", "pyrit", "obtain", "sqlmap", "ffuf", "scout_version",
-           "swap_account", "swap_owner", "swap_object", "stealth", "web_check", "cache_scan")
+           "swap_account", "swap_owner", "swap_object", "stealth", "web_check", "cache_scan", "param_finder")
 
 
 @pytest.mark.parametrize("source", SOURCES)
@@ -249,8 +249,11 @@ def test_the_full_tier_never_reads_hidden(made):
 # the other four being leaves already, the cache header x-cache (parse.WCVS_INDICATORS), the scale wcvs, the calls' own words
 # (web-cache-vulnerability-scanner, wcvs_json_v1 and the run ids w3 and w4), the type web.cache_poisoning, and six sentences Knight
 # builds: the titles of its five findings and the verdict's reason. With the two scans taken out the 674 and their hash come back.
-EXCUSED_COUNT = 717
-EXCUSED_SHA256 = "c32c08c539c8336274aab0ea28d5d483038388930d1a977cfcc803773bf784cd"
+# 717 to 726, the parameter finder's run: three field names of its record (control_length, control_status, unresolved), the word page,
+# which its record and its call both hold, the word body, from the finder's closed list, and the call's own words (guess,
+# param-finder, param_finder_v1 and the run id pf1). With that run taken out the 717 and their hash come back.
+EXCUSED_COUNT = 726
+EXCUSED_SHA256 = "2d3733d59b13714dac24be6e25b930dc03a67a02946f6fc392801418264ee1b6"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as
@@ -311,8 +314,9 @@ OWN_MARKED = {"number": 24, "time": 8, "hash": 1}
 # its chain entries, measured from the canary's own output.
 # smugglex's four scans and the verdict on three of them, and the cache scanner's two scans and the verdict on the second, add 478
 # hashes and 104 times: those of their run records, their chain entries and their findings, as each reader meets them.
-# With the scans taken out the 5271 and the 1308 come back.
-OWN_READ = {"hash": 5749, "number": 24, "time": 1412, "signature": 232, "signer pair": 16}
+# The parameter finder's run adds 53 and 14, those of its run record and its chain entry. With the scans and that run taken out
+# the 5271 and the 1308 come back.
+OWN_READ = {"hash": 5802, "number": 24, "time": 1426, "signature": 232, "signer pair": 16}
 
 
 def test_every_excuse_is_named_and_pinned(made):
@@ -444,7 +448,9 @@ CANARY_PARSERS = {"zap_json_v1": "z1", "scrapling_crawl_v1": "c1", "nmap_xml_v1"
                   # record of a label a second tier call obtained (canary.confirm_scan).
                   "confirm_v1": "c2", "playwright_har_v1": "c3",
                   # Section 9 reads the first typed page of a disguised crawl from knight.report/12 on.
-                  "stealth_crawl_v1": "st1", "smugglex_json_v1": "w1", "wcvs_json_v1": "w3"}
+                  "stealth_crawl_v1": "st1", "smugglex_json_v1": "w1", "wcvs_json_v1": "w3",
+                  # The parameter finder's names and its page stand in section 6 from knight.report/14 on.
+                  "param_finder_v1": "pf1"}
 # A parser the canary has no record of, with why the report reads nothing it wrote.
 LISTED = {
     "zap_websocket_v1": "its records go to the field frames, which run.REFUSED_FIELDS keeps out of every run record",
@@ -532,9 +538,9 @@ def test_every_lane_source_and_parser_has_a_canary_record(made):
             # section reads either.
             # The modules each such field may be named in, and no other: M6 1.4's atomic_runs is read by none, and
             # declared in parsers.py's corpus families as well, and so is web_checks, of which asked.py reads
-            # since knight.report/14 the two proxy counts and whether a status is there, and hands the report numbers alone.
-            allowed = {"invoke_atomic_v1": ("parse.py", "parsers.py", "run.py"), "smugglex_json_v1": ("asked.py", "parse.py", "parsers.py", "run.py"),
-                       "wcvs_json_v1": ("asked.py", "parse.py", "parsers.py", "run.py")}.get(parser, ("parse.py", "run.py", "verifier.py", "findings.py", "graph.py"))
+            # since knight.report/14 the two proxy counts, and cli.py names the field to print the parameter finder's result under its call, and whether a status is there, and hands the report numbers alone.
+            allowed = {"invoke_atomic_v1": ("parse.py", "parsers.py", "run.py"), "smugglex_json_v1": ("asked.py", "cli.py", "parse.py", "parsers.py", "run.py"),
+                       "wcvs_json_v1": ("asked.py", "cli.py", "parse.py", "parsers.py", "run.py")}.get(parser, ("parse.py", "run.py", "verifier.py", "findings.py", "graph.py"))
             readers = [p.name for p in sorted((ROOT / "src" / "knight").rglob("*.py"))
                        if entry.record_field in p.read_text(encoding="utf-8") and p.name not in allowed]
             assert findings.AI_VERDICT == verifier.AI_VERDICT and entry.record_field not in report_kinds(), parser

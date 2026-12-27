@@ -142,9 +142,11 @@ jobs:
           tests/test_mode.py
           tests/test_nuclei_templates.py
           tests/test_output.py
+          tests/test_param_finder.py
           tests/test_parse.py
           tests/test_parse_api_map.py
           tests/test_parse_workflow.py
+          tests/test_parse_param_finder.py
           tests/test_pins.py
           tests/test_plan_frozen.py
           tests/test_quote.py
@@ -213,6 +215,7 @@ jobs:
           tests/live/test_m5_proxy_exit.py
           tests/live/test_memory_record_live.py
           tests/live/test_nuclei_live.py
+          tests/live/test_param_finder_live.py
           tests/live/test_pyrit_strategies_measure.py
           tests/live/test_smuggle_cache_live.py
           tests/live/test_tools_install_live.py
@@ -1406,9 +1409,10 @@ jobs:
       # image this job already builds for the proxy exit test serves it. The live tests of tests/test_run.py, which moved
       # here from lab when lab's run on 92720f40 took 39 minutes 57 seconds of its 45, moved on to
       # lab-4. The lab account test and the swap test ran here until the staging live test took lab-3 past the advisory
-      # line; both moved to lab-2 together, with their short tracebacks. The WebSocket live test, whose frames hold a
-      # seeded account too, runs here, so this step prints short tracebacks again. The staging live test,
-      # tests/live/test_smuggle_cache_live.py, ran here until it moved to lab-5.
+      # line; both moved to lab-2 together, with their short tracebacks. The WebSocket live test, whose frames hold a seeded
+      # account too, runs here, so this step prints short tracebacks again. The staging live test,
+      # tests/live/test_smuggle_cache_live.py, ran here until it moved to lab-5. The parameter finder's live test runs here
+      # and not beside that one, since lab-5 has part 9's live crawls to take and would pass the line with both.
       - name: Live tests against the bundled lab, the M3b exit and ZAP active-scan tests
         env:
           PYTHONPATH: src
@@ -1429,6 +1433,7 @@ jobs:
           tests/test_browser.py
           tests/live/test_websocket_live.py
           tests/test_api_map_browser.py
+          tests/live/test_param_finder_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a

@@ -192,6 +192,17 @@ def runnable(name: str, t: dict[str, Any], root: Path | None = None) -> list[pro
     return found
 
 
+def param_names(root: Path | None = None) -> frozenset[str]:
+    """The names of the word list the parameter finder's image is built from (containers/param-finder/names.txt), for the run loop to
+    hold what the finder printed to it. Empty when the list cannot be read, which no list of names is, so the check that
+    asks for it then refuses the output (parse.param_finder_check)."""
+    try:
+        text = (layout.folder("param-finder", root or repo_root()) / "names.txt").read_text(encoding="ascii")
+    except (OSError, UnicodeDecodeError):
+        return frozenset()
+    return frozenset(text.split("\n")) - {""}
+
+
 def rows(root: Path | None = None) -> list[dict[str, Any]]:
     out = []
     for name, t in sorted(catalog(root).items()):

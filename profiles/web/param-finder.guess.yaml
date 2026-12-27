@@ -1,0 +1,73 @@
+# Parameter finder profile: one page of one port of a staging target, asked
+# whether it honours a query parameter name that no link shows (exploit
+# class, never-auto data_change). Field reference: docs/tools/web.md.
+#
+# Every call needs its own signed approval. A GET with a name such as delete
+# or reset can change data on a careless page, so the catalog classes this
+# profile exploit and gives it the never-auto effect data_change, and the
+# gate's rule for exploit class web work that changes data applies
+# (gate.rego, d9_signed_only): no standing approval, autonomy level or
+# allow_never_auto entry runs it. The catalog marks the tool staging_only, so
+# the gate runs it only on a target the signed scope marks staging, and only
+# on knight-net, as it runs all exploit class web work.
+#
+# Built by Knight from containers/param-finder/ (find.py, standard library only, and its
+# word list, on a base pinned by digest with pip, ensurepip and every shell
+# removed). The script is the entrypoint: no shell runs.
+#
+# What it sends: GET alone, to the approved address on the one port, with the
+# in-scope name as the Host header, no cookie and no credential. It follows
+# no redirect. It asks the page as it is, then with random names, and stops
+# before its first guess when the page does not answer, changes by itself,
+# refuses many names at once, or comes from a cache that ignores the query.
+# Then it tries the 6,453 names of its list, 32 to a request.
+#
+# The page is a typed input, a path of the origin with an optional query and
+# no host, held to its form by the harness and by the script. No input is
+# free text, and the list is in the image, so its folder's hash, bound into
+# exec_sha256, binds the names too. The run loop holds each name the finder
+# prints to that list (parse.param_finder_check).
+#
+# The time it may take: at most 650 requests at the scope's rate. The script
+# works that out before its first request and sends none when they do not fit
+# in the timeout below less 30 seconds, which needs a rate of 0.75 a second
+# or more. A run that prints takes 212 to 637 requests, at 5 a second 44 to
+# 129 seconds.
+#
+# Runs under sandbox/seccomp/param-finder.json, Docker's default seccomp profile less
+# the calls one process uses to trace or read another. The file's SHA-256 is
+# bound into exec_sha256.
+id: param-finder.guess
+tool: param-finder
+lane: web
+catalog_profile: guess
+class: exploit
+build: param-finder
+binary: /opt/knight/find.py
+upstream: https://github.com/ET-sec/knight
+license: Apache-2.0
+# MITRE ATT&CK: active scanning with a word list.
+attack: [T1595.003]
+mode_input: scheme
+# The egress guard opens the approved address on this one port and nothing else; the gate checks the
+# call carries it (catalog single_port).
+egress_port: port
+seccomp: param-finder
+inputs:
+  # http only: the image holds no trust store.
+  scheme: {type: enum, values: [http], default: http}
+  port: {type: port, default: 80}
+  page: {type: object_path}
+argv_by_profile:
+  http: [param-finder, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, http, --page, "{inputs.page}", --rate, "{limits.requests_per_second_per_target}", --timeout, "{timeout_seconds}"]
+forbidden_flags: []
+capabilities: []
+timeout_seconds: 900
+memory: 128m
+pids: 32
+parser: param_finder_v1
+evidence: [stdout_json, stderr_summary]
+# What `knight plan --estimate` counts (decision 0017).
+estimate:
+  requests_at_least: {http: 1}
+  more_when: "the page is asked once as it is; when it answers and is steady, a whole run of the list takes 212 to 637 requests, one at a time at the scope's rate"

@@ -301,14 +301,17 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     # Each canary-plant profile needs the call's port, and the remove the plant call whose document it deletes, so
     # neither hashes until a call names its inputs.
     assert rows["canary-plant"]["exec_sha256"] == {"ai/canary-plant/plant": None, "ai/canary-plant/remove": None}
+    # The parameter finder's needs the page it asks.
+    assert rows["param-finder"]["exec_sha256"] == {"web/param-finder/guess": None}
     assert rows["crtsh"]["exec_sha256"] == {} and rows["burp"]["exec_sha256"] == {}
     # README.md, docs/scope.md, docs/architecture.md and decision 0021 name mcp/mcp-call/call and
     # mcp/mcp-call/call_token (since K4), web/zap/active, web/replay/send (since M3b pull request 2,
     # with no hash until a call names its inputs), ai/canary-plant/plant, ai/canary-plant/remove and
     # ai/pyrit/red_teaming, ai/pyrit/crescendo, ai/pyrit/pair and ai/pyrit/suggest,
     # ai/garak/harmful-content, web/zap/api (with no hash until a call names its definition),
-    # web/smugglex/scan and web/web-cache-vulnerability-scanner/scan
-    # and web/confirm/bearer (refused by the gate while its tool is proposed) as the exploit class profiles
+    # web/smugglex/scan and web/web-cache-vulnerability-scanner/scan,
+    # web/param-finder/guess (the same part, with no hash until a call names its page) and web/confirm/bearer (refused
+    # by the gate while its tool is proposed) as the exploit class profiles
     # with a file, and say no capture class
     # profile has one. web/zap/active is signed-only, so docs/scope.md's standing-entry example names nuclei's
     # kev-verify with a placeholder hash and no standing entry there names web/zap/active; docs/architecture.md's names
@@ -319,7 +322,8 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
         "mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active", "web/replay/send", "ai/canary-plant/plant", "ai/canary-plant/remove",
         "ai/pyrit/red_teaming", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/suggest", "ai/garak/harmful-content", "web/zap/api",
         "web/confirm/bearer", "web/replay/race", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/signin/seed",
-        "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant"}
+        "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant",
+        "web/param-finder/guess"}
     scope_md = (ROOT / "docs" / "scope.md").read_text(encoding="utf-8")
     assert "<a placeholder until nuclei kev-verify has a profile file and knight tools list prints its hash>" in scope_md
     example = scope_md.split("\nstanding_approvals:\n", 1)[1].split("```", 1)[0]
@@ -336,7 +340,8 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     owners = {"mcp-call": "mcp-call's", "zap": "ZAP's", "replay": "replay's", "canary-plant": "canary-plant's", "pyrit": "PyRIT's",
               "garak": "garak's", "confirm": "confirm's", "smugglex": "smugglex's",
               "web-cache-vulnerability-scanner": "the Web Cache Vulnerability Scanner's", "signin": "the sign-in tool's",
-                  "stealth": "the disguised crawl's", "playwright": "Playwright's"}
+                  "stealth": "the disguised crawl's", "playwright": "Playwright's",
+                  "param-finder": "the parameter finder's"}
     for name in exploit:
         lane_tool_profile = name.split("/")
         assert owners[lane_tool_profile[1]] in readme and f"`{lane_tool_profile[2]}`" in readme, name
@@ -441,7 +446,7 @@ def test_tools_build_builds_each_folder_once(capsys, monkeypatch):
     # agent probe and the canary tool are harness images too, and zap-active carries no tool.lock of its
     # own (it builds from the line containers/zap/tool.lock locks), so it is built here, and so is the sign-in tool since it is current;
     # the third-party folders are left to knight tools install, and browser-signin waits for the operator's yes to Playwright, which this home never gave.
-    assert built == ["agent-probe", "api-map", "broker", "canary", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "replay", "signin", "zap-active"]
+    assert built == ["agent-probe", "api-map", "broker", "canary", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "param-finder", "replay", "signin", "zap-active"]
     out = capsys.readouterr().out
     assert "osint: knight-osint:x" in out and "browser-signin: not built here: tool_not_installed: " in out
     monkeypatch.setattr(tools, "HARNESS_IMAGES", ())
@@ -469,7 +474,7 @@ def test_tools_build_refuses_a_locked_folder_and_still_builds_in_house_ones(tmp_
     built = []
     monkeypatch.setattr(tools.images, "ready", lambda f, root=None, **_: built.append(f) or f"knight-{f}:x")
     assert cli.main(["tools", "build"]) == 0
-    assert built == ["agent-probe", "api-map", "broker", "canary", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "replay", "signin", "zap-active"]
+    assert built == ["agent-probe", "api-map", "broker", "canary", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "param-finder", "replay", "signin", "zap-active"]
     out = capsys.readouterr().out
     assert "guard: knight-guard:x" in out
     for folder in ("crawler", "naabu", "nmap", "zap"):
@@ -651,7 +656,7 @@ PYTHON_IMAGES = test_check_python_cleanup.PYTHON_IMAGES
 # is built on the same Playwright base and cleaned word for word as containers/browser/, so it is probed there too.
 LAB_5_IMAGES = ("browser", "browser-signin", "stealth")
 # The images whose cleanup compiles the standard library first (the lab's ten do not).
-COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "nuclei", "oast", "osint",
+COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "nuclei", "oast", "osint", "param-finder",
             "proxy", "pyrit", "replay", "signin", "smugglex", "wcvs"}
 
 
@@ -672,7 +677,7 @@ def python_image(name: str) -> str:
     run.relay_image readies it (17B; kept-in-step.md's new image row)."""
     if name in ("agent-scan", "crawler", "garak", "nuclei", "proxy", "pyrit", "smugglex", "wcvs"):
         return images.ensure(name, daemon=daemons.lanes())
-    if name in ("agent-probe", "api-map", "broker", "canary", "confirm", "egress", "mcp-call", "mcpfuzz", "oast", "osint", "replay", "signin"):
+    if name in ("agent-probe", "api-map", "broker", "canary", "confirm", "egress", "mcp-call", "mcpfuzz", "oast", "osint", "param-finder", "replay", "signin"):
         return images.ready(name, daemon=daemons.lanes())
     if name == "lab/botcheck":
         # The bot check page is no compose service: it is built with plain docker build, as the knight-net export builds

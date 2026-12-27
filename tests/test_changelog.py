@@ -14,6 +14,7 @@ import json
 from typing import Any
 
 import pytest
+import yaml
 from opabin import needs_opa
 
 import sealed
@@ -21,7 +22,7 @@ import test_replay as rp
 import test_run as run_lab
 from test_binding import inputs_for
 from test_run import FakeDocker, docker, home, net_scope, verified  # noqa: F401 - fixtures
-from knight import approval, audit, binding, changelog, commit, findings, profile, tools
+from knight import approval, audit, binding, changelog, commit, findings, profile, scope, tools
 from knight import run as loop
 
 KEYS = ("effect", "kind", "lane", "tool", "profile", "target", "scheme", "port", "finding", "source", "method", "path",
@@ -758,6 +759,61 @@ def test_a_canary_change_settles_by_the_path_every_change_but_a_replay_takes():
     assert changelog.outcome(state, [{"status": 204, "request_sha256": None}]) == {"sent": None, "status": None, "replied": None}
     assert changelog.outcome({**state, "started": False}, None) == {"sent": False, "status": None, "replied": None}
 
+# The parameter finder's guess profile carries data_change, so a call of it is a scan as well, on http
+# and one port, and it names the page the finder asks. Failed before the fix: there was no profile to bind.
+def test_a_param_finder_call_writes_a_scan_change_on_its_scheme_and_port_that_names_its_page():
+    inputs = {"scheme": "http", "port": 8080, "page": "/shop?x=1"}
+    call = {"engagement": "lab-001", "run_id": "pf1", "lane": "web", "tool": "param-finder", "profile": "guess", "target": "edge.lab.test", "inputs": inputs}
+    change, refused = changelog.change(call, bound_for("web", "param-finder", "guess", inputs), {}, inputs, 8080)
+    assert refused is None and change is not None and tuple(change) == (*KEYS, "page") and change["page"] == "/shop?x=1"
+    assert (change["kind"], change["tool"], change["profile"], change["target"]) == ("scan", "param-finder", "guess", "edge.lab.test")
+    assert (change["scheme"], change["port"], change["undo"]) == ("http", 8080, "see_evidence")
+    assert all(change[k] is None for k in ("finding", "source", "method", "path", "content_type", "body_sha256", "body_bytes", "request_sha256"))
+
+
+@pytest.mark.parametrize("page", [None, 7, "", "shop", "//other.lab.test/", "/a/../b", "/shop#x", "/a b", "/" + "a" * 1024])
+def test_a_param_finder_change_refuses_a_page_it_cannot_name(page):
+    # The profile holds the page to the same rule before the change is made, so this stands behind it.
+    inputs = {"scheme": "http", "port": 8080, "page": "/shop?x=1"}
+    call = {"lane": "web", "tool": "param-finder", "profile": "guess", "target": "edge.lab.test"}
+    bound = bound_for("web", "param-finder", "guess", inputs)
+    assert changelog.change(call, bound, {}, {**inputs, "page": page}, 8080) == (None, changelog.PAGE_REFUSED)
+
+
+def test_a_page_is_named_in_the_parameter_finders_change_alone():
+    inputs = inputs_for("web", "smugglex", "scan")
+    call = {"lane": "web", "tool": "smugglex", "profile": "scan", "target": "edge.lab.test"}
+    change, refused = changelog.change(call, bound_for("web", "smugglex", "scan", inputs), {}, {**inputs, "page": "/shop"}, 80)
+    assert refused is None and change is not None and tuple(change) == KEYS
+
+
+@needs_opa
+def test_a_signed_param_finder_call_runs_the_whole_loop_and_its_page_stands_in_its_start_entry(home, tmp_path, monkeypatch):  # noqa: F811 - the fixture
+    # One call from its signature through run.execute to a done entry, on knight-net, against a target the
+    # signed scope marks staging, with a stand-in for the container alone.
+    path, private, public = tmp_path / "staged.yaml", tmp_path / "net.key", tmp_path / "net.pub"
+    doc = yaml.safe_load(run_lab.EXAMPLE.read_text())
+    doc["scope"]["web_daemon"] = "knight-net"
+    doc["scope"]["environments"] = [{"target": "juice-shop.lab.test", "environment": "staging"}]
+    path.write_text(yaml.safe_dump(doc))
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    staged = scope.verify(path, public), public
+    _, net, _ = run_lab._two_daemons(monkeypatch, tmp_path)
+    run_lab._net_rows(monkeypatch)
+    printed = run_lab._guessed_on("juice-shop.lab.test", 3000)
+    net.answers["param-finder.guess"] = lambda r: printed
+    call = {"engagement": "lab-001", "run_id": "pf1", "lane": "web", "tool": "param-finder", "profile": "guess", "target": "juice-shop.lab.test",
+            "inputs": {"scheme": "http", "port": 3000, "page": "/shop?x=1"}}
+    unsigned = loop.execute(dict(call), *staged)
+    assert unsigned.status == "refused" and starts() == [], unsigned.reasons
+    done = loop.execute(dict(call), *staged, approval_doc=approval.sign(loop.execute(dict(call), *staged, dry_run=True).call, "operator-1", private))
+    assert done.status == "done", (done.reasons, done.detail)
+    assert [r.get("name") for r in done.web_checks if r["record"] == "name"] == ["debug", "file", "next", "q"]
+    (start,) = starts()
+    assert start["data"]["change"]["page"] == "/shop?x=1" and start["data"]["change"]["kind"] == "scan"
+    assert calls()[-1]["data"]["status"] == "done" and calls()[-1]["data"]["change_outcome"] == {"sent": None, "status": None, "replied": None}
+
 
 def test_every_catalog_profile_with_data_change_has_a_kind_or_is_refused_and_the_table_names_four_kinds():
     # The guard stands: a profile whose catalog row carries data_change and that KINDS does not name is refused, so a
@@ -765,7 +821,7 @@ def test_every_catalog_profile_with_data_change_has_a_kind_or_is_refused_and_the
     # The seeded read's kind is a fifth, and the workflow map's, a sixth; the
     # test keeps its name.
     assert changelog.KINDS == {("replay", "send"): "replay", ("replay", "race"): "replay", ("zap", "active"): "scan", ("zap", "api"): "scan", ("smugglex", "scan"): "scan",
-                               ("web-cache-vulnerability-scanner", "scan"): "scan", ("mcp-call", "call"): "call",
+                               ("web-cache-vulnerability-scanner", "scan"): "scan", ("param-finder", "guess"): "scan", ("mcp-call", "call"): "call",
                                ("mcp-call", "call_token"): "call", ("canary-plant", "plant"): "canary", ("canary-plant", "remove"): "canary",
                                ("signin", "seed"): "seed", ("playwright", "workflow"): "workflow", ("playwright", "variant"): "workflow"}
     assert sorted(set(changelog.KINDS.values())) == ["call", "canary", "replay", "scan", "seed", "workflow"]

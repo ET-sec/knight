@@ -169,6 +169,8 @@ SINGLE_PORT = {
     ("smugglex", "scan"),
     # The cache poisoning scan, reaching the one port of its staging target.
     ("web-cache-vulnerability-scanner", "scan"),
+    # The parameter finder, which asks one page on one port.
+    ("param-finder", "guess"),
     # The WebSocket upgrade check, reaching the same one port.
     ("signin", "upgrade"),
     # The browser map profile, reaching the one port of the origin whose pages it maps, as the static map does.

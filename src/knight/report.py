@@ -1513,6 +1513,29 @@ def _scan_closed_words(renderer: str = RENDERER) -> set[str]:
     return {*parse.SMUGGLEX_CHECKS, *parse.SMUGGLEX_RUN, *parse.WCVS_TECHNIQUES.values(), *parse.WCVS_INDICATORS}
 
 
+FINDER_KEYS = ("record", "changed")  # the two fields of the parameter finder's record that hold Knight's words alone
+
+
+def _finder_own(calls: list[Ran], listed: list[str], osint_records: list[dict[str, Any]], renderer: str) -> set[str]:
+    """The parameter finder's words for what a record is about and what a name changed (FINDER_KEYS), which the record walk
+    leaves alone where no other field of any record holds the same word: learned as a target's value, `page` was looked for in
+    Knight's own sentences. A name the finder found is the target's, one that is such a word too. A renderer up to
+    knight.report/14 learned them and keeps its bytes."""
+    if renderer in NO_RANGE_PART:
+        return set()
+    own: set[str] = set()
+    other = {s for r in osint_records for s in _strings(r.get("facts")) + _strings(r.get("people"))}
+    for _entry, _data, body in calls:
+        theirs = (body.get("call") or {}).get("tool") == "param-finder"
+        for name in listed:
+            rows = body.get(name)
+            for row in rows if isinstance(rows, list) else [rows]:
+                words = {k: v for k, v in row.items() if k in FINDER_KEYS} if theirs and name == findings.WEB_CHECKS_FIELD and isinstance(row, dict) else {}
+                own |= set(_strings(words))
+                other |= set(_strings({k: v for k, v in row.items() if k not in words} if isinstance(row, dict) else row))
+    return own & {"page", "name", *parse.PARAM_CHANGES} - other
+
+
 def _record_values(calls: list[Ran], osint_records: list[dict[str, Any]], found: list[dict[str, Any]], kept: set[str],
                    renderer: str = RENDERER) -> list[Value]:
     """Every string a vouched run record's results or an OSINT record's facts and people hold, by shape (`_by_shape`).
@@ -1545,6 +1568,7 @@ def _record_values(calls: list[Ran], osint_records: list[dict[str, Any]], found:
     not_scans = {s for name, body, theirs in by_scan if not theirs for s in _strings(body.get(name))}
     not_scans |= {s for r in osint_records for s in _strings(r.get("facts")) + _strings(r.get("people"))}
     scan_own = {s for name, body, theirs in by_scan if theirs for s in _strings(body.get(name)) if s in scans} - not_scans
+    scan_own |= _finder_own(calls, listed, osint_records, renderer)
     # A second tier call's obtain label, from knight.report/6 on, where a PyRIT record's obtain_label alone holds it: the
     # signed scope's text, held to its pattern, which section 9 prints (`_obtained`). The same text in any other record
     # field is the target's and is learned, so the sanitized tier prints its handle in the label's place.
@@ -2905,10 +2929,10 @@ CHANGE_UNKNOWN = "it holds fields this renderer does not print"
 # What the sanitized row of a seeded read says in place of its body's length, which is the fixed bytes and the canary
 # plus the member's name, so it would give away the length of the name that tier replaces.
 SEED_LENGTH_WITHHELD = "body length: full tier only"
-# The keys a change and its outcome may hold that this renderer prints: changelog.KEYS and the five a kind adds (a seeded
-# scan's seeds, an API scan's api, a race's burst, a seeded read's member, a signed-in flow's workflow), and the burst's two
-# and the flow's three outcome keys. A test holds both sets to every key changelog.py can write.
-CHANGE_KEYS = frozenset((*changelog.KEYS, "seeds", "api", "burst", "member", "workflow"))
+# The keys a change and its outcome may hold that this renderer prints: changelog.KEYS and the six a kind adds (a seeded
+# scan's seeds, an API scan's api, the parameter finder's page, a race's burst, a seeded read's member, a signed-in flow's
+# workflow), and the burst's two and the flow's three outcome keys. A test holds both sets to every key changelog.py can write.
+CHANGE_KEYS = frozenset((*changelog.KEYS, "seeds", "api", "page", "burst", "member", "workflow"))
 CHANGE_OUTCOME_KEYS = frozenset((*changelog.OUTCOME_KEYS, *changelog.BURST_OUTCOME_KEYS, *changelog.WORKFLOW_OUTCOME_KEYS))
 SENT_WORDS = {True: "sent", False: "not sent"}
 # What a burst's row says of statuses not each a number or none.
@@ -2922,9 +2946,10 @@ def _count_said(value: Any, one: str, many: str) -> str:
 def _change_parts(change: Mapping[str, Any], full: bool) -> list[Part]:
     """What one change says of itself in one tier, after its kind, tool, profile and target: by kind, a replay's method
     and path (full) or its path (sanitized), its body's length and content type (full) and a race's copies; a scan's
-    count of seeds, never a seed, and an API scan's methods, base path and definition SHA-256; a seeded read's write,
-    its path and member and its body's length in the full tier alone (SEED_LENGTH_WITHHELD); a signed-in flow's counts of
-    steps, of steps that type a value and of runs, never a value; a call's or a canary's nothing more. Then the undo word."""
+    count of seeds, never a seed, an API scan's methods, base path and definition SHA-256, and the page the parameter finder
+    asked (a handle in the sanitized tier); a seeded read's write, its path and member and its body's length in the full tier
+    alone (SEED_LENGTH_WITHHELD); a signed-in flow's counts of steps, of steps that type a value and of runs, never a value; a
+    call's or a canary's nothing more. Then the undo word."""
     kind = change.get("kind")
     out: list[Part] = []
     if kind in ("replay", "seed"):
@@ -2942,6 +2967,8 @@ def _change_parts(change: Mapping[str, Any], full: bool) -> list[Part]:
     elif kind == "scan":
         seeds = change.get("seeds")
         out.append(f"; {_count_said(len(seeds), 'seed', 'seeds')}" if isinstance(seeds, list) else "; no seeds")
+        if "page" in change:
+            out += [", page ", _v(change.get("page"), "path")]
         api = change.get("api")
         if isinstance(api, Mapping):
             # changelog.change writes one word for the methods the scan may send (read, write or destructive).

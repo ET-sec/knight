@@ -486,6 +486,44 @@ test_a_proposed_staging_only_tool_is_refused_for_its_status_and_for_staging_too_
 	}
 }
 
+# Knight's parameter finder is current, with one exploit class profile, guess, which reaches one port
+# and carries data_change. The gate runs it only on knight-net, on a target the signed scope marks staging, under a signed
+# approval of the exact call. Each test below failed before the commit, since the catalog still held it proposed.
+finder_call := object.union(web_call("param-finder"), {"profile": "guess", "egress_port": 3000})
+
+finder_signed := object.union(finder_call, {"approval": object.union(g.signoff, {"lane": "web", "tool": "param-finder", "profile": "guess"})})
+
+test_the_param_finder_is_current_with_one_exploit_class_profile_on_one_port_that_changes_data if {
+	entry := data.catalog.tools["param-finder"]
+	[entry.status, entry.lanes, entry.class, entry.origin] == ["current", ["web"], "exploit", "in_house"]
+	[entry.profiles, entry.single_port, entry.profile_never_auto] == [{"guess": "exploit"}, ["guess"], {"guess": ["data_change"]}]
+	object.keys(entry.staging_only) == {"reason"}
+}
+
+test_the_param_finder_runs_on_a_staging_target_under_a_signed_approval if {
+	A(finder_signed, staged, data.catalog.tools)
+	count(D(finder_signed, staged, data.catalog.tools)) == 0
+	not W(finder_signed, staged, data.catalog.tools)
+}
+
+test_the_param_finder_is_refused_on_a_target_the_scope_does_not_mark_staging if {
+	not A(finder_signed, recorded_scope, data.catalog.tools)
+	D(finder_signed, recorded_scope, data.catalog.tools) == {real_msg("param-finder")}
+	D(finder_signed, envs([row("juice-shop", "production")]), data.catalog.tools) == {real_msg("param-finder")}
+}
+
+test_the_param_finder_is_refused_on_a_staging_target_without_its_signed_approval if {
+	not A(finder_call, staged, data.catalog.tools)
+	D(finder_call, staged, data.catalog.tools) == {"\"param-finder\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan"}
+	not A(object.union(finder_call, {"approval": object.union(finder_signed.approval, {"profile": "other"})}), staged, data.catalog.tools)
+	not A(object.union(finder_call, {"approval": object.union(finder_signed.approval, {"signature_verified": false})}), staged, data.catalog.tools)
+}
+
+test_the_param_finder_is_refused_off_knight_net_and_without_its_one_port if {
+	not A(object.union(finder_signed, {"daemon": "lanes"}), staged, data.catalog.tools)
+	not A(object.remove(finder_signed, ["egress_port"]), staged, data.catalog.tools)
+}
+
 # smugglex: current, with one exploit class profile, scan, which reaches one port and carries
 # data_change. The gate runs it only on knight-net, on a target the signed scope marks staging, under a signed approval
 # of the exact call. Each test below failed before the commit, since the catalog still held smugglex proposed.

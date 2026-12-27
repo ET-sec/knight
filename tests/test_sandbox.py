@@ -1563,6 +1563,14 @@ def _hostile():
             word = json.loads(json.dumps(smuggle))
             word["results"][0]["checks"][0][key] = value
             smuggle_docs.append(json.dumps(word).encode())
+    # The parameter finder's line holds no text of the page: each value goes where a finder a page took
+    # over would put it, a name, a change and the host, and the parser refuses it unless it is of that place's form.
+    guessed = json.loads((FIXTURES / "param_finder" / "found.json").read_text(encoding="utf-8"))
+    guess_docs = []
+    for value in fields:
+        guess_docs.append(json.dumps({**guessed, "host": value}).encode() + b"\n")
+        for key, put in (("name", value), ("changed", [value])):
+            guess_docs.append(json.dumps({**guessed, "found": [{**guessed["found"][0], key: put}]}).encode() + b"\n")
     # The Web Cache Vulnerability Scanner's report: the target's text lands in each check's
     # identifier, reason, request, response and curl line, which the parser drops or reads only for a fixed prefix, and
     # each value goes in all of them on the first check, the reason after the prefix of a body reflection; and in the
@@ -1662,6 +1670,7 @@ def _hostile():
         "swaplist_v1": swap_list_docs,
         "smugglex_json_v1": smuggle_docs,
         "wcvs_json_v1": cache_docs,
+        "param_finder_v1": guess_docs,
         "seed_v1": seed_docs,
         "upgrade_v1": upgrade_docs,
         "stealth_crawl_v1": stealth_docs,
@@ -1713,7 +1722,8 @@ def _samples():
              "agent_platform_v1": "agent_probe/*.jsonl", "callback_v1": "verify/*.jsonl", "canary_plant_v1": "canary_plant/*.json",
              "pyrit_attack_v1": "pyrit/*.jsonl", "invoke_atomic_v1": "invoke-atomic/*.jsonl", "confirm_v1": "confirm/*.json",
              "smugglex_json_v1": "smugglex/*.json", "wcvs_json_v1": "wcvs/*.json", "workflow_v1": "workflow/*.json",
-             "workflow_variant_v1": "workflow_variant/*.json", "nuclei_jsonl_v1": "nuclei/*.jsonl"}
+             "workflow_variant_v1": "workflow_variant/*.json", "nuclei_jsonl_v1": "nuclei/*.jsonl",
+             "param_finder_v1": "param_finder/*.json"}
     hostile = _hostile()
     recorded = {name: [p.read_bytes() for p in sorted(FIXTURES.glob(pattern))] for name, pattern in globs.items()}
     recorded["signin_v1"] = _signin_lines()
@@ -1779,11 +1789,12 @@ def test_the_tool_parsers_confined_return_what_they_return_in_process(name, chil
     # a WCVS record a scheme, a host of [a-z0-9.-] or an IP address, a port, closed words, true or false and counts,
     # a disguised crawl record a path and a user agent in printable ASCII, hashes, counts, true and a closed word,
     # and a workflow record closed words, counts, true or false and a path template in a fixed ASCII set, and a
-    # nuclei record a template id and a severity of closed sets, CVE and CWE ids of ASCII shapes, counts and two hashes.
+    # nuclei record a template id and a severity of closed sets, CVE and CWE ids of ASCII shapes, counts and two hashes,
+    # and a parameter finder record a host, a name of a fixed ASCII set, closed words, statuses, lengths and counts.
     assert beyond_ascii or name in ("garak_report_v1", "agent_scan_inspect_v1", "mcp_fuzz_v1", "mcp_call_v1", "agent_platform_v1",
                                     "callback_v1", "canary_plant_v1", "pyrit_attack_v1", "invoke_atomic_v1", "signin_v1",
                                     "confirm_v1", "api_map_v1", "swap_v1", "swaplist_v1", "seed_v1", "upgrade_v1", "smugglex_json_v1",
-                                    "wcvs_json_v1", "stealth_crawl_v1", "workflow_v1", "workflow_variant_v1", "nuclei_jsonl_v1"), name
+                                    "wcvs_json_v1", "stealth_crawl_v1", "workflow_v1", "workflow_variant_v1", "nuclei_jsonl_v1", "param_finder_v1"), name
     # Every parse, the refused ones too, ran in a child of its own.
     assert len(children) == parses and [pid for pid in children if pid in (None, os.getpid())] == []
 

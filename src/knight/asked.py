@@ -35,8 +35,9 @@ Table = frozenset[tuple[str, ...]]
 # The tools whose run fails when one of its checks gets no answer, so a finished call was answered in full: containers/garak/run
 # ends with UNANSWERED_EXIT, containers/pyrit/run with STOPPED_EXIT. That speaks of the target alone: an attack whose own model
 # stopped finishes too, and its record says so (attack_short). Both keep what was answered now, and a count of the rest, so this
-# is read only for a record that holds no count, one written before that.
-FAILS_ON_ONE_SILENCE: Table = frozenset({("ai", "garak"), ("ai", "pyrit")})
+# is read only for a record that holds no count, one written before that. The parameter finder keeps no count: its run fails at the
+# first request that goes unanswered (containers/param-finder/find.py ask).
+FAILS_ON_ONE_SILENCE: Table = frozenset({("ai", "garak"), ("ai", "pyrit"), ("web", "param-finder", "guess")})
 # The tools section 7 already names each unread target of in a line of its own: agent-scan, with Knight's patch, gives a
 # tool list that got no answer as the server's error (report._not_judged), so a count would say it twice.
 NAMED_APART: Table = frozenset({("mcp", "mcp-scan")})

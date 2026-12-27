@@ -100,7 +100,8 @@ def test_the_shipped_profiles_pass():
     # disguised crawl is the web lane's exploit profile marked disguised, naming the crawl's id as well.
     # The signed-in workflow map and its variant name the crawl's and T1078.001, and the swap's list what the swap names.
     # nuclei's detect is the infra lane's one profile, a scan that names T1595.002, as ZAP's baseline does.
-    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 47
+    # The parameter finder's names T1595.003, a scan with a word list.
+    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 48
 
 
 def test_the_checker_and_the_loader_hold_one_pattern_and_one_cap():

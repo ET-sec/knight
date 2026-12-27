@@ -253,6 +253,7 @@ ROWS = {
     "scout/nmap": Job(run_lab.SCAN, lambda w, r: run_lab.NMAP_XML),
     "web/api-map.browser": Job(web("api-map", "browser"), lambda w, r: mapping.MAPPED, before=relayed(mapping.RELAY_REPORT, pages_crawled), relay=True),
     "web/api-map.static": Job(web("api-map", "static"), mapped, before=crawled),
+    "web/param-finder.guess": Job(web("param-finder", "guess", page="/search"), lambda w, r: run_lab._guessed_on(TARGET, 3000), STAGING, signed=True),
     "web/playwright.browse": Job(run_lab.BROWSE, lambda w, r: run_lab._har((f"http://{TARGET}:3000/", 200))),
     "web/playwright.variant": Job(flows.VARIANT, lambda w, r: flows.TWICE, accounts_scope(flows.SHOPPER), relayed(FLOW_REPORT, shown_first("customer")),
                                   signed=True, relay=True),

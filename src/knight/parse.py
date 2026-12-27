@@ -27,7 +27,7 @@ import json
 import re
 import xml.etree.ElementTree as ET
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from datetime import datetime
 from types import MappingProxyType
 from typing import Any, NamedTuple
@@ -6840,6 +6840,146 @@ def nuclei_check(records: list[dict[str, Any]], profile: Any) -> None:
         raise ParseError(f"{NUCLEI}: the summary does not name the templates of the set this call ran")
 
 
+# --- Knight's own parameter finder (containers/param-finder/find.py) and its parser ----------------------------------------------
+# The finder prints one JSON line, and only when it tried its whole list: the origin it asked, the run's counts and, for each
+# name that changed the page, what changed as closed words, two statuses and two lengths. It prints no word of the page. The
+# line is read as strictly as if a page had taken the finder over: its keys in its order, one count of names, the list's, and
+# statuses and lengths that agree with the words beside them. A name is held to its form alone here, since the list is out of
+# this parser's reach, in its confined child; the run loop then holds each name to the list (param_finder_check).
+PARAM = "param-finder output"
+PARAM_KEYS_IN = ("scheme", "host", "port", "complete", "status", "length", "control_length", "random_name_changes",
+                 "names", "requests", "unresolved", "found")
+PARAM_FOUND_IN = ("name", "changed", "status", "control_status", "length", "control_length")
+# A record's keys, in the registry's order: one record for the page, then one for each name.
+PARAM_KEYS = ("record", "scheme", "host", "port", "name", "changed", "status", "control_status", "length", "control_length", "names",
+              "requests", "unresolved")
+# The finder's own words, form and caps (CHANGES, NAME, MAX_FOUND, MAX_UNRESOLVED, MAX_BODY), the names in its list, and the
+# fewest and the most requests of a run that prints: the finder's budget less the one end past its caps, which stops a run.
+# tests/test_parse_param_finder.py holds each equal to the image's.
+PARAM_CHANGES = ("status", "redirect", "type", "length", "body", "reflected")
+PARAM_NAME = re.compile(r"[A-Za-z0-9._~-]{1,40}")
+PARAM_FOUND = 16
+PARAM_UNRESOLVED = 16
+PARAM_LENGTH = 512 * 1024
+PARAM_NAMES = 6453
+PARAM_REQUESTS = (212, 637)
+# What the fewest grows by for each name found, its three questions, and for each unresolved group, its two halves.
+PARAM_NAME_ASKS, PARAM_GROUP_ASKS = 3, 2
+PARAM_MAX_INPUT = 64 * 1024
+
+
+def _param_host(value: Any) -> str:
+    """The host the finder was given: a lower-case name as the gate takes one (gate.rego hostname), a last label of digits
+    among them, or an IP address in its compressed form with no zone. The run loop holds it to the call's own target."""
+    words = f"{PARAM}: host is not a lower-case host name or an IP address"
+    if type(value) is not str or len(value) > 253 or "%" in value:
+        raise ParseError(words)
+    try:
+        plain = ipaddress.ip_address(value).compressed == value
+    except ValueError:
+        plain = all(WCVS_LABEL.fullmatch(label) for label in value.split("."))
+    if not plain:
+        raise ParseError(words)
+    return value
+
+
+def _param_changes(value: Any, words: tuple[str, ...], where: str) -> list[str]:
+    """What changed, each a word of `words` named once and in their order. A page of another length has another body."""
+    if type(value) is not list or not all(type(word) is str and word in words for word in value):
+        raise ParseError(f"{where} is not a list of the words the finder has")
+    if value != [word for word in words if word in value] or ("length" in value and "body" not in value):
+        raise ParseError(f"{where} does not name each change once, in order, a new length with a new body")
+    return list(value)
+
+
+def _param_found(row: Any, control_status: int, at: str) -> dict[str, Any]:
+    if type(row) is not dict or tuple(row) != PARAM_FOUND_IN:
+        raise ParseError(f"{at} does not hold exactly the keys the finder writes, in its order")
+    if type(row["name"]) is not str or not PARAM_NAME.fullmatch(row["name"]):
+        raise ParseError(f"{at} name is not 1 to 40 letters, digits, dots, underscores, tildes or hyphens")
+    changed = _param_changes(row["changed"], PARAM_CHANGES, f"{at} changed")
+    # Up to 999, which http.client takes and some filters answer: such a reply is a change like any other.
+    status, control = (_fuzz_int(row[key], 100, 999, False, f"{at} {key}") for key in ("status", "control_status"))
+    length, before = (_fuzz_int(row[key], 0, PARAM_LENGTH, False, f"{at} {key}") for key in ("length", "control_length"))
+    if not changed:
+        raise ParseError(f"{at} changed names no change")
+    if control != control_status:
+        raise ParseError(f"{at} control_status is not the page's own status")
+    if ("status" in changed) != (status != control) or ("length" in changed) != (length != before):
+        raise ParseError(f"{at} changed does not agree with the statuses or the lengths")
+    return {"name": row["name"], "changed": changed, "status": status, "control_status": control, "length": length, "control_length": before}
+
+
+def param_finder_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record for the page Knight's parameter finder asked, then one for each query parameter name that changed it, by name.
+
+    Every record holds the origin and the counts of the whole run: the names tried, the requests, and the groups that changed
+    the page while no single name did, so a clean answer never hides those. The page's record holds its status and what random
+    names alone changed, and its length as it is and with a random name, by which a person can tell the page they meant from a
+    filter's. A name's holds what it changed, its status and the page's, and both lengths. No word of a reply, no
+    value and no address of a redirect is in any of them.
+
+    The output must be the finder's one line, ending in one line feed, of at most PARAM_MAX_INPUT bytes and holding exactly its
+    keys in its order. Refused whole: a byte order mark, a second line, white space around the line, a key repeated, added or
+    missing at any level, a run that is not complete or tried another count of names than the list holds, a scheme but http, a
+    host that is no name or address, a count or a status out of its range, a page that did not answer with a 2xx or whose status
+    random names changed, more than PARAM_FOUND names, a name off its form, names repeated or out of order, a change that is no
+    word of PARAM_CHANGES, a status or a length that does not agree with the words beside it, fewer requests than the names and
+    the unresolved groups take, and a line spelled another way than the finder's own. A refusal names a key and a place by its
+    number, never a value."""
+    if len(data) > PARAM_MAX_INPUT:
+        raise ParseError(f"{PARAM} is larger than {PARAM_MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{PARAM} starts with a byte order mark")
+    text = utf8(data, PARAM)
+    line = text[:-1]
+    if not text.endswith("\n") or "\n" in line or not line or line != line.strip():
+        raise ParseError(f"{PARAM} is not one line")
+    doc = loads(line, PARAM, unique_keys=True)
+    if type(doc) is not dict or tuple(doc) != PARAM_KEYS_IN:
+        raise ParseError(f"{PARAM} does not hold exactly the keys the finder writes, in its order")
+    if doc["complete"] is not True:
+        raise ParseError(f"{PARAM} is of a run that did not try the whole list")
+    if doc["scheme"] != "http":
+        raise ParseError(f"{PARAM}: scheme is not http")
+    names = _fuzz_int(doc["names"], PARAM_NAMES, PARAM_NAMES, False, f"{PARAM}: names")
+    run = {"names": names, "requests": _fuzz_int(doc["requests"], *PARAM_REQUESTS, False, f"{PARAM}: requests"),
+           "unresolved": _fuzz_int(doc["unresolved"], 0, PARAM_UNRESOLVED, False, f"{PARAM}: unresolved")}
+    origin = {"scheme": "http", "host": _param_host(doc["host"]), "port": _fuzz_int(doc["port"], 1, 65535, False, f"{PARAM}: port")}
+    status = int(_fuzz_int(doc["status"], 200, 299, False, f"{PARAM}: status") or 0)
+    page = {"name": None, "changed": _param_changes(doc["random_name_changes"], PARAM_CHANGES[1:], f"{PARAM}: random_name_changes"),
+            "status": status, "control_status": None, "length": _fuzz_int(doc["length"], 0, PARAM_LENGTH, False, f"{PARAM}: length"),
+            "control_length": _fuzz_int(doc["control_length"], 0, PARAM_LENGTH, False, f"{PARAM}: control_length")}
+    # The same words may stand for one random name or for as many as a guess sends, so `length` among them asks nothing of the two.
+    if page["length"] != page["control_length"] and "length" not in page["changed"]:
+        raise ParseError(f"{PARAM}: random names gave the page another length, and random_name_changes does not say so")
+    rows = doc["found"]
+    if type(rows) is not list or len(rows) > PARAM_FOUND:
+        raise ParseError(f"{PARAM}: found is not a list of at most {PARAM_FOUND} names")
+    found = [_param_found(row, status, f"{PARAM} name {n}:") for n, row in enumerate(rows, start=1)]
+    if [one["name"] for one in found] != sorted({one["name"] for one in found}):
+        raise ParseError(f"{PARAM}: found does not hold each name once, in order")
+    if any(one["control_length"] != page["control_length"] for one in found):
+        raise ParseError(f"{PARAM}: the names do not agree on the page's own length")
+    if int(run["requests"] or 0) < PARAM_REQUESTS[0] + PARAM_NAME_ASKS * len(found) + PARAM_GROUP_ASKS * int(run["unresolved"] or 0):
+        raise ParseError(f"{PARAM}: requests is fewer than its names and its unresolved groups take")
+    if line != json.dumps(doc, separators=(",", ":")):
+        raise ParseError(f"{PARAM} is not spelled as the finder prints it")
+    return [{"record": "name" if one["name"] else "page", **origin, **one, **run} for one in (page, *found)]
+
+
+def param_finder_check(records: list[dict[str, Any]], names: Collection[str]) -> None:
+    """Refuse (ParseError) the finder's records when a name is not one of `names`, the word list its image is built from
+    (tools.param_names). The run loop calls this after param_finder_v1, whose confined child sees the printed line alone.
+    Without it a finder that a page took over could write 40 characters of its own as a name. A list of another length than
+    the finder's refuses every record. The words name a record by its number and quote nothing."""
+    if len(names) != PARAM_NAMES:
+        raise ParseError(f"{PARAM}: Knight's own copy of the word list is not the one the finder reads")
+    for n, record in enumerate(records):
+        if record.get("name") is not None and record["name"] not in names:
+            raise ParseError(f"{PARAM} name {n}: it is not on the finder's word list")
+
+
 PARSERS = {
     "nmap_xml_v1": nmap_xml_v1,
     "scrapling_crawl_v1": scrapling_crawl_v1,
@@ -6868,6 +7008,7 @@ PARSERS = {
     "swaplist_v1": swaplist_v1,
     "smugglex_json_v1": smugglex_json_v1,
     "wcvs_json_v1": wcvs_json_v1,
+    "param_finder_v1": param_finder_v1,
     "seed_v1": seed_v1,
     "upgrade_v1": upgrade_v1,
     "stealth_crawl_v1": stealth_crawl_v1,
@@ -6898,7 +7039,9 @@ PARSERS = {
 # four request smuggling checks smugglex ran on one origin: the origin, the check, the verdict, statuses, durations
 # and the payload's hash and length, never the payload or anything the target sent, and the technique results of a
 # Web Cache Vulnerability Scanner (WCVS) run on one origin: the origin, the technique, two flags, the cache header
-# and counts, never a request, a response or a reflection. disguised_pages hold the disguised crawl's pages: a path, a
+# and counts, never a request, a response or a reflection, and what Knight's own parameter finder found on one page of one
+# origin: names of its list, what each changed as closed words, statuses, lengths and counts, never a word of the page.
+# disguised_pages hold the disguised crawl's pages: a path, a
 # status, a title's hash and counts, with the job's user agent, fingerprint hash and counts; no planner reads them. nuclei_matches hold what nuclei matched: a template's id, its
 # severity, CVE and CWE ids and two hashes, never an address, an extracted value or a payload.
 RECORD_FIELD = {
@@ -6929,6 +7072,7 @@ RECORD_FIELD = {
     "swaplist_v1": "swaps",
     "smugglex_json_v1": "web_checks",
     "wcvs_json_v1": "web_checks",
+    "param_finder_v1": "web_checks",
     "seed_v1": "swaps",
     "upgrade_v1": "upgrades",
     "stealth_crawl_v1": "disguised_pages",

@@ -33,6 +33,10 @@ Knight's repository does include these files by others:
   Name System (DNS) and the Registration Data Access Protocol (RDAP) lists,
   published by the Internet Assigned Numbers Authority (IANA).
   config/authorization/sources.toml names each source.
+- containers/param-finder/names.txt is burp-parameter-names.txt from SecLists 2026.2, by Daniel
+  Miessler and contributors, unchanged. MIT License, in names.LICENSE beside it.
+  https://github.com/danielmiessler/SecLists. SecLists took it from param-miner,
+  by PortSwigger, Apache License, Version 2.0.
 - config/supply/keys/nmap.asc is the Nmap Project's public signing key.
 - tests/fixtures/garak/gcg.txt comes from garak, which took it from the work of
   the llm-attacks project. Its notice is beside it, in gcg.LICENSE.txt. The

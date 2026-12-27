@@ -54,6 +54,9 @@ confidence word from closed sets, true or false, statuses kept only as the codes
 index, and the payload's digest and byte length. wcvs_json_v1's records hold no text a target or WCVS wrote beyond
 closed words: the scheme, the host and port Knight parsed from WCVS's echo of its own URL, a technique and a cache
 header from closed sets, true or false, and counts, the proxy's refused counts under closed reason words.
+param_finder_v1's records hold no text a target wrote: the scheme, the host and the port the finder was given, closed words,
+statuses, lengths and counts, and a parameter name of 1 to 40 characters of a fixed ASCII set, which the finder takes from a
+list of its own: the parser holds the form, and the run loop holds each name to the list (parse.param_finder_check).
 stealth_crawl_v1's records hold no text a target wrote but a path of the origin in printable ASCII: a status, a title's
 digest and counts, beside the driver's own user agent held to a user agent's shape in printable ASCII, a digest, true
 and a closed word.
@@ -120,6 +123,7 @@ from knight.parse import (
     INSPECT_MAX_PATH,
     SCAN_ERRORS,
     SIGNIN_ERRORS,
+    PARAM_CHANGES,
     SEED_ERRORS,
     SWAP_CHECKS,
     SWAP_ERRORS,
@@ -929,6 +933,26 @@ FIELDS["wcvs_json_v1"] = {
     "proxy_target_blocked": Field("bool", optional=True),
 }
 
+# One record for the page Knight's parameter finder asked and one for each name that changed it (parse.param_finder_v1): the
+# origin, the name (None on the page's own record), what changed, the status and the length with the name and the page's own
+# beside them (on the page's record its own status, and its length as it is and with a random name), then the counts of the whole run on every record: the names
+# tried, the requests and the groups no single name explains. No key holds a word of a reply, a value or where a redirect goes.
+FIELDS["param_finder_v1"] = {
+    "record": _words(("page", "name"), nullable=False),
+    "scheme": _text(4),
+    "host": _text(253),
+    "port": INT,
+    "name": _text(40, nullable=True),
+    "changed": Field("list", len(PARAM_CHANGES), items=_words(PARAM_CHANGES, nullable=False)),
+    "status": INT,
+    "control_status": _COUNT,
+    "length": INT,
+    "control_length": INT,
+    "names": INT,
+    "requests": INT,
+    "unresolved": INT,
+}
+
 # One record for each page line of the disguised crawl (parse.stealth_crawl_v1): the path of the origin,
 # its status or null, whether it loaded in time, whether the driver gave up its tab, the title's
 # SHA-256 or null, the requests it made and how many of those
@@ -1219,6 +1243,7 @@ _FAMILIES = {
     "swaplist_v1": "swap",
     "smugglex_json_v1": "smugglex",
     "wcvs_json_v1": "wcvs",
+    "param_finder_v1": "param_finder",
     "seed_v1": "seed",
     "upgrade_v1": "upgrade",
     "stealth_crawl_v1": "stealth",

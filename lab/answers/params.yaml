@@ -1,0 +1,17 @@
+# The answer key for the parameter finder: the three pages apishop (lab/apishop/server.py)
+# serves for it, and what a finder run on each must report. Version 1, every value tied by tests/test_lab.py to the
+# one place it comes from: the host and port as lab/answers/api.yaml has them, each path and the hidden name from the
+# server's PARAM_HIDDEN_PATH, PARAM_CLEAN_PATH, PARAM_DRIFT_PATH and HIDDEN_PARAM.
+#
+# `found` lists the names a finder must report on the page and no other; `not_tested` is a page whose reply changes by
+# itself, which a finder must say it did not test, reporting no name. None of the pages is in lab/definitions, so the
+# names a finder reports are none a definition already gives. It is a regression key for this lab; apishop is a
+# script with one planted parameter, and the key makes no claim about any real site.
+version: 1
+host: apishop.lab.test
+port: 8080
+scheme: http
+pages:
+  - {path: /params/hidden, result: found, found: [debug]}
+  - {path: /params/clean, result: found, found: []}
+  - {path: /params/drift, result: not_tested, found: []}

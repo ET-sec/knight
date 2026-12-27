@@ -3892,11 +3892,25 @@ def test_web_md_describes_the_smuggling_and_cache_profiles_and_the_staging_rule(
     assert "The wrapper enforces cache-busted keys through its proxy" in cache
     for phrase in ("the path `/` alone", "a target that lies about its cache can pass it"):
         assert phrase in cache, f"web.md's cache section does not say {phrase!r}"
+    # Commit 6 of the parameter finder: the same rule, what its result means and what it does not try.
+    finder = " ".join(page.split("### Parameter finder", 1)[1].split("\n### ", 1)[0].split())
+    for phrase in ("only on knight-net, against a target the signed scope marks staging under `environments`", "a change of its own",
+                   "knight-net's lab holds Juice Shop alone", "has run end to end yet", "`param_finder_v1`", "`web_checks`", "`random_name_changes`",
+                   "`tool exited with 3`", "`tool exited with 4`", "`http` only", "Every value it sends is random", "a header alone",
+                   "hold both lengths to the page you know", "Param Digger", "`containers/zap/harden.py`", "`KEEP_OUT`", "212 to 637"):
+        assert phrase in finder, f"web.md's parameter finder section does not say {phrase!r}"
     for readme in ("containers/smugglex/README.md", "containers/wcvs/README.md"):
         text = " ".join((ROOT / readme).read_text(encoding="utf-8").split())
         for phrase in ("knight-net's lab holds Juice Shop alone, with no staging front end", "has run end to end yet",
                        "`knight lab up --staging`", "Still to do, after M3b: a live `knight run`"):
             assert phrase in text, f"{readme} does not say {phrase!r}"
+    # Every current exploit class profile that changes data is on the page's list of signed-only ones.
+    tools = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]
+    listed = next(line for line in (ROOT / "docs" / "scope.md").read_text(encoding="utf-8").split("\n") if "are signed-only (see" in line)
+    listed = listed.split("no capture class profile has one. ", 1)[1].split(" are signed-only (see", 1)[0]
+    for tool in ("smugglex", "web-cache-vulnerability-scanner", "param-finder"):
+        [name] = tools[tool]["profiles"]
+        assert f"`web/{tool}/{name}`" in listed, tool
     # docs/scope.md shows the block: every row names a target of the same example, one row marks it staging, and every
     # name is a documentation name.
     scope_md = (ROOT / "docs" / "scope.md").read_text(encoding="utf-8")

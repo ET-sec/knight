@@ -6085,3 +6085,155 @@ def nuclei_document(case: Mapping[str, Any]) -> tuple[str, int]:
     assert problem is None, problem
     assert records == nuclei_expected(lines), records
     return ("kept", len(records))
+
+
+# --- The parameter finder's printed line --------------------------------------------------------
+# What a hostile page, or a finder one took over, can put in the one line containers/param-finder/find.py prints, read by the parser
+# alone, param_finder_v1. The base is the printed line of tests/fixtures/param_finder/found.json cut to its first name, so
+# the order of names plays no part. The shapes below are written again here, from the finder's own source.
+PARAM_FIXTURE = ROOT / "tests" / "fixtures" / "param_finder" / "found.json"
+PARAM_WORDS = frozenset({"status", "redirect", "type", "length", "body", "reflected"})
+PARAM_FORM = re.compile(r"[A-Za-z0-9._~-]{1,40}")
+
+
+def param_doc() -> dict[str, Any]:
+    doc: dict[str, Any] = json.loads(PARAM_FIXTURE.read_text(encoding="utf-8"))
+    return {**doc, "found": doc["found"][:1]}
+
+
+def param_bytes(doc: Any) -> bytes:
+    """The line as the finder prints it, with its characters as they are, so an override or a separator reaches the parser raw."""
+    return json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+
+
+def _param_host(value: str) -> bool:
+    """Whether the value is a lower-case host name, or an address in its one form with no zone. A last label of digits makes it no
+    address, and the gate takes such a name, so the parser keeps it: the run loop holds it to the call's own target."""
+    if ":" not in value:
+        return len(value) <= 253 and all(WCVS_LABEL.fullmatch(label) for label in value.split("."))
+    try:
+        return "%" not in value and ipaddress.IPv6Address(value).compressed == value
+    except ValueError:
+        return False
+
+
+def _param_with(base: list[dict[str, Any]], index: int | None = None, **keys: Any) -> list[dict[str, Any]]:
+    return [{**r, **keys} if index is None or i == index else dict(r) for i, r in enumerate(base)]
+
+
+# Each slot: its name, how the value goes into the line, which values the parser must keep, and the records a kept line must
+# give. The host and the name slots keep the value itself and are named in the measurement's outcome. The change slot stands
+# after length, so body alone agrees with it, and the page's slot holds one word, where length needs body beside it. A key
+# the line already has gives it the number 1, which only the port and the unresolved count may be.
+PARAM_SLOTS: tuple[tuple[str, Callable[[dict[str, Any], str], None], Callable[[str], bool],
+                         Callable[[list[dict[str, Any]], str], list[dict[str, Any]]]], ...] = (
+    ("host", lambda d, v: d.__setitem__("host", v), _param_host, lambda base, v: _param_with(base, host=v)),
+    ("name", lambda d, v: d["found"][0].__setitem__("name", v), lambda v: PARAM_FORM.fullmatch(v) is not None, lambda base, v: _param_with(base, 1, name=v)),
+    ("scheme", lambda d, v: d.__setitem__("scheme", v), lambda v: v == "http", lambda base, v: base),
+    ("change", lambda d, v: d["found"][0].__setitem__("changed", ["length", v]), lambda v: v == "body", lambda base, v: base),
+    ("page change", lambda d, v: d.update(random_name_changes=[v], length=d["control_length"]), lambda v: v in PARAM_WORDS - {"status", "length"},
+     lambda base, v: _param_with(base, 0, changed=[v], length=base[0]["control_length"])),
+    ("status", lambda d, v: d["found"][0].__setitem__("status", v), _never, lambda base, v: base),
+    ("length", lambda d, v: d["found"][0].__setitem__("length", v), _never, lambda base, v: base),
+    ("page length", lambda d, v: d.__setitem__("length", v), _never, lambda base, v: base),
+    ("page control length", lambda d, v: d.__setitem__("control_length", v), _never, lambda base, v: base),
+    ("count", lambda d, v: d.__setitem__("unresolved", v), _never, lambda base, v: base),
+    ("complete", lambda d, v: d.__setitem__("complete", v), _never, lambda base, v: base),
+    ("a reply", lambda d, v: d["found"][0].__setitem__("body", v), _never, lambda base, v: base),
+    ("a value", lambda d, v: d["found"][0].__setitem__("value", v), _never, lambda base, v: base),
+    ("a redirect", lambda d, v: d["found"][0].__setitem__("location", v), _never, lambda base, v: base),
+    ("a key", lambda d, v: d.__setitem__(v, 1), lambda v: v in ("port", "unresolved"), lambda base, v: _param_with(base, **{v: 1})),
+)
+PARAM_NAMED = frozenset({"host", "name"})
+
+
+def _param_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the line held, or None."""
+    keys = tuple(parsers.REGISTRY["param_finder_v1"].fields)
+    for n, record in enumerate(records):
+        if tuple(record) != keys:
+            return f"a record's keys are not param_finder_v1's own, in order: {sorted(record)}"
+        if record["record"] != ("name" if n else "page") or (record["name"] is None) != (n == 0):
+            return "the page's record is not first, or is not alone in having no name"
+        if record["scheme"] != "http" or not _param_host(record["host"]) or not set(record["changed"]) <= PARAM_WORDS:
+            return f"a record kept an origin or a change outside its shape: {str(record)[:120]!r}"
+        if n and not PARAM_FORM.fullmatch(record["name"]):
+            return f"a record kept a name outside its form: {record['name'][:80]!r}"
+        if any(type(record[key]) is not int for key in ("port", "status", "names", "requests", "unresolved")):
+            return "a record kept a count that is no whole number"
+    try:
+        parsers.check_records("param_finder_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _param_read(data: bytes) -> tuple[list[dict[str, Any]] | None, str | None]:
+    try:
+        return parse.param_finder_v1(data), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def _param_fixed(put: Callable[[dict[str, Any], str], None]) -> str:
+    """The refusal the slot gives a value no refusal could quote, a lone NUL: the slot's own fixed words."""
+    doc = param_doc()
+    put(doc, "\x00")
+    return _param_read(param_bytes(doc))[1] or ""
+
+
+def param_records() -> Callable[[str], Measurement]:
+    """A value in each place a hostile page or a taken-over finder steers, one slot per parse: a kept record holds the
+    origin, closed words, numbers and a name of a fixed form alone, and only the host and the name slots keep the value."""
+
+    def measure(value: str) -> Measurement:
+        base, refused = _param_read(param_bytes(param_doc()))
+        if base is None:
+            return Measurement(("base refused",), f"the printed line was refused: {refused}")
+        violation = _param_problem(base)
+        kept = []
+        for name, put, keeps, expect in PARAM_SLOTS:
+            if violation is not None:
+                break
+            doc = param_doc()
+            put(doc, value)
+            records, refused = _param_read(param_bytes(doc))
+            if records is None:
+                if keeps(value):
+                    violation = f"the {name} slot refused a value it must keep: {value[:80]!r}"
+                elif len(value) >= 8 and refused is not None and value in refused and value not in _param_fixed(put):
+                    violation = f"the refusal of the {name} slot quotes the value"
+                continue
+            if not keeps(value):
+                violation = f"the {name} slot kept a value outside its shape: {value[:80]!r}"
+            violation = violation or _param_problem(records)
+            if violation is None and records != expect(base, value):
+                violation = f"the records with the {name} slot set are not what the slot may keep"
+            if name in PARAM_NAMED and records != base:
+                kept.append(name)
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def param_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole output, and how many records: refused or kept. `text` is the whole output when given;
+    else the printed line cut to one name, with each `set` entry's value put at its path and each `drop` path removed. A kept
+    one must still hold every property the value pass measures, so a violation fails the caller."""
+    if "text" in case:
+        data = case["text"].encode("utf-8")
+    else:
+        doc = param_doc()
+        for change in case.get("set", []):
+            *head, last = change["path"]
+            _smugglex_at(doc, head)[last] = change["value"]
+        for path in case.get("drop", []):
+            *head, last = path
+            del _smugglex_at(doc, head)[last]
+        data = param_bytes(doc)
+    records, _ = _param_read(data)
+    if records is None:
+        return ("refused", 0)
+    problem = _param_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))

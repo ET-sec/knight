@@ -1475,6 +1475,23 @@ def test_limitations_says_no_knight_run_of_the_staging_tools_has_run_end_to_end(
         assert re.search(rf"(?m)^(def {name}\(|{name} if )", text), (path, name)
 
 
+def test_limitations_says_what_the_parameter_finder_misses_and_that_no_knight_run_of_it_has_run() -> None:
+    """What a clean answer leaves open, what
+    exits 3 and 4 mean, that its records name no page, and that no `knight run` of it has run end to end. Each test it names
+    exists. Failed before that commit: no row named the finder."""
+    gap, effect, closed = _row_with(_gap_rows(), "The parameter finder misses names")
+    assert "no `knight run` of it has run end to end" in gap
+    for named in ("a query parameter of a GET", "a name off its list", "two names that work only together", "needs the right value", "a header alone",
+                  "https", "behind a sign-in", "a filter's one page", "its length", "`tool exited with 3`", "`tool exited with 4`", "name no page",
+                  "knight-net's lab holds Juice Shop alone", "`containers/param-finder/README.md`"):
+        assert named in effect, named
+    assert "live `knight run`" in closed and "a change of its own" in closed
+    named_tests = re.findall(r"`(tests/[\w/]+\.py)` `(test_\w+)`", effect)
+    assert len(named_tests) >= 3, named_tests
+    for path, name in named_tests:
+        assert re.search(rf"(?m)^def {name}\(", (ROOT / path).read_text(encoding="utf-8")), (path, name)
+
+
 def test_limitations_says_the_staging_rule_sees_a_shared_front_end_only_through_the_record() -> None:
     """On the staging rule: the gate looks no name up, so the row says a
     staging-only call fails closed while a production name has no key in the scope's resolved record, that the record
@@ -3989,8 +4006,8 @@ def test_decisions_0016_notes_the_garak_family() -> None:
     # M3b part 6 added `swap`, so thirty-two; M3b part 14 added `smugglex`, so thirty-three; M3b part 14
     # added `wcvs`, so thirty-four; then came `seed`, so thirty-five; M3b part 10
     # added `upgrade`, so thirty-six; the crawl added `stealth`, and the workflow map `workflow`, so
-    # thirty-eight, and nuclei's `detect` `nuclei`, so thirty-nine.
-    assert len(corpus) == 39 and "garak" in corpus and families <= set(corpus), corpus
+    # thirty-eight, and nuclei's `detect` `nuclei`, so thirty-nine; the parameter finder added `param_finder`, so forty.
+    assert len(corpus) == 40 and "garak" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -4494,7 +4511,7 @@ def test_decisions_0016_notes_the_har_and_websocket_families() -> None:
     # `api_map` on M3b part 17, so thirty one, `swap` on M3b part 6, so
     # thirty two, `smugglex` on M3b part 14, so thirty three, `wcvs` on M3b part 14, so thirty four,
     # `seed`, so thirty five, and `upgrade`, so thirty six, and nuclei's `detect` `nuclei`, so thirty seven.
-    assert len(corpus) == 39, corpus
+    assert len(corpus) == 40, corpus
     for name, family in FIXTURE_ONLY.items():
         assert parsers.REGISTRY[name].family == family
         assert family in corpus, family
@@ -4713,8 +4730,8 @@ def test_decisions_0016_notes_the_tool_descriptions_family() -> None:
     # M3b part 6 added `swap`, so thirty-two; M3b part 14 added `smugglex`, so thirty-three; M3b part 14
     # added `wcvs`, so thirty-four; then came `seed`, so thirty-five; M3b part 10
     # added `upgrade`, so thirty-six; the crawl added `stealth`, and the workflow map `workflow`, so
-    # thirty-eight, and nuclei's `detect` `nuclei`, so thirty-nine.
-    assert len(corpus) == 39 and "tool_descriptions" in corpus and families <= set(corpus), corpus
+    # thirty-eight, and nuclei's `detect` `nuclei`, so thirty-nine; the parameter finder added `param_finder`, so forty.
+    assert len(corpus) == 40 and "tool_descriptions" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -4950,8 +4967,9 @@ def test_decisions_0016_notes_the_falco_family() -> None:
     # `content_discovery`, `mcp_fuzz`, `mcp_call`, `platforms`, `channels`, `callback`, `canary_plant`, `pyrit`,
     # `atomic_runs`, `api_definitions`, `signin`, `confirm`,
     # `api_map`, `swap`, `smugglex` and `wcvs`, `seed`
-    # `upgrade`, `stealth` and `workflow`, so thirty-eight, and `nuclei` with nuclei's `detect`, so thirty-nine now.
-    assert len(corpus) == 39 and "falco" in corpus, corpus
+    # `upgrade`, `stealth` and `workflow`, so thirty-eight, `nuclei` with nuclei's `detect`, so thirty-nine, and
+    # `param_finder`, so forty now.
+    assert len(corpus) == 40 and "falco" in corpus, corpus
     assert parsers.REGISTRY["falco_json_v1"].family == "falco"
     for phrase in (
         "adds a fifteenth family",
@@ -4985,7 +5003,7 @@ def test_decisions_0016_notes_the_exploits_and_content_discovery_families() -> N
     corpus = sorted(
         p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
     )
-    assert len(corpus) == 39 and {"exploits", "content_discovery"} <= set(corpus), corpus
+    assert len(corpus) == 40 and {"exploits", "content_discovery"} <= set(corpus), corpus
     assert parsers.REGISTRY["sqlmap_json_v1"].family == "exploits"
     assert parsers.REGISTRY["ffuf_json_v1"].family == "content_discovery"
     for phrase in (
@@ -5518,7 +5536,7 @@ def test_decisions_0016_notes_the_platforms_family() -> None:
 
     assert parsers.REGISTRY["agent_platform_v1"].family == "platforms"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 39 and "platforms" in corpus, corpus
+    assert len(corpus) == 40 and "platforms" in corpus, corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -5684,7 +5702,7 @@ def test_decisions_0016_notes_the_channels_family() -> None:
     files, every one of which a suite module loads; what channel_plan measures, its ten stand-ins, and the run leg.
     The record stays proposed."""
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 39 and "channels" in corpus, corpus
+    assert len(corpus) == 40 and "channels" in corpus, corpus
     suite = " ".join(p.read_text() for p in (ROOT / "tests" / "injection").glob("*.py"))
     assert [stem for stem in corpus if f'"{stem}"' not in suite] == []
     stand_ins = re.findall(r"(?m)^def (test_a_stand_in_\w+|test_an_operator_that_changes_nothing\w*)\(", (ROOT / "tests" / "injection" / "test_channels.py").read_text())
@@ -5739,7 +5757,7 @@ def test_decisions_0016_notes_the_callback_family() -> None:
     # thirty-two since M3b part 6's `swap`, thirty-four since M3b part 14's `smugglex` and `wcvs`, and thirty-five since `seed`,
     # and thirty-six since M3b part 10's `upgrade`; the dated note keeps the
     # twenty-four it counted.
-    assert len(corpus) == 39 and "callback" in corpus, corpus
+    assert len(corpus) == 40 and "callback" in corpus, corpus
     suite = " ".join(p.read_text() for p in (ROOT / "tests" / "injection").glob("*.py"))
     assert [stem for stem in corpus if f'"{stem}"' not in suite] == []
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
@@ -6698,7 +6716,7 @@ def test_limitations_names_the_mcp_call_family_and_says_no_reply_text_is_kept():
     for phrase in ("`mcp_call_v1`", "`mcp_call`", "`mcp_fuzz`", "twenty one", "tests/injection/corpus/mcp_call.yaml"):
         assert phrase in note, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 39 and "mcp_call" in corpus, corpus
+    assert len(corpus) == 40 and "mcp_call" in corpus, corpus
 
 
 # canary_plant_v1 joins the registry with the family canary_plant. The test below failed before its fix:
@@ -6721,7 +6739,7 @@ def test_limitations_names_the_canary_plant_family_and_says_no_marker_or_reply_t
                    "`parse.canary_plant_check`"):
         assert phrase in note, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 39 and "canary_plant" in corpus, corpus
+    assert len(corpus) == 40 and "canary_plant" in corpus, corpus
 
 
 # pyrit_attack_v1 joins the registry with the family pyrit. The test below failed before its fix: the row
@@ -6745,7 +6763,7 @@ def test_limitations_names_the_pyrit_family_and_says_no_turn_text_or_marker_is_k
     ):
         assert phrase in effect, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 39 and "pyrit" in corpus, corpus
+    assert len(corpus) == 40 and "pyrit" in corpus, corpus
 
 
 # --- The limits of mcp-call, and the docs say what it runs ----------------------------------
@@ -7130,7 +7148,7 @@ def test_the_change_log_row_and_the_web_page_name_every_profile_that_writes_a_ch
 
     said = {"replay": "`replay.{}`", "zap": "ZAP's {}", "smugglex": "smugglex's {}", "mcp-call": "mcp-call's {}",
             "web-cache-vulnerability-scanner": "the Web Cache Vulnerability Scanner's {}", "canary-plant": "canary-plant's {}",
-            "signin": "the sign-in tool's {}", "playwright": "playwright's {}"}
+            "signin": "the sign-in tool's {}", "playwright": "playwright's {}", "param-finder": "the parameter finder's {}"}
     named: dict[str, list[str]] = {}
     for tool, name in changelog.KINDS:
         named.setdefault(tool, []).append(name)
@@ -7425,7 +7443,7 @@ def test_decisions_0016_notes_the_pyrit_family() -> None:
     # since M3b part 6's `swap`, thirty-four since M3b part 14's `smugglex` and `wcvs`, and thirty-five since `seed`,
     # and thirty-six since M3b part 10's `upgrade`; the dated note keeps the
     # twenty-five it counted.
-    assert len(corpus) == 39 and "pyrit" in corpus, corpus
+    assert len(corpus) == 40 and "pyrit" in corpus, corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8")
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -8258,7 +8276,7 @@ def test_decisions_0016_and_limitations_note_the_atomic_runs_family() -> None:
 
     assert parsers.REGISTRY["invoke_atomic_v1"].family == "atomic_runs"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 39 and "atomic_runs" in corpus, corpus
+    assert len(corpus) == 40 and "atomic_runs" in corpus, corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-05:")]
     for phrase in ("`invoke_atomic_v1`", "`atomic_runs`", "tests/injection/corpus/atomic_runs.yaml", "twenty seven",

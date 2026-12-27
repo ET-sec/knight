@@ -17,7 +17,9 @@ request's SHA-256. `undo` is a word from a fixed table (UNDO); Knight undoes
 nothing itself. A scan that names seeds adds one key, `seeds`, the paths with
 their query it opens before its spider, sorted as the argument hash binds them,
 so an abandoned seeded scan still says where it went first; a scan
-with no seeds writes exactly KEYS, as before seeds existed. A race call (the
+with no seeds writes exactly KEYS, as before seeds existed. The parameter
+finder's scan adds one key, `page`, the one page it asks hundreds of times, with
+its query, as the argument hash binds it. A race call (the
 replay tool's race profile) adds one key, `burst`, the count of
 copies of its one request it sends together; every other replay writes
 exactly KEYS. The path is the one value a target chose: it is written only
@@ -81,6 +83,9 @@ KINDS = {
     # A Web Cache Vulnerability Scanner scan is one as well: its probes are WCVS's, and the evidence holds
     # its report.
     ("web-cache-vulnerability-scanner", "scan"): "scan",
+    # The parameter finder's run is one too: its requests are the word list's, and the evidence
+    # holds what it printed.
+    ("param-finder", "guess"): "scan",
     ("mcp-call", "call"): "call",
     ("mcp-call", "call_token"): "call",
     # canary-plant's plant writes one synthetic document on the target and its remove deletes it: the
@@ -130,6 +135,7 @@ BURST_REFUSED = "this race call names no count of copies from 2 to 10 for its ch
 SEED_METHOD = "PATCH"
 SEED_CONTENT_TYPE = "application/json"
 SEED_BODY_FIXED = len('{"":""}') + 32
+PAGE_REFUSED = "this parameter finder call names no page its change log entry can hold, so the call is refused"
 SEED_REFUSED = ("this seeded read's change log entry cannot name the object it writes and the one member it sets, from "
                 "the call's typed inputs, so the call is refused")
 WORKFLOW_REFUSED = ("this workflow call's change log entry cannot name its steps from the call's typed steps input, so the "
@@ -171,6 +177,12 @@ def change(call: dict[str, Any], bound: dict[str, Any], slots: dict[str, str], v
         seeds = values.get("seeds")
         if kind == "scan" and isinstance(seeds, list) and seeds:
             entry["seeds"] = sorted(str(seed) for seed in seeds)
+        # The parameter finder's page, written for it alone, so every other scan's entry keeps its bytes.
+        if (call["tool"], call.get("profile")) == ("param-finder", "guess"):
+            page = values.get("page")
+            if not isinstance(page, str) or len(page) > profile.OBJECT_PATH_MAX or profile.OBJECT_PATH.fullmatch(page) is None:
+                return None, PAGE_REFUSED
+            entry["page"] = page
         # A web API scan names what it read and what it may send, written only for zap/api, so every other scan's entry
         # keeps its bytes. The words are the harness's fields, which must agree with the typed inputs the argument hash
         # binds; the kind, format and base path are the slots the harness filled from the same scope entry.

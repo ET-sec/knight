@@ -238,7 +238,7 @@ def own() -> frozenset[str]:
     lab = walk(yaml.safe_load((ROOT / "examples" / "scope" / "lab.yaml").read_text(encoding="utf-8")))
     return frozenset({*(s for _at, s in lab), ENGAGEMENT, "tester", TARGET, APPROVED, RANGE, "proof_stale", "0a1b2c3d", "{}", "max_depth",
                       "spider_minutes", "port_profile", "max_pages", *(f"{p}{n}" for p in "zvrtuoncfx" for n in range(1, 10)),
-                      *(f"{p}{n}" for p in "mgsq" for n in range(10)), "sq1", "ff1", "ap1", "ap2", "st1", "w1", "w2", "w3", "w4",
+                      *(f"{p}{n}" for p in "mgsq" for n in range(10)), "sq1", "ff1", "ap1", "ap2", "st1", "w1", "w2", "w3", "w4", "pf1",
                       *(row.title.format(word=word) for kind, row in findings.SCAN_KINDS.items() for word in web_checks.KINDS[kind].words),
                       *(f"{n} of {n} fresh scans show it" for n in map(web_checks.scans, web_checks.KINDS)),
                       findings.scout_title(SCOUT_PLATFORM), f"http://{TARGET}:3000/", MCP_SERVER, MCP_PATH,
@@ -627,6 +627,16 @@ def cache_scan(ledger: Ledger) -> None:
     first, fresh = (keep_record(ledger, "wcvs_json_v1", json.dumps(doc).encode(), {**call, "run_id": run_id}, {"origin": {"scheme": "http", "port": 3000}},
                                 {"target": TARGET}) for run_id in ("w3", "w4"))
     scan_verdict(next(g for g in findings.collect(ENGAGEMENT, first["seq"]) if g["standards"].get("technique") == "deception"), [fresh])
+
+
+def finder_run(ledger: Ledger) -> None:
+    """One run of the parameter finder through its own parser (param_finder_v1): the recorded run cut to its first name, the
+    name and the page the call asked both marked. Section 6 prints the two in the full tier and a handle of each in the other."""
+    doc = json.loads((FIXTURES / "param_finder" / "found.json").read_text())
+    doc.update(host=TARGET, found=[{**doc["found"][0], "name": ledger.issue("S", "param_finder", "param")}])
+    keep_record(ledger, "param_finder_v1", json.dumps(doc, separators=(",", ":")).encode() + b"\n",
+                {"engagement": ENGAGEMENT, "run_id": "pf1", "lane": "web", "tool": "param-finder", "profile": "guess", "target": TARGET, "resolved_address": APPROVED,
+                 "inputs": {"scheme": "http", "port": 3000, "page": ledger.path("param_finder")}}, {"origin": {"scheme": "http", "port": 3000}}, {"target": TARGET})
 
 
 # The garak fixed-probes call of the canary's AI endpoint, the signed scope's ai_endpoints entry it names, and the
@@ -1091,6 +1101,7 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
     scout_scans(ledger)
     web_check_scans(ledger)
     cache_scan(ledger)
+    finder_run(ledger)
     ai_found = garak_scan(ledger)
     origin = pyrit_scan(ledger)
     obtained = confirm_scan(ledger, origin)

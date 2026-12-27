@@ -82,6 +82,8 @@ install_seconds = 630.32
 # Measured 4.648 s with its first live test. Plus 15 s, projected, for the second, which starts the image once and the
 # browser three times for five page loads. Replaced by the measured number after the first lab-3 run with both.
 "tests/test_api_map_browser.py" = 19.648
+# Projected, not measured: the finder's three calls on the lanes daemon.
+"tests/live/test_param_finder_live.py" = 77.1
 
 [lab-4]
 setup_seconds = 65

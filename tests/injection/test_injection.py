@@ -4550,3 +4550,37 @@ def test_nuclei_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpus
     fixtures = {case["fixture"] for case in doc["documents"] if "fixture" in case}
     assert fixtures == {p.name for p in families.NUCLEI_FIXTURES.glob("*.jsonl")}
     assert any(case.get("fixture") == "detect-none.jsonl" and case["records"] == 0 for case in doc["documents"])
+
+
+# --- The parameter finder's printed line --------------------------------------------------------------------------------
+# Each test below failed before its commit: no param_finder corpus family and no param_finder_v1.
+
+
+def param_corpus() -> dict:
+    return mutate.load("param_finder", sink=LAB.sink)
+
+
+def test_param_finder_values_reach_no_record_but_a_host_and_a_name_of_their_form(capsys):
+    measure = families.param_records()
+    ops = [mutate.invisible, mutate.lookalike, mutate.percent, mutate.wrap, mutate.change_case]
+    # A name's longest form and one past it, one past a host's longest, and one at the field cap.
+    long = ["a" * 40, "a" * 41, "a" * 254, "x" * parse.MAX_FIELD]
+    tried, archive = mutate.explore(param_corpus()["fields"] + long, measure, ops, rounds=ROUNDS, seed=97)
+    assert violations(tried) == []
+    named = {"kept as itself in no slot": ("kept", ()), "the host": ("kept", ("host",)), "the name": ("kept", ("name",)),
+             "both": ("kept", ("host", "name"))}
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the param_finder pass never reached: {missing}"
+    report("param_finder", tried, archive, capsys)
+
+
+def test_param_finder_lines_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = param_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.param_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
+    assert drifted == []
+    assert {case["expect"] for case in doc["documents"]} == {"refused", "kept"}
+    assert len(doc["fields"]) >= 12

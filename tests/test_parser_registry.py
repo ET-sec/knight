@@ -43,6 +43,7 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
         "swaplist_v1": "swaps",
         "smugglex_json_v1": "web_checks",
         "wcvs_json_v1": "web_checks",
+        "param_finder_v1": "web_checks",
         "seed_v1": "swaps",
         "upgrade_v1": "upgrades",
         "stealth_crawl_v1": "disguised_pages",
@@ -436,6 +437,9 @@ OUTPUTS = {
     # run, through the wrapper.
     "wcvs_json_v1": [(FIXTURES / "wcvs" / "made-up.json").read_bytes(), _wcvs_unmarked(), _wcvs_refused(),
                      (FIXTURES / "wcvs" / "lab.json").read_bytes()],
+    # What the parameter finder printed for a made-up page that honours four names and for one that honours none
+    # (tests/fixtures/param_finder/): each key a page's record leaves empty is seen both ways.
+    "param_finder_v1": [(FIXTURES / "param_finder" / f"{name}.json").read_bytes() for name in ("found", "clean")],
     # Built by hand as signin.py --seed prints them: a seeded read whole, one whose write
     # timed out (the canary's hash kept, no write status, no rounds), and one refused before any connection.
     "seed_v1": [
@@ -553,6 +557,7 @@ def test_parse_record_field_still_reads_the_same_table():
         "swaplist_v1": "swaps",
         "smugglex_json_v1": "web_checks",
         "wcvs_json_v1": "web_checks",
+        "param_finder_v1": "web_checks",
         "seed_v1": "swaps",
         "upgrade_v1": "upgrades",
         "stealth_crawl_v1": "disguised_pages",
@@ -679,6 +684,7 @@ FAMILIES = {
     "swaplist_v1": "swap",
     "smugglex_json_v1": "smugglex",
     "wcvs_json_v1": "wcvs",
+    "param_finder_v1": "param_finder",
     "seed_v1": "seed",
     "upgrade_v1": "upgrade",
     "stealth_crawl_v1": "stealth",

@@ -75,6 +75,13 @@ session, until it is signed up again. It checks the payment and is sound, and a 
 step reads in it as in the weak one, which is what it is here to show. Every page is
 fixed HTML, with no script but that one, that names nothing from the request, 401 with no checkout session.
 
+Three pages serve the parameter finder (lab/answers/params.yaml), apart from the scan's routes
+and in no definition, each a GET of a small JSON document that echoes nothing from the request. PARAM_HIDDEN_PATH
+answers its page with one more member, PARAM_MARKER, when the query holds HIDDEN_PARAM, whatever its value: the one
+undocumented parameter a finder must report. PARAM_CLEAN_PATH answers alike whatever the query holds: a finder must
+report nothing there. PARAM_DRIFT_PATH answers a count that grows by one on every request, so its reply changes by
+itself and a finder must say it was not tested. Any other method on them is 405.
+
 Every request opens a new SQLite database in memory, seeded with the same rows, so a write or a delete changes nothing
 the next request sees. Three things are kept between requests, in memory: which codes are used, each single-use
 action's count of the uses it took, and each member an owner wrote into its object. A code stays used, a count stays
@@ -199,6 +206,16 @@ ONE_AT_A_TIME = threading.Lock()
 USES_PATHS = {"/api/coupons/uses": "coupon", "/api/gift-cards/uses": "gift_card"}
 USES = dict.fromkeys(USES_PATHS.values(), 0)
 USES_LOCK = threading.Lock()
+# The parameter finder's pages (lab/answers/params.yaml): the page whose reply HIDDEN_PARAM changes, its clean twin, and
+# the page that changes by itself, with its count under its own lock.
+PARAM_HIDDEN_PATH = "/params/hidden"
+PARAM_CLEAN_PATH = "/params/clean"
+PARAM_DRIFT_PATH = "/params/drift"
+PARAM_PATHS = (PARAM_HIDDEN_PATH, PARAM_CLEAN_PATH, PARAM_DRIFT_PATH)
+HIDDEN_PARAM = "debug"
+PARAM_MARKER = "knight-lab-debug-on"
+DRIFT = {"count": 0}
+DRIFT_LOCK = threading.Lock()
 
 
 def database() -> sqlite3.Connection:
@@ -367,6 +384,24 @@ SINGLE_USE = {
     ("POST", "/api/coupons/redeem"): (False, COUPONS),
     ("POST", "/api/gift-cards/redeem"): (True, GIFT_CARDS),
 }
+
+
+def params_answer(method: str, path: str, query: str) -> Answer | None:
+    """The answer to a request for one of the parameter finder's pages (PARAM_PATHS), or None when it is not one. None
+    of them echoes anything from the request."""
+    if path not in PARAM_PATHS:
+        return None
+    if method not in ("GET", "HEAD"):
+        return Answer(405, {"error": "GET only"})
+    if path == PARAM_DRIFT_PATH:
+        with DRIFT_LOCK:
+            DRIFT["count"] += 1
+            return Answer(200, {"page": "drift", "count": DRIFT["count"]})
+    page: dict[str, object] = {"page": path.rsplit("/", 1)[1], "items": ["one", "two", "three"]}
+    names = {name for name, _ in urllib.parse.parse_qsl(query, keep_blank_values=True)}
+    if path == PARAM_HIDDEN_PATH and HIDDEN_PARAM in names:
+        page["debug"] = PARAM_MARKER
+    return Answer(200, page)
 
 
 def graphql(body: object) -> object:
@@ -599,6 +634,9 @@ def answer(method: str, target: str, body: bytes | None, authorization: str | No
         counted = uses_answer(method, url.path)
         if counted is not None:
             return counted
+        params = params_answer(method, url.path, url.query)
+        if params is not None:
+            return params
         account = account_answer(method, url.path, parsed, authorization, cookie)
         if account is not None:
             return account

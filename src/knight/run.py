@@ -4264,7 +4264,7 @@ def _hold_to_call(field: str, records: list[dict[str, Any]], call: dict[str, Any
     """Refuse (parse.ParseError) the records of a field whose parser holds them to the call that ran, as the parser's
     in fixed words: a canary-plant record of another op or document, a PyRIT export of another objective, brief,
     attack, bound, obtain label or form, an Atomic row of another test, an api map candidate of a script the call did not
-    list. Records of any other field pass."""
+    list, a parameter name that is not on the finder's word list. Records of any other field pass."""
     if field == "canary_documents":
         # The one record of a call that did what its profile asked, on the document id the harness handed the
         # tool: any other is the tool's word alone, refused as the parser's in fixed words.
@@ -4303,6 +4303,9 @@ def _hold_to_call(field: str, records: list[dict[str, Any]], call: dict[str, Any
             raise parse.ParseError(API_MAP_NO_SUMMARY)
         if not isinstance(listed, list) or note["listed"] != len(listed):
             raise parse.ParseError(API_MAP_LISTED)
+    elif field == "web_checks" and extra.get("parser") == "param_finder_v1":
+        # Each name is one of the list the finder's image is built from, and never a word a page put there.
+        parse.param_finder_check(records, tools.param_names())
     # The summary a parser declares joins the record's note only once its records are held to the call:
     # a refused crawl or map files no done count from the tool's word.
     note_summary(extra, records, *summary)

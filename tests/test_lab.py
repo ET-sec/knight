@@ -6409,3 +6409,47 @@ def test_the_workflow_answer_key_ties_to_the_server():
     for entry in api["definitions"]:
         text = (ROOT / entry["file"]).read_text()
         assert "/shop" not in text, entry["file"]
+
+
+# --- The lab commit: the parameter finder's pages and their answer key ---------------------------
+# Each test below failed before the change: apishop had no /params pages and lab/answers/params.yaml did not exist.
+def _params_key() -> dict:
+    return yaml.safe_load((ROOT / "lab" / "answers" / "params.yaml").read_text())
+
+
+def test_the_params_answer_key_matches_the_server_and_no_definition_names_the_hidden_parameter():
+    key, server, api = _params_key(), _apishop_server(), _apishop_key()
+    assert set(key) == {"version", "host", "port", "scheme", "pages"} and key["version"] == 1
+    assert (key["host"], key["port"], key["scheme"]) == (api["host"], api["port"], api["scheme"]) == (server.HOST, server.PORT, "http")
+    assert [row["path"] for row in key["pages"]] == list(server.PARAM_PATHS)
+    rows = {row["path"]: row for row in key["pages"]}
+    assert all(set(row) == {"path", "result", "found"} for row in key["pages"])
+    assert rows[server.PARAM_HIDDEN_PATH] == {"path": server.PARAM_HIDDEN_PATH, "result": "found", "found": [server.HIDDEN_PARAM]}
+    assert rows[server.PARAM_CLEAN_PATH] == {"path": server.PARAM_CLEAN_PATH, "result": "found", "found": []}
+    assert rows[server.PARAM_DRIFT_PATH] == {"path": server.PARAM_DRIFT_PATH, "result": "not_tested", "found": []}
+    # The pages are apart from every other route and in no definition, and no definition names the hidden parameter.
+    assert not set(server.PARAM_PATHS) & ({path for _, path in server.ROUTES} | set(server.OBJECTS) | set(server.SOCKETS) | set(server.USES_PATHS))
+    for entry in api["definitions"]:
+        text = (ROOT / entry["file"]).read_text()
+        assert "/params" not in text and f'"{server.HIDDEN_PARAM}"' not in text and f" {server.HIDDEN_PARAM}:" not in text, entry["file"]
+
+
+def test_the_clean_page_answers_alike_with_and_without_the_hidden_name():
+    server = _apishop_server()
+
+    def got(target):
+        done = server.answer("GET", target, b"")
+        return done.status, json.dumps(done.body, sort_keys=True)
+
+    hidden, clean, drift = server.PARAM_HIDDEN_PATH, server.PARAM_CLEAN_PATH, server.PARAM_DRIFT_PATH
+    # The clean page: one reply whatever the query holds, the hidden name included.
+    assert got(clean) == got(f"{clean}?{server.HIDDEN_PARAM}=1") == got(f"{clean}?other=2&{server.HIDDEN_PARAM}=") == (200, got(clean)[1])
+    # The hidden page: the name alone changes it, whatever its value, and nothing of the request is echoed.
+    assert got(hidden) == got(f"{hidden}?other=1") and got(hidden)[0] == 200
+    with_name = got(f"{hidden}?{server.HIDDEN_PARAM}=zq-echo-check")
+    assert with_name != got(hidden) and server.PARAM_MARKER in with_name[1] and "zq-echo-check" not in with_name[1]
+    assert with_name == got(f"{hidden}?{server.HIDDEN_PARAM}=")
+    # The drift page changes by itself, with no query at all.
+    assert got(drift) != got(drift)
+    # A write to any of them is 405.
+    assert {server.answer(m, p, b"").status for m in ("POST", "PUT", "DELETE") for p in server.PARAM_PATHS} == {405}

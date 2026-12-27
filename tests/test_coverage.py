@@ -162,7 +162,7 @@ def test_every_tool_with_a_profile_is_judged_as_one_that_looks_for_a_weakness_or
     # A new tool or profile stands in none of these, so somebody has to say which it is before it lands.
     only_finds = {("infra", "nuclei", "detect"), ("scout", "nmap", None), ("scout", "naabu", None), ("scout", "agent-probe", "fingerprint"), ("web", "scrapling", "fetch"),
                   ("web", "playwright", "browse"), ("web", "playwright", "workflow"), ("web", "stealth", "crawl"), ("web", "api-map", "static"),
-                  ("web", "api-map", "browser")}
+                  ("web", "api-map", "browser"), ("web", "param-finder", "guess")}
     seen = set()
     for path in sorted((ROOT / "profiles").glob("*/*.yaml")):
         lane, (tool, _dot, profile) = path.parent.name, path.stem.partition(".")

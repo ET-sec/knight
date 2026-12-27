@@ -12759,6 +12759,19 @@ def test_a_smugglex_scan_row_is_a_scan_row(home, signed):
         assert "kind scan, tool smugglex, profile scan" in row[0] and "; no seeds, undo see_evidence; not known whether it was sent" in row[0], row[0]
 
 
+def test_the_parameter_finders_change_names_the_page_it_asked(home, signed):
+    # The change log writes `page` for this call alone. The shared report gives it as a handle.
+    report = importlib.import_module("knight.report")
+    scan()
+    changed(a_change("scan", "param-finder", "guess", page="/zzsearch?zzq=1"), "c1", outcome={"sent": True, "status": None, "replied": None})
+    full, clean = both_tiers(signed)
+    for raw, page in ((full, "/zzsearch?zzq=1"), (clean, report._Handles(ENGAGEMENT).of("path", "/zzsearch?zzq=1"))):
+        (row,) = change_rows(raw)
+        assert "tool param-finder, profile guess" in row[0] and f"; no seeds, page {page}, undo see_evidence" in row[0], row[0]
+        assert report.CHANGE_UNKNOWN not in row[0]
+    assert "zzsearch" not in clean.decode()
+
+
 def test_a_change_holding_a_key_no_kind_writes_is_said_not_dropped(home, signed):
     report = importlib.import_module("knight.report")
     scan()
@@ -15174,6 +15187,17 @@ def test_everyday_words_as_names_leave_both_copies_lintable(home, signed):
     looked_for("f1", ("a", "call", "error", "page", "status"))
     full, clean, problems = tiers_linted(signed)
     assert len(rows_with(full.encode(), 6, LOOKED)) == len(rows_with(clean.encode(), 6, LOOKED)) == 1 and problems == {"full": [], "sanitized": []}
+
+
+@pytest.mark.parametrize("found", [False, True], ids=["the finder's own word", "a parameter of that name"])
+@pytest.mark.parametrize("word", ["page", "redirect"])
+def test_a_word_of_the_finder_is_a_targets_value_only_where_it_found_a_parameter_of_that_name(home, signed, word, found):
+    # `page` stands in a record's `record` and `redirect` in its `changed`. The finder's other words are names of record fields,
+    # which no report learns.
+    report = importlib.import_module("knight.report")
+    looked_for("f1", (word,) if found else (), random=["redirect"])
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    assert (word in {v.text for v in model.hidden}) is found
 
 
 def test_finder_runs_that_say_the_same_of_one_page_are_one_line_and_others_are_not(home, signed):

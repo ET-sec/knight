@@ -14,7 +14,7 @@ from opabin import needs_opa
 
 from knight import approval, audit, binding, cli, passkey, profile, run, scope
 from knight.gate import repo_root
-from test_binding import read_from, runnable
+from test_binding import inputs_for, read_from, runnable
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "scope" / "lab.yaml"
 ROOT = repo_root()
@@ -1040,3 +1040,82 @@ def test_approve_shows_a_swaps_object_and_marker_on_their_own_lines_and_nothing_
     assert cli._swap_lines(inputs, False, "  ") == [] and cli._swap_lines(None, True, "  ") == []
     # Shown as the terminal shows any text the call carries: a control character cannot redraw the line.
     assert cli._swap_lines(dict(inputs, object="/a\x1b[2Kb"), True, "") == [f"object {cli.t('/a' + chr(27) + '[2Kb')}", "marker knight-lab-note-of-owner"]
+
+
+# An approval binds a path a call asks by its hash alone, and knight approve showed none
+# before the signature, so a person signed for /admin/reset?confirm=1 unseen. It shows every object_path input before
+# anything is signed, for one call and for a plan. Each test below failed before, the page and the upgrade's socket alike.
+PATH_CALLS = {
+    "page": ({"engagement": "lab-001", "run_id": "r1", "lane": "web", "tool": "param-finder", "profile": "guess", "target": "juice-shop.lab.test",
+              "inputs": {"scheme": "http", "port": 3000, "page": "/shop?confirm=1"}}, "param-finder on juice-shop.lab.test:  page /shop?confirm=1"),
+    "socket": (dict(SIGNIN_CALL, profile="upgrade", account="deploy", inputs={"scheme": "http", "port": 3000, "socket": "/ws?room=1"}),
+               "signin on juice-shop.lab.test:  socket /ws?room=1"),
+}
+
+
+@pytest.fixture
+def path_lab(tmp_path, keys):
+    """The example lab scope, its target marked staging, with a test account whose session is a cookie sent as itself."""
+    import yaml
+
+    path = tmp_path / "paths.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["knowledge"] = {"level": "gray_box"}
+    doc["scope"]["environments"] = [{"target": "juice-shop.lab.test", "environment": "staging"}]
+    doc["scope"]["accounts"] = [{"id": "deploy", "target": "juice-shop.lab.test", "role": "user", "credential_ref": "deploy",
+                                 "signin": dict(ACCOUNT_SIGNIN, session={"kind": "cookie", "name": "token"})}]
+    path.write_text(yaml.safe_dump(doc))
+    scope.sign(path, keys[0])
+    return path
+
+
+@pytest.mark.parametrize("name", list(PATH_CALLS))
+def test_approve_call_shows_the_path_a_call_asks_before_the_signature(path_lab, keys, tmp_path, capsys, monkeypatch, name):
+    body, line = PATH_CALLS[name]
+    call, out = tmp_path / "call.json", tmp_path / "approval.json"
+    call.write_text(json.dumps(file_call(path_lab, keys, body)))
+    capsys.readouterr()
+    seen = []
+    real = approval.sign
+    monkeypatch.setattr(approval, "sign", lambda *a, **k: seen.append(capsys.readouterr().out) or real(*a, **k))
+    assert cli.main(["approve", "--scope", str(path_lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
+    # The path first, then the command line as a whole.
+    assert len(seen) == 1 and seen[0].startswith(line + "\n") and out.exists()
+
+
+def test_approve_plan_shows_the_path_each_of_its_calls_asks_before_the_signature(path_lab, keys, tmp_path, capsys, monkeypatch):
+    # The planner proposes neither call today, so the plan is made by hand and batch.sign, whose own tests hold when it
+    # calls before_signing, is stood in for. A rank that is not signed for is not shown.
+    jobs = [body for body, _ in PATH_CALLS.values()] + [ZAP_CALL, PATH_CALLS["page"][0]]
+    doc = {"candidates": [dict(job, rank=rank) for rank, job in enumerate(jobs, 1)]}
+    seen = []
+
+    def sign(*args, before_signing, **kwargs):
+        before_signing([1, 2, 3])
+        seen.append(capsys.readouterr().out)
+        return {"items": [], "plan_sha256": "a" * 64, "plan_entry": 1, "expires": "later"}
+
+    monkeypatch.setattr(cli, "_read_plan", lambda path: doc)
+    monkeypatch.setattr(cli.batch, "sign", sign)
+    assert cli.main(["approve", "--scope", str(path_lab), "--key", str(keys[0]), "--pub", str(keys[1]), "--plan", "p.json", "--run-id", "r1",
+                     "--out", str(tmp_path / "batch.json")]) == 0
+    (said,) = seen
+    assert [line for line in said.splitlines() if line.startswith("  rank ")] == ["  rank 1:  page /shop?confirm=1", "  rank 2:  socket /ws?room=1"]
+
+
+def test_every_path_a_profile_takes_is_shown_to_the_person_who_signs():
+    # Every profile file is asked, so the next one that takes a path cannot forget it.
+    import yaml
+
+    found = set()
+    for file in sorted((ROOT / "profiles").rglob("*.yaml")):
+        lane, (tool, _, prof) = file.parent.name, file.stem.partition(".")
+        names = [n for n, spec in (yaml.safe_load(file.read_text(encoding="utf-8")).get("inputs") or {}).items() if spec["type"] == "object_path"]
+        if not names:
+            continue
+        inputs = inputs_for(lane, tool, prof)
+        shown = cli._signed_shown({"lane": lane, "tool": tool, "profile": prof, "inputs": inputs})
+        assert shown == "".join(f"  {name} {inputs[name]}" for name in sorted(names)), file.name
+        found |= {f"{file.stem}:{name}" for name in names}
+    assert found >= {"param-finder.guess:page", "signin.seed:object", "signin.swap:object", "signin.upgrade:socket"}
+    assert cli._signed_shown(ZAP_CALL) == "" and cli._signed_shown(None) == "" and cli._signed_shown(BROWSE_CALL) == f"  steps {BROWSE_WORD}"

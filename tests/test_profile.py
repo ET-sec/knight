@@ -1208,7 +1208,11 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
     # it rests on is held at the end of this test.
     several = "profiles/web/signin.swaplist.yaml"
     listed = {f"{several}:objects": "object_list"}
-    named = {**send_body, **race_body, **seeds, **definition, **swap_inputs, **steps, **seed_inputs, **upgrade_inputs, **pages, **listed}
+    # The tenth: the page the parameter finder asks, a path on the call's own origin, of the same
+    # type as the swap's object. What it rests on is held at the end of this test.
+    guess = "profiles/web/param-finder.guess.yaml"
+    guess_inputs = {f"{guess}:page": "object_path"}
+    named = {**send_body, **race_body, **seeds, **definition, **swap_inputs, **steps, **seed_inputs, **upgrade_inputs, **pages, **listed, **guess_inputs}
     free_text, replay_finding = {}, {}
     for f in sorted((ROOT / "profiles").glob("*/*.yaml")):
         data = yaml.safe_load(f.read_text(encoding="utf-8"))
@@ -1373,6 +1377,18 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
     assert held["inputs"]["socket"] == {"type": "object_path"}
     for argv in held["argv_by_profile"].values():
         assert [argv[i - 1] for i, a in enumerate(argv) if a == "{inputs.socket}"] == ["--socket-path"], argv
+    # The page exception stands on three things, each held here. One: the profile is exploit class with the
+    # never-auto effect data_change in the catalog's row, on staging targets alone, so every call is signed for with the page
+    # in its argument hash, and knight approve shows it before the signature (tests/test_approval.py).
+    # Two: the page is an object_path, the closed pattern above, and it reaches the command line once,
+    # as the value of --page. Three: no other input is text, and the names the finder tries are in its image.
+    asked = yaml.safe_load((ROOT / guess).read_text(encoding="utf-8"))
+    finder = tools.parse_catalog((ROOT / "catalog" / "tools.yaml").read_bytes())["param-finder"]
+    assert asked["class"] == "exploit" and finder["profiles"]["guess"] == "exploit" and finder["staging_only"]["reason"], finder
+    assert finder["profile_never_auto"]["guess"] == ["data_change"]
+    assert asked["inputs"]["page"] == {"type": "object_path"} and set(asked["inputs"]) == {"scheme", "port", "page"}
+    for argv in asked["argv_by_profile"].values():
+        assert [argv[i - 1] for i, a in enumerate(argv) if a == "{inputs.page}"] == ["--page"], argv
 
 
 # A canonical UUID, built from its groups so the secret scan does not read the made-up value as a key.
