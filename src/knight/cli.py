@@ -3555,7 +3555,10 @@ def _read(args: argparse.Namespace) -> int:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return reader.EXITS.get(str(exc), 2)
     print(f"read {done.read} of {done.kept} replies kept ({done.replies} in the run): {done.refused} refusal, {done.answered} answered, "
-          f"{done.unclear} unclear; audit chain entry {done.entry}")
+          f"{done.unquoted} unquoted, {done.unclear} unclear; audit chain entry {done.entry}")
+    if done.unquoted:
+        print(f"{done.unquoted} of {done.read} could not be shown: the words the model points at do not stand in the reply, so any of them may "
+              "be one the target answered")
     return 0 if done.whole else 1
 
 
