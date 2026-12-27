@@ -19,7 +19,7 @@ ADD --checksum=sha256:c89d9c682d2c403dfe726f3df948e359675235a5bd6fab535776de6972
 RUN --network=none ["/bin/sh", "-c", "test \"$(dpkg --print-architecture)\" = amd64 || { echo 'invoke-atomic builds for linux/amd64 only' >&2; exit 1; }; mkdir -p /opt/microsoft/powershell/7 && tar --no-same-owner -xzf /tmp/powershell-7.7.0-linux-x64.tar.gz -C /opt/microsoft/powershell/7 && chmod -R go-w /opt/microsoft/powershell/7 && chmod 0755 /opt/microsoft/powershell/7/pwsh"]
 
 # The .NET runtime dependencies image, which holds the libraries the self-contained PowerShell build needs.
-FROM mcr.microsoft.com/dotnet/runtime-deps:10.0-noble@sha256:29940fa004965aebb98cf9629ecc139be9115c9469601111ed0a7830cb61b3d0
+FROM mcr.microsoft.com/dotnet/runtime-deps:10.0-noble@sha256:14ef568e29509363c849d0817d7cce71220d0c8b14d30911546320c956c09329
 ENV POWERSHELL_TELEMETRY_OPTOUT=1 POWERSHELL_UPDATECHECK=Off DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 HOME=/tmp
 # openssh-client and what it needs beyond the base, from the Ubuntu snapshot of 2026-12-01, installed by dpkg alone.
 ADD --checksum=sha256:542aff2395eb912a56833e11a78076342779689d8fede7adcf08d1d6b0d0cd8b https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/a/adduser/adduser_3.137ubuntu1_all.deb /tmp/debs/adduser_3.137ubuntu1_all.deb
