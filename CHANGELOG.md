@@ -15,6 +15,7 @@ Each line is one merged pull request, with its merge date and a link to its last
 - The report names a ZAP baseline scan that was cut short, and `knight pages` names a crawl that was.
 - `knight halt` starts killing running tools at once and no longer waits for the audit log.
 - Updated the Python and Go base images and PyRIT's packages for published security fixes, removed a flawed package from the garak image, and moved to Playwright 1.66.1.
+- `knight tools install` names each tool as it starts and finishes, and its consent screen shows each build folder by its path in the repository.
 
 ### Fixed
 
