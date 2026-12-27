@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 from test_supply_fetch import FakeHTTPS, Keys, no_network  # noqa: F401  no_network fails any test that reaches a socket
 
-from knight import layout, supply, tools
+from knight import images, layout, supply, tools
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -1080,6 +1080,31 @@ def test_a_folder_with_no_tool_lock_that_takes_a_staged_file_builds_from_a_copy_
     context = call.split()[-1]
     assert Path(context) != REPO / "containers/zap-active" and not Path(context).exists()
     assert f"-f {context}/Dockerfile" in call and "-t knight-freshness/containers-zap-active-dockerfile:check" in call
+
+
+def test_each_unsigned_tool_that_takes_a_file_from_elsewhere_builds_from_a_copy_holding_it(tmp_path, monkeypatch, routes, fakes):
+    """A tool with a lock and no signer was built from its checkout folder, which does not hold a file it takes from another
+    folder (images.STAGED) or the wrapper, so its build could only fail. It builds from a copy images.stage_wrapper
+    filled, as Knight's own build does, and still fetches nothing on the host. Asked of the real tree: stealth takes browse.py."""
+    rows = {row.tool: row for row in supply.trust_rows(REPO)}
+    names = sorted(name for name, tool in supply.locked_folders(REPO).items()
+                   if images.stages(name) and supply.exempt(rows[tool]) and supply.status_refusal(rows[tool], REPO) is None)
+    assert "stealth" in names
+    for name in names:
+        work = tmp_path / name
+        work.mkdir()
+        locked_build_rows(monkeypatch, name)
+        docker, log, seen = capturing_docker(work)
+        r = tf.check(work / "out", fakes["grype"], TODAY, docker=docker)
+        assert r["errors"] == [], name
+        wanted = work / "wanted"
+        shutil.copytree(layout.folder(name, REPO), wanted, symlinks=True)
+        images.stage_wrapper(name, REPO, wanted)
+        assert _files_under(seen) == _files_under(wanted) and _files_under(seen) != _files_under(layout.folder(name, REPO)), name
+        [call] = log.read_text().splitlines()
+        context = Path(call.split()[-1])
+        assert context != layout.folder(name, REPO) and not context.exists() and f"-f {context}/Dockerfile" in call, name
+        assert [u for h in routes["seen"] for u in h.seen] == [], name
 
 
 def test_naabu_is_staged_with_its_lock_and_nothing_fetched_on_the_host(tmp_path, monkeypatch, routes, fakes):

@@ -611,9 +611,10 @@ def build_image(folder: str, file: str, docker: str) -> str:
 
     A folder that holds a tool.lock builds from the context supply.stage makes in a temporary folder: a copy of the
     folder with each artifact its committed lock names, fetched and verified. A tool supply.exempt names (no identity,
-    on supply.NO_IDENTITY_EXEMPT) builds from the checkout folder once its lock agrees with the folder's pins. When the lock
-    cannot be read, a tool off that list pins no identity, or the fetch refuses, nothing is built and FetchRefused says
-    why. A tool the install refuses for its status is not built either, and NotAgreed says why.
+    on supply.NO_IDENTITY_EXEMPT) builds from the checkout folder once its lock agrees with the folder's pins, or from a
+    staged copy when it takes files from elsewhere, as below. When the lock cannot be read, a tool off that list pins no
+    identity, or the fetch refuses, nothing is built and FetchRefused says why. A tool the install refuses for its status
+    is not built either, and NotAgreed says why.
 
     A folder with no tool.lock that takes files from elsewhere (images.stages: zap-active takes zap's harden.py) builds
     from a copy in a temporary folder that images.stage_wrapper fills, as Knight's own build does; any other builds
@@ -621,19 +622,7 @@ def build_image(folder: str, file: str, docker: str) -> str:
     Knight's own modules take the folder by its short name (layout.short)."""
     tag, name = build_tag(folder, file), _layout().short(folder)
     if not ((ROOT / folder / "tool.lock").is_symlink() or (ROOT / folder / "tool.lock").exists()):
-        images = _images()
-        if name is None or not images.stages(name):
-            _docker_build(docker, file, tag, folder)
-            return tag
-        with tempfile.TemporaryDirectory(prefix="knight-freshness-") as work:
-            context = Path(work) / name
-            try:
-                shutil.copytree(ROOT / folder, context, symlinks=True)
-                images.stage_wrapper(name, ROOT, context)
-            except (OSError, images.ImageError) as exc:
-                raise RuntimeError(f"cannot stage {folder} to build it: {exc}") from exc
-            _docker_build(docker, str(context / Path(file).relative_to(folder)), tag, str(context))
-        return tag
+        return _build_folder(folder, file, tag, docker)
     if name is None:
         raise FetchRefused(f"{folder}/tool.lock stands where no build folder does (src/knight/layout.py), so nothing is built from it")
     supply = _supply()
@@ -656,13 +645,30 @@ def build_image(folder: str, file: str, docker: str) -> str:
         found = supply.pin_problems(ROOT / folder, entry, row)
         if found:
             raise FetchRefused("; ".join(found))
-        _docker_build(docker, file, tag, folder)
-        return tag
+        return _build_folder(folder, file, tag, docker)
     with tempfile.TemporaryDirectory(prefix="knight-freshness-") as work:
         try:
             context = supply.stage(name, supply.canonical_lock_bytes(entry), Path(work), root=ROOT)
         except (supply.LockError, supply.TrustRootError, supply.FetchError) as exc:
             raise FetchRefused(str(exc)) from exc
+        _docker_build(docker, str(context / Path(file).relative_to(folder)), tag, str(context))
+    return tag
+
+
+def _build_folder(folder: str, file: str, tag: str, docker: str) -> str:
+    """Build a folder no host fetch stages: as it is, or, when it takes files from elsewhere (images.stages), from a copy
+    in a temporary folder that images.stage_wrapper fills, as Knight's own build does."""
+    images, name = _images(), _layout().short(folder)
+    if name is None or not images.stages(name):
+        _docker_build(docker, file, tag, folder)
+        return tag
+    with tempfile.TemporaryDirectory(prefix="knight-freshness-") as work:
+        context = Path(work) / name
+        try:
+            shutil.copytree(ROOT / folder, context, symlinks=True)
+            images.stage_wrapper(name, ROOT, context)
+        except (OSError, images.ImageError) as exc:
+            raise RuntimeError(f"cannot stage {folder} to build it: {exc}") from exc
         _docker_build(docker, str(context / Path(file).relative_to(folder)), tag, str(context))
     return tag
 
