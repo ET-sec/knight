@@ -335,7 +335,8 @@ ROWS: tuple[Row, ...] = (
         cls='C',
         where='operator path, outside the Knight home (ci.artifact_refusal)',
         holds=("rule ids, fixed messages, the finding's target and cut path, and hashes; ci.write_bytes, its writer, also"
-               " writes the activity log and the ATT&CK Navigator layer (rows activity-log-csv and navigator-layer)"),
+               " writes the activity log, the ATT&CK Navigator layer and the coverage map (rows activity-log-csv, navigator-layer and"
+               " coverage-map)"),
         cap='none',
         lifetime='kept by the operator; close cannot reach it',
         gap='method 11',
@@ -367,6 +368,20 @@ ROWS: tuple[Row, ...] = (
         gap='method 11',
         sites=(
             ('src/knight/cli.py', '_joust_navigator'),
+        ),
+    ),
+    Row(
+        id='coverage-map',
+        cls='C',
+        where='operator path, outside the Knight home, from knight report coverage --out',
+        holds=("the scope's targets, the addresses, ports and service names Knight met, the tools that ran, counts of findings and"
+               " section 7's lines, in plaintext; the sanitized tier holds a handle for each target and no"
+               " address, port or service"),
+        cap='none',
+        lifetime='kept by the operator; close cannot reach it',
+        gap='method 11',
+        sites=(
+            ('src/knight/cli.py', '_report_coverage'),
         ),
     ),
     Row(

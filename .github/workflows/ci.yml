@@ -128,6 +128,7 @@ jobs:
           tests/test_check_repo_parsers.py
           tests/test_cli_expect_scope.py
           tests/test_conftest_import_guard.py
+          tests/test_coverage.py
           tests/test_defender_subset.py
           tests/test_events.py
           tests/test_finding_schema.py

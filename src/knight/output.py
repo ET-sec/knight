@@ -8,12 +8,16 @@ visible escape instead, so what prints is what is there.
 Markdown gets the same escapes and more. `markdown_code` puts a target value in
 one code span, where no link, image, HTML or emphasis can form, and
 `markdown_cell` also keeps a `|` in the value from splitting a table row.
-`markdown_text` is for Knight's own fixed text only. An HTML renderer will add
-its own function here when it arrives.
+`markdown_text` is for Knight's own fixed text only.
+
+`html` makes the same escapes and turns every character HTML reads as markup into its
+character reference, so a value is text in an element and in a quoted attribute alike
+(coverage.page).
 """
 
 from __future__ import annotations
 
+import html as markup
 import re
 import unicodedata
 from typing import Any
@@ -57,6 +61,11 @@ def _escape(ch: str) -> str:
 def terminal(value: Any) -> str:
     text = "" if value is None else str(value)
     return UNSAFE.sub(lambda m: _escape(m.group(0)), text)
+
+
+def html(value: Any) -> str:
+    """A value as text for an HTML element or a quoted attribute, after the escapes `terminal` makes."""
+    return markup.escape(terminal(value), quote=True)
 
 
 # ASCII punctuation, every character a backslash can escape in CommonMark and GitHub Flavored Markdown (GFM).

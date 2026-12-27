@@ -245,7 +245,7 @@ The check reads the Python modules under `src/knight` and nothing else:
 ### sarif-file
 
 - Where: `operator path, outside the Knight home (ci.artifact_refusal)`
-- Holds: rule ids, fixed messages, the finding's target and cut path, and hashes; ci.write_bytes, its writer, also writes the activity log and the ATT&CK Navigator layer (rows activity-log-csv and navigator-layer)
+- Holds: rule ids, fixed messages, the finding's target and cut path, and hashes; ci.write_bytes, its writer, also writes the activity log, the ATT&CK Navigator layer and the coverage map (rows activity-log-csv, navigator-layer and coverage-map)
 - Cap: none
 - Lifetime: kept by the operator; close cannot reach it
 - Gap: method 11
@@ -268,6 +268,15 @@ The check reads the Python modules under `src/knight` and nothing else:
 - Lifetime: kept by the operator; close cannot reach it
 - Gap: method 11
 - Written by: `src/knight/cli.py` `_joust_navigator`
+
+### coverage-map
+
+- Where: `operator path, outside the Knight home, from knight report coverage --out`
+- Holds: the scope's targets, the addresses, ports and service names Knight met, the tools that ran, counts of findings and section 7's lines, in plaintext; the sanitized tier holds a handle for each target and no address, port or service
+- Cap: none
+- Lifetime: kept by the operator; close cannot reach it
+- Gap: method 11
+- Written by: `src/knight/cli.py` `_report_coverage`
 
 ### calls-out
 

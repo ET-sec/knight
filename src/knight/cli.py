@@ -65,7 +65,7 @@ from typing import Any, NoReturn
 
 import getpass
 
-from knight import __version__, accounts, accountsource, anchor, approval, audit, authorize, batch, binding, callback, campaign, ci, commit, commitsvc, control, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, layout, loot, notes, observe, onekey, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, screen, supply, tokens, toolkey, tools, verifier
+from knight import __version__, accounts, accountsource, anchor, approval, audit, authorize, batch, binding, callback, campaign, ci, commit, commitsvc, control, coverage, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, layout, loot, notes, observe, onekey, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, screen, supply, tokens, toolkey, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -3907,6 +3907,41 @@ def _report_sarif(args: argparse.Namespace) -> int:
     return 0
 
 
+def _report_coverage(args: argparse.Namespace) -> int:
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    if verified.get("engagement") != args.engagement:
+        raise report.ReportError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
+    model = report.build(args.engagement, verified, args.at, report.load_notes(Path(args.notes)), public_key=Path(args.pub))
+    try:
+        made = coverage.make(model, verified)
+        if args.tier == "sanitized":
+            made = coverage.sanitize(made, model)
+        sha256 = ci.write_bytes(Path(args.out), coverage.ledger(made) if args.format == "json" else coverage.page(made), "coverage map")
+    except (coverage.CoverageError, ci.CiError) as exc:
+        raise report.ReportError(str(exc)) from exc
+    print(f"wrote the {made.tier} coverage map at audit chain entry {made.head['seq']} to {t(args.out)}, SHA-256 {sha256}")
+    print(coverage.counted(made))
+    if made.tier == "sanitized":
+        print(SANITIZED_WARNING, file=sys.stderr)
+    return 0
+
+
+def _coverage_command(report_sub: Any) -> None:
+    """`knight report coverage`: the coverage map of one engagement, as a page or as JSON."""
+    p = report_sub.add_parser("coverage", help="write one picture of what was tested and what was not, pinned at one audit chain entry, "
+                              "owner-only; appends nothing to the audit chain")
+    p.add_argument("engagement")
+    p.add_argument("--scope", required=True)
+    p.add_argument("--pub", required=True, help="the operator's public key")
+    p.add_argument("--notes", required=True, help="the tester's notes file (config/schemas/report-notes.schema.json); the map holds none of it")
+    p.add_argument("--at", type=int, metavar="SEQ", help="the audit chain entry the map is pinned at (default: the current head)")
+    p.add_argument("--tier", choices=("full", "sanitized"), default="full", help="full (default), or sanitized, the client's version: a handle for each target, and no address, port or service")
+    p.add_argument("--format", choices=("html", "json"), default="html", help="html, a page to open in a browser (default), or json, the same rows")
+    p.add_argument("--out", required=True, metavar="FILE", help="the file to write, in a folder only you can write")
+    _passphrase_option(p)
+    p.set_defaults(func=_report_coverage)
+
+
 def _dry_ci(args: argparse.Namespace) -> int:
     """knight ci --dry-run: ci.dry_run checks the scope and the calls file and leaves out the jobs the diff leaves out,
     then each call left in is shown as knight run --calls --dry-run shows it, numbered from 1 as the job log numbers
@@ -5327,6 +5362,7 @@ def build_parser() -> argparse.ArgumentParser:
     rsarif.add_argument("--out", required=True, metavar="FILE", help="the SARIF file to write, in a folder only you can write")
     _passphrase_option(rsarif)
     rsarif.set_defaults(func=_report_sarif)
+    _coverage_command(report_sub)
     rsign = report_sub.add_parser("sign", help="as the tester of record, sign both tiers of one report, the findings verified, dropped and still "
                                   "candidates, and the not tested list in one signed audit chain entry; both files must lint")
     rsign.add_argument("engagement")

@@ -200,9 +200,37 @@ Two commands give the client's defenders the engagement in formats their own too
 
 Neither file is signed or recorded in the chain ([known-gaps.md](engineering/known-gaps.md)). Tests: `test_every_layer_value_is_held_to_the_chain_entry_it_came_from` and `test_every_log_cell_is_held_to_the_chain_entry_it_came_from`, which rebuild each value from the chain entries; `test_the_layer_validates_against_the_pinned_layer_schema`, against `config/schemas/navigator-layer.schema.json`; `test_the_layer_names_only_ids_the_shipped_profiles_declare`; `test_a_technique_comment_and_the_log_say_the_counts_a_status_alone_would_hide`; `test_the_layer_holds_no_host_address_path_engagement_id_or_run_id`; `test_a_cell_that_starts_with_a_formula_character_is_guarded_and_a_control_character_is_cleaned`; `test_a_count_whose_highest_priority_is_no_falco_priority_gives_empty_count_cells`; `test_the_count_cells_pass_the_cell_guard_the_other_columns_pass`; `test_the_log_appends_nothing_to_the_chain_and_is_owner_only_outside_the_home`.
 
+## The coverage map
+
+`knight report coverage ENGAGEMENT --scope <signed scope> --pub <operator public key> --notes <notes file> --out <file>` writes one picture of what was tested and what was not, as a page any browser opens with no network. `--tier sanitized` writes the client's version, `--format json` the same rows for a program (`knight.coverage/1`), and `--at SEQ` pins it at an earlier entry. The code is `src/knight/coverage.py`.
+
+Each scope target has a band, and under it a box for each place Knight met: one port of one address, or the address itself for calls that name no port. A box holds one word, the tools that ran there and its findings as a mark beside the word:
+
+| Word | When |
+|---|---|
+| tested | A call that looks for a weakness was answered in full there, every other call there finished, and section 7 has no line on any |
+| scanned, not tested | Every call there was answered in full, and each only finds out what is there: a port scan, a fingerprint, a crawl |
+| tested in part | A call that looks for a weakness ran, something answered, and a check got no answer or left no count, or a call was refused, failed or stopped, or, for a target, a place under it was not tested |
+| scanned in part | The same was left open, and no call that looks for a weakness ran: a port scan half answered, or a target whose open ports nobody tested |
+| no answer | Calls finished, and none shows that the target answered |
+| not finished | Calls were tried, and none finished |
+| found, not tested | A scan found the port open, or a call used it, and no call that looks for a weakness named it |
+| not tried | The scope holds the target, or an endpoint at that port, and no call was made to it |
+
+Which tools look for a weakness is a closed list, `coverage.SEEKS`, and a tool in no row of it never makes a place read `tested`. What the scope signs is on the map before any call: each target, each address `resolved` lists for a name, and each AI endpoint, MCP server and API definition at its port. A target is `tested` when one of its places is, every other place is `tested` or `scanned, not tested`, every address signed there was called, and section 7 has no line on the target itself, the planner's among them.
+
+- **The map judges nothing the report has judged.** Every gap is a fact line of section 7 in its own words, found from the chain entries its claim names, and cited by the claim's id in the report rendered at the same entry. Whether a call was answered is the same rule that section reads (`src/knight/asked.py`).
+- **Nothing is counted twice.** Each call stands at one place, and each finding at the place of the first call that saw it.
+- **The map says three things the report does not.** An open port nobody tested has no call, so section 7 has no line on it, and neither has a signed endpoint no test named. A range in the scope, or a name with more than one signed address, leaves section 7 once one address answered; the map says how many of its addresses calls named, and it is never `tested` until all were.
+- **A refused call stays.** A call that was refused and later approved and run leaves the first line in section 7, so its place reads `tested in part`, or `scanned in part` when no call that looks for a weakness ran there. The table names both.
+- **The client's map keeps back what the client's report keeps back** (`--tier sanitized`): every address and port, what stands there, how many addresses a target holds, how much each test asked, and where each finding is. It holds one box for each scope target, with its word, the tools that ran, how many calls each made on that target with their chain entry numbers, and section 7's lines. Its values are `report.sanitize`'s own work, so each handle is the one the sanitized report prints, and an excluded scope entry is a number alone. What that tier is known to print still holds for it ([known-gaps.md](engineering/known-gaps.md)).
+- **The page holds no script, no link and nothing from outside.** Its Content Security Policy is `default-src 'none'; style-src 'unsafe-inline'`, and every value goes through `output.html`.
+
+The file is owner only, written outside the Knight home by the writer `knight report sarif` uses. It is neither signed nor recorded in the chain, and the tester's own rows of what was not tested stay in the report. No planning module imports the map. Tests: `tests/test_coverage.py`, among them `test_every_call_stands_in_one_place_and_none_is_counted_twice`, `test_the_map_holds_every_line_of_section_7_once_and_no_other_gap`, `test_one_address_of_a_range_never_makes_the_range_read_as_tested`, `test_every_tool_with_a_profile_is_judged_as_one_that_looks_for_a_weakness_or_not`, `test_the_clients_map_keeps_back_whatever_the_clients_report_keeps_back`, `test_the_sanitized_map_holds_no_name_or_address_and_every_handle_is_the_reports_own` and `test_the_page_has_no_script_no_form_no_link_and_nothing_from_outside`.
+
 ## HTML and PDF, named and not built
 
-Markdown is the only rendered format today. The two formats below are a plan, with no code behind them:
+Markdown is the report's only rendered format today; the coverage map above is a page of its own and no form of the report. The two formats below are a plan, with no code behind them:
 
-- **HTML.** An `output.html` encoder escaping `& < > " '` and the characters `terminal` escapes, rendered from the same model and never by converting the Markdown, so no Markdown engine sees target text. A Content Security Policy (CSP) meta element of `default-src 'none'; style-src 'unsafe-inline'`, no script and no remote font or image; links only to the evidence index anchors; claims as `data-claim` attributes, so lint's re-render compares the same model output; and one more format value in `report_rendered`.
+- **HTML.** The `output.html` encoder the coverage map uses, escaping `& < > " '` and the characters `terminal` escapes, rendered from the same model and never by converting the Markdown, so no Markdown engine sees target text. A Content Security Policy (CSP) meta element of `default-src 'none'; style-src 'unsafe-inline'`, no script and no remote font or image; links only to the evidence index anchors; claims as `data-claim` attributes, so lint's re-render compares the same model output; and one more format value in `report_rendered`.
 - **PDF.** Made from the HTML by a renderer pinned by digest in a container with no network (headless Chromium or WeasyPrint), as PDF/A for retention, with the source HTML's SHA-256 in the PDF metadata. Lint and the signature stay on the source bytes; a signature inside the PDF is a later choice. The renderer needs a catalog entry and an image, as every other tool does.
