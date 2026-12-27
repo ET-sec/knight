@@ -38,8 +38,8 @@ hexadecimal digits) and --pages, one JSON array of 1 to MAX_PAGES distinct paths
 Output: the lines on stdout; one summary line on stderr. A refused job prints nothing on stdout and exits 4; so does a
 run in which no page opened (target_unreached), which still prints its lines. The title is read from the browser,
 never from the page's own thread. A page the crawl cannot leave (its script holds its thread, its tab crashed or
-closed itself, or it never stands still) gives up its tab: its line is marked `held`, and when a path follows, a fresh
-page is opened for it. When no fresh page can be made, the crawl stops as page_held and
+closed itself, it never stands still, or the browser's driver gave no answer about it) gives up its tab: its line is
+marked `held`, and when a path follows, a fresh page is opened for it. When no fresh page can be made, the crawl stops as page_held and
 opens no more paths.
 """
 
@@ -57,6 +57,8 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -88,6 +90,11 @@ MAX_RATE = 10000
 SEED = re.compile(r"[0-9a-f]{64}")
 # Seconds a page may go on making requests after its load event before the next page opens.
 SETTLE_SECONDS = 5
+# Seconds the crawl waits for the browser's driver past the time it gave the driver itself, and for a call that takes no
+# time of its own (Crawl.limited). When the relay's answer to a silent page came just as the page's own time ran out, it
+# interrupted the way out to about:blank, and the close of the tab given up for it, which takes no time, never returned:
+# the watchdog ended the job with every page lost.
+ANSWER_SECONDS = 10
 # The relay beside the browser, as containers/browser/apimap.py names it (relaycall.PORT).
 RELAY = "127.0.0.1:3128"
 PROXY_RULES = f"http={RELAY};socks={browse.PROXY_RULES}"
@@ -173,6 +180,17 @@ class Refused(Exception):
 
 
 # --- input ---------------------------------------------------------------------------------------------------------
+
+
+class Unanswered(Exception):
+    """A call of the browser's driver that gave no answer in the time the crawl waits for it (Crawl.limited)."""
+
+
+def _current() -> Any:
+    """The greenlet that runs now: patchright's sync calls wait in it."""
+    import greenlet
+
+    return greenlet.getcurrent()
 
 
 def _arguments(argv: list[str]) -> argparse.Namespace:
@@ -475,6 +493,31 @@ class Crawl(browse.Job):
         self.kind_refused = 0
         # How many requests the pacer has sent, so a send made while this one's jar was cleared is seen.
         self.left_count = 0
+        # The event loop patchright's sync calls wait on, set by _run, which limited() puts its timer in; and whether a
+        # call on the open page gave no answer, so its tab is given up without asking it anything more.
+        self.loop: Any = None
+        self.unanswered = False
+        # The given up tabs whose close gave no answer: the browser may list them still, and none is asked again.
+        self.left_open: list[Any] = []
+        # The job's exit code once its output is written whole (_say), or None: from then on the watchdog ends it with that.
+        self.said: int | None = None
+
+    @contextmanager
+    def limited(self, seconds: float = 0) -> Iterator[None]:
+        """Holds the driver's calls made inside it to `seconds` and ANSWER_SECONDS more, and never past ANSWER_SECONDS after
+        the job's deadline, though always one second, so a job past its deadline still closes before the watchdog. A
+        call that has not returned by then raises Unanswered here. The timer runs in the driver's own loop, which goes on
+        while a call waits, and raises in the greenlet that waits; patchright then drops the call, and its late answer."""
+        waiting = _current()
+        left = min(seconds, self.deadline - browse.clock()) + ANSWER_SECONDS
+        timer = self.loop.call_later(max(1.0, left), waiting.throw, Unanswered)
+        try:
+            yield
+        except Unanswered:
+            self.unanswered = True
+            raise
+        finally:
+            timer.cancel()
 
     def route(self, route: Any) -> None:
         """browse.Job's wall at the context, which also sets the cap's word, so the job stops at the cap whichever of
@@ -705,6 +748,8 @@ class Crawl(browse.Job):
             return
         try:
             super().popup(page)
+        except Unanswered:  # its close gave no answer: renew() stops the crawl, since the popup may still send
+            raise
         except Exception:  # a popup already gone
             pass
 
@@ -715,7 +760,8 @@ class Crawl(browse.Job):
         before. The image showed it answers at once on a held page. A title that cannot be read is
         None."""
         try:
-            history = self.cdp.send("Page.getNavigationHistory", {})
+            with self.limited():
+                history = self.cdp.send("Page.getNavigationHistory", {})
             title = history["entries"][history["currentIndex"]]["title"]
         except Exception:  # a title that cannot be read: none kept
             return None
@@ -732,7 +778,8 @@ class Crawl(browse.Job):
         self.main_status, self.main_url, self.page_shape = None, None, None
         stopped_before = self.stopped
         try:
-            answer = self.page.goto(self.origin.url(path), timeout=ms, wait_until="load")
+            with self.limited(ms / 1000):
+                answer = self.page.goto(self.origin.url(path), timeout=ms, wait_until="load")
             if answer is not None and _relay_answered(answer):
                 self.page_shape = int(answer.status)
                 # The relay's own answer to a navigation is no reply. Only its 403, the read-only wall's answer to a
@@ -755,7 +802,8 @@ class Crawl(browse.Job):
         settle = int(min(SETTLE_SECONDS, self.deadline - browse.clock()) * 1000)
         if settle > 0:
             try:
-                self.page.wait_for_load_state("networkidle", timeout=settle)
+                with self.limited(settle / 1000):
+                    self.page.wait_for_load_state("networkidle", timeout=settle)
             except Exception:  # a page still busy when its time is up: the next page opens
                 pass
         title = self.title_sha256()
@@ -785,12 +833,15 @@ class Crawl(browse.Job):
         Returns whether the driver could not leave the page and gives up its tab: the navigation
         failed, so no next path is sure to open in that tab. A timeout counts only after a whole step, so an honest page
         near the job's deadline keeps its tab; any other failure counts at once: a tab that crashed, closed itself or
-        never stands still."""
+        never stands still. A page about which the driver gave no answer is given up unasked."""
+        if self.unanswered:
+            return True
         ms = int(min(browse.STEP_SECONDS, self.deadline - browse.clock()) * 1000)
         if ms < 1:
             return False
         try:
-            self.page.goto("about:blank", timeout=ms)
+            with self.limited(ms / 1000):
+                self.page.goto("about:blank", timeout=ms)
         except Exception as exc:  # held, crashed, closed or never still
             # A timeout, by its name: Playwright's TimeoutError and Python's own both carry it.
             return type(exc).__name__ != "TimeoutError" or ms >= browse.STEP_SECONDS * 1000
@@ -799,26 +850,30 @@ class Crawl(browse.Job):
     def renew(self) -> None:
         """The page the crawl could not leave is closed and a fresh page opened in the same context, wired and disguised
         again, so the next path opens. When any of it fails, no fresh page stands disguised in its
-        place, so the crawl stops as PAGE_HELD and opens no path after it. Nothing here has a step's
-        bound: a browser that does not answer is the job's deadline's, and browse.overrun's. The image's close proof
-        shows whether page.close() ends on a held page, and so whether a popup's close in the loop below ends; if it
-        hangs, the mend is Target.closeTarget on a browser-level DevTools session, not waiting on the page, for both.
+        place, so the crawl stops as PAGE_HELD and opens no path after it. The close of the held page is
+        limited, and the rest together (limited): a close that gives no answer leaves the tab behind, wired to nothing
+        new, and a fresh page is opened all the same.
         When no fresh page came, a popup opened meanwhile stays open, uncounted, until the context's close; it sends
         nothing, since the stop word fails every request from then on."""
         held, self.renewing = self.page, True
         try:
             try:
-                held.close()
+                with self.limited():
+                    held.close()
+            except Unanswered:  # it may stand open still: left behind, and never taken for a popup below
+                self.left_open.append(held)
             except Exception:  # a tab the browser has let go already
                 pass
-            self.page = self.context.new_page()
-            self.renewing = False
-            # A popup that opened meanwhile meets browse.Job's rule now; the driver's own pages are passed over.
-            for other in list(self.context.pages):
-                if other is not held:
-                    self.popup(other)
-            self._wire_page(self.page)
-            self._disguise_page()
+            with self.limited():
+                self.page = self.context.new_page()
+                self.renewing = False
+                # A popup that opened meanwhile meets browse.Job's rule now; the driver's own pages are passed over.
+                for other in list(self.context.pages):
+                    if other is not held and other not in self.left_open:
+                        self.popup(other)
+                self._wire_page(self.page)
+                self._disguise_page()
+            self.unanswered = False
         except Exception:  # no fresh page stands disguised: no path opens after this one
             self.stopped = self.stopped or PAGE_HELD
         finally:
@@ -896,7 +951,7 @@ def _relay_answered(response: Any) -> bool:
 
 def run(origin: Any, timeout: int, rate: int, seed: int, pages: list[str], out: Any, err: Any) -> int:
     job = Crawl(origin, browse.clock() + timeout - browse.DEADLINE_MARGIN, rate)
-    watchdog = threading.Timer(timeout - browse.WATCHDOG_MARGIN, browse.overrun, args=(job, err))
+    watchdog = threading.Timer(timeout - browse.WATCHDOG_MARGIN, _overrun, args=(job, err))
     watchdog.daemon = True
     watchdog.start()
     job_tmp = tempfile.mkdtemp(prefix="stealth-")
@@ -904,15 +959,49 @@ def run(origin: Any, timeout: int, rate: int, seed: int, pages: list[str], out: 
         # patchright's driver makes its profile folder under the temporary folder it is given, which is this job's.
         os.environ["TMPDIR"] = job_tmp
         return _run(job, seed, pages, job_tmp, out, err)
+    except Exception:
+        # The driver failed as it ended, after the output was written whole: nothing it says changes the job's own code.
+        if job.said is None:
+            raise
+        return job.said
     finally:
         watchdog.cancel()
         shutil.rmtree(job_tmp, ignore_errors=True)
+
+
+def _overrun(job: Crawl, err: Any) -> None:
+    """browse.overrun, but for a job whose output is written: only the browser or its driver has not closed, so it ends
+    with the code it had, and nothing it read is lost."""
+    if job.said is not None:
+        os._exit(job.said)
+    browse.overrun(job, err)
+
+
+def _say(job: Crawl, lines: list[dict[str, Any]], values: dict[str, Any], refused: list[str], out: Any, err: Any) -> int:
+    """Writes the job's lines and its summary, both flushed, and gives its exit code, kept in job.said."""
+    if job.refusal is None and not job.reached:
+        job.refuse("target_unreached")
+    summary = {"stopped": job.stopped, "refused": job.refused, "targets": job.targets,
+               "unattributed": job.unattributed, "jar_failed": job.jar_failed, "read_back": refused,
+               "untyped_unattributed": job.untyped_unattributed, "kind_refused": job.kind_refused,
+               "tabs_left_open": len(job.left_open)}
+    code = 0
+    if job.refusal is not None:
+        summary["refusal"] = job.refusal
+        code = browse.REFUSED
+    if job.refusal in (None, "target_unreached") and lines:
+        out.write("".join(json.dumps(line) + "\n" for line in (*lines, job.summary(lines, values))))
+        out.flush()
+    print(json.dumps({"summary": summary}), file=err, flush=True)
+    job.said = code
+    return code
 
 
 def _run(job: Crawl, seed: int, pages: list[str], job_tmp: str, out: Any, err: Any) -> int:
     from patchright.sync_api import sync_playwright
 
     with sync_playwright() as driver:
+        job.loop = driver._loop
         try:
             browser = launch(driver.chromium, job.origin)
         except Exception as exc:
@@ -940,31 +1029,22 @@ def _run(job: Crawl, seed: int, pages: list[str], job_tmp: str, out: Any, err: A
                 if late:
                     refused = late
                     job.refuse("command_line_" + late[0])
-                # A close that fails, a browser already gone, leaves the lines whole: a guard,
-                # not a bound.
+                # A close that fails, or one that gives no answer, leaves the lines whole.
                 try:
-                    context.close()
+                    with job.limited():
+                        context.close()
                 except Exception:
                     pass
                 lines = job.counted(lines)
+            # Before the browser closes and the driver ends: neither has a limit that holds (the driver waits for its
+            # browser for up to 30 seconds more), and nothing after this line can take the output away.
+            code = _say(job, lines, values, refused, out, err)
         finally:
             try:
-                browser.close()
-            except Exception:  # a browser already gone
+                with job.limited():
+                    browser.close()
+            except Exception:  # a browser already gone, or one that gave no answer
                 pass
-    if job.refusal is None and not job.reached:
-        job.refuse("target_unreached")
-    summary = {"stopped": job.stopped, "refused": job.refused, "targets": job.targets,
-               "unattributed": job.unattributed, "jar_failed": job.jar_failed, "read_back": refused,
-               "untyped_unattributed": job.untyped_unattributed, "kind_refused": job.kind_refused}
-    code = 0
-    if job.refusal is not None:
-        summary["refusal"] = job.refusal
-        code = browse.REFUSED
-    if job.refusal in (None, "target_unreached") and lines:
-        out.write("".join(json.dumps(line) + "\n" for line in (*lines, job.summary(lines, values))))
-        out.flush()
-    print(json.dumps({"summary": summary}), file=err)
     return code
 
 

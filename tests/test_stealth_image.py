@@ -101,6 +101,7 @@ from patchright.sync_api import sync_playwright
 origin = st.browse.Origin(scheme="http", host="127.0.0.1", address="127.0.0.1", port=PORT)
 job = Kind(origin, st.browse.clock() + 600, 50)
 with sync_playwright() as driver:
+    job.loop = driver._loop
     browser = driver.chromium.launch(headless=True, chromium_sandbox=False)
     values = st.fingerprint(st._browserforge_values(7), str(browser.version))
     job.watch(browser)
@@ -195,6 +196,38 @@ Kind, TYPED = st.Crawl, ["/busy", "/next"]
     assert said["stopped"] is None, said
     # One step for the held page, the next page's settle and a few seconds of loads, closes and reads.
     assert said["seconds"] <= STEP_SECONDS + 15, said
+
+
+@image
+@pytest.mark.parametrize("silent", ["goto", "close"])
+def test_a_driver_call_that_never_returns_is_ended_by_the_crawls_own_limit(tmp_path, real_lanes, silent):
+    # A call on /silent's page waits in the driver's real loop for an answer that never comes, as the close of a tab did
+    # when the relay's answer met the end of the page's own time. The limit must end the wait in the greenlet that waits, give up the tab
+    # and open /next on a fresh page, with the driver still sound; once with a close that never returns either. Failed
+    # before: the wait had no end, so no proof line came.
+    said = proof(in_image(tmp_path, r"""
+import asyncio
+PAGES["/silent"] = b"<title>silent</title>"
+PAGES["/next"] = b"<title>next</title>"
+st.ANSWER_SECONDS = 3
+
+class Silent(st.Crawl):
+    def open(self, path):
+        if path == "/silent":
+            page = self.page
+            never = lambda *args, **kwargs: page._sync(asyncio.sleep(100000))
+            page.goto = never
+            if %r == "close":
+                page.close = never
+        return super().open(path)
+
+Kind, TYPED = Silent, ["/silent", "/next"]
+""" % silent + CRAWL, seconds=STEP_SECONDS + 120))
+    lost, after = said["lines"]
+    assert (lost["path"], lost["status"], lost["loaded"], lost["held"]) == ("/silent", None, False, True), said
+    assert (after["path"], after["status"], after["loaded"], after["held"], after["title_sha256"]) == (
+        "/next", 200, True, False, hashlib.sha256(b"next").hexdigest()), said
+    assert said["stopped"] is None and STEP_SECONDS + 3 <= said["seconds"] <= STEP_SECONDS + 20, said
 
 
 @image

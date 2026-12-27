@@ -12,6 +12,7 @@ import importlib.util
 import json
 import random
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -249,11 +250,42 @@ class BrowserTitle:
         return {}
 
 
+class Loop:
+    """The driver's event loop, with the timers Crawl.limited puts in it. `never()` is a call that gives no answer: time
+    goes on until the first timer runs out, which raises in the caller as patchright's own loop does. With no timer it
+    fails the test, since the real call would wait until the watchdog."""
+
+    def __init__(self, clock):
+        self.clock, self.timers, self.waits = clock, [], []
+
+    def call_later(self, seconds, throw, error):
+        timer = [self.clock() + seconds, throw, error]
+        self.timers.append(timer)
+        self.waits.append(seconds)
+        return types.SimpleNamespace(cancel=lambda: self.timers.remove(timer))
+
+    def never(self):
+        if not self.timers:  # pytest.fail, which no `except Exception` of the crawl takes for the browser's error
+            pytest.fail("a call that never answers was made with no limit: the job would wait for the watchdog")
+        at, throw, error = min(self.timers, key=lambda timer: timer[0])
+        self.clock.now = max(self.clock.now, at)
+        throw(error)
+
+
+class Waiting:
+    """The greenlet that waits for a call: a timer raises in it."""
+
+    def throw(self, error):
+        raise error
+
+
 def crawl(st, monkeypatch, rate=5, budget=600.0):
     clock = Clock()
     monkeypatch.setattr(st.browse, "clock", clock)
     monkeypatch.setattr(st, "sleep", clock.sleep)
+    monkeypatch.setattr(st, "_current", Waiting)
     job = st.Crawl(st.job_of(ARGS)[0], clock() + budget, rate)
+    job.loop = Loop(clock)
     # The page target's browser context, which target discovery names in a real run (reach 1).
     job.contexts.add("ctx-1")
     # The page's own DevTools session, which disguise() keeps in a real run; the title is read through it.
@@ -431,8 +463,6 @@ def test_the_seed_gives_the_same_fingerprint(st, monkeypatch):
     """browserforge samples with Python's random module, which the seed sets. The real package runs in the image's
     tests; here a stand-in generator samples the same way."""
     import sys
-    import types
-
     class Generator:
         def __init__(self, **kwargs):
             self.kwargs = kwargs
@@ -635,9 +665,9 @@ class FakeBrowser:
 def test_a1_a_run_whose_every_page_got_the_relays_502_refuses_as_target_unreached(st, monkeypatch, tmp_path):
     """The reader's probe, end to end on fakes: before A1 it exited 0 with every status null."""
     import io
-    import types
 
-    driver = types.SimpleNamespace(chromium=types.SimpleNamespace(launch=lambda **kw: FakeBrowser()))
+    monkeypatch.setattr(st, "_current", Waiting)
+    driver = types.SimpleNamespace(_loop=Loop(st.browse.clock), chromium=types.SimpleNamespace(launch=lambda **kw: FakeBrowser()))
     module = types.ModuleType("patchright.sync_api")
     module.sync_playwright = lambda: types.SimpleNamespace(__enter__=None)
 
@@ -1317,6 +1347,206 @@ def test_9_when_no_fresh_page_can_be_made_the_crawl_stops_as_page_held(st, monke
     assert {r["stopped"] for r in parse.stealth_crawl_v1(data)} == {"page_held"}
 
 
+# --- A call of the browser's driver that gives no answer -------------------------------------------------------------
+# The relay gives a silent target 30 seconds and the crawl gives a page 30. When the relay's answer came just as the page's
+# own time ran out, it interrupted the way out to about:blank, and the close of the tab given up for it never returned: no
+# page opened after it, and the watchdog ended the job at 590 seconds with every page lost, the good ones too. Each test
+# below failed before with "with no limit".
+
+
+class SilentPage(OpenPage):
+    """A page whose driver call named by `at` never returns; `loop` is the crawl's own."""
+
+    def __init__(self, answers, loop, at):
+        super().__init__(answers)
+        self.loop, self.at = loop, at
+
+    def goto(self, url, timeout, wait_until="load"):
+        super().goto(url, timeout, wait_until)
+        if self.at == ("leave" if url == "about:blank" else "open"):
+            self.loop.never()
+        return self.answers.get(url)
+
+    def wait_for_load_state(self, state, timeout):
+        if self.at == "settle":
+            self.loop.never()
+
+    def close(self):
+        if self.at == "close":
+            self.loop.never()
+        super().close()
+
+
+class SilentTitle(BrowserTitle):
+    def __init__(self, loop):
+        super().__init__()
+        self.loop = loop
+
+    def send(self, method, params=None):
+        self.loop.never()
+
+
+@pytest.mark.parametrize("at, first, seconds", [
+    ("open", (None, False, None), 40), ("settle", (200, True, sha("Shop")), 15), ("title", (200, True, None), 10),
+    ("leave", (200, True, sha("Shop")), 40)])
+def test_a_call_that_gives_no_answer_costs_its_own_page_and_the_next_page_opens(st, monkeypatch, at, first, seconds):
+    job, clock, _ = crawl(st, monkeypatch)
+    job.values = st.fingerprint(STAND_IN, "156.0.8078.4")
+    silent, fresh = SilentPage({BUSY: Response()}, job.loop, at), OpenPage({NEXT: Response()})
+    if at == "title":
+        job.cdp = SilentTitle(job.loop)
+    job.page, job.context = silent, FreshContext(fresh, job=job)
+    began = clock()
+    lines = job.crawl(["/busy", "/next"])
+    assert [(x["status"], x["loaded"], x["title_sha256"], x["held"]) for x in lines] == [(*first, True), (200, True, sha("Next"), False)]
+    assert clock() - began == seconds and job.stopped is None and job.unanswered is False
+    # The tab the driver gave no answer about is asked nothing more: it is closed, and the next path opens on a fresh one.
+    assert silent.gotos == ([BUSY, "about:blank"] if at == "leave" else [BUSY]) and silent.closed and job.page is fresh
+    assert job.loop.timers == []
+    data = "".join(json.dumps(line) + "\n" for line in (*lines, job.summary(lines, job.values))).encode()
+    assert [(r["held"], r["stopped"]) for r in parse.stealth_crawl_v1(data)] == [(True, None), (False, None)]
+
+
+class Interrupted(OpenPage):
+    """A page the relay answered as its time ran out, as the image showed it: the late reply interrupts the way out, and the
+    close of the tab never answers, so the browser goes on listing it."""
+
+    def __init__(self, loop):
+        super().__init__({})
+        self.loop = loop
+
+    def goto(self, url, timeout, wait_until="load"):
+        self.gotos.append(url)
+        if url == "about:blank":
+            raise RuntimeError('Page.goto: Navigation to "about:blank" is interrupted by another navigation')
+        raise TimeoutError(f"Timeout {timeout}ms exceeded")
+
+    def close(self):
+        self.closed = True
+        self.loop.never()
+
+
+class Tabs(FreshContext):
+    """A context that gives these pages one after another and lists every tab whose close has not answered."""
+
+    def __init__(self, first, *fresh):
+        super().__init__(None)
+        self.tabs, self.coming = [first], list(fresh)
+
+    @property
+    def pages(self):
+        return [tab for tab in self.tabs if isinstance(tab, Interrupted) or not tab.closed]
+
+    def new_page(self):
+        self.tabs.append(self.coming.pop(0))
+        return self.tabs[-1]
+
+    def new_cdp_session(self, page):
+        return BrowserTitle("Next")
+
+
+def test_a_tab_whose_close_never_answers_is_left_behind_and_never_taken_for_a_popup(st, monkeypatch):
+    """The second silent page is the point: its fresh page met the first one's tab, still listed, as a popup, whose close
+    never answered either, so the crawl stopped as page_held and the good page after it was never opened."""
+    job, clock, _ = crawl(st, monkeypatch)
+    job.values = st.fingerprint(STAND_IN, "156.0.8078.4")
+    first, second, good = Interrupted(job.loop), Interrupted(job.loop), OpenPage({NEXT: Response()})
+    job.page, job.context = first, Tabs(first, second, good)
+    began = clock()
+    lines = job.crawl(["/busy", "/busy?again", "/next"])
+    assert [(x["status"], x["held"]) for x in lines] == [(None, True), (None, True), (200, False)]
+    assert job.stopped is None and job.page is good and job.left_open == [first, second] and job.refused["page"] == 0
+    assert clock() - began == 2 * st.ANSWER_SECONDS
+
+
+def test_no_limit_runs_past_the_watchdog_however_late_the_calls_fall(st, monkeypatch):
+    job, clock, _ = crawl(st, monkeypatch, budget=2.0)
+    job.values = st.fingerprint(STAND_IN, "156.0.8078.4")
+    ends = job.deadline + st.browse.DEADLINE_MARGIN - st.browse.WATCHDOG_MARGIN
+    job.page = SilentPage({BUSY: Response()}, job.loop, "open")
+    job.context = FreshContext(OpenPage({}), job=job)
+    [line, last] = job.crawl(["/busy", "/next"])
+    assert line["held"] is True and (last["status"], job.stopped) == (None, "rate_deadline")
+    # The context and the browser give no answer as they close either: the lines are still printed before the watchdog.
+    for _ in range(2):
+        with pytest.raises(st.Unanswered), job.limited():
+            job.loop.never()
+    assert clock() < ends and max(job.loop.waits) <= st.browse.STEP_SECONDS + st.ANSWER_SECONDS
+
+
+@pytest.mark.parametrize("reached", [True, False])
+def test_the_output_is_written_before_the_browser_and_its_driver_close(st, monkeypatch, tmp_path, reached):
+    """The driver's own exit has no limit: it waits for its process, up to 30 seconds for a browser that does not close, and
+    the watchdog stands 20 after the deadline. Failed before: the lines were written after it, so at both closes there
+    was no output yet, and the watchdog ended a finished crawl near its deadline with every page lost."""
+    import io
+
+    out, err, at, ends = io.StringIO(), io.StringIO(), [], []
+
+    class Browser(FakeBrowser):
+        def new_context(self, **options):
+            context = FakeContext()
+            if reached:
+                context.page = OpenPage({"http://shop.lab.test:3000/": Response()})
+            return context
+
+        def close(self):
+            at.append((out.getvalue(), err.getvalue()))
+
+    class Driver:
+        def __enter__(self):
+            return types.SimpleNamespace(_loop=Loop(st.browse.clock), chromium=types.SimpleNamespace(launch=lambda **kw: Browser()))
+
+        def __exit__(self, *exc):
+            at.append((out.getvalue(), err.getvalue()))
+            with pytest.raises(SystemExit) as ended:  # the watchdog comes while the driver still waits
+                st._overrun(job, err)
+            ends.append(ended.value.code)
+
+    module = types.ModuleType("patchright.sync_api")
+    module.sync_playwright = Driver
+    monkeypatch.setitem(sys.modules, "patchright", types.ModuleType("patchright"))
+    monkeypatch.setitem(sys.modules, "patchright.sync_api", module)
+    monkeypatch.setattr(st, "_current", Waiting)
+    monkeypatch.setattr(st, "read_back", lambda job_tmp, root=None, wanted=None: [])
+    monkeypatch.setattr(st, "_browserforge_values", lambda seed: json.loads(json.dumps(STAND_IN)))
+    monkeypatch.setattr(st.os, "_exit", sys.exit)  # as the real one, it does not return
+    origin, timeout, rate, seed, pages = st.job_of(ARGS)
+    job = st.Crawl(origin, st.browse.clock() + 500, rate)
+    code = st._run(job, seed, pages, str(tmp_path), out, err)
+    whole = (out.getvalue(), err.getvalue())
+    assert at == [whole, whole] and len(parse.stealth_crawl_v1(whole[0].encode())) == 2
+    # The watchdog adds no overrun summary to it and ends the job with the code it had.
+    assert ends == [code] == [0 if reached else st.browse.REFUSED] and len(whole[1].splitlines()) == 1
+    assert json.loads(whole[1])["summary"]["tabs_left_open"] == 0
+
+
+@pytest.mark.parametrize("said", [0, 4, None])
+def test_an_error_of_the_drivers_exit_changes_no_code_once_the_output_is_written(st, monkeypatch, said):
+    """Failed before: an error out of the driver's exit ended a finished crawl in a traceback, exit 1."""
+
+    def failing(job, *rest):
+        job.said = said
+        raise RuntimeError("the driver ended badly")
+
+    monkeypatch.setattr(st, "_run", failing)
+    origin, timeout, rate, seed, pages = st.job_of(ARGS)
+    if said is None:
+        with pytest.raises(RuntimeError, match="ended badly"):
+            st.run(origin, timeout, rate, seed, pages, None, None)
+    else:
+        assert st.run(origin, timeout, rate, seed, pages, None, None) == said
+
+
+def test_the_watchdog_still_ends_a_job_that_has_written_nothing_as_an_overrun(st, monkeypatch):
+    import io
+
+    ends, err = [], io.StringIO()
+    monkeypatch.setattr(st.os, "_exit", ends.append)
+    st._overrun(crawl(st, monkeypatch)[0], err)
+    assert ends == [st.browse.REFUSED] and json.loads(err.getvalue())["summary"]["refusal"] == "deadline_overrun"
+
+
 class Gone:
     """A dialog, a download and a popup of a page already closed: each call on it raises."""
 
@@ -1409,20 +1639,32 @@ class FailingCloseContext(FakeContext):
         raise RuntimeError("Target page, context or browser has been closed")
 
 
-def test_a_close_that_fails_at_the_end_leaves_the_lines_whole(st, monkeypatch, tmp_path):
+@pytest.mark.parametrize("answers", [True, False])
+def test_a_close_that_fails_at_the_end_leaves_the_lines_whole(st, monkeypatch, tmp_path, answers):
     """Failed before: context.close() and browser.close() were
-    unguarded, so a browser gone at the job's last step lost a whole and honest crawl in a traceback."""
+    unguarded, so a browser gone at the job's last step lost a whole and honest crawl in a traceback. One that gives no
+    answer cost the same, at the watchdog."""
     import io
-    import types
+
+    clock = Clock()
+    loop = Loop(clock)
+    monkeypatch.setattr(st.browse, "clock", clock)
+    monkeypatch.setattr(st, "_current", Waiting)
+
+    class SilentCloseContext(FailingCloseContext):
+        def close(self):
+            loop.never()
 
     class GoneBrowser(FakeBrowser):
         def new_context(self, **options):
-            return FailingCloseContext()
+            return FailingCloseContext() if answers else SilentCloseContext()
 
         def close(self):
+            if not answers:
+                loop.never()
             raise RuntimeError("Browser has been closed")
 
-    driver = types.SimpleNamespace(chromium=types.SimpleNamespace(launch=lambda **kw: GoneBrowser()))
+    driver = types.SimpleNamespace(_loop=loop, chromium=types.SimpleNamespace(launch=lambda **kw: GoneBrowser()))
 
     class Driver:
         def __enter__(self):
