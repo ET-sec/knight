@@ -273,6 +273,7 @@ jobs:
           tests/test_semgrep_timeout.py
           tests/test_signer.py
           tests/test_tlsfacts.py
+          tests/test_tlspipe.py
           tests/test_tool_attach_edges.py
           tests/test_verifier.py
           tests/test_vm_wrappers.py

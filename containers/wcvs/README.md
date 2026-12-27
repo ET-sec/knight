@@ -8,6 +8,7 @@ The image of the web lane's `web-cache-vulnerability-scanner` tool. It runs Hack
 |------|---------|----------|---------|
 | wcvs, built from source at the commit tagged 2.0.0 for x86_64 or aarch64 | 2.0.0 (module version v0.0.0-20250824140513-dcbff2215b7a), published 2025-08-24 | https://github.com/Hackmanit/Web-Cache-Vulnerability-Scanner | Apache-2.0 |
 | `cache.py`, Knight's wrapper, proxy and the image's entry point | Knight's own | this repository | Apache-2.0 |
+| `tlspipe.py`, Knight's https pipe, and `cacert.pem`, the trust list it reads | Knight's own; Mozilla's bundle as `config/authorization/sources.toml` pins it | this repository | Apache-2.0; the bundle's own |
 
 The first stage builds WCVS with Go on `golang:1.27.5-alpine3.24`, naabu's Go builder by the same digest; the image Knight runs builds from `python:3.15-slim-trixie`, the base smugglex and the replay tool use. Both are pinned by the digest of their multi-platform index. The binary is built with `CGO_ENABLED=0`, so it is static on both architectures. The image Knight runs has pip, ensurepip and every shell removed, and runs as user 65534. WCVS's wordlists are compiled into the binary, so nothing is fetched at run time.
 
@@ -59,6 +60,10 @@ It holds every request to the buster: a request whose `knightcb` has the form WC
 ### What it prints
 
 The exit code and what was tested come from WCVS's report and the proxy's counts, never from WCVS's exit status. WCVS writes its report when it starts, with the duration `Not finished yet`, and again when it ends, and exits 1 on a fatal error. The wrapper takes the one report in `/tmp/out/` only when its duration is one Go writes for a finished scan, it names exactly the call's URL, WCVS found the `knightcb` buster, the proxy forwarded at least one request and the target answered at least one of them. Then it prints the report on standard output with one key put first, `knight_proxy`, which holds the proxy's forwarded count, every request it sent on, the count of those the target did not answer (`upstream_failed`) and its refused count under every reason, prints one line of the proxy's counts on standard error, and exits 0. A report that already holds `knight_proxy` is refused. Anything else prints nothing on standard output, the counts and one fixed line on standard error, and exits 2. `parse.wcvs_json_v1` reads the report, and each record it gives keeps `proxy_forwarded`, `proxy_upstream_failed` and `proxy_refused`, so a technique that found nothing is read beside how many requests the proxy refused, and why.
+
+## The https pipe
+
+`tlspipe.py` is Knight's own and holds nothing of the tool. It listens on the container's loopback address, opens https to the approved address, checks the certificate for the call's target against `cacert.pem` alone, and copies bytes both ways, unread. A certificate that fails its check ends the call by name with no byte of a request sent. `containers/smugglex/` holds the same file, and a test holds the two equal. **Nothing in this image starts it yet:** the wrapper takes `http` alone until its own https row lands.
 
 ## The time it may take
 

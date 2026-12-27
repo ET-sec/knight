@@ -259,6 +259,9 @@ BEFORE = {
     "mcp-call": BUNDLE_CHECK,
     "mcpfuzz": BUNDLE_CHECK,
     "signin": BUNDLE_CHECK,
+    # The two images that hold the https pipe (containers/smugglex/tlspipe.py).
+    "smugglex": BUNDLE_CHECK,
+    "wcvs": BUNDLE_CHECK,
     # The browser image is built on Playwright's Ubuntu image, whose own pip installs.
     "browser": BROWSER_INSTALL,
     # The signed-in browser's image checks the bundle first, then runs the browser image's steps.

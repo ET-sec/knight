@@ -1477,7 +1477,19 @@ def check_authority_tls(errors: list[str]) -> None:
 # the folder a COPY makes the COPY's mode, so a first COPY --chmod=0444 into /opt/knight leaves it unenterable by the
 # image's user (the in-image pyrit proof of 2026-12-03). A profile that takes a credential
 # (credential_delivery) builds from one of them, so a secret never goes out on a client that cannot check a certificate.
-TOOL_TRUST_FOLDERS = ("agent-scan", "browser-signin", "canary", "garak", "mcp-call", "mcpfuzz", "pyrit", "signin")
+TOOL_TRUST_FOLDERS = ("agent-scan", "browser-signin", "canary", "garak", "mcp-call", "mcpfuzz", "pyrit", "signin", "smugglex", "wcvs")
+# The folders of those whose upstream signs nothing (config/supply/trust.yaml, kind none): supply._checked_adds has each
+# fetch its tool by an ADD line that names the file's SHA-256, which BuildKit checks and never unpacks. Such a line is
+# taken in a stage before the last, for one plain file name in /tmp (_checked_fetch). What it fetched has one way into
+# the image, a COPY --from= to the tool's own file, /opt/knight/bin/<folder>, a name Python imports nothing from: the
+# last stage starts from a base named by digest, never from an earlier stage, and no instruction waits for a later build
+# (_checked_add_ways_out). A RUN --mount= would be another way: supply._sealed_runs refuses it in
+# these folders. What a RUN of the last stage does with the file once it is there is not read here: that is for the
+# Dockerfile's reader. The name in /tmp is held to plain characters, since Docker reads quotes, a backslash and a
+# variable in a path. No other folder and no other ADD is taken.
+TOOL_CHECKED_ADD_FOLDERS = ("smugglex",)
+TOOL_CHECKED_ADD_DEST = re.compile(r"/tmp/[A-Za-z0-9][A-Za-z0-9._-]*")
+TOOL_CHECKED_ADD_BASE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}")
 TOOL_BUNDLE = "/opt/knight/cacert.pem"
 TOOL_BUNDLE_COPY = f"COPY cacert.pem {TOOL_BUNDLE}"
 # What turns a certificate check off, by name: a verify mode that checks nothing or not always (the ssl module's two
@@ -1623,13 +1635,43 @@ def _under_opt_knight(path: str | None) -> bool:
     return path is None or path == "/opt/knight" or path.startswith("/opt/knight/")
 
 
+def _checked_fetch(instruction: DockerLine) -> bool:
+    """Whether an ADD is the checked fetch of TOOL_CHECKED_ADD_FOLDERS: supply.CHECKED_ADD's form, to one plain file name
+    in /tmp."""
+    match = supply.CHECKED_ADD.fullmatch(instruction[1].strip())
+    return match is not None and TOOL_CHECKED_ADD_DEST.fullmatch(match["dest"]) is not None
+
+
+def _checked_add_ways_out(folder: str, instructions: list[DockerLine], final: int) -> list[str]:
+    """The errors of a Dockerfile of TOOL_CHECKED_ADD_FOLDERS that would bring a fetched file into the image another way
+    than by a COPY --from= to the tool's own file. `final` is the last FROM's place."""
+    errors: list[str] = []
+    own = f"/opt/knight/bin/{folder}"
+    for at, instruction in enumerate(instructions):
+        name, flags, args = _docker_words(instruction)
+        where = f"{layout.place(folder)}/Dockerfile:{instruction[0]}"
+        if name == "ONBUILD":
+            errors.append(f"{where}: ONBUILD runs in a stage built from this one, where this check does not read it; a "
+                          "folder that fetches by ADD has none")
+        elif name == "FROM" and at == final and not (args and TOOL_CHECKED_ADD_BASE.fullmatch(args[0])):
+            errors.append(f"{where}: the last stage starts from {args[0] if args else 'nothing'}, which is no base named "
+                          "by digest; from an earlier stage it would hold every file ADD fetched")
+        elif (name == "COPY" and at > final and any(flag.startswith("--from") for flag in flags)
+              and not (len(args) == 2 and args[1] == own)):
+            errors.append(f"{where}: copies from another stage to {args[-1] if args else 'nowhere'}; in a folder that "
+                          f"fetches by ADD such a file goes to {own} alone")
+    return errors
+
+
 def _dockerfile_writes(folder: str, instructions: list[DockerLine]) -> list[str]:
     """The errors of a Dockerfile's writes that could put a file beside or over the bundle: a COPY, ADD or
     RUN with a relative destination while WORKDIR is /opt/knight or under it, and a COPY or ADD into /opt/knight of a
     folder or a pattern. A WORKDIR with a variable, or relative to one, cannot be resolved and counts as under
     /opt/knight; FROM starts at / or at the WORKDIR its named stage left. A source from the build context is a file when
     it is a tracked file of the folder; one from another stage or a URL is a file when its last part has an extension.
-    ADD is refused anywhere, since it fetches and unpacks, and a COPY into /opt/knight of a source named
+    ADD is refused anywhere, since it fetches and unpacks, but for the checked fetch of
+    TOOL_CHECKED_ADD_FOLDERS in a stage before the last (and what it fetched leaves that stage by one road,
+    _checked_add_ways_out), and a COPY into /opt/knight of a source named
     cacert.pem or openssl.cnf is refused unless it is one of the two named copy lines, so no other file takes the
     bundle's or the group order's place."""
     tracked_here = {path.relative_to(layout.folder(folder, ROOT)).as_posix() for path in _tool_tree(folder)}
@@ -1637,7 +1679,8 @@ def _dockerfile_writes(folder: str, instructions: list[DockerLine]) -> list[str]
     workdir: str | None = "/"
     stages: dict[str, str | None] = {}
     stage = ""
-    for instruction in instructions:
+    final = max((n for n, each in enumerate(instructions) if _docker_words(each)[0] == "FROM"), default=0)
+    for at, instruction in enumerate(instructions):
         name, flags, args = _docker_words(instruction)
         where = f"{layout.place(folder)}/Dockerfile:{instruction[0]}"
         if name == "FROM" and args:
@@ -1652,7 +1695,7 @@ def _dockerfile_writes(folder: str, instructions: list[DockerLine]) -> list[str]
             shown = workdir if workdir is not None else "with a path the check cannot resolve"
             errors.append(f"{where}: {name} under WORKDIR {shown} can write beside the bundle by a relative path; set "
                           "WORKDIR outside /opt/knight first")
-        if name == "ADD":
+        if name == "ADD" and not (folder in TOOL_CHECKED_ADD_FOLDERS and at < final and _checked_fetch(instruction)):
             errors.append(f"{where}: ADD can fetch a file or unpack an archive into the image; a tool folder copies "
                           "each file by name with COPY")
         if name in ("COPY", "ADD") and len(args) > 1:
@@ -1678,6 +1721,8 @@ def _dockerfile_writes(folder: str, instructions: list[DockerLine]) -> list[str]
                                       "could land over the bundle; copy each file by name")
         if stage:
             stages[stage] = workdir
+    if folder in TOOL_CHECKED_ADD_FOLDERS:
+        errors.extend(_checked_add_ways_out(folder, instructions, final))
     return errors
 
 

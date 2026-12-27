@@ -139,7 +139,7 @@ def test_doh_never_calls_create_default_context(check, call):
 # Each test below failed before scripts/check_repo.py check_tool_trust: no tool folder held cacert.pem, and nothing read
 # a tool folder for a check turned off.
 
-TOOL_FOLDERS = ("agent-scan", "browser-signin", "canary", "garak", "mcp-call", "mcpfuzz", "pyrit", "signin")
+TOOL_FOLDERS = ("agent-scan", "browser-signin", "canary", "garak", "mcp-call", "mcpfuzz", "pyrit", "signin", "smugglex", "wcvs")
 
 
 @pytest.fixture
@@ -393,6 +393,61 @@ def test_a_trust_store_or_proxy_setting_named_in_a_tool_folder_is_refused(tools,
 def test_a_name_that_only_holds_a_setting_name_is_taken(tools):
     _append(tools, "containers/garak/README.md", "KNIGHT_HTTPS_PROXY_NOTE, SSL_CERT_FILES and an https-proxy are other words")
     assert _errors(tools, "check_tool_trust") == []
+
+
+CHECKED = "ADD --checksum=sha256:" + "a" * 64 + " https://example.com/tool.tar.gz /tmp/tool.tar.gz"
+
+
+# smugglex signs no release, so the supply rule has its image fetch the tool by a checked ADD.
+@pytest.mark.parametrize("folder, stage, line, taken", [
+    ("smugglex", "first", CHECKED, True),
+    ("smugglex", "last", CHECKED, False),
+    ("smugglex", "first", CHECKED.replace("--checksum=sha256:" + "a" * 64 + " ", ""), False),
+    ("smugglex", "first", CHECKED.replace("ADD ", "ADD --unpack=true "), False),
+    ("smugglex", "first", CHECKED.replace("https://example.com/tool.tar.gz", "tool.lock"), False),
+    ("smugglex", "first", CHECKED.replace("/tmp/tool.tar.gz", "/opt/knight/tool.tar.gz"), False),
+    ("smugglex", "first", CHECKED.replace("/tmp/tool.tar.gz", "/tmp/../opt/knight/cacert.pem"), False),
+    ("smugglex", "first", CHECKED.replace("/tmp/tool.tar.gz", "/$WHERE/tlspipe.py"), False),
+    ("smugglex", "first", CHECKED.replace("/tmp/tool.tar.gz", '/"opt"/knight/tlspipe.py'), False),
+    ("smugglex", "first", CHECKED.replace("/tmp/tool.tar.gz", "/usr/local/lib/python3.15/ssl.py"), False),
+    ("wcvs", "first", CHECKED, False),
+])
+def test_only_the_checked_fetch_of_an_unsigned_tool_in_a_stage_before_the_last_may_use_add(tools, folder, stage, line, taken):
+    name = f"containers/{folder}/Dockerfile"
+    dockerfile = tools.root / name
+    lines = dockerfile.read_text(encoding="utf-8").splitlines()
+    froms = [n for n, each in enumerate(lines) if each.startswith("FROM ")]
+    at = froms[0 if stage == "first" else -1] + 1
+    lines.insert(at, line)
+    dockerfile.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    gitrepo.stage(tools.root, name)
+    errors = _errors(tools, "check_tool_trust")
+    assert any(e.startswith(f"{name}:{at + 1}: ADD can fetch a file") for e in errors) is not taken, errors
+    assert not taken or errors == []
+
+
+# Each of these was taken, and each brings a fetched file into the image past the one COPY the check reads.
+@pytest.mark.parametrize("fetch, base, out, said", [
+    (CHECKED, "FROM unpack", None, "the last stage starts from unpack"),
+    (CHECKED, "FROM python:3.15-slim-trixie", None, "the last stage starts from python:3.15-slim-trixie"),
+    ("ONBUILD " + CHECKED.replace("/tmp/tool.tar.gz", "/opt/knight/tlspipe.py"), None, None, "ONBUILD runs in a stage"),
+    *[(CHECKED, None, f"COPY --from=unpack /tmp/tool.tar.gz {dest}", f"copies from another stage to {dest}")
+      for dest in ("/usr/local/lib/python3.15/ssl.py", "/opt/knight/tlspipe.py", "/opt/knight/ssl.py",
+                   "/opt/knight/bin/ssl.py", "/opt/knight/bin/../ssl.py", "/$WHERE/ssl.py", '/opt/knight/bin/"../ssl.py"')],
+])
+def test_what_a_checked_add_fetched_reaches_the_image_only_as_the_tools_own_file(tools, fetch, base, out, said):
+    dockerfile = tools.root / "containers/smugglex" / "Dockerfile"
+    lines = dockerfile.read_text(encoding="utf-8").splitlines()
+    first, last = [n for n, each in enumerate(lines) if each.startswith("FROM ")]
+    if base is not None:
+        lines[last] = base
+    if out is not None:
+        lines.insert(last + 1, out)
+    lines.insert(first + 1, fetch)
+    dockerfile.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    gitrepo.stage(tools.root, "containers/smugglex/Dockerfile")
+    errors = _errors(tools, "check_tool_trust")
+    assert any(e.startswith("containers/smugglex/Dockerfile:") and said in e for e in errors), errors
 
 
 @pytest.mark.parametrize("which", ["bundle", "group"])

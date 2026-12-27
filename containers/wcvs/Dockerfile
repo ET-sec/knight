@@ -34,16 +34,24 @@ RUN --network=none cmp go.sum /knight/go.sum && go mod verify
 # whose release raised them itself is read again, and the raise is dropped or moved past the new pin
 # (tests/test_wcvs.py test_the_build_stops_once_the_release_pins_the_raised_versions_itself).
 RUN --network=none up="$(go list -m -f '{{.Dir}}' github.com/Hackmanit/Web-Cache-Vulnerability-Scanner)/go.mod" && test "$(grep -cE '^[[:space:]]+golang\.org/x/net v0\.43\.0( |$)' "$up")" -eq 1 && test "$(grep -cE '^[[:space:]]+golang\.org/x/text v0\.28\.0( |$)' "$up")" -eq 1 && test "$(grep -cE '^[[:space:]]+github\.com/klauspost/compress v1\.18\.0( |$)' "$up")" -eq 1
-RUN --network=none GOPROXY=off go build -trimpath -ldflags='-s -w' -o /out/wcvs github.com/Hackmanit/Web-Cache-Vulnerability-Scanner
+RUN --network=none GOPROXY=off go build -trimpath -ldflags='-s -w' -o /out/wcvs.bin github.com/Hackmanit/Web-Cache-Vulnerability-Scanner
 
 # The image Knight runs: the same base, standard library only, so nothing is installed. pip, ensurepip and every shell
 # are removed, and the build fails if pip or ensurepip is left. The cleanup runs after the binary is copied in, so it
 # is the last step that changes the base (scripts/check_repo.py check_python_cleanup).
 FROM python:3.15-slim-trixie@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
-COPY --from=build /out/wcvs /opt/knight/bin/wcvs
-RUN --network=none std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" && pure="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" && python -m compileall -q "$std" && rm -rf /usr/local/bin/pip* "$pure/pip" "$pure"/pip-*.dist-info "$std/ensurepip" && python -c "import importlib.util, os, sys; left = [m for m in ('pip', 'ensurepip') if importlib.util.find_spec(m)] + sorted(os.path.join(d, f) for d, ds, fs in os.walk('/') if d.split('/')[1] not in ('dev', 'proc', 'sys') for f in fs + ds if (f.startswith('pip-') and f.endswith(('.whl', '.dist-info'))) or (d == '/usr/local/bin' and f.startswith('pip'))); sys.exit('pip remains in the image: ' + ', '.join(left) if left else 0)" && rm -f /usr/bin/sh /usr/bin/bash /usr/bin/dash /usr/bin/rbash /bin/sh /bin/bash /bin/dash
+# The name it leaves the first stage under has an extension, so the trust check reads it as one file, not a folder.
+COPY --from=build /out/wcvs.bin /opt/knight/bin/wcvs
+# The trust list tlspipe.py checks a target's certificate against: Mozilla's bundle, config/authorization/cacert.pem
+# byte for byte, made read only and checked against the SHA-256 trust.PINNED names before the cleanup
+# (scripts/check_repo.py check_tool_trust). It is copied with no mode, as containers/signin/Dockerfile says why.
+COPY cacert.pem /opt/knight/cacert.pem
+RUN --network=none chmod 0444 /opt/knight/cacert.pem && echo "796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe  /opt/knight/cacert.pem" | /usr/bin/sha256sum -c - && std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" && pure="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" && python -m compileall -q "$std" && rm -rf /usr/local/bin/pip* "$pure/pip" "$pure"/pip-*.dist-info "$std/ensurepip" && python -c "import importlib.util, os, sys; left = [m for m in ('pip', 'ensurepip') if importlib.util.find_spec(m)] + sorted(os.path.join(d, f) for d, ds, fs in os.walk('/') if d.split('/')[1] not in ('dev', 'proc', 'sys') for f in fs + ds if (f.startswith('pip-') and f.endswith(('.whl', '.dist-info'))) or (d == '/usr/local/bin' and f.startswith('pip'))); sys.exit('pip remains in the image: ' + ', '.join(left) if left else 0)" && rm -f /usr/bin/sh /usr/bin/bash /usr/bin/dash /usr/bin/rbash /bin/sh /bin/bash /bin/dash
 # A fixed mode whatever the builder's umask: read and run, never written, by any user.
 COPY --chmod=0555 cache.py /opt/knight/cache.py
+# Knight's https pipe: it checks the target's certificate, which WCVS never does. containers/smugglex/ holds
+# the same file, and a test holds the two equal.
+COPY --chmod=0555 tlspipe.py /opt/knight/tlspipe.py
 USER 65534:65534
 ENTRYPOINT ["/opt/knight/cache.py"]

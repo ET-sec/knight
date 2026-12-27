@@ -846,7 +846,7 @@ def test_the_wcvs_image_builds_from_source_offline_after_one_checked_download():
     assert runs[runs.index("RUN go mod download") + 1] == "RUN --network=none cmp go.sum /knight/go.sum && go mod verify"
     [build] = [line for line in runs if "go build" in line]
     assert "GOPROXY=off" in build and f" {WCVS_MODULE}" in build and "-trimpath" in build
-    assert "COPY --from=build /out/wcvs /opt/knight/bin/wcvs" in lines
+    assert "-o /out/wcvs.bin " in build and "COPY --from=build /out/wcvs.bin /opt/knight/bin/wcvs" in lines
 
 
 def test_wcvs_installs_through_the_go_checksum_database_off_the_exempt_list():

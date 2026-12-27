@@ -8,6 +8,7 @@ The image of the web lane's `smugglex` tool. It runs hahwul's smugglex against o
 |------|---------|----------|---------|
 | smugglex, the Linux release binary for x86_64 or aarch64 | 0.4.0, released 2026-09-23 | https://github.com/hahwul/smugglex | Massachusetts Institute of Technology (MIT) License |
 | `smuggle.py`, Knight's wrapper and the image's entry point | Knight's own | this repository | Apache-2.0 |
+| `tlspipe.py`, Knight's https pipe, and `cacert.pem`, the trust list it reads | Knight's own; Mozilla's bundle as `config/authorization/sources.toml` pins it | this repository | Apache-2.0; the bundle's own |
 
 Both stages build from `python:3.15-slim-trixie`, pinned by the digest of its multi-platform index, the base the replay tool and the crawler use. The first stage only unpacks the binary. The image Knight runs has pip, ensurepip and every shell removed, and runs as user 65534.
 
@@ -41,6 +42,10 @@ smugglex 0.4.0 writes `--vhost` into the Host line of every request as it stands
 The delay is sized for two of the longest runs smugglex sends with no pause, 28 requests each, so the runs one second can touch carry no more than the scope's rate: 2 x 28 x 1000 / rate milliseconds, rounded up (see the next section for what it paces). No flag that sets a proxy, sends a raw request, runs an exploit mode, adds a header or a cookie, writes or reads a file, changes TLS checks, turns on verbose output, fuzzes or fingerprints is ever passed, and the profile lists each of them in `forbidden_flags`.
 
 smugglex's standard error is dropped, and its standard output is read up to 4 MiB. smugglex exits 1 when a check found something and 0 when none did; on either, with a JSON object on standard output, the wrapper prints it unchanged and exits 0. Anything else prints nothing and exits 2.
+
+## The https pipe
+
+`tlspipe.py` is Knight's own and holds nothing of the tool. It listens on the container's loopback address, opens https to the approved address, checks the certificate for the call's target against `cacert.pem` alone, and copies bytes both ways, unread. A certificate that fails its check ends the call by name with no byte of a request sent. `containers/wcvs/` holds the same file, and a test holds the two equal. **Nothing in this image starts it yet:** the wrapper takes `http` alone until its own https row lands.
 
 ## What the scope's rate paces
 

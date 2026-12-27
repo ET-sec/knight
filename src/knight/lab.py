@@ -213,7 +213,7 @@ AUTHORITY_CERT = "authority.pem"
 HTTPS_PAIRS_MAX = 65536
 # The images that ship the pinned bundle at /opt/knight/cacert.pem (scripts/check_repo.py TOOL_TRUST_FOLDERS, held equal
 # by tests/test_lab.py). On the lab network alone a call of one reads bundle() in that file's place.
-BUNDLE_BUILDS = ("agent-scan", "browser-signin", "canary", "garak", "mcp-call", "mcpfuzz", "pyrit", "signin")
+BUNDLE_BUILDS = ("agent-scan", "browser-signin", "canary", "garak", "mcp-call", "mcpfuzz", "pyrit", "signin", "smugglex", "wcvs")
 # The lab's two test accounts: the seeder's profile and its one service. Out of PROFILES, as tls-pair is:
 # no CI step starts it, the seeder runs as a one-off container removed when it ends, and down and status name it beside.
 ACCOUNTS = "accounts"
