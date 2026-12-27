@@ -5795,6 +5795,87 @@ def document_slots(prof: profile.Profile, template: list[str], values: dict[str,
     return {}, {profile.CANARY_DOC_SLOT: plant_document(engagement, entry_id, call_id)}
 
 
+def _token_exits(
+    call: dict[str, Any], extra: dict[str, Any], argv: list[str], proc: subprocess.CompletedProcess[bytes] | None, hit: str | None,
+    mem_verdict: MemoryVerdict | None, mem_record: container.MemoryRecord | None, mem_started: bool | None,
+    *, account: dict[str, str], capture: FramedCapture | None, output_cap: int,
+    cut_caps: dict[str, int], cut_by: str | None, declared: dict[str, int],
+) -> Result | None:
+    """The exits of a token call the run did not stop, which _execute asks once, after the token scan and the stop's own
+    exits: the failed Result, its record written with `extra`, or None for a clean call, which goes on to the shared done
+    path. `hit` is passwords_in_output's kind, and the memory verdict, its record and whether the tool started are the
+    ones _execute weighed before the scan."""
+    # A token call the run did not stop goes through the key route's exits in order: the
+    # whole token, then the cap exit with the tail words and the verdict's facts, then the tail block. A token call
+    # never runs behind the proxy, so it meets no proxy branch below; it meets its cap here and never
+    # falls into the other calls' cap check. A clean token call, its token nowhere in the output and under its cap,
+    # falls through to the shared done path, which weighs the verdict once more and files done or failed as any
+    # call's.
+    if hit == TOKEN_WHOLE:
+        result = Result("failed", call, reasons=[leak_words(TOKEN_WHOLE, bool(account)), *_verdict_facts(mem_verdict)], argv=argv, exit_code=proc.returncode if proc is not None else None, failure_class=failure.TOOL)
+        extra["failure"] = "key_in_output"
+        if mem_verdict is not None and mem_verdict.outcome == "unknown":
+            result.detail = _unreadable_detail(mem_record)
+        result.record = write_record(result, extra)
+        return result
+    tail_words = [leak_words(hit, bool(account))] if hit else []
+    # A framed call's capture handed its stdout on and kept none, so its size is what the capture read.
+    if (len(proc.stdout) if capture is None else capture.seen) > output_cap:
+        facts = _verdict_facts(mem_verdict)
+        result = Result("failed", call, reasons=[f"output larger than {output_cap} bytes was discarded", *tail_words, *facts], argv=argv, exit_code=proc.returncode,
+                        failure_class=failure.TOOL)
+        extra["failure"] = "output_cap"
+        if mem_verdict is not None and mem_verdict.outcome == "unknown":
+            result.detail = _unreadable_detail(mem_record)
+        result.record = write_record(result, extra)
+        return result
+    if tail_words:
+        # A partial tail on a call no stop killed and within its stdout cap. Nothing the tool wrote is kept or parsed,
+        # whatever the memory verdict (rule 1); the tail words ride beside whatever reason the call ends on. One rule
+        # for the reason and class (rule 3), weighing the memory verdict exactly as the untailed path below does
+        # (memory_verdict over Docker's record and the parent cgroup count, with the same wrapper-kill and
+        # DOCKER_EXITS carve-outs), in the same order:
+        #  - a memory kill fails the call as the tool's exit with the verdict's fixed reason, whatever the tool
+        #    exited, counted the same way the path below counts it, failure tool_exit (rule 2);
+        #  - else an unknown verdict nothing else settles fails closed as Docker's, class INFRA_TRANSIENT, with the
+        #    verdict's fixed reason (never counted against the target), unless the exit is a docker run exit whose
+        #    container never started (_docker_own, Row 13; classed by that exit just below) or the wrapper's own kill
+        #    carries the reason with a Docker record read;
+        #  - else a non-zero exit fails as that exit gives it (the tool's, or Docker's own for a docker run exit whose
+        #    container never started, class INFRA_TRANSIENT);
+        #  - else, after a clean exit, the stderr the cap cut, output_cap.
+        # An unknown verdict's unreadable-source words are sealed in the record either way (result.detail), as the
+        # path below seals them; they are Knight's own words, never the tool's output. The verdict was weighed once
+        # above, before the token scan, and is reused here.
+        detail = _unreadable_detail(mem_record) if mem_verdict.outcome == "unknown" else None
+        # wrapper_killed is always False on a token call: a framed capture (capture is not None) needs a profile that
+        # declares `output`, which profile._validate_delivery and container.check_delivery both refuse to hand a token
+        # on stdin, so a token call runs unwrapped (capture is None) and this branch's carve-out never fires. It is
+        # kept whole, matching the untailed path below, so the two weigh an unknown verdict identically.
+        wrapper_killed = (proc is not None and capture is not None and capture.error is None and capture.fault is None
+                          and capture.end is not None and bool(capture.end.kill) and capture.end.status == proc.returncode)
+        unknown_closes = mem_verdict.outcome == "unknown" and not (wrapper_killed and mem_record is not None and mem_record.oom_killed is not None)
+        result = Result("failed", call, reasons=tail_words, argv=argv, exit_code=proc.returncode, failure_class=failure.TOOL)
+        if mem_verdict.outcome == "killed":
+            reason, extra["failure"] = mem_verdict.reason, "tool_exit"
+            result.reasons = [reason, *tail_words]
+        elif unknown_closes and not _docker_own(proc.returncode, mem_started):
+            extra["failure"] = "docker"
+            result.reasons = [mem_verdict.reason, *tail_words]
+            result.failure_class = failure.INFRA_TRANSIENT
+        elif proc.returncode != 0:
+            reason, extra["failure"] = _exit_reason(proc.returncode, capture, cut_caps, cut_by, declared, mem_started)
+            result.reasons = [reason, *tail_words]
+            result.failure_class = failure.INFRA_TRANSIENT if _docker_own(proc.returncode, mem_started) else failure.TOOL
+        else:
+            extra["failure"] = "output_cap"
+        if detail is not None:
+            result.detail = detail
+        result.record = write_record(result, extra)
+        return result
+    return None
+
+
 def _execute(
     call: dict[str, Any],
     verified_scope: dict[str, Any],
@@ -7118,74 +7199,11 @@ def _execute(
     if relay_tag is not None and proc is not None and not (outcome.relay is not None and outcome.relay.complete):
         return relay_capped(call, outcome.relay, argv, proc.returncode, extra, may_run) or failed_run(RunError(RELAY_INCOMPLETE), argv)
     if watch is not None:
-        # A token call the run did not stop goes through the key route's exits in order: the
-        # whole token, then the cap exit with the tail words and the verdict's facts, then the tail block. A token call
-        # never runs behind the proxy, so it meets no proxy branch below; it meets its cap here and never
-        # falls into the other calls' cap check. A clean token call, its token nowhere in the output and under its cap,
-        # falls through to the shared done path, which weighs the verdict once more and files done or failed as any
-        # call's.
-        if hit == TOKEN_WHOLE:
-            result = Result("failed", call, reasons=[leak_words(TOKEN_WHOLE, bool(account)), *_verdict_facts(mem_verdict)], argv=argv, exit_code=proc.returncode if proc is not None else None, failure_class=failure.TOOL)
-            extra["failure"] = "key_in_output"
-            if mem_verdict is not None and mem_verdict.outcome == "unknown":
-                result.detail = _unreadable_detail(mem_record)
-            result.record = write_record(result, extra)
-            return result
-        tail_words = [leak_words(hit, bool(account))] if hit else []
-        # A framed call's capture handed its stdout on and kept none, so its size is what the capture read.
-        if (len(proc.stdout) if capture is None else capture.seen) > output_cap:
-            facts = _verdict_facts(mem_verdict)
-            result = Result("failed", call, reasons=[f"output larger than {output_cap} bytes was discarded", *tail_words, *facts], argv=argv, exit_code=proc.returncode,
-                            failure_class=failure.TOOL)
-            extra["failure"] = "output_cap"
-            if mem_verdict is not None and mem_verdict.outcome == "unknown":
-                result.detail = _unreadable_detail(mem_record)
-            result.record = write_record(result, extra)
-            return result
-        if tail_words:
-            # A partial tail on a call no stop killed and within its stdout cap. Nothing the tool wrote is kept or parsed,
-            # whatever the memory verdict (rule 1); the tail words ride beside whatever reason the call ends on. One rule
-            # for the reason and class (rule 3), weighing the memory verdict exactly as the untailed path below does
-            # (memory_verdict over Docker's record and the parent cgroup count, with the same wrapper-kill and
-            # DOCKER_EXITS carve-outs), in the same order:
-            #  - a memory kill fails the call as the tool's exit with the verdict's fixed reason, whatever the tool
-            #    exited, counted the same way the path below counts it, failure tool_exit (rule 2);
-            #  - else an unknown verdict nothing else settles fails closed as Docker's, class INFRA_TRANSIENT, with the
-            #    verdict's fixed reason (never counted against the target), unless the exit is a docker run exit whose
-            #    container never started (_docker_own, Row 13; classed by that exit just below) or the wrapper's own kill
-            #    carries the reason with a Docker record read;
-            #  - else a non-zero exit fails as that exit gives it (the tool's, or Docker's own for a docker run exit whose
-            #    container never started, class INFRA_TRANSIENT);
-            #  - else, after a clean exit, the stderr the cap cut, output_cap.
-            # An unknown verdict's unreadable-source words are sealed in the record either way (result.detail), as the
-            # path below seals them; they are Knight's own words, never the tool's output. The verdict was weighed once
-            # above, before the token scan, and is reused here.
-            detail = _unreadable_detail(mem_record) if mem_verdict.outcome == "unknown" else None
-            # wrapper_killed is always False on a token call: a framed capture (capture is not None) needs a profile that
-            # declares `output`, which profile._validate_delivery and container.check_delivery both refuse to hand a token
-            # on stdin, so a token call runs unwrapped (capture is None) and this branch's carve-out never fires. It is
-            # kept whole, matching the untailed path below, so the two weigh an unknown verdict identically.
-            wrapper_killed = (proc is not None and capture is not None and capture.error is None and capture.fault is None
-                              and capture.end is not None and bool(capture.end.kill) and capture.end.status == proc.returncode)
-            unknown_closes = mem_verdict.outcome == "unknown" and not (wrapper_killed and mem_record is not None and mem_record.oom_killed is not None)
-            result = Result("failed", call, reasons=tail_words, argv=argv, exit_code=proc.returncode, failure_class=failure.TOOL)
-            if mem_verdict.outcome == "killed":
-                reason, extra["failure"] = mem_verdict.reason, "tool_exit"
-                result.reasons = [reason, *tail_words]
-            elif unknown_closes and not _docker_own(proc.returncode, mem_started):
-                extra["failure"] = "docker"
-                result.reasons = [mem_verdict.reason, *tail_words]
-                result.failure_class = failure.INFRA_TRANSIENT
-            elif proc.returncode != 0:
-                reason, extra["failure"] = _exit_reason(proc.returncode, capture, cut_caps, cut_by, declared, mem_started)
-                result.reasons = [reason, *tail_words]
-                result.failure_class = failure.INFRA_TRANSIENT if _docker_own(proc.returncode, mem_started) else failure.TOOL
-            else:
-                extra["failure"] = "output_cap"
-            if detail is not None:
-                result.detail = detail
-            result.record = write_record(result, extra)
-            return result
+        # A token call the run did not stop: its token in the output, whole or a tail, or a stdout over its cap ends it here.
+        withheld = _token_exits(call, extra, argv, proc, hit, mem_verdict, mem_record, mem_started, account=account, capture=capture,
+                                output_cap=output_cap, cut_caps=cut_caps, cut_by=cut_by, declared=declared)
+        if withheld is not None:
+            return withheld
     # The memory verdict is weighed before the proxy branch: a proxied tool the verdict calls killed falls
     # through to the normal path below and is filed as the tool's own exit (as any memory-killed call is, so the output
     # cap can still intercept it), not masked as the proxy's failure, since a kill is the truer cause. The proxy's facts

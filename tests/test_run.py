@@ -4818,10 +4818,11 @@ def _failed_exits() -> list[str | None]:
     """Each exit of run.py's execute that fails a call, read from its source: the fixed words its first reason starts
     with, or None where that reason is an error's text, a value worked out before the exit, or set further down."""
     tree = ast.parse(Path(run.__file__).read_text(encoding="utf-8"))
-    # The exchanges arm of execute lives in _file_exchanges, so its exit is read there too.
-    execute = ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("_execute", "_file_exchanges")],
+    # The exchanges arm of execute lives in _file_exchanges, and a token call's own exits in
+    # _token_exits, so their exits are read there too.
+    execute = ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("_execute", "_file_exchanges", "_token_exits")],
                          type_ignores=[])
-    assert len(execute.body) == 2
+    assert len(execute.body) == 3
 
     def lead(reasons: ast.expr | None) -> str | None:
         first = reasons.elts[0] if isinstance(reasons, ast.List) and reasons.elts else None
@@ -4928,9 +4929,10 @@ def test_every_failure_word_execute_writes_is_registered_in_failures():
     # joined run.FAILURES this walk found it assigned at the scrub cap exit but named by no list.
     tree = ast.parse(Path(run.__file__).read_text(encoding="utf-8"))
     # _execute and the helpers it calls to fail a call (FAILING_HELPERS), each assignment read pair by pair, so a word
-    # set in a tuple assignment counts too (an earlier decision's commit joined two arms' lines so to keep _execute at its cap).
-    walked = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("_execute", *FAILING_HELPERS)]
-    assert len(walked) == 1 + len(FAILING_HELPERS)
+    # set in a tuple assignment counts too, and
+    # _token_exits, a token call's own exits.
+    walked = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("_execute", "_token_exits", *FAILING_HELPERS)]
+    assert len(walked) == 2 + len(FAILING_HELPERS)
     written = set()
     for node in (n for function in walked for n in ast.walk(function)):
         for target, value in _assigned([node]) if isinstance(node, ast.Assign) else []:
@@ -19536,6 +19538,44 @@ def test_a_capped_stream_with_a_partial_tail_keeps_output_cap_and_a_whole_token_
         assert result.reasons == [run.KEY_IN_OUTPUT, *facts] and _failure(result) == "key_in_output", result.reasons
     detail = ["the call's cgroup count could not be read"] if mem == "unknown" else None
     _withheld(world, result, tmp_path, detail=detail)
+
+
+# A token call's own exits are run._token_exits, which _execute asks once for a token call
+# the run did not stop, and never for a stopped one or a call with no token. What it returns ends the call; None sends the
+# call on to the shared done path. What each exit writes is held by the tests around this one, green on either side of the
+# move. Failed before 1.3a: run had no _token_exits, and the exits were inline in _execute.
+@pytest.mark.parametrize("case", ["whole", "cap", "tail", "clean", "stopped", "no_token"])
+def test_a_token_call_the_run_did_not_stop_asks_token_exits_once(token_world, monkeypatch, case):
+    world = token_world
+    real, seen = run._token_exits, []
+
+    def spy(call, extra, *args, **kwargs):
+        seen.append(real(call, extra, *args, **kwargs))
+        return seen[-1]
+
+    monkeypatch.setattr(run, "_token_exits", spy)
+    replies = {
+        "whole": lambda r: (0, _audience_reply() + b"token " + TOKEN_RUN + b"\n", b""),
+        "cap": lambda r: (0, QUOTED + b"o" * (r.isolation.max_output or container.MAX_OUTPUT), b""),
+        "tail": lambda r: (137, _audience_reply() + b"token " + TOKEN_RUN[:1], b""),
+    }
+    if case in replies:
+        world.fake.answers["mcp-fuzz.audience"] = replies[case]
+    if case == "no_token":
+        world.fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+        result = run.execute(dict(SCAN), world.signed, world.public)
+    else:
+        kwargs = {"run_killed": lambda: ("credential_revoke", "the run's credential was revoked")} if case == "stopped" else {}
+        result = run.execute(world.call(), world.signed, world.public, **kwargs)
+    if case in replies:
+        (ended,) = seen
+        assert ended is not None and ended.status == result.status == "failed", (result.status, result.reasons)
+        assert ended.reasons == result.reasons and ended.record == result.record and result.record is not None
+        assert _failure(result) == {"whole": "key_in_output", "cap": "output_cap", "tail": "tool_exit"}[case]
+    elif case == "clean":
+        assert seen == [None] and result.status == "done", (seen, result.status, result.reasons)
+    else:
+        assert seen == [] and result.status == ("halted" if case == "stopped" else "done"), (seen, result.status, result.reasons)
 
 
 # Row-10 mutation survivor (run.py:3279, the cap branch's `and`): the cap branch seals an unreadable-source detail only
