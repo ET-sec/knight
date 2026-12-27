@@ -46,6 +46,15 @@ GATEWAY = frozenset({429, 502, 503, 504})
 # it, so what was asked for was not seen. Those of GATEWAY among them count as no answer too.
 BLOCKS = frozenset({401, 403, 407, 429, *range(500, 600)})
 
+
+
+def no_word_of_the_targets(status: int) -> bool:
+    """Whether a scan that looks for a hole may take an answer of `status` for nothing (verify/web_checks.py says why): 408, 429 and
+    500 and above are what a gateway, a limit on the caller or a server in trouble says to any request, more than GATEWAY's
+    four, since such a scan reads a hole out of a changed or a late answer."""
+    return status in (408, 429) or status >= 500
+
+
 MAX_INPUT = 16 * 1024 * 1024
 MAX_FIELD = 256
 MAX_DIGITS = 10  # digits of a whole number nmap writes as text
@@ -5900,7 +5909,22 @@ SMUGGLEX_SUMMARY_KEYS = ("total_targets", "vulnerable_targets", "total_checks", 
 SMUGGLEX_TARGET = re.compile(r"http://(?:(?P<v4>[0-9.]{7,15})|\[(?P<v6>[0-9a-f:.]{2,45})\])(?::(?P<port>[1-9][0-9]{0,4}))?/")
 # Every key a smugglex record holds, in this order.
 SMUGGLEX_KEYS = ("scheme", "host", "port", "check", "run", "vulnerable", "confidence", "normal_status", "attack_status",
-                 "normal_ms", "attack_ms", "payload_index", "payload_sha256", "payload_bytes")
+                 "normal_ms", "attack_ms", "payload_index", "payload_sha256", "payload_bytes", "silent", "followup", "control")
+# What smugglex's signals say of the ordinary requests it sends beside an attack and prints no status of (scanner.rs,
+# collect_detection_signals): that some of the three after it were answered otherwise than before, how many, and that its
+# control, the attack's harmless twin, was answered otherwise than the attack. A majority of the three, and the control's other
+# page or headers, each make it keep a finding it would have dropped (control_indicates_false_positive).
+SMUGGLEX_FOLLOWUP, SMUGGLEX_SECOND_REQUEST = "followup_divergence:", "second_request_desync"
+SMUGGLEX_SHARE = re.compile(r"followup_divergence:([0-9]{1,3})/([0-9]{1,3})", re.ASCII)
+SMUGGLEX_CONTROL = ("body_divergence_vs_control", "header_divergence_vs_control:")
+SMUGGLEX_SILENCE = "Connection Timeout"  # what it writes for an attack that got no answer in time
+
+
+def _smugglex_later(signals: list[str]) -> bool:
+    """Whether most of the ordinary requests after the attack were answered otherwise, or the finding rests on them alone. A share
+    that is not written so counts as most."""
+    shares = [SMUGGLEX_SHARE.fullmatch(s) for s in signals if s.startswith(SMUGGLEX_FOLLOWUP)]
+    return SMUGGLEX_SECOND_REQUEST in signals or any(share is None or 2 * int(share[1]) > int(share[2]) for share in shares)
 
 
 def _smugglex_keys(doc: Any, allowed: set[str], required: set[str], what: str) -> dict[str, Any]:
@@ -5994,6 +6018,9 @@ def _smugglex_check(check: Any, host: str, port: int) -> dict[str, Any]:
         "payload_index": _smugglex_whole(check["payload_index"], "payload_index", SMUGGLEX_PAYLOAD_INDEX_MAX, nullable=True),
         "payload_sha256": hashlib.sha256(raw).hexdigest() if raw is not None else None,
         "payload_bytes": len(raw) if raw is not None else None,
+        "silent": check["attack_status"] == SMUGGLEX_SILENCE,
+        "followup": _smugglex_later(check.get("detection_signals", [])),
+        "control": any(signal.startswith(SMUGGLEX_CONTROL) for signal in check.get("detection_signals", [])),
     }
 
 
@@ -6129,7 +6156,7 @@ WCVS_REQUEST_KEYS = {"curlCommand", "request", "response"}
 # Every key a WCVS record holds, in this order. One of a run whose target refused some requests by status holds two more,
 # `proxy_target_refused` and `proxy_target_blocked`.
 WCVS_KEYS = ("scheme", "host", "port", "technique", "vulnerable", "error", "indicator", "checks", "reflected",
-             "status_changed", "length_changed", "cached", "proxy_forwarded", "proxy_upstream_failed", "proxy_refused")
+             "status_changed", "length_changed", "cached", "void", "proxy_forwarded", "proxy_upstream_failed", "proxy_refused")
 
 
 def _wcvs_keys(doc: Any, allowed: set[str], required: set[str], what: str) -> dict[str, Any]:
@@ -6228,6 +6255,30 @@ def _wcvs_request(value: Any) -> None:
         raise ParseError(f"{WCVS}: a request's curl command, request or response is not text")
 
 
+# The status line a request's or a response's text starts with (fasthttp's Response.String, requests.go), and the two statuses in
+# WCVS's reason for a changed one.
+WCVS_STATUS_LINE = re.compile(r"HTTP/1\.[01] ([0-9]{3})(?:[ \r\n]|\Z)", re.ASCII)
+WCVS_DIFFERED = re.compile(r"Changed Status Code: Status Code ([0-9]{3}) differed from ([0-9]{3})", re.ASCII)
+
+
+def _wcvs_void(check: dict[str, Any]) -> bool:
+    """Whether a check of WCVS's rests on an answer that is no word of the target's: one of its two answers, or either status of a
+    changed one, is such a status (no_word_of_the_targets), or none can be read. The texts themselves are dropped."""
+    statuses: list[str] = []
+    for answer in (check["request"], check.get("secondRequest")):
+        if answer is not None:
+            line = WCVS_STATUS_LINE.match(answer["response"])
+            if line is None:
+                return True
+            statuses.append(line.group(1))
+    if check["reason"].startswith("Changed Status Code: "):
+        differed = WCVS_DIFFERED.fullmatch(check["reason"])
+        if differed is None:
+            return True
+        statuses += differed.groups()
+    return any(no_word_of_the_targets(int(status)) for status in statuses)
+
+
 def _wcvs_check(check: Any, counts: dict[str, int]) -> None:
     check = _wcvs_keys(check, WCVS_CHECK_KEYS, WCVS_CHECK_REQUIRED, "a check")
     if type(check["identifier"]) is not str:
@@ -6237,14 +6288,16 @@ def _wcvs_check(check: Any, counts: dict[str, int]) -> None:
                  (reason == r[0] if r[2] else reason.startswith(r[0]))), None)
     if kind is None:
         raise ParseError(f"{WCVS}: a check's reason is not one WCVS writes")
-    if kind[1] is not None:
-        counts[kind[1]] += 1
     if "reflections" in check:
         if type(check["reflections"]) is not list or any(type(item) is not str for item in check["reflections"]):
             raise ParseError(f"{WCVS}: reflections is not a list of text")
     _wcvs_request(check["request"])
     if "secondRequest" in check:
         _wcvs_request(check["secondRequest"])
+    if _wcvs_void(check):
+        counts["void"] += 1
+    elif kind[1] is not None:
+        counts[kind[1]] += 1
 
 
 def _wcvs_result(result: Any, host: str, port: int, indicator: str | None, proxy: tuple[int, int, dict[str, int], dict[str, Any]]) -> dict[str, Any]:
@@ -6259,7 +6312,7 @@ def _wcvs_result(result: Any, host: str, port: int, indicator: str | None, proxy
     # WCVS sets isVulnerable exactly when it adds a check.
     if vulnerable != bool(checks):
         raise ParseError(f"{WCVS}: a result does not agree with its checks")
-    counts = {"reflected": 0, "status_changed": 0, "length_changed": 0, "cached": 0}
+    counts = {"reflected": 0, "status_changed": 0, "length_changed": 0, "cached": 0, "void": 0}
     for check in checks:
         _wcvs_check(check, counts)
     return {

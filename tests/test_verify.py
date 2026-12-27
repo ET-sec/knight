@@ -619,12 +619,12 @@ def test_the_web_rows_take_a_table_that_also_holds_the_mcp_part():
     # The table file holds the web, ai, mcp, mcp_fuzz, scout and race parts; the web check takes the mcp, mcp_fuzz and scout
     # parts (verify/mcp.py, verify/mcp_fuzz.py and verify/scout.py check them) and still refuses a part no judge reads.
     full = yaml.safe_load((ROOT / web.TABLE_PATH).read_text(encoding="utf-8"))
-    assert {"version", "web", "ai", "mcp", "mcp_fuzz", "scout", "race"} == set(full["verification"])
+    assert {"version", "web", "ai", "mcp", "mcp_fuzz", "scout", "web_checks", "race"} == set(full["verification"])
     assert web.table_problems(full, web.table().kinds) == []
     full["verification"]["re"] = {}
     assert web.table_problems(full, web.table().kinds) == [
-        f"{web.TABLE_PATH}: verification holds version, a positive integer, and web, and may hold ai, mcp, mcp_fuzz, scout and race "
-        "(verify/ai.py, verify/mcp.py, verify/mcp_fuzz.py and verify/scout.py check the first four, race_problems below the last)"]
+        f"{web.TABLE_PATH}: verification holds version, a positive integer, and web, and may hold ai, mcp, mcp_fuzz, scout, web_checks and race "
+        "(verify/ai.py, verify/mcp.py, verify/mcp_fuzz.py, verify/scout.py and verify/web_checks.py check the first five, race_problems below the last)"]
 
 
 def test_a_table_that_does_not_load_leaves_every_module_importable(tmp_path):
@@ -1100,6 +1100,35 @@ def test_one_second_probe_judges_every_scout_finding_at_an_origin_whatever_its_p
     after = {f["standards"]["platform"]: f for f in findings.collect("lab-001")}
     assert {p: f["status"] for p, f in after.items()} == {"flowise": "verified", "langflow": "verified"}
     assert all(findings.problems(f) == [] for f in after.values())
+
+
+@needs_opa
+def test_findings_of_one_origin_last_seen_over_two_families_are_asked_apart(verified, home, monkeypatch):
+    # A row's part may say which address family its fresh calls go over (Verifying.family). The group was made by origin
+    # and source alone and its calls took the family of the finding with the lowest id, so the other one was asked at the wrong
+    # address, again at every knight verify. Failed before: a part had no family, and one group held both.
+    import dataclasses
+
+    import fakebackend
+    from knight import findings, run, verifier
+
+    fixtures = Path(__file__).parent / "fixtures" / "agent_probe"
+    flowise, langflow = ((fixtures / f"{p}.jsonl").read_bytes().splitlines() for p in ("flowise", "langflow"))
+    both = b"\n".join(langflow[i] if i == parse.AGENT_PATHS.index("/api/v1/version") else line for i, line in enumerate(flowise)) + b"\n"
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["agent-probe.fingerprint"] = lambda r: both
+    call = {"engagement": "lab-001", "run_id": "s1", "lane": "scout", "tool": "agent-probe", "profile": "fingerprint",
+            "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000}}
+    assert run.execute(call, verified[0], verified[2]).status == "done"
+    row = findings.LANES["scout"]
+
+    def asked(family):
+        monkeypatch.setitem(findings.LANES, "scout", dataclasses.replace(row, verify=dataclasses.replace(row.verify, family=family)))
+        return {g.findings[0]["standards"]["platform"]: [c.get("address_family") for c in g.calls("lab-001", "v1")] for g in verifier.plan("lab-001")[0]}
+
+    assert asked(lambda f: 6 if f["standards"]["platform"] == "langflow" else None) == {"langflow": [6], "flowise": [None]}
+    # Two findings seen over one family share their call, as before, and a row that names no family writes none.
+    assert list(asked(lambda f: 6).values()) == [[6]] and list(asked(None).values()) == [[None]]
 
 
 # --- The 40018 row could drop a real finding on a target that is not the lab ------------------

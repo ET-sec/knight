@@ -42,7 +42,7 @@ def made(home, tmp_path, keys, monkeypatch):
 SOURCES = ("zap_path", "zap_query_name", "zap_query_value", "zap_param", "zap_other_name", "zap_excerpt", "zap_attack", "zap_alert", "zap_title", "channel_path",
            "awkward_other_path", "awkward_other_query_name", "crawl", "browse", "nmap", "naabu", "replay", "detail", "osint", "chain_host", "rdap_owner",
            "rdap_url", "attested_owner", "mcp_tool", "mcp_description", "mcp_server", "garak", "pyrit", "obtain", "sqlmap", "ffuf", "scout_version",
-           "swap_account", "swap_owner", "swap_object", "stealth")
+           "swap_account", "swap_owner", "swap_object", "stealth", "web_check", "cache_scan")
 
 
 @pytest.mark.parametrize("source", SOURCES)
@@ -238,8 +238,19 @@ def test_the_full_tier_never_reads_hidden(made):
 # judge's one, path_statuses, and the crawl's later one, untyped_refused; measured from the canary's own output, and with those two taken
 # out of the leaves the hash is the one the crawl had for its 639.
 # Both sides together, 645: 641, the path of security.txt and the quoting step's three run ids; measured from the canary's own output.
-EXCUSED_COUNT = 645
-EXCUSED_SHA256 = "47cee5a5f5ef3a3d92e1f19ef3a1f7c50ef47c99dd8cbbb3e44d2077c2fb6ba1"
+# 645 to 674, smugglex's four scans and the verdict on three of them: fourteen field names of its record and of the verdict's entry
+# (attack_ms, attack_status, followup, normal_ms, normal_status, payload_bytes, payload_index, payload_sha256, run, scans, shown,
+# silent, vulnerable, web_checks), its six closed words (cl-edge, cl-te, te-cl, te-te, low, ran), the calls' own words (scan, smugglex,
+# smugglex_json_v1 and the run ids w1 and w2), the type web.request_smuggling, and three sentences Knight builds (canary.own): two
+# titles and the verdict's reason. With the four scans taken out the 645 and their hash come back.
+# 674 to 717, the cache scanner's two scans and the verdict on the second: ten field names of its record and its finding (cached,
+# indicator, length_changed, proxy_forwarded, proxy_refused, proxy_upstream_failed, reflected, shown_by, status_changed, void), ten of
+# the thirteen reasons its proxy refuses a request for (parse.WCVS_REFUSALS) and ten of the eleven techniques (parse.WCVS_TECHNIQUES),
+# the other four being leaves already, the cache header x-cache (parse.WCVS_INDICATORS), the scale wcvs, the calls' own words
+# (web-cache-vulnerability-scanner, wcvs_json_v1 and the run ids w3 and w4), the type web.cache_poisoning, and six sentences Knight
+# builds: the titles of its five findings and the verdict's reason. With the two scans taken out the 674 and their hash come back.
+EXCUSED_COUNT = 717
+EXCUSED_SHA256 = "c32c08c539c8336274aab0ea28d5d483038388930d1a977cfcc803773bf784cd"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as
@@ -298,7 +309,10 @@ OWN_MARKED = {"number": 24, "time": 8, "hash": 1}
 # left of the report own words the lines above and below count.
 # The planted disguised crawl adds 79 report own words and 14 times, the hashes and times of its record and
 # its chain entries, measured from the canary's own output.
-OWN_READ = {"hash": 5271, "number": 24, "time": 1308, "signature": 232, "signer pair": 16}
+# smugglex's four scans and the verdict on three of them, and the cache scanner's two scans and the verdict on the second, add 478
+# hashes and 104 times: those of their run records, their chain entries and their findings, as each reader meets them.
+# With the scans taken out the 5271 and the 1308 come back.
+OWN_READ = {"hash": 5749, "number": 24, "time": 1412, "signature": 232, "signer pair": 16}
 
 
 def test_every_excuse_is_named_and_pinned(made):
@@ -430,7 +444,7 @@ CANARY_PARSERS = {"zap_json_v1": "z1", "scrapling_crawl_v1": "c1", "nmap_xml_v1"
                   # record of a label a second tier call obtained (canary.confirm_scan).
                   "confirm_v1": "c2", "playwright_har_v1": "c3",
                   # Section 9 reads the first typed page of a disguised crawl from knight.report/12 on.
-                  "stealth_crawl_v1": "st1"}
+                  "stealth_crawl_v1": "st1", "smugglex_json_v1": "w1", "wcvs_json_v1": "w3"}
 # A parser the canary has no record of, with why the report reads nothing it wrote.
 LISTED = {
     "zap_websocket_v1": "its records go to the field frames, which run.REFUSED_FIELDS keeps out of every run record",
@@ -472,13 +486,6 @@ LISTED = {
     # The list mode's parser, the same way: one record for each object, in the same field.
     "swaplist_v1": "the swap list mode's parser: its records go to the field swaps, which the report never reads, and hold what "
                    "swap_v1's hold, an object's place in the call's list and two words from closed sets",
-    # smugglex's checks go to a field no report section reads yet. The check below fails once a
-    # module under src/knight other than parse, parsers and run names it, which a report section would.
-    "smugglex_json_v1": ("its records go to the field web_checks, which no module under src/knight but asked, parse, parsers and run "
-                         "names, so no section reads it"),
-    # The Web Cache Vulnerability Scanner's results go to the same field, read by the same check.
-    "wcvs_json_v1": ("its records go to the field web_checks, which no module under src/knight but asked, parse, parsers and run "
-                     "names, so no section reads it"),
     # The seed mode's parser, the same way: its records go to the same field.
     "seed_v1": "the seed mode's parser: its records go to the field swaps, which the report never reads, and hold "
                "statuses, digests, byte counts, true or false, a word from a closed set and a random nonce",

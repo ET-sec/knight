@@ -337,17 +337,21 @@ def _headers(head: bytes) -> list[tuple[str, str]]:
 
 
 def _with_buster(target: bytes, run_buster: str) -> tuple[bytes, bool]:
-    """The target with the run's buster added when it has no knightcb, and whether it kept one of its own."""
+    """The target with the run's buster added when it has no knightcb, and whether it kept one of its own. One that only a
+    semicolon sets apart is not its own: a cache that splits a query on & alone reads it as part of another parameter's
+    value, and one that leaves that parameter out of its key would store the reply under the bare page, which every
+    visitor gets. So the run's buster goes on as a parameter of its own."""
     path, mark, query = target.decode("ascii").partition("?")
     kept = False
-    for part in re.split(r"[&;]", query) if mark else []:
-        name = part.partition("=")[0]
-        for _ in range(4):
-            name = unquote(name)
-        if name.strip().lower() == BUSTER:
-            if not WELL_FORMED.fullmatch(part):
-                raise _Drop("buster")
-            kept = True
+    for parameter in query.split("&") if mark else []:
+        for part in parameter.split(";"):
+            name = part.partition("=")[0]
+            for _ in range(4):
+                name = unquote(name)
+            if name.strip().lower() == BUSTER:
+                if not WELL_FORMED.fullmatch(part):
+                    raise _Drop("buster")
+                kept = kept or part == parameter
     if kept:
         return target, True
     joint = "?" if not mark else ("&" if query else "")

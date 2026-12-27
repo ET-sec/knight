@@ -290,7 +290,7 @@ def _read(model: report.Model) -> tuple[list[_Call], list[dict[str, Any]], list[
         head, entries = records.counted(model.engagement, seq)
         vouched = records.open(model.engagement).vouched_records(seq, statuses=records.STATUSES)[1]
         bodies = {entry["seq"]: body for entry, _data, body in vouched}
-        found = findings.collect_complete(model.engagement, seq, public_key=model.public_key, older=older)
+        found = findings.collect_complete(model.engagement, seq, public_key=model.public_key, older=older, without=report.left_out(model.renderer))
         nodes = graph.build(model.engagement, upto=seq, lanes=())["nodes"]
     except (records.RecordError, findings.FindingError, GraphError, audit.AuditError) as exc:
         raise CoverageError(str(exc)) from exc

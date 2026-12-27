@@ -5770,13 +5770,23 @@ def test_a_dead_calls_entry_counts_by_its_lane_and_tool(tool, counted):
     assert {len(report._unused_scans(report._Chain(entries), r)) for r in report.BEFORE_13} == {0}
 
 
-@pytest.mark.parametrize(("tool", "profile", "first"), [("zap", "baseline", 13), ("replay", "race", 14)])
+@pytest.mark.parametrize(("tool", "profile", "first"), [("zap", "baseline", 13), ("replay", "race", 14), ("smugglex", "scan", 15),
+                                                        ("web-cache-vulnerability-scanner", "scan", 15)])
 def test_a_lost_call_is_counted_from_the_version_that_first_reads_its_findings(tool, profile, first):
     # An older version reads no finding of such a call, so it names none as lost and renders again as it was.
     report = importlib.import_module("knight.report")
     chain = report._Chain([{"seq": 0, "hash": "0" * 64, "kind": "call", "data": {"lane": "web", "tool": tool, "profile": profile, "status": "failed"}}])
     counts = {int(r.rpartition("/")[2]): report._results_missing(chain, report.Section(7, "", ()), r) for r in report.RENDERERS}
     assert max(counts) >= first and counts == {n: int(n >= first) for n in counts}
+
+
+@pytest.mark.parametrize(("tool", "first"), [("zap", 13), ("smugglex", 15), ("web-cache-vulnerability-scanner", 15)])
+def test_a_started_call_is_counted_from_the_version_that_first_reads_its_findings(tool, first):
+    report = importlib.import_module("knight.report")
+    chain = report._Chain([{"seq": 0, "hash": "0" * 64, "kind": audit.CALL_STARTED, "data": {"lane": "web", "tool": tool}}])
+    seven = report.Section(7, "", (report._fact(chain.claim("call_started", [0]), report.NO_OUTCOME, "one call"),))
+    counts = {int(r.rpartition("/")[2]): report._results_missing(chain, seven, r) for r in report.RENDERERS}
+    assert counts == {n: int(n >= first) for n in counts}
 
 
 def test_a_failed_call_no_finding_is_taken_from_leaves_the_sentence(home, signed):
@@ -7385,6 +7395,91 @@ def test_the_atlas_line_changes_neither_the_layer_nor_the_log(verified, home, mo
 
 
 # --- knight.report/6: keyed handles for the ai and scout lanes' public hashes -------
+
+
+def test_every_renderer_leaves_out_the_lanes_that_came_after_it_and_every_reader_of_findings_asks():
+    """M6's four finding lanes join the lane table one by one, and no renderer that stands prints them, so
+    each reads the chain without them and keeps its bytes. The renderer that prints them is the one left out of NO_LATER_LANES.
+    Failed before: there was one flag, for the ai lane."""
+    from knight import report
+
+    assert report.LATER_LANES == ("infra", "identity", "capture", "cloud-audit")
+    # The request smuggling and the cache poisoning findings are left out by type, since their lane is web and old: knight.report/15 is the first to print them.
+    assert report.LATER_TYPES == ("web.request_smuggling", "web.cache_poisoning")
+    assert {renderer: report.left_out(renderer) for renderer in report.RENDERERS} == {
+        **dict.fromkeys(report.NO_RANGE_PART, frozenset((*report.LATER_LANES, *report.LATER_TYPES))), "knight.report/15": frozenset(report.LATER_LANES)}
+    assert report.left_out("knight.report/the-one-that-prints-them") == frozenset() and not set(report.LATER_LANES) & {"web", "ai", "mcp", "scout"}
+    # Every module that reads the findings names the lanes it leaves out, but these: the command that lists them, the verifier
+    # that judges them, and the module itself.
+    whole, asked = {"cli", "verifier", "findings"}, {}
+    for path in sorted(Path(findings.__file__).parent.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.ImportFrom) and node.module == "knight.findings":
+                assert not {a.name for a in node.names} & READS, f"{path.name} line {node.lineno} takes a reader by its bare name"
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in READS \
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "findings" and path.stem not in whole:
+                assert "without" in {k.arg for k in node.keywords}, f"{path.name} line {node.lineno}"
+                asked[path.stem] = asked.get(path.stem, 0) + 1
+    assert asked == {"ci": 1, "coverage": 1, "metrics": 1, "report": 5, "sarif": 2}
+
+
+READS = {"collect", "collect_complete", "lifecycle"}
+
+
+def test_a_report_written_before_a_lane_was_known_still_lints_and_is_not_signed_in_silence(home, keys, signed, monkeypatch):
+    """A report the same renderer wrote before Knight knew the lane was sound, and lint, which renders it
+    again, refused it once the lane's row could read a record of its chain. A new signature is a new statement, so it refuses."""
+    from knight import report
+
+    scan()
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    kept = {}
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        kept[tier], _entry = report.write(m, tier, report.render(m, tier))
+    monkeypatch.setattr(findings, "held_by_lane", lambda engagement, lanes, upto=None: {"infra": 1})
+    monkeypatch.setitem(findings.LANES, "infra", dataclasses.replace(findings.LANES["scout"], name="infra", field="infra-field"))
+    for tier in ("full", "sanitized"):
+        assert report.lint(kept[tier], ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
+    with pytest.raises(report.ReportError, match="which this version of Knight does not print"):
+        report.sign(ENGAGEMENT, kept["full"], kept["sanitized"], notes=NOTES, scope=signed[0], key=keys[0], pub=signed[1])
+
+
+def test_a_later_lanes_row_moves_no_byte_of_a_report_and_is_never_asked_for_a_section(home, signed):
+    """Section 6 asked every row of the lane table, one with no finding too, so a row that prints a line for none, or
+    returns the hash of a criteria table of its own, changed or stopped every report that was signed before it."""
+    from knight import report
+
+    scan()
+
+    def every() -> dict:
+        return {r: report.render(report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=r), "full") for r in report.RENDERERS}
+
+    before = every()
+
+    def asked(*args):
+        return [report._text("The lane holds nothing.")], "f" * 64
+
+    for lane in report.LATER_LANES:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setitem(findings.LANES, lane, dataclasses.replace(findings.LANES["scout"], name=lane, field=f"{lane}-field", section6=asked))
+            assert every() == before, lane
+
+
+def test_no_report_and_no_score_of_todays_renderer_is_silent_about_a_lane_it_does_not_print(home, signed, monkeypatch):
+    """A verified infrastructure hole, and knight ci ended green. Until the renderer that prints a lane is here, the
+    report, the results file, the metrics and the exit code are refused, and the refusal names the lane and how many findings."""
+    from knight import metrics, report
+
+    scan()
+    monkeypatch.setattr(findings, "held_by_lane", lambda engagement, lanes, upto=None: {"infra": 2} if "infra" in lanes else {})
+    monkeypatch.setitem(findings.LANES, "infra", dataclasses.replace(findings.LANES["scout"], name="infra", field="infra-field"))
+    said = "holds 2 findings of lane infra, which this version of Knight does not print"
+    with pytest.raises(report.ReportError, match=said):
+        report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    with pytest.raises(metrics.MetricsError, match=said):
+        metrics.compute(ENGAGEMENT, None, audit.entries(ENGAGEMENT)[-1]["seq"])
+    # A report an older renderer wrote is read as it was written.
+    assert report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer="knight.report/7").renderer == "knight.report/7"
 
 
 def test_every_lane_of_the_lane_table_has_a_public_hash_rule():
@@ -14954,7 +15049,8 @@ def test_section_5_of_report_12_says_that_no_alert_was_pulled(home, signed):
 def test_section_10_counts_results_of_a_kind_it_has_no_name_for(home, signed):
     # It said "no parsed results" of a crawl whose pages section 7 counts. Failed before.
     report = importlib.import_module("knight.report")
-    asked_of("w1", lane="web", tool="smugglex", profile="scan", inputs={"port": 3000}, web_checks=[{"check": "clte", "normal_status": 200}] * 2)
+    asked_of("w1", lane="web", tool="smugglex", profile="scan", inputs={"port": 3000},
+             web_checks=[{"check": "cl-te", "vulnerable": False, "normal_status": 200}] * 2, origin={"scheme": "http", "port": 3000})
     asked_of("n1", requests={"asked": 1, "unanswered": 0}, assets=[OPEN_PORT])
     asked_of("n2", requests={"asked": 1, "unanswered": 0})
     ten = text_of(section(rendered(signed), 10).encode())
@@ -15021,11 +15117,11 @@ NO_FINDING = " A name that changes a page is a place to test and no finding."
 READS_ALIKE = " Knight cannot tell a page with no such name from a filter or a sign-in form that answers every request alike."
 
 
-def looked_for(run_id, found=(), profile="guess", tool="param-finder", **more):
+def looked_for(run_id, found=(), **more):
     from test_asked import finder_body
 
     body = finder_body(found, **more)
-    asked_of(run_id, tool=tool, lane="web", profile=profile, inputs=body["call"]["inputs"], web_checks=body["web_checks"])
+    asked_of(run_id, tool="param-finder", lane="web", profile="guess", inputs=body["call"]["inputs"], web_checks=body["web_checks"])
 
 
 def test_the_names_the_parameter_finder_found_stand_in_section_6_of_both_tiers(home, signed):
@@ -15099,7 +15195,9 @@ def test_a_finder_record_nobody_can_read_is_said_and_none_of_it_is_printed(home,
 
 def test_no_other_tools_checks_and_no_older_report_get_the_finders_line(home, signed):
     report = importlib.import_module("knight.report")
-    looked_for("s1", ("q",), tool="smugglex", profile="scan")
+    checks = parse.smugglex_json_v1(test_run._smugglex_on(f"http://{APPROVED}:3000/"))
+    asked_of("s1", tool="smugglex", lane="web", profile="scan", inputs={"scheme": "http", "port": 3000}, web_checks=checks,
+             origin={"scheme": "http", "port": 3000})
     assert [rows_with(raw, 6, LOOKED) for raw in both_tiers(signed)] == [[], []]
     looked_for("f1", ("q",))
     assert [len(rows_with(raw, 6, LOOKED)) for raw in both_tiers(signed)] == [1, 1]

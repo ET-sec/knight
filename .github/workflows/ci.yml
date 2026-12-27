@@ -168,6 +168,8 @@ jobs:
           tests/test_verify_mcp.py
           tests/test_verify_scout.py
           tests/test_workflow_guard.py
+          tests/test_verify_web_checks.py
+          tests/test_web_check_findings.py
           tests/test_zap.py
 
   unit-2:

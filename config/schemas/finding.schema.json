@@ -132,7 +132,7 @@
       }
     },
     "standards": {
-      "description": "A web finding's shape is $defs/standards_web, or $defs/standards_access, $defs/standards_upgrade or $defs/standards_race for the finding a swap or an upgrade call of the sign-in tool or a race call files (its type names it), an ai finding's $defs/standards_ai, an mcp finding's $defs/standards_mcp or $defs/standards_mcp_fuzz for a type Knight's own MCP client's records gave, a scout finding's $defs/standards_scout; the lane branches below apply them.",
+      "description": "A web finding's shape is $defs/standards_web, or $defs/standards_access, $defs/standards_upgrade or $defs/standards_race for the finding a swap or an upgrade call of the sign-in tool or a race call files (its type names it), or $defs/standards_smuggling or $defs/standards_poisoning for the finding a smugglex or cache scanner scan files, an ai finding's $defs/standards_ai, an mcp finding's $defs/standards_mcp or $defs/standards_mcp_fuzz for a type Knight's own MCP client's records gave, a scout finding's $defs/standards_scout; the lane branches below apply them.",
       "type": "object"
     },
     "severity": {
@@ -294,6 +294,9 @@
                 "type": "null"
               },
               "race": {
+                "type": "null"
+              },
+              "scans": {
                 "type": "null"
               }
             }
@@ -610,6 +613,9 @@
               },
               "race": {
                 "type": "null"
+              },
+              "scans": {
+                "type": "null"
               }
             }
           }
@@ -687,7 +693,9 @@
                     "web.access_control",
                     "web.websocket_origin",
                     "web.business_logic",
-                    "web.race_condition"
+                    "web.race_condition",
+                    "web.request_smuggling",
+                    "web.cache_poisoning"
                   ]
                 }
               }
@@ -939,6 +947,126 @@
               },
               "scheme": {
                 "const": "http"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "standards"
+        ],
+        "properties": {
+          "lane": {
+            "const": "web"
+          },
+          "standards": {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "web.request_smuggling"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "standards": {
+            "$ref": "#/$defs/standards_smuggling"
+          },
+          "severity": {
+            "$ref": "#/$defs/severity_smuggling"
+          },
+          "evidence_excerpt": {
+            "type": "null"
+          },
+          "attack": {
+            "type": "null"
+          },
+          "basis": {
+            "const": "derived"
+          },
+          "location": {
+            "properties": {
+              "path_truncated": {
+                "type": "boolean",
+                "const": false
+              },
+              "method": {
+                "const": "GET"
+              },
+              "param": {
+                "type": "null"
+              },
+              "path": {
+                "const": "/"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "standards"
+        ],
+        "properties": {
+          "lane": {
+            "const": "web"
+          },
+          "standards": {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "web.cache_poisoning"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "standards": {
+            "$ref": "#/$defs/standards_poisoning"
+          },
+          "severity": {
+            "$ref": "#/$defs/severity_poisoning"
+          },
+          "evidence_excerpt": {
+            "type": "null"
+          },
+          "attack": {
+            "type": "null"
+          },
+          "basis": {
+            "const": "derived"
+          },
+          "location": {
+            "properties": {
+              "path_truncated": {
+                "type": "boolean",
+                "const": false
+              },
+              "method": {
+                "const": "GET"
+              },
+              "param": {
+                "type": "null"
+              },
+              "path": {
+                "const": "/"
               }
             }
           }
@@ -1271,7 +1399,9 @@
                     "web.access_control",
                     "web.websocket_origin",
                     "web.business_logic",
-                    "web.race_condition"
+                    "web.race_condition",
+                    "web.request_smuggling",
+                    "web.cache_poisoning"
                   ]
                 }
               }
@@ -2892,7 +3022,7 @@
       }
     },
     "reproduce_web": {
-      "description": "The reproduce block of a knight.finding/2 web finding: the eight fields of reproduce, each held to its rule there, and replays, the replay call entries the verdict rests on. Empty while the finding is a candidate, and when the tester of record rejected it before any replay; a finding the tester rejected after it was verified keeps the verifier's block. run_id, chain_seq and evidence_sha256 are the last replay entry's, which findings.problems() holds, as the schema cannot state it. A block a callback verdict filled holds callback, run_id, chain_seq and evidence_sha256 instead: the read of Knight's callback listener the verdict was judged on, and no replay field, which findings.problems() holds. A block a verdict on the two-account read's, the WebSocket Origin or the business logic finding filled holds swap, upgrade or variant, run_id, chain_seq and evidence_sha256 instead: the entry of the call whose own record knight verify judged it on, and no replay field, which findings.problems() holds.",
+      "description": "The reproduce block of a knight.finding/2 web finding: the eight fields of reproduce, each held to its rule there, and replays, the replay call entries the verdict rests on. Empty while the finding is a candidate, and when the tester of record rejected it before any replay; a finding the tester rejected after it was verified keeps the verifier's block. run_id, chain_seq and evidence_sha256 are the last replay entry's, which findings.problems() holds, as the schema cannot state it. A block a callback verdict filled holds callback, run_id, chain_seq and evidence_sha256 instead: the read of Knight's callback listener the verdict was judged on, and no replay field, which findings.problems() holds. A block a verdict on the two-account read's, the WebSocket Origin or the business logic finding filled holds swap, upgrade or variant, run_id, chain_seq and evidence_sha256 instead: the entry of the call whose own record knight verify judged it on, and no replay field, which findings.problems() holds. A block a verdict on a request smuggling or cache poisoning finding filled holds scans, shown and criteria_sha256 with the last scan's run_id, chain_seq and evidence_sha256, and no replay field, which findings.problems() holds.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -3065,6 +3195,54 @@
               "pattern": "^[0-9a-f]{64}$"
             }
           }
+        },
+        "scans": {
+          "description": "The fresh scans a verdict on a request smuggling or cache poisoning finding rests on, in chain order: each one's chain entry, run, stored report and the address it asked. findings.problems() holds their number to the criteria table's.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "required": [
+              "chain_seq",
+              "run_id",
+              "evidence_sha256",
+              "resolved_address"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "chain_seq": {
+                "$ref": "#/$defs/reproduce/properties/chain_seq"
+              },
+              "run_id": {
+                "$ref": "#/$defs/reproduce/properties/run_id"
+              },
+              "evidence_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "resolved_address": {
+                "description": "The address the scan asked, or null when its record states none.",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 64,
+                "pattern": "^[0-9a-fA-F.:]+$"
+              }
+            }
+          }
+        },
+        "shown": {
+          "description": "How many of those fresh scans showed the hole.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3
+        },
+        "criteria_sha256": {
+          "description": "The SHA-256 of the criteria rows the fresh scans were judged by.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
         }
       }
     },
@@ -3185,6 +3363,114 @@
           }
         }
       ]
+    },
+    "standards_smuggling": {
+      "description": "A request smuggling finding, a web finding one of smugglex's four checks files: its type, CWE 444 and the check's word, which is smugglex's own (its te-cl sends the CL.TE timing probe). It names no payload, status or time.",
+      "type": "object",
+      "required": [
+        "type",
+        "cwe",
+        "check"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "web.request_smuggling"
+        },
+        "cwe": {
+          "const": 444
+        },
+        "check": {
+          "enum": [
+            "cl-te",
+            "te-cl",
+            "te-te",
+            "cl-edge"
+          ]
+        }
+      }
+    },
+    "severity_smuggling": {
+      "description": "smugglex gives no severity. Its measure is the confidence word smugglex gave the check, or null when it gave none.",
+      "type": "object",
+      "required": [
+        "scale",
+        "confidence"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scale": {
+          "const": "smugglex"
+        },
+        "confidence": {
+          "enum": [
+            "high",
+            "medium",
+            "low",
+            null
+          ]
+        }
+      }
+    },
+    "standards_poisoning": {
+      "description": "A cache poisoning finding, a web finding one technique of the Web Cache Vulnerability Scanner files: its type, CWE 349 and the technique's word. It names no header, request or reply.",
+      "type": "object",
+      "required": [
+        "type",
+        "cwe",
+        "technique"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "web.cache_poisoning"
+        },
+        "cwe": {
+          "const": 349
+        },
+        "technique": {
+          "enum": [
+            "deception",
+            "cookies",
+            "css",
+            "forwarding",
+            "dos",
+            "headers",
+            "parameters",
+            "fatget",
+            "cloaking",
+            "pollution",
+            "encoding"
+          ]
+        }
+      }
+    },
+    "severity_poisoning": {
+      "description": "The Web Cache Vulnerability Scanner gives no severity. Its measure is how its checks showed the poisoned reply.",
+      "type": "object",
+      "required": [
+        "scale",
+        "shown_by"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scale": {
+          "const": "wcvs"
+        },
+        "shown_by": {
+          "type": "array",
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "reflected",
+              "status_changed",
+              "length_changed",
+              "cached"
+            ]
+          }
+        }
+      }
     }
   }
 }

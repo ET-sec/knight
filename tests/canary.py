@@ -55,7 +55,7 @@ import yaml
 
 from knight import audit, findings, parse, parsers, records, run, scope
 from knight import canary as knight_canary
-from knight.verify import ai
+from knight.verify import ai, web_checks
 
 ROOT = Path(__file__).resolve().parents[1]
 MARKER = re.compile(r"zq[a-z]{4}qz")
@@ -231,11 +231,16 @@ def vocabulary() -> tuple[frozenset[str], re.Pattern[str]]:
 
 @functools.cache
 def own() -> frozenset[str]:
-    """The run ids, the lab scope's values and the other names the test itself chose: operator words it never marks."""
+    """The run ids, the lab scope's values and the other names the test itself chose: operator words it never marks. It also holds two
+    kinds of sentence Knight builds that `vocabulary` cannot match. One is the title of a finding of smugglex or the cache scanner: a
+    plain string with a gap for one word of a closed list. The other is the reason of a verdict every fresh scan agrees on: the
+    pattern of its template asks for text after "show it", and these verdicts have none. Its numbers are the criteria table's."""
     lab = walk(yaml.safe_load((ROOT / "examples" / "scope" / "lab.yaml").read_text(encoding="utf-8")))
     return frozenset({*(s for _at, s in lab), ENGAGEMENT, "tester", TARGET, APPROVED, RANGE, "proof_stale", "0a1b2c3d", "{}", "max_depth",
                       "spider_minutes", "port_profile", "max_pages", *(f"{p}{n}" for p in "zvrtuoncfx" for n in range(1, 10)),
-                      *(f"{p}{n}" for p in "mgsq" for n in range(10)), "sq1", "ff1", "ap1", "ap2", "st1",
+                      *(f"{p}{n}" for p in "mgsq" for n in range(10)), "sq1", "ff1", "ap1", "ap2", "st1", "w1", "w2", "w3", "w4",
+                      *(row.title.format(word=word) for kind, row in findings.SCAN_KINDS.items() for word in web_checks.KINDS[kind].words),
+                      *(f"{n} of {n} fresh scans show it" for n in map(web_checks.scans, web_checks.KINDS)),
                       findings.scout_title(SCOUT_PLATFORM), f"http://{TARGET}:3000/", MCP_SERVER, MCP_PATH,
                       f"http://{TARGET}:{MCP_PORT}{MCP_PATH}", AI_ENDPOINT["id"], MCP_FOREIGN, CONFIRM_CALL_ID})
 
@@ -557,6 +562,71 @@ def scout_scans(ledger: Ledger) -> None:
              "auth_required": v.auth_required, "result": v.result, "reason": v.reason, "table_sha256": v.criteria_sha256,
              "by": dict(findings.VERIFIER)}
     audit.append(ENGAGEMENT, "finding_replayed", entry)
+
+
+def web_check_scans(ledger: Ledger) -> None:
+    """Four smugglex scans of the canary's web origin through their own parser (smugglex_json_v1), and the verdict knight
+    verify writes on the last three: the recorded lab report, its target the canary's, with every text it quotes from
+    the target marked. Two of its checks said vulnerable, so collect lists two candidates of the web lane, and the verdict
+    moves one to verified: sections 4, 6 and 10 each print one. The parser keeps no marked text, so each must be dropped."""
+    doc = json.loads((FIXTURES / "smugglex" / "lab.json").read_text())
+    result = doc["results"][0]
+    result["target"] = f"http://{APPROVED}:3000/"
+    for check in result["checks"]:
+        if check.get("payload"):
+            check["payload"] = ledger.issue("S", "web_check", "text")
+            check["detection_signals"] = [ledger.issue("S", "web_check", "text")]
+    raw = json.dumps(doc).encode()
+    call = {"engagement": ENGAGEMENT, "lane": "web", "tool": "smugglex", "profile": "scan", "target": TARGET, "resolved_address": APPROVED,
+            "inputs": {"scheme": "http", "port": 3000}}
+    kept = [keep_record(ledger, "smugglex_json_v1", raw, {**call, "run_id": run_id}, {"origin": {"scheme": "http", "port": 3000}}, {"target": TARGET})
+            for run_id in ("w1", "w2", "w2", "w2")]
+    scan_verdict(next(g for g in findings.collect(ENGAGEMENT, kept[0]["seq"]) if g["standards"].get("check") == "te-cl"), kept[1:])
+
+
+def scan_verdict(f: dict[str, Any], fresh: list[dict[str, Any]]) -> None:
+    """Append the entry knight verify writes when every fresh scan shows finding `f` again. `fresh` holds those scans' call entries."""
+    reader = records.open(ENGAGEMENT)
+    v = findings._scan_judge(f, [reader.read_record(e["data"]) for e in fresh])
+    assert v.result == "reproduced", v.reason
+    data = fresh[-1]["data"]
+    audit.append(ENGAGEMENT, "finding_replayed", {
+        "finding": f["id"], "replay_entry": fresh[-1]["seq"], "replay_entries": [e["seq"] for e in fresh], "run_id": data["run_id"],
+        "record": data["record"], "record_sha256": data["record_sha256"], "evidence_sha256": data["evidence_sha256"], **findings._scan_entry(f, v),
+        "result": v.result, "reason": v.reason, "table_sha256": v.criteria_sha256, "by": dict(findings.VERIFIER)})
+
+
+def cache_scan(ledger: Ledger) -> None:
+    """Two scans of the cache scanner through its own parser (wcvs_json_v1), and the verdict knight verify writes on the second. They
+    hold the made-up report with the canary's website. Each text quoted from the target is marked, except the parts the parser
+    reads: the constant start of a reason, the two statuses in the reason of a status change, the protocol and status of an
+    answer, and the cache header's name. Five techniques say vulnerable, so collect lists five candidates of the web lane. The
+    verdict moves one to verified, which section 4 prints, and section 6 prints the other four, in both tiers. The parser keeps none
+    of the marked texts, so no mark may reach a report."""
+    def mark() -> str:
+        return ledger.issue("S", "cache_scan", "text")
+
+    doc = json.loads((FIXTURES / "wcvs" / "made-up.json").read_text())
+    site = doc["websites"][0]
+    site["url"] = f"{ORIGIN}/"
+    for result in site["results"]:
+        result["errorMessages"] = [mark() for _text in result["errorMessages"] or ()] or None
+        for check in result["checks"] or ():
+            check["identifier"] = mark()
+            for start, _count, whole in parse.WCVS_REASONS:
+                if not whole and check["reason"].startswith(start) and not parse.WCVS_DIFFERED.fullmatch(check["reason"]):
+                    check["reason"] = start + mark()
+            if "reflections" in check:
+                check["reflections"] = [mark() for _text in check["reflections"]]
+            for answer in filter(None, (check["request"], check.get("secondRequest"))):
+                status = parse.WCVS_STATUS_LINE.match(answer["response"])
+                assert status is not None
+                answer.update(curlCommand=mark(), request=mark(), response=f"{status[0]}{mark()}\r\n\r\n{mark()}")
+    call = {"engagement": ENGAGEMENT, "lane": "web", "tool": "web-cache-vulnerability-scanner", "profile": "scan", "target": TARGET,
+            "resolved_address": APPROVED, "inputs": {"scheme": "http", "port": 3000}}
+    first, fresh = (keep_record(ledger, "wcvs_json_v1", json.dumps(doc).encode(), {**call, "run_id": run_id}, {"origin": {"scheme": "http", "port": 3000}},
+                                {"target": TARGET}) for run_id in ("w3", "w4"))
+    scan_verdict(next(g for g in findings.collect(ENGAGEMENT, first["seq"]) if g["standards"].get("technique") == "deception"), [fresh])
 
 
 # The garak fixed-probes call of the canary's AI endpoint, the signed scope's ai_endpoints entry it names, and the
@@ -1019,6 +1089,8 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
     fuzz_scans(ledger)
     call_scans(ledger)
     scout_scans(ledger)
+    web_check_scans(ledger)
+    cache_scan(ledger)
     ai_found = garak_scan(ledger)
     origin = pyrit_scan(ledger)
     obtained = confirm_scan(ledger, origin)

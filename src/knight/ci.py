@@ -820,7 +820,7 @@ def highest(model: report.Model, verified_scope: dict[str, Any] | None = None) -
     unverified: list[int] = []
     # The findings as the model's renderer read them: up to knight.report/5 with no ai finding (report.NO_AI).
     verified = [f for f in findings.collect(model.engagement, seq, capped=capped, ai=model.renderer not in report.NO_AI, races=model.renderer not in report.NO_RACES,
-                                            public_key=model.public_key, unverified=unverified, verified_scope=verified_scope)
+                                            public_key=model.public_key, unverified=unverified, verified_scope=verified_scope, without=report.left_out(model.renderer))
                 if f["status"] == "verified"]
     if capped:
         # A web record whose secrets pass the cap when scrubbed at read is not judged (findings): its findings are
@@ -833,12 +833,13 @@ def highest(model: report.Model, verified_scope: dict[str, Any] | None = None) -
     other = sorted({findings.lane_text(f.get("lane")) for f in verified if f.get("lane") != sarif.WEB_LANE})
     if other:
         raise CiError(f"knight ci reads a ZAP risk only from findings of lane {sarif.WEB_LANE!r}, and a verified finding is of lane {', '.join(other)}")
-    # Nor has a web finding judged on its own call's record (findings.RECORD_JUDGED: two accounts, a WebSocket, a flow, a race).
+    # Nor has a web finding judged on its own call's record (findings.RECORD_JUDGED: two accounts, a WebSocket, a flow, a race). One a scan of
+    # smugglex or the cache scanner filed holds none either, and is refused below as a finding with no known risk.
     unrated = sorted({findings.JUDGED_PARTS[kind.block].finding for f in verified if (kind := findings.judged_kind(f)) is not None})
     if unrated:
         raise CiError(f"knight ci reads a ZAP risk from each verified finding, and a verified {', '.join(unrated)} finding holds none; "
                       "read it in the report")
-    risk = {f["id"]: f["severity"]["risk"] for f in verified}
+    risk = {f["id"]: f["severity"].get("risk") for f in verified}
     found = []
     for fid in sarif.listed(model):
         if risk.get(fid) not in RANK:

@@ -366,9 +366,13 @@ def compute(engagement: str, key: Key, at: int, renderer: str = report.RENDERER,
         raise MetricsError("the metrics are read at one audit chain entry, named by its whole sequence number")
     try:
         head, entries = records.counted(engagement, at)
+        silent = report.unprinted(engagement, renderer, at)
+        if silent is not None:
+            raise MetricsError(silent)
         _now, whole = records.counted(engagement)
         found = findings.collect_complete(engagement, at, reopen=renderer not in report.DROPS_FINAL, ai=renderer not in report.NO_AI, races=renderer not in report.NO_RACES,
-                                          public_key=public_key, verified_scope=verified_scope, resettle=renderer not in report.DROP_STANDS)
+                                          public_key=public_key, verified_scope=verified_scope, resettle=renderer not in report.DROP_STANDS,
+                                          without=report.left_out(renderer))
         built = graph.build(engagement, upto=at, lanes=None)
     except (records.RecordError, findings.FindingError, GraphError) as exc:
         raise MetricsError(f"the metrics of {engagement} cannot be read at audit chain entry {at}: {exc}") from exc

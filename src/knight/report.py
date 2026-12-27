@@ -530,6 +530,7 @@ from knight.verify import mcp_fuzz
 from knight.verify import upgrade as verify_upgrade
 from knight.verify import web as verify_web
 from knight.verify import workflow as verify_workflow
+from knight.verify import web_checks
 from knight.output import markdown_cell, markdown_code, markdown_text, terminal
 from knight.canary import PATTERN as CANARY_MARKER
 from knight.container import MAX_OUTPUT
@@ -598,6 +599,15 @@ NO_COUNTS = (*BEFORE_13, "knight.report/13")
 # The renderers written before knight.report/15: none says how much of a scope target was called once one
 # address of it answered, so a report one of them wrote renders and lints as it did; knight.report/15 is the first.
 NO_RANGE_PART = (*NO_COUNTS, "knight.report/14")
+# The finding types those same renderers were written before: the request smuggling and cache poisoning findings.
+# Each reads the chain without them (left_out), so a report one of them wrote keeps its bytes;
+# knight.report/15 is the first to print them.
+LATER_TYPES = tuple(web_checks.KINDS)
+# The lanes whose findings no renderer that stands prints, four of them: each is to join the lane table
+# after the reports these renderers wrote. NO_LATER_LANES names every renderer that reads the chain without them. The
+# renderer that prints them is the first one left out of it; until then a finding of theirs is in `knight findings` alone.
+LATER_LANES = ("infra", "identity", "capture", "cloud-audit")
+NO_LATER_LANES = (*NO_RANGE_PART, "knight.report/15")
 # The renderers written before a race call filed a finding of its own: each reads the chain without it (findings.collect's
 # `races`), so a report one of them wrote renders and lints as it did; knight.report/14 is the first.
 NO_RACES = NO_COUNTS
@@ -927,13 +937,43 @@ def _plural(n: int, one: str, many: str) -> str:
     return f"{n} {one if n == 1 else many}"
 
 
+def left_out(renderer: Any) -> frozenset[str]:
+    """The lanes and the finding types `renderer` does not know, for the `without` of findings.collect and
+    findings.lifecycle: what a report, a results file, a score or an exit code of that renderer is made from holds none of
+    theirs."""
+    return frozenset((*(LATER_LANES if renderer in NO_LATER_LANES else ()), *(LATER_TYPES if renderer in NO_RANGE_PART else ())))
+
+
+def unprinted(engagement: str, renderer: Any, at: int | None = None) -> str | None:
+    """Why nothing may be made from `engagement`'s findings with today's renderer, or None: a lane that has its row and holds
+    findings which that renderer does not print. A report, a results file, a score or a green exit code would be silent about
+    them. A report an older renderer wrote is read as it was written, so none but RENDERER is asked, and lint,
+    which renders a report again to compare it, does not ask at all: the same renderer may have written it before Knight knew
+    the lane, and it was sound when it was signed."""
+    later = left_out(renderer) & set(findings.LANES) if renderer == RENDERER else frozenset()
+    held = findings.held_by_lane(engagement, later, at) if later else {}
+    if not held:
+        return None
+    said = " and ".join(f"{_plural(n, 'finding', 'findings')} of lane {lane}" for lane, n in held.items())
+    return f"engagement {engagement!r} holds {said}, which this version of Knight does not print; knight findings lists them, and nothing is made that would leave them out in silence"
+
+
+def _refuse_unprinted(engagement: str, renderer: Any, at: int | None) -> None:
+    """Raise ReportError in unprinted's words, when it has any. A signature asks too, whenever its pair was rendered: it is a new
+    statement, and none is made over findings the pair does not name."""
+    silent = unprinted(engagement, renderer, at)
+    if silent is not None:
+        raise ReportError(silent)
+
+
 def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes: Notes, renderer: str = RENDERER, *,
-          public_key: Path | None = None) -> Model:
+          public_key: Path | None = None, again: bool = False) -> Model:
     """The report model for `engagement` at chain entry `at` (the current head when None), from the chain and the records it vouches for,
     with the lines renderer version `renderer` gives (lint passes the version a report names). `public_key` is the
     operator's public key the caller verified the scope with: a finding rejection moves a finding only when it verifies
     with that pair, and when one does not, or the chain holds one and no key is given, the model is refused
-    (findings.collect_complete)."""
+    (findings.collect_complete). `again` is lint's: a report already written is rendered once more, so what today's renderer
+    does not print is no reason to refuse it (unprinted)."""
     if renderer not in RENDERERS:
         raise ReportError(f"renderer {renderer!r} is not one this version of Knight renders ({', '.join(RENDERERS)})")
     if not isinstance(verified_scope, dict) or (verified_scope.get("authorization") or {}).get("signature_verified") is not True:
@@ -945,11 +985,13 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
         if head is None:
             raise ReportError(f"the audit chain for {engagement!r} holds no entry to report from")
         seq = head["seq"]
+        if not again:
+            _refuse_unprinted(engagement, renderer, seq)
         older: list[str] = []
         found = findings.collect_complete(engagement, seq, reopen=renderer not in DROPS_FINAL, ai=renderer not in NO_AI, races=renderer not in NO_RACES,
                                           public_key=public_key, verified_scope=verified_scope, resettle=renderer not in DROP_STANDS,
-                                          older=None if renderer in NO_COUNTS else older)
-        life = findings.lifecycle(engagement, seq, ai=renderer not in NO_AI, races=renderer not in NO_RACES)
+                                          older=None if renderer in NO_COUNTS else older, without=left_out(renderer))
+        life = findings.lifecycle(engagement, seq, ai=renderer not in NO_AI, races=renderer not in NO_RACES, without=left_out(renderer))
         reader = records.open(engagement)
         read_at, vouched = reader.vouched_records(seq)
         calls = list(vouched)
@@ -983,7 +1025,7 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
     candidates = [f for f in shown if f["status"] == "candidate"]
     seven = _not_tested(chain, verified_scope, calls, failed, notes, renderer)
     six, criteria = _not_verified(chain, shown, life, renderer, probes, _results_missing(chain, seven, renderer))
-    six = replace(six, lines=(*six.lines, *_finder_lines(chain, calls, renderer)))
+    six = replace(six, lines=(*six.lines, *_unfiled_lines(chain, calls, renderer), *_finder_lines(chain, calls, renderer)))
     nine, classes = _cleanup(chain, calls, {entry["seq"]: body.get("failure") for entry, _data, body in failed}, renderer, confirm_records)
     sections: tuple[Section, ...] = (
         _summary(chain, calls, verified, candidates, [f for f in shown if f["status"] == "fixed" and findings.standing_no(f, entries, chain.aside) is None],
@@ -1459,6 +1501,18 @@ def _by_shape(text: str) -> str:
     return "host" if HOST_TEXT.fullmatch(text) else "param"
 
 
+def _scan_closed_words(renderer: str = RENDERER) -> set[str]:
+    """smugglex's and the cache scanner's closed words as their parsers write them (parse.smugglex_json_v1 and
+    parse.wcvs_json_v1): the checks and how each ended, the techniques, and the cache headers one of them names a cache by.
+    The record walk leaves one alone only where one of these two tools' own
+    records holds it and no other record does, as with PyRIT's (`_ai_closed_words`): learned as a target's value, a word
+    such as `cookies` or `headers` was replaced in Knight's own sentences. A renderer up to knight.report/14 learned them
+    and keeps its bytes."""
+    if renderer in NO_RANGE_PART:
+        return set()
+    return {*parse.SMUGGLEX_CHECKS, *parse.SMUGGLEX_RUN, *parse.WCVS_TECHNIQUES.values(), *parse.WCVS_INDICATORS}
+
+
 def _record_values(calls: list[Ran], osint_records: list[dict[str, Any]], found: list[dict[str, Any]], kept: set[str],
                    renderer: str = RENDERER) -> list[Value]:
     """Every string a vouched run record's results or an OSINT record's facts and people hold, by shape (`_by_shape`).
@@ -1483,6 +1537,14 @@ def _record_values(calls: list[Ran], osint_records: list[dict[str, Any]], found:
     beside = {s for _entry, _data, body in calls for name in listed if name not in WORKFLOW_FIELDS for s in _strings(body.get(name))}
     beside |= {s for r in osint_records for s in _strings(r.get("facts")) + _strings(r.get("people"))}
     flow_own = WORKFLOW_CLOSED - beside
+    # smugglex's and the cache scanner's, the same way (`_scan_closed_words`). Knight's parameter finder files its names in
+    # the same field, and a name it found is the target's.
+    scans, tools_of = _scan_closed_words(renderer), {row.source[0] for row in findings.SCAN_KINDS.values()}
+    by_scan = [(name, body, name == findings.WEB_CHECKS_FIELD and (body.get("call") or {}).get("tool") in tools_of)
+               for _entry, _data, body in calls for name in listed]
+    not_scans = {s for name, body, theirs in by_scan if not theirs for s in _strings(body.get(name))}
+    not_scans |= {s for r in osint_records for s in _strings(r.get("facts")) + _strings(r.get("people"))}
+    scan_own = {s for name, body, theirs in by_scan if theirs for s in _strings(body.get(name)) if s in scans} - not_scans
     # A second tier call's obtain label, from knight.report/6 on, where a PyRIT record's obtain_label alone holds it: the
     # signed scope's text, held to its pattern, which section 9 prints (`_obtained`). The same text in any other record
     # field is the target's and is learned, so the sanitized tier prints its handle in the label's place.
@@ -1500,7 +1562,7 @@ def _record_values(calls: list[Ran], osint_records: list[dict[str, Any]], found:
     out: list[Value] = []
     for text in dict.fromkeys(held):
         if (not text.strip() or text in kept or KEYED_ANYWHERE.fullmatch(text) or _own_before_13(text, renderer) or re.fullmatch(r"[-+]?[0-9]+(\.[0-9]+)?", text) or text.lower() in words
-                or text in ai_own or text in flow_own or text in labels or text in excerpts or text in tool_names or _short(text)):
+                or text in ai_own or text in flow_own or text in scan_own or text in labels or text in excerpts or text in tool_names or _short(text)):
             continue
         out.append(Value(text, _by_shape(text)))
     return out
@@ -1595,6 +1657,9 @@ def _replay_entries(rep: dict[str, Any], renderer: str) -> list[tuple[int, Any, 
 
 def web_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
     """The chain entries of the replays a web finding's reproduce block rests on (the web row of findings.LANES)."""
+    if findings.SCAN_BLOCK in f["reproduce"]:
+        # The fresh scans a verdict on a request smuggling or cache poisoning finding rests on.
+        return [scan["chain_seq"] for scan in f["reproduce"][findings.SCAN_BLOCK]]
     if any(row.block in f["reproduce"] for row in findings.RECORD_JUDGED):
         # The one entry a verdict on an access, a WebSocket Origin or a business logic finding rests on: the swap, upgrade
         # or variant call whose own record it was judged on.
@@ -1781,6 +1846,8 @@ def _findings(chain: _Chain, verified: list[dict[str, Any]], life: dict[str, lis
     lanes = {f["lane"] for f in verified}
     lines: list[Line] = [_text(intro) for intro in dict.fromkeys(
         row.section4_intro if renderer in NO_COUNTS else row.section4_intro_14 or row.section4_intro for name, row in findings.LANES.items() if name in lanes)]
+    if any(findings.scan_kind(f) is not None for f in verified):
+        lines.append(_text(SCAN_PROOF))
     said = notes.data.get("findings") or {}
     for f in verified:
         lines.append(Line("heading", ("Finding ", _v(f["id"], "id"), ": ", _v(f["title"], TITLE))))
@@ -1799,6 +1866,87 @@ def _findings(chain: _Chain, verified: list[dict[str, Any]], life: dict[str, lis
 
 # Said of a verified finding a retest moved, since a retest moves only a fixed one back to verified.
 CAME_BACK = "A retest had shown this finding fixed, and a later one reproduced it: the finding came back."
+# What section 4 says under a request smuggling or cache poisoning finding: what the tool can and cannot show, in
+# Knight's own words. smugglex 0.4.0 names two of its checks the other way round from most writers.
+SCAN_NAMES = {"te-cl": "smugglex's te-cl check sends the timing probe most writers call CL.TE.",
+              "cl-te": "smugglex's cl-te check sends the timing probe most writers call TE.CL."}
+SCAN_LIMITS = {
+    web_checks.SMUGGLING: ("smugglex judges by time and status that two servers read one request's end two ways. Knight runs "
+                           "none of its exploit modes, so what an attacker could reach through it is not shown."),
+    web_checks.POISONING: ("The cache scanner judges by what a later reply holds, under a cache key no other user asks for, "
+                           "so what an attacker could make other users see is not shown."),
+}
+# The proof such a finding names, said once under section 4's opening line when the section holds one, and never otherwise.
+SCAN_PROOF = "A request smuggling or a cache poisoning finding names another proof: fresh scans by the tool that found it."
+# Why such a finding leaves the list only by a person's word.
+SCAN_NEVER_GONE = ("no scan can show that it is gone, since the tool does not say which of its requests the target answered, so only a person closes it. "
+                   "It may stay open; scan again before you reject it, since no later scan brings back a finding a person rejected")
+
+
+def _scan_said(f: dict[str, Any]) -> list[Part]:
+    """What the tool said of a request smuggling or cache poisoning finding, in closed words, and that it is no severity."""
+    sev = f["severity"]
+    if findings.scan_kind(f) == web_checks.SMUGGLING:
+        said = f"smugglex gave the check confidence {sev['confidence']}" if sev["confidence"] else "smugglex gave the check no confidence word"
+        return [said, "; it gives no severity, and Knight adds none."]
+    how = ", ".join(word.replace("_", " ") for word in sev["shown_by"]) or "no way the record counts"
+    return ["The cache scanner's checks showed it by: ", how, "; it gives no severity, and Knight adds none."]
+
+
+def scan_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
+    """Section 4's lines for one verified request smuggling or cache poisoning finding: the origin, what the tool
+    said of it, the weakness, its sources, each fresh scan the verdict rests on, the verdict, and what the tool cannot
+    show. No line names a payload, a header or a count of the record."""
+    loc, std, by = f["location"], f["standards"], f["found_by"]
+    rep, ver = f["reproduce"], f["verification"]
+    scans = rep[findings.SCAN_BLOCK]
+    cites = [scan["chain_seq"] for scan in scans]
+    sources = [s["chain_seq"] for s in f["sources"]]
+    seen = chain.claim("finding", sources, [s.get("evidence_sha256") for s in f["sources"]])
+    kind = findings.scan_kind(f) or ""
+    lines: list[Line] = [
+        _fact(seen, "Affected: ", _v(f["target"], "host"), ", at ", _v(loc["url"], "url"), ". The tool names the port and no path."),
+        _fact(seen, *_scan_said(f)),
+        _fact(seen, f"Weakness: CWE-{std['cwe']}."),
+        _fact(seen, "Basis: ", _v(f["basis"], "name"), "; reported by lane ", _v(by["lane"], "name"), ", tool ", _v(by["tool"], "name"),
+              ", profile ", _v(by.get("profile"), "name"), "."),
+    ]
+    if std.get("check") in SCAN_NAMES:
+        lines.append(_text(SCAN_NAMES[std["check"]]))
+    for s in f["sources"]:
+        lines.append(_fact(chain.claim("call", [s["chain_seq"]], [s.get("record_sha256"), s.get("evidence_sha256")]),
+                           "Source: run ", _v(s["run_id"], "id"), ", record ", _v(s["record"], "name"), ", evidence ", _v(s.get("evidence_sha256"), "hash"), "."))
+    lines += _isolation(chain, [*sources, *cites])
+    for k, scan in enumerate(scans, 1):
+        # One line for each fresh scan, a claim on that entry's record and evidence alone, so lint rehashes every one.
+        lines.append(_fact(chain.claim("call", [scan["chain_seq"]], [_record_sha(chain, scan["chain_seq"]), scan["evidence_sha256"]]),
+                           f"Fresh scan {k} of {len(scans)}: run ", _v(scan["run_id"], "id"), f", entry {scan['chain_seq']}, evidence ",
+                           _v(scan["evidence_sha256"], "hash"), ", asked at ",
+                           _v(scan["resolved_address"], "address") if scan["resolved_address"] is not None else findings.scan_address(scan),
+                           "; it shows the finding.", full_only=True))
+    lines.append(_fact(chain.claim("finding", [ver["chain_seq"], *cites], [ver.get("evidence_sha256")]),
+                       "Verified: result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}, written ",
+                       _v(ver["time"], "time"), f", judged on {_plural(len(cites), 'fresh scan', 'fresh scans')} by the tool that found it, at audit chain "
+                       f"{'entry' if len(cites) == 1 else 'entries'} {', '.join(map(str, cites))}: ", _v(ver["reason"], "text"), "."))
+    lines.append(_text(SCAN_LIMITS[kind]))
+    return lines
+
+
+def _why_not_scanned(chain: _Chain, f: dict[str, Any], named: list[dict[str, Any]], renderer: str) -> tuple[list[Part], list[int]]:
+    """Why a request smuggling or cache poisoning finding is still a candidate: its last verdict on fresh scans, or that
+    none was made, and in both that only a person closes it."""
+    verdicts = [e for e in named if e.get("kind") in findings.VERDICTS]
+    if not verdicts:
+        n = web_checks.scans(findings.scan_kind(f) or "")
+        return [f"reported by the tool and not scanned again as of audit chain entry {chain.head['seq']}; knight verify looks again with "
+                f"{_plural(n, 'fresh scan', 'fresh scans')}, each under a signed approval of its own; {SCAN_NEVER_GONE}."], []
+    last = verdicts[-1]
+    cited = _verdict_cites(last, renderer)
+    if last["kind"] == "finding_replay_inconclusive":
+        return [f"the verifier could not decide at audit chain entry {last['seq']}: ", _v((last.get("data") or {}).get("reason"), "text"),
+                f"; {SCAN_NEVER_GONE}."], cited
+    return [f"the verdict at audit chain entry {last['seq']} moved nothing, since another scan had reported the finding before it was written; "
+            f"{SCAN_NEVER_GONE}."], cited
 
 
 def web_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
@@ -1815,6 +1963,8 @@ def web_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str
         return workflow_section4(chain, f, life, renderer)
     if kind is findings.RACE_KIND:
         return race_section4(chain, f, life, renderer)
+    if findings.scan_kind(f) is not None:
+        return scan_section4(chain, f, life, renderer)
     lines: list[Line] = []
     loc, std, sev, by = f["location"], f["standards"], f["severity"], f["found_by"]
     rep, ver = f["reproduce"], f["verification"]
@@ -4207,6 +4357,12 @@ def web_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]
                       _v(f["title"], TITLE), " at ", _v(f["location"]["url"], "url"), ", account ", _v(std["account"], "name"),
                       " reading what account ", _v(std["owner_account"], "name"), f" owns, {_plural(len(f['sources']), 'source', 'sources')}.",
                       full_only=True)]
+    if findings.scan_kind(f) is not None:
+        n = web_checks.scans(findings.scan_kind(f) or "")
+        return [_fact(chain.claim("finding", _finding_seqs([f], renderer), _finding_hashes([f])), "Candidate ", _v(f["id"], "id"), ": ",
+                      _v(f["title"], TITLE), " at ", _v(f["location"]["url"], "url"), f", {_plural(len(f['sources']), 'source', 'sources')}. "
+                      f"Knight verify looks again with {_plural(n, 'fresh scan', 'fresh scans')}, each under a signed approval of its own "
+                      "(knight verify --emit-calls, then knight approve --call).", full_only=True)]
     said: list[Part] = ["Candidate ", _v(f["id"], "id"), ": ", _v(f["title"], TITLE), " at ", _v(f["location"]["url"], "url"), ", ZAP risk ",
                         _v(f["severity"]["risk"], "name"), f", {_plural(len(f['sources']), 'source', 'sources')}"]
     if f.get("evidence_excerpt"):
@@ -4225,8 +4381,10 @@ UNUSED_ENDS = {"failed": "failed", "halted": "was cut short by a stop", ABANDONE
 
 
 def _scan_calls(renderer: str) -> frozenset[tuple[str, str, str]]:
-    """The calls findings are taken from (findings.SCAN_CALLS) as `renderer` knows them: a race from knight.report/14 on."""
-    return findings.SCAN_CALLS - ({("web", *findings.RACE_SOURCE)} if renderer in NO_RACES else set())
+    """The calls findings are taken from (findings.SCAN_CALLS) as `renderer` knows them: a race from knight.report/14 on, smugglex and
+    the cache scanner from knight.report/15 on."""
+    return (findings.SCAN_CALLS - ({("web", *findings.RACE_SOURCE)} if renderer in NO_RACES else set())
+            - ({("web", *row.source) for row in findings.SCAN_KINDS.values()} if renderer in NO_RANGE_PART else set()))
 
 
 def _unused_scans(chain: _Chain, renderer: str) -> list[dict[str, Any]]:
@@ -4271,6 +4429,35 @@ def _results_missing(chain: _Chain, not_tested: Section, renderer: str) -> int:
             if not opening.startswith(NO_OUTCOME) or (d.get("lane"), d.get("tool")) in scans:
                 seqs.add(seq)
     return len(seqs)
+
+
+# Why a check or a technique that said vulnerable is no finding (findings.unfiled_check), said on its line of section 6.
+SCAN_UNFILED = {
+    "gateway": "it met a status of 408, 429 or 500 and above, which a gateway or a rate limit gives whatever was asked, or one Knight could not read, so "
+               "Knight files no finding on it. A true hole can make a front end answer so too, so a person may look.",
+    "cut": "it did not run to its end, so Knight files no finding on it. Scan again.",
+}
+
+
+SCAN_CALLED = {web_checks.SMUGGLING: "smugglex's {word} check", web_checks.POISONING: "the cache scanner's {word} technique"}
+
+
+def _unfiled_lines(chain: _Chain, calls: list[Ran], renderer: str) -> list[Line]:
+    """Section 6's lines, from knight.report/15 on, on each check or technique that said vulnerable and is no finding: one
+    for each target, port, word and why, resting on the calls that said it."""
+    groups: dict[tuple[str, Any, str, str, str], list[Ran]] = {}
+    for c in calls if renderer not in NO_RANGE_PART else []:
+        call, rows = c[2].get("call"), c[2].get(findings.WEB_CHECKS_FIELD)
+        if not isinstance(call, dict) or not isinstance(rows, list):
+            continue
+        for record in rows:
+            unfiled = findings.unfiled_check(call, record)
+            if unfiled is not None:
+                port = record.get("port")
+                groups.setdefault((str(c[1].get("target")), port if type(port) is int else None, *unfiled), []).append(c)
+    return [_fact(chain.claim("call", _done(group), _call_hashes(group)), "Said vulnerable and no finding: target ", _v(target, "host"),
+                  f"{'' if port is None else f', port {port}'}, {SCAN_CALLED[kind].format(word=word)}, {_plural(len(group), 'call', 'calls')}: {SCAN_UNFILED[why]}")
+            for (target, port, kind, word, why), group in groups.items()]
 
 
 def _finder_lines(chain: _Chain, calls: list[Ran], renderer: str) -> list[Line]:
@@ -4326,11 +4513,14 @@ def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, li
                            "were not judged. Section 7 names each."))
     # Each lane's row says why its findings are not in section 4, in the order `collect` lists them, lane by lane in the
     # table's order; a row is asked even when it has none, as the web row reads its criteria table every time.
-    by_lane: dict[str, list[dict[str, Any]]] = {lane: [] for lane in findings.LANES}
+    # A lane this renderer does not know is not asked: what its row says of nothing would be a line, or a table's hash, the
+    # report never had.
+    known = {lane: row for lane, row in findings.LANES.items() if lane not in left_out(renderer)}
+    by_lane: dict[str, list[dict[str, Any]]] = {lane: [] for lane in known}
     for f in rows:
         by_lane[f["lane"]].append(f)
     printed_by: dict[str, str] = {}
-    for lane, row in findings.LANES.items():
+    for lane, row in known.items():
         more, printed = row.section6(chain, by_lane[lane], life, renderer)
         lines += more
         if printed is not None:
@@ -4401,7 +4591,8 @@ def web_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list
                 said.append(SEEN_AGAIN.format(seq=again))
                 seqs.append(again)
         else:
-            said, more = _why_candidate(chain, f, named, table, renderer)
+            said, more = (_why_not_scanned(chain, f, named, renderer) if findings.scan_kind(f) is not None
+                          else _why_candidate(chain, f, named, table, renderer))
             said = ["Not verified:", *head, *said]
             seqs += more
             used = used or Value(table, "hash") in said
@@ -4415,7 +4606,7 @@ def web_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list
             # a drop by replays adds the replay entries it rests on, as a verdict does there.
             calls = [s["chain_seq"] for s in f["sources"]]
             if f["status"] == "dropped" and ver:
-                calls += web_replay_seqs(f, renderer) if findings.judged_kind(f) is not None else [seq for seq, _run, _evidence, _sends in _replay_entries(f["reproduce"], renderer)]
+                calls += web_replay_seqs(f, renderer) if findings.judged_kind(f) is not None or findings.scan_kind(f) is not None else [seq for seq, _run, _evidence, _sends in _replay_entries(f["reproduce"], renderer)]
             lines += _isolation(chain, calls)
     return lines, (table if used else None)
 
@@ -6150,6 +6341,11 @@ def _not_whole(chain: _Chain, calls: list[Ran], left: list[Ran], attacks: bool =
         short = sum(asked.attack_short(data, body) for _entry, data, body in group) if attacks else 0
         if short:
             said.append(("" if len(group) == 1 else f"in {short} of them ") + ATTACK_STOPPED)
+        for refused in list({tuple(asked.held_back(body).items()): None for _entry, _data, body in group}) if attacks else []:
+            if refused:
+                by = ", ".join(word.replace("_", " ") + f" {n}" for word, n in refused)
+                said.append(f"Knight's own proxy refused {sum(n for _word, n in refused)} of the scanner's requests ({by}) to hold it to one page, one "
+                            "host name and one cache entry, and what those would have tried was not tested")
         said += _lost_said(group)
         lines.append(_fact(chain.claim("call", _done(group), _call_hashes(group)), "Not fully tested: ", *_where(group[0][1]),
                            f", {_plural(len(group), 'call', 'calls')}{_ports_said(group)}: {_said_in_order(said)}, so "
@@ -6410,7 +6606,8 @@ TITLE_WITHHELD = {"ai": "AI finding, title withheld", "mcp": "MCP finding, title
 ANY_TITLE_WITHHELD = "Finding, title withheld"
 # Knight's fixed title lines, which hold no value: sanitize prints each as written, never through the scrubber, so a
 # tool named like one of their words, "name" or "finding", does not replace it.
-FIXED_TITLES = (findings.MCP_ODD_TITLE, *findings.MCP_FUZZ_TITLES.values(), *TITLE_WITHHELD.values(), ANY_TITLE_WITHHELD)
+FIXED_TITLES = (findings.MCP_ODD_TITLE, *findings.MCP_FUZZ_TITLES.values(), *TITLE_WITHHELD.values(), ANY_TITLE_WITHHELD,
+                *(row.title.format(word=word) for kind, row in findings.SCAN_KINDS.items() for word in web_checks.KINDS[kind].words))
 
 
 def _knights_title(f: dict[str, Any]) -> bool:
@@ -6456,6 +6653,10 @@ def _own_title(f: dict[str, Any]) -> str | None:
             return findings.mcp_title(tool)
         if tool is None and isinstance(name_sha, str):
             return findings.mcp_title(None)
+    elif findings.scan_kind(f) is not None and web_checks.named(f) is not None:
+        # A request smuggling or cache poisoning finding's title is Knight's words around one word of a closed table.
+        kind, word = web_checks.named(f) or ("", "")
+        return findings.SCAN_KINDS[kind].title.format(word=word)
     return None
 
 
@@ -6493,6 +6694,8 @@ def _title_way(f: dict[str, Any]) -> tuple[str, str]:
             return ("fixed", title)
         if f.get("lane") == "ai":
             return ("ai", str(standards.get("garak_probe")))
+        if findings.scan_kind(f) is not None:
+            return ("fixed", title)
     shown = _shown_title(f)
     return ("fixed", shown) if shown in FIXED_TITLES else ("text", shown)
 
@@ -8123,7 +8326,7 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
         problems.append("the notes file given is not the one the report was rendered with: its SHA-256 differs")
     model: Model | None = None
     try:
-        model = build(engagement, verified, seq, loaded, renderer, public_key=Path(pub))
+        model = build(engagement, verified, seq, loaded, renderer, public_key=Path(pub), again=True)
         again = render(sanitize(model, engagement) if tier == "sanitized" else model, tier)
     except (ReportError, findings.FindingError, VerifyError) as exc:
         problems.append(f"the report cannot be rendered again at audit chain entry {seq}: {exc}")
@@ -8181,7 +8384,7 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
     # Rule 5: section 4 holds only findings verified at the head that no rejection names.
     older: list[str] = []
     try:
-        found = findings.collect_complete(engagement, seq, ai=renderer not in NO_AI, races=renderer not in NO_RACES, public_key=Path(pub), verified_scope=verified, resettle=renderer not in DROP_STANDS, older=older)
+        found = findings.collect_complete(engagement, seq, ai=renderer not in NO_AI, races=renderer not in NO_RACES, public_key=Path(pub), verified_scope=verified, resettle=renderer not in DROP_STANDS, older=older, without=left_out(renderer))
     except (findings.FindingError, records.RecordError) as exc:
         return [*problems, f"the findings at audit chain entry {seq} cannot be read: {exc}"]
     # The entries end at the pinned head, which may stand before the chain's signer_pair entry, so the place is the whole
@@ -9711,7 +9914,7 @@ def _split_fixed(engagement: str, seq: int, found: list[dict[str, Any]], fixed: 
     reported again (findings.seen_since_fixed), which are not signed as fixed. A renderer of NO_SEEN_AGAIN tells none apart."""
     if renderer in NO_SEEN_AGAIN or not fixed:
         return fixed, []
-    life = findings.lifecycle(engagement, seq)
+    life = findings.lifecycle(engagement, seq, ai=renderer not in NO_AI, races=renderer not in NO_RACES, without=left_out(renderer))
     again = sorted(str(f["id"]) for f in found if f["id"] in fixed and findings.seen_since_fixed(f, life.get(f["id"], [])) is not None)
     return [fid for fid in fixed if fid not in again], again
 
@@ -9726,11 +9929,14 @@ def _fixed_lists(engagement: str, fixed: list[str], again: list[str], unshown: l
 def _lists_at(engagement: str, seq: int, renderer: Any, pub: Path, verified_scope: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str], list[str], list[str], list[str], list[str]]:
     """The lists `sign` signs at chain entry `seq` (_signed_lists), read as the pair's `renderer` read the findings, so they are
     the ones the report shows: the verified findings, then the ids of the dropped ones, the candidates, the fixed ones, the
-    fixed ones a later scan reported again (_split_fixed), and the ones only an older rule called fixed. No id is in two."""
+    fixed ones a later scan reported again (_split_fixed), and the ones only an older rule called fixed. No id is in two. None is
+    signed over findings the pair does not name (_refuse_unprinted)."""
     try:
+        _refuse_unprinted(engagement, renderer, seq)
         older: list[str] = []
         found = findings.collect_complete(engagement, seq, reopen=renderer not in DROPS_FINAL, ai=renderer not in NO_AI, races=renderer not in NO_RACES,
-                                          public_key=pub, verified_scope=verified_scope, resettle=renderer not in DROP_STANDS, older=None if renderer in NO_COUNTS else older)
+                                          public_key=pub, verified_scope=verified_scope, resettle=renderer not in DROP_STANDS, older=None if renderer in NO_COUNTS else older,
+                                          without=left_out(renderer))
         # A blind probe no callback confirmed is no finding: section 6 counts it and lists none, so no signed list names one.
         found = found if renderer in NO_COUNTS else [f for f in found if not _unconfirmed_probe(f)]
         _head, entries = records.counted(engagement, seq)

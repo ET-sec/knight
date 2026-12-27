@@ -471,6 +471,17 @@ def test_a_request_with_no_buster_gets_the_runs_one_buster_and_a_well_formed_one
     assert proxy.counts["buster_added"] == 7 and proxy.counts["buster_kept"] == 1
 
 
+@pytest.mark.parametrize("query, kept", [(b"utm_content=x;knightcb=cb123456789012", False), (b"a=1;knightcb=cb123456789012;b=2", False),
+                                         (b"knightcb=cb123456789012", True), (b"utm_content=x;y=1&knightcb=cb123456789012", True)])
+def test_a_buster_only_a_semicolon_sets_apart_is_not_taken_for_the_requests_own(cache, query, kept):
+    """A cache that splits a query on & alone and leaves utm_content out of its key would store such a
+    request under the bare page, the entry every visitor gets. Failed before: sent on as it was."""
+    head = b"GET /?" + query + b" HTTP/1.1\r\nHost: edge.lab.test"
+    out, _length, own = cache.rewrite(head, "cb000000000009", "edge.lab.test")
+    line = out.split(b"\r\n", 1)[0]
+    assert own is kept and line == b"GET /?" + query + (b"" if kept else b"&knightcb=cb000000000009") + b" HTTP/1.1"
+
+
 def test_the_added_buster_is_one_per_run_and_never_the_key_checks_a_or_b(cache, monkeypatch):
     call = cache.parse_flags(flags())
     # Two runs draw two busters, each of the form WCVS writes, cb and twelve digits.

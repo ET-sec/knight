@@ -325,6 +325,8 @@ class Group:
         # verify refuses a row whose part judges another lane before any call (NO_JUDGE); a plan may still shape its calls.
         part = _shape(row, self.findings[0], self.one_call)
         target = part.target(engagement, self.findings[0]) if part.target is not None else host
+        # Every finding of the group was last seen over one family (plan).
+        family = part.family(self.findings[0]) if part.family is not None else None
         signed = self.approvals or [None] * part.calls
         out: list[dict[str, Any]] = []
         for n in range(1, part.calls + 1):
@@ -334,6 +336,8 @@ class Group:
                 inputs = inputs | {"controls": web.CONTROLS}
             call: dict[str, Any] = {"engagement": engagement, "run_id": run_id, "lane": lane, "tool": tool,
                                     "profile": prof, "target": target, "inputs": inputs}
+            if family is not None:
+                call["address_family"] = family
             # A replay of exploit class work runs each call only with its own signed approval.
             if signed[n - 1] is not None:
                 call["approval"] = signed[n - 1]
@@ -473,6 +477,9 @@ RETEST_ACCESS = ("finding {fid} is a two-account read's finding, judged on its s
                  "replays a request, so it is not retested")
 # A WebSocket Origin finding is judged on its upgrade call's own record in the same way, so it is refused
 # by name too.
+RETEST_SCANNED = ("finding {fid} is judged on fresh scans by the tool that found it, and neither smugglex nor the cache scanner can prove "
+                  "that a target answered every request, so no retest can show it fixed; only a person closes it, "
+                  "with knight findings reject. It may stay open; scan again before you reject it, since no later scan brings back a finding a person rejected")
 RETEST_UPGRADE = ("finding {fid} is a WebSocket Origin finding, judged on its upgrade call's record, and a retest replays a "
                   "request, so it is not retested")
 # A business logic finding is judged on its variant call's own record too, and running that call again would
@@ -532,6 +539,8 @@ def plan_retest(engagement: str, finding_ids: list[str], verified_scope: dict[st
         raise VerifierError(RETEST_WORKFLOW.format(fid=fid))
     if findings.judged_kind(f) is findings.RACE_KIND:
         raise VerifierError(RETEST_RACE.format(fid=fid))
+    if findings.scan_kind(f) is not None:
+        raise VerifierError(RETEST_SCANNED.format(fid=fid))
     why = web.replayable(f)
     if why is not None:
         raise VerifierError(RETEST_NOT_REPLAYABLE.format(fid=fid, why=why))
@@ -593,7 +602,7 @@ def plan(engagement: str, only: list[str] | None = None, *,
             if fid not in ids:
                 raise VerifierError(f"finding {fid} is not a candidate the audit chain vouches for in engagement {engagement}")
         candidates = [f for f in candidates if f["id"] in set(only)]
-    groups: dict[tuple[str, Key, tuple[str, str], str | None], list[dict[str, Any]]] = {}
+    groups: dict[tuple[str, Key, tuple[str, str], str | None, int | None, str | None], list[dict[str, Any]]] = {}
     skipped: list[tuple[dict[str, Any], str]] = []
     for f in candidates:
         if _by_callback(f) or _by_judged(f):
@@ -622,11 +631,14 @@ def plan(engagement: str, only: list[str] | None = None, *,
         part = findings.lane_row(f["lane"], f"finding {f['id']}").part_for(by.get("tool"), by.get("profile"))
         request: Key = part.group(f) if part is not None and part.group is not None else (loc["scheme"], loc["port"], loc["method"], loc["path"], loc["host"])
         control = web.control_for(f) if f["lane"] == JUDGED else None
-        key = (f["lane"], request, (by.get("tool"), by.get("profile")), control)
+        # And by the family its part's calls go over, so that each finding is asked where it was last seen.
+        family = part.family(f) if part is not None and part.family is not None else None
+        apart = part.apart(f) if part is not None and part.apart is not None else None
+        key = (f["lane"], request, (by.get("tool"), by.get("profile")), control, family, apart)
         groups.setdefault(key, []).append(f)
     by_seq = _by_seq(engagement)
     ordered = [Group(k, sorted(v, key=lambda f: str(f["id"])), source, control=control, one_call=_one_call(by_seq, sorted(v, key=lambda f: str(f["id"]))[0]))
-               for (_lane, k, source, control), v in groups.items()]
+               for (_lane, k, source, control, _family, _apart), v in groups.items()]
     ordered.sort(key=lambda g: str(g.findings[0]["id"]))
     # Off the lab one exploit class request a run (ONE_ROAD): the first in the order below is planned, every
     # other such group is skipped here, before any signing, so --emit-calls writes and a run sends that one alone. An

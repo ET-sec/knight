@@ -407,6 +407,21 @@ verification:
     ollama: {same: [platform, auth_required], same_when_both_read: [version]}
     mcp-inspector: {same: [platform, auth_required], same_when_both_read: [version]}
     mcp-endpoint: {same: [platform, auth_required], same_when_both_read: [version]}
+  # The web_checks rows: what fresh scans must show of a request
+  # smuggling finding (smugglex) and a cache poisoning one (the Web Cache
+  # Vulnerability Scanner), judged by verify/web_checks.py. `scans` is how many
+  # more scans of the finding's origin a verdict rests on, each under a signed
+  # approval of its own. It is reproduced when every one of them finished and
+  # says vulnerable for the finding's own check or technique, and inconclusive
+  # otherwise. `not_reproduced: never` is a rule and no gap: neither tool's
+  # record can prove that the target answered every request, so neither may
+  # say that a hole is gone, and a person closes such a finding. smugglex
+  # judges by time, so it is asked three times. The scanner judges by what a
+  # reply holds and sends thousands of requests, so it is asked once. The part
+  # is hashed on its own with the version and moves no other part's hash.
+  web_checks:
+    web.request_smuggling: {scans: 3, not_reproduced: never}
+    web.cache_poisoning: {scans: 1, not_reproduced: never}
   # The race rows: what a race call's copies must show, judged by
   # verify/web.py judge_race. A race call (profiles/web/replay.race.yaml)
   # resends one recorded state-changing request as a burst of 2 to 10 copies

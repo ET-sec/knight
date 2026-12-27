@@ -878,7 +878,8 @@ FIELDS["api_map_v1"] = {
 # verdict and its confidence word (None when it gave none), the two statuses as whole numbers (None unless smugglex
 # reported an HTTP/1.0 or HTTP/1.1 status line, and an attack that got no reply has none), the two
 # durations in milliseconds capped at parse.SMUGGLEX_MS_CAP, the index of the payload that showed the finding, and the
-# payload's SHA-256 and byte length. No key holds the payload, a header, a fingerprint or anything else the target sent.
+# payload's SHA-256 and byte length, whether the attack met no answer in time, whether most of the ordinary requests after it
+# were answered otherwise, and whether its control request was, each from fixed words of smugglex's. No key holds the payload, a header, a fingerprint or anything else the target sent.
 FIELDS["smugglex_json_v1"] = {
     "scheme": _text(4),
     "host": _text(39),
@@ -894,6 +895,9 @@ FIELDS["smugglex_json_v1"] = {
     "payload_index": _COUNT,
     "payload_sha256": _HASH,
     "payload_bytes": _COUNT,
+    "silent": BOOL,
+    "followup": BOOL,
+    "control": BOOL,
 }
 
 # One record for each technique WCVS ran (parse.wcvs_json_v1): the target's scheme, host and port, the technique's
@@ -917,6 +921,7 @@ FIELDS["wcvs_json_v1"] = {
     "status_changed": INT,
     "length_changed": INT,
     "cached": INT,
+    "void": INT,
     "proxy_forwarded": INT,
     "proxy_upstream_failed": INT,
     "proxy_refused": Field("map", keys={reason: INT for reason in WCVS_REFUSALS}),

@@ -2821,14 +2821,18 @@ def test_each_rows_fold_is_named_for_its_lane_and_the_field_and_no_function_is_n
         assert not hasattr(findings, old), old
 
 
-def test_the_web_row_holds_the_pieces_web_findings_were_listed_with():
+def test_the_web_row_holds_the_pieces_web_findings_were_listed_with(monkeypatch):
     row = findings.LANES["web"]
     assert (row.field, row.replay_call) == ("alerts", findings.REPLAY_CALL)
     # The same mapping, so scripts/check_repo.py check_parsers still reads what collect reads.
     assert row.parsers is findings.ALERT_PARSERS
     assert row.problems is findings._web_problems and row.judged_again is findings._judged_again
     assert row.blocks is findings.blocks and row.reported_after is findings.reported_after
-    assert row.replayable is web.replayable
+    # A request smuggling or cache poisoning finding is scanned again; any other is still web.replayable's to say, in its own words.
+    assert row.replayable is findings._web_replayable
+    monkeypatch.setattr(web, "replayable", lambda f: f"asked of {f['id']}")
+    assert row.replayable({"id": "F-1", "standards": {"type": "zap"}}) == row.replayable({"id": "F-1"}) == "asked of F-1"
+    assert "asked of" not in str(row.replayable({"id": "F-1", "standards": {"type": next(iter(findings.SCAN_KINDS))}}))
 
 
 def test_the_ai_row_holds_the_ai_rules_and_reproduce_block_and_refuses_what_reads_an_ai_verdict():
@@ -5006,6 +5010,133 @@ def test_a_later_fingerprint_probe_on_another_port_holds_back_no_scout_verdict_a
     assert row.reported_after(f, second["seq"], audit.entries(ENGAGEMENT), None) == elsewhere["seq"]
     same = probe("flowise", "s3")
     assert row.reported_after(f, second["seq"], audit.entries(ENGAGEMENT), read) == same["seq"]
+
+
+# --- the lanes a renderer does not know -------------------------------------------------------------------------
+# A report signed before a lane's row existed must keep its bytes, so its renderer reads the chain without that lane. Each
+# test failed before: collect and lifecycle took one flag, for the ai row alone.
+
+def test_a_lane_left_out_gives_no_finding_and_no_entry_of_its_own_and_every_other_lane_reads_as_before(home):
+    scan()
+    web_alone = findings.collect(ENGAGEMENT)
+    assert web_alone and {f["lane"] for f in web_alone} == {"web"}
+    probe("flowise")
+    (f,) = [g for g in findings.collect(ENGAGEMENT) if g["lane"] == "scout"]
+    scout_verdict("finding_replayed", f, probe("flowise", "v1"))
+    assert by_id(f["id"])["status"] == "verified"
+    for without in (("scout",), frozenset({"scout"}), ("scout", "a-lane-to-come")):
+        assert findings.collect(ENGAGEMENT, without=without) == findings.collect_complete(ENGAGEMENT, without=without) == web_alone
+        assert set(findings.lifecycle(ENGAGEMENT, without=without)) == {g["id"] for g in web_alone}
+    everything = findings.collect(ENGAGEMENT)
+    assert findings.collect(ENGAGEMENT, without=("a-lane-to-come",)) == everything and set(findings.lifecycle(ENGAGEMENT)) == {g["id"] for g in everything}
+    assert [g["lane"] for g in findings.collect(ENGAGEMENT, without=("web", "scout"))] == []
+
+
+@pytest.mark.parametrize("named", ["F-" + "0" * 24, ["F-"], None], ids=["an unknown id", "a list", "nothing"])
+def test_a_lane_left_out_hides_no_entry_that_names_a_finding_no_record_reported(home, named):
+    probe("flowise")
+    (f,) = findings.collect(ENGAGEMENT)
+    # Only the ids the left lane really built are passed over; a malformed name is refused by its entry, never a traceback.
+    v = scout_verdict("finding_replayed", f, probe("flowise", "v1"), finding=named)
+    for without in ((), ("scout",)):
+        with pytest.raises(findings.FindingError, match=f"audit entry {v['seq']} is a finding_replayed verdict for .*which no record the audit chain vouches for reported"):
+            findings.collect(ENGAGEMENT, without=without)
+
+
+@pytest.mark.parametrize("fails", ["refuses", "gives none", "breaks"])
+def test_a_record_a_later_lane_cannot_read_stops_no_reader_that_leaves_the_lane_out(home, monkeypatch, fails):
+    """A report signed under a version that knows no such lane is read later by a Knight that has its row. One old
+    record the new row refuses must not make that report unreadable. A reader that leaves nothing out still stops."""
+    scan()
+    web_alone = findings.collect(ENGAGEMENT)
+    probe("flowise")
+    (f,) = [g for g in findings.collect(ENGAGEMENT) if g["lane"] == "scout"]
+    scout_verdict("finding_replayed", f, probe("flowise", "v1"))
+
+    def build(*args):
+        if fails == "gives none":
+            return None
+        raise findings.FindingError("a record of another time") if fails == "refuses" else KeyError("record")
+
+    monkeypatch.setitem(findings.LANES, "scout", dataclasses.replace(findings.LANES["scout"], build=build))
+    assert findings.collect_complete(ENGAGEMENT, without=("scout",)) == web_alone
+    assert set(findings.lifecycle(ENGAGEMENT, without=("scout",))) == {g["id"] for g in web_alone}
+    with pytest.raises((findings.FindingError, KeyError)):
+        findings.collect_complete(ENGAGEMENT)
+    # Whoever must not be silent about the lane is told that it holds something, read or unread.
+    assert findings.held_by_lane(ENGAGEMENT, ("scout",)) == {"scout": 2}
+
+
+def test_an_unreadable_record_of_a_left_out_lane_excuses_that_lanes_entries_alone(home, monkeypatch):
+    """One record a later lane could not read turned off the check for every lane, so a forged verdict that
+    names a finding nobody reported passed an old report's lint."""
+    scan()
+    csp = csp_at_root()
+    probe("flowise")
+
+    def build(*args):
+        raise findings.FindingError("a record of another time")
+
+    monkeypatch.setitem(findings.LANES, "scout", dataclasses.replace(findings.LANES["scout"], build=build))
+    assert findings.collect_complete(ENGAGEMENT, without=("scout",))
+    v = verdict("finding_replayed", {**csp, "id": "F-" + "0" * 24}, replay(csp, "10038-positive.jsonl"))
+    with pytest.raises(findings.FindingError, match=f"audit entry {v['seq']} is a finding_replayed verdict for .*which no record"):
+        findings.collect(ENGAGEMENT, without=("scout",))
+
+
+def test_a_verdict_that_cites_no_call_and_moves_nothing_is_excused_with_an_unreadable_record(home, monkeypatch):
+    """Knight verify writes such an entry with a null replay_entry, which was read as a call nobody
+    vouches for. A verdict that would move a finding is refused all the same when it cites nothing."""
+    scan()
+    csp = csp_at_root()
+    probe("flowise")
+
+    def build(*args):
+        raise findings.FindingError("a record of another time")
+
+    monkeypatch.setitem(findings.LANES, "scout", dataclasses.replace(findings.LANES["scout"], build=build))
+    rep = replay(csp, "10038-positive.jsonl")
+    nobody = {**csp, "id": "F-" + "0" * 24}
+    verdict("finding_replay_inconclusive", nobody, rep, replay_entry=None, result="inconclusive")
+    assert findings.collect_complete(ENGAGEMENT, without=("scout",))
+    v = verdict("finding_replayed", nobody, rep, replay_entry=None)
+    with pytest.raises(findings.FindingError, match=f"audit entry {v['seq']} is a finding_replayed verdict for .*which no record"):
+        findings.collect(ENGAGEMENT, without=("scout",))
+
+
+@pytest.mark.parametrize("lane", [["scout"], {"scout": 1}, None, 7])
+def test_a_call_entry_whose_lane_is_no_word_is_no_call_of_a_later_lane(lane):
+    """A list ended both questions with a traceback, since neither can be asked of a set."""
+    call = {"seq": 1, "kind": "call", "data": {"lane": lane, "status": "done"}}
+    assert not findings._call_of(call, frozenset(("scout",)))
+    assert findings._call_of({**call, "data": {"lane": "scout"}}, frozenset(("scout",)))
+    assert not findings._excused({"kind": "finding_replayed", "data": {"replay_entry": 1}}, {1: call}, frozenset(("scout",)))
+
+
+def test_what_an_engagement_holds_of_a_later_lane_is_asked_without_reading_any_other_record(home, monkeypatch):
+    """The suite's two reds of 12-25: the question read, unwrapped and scrubbed every record a second time on each report."""
+    scan()
+    monkeypatch.setattr(records, "open", lambda engagement: pytest.fail("a record was read"))
+    assert findings.held_by_lane(ENGAGEMENT, ("scout",)) == {}
+
+
+def test_what_a_left_out_lane_holds_is_counted_by_its_findings(home):
+    scan()
+    assert findings.held_by_lane(ENGAGEMENT, ("scout", "a-lane-to-come")) == {}
+    probe("flowise")
+    probe("flowise", "s2")
+    probe("flowise", "s3", port=8080)
+    assert findings.held_by_lane(ENGAGEMENT, ("scout",)) == {"scout": 2}
+
+
+def test_a_rejection_of_a_left_out_finding_is_still_asked_for_its_signature(tmp_path, home, keys, capsys):
+    path = signed(tmp_path, keys)
+    probe("flowise")
+    (f,) = findings.collect(ENGAGEMENT)
+    assert cli.main(reject_args(path, keys, f["id"])) == 0, capsys.readouterr().err
+    assert findings.collect_complete(ENGAGEMENT, without=("scout",), public_key=keys[1]) == []
+    with pytest.raises(findings.FindingError, match="no operator's public key"):
+        findings.collect_complete(ENGAGEMENT, without=("scout",))
 
 
 # --- An upgrade between the first probe and the second -----------------------------------

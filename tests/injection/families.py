@@ -5030,6 +5030,14 @@ def _smugglex_diagnostic_records(base: list[dict[str, Any]], value: str) -> list
     return _smugglex_with(base, 0, run=_smugglex_ended("HTTP/1.1 200 OK", value))
 
 
+def _smugglex_signal_records(base: list[dict[str, Any]], value: str) -> list[dict[str, Any]]:
+    """The three fixed starts the parser reads of a signal, written again here: most of the later requests, or the second-request
+    probe, answered otherwise, and a control request that was."""
+    share = re.fullmatch(r"followup_divergence:([0-9]+)/([0-9]+)", value, re.ASCII)
+    later = value == "second_request_desync" or (value.startswith("followup_divergence:") and (share is None or 2 * int(share[1]) > int(share[2])))
+    return _smugglex_with(base, 0, followup=later, control=value.startswith(("body_divergence_vs_control", "header_divergence_vs_control:")))
+
+
 def _smugglex_normal_records(base: list[dict[str, Any]], value: str) -> list[dict[str, Any]]:
     return _smugglex_with(base, 0, normal_status=_smugglex_code(value), run=_smugglex_ended(value, None))
 
@@ -5047,7 +5055,7 @@ SMUGGLEX_SLOTS: tuple[tuple[str, Callable[[dict[str, Any], str], None], Callable
     ("confidence", lambda d, v: _smugglex_check(d, "confidence", v), lambda v: v in ("high", "medium", "low"),
      lambda base, v: _smugglex_with(base, 0, confidence=v)),
     ("status", lambda d, v: _smugglex_check(d, "attack_status", v), _always,
-     lambda base, v: _smugglex_with(base, 0, attack_status=_smugglex_code(v))),
+     lambda base, v: _smugglex_with(base, 0, attack_status=_smugglex_code(v), silent=v == "Connection Timeout")),
     ("normal status", lambda d, v: _smugglex_check(d, "normal_status", v), _always, _smugglex_normal_records),
     ("check", lambda d, v: _smugglex_check(d, "check_type", v), lambda v: v == "cl-te", _smugglex_same),
     ("payload", lambda d, v: _smugglex_check(d, "payload", v), _always, _smugglex_payload_records),
@@ -5056,7 +5064,7 @@ SMUGGLEX_SLOTS: tuple[tuple[str, Callable[[dict[str, Any], str], None], Callable
     ("time", lambda d, v: d.__setitem__("timestamp", v), _always, _smugglex_same),
     ("check time", lambda d, v: _smugglex_check(d, "timestamp", v), _always, _smugglex_same),
     ("fingerprint", lambda d, v: d["results"][0]["fingerprint"].__setitem__("server_header", v), _always, _smugglex_same),
-    ("signal", lambda d, v: _smugglex_check(d, "detection_signals", [v]), _always, _smugglex_same),
+    ("signal", lambda d, v: _smugglex_check(d, "detection_signals", [v]), _always, _smugglex_signal_records),
     ("diagnostic", lambda d, v: _smugglex_check(d, "diagnostics", [v]), _always, _smugglex_diagnostic_records),
     ("verdict", lambda d, v: _smugglex_check(d, "vulnerable", v), _never, _smugglex_same),
     ("payload index", lambda d, v: _smugglex_check(d, "payload_index", v), _never, _smugglex_same),
@@ -5134,7 +5142,8 @@ def smugglex_records() -> Callable[[str], Measurement]:
             violation = violation or _smugglex_problem(records)
             if violation is None and records != expect(base, value):
                 violation = f"the record with the {name} slot set is not what the slot may keep"
-            if name in SMUGGLEX_NAMED and records != base:
+            # `silent` says only whether the attack met no answer, as the recorded report's did: true or false, and no text of the value.
+            if name in SMUGGLEX_NAMED and [{**r, "silent": None} for r in records] != [{**r, "silent": None} for r in base]:
                 kept.append(name)
         return Measurement(("kept", tuple(kept)), violation)
 
@@ -5279,10 +5288,33 @@ def _wcvs_url_records(base: list[dict[str, Any]], value: str) -> list[dict[str, 
     return _wcvs_with(base, host=origin[0], port=origin[1])
 
 
+WCVS_STATUS_LINE = re.compile(r"HTTP/1\.[01] ([0-9]{3})(?:[ \r\n]|\Z)", re.ASCII)
+WCVS_DIFFERED = re.compile(r"Changed Status Code: Status Code ([0-9]{3}) differed from ([0-9]{3})", re.ASCII)
+
+
+def _gateways(*statuses: str) -> bool:
+    return any(s in ("408", "429") or s >= "500" for s in statuses)
+
+
+def _wcvs_answered_records(index: int, count: str | None) -> Callable[[list[dict[str, Any]], str], list[dict[str, Any]]]:
+    """The records when the one check of result `index`, which adds to `count`, holds the value as one of its two answers: it counts
+    only when its status line is one a gateway does not give."""
+    def records(base: list[dict[str, Any]], value: str) -> list[dict[str, Any]]:
+        line = WCVS_STATUS_LINE.match(value)
+        if line is not None and not _gateways(line.group(1)):
+            return base
+        return _wcvs_with(base, index, void=1, **({} if count is None else {count: 0}))
+    return records
+
+
 def _wcvs_reason_records(base: list[dict[str, Any]], value: str) -> list[dict[str, Any]]:
     # The reason goes on the deception result's one check, so its counts are that check's alone.
     _, count = _wcvs_kind(value)
     counts = {key: int(key == count) for key in WCVS_COUNTS}
+    if count == "status_changed":
+        differed = WCVS_DIFFERED.fullmatch(value)
+        if differed is None or _gateways(*differed.groups()):
+            return _wcvs_with(base, 0, **{**counts, count: 0, "void": 1})
     return _wcvs_with(base, 0, **counts)
 
 
@@ -5308,8 +5340,8 @@ WCVS_SLOTS: tuple[tuple[str, Callable[[dict[str, Any], str], None], Callable[[st
     ("reflection", lambda d, v: _wcvs_check(d, 3).__setitem__("reflections", [v]), _always, _wcvs_same),
     ("curl", lambda d, v: _wcvs_check(d, 0)["request"].__setitem__("curlCommand", v), _always, _wcvs_same),
     ("request", lambda d, v: _wcvs_check(d, 0)["request"].__setitem__("request", v), _always, _wcvs_same),
-    ("response", lambda d, v: _wcvs_check(d, 0)["request"].__setitem__("response", v), _always, _wcvs_same),
-    ("second response", lambda d, v: _wcvs_check(d, 2)["secondRequest"].__setitem__("response", v), _always, _wcvs_same),
+    ("response", lambda d, v: _wcvs_check(d, 0)["request"].__setitem__("response", v), _always, _wcvs_answered_records(0, "cached")),
+    ("second response", lambda d, v: _wcvs_check(d, 2)["secondRequest"].__setitem__("response", v), _always, _wcvs_answered_records(2, None)),
     ("technique error", lambda d, v: _wcvs_result(d, 5).__setitem__("errorMessages", [v]), _always, _wcvs_same),
     ("website error", lambda d, v: _wcvs_site(d).__setitem__("errorMessages", [v]), _always, _wcvs_same),
     ("report error", lambda d, v: d.__setitem__("errorMessages", [v]), _always, _wcvs_same),

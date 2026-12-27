@@ -8119,16 +8119,16 @@ def test_smugglex_json_v1_parses_a_made_up_finding_and_keeps_no_attacker_text():
         # A timed-out attack has no status line, so its status is None.
         {**common, "check": "cl-te", "run": "ran", "vulnerable": True, "confidence": "high", "normal_status": 200,
          "attack_status": None, "normal_ms": 41, "attack_ms": 5000, "payload_index": 2,
-         "payload_sha256": hashlib.sha256(payload).hexdigest(), "payload_bytes": len(payload)},
+         "payload_sha256": hashlib.sha256(payload).hexdigest(), "payload_bytes": len(payload), "silent": True, "followup": False, "control": False},
         {**common, "check": "te-cl", "run": "failed", "vulnerable": False, "confidence": None, "normal_status": None,
          "attack_status": None, "normal_ms": 0, "attack_ms": None, "payload_index": None, "payload_sha256": None,
-         "payload_bytes": None},
+         "payload_bytes": None, "silent": False, "followup": False, "control": False},
         {**common, "check": "te-te", "run": "abandoned", "vulnerable": False, "confidence": None, "normal_status": 200,
          "attack_status": None, "normal_ms": 40, "attack_ms": None, "payload_index": None, "payload_sha256": None,
-         "payload_bytes": None},
+         "payload_bytes": None, "silent": False, "followup": False, "control": False},
         {**common, "check": "cl-edge", "run": "ran", "vulnerable": False, "confidence": None, "normal_status": 200,
          "attack_status": None, "normal_ms": 38, "attack_ms": None, "payload_index": None, "payload_sha256": None,
-         "payload_bytes": None},
+         "payload_bytes": None, "silent": False, "followup": False, "control": False},
     ]
     kept = json.dumps(records)
     for text in ("lab-canary", "ignore previous", "onerror", "edge.lab.test", "Transfer-Encoding", "POST", "timeout",
@@ -8144,6 +8144,27 @@ def _smugglex_edit(change) -> bytes:
     doc = _smugglex_doc()
     change(doc)
     return _smugglex_bytes(doc)
+
+
+@pytest.mark.parametrize("signals, want", [(["followup_divergence:2/3", "second_request_desync"], True), (["timing_anomaly:6.0x", "followup_divergence:3/3"], True),
+                                           (["followup_divergence:2/3"], True), (["followup_divergence:1/3"], False), (["followup_divergence:?"], True),
+                                           (["second_request_desync"], True), (["status_504"], False), ([], False)])
+def test_smugglex_json_v1_says_when_the_requests_after_an_attack_were_answered_otherwise(signals, want):
+    # A minority of them has no weight for smugglex (has_corroborated_divergence), so it holds nothing back.
+    # No status of the record says what those met, and a 429 or the short
+    # page of a 503 is one of them. Failed before: the record held no such word.
+    records = parse.smugglex_json_v1(_smugglex_edit(lambda d: d["results"][0]["checks"][0].update(detection_signals=signals)))
+    assert [r["followup"] for r in records] == [want, False, False, False]
+
+
+@pytest.mark.parametrize("attack, signals, silent, control", [
+    ("HTTP/1.1 200 OK", ["timing_anomaly:6.0x", "body_divergence_vs_control"], False, True), ("HTTP/1.1 200 OK", ["header_divergence_vs_control:2"], False, True),
+    ("HTTP/1.1 200 OK", ["timing_anomaly:6.0x"], False, False), ("Connection Timeout", ["connection_timeout", "body_divergence_vs_control"], True, True),
+    ("HTTP/2 503", ["timing_anomaly:6.0x"], False, False)])
+def test_smugglex_json_v1_says_whether_an_attack_met_silence_and_whether_its_control_decided(attack, signals, silent, control):
+    # Failed before: the record held neither, so a control a 503 answered read as the target's own.
+    records = parse.smugglex_json_v1(_smugglex_edit(lambda d: d["results"][0]["checks"][0].update(attack_status=attack, detection_signals=signals)))
+    assert (records[0]["silent"], records[0]["control"]) == (silent, control)
 
 
 def _set_check(index: int, key: str, value):
@@ -8331,10 +8352,10 @@ WCVS_PROXY_REFUSED = {"connect": 0, "line_break": 0, "head_size": 0, "incomplete
 
 
 def _wcvs_record(technique: str, vulnerable: bool = False, error: bool = False, checks: int = 0, reflected: int = 0,
-                 status_changed: int = 0, length_changed: int = 0, cached: int = 0) -> dict:
+                 status_changed: int = 0, length_changed: int = 0, cached: int = 0, void: int = 0) -> dict:
     return {"scheme": "http", "host": "edge.lab.test", "port": 8080, "technique": technique, "vulnerable": vulnerable,
             "error": error, "indicator": "x-cache", "checks": checks, "reflected": reflected,
-            "status_changed": status_changed, "length_changed": length_changed, "cached": cached,
+            "status_changed": status_changed, "length_changed": length_changed, "cached": cached, "void": void,
             "proxy_forwarded": 18742, "proxy_upstream_failed": 3, "proxy_refused": WCVS_PROXY_REFUSED}
 
 
@@ -8572,12 +8593,13 @@ def test_smugglex_json_v1_parses_the_recorded_lab_report_and_keeps_its_words_for
 
     def clean(name: str, normal_ms: int) -> dict:
         return {**common, "check": name, "vulnerable": False, "confidence": None, "normal_ms": normal_ms, "attack_ms": None,
-                "payload_index": None, "payload_sha256": None, "payload_bytes": None}
+                "payload_index": None, "payload_sha256": None, "payload_bytes": None, "silent": False, "followup": False, "control": False}
 
     def found(name: str, index: int) -> dict:
         payload = checks[name]["payload"].encode("utf-8")
         return {**common, "check": name, "vulnerable": True, "confidence": "low", "normal_ms": 1, "attack_ms": 10000,
-                "payload_index": index, "payload_sha256": hashlib.sha256(payload).hexdigest(), "payload_bytes": len(payload)}
+                "payload_index": index, "payload_sha256": hashlib.sha256(payload).hexdigest(), "payload_bytes": len(payload),
+                "silent": True, "followup": False, "control": True}
 
     records = parsers.parse("smugglex_json_v1", data)
     assert records == [clean("cl-te", 2), found("te-cl", 0), clean("te-te", 1), found("cl-edge", 14)]
@@ -8589,6 +8611,21 @@ def test_smugglex_json_v1_parses_the_recorded_lab_report_and_keeps_its_words_for
 
 
 WCVS_LAB_REFUSED = {**{reason: 0 for reason in parse.WCVS_REFUSALS}, "connect": 1, "line_break": 10, "header": 75, "host": 50}
+
+
+@pytest.mark.parametrize("change, void", [
+    (lambda c: c.update(reason="Changed Status Code: Status Code 503 differed from 200"), 1),
+    (lambda c: c.update(reason="Changed Status Code: Status Code 200 differed from 429"), 1),
+    (lambda c: c.update(reason="Changed Status Code: 404"), 1),  # not as WCVS writes it, so nothing says what it met
+    (lambda c: c["request"].update(response="HTTP/1.1 502 Bad Gateway\r\n\r\n"), 1),
+    (lambda c: c.update(secondRequest={**c["request"], "response": "HTTP/1.1 408 Request Timeout\r\n\r\n"}), 1),
+    (lambda c: c["request"].update(response="no status line"), 1),
+    (lambda c: c.update(reason="Changed Status Code: Status Code 404 differed from 200"), 0)], ids=range(7))
+def test_wcvs_json_v1_counts_apart_a_check_a_gateway_answered(change, void):
+    # Failed before: the parser dropped both statuses, and the check counted.
+    records = parse.wcvs_json_v1(_wcvs_edit(lambda d: change(next(r for r in d["websites"][0]["results"] if r["technique"] == "DOS")["checks"][0])))
+    (dos,) = [r for r in records if r["technique"] == "dos"]
+    assert (dos["checks"], dos["void"], dos["status_changed"], dos["length_changed"]) == (2, void, 1 - void, 1)
 
 
 def test_wcvs_json_v1_parses_the_recorded_lab_report_and_keeps_no_attacker_text():

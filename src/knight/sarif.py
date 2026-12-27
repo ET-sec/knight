@@ -26,6 +26,9 @@ What becomes a result:
   one `notApplicable` result carrying the by-design table's SHA-256. The
   tester's own rows are prose from the notes file, rest on no chain entry, and
   are left out.
+- Each of the two kinds smugglex and the cache scanner report that has findings is
+  one result of a rule of its own, `knight/web/request_smuggling` or
+  `knight/web/cache_poisoning` (`_scan_result`), counted as a lane is below.
 - Each lane of the lane table other than web that holds findings is one result
   of the rule `OTHER_LANE_RULE` (`_other_lane_result`): kind `fail` at level
   `error` when any of that lane's findings is verified, and kind `review` at
@@ -180,6 +183,7 @@ URI_SAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012345
 # counted result of OTHER_LANE_RULE instead, and a lane the table does not hold is refused.
 WEB_LANE = "web"
 OTHER_LANE_RULE = "knight/other_lane_findings"
+SCAN_RULE = "knight/web/"
 OTHER_LANE_TEXT = "Findings of a lane other than web, which this file counts and the signed report lists."
 
 
@@ -429,6 +433,27 @@ def _other_lane_result(key: str, counts: dict[str, int]) -> dict[str, Any]:
     }
 
 
+def _scan_kinds(found: dict[str, dict[str, Any]]) -> dict[str, dict[str, int]]:
+    """For each kind of finding a scan with no ZAP rule reports (findings.SCAN_KINDS) that has any, by the kind's word, how many and
+    how many of them are verified."""
+    held = {kind: [f for f in found.values() if findings.scan_kind(f) == kind] for kind in findings.SCAN_KINDS}
+    return {kind.removeprefix("web."): {"findings": len(each), "verified": sum(f.get("status") == "verified" for f in each)} for kind, each in held.items() if each}
+
+
+def _scan_result(kind: str, counts: dict[str, int]) -> dict[str, Any]:
+    """The one result for the findings of `kind`, as _other_lane_result gives one for a lane: a fail at error when any is verified,
+    which a scanner that stops at an error then sees, and a review at none when none is."""
+    n, verified, rule = counts["findings"], counts["verified"], f"{SCAN_RULE}{kind}"
+    return {
+        "ruleId": rule,
+        "kind": "fail" if verified else "review",
+        "level": "error" if verified else "none",
+        "message": {"text": f"{n} {kind.replace('_', ' ')} finding{'' if n == 1 else 's'}, {verified} of them verified; the signed report lists them."},
+        "partialFingerprints": {PRIMARY: _sha256({"rule": rule}), CLASS: _sha256({"rule": rule})},
+        "properties": {"type": kind, "findings": n, "verified": verified},
+    }
+
+
 def _ids(lines: tuple[report.Line, ...], style: str, start: str | None = None) -> list[str]:
     """The finding id each line of `style` names first, for lines whose first part is `start` when given."""
     out = []
@@ -462,8 +487,9 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
         ai, races = model.renderer not in report.NO_AI, model.renderer not in report.NO_RACES
         older: list[str] | None = None if model.renderer in report.NO_COUNTS else []
         found = {f["id"]: f for f in findings.collect_complete(model.engagement, seq, ai=ai, races=races, public_key=model.public_key,
-                                                                    verified_scope=verified_scope, resettle=model.renderer not in report.DROP_STANDS, older=older)}
-        life = findings.lifecycle(model.engagement, seq, ai=ai, races=races)
+                                                                    verified_scope=verified_scope, resettle=model.renderer not in report.DROP_STANDS, older=older,
+                                                                    without=report.left_out(model.renderer))}
+        life = findings.lifecycle(model.engagement, seq, ai=ai, races=races, without=report.left_out(model.renderer))
         chain = {e["seq"]: e.get("data") for e in audit.entries(model.engagement) if e["seq"] <= seq}
     except (findings.FindingError, records.RecordError, audit.AuditError) as exc:
         raise SarifError(str(exc)) from exc
@@ -488,7 +514,7 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
         if verdict is None or verdict.get("kind") not in (*findings.VERDICTS, findings.RETEST_REPRODUCED, findings.CONFIRMED):
             raise SarifError(f"finding {fid} has no verdict entry at audit chain entry {ver.get('chain_seq')}")
         if not exported(f):
-            left += 1
+            left += findings.scan_kind(f) is None
             continue
         rules.setdefault(rule_id(f), _finding_rule(f))
         out.append(_finding_result(verified_scope, f, "fail", verdict, doubtful=fid in (older or [])))
@@ -498,7 +524,7 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
         if f is None or f["lane"] != WEB_LANE or f["status"] != "candidate" or not verdicts or verdicts[-1].get("kind") != INCONCLUSIVE:
             continue
         if not exported(f):
-            left += 1
+            left += findings.scan_kind(f) is None
             continue
         rules.setdefault(rule_id(f), _finding_rule(f))
         out.append(_finding_result(verified_scope, f, "open", verdicts[-1]))
@@ -519,7 +545,7 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
         if f["lane"] != WEB_LANE:
             continue
         if not exported(f):
-            left += 1
+            left += findings.scan_kind(f) is None
             continue
         rules.setdefault(rule_id(f), _finding_rule(f))
         out.append(_finding_result(verified_scope, f, "open", entry, unshown=True))
@@ -536,6 +562,10 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
         out.append({"ruleId": rule, "kind": "open", "level": "none", "message": {"text": COVERAGE_TEXT[OTHER_SOURCE]},
                     "partialFingerprints": {PRIMARY: _sha256({"rule": rule}), CLASS: _sha256({"rule": rule})},
                     "properties": {"findings_left_out": left}})
+    for kind, counts in _scan_kinds(found).items():
+        text = f"{kind.replace('_', ' ').capitalize()} findings, which this file counts and the signed report lists."
+        rules[f"{SCAN_RULE}{kind}"] = {"id": f"{SCAN_RULE}{kind}", "name": "".join(w.capitalize() for w in kind.split("_")), "shortDescription": {"text": text}}
+        out.append(_scan_result(kind, counts))
     for key, counts in other.items():
         rules.setdefault(OTHER_LANE_RULE, {"id": OTHER_LANE_RULE, "name": "OtherLaneFindings", "shortDescription": {"text": OTHER_LANE_TEXT}})
         out.append(_other_lane_result(key, counts))

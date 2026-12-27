@@ -138,6 +138,16 @@ def alike(body: dict[str, Any]) -> str | None:
     return given.get("alike") if isinstance(given, dict) and held(body)[1] is not None else None
 
 
+def held_back(body: dict[str, Any]) -> dict[str, int]:
+    """How many of the cache scanner's requests Knight's own proxy refused, by the proxy's word for why, those with none left out
+    (containers/wcvs/cache.py REASONS): the proxy holds the scan to one page, one host name and one cache entry, so what a refused one
+    would have tried was never tested. Each record holds the whole run's counts. {} for every other call."""
+    checks = body.get("web_checks")
+    first = checks[0] if isinstance(checks, list) and checks else None
+    refused = first.get("proxy_refused") if isinstance(first, dict) else None
+    return {word: refused[word] for word in parse.WCVS_REFUSALS if type(refused.get(word)) is int and refused[word] > 0} if isinstance(refused, dict) else {}
+
+
 def looks(data: dict[str, Any]) -> bool:
     """Whether a finished call looked for something, so that finding nothing could be read as a clean target, and no other
     line of section 7 says what it could not read."""
@@ -178,9 +188,9 @@ def state(data: dict[str, Any], body: dict[str, Any], attacks: bool = True) -> s
     connection, when its target refused a check by status (refusals) or answered all alike (alike), for a disguised crawl that stopped or whose pages' own requests the relay refused, for
     an API map handed only the first of its scripts or with a script its reader left part of (map_short), or for a nuclei call whose answers
     leave something open (nuclei_left); nor, with `attacks`, for an attack that stopped early
-    (attack_short), which knight.report/15 is the first to read, so a report of version 14 renders again as it was."""
+    (attack_short) or a cache scan whose requests Knight's own proxy refused in part (held_back), which knight.report/15 is the first to read, so a report of version 14 renders again as it was."""
     word = counted(data, body)
-    short = lost(body) or refusals(body)[0] or alike(body) or crawl_short(body) or map_short(body) or nuclei_left(body) or (attacks and attack_short(data, body))
+    short = lost(body) or refusals(body)[0] or alike(body) or crawl_short(body) or map_short(body) or nuclei_left(body) or (attacks and (attack_short(data, body) or held_back(body)))
     return "partial" if word == "whole" and short else word
 
 

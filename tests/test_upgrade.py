@@ -654,8 +654,9 @@ def test_the_table_holds_the_swap_the_upgrade_the_workflow_then_the_race_and_the
     assert tuple(findings.UPGRADE_KIND) == ("web.websocket_origin", "upgrades", ("signin", "upgrade"), "upgrade_v1", findings._judge_upgrade,
                                             "upgrade", findings.upgrade_unread, findings.candidate_upgrade, findings.upgrade_place)
     # One reading per row, the swap's first and as it was.
-    swap, sock, flow, race = findings.EXTRA_READINGS["web"]
+    swap, sock, flow, race, checks = findings.EXTRA_READINGS["web"]
     assert (race.field, dict(race.parsers)) == ("responses", {"replay": "replay_burst_v1"})
+    assert checks.field == "web_checks"  # smugglex's and the cache scanner's (tests/test_web_check_findings.py)
     assert (swap.field, dict(swap.parsers), swap.build) == ("swaps", {"signin": "swap_v1"}, findings._web_swap_candidates)
     assert (sock.field, dict(sock.parsers)) == ("upgrades", {"signin": "upgrade_v1"})
     assert (flow.field, dict(flow.parsers)) == ("workflow_variants", {"playwright": "workflow_variant_v1"})
