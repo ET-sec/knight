@@ -110,9 +110,11 @@ def test_no_evidence_key_is_unwrapped_and_no_evidence_reader_loaded_after_a_whol
     # verifier checks the `.sig` with both halves of the signer pair, so it loads the signer and the allowance
     # register the signer reads.
     assert not {m.split(".")[1] for m in eval(loaded) if m.count(".") == 1} & (FORBIDDEN - {"approval"}), loaded
-    # Scope reads the account prefix from the leaf accountsource, never from accounts.
+    # Scope reads the account prefix from the leaf accountsource, never from accounts. An audit entry's reason hides this
+    # machine's folders, and paths asks confine where the virtual machines live, so confine and layout, which it imports,
+    # are loaded.
     assert eval(loaded) == ["knight", "knight.accountsource", "knight.addresses", "knight.allowances", "knight.anchor", "knight.approval",
-                            "knight.audit", "knight.campaign", "knight.failure", "knight.gate", "knight.mac_ranges", "knight.mode", "knight.naming", "knight.observe",
+                            "knight.audit", "knight.campaign", "knight.confine", "knight.failure", "knight.gate", "knight.layout", "knight.mac_ranges", "knight.mode", "knight.naming", "knight.observe",
                             "knight.opa", "knight.output", "knight.passkey", "knight.paths", "knight.schema", "knight.scope", "knight.signer"]
 
 

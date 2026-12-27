@@ -2451,7 +2451,7 @@ def test_unplaced_replaces_each_place_whole_and_longest_first():
         assert paths.unplaced(whole, places) == whole, whole
     found = paths.machine_places()
     assert found == sorted(found, key=lambda pair: -len(pair[0])) and all(len(Path(p).parts) > 1 for p, _w in found)
-    assert {w for _p, w in found} <= {paths.KNIGHT_HOME_WORDS, paths.REPOSITORY_WORDS, paths.HOME_FOLDER_WORDS}
+    assert {w for _p, w in found} <= {paths.KNIGHT_HOME_WORDS, paths.REPOSITORY_WORDS, paths.VMS_WORDS, paths.HOME_FOLDER_WORDS}
 
 
 # A place followed by a full stop ends a sentence and is replaced; one followed by a name character is not that place;
@@ -2508,6 +2508,13 @@ def test_machine_places_lists_the_longest_first_both_forms_and_no_short_place(tm
     assert "/" not in dict(paths.machine_places())
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: Path("/root")))
     assert "/root" not in dict(paths.machine_places())
+    # The virtual machines live on a drive of their own, whose name an error of their Docker daemon gives.
+    monkeypatch.setenv("LIMA_HOME", "/Volumes/Quill/vms")
+    assert paths.unplaced("cannot dial unix:///Volumes/Quill/vms/knight-net/sock/docker.sock") == f"cannot dial unix://{paths.VMS_WORDS}/knight-net/sock/docker.sock"
+    # A folder that is two of the places keeps the words older reports gave it.
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: Path("/srv/al/own")))
+    monkeypatch.setenv("LIMA_HOME", "/srv/al/own")
+    assert paths.unplaced("cannot read /srv/al/own/x") == f"cannot read {paths.HOME_FOLDER_WORDS}/x"
     repo = str(gate.repo_root())
     monkeypatch.setenv("KNIGHT_HOME", str(Path(repo).parent))
     assert paths.unplaced(f"{repo}/profiles/x.yaml") == f"{paths.REPOSITORY_WORDS}/profiles/x.yaml"

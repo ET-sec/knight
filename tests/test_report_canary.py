@@ -93,19 +93,30 @@ def test_every_issued_marker_is_met_by_the_walk_or_dropped_by_its_parser(made):
 
 def test_every_issued_marker_is_judged(made):
     # Every value the canary issued ends in exactly one bucket: an S value in the full tier and held out of
-    # the sanitized one, an O or T value in both, a W value in the full tier alone, a value its parser dropped in neither, or a named excuse.
+    # the sanitized one, an O or T value in both, a W value in the full tier alone, a value its parser
+    # dropped or the report leaves unsaid in neither, or a named excuse.
     assert canary.judge(made, list(made.ledger.issued.values())) == []
 
 
 def test_the_judge_names_a_typed_reason_the_sanitized_tier_prints(made):
     # A halt's reason and login, and a rejection's reason, stood in the sanitized tier as typed.
-    typed = [i for i in made.ledger.issued.values() if i.cls == "W"]
-    assert {(i.source, i.kind) for i in typed} == {("halt", "name"), ("halt", "text"), ("rejection", "text")}
+    typed = [i for i in made.ledger.issued.values() if i.cls == "W" and i.value not in made.ledger.unsaid]
+    assert {(i.source, i.kind) for i in typed} == {("halt", "text"), ("rejection", "text")}
     assert canary.judge(made, typed) == []
     said = canary.judge(dataclasses.replace(made, sanitized=made.full), typed)
     assert len(said) == len(typed) and all(p.endswith("the sanitized tier holds what a person typed") for p in said)
     said = canary.judge(dataclasses.replace(made, full=made.sanitized), typed)
     assert len(said) == len(typed) and all("its channel did not render" in p for p in said)
+
+
+def test_who_halted_in_either_tier_fails(made):
+    # The judge itself names the name of a halt's entry when a tier prints it.
+    (halter,) = made.ledger.unsaid
+    issued = [made.ledger.issued[halter]]
+    assert canary.judge(made, issued) == []
+    for tier in ("full", "sanitized"):
+        told = dataclasses.replace(made, **{tier: getattr(made, tier) + halter.encode()})
+        assert ["a tier holds it" in p for p in canary.judge(told, issued)] == [True], tier
 
 
 def test_a_planted_marker_the_walk_never_met_fails(made):

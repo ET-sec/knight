@@ -255,6 +255,7 @@ def shared(folder: Path) -> bool:
 # (report._knights_words), for a chain written before.
 KNIGHT_HOME_WORDS = "<Knight home>"
 REPOSITORY_WORDS = "<repository>"
+VMS_WORDS = "<virtual machines>"
 HOME_FOLDER_WORDS = "~"
 # A place is replaced only where it stands whole and where a message of the system or a tool puts a path: at the start
 # of the text, after a space, a quote, a backtick, an opening bracket, brace or angle bracket, a pipe, an equals sign,
@@ -280,8 +281,9 @@ PLACE_PARTS_MIN = 3
 
 def machine_places() -> list[tuple[str, str]]:
     """Each place on this machine a recorded reason must not name, with the fixed words that stand for it, longest text
-    first: the Knight home, the repository root and the user's home folder, each as given and with its links followed.
-    A place that cannot be found is left out, and so is one of fewer than PLACE_PARTS_MIN parts, so this never raises:
+    first: the Knight home, the repository root, the folder of Knight's virtual machines, whose Docker sockets a daemon's
+    error names, and the user's home folder, each as given and with its links followed.
+    One that is two of these keeps the words of the first. A place that cannot be found is left out, and so is one of fewer than PLACE_PARTS_MIN parts, so this never raises:
     the halt's own entries pass through it. audit.append works them out once, before it takes the chain's lock."""
     found: dict[str, str] = {}
 
@@ -290,7 +292,12 @@ def machine_places() -> list[tuple[str, str]]:
 
         return gate.repo_root()
 
-    for get, words in ((lambda: home(strict=False), KNIGHT_HOME_WORDS), (repository, REPOSITORY_WORDS), (Path.home, HOME_FOLDER_WORDS)):
+    def machines() -> Path:
+        from knight import confine  # read only when a reason is written, as the repository's module is
+
+        return confine.lima_home()
+
+    for get, words in ((lambda: home(strict=False), KNIGHT_HOME_WORDS), (repository, REPOSITORY_WORDS), (Path.home, HOME_FOLDER_WORDS), (machines, VMS_WORDS)):
         try:
             place = get()
             forms = [str(place), str(place.resolve())]

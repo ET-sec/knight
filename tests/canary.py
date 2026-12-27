@@ -116,6 +116,8 @@ class Ledger:
         self.three = 0
         # The markers a parser kept no field for, each with that parser: they never reached a record.
         self.dropped: dict[str, str] = {}
+        # A value the report reads and prints in neither tier, with why (who a halt's entry names).
+        self.unsaid: dict[str, str] = {}
         # The fixture leaves `Marker` left unmarked as Knight's or the clock's own, by shape (`own_shape`).
         self.own: collections.Counter[str] = collections.Counter()
 
@@ -1072,7 +1074,9 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
     audit.append(ENGAGEMENT, "authorization_revoked", {"entry": RANGE, "reason": reason, "containers_killed": [], "kill_error": None})
     audit.append(ENGAGEMENT, "lane_stopped", {"lane": "web", "call": 2, "run_id": "z1", "target": host, "reasons": [f"{host} is a flagged decoy"],
                                               "containers_killed": [], "kill_error": None})
-    halt = audit.append(ENGAGEMENT, "halt", {"by": ledger.issue("W", "halt", "name"), "reason": ledger.issue("W", "halt", "text")})
+    halter = ledger.issue("W", "halt", "name")
+    ledger.unsaid[halter] = "from knight.report/14 on a halt's line names nobody"
+    halt = audit.append(ENGAGEMENT, "halt", {"by": halter, "reason": ledger.issue("W", "halt", "text")})
     audit.append(ENGAGEMENT, "resume", {"operator": ledger.issue("O", "operator", "name"), "halt_entry": halt["seq"]})
     pause = audit.append(ENGAGEMENT, "injection_suspected", {"refusals": [1, 2, 3], "threshold": 3, "run_ids": ["z1"]})
     audit.append(ENGAGEMENT, "pause_acknowledged", {"pause_entry": pause["seq"], "run_id": "z1", "operator": ledger.issue("O", "operator", "name")})
@@ -1183,8 +1187,8 @@ def named(i: Issued, ledger: Ledger) -> str:
 def judge(c: Canary, issued: list[Issued], slashless: bool = False) -> list[str]:
     """What is wrong with each value: an S value the walk never met, the full tier does not hold or the sanitized tier
     holds; an O or T value whose channel did not render in both tiers; a W value the full tier does not hold or the
-    sanitized tier holds; a dropped one that reached anything. With
-    `slashless`, only an S path's form without its leading slash is searched for in the sanitized tier."""
+    sanitized tier holds; a dropped one that reached anything; an unsaid one a tier
+    holds. With `slashless`, only an S path's form without its leading slash is searched for in the sanitized tier."""
     met = "\n".join(leaf for _r, _a, leaf in c.walked).lower()
     channels = "\n".join(leaf for _r, _a, leaf in c.read).lower()
     full, clean = searched(c.full), searched(c.sanitized)
@@ -1197,6 +1201,10 @@ def judge(c: Canary, issued: list[Issued], slashless: bool = False) -> list[str]
             continue
         if k not in (met if i.cls == "S" else channels):
             out.append(f"{name}: planted, and the walk never met it: the report read it through a reader the test does not spy on")
+        if i.value in c.ledger.unsaid:
+            if k in full or k in clean:
+                out.append(f"{name}: a tier holds it, and {c.ledger.unsaid[i.value]}")
+            continue
         if i.excuse == VERSION:
             # The version is the one target byte the report keeps. It prints in exactly the two section 4 version slots,
             # "version <v>, auth_required ...", on the Affected line and the Probed again line, in both tiers. On the

@@ -3390,7 +3390,7 @@ def test_the_halt_commands_help_and_the_row_on_older_chains_say_which_tier_print
     assert "printed in both tiers" not in source and "printed in the full tier of the report" in source
     limits = (ROOT / "docs/engineering/known-gaps.md").read_text()
     assert "section 8 of both tiers" not in limits
-    assert "section 8 of the report prints it, up to `knight.report/10` in both tiers and from `knight.report/11` on in the full tier alone" in limits
+    assert "section 8 of the report prints it, up to `knight.report/10` in both tiers, in `/11` and `/12` in the full tier alone, and from `knight.report/14` on in neither" in limits
 
 
 def test_the_pages_say_how_a_clients_name_must_be_written_to_be_hidden():

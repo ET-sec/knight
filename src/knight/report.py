@@ -996,7 +996,7 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
     if renderer in NO_OPEN_STARTS:
         sections = _as_before(sections)
     if renderer not in NO_PLACES:
-        sections = _knights_words(sections, paths.machine_places())
+        sections = _knights_words(sections, _places(renderer))
     named = frozenset(str(name).lower() for name in (verified_scope.get("operator"), notes.data["tester"]["name"]))
     hidden = (*_hidden(entries, verified_scope, found, renderer, named), *_record_values([*calls, *failed], osint, found, _kept_in(sections), renderer),
               *refused_inputs, *_unsaid(typed, _record_words(osint, found) | _kept_in(sections)),
@@ -1230,6 +1230,8 @@ def _refused_inputs(reader: records.Reader, entries: list[dict[str, Any]], rende
     read refuses the report, as for any other call."""
     if renderer in NO_PLACES:
         return []
+    # Whatever the renderer, an entry may be from before Knight wrote the machines' folder as fixed words, or from after.
+    places = (_places(RENDERER), _places(NO_COUNTS[-1]))
     out: list[Value] = []
     for e in entries:
         d = e.get("data")
@@ -1249,7 +1251,7 @@ def _refused_inputs(reader: records.Reader, entries: list[dict[str, Any]], rende
             # the report prints elsewhere. A stopped lane's sentence alone may hold another call's words.
             learned = [text for text in (*texts, call.get("profile")) if isinstance(text, str) and not loot.FIELD_NAME.fullmatch(text)]
             learned += _keys_and_strings(call["target"]) if d.get("target") == loot.UNSEARCHED else []
-            out += [Value(s, UNCATALOGUED_KIND) for text in learned for s in (repr(text)[1:-1], paths.unplaced(repr(text))[1:-1], text) if s and not _short(s)]
+            out += [Value(s, UNCATALOGUED_KIND) for text in learned for s in (repr(text)[1:-1], *(paths.unplaced(repr(text), known)[1:-1] for known in places), text) if s and not _short(s)]
             continue
         withheld: list[str] = []
         if call is not None and any(loot.TYPED in r for r in [*said, d.get("target"), d.get("profile")] if isinstance(r, str)):
@@ -1261,7 +1263,9 @@ def _refused_inputs(reader: records.Reader, entries: list[dict[str, Any]], rende
             withheld = loot.typed_secrets(call) or ([] if others else texts)
             texts += [text for field in ("target", "profile") if d.get(field) == loot.TYPED for text in _keys_and_strings(call.get(field))]
         for text in texts:
-            quoted = [q for q in dict.fromkeys((repr(text), paths.unplaced(repr(text)))) if any(q in r for r in said) or text in withheld]
+            quoted = [q for q in dict.fromkeys((repr(text), *(paths.unplaced(repr(text), known) for known in places))) if any(q in r for r in said) or text in withheld]
+            # And as this version prints it: an older entry can hold as typed what is printed with the places as fixed words.
+            quoted += [] if renderer in NO_COUNTS else [paths.unplaced(q, places[0]) for q in quoted]
             out += [Value(s, UNCATALOGUED_KIND) for s in dict.fromkeys([*(q[1:-1] for q in quoted), *([text] if quoted else [])])
                     if s and not _short(s)]
     return list(dict.fromkeys(out))
@@ -6032,6 +6036,9 @@ def _stop_parts(kind: str, d: dict[str, Any], renderer: str = RENDERER) -> list[
         return ["the halt at entry ", _v(d.get("halt_entry"), "text"), " did not confirm every container stopped",
                 "".join(f", {c}" for c in causes), "; the reason gives every cause: ", _v(d.get("reason"), REASON), "."]
     if kind == "halt":
+        # An older entry names the operating system's user; from knight.report/14 on neither tier does.
+        if renderer not in NO_COUNTS:
+            return ["halt by the operator's account on this machine: ", _typed(d.get("reason"), renderer), "."]
         return ["halt by ", _v(d.get("by"), "name" if renderer in NO_WITHHELD else LOGIN), ": ", _typed(d.get("reason"), renderer), "."]
     if kind == "resume":
         return ["resume by ", _v(d.get("operator"), "name"), ", lifting the halt at entry ", _v(d.get("halt_entry"), "text"), "."]
@@ -7448,6 +7455,8 @@ def claim_ids(model: Model) -> dict[Claim, str]:
 SANITIZED_NOTE = ("In this tier hosts and addresses are H- and A- handles, and paths and parameter names are P- handles, each made under "
                   "this engagement's key and not reversible without it. A session value shows only its kind. Evidence excerpts, attacks, "
                   "reproduce steps, image digests, scope entries, resolved addresses, OSINT names and the machine-only appendix are left out.")
+# What the note says from knight.report/14 on of the names it does not hide.
+IDS_NOTE = " The engagement's id and the run ids are printed as they were typed, so an id that names a client names it here."
 # What the sanitized tier's note adds when a line of it names an AI endpoint by its handle (AI_ENDPOINT_KIND); a tier
 # with no such line says nothing of it, so the note of every other report is the bytes it was.
 AI_ENDPOINT_NOTE = " A section 7 or section 9 line names an AI endpoint by an E- handle of its scope id, made under the same key."
@@ -7487,7 +7496,7 @@ def render(model: Model, tier: str) -> bytes:
         "",
         markdown_text(f"Tier: {tier}. Renderer: ") + markdown_code(model.renderer) + markdown_text("."),
         "",
-        *([markdown_text(SANITIZED_NOTE + (AI_ENDPOINT_NOTE if _names_kind(model, AI_ENDPOINT_KIND) else "")
+        *([markdown_text(SANITIZED_NOTE + ("" if model.renderer in NO_COUNTS else IDS_NOTE) + (AI_ENDPOINT_NOTE if _names_kind(model, AI_ENDPOINT_KIND) else "")
                          + (MCP_SERVER_NOTE if _names_kind(model, MCP_SERVER_KIND) else "")
                          + (GARAK_PROBE_NOTE if _names_garak_probe(model) else "")), ""] if tier == "sanitized" else []),
         markdown_text(f"As of audit chain entry {model.head['seq']}, hash ") + markdown_code(model.head["hash"])
@@ -8316,6 +8325,12 @@ def _home_words(text: str) -> str:
     return HOME_SHAPE.sub(lambda m: paths.HOME_FOLDER_WORDS + m.group(0)[-1], text)
 
 
+def _places(renderer: str) -> list[tuple[str, str]]:
+    """The places on this machine renderer version `renderer` hides: from knight.report/14 on the folder of Knight's virtual
+    machines too, so a report an earlier one wrote renders and lints as it did."""
+    return [(place, words) for place, words in paths.machine_places() if renderer not in NO_COUNTS or words != paths.VMS_WORDS]
+
+
 def _knights_words(sections: tuple[Section, ...], places: list[tuple[str, str]]) -> tuple[Section, ...]:
     """`sections` with each value of kind `text` or REASON, Knight's own words, passed through paths.unplaced: from
     knight.report/8 on a place on this machine prints as fixed words in both tiers. A target's value is
@@ -8517,12 +8532,12 @@ def _rule_11(model: Model | None, engagement: str, renderer: str, tier: str, lin
 def _placed(model: Model, lines: list[str], marks: list[int], sanitized: bool) -> list[str]:
     """Rule 11, from knight.report/8 on: Knight's own words, the values of kind
     `text` and REASON in `model` as rendered again, and the tester's prose hold no place on the machine that lints the
-    report, its Knight home, repository or user's home folder (paths.machine_places), and in the sanitized tier the
+    report, its Knight home, repository, user's home folder or, from knight.report/14 on, its virtual machines' folder (`_places`), and in the sanitized tier the
     tester's prose holds no home folder's shape (HOME_SHAPE), which that tier writes as fixed words in Knight's own.
     A target's value is never searched, and nothing the chain holds can refuse the sanitized tier for a shape, so
     neither a target nor a call's text can keep a report from linting. One problem for each line, naming the line and
     whether a place or a shape was found, never the path."""
-    places = paths.machine_places()
+    places = _places(model.renderer)
 
     def found(text: str, prose: bool) -> str | None:
         if paths.unplaced(text, places) != text:

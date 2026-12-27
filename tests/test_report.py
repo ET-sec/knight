@@ -2382,13 +2382,47 @@ def test_a_halt_and_a_lane_stop_are_listed_under_stops(home, signed, idle_daemon
     rows = fact_lines(raw, 8)
     shown = [r[0] for r in rows]
     assert shown == [
-        f"At audit chain entry {halt['seq']}, written {halt['time']}: halt by tester: drill.",
+        f"At audit chain entry {halt['seq']}, written {halt['time']}: halt by the operator's account on this machine: drill.",
         f"At audit chain entry {lane['seq']}, written {lane['time']}: lane web stopped after a call to decoy.lab.test: the target is a flagged decoy.",
         f"At audit chain entry {revoke['seq']}, written {revoke['time']}: the run credential of run z1 was revoked: the owner's proof went stale; cause proof_stale.",
         f"At audit chain entry {repair['seq']}, written {repair['time']}: the audit chain was repaired by op: a torn tail of 17 bytes after entry {halt['seq']} was cut.",
     ]
     assert [seqs_of(raw, cid) for _shown, cid in rows] == [{halt["seq"]}, {lane["seq"]}, {revoke["seq"]}, {repair["seq"]}]
     assert {index_rows(raw)[cid][1] for _s, cid in rows} == {"`stop`"}
+
+
+def test_no_tier_names_who_halted_by_the_user_name_an_older_entry_holds(home, signed, idle_daemons):
+    # The operating system's user name stood in both tiers. A report an earlier renderer wrote keeps it.
+    scan()
+    audit.halt(ENGAGEMENT, "drill", "quillfeather")
+    raws = render_and_lint(signed, importlib.import_module("knight.report").RENDERER)
+    for tier, raw in raws.items():
+        assert b"quillfeather" not in raw and b"halt by the operator" in raw, tier
+    assert "halt by quillfeather: drill." in text_of(render_and_lint(signed, TEN)["full"])
+
+
+def test_the_sanitized_tier_says_that_the_engagements_id_and_run_ids_stay(home, signed):
+    report = importlib.import_module("knight.report")
+    scan()
+    said = report.markdown_text(report.IDS_NOTE).encode()
+    raws = render_and_lint(signed, report.RENDERER)
+    assert said in raws["sanitized"] and said not in raws["full"]
+    assert said not in render_and_lint(signed, TEN)["sanitized"]
+
+
+def test_both_tiers_write_the_virtual_machines_folder_as_fixed_words(home, signed, monkeypatch):
+    # Its Docker socket stands in a daemon's error, and the folder names a drive of the operator's machine.
+    scan()
+    # Written while the folder was another one, as an entry from before Knight knew the place holds it.
+    monkeypatch.setenv("LIMA_HOME", "/Volumes/Other/vms")
+    audit.append(ENGAGEMENT, "credential_renew_failed", {"run_id": "z1", "attempt": 1, "failure_class": "infra_transient",
+                                                         "reason": "cannot dial unix:///Volumes/Quill/vms/knight-net/sock/docker.sock"})
+    assert "/Volumes/Quill" in audit.read_text(ENGAGEMENT)
+    monkeypatch.setenv("LIMA_HOME", "/Volumes/Quill/vms")
+    for tier, raw in render_and_lint(signed, importlib.import_module("knight.report").RENDERER).items():
+        assert b"/Volumes/Quill" not in raw, tier
+    assert b"/Volumes/Quill" in render_and_lint(signed, TEN)["full"].replace(b"\\", b"")
+
 
 
 # M5 close, D-M2 (a): a halt that did not confirm every container stopped writes a halt_incomplete entry after it, and
@@ -2407,7 +2441,7 @@ def test_an_incomplete_halt_is_listed_under_stops_with_its_daemons_and_its_reaso
     raw = rendered(signed)
     rows = fact_lines(raw, 8)
     assert [r[0] for r in rows] == [
-        f"At audit chain entry {halt['seq']}, written {halt['time']}: halt by tester: drill.",
+        f"At audit chain entry {halt['seq']}, written {halt['time']}: halt by the operator's account on this machine: drill.",
         f"At audit chain entry {incomplete['seq']}, written {incomplete['time']}: the halt at entry {halt['seq']} did not confirm every "
         "container stopped, 2 daemons that hold this engagement's recorded work were not reached, no Docker daemon was reached; "
         "the reason gives every cause: the Docker daemon lab at unix:///run/lab.sock did not answer.",
@@ -2440,9 +2474,9 @@ def test_an_incomplete_halt_is_listed_under_stops_with_its_daemons_and_its_reaso
     assert "unix:///run/lab.sock" in full.decode() and "unix:///run/lab.sock" not in clean.decode()
     assert ("did not confirm every container stopped, 2 daemons that hold this engagement's recorded work were not reached, "
             f"no Docker daemon was reached; the reason gives every cause: {report.REASON_WITHHELD}") in text_of(clean)
-    # A report signed under an older renderer renders section 8 as it did: the halt line alone.
+    # A report signed under an older renderer renders section 8 as it did: the halt line alone, with who the entry names.
     old = report.render(report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=SIX), "full")
-    assert [r[0] for r in fact_lines(old, 8)] == [rows[0][0]]
+    assert [r[0] for r in fact_lines(old, 8)] == [f"At audit chain entry {halt['seq']}, written {halt['time']}: halt by tester: drill."]
 
 
 # M5 close, D-M2 (b): a lane stop whose kill failed or left containers printed its reasons alone. knight.report/7 adds
@@ -10771,6 +10805,33 @@ def test_rule_11_reads_knights_words_for_a_home_folder_and_never_a_targets_value
     kept, _entry = report.write(clean_model, "sanitized", clean)
     assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == []
     assert shaped in text_of(full) and "~/.knight/knight.toml" in text_of(clean) and shaped not in text_of(clean)
+
+
+# The machines' folder became a place of its own, and a refused input is learned by finding it in its reason. An entry
+# from before holds it in the home folder's words, so both spellings are looked for, or the sanitized tier prints the input.
+def test_a_refused_input_in_the_machines_folder_is_found_in_a_reason_from_before_it_was_a_place(home, signed, monkeypatch):
+    typed = "/srv/al/own/lima/disk.img"
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: Path("/srv/al/own")))
+    monkeypatch.setenv("LIMA_HOME", "/Volumes/Other/vms")
+    old = refused_call(reasons=(f"unknown input {typed!r}; this profile takes passive, target",), run_id="input", inputs={typed: 1})
+    assert "'~/lima/disk.img'" in old["data"]["reasons"][0]
+    monkeypatch.setenv("LIMA_HOME", "/srv/al/own/lima")
+    for renderer in (importlib.import_module("knight.report").RENDERER, TEN):
+        raws = render_and_lint(signed, renderer)
+        assert "~/lima/disk.img" in text_of(raws["full"]) and "disk.img" not in text_of(raws["sanitized"]), renderer
+
+
+# The same with the folder on a drive, outside the home folder, as Knight's own default is. The old entry holds the
+# path as typed and version 14 prints it with the fixed words, so the input is learned in the spelling printed as well.
+def test_a_refused_input_in_a_machines_folder_on_a_drive_is_found_as_the_report_prints_it(home, signed, monkeypatch):
+    typed = "/Volumes/Quill/vms/quillword.img"
+    monkeypatch.setenv("LIMA_HOME", "/Volumes/Other/vms")
+    old = refused_call(reasons=(f"unknown input {typed!r}; this profile takes passive, target",), run_id="input", inputs={typed: 1})
+    assert repr(typed) in old["data"]["reasons"][0]
+    monkeypatch.setenv("LIMA_HOME", "/Volumes/Quill/vms")
+    for renderer, printed in ((importlib.import_module("knight.report").RENDERER, "<virtual machines>/quillword.img"), (TEN, typed)):
+        raws = render_and_lint(signed, renderer)
+        assert printed in text_of(raws["full"]) and "quillword" not in text_of(raws["sanitized"]), renderer
 
 
 # Three cases: a call whose own text names an

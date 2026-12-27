@@ -69,6 +69,9 @@ NOT_ROWS = {
             "it copies the web row of the findings lane table, a findings.Lane, with counting parts",
         "stand_in": "it copies the web row of the findings lane table, a findings.Lane, as a second row, lane zz",
     },
+    "test_report_canary.py": {
+        "test_who_halted_in_either_tier_fails": "it copies what the canary's run left, a canary.Made, with a name added to one tier",
+    },
 }
 
 def _name(func: ast.expr) -> str | None:

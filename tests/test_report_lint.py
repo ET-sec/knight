@@ -1200,7 +1200,7 @@ def test_the_shareable_copy_withholds_a_typed_reason_and_says_the_full_report_ho
     assert typed in " ".join(report()._split(full.read_text(encoding="utf-8").split("\n")[n - 1])[0]), as_read(full, n)
     shown = clean.read_text(encoding="utf-8")
     assert not any(word in shown for word in ("payroll", "shop.other", "other.corp", "jdoe", "fileserver", "srv.lan1", "same page", "asked", "kept on"))
-    assert report().REASON_WITHHELD in as_read(clean, m) and (kind != "halt" or "halt by the operator's login" in as_read(clean, m))
+    assert report().REASON_WITHHELD in as_read(clean, m) and (kind != "halt" or "halt by the operator's account" in as_read(clean, m))
     assert lint(clean, signed) == []
     # The versions before keep their bytes: the login name stands there.
     _full, old = rendered_at(signed, LAST_BEFORE, pub=signed[1])
