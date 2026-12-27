@@ -791,6 +791,17 @@ def test_a_file_of_jobs_that_names_a_field_twice_is_refused(tmp_path, lines):
     assert ci_mode.load(path) == [json.loads(good)] * 2
 
 
+@pytest.mark.parametrize("text", ["[" * 100_000 + "]" * 100_000, '{"note": ' * 100_000 + "1" + "}" * 100_000, '[{"note": ' + "9" * 5000 + "}]"],
+                         ids=["deep-lists", "deep-objects", "a-number-too-long"])
+def test_a_file_of_jobs_no_reader_takes_is_refused_in_words(tmp_path, text):
+    # Failed before: Python's own error left ci.load, and the job log named its type alone.
+    path = tmp_path / "jobs"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ci_mode.CiError) as refused:
+        ci_mode.load(path)
+    assert str(refused.value) == f"the calls file {path} holds a value nested too deep or a number too long to be read"
+
+
 def write_diff(tmp_path, *changed):
     """The changed paths of a pull request, one per line, as `git diff --name-only` writes them."""
     path = tmp_path / "changed.txt"

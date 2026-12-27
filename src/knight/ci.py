@@ -487,6 +487,8 @@ def load(path: Path) -> list[dict[str, Any]]:
                       "write it once") from exc
     except json.JSONDecodeError as exc:
         raise CiError(f"the calls file {path} is neither JSON nor JSON Lines (line {exc.lineno})") from exc
+    except (ValueError, RecursionError) as exc:
+        raise CiError(f"the calls file {path} holds a value nested too deep or a number too long to be read") from exc
     if not jobs or not all(isinstance(j, dict) for j in jobs):
         raise CiError(f"the calls file {path} holds no jobs, or an entry that is not an object")
     return jobs

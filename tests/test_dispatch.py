@@ -227,6 +227,18 @@ def test_a_file_of_calls_that_cannot_be_read_is_refused_in_one_line(monkeypatch,
     assert capsys.readouterr().err == f"refuse: {path} {why}\n"
 
 
+@pytest.mark.parametrize("more", [[], ["--dry-run"], ["--detach"]], ids=["run", "dry-run", "detach"])
+@pytest.mark.parametrize(("folder", "error"), [(False, "FileNotFoundError"), (True, "IsADirectoryError")], ids=["missing", "a-folder"])
+def test_a_file_of_calls_that_is_not_there_is_refused_in_one_line(monkeypatch, signed, tmp_path, capsys, folder, error, more):
+    # A mistyped name is the likeliest slip of all. Failed before: knight run and its dry run ended in a Python traceback.
+    monkeypatch.setattr(run, "execute", lambda c, *a, **k: pytest.fail("a call ran"))
+    path = tmp_path / "calls.json"
+    if folder:
+        path.mkdir()
+    assert cli.main(["run", "--scope", str(signed[0]), "--pub", str(signed[1]), "--calls", str(path), *more]) == 2
+    assert capsys.readouterr().err == f"refuse: {path} cannot be read ({error})\n"
+
+
 def test_cli_batch_rejects_mixed_flags_and_empty_files(signed, tmp_path, capsys):
     path = tmp_path / "calls.json"
     path.write_text("[]")
