@@ -320,7 +320,8 @@ def test_a_disguised_profile_must_be_a_browser_profile(catalog):
 
 
 def test_a_disguised_profiles_key_that_is_present_and_null_is_refused(catalog):
-    assert catalog(lambda t: t["stealth"].update(disguised_profiles=None)) == [DNULL.format(name="stealth")]
+    # With no mark the crawl is no longer held to a signature of its own by it, and the checker says that too.
+    assert catalog(lambda t: t["stealth"].update(disguised_profiles=None)) == [DNULL.format(name="stealth"), catalog.mod._web_exploit_unsigned("stealth", "crawl")]
 
 
 @pytest.mark.parametrize("cls", ["recon", "scan", "analyze", "verify", "capture"])

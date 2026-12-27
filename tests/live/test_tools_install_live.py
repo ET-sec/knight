@@ -73,10 +73,10 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("proxy", "proxy", "MIT", "https://github.com/python-hyper/h11"))
 # The tools this install verifies against a pinned signer, and the ones it takes exempt by name with no identity.
 VERIFIED, EXEMPT = ("nmap", "naabu", "web-cache-vulnerability-scanner"), ("zap", "playwright", "scrapling", "garak", "mcp-scan",
-                                                                         "pyrit", "smugglex", "proxy")
-# The screen's tools the install refuses in words, fetching and building nothing: the catalog calls each of them proposed and
-# supply.PROPOSED_AGREED holds no yes to one.
-REFUSED = ("invoke-atomic", "stealth")
+                                                                         "pyrit", "smugglex", "stealth", "proxy")
+# The screen's tools the install refuses in words, fetching and building nothing: the catalog calls it proposed and
+# supply.PROPOSED_AGREED holds no yes to it.
+REFUSED = ("invoke-atomic",)
 LOCK_HASH = re.compile(r"^Lock hash: ([0-9a-f]{64})$", re.MULTILINE)
 
 

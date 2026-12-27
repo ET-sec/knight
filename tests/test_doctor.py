@@ -1464,10 +1464,10 @@ def test_the_tools_row_names_a_missing_gpgv_an_uninstalled_tool_and_a_moved_id(t
     # (default D-A), so the row wants every one. smugglex installs
     # exempt by name too, and the Web Cache Vulnerability Scanner installs as naabu does, by its go.sum,
     # so no listed tool is not installable.
-    assert "not installed: nmap, naabu, zap, playwright, scrapling, garak, pyrit, mcp-scan, smugglex, " \
+    assert "not installed: nmap, naabu, zap, playwright, stealth, scrapling, garak, pyrit, mcp-scan, smugglex, " \
            "web-cache-vulnerability-scanner, proxy; run knight tools install" in row.detail
-    # The catalog calls stealth and invoke-atomic proposed and nobody agreed to their install, so they are a note and not asked for.
-    assert "not installable yet: stealth, invoke-atomic, whose install Knight's maintainer has not agreed to yet" in row.detail
+    # The catalog calls invoke-atomic proposed and nobody agreed to its install, so it is a note and not asked for.
+    assert "not installable yet: invoke-atomic, whose install Knight's maintainer has not agreed to yet" in row.detail
     # gpgv found, and each tool installed with the id the daemon still holds.
     gpgv = tmp_path / "bin" / "gpgv"
     gpgv.parent.mkdir()
@@ -1486,9 +1486,9 @@ def test_the_tools_row_names_a_missing_gpgv_an_uninstalled_tool_and_a_moved_id(t
     paths.replace_private(supply.manifest_path(), json.dumps(rows).encode())
     row = doctor.tools_installed(repo, daemon)
     assert row.status == doctor.OK, row
-    assert "nmap, naabu, zap, playwright, scrapling, garak, pyrit, mcp-scan, smugglex, web-cache-vulnerability-scanner, " \
+    assert "nmap, naabu, zap, playwright, stealth, scrapling, garak, pyrit, mcp-scan, smugglex, web-cache-vulnerability-scanner, " \
            "proxy installed" in row.detail
-    assert "not installable yet: stealth, invoke-atomic, whose install Knight's maintainer has not agreed to yet" in row.detail and "invoke-atomic installed" not in row.detail
+    assert "not installable yet: invoke-atomic, whose install Knight's maintainer has not agreed to yet" in row.detail and "invoke-atomic installed" not in row.detail
     # A tool with no identity that is off the exempt list is named as not installable yet, and asked nothing of; naabu
     # and the Web Cache Vulnerability Scanner pin the checksum database's key, so they install.
     with monkeypatch.context() as off:

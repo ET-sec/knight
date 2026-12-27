@@ -10,8 +10,7 @@ import data.knight.gate_test as g
 # name. A disguised call is signed-only: no standing entry, autonomy level or allow_never_auto entry runs it. And no plan
 # proposes one: a call that names a plan, and an approval the harness expanded from a signed plan batch, are refused.
 #
-# The real row is proposed until commit 6, so these tests run over the row as commit 6 makes it: current. Each
-# refusal test also runs the same call with the mark taken off, which passes, so the disguised rule is what refuses it.
+# Each refusal test also runs the same call with the mark taken off, which passes, so the disguised rule is what refuses it.
 # Each test failed before the fix: the gate had no disguised_call.
 #
 # The row is written out here, so the tests hold whatever the real row's notes say; test_the_stand_in_is_the_real_row_but_its_status
@@ -86,14 +85,17 @@ planned_reason := "stealth/crawl disguises its traffic as a person's browser, so
 
 batch_reason := "stealth/crawl disguises its traffic as a person's browser, so a signed plan batch never approves it: knight approve --call for this one call"
 
-test_the_real_row_is_marked_disguised_and_proposed if {
+test_the_real_row_is_marked_disguised_and_current if {
 	data.catalog.tools.stealth.disguised_profiles == ["crawl"]
 	data.catalog.tools.stealth.browser_profiles == ["crawl"]
 	data.catalog.tools.stealth.profiles.crawl == "exploit"
-	data.catalog.tools.stealth.status == "proposed"
+	data.catalog.tools.stealth.status == "current"
 
-	# While it is proposed, even its own signature runs nothing.
-	not gate.allow with input as signed with data.scope as accepted with time.now_ns as g.noon
+	# Its own signature runs it. Unsigned, planned or from a batch, or on a target the scope does not accept, it is refused.
+	gate.allow with input as signed with data.scope as accepted with time.now_ns as g.noon
+	not gate.allow with input as crawl with data.scope as accepted with time.now_ns as g.noon
+	not gate.allow with input as from_batch with data.scope as accepted with time.now_ns as g.noon
+	not gate.allow with input as signed with data.scope as g.scope with time.now_ns as g.noon
 }
 
 test_the_stand_in_is_the_real_row_but_its_status if {

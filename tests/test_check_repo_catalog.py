@@ -1821,6 +1821,29 @@ def test_a_web_exploit_profile_that_lists_data_change_or_credential_use_passes(c
     assert check(_second_web_exploit_profile(tool_effects=[effect])) == []
 
 
+def test_the_disguised_mark_alone_holds_the_crawl_to_its_own_signature_and_without_it_the_crawl_is_refused(check):
+    """The gate runs a profile under disguised_profiles on its own signed approval alone (gate.rego disguised_call), so the
+    crawl, which changes no data and uses no credential, passes by its mark. Failed before the check read the mark."""
+    assert check() == []
+
+    def unmarked(tools):
+        tools["stealth"].pop("disguised_profiles")
+
+    def beside(tools):
+        tools["stealth"]["profiles"]["plain"] = "exploit"
+        tools["stealth"]["planned_profiles"] = ["plain"]
+
+    assert check.mod._web_exploit_unsigned("stealth", "crawl") in check(unmarked)
+    # What the check rests on: the gate's own tests, by name, that refuse a disguised call without a signature of its own.
+    held = (REPO / "policy" / "gate_stealth_test.rego").read_text(encoding="utf-8")
+    source = (REPO / "scripts" / "check_repo.py").read_text(encoding="utf-8")
+    for name in ("test_a_disguised_call_is_signed_only_at_every_level", "test_a_disguised_profile_of_any_class_is_signed_only_at_every_level"):
+        body = held.split(f"\n{name} if {{\n", 1)[1].split("\n}\n", 1)[0]
+        assert "not allowed(" in body and "signed_only_reason" in body and name in source, name
+    # The mark covers the profile it names and no other of the tool.
+    assert check(beside) == [check.mod._web_exploit_unsigned("stealth", "plain")]
+
+
 def _bare_ffuf(**keys):
     """An edit that takes ffuf's profiles map away, so it is a proposed web exploit tool with no profiles and no profile
     file, then sets `keys` on it."""
