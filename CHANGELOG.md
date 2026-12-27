@@ -6,6 +6,9 @@ Each line is one merged pull request, with its merge date and a link to its last
 
 ### Added
 
+- Knight signs in to the bundled lab as a test account, walks the steps you typed, and walks them again with one step left out. It also reads one object as two accounts. Each call needs your signature, and a person confirms these findings.
+- The disguised crawl runs in the bundled lab. Each call needs a signature typed for that one call.
+- `knight read` counts a model's verdict on a reply only when the words it quotes are found in that reply.
 - `knight campaign watch` shows a running engagement on one screen, and `knight pause` holds a campaign loop until you continue it.
 - On Linux, Knight reads a tool's output in a separate process with limits, and the kernel refuses all but 19 system calls for it.
 - Reports show the request behind each confirmed web attack, what the check compared, and the cleanup still owed.
@@ -22,6 +25,7 @@ Each line is one merged pull request, with its merge date and a link to its last
 
 ### Fixed
 
+- A header line with a long run of spaces no longer holds the broker for over a second.
 - Four security fixes. Knight checks a client's signature with the system's own `ssh-keygen` and never with one found on `PATH`. The signing page takes only an answer its own page asked for. An error from the policy engine is cut to 2,000 characters in a refusal. How a finding is replayed is read from the verified audit chain alone.
 - Twenty three fixes to refusals, records and tool handling. Among them: an excluded organization, network or account now refuses a public lookup, no tool container leaves a core file, and a second look settles a web finding only at an address it was seen at.
 - A stop signal now always ends the relay and Knight's background service. In rare cases it went unheard and the process had to be killed, which could lose its last record.
