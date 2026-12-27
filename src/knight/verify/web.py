@@ -104,8 +104,6 @@ import yaml
 from knight.verify import VerifyError
 
 TABLE_PATH = "catalog/verification.yaml"
-# The finding schema by the name a refusal gives it, which chains and reports hold, and the file's place in the repository.
-FINDING_SCHEMA = "schemas/finding.schema.json"
 FINDING_SCHEMA_PATH = "config/schemas/finding.schema.json"
 SENDS = 3  # replies one replay call gets back, and the number a verdict needs
 CONTROLS = 1  # control sends a replay of a row that reads the body adds, after the sends (needs_control)
@@ -222,7 +220,7 @@ def schema_kinds(schema: Mapping[str, Any]) -> tuple[str, ...]:
     try:
         kinds = schema["$defs"]["reproduce"]["properties"]["criteria"]["items"]["properties"]["kind"]["enum"]
     except (KeyError, TypeError) as exc:
-        raise VerifyError(f"{FINDING_SCHEMA} does not list the criteria kinds") from exc
+        raise VerifyError(f"{FINDING_SCHEMA_PATH} does not list the criteria kinds") from exc
     return tuple(kinds)
 
 
@@ -231,7 +229,7 @@ def _criterion_problems(at: str, c: Any, kinds: Sequence[str], markers: Sequence
         return [f"{at}: a criterion is a mapping of exactly kind, name and value"]
     kind, name, value = c["kind"], c["name"], c["value"]
     if kind not in kinds or kind not in CHECKS:
-        return [f"{at}: kind {kind!r} is not one of {', '.join(kinds)} in {FINDING_SCHEMA}"]
+        return [f"{at}: kind {kind!r} is not one of {', '.join(kinds)} in {FINDING_SCHEMA_PATH}"]
     if not isinstance(name, str) or not isinstance(value, (str, type(None))) or (isinstance(value, str) and len(value) > VALUE_MAX):
         return [f"{at}: {kind} needs a name and a value of at most {VALUE_MAX} characters"]
     if kind == "status_is":

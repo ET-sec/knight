@@ -65,7 +65,7 @@ from typing import Any, NoReturn
 
 import getpass
 
-from knight import __version__, accounts, anchor, approval, audit, authorize, batch, binding, callback, campaign, ci, commit, commitsvc, control, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, loot, notes, observe, onekey, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, supply, tokens, toolkey, tools, verifier
+from knight import __version__, accounts, anchor, approval, audit, authorize, batch, binding, callback, campaign, ci, commit, commitsvc, control, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, layout, loot, notes, observe, onekey, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, supply, tokens, toolkey, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -3242,7 +3242,7 @@ def _tools_list(args: argparse.Namespace) -> int:
         return 0
     for r, found in zip(rows, hashes, strict=True):
         where = "in house" if r["origin"] == "in_house" else f"third party, {r['upstream']}"
-        wrap = f", wrapped by {r['wrapper']}" if r["wrapper"] else ""
+        wrap = f", wrapped by {layout.place(r['wrapper'].rstrip('/'))}/" if r["wrapper"] else ""
         if r["grandfathered"] is not None:
             ready = f"grandfathered until {r['grandfathered']}; knight run refuses it"
         else:

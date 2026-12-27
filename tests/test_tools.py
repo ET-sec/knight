@@ -243,7 +243,11 @@ def test_the_tools_index_says_which_tools_and_lanes_run_today_as_the_catalog_has
 def test_tools_list_shows_origin_and_runnable_profiles(capsys):
     assert cli.main(["tools", "list"]) == 0
     out = capsys.readouterr().out
-    assert "third party, https://github.com/D4Vinci/Scrapling, wrapped by crawler/" in out
+    assert "third party, https://github.com/D4Vinci/Scrapling, wrapped by containers/crawler/" in out
+    # Each wrapper is named by the folder's place in the repository, where a reader finds it.
+    root = Path(__file__).resolve().parents[1]
+    named = [line.rsplit(", wrapped by ", 1)[1] for line in out.splitlines() if ", wrapped by " in line]
+    assert len(named) == sum(1 for r in tools.rows() if r["wrapper"]) and all((root / name).is_dir() for name in named), named
     assert "runs as: web/scrapling/fetch" in out
     assert "runs as: scout/nmap" in out
     assert cli.main(["tools", "list", "--json"]) == 0

@@ -174,9 +174,9 @@ def test_tools_list_text_for_unwrapped_and_profileless_tools(capsys):
     lines = capsys.readouterr().out.splitlines()
     # The catalog names containers/browser/ as Playwright's wrapper, so Burp is the unwrapped one.
     playwright = next(i for i, line in enumerate(lines) if line.startswith("playwright "))
-    assert "wrapped by browser/" in lines[playwright]
+    assert "wrapped by containers/browser/" in lines[playwright]
     nmap = next(i for i, line in enumerate(lines) if line.startswith("nmap "))
-    assert "wrapped by nmap/" in lines[nmap]
+    assert "wrapped by containers/nmap/" in lines[nmap]
     burp = next(i for i, line in enumerate(lines) if line.startswith("burp "))
     assert "wrapped by" not in lines[burp]
     assert lines[burp + 1].strip() == "runs as: nothing yet (no profile file)"

@@ -1187,7 +1187,7 @@ def _append_callback(engagement: str, f: dict[str, Any], source: int, read: dict
         reproduce, verification = findings.callback_blocks(cb, run_id, read["seq"], rdata.get("evidence_sha256"), verdict.result, verdict.reason, audit._now(), seq)
         wrong = findings.problems({**f, "status": to[0], "reproduce": reproduce, "verification": verification})
         if wrong:
-            return f"finding {fid} would break {web.FINDING_SCHEMA} with this verdict ({wrong[0]}), so no verdict is written"
+            return f"finding {fid} would break {web.FINDING_SCHEMA_PATH} with this verdict ({wrong[0]}), so no verdict is written"
         return None
 
     try:
@@ -1344,7 +1344,7 @@ def _append_judged(row: findings.RecordJudged, engagement: str, f: dict[str, Any
         reproduce, verification = findings.judged_blocks(row, source, call["data"]["run_id"], evidence, result, reason, audit._now(), seq)
         wrong = findings.problems({**f, "status": to[0], "reproduce": reproduce, "verification": verification})
         if wrong:
-            return f"finding {fid} would break {web.FINDING_SCHEMA} with this verdict ({wrong[0]}), so no verdict is written"
+            return f"finding {fid} would break {web.FINDING_SCHEMA_PATH} with this verdict ({wrong[0]}), so no verdict is written"
         return None
 
     try:
@@ -1675,7 +1675,7 @@ def _moved_problem(f: dict[str, Any], data: dict[str, Any], ref: int, entries: l
     wrong = findings.retest_problems(after, reproduce, findings.proof_entry(entries, f), f["verification"]["chain_seq"]) if kind in findings.RETESTS \
         else findings.problems({**after, "reproduce": reproduce})
     if wrong:
-        return f"finding {f['id']} would break {web.FINDING_SCHEMA} with this verdict ({wrong[0]}), so no verdict is written"
+        return f"finding {f['id']} would break {web.FINDING_SCHEMA_PATH} with this verdict ({wrong[0]}), so no verdict is written"
     return None
 
 

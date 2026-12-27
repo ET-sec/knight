@@ -788,7 +788,7 @@ def test_a_verdict_citing_three_entries_that_would_break_the_schema_is_never_wri
     broken = {**entries[0], "data": {**entries[0]["data"], "run_id": "not a run id"}}
     got = verifier._append(engagement, root, entries[-1], judged, {}, [broken, *entries[1:]])
     assert got.result == "unrecorded"
-    assert got.reason.startswith(f"finding {root['id']} would break schemas/finding.schema.json with this verdict")
+    assert got.reason.startswith(f"finding {root['id']} would break config/schemas/finding.schema.json with this verdict")
     assert "not a run id" in got.reason
     assert audit.entries(ENGAGEMENT) == before
     assert {f["id"]: f["status"] for f in findings.collect(ENGAGEMENT)}[root["id"]] == "candidate"
@@ -7876,7 +7876,7 @@ def test_a_retest_whose_own_reproduce_block_is_broken_is_refused_in_words_and_wr
     capsys.readouterr()
     assert retest_cli(verified, "r1", f["id"], "--workers", "1", "--approvals", str(approvals)) == 1
     out = capsys.readouterr().out
-    assert f"finding {f['id']} would break {web.FINDING_SCHEMA} with this verdict (finding." in out and "so no verdict is written" in out, out
+    assert f"finding {f['id']} would break {web.FINDING_SCHEMA_PATH} with this verdict (finding." in out and "so no verdict is written" in out, out
     assert "retest: 0 reproduced, 0 fixed, 0 cannot confirm, 1 unrecorded" in out, out
     # No entry, and the finding is as it was, in a listing that still reads.
     assert retests() == [] and {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]] == f
