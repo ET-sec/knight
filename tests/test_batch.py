@@ -305,6 +305,32 @@ def test_a_batch_is_never_signed_over_a_hash_the_plan_did_not_record(home, tmp_p
     assert code != 0 and "plan again" in capsys.readouterr().err
 
 
+def test_a_batch_names_every_rank_that_never_runs_at_once_and_the_ranks_left(home, tmp_path, keys, capsys, monkeypatch):
+    # A plan may hold an IPv6 web job, which no web profile serves. Signing stopped at the first such rank and
+    # named it alone, so a person learned them one try at a time. The planned jobs are naabu's; two of the three are dry
+    # run here as an IPv6 ZAP call, which the real dry run refuses.
+    path, doc, calls = planned(tmp_path, keys, capsys, targets=["a.lab.test", "b.lab.test", "c.lab.test"])
+    gone, kept = ([c["rank"] for c in calls if (c["target"] == "b.lab.test") is keep] for keep in (False, True))
+    left = ",".join(str(r) for r in kept)
+    real = run.execute
+    web = {"lane": "web", "tool": "zap", "profile": "baseline", "inputs": {"scheme": "http", "port": 3000, "spider_minutes": 1, "max_depth": 3}, "address_family": 6}
+    monkeypatch.setattr(run, "execute", lambda call, *a, **kw: real(call if call["target"] == "b.lab.test" else {**call, **web}, *a, **kw))
+    code, *_, out = sign_batch(tmp_path, keys, capsys, path=path, doc=doc)
+    said = capsys.readouterr().err
+    assert code == 2 and not out.exists()
+    assert len(gone) >= 2 and kept
+    for rank in gone:
+        assert f"rank {rank}: the web/zap/baseline profile names no family 6 arguments (family_args), so knight run never makes a family 6 call to it" in said
+    assert f"nothing was signed; the other ranks can be signed with --ranks {left}" in said and not any(f"rank {r}: " in said for r in kept)
+    # What it says to do works, and a batch of refused ranks alone offers none.
+    code, *_, out = sign_batch(tmp_path, keys, capsys, "--ranks", left, path=path, doc=doc)
+    assert code == 0 and [i["rank"] for i in json.loads(out.read_text())["items"]] == kept
+    capsys.readouterr()
+    code, *_, out = sign_batch(tmp_path, keys, capsys, "--ranks", ",".join(str(r) for r in gone), path=path, doc=doc)
+    said = capsys.readouterr().err
+    assert code == 2 and "nothing was signed" in said and "--ranks" not in said and not out.exists()
+
+
 def test_a_rank_listed_twice_is_refused(home, tmp_path, keys, capsys, docker):
     _, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
     doc = json.loads(out.read_text())

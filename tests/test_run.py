@@ -10211,6 +10211,20 @@ def test_a_lab_subnets_gateway_is_the_one_its_daemon_reports_and_else_its_first_
         assert run.lab_gateway_refusal(other, other, unreported) is None, other
 
 
+def test_a_dry_run_refuses_a_family_6_call_its_profile_never_serves(verified, home, docker):
+    # The dry run passed, so knight approve --call and a plan batch signed the call, and knight run refused it
+    # once the gate had allowed it. By name with address_family 6, and by an IPv6 address, which is of that family by itself.
+    for call, named in ((dict(ZAP_SCAN, address_family=6), "web/zap/baseline"), (dict(ZAP_SCAN, target="fd00::5"), "web/zap/baseline"),
+                        (dict(BROWSE, address_family=6), "web/playwright/browse")):
+        dry = run.execute(call, verified[0], verified[2], dry_run=True)
+        assert (dry.status, dry.reasons, dry.failure_class) == ("refused", [
+            f"the {named} profile names no family 6 arguments (family_args), so knight run never makes a family 6 call to it"], "policy"), dry
+    # The same calls in family 4, named or not, and a family 6 call to a profile that serves it, still dry run.
+    for call in (dict(ZAP_SCAN), dict(ZAP_SCAN, address_family=4), dict(BROWSE), dict(SCAN, address_family=6), dict(SCAN, tool="naabu", address_family=6)):
+        assert run.execute(call, verified[0], verified[2], dry_run=True).status == "dry_run", call
+    assert docker.calls == [] and _calls() == []
+
+
 def test_an_ipv6_call_runs_nmap_with_dash_6(verified, home, docker):
     # A family 6 call was hashed and planned with nmap's family 4 command, which never reads an IPv6 address. Its
     # command now carries -6 right after the binary, and its argument hash carries the family; a family 4 call keeps
@@ -17684,8 +17698,9 @@ def test_the_dry_runs_filled_argv_is_one_the_call_client_reads_as_the_calls_own_
     # an IPv4 and an IPv6 resolved address, must be one the client takes, and its Target must hold the call's inputs,
     # the address the gate approved, the scope's port, path and scheme for the server, and the scope's rate. A dry run
     # resolves nothing, so its argv holds every slot but {resolved_ip}, which the run fills with the address it
-    # resolved; the approved run below shows the tool got that argv. The profile names no family 6 arguments, so the
-    # approved run of the IPv6 call is refused as untested and the client never sees that address today.
+    # resolved; the approved run below shows the tool got that argv. The profile names no family 6 arguments, so the dry
+    # run of the IPv6 call is refused, its argv still filled, and so is a run approved by hand: the client never sees
+    # that address today.
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": address}, rootless=True,
                                                                     subnets=["172.18.0.0/16", "fd00:db8::/64"]))
     fake.answers["mcp-call.call"] = lambda r: (MCP_CALL_FIXTURES / "call-ok.json").read_bytes()
@@ -17694,7 +17709,7 @@ def test_the_dry_runs_filled_argv_is_one_the_call_client_reads_as_the_calls_own_
     inputs = {"port": 8080, "tool": "list_invoices", "page": 7, "page_size": 20}
     call = dict(CALL, inputs=inputs, address_family=family)
     dry = run.execute(copy.deepcopy(call), signed_scope, verified[2], dry_run=True)
-    assert dry.status == "dry_run", dry.reasons
+    assert dry.status == ("dry_run" if family == 4 else "refused"), dry.reasons
     assert dry.argv[0] == "mcp-call" and [a for a in dry.argv if "{" in a] == ["{resolved_ip}"]
     filled = [address if a == "{resolved_ip}" else a for a in dry.argv]
     done = run.execute(copy.deepcopy(call), signed_scope, verified[2], approval_doc=approval.sign(dry.call, "operator-1", verified[1]))

@@ -148,9 +148,11 @@ def sign(
     entry, problem = decision.current_record(entries, doc["sha256"], decision.scope_sha256(verified_scope))
     if entry is None:
         raise BatchError(f"{problem}; nothing was signed")
+    never: list[str] = []
     items = []
     lines: dict[int, list[str]] = {}
     for c in _ranks(doc, ranks):
+        # The ranks whose call a dry run refuses are all named at once, with the ones left, after the loop.
         # A planned call names no account: the call built here holds none, so an item binds one only if the dry run adds it.
         call = {"engagement": engagement, "run_id": run_id, "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"]} | plan._profile(c)
         try:
@@ -158,7 +160,8 @@ def sign(
         except run.RunError as exc:
             raise BatchError(f"rank {c['rank']}: {exc}") from exc
         if dry.status != "dry_run":
-            raise BatchError(f"rank {c['rank']}: {'; '.join(dry.reasons)}")
+            never.append(f"rank {c['rank']}: {'; '.join(dry.reasons)}")
+            continue
         if approval.account_refused(dry.call):
             raise BatchError(f"rank {c['rank']}: {approval.ACCOUNT_REFUSED}")
         # The plan reproduces from its recorded hashes, but what the call runs is read now: an item over a hash the
@@ -177,6 +180,9 @@ def sign(
             raise BatchError(f"rank {c['rank']}: {exc}") from exc
         if on_item is not None:
             on_item(item, lines[c["rank"]])
+    if never:
+        left = ",".join(str(i["rank"]) for i in items)
+        raise BatchError("; ".join([*never, "nothing was signed" + (f"; the other ranks can be signed with --ranks {left}" if left else "")]))
     if before_signing is not None:
         before_signing([i["rank"] for i in items])
     batch = {

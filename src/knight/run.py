@@ -3806,10 +3806,26 @@ def ipv6_path_refusal(network: str, ident: dict[str, Any], box: container.Backen
 def family_refusal(call: dict[str, Any], prof: profile.Profile, network: str, ident: dict[str, Any], box: container.Backend) -> str | None:
     """Why a family 6 call is recorded untested before the claim, or None: its profile names no family 6 arguments, or
     it has no IPv6 path (ipv6_path_refusal)."""
-    if not prof.serves(6):
-        named = "/".join(p for p in (call["lane"], call["tool"], call.get("profile")) if p)
-        return f"the {named} profile names no family 6 arguments (family_args), so a family 6 call to it is recorded untested"
-    return ipv6_path_refusal(network, ident, box)
+    unserved = unserved_family(call, prof, 6)
+    return ipv6_path_refusal(network, ident, box) if unserved is None else f"{unserved}, so a family 6 call to it is recorded untested"
+
+
+def unserved_family(call: dict[str, Any], prof: profile.Profile, family: int) -> str | None:
+    """Why a call of `family` never runs its profile, whatever its network, or None when the profile serves it."""
+    if prof.serves(family):
+        return None
+    named = "/".join(p for p in (call["lane"], call["tool"], call.get("profile")) if p)
+    return f"the {named} profile names no family {family} arguments (family_args)"
+
+
+def dry_result(call: dict[str, Any], prof: profile.Profile, family: int, template: list[str]) -> Result:
+    """What a dry run returns once the call is built. It refuses a call its profile's families leave out, which a run
+    refuses only after the gate allows it, so knight approve --call and a plan batch never sign for a call no machine
+    runs. Whether this machine has an IPv6 path is not asked: another machine may run the call."""
+    unserved = unserved_family(call, prof, family)
+    if unserved is not None:
+        return Result("refused", call, reasons=[f"{unserved}, so knight run never makes a family {family} call to it"], argv=template, failure_class=failure.POLICY)
+    return Result("dry_run", call, argv=template)
 
 
 def literal_refusal(call_target: str, target: str, own: Callable[[], list[authorize.OwnNetwork]] | None = None, scope: dict[str, Any] | None = None) -> str | None:
@@ -6185,7 +6201,7 @@ def _execute(
                 result.record = write_record(result, extra)
             return result
     if dry_run:
-        return Result("dry_run", call, argv=template)
+        return dry_result(call, prof, family, template)
     # The input members the call pins, checked against their pinned hashes before anything is looked up, claimed or
     # started. A mismatch is Knight's own refusal: the call's inputs are the harness's, never the target's.
     checked: dict[str, bytes] = {}

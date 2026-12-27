@@ -500,6 +500,19 @@ def test_approve_call_fills_exec_sha256_from_a_dry_run(lab, keys, tmp_path, caps
     assert not out.exists()
 
 
+def test_approve_call_signs_no_ipv6_call_to_a_profile_that_serves_ipv4_alone(lab, keys, tmp_path, capsys):
+    # README says knight approve --call refuses any call the harness cannot run. It signed this one, and
+    # knight run then refused it. Its argument hash carries the family, so only the profile's families stop it.
+    call, out = tmp_path / "zap6.json", tmp_path / "approval.json"
+    body = file_call(lab, keys, dict(ZAP_CALL, address_family=6))
+    assert body["args_sha256"] != file_call(lab, keys, ZAP_CALL)["args_sha256"]
+    call.write_text(json.dumps(body))
+    assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 2
+    said = capsys.readouterr()
+    assert "the call does not run: the web/zap/baseline profile names no family 6 arguments (family_args), so knight run never makes a family 6 call to it" in said.err
+    assert said.out == "" and not out.exists()
+
+
 # A step list is shown whole, in the ASCII word its argv passes, before
 # a person signs it. Failed before the steps input existed: the browse profile refused the call's steps input, so the
 # dry run raised and approve --call wrote nothing.
