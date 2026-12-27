@@ -528,8 +528,13 @@ def test_a_clone_git_refuses_to_read_does_not_build_and_says_what_git_said(clone
     shutil.rmtree(clone / ".git")
     (clone / ".git").write_text("gitdir: nowhere\n")
     (clone / LIST).write_bytes(listing)
-    with pytest.raises(SystemExit, match="git does not name the files of this clone: .*not a git repository"):
+    # Git's own words differ between its versions, so they are asked of the git at hand.
+    git = subprocess.run(["git", "-C", str(clone), "ls-files"], capture_output=True, text=True, check=False)
+    said = git.stderr.strip().splitlines()[0]
+    assert git.returncode != 0 and said
+    with pytest.raises(SystemExit) as refused:
         lay(clone, tmp_path / "build")
+    assert "git does not name the files of this clone: " in str(refused.value) and said in str(refused.value)
 
 
 def test_a_folder_with_neither_git_nor_the_list_does_not_build(clone, tmp_path):

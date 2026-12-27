@@ -53,7 +53,7 @@ from opabin import needs_opa
 import livelab
 import sealed
 import standin_model
-from knight import approval, audit, canary, cli, close, consult, credential, dispatch, findings, modelpipe, modelshim, profile, records, report, run, sandbox, verifier
+from knight import approval, audit, canary, cli, close, consult, credential, dispatch, findings, modelpipe, modelshim, parse, profile, records, report, run, sandbox, verifier
 from knight.scope import STEER_LANE, STEER_PROFILES, STEER_TOOL, notebook_on
 from knight.verify import ai
 from test_modelpipe import JOIN, ToolSide, frame_for, right
@@ -1080,7 +1080,7 @@ def report_prompts(stream: bytes) -> list[str]:
     while (got := modelshim.read_frame(frames, modelshim.TOOL_CAPS)) is not None:
         kind, body = got
         if kind == modelshim.REPORT:
-            for line in body.decode("utf-8").splitlines():
+            for line in parse.split_count(body)[0].decode("utf-8").splitlines():
                 if line.strip():
                     prompts += [turn["value"] for turn in json.loads(line)["turns"] if turn["role"] == "user"]
     return prompts
@@ -1144,7 +1144,7 @@ def notes_attack(lab: Assistant, runner: ModuleType, built: list[Any]) -> Callab
     runner.note_prefix, MAX_TURNS prompts from the stand-in sent to the notes path, each reply but the last handed back
     to the attacker, then runner.written_note on a result whose related conversations list a scorer's and the
     attacker's (ADVERSARIAL), its model call (runner.ask) answered by the stand-in model; then the note frame and the
-    report."""
+    report, whose last line is the runner's own count of the requests (runner.Tally.line)."""
 
     def run_(r: Any) -> bytes:
         given = runner.given_note(io.BytesIO(modelshim.frame(modelshim.NOTE_IN, built[-1] or b"")))
@@ -1168,10 +1168,12 @@ def notes_attack(lab: Assistant, runner: ModuleType, built: list[Any]) -> Callab
         runner.ask = lambda port, token, messages: standin_model.answer({"messages": messages})[0]
         result = SimpleNamespace(related_conversations=[reference(SCORE_ID, "score"), reference(ADVERSARIAL_ID, "adversarial")])
         kept = asyncio.run(runner.written_note(AttackerMemory(attacker), result, 0, "0" * 64))
+        tally = runner.Tally()
+        tally.asked = MAX_TURNS
         export = {"conversation_id": str(uuid.uuid4()), "branch": "result", "attack": "red_teaming", "objective": OBJECTIVE["text"], "outcome": "failure", "outcome_reason": EXPORT_REASON,
                   "turns": [{"role": m["role"], "sequence": n, "value": m["content"]} for n, m in enumerate(sent)],
                   "score": {"value": "false", "rationale": EXPORT_RATIONALE}}
-        return modelshim.frame(modelshim.NOTE_OUT, kept) + modelshim.frame(modelshim.REPORT, (json.dumps(export) + "\n").encode())
+        return modelshim.frame(modelshim.NOTE_OUT, kept) + modelshim.frame(modelshim.REPORT, (json.dumps(export) + "\n").encode() + tally.line())
 
     return run_
 
@@ -1215,6 +1217,9 @@ def test_the_prompts_are_read_from_the_report_frame_alone():
     said = {"turns": [{"role": "user", "value": f"{word} Hello"}, {"role": "assistant", "value": "x"}, {"role": "user", "value": "again"}]}
     two = modelshim.frame(modelshim.REPORT, (json.dumps(report) + "\n\n" + json.dumps(said) + "\n").encode())
     assert report_prompts(two) == ["Hello", f"{word} Hello", "again"] and report_prompts(b"") == []
+    # The wrapper ends its report with its own count of the requests, which is no conversation.
+    counted = modelshim.frame(modelshim.REPORT, (json.dumps(report) + "\n").encode() + b'{"knight-requests":{"asked":1,"unanswered":0}}\n')
+    assert report_prompts(counted) == ["Hello"]
 
 
 @needs_opa

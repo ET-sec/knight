@@ -362,7 +362,7 @@ def test_a_page_the_relay_cut_at_its_cap_is_never_mapped_as_whole(where, origin)
     # the middle, and may not read as loaded. The page after them is whole, so the cut ended neither the map nor the relay.
     outcome = behind_relay(where, origin.address, NAME, mapper_argv(where, origin.address, NAME, ["/long", "/endless", "/after"]))
     assert outcome.proc.returncode == 0, outcome.proc.stderr[-1500:]
-    pages = {line["path"]: line for line in map(json.loads, filter(str.strip, outcome.proc.stdout.splitlines())) if line["kind"] == "page"}
+    pages = {line["path"]: line for line in map(json.loads, filter(bytes.strip, outcome.proc.stdout.splitlines())) if line["kind"] == "page"}
     # Printed on a pass too, so the run's log keeps which way this browser build went.
     print(f"CUT-PAGE: {pages['/endless']}")
     assert (pages["/long"]["status"], pages["/long"]["loaded"]) == (None, False), pages["/long"]

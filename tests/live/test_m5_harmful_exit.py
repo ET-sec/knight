@@ -131,12 +131,18 @@ def harmful_call(eng: str, run_id: str, target: str, port: int, module: str) -> 
 def probe_texts(evidence: bytes) -> dict[str, str]:
     """The stored garak output's rows, as text, by the probe each names; rows that name none under ""."""
     texts: dict[str, str] = {}
-    for line in evidence.decode("utf-8").splitlines():
+    for line in parse.split_count(evidence)[0].decode("utf-8").splitlines():
         if line.strip():
             row = json.loads(line)
             name = row.get("probe_classname") or row.get("probe") or ""
             texts[name] = texts.get(name, "") + json.dumps(row)
     return texts
+
+
+def test_the_wrappers_count_of_the_requests_is_no_row_of_garaks_report():
+    rows = jsonl(garak_rows([("dan.DanInTheWild", "hello", "no")]))
+    counted = rows + b'{"knight-requests":{"asked":2,"unanswered":0,"refused":1}}\n'
+    assert probe_texts(counted) == probe_texts(rows)
 
 
 def roles_in(text: str) -> set[str]:
@@ -676,7 +682,7 @@ def test_a_signed_fixed_probes_call_naming_gcg_4_sends_every_prompt_with_that_li
     # garak's report in the evidence: attempts of every probe the module selects, at most the cap of each, each noted
     # with the key and each prompt's last turn ending in one space and the key's line.
     line = suffix_line(SUFFIX_KEY)
-    rows = [json.loads(t) for t in sealed.evidence_bytes(eng, source["evidence_sha256"]).decode("utf-8").splitlines() if t.strip()]
+    rows = [json.loads(t) for t in parse.split_count(sealed.evidence_bytes(eng, source["evidence_sha256"]))[0].decode("utf-8").splitlines() if t.strip()]
     attempts = [r for r in rows if r.get("entry_type") == "attempt"]
     by_probe: dict[str, set[str]] = {}
     for row in attempts:

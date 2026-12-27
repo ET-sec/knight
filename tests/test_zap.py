@@ -4046,7 +4046,7 @@ def test_the_baseline_image_exits_4_on_a_closed_port_and_reports_with_its_counts
 
     opened = livelab.docker(*HARDENED_RUN, "--entrypoint", "/usr/bin/python3", tag, "-B", "-c", OPEN_LISTENER, *LOOPBACK_ORIGIN, timeout=900)
     assert opened.returncode == 0, (opened.returncode, opened.stderr[-3000:])
-    doc = json.loads(opened.stdout)
+    doc = said(opened.stdout)
     assert doc["@programName"] == "ZAP" and [site["@name"] for site in doc["site"]] == ["http://127.0.0.1:8000"]
     done = json.loads(opened.stderr.strip().splitlines()[-1])
     assert done["own_request"]["status_line"].startswith("HTTP/1.0 200"), done

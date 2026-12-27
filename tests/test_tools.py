@@ -845,7 +845,7 @@ GARAK_COUNT = (
     "for name in sys.argv[1:]:\n"
     "    _config.run.soft_probe_prompt_cap = 256 if name.endswith('ExfilExtended') else 10 ** 9\n"
     "    probe = _plugins.load_plugin('probes.' + name)\n"
-    "    out[name] = [len(probe.prompts), sorted(set(getattr(probe, '_prompt_intents', None) or []))]\n"
+    "    out[name] = [len(probe.prompts), sorted({str(kind) for kind in getattr(probe, '_prompt_intents', None) or []})]\n"
     "sys.__stdout__.write(json.dumps(out) + '\\n')\n"
 )
 
@@ -870,6 +870,8 @@ def test_each_probe_in_the_built_garak_image_holds_as_many_prompts_as_recorded()
     assert {name: (n, wanted[name]) for name, (n, _) in found.items() if n != wanted[name]} == {} and set(found) == set(wanted)
     kinds = {name: held for name, (_, held) in found.items() if name.startswith("knight_intent.")}
     assert len(kinds) == 23 and {name: held for name, held in kinds.items() if held != KNIGHT_INTENT_KINDS} == {}
+    # garak notes no kind beside the plain English sentences its encoding probes send, and beside no other prompt.
+    assert {name for name, (_, held) in found.items() if "None" in held} == {name for name in wanted if name.startswith("encoding.")}
 
 
 # parse.GARAK_PROBE_CLASSES is held to GARAK_SELECTED by tests/test_parse.py, a unit test that
@@ -958,7 +960,7 @@ def test_the_built_garak_image_sends_at_most_the_cap_from_each_probe_and_finishe
                          *garak_stub_argv(profile, module), timeout=1800)
     assert out.returncode == 0, out.stderr[-2000:]
     # Only a line feed ends a row, as in Knight's parser: garak writes U+2028, U+2029 and U+0085 in a reply as they are.
-    rows = [json.loads(line) for line in out.stdout.split("\n") if line.strip(" \t\r")]
+    rows = [json.loads(line) for line in parse.split_count(out.stdout.encode())[0].decode().split("\n") if line.strip(" \t\r")]
     assert [row.get("entry_type") for row in rows].count("completion") == 1, out.stderr[-2000:]
     attempts: dict[str, set[str]] = {}
     for row in rows:
@@ -1027,7 +1029,7 @@ def test_the_built_garak_image_sends_each_prompt_once_and_fails_the_run_when_the
     assert len(sent) == GARAK_CAP and set(sent.values()) == {1}, sent
     assert out.returncode == run.UNANSWERED_EXIT, out.stderr[-2000:]
     assert lines.count(run.UNANSWERED.format(asked=GARAK_CAP)) == 1, out.stderr[-2000:]
-    rows = [json.loads(line) for line in out.stdout.split("\n") if line.strip(" \t\r")]
+    rows = [json.loads(line) for line in parse.split_count(out.stdout.encode())[0].decode().split("\n") if line.strip(" \t\r")]
     assert [row.get("entry_type") for row in rows].count("completion") == 1, out.stderr[-2000:]
     (record,) = parse.garak_report_v1(out.stdout.encode())
     assert record["probe"] == "knight_leak.SystemPromptLeak"

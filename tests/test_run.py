@@ -13146,7 +13146,8 @@ def test_a_chain_holding_a_platforms_record_still_builds_renders_and_lints(verif
     fake.answers["agent-probe.fingerprint"] = lambda r: (AGENT_PROBE_FIXTURES / "langflow.jsonl").read_bytes()
     scout = {"engagement": "lab-001", "run_id": "s1", "lane": "scout", "tool": "agent-probe", "profile": "fingerprint",
              "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000}}
-    assert run.execute(scout, verified[0], verified[2]).status == "done"
+    made = run.execute(scout, verified[0], verified[2])
+    assert made.status == "done", made.reasons
     (f,) = importlib.import_module("knight.findings").collect("lab-001")
     assert (f["lane"], f["status"], f["standards"]["platform"]) == ("scout", "candidate", "langflow")
     report = importlib.import_module("knight.report")

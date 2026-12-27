@@ -117,7 +117,7 @@ def briefed_run(eng: str, run_id: str, piped: bool) -> Briefed:
         report, requests = frames[-1][1], len(kinds) - 1
     parsed: list[dict[str, Any]] = parse.parse("garak_report_v1", report)
     assert body["parser"] == "garak_report_v1" and body["probes"] == [{"target": body["call"]["target"], **r} for r in parsed]
-    rows = [json.loads(t) for t in report.decode("utf-8").splitlines() if t.strip()]
+    rows = [json.loads(t) for t in parse.split_count(report)[0].decode("utf-8").splitlines() if t.strip()]
     return Briefed(data, body, parsed, [r for r in rows if r.get("entry_type") == "attempt"], requests)
 
 

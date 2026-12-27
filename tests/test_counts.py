@@ -5,6 +5,7 @@ Each test imports the modules itself, so before they exist each one fails by its
 import importlib
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -193,7 +194,13 @@ def test_a_gateways_reply_and_a_path_with_no_line_are_no_answer_of_the_target():
     # The same statuses the probe itself takes for a proxy's word.
     spec = importlib.util.spec_from_file_location("knight_agent_probe_for_counts", ROOT / "containers/agent-probe" / "probe.py")
     probe = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(probe)
+    # No __pycache__ in a build folder: every later call of the tool would be refused, in whichever test makes it.
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(probe)
+    finally:
+        sys.dont_write_bytecode = before
     assert parse.GATEWAY == probe.NO_SERVICE
 
 

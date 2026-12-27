@@ -200,7 +200,7 @@ def test_the_blind_fixture_is_confirmed_by_its_callback_with_each_real_piece_joi
     scan = scanned()
     # What the real scan recorded of what it sent: no alert of ZAP's own, and one probe at the fixture's fetching path,
     # read by Knight's parser, with a token in its one shape and the listener's address in no record.
-    doc = json.loads(scan.report)
+    doc = json.loads(parse.split_count(scan.report)[0])
     assert [a for site in doc["site"] for a in site["alerts"]] == [], doc["site"]
     records = parse.parse("zap_json_v1", scan.report)
     assert [(r["path"], r["param"], r["plugin_id"]) for r in records] == [(*PLACE, 40046)], records
