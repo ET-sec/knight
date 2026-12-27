@@ -231,6 +231,36 @@ Kind, TYPED = Silent, ["/silent", "/next"]
 
 
 @image
+def test_a_request_names_its_pages_own_tab_and_a_frames_request_does_not(tmp_path, real_lanes):
+    # The crawl knows what a tab left behind asks for by one thing alone: Chromium gives a tab's own frame the tab's id,
+    # and a paused request names its frame. The driver's source says so, and here the browser does: the page's load and
+    # its image name the tab, on the first tab and on the fresh one after it, and a frame inside the page does not.
+    said = proof(in_image(tmp_path, r"""
+from urllib.parse import urlsplit
+PAGES["/one"] = b"<title>one</title><img src=/one.png><iframe src=/inner></iframe>"
+PAGES["/two"] = b"<title>two</title><img src=/two.png>"
+
+class Naming(st.Crawl):
+    seen, tabs = [], []
+
+    def paused(self, session, params):
+        Naming.seen.append([urlsplit(params["request"]["url"]).path, params["frameId"] == self.tab])
+        super().paused(session, params)
+
+    def leave(self):
+        Naming.tabs.append(self.tab)
+        super().leave()
+        return True  # each page gives up its tab, so /two opens on a fresh one
+
+Kind, TYPED = Naming, ["/one", "/two"]
+""" + CRAWL.replace('"stopped": job.stopped', '"stopped": job.stopped, "seen": Kind.seen, "tabs": Kind.tabs'), seconds=STEP_SECONDS + 120))
+    named = {path: [own for at, own in said["seen"] if at == path] for path in ("/one", "/one.png", "/inner", "/two", "/two.png")}
+    assert named == {"/one": [True], "/one.png": [True], "/inner": [False], "/two": [True], "/two.png": [True]}, said
+    first, second = said["tabs"]
+    assert first and second and first != second and said["stopped"] is None, said
+
+
+@image
 def test_a_page_whose_tab_crashes_is_replaced_and_the_next_path_opens(tmp_path, real_lanes):
     # The tab of /crash is crashed as the crawl begins to read its title, as a page that
     # fills its memory while the crawl waits for it would crash it, without filling the box's; the title is then asked
