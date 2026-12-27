@@ -49,7 +49,7 @@ from opabin import needs_opa
 
 import anchorfix
 import livelab
-from knight import audit, cli, credential, lab, paths, run, supply
+from knight import audit, cli, credential, lab, layout, paths, run, supply
 
 live = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
@@ -104,7 +104,7 @@ def test_a_clean_runner_installs_every_debut_tool_on_consent_and_a_scout_call_ru
     assert "no terminal" in err and "--accept-lock" in err, err
     for tool, folder, license_name, source in SHOWN:
         assert f"Official source: {source}" in out and f"License: {license_name}" in out, tool
-        assert f"Build folder: {folder}/" in out, tool
+        assert f"Build folder: {layout.place(folder)}/" in out, tool
     assert "You install nmap from nmap.org yourself" in out
     assert out.count("  Upstream signs: ") == len(SHOWN)
     found = LOCK_HASH.findall(out)

@@ -2230,7 +2230,7 @@ def _block(tool: str, entry: dict[str, Any], row: TrustRow, listed: dict[str, An
         # knight-net's images needs it installed.
         lines.append(f"  Exported to knight-net: knight net images export needs {tool} installed, as it needs every web "
                      "tool")
-    lines.append(f"  Build folder: {entry['folder']}/ (Knight builds the image on this machine and never ships the "
+    lines.append(f"  Build folder: {layout.place(entry['folder'])}/ (Knight builds the image on this machine and never ships the "
                  "tool)")
     for artifact in entry["artifacts"]:
         lines.append(f"  Artifact {artifact['name']}: {_artifact_line(artifact)}")

@@ -142,7 +142,10 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
                                 "repository tier" if own else f"{tool} {entry['version']}, repository tier")
         assert f"Official source: {source}" in found
         assert f"License: {license}" in found
-        assert f"Build folder: {folder}/" in found
+        # The path from the repository's root, so a reader who looks before saying yes finds the folder there.
+        stands = re.search(r"^  Build folder: (\S+)/ \(", found, re.M)
+        assert stands and stands[1] in (f"containers/{folder}", f"sandbox/{folder}"), found
+        assert (Path(__file__).resolve().parents[1] / stands[1] / "tool.lock").is_file(), stands[1]
         assert "Knight builds the image on this machine and never ships the tool" in found
         assert f"Lock entry SHA-256: {supply.lock_sha256(entry)}" in found
     nmap = block(text, "nmap")
