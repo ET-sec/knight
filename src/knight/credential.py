@@ -11,7 +11,8 @@ claim or a source that answered 403 or 429, nor a lab name Knight would not
 look up on a Docker Engine too old for a guarded lookup, nor a target
 refused as untested in a family it cannot connect over (a family 4 call's
 name with only IPv6 addresses, or a family 6 call with no IPv6 path or no
-family 6 arguments in its profile): the marks in
+family 6 arguments in its profile), nor a call on knight-net that Knight
+itself keeps in the lab (run.NET_OFF_LAB_OWN): the marks in
 UNCOUNTED. A name off the lab refused at its lookup or its screen is
 counted, unless a decoy among its answers stopped the lane. A refusal also
 carries its failure class, and one Knight's own
@@ -69,7 +70,8 @@ RENEW_EVERY = timedelta(minutes=1)
 WINDOW_CLOSED = "window_closed"
 # Refusals no target caused here, left uncounted at renewal: a plan's bookkeeping refused it, a decoy stopped its lane,
 # it only follows a stopped lane, run or source (a 403 or 429 from the source itself), Knight would not look its lab
-# name up, or Knight does not connect over its address family yet. Each mark's failure class is in failure.MARKS.
+# name up, Knight does not connect over its address family yet, or Knight keeps the call in the lab. Each mark's failure
+# class is in failure.MARKS.
 UNCOUNTED = tuple(failure.MARKS)
 # The pauses before each retry of a renewal that failed on Knight's own infrastructure (TRANSIENT). The failure after
 # the last pause revokes the credential with its reason.

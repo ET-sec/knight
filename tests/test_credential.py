@@ -148,8 +148,8 @@ def test_a_refusal_before_the_last_issue_is_not_counted_again(home):
 
 
 def test_the_uncounted_refusal_marks_are_one_list(home):
-    # Pin: the marks a renewal leaves uncounted live in one constant, with exactly these seven names.
-    assert credential.UNCOUNTED == ("claim_refused", "decoy", "lane_stopped", "run_stopped", "source_stopped", "lookup_refused", "family_untested")
+    # Pin: the marks a renewal leaves uncounted live in one constant, with exactly these eight names.
+    assert credential.UNCOUNTED == ("claim_refused", "decoy", "lane_stopped", "run_stopped", "source_stopped", "lookup_refused", "family_untested", "off_lab_refused")
     c = cred()
     for mark in credential.UNCOUNTED:
         audit.append("lab-001", "call", {"run_id": "r1", "status": "refused", mark: True})
@@ -185,7 +185,7 @@ def test_every_uncounted_mark_has_a_class(home):
     assert all(cls in failure.WRITTEN for cls in failure.MARKS.values())
     assert failure.MARKS == {
         "claim_refused": "policy", "decoy": "decoy", "lane_stopped": "decoy", "run_stopped": "policy",
-        "source_stopped": "tool", "lookup_refused": "infra_fatal", "family_untested": "policy",
+        "source_stopped": "tool", "lookup_refused": "infra_fatal", "family_untested": "policy", "off_lab_refused": "policy",
     }
     # An old entry's class is read from its marks.
     assert failure.of({"status": "refused", "lookup_refused": True}) == "infra_fatal"

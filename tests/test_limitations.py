@@ -8190,11 +8190,11 @@ def test_the_pages_say_which_web_calls_wait_in_the_lab_and_what_each_could_chang
     assert rows.index((gap, effect, closed)) == rows.index((shut, said, opens)) + 1
     for phrase in ("`run.NET_OFF_LAB_SHOWN`", "`run.NET_OFF_LAB_UNSHOWN`", "ships shut", "as policy", "after the gate allowed it", "No setting, variable or flag opens it",
                    "on 2026-12-22, on an earlier commit", "the relay, its route code and the guard have changed since", "has never run on a Mac", "no whole `knight run` has gone out by it",
-                   "with the road opened by hand", "counts as a refused call", "at its next renewal, within a minute", "leave such calls out of a call file"):
+                   "with the road opened by hand", "no run credential counts it", "`off_lab_refused`", "the run's other calls go on", "a generation stamp Knight cannot read still counts", "an address of the operator's own machine or network"):
         assert phrase in said, phrase
     assert "shown on a Mac" in opens and run.NET_OFF_LAB_SHOWN is False
     assert "In this version that road ships shut" in _row_with(rows, "knight-net runs only on a Mac")[1]
-    assert failure.POLICY in failure.COUNTED and credential.RENEW_EVERY.total_seconds() == 60
+    assert failure.POLICY in failure.COUNTED and "off_lab_refused" in credential.UNCOUNTED
     assert {f"{tool}.{name}" for tool, name in run.NET_OFF_LAB_WAITING} == {"zap.active", "zap.api", "playwright.browse"}
     assert "until" not in closed and "the staging mark" in closed
     gap, effect, closed = _row_with(rows, "ZAP's SQL injection rule can change rows its request never named")

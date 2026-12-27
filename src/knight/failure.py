@@ -25,7 +25,7 @@ Every refusal and every failed or halted call this version writes carries one cl
   whose process died after its commit (reconcile.py).
 
 The run credential counts a refusal only when its class is `target_caused` or `policy` and it carries none of
-the seven uncounted marks (credential.UNCOUNTED). Those two classes keep the marks because a plan claim, a run
+the eight uncounted marks (credential.UNCOUNTED). Those two classes keep the marks because a plan claim, a run
 stop and an untested family are policy refusals a renewal has never counted. An older Knight's entry has no
 class and is read by its marks alone, as it always was. A class this module does not name is counted,
 so a value nobody expects never leaves a refusal out. The injection pause counts only `target_caused` gate
@@ -65,6 +65,7 @@ MARKS: dict[str, str] = {
     "source_stopped": TOOL,
     "lookup_refused": INFRA_FATAL,
     "family_untested": POLICY,
+    "off_lab_refused": POLICY,
 }
 
 

@@ -2072,7 +2072,7 @@ def test_a_refused_call_whose_tool_is_not_a_plain_file_name_is_still_recorded_an
 
 
 # The marks that keep a refusal out of the run credential's count (credential.py); a grandfathered tool carries none.
-UNCOUNTED = ("claim_refused", "decoy", "lane_stopped", "run_stopped", "source_stopped", "lookup_refused", "family_untested")
+UNCOUNTED = ("claim_refused", "decoy", "lane_stopped", "run_stopped", "source_stopped", "lookup_refused", "family_untested", "off_lab_refused")
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
@@ -22308,6 +22308,113 @@ def test_as_shipped_every_knight_net_call_off_the_lab_is_refused_before_any_rout
     assert result.status == "refused" and result.reasons == [run.NET_OFF_LAB_UNSHOWN], result.reasons
     assert result.failure_class == failure.POLICY and result.run_wide is False
     assert seen == [] and net.tools == [] and lanes.tools == [] and "call_started" not in [e["kind"] for e in audit.read("lab-001")]
+
+
+def _marked():
+    """The one call entry's off-lab mark, and whether a run credential counts the entry."""
+    (entry,) = _calls()
+    return entry.get("off_lab_refused"), failure.counted(entry)
+
+
+@needs_opa
+def test_a_browse_refused_off_the_lab_does_not_end_the_run_the_baseline_after_it_belongs_to(net_scope, home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
+    # The run credential is renewed every minute, and it counted this refusal, so the run
+    # took no call after it. One renewal between the two calls here. Failed before: the credential was revoked and the baseline
+    # never started.
+    from knight import credential, dispatch
+
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    _route(monkeypatch, net)
+    browse, held, signed = _waiting_call("playwright.browse", net_scope, home, tmp_path, "203.0.113.7")
+    assert signed is None
+    made, renewed, real, execute = [], [], credential.RunCredential, run.execute
+
+    class Kept(real):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            made.append(self)
+
+    def one(call, *a, **k):
+        result = execute(call, *a, **k)
+        if not renewed:
+            renewed.append(made[0].renew())
+        return result
+
+    monkeypatch.setattr(credential, "RunCredential", Kept)
+    monkeypatch.setattr(run, "execute", one)
+    prover = World().prover()
+    first, second = dispatch.execute_many([browse, dict(OFF_LAB_ZAP)], held, net_scope[1], workers=1, prover=prover, recheck=lambda: held)
+    assert (first.status, first.reasons, first.failure_class) == ("refused", [run.NET_OFF_LAB_WAITS], failure.POLICY)
+    assert renewed == [True], made[0].revoked_reason
+    assert second.status == "done", second.reasons
+    assert [e.get("off_lab_refused") for e in _calls()] == [True, None]
+
+
+@needs_opa
+@pytest.mark.parametrize("name", sorted(name for name, value in vars(run).items() if name.startswith("NET_OFF_LAB_") and isinstance(value, str)))
+def test_each_of_knights_own_reasons_off_the_lab_is_marked_and_not_counted(name, net_scope, home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
+    # Failed before: each was counted.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    _route(monkeypatch, net)
+    monkeypatch.setattr(run, "net_off_lab_refusal", lambda *a: getattr(run, name))
+    result = run.execute(dict(OFF_LAB_ZAP), _net_off_lab_scope(), net_scope[1], prover=World().prover())
+    assert (result.status, result.reasons, result.failure_class, result.run_wide) == ("refused", [getattr(run, name)], failure.POLICY, False)
+    assert _marked() == (True, False) and sealed.body(result.record)["off_lab_refused"] is True
+    assert net.tools == [] and getattr(run, name) in run.NET_OFF_LAB_OWN
+
+
+@needs_opa
+def test_a_generation_stamp_nobody_can_read_still_counts_off_the_lab(net_scope, home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
+    # New: a stamp Knight cannot read can mean that somebody changed it, so that refusal ends the run as it did.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    _route(monkeypatch, net)
+
+    def unread():
+        raise run.NetStampError("knight-net's generation stamp cannot be read")
+
+    monkeypatch.setattr(run, "net_generation", unread)
+    result = run.execute(dict(OFF_LAB_ZAP), _net_off_lab_scope(), net_scope[1], prover=World().prover())
+    assert result.status == "refused" and result.reasons == ["knight-net's generation stamp cannot be read"]
+    assert _marked() == (None, True)
+
+
+@needs_opa
+@pytest.mark.parametrize(("tool", "shown", "target"), [("baseline", False, "10.77.100.20"), ("browse", True, "10.77.100.20"), ("baseline", True, "2001:db8:1:100::20"),
+                                                       ("baseline", False, "10.77.100.30"), ("baseline", False, "unread")],
+                         ids=["this-machine-road-shut", "this-machine-a-browse", "this-machine-over-ipv6", "a-network-it-is-on", "its-addresses-cannot-be-read"])
+def test_an_address_of_the_operators_own_machine_still_counts_whatever_knight_says_first(tool, shown, target, home, tmp_path, monkeypatch):
+    # Off knight-net this address is refused as the target's own and ends the run (literal_refusal). On knight-net the
+    # off-lab question comes first, and its reason took the mark, so a page that sends the agent at the operator could try again and again.
+    def unreadable():
+        raise authorize.AuthorizationError("cannot read this machine's own addresses")
+
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    _route(monkeypatch, net, off_lab=shown)
+    allow_every_call(monkeypatch)
+    monkeypatch.setattr(authorize, "host_networks", unreadable if target == "unread" else lambda: list(HOST_OWN))
+    monkeypatch.setattr(run.container.Docker, "egress_subnets", lambda self: [])
+    held = {**off_lab_scope("10.0.0.0/8", "203.0.113.0/24", "2001:db8:1::/48"), "web_daemon": "knight-net", "address_families": [4, 6]}
+    call = dict(ZAP_SCAN if tool == "baseline" else BROWSE, target="203.0.113.7" if target == "unread" else target, **({"address_family": 6} if ":" in target else {}))
+    result = run.execute(call, held, Path("unused.pub"), prover=World().prover())
+    assert result.status == "refused" and result.reasons[0] in run.NET_OFF_LAB_OWN and result.failure_class == failure.POLICY, result.reasons
+    assert _marked() == (None, True) and net.tools == []
+
+
+@needs_opa
+def test_no_call_and_no_target_can_put_the_off_lab_mark_on_a_refusal(net_scope, home, tmp_path, monkeypatch, quiet_host):
+    # New: the mark is the run loop's own word after the gate said yes. A call that carries the key, to a target the scope does not
+    # hold, is refused by the gate and counted.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    result = run.execute({**OFF_LAB_ZAP, "target": "198.51.100.9", "off_lab_refused": True}, net_scope[0], net_scope[1], prover=World().prover())
+    assert result.status == "refused" and result.failure_class == failure.TARGET_CAUSED, result.reasons
+    assert _marked() == (None, True)
+    source = (ROOT / "src" / "knight" / "run.py").read_text(encoding="utf-8")
+    assert source.count('extra["off_lab_refused"] = True') == 1 and source.count("in NET_OFF_LAB_OWN") == 1
 
 
 def test_the_road_off_the_lab_ships_shut_and_nothing_but_a_commit_opens_it(monkeypatch):

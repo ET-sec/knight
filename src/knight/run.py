@@ -1872,6 +1872,8 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             **({"cleanup": extra["cleanup"]} if extra.get("cleanup") else {}),
             # Only a call refused as untested in a family it has no path or profile for carries it (ipv6_path_refusal).
             **({"family_untested": True} if extra.get("family_untested") else {}),
+            # Only a call Knight itself keeps in the lab carries it (NET_OFF_LAB_OWN).
+            **({"off_lab_refused": True} if extra.get("off_lab_refused") else {}),
             # Only a call the run's own stop killed carries its cause (proof_stale), so every other entry keeps its shape.
             **({"cause": extra["cause"]} if extra.get("cause") else {}),
             # Only a call that did not run or did not finish carries it, so every `done` entry keeps its shape.
@@ -2554,6 +2556,13 @@ NET_OFF_LAB_NO_GENERATION = ("knight-net has no generation, so an off-lab call's
                              "sandbox/vm/knight-net.sh delete, then create, build and start, before any call off the lab")
 
 
+# Knight's own reasons for keeping a knight-net call in the lab, each a limit of this version, the host or the call as the operator
+# wrote it. No target causes one, so no run credential counts a refusal for one (the mark off_lab_refused, failure.MARKS) and
+# the run's other calls go on. A generation stamp nobody can read is none of them: somebody may have changed it, so it counts.
+NET_OFF_LAB_OWN = frozenset({NET_OFF_LAB_STAND_IN, NET_OFF_LAB_UNSHOWN, NET_OFF_LAB_WAITS, NET_OFF_LAB_NO_GENERATION, NET_OFF_LAB_IPV6,
+                             NET_OFF_LAB_OAST, NET_OFF_LAB_NO_PORT})
+
+
 def net_off_lab_refusal(call: dict[str, Any], values: dict[str, Any], catalog_raw: bytes, family: int, target: str, egress_port: object) -> str | None:
     """Why an off-lab call on knight-net may not go out through the net relay, or None.
 
@@ -2561,7 +2570,8 @@ def net_off_lab_refusal(call: dict[str, Any], values: dict[str, Any], catalog_ra
     OAST scan (is_oast_call) would need a callback off the lab, which there is none of (D5); and a profile with no
     `egress_port` is not one address and one port. On a Mac the road ships shut (NET_OFF_LAB_SHOWN), and behind it three
     profiles wait in the lab (NET_OFF_LAB_WAITING). Both are said before the rest, so nobody makes knight-net new for a
-    call that would still be refused. Each refuses the one call, as policy: the run goes on.
+    call that would still be refused. Each refuses the one call, as policy, and the run goes on (NET_OFF_LAB_OWN); a
+    generation stamp nobody can read refuses it too, and counts.
     """
     if not on_macos():
         return NET_OFF_LAB_STAND_IN
@@ -2581,6 +2591,26 @@ def net_off_lab_refusal(call: dict[str, Any], values: dict[str, Any], catalog_ra
     if type(egress_port) is not int:
         return NET_OFF_LAB_NO_PORT
     return None
+
+
+def marked_off_lab_refusal(extra: dict[str, Any], call: dict[str, Any], values: dict[str, Any], catalog_raw: bytes, family: int, target: str,
+                           egress_port: object, own: Callable[[], list[authorize.OwnNetwork]], scope: dict[str, Any]) -> str | None:
+    """net_off_lab_refusal's answer, with the mark off_lab_refused put on what the call's record and chain entry will hold when the
+    reason is Knight's own (NET_OFF_LAB_OWN), so no run credential counts the refusal (failure.counted). An address Knight would refuse
+    off the lab for what it is gets no mark, whatever is said first (target_refused_itself)."""
+    reason = net_off_lab_refusal(call, values, catalog_raw, family, target, egress_port)
+    if reason in NET_OFF_LAB_OWN and not target_refused_itself(call, target, own, scope):
+        extra["off_lab_refused"] = True
+    return reason
+
+
+def target_refused_itself(call: dict[str, Any], target: str, own: Callable[[], list[authorize.OwnNetwork]], scope: dict[str, Any]) -> bool:
+    """Whether the target is an address refused off the lab for what it is, such as one of the operator's own machine
+    (literal_refusal), or one nobody could ask that of. That refusal is the target's own, so it counts."""
+    try:
+        return gate.is_ip_literal(target) and literal_refusal(call["target"], target, own, scope) is not None
+    except Exception:  # noqa: BLE001 - fail closed: what cannot be asked counts
+        return True
 
 
 def routes_off_lab(ident: dict[str, Any], network: str) -> bool:
@@ -6538,7 +6568,7 @@ def _execute(
             if ident.get("desktop") is not False:
                 extra["failure"] = "harness"
                 return refuse([NET_DESKTOP], failure.INFRA_FATAL, run_wide=True)
-            if network != lab.NETWORK and (refused_off_lab := net_off_lab_refusal(call, values, catalog_raw, family, target, egress_port)):
+            if network != lab.NETWORK and (refused_off_lab := marked_off_lab_refusal(extra, call, values, catalog_raw, family, target, egress_port, lambda: authorize.own_networks(daemons.Daemon(ident["name"], ident["host"])), verified_scope)):
                 return refuse([refused_off_lab], failure.POLICY)
             # One daemon serves one engagement, and a spent one none: asked before the rows, so a daemon this
             # engagement may not use is never read. A stamp that cannot be read refuses.
