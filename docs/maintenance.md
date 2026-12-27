@@ -128,7 +128,7 @@ A slice pull request adds its own entry to `merged_slices` at the top of `config
 | `navigator_layer_version` | 4.5 | `src/knight/defender.py` `LAYER_VERSION` |
 | `ci_fail_on_default` | high | `src/knight/ci.py` `DEFAULT_FAIL_ON` |
 | `nmap_version` | 7.993 | `profiles/scout/nmap.yaml` `version` |
-| `naabu_version` | 2.7.0 | `profiles/scout/naabu.yaml` `version` |
+| `naabu_version` | 2.8.0 | `profiles/scout/naabu.yaml` `version` |
 | `scout_nmap_member_mib` | 16 | `profiles/scout/nmap.yaml` `output.*.max_bytes` |
 | `scout_naabu_member_mib` | 1 | `profiles/scout/naabu.yaml` `output.*.max_bytes` |
 | `heartbeat_interval_seconds` | 1 | `src/knight/wire.py` `INTERVAL_SECONDS` |

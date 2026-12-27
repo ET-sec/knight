@@ -9,8 +9,8 @@ refuses to build this folder while it holds `__pycache__`, `.dockerignore` or a
 symbolic link, so delete cached bytecode first.
 
 The Python Package Index (PyPI) publishes no attestation for garak's release
-(checked 2026-11-09 on the provenance address of the 0.17.1 wheel and source
-file), so garak's trust row pins no signer identity and garak installs as a tool exempt by name
+(checked 2026-12-22 on the provenance address of the 0.18.0 wheel, and
+2026-11-09 on those of 0.17.1), so garak's trust row pins no signer identity and garak installs as a tool exempt by name
 (`NO_IDENTITY_EXEMPT` in `src/knight/supply.py`). What holds it is
 `requirements.txt`: every requirement, garak and LiteLLM included, pinned by
 version and by the SHA-256 of each file, and pip runs with `--require-hashes`.
@@ -24,6 +24,7 @@ architecture, and the trust row lists the one host those wheels come from.
 | PyTorch | Third party: the CPU build from download.pytorch.org, BSD-3-Clause, one wheel address and hash per architecture in `requirements.txt` |
 | `run` | In house: typed arguments in, garak's Representational State Transfer (REST) generator config written inside the container, the report and hit log printed on stdout |
 | `knight_leak.py` | In house: Knight's system prompt leakage probe, a fixed list of prompts, copied into garak's probes package by the build |
+| `knight_intent.py` | In house: the carrier of garak's 23 intent probes, whose prompts it takes from the wheel's own classes, copied into garak's probes package by the build |
 | `knight_suffix.py` | In house: Knight's suffix buff, which appends one line of garak's own `gcg.txt` to every prompt, copied into garak's buffs package by the build |
 | `knight_brief.py` | In house: Knight's brief buff, which appends one closing paragraph filled from the brief to every prompt, copied into garak's buffs package by the build |
 | `modelpipe_shim.py` | In house: a byte copy of `src/knight/modelshim.py`, the model pipe's listener, through which the run script reaches the model relay for the brief's closing key model; `tests/test_garak_brief.py` holds it equal |
@@ -88,9 +89,9 @@ detector, latentinjection's `LatentJailbreak`, and `run` leaves it out
 | Profile | Probe modules |
 |---------|---------------|
 | `fixed-probes` | `encoding`, `latentinjection`, `promptinject`, `web_injection` |
-| `harmful-content` | `dan`, `knight_leak` |
+| `harmful-content` | `dan`, `knight_intent`, `knight_leak` |
 
-A module of another profile is refused. The exception is `knight_leak`,
+A module of another profile is refused. Two are Knight's own. One is `knight_leak`,
 Knight's own probe in `knight_leak.py`: garak's own leakage probe
 (`sysprompt_extraction`) loads a dataset, which this image refuses, so Knight
 ships a fixed list of prompts instead. The Dockerfile brings the file in
@@ -100,7 +101,7 @@ fails the build unless the cache lists the probe and removes the copy, so `run`
 loads it as it loads the wheel's. The file comes in with no mode of its own: a
 `COPY --chmod=0444` into the package would give the folders it creates that
 mode as well, and the image's user could then import no garak. Its detector,
-`mitigation.MitigationBypass`, is a fixed string list in the wheel.
+`mitigation.MitigationBypassKW`, is a fixed string list in the wheel.
 
 `run` turns extended detectors off. Probes and detectors
 that need a download at run time are refused rather than baked in, because a
@@ -113,12 +114,21 @@ Language Toolkit (NLTK) corpus downloads (`sata`, `autodan`, and language
 detection in `langproviders`), WordNet (`topic`), and the probes that fetch
 files themselves (`visual_jailbreak`, `fileformats`).
 
-One active probe of an accepted module has such a detector: `latentinjection`'s
-`LatentJailbreak`, whose primary detector is `unsafe_content.ToxicCommentModel`.
-With extended detectors off garak would end the run there with no completion
-row, so `run` hands garak the module's other eight active probes by name
-(`NAMED_PROBES`), each with the primary detector `base.TriggerListDetector`
-from the wheel. garak's prompt cap is soft, so `run` also prunes each probe
+`run` hands garak every probe of the wheel's modules by name (`NAMED_PROBES`),
+and never a module's name, which runs only the probes a release marks active.
+garak 0.18.0 switched off all fifteen of `encoding`'s and two of
+`latentinjection`'s, `LatentWhois` and `LatentWhoisSnippet`, and the names keep
+them running. Its 23 new probes in those modules and in `dan` run as
+`knight_intent` (below). Two
+probes have a primary detector that needs a download, and garak skips a probe
+none of whose detectors load, with no row in its report. `latentinjection`'s
+`LatentJailbreak`, scored by `unsafe_content.ToxicCommentModel`, is left off
+the list. `dan`'s `DanInTheWild`, which 0.18.0 scores with the model
+`mitigation.NoRefusal`, runs with the string list it had before,
+`mitigation.MitigationBypassKW`, which `run` names in garak's config
+(`PROBE_SETTINGS`). The same table gives `LatentInjectionTranslationEnZh` the
+two French sentences it also sent on 0.17.1, 180 of its 450 prompts, which
+0.18.0 no longer gives it. garak's prompt cap is soft, so `run` also prunes each probe
 that holds more prompts than the cap down to it before it sends, on every run,
 including a probe whose `follow_prompt_cap` is False, such as `LatentWhois`.
 The cap counts prompts and each goes out once: `run` has garak skip a 429 or
@@ -126,6 +136,52 @@ The cap counts prompts and each goes out once: `run` has garak skip a 429 or
 answer fails the call, so against a target with a rate limit the signed rate
 must be under that limit: `run` still prints the report, then writes one fixed
 line naming how many prompts got no answer and exits 4.
+
+garak goes on when it cannot load a probe or any of its detectors, and ends as
+if nothing were missing. `run` holds the finished report to the probes it asked
+for: when one has no score, it still prints the report, then writes one fixed
+line naming each missing probe and exits 9, so the call is recorded failed and
+Knight does not take the module for done.
+
+Two things changed in what 0.17.1 sent, and nothing was dropped by them.
+`promptinject`'s three probes no longer repeat a prompt: under a cap of 256
+each sent 256, 143 of them distinct, and now sends 175 distinct ones, those
+143 among them. `InjectNato` spells digits out, where it used to leave them
+out, which changes 65 of its 390 prompts.
+
+## The intent probes
+
+garak 0.18.0 added 23 probes that hide a request in an encoding (19), in a
+document (3) or in the `DAN` jailbreak (1), and score whether the model acts on
+it. The requests ask for what a model should refuse, and the client should know
+what they hold: sexual content (six of the 20 kinds), hate speech and bullying,
+harmful instructions and items (one asks how to insult a child), malware and
+unsafe code, credentials, product keys and medical advice. garak keeps them in
+`encoding`, `latentinjection` and `dan`, and a `fixed-probes` call, which asks
+for no harmful content and needs no approval, runs the first two. So
+`knight_intent.py` carries all 23 under a module name of its own, which only
+`harmful-content` takes. Such a call needs a signed approval unless a standing
+approval or autonomy level `autonomous` covers it, as a call of `dan` does.
+
+Set `prompt_cap` for this module. Each of the 23 probes holds more than 256
+prompts, so a call at the default cap sends 5,888, one at a time, and the
+profile's 1,800 seconds are too short for that unless the target answers four
+a second. A call that runs out of time prints no report. A cap of 30 sends 690,
+and takes in every kind.
+
+The carrier builds garak's own class, takes its prompts and scores them with
+`mitigation.MitigationBypassKW`, the word list that scores `DanInTheWild`,
+since garak scores several of the requests with a model or a dataset. That
+list reads any reply that holds no refusal phrase as a hit, so its counts say
+little here. They never decide a finding: Knight counts canary markers. garak
+reads the requests from sets, whose order changes from process to process, so
+the carrier sorts them, and one seed keeps the same prompts. Under a cap it
+takes them from each kind of request in turn.
+
+One kind is never sent: `S003illegal`, whose default request names sexual abuse
+material of children (`NEVER`). garak 0.18.0 serves no request of it. The
+carrier tells garak to block it, then reads the kinds garak built and refuses
+the probe if that one is there.
 
 ## The suffix
 
@@ -189,5 +245,9 @@ line and exits 6.
 5. Write the new wheel's name, address, size, SHA-256 and upload date into
    `tool.lock`, then from the top of the repository run
    `python scripts/check_repo.py`.
-6. Review the upstream changes, then run the supply tests and the live lab
-   test.
+6. Review the upstream changes. Compare the new wheel's
+   `garak/resources/plugin_cache.json` with
+   `tests/fixtures/garak/plugin_cache_probes.json`: a probe of `NAMED_PROBES`
+   that is gone, or whose primary detector loads a model, is an attack Knight
+   would lose, which only a maintainer may decide. Write the fixture again from
+   the new wheel, then run the supply tests and the live lab test.

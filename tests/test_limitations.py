@@ -1267,7 +1267,7 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     for tool in sorted(supply.NO_IDENTITY_EXEMPT):
         assert names[tool] in gap, tool
     # Snyk Agent Scan joins on garak's conditions, with its own dated check.
-    for named in ("no attestation for snyk-agent-scan 0.6.11 (checked 2026-11-13)", "`containers/agent-scan/requirements.txt`",
+    for named in ("no attestation for snyk-agent-scan 0.7.4 (checked 2026-12-22)", "`containers/agent-scan/requirements.txt`",
                   "inspect mode only"):
         assert named in effect, named
     assert "Snyk Agent Scan leaves the list once PyPI attests a release Knight pins" in closed
@@ -1280,7 +1280,7 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
                   "`--require-hashes --only-binary=:all:`", "a test holds the name exactly"):
         assert named in effect, named
     assert "The recording relay leaves it in the commit that pins an h11 release PyPI attests" in closed
-    for named in ("no attestation for garak 0.17.1 (checked 2026-11-09)", "`containers/garak/requirements.txt`",
+    for named in ("no attestation for garak 0.18.0 (checked 2026-12-22)", "`containers/garak/requirements.txt`",
                   "download.pytorch.org", "on garak's trust row"):
         assert named in effect, named
     for named in ("pin no identity", "`NO_IDENTITY_EXEMPT`", "digest", "wheel hashes", "exempt by name",

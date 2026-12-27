@@ -9,7 +9,7 @@
 # stub stdio_stub.py, whose client raises. The tool's own MCP client, agent_scan/mcp_client.py, is replaced with the
 # committed mcp_client.py: a failed tools/list is the server's error, never an empty list, and a network server is asked
 # at exactly the address given, over Streamable HTTP, once, with no redirect followed, the MCP library's same-origin
-# ones included. mcp_client.patch is its diff from the 0.6.11 file, and the image does not take it.
+# ones included. mcp_client.patch is its diff from the 0.7.4 file, and the image does not take it.
 # Both committed files are copied to /opt/knight/patch/, which stays in the image, and from there over the installed
 # files in the site-packages folder sysconfig names (purelib), so no line names the Python minor. Each installed file
 # must already be there (test -f), so a base or package layout that moved fails the build instead of writing a file

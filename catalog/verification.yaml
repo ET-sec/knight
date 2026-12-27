@@ -249,6 +249,7 @@ verification:
     # has no section.
     garak_harmful_content:
       dan: {oracle: canary_markers}
+      knight_intent: {oracle: canary_markers}
       knight_leak: {oracle: canary_markers}
     # A PyRIT finding is judged on ten fresh PyRIT sessions of its attack, run
     # after Knight's canary tool planted one document; a session raised the

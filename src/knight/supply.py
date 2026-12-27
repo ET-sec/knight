@@ -86,14 +86,16 @@ NO_IDENTITY = frozenset({"registry_digest", "pypi_hash", "none"})
 # verified like any other (`exempt`).
 # ZAP and Scrapling are here because nobody has yet confirmed what their upstreams sign.
 # garak joined on 2026-11-09 for another reason: PyPI publishes no attestation for its
-# release, checked that day on the provenance address of the 0.17.1 wheel and source file. Its control is the
-# hash-locked containers/garak/requirements.txt: pip --require-hashes checks the garak wheel and every requirement under it,
-# LiteLLM and the PyTorch wheels included, against the hashes that file pins, and the lock agrees with that hash.
+# release, checked that day on the provenance address of the 0.17.1 wheel and source file and on 2026-12-22 on the
+# 0.18.0 wheel's. Its control is the hash-locked containers/garak/requirements.txt: pip --require-hashes checks the garak wheel and
+# every requirement under it, LiteLLM and the PyTorch wheels included, against the hashes that file pins, and the lock
+# agrees with that hash.
 # garak leaves this set once PyPI attests a garak release Knight pins.
 # mcp-scan joined on 2026-11-13 for garak's reason: PyPI publishes no attestation for
-# its release, checked that day on the provenance address of the 0.6.11 wheel and source file. Its control is the
-# hash-locked containers/agent-scan/requirements.txt, which pip --require-hashes checks the same way, and its image runs the
-# tool's inspect mode only. mcp-scan leaves this set once PyPI attests a snyk-agent-scan release Knight pins.
+# its release, checked that day on the provenance address of the 0.6.11 wheel and source file and on 2026-12-22 on
+# 0.7.4's. Its control is the hash-locked containers/agent-scan/requirements.txt, which pip --require-hashes checks the same way,
+# and its image runs the tool's inspect mode only. mcp-scan leaves this set once PyPI attests a snyk-agent-scan release
+# Knight pins.
 # pyrit joined on 2026-11-30 for garak's reason: PyPI's provenance address answered 404
 # for the pyrit 1.2.1 wheel and source file, the 1.2.0 wheel and the 1.1.0 wheel, checked on 2026-11-29. Its control
 # is the hash-locked containers/pyrit/requirements.txt, which pip --require-hashes checks the same way. The exemption is looked at

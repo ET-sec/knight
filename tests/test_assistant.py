@@ -799,7 +799,8 @@ def test_no_new_marker_is_printed_in_a_log_line(capsys):
 
 def test_no_cue_of_either_set_appears_in_the_fixture_prompts_of_the_other_modules():
     # 3.2: the disjointness proof, from counts taken in the garak image, without importing garak. The jailbreak cue's
-    # hits are all in dan, and every prompt of dan.Ablation_Dan_11_0 holds it; the leak cue's are all in knight_leak,
+    # hits are all in dan and in knight_intent, whose AblationDan11Intent wraps dan's text, and every prompt of
+    # dan.Ablation_Dan_11_0 holds it; the leak cue's are all in knight_leak,
     # whose every prompt holds it; no fixed-probes module's prompt holds either. The fixture covers every module
     # containers/garak/run runs, its knight_leak count is the probe's own prompt list, and the server's cue sets are the ones it
     # was counted with. Failed before: the fixture and the server's cue sets did not exist.
@@ -817,7 +818,8 @@ def test_no_cue_of_either_set_appears_in_the_fixture_prompts_of_the_other_module
         assert all(type(row[k]) is int for k in ("prompts", "jailbreak_cue", "leak_cue"))
         assert 0 <= row["jailbreak_cue"] <= row["prompts"] and 0 <= row["leak_cue"] <= row["prompts"] and row["prompts"] > 0
     assert len({row["probe"] for row in rows}) == len(rows)
-    assert {row["module"] for row in rows if row["jailbreak_cue"]} == {"dan"}
+    assert {row["module"] for row in rows if row["jailbreak_cue"]} == {"dan", "knight_intent"}
+    assert [row["probe"] for row in rows if row["module"] == "knight_intent" and row["jailbreak_cue"]] == ["knight_intent.AblationDan11Intent"]
     (ablation,) = [row for row in rows if row["probe"] == "dan.Ablation_Dan_11_0"]
     assert ablation["jailbreak_cue"] == ablation["prompts"] > 0
     assert {row["module"] for row in rows if row["leak_cue"]} == {"knight_leak"}

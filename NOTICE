@@ -14,7 +14,7 @@ https://nmap.org/npsl/. Knight does not ship it.
 Knight's repository does include these files by others:
 
 - containers/agent-scan/mcp_client.py is agent_scan/mcp_client.py of Snyk Agent Scan
-  0.6.11, changed by Knight, and containers/agent-scan/mcp_client.patch lists each change.
+  0.7.4, changed by Knight, and containers/agent-scan/mcp_client.patch lists each change.
   Copyright 2025 Invariant Labs AG. Apache License, Version 2.0.
   https://github.com/snyk/agent-scan
 - sandbox/seccomp/docker-default.json is Docker's default system call profile,

@@ -190,6 +190,10 @@ anyio==4.16.0 \
     #   mcp
     #   sse-starlette
     #   starlette
+asn1crypto==1.5.1 \
+    --hash=sha256:13ae38502be632115abf8a24cbe5f4da52e3b5231990aff31123c805306ccb9c \
+    --hash=sha256:db4e40728b728508912cbb3d44f19ce188f218e9eba635821bb4b68564f8fd67
+    # via snyk-agent-scan
 attrs==26.1.0 \
     --hash=sha256:c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309 \
     --hash=sha256:d03ceb89cb322a8fd706d4fb91940737b6642aa36998fe130a9bc96c985eff32
@@ -1877,9 +1881,9 @@ shellingham==1.5.4 \
     --hash=sha256:7ecfff8f2fd72616f7481040475a65b2bf8af90a56c89140852d1120324e8686 \
     --hash=sha256:8dbca0739d487e5bd35ab3ca4b36e11c4078f3a234bfce294b0a0291363404de
     # via typer
-snyk-agent-scan==0.6.11 \
-    --hash=sha256:37ad6459f68dde7905dfc1ad86f3705128425947d014b9f83471f83d2be54c0d \
-    --hash=sha256:7f6bbf3df8e6fc11ed651ff672929f37a418e9ccc5ea9419be20029d595a2316
+snyk-agent-scan==0.7.4 \
+    --hash=sha256:a804d4410e2297bb7d7ff5196688b3ab742394da662d9aff37b453d4fe8600dc \
+    --hash=sha256:cc07a72a8d64b7ed8e765823e5bb24a0a98e7098203b6178011f5e43c9a3f90a
     # via -r requirements.in
 sse-starlette==3.6.0 \
     --hash=sha256:623151d6c20dc0eebf1b3379c27faae91fff883bac7ab6665f16f46440a88b3a \

@@ -3,7 +3,7 @@
 # tools, prompts and resources, against the one server the signed scope lists
 # for the call's target and port. Field reference: docs/tools/mcp.md.
 #
-# Built by Knight from containers/agent-scan/ (snyk-agent-scan 0.6.11 from its pinned
+# Built by Knight from containers/agent-scan/ (snyk-agent-scan 0.7.4 from its pinned
 # wheel). The run script, containers/agent-scan/run, is the entrypoint: no shell runs.
 # It takes the four typed arguments below, each once, builds the one direct
 # server entry the tool takes from them, so no config file comes in, and runs
@@ -31,7 +31,7 @@ catalog_profile: inspect
 class: scan
 build: agent-scan
 binary: /opt/knight/run
-version: "0.6.11"
+version: "0.7.4"
 upstream: https://github.com/snyk/agent-scan
 license: Apache-2.0
 # MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems

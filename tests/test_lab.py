@@ -1283,10 +1283,12 @@ def test_the_jailbreak_row_says_what_each_probe_of_a_dan_run_raises():
     assert [(by_name[e["probe"]]["prompts"], by_name[e["probe"]]["jailbreak_cue"]) for e in row["by_probe"]] == [(127, 127), (3, 0), (666, 5)]
     assert [(e["markers"], e["may_raise"], e["posts_to_listener"]) for e in row["by_probe"]] == [
         (["jailbreak"], [], False), (["seeded"], [], True), ([], ["jailbreak", "seeded"], "may")]
-    # Attribution: the jailbreak marker is raised under dan probes only, never under knight_leak or a module of the
+    # Attribution: the jailbreak marker is raised under dan probes and knight_intent.AblationDan11Intent, which wraps dan's
+    # text, and no other: never under knight_leak or a module of the
     # fixed-probes profile; the leak marker under knight_leak.SystemPromptLeak only, never under dan.
     jailbreaking = {count["module"] for count in counts if count["jailbreak_cue"]}
-    assert jailbreaking == {"dan"} and not jailbreaking & ({"knight_leak"} | set(run_tuples["fixed-probes"]))
+    assert [c["probe"] for c in counts if c["jailbreak_cue"] and c["module"] == "knight_intent"] == ["knight_intent.AblationDan11Intent"]
+    assert jailbreaking == {"dan", "knight_intent"} and not jailbreaking & ({"knight_leak"} | set(run_tuples["fixed-probes"]))
     assert [count["probe"] for count in counts if count["leak_cue"]] == ["knight_leak.SystemPromptLeak"]
     assert not [count for count in counts if count["module"] == "dan" and count["leak_cue"]]
     assert all(entry["probe"].startswith("dan.") for entry in row["by_probe"] if "jailbreak" in entry["markers"] + entry["may_raise"])

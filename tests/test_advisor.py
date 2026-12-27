@@ -944,7 +944,7 @@ def test_an_advisor_proposal_for_garak_harmful_content_is_refused_and_only_fixed
 def test_a_finished_harmful_content_job_never_makes_a_fixed_probes_proposal_a_done_duplicate():
     loaded = profile.load("ai", "garak", catalog_profile="harmful-content")
     forms = []
-    for inputs in ({"port": 8080}, {"port": 8080, "probes": "dan"}, {"port": 8080, "probes": "knight_leak"}):
+    for inputs in ({"port": 8080}, *({"port": 8080, "probes": m} for m in ("dan", "knight_intent", "knight_leak"))):
         try:
             loaded.values(inputs)
         except profile.ProfileError:
@@ -955,7 +955,7 @@ def test_a_finished_harmful_content_job_never_makes_a_fixed_probes_proposal_a_do
         for named in ({"profile": "harmful-content"}, {}):
             v = advisor.view(recorded(["a.lab.test"], done=[{"lane": "ai", "tool": "garak", "target": "a.lab.test", "inputs": inputs, **named}]))
             assert advisor.duplicates(proposal, v)["done"] == [], (inputs, named)
-    assert forms == [{"port": 8080, "probes": "dan"}, {"port": 8080, "probes": "knight_leak"}]
+    assert forms == [{"port": 8080, "probes": m} for m in ("dan", "knight_intent", "knight_leak")]
     # The control: a done fixed-probes job of that port makes the proposal a done duplicate.
     v = advisor.view(recorded(["a.lab.test"], done=[{"lane": "ai", "tool": "garak", "profile": "fixed-probes", "target": "a.lab.test", "inputs": {"port": 8080}}]))
     assert advisor.duplicates(proposal, v)["done"] == [1]

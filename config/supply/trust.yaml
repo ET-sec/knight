@@ -86,8 +86,8 @@ rows:
     second_source:
       - the matching release tag in the upstream repository, github.com/D4Vinci/Scrapling
     cooldown_days: 7
-  # Checked 2026-11-09: PyPI publishes no attestation for garak 0.17.1 (its provenance address answers 404 for the
-  # wheel and the source file), so this row pins no identity. The wheel hashes in containers/garak/requirements.txt, which pip
+  # Checked 2026-12-22: PyPI publishes no attestation for garak 0.18.0 (its provenance address answers 404 for the
+  # wheel, as it did for 0.17.1's wheel and source file on 2026-11-09), so this row pins no identity. The wheel hashes in containers/garak/requirements.txt, which pip
   # checks for garak and every requirement under it, are what Knight checks. PyTorch's CPU build comes from
   # download.pytorch.org, one wheel address and hash per architecture in that file (containers/garak/Dockerfile says why).
   - tool: garak
@@ -102,9 +102,9 @@ rows:
     second_source:
       - the matching release tag in the upstream repository, github.com/NVIDIA/garak
     cooldown_days: 7
-  # Checked 2026-11-13: PyPI publishes no attestation for snyk-agent-scan 0.6.11, the release of Snyk Agent Scan this
-  # row's tool, mcp-scan, pins (its provenance address answers 404 for the wheel and the source file, as it does for
-  # the 0.6.10 and 0.6.8 wheels), so this row pins no identity. The wheel hashes in containers/agent-scan/requirements.txt, which
+  # Checked 2026-12-22: PyPI publishes no attestation for snyk-agent-scan 0.7.4, the release of Snyk Agent Scan this
+  # row's tool, mcp-scan, pins (its provenance address answers 404 for the wheel and the source file, as it did for
+  # 0.6.11 on 2026-11-13), so this row pins no identity. The wheel hashes in containers/agent-scan/requirements.txt, which
   # pip checks for the tool and every requirement under it, are what Knight checks; every one comes from PyPI.
   - tool: mcp-scan
     kind: pypi_hash

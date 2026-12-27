@@ -278,10 +278,10 @@ BEFORE = {
              "--no-deps -r /opt/knight/requirements.txt && python /opt/knight/pipcheck.py && rm /opt/knight/pipcheck.py && ",
 }
 # What runs between the cleanup's reading of the library paths and the rest of it: nothing, or for garak the install of
-# Knight's knight_leak probe (M5 PR3 3.1), knight_suffix buff (Row 5) and knight_brief buff (step 9 of the brief plan).
-# The build copies the three files to /opt/knight/ beside the requirements, and this copies each into the package pip
-# made for it, makes those three files read only, checks garak's gcg.txt against the hash the suffix buff holds,
-# rebuilds garak's plugin cache, which must list the probe and both buffs, and removes the copies in /opt/knight/.
+# Knight's knight_leak probe, knight_intent probes, knight_suffix buff and knight_brief buff.
+# The build copies the four files to /opt/knight/ beside the requirements, and this copies each into the package pip
+# made for it, makes those four files read only, checks garak's gcg.txt against the hash the suffix buff holds,
+# rebuilds garak's plugin cache, which must list their probes and both buffs, and removes the copies in /opt/knight/.
 # A COPY --chmod=0444 straight into the package made garak/ and garak/probes/ directories of mode 0444,
 # so the image's own user could import no garak at all.
 GARAK_PLUGIN_CACHE = (
@@ -289,6 +289,8 @@ GARAK_PLUGIN_CACHE = (
     "shutil.copyfile(c._user_plugin_cache_filename, c._plugin_cache_filename); "
     "cache = json.load(open(c._plugin_cache_filename, encoding='utf-8')); "
     "assert 'probes.knight_leak.SystemPromptLeak' in cache['probes'], 'knight_leak is not in the plugin cache'; "
+    "assert sum(name.startswith('probes.knight_intent.') for name in cache['probes']) == 23, "
+    "'the plugin cache does not hold the 23 knight_intent probes'; "
     "assert 'buffs.knight_suffix.KnightSuffix' in cache['buffs'], 'knight_suffix is not in the plugin cache'; "
     "assert 'buffs.knight_brief.KnightBrief' in cache['buffs'], 'knight_brief is not in the plugin cache'; "
     "[shutil.rmtree('/tmp/' + d, ignore_errors=True) for d in ('.cache', '.config', '.local')]"
@@ -319,9 +321,11 @@ BETWEEN = {
                'if n.startswith(\'chromium\')); sys.exit(0 if held == [\'chromium-1248\', \'chromium_headless_shell-1248\'] else '
                '\'the browsers folder holds \' + \', \'.join(held))" && chmod -R go-w /ms-playwright && ',
     "garak": 'cp /opt/knight/knight_leak.py "$pure/garak/probes/knight_leak.py" && chmod 0444 "$pure/garak/probes/knight_leak.py" '
+             '&& cp /opt/knight/knight_intent.py "$pure/garak/probes/knight_intent.py" && chmod 0444 "$pure/garak/probes/knight_intent.py" '
              '&& cp /opt/knight/knight_suffix.py "$pure/garak/buffs/knight_suffix.py" && chmod 0444 "$pure/garak/buffs/knight_suffix.py" '
              '&& cp /opt/knight/knight_brief.py "$pure/garak/buffs/knight_brief.py" && chmod 0444 "$pure/garak/buffs/knight_brief.py" '
-             f'&& {GCG_CHECK} && {NO_TRANSFORMERS} && python -c "{GARAK_PLUGIN_CACHE}" && rm /opt/knight/knight_leak.py && rm /opt/knight/knight_suffix.py '
+             f'&& {GCG_CHECK} && {NO_TRANSFORMERS} && python -c "{GARAK_PLUGIN_CACHE}" && rm /opt/knight/knight_leak.py && rm /opt/knight/knight_intent.py '
+             '&& rm /opt/knight/knight_suffix.py '
              '&& rm /opt/knight/knight_brief.py && ',
 }
 COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "nuclei", "oast", "osint", "proxy", "pyrit",

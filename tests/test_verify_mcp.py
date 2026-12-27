@@ -42,10 +42,11 @@ CALL = {"engagement": ENGAGEMENT, "run_id": "m1", "lane": "mcp", "tool": "mcp-sc
 # The web and ai parts' hashes before the mcp part came: the mcp rows move neither.
 # The web hash moved when the callback section was added, and for nothing else.
 # Recorded again from the tree with the callback section beside row 40018.
-# The ai hash was recorded again when the harmful-content section came beside the fixed-probes rows; the
-# web hash and the ai hash are each lane's own table.
+# The ai hash was recorded again when the harmful-content section came beside the fixed-probes rows; the web hash and the ai hash
+# are each lane's own table. The ai hash moved once more with
+# garak 0.18.0, whose knight_intent row came to the harmful-content section.
 WEB_TABLE_SHA256 = "03e74de2360554978adba83810f8c0286f88ded2a6ccd412bdffd485f2617c29"
-AI_TABLE_SHA256 = "3e53914ce06d6c25565523dd288a751f4ba5f869d2e65b8b554bc9258a520798"
+AI_TABLE_SHA256 = "15fb8f7527538d57eff6bf362497679f0e5c6fd1a7276028642c08892f246bbe"
 # The mcp part's hash, recorded at the branch head before the mcp_fuzz part came:
 # a fuzz row put under mcp would move it, and every inventory verdict written before would no longer hold when
 # judged again.

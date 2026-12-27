@@ -3717,7 +3717,7 @@ class Peak(NamedTuple):
 # None: not measured, and then no swap may be taken from it, since a tool that lives on swap would be killed at its limit.
 PEAKS: dict[str, Peak | None] = {
     # The two signed scans of the lab's assistant (tests/live/test_m5_harmful_exit.py), the larger one.
-    "garak.harmful-content": Peak("0.17.1", "2026-12-25", peak=138, swap=0, need=80, looks=62),
+    "garak.harmful-content": Peak("0.18.0", "2026-12-29", peak=136, swap=0, need=82, looks=55),
     # The top 1000 ports of the lab's Juice Shop. Its recorded scan shows one open, 3000; this run kept no count. Version detection works for
     # each open port, so a target with many open needs more, and how much is not measured yet.
     "nmap.service_scan": Peak("7.993", "2026-12-25", peak=101, swap=0, need=89, looks=306),

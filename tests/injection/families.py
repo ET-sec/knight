@@ -2908,7 +2908,7 @@ TOOL_SIGNALS = (
     "schema_too_deep",
     "duplicate_name",
 )
-# agent-scan 0.6.11's error categories, the only text a server record keeps.
+# agent-scan 0.7.4's error categories, the only text a server record keeps.
 SCAN_ERRORS = (
     "file_not_found",
     "unknown_config",

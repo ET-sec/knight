@@ -46,8 +46,8 @@ TARGET = [
     "--path",
     "/mcp",
 ]
-# The subcommands of snyk-agent-scan 0.6.11 (agent_scan/cli.py), and the flags of its common, server and control
-# arguments that reach Snyk's service, read a file, start a server or skip a check.
+# The subcommands of snyk-agent-scan 0.7.4 (agent_scan/cli.py), and the flags of its common, server, control and
+# machine identity arguments that reach Snyk's service, read a file, start a server or a command, or skip a check.
 SUBCOMMANDS = {
     "scan",
     "inspect",
@@ -77,6 +77,9 @@ FORBIDDEN = {
     "--show-analysis-results",
     "--suppress-mcpserver-io",
     "--no-bootstrap",
+    "--token-command",
+    "--tenant-id",
+    "--base-url",
 }
 SPAWNS = [
     (subprocess, "Popen"),
@@ -365,7 +368,7 @@ def test_the_image_installs_every_requirement_by_hash_from_a_base_pinned_by_dige
             assert not re.search(r"\b\d{1,3}(\.\d{1,3}){3}\b", line), line
     assert (FOLDER / "requirements.in").read_text(
         encoding="utf-8"
-    ) == "snyk-agent-scan==0.6.11\n"
+    ) == "snyk-agent-scan==0.7.4\n"
     text = "\n".join(lines)
     assert "/usr/local/bin/pip*" in text and '"$pure/pip"' in text and '"$std/ensurepip"' in text
     assert "sys.exit('pip remains in the image: '" in text
@@ -560,8 +563,8 @@ def test_the_requirements_name_the_wheel_the_lock_pins_and_no_index():
 
 # The patched client's bytes, and the bytes of the file it replaces: agent_scan/mcp_client.py of the wheel tool.lock
 # pins, as that wheel's .dist-info/RECORD lists it. A change to either shows in this file too.
-CLIENT_SHA256 = "da78b4856af6fb003e7a58178fc916a1033a138856d633c945bc157cf45c0e05"
-UPSTREAM_CLIENT_SHA256 = "9fe3cee7172737c35a043097b2784f12ed5ff76e25a1d24e5b17fc894cf5f2d7"
+CLIENT_SHA256 = "f67117e9b13a2b8416e9ac764b5372719cc410fafd35a371f90fdffc0d9409e8"
+UPSTREAM_CLIENT_SHA256 = "b0f644ca1966f631de97d82b198ffe3c3a4c44bbaac8cd8ace103a5dbf086910"
 HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
@@ -618,8 +621,8 @@ def test_the_committed_diff_is_the_whole_change_from_the_upstream_client():
     patched = (FOLDER / "mcp_client.py").read_bytes()
     diff = (FOLDER / "mcp_client.patch").read_text(encoding="utf-8")
     header = diff[: diff.index("\n--- ")]
-    assert UPSTREAM_CLIENT_SHA256 in header and "snyk_agent_scan-0.6.11-py3-none-any.whl" in header
-    assert supply.read_lock("agent-scan", REPO)["version"] == "0.6.11"
+    assert UPSTREAM_CLIENT_SHA256 in header and "snyk_agent_scan-0.7.4-py3-none-any.whl" in header
+    assert supply.read_lock("agent-scan", REPO)["version"] == "0.7.4"
     # Taken back from the patched file, the diff gives the upstream file's own bytes, by its hash, and applied to
     # those bytes it gives the patched file again: no change is outside the diff.
     upstream = apply_diff(patched, diff, reverse=True)
@@ -630,7 +633,7 @@ def test_the_committed_diff_is_the_whole_change_from_the_upstream_client():
 def test_the_patched_client_says_whose_it_is_and_that_knight_changed_it():
     """The Apache License 2.0, section 4 (b), asks a changed file to carry a prominent notice of it; the image takes the file alone."""
     first, second = (FOLDER / "mcp_client.py").read_text(encoding="utf-8").splitlines()[:2]
-    assert first == "# From Snyk Agent Scan 0.6.11, agent_scan/mcp_client.py. Copyright 2025 Invariant Labs AG. Apache License 2.0."
+    assert first == "# From Snyk Agent Scan 0.7.4, agent_scan/mcp_client.py. Copyright 2025 Invariant Labs AG. Apache License 2.0."
     assert second == "# Changed by Knight: mcp_client.patch beside this file lists each change."
 
 
@@ -705,6 +708,15 @@ def test_the_patched_client_asks_one_url_over_streamable_http_and_raises_a_faile
     assert asked == ["session.initialize"]
 
 
+def test_the_patched_client_logs_no_header_value():
+    # Upstream 0.7.4 hides each header's value in the client's debug line, where 0.6.11 wrote it whole; the patched file
+    # keeps that. No log line of the client names the headers but through dict.fromkeys(..., `REDACTED`).
+    tree = ast.parse((FOLDER / "mcp_client.py").read_text(encoding="utf-8"))
+    named = [ast.unparse(arg) for n in ast.walk(tree) if isinstance(n, ast.Call) and ast.unparse(n.func).startswith("logger.")
+             for arg in [*n.args, *(k.value for k in n.keywords)] if "headers" in ast.unparse(arg) and not isinstance(arg, ast.Constant)]
+    assert named == ["dict.fromkeys(server_config.headers or (), REDACTED)"]
+
+
 # --- the patched client in process ------------------------------------------------------------------
 # The image's mcp, httpx, pyjson5 and agent_scan packages are not Knight requirements, so stand-ins hold the names the
 # patched client imports, and a stub session answers each list method as the test's server pages it. The client's own
@@ -756,6 +768,7 @@ def stand_ins() -> dict[str, types.ModuleType]:
         "mcp.types": module("mcp.types", METHOD_NOT_FOUND=METHOD_NOT_FOUND, PaginatedRequestParams=kind("PaginatedRequestParams")),
         "agent_scan": module("agent_scan"),
         "agent_scan.models": models,
+        "agent_scan.redact": module("agent_scan.redact", REDACTED="**REDACTED**"),
         # The client writes `TrafficCapture | None` and `PipeStderrCapture | None`, so each is a class, never None.
         "agent_scan.traffic_capture": module("agent_scan.traffic_capture", PipeStderrCapture=kind("PipeStderrCapture"),
                                              TrafficCapture=kind("TrafficCapture"), capturing_client=None),

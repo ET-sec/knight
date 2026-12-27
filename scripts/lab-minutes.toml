@@ -91,6 +91,9 @@ install_seconds = 630.32
 "tests/test_zap.py" = 370.346
 "tests/live/test_run_live.py" = 32.924
 "tests/live/test_m5_brief_exit.py" = 78.017
+# Projected, not measured: one garak call at prompt cap 1 of each of the four modules no other live test runs, 30 s each, and
+# the ai profile's services started and removed by its own ai_lab, 45 s. It stands here since lab-3 would pass the warning line with it.
+"tests/live/test_garak_scored_live.py" = 165.0
 "tests/live/test_m3b_retest.py" = 138.717
 "tests/live/test_zap_api_live.py" = 96.993
 "tests/live/test_m5_agents_live.py" = 185.167

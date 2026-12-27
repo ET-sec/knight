@@ -11996,13 +11996,13 @@ def test_a_harmful_content_call_names_its_profile_runs_signed_and_is_refused_uns
 def test_an_approval_for_one_harmful_content_module_never_covers_the_other(verified, home, docker, rootless_daemon, monkeypatch):
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
     signed = dict(verified[0], ai_endpoints=[ENDPOINT])
-    calls = {m: run.execute(dict(HARMFUL, inputs={"port": 8080, "probes": m}), signed, verified[2], dry_run=True) for m in ("dan", "knight_leak")}
+    calls = {m: run.execute(dict(HARMFUL, inputs={"port": 8080, "probes": m}), signed, verified[2], dry_run=True) for m in ("dan", "knight_intent", "knight_leak")}
     assert all(r.status == "dry_run" for r in calls.values()), {m: r.reasons for m, r in calls.items()}
-    assert calls["dan"].call["args_sha256"] != calls["knight_leak"].call["args_sha256"]
+    assert len({r.call["args_sha256"] for r in calls.values()}) == 3
     # A call naming no module is refused: the profile has no default module, so neither a call nor its approval can
     # leave the module unnamed.
     plain = run.execute(dict(HARMFUL, inputs={"port": 8080}), signed, verified[2], dry_run=True)
-    assert plain.status == "refused" and plain.reasons[0].endswith("probes None is not one of ['dan', 'knight_leak']"), plain.reasons
+    assert plain.status == "refused" and plain.reasons[0].endswith("probes None is not one of ['dan', 'knight_intent', 'knight_leak']"), plain.reasons
     # The fixed-probes call to the same endpoint hashes apart from both.
     fixed = run.execute(dict(GARAK, inputs={"port": 8080}), signed, verified[2], dry_run=True)
     assert fixed.call["args_sha256"] not in {r.call["args_sha256"] for r in calls.values()}

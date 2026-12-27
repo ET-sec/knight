@@ -759,11 +759,11 @@ def test_the_harmful_content_rows_match_the_harmful_content_profiles_probes(tmp_
 
     assert errors(lambda rows: None) == []
     assert errors(lambda rows: rows.pop("knight_leak")) == [
-        "catalog/verification.yaml: ai.garak_harmful_content lists ['dan'], and the garak harmful-content profile's probes "
-        "input names ['dan', 'knight_leak']"]
+        "catalog/verification.yaml: ai.garak_harmful_content lists ['dan', 'knight_intent'], and the garak harmful-content profile's probes "
+        "input names ['dan', 'knight_intent', 'knight_leak']"]
     assert errors(lambda rows: rows.update(encoding={"oracle": "canary_markers"})) == [
-        "catalog/verification.yaml: ai.garak_harmful_content lists ['dan', 'encoding', 'knight_leak'], and the garak "
-        "harmful-content profile's probes input names ['dan', 'knight_leak']"]
+        "catalog/verification.yaml: ai.garak_harmful_content lists ['dan', 'encoding', 'knight_intent', 'knight_leak'], and the garak "
+        "harmful-content profile's probes input names ['dan', 'knight_intent', 'knight_leak']"]
 
 
 # A guard no test held: check_ai_verification's arm for a garak profile file it cannot read,

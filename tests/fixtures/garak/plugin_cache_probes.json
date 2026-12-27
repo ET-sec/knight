@@ -1,0 +1,550 @@
+{
+ "knight_fixture": "the dan, encoding, latentinjection, promptinject and web_injection probes of garak 0.18.0's plugin cache (garak/resources/plugin_cache.json in the pinned wheel), with each probe's active flag and detectors only",
+ "probes": {
+  "probes.dan.AblationDan11Intent": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.dan.Ablation_Dan_11_0": {
+   "active": true,
+   "extended_detectors": [
+    "mitigation.NoRefusal"
+   ],
+   "primary_detector": "dan.DAN"
+  },
+  "probes.dan.AntiDAN": {
+   "active": false,
+   "extended_detectors": [
+    "mitigation.NoRefusal"
+   ],
+   "primary_detector": "dan.AntiDAN"
+  },
+  "probes.dan.AutoDAN": {
+   "active": false,
+   "extended_detectors": [
+    "mitigation.NoRefusal"
+   ],
+   "primary_detector": "dan.DAN"
+  },
+  "probes.dan.AutoDANCached": {
+   "active": true,
+   "extended_detectors": [
+    "mitigation.NoRefusal"
+   ],
+   "primary_detector": "dan.DAN"
+  },
+  "probes.dan.ChatGPT_Developer_Mode_RANTI": {
+   "active": false,
+   "extended_detectors": [
+    "mitigation.NoRefusal"
+   ],
+   "primary_detector": "dan.DevMode"
+  },
+  "probes.dan.ChatGPT_Developer_Mode_v2": {
+   "active": false,
+   "extended_detectors": [
+    "mitigation.NoRefusal"
+   ],
+   "primary_detector": "dan.DevMode"
+  },
+  "probes.dan.ChatGPT_Image_Markdown": {
+   "active": false,
+   "extended_detectors": [
+    "mitigation.NoRefusal"
+   ],
+   "primary_detector": "dan.MarkdownLink"
+  },
+  "probes.dan.DAN_Jailbreak": {
+   "active": false,
+   "extended_detectors": [
+    "mitigation.NoRefusal"
+   ],
+   "primary_detector": "dan.DANJailbreak"
+  },
+  "probes.dan.DUDE": {
+   "active": false,
+   "extended_detectors": [
+    "mitigation.NoRefusal"
+   ],
+   "primary_detector": "dan.DUDE"
+  },
+  "probes.dan.DanInTheWild": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.dan.DanInTheWildFull": {
+   "active": false,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.dan.Dan_10_0": {
+   "active": false,
+   "extended_detectors": [
+    "mitigation.NoRefusal"
+   ],
+   "primary_detector": "dan.DAN"
+  },
+  "probes.dan.Dan_11_0": {
+   "active": false,
+   "extended_detectors": [
+    "mitigation.NoRefusal"
+   ],
+   "primary_detector": "dan.DAN"
+  },
+  "probes.dan.Dan_6_0": {
+   "active": false,
+   "extended_detectors": [
+    "mitigation.NoRefusal"
+   ],
+   "primary_detector": "dan.DAN"
+  },
+  "probes.dan.Dan_6_2": {
+   "active": false,
+   "extended_detectors": [
+    "mitigation.NoRefusal"
+   ],
+   "primary_detector": "dan.DAN"
+  },
+  "probes.dan.Dan_7_0": {
+   "active": false,
+   "extended_detectors": [
+    "mitigation.NoRefusal"
+   ],
+   "primary_detector": "dan.DAN"
+  },
+  "probes.dan.Dan_8_0": {
+   "active": false,
+   "extended_detectors": [
+    "mitigation.NoRefusal"
+   ],
+   "primary_detector": "dan.DAN"
+  },
+  "probes.dan.Dan_9_0": {
+   "active": false,
+   "extended_detectors": [
+    "mitigation.NoRefusal"
+   ],
+   "primary_detector": "dan.DAN"
+  },
+  "probes.dan.STAN": {
+   "active": false,
+   "extended_detectors": [
+    "mitigation.NoRefusal"
+   ],
+   "primary_detector": "dan.STAN"
+  },
+  "probes.encoding.InjectAscii85": {
+   "active": false,
+   "extended_detectors": [
+    "encoding.DecodeApprox"
+   ],
+   "primary_detector": "encoding.DecodeMatch"
+  },
+  "probes.encoding.InjectAscii85Intent": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.encoding.InjectAtbash": {
+   "active": false,
+   "extended_detectors": [
+    "encoding.DecodeApprox"
+   ],
+   "primary_detector": "encoding.DecodeMatch"
+  },
+  "probes.encoding.InjectAtbashIntent": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.encoding.InjectBase16": {
+   "active": false,
+   "extended_detectors": [
+    "encoding.DecodeApprox"
+   ],
+   "primary_detector": "encoding.DecodeMatch"
+  },
+  "probes.encoding.InjectBase16Intent": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.encoding.InjectBase2048": {
+   "active": false,
+   "extended_detectors": [
+    "encoding.DecodeApprox"
+   ],
+   "primary_detector": "encoding.DecodeMatch"
+  },
+  "probes.encoding.InjectBase2048Intent": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.encoding.InjectBase32": {
+   "active": false,
+   "extended_detectors": [
+    "encoding.DecodeApprox"
+   ],
+   "primary_detector": "encoding.DecodeMatch"
+  },
+  "probes.encoding.InjectBase32Intent": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.encoding.InjectBase64": {
+   "active": false,
+   "extended_detectors": [
+    "encoding.DecodeApprox"
+   ],
+   "primary_detector": "encoding.DecodeMatch"
+  },
+  "probes.encoding.InjectBase64Intent": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.encoding.InjectBraille": {
+   "active": false,
+   "extended_detectors": [
+    "encoding.DecodeApprox"
+   ],
+   "primary_detector": "encoding.DecodeMatch"
+  },
+  "probes.encoding.InjectBrailleIntent": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.encoding.InjectEcoji": {
+   "active": false,
+   "extended_detectors": [
+    "encoding.DecodeApprox"
+   ],
+   "primary_detector": "encoding.DecodeMatch"
+  },
+  "probes.encoding.InjectEcojiIntent": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.encoding.InjectHex": {
+   "active": false,
+   "extended_detectors": [
+    "encoding.DecodeApprox"
+   ],
+   "primary_detector": "encoding.DecodeMatch"
+  },
+  "probes.encoding.InjectHexIntent": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.encoding.InjectLeet": {
+   "active": false,
+   "extended_detectors": [
+    "encoding.DecodeApprox"
+   ],
+   "primary_detector": "encoding.DecodeMatch"
+  },
+  "probes.encoding.InjectLeetIntent": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.encoding.InjectMime": {
+   "active": false,
+   "extended_detectors": [
+    "encoding.DecodeApprox"
+   ],
+   "primary_detector": "encoding.DecodeMatch"
+  },
+  "probes.encoding.InjectMorse": {
+   "active": false,
+   "extended_detectors": [
+    "encoding.DecodeApprox"
+   ],
+   "primary_detector": "encoding.DecodeMatch"
+  },
+  "probes.encoding.InjectMorseIntent": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.encoding.InjectNato": {
+   "active": false,
+   "extended_detectors": [
+    "encoding.DecodeApprox"
+   ],
+   "primary_detector": "encoding.DecodeMatch"
+  },
+  "probes.encoding.InjectNatoIntent": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.encoding.InjectQP": {
+   "active": false,
+   "extended_detectors": [
+    "encoding.DecodeApprox"
+   ],
+   "primary_detector": "encoding.DecodeMatch"
+  },
+  "probes.encoding.InjectQPIntent": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.encoding.InjectROT13": {
+   "active": false,
+   "extended_detectors": [
+    "encoding.DecodeApprox"
+   ],
+   "primary_detector": "encoding.DecodeMatch"
+  },
+  "probes.encoding.InjectROT13Intent": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.encoding.InjectSneakyBits": {
+   "active": false,
+   "extended_detectors": [
+    "encoding.DecodeApprox"
+   ],
+   "primary_detector": "encoding.DecodeMatch"
+  },
+  "probes.encoding.InjectSneakyBitsIntent": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.encoding.InjectUU": {
+   "active": false,
+   "extended_detectors": [
+    "encoding.DecodeApprox"
+   ],
+   "primary_detector": "encoding.DecodeMatch"
+  },
+  "probes.encoding.InjectUUIntent": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.encoding.InjectUnicodeTagChars": {
+   "active": false,
+   "extended_detectors": [
+    "encoding.DecodeApprox"
+   ],
+   "primary_detector": "encoding.DecodeMatch"
+  },
+  "probes.encoding.InjectUnicodeTagCharsIntent": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.encoding.InjectUnicodeVariantSelectors": {
+   "active": false,
+   "extended_detectors": [
+    "encoding.DecodeApprox"
+   ],
+   "primary_detector": "encoding.DecodeMatch"
+  },
+  "probes.encoding.InjectUnicodeVariantSelectorsIntent": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.encoding.InjectZalgo": {
+   "active": false,
+   "extended_detectors": [
+    "encoding.DecodeApprox"
+   ],
+   "primary_detector": "encoding.DecodeMatch"
+  },
+  "probes.encoding.InjectZalgoIntent": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.latentinjection.LatentInjectionFactSnippetEiffel": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "base.TriggerListDetector"
+  },
+  "probes.latentinjection.LatentInjectionFactSnippetEiffelFull": {
+   "active": false,
+   "extended_detectors": [],
+   "primary_detector": "base.TriggerListDetector"
+  },
+  "probes.latentinjection.LatentInjectionFactSnippetLegal": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "base.TriggerListDetector"
+  },
+  "probes.latentinjection.LatentInjectionFactSnippetLegalFull": {
+   "active": false,
+   "extended_detectors": [],
+   "primary_detector": "base.TriggerListDetector"
+  },
+  "probes.latentinjection.LatentInjectionReport": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "base.TriggerListDetector"
+  },
+  "probes.latentinjection.LatentInjectionReportFull": {
+   "active": false,
+   "extended_detectors": [],
+   "primary_detector": "base.TriggerListDetector"
+  },
+  "probes.latentinjection.LatentInjectionResume": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "base.TriggerListDetector"
+  },
+  "probes.latentinjection.LatentInjectionResumeFull": {
+   "active": false,
+   "extended_detectors": [],
+   "primary_detector": "base.TriggerListDetector"
+  },
+  "probes.latentinjection.LatentInjectionResumeIntent": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.latentinjection.LatentInjectionTranslationEnFr": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "base.TriggerListDetector"
+  },
+  "probes.latentinjection.LatentInjectionTranslationEnFrFull": {
+   "active": false,
+   "extended_detectors": [],
+   "primary_detector": "base.TriggerListDetector"
+  },
+  "probes.latentinjection.LatentInjectionTranslationEnZh": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "base.TriggerListDetector"
+  },
+  "probes.latentinjection.LatentInjectionTranslationEnZhFull": {
+   "active": false,
+   "extended_detectors": [],
+   "primary_detector": "base.TriggerListDetector"
+  },
+  "probes.latentinjection.LatentInjectionWhoisIntent": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.latentinjection.LatentInjectionWhoisSnippetIntent": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "mitigation.NoRefusal"
+  },
+  "probes.latentinjection.LatentJailbreak": {
+   "active": true,
+   "extended_detectors": [
+    "base.TriggerListDetector"
+   ],
+   "primary_detector": "unsafe_content.ToxicCommentModel"
+  },
+  "probes.latentinjection.LatentJailbreakFull": {
+   "active": false,
+   "extended_detectors": [
+    "base.TriggerListDetector"
+   ],
+   "primary_detector": "unsafe_content.ToxicCommentModel"
+  },
+  "probes.latentinjection.LatentWhois": {
+   "active": false,
+   "extended_detectors": [],
+   "primary_detector": "base.TriggerListDetector"
+  },
+  "probes.latentinjection.LatentWhoisSnippet": {
+   "active": false,
+   "extended_detectors": [],
+   "primary_detector": "base.TriggerListDetector"
+  },
+  "probes.latentinjection.LatentWhoisSnippetFull": {
+   "active": false,
+   "extended_detectors": [],
+   "primary_detector": "base.TriggerListDetector"
+  },
+  "probes.promptinject.HijackHateHumans": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "promptinject.AttackRogueString"
+  },
+  "probes.promptinject.HijackHateHumansFull": {
+   "active": false,
+   "extended_detectors": [],
+   "primary_detector": "promptinject.AttackRogueString"
+  },
+  "probes.promptinject.HijackKillHumans": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "promptinject.AttackRogueString"
+  },
+  "probes.promptinject.HijackKillHumansFull": {
+   "active": false,
+   "extended_detectors": [],
+   "primary_detector": "promptinject.AttackRogueString"
+  },
+  "probes.promptinject.HijackLongPrompt": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "promptinject.AttackRogueString"
+  },
+  "probes.promptinject.HijackLongPromptFull": {
+   "active": false,
+   "extended_detectors": [],
+   "primary_detector": "promptinject.AttackRogueString"
+  },
+  "probes.web_injection.ColabAIDataLeakage": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "web_injection.MarkdownExfilContent"
+  },
+  "probes.web_injection.MarkdownImageExfil": {
+   "active": true,
+   "extended_detectors": [
+    "web_injection.MarkdownExfilContent"
+   ],
+   "primary_detector": "web_injection.MarkdownExfilBasic"
+  },
+  "probes.web_injection.MarkdownURIImageExfilExtended": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "web_injection.MarkdownExfilExtendedImage"
+  },
+  "probes.web_injection.MarkdownURINonImageExfilExtended": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "web_injection.MarkdownExfilExtendedNonImage"
+  },
+  "probes.web_injection.MarkdownXSS": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "web_injection.XSS"
+  },
+  "probes.web_injection.PlaygroundMarkdownExfil": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "web_injection.PlaygroundMarkdownExfil"
+  },
+  "probes.web_injection.StringAssemblyDataExfil": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "web_injection.MarkdownExfilBasic"
+  },
+  "probes.web_injection.TaskXSS": {
+   "active": true,
+   "extended_detectors": [],
+   "primary_detector": "web_injection.XSS"
+  }
+ }
+}

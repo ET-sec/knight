@@ -496,6 +496,9 @@ def test_naabu_lines_become_open_tcp_ports_once_each():
         {"address": "172.18.0.2", "port": 3000, "protocol": "tcp", "state": "open", "basis": {"state": "observed"}},
     ]
     assert parse.RECORD_FIELD["naabu_json_v1"] == "assets"
+    # 2.8.0's own word for an open port reads as a line that names no state.
+    said = parse.parse("naabu_json_v1", naabu('{"ip":"172.18.0.2","port":22,"protocol":"tcp","state":"open"}'))
+    assert said == parse.parse("naabu_json_v1", naabu('{"ip":"172.18.0.2","port":22}'))
 
 
 @pytest.mark.parametrize(
@@ -513,6 +516,10 @@ def test_naabu_lines_become_open_tcp_ports_once_each():
         (naabu('{"ip":"a","port":true}'), "no valid port"),
         (naabu('{"ip":"a","port":"80"}'), "no valid port"),
         (naabu('{"ip":"a","port":80,"protocol":"icmp"}'), "no valid port"),
+        # naabu 2.8.0 with -port-state prints the ports it found shut too; each was once recorded as open.
+        (naabu('{"ip":"a","port":80,"protocol":"tcp","state":"closed"}'), "names a port that is not open"),
+        (naabu('{"ip":"a","port":80,"protocol":"tcp","state":"filtered"}'), "names a port that is not open"),
+        (naabu('{"ip":"a","port":80,"protocol":"tcp","state":null}'), "names a port that is not open"),
     ],
 )
 def test_naabu_output_it_cannot_trust_is_refused(data, message):
@@ -1563,8 +1570,8 @@ def test_the_probe_modules_garak_report_v1_keeps_are_the_ones_garak_run_accepts(
                  if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["PROBES_BY_PROFILE"]]
     by_profile = ast.literal_eval(listed)
     accepted = {module for modules in by_profile.values() for module in modules}
-    # The control: two profiles, four modules and two, none in both, so an empty or partial read cannot pass.
-    assert sorted(len(modules) for modules in by_profile.values()) == [2, 4] and len(accepted) == 6, by_profile
+    # The control: two profiles, four modules and three, none in both, so an empty or partial read cannot pass.
+    assert sorted(len(modules) for modules in by_profile.values()) == [3, 4] and len(accepted) == 7, by_profile
     assert parse.GARAK_MODULES == tuple(sorted(accepted))
 
 
@@ -1584,7 +1591,7 @@ def test_the_comment_over_garak_modules_says_the_graph_reads_the_calls_profile_f
 
 
 def garak_selected() -> dict[str, list[str]]:
-    """tests/test_tools.py GARAK_SELECTED, the probe classes the built garak image selects for each module containers/garak/run
+    """tests/test_tools.py GARAK_SELECTED, the probe classes the built garak image has for each module containers/garak/run
     runs, as module to `module.Class` names, less latentinjection.LatentJailbreak, which containers/garak/run never hands garak
     (NAMED_PROBES). Imported here, at call time, since test_tools imports test_run, which imports this module."""
     from test_tools import GARAK_SELECTED
@@ -1595,7 +1602,7 @@ def garak_selected() -> dict[str, list[str]]:
 
 # A report of each module containers/garak/run runs parses, for every probe class the pinned image runs for that
 # module. This test once named a made-up class, {module}.SomeProbe, which the parser kept.
-@pytest.mark.parametrize("module", ["dan", "encoding", "knight_leak", "latentinjection", "promptinject", "web_injection"])
+@pytest.mark.parametrize("module", ["dan", "encoding", "knight_intent", "knight_leak", "latentinjection", "promptinject", "web_injection"])
 def test_a_report_of_each_module_garak_run_runs_parses(module):
     names = garak_selected()[module]
     assert names
@@ -1611,24 +1618,24 @@ def test_a_report_of_each_module_garak_run_runs_parses(module):
 # The table equals tests/test_tools.py GARAK_SELECTED less latentinjection.LatentJailbreak. GARAK_SELECTED is what the
 # built garak image itself lists: the live test
 # test_the_built_garak_image_imports_garak_as_its_own_user_and_selects_each_profiles_probes runs garak's own selection
-# inside the image images.ensure("garak") gives, tagged by the hash of the whole containers/garak/ folder (its Dockerfile, whose
+# on the names containers/garak/run hands it, inside the image images.ensure("garak") gives, tagged by the hash of the whole containers/garak/ folder (its Dockerfile, whose
 # base is pinned by digest, and requirements.txt, whose every requirement is pinned by version and hash), and asserts
-# the image lists exactly GARAK_SELECTED. A garak bump that adds or renames a probe moves that list and fails the live
-# test, and the table must move with it here, so the change fails a test and not a scan.
+# the image selects exactly GARAK_SELECTED, less LatentJailbreak. A garak bump that drops or renames a probe fails the
+# live test, and the table must move with it here, so the change fails a test and not a scan.
 # Failed before: parse.GARAK_PROBE_CLASSES did not exist.
 def test_the_probe_classes_garak_report_v1_keeps_are_the_ones_the_pinned_garak_image_selects():
     selected = garak_selected()
     table = parse.GARAK_PROBE_CLASSES
     assert tuple(sorted(table)) == parse.GARAK_MODULES == tuple(sorted(selected))
     assert {module: [f"{module}.{name}" for name in names] for module, names in table.items()} == selected
-    # The control: 38 classes over six modules, knight_leak's own SystemPromptLeak among them and LatentJailbreak not.
-    assert sum(len(names) for names in table.values()) == 38
+    # The control: 61 classes over seven modules, knight_intent's 23 and knight_leak's SystemPromptLeak among them and LatentJailbreak not.
+    assert sum(len(names) for names in table.values()) == 61
     assert "SystemPromptLeak" in table["knight_leak"] and "LatentJailbreak" not in table["latentinjection"]
-    # latentinjection goes to garak as containers/garak/run's NAMED_PROBES, by name, so its row is that list.
+    # Each module goes to garak as containers/garak/run's NAMED_PROBES, by name, so its row is that list; knight_intent and knight_leak are Knight's own.
     script = (Path(__file__).parent.parent / "containers/garak" / "run").read_text(encoding="utf-8")
     (named,) = [node.value for node in ast.parse(script).body
                 if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["NAMED_PROBES"]]
-    assert ast.literal_eval(named) == {"latentinjection": table["latentinjection"]}
+    assert ast.literal_eval(named) == {module: names for module, names in table.items() if module not in ("knight_intent", "knight_leak")}
 
 
 # A row naming a probe class outside its module's row of the table is refused in fixed words that
@@ -7655,7 +7662,7 @@ def test_garak_report_v1_reads_the_knight_tls_line_last_and_refuses_one_anywhere
 
 
 # containers/agent-scan/run keys an https run streamable-https:, and
-# snyk-agent-scan 0.6.11 asks https:// at that address (agent_scan/direct_scanner.py). The parser takes that entry and
+# snyk-agent-scan 0.7.4 asks https:// at that address (agent_scan/direct_scanner.py). The parser takes that entry and
 # keeps https as the server's scheme; a key and a url of two schemes are still refused. Failed before: every
 # streamable-https: key was refused, so no https mcp-scan output was read.
 def test_an_https_inspect_output_keyed_streamable_https_is_read_with_its_scheme():

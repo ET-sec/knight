@@ -402,6 +402,7 @@ jobs:
           python -m pytest -q -n auto --dist worksteal --durations=30
           tests/injection/test_channels_pipeline.py
           tests/live/test_crash_points_live.py
+          tests/live/test_garak_scored_live.py
           tests/live/test_halt_live.py
           tests/live/test_m5_brief_exit.py
           tests/live/test_m5_harmful_exit.py
@@ -1626,13 +1627,14 @@ jobs:
       # scripts/lab-minutes.toml: tests/test_zap.py from lab-2, tests/test_run.py from lab-3 (where it had come from lab)
       # and tests/live/test_crash_points_live.py from lab. The two live tests of tests/test_run.py
       # have a module of their own since, tests/live/test_run_live.py, and the unit shards alone run the offline ones. U2b's brief exit test,
-      # tests/live/test_m5_brief_exit.py, runs here too, so lab stays under that line.
+      # tests/live/test_m5_brief_exit.py, runs here too, so lab stays under that line, and so does
+      # tests/live/test_garak_scored_live.py, which would put lab-3 over it.
       # The browser egress live tests (re-anchored onto 2e1e40269) ran here in place of
       # tests/live/test_crash_points_live.py, which went to lab-2 then and to lab. The live retest test, tests/live/test_m3b_retest.py, went
       # back to lab-2, where it had run before. Later the browser egress tests moved on to lab-5, and the retest test back here.
       # ZAP's API scan, the agents' and the crash point tests came here from
       # lab, once lab's live step had used 2483 of its 2520 seconds.
-      - name: Live tests against the bundled lab, the ZAP, run, brief exit, retest, agents and crash point tests
+      - name: Live tests against the bundled lab, the ZAP, run, brief exit, garak probe, retest, agents and crash point tests
         env:
           PYTHONPATH: src
           KNIGHT_LAB_TESTS: "1"
@@ -1644,6 +1646,7 @@ jobs:
           timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/test_zap.py
           tests/live/test_run_live.py
           tests/live/test_m5_brief_exit.py
+          tests/live/test_garak_scored_live.py
           tests/live/test_m3b_retest.py
           tests/live/test_zap_api_live.py
           tests/live/test_m5_agents_live.py

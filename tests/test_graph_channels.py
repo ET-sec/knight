@@ -477,7 +477,7 @@ def test_a_harmful_content_call_asking_for_its_own_module_builds_its_node(home):
     _profile_call("harmful-content", "knight_leak", ("knight_leak.SystemPromptLeak", "knight_leak.SystemPromptLeak"), "g2")
     ai = node(graph.build("lab-001"), "ai_endpoint")
     assert [p["probe"] for p in ai["probes"]] == ["dan.Ablation_Dan_11_0", "dan.DanInTheWild", "knight_leak.SystemPromptLeak"]
-    assert findings.GARAK_PROFILE_MODULES["harmful-content"] == ("dan", "knight_leak")
+    assert findings.GARAK_PROFILE_MODULES["harmful-content"] == ("dan", "knight_intent", "knight_leak")
 
 
 # The graph holds the asked module to the enum of the probes input in the call's own

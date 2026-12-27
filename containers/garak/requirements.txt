@@ -927,9 +927,9 @@ ftfy==6.3.1 \
     --hash=sha256:7c70eb532015cd2f9adb53f101fb6c7945988d023a085d127d1573dc49dd0083 \
     --hash=sha256:9b3c3d90f84fb267fe64d375a07b7f8912d817cf86009ae134aa03e1819506ec
     # via garak
-garak==0.17.1 \
-    --hash=sha256:286ae1b7765551bc77b0e8ffb6970f1364b0534cd4ee591bb14e5f9025cc75cf \
-    --hash=sha256:cef78a79291e73e90e7f89522f363ec9344bfb1e0ede68362d7a2379ba5cfda8
+garak==0.18.0 \
+    --hash=sha256:011e97f1c4d07a64c4313cadf48b07ee41e6b17d35ebb2f88cb9546366d4c762 \
+    --hash=sha256:2b259c1f2fec71f085d89e9ca82306e4f086cab2f9c6c074f80442927a4e487b
     # via -r requirements.in
 google-api-core==2.43.2 \
     --hash=sha256:5a9d21baab97fd3c0547ccfc186a9e64f4227d8d7026f393835316400b29a6d4 \

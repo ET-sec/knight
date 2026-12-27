@@ -1,7 +1,7 @@
 # agent-scan inspect captures
 
 Every file here but `redirect.json` is recorded-style, not recorded: built by hand in the shape
-`snyk-agent-scan inspect --json` prints (version 0.6.11), a mapping from each
+`snyk-agent-scan inspect --json` prints (version 0.7.4, the same shape as 0.6.11's), a mapping from each
 entry the tool read to its servers, each server's signature and error. Knight
 gives inspect one direct entry, `streamable-http:` and the server's host, port
 and path, which inspect prints as the key and reads as one server at `http://`

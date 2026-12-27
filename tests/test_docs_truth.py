@@ -2743,12 +2743,12 @@ def test_ai_md_gives_harmful_contents_inputs_its_own_probe_and_the_estimates_mod
     page = (ROOT / "docs" / "tools" / "ai.md").read_text(encoding="utf-8")
     garak = page.split("### garak\n", 1)[1].split("\n### ", 1)[0]
     harmful = yaml.safe_load((GARAK_PROFILES / "garak.harmful-content.yaml").read_text(encoding="utf-8"))["inputs"]
-    assert harmful["probes"] == {"type": "enum", "values": ["dan", "knight_leak"]}
+    assert harmful["probes"] == {"type": "enum", "values": ["dan", "knight_intent", "knight_leak"]}
     assert harmful["prompt_cap"] == {"type": "int", "min": 1, "max": 256, "default": 256}
     assert harmful["generations"] == {"type": "int", "min": 1, "max": 10, "default": 1}
     assert harmful["seed"] == {"type": "int", "min": 0, "max": 999999, "default": 0}
     assert "[profiles/ai/garak.harmful-content.yaml](../../profiles/ai/garak.harmful-content.yaml)" in garak
-    assert "| `probes` | enum: `dan`, `knight_leak`; no default |" in garak
+    assert "| `probes` | enum: `dan`, `knight_intent`, `knight_leak`; no default |" in garak
     assert "`sandbox/seccomp/garak-harmful-content.json`" in garak
     caps = [line for line in garak.splitlines() if line.startswith("| `prompt_cap` |")]
     assert len(caps) == 2, caps
@@ -2759,7 +2759,7 @@ def test_ai_md_gives_harmful_contents_inputs_its_own_probe_and_the_estimates_mod
     for phrase in ("429 or 5xx", "never sends the prompt again", "exits 4"):
         assert phrase in pace, f"the pace paragraph does not say {phrase!r}"
     [downloads] = [line for line in page.splitlines() if line.startswith("- **Third-party downloads.**")]
-    assert "`knight_leak` (`containers/garak/knight_leak.py`) is the one probe module that is not from the garak wheel" in downloads
+    assert "`knight_leak` (`containers/garak/knight_leak.py`) is the one probe module whose prompts are not from the garak wheel" in downloads
     # The cost line names the estimate's model pipe figures; the one garak profile that declares a model pipe opens it
     # only on a call that sets brief_calls.
     assert {p.name: yaml.safe_load(p.read_text(encoding="utf-8")).get("model_pipe")

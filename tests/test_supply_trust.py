@@ -115,7 +115,7 @@ def test_a_garak_trust_row_is_present_and_names_its_identity_or_its_exemption():
 
 
 def test_an_mcp_scan_trust_row_pins_the_wheel_hash_with_its_exemption():
-    # PyPI publishes no attestation for snyk-agent-scan 0.6.11 (checked 2026-11-13), so
+    # PyPI publishes no attestation for snyk-agent-scan 0.7.4 (checked 2026-12-22), so
     # mcp-scan's row pins the wheel hash only, from PyPI's two hosts, and mcp-scan joins the tools exempt by name.
     [row] = [row for row in supply.trust_rows() if row.tool == "mcp-scan"]
     assert (row.kind, row.identity, row.key_file, row.file_sha256) == ("pypi_hash", "", "", "")
@@ -125,7 +125,7 @@ def test_an_mcp_scan_trust_row_pins_the_wheel_hash_with_its_exemption():
     text = (REPO / "config" / "supply" / "trust.yaml").read_text(encoding="utf-8")
     # The dated comment sits right above the row, after garak's.
     block = text[text.index("github.com/NVIDIA/garak"):text.index("  - tool: mcp-scan")]
-    for named in ("Checked 2026-11-13", "attestation", "0.6.11"):
+    for named in ("Checked 2026-12-22", "attestation", "0.7.4"):
         assert named in block, named
 
 

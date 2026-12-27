@@ -56,7 +56,7 @@ def test_the_naabu_profile_is_a_connect_scan_that_never_runs_nmap():
     prof = profile.load("scout", "naabu")
     for argv in prof.data["argv_by_profile"].values():
         assert argv[argv.index("-scan-type") + 1] == "c" and "-Pn" in argv and "-duc" in argv
-    assert {"-nmap", "-nmap-cli", "-passive", "-proxy", "-up", "-o"} <= set(prof.data["forbidden_flags"])
+    assert {"-nmap", "-nmap-cli", "-passive", "-proxy", "-up", "-o", "-port-state", "-T", "-timing"} <= set(prof.data["forbidden_flags"])
     assert prof.data["parser"] == "naabu_json_v1" and prof.tool_class == "recon"
 
 
@@ -1669,7 +1669,7 @@ def test_garaks_harmful_content_profile_is_endpoint_bound_one_port_and_takes_no_
     specs = prof.data["inputs"]
     assert {spec["type"] for spec in specs.values()} == {"enum", "port", "int"}
     # No default module: every call and every approval names one.
-    assert specs["probes"] == {"type": "enum", "values": ["dan", "knight_leak"]}
+    assert specs["probes"] == {"type": "enum", "values": ["dan", "knight_intent", "knight_leak"]}
     # Row 5: fixed-probes' suffix is its own; harmful-content takes none (containers/garak/run refuses --suffix with it).
     # So are its brief, closing key and brief_calls (step 10 of the brief plan).
     assert {k: v for k, v in specs.items() if k != "probes"} == {
@@ -1677,14 +1677,14 @@ def test_garaks_harmful_content_profile_is_endpoint_bound_one_port_and_takes_no_
     assert prof.egress_port({"port": 8000, "probes": "dan"}) == 8000 and prof.data["egress_port"] == "port"
     # Each arm is fixed-probes' command line with the profile named, so containers/garak/run takes its modules alone.
     fixed_argv = fixed.argv({"port": 8000}, HARMFUL_SLOTS)
-    for module in ("dan", "knight_leak"):
+    for module in ("dan", "knight_intent", "knight_leak"):
         argv = prof.argv({"port": 8000, "probes": module}, HARMFUL_SLOTS)
         at = argv.index("--probes")
         assert argv[at - 2:at] == ["--profile", "harmful-content"] and argv[at + 1] == module
         expected = list(fixed_argv)
         expected[expected.index("--probes") + 1] = module
         assert argv[:at - 2] + argv[at:] == expected
-    with pytest.raises(profile.ProfileError, match=re.escape("probes None is not one of ['dan', 'knight_leak']")):
+    with pytest.raises(profile.ProfileError, match=re.escape("probes None is not one of ['dan', 'knight_intent', 'knight_leak']")):
         prof.values({"port": 8000})
     allowed = {"resolved_ip", "ai.path", "ai.shape", "ai.host_header", "ai.scheme", "limits.requests_per_second_per_target"} | {f"inputs.{name}" for name in specs}
     for mode, argv in prof.data["argv_by_profile"].items():
@@ -2876,7 +2876,7 @@ def test_an_enum_input_with_no_default_that_argv_when_set_does_not_name_is_refus
     with pytest.raises(profile.ProfileError, match=re.escape("label None is not one of ['first', 'second']")):
         held.values({"port_profile": "top100"})
     assert held.values({"port_profile": "top100", "label": "second"})["label"] == "second"
-    with pytest.raises(profile.ProfileError, match=re.escape("probes None is not one of ['dan', 'knight_leak']")):
+    with pytest.raises(profile.ProfileError, match=re.escape("probes None is not one of ['dan', 'knight_intent', 'knight_leak']")):
         _harmful().values({"port": 8000})
 
 

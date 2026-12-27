@@ -1,4 +1,4 @@
-# From Snyk Agent Scan 0.6.11, agent_scan/mcp_client.py. Copyright 2025 Invariant Labs AG. Apache License 2.0.
+# From Snyk Agent Scan 0.7.4, agent_scan/mcp_client.py. Copyright 2025 Invariant Labs AG. Apache License 2.0.
 # Changed by Knight: mcp_client.patch beside this file lists each change.
 import asyncio
 import logging
@@ -33,6 +33,7 @@ from agent_scan.models import (
     VSCodeConfigFile,
     VSCodeMCPConfig,
 )
+from agent_scan.redact import REDACTED
 from agent_scan.traffic_capture import PipeStderrCapture, TrafficCapture, capturing_client
 from agent_scan.utils import resolve_command_and_args
 
@@ -232,7 +233,9 @@ async def get_client(
         )
     elif isinstance(server_config, RemoteServer) and server_config.type == "http":
         logger.debug(
-            "Creating Streamable HTTP client with URL: %s with headers %s", server_config.url, server_config.headers
+            "Creating Streamable HTTP client with URL: %s with headers %s",
+            server_config.url,
+            dict.fromkeys(server_config.headers or (), REDACTED),
         )
         client_cm = streamablehttp_client_without_session(
             url=server_config.url,

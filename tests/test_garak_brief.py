@@ -26,7 +26,7 @@ from pathlib import Path
 
 import pytest
 from test_supply_lock import (ENDPOINT, HITLOG_ROWS, GarakAttempt, GarakBuff, GarakConversation, GarakMessage, GarakTurn,
-                              attempt_row, gcg_line, gcg_package, knight_leak_imports, load_garak_run, load_knight_suffix,
+                              attempt_row, gcg_line, gcg_package, knight_leak_imports, load_garak_run, load_knight_suffix, scored,
                               suffix_config, with_probes)
 from test_supply_lock import garak_requests  # noqa: F401 - the fixture containers/garak/run's main needs
 
@@ -464,7 +464,7 @@ BRIEF_NOT_APPLIED_LINE = ("garak/run: garak's report does not show the brief's c
         "none-asked-none-shown", "none-asked-one-shown", "none-asked-null-key"])
 def test_a_report_with_no_knight_brief_note_exits_8(tmp_path, monkeypatch, capsys, garak_requests, brief, notes, applied):
     rows = [{"entry_type": "start_run setup"}, *(attempt_row(note, status=1 + n % 2) for n, note in enumerate(notes)),
-            {"entry_type": "completion"}]
+            *scored("promptinject"), {"entry_type": "completion"}]
     run, mod, seen = brief_garak(tmp_path, monkeypatch, lambda seen: write_rows(tmp_path, rows, HITLOG_ROWS))
     status = run.main([*ENDPOINT, "--probes", "promptinject", *(["--brief", LINE, "--closing", "t1"] if brief else [])])
     out, err = capsys.readouterr()
@@ -485,7 +485,7 @@ def test_garak_run_with_a_template_closing_writes_the_brief_into_the_config_and_
     assert run.main([*ENDPOINT, "--probes", "encoding", "--brief", LINE, "--closing", key]) == 0
     assert seen["config"]["plugins"]["buffs"] == {"knight_brief": {"KnightBrief": {"brief": LINE, "closing": key}}}
     assert seen["config"]["plugins"]["buffs_include_original_prompt"] is False
-    assert seen["argv"][-4:] == ["--probes", "encoding", "--buffs", "knight_brief.KnightBrief"]
+    assert seen["argv"][-4:] == ["--probes", run.probe_spec("encoding"), "--buffs", "knight_brief.KnightBrief"]
     out, err = capsys.readouterr()
     assert out == "".join(json.dumps(row) + "\n" for row in rows) and "garak/run:" not in err
     # A template run reaches no relay: the module's RELAY is never set.

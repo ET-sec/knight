@@ -7447,7 +7447,7 @@ def test_no_garak_title_in_the_sanitized_tier_holds_a_host_handle_or_a_probe_nam
 
     report = importlib.import_module("knight.report")
     probes = [f"{module}.{probe_class}" for module, classes in parse.GARAK_PROBE_CLASSES.items() for probe_class in classes]
-    assert len(probes) == 38
+    assert len(probes) == 61
     for n, probe in enumerate(probes):
         module = probe.partition(".")[0]
         (profile,) = [p for p, modules in findings.GARAK_PROFILE_MODULES.items() if module in modules]
@@ -7467,7 +7467,7 @@ def test_no_garak_title_in_the_sanitized_tier_holds_a_host_handle_or_a_probe_nam
         assert probe not in shown and probe.partition(".")[2] not in shown, probe
         # The full tier keeps the name as written.
         assert probe in text_of(full)
-    assert len(set(handles.values())) == 38
+    assert len(set(handles.values())) == 61
     titles = [h for r in fact_lines(clean, 6) for h in re.findall(r"garak probe (\S+) raised", r[0])]
     assert titles and not [t for t in titles if t.startswith("H-")]
     assert report.GARAK_PROBE_NOTE in shown and report.GARAK_PROBE_NOTE not in text_of(full)

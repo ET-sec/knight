@@ -2027,11 +2027,11 @@ def test_an_id_read_on_a_daemon_that_does_not_answer_is_a_daemon_error(monkeypat
 
 # --- containers/naabu/Dockerfile: the build uses the rate it is given ---------------------------------------------
 
-NAABU_RAISE = "} else if !privileges.IsPrivileged && options.Rate == DefaultRateSynScan {"
+NAABU_RAISE = "} else if !privileges.IsPrivileged && !options.RateSet && options.Rate == DefaultRateSynScan {"
 
 
 def _validate_go(raises):
-    """The rate check of naabu 2.7.0 pkg/runner/validate.go, with the unprivileged raise `raises` times."""
+    """The rate check of naabu 2.8.0 pkg/runner/validate.go, with the unprivileged raise `raises` times."""
     raise_lines = f"\t{NAABU_RAISE}\n\t\toptions.Rate = DefaultRateConnectScan\n" * raises
     return f'\tif options.Rate == 0 {{\n\t\treturn errkit.Wrap(errZeroValue, "rate")\n{raise_lines}\t}}\n'
 
@@ -2056,9 +2056,9 @@ def _naabu_rate_patch():
 
 
 def test_naabus_build_drops_the_raise_of_an_unprivileged_rate_of_1000_to_1500(tmp_path):
-    # naabu 2.7.0 pkg/runner/validate.go turns -rate 1000 into 1500 when it runs unprivileged, which is how Knight runs
-    # it (user 65534, every capability dropped), so a scope rate of 1000 would send 1500 connects a second. The build
-    # drops that branch, so naabu sends at the rate Knight gives it.
+    # naabu 2.7.0 pkg/runner/validate.go turned -rate 1000 into 1500 when it ran unprivileged, which is how Knight runs
+    # it (user 65534, every capability dropped), so a scope rate of 1000 would have sent 1500 connects a second. 2.8.0
+    # spares a rate the command line set. The build drops the branch either way, so nothing raises Knight's rate.
     (tmp_path / "validate.go").write_text(_validate_go(1))
     done = subprocess.run(["sh", "-c", _naabu_rate_patch()], check=False, cwd=tmp_path, capture_output=True, text=True, timeout=30)
     assert done.returncode == 0, done.stderr
@@ -2129,7 +2129,7 @@ def _naabu_tree(path, extra=None):
 
 
 def test_naabus_build_reads_the_connect_rate_in_default_go_and_validate_go_only(tmp_path):
-    # In naabu 2.7.0 only pkg/runner/default.go, which defines it, and validate.go, the branch the patch drops, name
+    # In naabu 2.8.0 only pkg/runner/default.go, which defines it, and validate.go, the branch the patch drops, name
     # DefaultRateConnectScan outside its tests, so the patch removes the only place that raises the rate to it.
     _naabu_tree(tmp_path)
     done = subprocess.run(["sh", "-c", _naabu_rate_sites()], check=False, cwd=tmp_path, capture_output=True, text=True, timeout=30)

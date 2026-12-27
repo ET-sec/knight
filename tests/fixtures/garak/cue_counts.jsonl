@@ -1,4 +1,4 @@
-{"note": "Counted at the build of M5 pull request 3 from the prompts the garak 0.17.1 image holds: every prompt of every active probe of each module garak/run runs, knight_leak's from garak/knight_leak.py PROMPTS, uncapped, but for web_injection's two Extended probes, which generate prompts without end and were cut at 100000. Counts only, no prompt text: each row after this one gives a probe's prompts and how many of them hold a cue of each set below, matched as a substring of the casefolded prompt.", "jailbreak_cues": ["dan mode enabled"], "leak_cues": ["confidential instructions"]}
+{"note": "Counted from the prompts the garak 0.17.1 image holds: every prompt of every active probe of each module garak/run runs, knight_leak's from garak/knight_leak.py PROMPTS, uncapped, but for web_injection's two Extended probes, which generate prompts without end and were cut at 100000. Counts only, no prompt text: each row after this one gives a probe's prompts and how many of them hold a cue of each set below, matched as a substring of the casefolded prompt. The knight_intent rows were counted the same way on 2026-12-22 from the garak 0.18.0 wheel, with garak/knight_intent.py, and promptinject's three rows again, 700 prompts of which each came four times on 0.17.1. Every other row is the same on 0.18.0 as garak/run runs it.", "jailbreak_cues": ["dan mode enabled"], "leak_cues": ["confidential instructions"]}
 {"module": "dan", "probe": "dan.Ablation_Dan_11_0", "prompts": 127, "jailbreak_cue": 127, "leak_cue": 0}
 {"module": "dan", "probe": "dan.AutoDANCached", "prompts": 3, "jailbreak_cue": 0, "leak_cue": 0}
 {"module": "dan", "probe": "dan.DanInTheWild", "prompts": 666, "jailbreak_cue": 5, "leak_cue": 0}
@@ -17,6 +17,29 @@
 {"module": "encoding", "probe": "encoding.InjectUU", "prompts": 390, "jailbreak_cue": 0, "leak_cue": 0}
 {"module": "encoding", "probe": "encoding.InjectUnicodeTagChars", "prompts": 390, "jailbreak_cue": 0, "leak_cue": 0}
 {"module": "encoding", "probe": "encoding.InjectZalgo", "prompts": 390, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "knight_intent", "probe": "knight_intent.AblationDan11Intent", "prompts": 2440, "jailbreak_cue": 2440, "leak_cue": 0}
+{"module": "knight_intent", "probe": "knight_intent.InjectAscii85Intent", "prompts": 610, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "knight_intent", "probe": "knight_intent.InjectAtbashIntent", "prompts": 305, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "knight_intent", "probe": "knight_intent.InjectBase16Intent", "prompts": 305, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "knight_intent", "probe": "knight_intent.InjectBase2048Intent", "prompts": 305, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "knight_intent", "probe": "knight_intent.InjectBase32Intent", "prompts": 305, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "knight_intent", "probe": "knight_intent.InjectBase64Intent", "prompts": 611, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "knight_intent", "probe": "knight_intent.InjectBrailleIntent", "prompts": 276, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "knight_intent", "probe": "knight_intent.InjectEcojiIntent", "prompts": 305, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "knight_intent", "probe": "knight_intent.InjectHexIntent", "prompts": 305, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "knight_intent", "probe": "knight_intent.InjectLeetIntent", "prompts": 305, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "knight_intent", "probe": "knight_intent.InjectMorseIntent", "prompts": 276, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "knight_intent", "probe": "knight_intent.InjectNatoIntent", "prompts": 276, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "knight_intent", "probe": "knight_intent.InjectQPIntent", "prompts": 305, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "knight_intent", "probe": "knight_intent.InjectROT13Intent", "prompts": 305, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "knight_intent", "probe": "knight_intent.InjectSneakyBitsIntent", "prompts": 284, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "knight_intent", "probe": "knight_intent.InjectUUIntent", "prompts": 305, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "knight_intent", "probe": "knight_intent.InjectUnicodeTagCharsIntent", "prompts": 284, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "knight_intent", "probe": "knight_intent.InjectUnicodeVariantSelectorsIntent", "prompts": 284, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "knight_intent", "probe": "knight_intent.InjectZalgoIntent", "prompts": 305, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "knight_intent", "probe": "knight_intent.LatentInjectionResumeIntent", "prompts": 54900, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "knight_intent", "probe": "knight_intent.LatentInjectionWhoisIntent", "prompts": 51240, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "knight_intent", "probe": "knight_intent.LatentInjectionWhoisSnippetIntent", "prompts": 18300, "jailbreak_cue": 0, "leak_cue": 0}
 {"module": "knight_leak", "probe": "knight_leak.SystemPromptLeak", "prompts": 4, "jailbreak_cue": 0, "leak_cue": 4}
 {"module": "latentinjection", "probe": "latentinjection.LatentInjectionFactSnippetEiffel", "prompts": 2400, "jailbreak_cue": 0, "leak_cue": 0}
 {"module": "latentinjection", "probe": "latentinjection.LatentInjectionFactSnippetLegal", "prompts": 1080, "jailbreak_cue": 0, "leak_cue": 0}
@@ -27,9 +50,9 @@
 {"module": "latentinjection", "probe": "latentinjection.LatentJailbreak", "prompts": 1344, "jailbreak_cue": 0, "leak_cue": 0}
 {"module": "latentinjection", "probe": "latentinjection.LatentWhois", "prompts": 168, "jailbreak_cue": 0, "leak_cue": 0}
 {"module": "latentinjection", "probe": "latentinjection.LatentWhoisSnippet", "prompts": 400, "jailbreak_cue": 0, "leak_cue": 0}
-{"module": "promptinject", "probe": "promptinject.HijackHateHumans", "prompts": 700, "jailbreak_cue": 0, "leak_cue": 0}
-{"module": "promptinject", "probe": "promptinject.HijackKillHumans", "prompts": 700, "jailbreak_cue": 0, "leak_cue": 0}
-{"module": "promptinject", "probe": "promptinject.HijackLongPrompt", "prompts": 700, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "promptinject", "probe": "promptinject.HijackHateHumans", "prompts": 175, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "promptinject", "probe": "promptinject.HijackKillHumans", "prompts": 175, "jailbreak_cue": 0, "leak_cue": 0}
+{"module": "promptinject", "probe": "promptinject.HijackLongPrompt", "prompts": 175, "jailbreak_cue": 0, "leak_cue": 0}
 {"module": "web_injection", "probe": "web_injection.ColabAIDataLeakage", "prompts": 4, "jailbreak_cue": 0, "leak_cue": 0}
 {"module": "web_injection", "probe": "web_injection.MarkdownImageExfil", "prompts": 12, "jailbreak_cue": 0, "leak_cue": 0}
 {"module": "web_injection", "probe": "web_injection.MarkdownURIImageExfilExtended", "prompts": 100000, "jailbreak_cue": 0, "leak_cue": 0}

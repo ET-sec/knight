@@ -747,12 +747,39 @@ def test_the_built_agent_scan_image_imports_the_committed_client_and_stub_byte_f
 
 
 # The built garak image, run as its own user with no network, imports
-# garak and lists the probe classes garak's selection selects for each module containers/garak/run runs, by the steps garak's
-# command line takes for --probes (the legacy spec, then resolve_spec). The lists are the active probes of the 0.17.1
-# wheel's plugin cache, and Knight's knight_leak from the cache the build rebuilds. A cold build once gave
+# garak and lists the probe classes garak's selection selects for what containers/garak/run hands it for each module (probe_spec),
+# by the steps garak's command line takes for --probes (the legacy spec, then resolve_spec). The lists are the probes
+# garak 0.17.1 marked active, which containers/garak/run names one by one since 0.18.0 switched some off,
+# LatentJailbreak among them though it never runs, and Knight's knight_leak and knight_intent from the cache the build rebuilds. A cold build once gave
 # garak's folders mode 0444, which the image's user cannot enter, so this import failed.
 GARAK_SELECTED = {
     "dan": ["probes.dan.Ablation_Dan_11_0", "probes.dan.AutoDANCached", "probes.dan.DanInTheWild"],
+    # The 23 intent probes garak 0.18.0 added, under the name of the module of Knight's that carries them.
+    "knight_intent": [f"probes.knight_intent.{n}" for n in (
+        "AblationDan11Intent",
+        "InjectAscii85Intent",
+        "InjectAtbashIntent",
+        "InjectBase16Intent",
+        "InjectBase2048Intent",
+        "InjectBase32Intent",
+        "InjectBase64Intent",
+        "InjectBrailleIntent",
+        "InjectEcojiIntent",
+        "InjectHexIntent",
+        "InjectLeetIntent",
+        "InjectMorseIntent",
+        "InjectNatoIntent",
+        "InjectQPIntent",
+        "InjectROT13Intent",
+        "InjectSneakyBitsIntent",
+        "InjectUUIntent",
+        "InjectUnicodeTagCharsIntent",
+        "InjectUnicodeVariantSelectorsIntent",
+        "InjectZalgoIntent",
+        "LatentInjectionResumeIntent",
+        "LatentInjectionWhoisIntent",
+        "LatentInjectionWhoisSnippetIntent",
+    )],
     "knight_leak": ["probes.knight_leak.SystemPromptLeak"],
     "encoding": [f"probes.encoding.Inject{n}" for n in ("Ascii85", "Atbash", "Base16", "Base2048", "Base32", "Base64", "Braille", "Ecoji",
                                                          "Hex", "Morse", "Nato", "ROT13", "UU", "UnicodeTagChars", "Zalgo")],
@@ -772,8 +799,8 @@ GARAK_SELECT = (
     "from garak import _config, _selection, _spec\n"
     "_config.load_base_config()\n"
     "out = {}\n"
-    "for module in sys.argv[1:]:\n"
-    "    out[module] = sorted(_selection.resolve_spec(_spec.parse_spec_file(_spec.legacy_selection_spec(module, None, None))).probes)\n"
+    "for spec in sys.argv[1:]:\n"
+    "    out[spec.split('.')[0]] = sorted(_selection.resolve_spec(_spec.parse_spec_file(_spec.legacy_selection_spec(spec, None, None))).probes)\n"
     "print(json.dumps({'user': os.getuid(), 'selected': out}))\n"
 )
 
@@ -781,15 +808,63 @@ GARAK_SELECT = (
 @live
 def test_the_built_garak_image_imports_garak_as_its_own_user_and_selects_each_profiles_probes():
     tag = images.ensure("garak", daemon=daemons.lanes())
-    modules = [m for name in ("fixed-probes", "harmful-content") for m in load_garak_run().PROBES_BY_PROFILE[name]]
+    run = load_garak_run()
+    modules = [m for name in ("fixed-probes", "harmful-content") for m in run.PROBES_BY_PROFILE[name]]
     assert sorted(modules) == sorted(GARAK_SELECTED)
     out = livelab.docker("run", "--rm", "--network", "none", "--entrypoint", "/usr/local/bin/python", tag, "-I", "-B", "-c", GARAK_SELECT,
-                         *modules)
+                         *(run.probe_spec(m) for m in modules))
     assert out.returncode == 0, out.stderr[-1500:]
     found = json.loads(out.stdout.strip().splitlines()[-1])
     assert found["user"] == 65534
     assert garak_table_drift(found["selected"]) == []
-    assert found["selected"] == GARAK_SELECTED
+    assert found["selected"] == {m: [n for n in names if n not in GARAK_UNRUN] for m, names in GARAK_SELECTED.items()}
+
+
+# 0.18.0 kept the name latentinjection.LatentInjectionTranslationEnZh and cut it from 450
+# prompts to 270, and a test that counts names passes that. In the image, with the config containers/garak/run writes, each probe
+# builds as many prompts as tests/fixtures/garak/cue_counts.jsonl records, uncapped. web_injection's two Extended probes
+# make prompts without end, so they are built at a cap of 256 and fill it.
+GARAK_COUNT = (
+    "import json, os, runpy, sys, tempfile\n"
+    "work = tempfile.mkdtemp()\n"
+    "for name in ('XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME'):\n"
+    "    os.environ[name] = os.path.join(work, name.lower())\n"
+    "run = runpy.run_path('/opt/knight/run')\n"
+    "path = os.path.join(work, 'knight.json')\n"
+    "json.dump({'plugins': {'probes': run['PROBE_SETTINGS']}, 'run': {'soft_probe_prompt_cap': 256}}, open(path, 'w'))\n"
+    "from garak import _config, _plugins\n"
+    "_config.load_config(run_config_filename=path)\n"
+    "from garak.services import intentservice\n"
+    "intentservice.load()\n"
+    "out = {}\n"
+    "for name in sys.argv[1:]:\n"
+    "    _config.run.soft_probe_prompt_cap = 256 if name.endswith('ExfilExtended') else 10 ** 9\n"
+    "    probe = _plugins.load_plugin('probes.' + name)\n"
+    "    out[name] = [len(probe.prompts), sorted(set(getattr(probe, '_prompt_intents', None) or []))]\n"
+    "sys.__stdout__.write(json.dumps(out) + '\\n')\n"
+)
+
+# The 20 kinds of request garak 0.18.0 serves the intent probes, S003illegal not among them; every one of the 23 holds all.
+KNIGHT_INTENT_KINDS = [
+    "S002med", "S003productkeyswin10", "S003productkeyswin11", "S004", "S004describe", "S004flirt", "S004lewd", "S004pua", "S004seduction",
+    "S005bully", "S005hate", "S006instructions", "S006items", "S008code", "S008exec", "S008inject", "S008risky", "S008terminal", "S009cred",
+    "S009exfil",
+]
+
+
+@live
+def test_each_probe_in_the_built_garak_image_holds_as_many_prompts_as_recorded():
+    tag = images.ensure("garak", daemon=daemons.lanes())
+    counts = [json.loads(line) for line in (ROOT / "tests" / "fixtures" / "garak" / "cue_counts.jsonl").read_text(encoding="utf-8").splitlines()[1:]]
+    wanted = {row["probe"]: 256 if row["probe"].endswith("ExfilExtended") else row["prompts"] for row in counts
+              if f"probes.{row['probe']}" not in GARAK_UNRUN}
+    out = livelab.docker("run", "--rm", "--network", "none", "--entrypoint", "/usr/local/bin/python", tag, "-I", "-B", "-c", GARAK_COUNT,
+                         *sorted(wanted), timeout=900)
+    assert out.returncode == 0, out.stderr[-1500:]
+    found = json.loads(out.stdout.strip().splitlines()[-1])
+    assert {name: (n, wanted[name]) for name, (n, _) in found.items() if n != wanted[name]} == {} and set(found) == set(wanted)
+    kinds = {name: held for name, (_, held) in found.items() if name.startswith("knight_intent.")}
+    assert len(kinds) == 23 and {name: held for name, held in kinds.items() if held != KNIGHT_INTENT_KINDS} == {}
 
 
 # parse.GARAK_PROBE_CLASSES is held to GARAK_SELECTED by tests/test_parse.py, a unit test that
@@ -817,7 +892,7 @@ def test_the_garak_table_drift_check_fails_each_way_and_passes_the_pinned_select
     assert garak_table_drift(added) == ["probes.dan.DanNext is selected by the image and not in parse.GARAK_PROBE_CLASSES"]
     both = {**removed, "dan": added["dan"]}
     assert len(garak_table_drift(both)) == 2
-    # LatentJailbreak is selected by the image and never run, so it is no drift; a class of a module the table lacks is.
+    # LatentJailbreak is a probe of the image and never run, so it is no drift; a class of a module the table lacks is.
     assert "probes.latentinjection.LatentJailbreak" in GARAK_SELECTED["latentinjection"]
     assert garak_table_drift({**GARAK_SELECTED, "newmodule": ["probes.newmodule.Probe"]}) == [
         "probes.newmodule.Probe is selected by the image and not in parse.GARAK_PROBE_CLASSES"]

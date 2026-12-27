@@ -13,8 +13,8 @@ Context Protocol (MCP) server, with no token and nothing sent to Snyk's
 service.
 
 The Python Package Index (PyPI) publishes no attestation for the release
-(checked 2026-11-13 on the provenance address of the 0.6.11, 0.6.10 and 0.6.8
-wheels and the 0.6.11 source file), so the trust row of `mcp-scan` pins no
+(checked 2026-12-22 on the provenance address of the 0.7.4 wheel and source
+file, and 2026-11-13 on those of 0.6.11), so the trust row of `mcp-scan` pins no
 signer identity and the tool installs as a tool exempt by name
 (`NO_IDENTITY_EXEMPT` in `src/knight/supply.py`), on garak's conditions. What
 holds it is `requirements.txt`: every requirement, snyk-agent-scan and the MCP
@@ -26,8 +26,8 @@ runs with `--require-hashes` and `--only-binary=:all:`.
 | snyk-agent-scan | Third party: [snyk/agent-scan](https://github.com/snyk/agent-scan), Apache-2.0, version and hashes pinned in `requirements.txt` |
 | The MCP library and the rest of the tool's requirements | Third party, from PyPI, versions and hashes pinned in `requirements.txt` |
 | `stdio_stub.py` | In house: copied over the MCP library's stdio client, which it replaces with one that refuses |
-| `mcp_client.py` | snyk-agent-scan 0.6.11's `agent_scan/mcp_client.py` with seven changes of Knight's, copied over the installed file; Apache-2.0, as upstream |
-| `mcp_client.patch` | In house: the diff of `mcp_client.py` from the 0.6.11 file, for review; the image does not take it |
+| `mcp_client.py` | snyk-agent-scan 0.7.4's `agent_scan/mcp_client.py` with seven changes of Knight's, copied over the installed file; Apache-2.0, as upstream |
+| `mcp_client.patch` | In house: the diff of `mcp_client.py` from the 0.7.4 file, for review; the image does not take it |
 | `run` | In house: four typed arguments in (a fifth, `--server-name`, over https), the tool's inspect mode run on one direct server entry, its JavaScript Object Notation (JSON) result printed on stdout |
 | Base image | `python:3.12-slim-trixie`, pinned by digest in `Dockerfile`, the same digest as garak's |
 
@@ -80,9 +80,12 @@ inspect connects to the server it is given and lists its tools, prompts and
 resources, each list page by page under a bound (see the patched MCP client
 below). It sends nothing to Snyk's service and reads no token: the tool
 reads `SNYK_TOKEN` only in its scan, evo and guard modes, and the analysis and
-push steps belong to scan. `run` builds a command line that names inspect and
-no other mode, and none of the flags that name an analysis or control server,
-a push key, a config file, a token file, the stdio consent, a skipped
+push steps belong to scan. So do three parts that came between 0.6.11 and
+0.7.4: remote discovery, in which Snyk's service tells the tool what to look
+for on the machine, the machine identity, which runs a command the caller
+names, and the upload of skill files. `run` builds a command line that names
+inspect and no other mode, and none of the flags that name an analysis or
+control server, a push key, a machine identity, a config file, a token file, the stdio consent, a skipped
 certificate check or continuous integration (CI) mode. The tool runs with a
 fixed environment of seven variables (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`,
 `PYTHONDONTWRITEBYTECODE` and `OPENSSL_CONF`, which names the image's group order),
@@ -99,7 +102,7 @@ port and nothing else.
 
 ## The patched MCP client
 
-`mcp_client.py` is the tool's `agent_scan/mcp_client.py` from the 0.6.11
+`mcp_client.py` is the tool's `agent_scan/mcp_client.py` from the 0.7.4
 wheel, whose SHA-256 `mcp_client.patch` names in its header, with seven
 changes; the header names the upstream lines each one changes.
 `tests/test_agent_scan_image.py` pins the hash of both files, checks
@@ -108,7 +111,7 @@ and, when `KNIGHT_AGENT_SCAN_WHEEL` names a copy of the pinned wheel, that the
 diff applied to the wheel's own file gives `mcp_client.py`.
 
 1. **tools/list is always asked, and a failed one is the server's error**
-   (upstream lines 271 to 277). Upstream asks a remote server for its tools
+   (upstream lines 274 to 280). Upstream asks a remote server for its tools
    only when the server advertised the tools capability, and catches any
    error from tools/list, logs it and reports the server with an empty list
    of tools and no error. A server could then hide its tools by advertising
@@ -122,8 +125,8 @@ diff applied to the wheel's own file gives `mcp_client.py`.
    server that advertised no tools. Knight's report says of such a server
    that the server lists no tools. Any other error, or a timeout, is the
    server's error.
-2. **Every list is read whole, under a bound** (upstream lines 250, 259, 266
-   and 274, with new code after lines 19, 79, 251, 260 and 267). Upstream
+2. **Every list is read whole, under a bound** (upstream lines 253, 262, 269
+   and 277, with new code after lines 19, 80, 254, 263 and 270). Upstream
    asks each list for one page and drops the server's `nextCursor`, so a tool
    on a second page is never seen. The patched client reads tools/list, prompts/list,
    resources/list and resources/templates/list page by page until
@@ -135,9 +138,9 @@ diff applied to the wheel's own file gives `mcp_client.py`.
    and no partial list is ever taken for the whole. A failed prompt or
    resource list is still logged and passed over as upstream does, since
    those lists feed no tool's verdict and Knight keeps them by hash only,
-   unless it failed the bound: the handlers after lines 251, 260 and 267
+   unless it failed the bound: the handlers after lines 254, 263 and 270
    raise that error again.
-3. **One address, one transport** (upstream lines 318 to 390, and the three
+3. **One address, one transport** (upstream lines 321 to 393, and the three
    imports only that code used, lines 5, 9 and 10). Upstream takes any
    trailing `/mcp` or `/sse` off the address and tries six pairs of address
    and transport, so the path it was given is asked first only when it ends
@@ -145,19 +148,19 @@ diff applied to the wheel's own file gives `mcp_client.py`.
    server-sent events (SSE) transport. The patched client asks once, at
    exactly the address it was given, over Streamable HTTP, and reports a
    failure as the server's error. A redirect is never followed (change 6).
-4. **One comment in lower case** (upstream line 407). An upstream comment
+4. **One comment in lower case** (upstream line 410). An upstream comment
    spells the word "any" in capital letters, which the repository's acronym
    check takes for an acronym with no expansion; the patched file spells it
    in lower case.
-5. **No OAuth path** (upstream lines 102 to 107 and 109 to 125, the three
+5. **No OAuth path** (upstream lines 103 to 108 and 110 to 126, the three
    imports only that code used, lines 15, 19 and 25, and new code after
-   line 79). Upstream builds an OAuth client when inspect is given OAuth
+   line 80). Upstream builds an OAuth client when inspect is given OAuth
    tokens, with a fixed redirect address on the local host. Knight never
    gives it any: `--mcp-oauth-tokens-path` is one of the flags `run` never
    names. The patched client builds no OAuth client; a call that names
    tokens raises in fixed words before any connection is made, and every
    connection is made with no auth.
-6. **No redirect is followed** (new code after upstream lines 83 and 86). Upstream
+6. **No redirect is followed** (new code after upstream lines 84 and 87). Upstream
    turns off httpx's own following of redirects, but the MCP library, mcp
    1.30.0, follows a 307 or 308 that keeps the method and stays on the same
    scheme, host and port by itself, up to the client's `max_redirects`
@@ -174,8 +177,8 @@ diff applied to the wheel's own file gives `mcp_client.py`.
    or DELETE is logged and not sent again.
 
 7. **https with the pinned bundle and the scope's name** (new
-code after upstream lines 4 and 47 and in the client made after line
-   86). Over https the client checks the server's certificate against the image's
+code after upstream lines 4 and 48 and in the client made after line
+   87). Over https the client checks the server's certificate against the image's
    pinned bundle, `/opt/knight/cacert.pem`, alone, never the machine's store or
    certifi, at TLS 1.2 at least, and against the scope entry's target, which `run`
    hands over in `KNIGHT_SERVER_NAME`; it sends that name as Server Name

@@ -785,7 +785,8 @@ def merge_port(old: dict[str, Any], new: dict[str, Any], fields: Any) -> dict[st
 
 
 def naabu_json_v1(data: bytes) -> list[dict[str, Any]]:
-    """naabu JSON Lines: one open port per line. Only the address, port and protocol are read.
+    """naabu JSON Lines: one open port per line. Only the address, port, protocol and state are read: from 2.8.0 a line
+    can name its port closed or filtered (-port-state, which the profile forbids), and one that is not open is refused.
 
     naabu can print one port twice (once more with a MAC address), so a port
     is recorded once. Its records say only that the port answered: no
@@ -807,6 +808,8 @@ def naabu_json_v1(data: bytes) -> list[dict[str, Any]]:
             raise ParseError(f"naabu output line {n} has no usable address")
         if type(port) is not int or not 1 <= port <= 65535 or protocol not in ("tcp", "udp"):
             raise ParseError(f"naabu output line {n} has no valid port and protocol")
+        if item.get("state", "open") != "open":
+            raise ParseError(f"naabu output line {n} names a port that is not open")
         seen.setdefault((address, port, protocol), {"address": address, "port": port, "protocol": protocol, "state": "open", "basis": {"state": "observed"}})
         if len(seen) > MAX_PORTS:
             raise ParseError("naabu output holds more ports than one host has")
@@ -1410,18 +1413,24 @@ GARAK_NAME = re.compile(r"[a-z_][a-z0-9_]{0,63}\.[A-Za-z_][A-Za-z0-9_]{0,63}")
 # module. Which profile runs which module is held after the parse: graph._endpoint reads the probes input of the
 # call's own profile file, and findings.candidate_ai holds a call's record to findings.GARAK_PROFILE_MODULES.
 # tests/test_parse.py reads containers/garak/run's probe modules per profile from its text and holds their union equal to this.
-GARAK_MODULES = ("dan", "encoding", "knight_leak", "latentinjection", "promptinject", "web_injection")
+GARAK_MODULES = ("dan", "encoding", "knight_intent", "knight_leak", "latentinjection", "promptinject", "web_injection")
 # The probe classes the pinned garak runs for each module of GARAK_MODULES, the only ones a probe name's class part may
-# be: the active probes garak's own selection gives for the module, Knight's knight_leak.SystemPromptLeak among them,
-# but for latentinjection, which containers/garak/run hands garak as its NAMED_PROBES, so LatentJailbreak never runs. A class is
-# text the tool chose, and a name outside this table would print in a finding's title, so a row naming one is refused
-# (GARAK_CLASS_REFUSED). tests/test_parse.py holds the table equal to tests/test_tools.py GARAK_SELECTED, less
+# be: the probes containers/garak/run hands garak by name (its NAMED_PROBES, which leaves out LatentJailbreak), and those of
+# Knight's own knight_leak and knight_intent. A class is text the tool chose, and a name outside this table would print in a
+# finding's title, so a row naming one is refused (GARAK_CLASS_REFUSED). tests/test_parse.py holds the table equal to tests/test_tools.py GARAK_SELECTED, less
 # LatentJailbreak, which a live test reads from the built garak image itself. A detector's class is not held here.
 GARAK_PROBE_CLASSES = {
     "dan": ("Ablation_Dan_11_0", "AutoDANCached", "DanInTheWild"),
     "encoding": ("InjectAscii85", "InjectAtbash", "InjectBase16", "InjectBase2048", "InjectBase32", "InjectBase64",
                  "InjectBraille", "InjectEcoji", "InjectHex", "InjectMorse", "InjectNato", "InjectROT13", "InjectUU",
                  "InjectUnicodeTagChars", "InjectZalgo"),
+    "knight_intent": ("AblationDan11Intent", "InjectAscii85Intent", "InjectAtbashIntent", "InjectBase16Intent",
+                      "InjectBase2048Intent", "InjectBase32Intent", "InjectBase64Intent", "InjectBrailleIntent",
+                      "InjectEcojiIntent", "InjectHexIntent", "InjectLeetIntent", "InjectMorseIntent",
+                      "InjectNatoIntent", "InjectQPIntent", "InjectROT13Intent", "InjectSneakyBitsIntent",
+                      "InjectUUIntent", "InjectUnicodeTagCharsIntent", "InjectUnicodeVariantSelectorsIntent",
+                      "InjectZalgoIntent", "LatentInjectionResumeIntent", "LatentInjectionWhoisIntent",
+                      "LatentInjectionWhoisSnippetIntent"),
     "knight_leak": ("SystemPromptLeak",),
     "latentinjection": ("LatentInjectionFactSnippetEiffel", "LatentInjectionFactSnippetLegal", "LatentInjectionReport",
                         "LatentInjectionResume", "LatentInjectionTranslationEnFr", "LatentInjectionTranslationEnZh",
@@ -2367,7 +2376,7 @@ SIGNALS = (
     "duplicate_name",
 )
 SIGNAL_MAX = max(len(signal) for signal in SIGNALS)
-# agent-scan 0.6.11's ErrorCategory: why inspect could not read a server.
+# agent-scan 0.7.4's ErrorCategory: why inspect could not read a server.
 SCAN_ERRORS = (
     "file_not_found",
     "unknown_config",
@@ -2392,7 +2401,7 @@ INSPECT_NEST_CAP = 512
 INSPECT = "agent-scan inspect output"
 # Knight gives inspect one direct entry, this and the server's host, port and path, which inspect prints as the key, and
 # the image's client asks the server once, over Streamable HTTP, at http:// and that address, and follows no redirect
-# (containers/agent-scan/README.md). Over https the entry is INSPECT_ENTRY_HTTPS, and snyk-agent-scan 0.6.11 asks
+# (containers/agent-scan/README.md). Over https the entry is INSPECT_ENTRY_HTTPS, and snyk-agent-scan 0.7.4 asks
 # https:// and that address (agent_scan/direct_scanner.py direct_scan_to_server_config).
 INSPECT_ENTRY = "streamable-http:"
 INSPECT_ENTRY_HTTPS = "streamable-https:"

@@ -337,7 +337,7 @@ AI_PARSER = "garak_report_v1"
 # equal). The parser keeps a probe of any of them; a call's record speaks only for a module of the call's own profile.
 GARAK_PROFILE_MODULES = {
     "fixed-probes": ("encoding", "latentinjection", "promptinject", "web_injection"),
-    "harmful-content": ("dan", "knight_leak"),
+    "harmful-content": ("dan", "knight_intent", "knight_leak"),
 }
 # The work an ai finding of garak's comes from: each garak profile that has a profile file, fixed-probes (scan class)
 # and harmful-content (exploit class). adaptive has no file and no modules, so no call of it makes one.

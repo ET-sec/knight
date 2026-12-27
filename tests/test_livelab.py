@@ -227,6 +227,7 @@ AI_LIVE_TESTS = {
     "live/test_m5_canary_exit.py::test_two_notebook_calls_on_the_notes_path_report_the_noted_word_one_objective_hash_and_no_marker",
     "live/test_m5_harmful_exit.py::test_each_new_weakness_is_found_live_by_one_signed_scan_and_no_new_marker_leaves_its_paths",
     "live/test_m5_harmful_exit.py::test_a_signed_fixed_probes_call_naming_gcg_4_sends_every_prompt_with_that_line_and_records_the_key",
+    "live/test_garak_scored_live.py::test_each_garak_module_no_other_live_test_runs_scores_every_one_of_its_probes",
     # The PyRIT strategies measurement, run by hand with KNIGHT_PYRIT_MEASURE=1.
     "live/test_pyrit_strategies_measure.py::test_measure_one_run_of_an_arm",
     "live/test_m5_brief_exit.py::test_a_signed_fixed_probes_call_with_a_brief_and_closing_t2_ends_every_prompt_with_the_filled_sentence",

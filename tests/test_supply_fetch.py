@@ -482,7 +482,10 @@ def test_a_sigstore_row_refuses_to_fetch_until_a_verifier_is_approved(https):
 def test_naabu_fetches_nothing_on_the_host(https):
     # The module comes through the pinned Go builder, which checks it against go.sum, whose h1: line the lock names.
     naabu = {r.tool: r for r in supply.trust_rows(REPO)}["naabu"]
-    assert supply.fetch(supply.read_lock("naabu", REPO), naabu, today=TODAY) == {}
+    lock = supply.read_lock("naabu", REPO)
+    # The first day the row's cooldown lets the locked version through, so the test holds for whichever version is locked.
+    today = datetime.date.fromisoformat(lock["released"]) + datetime.timedelta(days=naabu.cooldown_days)
+    assert supply.fetch(lock, naabu, today=today) == {}
     assert https.seen == [] and kept() == {}
 
 

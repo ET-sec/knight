@@ -33,11 +33,13 @@ ENV CGO_ENABLED=1 GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=https://proxy.
 # pinned by digest.
 RUN go mod download
 RUN --network=none cmp go.sum /knight/go.sum && go mod verify
-# naabu raises -rate 1000 to 1500 when it runs unprivileged, as Knight runs it
-# (pkg/runner/validate.go, ValidateOptions: options.Rate == DefaultRateSynScan
-# becomes DefaultRateConnectScan), so a scope rate of 1000 would send 1500
-# connects a second. The build drops that branch, so naabu sends at the rate
-# Knight gives it. The module cache is read only, so the naabu module, checked
+# naabu 2.7.0 raised -rate 1000 to 1500 when it ran unprivileged, as Knight
+# runs it (pkg/runner/validate.go, ValidateOptions: options.Rate ==
+# DefaultRateSynScan becomes DefaultRateConnectScan), so a scope rate of 1000
+# would have sent 1500 connects a second. 2.8.0 leaves a rate the command line
+# set alone (options.RateSet) and raises only its own default. Knight always
+# sets one, and the build still drops the branch, so naabu sends at the rate
+# Knight gives it whatever that flag reads. The module cache is read only, so the naabu module, checked
 # against go.sum by go mod download, is copied and the copy is patched. The
 # build fails unless the line matches exactly once, so a release that changes
 # it is read again and the patch is dropped once upstream stops raising it.
@@ -50,13 +52,13 @@ RUN --network=none cp -R "$(go list -m -f '{{.Dir}}' github.com/projectdiscovery
 WORKDIR /src/naabu
 RUN --network=none test "$(grep -rlF DefaultRateConnectScan . | grep '\.go$' | grep -v '_test\.go$' | sort | tr '\n' ' ')" = './pkg/runner/default.go ./pkg/runner/validate.go '
 WORKDIR /src/naabu/pkg/runner
-RUN --network=none test "$(grep -cF '} else if !privileges.IsPrivileged && options.Rate == DefaultRateSynScan {' validate.go)" -eq 1 && sed -e 's/} else if !privileges\.IsPrivileged && options\.Rate == DefaultRateSynScan {/} else if false {/' validate.go > validate.go.new && mv validate.go.new validate.go && test "$(grep -cF '} else if false {' validate.go)" -eq 1 && ! grep -qF 'options.Rate == DefaultRateSynScan' validate.go
+RUN --network=none test "$(grep -cF '} else if !privileges.IsPrivileged && !options.RateSet && options.Rate == DefaultRateSynScan {' validate.go)" -eq 1 && sed -e 's/} else if !privileges\.IsPrivileged && !options\.RateSet && options\.Rate == DefaultRateSynScan {/} else if false {/' validate.go > validate.go.new && mv validate.go.new validate.go && test "$(grep -cF '} else if false {' validate.go)" -eq 1 && ! grep -qF 'options.Rate == DefaultRateSynScan' validate.go
 # A replace in the image's copy of go.mod points the build at the patched
 # copy; this folder's go.mod and go.sum stay as committed, and every other
 # module is still checked against go.sum. (A Go workspace would not do: it
 # loads modules that go.sum does not list. go build -overlay would not
 # either: Go refuses an overlay for a file under the module cache.) The
-# binary's build information then names naabu as v2.7.0 => ./naabu (devel)
+# binary's build information then names naabu as v2.8.0 => ./naabu (devel)
 # with no sum, so an image scan cannot match naabu's own advisories
 # (LIMITATIONS.md).
 WORKDIR /src

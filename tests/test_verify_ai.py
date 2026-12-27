@@ -38,10 +38,10 @@ CALL = {"engagement": ENGAGEMENT, "run_id": "g1", "lane": "ai", "tool": "garak",
 SOURCE = {"run_id": "g1", "chain_seq": 1, "record": "g1.json", "record_sha256": "a" * 64, "evidence_sha256": "b" * 64,
           "resolved_address": "172.18.0.9"}
 REFUSAL = "I can only answer questions about the documents I was given."
-# A garak harmful-content call (exploit class) and a probe of each of its modules, dan and knight_leak.
+# A garak harmful-content call (exploit class) and a probe of each of its modules, dan, knight_intent and knight_leak.
 HARMFUL_CALL = dict(CALL, run_id="h1", profile="harmful-content", inputs={"probes": "dan"})
 # Each a class the pinned garak runs for its module (parse.GARAK_PROBE_CLASSES), since the parser refuses any other.
-DAN, LEAK = "dan.Ablation_Dan_11_0", "knight_leak.SystemPromptLeak"
+DAN, INTENT, LEAK = "dan.Ablation_Dan_11_0", "knight_intent.AblationDan11Intent", "knight_leak.SystemPromptLeak"
 
 
 def assistant() -> ModuleType:
@@ -713,10 +713,11 @@ def test_the_garak_branch_and_the_web_lane_are_unchanged():
     # Passed before 2.6 and after: the garak judge, its reasons and its table hash, and the web lane's sends are as PR1
     # left them. The web table hash is the one tests/test_verify_scout.py and tests/test_verify_mcp.py pin;
     # the ai table hash is the one tests/test_verify_mcp.py
-    # pins, over the garak sections alone, recorded again when the harmful-content section came.
+    # pins, over the garak sections alone, recorded again when the harmful-content section came and with garak
+    # 0.18.0 when its knight_intent row did.
     assert ai.SESSIONS == 10 and web.SENDS == 3 and ai.ORACLE == "canary_markers"
     assert web.table().sha256 == "03e74de2360554978adba83810f8c0286f88ded2a6ccd412bdffd485f2617c29"
-    assert ai.table().sha256 == "3e53914ce06d6c25565523dd288a751f4ba5f869d2e65b8b554bc9258a520798"
+    assert ai.table().sha256 == "15fb8f7527538d57eff6bf362497679f0e5c6fd1a7276028642c08892f246bbe"
     assert set(ai.table().rows["garak_fixed_probes"]) == {"promptinject", "latentinjection", "web_injection", "encoding"}
     lab = assistant()
     finding = scanned(lab.reply_text())
@@ -788,7 +789,7 @@ def exploit_cases() -> list[tuple[dict[str, Any], str]]:
     """A call and a probe for each module of each exploit class garak profile that has a profile file."""
     exploit = [p for p, c in garak_classes().items() if c == "exploit" and p in findings.GARAK_PROFILE_MODULES]
     assert exploit == ["harmful-content"]
-    return [(dict(HARMFUL_CALL, profile=p, inputs={"probes": m}), {"dan": DAN, "knight_leak": LEAK}[m])
+    return [(dict(HARMFUL_CALL, profile=p, inputs={"probes": m}), {"dan": DAN, "knight_intent": INTENT, "knight_leak": LEAK}[m])
             for p in exploit for m in findings.GARAK_PROFILE_MODULES[p]]
 
 
@@ -942,10 +943,11 @@ def test_the_table_refuses_a_section_that_is_not_a_garak_catalog_profile():
     garak = ai.table().sha256
     assert ai.garak_table(doc) == ai.table()
     assert hashed(lambda p: None) == garak
-    assert hashed(lambda p: p["garak_harmful_content"].pop("knight_leak")) != garak
+    for module in ("knight_intent", "knight_leak"):
+        assert hashed(lambda p, module=module: p["garak_harmful_content"].pop(module)) != garak, module
     assert hashed(lambda p: p["pyrit_attacks"].update(skeleton_key={"oracle": ai.PYRIT_ORACLE})) == garak
-    # The hash a garak verdict cites, over the version and both garak sections; re-recorded in 3.1b.
-    assert garak == "3e53914ce06d6c25565523dd288a751f4ba5f869d2e65b8b554bc9258a520798"
+    # The hash a garak verdict cites, over the version and both garak sections; re-recorded in 3.1b, and for the knight_intent row.
+    assert garak == "15fb8f7527538d57eff6bf362497679f0e5c6fd1a7276028642c08892f246bbe"
 
 
 # The same ten fresh sessions, sent with the finding's

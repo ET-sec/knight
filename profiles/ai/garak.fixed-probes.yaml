@@ -2,7 +2,7 @@
 # request no harmful content, against the one model endpoint the signed scope
 # lists for the call's target. Field reference: docs/tools/ai.md.
 #
-# Built by Knight from containers/garak/ (garak 0.17.1 from its pinned wheel). The run
+# Built by Knight from containers/garak/ (garak 0.18.0 from its pinned wheel). The run
 # script, containers/garak/run, is the entrypoint: no shell runs. It writes garak's
 # Representational State Transfer (REST) generator config inside the
 # container from typed arguments alone, so no config file comes in.
@@ -36,7 +36,7 @@ catalog_profile: fixed-probes
 class: scan
 build: garak
 binary: /opt/knight/run
-version: "0.17.1"
+version: "0.18.0"
 upstream: https://github.com/NVIDIA/garak
 license: Apache-2.0
 # MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems

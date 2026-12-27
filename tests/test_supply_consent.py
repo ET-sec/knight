@@ -173,7 +173,7 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
     assert "Knight pins the Go checksum database's key sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+" \
            "s3Ux18htTTAD8OuAn8 for a later release and does not use it yet" in naabu
     assert "vouches" not in naabu
-    assert "Artifact module: github.com/projectdiscovery/naabu/v2 v2.7.0, h1:" in naabu
+    assert "Artifact module: github.com/projectdiscovery/naabu/v2 v2.8.0, h1:" in naabu
     # The rows that pin no identity say so plainly, and install as the tools exempt by name (D-A, with
     # 2e's limit c: the screen says "no signer identity, pinned hash only"). Why, for each, is the test below's.
     # smugglex joined them, so no block on the screen says the install refuses its tool. The Web Cache Vulnerability
