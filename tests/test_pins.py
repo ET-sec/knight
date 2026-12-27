@@ -431,6 +431,7 @@ def test_every_pip_install_in_the_real_repository_is_hashed():
     # Agent Scan's one; and PyRIT's two, its build backend and then its requirements;
     # and the recording relay's one, h11 alone.
     assert sorted({i.file for i in installs}) == [".github/workflows/ci.yml", ".github/workflows/image-arch.yml",
+                                                  ".github/workflows/milestone-macos.yml",
                                                   ".github/workflows/milestone-windows.yml",
                                                   ".github/workflows/tool-freshness.yml",
                                                   ".github/workflows/workflow-guard.yml", "containers/agent-scan/Dockerfile",
@@ -441,7 +442,8 @@ def test_every_pip_install_in_the_real_repository_is_hashed():
     # and thirty-two since the fifth lab job, lab-5, brought one,
     # and thirty-three with the recording relay's one.
     # The sixth lab job, lab-6, brought one more, 34 in all.
-    assert len(installs) == 34
+    # Thirty-six with the milestone macOS workflow's two, the dev requirements and the Semgrep environment.
+    assert len(installs) == 36
 
 
 def apk(root, rel, text):
