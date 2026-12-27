@@ -1,6 +1,6 @@
 """A proxied call in container.Docker and tests/fakebackend.py.
 
-A call handed an egress.Launch runs Knight's egress proxy (egress/serve.py) beside its tool, in its guard's network
+A call handed an egress.Launch runs Knight's egress proxy (sandbox/egress/serve.py) beside its tool, in its guard's network
 namespace, as a brokered call runs its broker: once the guard is up, the commit written and the timeout cut, the proxy
 starts, takes the call's leaf certificate, the leaf's key and the upstream trust as three frames on its own standard
 input, and says it is ready before any tool starts. It is closed in the `finally`, before the guard is removed. The
@@ -134,7 +134,7 @@ def zero_key(launch: egress.Launch) -> bool:
 @pytest.fixture
 def guard_words(monkeypatch):
     """Docker.run on a daemon whose docker commands are stand-ins, with the real guard.start: what each call's guard
-    was told after its image, the words guard/guard.sh is run with."""
+    was told after its image, the words sandbox/guard/guard.sh is run with."""
     told = []
     monkeypatch.setattr("shutil.which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
 
@@ -150,7 +150,7 @@ def guard_words(monkeypatch):
 
     def popen(cmd, **kwargs):
         if Path(cmd[0]).name != "docker":
-            # guard/guard.sh itself, which the test runs after the calls to read the rules it writes.
+            # sandbox/guard/guard.sh itself, which the test runs after the calls to read the rules it writes.
             return REAL_POPEN(cmd, **kwargs)
         if dockerargv.sub(cmd) == "inspect":
             return dockerinfo.Process(list(cmd), dockerinfo.state(0), b"", 0, False)
@@ -188,10 +188,10 @@ def test_a_proxied_calls_guard_gets_the_proxy_user_as_owner_and_an_unproxied_gua
 
 
 def test_the_proxys_user_and_codes_are_its_images_and_its_programs():
-    # The guard lets the proxy's user out, so the user is the one egress/Dockerfile runs it as, and neither the
-    # broker's nor root; the bounds and codes the harness reads are the ones egress/serve.py writes.
+    # The guard lets the proxy's user out, so the user is the one sandbox/egress/Dockerfile runs it as, and neither the
+    # broker's nor root; the bounds and codes the harness reads are the ones sandbox/egress/serve.py writes.
     assert set(egress.UID.split(":")) == {"65532"} and egress.UID != kbroker.UID
-    assert "USER " + egress.UID in (ROOT / "egress" / "Dockerfile").read_text()
+    assert "USER " + egress.UID in (ROOT / "sandbox/egress" / "Dockerfile").read_text()
     serve = load_serve()
     assert egress.PORT == serve.PORT
     assert egress.CHUNK == serve.CHUNK and egress.REFUSAL_CAP == serve.REFUSAL_CAP and egress.BACKLOG == serve.BACKLOG
@@ -199,7 +199,7 @@ def test_the_proxys_user_and_codes_are_its_images_and_its_programs():
         serve.MAX_EXCHANGES, serve.MAX_LOG_BYTES, serve.MAX_BODY, serve.MAX_REPLY)
     assert (egress.CERT_MAX, egress.KEY_MAX, egress.TRUST_MAX) == (serve.CERT_MAX, serve.KEY_MAX, serve.TRUST_MAX)
     assert egress.TAKEN_MAX == serve.TAKEN_MAX and egress.MARKER_LENGTH == serve.MARKER_LENGTH
-    source = (ROOT / "egress" / "serve.py").read_text()
+    source = (ROOT / "sandbox/egress" / "serve.py").read_text()
     for code in (*egress.REFUSAL_CODES, *egress.ERROR_CODES):
         assert f'"{code}"' in source, code
     assert len(set(egress.REFUSAL_CODES)) == 17 and len(set(egress.ERROR_CODES)) == 10
@@ -981,7 +981,7 @@ def test_a_proxy_that_ends_inside_a_frame_is_garbled_and_killed_by_name(cli):
 
 def test_a_proxy_said_error_is_its_fixed_code_and_not_complete(cli):
     cli.set("egress_after_ready.bin", said(exchange=1, scheme="https") + out(b"Q", REQUEST) + said(error="log_bytes_cap"))
-    # egress/serve.py says nothing after an error and exits, so the stand-in says no done either.
+    # sandbox/egress/serve.py says nothing after an error and exits, so the stand-in says no done either.
     cli.set("egress_no_done")
     report = container.Docker(daemons.lanes()).run(UNWRAPPED, ARGV, "knight-nmap:test", PROXIED, name=NAME, timeout=30, egress=a_proxy()).egress
     # The request went upstream before the reply passed the cap, so it is counted and its bytes are kept.
@@ -991,7 +991,7 @@ def test_a_proxy_said_error_is_its_fixed_code_and_not_complete(cli):
 
 @pytest.mark.parametrize("code", ["upstream", "reply_cap", "call_ended"])
 def test_an_exchange_whose_request_went_upstream_may_end_in_a_refusal_that_comes_after_it(cli, code):
-    # egress/serve.py can end an open exchange, its request framed and sent and no reply framed, with these three:
+    # sandbox/egress/serve.py can end an open exchange, its request framed and sent and no reply framed, with these three:
     # the upstream failed, the reply passed its cap, or the call ended while the reply was still arriving.
     cli.set("egress_after_ready.bin", said(exchange=1, scheme="https") + out(b"Q", REQUEST) + said(refused=code))
     report = container.Docker(daemons.lanes()).run(UNWRAPPED, ARGV, "knight-nmap:test", PROXIED, name=NAME, timeout=30, egress=a_proxy()).egress

@@ -60,6 +60,8 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
+from knight import layout
+
 if TYPE_CHECKING:
     from knight.daemons import Daemon
 
@@ -79,22 +81,22 @@ NO_IDENTITY = frozenset({"registry_digest", "pypi_hash", "none"})
 # named as config/supply/trust.yaml names them: ZAP, the Scrapling crawler, garak, mcp-scan (Snyk Agent Scan) and
 # pyrit (PyRIT). Each installs from its build folder once the consented lock agrees with the pins the folder builds
 # from (`pin_problems`): ZAP's base image digest, which the Docker build pulls by, and the wheel hashes of Scrapling,
-# garak, Snyk Agent Scan and PyRIT, which pip checks, with the PyTorch CPU wheels garak/requirements.txt names by
+# garak, Snyk Agent Scan and PyRIT, which pip checks, with the PyTorch CPU wheels containers/garak/requirements.txt names by
 # address and hash. Any other tool with no identity is refused, and a listed tool that has an identity is fetched and
 # verified like any other (`exempt`).
 # ZAP and Scrapling are here because nobody has yet confirmed what their upstreams sign.
 # garak joined on 2026-11-09 for another reason: PyPI publishes no attestation for its
 # release, checked that day on the provenance address of the 0.17.1 wheel and source file. Its control is the
-# hash-locked garak/requirements.txt: pip --require-hashes checks the garak wheel and every requirement under it,
+# hash-locked containers/garak/requirements.txt: pip --require-hashes checks the garak wheel and every requirement under it,
 # LiteLLM and the PyTorch wheels included, against the hashes that file pins, and the lock agrees with that hash.
 # garak leaves this set once PyPI attests a garak release Knight pins.
 # mcp-scan joined on 2026-11-13 for garak's reason: PyPI publishes no attestation for
 # its release, checked that day on the provenance address of the 0.6.11 wheel and source file. Its control is the
-# hash-locked agent-scan/requirements.txt, which pip --require-hashes checks the same way, and its image runs the
+# hash-locked containers/agent-scan/requirements.txt, which pip --require-hashes checks the same way, and its image runs the
 # tool's inspect mode only. mcp-scan leaves this set once PyPI attests a snyk-agent-scan release Knight pins.
 # pyrit joined on 2026-11-30 for garak's reason: PyPI's provenance address answered 404
 # for the pyrit 1.2.1 wheel and source file, the 1.2.0 wheel and the 1.1.0 wheel, checked on 2026-11-29. Its control
-# is the hash-locked pyrit/requirements.txt, which pip --require-hashes checks the same way. The exemption is looked at
+# is the hash-locked containers/pyrit/requirements.txt, which pip --require-hashes checks the same way. The exemption is looked at
 # again at each PyRIT version bump: that commit repeats the provenance check, and pyrit leaves this set in it once
 # the release has provenance.
 # invoke-atomic joined on 2026-12-05 because none of its four upstreams
@@ -102,17 +104,17 @@ NO_IDENTITY = frozenset({"registry_digest", "pypi_hash", "none"})
 # .asc or .sig; Invoke-AtomicRedTeam 2.3.0 and powershell-yaml 0.4.12 carry only the PowerShell Gallery's package hash
 # (no signature block in any script or manifest, no .signature.p7s, no release files on GitHub); atomic-red-team has
 # no releases at all and is pinned by commit; the Ubuntu packages behind its ssh client are pinned from the snapshot
-# archive. Its control is invoke-atomic/tool.lock, which pins every artifact by SHA-256, and invoke-atomic/Dockerfile,
+# archive. Its control is containers/invoke-atomic/tool.lock, which pins every artifact by SHA-256, and containers/invoke-atomic/Dockerfile,
 # which fetches each one by an ADD --checksum line the Docker build checks (`_checked_adds`), fetches nothing else at
 # build and nothing at run time. invoke-atomic leaves this set in the commit that pins a release whose upstream signs
 # it in a form Knight checks; PowerShell from Microsoft's signed apt repository, which needs a supply kind Knight does
-# not have, is still open. playwright joined on the date in its trust row: browser/ builds from Microsoft's
-# Playwright image pinned by digest and installs its wheels pinned by hash, and browser/tool.lock names the two
+# not have, is still open. playwright joined on the date in its trust row: containers/browser/ builds from Microsoft's
+# Playwright image pinned by digest and installs its wheels pinned by hash, and containers/browser/tool.lock names the two
 # Linux wheels by those hashes.
 # smugglex joined on 2026-12-07 because its upstream publishes no signature Knight can
 # check: release v0.4.0 carries only a .sha256 file beside each Linux tarball, and no .asc, .sig or Sigstore bundle.
 # The install trusts the prebuilt binary in those tarballs by its SHA-256 alone; Knight does not build smugglex from
-# source. Its control is smugglex/tool.lock, which pins both tarballs by SHA-256 and size, and smugglex/Dockerfile,
+# source. Its control is containers/smugglex/tool.lock, which pins both tarballs by SHA-256 and size, and containers/smugglex/Dockerfile,
 # which fetches each by an ADD --checksum line the Docker build checks (`_checked_adds`) and fetches nothing else at
 # build and nothing at run time. The .sha256 files are the second place to compare a hash. smugglex leaves this set in
 # the commit that pins a release its upstream signs in a form Knight checks.
@@ -122,10 +124,10 @@ NO_IDENTITY = frozenset({"registry_digest", "pypi_hash", "none"})
 # proxy joined on 2026-12-21 for garak's reason:
 # PyPI publishes no attestation for h11 0.16.0 and the project has no trusted publishing, checked on 2026-12-14.
 # proxy is no catalog tool but Knight's own recording relay (IN_HOUSE), and h11 is its one package. Its
-# control is the hash-locked proxy/requirements.txt, which names h11 alone by the wheel's SHA-256, installed with
+# control is the hash-locked sandbox/proxy/requirements.txt, which names h11 alone by the wheel's SHA-256, installed with
 # pip --require-hashes --only-binary=:all:, so no source build ever runs. Adding it widens this exemption.
-# proxy leaves this set in the commit that
-# pins an h11 release PyPI attests, once Knight has a verifier for that attestation, as for garak and playwright.
+# proxy leaves this set in the commit that pins an h11 release PyPI attests, once Knight has a verifier for that attestation, as for garak
+# and playwright.
 NO_IDENTITY_EXEMPT = frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic", "playwright", "smugglex",
                                 "proxy"})
 # The statuses the gate lets run (policy/gate.rego `runnable`, held equal by a test); a tool of either installs.
@@ -149,7 +151,7 @@ _NO_SIGNATURE = "installs by pinned hash only: its upstreams publish no signatur
 _NO_VERIFIER = ("installs by pinned hash only: PyPI attests its wheels, but Knight has no Sigstore verifier to check "
                 "that attestation")
 # The relay is not the package it installs, so its sentence names the package: the screen
-# shows "proxy, Knight's own relay, installs h11 0.16.0 ...". The version is held to proxy/tool.lock's by
+# shows "proxy, Knight's own relay, installs h11 0.16.0 ...". The version is held to sandbox/proxy/tool.lock's by
 # tests/test_supply_relay.py.
 _RELAY_NO_ATTESTATION = ("installs h11 0.16.0 by pinned hash only: PyPI publishes no attestation for that release, so "
                          "there is no signer to check")
@@ -479,12 +481,14 @@ def read_lock(name: str, root: Path | None = None) -> dict[str, Any]:
     canonical JSON, or breaks a rule of `knight-tool-lock/1`, or when the lock names another folder or is not the
     repository tier. Only the lock's own shape is checked here; `lock_problems` holds it to its trust row and pins.
     """
-    shown = f"{name}/{LOCK}"
+    shown = f"{layout.place(name)}/{LOCK}"
     if not FOLDER.fullmatch(name):
         raise LockError(f"{shown}: {name!r} is not one build folder name")
     if name in JUDGE:
         raise LockError(f"{shown}: {_JUDGE_TEXT}")
-    path = _repo(root) / name / LOCK
+    path = layout.folder(name, _repo(root)) / LOCK
+    if (link := layout.linked(name, _repo(root))) is not None:
+        raise LockError(f"{shown}: {link} is a symbolic link; a build folder is a real folder in the repository")
     if path.is_symlink():
         raise LockError(f"{shown}: is a symbolic link; a lock is a regular file in its build folder")
     if not path.exists():
@@ -685,6 +689,11 @@ def _catalog_tools(repo: Path) -> Any:
         raise LockError(f"catalog/tools.yaml: cannot be read: {exc}") from exc
 
 
+# What a lock or a Dockerfile in a folder that is no build folder's place gets (layout.strays): no check here would read it.
+_STRAY_TEXT = ("stands where no build folder does, so nothing builds from it and no check reads it; a tool's folder stands in "
+               "containers/, and one of Knight's own sandbox in sandbox/ by a name src/knight/layout.py lists")
+
+
 def lock_problems(root: Path | None = None, today: datetime.date | None = None) -> list[str]:
     """Every problem with the tool locks in the checkout; empty when each folder that takes a lock holds one that
     reads, names its trust row's tool and signer and the pins its folder builds from, and no other folder holds one.
@@ -697,10 +706,11 @@ def lock_problems(root: Path | None = None, today: datetime.date | None = None) 
     except (TrustRootError, LockError) as exc:
         return [f"cannot check the tool locks: {exc}"]
     found: list[str] = []
-    for name in sorted(p.parent.name for p in repo.glob(f"*/{LOCK}")):
+    found.extend(f"{path}: {_STRAY_TEXT}" for path in sorted({*layout.strays(repo, LOCK), *layout.strays(repo)}))
+    for name in layout.holding(repo, LOCK):
         if name in locked:
             continue
-        found.append(f"{name}/{LOCK}: {name} has no trust row with a build folder in catalog/tools.yaml, so it takes "
+        found.append(f"{layout.place(name)}/{LOCK}: {name} has no trust row with a build folder in catalog/tools.yaml, so it takes "
                      "no tool lock")
         try:
             read_lock(name, repo)
@@ -712,17 +722,17 @@ def lock_problems(root: Path | None = None, today: datetime.date | None = None) 
             entry = read_lock(name, repo)
         except LockError as exc:
             message = str(exc)
-            if message == f"{name}/{LOCK}: missing":
+            if message == f"{layout.place(name)}/{LOCK}: missing":
                 message += f"; {tool} has a trust row, so its build folder needs a tool lock"
             found.append(message)
             continue
-        found.extend(pin_problems(repo / name, entry, rows[tool]))
+        found.extend(pin_problems(layout.folder(name, repo), entry, rows[tool]))
         if today is not None and (early := cooldown(entry, rows[tool], today)) is not None:
-            found.append(f"{name}/{LOCK}: {early}")
+            found.append(f"{layout.place(name)}/{LOCK}: {early}")
     # The build folders with no lock of their own, Knight's own tools and a tool's second image, are read by the same words.
-    for name in sorted(p.parent.name for p in repo.glob("*/Dockerfile")):
+    for name in layout.holding(repo):
         if name not in locked:
-            found.extend(unread_words(repo / name))
+            found.extend(unread_words(layout.folder(name, repo)))
     return found
 
 
@@ -744,7 +754,7 @@ def pin_problems(path: Path, entry: dict[str, Any], row: TrustRow) -> list[str]:
     (`_hashed_tree`). Whatever the kind, the Dockerfile holds nothing these checks would pass over (`unread_words`). These checks read the common forms of each instruction; they guard
     against drift, and review of the repository stays the control against a writer of the checkout.
     """
-    shown = f"{path.name}/{LOCK}"
+    shown = f"{layout.place(path.name)}/{LOCK}"
     found: list[str] = []
     if entry["tool"] != row.tool:
         found.append(f"{shown}: names tool {entry['tool']}, and its folder's trust row is {row.tool}'s")
@@ -810,8 +820,8 @@ def unread_words(path: Path) -> list[str]:
     except OSError:
         return []  # the checks of each kind, and the build itself, read the file too and say so
     except UnicodeDecodeError as exc:
-        return [f"{path.name}/Dockerfile: is not UTF-8, so no check of build folders reads it: {exc}"]
-    at, found, goes_on = f"{path.name}/Dockerfile", [], False
+        return [f"{layout.place(path.name)}/Dockerfile: is not UTF-8, so no check of build folders reads it: {exc}"]
+    at, found, goes_on = f"{layout.place(path.name)}/Dockerfile", [], False
     first, whole = 0, ""
     if text.startswith("\ufeff"):
         found.append(f"{at}:1: begins with a byte order mark, which an editor does not show and Docker drops; write it without one")
@@ -913,13 +923,13 @@ def _copied(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
     """A signed tool's build copies each artifact the host fetch verified, by its lock name, and fetches nothing."""
     lines = _logical_lines((path / "Dockerfile").read_text(encoding="utf-8"))
     copied = {m["name"] for line in lines if (m := COPY_ARTIFACT.fullmatch(line))}
-    found = [f"{shown}: artifact {a['name']} is not a file {path.name}/Dockerfile copies from artifacts/"
+    found = [f"{shown}: artifact {a['name']} is not a file {layout.place(path.name)}/Dockerfile copies from artifacts/"
              for a in entry["artifacts"] if a["name"] not in copied]
     for line in lines:
         words = line.split(" ")
         remote = [w for w in words[1:] if "://" in w] if words[0].upper() == "ADD" else []
         if remote:
-            found.append(f"{path.name}/Dockerfile: ADD fetches {remote[0]} during the build; Knight fetches and "
+            found.append(f"{layout.place(path.name)}/Dockerfile: ADD fetches {remote[0]} during the build; Knight fetches and "
                          "verifies each artifact on the host (supply.fetch) and the Dockerfile copies it from "
                          "artifacts/")
     return found
@@ -954,9 +964,9 @@ def _modules(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
     for a in entry["artifacts"]:
         at = f"{shown}: artifact module {a['path']} {a['version']}"
         if f"{a['path']} {a['version']} {a['h1']}" not in sums:
-            found.append(f"{at} is not a line of {path.name}/go.sum with {a['h1']}")
+            found.append(f"{at} is not a line of {layout.place(path.name)}/go.sum with {a['h1']}")
         if not re.search(rf"(?m)^\s*(?:require\s+)?{re.escape(a['path'])} {re.escape(a['version'])}(?:\s|$)", mod):
-            found.append(f"{at} is not what {path.name}/go.mod requires")
+            found.append(f"{at} is not what {layout.place(path.name)}/go.mod requires")
         if a["version"] != "v" + entry["version"]:
             found.append(f"{at}: the lock's version {entry['version']} is not the module's")
     return found
@@ -968,7 +978,7 @@ def _bases(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
     found = []
     for a in entry["artifacts"]:
         if a["ref"] not in bases:
-            found.append(f"{shown}: artifact image {a['ref']} is not a base {path.name}/Dockerfile builds from")
+            found.append(f"{shown}: artifact image {a['ref']} is not a base {layout.place(path.name)}/Dockerfile builds from")
         match = IMAGE_REF.fullmatch(a["ref"])
         if match is not None and match["tag"] != entry["version"]:
             found.append(f"{shown}: version {entry['version']} is not the tag of the image it names, {match['tag']}")
@@ -988,7 +998,7 @@ def _digest_bases(path: Path) -> list[str]:
         for ref in refs:
             earlier = ref.lower() in stages or (ref.isdigit() and int(ref) < count)
             if not earlier and not DIGEST_REF.fullmatch(ref):
-                found.append(f"{path.name}/Dockerfile: base {ref} is not pinned by digest (@sha256), so the build can "
+                found.append(f"{layout.place(path.name)}/Dockerfile: base {ref} is not pinned by digest (@sha256), so the build can "
                              "pull another image under its tag")
         if match is not None:
             count += 1
@@ -1049,7 +1059,7 @@ def _fetches(path: Path, *, adds_checked: bool = False, go: bool = False) -> lis
         if words[0].upper() == "RUN" and "<<" in line:
             # A here-document's body follows on lines of its own, which this check reads as other
             # instructions.
-            found.append(f"{path.name}/Dockerfile: RUN takes a here-document (<<), whose lines the pin check does not "
+            found.append(f"{layout.place(path.name)}/Dockerfile: RUN takes a here-document (<<), whose lines the pin check does not "
                          f"read; {held}, so its build runs none: {line}")
         if go and (_pinned_apk(line) or _sealed_apk_del(line)):
             continue
@@ -1058,7 +1068,7 @@ def _fetches(path: Path, *, adds_checked: bool = False, go: bool = False) -> lis
         if what is None and words[0].upper() == "ADD" and any(GIT_ADDRESS.fullmatch(w) for w in words[1:]):
             what = "a URL"
         if what is not None:
-            found.append(f"{path.name}/Dockerfile: {words[0]} fetches during the build ({what}); {held}, "
+            found.append(f"{layout.place(path.name)}/Dockerfile: {words[0]} fetches during the build ({what}); {held}, "
                          f"so its build fetches nothing: {line}")
     return found
 
@@ -1087,14 +1097,14 @@ def _sealed_runs(path: Path) -> list[str]:
     raw = (path / "Dockerfile").read_text(encoding="utf-8").splitlines()
     for number, line in enumerate(raw, start=1):
         if PARSER_DIRECTIVE.match(line.strip()):
-            found.append(f"{path.name}/Dockerfile:{number}: a parser directive changes what the build pulls or how its "
+            found.append(f"{layout.place(path.name)}/Dockerfile:{number}: a parser directive changes what the build pulls or how its "
                          "lines are read; a tool whose upstream signs nothing takes none")
         if line.rstrip().endswith("\\"):
-            found.append(f"{path.name}/Dockerfile:{number}: a continued line; a tool whose upstream signs nothing writes "
+            found.append(f"{layout.place(path.name)}/Dockerfile:{number}: a continued line; a tool whose upstream signs nothing writes "
                          "each instruction on one line, so the check reads what Docker runs")
     for line in _logical_lines("\n".join(raw)):
         if line.split(" ")[0].upper() == "RUN" and not SEALED_RUN.fullmatch(line):
-            found.append(f"{path.name}/Dockerfile: a RUN without --network=none as its one flag; a tool whose upstream "
+            found.append(f"{layout.place(path.name)}/Dockerfile: a RUN without --network=none as its one flag; a tool whose upstream "
                          f"signs nothing fetches only by its checked ADD lines: {line}")
     return found
 
@@ -1142,7 +1152,7 @@ def _go_runs(path: Path) -> list[str]:
     pinned by version (`_pinned_apk`), which naabu's build needs for its C library and the image it runs in. Up to
     the download its stage holds only the lines `_go_stage` allows, and after it sets none of `GO_ENV_REFUSED`
     (`_go_env`). No line is a parser directive or ends in a backslash, for the reasons `_sealed_runs` gives."""
-    shown = f"{path.name}/Dockerfile"
+    shown = f"{layout.place(path.name)}/Dockerfile"
     found = []
     raw = (path / "Dockerfile").read_text(encoding="utf-8").splitlines()
     for number, line in enumerate(raw, start=1):
@@ -1268,18 +1278,18 @@ def _checked_adds(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
             continue
         match = CHECKED_ADD.fullmatch(line)
         if match is None:
-            found.append(f"{path.name}/Dockerfile: an ADD that is not one HTTPS file with --checksum=sha256 and an "
+            found.append(f"{layout.place(path.name)}/Dockerfile: an ADD that is not one HTTPS file with --checksum=sha256 and an "
                          f"absolute destination; a tool whose upstream signs nothing fetches only that way: {line}")
             continue
         key = (match["url"], match["sha256"])
         if key not in pinned:
-            found.append(f"{path.name}/Dockerfile: ADD fetches {match['url']} with a SHA-256 no artifact of {shown} "
+            found.append(f"{layout.place(path.name)}/Dockerfile: ADD fetches {match['url']} with a SHA-256 no artifact of {shown} "
                          "pins for that address")
             continue
         seen[key] = seen.get(key, 0) + 1
     for key, name in sorted(pinned.items(), key=lambda item: item[1]):
         if seen.get(key, 0) != 1:
-            found.append(f"{shown}: artifact {name} is fetched by {seen.get(key, 0)} ADD lines of {path.name}/Dockerfile "
+            found.append(f"{shown}: artifact {name} is fetched by {seen.get(key, 0)} ADD lines of {layout.place(path.name)}/Dockerfile "
                          "naming its url and SHA-256, and must be by exactly one")
     return found
 
@@ -1293,11 +1303,11 @@ def _hashed_tree(path: Path, hosts: tuple[str, ...] = ()) -> list[str]:
     row's hosts: garak takes PyTorch's CPU build that way, which PyPI does not serve. A name==version line may carry
     one marker before its hashes, platform_machine == "x86_64" or "aarch64", and no other, and only when the folder's
     overrides.txt names that line, name, version and marker, on a line of its own: PyRIT's base2048 has no Linux arm64
-    wheel and installs on x86_64 alone (pyrit/overrides.txt).
+    wheel and installs on x86_64 alone (containers/pyrit/overrides.txt).
 
     No comment line of either file ends in a backslash: pip ends the line there, and `_logical_lines` would take the next one,
     a requirement, into the comment."""
-    found = [f"{path.name}/{file}:{number}: a comment that ends in a backslash, which would hide the next line from this check and not from pip"
+    found = [f"{layout.place(path.name)}/{file}:{number}: a comment that ends in a backslash, which would hide the next line from this check and not from pip"
              for file in ("requirements.txt", "overrides.txt") if (path / file).is_file()
              for number, line in enumerate((path / file).read_text(encoding="utf-8").splitlines(), start=1)
              if line.lstrip().startswith("#") and line.rstrip().endswith("\\")]
@@ -1310,21 +1320,21 @@ def _hashed_tree(path: Path, hosts: tuple[str, ...] = ()) -> list[str]:
             continue
         if words[1:2] == ["@"]:
             if not _direct_wheel(line, hosts, machines):
-                found.append(f"{path.name}/requirements.txt: {words[0]} names a wheel by its address, and such a line "
+                found.append(f"{layout.place(path.name)}/requirements.txt: {words[0]} names a wheel by its address, and such a line "
                              "must name one wheel of that name on a host the tool's trust row names, with one "
                              '--hash=sha256 and a platform_machine == "x86_64" or "aarch64" marker for the wheel\'s '
                              "own architecture, once for each architecture")
             continue
         marked = " ".join(words[1:5]) in MACHINE_MARKERS
         if marked and " ".join(words[:5]) not in named:
-            found.append(f"{path.name}/requirements.txt: {words[0]} carries a platform_machine marker that "
-                         f"{path.name}/overrides.txt does not name on a line of its own, and a requirement installs on "
+            found.append(f"{layout.place(path.name)}/requirements.txt: {words[0]} carries a platform_machine marker that "
+                         f"{layout.place(path.name)}/overrides.txt does not name on a line of its own, and a requirement installs on "
                          "one architecture only by such a line")
             continue
         rest = words[5:] if marked else words[1:]
         hashes = [w for w in rest if w.startswith("--hash=sha256:") and SHA256.fullmatch(w.removeprefix("--hash=sha256:"))]
         if REQUIREMENT.fullmatch(words[0]) is None or not hashes or len(hashes) != len(rest):
-            found.append(f"{path.name}/requirements.txt: {words[0]} is not pinned by version and hash (name==version and "
+            found.append(f"{layout.place(path.name)}/requirements.txt: {words[0]} is not pinned by version and hash (name==version and "
                          "a --hash=sha256 for each file, nothing else on the line), so pip --require-hashes does not "
                          "hold the whole dependency tree")
     commands = []
@@ -1338,13 +1348,13 @@ def _hashed_tree(path: Path, hosts: tuple[str, ...] = ()) -> list[str]:
             continue
         commands.extend(part.strip() for part in re.split(r"&&|\|\||;|\|", line) if PIP_INSTALL.search(part))
     if not commands:
-        found.append(f"{path.name}/Dockerfile: no pip install from requirements.txt, so nothing holds the dependency tree "
+        found.append(f"{layout.place(path.name)}/Dockerfile: no pip install from requirements.txt, so nothing holds the dependency tree "
                      "to its hashes")
     for command in commands:
         words = command.split()
         if "--require-hashes" not in words or not any(a == "-r" and b.endswith("requirements.txt")
                                                        for a, b in zip(words, words[1:], strict=False)):
-            found.append(f"{path.name}/Dockerfile: pip installs without --require-hashes -r requirements.txt, so the "
+            found.append(f"{layout.place(path.name)}/Dockerfile: pip installs without --require-hashes -r requirements.txt, so the "
                          f"dependency tree is not held to the hashes requirements.txt pins: {command}")
     return found
 
@@ -1401,7 +1411,7 @@ def _wheels(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
         if wheel["version"] != entry["version"]:
             found.append(f"{shown}: artifact {a['name']} is not version {entry['version']}, the lock's")
         if a["sha256"] not in pinned.get((_normal(wheel["dist"]), wheel["version"]), set()):
-            found.append(f"{shown}: artifact {a['name']} is not a hash {path.name}/requirements.txt pins for "
+            found.append(f"{shown}: artifact {a['name']} is not a hash {layout.place(path.name)}/requirements.txt pins for "
                          f"{wheel['dist']}=={wheel['version']}")
     return found
 
@@ -1547,7 +1557,7 @@ def effective_lock(folder: str, root: Path | None = None) -> bytes | None:
     cannot be trusted (`machine_lock`) or when the row names another folder, and LockError when the committed lock
     cannot be read while the machine lock holds rows.
     """
-    committed = _repo(root) / folder / LOCK
+    committed = layout.folder(folder, _repo(root)) / LOCK
     if not FOLDER.fullmatch(folder) or not (committed.is_symlink() or committed.exists()):
         return None
     rows = machine_lock()
@@ -1735,7 +1745,7 @@ def stage(folder: str, lock: bytes, workdir: Path, *, root: Path | None = None,
     # Imported here: images imports this module.
     from knight import images
 
-    shown = f"{folder}/{LOCK}"
+    shown = f"{layout.place(folder)}/{LOCK}"
     if not FOLDER.fullmatch(folder):
         raise FetchError(f"{shown}: {folder!r} is not one build folder name")
     repo = _repo(root)
@@ -1753,9 +1763,11 @@ def stage(folder: str, lock: bytes, workdir: Path, *, root: Path | None = None,
     context = workdir / folder
     if context.is_symlink() or context.exists():
         raise FetchError(f"cannot stage {folder}: {context} already exists")
+    if (link := layout.linked(folder, repo)) is not None:
+        raise FetchError(f"cannot stage {folder}: {link} is a symbolic link; a build folder is a real folder in the repository")
     try:
         # Links are copied as links, as images._build copies a folder, so a link never brings in a file outside it.
-        shutil.copytree(repo / folder, context, symlinks=True)
+        shutil.copytree(layout.folder(folder, repo), context, symlinks=True)
         # The copied tool.lock is unlinked first, so a link planted in its place is never written through.
         (context / LOCK).unlink(missing_ok=True)
         with open(context / LOCK, "xb") as out:
@@ -2969,7 +2981,7 @@ def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[s
     except LockError as exc:
         return failed("fetch", str(exc))
     if lock_sha256(lock_entry) != listed["lock_entry_sha256"]:
-        return failed("fetch", f"{name}/{LOCK} moved after the consent, so nothing is fetched; run knight tools "
+        return failed("fetch", f"{layout.place(name)}/{LOCK} moved after the consent, so nothing is fetched; run knight tools "
                       "install again to read the new screen")
     fetched: dict[str, Path] = {}
     lock = canonical_lock_bytes(lock_entry)
@@ -2983,7 +2995,7 @@ def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[s
         # only what was checked.
         try:
             context = images.source_sha256(name, repo, lock=lock)
-            found = pin_problems(repo / name, lock_entry, row)
+            found = pin_problems(layout.folder(name, repo), lock_entry, row)
             after = images.source_sha256(name, repo, lock=lock)
         except images.ImageError as exc:
             return failed("build", str(exc))
@@ -3088,7 +3100,7 @@ def locked_build(bound: str, root: Path | None = None) -> bool:
     found = BUILD_REF.fullmatch(bound)
     if found is None:
         return False
-    committed = _repo(root) / found.group("folder") / LOCK
+    committed = layout.folder(found.group("folder"), _repo(root)) / LOCK
     return committed.is_symlink() or committed.exists()
 
 

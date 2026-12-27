@@ -397,7 +397,7 @@ Every control in one table; the control data carries every test and mapping, and
 | KN-PLG-01 | Plug-ins have core, verified and local tiers, and packs carry data only | loader | new | a_pack_rego_rule_never_joins_the_gate | CM-7(5), CM-11 | PR.PS-05 | ASI04, AML.T0011.002 |
 | KN-PLG-02 | Pack signatures are checked at every load; non-core parsers run out of process | loader | new | a_pack_parser_cannot_read_knight_home (live) | CM-14, SC-39 | ID.RA-09 | ASI04, AML.M0013 |
 | KN-PLG-03 | Profiles follow a per-lane capability allowlist, and class comes from the catalog | profile.py:214-277 | new | a_profile_with_sys_admin_is_refused | CM-7, AC-6 | PR.PS-01 | ASI02 |
-| KN-PLG-04 | Images carry trust records and run by expected id; the guard's rules are read back | images.py, guard/ | designed | a_planted_guard_image_is_refused | CM-14, SR-11 | ID.RA-09 | AML.T0010.004, SLSA Build L1 locally |
+| KN-PLG-04 | Images carry trust records and run by expected id; the guard's rules are read back | images.py, sandbox/guard/ | designed | a_planted_guard_image_is_refused | CM-14, SR-11 | ID.RA-09 | AML.T0010.004, SLSA Build L1 locally |
 | KN-PLG-05 | A launcher checks installed files; toolchain and resources are hash-checked in a clean environment | launcher, gate.py | new | a_planted_pth_file_stops_knight | SI-7(1), CM-7(5) | PR.PS-05 | AML.T0011.001 |
 | KN-PLG-06 | Signer, custody and crypto kinds are a fixed registry; integration packs are read-only | registries | new | no_signer_loads_from_an_entry_point | CM-7(5), SA-9(2) | PR.PS-05 | ASI04 |
 | KN-PLG-07 | MCP tool lists are pinned; intel snapshots and supplier signals are verified | MCP client, kb | new | a_changed_tool_description_refuses_the_lane | SI-7, SR-6 | ID.RA-09 | ASI04, AML.T0109 |

@@ -1993,9 +1993,9 @@ with open(_shim, encoding="utf-8") as _file:
 
 def checker_tree(root: Path) -> Path:
     """A git tree holding this checkout's tracked files, as the working tree has them, but those under tests/ and docs/
-    that facts.yaml does not name. Neither folder holds a module the checker imports, and the checks of the tests take
-    most of a run's time; check_facts reads each file facts.yaml names, so a run on this tree ends in its summary line."""
-    named = set(re.findall(r"(?:tests|docs)/[\w/.-]+", (REPO / "facts.yaml").read_text(encoding="utf-8")))
+    that config/facts.yaml does not name. Neither folder holds a module the checker imports, and the checks of the tests take
+    most of a run's time; check_facts reads each file config/facts.yaml names, so a run on this tree ends in its summary line."""
+    named = set(re.findall(r"(?:tests|docs)/[\w/.-]+", (REPO / "config/facts.yaml").read_text(encoding="utf-8")))
     names = [n for n in load().tracked.files(REPO)
              if (not n.startswith(("tests/", "docs/")) or n in named) and os.path.lexists(REPO / n)]
     gitrepo.init(root)
@@ -3008,7 +3008,7 @@ def test_a_link_to_a_folder_holding_a_tracked_file_passes():
     # README.md, docs/engineering/known-gaps.md and others link to folders, such as docs/decisions/; each holds tracked files.
     mod = load()
     folders = []
-    for path in sorted(REPO.glob("*.md")) + sorted((REPO / "docs").glob("*.md")):
+    for path in sorted(REPO.glob("*.md")) + sorted((REPO / ".github").glob("*.md")) + sorted((REPO / "docs").glob("*.md")):
         for n, line in mod.prose_lines(path):
             for target, _ in mod.LINK.findall(line):
                 if not mod.re.match(r"^[a-z]+:", target) and (path.parent / target).resolve().is_dir():

@@ -169,7 +169,7 @@ mcp:
         scheme: http
         transport: streamable_http
       check: origin_foreign_refused
-      # The client's two fixed foreign values (mcpfuzz/client.py), both under the reserved name invalid.
+      # The client's two fixed foreign values (containers/mcpfuzz/client.py), both under the reserved name invalid.
       origin_value: http://knight-origin-check.invalid
       host_value: knight-host-check.invalid
   clean:

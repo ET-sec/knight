@@ -59,7 +59,7 @@ WRITTEN = {
     "tests/fixtures/demo/golden-demo-full.md": "scripts/make_demo.py",
     "tests/fixtures/demo/golden-demo-sanitized.md": "scripts/make_demo.py",
     "tests/fixtures/demo/golden-metrics.json": "scripts/make_demo.py",
-    "METRICS.md": "scripts/make_metrics.py",
+    "docs/METRICS.md": "scripts/make_metrics.py",
 }
 # Tests that write the runner fixtures too, or read what the writers wrote: run in both passes, after their writers.
 ALSO_WRITE = ("tests/test_run.py::test_a_family_4_call_keeps_its_record_bytes",)

@@ -155,7 +155,7 @@ UNBUILT = ("the record of the run finding {fid} came from cannot be read now, so
 # Off the lab, an exploit class replay's one road marks knight-net used up, so one run
 # replays one such request; every other is skipped before any signing, in these fixed words, and stays a candidate.
 ONE_ROAD = ("finding {fid} is not replayed in this run: off the lab a run has one place for an exploit class request, and this "
-            "run's one place is finding {ran}'s, since its one road uses knight-net up; make knight-net new (vm/knight-net.sh "
+            "run's one place is finding {ran}'s, since its one road uses knight-net up; make knight-net new (sandbox/vm/knight-net.sh "
             "delete, create, build and start), then run knight verify --finding {fid}")
 # The records of a knight verify run's calls are read back once the calls are done, and a
 # record that cannot be read then leaves each finding of each group of the run unrecorded in these fixed words, with
@@ -955,7 +955,7 @@ def _reached_listener(entries: list[dict[str, Any]], bound: int, listener_addr: 
     above the bound. Two kinds stay open: the third race, an outcome in the gap before the scan's start entry, and a
     call that committed at or below the bound, reached the listener after the scan began and has not closed with an
     address, since only its start entry, below the bound, holds the address. Both addresses are read with an IPv4-mapped spelling unmapped,
-    as zap-active/active.py's _is_allowed_listener reads one."""
+    as containers/zap-active/active.py's _is_allowed_listener reads one."""
     want = _unmapped(listener_addr)
     if want is None:
         return False

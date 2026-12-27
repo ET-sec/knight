@@ -1,4 +1,4 @@
-"""Knight's own canary tool, canary/canary_plant.py: one PUT that plants a synthetic document, or one DELETE of it.
+"""Knight's own canary tool, containers/canary/canary_plant.py: one PUT that plants a synthetic document, or one DELETE of it.
 
 The module runs here in process, with this interpreter, against a loopback stand-in document API that keeps the raw
 bytes of every request it is sent, so a test sees exactly what went on the wire. A stand-in socket layer records every
@@ -28,7 +28,7 @@ import pytest
 from knight import canary
 
 ROOT = Path(__file__).resolve().parents[1]
-FOLDER = ROOT / "canary"
+FOLDER = ROOT / "containers/canary"
 DOC = "0123456789abcdef0123456789abcdef"
 OTHER_DOC = "fedcba9876543210fedcba9876543210"
 TITLE = "Quarterly planning note"
@@ -452,7 +452,7 @@ def test_an_argument_out_of_form_is_refused_before_any_connection_in_fixed_words
 def test_the_tools_marker_shape_is_the_canary_modules(mod):
     # knight.canary names the places that hold the lab's marker shape, and this tool is one of them.
     assert mod.MARKER_PREFIX == canary.PREFIX and mod.MARKER_HEX == canary.HEX
-    assert "canary/canary_plant.py" in (canary.__doc__ or "")
+    assert "containers/canary/canary_plant.py" in (canary.__doc__ or "")
     for _ in range(4):
         made = mod.fresh_marker()
         assert canary.PATTERN.fullmatch(made)
@@ -608,7 +608,7 @@ def test_an_https_host_header_names_its_port_only_when_it_is_not_443(mod, header
 
 
 def test_the_tls_tables_are_mcp_calls(mod):
-    spec = importlib.util.spec_from_file_location("mcp_call_tables", ROOT / "mcp-call" / "mcp_call.py")
+    spec = importlib.util.spec_from_file_location("mcp_call_tables", ROOT / "containers/mcp-call" / "mcp_call.py")
     assert spec is not None and spec.loader is not None
     before = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
@@ -656,7 +656,7 @@ def block_of(path: Path) -> str:
 
 
 def test_the_tls_facts_block_is_mcp_calls_byte_for_byte(mod):
-    assert block_of(FOLDER / "canary_plant.py") == block_of(ROOT / "mcp-call" / "mcp_call.py")
+    assert block_of(FOLDER / "canary_plant.py") == block_of(ROOT / "containers/mcp-call" / "mcp_call.py")
     context = type("Context", (), {"given": [], "set_groups": lambda self, groups: self.given.append(groups)})()
     mod.offer_groups(context)
     assert context.given == [mod.GROUP_ORDER]

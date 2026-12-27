@@ -55,11 +55,11 @@ def load(name: str, **fill: str) -> Any:
 
 
 def crawler() -> Any:
-    """crawler/crawl.py as a module; Scrapling is imported only inside its main().
+    """containers/crawler/crawl.py as a module; Scrapling is imported only inside its main().
 
-    No bytecode is written: a __pycache__ in crawler/ would make Knight refuse to build the crawler image.
+    No bytecode is written: a __pycache__ in containers/crawler/ would make Knight refuse to build the crawler image.
     """
-    spec = importlib.util.spec_from_file_location("knight_crawl", ROOT / "crawler" / "crawl.py")
+    spec = importlib.util.spec_from_file_location("knight_crawl", ROOT / "containers/crawler" / "crawl.py")
     module = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
     before = sys.dont_write_bytecode
@@ -420,7 +420,7 @@ WEB_VIEW_TEXT = re.compile(r"(target|web)#[1-9][0-9]*|https?")
 
 
 def crawl_document(value: str, pages: int = 2) -> bytes:
-    """A crawl of the lure, as crawler/crawl.py prints it, with `value` in every field a page writes.
+    """A crawl of the lure, as containers/crawler/crawl.py prints it, with `value` in every field a page writes.
 
     The home page carries the value in its title, both technology headers, a redirect, a form's
     action and input names and a script source; the other pages carry it as a query parameter

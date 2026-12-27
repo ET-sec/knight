@@ -2,7 +2,7 @@
 # one document a plant call wrote, with one DELETE through the target's own
 # document API. Field reference: docs/tools/ai.md.
 #
-# Built by Knight from canary/, as the plant profile is.
+# Built by Knight from containers/canary/, as the plant profile is.
 #
 # Every argument is a fixed word, a typed input or a slot only the harness
 # fills, and no input is free text:
@@ -31,7 +31,7 @@ license: Apache-2.0
 atlas: [AML.T0070]
 mode_input: op
 egress_port: port
-# The tool runs under seccomp/canary.json, Docker's default seccomp
+# The tool runs under sandbox/seccomp/canary.json, Docker's default seccomp
 # profile less the calls one process uses to trace or read another: a
 # Knight-built Python tool, standard library only, has no use for them.
 seccomp: canary

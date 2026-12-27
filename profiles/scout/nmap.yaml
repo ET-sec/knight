@@ -4,7 +4,7 @@
 # value can add a flag. {resolved_ip} is the address the harness resolved and
 # the gate approved; nmap never resolves names itself (-n).
 #
-# Built by Knight from nmap/: nmap 7.993 compiled from nmap.org's signed
+# Built by Knight from containers/nmap/: nmap 7.993 compiled from nmap.org's signed
 # source tarball, pinned by SHA-256, on patched Alpine, running as nobody.
 # Only nmap itself is built. The instrumentisto image Knight ran before
 # stopped at 7.98 and carried fixable Critical and High bugs in its Alpine
@@ -49,7 +49,7 @@ timeout_seconds: 1800
 # per port, so the --top-ports count is the least each scan sends; -sV then
 # probes every open port it finds, which no one can know before the scan, and
 # runs nmap's version category scripts there (most of them run again since
-# 7.993, nmap issue 3557 on GitHub; nmap/Dockerfile ships none that is also
+# 7.993, nmap issue 3557 on GitHub; containers/nmap/Dockerfile ships none that is also
 # intrusive, vuln, dos, exploit or brute). --max-rate holds neither the probes
 # nor the scripts. --script, -sC and -A stay forbidden.
 estimate:
@@ -59,8 +59,8 @@ memory: 512m
 pids: 128
 parser: nmap_xml_v1
 evidence: [stdout_xml]
-# The one member the in-image wrapper fills from nmap's stdout (wrapper/,
-# built into nmap/'s image), so a scan runs under the wrapper and records
+# The one member the in-image wrapper fills from nmap's stdout (sandbox/wrapper/,
+# built into containers/nmap/'s image), so a scan runs under the wrapper and records
 # framed; the list scan above runs nmap itself and reads plain XML. The cap
 # is 16 MiB: the largest honest scan is `listed` with all 1000 ports open,
 # each with a service element and version script output of a few KiB, about

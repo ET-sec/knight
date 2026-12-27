@@ -131,12 +131,12 @@ DIGEST = re.compile(r"[0-9a-f]{64}")
 # Why a call that was not answered failed, as its model_pipe_reply entry says it: the digest
 # lookup's word or the chat's, each a providers word with its step, digest_mismatch for a lookup that found another
 # digest, chat_no_time for a lookup that left the chat no time, and unknown for a word outside this set. Never the
-# provider's text. schemas/model-pipe-reply.schema.json pins the same set, and the status number beside *_status alone.
+# provider's text. config/schemas/model-pipe-reply.schema.json pins the same set, and the status number beside *_status alone.
 _KINDS = ("timeout", "connection", "redirect", "oversize", "status", "malformed")
 REASONS = frozenset({*(f"digest_{k}" for k in (*_KINDS, "unlisted", "no_digest", "mismatch")),
                      *(f"chat_{k}" for k in (*_KINDS, "no_time")), "unknown"})
 CHUNK = 65536
-# The reply entry written in place of one schemas/model-pipe-reply.schema.json refuses, or when the schema cannot be
+# The reply entry written in place of one config/schemas/model-pipe-reply.schema.json refuses, or when the schema cannot be
 # read: fixed words and nulls, quoting nothing of the call. It names no call, so consult.used counts
 # the call's reservation at its worst case.
 REPLY_SCHEMA = "model-pipe-reply.schema.json"
@@ -171,13 +171,13 @@ def failed_why(found: Any, reply: Any, left: float) -> tuple[str | None, int | N
 
 
 def checked(done: dict[str, Any]) -> dict[str, Any]:
-    """`done` when schemas/model-pipe-reply.schema.json takes it, else a copy of FALLBACK, so the write fails closed
+    """`done` when config/schemas/model-pipe-reply.schema.json takes it, else a copy of FALLBACK, so the write fails closed
     without losing the reply entry."""
     from knight import schema
 
     found: list[str] = []
     try:
-        loaded = json.loads((repo_root() / "schemas" / REPLY_SCHEMA).read_text(encoding="utf-8"))
+        loaded = json.loads((repo_root() / "config/schemas" / REPLY_SCHEMA).read_text(encoding="utf-8"))
         schema.validate(done, loaded, loaded, REPLY, found)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return dict(FALLBACK)

@@ -2,7 +2,7 @@
 
 The test starts the image in the network namespace of Knight's egress guard with this script as the entrypoint, and
 writes one API definition on the container's stdin. The script reads it whole, pins it by its SHA-256 as the harness
-does, and hands it to zap-active/active.py's main on stdin with the api plan and the words it was given, as the
+does, and hands it to containers/zap-active/active.py's main on stdin with the api plan and the words it was given, as the
 in-image wrapper hands an input member over. It prints one JSON line: active.py's exit code, its summary line, the
 tail of what it wrote to stderr, and each alert of its report as plugin id, method and URI.
 

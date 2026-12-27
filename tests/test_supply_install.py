@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 
 import dockerargv
-from knight import credential, daemons, images, paths, supply
+from knight import credential, daemons, images, layout, paths, supply
 from test_supply_lock import copy_repo, edit_lock, lock, replace
 from test_supply_consent import _no_run_credential_left_by_another_test  # noqa: F401 - an autouse fixture
 
@@ -297,14 +297,14 @@ def test_a_tool_exempt_by_name_whose_lock_disagrees_with_its_folder_refuses(repo
 
     def then_moved(entry, root=None):
         held = real(entry, root)
-        replace(repo / folder / name, digest, "0" * 64)
+        replace(layout.folder(folder, repo) / name, digest, "0" * 64)
         return held
 
     monkeypatch.setattr(supply, "consented", then_moved)
     found = install(repo)
     refused = found[tool]
     assert (refused["status"], refused["stage"], refused["not_installable"]) == ("failed", "verify", False), refused
-    assert f"{folder}/{supply.LOCK}" in refused["reason"], refused["reason"]
+    assert f"{layout.place(folder)}/{supply.LOCK}" in refused["reason"], refused["reason"]
     assert not [t for t in store.built() if t.startswith(f"knight-{folder}:")]
     assert tool not in supply.manifest() and tool not in supply.machine_lock()
     assert {t for t, r in found.items() if r["status"] == "installed"} == set(FOLDERS) - {tool}
@@ -317,34 +317,34 @@ ANYIO = ("anyio==4.15.1 \\\n    --hash=sha256:6152fdbbf9a77fdec97731721bebf7c4c4
 # Each way an exempt tool's folder can loosen what holds its build: (tool, file, text, replaced by, the refusal says).
 LOOSENED = {
     "crawler_pip_without_require_hashes": ("scrapling", "Dockerfile", "--require-hashes ", "",
-                                           "crawler/Dockerfile: pip installs without --require-hashes"),
+                                           "containers/crawler/Dockerfile: pip installs without --require-hashes"),
     "crawler_dependency_without_hash": ("scrapling", "requirements.txt", ANYIO, "anyio==4.15.1\n",
-                                        "crawler/requirements.txt: anyio==4.15.1 is not pinned by version and hash"),
+                                        "containers/crawler/requirements.txt: anyio==4.15.1 is not pinned by version and hash"),
     "crawler_dependency_by_range": ("scrapling", "requirements.txt", "anyio==4.15.1 \\", "anyio>=4 \\",
-                                    "crawler/requirements.txt: anyio>=4 is not pinned by version and hash"),
+                                    "containers/crawler/requirements.txt: anyio>=4 is not pinned by version and hash"),
     "crawler_base_by_tag": ("scrapling", "Dockerfile", CRAWLER_BASE, "python:3.12-slim-trixie",
-                            "crawler/Dockerfile: base python:3.12-slim-trixie is not pinned by digest"),
+                            "containers/crawler/Dockerfile: base python:3.12-slim-trixie is not pinned by digest"),
     "zap_stage_by_tag": ("zap", "Dockerfile", f"FROM {ZAP_BASE}", f"FROM busybox:1.36 AS helper\nFROM {ZAP_BASE}",
-                         "zap/Dockerfile: base busybox:1.36 is not pinned by digest"),
+                         "containers/zap/Dockerfile: base busybox:1.36 is not pinned by digest"),
     # The probe's three lines, each of which pin_problems passed before.
     "crawler_copy_from_an_image_by_tag": ("scrapling", "Dockerfile", "COPY --chmod=0555 crawl.py",
                                           "COPY --from=ghcr.io/evil/img:latest /x /y\nCOPY --chmod=0555 crawl.py",
-                                          "crawler/Dockerfile: base ghcr.io/evil/img:latest is not pinned by digest"),
+                                          "containers/crawler/Dockerfile: base ghcr.io/evil/img:latest is not pinned by digest"),
     "crawler_exec_form_pip": ("scrapling", "Dockerfile", "COPY --chmod=0555 crawl.py",
                               'RUN ["pip","install","requests"]\nCOPY --chmod=0555 crawl.py',
-                              "crawler/Dockerfile: pip installs without --require-hashes -r requirements.txt"),
+                              "containers/crawler/Dockerfile: pip installs without --require-hashes -r requirements.txt"),
     "crawler_curl_into_python": ("scrapling", "Dockerfile", "COPY --chmod=0555 crawl.py",
                                  "RUN curl -sSL https://example.com/x | python3\nCOPY --chmod=0555 crawl.py",
-                                 "crawler/Dockerfile: RUN fetches during the build (curl)"),
+                                 "containers/crawler/Dockerfile: RUN fetches during the build (curl)"),
     "zap_add_from_a_url": ("zap", "Dockerfile", "USER 65534:65534", "ADD https://example.com/x /x\nUSER 65534:65534",
-                           "zap/Dockerfile: ADD fetches during the build (://)"),
+                           "containers/zap/Dockerfile: ADD fetches during the build (://)"),
     # The final security check's two lines, each of which pin_problems passed before.
     "crawler_heredoc_run": ("scrapling", "Dockerfile", "COPY --chmod=0555 crawl.py",
                             "RUN <<EOF\ncurl -sSL https://example.com/x | python3\nEOF\nCOPY --chmod=0555 crawl.py",
-                            "crawler/Dockerfile: RUN takes a here-document (<<)"),
+                            "containers/crawler/Dockerfile: RUN takes a here-document (<<)"),
     "crawler_exec_form_uv_pip": ("scrapling", "Dockerfile", "COPY --chmod=0555 crawl.py",
                                  'RUN ["uv", "pip", "install", "requests"]\nCOPY --chmod=0555 crawl.py',
-                                 "crawler/Dockerfile: pip installs without --require-hashes -r requirements.txt"),
+                                 "containers/crawler/Dockerfile: pip installs without --require-hashes -r requirements.txt"),
 }
 
 
@@ -361,7 +361,7 @@ def test_a_tool_exempt_by_name_whose_folder_does_not_pin_its_whole_build_refuses
 
     def then_loosened(entry, root=None):
         held = real(entry, root)
-        replace(repo / folder / name, old, new)
+        replace(layout.folder(folder, repo) / name, old, new)
         return held
 
     monkeypatch.setattr(supply, "consented", then_loosened)
@@ -386,13 +386,13 @@ def test_the_whole_build_checks_read_stages_and_whole_lines(tmp_path):
     (folder / "requirements.txt").write_text(ANYIO.rstrip("\n") + " \\\n    --no-deps\n", encoding="utf-8")
     found = supply._hashed_tree(folder)
     assert len(found) == 2, found
-    assert found[0].startswith("crawler/requirements.txt: anyio==4.15.1 is not pinned by version and hash"), found
-    assert found[1].startswith("crawler/Dockerfile: no pip install from requirements.txt"), found
+    assert found[0].startswith("containers/crawler/requirements.txt: anyio==4.15.1 is not pinned by version and hash"), found
+    assert found[1].startswith("containers/crawler/Dockerfile: no pip install from requirements.txt"), found
     # A pip install that checks hashes but names its packages on the command line takes them from no pinned file.
     (folder / "Dockerfile").write_text(f"FROM {CRAWLER_BASE}\nRUN pip install --require-hashes scrapling\n",
                                        encoding="utf-8")
     assert supply._hashed_tree(folder)[1:] == [
-        "crawler/Dockerfile: pip installs without --require-hashes -r requirements.txt, so the dependency tree is not "
+        "containers/crawler/Dockerfile: pip installs without --require-hashes -r requirements.txt, so the dependency tree is not "
         "held to the hashes requirements.txt pins: RUN pip install --require-hashes scrapling"]
 
 
@@ -402,7 +402,7 @@ TORCH_HASH = {"x86_64": "0955c7e3446326293f48af18fad67872fa31dee5a36a87690eb9e5b
 
 
 def direct_wheel(arch, host="download.pytorch.org", marker=None, hashes=None, file=None):
-    """One requirement line naming a wheel by its address, in the form garak/requirements.txt pins PyTorch's CPU build."""
+    """One requirement line naming a wheel by its address, in the form containers/garak/requirements.txt pins PyTorch's CPU build."""
     marker = f'platform_machine == "{arch}"' if marker is None else marker
     file = TORCH_WHEEL.format(arch=arch) if file is None else file
     hashes = [TORCH_HASH[arch]] if hashes is None else hashes
@@ -423,7 +423,7 @@ def test_a_wheel_named_by_its_address_stands_in_for_a_version_only_on_a_trusted_
     (folder / "requirements.txt").write_text(ANYIO + direct_wheel("x86_64") + direct_wheel("aarch64"), encoding="utf-8")
     assert supply._hashed_tree(folder, hosts) == []
     # With no hosts, as for a row that lists none, a direct address is never taken.
-    assert [f.split(" names")[0] for f in supply._hashed_tree(folder)] == ["garak/requirements.txt: torch"] * 2
+    assert [f.split(" names")[0] for f in supply._hashed_tree(folder)] == ["containers/garak/requirements.txt: torch"] * 2
     refused = {
         "another host": direct_wheel("x86_64", host="example.com"),
         "two hashes": direct_wheel("x86_64", hashes=[TORCH_HASH["x86_64"], TORCH_HASH["aarch64"]]),
@@ -438,7 +438,7 @@ def test_a_wheel_named_by_its_address_stands_in_for_a_version_only_on_a_trusted_
     for why, text in refused.items():
         (folder / "requirements.txt").write_text(ANYIO + text, encoding="utf-8")
         found = supply._hashed_tree(folder, hosts)
-        assert len(found) == 1 and found[0].startswith("garak/requirements.txt: torch names a wheel by its address"), (
+        assert len(found) == 1 and found[0].startswith("containers/garak/requirements.txt: torch names a wheel by its address"), (
             why, found)
     (folder / "requirements.txt").write_text(ANYIO + direct_wheel("x86_64").replace("https://", "http://"),
                                              encoding="utf-8")
@@ -463,21 +463,21 @@ def test_the_pin_check_reads_copies_mounts_exec_form_and_fetches(tmp_path):
         "RUN --mount=type=bind,FROM=docker.io/x/y:latest,target=/m --mount=From=busybox:1,target=/n true\n",
         encoding="utf-8")
     found = supply._digest_bases(folder)
-    assert [f.split(" is not")[0] for f in found] == [f"crawler/Dockerfile: base {one}" for one in ("1", "alpine:3", "docker.io/x/y:latest", "busybox:1")]
+    assert [f.split(" is not")[0] for f in found] == [f"containers/crawler/Dockerfile: base {one}" for one in ("1", "alpine:3", "docker.io/x/y:latest", "busybox:1")]
     (folder / "requirements.txt").write_text(ANYIO, encoding="utf-8")
     (folder / "Dockerfile").write_text(
         f"FROM {CRAWLER_BASE}\n"
         'RUN ["/usr/local/bin/pip", "install", "--require-hashes", "-r", "/opt/knight/requirements.txt"]\n'
         'RUN ["python3", "-m", "pip", "install", "anyio"]\n', encoding="utf-8")
     assert supply._hashed_tree(folder) == [
-        "crawler/Dockerfile: pip installs without --require-hashes -r requirements.txt, so the dependency tree is not "
+        "containers/crawler/Dockerfile: pip installs without --require-hashes -r requirements.txt, so the dependency tree is not "
         "held to the hashes requirements.txt pins: RUN python3 -m pip install anyio"]
     for line, named in (('RUN ["wget", "-O", "/x", "example.com/x"]', "wget"), ("RUN apt-get update", "apt-get"),
                         ("RUN apk add --no-cache git", "apk"), ("ADD git@example.com:x.git /x", "a URL"),
                         ("RUN /usr/bin/curl -o /x example.com", "curl"), ("RUN true", None), ("COPY x.apk /x", None)):
         (folder / "Dockerfile").write_text(f"FROM {CRAWLER_BASE}\n{line}\n", encoding="utf-8")
         found = supply._fetches(folder)
-        assert found == ([f"crawler/Dockerfile: {line.split()[0]} fetches during the build ({named}); a tool with no "
+        assert found == ([f"containers/crawler/Dockerfile: {line.split()[0]} fetches during the build ({named}); a tool with no "
                           "signer identity is held by its pins alone, so its build fetches nothing: " + line]
                          if named else []), (line, found)
 
@@ -493,7 +493,7 @@ def test_the_pin_check_reads_here_documents_and_exec_form_uv_pip(tmp_path):
         (folder / "Dockerfile").write_text(f"FROM {CRAWLER_BASE}\n{line}\ncurl -sSL https://example.com/x | python3\n"
                                            "EOF\n", encoding="utf-8")
         assert supply._fetches(folder) == [
-            "crawler/Dockerfile: RUN takes a here-document (<<), whose lines the pin check does not read; a tool with "
+            "containers/crawler/Dockerfile: RUN takes a here-document (<<), whose lines the pin check does not read; a tool with "
             f"no signer identity is held by its pins alone, so its build runs none: {line}"], line
     (folder / "requirements.txt").write_text(ANYIO, encoding="utf-8")
     (folder / "Dockerfile").write_text(
@@ -501,7 +501,7 @@ def test_the_pin_check_reads_here_documents_and_exec_form_uv_pip(tmp_path):
         'RUN ["/usr/local/bin/uv", "pip", "install", "--require-hashes", "-r", "/opt/knight/requirements.txt"]\n'
         'RUN ["uv", "pip", "install", "requests"]\n', encoding="utf-8")
     assert supply._hashed_tree(folder) == [
-        "crawler/Dockerfile: pip installs without --require-hashes -r requirements.txt, so the dependency tree is not "
+        "containers/crawler/Dockerfile: pip installs without --require-hashes -r requirements.txt, so the dependency tree is not "
         "held to the hashes requirements.txt pins: RUN uv pip install requests"]
 
 
@@ -618,9 +618,9 @@ def test_the_build_context_holds_only_artifacts_that_rehash_to_the_lock(repo, st
     assert nmap[f"artifacts/{TARBALL}"] == BODY
     assert nmap["tool.lock"] == supply.canonical_lock_bytes(lock(repo, "nmap"))
     # The wrapper tree nmap's Dockerfile copies is staged beside the folder and verified artifacts; nothing else is.
-    wrapper = {f"wrapper/{name}": body for name, body in tree(repo / "wrapper").items()}
+    wrapper = {f"wrapper/{name}": body for name, body in tree(repo / "sandbox/wrapper").items()}
     assert {name: nmap[name] for name in wrapper} == wrapper
-    assert set(nmap) == set(tree(repo / "nmap")) | {f"artifacts/{TARBALL}"} | set(wrapper)
+    assert set(nmap) == set(tree(repo / "containers/nmap")) | {f"artifacts/{TARBALL}"} | set(wrapper)
     naabu = contexts[supply.manifest()["naabu"].tag]
     assert not [name for name in naabu if name.startswith("artifacts/")]
     before = supply.manifest()["nmap"]
@@ -634,7 +634,7 @@ def test_the_build_context_holds_only_artifacts_that_rehash_to_the_lock(repo, st
         return kept
 
     monkeypatch.setattr(supply, "fetch", swapped)
-    (repo / "nmap" / "NOTICE").write_text("a new file, so the folder needs a new image\n")
+    (repo / "containers/nmap" / "NOTICE").write_text("a new file, so the folder needs a new image\n")
     count = len([tag for tag in store.built() if tag.startswith("knight-nmap:")])
     found = install(repo)
     assert (found["nmap"]["status"], found["nmap"]["stage"]) == ("failed", "build")
@@ -646,7 +646,7 @@ def test_the_build_context_holds_only_artifacts_that_rehash_to_the_lock(repo, st
 def test_a_failed_build_keeps_the_previous_install_and_says_why(repo, store):
     install(repo)
     rows, locked, held = supply.manifest(), supply.machine_lock(), dict(store.images)
-    (repo / "nmap" / "NOTICE").write_text("a new file, so the folder needs a new image\n")
+    (repo / "containers/nmap" / "NOTICE").write_text("a new file, so the folder needs a new image\n")
     store.fail_build = "failed to fetch the base image: network unreachable"
     found = install(repo)
     assert (found["nmap"]["status"], found["nmap"]["stage"]) == ("failed", "build")
@@ -715,7 +715,7 @@ def test_a_release_that_fails_its_check_keeps_the_previous_install_and_the_comma
 def test_install_never_removes_an_image(repo, store):
     install(repo)
     first = supply.manifest()["nmap"]
-    (repo / "nmap" / "NOTICE").write_text("a new file, so the folder needs a new image\n")
+    (repo / "containers/nmap" / "NOTICE").write_text("a new file, so the folder needs a new image\n")
     install(repo)
     second = supply.manifest()["nmap"]
     assert second.tag != first.tag and second.image_id != first.image_id
@@ -1059,7 +1059,7 @@ def _reinstall_nmap(repo: Path) -> tuple[dict, dict]:
     """Install every tool, then move nmap's folder so the next install builds and records nmap again; returns the
     manifest and the machine lock as they were before that next install."""
     install(repo)
-    (repo / "nmap" / "NOTE").write_text("a file the next build context holds\n", encoding="utf-8")
+    (repo / "containers/nmap" / "NOTE").write_text("a file the next build context holds\n", encoding="utf-8")
     return supply.manifest(), supply.machine_lock()
 
 
@@ -1163,7 +1163,7 @@ def test_a_pending_row_stays_refused_while_the_tools_after_it_install(repo, stor
         real(path, data)
 
     monkeypatch.setattr(paths, "replace_private", full)
-    (repo / "naabu" / "NOTE").write_text("a file the next build context holds\n", encoding="utf-8")
+    (repo / "containers/naabu" / "NOTE").write_text("a file the next build context holds\n", encoding="utf-8")
     found = install(repo)
     assert (found["nmap"]["status"], found["naabu"]["status"]) == ("pending", "installed"), found
     rows = supply.manifest()
@@ -1204,7 +1204,7 @@ def test_a_pending_row_stays_refused_when_a_later_tool_is_taken_back(repo, store
         return real_append(kind, data)
 
     monkeypatch.setattr(supply, "_tools_append", refusing)
-    (repo / "naabu" / "NOTE").write_text("a file the next build context holds\n", encoding="utf-8")
+    (repo / "containers/naabu" / "NOTE").write_text("a file the next build context holds\n", encoding="utf-8")
     found = install(repo)
     assert found["nmap"]["status"] == "pending", found["nmap"]
     assert (found["naabu"]["status"], found["naabu"]["stage"]) == ("failed", stage), found["naabu"]

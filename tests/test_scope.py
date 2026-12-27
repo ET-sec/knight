@@ -2890,7 +2890,7 @@ def test_the_approver_change_and_a_replaced_key_name_their_approvers_in_quotes()
 
 
 def test_knights_own_words_the_summary_prints_bare_are_the_schemas_lists():
-    defs = json.loads((REPO / "schemas" / "scope.schema.json").read_text())["$defs"]
+    defs = json.loads((REPO / "config/schemas" / "scope.schema.json").read_text())["$defs"]
     body = defs["scope"]["properties"]
     autonomy = body["autonomy"]["properties"]
     assert tuple(autonomy["level"]["enum"]) == scope.AUTONOMY_LEVELS
@@ -3412,7 +3412,7 @@ def test_the_separator_check_reads_every_value_of_an_api_definition_the_summary_
 
 
 def test_the_api_words_the_summary_prints_bare_are_the_schemas_lists():
-    defs = json.loads((REPO / "schemas" / "scope.schema.json").read_text())["$defs"]
+    defs = json.loads((REPO / "config/schemas" / "scope.schema.json").read_text())["$defs"]
     entry = defs["scope"]["properties"]["api_definitions"]["items"]["properties"]
     assert tuple(entry["scheme"]["enum"]) == scope.API_SCHEMES
     assert tuple(entry["methods"]["enum"][-1]) == scope.API_METHOD_WORDS and tuple(entry["values"]["enum"][-1]) == scope.API_VALUE_WORDS
@@ -3456,7 +3456,7 @@ def test_the_accounts_part_quotes_what_the_scope_wrote_and_shows_a_malformed_ste
 
 
 def test_the_account_tuples_are_the_schemas_keys():
-    defs = json.loads((REPO / "schemas" / "scope.schema.json").read_text())["$defs"]
+    defs = json.loads((REPO / "config/schemas" / "scope.schema.json").read_text())["$defs"]
     row = defs["scope"]["properties"]["accounts"]["items"]["properties"]
     signin = row["signin"]["properties"]
     assert set(scope.ACCOUNT_PRINTED) | {"signin"} == set(row)
@@ -4021,7 +4021,7 @@ def test_briefs_that_are_no_list_are_refused(lab, keys):
 
 
 def test_the_brief_words_and_patterns_are_the_schemas():
-    brief = json.loads((REPO / "schemas" / "scope.schema.json").read_text())["$defs"]["scope"]["properties"]["briefs"]["items"]
+    brief = json.loads((REPO / "config/schemas" / "scope.schema.json").read_text())["$defs"]["scope"]["properties"]["briefs"]["items"]
     fields = brief["properties"]
     assert tuple(fields) == scope.BRIEF_KEYS and brief["required"] == ["id"] and brief["additionalProperties"] is False
     assert brief["minProperties"] == 2
@@ -4221,7 +4221,7 @@ def test_an_ai_endpoint_or_objective_that_is_no_mapping_or_has_no_id_is_passed_o
 
 
 def test_the_obtain_words_and_patterns_are_the_schemas():
-    properties = json.loads((REPO / "schemas" / "scope.schema.json").read_text())["$defs"]["scope"]["properties"]
+    properties = json.loads((REPO / "config/schemas" / "scope.schema.json").read_text())["$defs"]["scope"]["properties"]
     block = properties["obtain"]
     secret, system = block["properties"]["secrets"]["items"], block["properties"]["systems"]["items"]
     assert tuple(block["properties"]) == scope.OBTAIN_KEYS == ("consent_sha256", "secrets", "systems")
@@ -4244,7 +4244,7 @@ def test_the_obtain_words_and_patterns_are_the_schemas():
     assert secret["properties"]["system"]["pattern"] == secret["properties"]["label"]["pattern"]
     # A second tier verdict's reproduce block names its label, and the finding schema holds it to the
     # scope's form of a label.
-    defs = json.loads((REPO / "schemas" / "finding.schema.json").read_text())["$defs"]
+    defs = json.loads((REPO / "config/schemas" / "finding.schema.json").read_text())["$defs"]
     finding = defs["reproduce_ai"]["properties"]["obtain"]
     assert finding["pattern"] == secret["properties"]["label"]["pattern"] and finding["maxLength"] == scope.OBTAIN_LABEL_MAX
     # A second tier finding names its label in its standards, held to the same form.
@@ -4401,7 +4401,7 @@ def test_beside_a_campaign_block_the_limits_part_shows_each_limit_the_campaign_p
 
 
 def test_the_new_parts_print_every_key_the_schema_gives_their_rows_and_its_limit_names():
-    defs = json.loads((REPO / "schemas" / "scope.schema.json").read_text())["$defs"]
+    defs = json.loads((REPO / "config/schemas" / "scope.schema.json").read_text())["$defs"]
     body = defs["scope"]["properties"]
     for field, keys in (("ai_endpoints", scope.AI_ENDPOINT_PRINTED), ("mcp_servers", scope.MCP_SERVER_PRINTED),
                         ("objectives", scope.OBJECTIVE_PRINTED), ("canary", scope.CANARY_PRINTED)):
@@ -4478,7 +4478,7 @@ L1_PAIRS = {"require_attestation": (True, False), "halted": (True, False), "stan
 def test_every_top_level_field_of_the_schema_is_printed_or_named_as_granting_nothing():
     # A new field of the schema fails here until the summary prints it or it joins
     # scope.SUMMARY_LEAVES_OUT, and a field on that list must change nothing.
-    defs = json.loads((REPO / "schemas" / "scope.schema.json").read_text())["$defs"]
+    defs = json.loads((REPO / "config/schemas" / "scope.schema.json").read_text())["$defs"]
     fields = set(defs["scope"]["properties"])
     assert set(scope.SUMMARY_LEAVES_OUT) <= fields
     for field in sorted(fields):
@@ -4817,7 +4817,7 @@ def test_a_time_both_read_is_signed_and_verified_as_before(lab, keys, end):
 def test_the_form_time_problem_asks_about_is_the_schemas_own_and_any_other_is_left_to_it():
     import json
 
-    held = json.loads((REPO / "schemas" / "scope.schema.json").read_text(encoding="utf-8"))["$defs"]["timestamp"]["pattern"]
+    held = json.loads((REPO / "config/schemas" / "scope.schema.json").read_text(encoding="utf-8"))["$defs"]["timestamp"]["pattern"]
     assert scope._TIMESTAMP.pattern == held
     for other in ("whenever", "2027-12-31", 1830297599, None, ["2027-12-31T23:59:59Z"]):
         assert scope.time_problem({"window": {"start": other, "end": other}, "standing_approvals": [{"expires": other}, "x"]}) is None

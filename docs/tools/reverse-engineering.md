@@ -12,7 +12,7 @@ The lane is meant for reading programs, apps and firmware without running them: 
 ## What is built
 
 - **The virtual machine the lane will use.** `knight-re` is a small virtual machine on a Mac. While it runs, the Mac keeps it from the network. [runtime.md](../runtime.md) tells how it is built and checked.
-- **A small table of weakness kinds.** [kb/](../../kb/README.md) holds five of them, each with the function names that point to it. No tool reads it yet.
+- **A small table of weakness kinds.** [config/kb/](../../config/kb/README.md) holds five of them, each with the function names that point to it. No tool reads it yet.
 
 [Decision 0020](../decisions/0020-knight-re-confined-vm.md) says why a file from a stranger is opened only in that machine. [The roadmap](../roadmap.md) has the lane in milestone M7.
 

@@ -1,5 +1,5 @@
 # What a hostile target can steer in the output of Knight's replay tool
-# (replay/replay.py): the header names and values of its reply, the body, and
+# (containers/replay/replay.py): the header names and values of its reply, the body, and
 # through a broken reply the tool's error words. Each value under fields goes in
 # every header value of one reply, in its error and in its start time
 # (families.replay_response). The headers are every name the criteria table

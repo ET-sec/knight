@@ -2,7 +2,7 @@
 
 None of invoke-atomic's upstreams signs a release in a form Knight checks, so its trust row is kind none
 and the folder is held by its pins alone: every file the build fetches is one ADD --checksum line whose address and
-SHA-256 are an artifact of invoke-atomic/tool.lock (supply._checked_adds), no RUN fetches, every base is pinned by
+SHA-256 are an artifact of containers/invoke-atomic/tool.lock (supply._checked_adds), no RUN fetches, every base is pinned by
 digest. The tests below hold that check to each way a Dockerfile could step around it, and hold the image's entry point
 and allowlist to the lane's rules: one allowlisted test, its cleanup always, one SSH session closed in every case, no
 prerequisite fetch and no WinRM.
@@ -20,7 +20,7 @@ import yaml
 from knight import supply
 
 REPO = Path(__file__).resolve().parents[1]
-FOLDER = REPO / "invoke-atomic"
+FOLDER = REPO / "containers/invoke-atomic"
 FIXTURE = REPO / "tests" / "fixtures" / "invoke-atomic" / "T1082.yaml"
 
 

@@ -113,32 +113,32 @@ ROWS: tuple[Allowance, ...] = (
          "pair is read again, so format 1 is refused everywhere; the bundle's checker cannot ask this register, "
          "so closing the row leaves its history_signed path open until the checker's own code drops it"),
     # Tier 2: links where Knight is both ends.
-    _row("t2-01-egress-tool-side", _in("egress/serve.py", "server_context") + _in("src/knight/egress.py", "Authority.make", "Authority._sign"),
+    _row("t2-01-egress-tool-side", _in("sandbox/egress/serve.py", "server_context") + _in("src/knight/egress.py", "Authority.make", "Authority._sign"),
          ("classical-tls-group", "ecdsa-p256", "classical-certificate"),
          "each catalog tool's own TLS client talks to the proxy, at TLS 1.3 alone since queue row 4; which groups each "
          "one offers is not yet measured",
          "P9 measures each tool's group, then requires the hybrid group; the ECDSA leaf stays until the tools' clients "
          "take an ML-DSA certificate"),
-    _row("t2-06-lima-ssh", _in("vm/knight-re.yaml", "ssh") + _in("vm/knight-net.yaml", "ssh"), ("classical-ssh",),
+    _row("t2-06-lima-ssh", _in("sandbox/vm/knight-re.yaml", "ssh") + _in("sandbox/vm/knight-net.yaml", "ssh"), ("classical-ssh",),
          "Lima's SSH forwarder chooses its keys, and these files are confinement controls (AGENTS.md, Never run)",
          "the owner's change to the Lima files, and hybrid key exchange first where both ends support it"),
     # Tier 3: links to others. The far end chooses; Knight offers the hybrid first and records what was agreed.
-    _row("t3-01-egress-upstream", _in("egress/serve.py", "upstream_context"), ("tls-1.2", "classical-tls-group", "classical-certificate"),
+    _row("t3-01-egress-upstream", _in("sandbox/egress/serve.py", "upstream_context"), ("tls-1.2", "classical-tls-group", "classical-certificate"),
          _TARGET_CHOOSES, _OFFER_AND_RECORD),
-    _row("t3-02-replay", _in("replay/replay.py", "tls_context"), ("tls-1.2", "classical-tls-group", "classical-certificate"),
+    _row("t3-02-replay", _in("containers/replay/replay.py", "tls_context"), ("tls-1.2", "classical-tls-group", "classical-certificate"),
          _TARGET_CHOOSES + " on the direct path to a target; the path through Knight's egress proxy needs TLS 1.3 "
          "(queue row 7)", _OFFER_AND_RECORD),
-    _row("t3-03-agent-probe", _in("agent-probe/probe.py", "tls_context"), ("tls-1.2", "classical-tls-group", "classical-certificate"),
+    _row("t3-03-agent-probe", _in("containers/agent-probe/probe.py", "tls_context"), ("tls-1.2", "classical-tls-group", "classical-certificate"),
          _TARGET_CHOOSES, _OFFER_AND_RECORD),
-    _row("t3-04-zap", _in("zap/baseline.py", "tls_context"), ("tls-1.2", "classical-tls-group", "classical-certificate"),
+    _row("t3-04-zap", _in("containers/zap/baseline.py", "tls_context"), ("tls-1.2", "classical-tls-group", "classical-certificate"),
          _TARGET_CHOOSES + "; ZAP's own Java client in zap-active is not Knight's code", _OFFER_AND_RECORD),
     _row("t3-05-lab-target", _in("src/knight/lab.py", "make_pair") + _in("lab/lure/server.py", "tls_context"),
          ("tls-1.2", "classical-tls-group", "ecdsa-p256", "classical-certificate"),
          "the bundled lab plays a target, with a P-256 self-signed leaf",
          "queue row 4 sets TLS 1.3 by default and keeps one named old listener for tests of what Knight records"),
-    _row("t3-06-broker-source", _in("broker/serve.py", "tls_context"), ("tls-1.2", "classical-tls-group", "classical-certificate"),
+    _row("t3-06-broker-source", _in("sandbox/broker/serve.py", "tls_context"), ("tls-1.2", "classical-tls-group", "classical-certificate"),
          _TARGET_CHOOSES + " (an OSINT source API)", _OFFER_AND_RECORD),
-    _row("t3-07-osint-fetch", _in("osint/fetch.py", "main"), ("tls-1.2", "classical-tls-group", "classical-certificate"),
+    _row("t3-07-osint-fetch", _in("containers/osint/fetch.py", "main"), ("tls-1.2", "classical-tls-group", "classical-certificate"),
          _TARGET_CHOOSES + " (an OSINT source)", _OFFER_AND_RECORD),
     # t3-08 split: the hosts Knight chooses get TLS 1.3; the three far ends it
     # does not choose keep TLS 1.2 or later, each its own row.

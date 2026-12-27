@@ -405,7 +405,7 @@ def test_the_run_loop_scrubs_an_api_map_output_by_script(home, verified, monkeyp
     assert [c["path_template"] for c in result.api_endpoints] == ["/a&key={loot:url_secret}", "/api/v1/users/{}/orders"]
 
 
-# api-map's browser profile, built from browser/, the one extra folder
+# api-map's browser profile, built from containers/browser/, the one extra folder
 # an in_house tool may name; and its page list from the same vouched crawls. Its calls were refused until the relay was
 # wired into them, which W3b of 17B's relay wiring did (below). Each test failed before 6d: no browser profile, no page list.
 
@@ -433,7 +433,7 @@ def test_the_browser_profile_is_a_scan_class_browser_on_one_origin_built_from_br
     assert run.maps_pages(prof) and not run.maps_scripts(prof) and run.maps_origin(prof)
     static = profile.load("web", "api-map", catalog_profile="static")
     assert run.maps_scripts(static) and not run.maps_pages(static) and run.maps_origin(static)
-    # The exec hash binds the image built from browser/, the folder the browse profile builds.
+    # The exec hash binds the image built from containers/browser/, the folder the browse profile builds.
     image = binding.members("web", "api-map", "browser", {"scheme": "http", "port": 3000})["image"]
     assert image.startswith("build:browser@")
     assert image == binding.members("web", "playwright", "browse", {"scheme": "http", "port": 3000, "steps": [{"type": "open", "path": "/"}]})["image"]
@@ -699,7 +699,7 @@ RELAY_IMAGE = "knight-proxy:test"
 CAPTURE = b'{"log":{"entries":[]}}'
 RELAY_REPORT = relaycall.Report(refused={"read_only_refused:cookie": 2, "authority_refused": 1}, complete=True,
                                 unstopped=False, counts=dict.fromkeys(relaycall.COUNTS, 1), capture=CAPTURE)
-# The mapper's answer as it writes one (browser/apimap.py Mapper.map): a line for each page the harness handed it, /p0
+# The mapper's answer as it writes one (containers/browser/apimap.py Mapper.map): a line for each page the harness handed it, /p0
 # and /p1 of the crawl behind_relay seals, then its requests, then its summary.
 # The mapper let both page loads through (passed), as many as or more than its relay forwards in every test but the ones
 # that say otherwise.

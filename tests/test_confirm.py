@@ -1,4 +1,4 @@
-"""Knight's own confirm tool, confirm/confirm.py: one GET with a value read from standard input as a bearer token,
+"""Knight's own confirm tool, containers/confirm/confirm.py: one GET with a value read from standard input as a bearer token,
 four result words, and nothing of the reply kept but its body's SHA-256 and length; its parser, parse.confirm_v1; and
 its profile, profiles/web/confirm.bearer.yaml, with its catalog entry.
 
@@ -7,7 +7,7 @@ raw bytes of every request it is sent, so a test sees exactly what went on the w
 every connect the tool makes. No test spawns a child and none needs Docker. The value is a synthetic token of the
 bearer form that opens nothing.
 
-Each test below failed before it, as confirm/ held no tool, parse held no
+Each test below failed before it, as containers/confirm/ held no tool, parse held no
 confirm_v1, no profile file named the confirm tool, and its catalog entry listed bearer under planned_profiles.
 """
 
@@ -36,7 +36,7 @@ import yaml
 from knight import parse, parsers, profile, tools
 
 ROOT = Path(__file__).resolve().parents[1]
-FOLDER = ROOT / "confirm"
+FOLDER = ROOT / "containers/confirm"
 NAME = "billing.lab.test"
 PATH = "/v1/account"
 LABEL = "billing-api-key"
@@ -605,12 +605,12 @@ def test_the_tools_copies_are_the_scopes_and_the_parsers():
 
     tool = _load("confirm_copies", FOLDER / "confirm.py")
     assert (tool.LABEL.pattern, tool.MAX_LABEL, tool.FORMS) == (scope.OBTAIN_LABEL.pattern, scope.OBTAIN_LABEL_MAX, scope.OBTAIN_FORMS)
-    schema = json.loads((ROOT / "schemas" / "scope.schema.json").read_text(encoding="utf-8"))
+    schema = json.loads((ROOT / "config/schemas" / "scope.schema.json").read_text(encoding="utf-8"))
     system = schema["$defs"]["scope"]["properties"]["obtain"]["properties"]["systems"]["items"]["properties"]["path"]
     assert ("^" + tool.PATH.pattern + "$", tool.MAX_PATH) == (system["pattern"], system["maxLength"])
     assert tool.MAX_REPLY == parse.CONFIRM_BODY_MAX == BODY_MAX and tool.RESULTS == parse.CONFIRM_RESULTS and tool.OPS == parse.CONFIRM_OPS
     assert tool.REFUSED_STATUSES == parse.CONFIRM_REFUSED
-    mcp = _load("mcp_call_copies", ROOT / "mcp-call" / "mcp_call.py")
+    mcp = _load("mcp_call_copies", ROOT / "containers/mcp-call" / "mcp_call.py")
     assert (tool.VALUE.pattern, tool.MAX_VALUE, tool.FRAME_HEADER) == (mcp.TOKEN.pattern, mcp.MAX_TOKEN, mcp.FRAME_HEADER)
 
 

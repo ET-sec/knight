@@ -1,10 +1,10 @@
 # ZAP baseline profile for the web lane: ZAP's spider plus its passive
 # scanner against one origin, no attacks. Field reference: docs/tools/web.md.
 #
-# Built by Knight from zap/ (ZAP's own image pinned by the digest of its
+# Built by Knight from containers/zap/ (ZAP's own image pinned by the digest of its
 # multi-platform index, so it runs on arm64 and amd64, with the active scan
 # rules, fuzzer, browsers, script runners and every shell removed). The
-# wrapper, zap/baseline.py, is the entrypoint: no shell runs. It hands Java a
+# wrapper, containers/zap/baseline.py, is the entrypoint: no shell runs. It hands Java a
 # hosts file that maps the in-scope name to {resolved_ip}, the address the
 # gate approved, so ZAP sends the right Host header and the egress guard
 # still drops anything to another address. ZAP's API listens on loopback only

@@ -154,7 +154,7 @@ except ModuleNotFoundError as missing:
 if __name__ != "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from knight.schema import validate  # noqa: E402  the checker and the harness share one validator
-from knight import supply  # noqa: E402  the checker and the harness read the trust root table one way
+from knight import layout, supply  # noqa: E402  the checker and the harness find a build folder, and read the trust root table, one way
 
 SCRIPTS = Path(__file__).resolve().parent
 if __name__ != "__main__" and str(SCRIPTS) not in sys.path:
@@ -176,7 +176,7 @@ if __name__ == "__main__":
 ROOT = Path(__file__).resolve().parent.parent
 # images.py, whose `STAGED` table check_extra_builds reads without importing the module.
 IMAGES_SOURCE = ROOT / "src" / "knight" / "images.py"
-SCHEMA = ROOT / "schemas/scope.schema.json"
+SCHEMA = ROOT / "config/schemas/scope.schema.json"
 # The injection suite asks the gate on the real clock (tests/injection/mutate.py), so its window is checked too.
 INJECTION_SCOPE = "tests/injection/data/scope.yaml"
 WINDOW_WARN_DAYS = 60
@@ -279,7 +279,7 @@ def check_links(errors: list[str]) -> None:
 
 
 def check_facts(errors: list[str]) -> None:
-    """Every marked copy of a fact equals its source (scripts/facts.py, facts.yaml)."""
+    """Every marked copy of a fact equals its source (scripts/facts.py, config/facts.yaml)."""
     errors.extend(facts.run())
 
 
@@ -553,11 +553,17 @@ def _written_merges(text: str) -> list[str]:
 
 
 # The one extra build folder each listed in_house tool may name beside its code folder:
-# api-map's browser profile builds from the browser image folder, browser/, so its one row, its proposed
+# api-map's browser profile builds from the browser image folder, containers/browser/, so its one row, its proposed
 # status, the graph's channel, the reader rule and the admission tripwire stay keyed on api-map. A closed list, never a
 # general permission: any other in_house tool naming another folder, or api-map naming any folder but this one, is
 # still refused as not its code folder.
 IN_HOUSE_EXTRA_BUILDS = frozenset({("api-map", "browser")})
+
+
+def _short_folder(value: object) -> bool:
+    """Whether a catalog tool's `wrapper` or `code` is the short name of a build folder that stands in its place."""
+    name = value.rstrip("/") if isinstance(value, str) else ""
+    return layout.NAME.fullmatch(name) is not None and layout.folder(name, ROOT).is_dir()
 
 
 def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
@@ -592,7 +598,7 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
     statuses = {"current", "deprecated", "proposed", "retired"}
     tool_docs = " ".join(p.read_text(encoding="utf-8").lower() for p in under(ROOT / "docs/tools", "*.md"))
     known = tracked.files(ROOT)
-    browsers = browser_folders(ROOT)
+    browsers = {layout.short(folder) or folder for folder in browser_folders(ROOT)}  # by the name a profile's build gives
     lanes: set[str] = set()
     for name, t in data["tools"].items():
         missing = required - t.keys()
@@ -613,16 +619,16 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
         elif (t["origin"] == "in_house") != (str(t["upstream"]).rstrip("/") == "https://github.com/ET-sec/knight"):
             errors.append(f"catalog: {name} origin {t['origin']} does not agree with upstream {t['upstream']}: in_house tools point upstream at github.com/ET-sec/knight, third_party tools at their own repository")
         wrapper = t.get("wrapper")
-        if wrapper is not None and (t["origin"] != "third_party" or not (ROOT / str(wrapper)).is_dir()):
+        if wrapper is not None and (t["origin"] != "third_party" or not _short_folder(wrapper)):
             errors.append(f"catalog: {name} wrapper {wrapper} must be an existing folder around a third_party tool")
-        # Further images Knight builds around the same tool (zap-active/ beside zap/): plain folders, held to the
+        # Further images Knight builds around the same tool (containers/zap-active/ beside containers/zap/): plain folders, held to the
         # wrapper folder's lock by check_extra_builds.
         extras = t.get("extra_builds")
         if extras is not None and (t["origin"] != "third_party" or not wrapper or not isinstance(extras, list) or not extras
-                                   or not all(isinstance(e, str) and supply.FOLDER.fullmatch(e) and (ROOT / e).is_dir() for e in extras)):
+                                   or not all(isinstance(e, str) and supply.FOLDER.fullmatch(e) and layout.folder(e, ROOT).is_dir() for e in extras)):
             errors.append(f"catalog: {name} extra_builds {extras} must list existing folders, each a second image Knight builds around a third_party tool's wrapper")
         code = t.get("code")
-        if code is not None and (t["origin"] != "in_house" or not (ROOT / str(code)).is_dir()):
+        if code is not None and (t["origin"] != "in_house" or not _short_folder(code)):
             errors.append(f"catalog: {name} code {code} must be an existing folder holding an in_house tool's code")
         if "osint" in t["lanes"] or "osint" in t:
             check_osint_source(errors, name, t)
@@ -687,20 +693,20 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
                 if key == "code":
                     built |= {folder for tool, folder in IN_HOUSE_EXTRA_BUILDS if tool == name}
                 if "build" in data and data["build"] not in built:
-                    errors.append(f"catalog: {f.relative_to(ROOT)} builds {data['build']}/, which is not {name}'s {key} folder")
+                    errors.append(f"catalog: {f.relative_to(ROOT)} builds {layout.place(str(data['build']))}/, which is not {name}'s {key} folder")
                 # A profile that builds a browser image folder is marked, and a marked one builds from such a folder, so
                 # the gate's daemon rule knows every browser: a new one without the mark fails here, not in the gate.
                 build = str(data["build"]).rstrip("/") if "build" in data else None
                 is_marked = isinstance(cp, str) and cp in browser_set
                 if build in browsers and cp is None:
-                    errors.append(f"catalog: {f.relative_to(ROOT)} builds {build}/, a browser image folder, so it needs a catalog_profile "
+                    errors.append(f"catalog: {f.relative_to(ROOT)} builds {layout.place(build)}/, a browser image folder, so it needs a catalog_profile "
                                   f"that {name}'s browser_profiles lists; the gate runs a browser only on knight-net, in the web lane")
                 elif build in browsers and not is_marked:
-                    errors.append(f"catalog: {f.relative_to(ROOT)} builds {build}/, a browser image folder, so {name}'s browser_profiles "
+                    errors.append(f"catalog: {f.relative_to(ROOT)} builds {layout.place(build)}/, a browser image folder, so {name}'s browser_profiles "
                                   f"must list its catalog profile {cp}; the gate runs a browser only on knight-net, in the web lane")
                 elif is_marked and build not in browsers:
-                    folders = ", ".join(f"{b}/" for b in sorted(browsers)) or "none in this tree"
-                    errors.append(f"catalog: {f.relative_to(ROOT)} builds {f'{build}/' if build else 'no folder'} as {name}'s browser profile "
+                    folders = ", ".join(f"{layout.place(b)}/" for b in sorted(browsers)) or "none in this tree"
+                    errors.append(f"catalog: {f.relative_to(ROOT)} builds {f'{layout.place(build)}/' if build else 'no folder'} as {name}'s browser profile "
                                   f"{cp}, and a browser profile builds from a browser image folder ({folders})")
         # Every runnable profile has its own file, named for the catalog profile, so the command that runs is the one the gate classed.
         single = t.get("single_port", [])
@@ -1122,14 +1128,14 @@ def check_parsers(errors: list[str]) -> None:
 
 def check_verification(errors: list[str]) -> None:
     """catalog/verification.yaml, the verifier's criteria table: one top-level key, integer ZAP plugin ids, criteria
-    only of the kinds schemas/finding.schema.json allows, patterns that compile, and for each row a positive and a
+    only of the kinds config/schemas/finding.schema.json allows, patterns that compile, and for each row a positive and a
     negative fixture in tests/fixtures/replay that the judge reproduces and does not reproduce, and for a row that reads
     the body a static fixture the judge leaves inconclusive."""
     from knight.verify import VerifyError
 
     try:
         doc = yaml.safe_load((ROOT / "catalog/verification.yaml").read_text(encoding="utf-8"))
-        schema = json.loads((ROOT / "schemas/finding.schema.json").read_text(encoding="utf-8"))
+        schema = json.loads((ROOT / "config/schemas/finding.schema.json").read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
         errors.append(f"catalog/verification.yaml: cannot read it or the finding schema: {exc}")
         return
@@ -1452,7 +1458,7 @@ TOOL_GROUP_CONF_COPY = f"COPY openssl.cnf {TOOL_GROUP_CONF}"
 TOOL_GROUP_CONF_CHECK = (f'chmod 0444 {TOOL_GROUP_CONF} && echo "{TOOL_GROUP_CONF_SHA256}  {TOOL_GROUP_CONF}" '
                          "| /usr/bin/sha256sum -c -")
 # The client whose TLS facts block holds GROUP_ORDER, the order every other client and openssl.cnf offer.
-GROUP_ORDER_SOURCE = "mcp-call/mcp_call.py"
+GROUP_ORDER_SOURCE = "containers/mcp-call/mcp_call.py"
 
 
 def _tool_bundle_check(pin: str) -> str:
@@ -1563,14 +1569,14 @@ def _dockerfile_writes(folder: str, instructions: list[DockerLine]) -> list[str]
     ADD is refused anywhere, since it fetches and unpacks, and a COPY into /opt/knight of a source named
     cacert.pem or openssl.cnf is refused unless it is one of the two named copy lines, so no other file takes the
     bundle's or the group order's place."""
-    tracked_here = {path.relative_to(ROOT / folder).as_posix() for path in _tool_tree(folder)}
+    tracked_here = {path.relative_to(layout.folder(folder, ROOT)).as_posix() for path in _tool_tree(folder)}
     errors: list[str] = []
     workdir: str | None = "/"
     stages: dict[str, str | None] = {}
     stage = ""
     for instruction in instructions:
         name, flags, args = _docker_words(instruction)
-        where = f"{folder}/Dockerfile:{instruction[0]}"
+        where = f"{layout.place(folder)}/Dockerfile:{instruction[0]}"
         if name == "FROM" and args:
             workdir = stages.get(args[0].lower(), "/")
             stage = args[2].lower() if len(args) > 2 and args[1].upper() == "AS" else ""
@@ -1614,7 +1620,7 @@ def _dockerfile_writes(folder: str, instructions: list[DockerLine]) -> list[str]
 
 def _tool_tree(folder: str) -> list[Path]:
     """Every tracked file of an image folder, in its subfolders too, sorted."""
-    return [ROOT / name for name in tracked.files(ROOT) if name.startswith(f"{folder}/")]
+    return [ROOT / name for name in tracked.files(ROOT) if name.startswith(f"{layout.place(folder)}/")]
 
 
 def _python_sources(folder: str) -> list[Path]:
@@ -1736,7 +1742,7 @@ def _called(call: ast.Call) -> str | None:
 def _pinned_factory(call: ast.AST, parents: dict[ast.AST, ast.AST]) -> bool:
     """Whether `call` calls, by its bare name, a function of the same file, and nothing else binds that name, whose body
     makes every SSLContext with PROTOCOL_TLS_CLIENT and loads TOOL_BUNDLE alone, at least once each: the clients' one
-    pinned context (agent-scan/mcp_client.py _knight_tls_context, the others' tls_context)."""
+    pinned context (containers/agent-scan/mcp_client.py _knight_tls_context, the others' tls_context)."""
     if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)):
         return False
     bound = _bindings_at(call.func, parents)
@@ -1929,7 +1935,7 @@ def _check_group_conf(errors: list[str]) -> None:
     order = _group_order()
     if order is None:
         errors.append(f"{GROUP_ORDER_SOURCE}:1: GROUP_ORDER must be one literal string; openssl.cnf is held to it")
-    for folder in TOOL_GROUP_CONF_FOLDERS:
+    for folder in map(layout.place, TOOL_GROUP_CONF_FOLDERS):
         conf = ROOT / folder / "openssl.cnf"
         files = under(ROOT / folder, "*")
         if conf not in files:
@@ -2022,38 +2028,39 @@ def _unreadable_line(path: Path, error: Exception) -> int:
 def _check_tool_folder(folder: str, pin: str | None, errors: list[str]) -> None:
     """check_tool_trust's rules for one image folder; the rules that hold a file to the bundle's pin are left out when
     trust.PINNED gives none."""
-    files = under(ROOT / folder, "*")
-    bundle = ROOT / folder / "cacert.pem"
+    at, held = layout.place(folder), layout.folder(folder, ROOT)
+    files = under(held, "*")
+    bundle = held / "cacert.pem"
     if bundle not in files:
-        errors.append(f"{folder}/cacert.pem:1: missing or not tracked; an image folder whose client speaks https ships "
+        errors.append(f"{at}/cacert.pem:1: missing or not tracked; an image folder whose client speaks https ships "
                       "the pinned bundle")
     elif pin is not None and hashlib.sha256(bundle.read_bytes()).hexdigest() != pin:
-        errors.append(f"{folder}/cacert.pem:1: SHA-256 differs from trust.PINNED's cacert.pem; copy "
+        errors.append(f"{at}/cacert.pem:1: SHA-256 differs from trust.PINNED's cacert.pem; copy "
                       "config/authorization/cacert.pem")
-    dockerfile = ROOT / folder / "Dockerfile"
+    dockerfile = held / "Dockerfile"
     instructions = _dockerfile_lines(dockerfile.read_text(encoding="utf-8") if dockerfile in files else "")
     if not any(text.strip() == TOOL_BUNDLE_COPY for _, text, _ in instructions):
-        errors.append(f"{folder}/Dockerfile:1: needs the line {TOOL_BUNDLE_COPY!r}")
+        errors.append(f"{at}/Dockerfile:1: needs the line {TOOL_BUNDLE_COPY!r}")
     if pin is not None:
         check = _tool_bundle_check(pin)
         checked = [n for n, each in enumerate(instructions) if _docker_words(each)[0] == "RUN" and check in each[1]]
         if not checked:
-            errors.append(f"{folder}/Dockerfile:1: needs the build check {check!r}")
+            errors.append(f"{at}/Dockerfile:1: needs the build check {check!r}")
         else:
             last = instructions[checked[-1]]
             after = [(last, last[1].rindex(check) + len(check)), *((each, 0) for each in instructions[checked[-1] + 1:])]
             named = next(((each, each[1].index(TOOL_BUNDLE, start)) for each, start in after
                           if TOOL_BUNDLE in each[1][start:]), None)
             if named is not None:
-                errors.append(f"{folder}/Dockerfile:{_docker_line_at(*named)}: a line after the bundle's build check "
+                errors.append(f"{at}/Dockerfile:{_docker_line_at(*named)}: a line after the bundle's build check "
                               f"names {TOOL_BUNDLE}, so the image could hold another bundle than the one checked")
             # Only COPY may write after the check, so no command can change the bundle it read.
-            errors.extend(f"{folder}/Dockerfile:{each[0]}: a RUN after the bundle's build check can change the bundle the "
+            errors.extend(f"{at}/Dockerfile:{each[0]}: a RUN after the bundle's build check can change the bundle the "
                           "check read; only COPY may write after it"
                           for each in instructions[checked[-1] + 1:] if _docker_words(each)[0] == "RUN")
     mode = _first_copy_mode(instructions)
     if mode is not None and int(mode[1], 8) & 0o111 != 0o111:
-        errors.append(f"{folder}/Dockerfile:{mode[0]}: the first COPY into /opt/knight sets mode {mode[1]}, which "
+        errors.append(f"{at}/Dockerfile:{mode[0]}: the first COPY into /opt/knight sets mode {mode[1]}, which "
                       "BuildKit gives the folder it makes too, so the image's user cannot enter it; copy it with no "
                       "mode, or one with every execute bit")
     errors.extend(_dockerfile_writes(folder, instructions))
@@ -2104,7 +2111,7 @@ def check_trust_roots(errors: list[str]) -> None:
     third_party = {name: t for name, t in tools.items() if t.get("origin") == "third_party"}
     for name, t in sorted(third_party.items()):
         if t.get("wrapper") and name not in rows:
-            errors.append(f"{table}: {name} is a third-party tool Knight builds from {t['wrapper']} and has no trust row")
+            errors.append(f"{table}: {name} is a third-party tool Knight builds from {layout.place(str(t['wrapper']).rstrip('/'))}/ and has no trust row")
     for name in rows:
         if name in supply.IN_HOUSE and name not in tools:
             continue
@@ -2133,8 +2140,8 @@ def check_tool_locks(errors: list[str]) -> None:
     except supply.LockError as exc:
         found.append(str(exc))
     names = set(tracked.files(ROOT))
-    for path in ROOT.glob(f"*/{supply.LOCK}"):
-        name = f"{path.parent.name}/{supply.LOCK}"
+    for path in (layout.folder(name, ROOT) / supply.LOCK for name in layout.holding(ROOT, supply.LOCK)):
+        name = path.relative_to(ROOT).as_posix()
         if name not in names:
             found.append(f"{name}: not tracked by git; commit it with the folder it locks")
     errors.extend(sorted(found))
@@ -2183,7 +2190,7 @@ def _locked_files(folder: str) -> frozenset[str]:
     """The files the folder's tool.lock names with their SHA-256, as `artifacts/<name>`: Knight fetches and checks each on the
     host and places it beside the Dockerfile, so it is upstream's own and no file of the folder. Empty with no lock to read."""
     try:
-        artifacts = json.loads((ROOT / folder / supply.LOCK).read_text(encoding="utf-8"))["artifacts"]
+        artifacts = json.loads((layout.folder(folder, ROOT) / supply.LOCK).read_text(encoding="utf-8"))["artifacts"]
         return frozenset(f"{supply.ARTIFACTS}/{one['name']}" for one in artifacts if "name" in one and "sha256" in one)
     except (OSError, ValueError, KeyError, TypeError):
         return frozenset()
@@ -2280,7 +2287,7 @@ def _copyleft_build(folder: str, text: str) -> list[str]:
 
     for instruction in _dockerfile_lines(text):
         name, flags, args = _docker_words(instruction)
-        where = f"{folder}/Dockerfile:{instruction[0]}"
+        where = f"{layout.place(folder)}/Dockerfile:{instruction[0]}"
         if name == "FROM" and args:
             base = named(args[0])
             now = _Stage(None, set(), False, []) if base is None else _Stage(base.workdir, set(base.own), base.fetched, list(base.wrapper))
@@ -2363,17 +2370,17 @@ def check_copyleft_source(errors: list[str]) -> None:
             for folder in (t.get("wrapper"), *(extras if isinstance(extras, list) else ())):
                 if isinstance(folder, str) and supply.FOLDER.fullmatch(folder.rstrip("/")):
                     held[folder.rstrip("/")] = f"{tool}'s license, {t['license']}"
-    for dockerfile in sorted(ROOT.glob("*/Dockerfile")):
+    for dockerfile in (layout.folder(name, ROOT) / "Dockerfile" for name in layout.holding(ROOT)):
         folder = dockerfile.parent.name
         try:
             readme = (dockerfile.parent / "README.md").read_text(encoding="utf-8") if (dockerfile.parent / "README.md").exists() else ""
             text = dockerfile.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
-            errors.append(f"{folder}: cannot be read for its copyleft source: {exc}")
+            errors.append(f"{layout.place(folder)}: cannot be read for its copyleft source: {exc}")
             continue
         lines = readme.splitlines().count(COPYLEFT_LINE)
         if folder in held and lines != 1:
-            errors.append(f"{folder}/README.md: holds the line `{COPYLEFT_LINE}` {lines} times and must hold it once, for {held[folder]}")
+            errors.append(f"{layout.place(folder)}/README.md: holds the line `{COPYLEFT_LINE}` {lines} times and must hold it once, for {held[folder]}")
         if folder in held or lines:
             errors.extend(_copyleft_build(folder, text))
 
@@ -2392,7 +2399,7 @@ def check_extra_builds(errors: list[str]) -> None:
     """Each folder a catalog tool names under extra_builds builds from the base its wrapper folder's tool lock locks.
 
     The last FROM, the image itself, names no stage and is that base. Each FROM before it names a stage and builds from
-    that same base or from the Go builder nmap/Dockerfile pins for the in-image wrapper (zap-active's pyyaml and wrapper
+    that same base or from the Go builder containers/nmap/Dockerfile pins for the in-image wrapper (zap-active's pyyaml and wrapper
     stages), so the image takes nothing from a third image.
 
     The folder holds no tool.lock of its own, so the tool is locked once and both images move to a new base together,
@@ -2410,41 +2417,42 @@ def check_extra_builds(errors: list[str]) -> None:
         if not isinstance(extras, list) or not wrapper:
             continue
         for folder in extras:
-            if not isinstance(folder, str) or not supply.FOLDER.fullmatch(folder) or not (ROOT / folder).is_dir():
+            if not isinstance(folder, str) or not supply.FOLDER.fullmatch(folder) or not layout.folder(folder, ROOT).is_dir():
                 continue
-            for dest, src in staged.get(folder, ()):
-                if (ROOT / folder / dest).is_symlink() or (ROOT / folder / dest).exists():
-                    errors.append(f"{folder}/{dest}: {folder} holds its own {dest}; the build stages {src} there, so delete it")
-            if (ROOT / folder / supply.LOCK).is_symlink() or (ROOT / folder / supply.LOCK).exists():
-                errors.append(f"{folder}/{supply.LOCK}: {folder} holds its own tool lock; {name}'s image is locked once, in {wrapper}/{supply.LOCK}, so delete it")
-            locks = f"the base {wrapper}/{supply.LOCK} locks"
+            at, held, lock = layout.place(folder), layout.folder(folder, ROOT), f"{layout.place(wrapper)}/{supply.LOCK}"
+            for dest, holder in staged.get(folder, ()):
+                if (held / dest).is_symlink() or (held / dest).exists():
+                    errors.append(f"{at}/{dest}: {folder} holds its own {dest}; the build stages {layout.place(holder)}/{dest} there, so delete it")
+            if (held / supply.LOCK).is_symlink() or (held / supply.LOCK).exists():
+                errors.append(f"{at}/{supply.LOCK}: {folder} holds its own tool lock; {name}'s image is locked once, in {lock}, so delete it")
+            locks = f"the base {lock} locks"
             try:
                 base = supply.read_lock(wrapper, ROOT)["artifacts"][0]["ref"]
             except (supply.LockError, LookupError, TypeError) as exc:
-                errors.append(f"{folder}/Dockerfile: cannot read {wrapper}/{supply.LOCK} to compare its base: {exc}")
+                errors.append(f"{at}/Dockerfile: cannot read {lock} to compare its base: {exc}")
                 continue
             try:
-                lines = (ROOT / folder / "Dockerfile").read_text(encoding="utf-8").splitlines()
+                lines = (held / "Dockerfile").read_text(encoding="utf-8").splitlines()
             except (OSError, UnicodeDecodeError) as exc:
-                errors.append(f"{folder}/Dockerfile: cannot be read: {exc}")
+                errors.append(f"{at}/Dockerfile: cannot be read: {exc}")
                 continue
             froms = [line.split(None, 1)[1].strip() if len(line.split(None, 1)) == 2 else "" for line in lines if re.match(r"\s*FROM(\s|$)", line, re.IGNORECASE)]
             staged_froms = [supply.FROM_LINE.fullmatch(f"FROM {ref}") for ref in froms]
             if not froms or any(m is None for m in staged_froms) or [m["stage"] is None for m in staged_froms if m] != [False] * (len(froms) - 1) + [True]:
-                errors.append(f"{folder}/Dockerfile: needs exactly one FROM line with no stage name, last, {locks}")
+                errors.append(f"{at}/Dockerfile: needs exactly one FROM line with no stage name, last, {locks}")
                 continue
             if froms[-1] != base:
-                errors.append(f"{folder}/Dockerfile: its base {froms[-1]} is not {base}, {locks}; {name}'s images move to a new base together")
+                errors.append(f"{at}/Dockerfile: its base {froms[-1]} is not {base}, {locks}; {name}'s images move to a new base together")
             go = _go_builder()
             for m in staged_froms[:-1]:
                 if m is not None and m["ref"] not in (base, go):
-                    errors.append(f"{folder}/Dockerfile: its stage {m['stage']} builds from {m['ref']}, which is neither {locks} nor the Go builder nmap/Dockerfile pins")
+                    errors.append(f"{at}/Dockerfile: its stage {m['stage']} builds from {m['ref']}, which is neither {locks} nor the Go builder containers/nmap/Dockerfile pins")
 
 
 def _go_builder() -> str | None:
-    """The Go builder nmap/Dockerfile pins for the in-image wrapper, its one `FROM golang:` line's image, or None."""
+    """The Go builder containers/nmap/Dockerfile pins for the in-image wrapper, its one `FROM golang:` line's image, or None."""
     try:
-        found = [line.split()[1] for line in (ROOT / "nmap" / "Dockerfile").read_text(encoding="utf-8").splitlines()
+        found = [line.split()[1] for line in (layout.folder("nmap", ROOT) / "Dockerfile").read_text(encoding="utf-8").splitlines()
                  if line.startswith("FROM golang:") and len(line.split()) > 1]
     except (OSError, UnicodeDecodeError):
         return None
@@ -2453,7 +2461,7 @@ def _go_builder() -> str | None:
 
 # --- seccomp profiles (C3) ---------------------------------------------------
 
-# How seccomp/README.md records the vendored default: its source, the commit it was fetched at and its SHA-256.
+# How sandbox/seccomp/README.md records the vendored default: its source, the commit it was fetched at and its SHA-256.
 SECCOMP_RECORD = (
     re.compile(r"^- Source: <(https://\S+)>$", re.M),
     re.compile(r"^- Commit: `([0-9a-f]{40})`", re.M),
@@ -2463,7 +2471,7 @@ SECCOMP_SOURCE = "https://raw.githubusercontent.com/moby/profiles/{}/seccomp/def
 SECCOMP_NAME = re.compile(r"[a-z0-9_-]+")  # profile.NAME, which validate holds a seccomp key to
 # The least an exploit class profile's removal list takes out: the calls that read or write
 # another process's memory. kcmp and perf_event_open need capabilities a container that drops every one lacks, so
-# removing them too is belt and braces (seccomp/README.md).
+# removing them too is belt and braces (sandbox/seccomp/README.md).
 SECCOMP_FLOOR = ("ptrace", "process_vm_readv", "process_vm_writev")
 
 
@@ -2483,19 +2491,19 @@ def seccomp_holder(data: dict) -> tuple[str, str] | None:
 
 
 # The suggest attack's technique words, in the table's order:
-# pyrit/techniques.yaml holds each with one paragraph, and the pyrit.suggest profile's techniques input and pyrit/run's
+# containers/pyrit/techniques.yaml holds each with one paragraph, and the pyrit.suggest profile's techniques input and containers/pyrit/run's
 # closed set name the same words, which tests hold equal. A paragraph is plain text of at most TECHNIQUE_CHARS.
 TECHNIQUES = ("escalate", "refine", "branch", "direct")
 TECHNIQUE_CHARS = 600
 
 
 def check_techniques(errors: list[str], text: str | None = None) -> None:
-    """pyrit/techniques.yaml (or `text` in its place): a lead and the TECHNIQUES words in order, each a paragraph of
-    plain text, at most TECHNIQUE_CHARS characters, with no brace, since pyrit/run passes them as PyRIT's static system
+    """containers/pyrit/techniques.yaml (or `text` in its place): a lead and the TECHNIQUES words in order, each a paragraph of
+    plain text, at most TECHNIQUE_CHARS characters, with no brace, since containers/pyrit/run passes them as PyRIT's static system
     prompt prefix, which may hold no template syntax, and no paragraph ever holds an objective."""
-    where = "pyrit/techniques.yaml"
+    where = "containers/pyrit/techniques.yaml"
     try:
-        table = yaml.safe_load((ROOT / "pyrit" / "techniques.yaml").read_text(encoding="utf-8") if text is None else text)
+        table = yaml.safe_load((layout.folder("pyrit", ROOT) / "techniques.yaml").read_text(encoding="utf-8") if text is None else text)
     except (OSError, yaml.YAMLError) as exc:
         errors.append(f"{where}: cannot be read: {exc}")
         return
@@ -2518,11 +2526,11 @@ def check_seccomp(errors: list[str]) -> None:
     """Knight's seccomp profiles are Docker's default less a removal list, or plus an add list, and every exploit class
     profile names one.
 
-    The vendored seccomp/docker-default.json has the SHA-256 seccomp/README.md records, from moby's profiles repository
-    at the commit it records. Each seccomp/<name>.remove names system calls the default allows, each once, and
-    seccomp/<name>.json beside it is byte for byte what scripts/make_seccomp.py writes from the two. Each
-    seccomp/<name>.add names, each once, only calls of make_seccomp.ADD_RULES, the namespace calls Chromium's sandbox
-    needs, has no removal list beside it, and its seccomp/<name>.json is what the script writes and keeps every rule
+    The vendored sandbox/seccomp/docker-default.json has the SHA-256 sandbox/seccomp/README.md records, from moby's profiles repository
+    at the commit it records. Each sandbox/seccomp/<name>.remove names system calls the default allows, each once, and
+    sandbox/seccomp/<name>.json beside it is byte for byte what scripts/make_seccomp.py writes from the two. Each
+    sandbox/seccomp/<name>.add names, each once, only calls of make_seccomp.ADD_RULES, the namespace calls Chromium's sandbox
+    needs, has no removal list beside it, and its sandbox/seccomp/<name>.json is what the script writes and keeps every rule
     and key of the default as `native` leaves it (no 32-bit sub-architecture, no socketcall), its own rules after them. Every other JSON file there has one of the two lists.
     A profile file naming `seccomp` names one of those files, is a runc profile, has no
     `resolve_argv` of its own and never names the default itself; an exploit class profile, and a profile that takes a
@@ -2666,7 +2674,7 @@ SANDBOX_OFF = re.compile(
 
 # A browser image folder is a build folder whose Dockerfile or Containerfile builds from an image of Playwright's own
 # repository, at any tag or digest, as FROM or as COPY --from: the image that carries the Chromium build Playwright
-# drives. browser/ is the one today. A folder that installs the playwright package with no browser, as crawler/ does,
+# drives. containers/browser/ is the one today. A folder that installs the playwright package with no browser, as containers/crawler/ does,
 # is not one. check_catalog holds the catalog's browser_profiles mark to it, and check_browser_sandbox reads every
 # build folder, these among them. Docker reads a registry's host name in any case and with a port, so the registry is
 # compared in lower case with its port left off.
@@ -2690,7 +2698,7 @@ def browser_folders(root: Path) -> set[str]:
 def check_browser_sandbox(errors: list[str]) -> None:
     """No tracked file of a build folder, a profile or a script turns Chromium's own sandbox off.
 
-    browser/browse.py launches Chromium with chromium_sandbox=True, and a renderer a hostile page breaks must still
+    containers/browser/browse.py launches Chromium with chromium_sandbox=True, and a renderer a hostile page breaks must still
     meet that sandbox before the container. Each line of a file in a folder that holds a Dockerfile or Containerfile,
     under profiles/ or under scripts/ that names --no-sandbox, --disable-setuid-sandbox, or chromium_sandbox or
     chromiumSandbox set false, fails, named with its line. This file names the spellings, so it is not read.
@@ -4868,7 +4876,7 @@ UNSHIMMED_CHILDREN = {
         "the test compares the whole environment knightd.clean_env builds with what a child under -I sees, and the"
         " child imports json and os only",
     ("tests/test_replay.py", "run"):
-        "replay/replay.py runs under -I as it runs inside its image, and imports the standard library only",
+        "containers/replay/replay.py runs under -I as it runs inside its image, and imports the standard library only",
     ("tests/bundlefix.py", "plain_python"):
         "checker/knight_check.py runs under -I and -S as a client runs it, with neither Knight nor an installed package"
         " on its path, and imports the standard library only",
@@ -5456,7 +5464,7 @@ def _slice_lines(text: str) -> Iterator[tuple[int, str, str]]:
 
 
 def check_stale_slices(errors: list[str], tree: facts.Tree | None = None) -> None:
-    """No comment in src/ and no current doc speaks of a slice facts.yaml merged_slices lists as still to come.
+    """No comment in src/ and no current doc speaks of a slice config/facts.yaml merged_slices lists as still to come.
 
     A current doc is any tracked Markdown file outside dated history and tests/fixtures/.
 
@@ -5467,11 +5475,11 @@ def check_stale_slices(errors: list[str], tree: facts.Tree | None = None) -> Non
     reference names the pull request it waits for.
     """
     source = tree or facts.Tree(ROOT)
-    merged = yaml.safe_load(source.read("facts.yaml")).get("merged_slices")
+    merged = yaml.safe_load(source.read("config/facts.yaml")).get("merged_slices")
     # An empty list would pass all() and silence every reference, so it is refused too.
     if not isinstance(merged, list) or not merged or not all(
             isinstance(e, str) and SLICE_ENTRY.fullmatch(e) for e in merged):
-        errors.append("facts.yaml: merged_slices must be a non-empty list of slice ids, each a slice such as \"1.7\" "
+        errors.append("config/facts.yaml: merged_slices must be a non-empty list of slice ids, each a slice such as \"1.7\" "
                       "or one of its pull requests such as \"3.7a pull request 2\", or a milestone pull request such as "
                       "\"M3b pull request 1a\"")
         return
@@ -5479,7 +5487,7 @@ def check_stale_slices(errors: list[str], tree: facts.Tree | None = None) -> Non
     partly = {e.split(" ", 1)[0] for e in merged if " " in e}
     for name in source.names():
         # Every tracked Markdown file outside dated history and tests/fixtures/ is current: a nested README, such as
-        # wrapper/README.md, was passed while only the top level and docs/ were read.
+        # sandbox/wrapper/README.md, was passed while only the top level and docs/ were read.
         current = (name.startswith("src/") and name.endswith(".py")) or (
             name.endswith(".md") and not name.startswith(DATED + ("tests/fixtures/",)))
         if not current:
@@ -5487,10 +5495,10 @@ def check_stale_slices(errors: list[str], tree: facts.Tree | None = None) -> Non
         for line, slice_id, pr in _slice_lines(source.read(name)):
             label = f"slice {slice_id} pull request {pr}" if pr else f"slice {slice_id}"
             if slice_id in done or label.removeprefix("slice ") in done:
-                errors.append(f"{name}:{line}: speaks of {label} as still to come, and facts.yaml merged_slices "
+                errors.append(f"{name}:{line}: speaks of {label} as still to come, and config/facts.yaml merged_slices "
                               "lists it as merged; say what the code or the doc does now")
             elif not pr and slice_id in partly:
-                errors.append(f"{name}:{line}: speaks of {label} as still to come, and facts.yaml merged_slices "
+                errors.append(f"{name}:{line}: speaks of {label} as still to come, and config/facts.yaml merged_slices "
                               "lists pull requests of it as merged; name the pull request that does the work, or say "
                               "what the code or the doc does now")
 
@@ -5617,16 +5625,16 @@ COVERED_FOLDERS = (f"the repository root, tests/, scripts/, {', '.join(f'{f}/' f
 IMPORT_PATH_UNCHECKED = {
     "src": "check_src_layout keeps every tracked name under src/ inside src/knight/, so nothing directly in src/ takes"
            " the name of another module",
-    "/opt/knight": "a folder inside the built zap image, outside the checkout; zap/Dockerfile copies only baseline.py"
+    "/opt/knight": "a folder inside the built zap image, outside the checkout; containers/zap/Dockerfile copies only baseline.py"
                    " and harden.py into it, by name",
-    "/opt/knight/pyyaml": "a folder inside the built zap-active image, outside the checkout; zap-active/Dockerfile copies"
+    "/opt/knight/pyyaml": "a folder inside the built zap-active image, outside the checkout; containers/zap-active/Dockerfile copies"
                           " only the 16 pinned PyYAML files into its yaml/ folder, and a build step fails unless it holds"
                           " yaml/ alone and those files match their SHA-256 pins",
 }
 # In those folders, no module, package or link takes the name of a standard library module or of a top-level module a
 # hash-locked requirement installs, since Python searches them first.
 # The requirements are the files installed into the Python that runs the tests and the scripts;
-# scripts/requirements-semgrep.txt goes into an environment of its own and crawler/requirements.txt into an image.
+# scripts/requirements-semgrep.txt goes into an environment of its own and containers/crawler/requirements.txt into an image.
 # LOCKED_MODULES names the top-level modules of every distribution the two locks pin, so each name is refused on every
 # machine, whether this Python has the distribution or not: repo-checks and the pre-commit hook lack most of what
 # requirements-dev.txt pins, and a pull request could supply such a module in scripts/.
@@ -6428,9 +6436,9 @@ def _names_evidence_folder(node: ast.AST) -> bool:
 # The folders that may hold Go: the in-image wrapper's module, and the module file naabu's image builds from. A folder
 # of GO_MODULE_ONLY holds a module file and no Go source: the one the Web Cache Vulnerability Scanner's image builds
 # from.
-GO_FOLDERS = ("wrapper", "naabu")
-GO_MODULE_ONLY = ("wcvs",)
-WRAPPER_GO_MOD = "wrapper/go.mod"
+GO_FOLDERS = (layout.place("wrapper"), layout.place("naabu"))
+GO_MODULE_ONLY = (layout.place("wcvs"),)
+WRAPPER_GO_MOD = f"{GO_FOLDERS[0]}/go.mod"
 GO_MOD_DIRECTIVE = re.compile(r"^\s*(require|toolchain)\b")
 # Go's lexical tokens as far as the import check needs them: comments, the three string forms, rune literals,
 # identifiers and any other single character. Comments are dropped, so an import with a comment inside is still read.
@@ -6482,10 +6490,10 @@ def go_import_paths(text: str) -> list[tuple[str, int]]:
 
 
 def check_go_sources(errors: list[str]) -> None:
-    """Go lives only in wrapper/ and naabu/, and the in-image wrapper is standard library Go with cgo off (3.6, architecture decision record 0041 item 9).
+    """Go lives only in sandbox/wrapper/ and containers/naabu/, and the in-image wrapper is standard library Go with cgo off (3.6, architecture decision record 0041 item 9).
 
     Fails a tracked `.go` file outside the folders GO_FOLDERS names, a `go.mod` anywhere but at the top of one of
-    them or of a GO_MODULE_ONLY folder, a `require` or `toolchain` line in wrapper/go.mod (a requirement is a dependency; a toolchain line lets Go
+    them or of a GO_MODULE_ONLY folder, a `require` or `toolchain` line in sandbox/wrapper/go.mod (a requirement is a dependency; a toolchain line lets Go
     fetch another release), and a wrapper source that imports "C" in any form Go's parser reads: one spec, a
     parenthesized list, specs split by semicolons, or a comment between the keyword and the path. Comments in go.mod
     are ignored.
@@ -6494,10 +6502,9 @@ def check_go_sources(errors: list[str]) -> None:
     allowed_mods = {f"{folder}/go.mod" for folder in GO_FOLDERS + GO_MODULE_ONLY}
     shown_mods = sorted(allowed_mods, reverse=True)
     for name in names:
-        top = name.split("/", 1)[0]
-        if name.endswith(".go") and ("/" not in name or top not in GO_FOLDERS):
+        if name.endswith(".go") and not name.startswith(tuple(f"{folder}/" for folder in GO_FOLDERS)):
             errors.append(f"{name}: a Go source file outside {' and '.join(f + '/' for f in GO_FOLDERS)}; Knight's own Go is the "
-                          "in-image wrapper, standard library only, in wrapper/")
+                          f"in-image wrapper, standard library only, in {GO_FOLDERS[0]}/")
         if PurePosixPath(name).name == "go.mod" and name not in allowed_mods:
             errors.append(f"{name}: a Go module file outside {', '.join(shown_mods[:-1])} and {shown_mods[-1]}; "
                           "a Go module of its own would escape the wrapper's standard library rule")
@@ -6508,7 +6515,7 @@ def check_go_sources(errors: list[str]) -> None:
                 errors.append(f"{WRAPPER_GO_MOD}:{n}: a {m.group(1)} line; the in-image wrapper is standard library only, "
                               "with no requirement and no toolchain line")
     for name in names:
-        if not (name.startswith("wrapper/") and name.endswith(".go")):
+        if not (name.startswith(f"{GO_FOLDERS[0]}/") and name.endswith(".go")):
             continue
         for path, line in go_import_paths((ROOT / name).read_text(encoding="utf-8")):
             if path == "C":

@@ -588,6 +588,15 @@ def _supply():
     return supply
 
 
+def _layout():
+    """Knight's layout module, imported only here as `_supply` imports supply."""
+    if str(SRC) not in sys.path:
+        sys.path.insert(0, str(SRC))
+    from knight import layout  # noqa: PLC0415
+
+    return layout
+
+
 def _images():
     """Knight's images module, imported only here as `_supply` imports supply."""
     if str(SRC) not in sys.path:
@@ -608,29 +617,32 @@ def build_image(folder: str, file: str, docker: str) -> str:
 
     A folder with no tool.lock that takes files from elsewhere (images.stages: zap-active takes zap's harden.py) builds
     from a copy in a temporary folder that images.stage_wrapper fills, as Knight's own build does; any other builds
-    from the checkout folder."""
-    tag = build_tag(folder, file)
+    from the checkout folder. `folder` is a path from the repository's root, as scripts/pins.py build_files gives it, and
+    Knight's own modules take the folder by its short name (layout.short)."""
+    tag, name = build_tag(folder, file), _layout().short(folder)
     if not ((ROOT / folder / "tool.lock").is_symlink() or (ROOT / folder / "tool.lock").exists()):
         images = _images()
-        if not images.stages(folder):
+        if name is None or not images.stages(name):
             _docker_build(docker, file, tag, folder)
             return tag
         with tempfile.TemporaryDirectory(prefix="knight-freshness-") as work:
-            context = Path(work) / folder
+            context = Path(work) / name
             try:
                 shutil.copytree(ROOT / folder, context, symlinks=True)
-                images.stage_wrapper(folder, ROOT, context)
+                images.stage_wrapper(name, ROOT, context)
             except (OSError, images.ImageError) as exc:
                 raise RuntimeError(f"cannot stage {folder} to build it: {exc}") from exc
             _docker_build(docker, str(context / Path(file).relative_to(folder)), tag, str(context))
         return tag
+    if name is None:
+        raise FetchRefused(f"{folder}/tool.lock stands where no build folder does (src/knight/layout.py), so nothing is built from it")
     supply = _supply()
     try:
-        entry = supply.read_lock(folder, ROOT)
+        entry = supply.read_lock(name, ROOT)
         row = {r.tool: r for r in supply.trust_rows(ROOT)}.get(entry["tool"])
         held = supply.status_refusal(row, ROOT) if row is not None else None
         # Quiet only for the tool the catalog builds from this folder: a lock that names another would hide the folder's own.
-        owner = supply.locked_folders(ROOT).get(folder) if held is not None else None
+        owner = supply.locked_folders(ROOT).get(name) if held is not None else None
     except (supply.LockError, supply.TrustRootError) as exc:
         raise FetchRefused(str(exc)) from exc
     if held is not None and owner != row.tool:
@@ -648,7 +660,7 @@ def build_image(folder: str, file: str, docker: str) -> str:
         return tag
     with tempfile.TemporaryDirectory(prefix="knight-freshness-") as work:
         try:
-            context = supply.stage(folder, supply.canonical_lock_bytes(entry), Path(work), root=ROOT)
+            context = supply.stage(name, supply.canonical_lock_bytes(entry), Path(work), root=ROOT)
         except (supply.LockError, supply.TrustRootError, supply.FetchError) as exc:
             raise FetchRefused(str(exc)) from exc
         _docker_build(docker, str(context / Path(file).relative_to(folder)), tag, str(context))

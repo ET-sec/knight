@@ -1,11 +1,11 @@
-"""Knight's Web Cache Vulnerability Scanner wrapper (wcvs/cache.py), run in this process with this interpreter.
+"""Knight's Web Cache Vulnerability Scanner wrapper (containers/wcvs/cache.py), run in this process with this interpreter.
 
 The wrapper is the image's entrypoint. It checks each flag Knight's profile hands it, proves the
 cache keys the knightcb query parameter before any probe, starts its own proxy on the
 loopback address, which forwards only requests it parsed and wrote out again (condition 2), runs WCVS through that
 proxy, and takes its exit code and the tested claim from the finished report and the proxy's counts, never from WCVS's
 own exit status (condition 3). No test here needs Docker or WCVS itself: a small local server stands in for the
-target, and a stand-in script for WCVS. Each test below failed before the fix: wcvs/ had no cache.py (condition 4).
+target, and a stand-in script for WCVS. Each test below failed before the fix: containers/wcvs/ had no cache.py (condition 4).
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ import yaml
 from knight import parse
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "wcvs" / "cache.py"
+SCRIPT = ROOT / "containers/wcvs" / "cache.py"
 PROFILE = ROOT / "profiles" / "web" / "web-cache-vulnerability-scanner.scan.yaml"
 TARGET = "edge.lab.test"
 WELL_FORMED = re.compile(r"cb[0-9]{12}")
@@ -787,12 +787,12 @@ def test_the_wall_clock_sits_under_the_profiles_timeout(cache):
 # WCVS 2.0.0's release binaries carry golang.org/x/net v0.43.0 (GO-2026-5026), golang.org/x/text v0.28.0
 # (GO-2026-5970) and github.com/klauspost/compress v1.18.0 (GHSA-fpmh-frq8-7rj8, GHSA-259r-337f-4rfw), the release's
 # own pins. The image builds WCVS from its 2.0.0 commit through the Go module proxy, as
-# naabu/ builds naabu: wcvs/go.mod names WCVS as a tool and raises the three modules past the release's pins, go.sum
+# containers/naabu/ builds naabu: containers/wcvs/go.mod names WCVS as a tool and raises the three modules past the release's pins, go.sum
 # checks every module, and the trust row is gosumdb. Each test below failed before the fix
 WCVS_MODULE = "github.com/Hackmanit/Web-Cache-Vulnerability-Scanner"
 # The Go module proxy's name for the commit WCVS tagged 2.0.0 (the tag has no v, so it is no module version).
 WCVS_COMMIT = "v0.0.0-20250824140513-dcbff2215b7a"
-# What the 2.0.0 release's own go.mod requires, and what wcvs/go.mod raises each to.
+# What the 2.0.0 release's own go.mod requires, and what containers/wcvs/go.mod raises each to.
 RELEASE_PINS = {"golang.org/x/net": "v0.43.0", "golang.org/x/text": "v0.28.0", "github.com/klauspost/compress": "v1.18.0"}
 RAISED = {"golang.org/x/net": "v0.64.0", "golang.org/x/text": "v0.44.0", "github.com/klauspost/compress": "v1.20.2"}
 
@@ -806,34 +806,34 @@ def _requires(text: str) -> dict[str, str]:
 
 
 def test_wcvs_go_mod_names_the_release_commit_as_a_tool_and_raises_three_modules():
-    mod = (ROOT / "wcvs" / "go.mod").read_text(encoding="utf-8")
+    mod = (ROOT / "containers/wcvs" / "go.mod").read_text(encoding="utf-8")
     assert mod.startswith("module knight/wcvs\n") and f"\ntool {WCVS_MODULE}\n" in mod
     requires = _requires(mod)
     assert requires[WCVS_MODULE] == WCVS_COMMIT
     for module, version in RAISED.items():
         assert requires[module] == version, module
         assert _semver(version) > _semver(RELEASE_PINS[module]), module
-    sums = (ROOT / "wcvs" / "go.sum").read_text(encoding="utf-8").splitlines()
+    sums = (ROOT / "containers/wcvs" / "go.sum").read_text(encoding="utf-8").splitlines()
     for module, version in {WCVS_MODULE: WCVS_COMMIT, **RAISED}.items():
         assert [line for line in sums if line.startswith(f"{module} {version} h1:")], module
 
 
 def test_the_build_stops_once_the_release_pins_the_raised_versions_itself():
     # The Dockerfile reads the go.mod of the WCVS module it downloaded and stops unless it still requires each module at
-    # the release's own pin, the one wcvs/go.mod raises. A bump to a release that raised them itself stops the build, and
+    # the release's own pin, the one containers/wcvs/go.mod raises. A bump to a release that raised them itself stops the build, and
     # this test then fails until the raise is dropped or moved past the new pin, so the raise never rots.
-    text = (ROOT / "wcvs" / "Dockerfile").read_text(encoding="utf-8")
+    text = (ROOT / "containers/wcvs" / "Dockerfile").read_text(encoding="utf-8")
     checked = dict(re.findall(r"\^\[\[:space:\]\]\+((?:golang\.org/x|github\.com/klauspost)/[a-z]+) (v[0-9.]+)\(", text.replace("\\.", ".")))
     assert checked == RELEASE_PINS
-    requires = _requires((ROOT / "wcvs" / "go.mod").read_text(encoding="utf-8"))
+    requires = _requires((ROOT / "containers/wcvs" / "go.mod").read_text(encoding="utf-8"))
     for module, pin in checked.items():
         assert _semver(requires[module]) > _semver(pin), module
 
 
 def test_the_wcvs_image_builds_from_source_offline_after_one_checked_download():
-    lines = [" ".join(line.split()) for line in re.sub(r"\\\n", " ", (ROOT / "wcvs" / "Dockerfile").read_text(encoding="utf-8")).splitlines()]
+    lines = [" ".join(line.split()) for line in re.sub(r"\\\n", " ", (ROOT / "containers/wcvs" / "Dockerfile").read_text(encoding="utf-8")).splitlines()]
     froms = [line for line in lines if line.startswith("FROM ")]
-    naabu = [line for line in (ROOT / "naabu" / "Dockerfile").read_text(encoding="utf-8").splitlines() if line.startswith("FROM golang:")]
+    naabu = [line for line in (ROOT / "containers/naabu" / "Dockerfile").read_text(encoding="utf-8").splitlines() if line.startswith("FROM golang:")]
     # The Go builder is naabu's, by the same digest, and the image Knight runs keeps its Python base.
     assert froms[0] == naabu[0].split(" AS ")[0] + " AS build"
     assert froms[1].startswith("FROM python:3.15-slim-trixie@sha256:")
@@ -857,9 +857,9 @@ def test_wcvs_installs_through_the_go_checksum_database_off_the_exempt_list():
     assert (row.kind, row.identity, row.hosts) == ("gosumdb", naabu.identity, naabu.hosts)
     assert "web-cache-vulnerability-scanner" not in supply.NO_IDENTITY_EXEMPT
     assert "web-cache-vulnerability-scanner" not in supply.EXEMPT_WORDS
-    lock = json.loads((ROOT / "wcvs" / "tool.lock").read_text(encoding="utf-8"))
+    lock = json.loads((ROOT / "containers/wcvs" / "tool.lock").read_text(encoding="utf-8"))
     assert lock["signer"] == {"kind": "gosumdb", "identity": naabu.identity}
     [module] = lock["artifacts"]
     assert (module["name"], module["path"], module["version"]) == ("module", WCVS_MODULE, WCVS_COMMIT)
     assert lock["version"] == WCVS_COMMIT[1:]
-    assert supply.pin_problems(ROOT / "wcvs", lock, row) == []
+    assert supply.pin_problems(ROOT / "containers/wcvs", lock, row) == []

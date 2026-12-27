@@ -227,7 +227,7 @@ def with_lane_costs(weights: dict[str, Any]) -> dict[str, Any]:
 
 @needs_opa
 def test_the_proposal_schema_file_equals_PROPOSAL_SCHEMA(home, tmp_path, keys, monkeypatch):
-    on_disk = json.loads((ROOT / "schemas" / "advisor-proposals.schema.json").read_text(encoding="utf-8"))
+    on_disk = json.loads((ROOT / "config/schemas" / "advisor-proposals.schema.json").read_text(encoding="utf-8"))
     assert on_disk == advisor.PROPOSAL_SCHEMA
     # The schema's own patterns hold an ai or mcp lane and tool like any other.
     for p in proposals():

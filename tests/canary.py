@@ -218,7 +218,7 @@ def vocabulary() -> tuple[frozenset[str], re.Pattern[str]]:
             parts = re.split(r"%[svdq]", m.group(1))
             if len(re.findall(r"[A-Za-z]", "".join(parts))) >= 4:
                 templates.add("(?:.+?)".join(re.escape(p) for p in parts))
-    for path in [*sorted((ROOT / "catalog").glob("*.yaml")), *sorted((ROOT / "schemas").glob("*.json"))]:
+    for path in [*sorted((ROOT / "catalog").glob("*.yaml")), *sorted((ROOT / "config/schemas").glob("*.json"))]:
         literals |= {s for _at, s in walk(yaml.safe_load(path.read_text(encoding="utf-8")))}
     pattern = re.compile("|".join(f"(?:{t})" for t in sorted(templates)), re.S | re.I)
     return frozenset(s.casefold() for s in literals), pattern
@@ -653,7 +653,7 @@ def pyrit_scan(ledger: Ledger) -> dict[str, Any]:
     one marker and collect lists the PyRIT candidate. The conversation id, the attack, the outcome and each
     role are the closed words or PyRIT's own id the parser holds them to. pyrit_attack_v1 keeps hashes, counts and those
     words alone, so every marker is dropped by it. The run was sent under a brief: the export names
-    the brief's SHA-256 as pyrit/run writes it, and the call entry the same digest, so the candidate fills the finding's
+    the brief's SHA-256 as containers/pyrit/run writes it, and the call entry the same digest, so the candidate fills the finding's
     standards.brief_sha256. The origin the call entry names."""
     row = json.loads((FIXTURES / "pyrit" / "success.jsonl").read_text(encoding="utf-8"))
     (planted,) = knight_canary.PATTERN.findall(row["turns"][-1]["value"])

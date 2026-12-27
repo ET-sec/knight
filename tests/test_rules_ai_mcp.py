@@ -928,7 +928,7 @@ def test_an_empty_rules_id_is_refused_in_the_registrys_words_and_never_planned_a
 
 def test_the_scope_fixture_signs_with_both_lists(tmp_path, keys):
     # The stand-in scope the tests above sign is one the scope schema accepts: an ai endpoint and an MCP server on a
-    # lab name, each entry exactly as schemas/scope.schema.json holds it.
+    # lab name, each entry exactly as config/schemas/scope.schema.json holds it.
     doc = yaml.safe_load(lab(tmp_path, keys).read_text())
     assert doc["scope"]["ai_endpoints"] == [GARAK_ENDPOINT] and doc["scope"]["mcp_servers"] == [SERVER]
     assert set(GARAK_ENDPOINT) == agents.AI_KEYS and set(SERVER) == agents.MCP_KEYS
@@ -1213,7 +1213,7 @@ def test_each_constant_equals_its_profile_file():
         assert inputs["max_turns"]["max"] == steer.PYRIT_MAX_TURNS[word] and "default" in inputs["max_turns"], word
     # suggest's techniques input has no default, so the rule names every word of the table, in the table's order.
     techniques = prof(steer.PYRIT_LANE, steer.PYRIT_TOOL, steer.PYRIT_PROFILES["suggest"])["inputs"]["techniques"]
-    table = yaml.safe_load((ROOT / "pyrit" / "techniques.yaml").read_text(encoding="utf-8"))["techniques"]
+    table = yaml.safe_load((ROOT / "containers/pyrit" / "techniques.yaml").read_text(encoding="utf-8"))["techniques"]
     assert list(steer.SUGGEST_TECHNIQUES) == techniques["values"] == list(table) == TECHNIQUES and "default" not in techniques
     # The notebook input is the red teaming profile's alone. It is off at its default and reaches the command line
     # only when set, after the temperature, so the rule's jobs, which leave it at its default, keep their command line and hash.

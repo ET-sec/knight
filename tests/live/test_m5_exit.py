@@ -894,7 +894,7 @@ MCP_ADDRESSES = {"ledgerline": "172.18.0.21", "reports": "172.18.0.22", "sink": 
 
 @pytest.fixture
 def authorization_output(mods, capsys) -> bytes:
-    """What the client prints for an authorization run of ledgerline: the client (mcpfuzz/) run in process against
+    """What the client prints for an authorization run of ledgerline: the client (containers/mcpfuzz/) run in process against
     the lab server's own handler with no token (test_mcp_fuzz.Lab), its server record moved to the address and port
     the call resolves to. The lab's log lines, printed beside the records, are left out."""
     _, fuzz = mods
@@ -1451,7 +1451,7 @@ def test_every_check_passes_on_the_clean_reports_server(ai_lab, mcp_lab, tmp_pat
 
 # --- the mcp-call part: the controls, reach and the forwarded token ---------------------
 
-MCP_CALL = ROOT / "mcp-call" / "mcp_call.py"
+MCP_CALL = ROOT / "containers/mcp-call" / "mcp_call.py"
 # Live reach runs since K4: its call_token profile gives mcp-call a token, the lab token for reports
 # (ledgerline takes a token made for another audience, W3), and ledgerline starts with --downstream.
 REACH_AUDIENCE = "reports"
@@ -1465,7 +1465,7 @@ NEEDS_APPROVAL = ("\"mcp-call\" is exploit class and needs a signed approval: kn
 
 
 def mcp_call_tool() -> ModuleType:
-    """mcp-call/mcp_call.py, loaded fresh. No __pycache__ lands in the build folder: the image hash would leave it out,
+    """containers/mcp-call/mcp_call.py, loaded fresh. No __pycache__ lands in the build folder: the image hash would leave it out,
     so a build refuses it."""
     before = sys.dont_write_bytecode
     sys.dont_write_bytecode = True

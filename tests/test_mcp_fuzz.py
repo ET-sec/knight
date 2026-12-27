@@ -1,5 +1,5 @@
-"""Knight's own Model Context Protocol (MCP) client (mcpfuzz/client.py), its checks (mcpfuzz/checks.py) and its entry
-(mcpfuzz/fuzz.py).
+"""Knight's own Model Context Protocol (MCP) client (containers/mcpfuzz/client.py), its checks (containers/mcpfuzz/checks.py) and its entry
+(containers/mcpfuzz/fuzz.py).
 
 The two modules run here in process, with this interpreter, against a loopback stand-in server that keeps the raw
 bytes of every request it is sent, so a test sees exactly what went on the wire. A stand-in socket layer records every
@@ -29,7 +29,7 @@ from typing import Any, Callable
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-FOLDER = ROOT / "mcpfuzz"
+FOLDER = ROOT / "containers/mcpfuzz"
 WIRE_SET = {"initialize", "notifications/initialized", "ping", "tools/list", "resources/list",
             "resources/templates/list", "prompts/list"}
 # Methods a list-only client must never send, the plan's decision 3.
@@ -3817,7 +3817,7 @@ def test_a_server_name_outside_the_scope_form_or_an_https_run_with_none_is_refus
 
 def test_the_fuzz_client_shares_mcp_calls_tables_and_tls_facts_block(mods):
     client, _ = mods
-    spec = importlib.util.spec_from_file_location("mcp_call_tables", ROOT / "mcp-call" / "mcp_call.py")
+    spec = importlib.util.spec_from_file_location("mcp_call_tables", ROOT / "containers/mcp-call" / "mcp_call.py")
     assert spec is not None and spec.loader is not None
     before = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
@@ -3835,7 +3835,7 @@ def test_the_fuzz_client_shares_mcp_calls_tables_and_tls_facts_block(mods):
         start = text.index("# --- The TLS facts every https client of Knight's records")
         return text[start:text.index("# --- end of the TLS facts block", start)]
 
-    assert block_of(FOLDER / "client.py") == block_of(ROOT / "mcp-call" / "mcp_call.py")
+    assert block_of(FOLDER / "client.py") == block_of(ROOT / "containers/mcp-call" / "mcp_call.py")
 
 
 # On the lab network the client reads the pinned bundle with the lab authority after it, and

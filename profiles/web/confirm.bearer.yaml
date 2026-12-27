@@ -5,7 +5,7 @@
 # in the Authorization header, and reports one of four closed words. Field
 # reference: docs/tools/web.md.
 #
-# Built by Knight from confirm/ (confirm.py, standard library only, base
+# Built by Knight from containers/confirm/ (confirm.py, standard library only, base
 # image by digest, pip, ensurepip and every shell removed). The script is the
 # entrypoint: no shell runs. Plain http only: the tool takes no scheme and no
 # trust list, so an https system is out of its reach until a row adds one.
@@ -59,7 +59,7 @@ mode_input: op
 # The egress guard opens the approved address on this one port and nothing
 # else; the gate checks the call carries it (catalog single_port).
 egress_port: port
-# The tool runs under seccomp/confirm.json, Docker's default seccomp profile
+# The tool runs under sandbox/seccomp/confirm.json, Docker's default seccomp profile
 # less the calls one process uses to trace or read another: a Knight-built
 # Python tool, standard library only, has no use for them.
 seccomp: confirm

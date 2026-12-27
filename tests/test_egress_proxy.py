@@ -1,10 +1,10 @@
-"""Knight's egress proxy, `egress/serve.py`.
+"""Knight's egress proxy, `sandbox/egress/serve.py`.
 
 The proxy runs in a container of its own inside one proxied call's egress guard. It reads the call's one leaf
 certificate, the leaf's key and the upstream trust once from standard input, serves the tool on loopback one
 connection and one request at a time, ends Transport Layer Security (TLS) for the call's one name under that leaf,
 and forwards the request to the one address and port the gate approved, writing the bytes of every exchange to its
-standard output as bounded frames. Each test here failed before this commit: `egress/serve.py` did not exist.
+standard output as bounded frames. Each test here failed before this commit: `sandbox/egress/serve.py` did not exist.
 
 The tests run `serve.main` in a thread of the test process with two seams the command line cannot reach: a listener
 bound on a free loopback port in place of PORT, and an upstream connector that dials a stand-in server on a free
@@ -40,7 +40,7 @@ from pathlib import Path
 import pytest
 
 import childenv
-from knight import egress, tools
+from knight import egress, layout, tools
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
 
@@ -68,7 +68,7 @@ def reply_with(body: bytes) -> bytes:
 
 
 OK_REPLY = reply_with(b'{"ok": true}')
-# The fixed codes, written once in egress/serve.py and held to this table (the broker's method, tests/test_broker.py).
+# The fixed codes, written once in sandbox/egress/serve.py and held to this table (the broker's method, tests/test_broker.py).
 REFUSALS = {"call_ended", "malformed", "http2", "target", "host", "port", "host_header", "chunked", "length",
             "body_cap", "upgrade", "second_request", "sni", "handshake", "upstream", "certificate", "reply_cap"}
 ERRORS = {"arguments", "undumpable_failed", "leaf_frame", "leaf_load", "trust_load", "listen_failed", "refusal_cap",
@@ -76,7 +76,7 @@ ERRORS = {"arguments", "undumpable_failed", "leaf_frame", "leaf_load", "trust_lo
 
 
 def load_serve():
-    spec = importlib.util.spec_from_file_location("knight_egress_serve", ROOT / "egress" / "serve.py")
+    spec = importlib.util.spec_from_file_location("knight_egress_serve", ROOT / "sandbox/egress" / "serve.py")
     mod = importlib.util.module_from_spec(spec)
     # No __pycache__ in the build folder: the image hash would leave it out, so a build refuses it.
     before = sys.dont_write_bytecode
@@ -1342,7 +1342,7 @@ def test_the_leaf_key_is_read_once_written_nowhere_that_stays_and_zeroed(serve, 
 
 
 def test_the_proxy_opens_no_file_but_its_standard_input():
-    tree = ast.parse((ROOT / "egress" / "serve.py").read_text())
+    tree = ast.parse((ROOT / "sandbox/egress" / "serve.py").read_text())
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
     opened = [n for n in calls if isinstance(n.func, ast.Name) and n.func.id == "open"]
     assert len(opened) == 1 and isinstance(opened[0].args[0], ast.Constant) and opened[0].args[0].value == 0
@@ -1628,7 +1628,7 @@ def test_harden_leaves_its_process_with_no_core_dump_and_not_dumpable(tmp_path):
         "libc = ctypes.CDLL(None, use_errno=True)\n"
         "print(resource.getrlimit(resource.RLIMIT_CORE), libc.prctl(3, 0, 0, 0, 0))\n"  # 3 is PR_GET_DUMPABLE
     )
-    done = subprocess.run([sys.executable, "-B", "-c", child, str(ROOT / "egress" / "serve.py")],
+    done = subprocess.run([sys.executable, "-B", "-c", child, str(ROOT / "sandbox/egress" / "serve.py")],
                           env=childenv.child_env(tmp_path / "home"), capture_output=True, text=True, timeout=60,
                           check=False)
     assert done.returncode == 0, done.stderr
@@ -1639,7 +1639,7 @@ def test_harden_leaves_its_process_with_no_core_dump_and_not_dumpable(tmp_path):
 
 
 def test_the_fixed_codes_are_written_once_and_are_this_table():
-    text = (ROOT / "egress" / "serve.py").read_text()
+    text = (ROOT / "sandbox/egress" / "serve.py").read_text()
     refusals = set(re.findall(r'Refused\("([a-z0-9_]+)"', text))
     errors = set(re.findall(r'Fatal\("([a-z0-9_]+)"\)', text)) | set(re.findall(r'error="([a-z0-9_]+)"', text))
     assert refusals == REFUSALS and errors == ERRORS
@@ -1655,18 +1655,18 @@ def test_the_fixed_codes_are_written_once_and_are_this_table():
 
 
 def test_the_egress_image_is_standard_library_only_and_runs_as_a_user_of_its_own():
-    folder = ROOT / "egress"
+    folder = ROOT / "sandbox/egress"
     assert sorted(p.name for p in folder.iterdir() if p.name != "__pycache__") == ["Dockerfile", "serve.py"]
     text = (folder / "Dockerfile").read_text()
     lines = [line for line in text.splitlines() if line and not line.startswith("#")]
-    broker_from = next(line for line in (ROOT / "broker" / "Dockerfile").read_text().splitlines()
+    broker_from = next(line for line in (ROOT / "sandbox/broker" / "Dockerfile").read_text().splitlines()
                        if line.startswith("FROM"))
     assert lines[0] == broker_from and re.fullmatch(r"FROM python:\S+@sha256:[0-9a-f]{64}", lines[0])
     assert "COPY --chmod=0555 serve.py /opt/knight/serve.py" in lines
     assert lines[-2:] == ["USER 65532:65532", 'ENTRYPOINT ["/opt/knight/serve.py"]']
     assert not [line for line in lines if line.split()[0] in ("VOLUME", "ADD", "EXPOSE")]
     # A user no other image runs as: not the broker's 65533, not the tools' 65534.
-    for other in ROOT.glob("*/Dockerfile"):
+    for other in [layout.folder(name, ROOT) / "Dockerfile" for name in layout.holding(ROOT)]:
         if other.parent.name != "egress":
             assert "65532" not in other.read_text(), other
     source = (folder / "serve.py").read_text()
@@ -1688,7 +1688,7 @@ def test_knight_builds_and_bundles_the_egress_image_as_a_harness_image(monkeypat
     setup = ast.parse((ROOT / "setup.py").read_text())
     resources = next(ast.literal_eval(n.value) for n in ast.walk(setup)
                      if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "RESOURCES")
-    assert "egress" in resources and "graft egress" in (ROOT / "MANIFEST.in").read_text().splitlines()
+    assert "sandbox/egress" in resources and "graft sandbox/egress" in (ROOT / "MANIFEST.in").read_text().splitlines()
 
 
 def test_an_upstream_that_stalls_the_handshake_is_refused_as_upstream_within_its_open_timeout(start, serve, monkeypatch):

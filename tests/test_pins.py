@@ -177,10 +177,10 @@ def test_a_new_profile_is_picked_up_with_no_edits(tree):
 
 
 def test_a_new_build_folder_is_picked_up_with_no_edits(tree):
-    (tree / "zap").mkdir()
-    (tree / "zap" / "Dockerfile").write_text(f"FROM ghcr.io/zaproxy/zaproxy:2.17.0@{D1}\n")
-    gitrepo.stage(tree, "zap/Dockerfile")
-    new = [p for p in pins.discover(tree) if p.file == "zap/Dockerfile"]
+    (tree / "containers/zap").mkdir(parents=True)
+    (tree / "containers/zap" / "Dockerfile").write_text(f"FROM ghcr.io/zaproxy/zaproxy:2.17.0@{D1}\n")
+    gitrepo.stage(tree, "containers/zap/Dockerfile")
+    new = [p for p in pins.discover(tree) if p.file == "containers/zap/Dockerfile"]
     assert [(p.registry, p.repository, p.tag, p.digest, p.pinned) for p in new] == [
         ("ghcr.io", "zaproxy/zaproxy", "2.17.0", D1, True)]
 
@@ -433,9 +433,9 @@ def test_every_pip_install_in_the_real_repository_is_hashed():
     assert sorted({i.file for i in installs}) == [".github/workflows/ci.yml", ".github/workflows/image-arch.yml",
                                                   ".github/workflows/milestone-windows.yml",
                                                   ".github/workflows/tool-freshness.yml",
-                                                  ".github/workflows/workflow-guard.yml", "agent-scan/Dockerfile",
-                                                  "browser/Dockerfile", "crawler/Dockerfile", "garak/Dockerfile",
-                                                  "proxy/Dockerfile", "pyrit/Dockerfile"]
+                                                  ".github/workflows/workflow-guard.yml", "containers/agent-scan/Dockerfile",
+                                                  "containers/browser/Dockerfile", "containers/crawler/Dockerfile", "containers/garak/Dockerfile",
+                                                  "containers/pyrit/Dockerfile", "sandbox/proxy/Dockerfile"]
     # Twenty-seven: the fourth unit shard brought two, and PyRIT two. Thirty since
     # the fourth lab job, lab-4, brought one, thirty-one with the browser's one,
     # and thirty-two since the fifth lab job, lab-5, brought one,
@@ -488,8 +488,8 @@ def test_every_apk_add_in_the_real_repository_pins_an_exact_revision():
     found = pins.apk_pins(REPO)
     assert [(p.file, p.package, p.problem) for p in found if p.problem] == []
     assert {p.branch for p in found} == {"v3.24"}
-    assert {(p.file, p.line) for p in found} >= {("nmap/Dockerfile", 22), ("guard/Dockerfile", 11)}
-    assert ("guard/Dockerfile", 11, "iptables", "1.8.13-r0") in {(p.file, p.line, p.package, p.revision) for p in found}
+    assert {(p.file, p.line) for p in found} >= {("containers/nmap/Dockerfile", 22), ("sandbox/guard/Dockerfile", 11)}
+    assert ("sandbox/guard/Dockerfile", 11, "iptables", "1.8.13-r0") in {(p.file, p.line, p.package, p.revision) for p in found}
 
 
 def dependabot(root, *dirs):
@@ -523,16 +523,16 @@ def test_a_missing_dependabot_file_is_reported(tmp_path):
 
 
 def test_a_gitignored_build_copy_is_neither_a_build_folder_nor_a_dependabot_gap(tmp_path):
-    # Failed before its fix: pip install . copies guard/ into build/lib/knight/_resources (setup.py), which .gitignore
+    # Failed before its fix: pip install . copies sandbox/guard/ into build/lib/knight/_resources (setup.py), which .gitignore
     # keeps out of the repository, and the walk on disk read the copy as a build folder Dependabot does not watch.
     root = gitrepo.init(tmp_path / "repo")
     (root / ".gitignore").write_text("build/\n")
-    for folder in ("guard", "build/lib/knight/_resources/guard"):
+    for folder in ("sandbox/guard", "build/lib/knight/_resources/sandbox/guard"):
         (root / folder).mkdir(parents=True)
         (root / folder / "Dockerfile").write_text(f"FROM example/x:1@{D1}\n")
-    gitrepo.stage(root, ".gitignore", "guard/Dockerfile")
-    dependabot(root, "/guard")
-    assert pins.build_files(root) == [("guard", "guard/Dockerfile")]
+    gitrepo.stage(root, ".gitignore", "sandbox/guard/Dockerfile")
+    dependabot(root, "/sandbox/guard")
+    assert pins.build_files(root) == [("sandbox/guard", "sandbox/guard/Dockerfile")]
     assert pins.dependabot_gaps(root) == []
 
 
@@ -655,11 +655,11 @@ def test_the_real_repository_records_a_uv_version_for_its_uv_locks():
     check_repo = load("check_repo")
     # The exact set, so losing a lock to a regex regression (the crawler lock alone would keep a non-empty list) fails.
     assert {f for f, _, _ in pins.uv_locks(REPO)} == {
-        "agent-scan/requirements.txt",
-        "browser/requirements.txt",
-        "crawler/requirements.txt",
-        "garak/requirements.txt",
-        "pyrit/requirements.txt",
+        "containers/agent-scan/requirements.txt",
+        "containers/browser/requirements.txt",
+        "containers/crawler/requirements.txt",
+        "containers/garak/requirements.txt",
+        "containers/pyrit/requirements.txt",
         "requirements-dev.txt",
         "scripts/requirements-semgrep.txt",
     }
@@ -681,7 +681,7 @@ def test_the_uv_version_fact_reads_the_pins_constant():
 def test_the_uv_version_fact_flags_an_unmarked_prose_copy():
     # An untagged pattern forces any "uv <version>" written in prose to carry the marker, so a second unmarked copy
     # cannot drift from the record (condition B).
-    fact = yaml.safe_load((REPO / "facts.yaml").read_text(encoding="utf-8"))["facts"]["uv_version"]
+    fact = yaml.safe_load((REPO / "config/facts.yaml").read_text(encoding="utf-8"))["facts"]["uv_version"]
     sample = f"Compile with uv {pins.UV_VERSION} to regenerate the lock."
     captured = [m.group(1) for pattern in (fact.get("untagged") or []) for m in [re.search(pattern, sample)] if m]
     assert pins.UV_VERSION in captured, "uv_version needs an untagged pattern that flags an unmarked 'uv <version>' prose copy"

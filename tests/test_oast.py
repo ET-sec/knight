@@ -1,11 +1,11 @@
-"""Knight's own callback listener (oast/listener.py), its parser (callback_v1) and the image it ships in.
+"""Knight's own callback listener (containers/oast/listener.py), its parser (callback_v1) and the image it ships in.
 
 The listener runs here with this interpreter, as it runs inside its image, so no
 test needs Docker. It records a fixed line per interaction and writes the raw
 request bytes under their own hash; the tests feed it raw requests and read back
 exactly what it kept, and prove that nothing the caller wrote reaches a record
 but the call token, in its hexadecimal shape. Every test here failed before this
-commit, since oast/ and callback_v1 did not exist.
+commit, since containers/oast/ and callback_v1 did not exist.
 """
 from __future__ import annotations
 
@@ -22,14 +22,14 @@ import pytest
 from knight import parse, parsers
 
 ROOT = Path(__file__).resolve().parents[1]
-OAST = ROOT / "oast"
+OAST = ROOT / "containers/oast"
 
 
 def listener():
     spec = importlib.util.spec_from_file_location("oast_listener", OAST / "listener.py")
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
-    # No bytecode beside the source: oast/ is an image build folder, and a __pycache__ in it fails the folder's hash.
+    # No bytecode beside the source: containers/oast/ is an image build folder, and a __pycache__ in it fails the folder's hash.
     before = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
     try:
@@ -48,16 +48,16 @@ TOKEN = "cafecafe-cafe-cafe-cafe-cafecafecafe"  # a stand-in call token, a UUID 
 
 
 def test_the_callback_server_image_is_pinned_by_digest():
-    """oast/Dockerfile pins its base image by digest (the Knight-built equivalent of a registry digest pin), so the
+    """containers/oast/Dockerfile pins its base image by digest (the Knight-built equivalent of a registry digest pin), so the
     image Knight builds the listener into is reproducible. The listener runs on the lab's one network, started
     by the harness, so it is not a lab/compose service, and the lab keeps exactly one network."""
     dockerfile = (OAST / "Dockerfile").read_text()
     froms = [line for line in dockerfile.splitlines() if line.startswith("FROM ")]
-    assert froms, "oast/Dockerfile has no FROM line"
+    assert froms, "containers/oast/Dockerfile has no FROM line"
     for line in froms:
         assert re.search(r"@sha256:[0-9a-f]{64}\b", line), f"FROM is not pinned by digest: {line}"
     # The listener runs non-root and holds no secret: the image sets a non-root user and installs nothing.
-    assert re.search(r"(?m)^USER\s+6553", dockerfile), "oast/Dockerfile does not run the listener as a non-root user"
+    assert re.search(r"(?m)^USER\s+6553", dockerfile), "containers/oast/Dockerfile does not run the listener as a non-root user"
 
 
 def test_each_interaction_is_written_to_evidence_by_hash_with_its_call_token(tmp_path):

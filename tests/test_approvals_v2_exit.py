@@ -35,7 +35,7 @@ import sealed
 import yaml
 from opabin import needs_opa
 
-from knight import approval, audit, binding, cli, credential, decision, dispatch, failure, plan, profile, run, scope
+from knight import approval, audit, binding, cli, credential, decision, dispatch, failure, layout, plan, profile, run, scope
 from test_binding import read_from
 from test_decision import planned
 from test_run import CHECK, EXAMPLE, SCAN, TEST_TAG, check_profile, docker, home, verified  # noqa: F401 - fixtures
@@ -51,7 +51,7 @@ def copy_root(tmp_path: Path) -> Path:
     """A copy of what the hash reads: the catalog, the profiles, every build folder and the wrapper tree that nmap's
     and naabu's folders build in (images.WRAPPED)."""
     root = tmp_path / "repo"
-    folders = ["catalog", "profiles", "wrapper"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile"))
+    folders = ["catalog", "profiles", "sandbox/wrapper"] + [layout.place(n) for n in layout.holding(ROOT)]
     for name in folders:
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     return root
@@ -243,12 +243,12 @@ def test_exit_a_caller_value_is_replaced_by_the_harness_value_in_the_gate_input(
 # lock edit moves the exec_sha256 of every call built from the folder (tests/test_binding.py) and whatever bound the
 # old hash refuses: a standing entry, a per-call approval and a plan candidate. These run here, beside the other
 # approval exits, because they drive the harness on tests/test_run.py's fixtures, and tests/test_run.py imports
-# tests/test_binding.py. metasploit's check here is nmap's profile (tests/test_run.py `check_profile`), built from nmap/.
+# tests/test_binding.py. metasploit's check here is nmap's profile (tests/test_run.py `check_profile`), built from containers/nmap/.
 
 
 def edit_tool_lock(root: Path, folder: str) -> None:
     """Move the folder's tool lock to another upstream release date, written canonically as a lock is."""
-    path = root / folder / "tool.lock"
+    path = layout.folder(folder, root) / "tool.lock"
     assert path.is_file(), f"build folder {folder} has no tool lock"
     entry = json.loads(path.read_bytes())
     entry["released"] = "2099-01-01"

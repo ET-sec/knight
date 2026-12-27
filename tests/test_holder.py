@@ -15,7 +15,7 @@ from pathlib import Path
 
 from knight import container
 
-HOLDER = Path(__file__).resolve().parent.parent / "holder" / "holder.sh"
+HOLDER = Path(__file__).resolve().parent.parent / "sandbox/holder" / "holder.sh"
 LEAF = "docker-holder.scope"
 PARENT_NAME = "knight-abc123def456.slice"
 OWN = f"0::/knight.slice/{PARENT_NAME}/{LEAF}"

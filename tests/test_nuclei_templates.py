@@ -13,7 +13,7 @@ import yaml
 from knight import parse
 
 ROOT = Path(__file__).resolve().parents[1]
-TEMPLATES = ROOT / "nuclei" / "templates"
+TEMPLATES = ROOT / "containers/nuclei" / "templates"
 
 # The allow-list: every key a template may hold, at each level. Anything else is refused, the protocol keys of every
 # other nuclei protocol, flows and variables among them.

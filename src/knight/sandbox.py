@@ -3,9 +3,9 @@
 A parser reads output the target wrote, so design 11.4 runs it in a child with no network, no sockets, no writes, no
 new programs and no reach into the Knight home, and accepts its records only once they are size-capped and checked
 against their declared fields. On macOS (`backend()` is `seatbelt`) the child runs under a seatbelt profile built in
-this module and applied with `sandbox-exec -p`, so no profile file ships and nothing under vm/ is touched. The
+this module and applied with `sandbox-exec -p`, so no profile file ships and nothing under sandbox/vm/ is touched. The
 profile denies by default and allows only what the child needs to start the interpreter, read its parser and
-answer; vm/sandbox-common.sb, which allows by default, is no model for it, since one Mach service it does not name
+answer; sandbox/vm/sandbox-common.sb, which allows by default, is no model for it, since one Mach service it does not name
 is a way out. Every other platform has no backend yet (`none`): there the parser runs in process, as it did before,
 and the run record says so.
 
@@ -456,7 +456,7 @@ def _readable(roots: Sequence[str], table: bool) -> tuple[list[str], list[str], 
     stats: list[str] = []
     if table:
         root = repo_root()
-        reads += [_real(root / web.TABLE_PATH), _real(root / web.FINDING_SCHEMA)]
+        reads += [_real(root / web.TABLE_PATH), _real(root / web.FINDING_SCHEMA_PATH)]
         # gate.repo_root tells a checkout from an installed bundle by whether these two exist, and a denied stat
         # raises where a missing path would not, so the child may stat them and read neither.
         stats += [str(root / ".git"), str(root / "policy" / "gate.rego")]

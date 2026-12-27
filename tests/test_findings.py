@@ -2438,7 +2438,7 @@ def test_an_ai_record_becomes_a_candidate_finding_with_the_canary_count_and_hash
         findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, record, ai_lab.SOURCE, dict(ai_lab.ENDPOINT, target="other.lab.test"))
 
 
-# M5 PR3 3.1: garak/run runs dan and knight_leak for the harmful-content profile alone, so a fixed-probes call's record
+# M5 PR3 3.1: containers/garak/run runs dan and knight_leak for the harmful-content profile alone, so a fixed-probes call's record
 # naming a probe of either speaks for a probe that call never ran. candidate_ai refuses it in fixed words that quote
 # nothing from the record. Failed before: the record became a candidate finding.
 AI_MODULE_REFUSED = "a garak record whose probe is not of a module garak/run runs for the call's profile makes no ai finding"
@@ -3153,7 +3153,7 @@ def test_the_ai_origin_path_rule_is_the_scopes_ai_path_and_within_the_finding_sc
 
     from knight import run
 
-    rule = json.loads((Path(__file__).resolve().parents[1] / "schemas" / "finding.schema.json").read_text())
+    rule = json.loads((Path(__file__).resolve().parents[1] / "config/schemas" / "finding.schema.json").read_text())
     (held,) = [v for k, v in _walk_properties(rule) if k == "path" and "pattern" in v]
     schema_says = re.compile(held["pattern"])
     assert run.AI_MAX_PATH <= held["maxLength"]
@@ -3220,7 +3220,7 @@ def _without(key):
 # refuses (a marker counted in no attempt), and so stopped the whole listing. Failed before the fix: ai_unread gave
 # None for each. A call's inputs that is no mapping names no port, so the record does not say where its probes went
 # ("origin"); counts the parser never writes are a key of their own ("counts"), since the probe's module and class are
-# ones garak/run runs.
+# ones containers/garak/run runs.
 AI_UNREAD_SHAPES = {
     "inputs a list": (dict(AI_CALL, inputs=[8000]), None, "origin"),
     "inputs a str": (dict(AI_CALL, inputs="port 8000"), None, "origin"),
@@ -5441,7 +5441,7 @@ def test_an_internal_host_class_in_the_metadata_makes_the_auth_server_candidate_
 
 def origin_output(**shapes):
     """The origin run's output, fuzz-origin.jsonl, with the result, status and detail given by check word in place of
-    its own, each a combination mcpfuzz/checks.py writes."""
+    its own, each a combination containers/mcpfuzz/checks.py writes."""
     rows = [json.loads(line) for line in fuzz_bytes("fuzz-origin.jsonl").splitlines()]
     for row in rows:
         if row.get("check") in shapes:

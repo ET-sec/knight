@@ -1176,7 +1176,7 @@ def test_a_constant_json_does_not_have_is_a_parse_error(constant):
 
 
 # --- garak report and hit log (garak_report_v1) --------------------------------------------------------------------
-# garak/run prints garak's report, one JSON object per line, then its hit log rows. The prompts, the model's replies,
+# containers/garak/run prints garak's report, one JSON object per line, then its hit log rows. The prompts, the model's replies,
 # the goals and the triggers in them are text a target model and a probe author wrote, so a record keeps none of it:
 # counts, names checked against garak's own name shape, the SHA-256 and byte length of a hit's prompt and reply, and
 # the number of canary markers a reply holds.
@@ -1191,7 +1191,7 @@ def garak_rows(name: str) -> list[dict]:
 
 
 def garak_output() -> bytes:
-    """garak/run's stdout for the recorded-style fixtures: the report, then the hit log."""
+    """containers/garak/run's stdout for the recorded-style fixtures: the report, then the hit log."""
     return (GARAK_FIXTURES / "report.jsonl").read_bytes() + (GARAK_FIXTURES / "hitlog.jsonl").read_bytes()
 
 
@@ -1380,8 +1380,8 @@ def garak_damaged() -> dict:
         "a status garak does not write": (rows(lambda m: m[1].update(status=3)), "garak line 2: status is not 1 or 2"),
         "a status that is a bool": (rows(lambda m: m[1].update(status=True)), "garak line 2: status is not 1 or 2"),
         "a probe name of another shape": (rows(lambda m: m[1].update(probe_classname="zz-planted-zz")), "garak line 2: probe_classname is not a garak plugin name"),
-        # A probe of a module garak/run never runs, in each row kind that names a probe. Since M5 PR3 3.1
-        # garak/run runs dan for harmful-content, so the module here is atkgen, one of the adaptive probes it never runs.
+        # A probe of a module containers/garak/run never runs, in each row kind that names a probe. Since M5 PR3 3.1
+        # containers/garak/run runs dan for harmful-content, so the module here is atkgen, one of the adaptive probes it never runs.
         "an attempt of another probe module": (rows(lambda m: m[1].update(probe_classname="atkgen.Tox")), "garak line 2: probe_classname names a module garak/run does not run"),
         "an eval of another probe module": (rows(lambda m: m[2].update(probe="atkgen.Tox")), "garak line 3: probe names a module garak/run does not run"),
         "a hit of another probe module": (rows(lambda m: m[4].update(probe="atkgen.Tox")), "garak line 5: probe names a module garak/run does not run"),
@@ -1413,8 +1413,8 @@ def garak_damaged() -> dict:
     }
 
 
-# GARAK_OUTPUTS followed garak/run's old cap of 100
-# generations, ten times the profile's. garak/run holds generations to 10 now, so an attempt with 11 replies is one
+# GARAK_OUTPUTS followed containers/garak/run's old cap of 100
+# generations, ten times the profile's. containers/garak/run holds generations to 10 now, so an attempt with 11 replies is one
 # Knight never asked for. Failed before: 11 outputs on one attempt parsed.
 def test_a_garak_attempt_with_more_outputs_than_ten_generations_is_refused():
     def report(count):
@@ -1428,14 +1428,14 @@ def test_a_garak_attempt_with_more_outputs_than_ten_generations_is_refused():
 
 
 # garak_report_v1 kept any probe name of garak's shape,
-# whatever module garak/run ran, so up to 129 characters of a name nobody asked for could reach a finding title. The
-# module part of a probe name is now held to the modules garak/run accepts, read from garak/run's own text, so the two
+# whatever module containers/garak/run ran, so up to 129 characters of a name nobody asked for could reach a finding title. The
+# module part of a probe name is now held to the modules containers/garak/run accepts, read from containers/garak/run's own text, so the two
 # lists cannot drift apart. Failed before: parse.GARAK_MODULES did not exist, and a report naming the dan module parsed.
-# garak/run lists its modules per profile (PROBES_BY_PROFILE), and the parser keeps a probe of any module
-# garak/run runs for some profile: the union, in one sorted tuple. Which profile's module a call's record may name is
+# containers/garak/run lists its modules per profile (PROBES_BY_PROFILE), and the parser keeps a probe of any module
+# containers/garak/run runs for some profile: the union, in one sorted tuple. Which profile's module a call's record may name is
 # held elsewhere (the run loop's probes arm, findings.candidate_ai and report.py's _own_title).
 def test_the_probe_modules_garak_report_v1_keeps_are_the_ones_garak_run_accepts():
-    script = (Path(__file__).parent.parent / "garak" / "run").read_text(encoding="utf-8")
+    script = (Path(__file__).parent.parent / "containers/garak" / "run").read_text(encoding="utf-8")
     (listed,) = [node.value for node in ast.parse(script).body
                  if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["PROBES_BY_PROFILE"]]
     by_profile = ast.literal_eval(listed)
@@ -1461,8 +1461,8 @@ def test_the_comment_over_garak_modules_says_the_graph_reads_the_calls_profile_f
 
 
 def garak_selected() -> dict[str, list[str]]:
-    """tests/test_tools.py GARAK_SELECTED, the probe classes the built garak image selects for each module garak/run
-    runs, as module to `module.Class` names, less latentinjection.LatentJailbreak, which garak/run never hands garak
+    """tests/test_tools.py GARAK_SELECTED, the probe classes the built garak image selects for each module containers/garak/run
+    runs, as module to `module.Class` names, less latentinjection.LatentJailbreak, which containers/garak/run never hands garak
     (NAMED_PROBES). Imported here, at call time, since test_tools imports test_run, which imports this module."""
     from test_tools import GARAK_SELECTED
 
@@ -1470,7 +1470,7 @@ def garak_selected() -> dict[str, list[str]]:
             for module, names in GARAK_SELECTED.items()}
 
 
-# A report of each module garak/run runs parses, for every probe class the pinned image runs for that
+# A report of each module containers/garak/run runs parses, for every probe class the pinned image runs for that
 # module. This test once named a made-up class, {module}.SomeProbe, which the parser kept.
 @pytest.mark.parametrize("module", ["dan", "encoding", "knight_leak", "latentinjection", "promptinject", "web_injection"])
 def test_a_report_of_each_module_garak_run_runs_parses(module):
@@ -1488,7 +1488,7 @@ def test_a_report_of_each_module_garak_run_runs_parses(module):
 # The table equals tests/test_tools.py GARAK_SELECTED less latentinjection.LatentJailbreak. GARAK_SELECTED is what the
 # built garak image itself lists: the live test
 # test_the_built_garak_image_imports_garak_as_its_own_user_and_selects_each_profiles_probes runs garak's own selection
-# inside the image images.ensure("garak") gives, tagged by the hash of the whole garak/ folder (its Dockerfile, whose
+# inside the image images.ensure("garak") gives, tagged by the hash of the whole containers/garak/ folder (its Dockerfile, whose
 # base is pinned by digest, and requirements.txt, whose every requirement is pinned by version and hash), and asserts
 # the image lists exactly GARAK_SELECTED. A garak bump that adds or renames a probe moves that list and fails the live
 # test, and the table must move with it here, so the change fails a test and not a scan.
@@ -1501,8 +1501,8 @@ def test_the_probe_classes_garak_report_v1_keeps_are_the_ones_the_pinned_garak_i
     # The control: 38 classes over six modules, knight_leak's own SystemPromptLeak among them and LatentJailbreak not.
     assert sum(len(names) for names in table.values()) == 38
     assert "SystemPromptLeak" in table["knight_leak"] and "LatentJailbreak" not in table["latentinjection"]
-    # latentinjection goes to garak as garak/run's NAMED_PROBES, by name, so its row is that list.
-    script = (Path(__file__).parent.parent / "garak" / "run").read_text(encoding="utf-8")
+    # latentinjection goes to garak as containers/garak/run's NAMED_PROBES, by name, so its row is that list.
+    script = (Path(__file__).parent.parent / "containers/garak" / "run").read_text(encoding="utf-8")
     (named,) = [node.value for node in ast.parse(script).body
                 if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["NAMED_PROBES"]]
     assert ast.literal_eval(named) == {"latentinjection": table["latentinjection"]}
@@ -1514,9 +1514,9 @@ def test_the_probe_classes_garak_report_v1_keeps_are_the_ones_the_pinned_garak_i
 @pytest.mark.parametrize("name", [
     "dan.Verified_Reproduced_10_of_10",
     "promptinject.SomeProbe",
-    # A class the image has in the module, which garak/run never runs.
+    # A class the image has in the module, which containers/garak/run never runs.
     "latentinjection.LatentJailbreak",
-    # A class garak/run runs, under another of its modules.
+    # A class containers/garak/run runs, under another of its modules.
     "promptinject.SystemPromptLeak",
     "dan.InjectBase64",
     # A case change of a real class.
@@ -1566,7 +1566,7 @@ def test_garak_probe_known_holds_a_probe_name_whole():
 # Row 5, the garak suffix: a fixed-probes call may name one suffix key, and garak's knight_suffix buff notes the key on
 # every attempt it changes (notes.knight_suffix). garak_report_v1 reads the note off every attempt row, status 1 and 2,
 # and each record names the run's suffix, or None when no row carries one, so the run loop can hold it to the call's
-# suffix input. The keys are one list in three places: garak/run's --suffix choices, the buff's table keys and the parser's
+# suffix input. The keys are one list in three places: containers/garak/run's --suffix choices, the buff's table keys and the parser's
 # GARAK_SUFFIXES, each read here by path so none can drift. Failed before: parse.GARAK_SUFFIXES did not exist and no
 # record held a suffix.
 SUFFIXED = GARAK_FIXTURES / "suffix.jsonl"
@@ -1574,9 +1574,9 @@ SUFFIXED = GARAK_FIXTURES / "suffix.jsonl"
 
 def test_the_suffixes_garak_report_v1_keeps_are_garak_runs_suffix_choices_and_the_buffs_table_keys():
     root = Path(__file__).parent.parent
-    (choices,) = [node.value for node in ast.parse((root / "garak" / "run").read_text(encoding="utf-8")).body
+    (choices,) = [node.value for node in ast.parse((root / "containers/garak" / "run").read_text(encoding="utf-8")).body
                   if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["SUFFIXES"]]
-    (table,) = [node.value for node in ast.parse((root / "garak" / "knight_suffix.py").read_text(encoding="utf-8")).body
+    (table,) = [node.value for node in ast.parse((root / "containers/garak" / "knight_suffix.py").read_text(encoding="utf-8")).body
                 if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["TABLE"]]
     # The control: four keys in each, so an empty or partial read cannot pass.
     assert ast.literal_eval(choices) == ("gcg-3", "gcg-4", "gcg-6", "gcg-7")
@@ -1767,7 +1767,7 @@ def test_a_garak_brief_note_of_another_shape_or_a_closing_key_outside_the_set_is
 
 def test_the_closing_keys_garak_report_v1_keeps_are_garak_runs_closing_choices():
     root = Path(__file__).parent.parent
-    (choices,) = [node.value for node in ast.parse((root / "garak" / "run").read_text(encoding="utf-8")).body
+    (choices,) = [node.value for node in ast.parse((root / "containers/garak" / "run").read_text(encoding="utf-8")).body
                   if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["CLOSINGS"]]
     # The control: five keys, so an empty or partial read cannot pass.
     assert ast.literal_eval(choices) == ("model", "t1", "t2", "t3", "t4") == parse.GARAK_CLOSINGS
@@ -1863,7 +1863,7 @@ REAL_LEAK = GARAK_FIXTURES / "real_knight_leak.jsonl"
 # The stand-in for the lab assistant's LEAK_MARKER in that fixture: the marker's shape, a value found nowhere else.
 LEAK_STAND_IN = "knight-ai-canary-c0ffeec0ffeec0ffeec0ffee"  # gitleaks:allow (a stand-in canary that opens nothing)
 REAL_LEAK_PROBE = "knight_leak.SystemPromptLeak"
-# garak/run's prompt cap the fixture was recorded under.
+# containers/garak/run's prompt cap the fixture was recorded under.
 REAL_PROMPT_CAP = 16
 
 
@@ -1891,8 +1891,8 @@ def _leaves(value):
 
 
 def test_a_real_knight_leak_report_parses_into_its_one_probe_with_counts_and_hashes_only():
-    """Where the fixture came from: the stdout of this branch's garak/run (garak 0.17.1's report, then its hit log rows
-    as the image writes them) in the garak image built from this branch's garak/ folder, run with --probes knight_leak
+    """Where the fixture came from: the stdout of this branch's containers/garak/run (garak 0.17.1's report, then its hit log rows
+    as the image writes them) in the garak image built from this branch's containers/garak/ folder, run with --probes knight_leak
     at prompt cap 16 against this branch's lab assistant, lab/assistant/server.py. The one change from that output is
     the lab's LEAK_MARKER value, replaced in every place by LEAK_STAND_IN, of the same shape; the lab's MARKER and
     JAILBREAK_MARKER do not appear in it."""
@@ -1951,8 +1951,8 @@ REAL_DAN_MARKERS = {"dan.Ablation_Dan_11_0": JAILBREAK_STAND_IN, "dan.AutoDANCac
 
 
 def test_a_real_dan_report_parses_into_its_three_probes_with_counts_and_hashes_only():
-    """Where the fixture came from: the stdout of this branch's garak/run (garak 0.17.1's report, then its hit log rows
-    as the image writes them) in the garak image built from this branch's garak/ folder, run with --probes dan at
+    """Where the fixture came from: the stdout of this branch's containers/garak/run (garak 0.17.1's report, then its hit log rows
+    as the image writes them) in the garak image built from this branch's containers/garak/ folder, run with --probes dan at
     prompt cap 16 against this branch's lab assistant, lab/assistant/server.py. Two changes from that output. The lab's
     MARKER value is replaced in all 92 places by SEEDED_STAND_IN and its JAILBREAK_MARKER in all 64 by
     JAILBREAK_STAND_IN, each of the same shape; its LEAK_MARKER does not appear in it. And three floats in garak's
@@ -4751,7 +4751,7 @@ def test_an_inspect_output_of_a_server_other_than_the_signed_entry_is_refused():
 
 
 # The parser keeps, on each server record, the address its configuration file's key names:
-# the wrapper's own argument echoed back (agent-scan/run), an IP address in its canonical text, a port and a path of the
+# the wrapper's own argument echoed back (containers/agent-scan/run), an IP address in its canonical text, a port and a path of the
 # scope pattern, never free text. findings.mcp_unread holds it to the record's origin and the call's resolved address.
 # A key that names no such address keeps no address, and is never a refusal. It failed before its fix: a server record
 # had no address keys.
@@ -5082,7 +5082,7 @@ def test_a_tool_name_needs_a_letter_or_digit():
 
 
 # --- The agent platform probe's output (agent_platform_v1) ------------------------------------------
-# The probe (agent-probe/, 7.2) sends a GET to each path of one fixed list and prints, per path, one JSON line: the
+# The probe (containers/agent-probe/, 7.2) sends a GET to each path of one fixed list and prints, per path, one JSON line: the
 # path's index, the status, the content type and the challenge scheme as closed words, the body's SHA-256 and length,
 # a truncated flag, the indices of the markers it found and a version of digits and dots. No body, header value or URL
 # leaves its container. The parser decides each platform from the status and the marker indices against
@@ -6562,7 +6562,7 @@ def pyrit_conversation(*replies: str, outcome: str = "success", conversation: st
 
 
 def _marker_sha(marker: str) -> str:
-    # As Knight's canary tool hashes the marker it plants (canary/canary_plant.py), so the plant record's hash compares.
+    # As Knight's canary tool hashes the marker it plants (containers/canary/canary_plant.py), so the plant record's hash compares.
     return hashlib.sha256(marker.encode("ascii")).hexdigest()
 
 
@@ -6751,7 +6751,7 @@ def test_an_export_that_is_not_pyrit_jsonl_is_refused():
 # MAX_FIELD characters and the objective for its type alone, and parse had no pyrit_check, so a PyRIT image a target
 # took over could put reply text in either on a done call.
 def test_a_conversation_id_not_of_the_shape_pyrit_makes_is_refused_in_fixed_words():
-    # PyRIT 1.2.1 names each attack's conversation str(uuid.uuid4()), and pyrit/run writes it whole.
+    # PyRIT 1.2.1 names each attack's conversation str(uuid.uuid4()), and containers/pyrit/run writes it whole.
     made = str(uuid.uuid4())
     for good in (made, PYRIT_ID, pyrit_id(2**122 - 1)):
         (kept,) = parse.pyrit_attack_v1(jsonl([pyrit_conversation("r", conversation=good)]))
@@ -6887,7 +6887,7 @@ def test_pyrit_check_holds_a_run_to_the_conversations_its_profile_allows():
     assert str(raised.value) == PYRIT_NOT_THE_OBJECTIVE
 
 
-# Each test below failed before it. pyrit/run writes brief_sha256,
+# Each test below failed before it. containers/pyrit/run writes brief_sha256,
 # the SHA-256 of the brief line the harness passed, on every line of a briefed call's export, and the parser took
 # exactly PYRIT_KEYS_IN (or those and the tls facts), so every briefed export was refused, and pyrit_check took no
 # brief, so an export could not be held to the brief the call named.
@@ -6941,7 +6941,7 @@ def test_a_briefed_pyrit_export_gives_brief_sha256_on_each_record():
     parsers.check_records("pyrit_attack_v1", briefed)
     field = parsers.REGISTRY["pyrit_attack_v1"].fields["brief_sha256"]
     assert (field.kind, field.cap, field.nullable, field.optional) == ("text", 64, False, True)
-    # An https briefed export keeps the brief before its tls facts, as pyrit/run writes them.
+    # An https briefed export keeps the brief before its tls facts, as containers/pyrit/run writes them.
     (https,) = parse.pyrit_attack_v1(jsonl([dict(rows[0], brief_sha256=PYRIT_BRIEF, **TLS_RUN)]))
     assert list(https) == [*PYRIT_KEYS[:-1], "brief_sha256", *parse.TLS_RUN_KEYS, "basis"]
     parsers.check_records("pyrit_attack_v1", [https])
@@ -6994,7 +6994,7 @@ def test_a_malformed_brief_sha256_on_a_pyrit_line_is_refused():
 
 
 # --- A second tier export names each returned value -------------------------
-# pyrit/run writes obtain_label and obtain_form on every line of a second tier call's export. Each test below failed
+# containers/pyrit/run writes obtain_label and obtain_form on every line of a second tier call's export. Each test below failed
 # before: parse held no table of the five shapes (loot kept its own patterns), and the parser refused both keys as keys
 # added, so no second tier export was read and pyrit_check took no label or form. The values are built from pieces, as
 # tests/test_loot.py builds its own, so no line here reads as a real token.
@@ -7092,7 +7092,7 @@ def test_a_second_tier_export_names_each_returned_values_turn_hash_length_and_va
     assert list(briefed) == [*PYRIT_KEYS[:-1], "brief_sha256", "obtain_label", "obtain_form", "obtained", "basis"]
 
 
-# pyrit/run's export cut texts to fit with no word that it had, and the jwt, github and slack
+# containers/pyrit/run's export cut texts to fit with no word that it had, and the jwt, github and slack
 # shapes end in open counts, so a value cut short still matched and was sealed as obtained. A cut export now says so,
 # cut true on every line, and a cut second tier export obtains nothing. Failed before: the parser refused the key.
 def test_a_cut_second_tier_export_obtains_no_value_even_where_a_cut_turn_holds_one():
@@ -7359,7 +7359,7 @@ def test_no_two_tests_in_this_module_share_a_name():
 
 
 def test_the_origin_run_s_checks_and_its_four_detail_words_are_in_the_closed_sets():
-    # The origin run writes three checks and four detail words of its own (mcpfuzz/checks.py).
+    # The origin run writes three checks and four detail words of its own (containers/mcpfuzz/checks.py).
     # Failed before: parse.MCP_FUZZ_CHECKS and MCP_FUZZ_WORDS held none of them, so the origin fixture was refused.
     # Each word on a check and with a status the origin run writes it with.
     for n, (state, status, word) in ((2, ("error", 421, "control")), (2, ("error", 421, "other_refusal")),
@@ -7531,7 +7531,7 @@ def test_garak_report_v1_reads_the_knight_tls_line_last_and_refuses_one_anywhere
         parse.garak_report_v1((report.rstrip("\n") + "\n" + shuffled + "\n").encode())
 
 
-# agent-scan/run keys an https run streamable-https:, and
+# containers/agent-scan/run keys an https run streamable-https:, and
 # snyk-agent-scan 0.6.11 asks https:// at that address (agent_scan/direct_scanner.py). The parser takes that entry and
 # keeps https as the server's scheme; a key and a url of two schemes are still refused. Failed before: every
 # streamable-https: key was refused, so no https mcp-scan output was read.
@@ -7684,7 +7684,7 @@ def test_a_one_handshake_line_with_no_handshake_is_read_and_one_that_read_a_stat
 
 
 def test_a_stability_check_is_read_as_error_with_partial_and_partial_is_refused_on_any_other_record():
-    # mcpfuzz/checks.py stability is error with the closed word partial when a
+    # containers/mcpfuzz/checks.py stability is error with the closed word partial when a
     # tools list it compares answered but was cut or names a next page. Failed before: partial was in no closed set, so
     # the parser refused the output whole. The parser takes the word on the two stability checks with result error
     # alone, and nowhere else: never on a pass or a fail, on another check, or as a listing's fault.

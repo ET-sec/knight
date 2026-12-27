@@ -842,7 +842,7 @@ def test_role_net_runs_the_machine_rows_and_the_four_knight_net_rows_only(no_dae
     ("master_problems", ["Lima's ssh master (pid 7) is not under the run profile"], "ssh master"),
     ("listener_problems", ["the host agent listens on TCP 127.0.0.1:17890 (LISTEN)"], "17890"),
     ("relay_holder_problems", ["nc (pid 77) holds port 60023 on TCP 0.0.0.0: the relay listens on 127.0.0.1 alone"], "port 60023"),
-    ("net_run_profile_problems", ["its host agent runs knight-re's run profile, not knight-net's own (vm/sandbox-net-run.sb)"], "not knight-net's own"),
+    ("net_run_profile_problems", ["its host agent runs knight-re's run profile, not knight-net's own (sandbox/vm/sandbox-net-run.sb)"], "not knight-net's own"),
     ("log_problems", ["the instance logs hold 2048 MiB"], "2048 MiB"),
     ("guest_alive", False, "the guest does not answer"),
     ("docker_desktop_vm_running", True, "Docker Desktop's VM runs beside knight-net"),
@@ -864,8 +864,8 @@ def test_net_vm_reads_ok_only_when_every_confine_reader_passes(net_confined, rea
 
 @pytest.mark.parametrize(("platform", "instance", "status", "phrase"), [
     ("linux", NET_INST, doctor.SKIP, "not macOS"),
-    ("darwin", None, doctor.WARN, "not created; vm/knight-net.sh create, build, then start"),
-    ("darwin", {**NET_INST, "status": "Stopped"}, doctor.WARN, "stopped; vm/knight-net.sh start"),
+    ("darwin", None, doctor.WARN, "not created; sandbox/vm/knight-net.sh create, build, then start"),
+    ("darwin", {**NET_INST, "status": "Stopped"}, doctor.WARN, "stopped; sandbox/vm/knight-net.sh start"),
     ("darwin", _raise, doctor.WARN, "limactl is not installed or did not answer"),
 ])
 def test_net_rows_look_at_nothing_off_macos_and_warn_until_knight_net_runs(net_confined, platform, instance, status, phrase):
@@ -909,7 +909,7 @@ def test_net_runtimes_fails_a_rootful_daemon_one_that_registers_runsc_and_docker
     assert check.status == doctor.FAIL and "not answering" in check.detail, check
 
 
-# vm/knight-net.sh build checks each tar's SHA-256 before it loads it, and nothing read back what the
+# sandbox/vm/knight-net.sh build checks each tar's SHA-256 before it loads it, and nothing read back what the
 # load left on knight-net's daemon, so a tar whose image did not keep its id, or a tag a later load moved, ran unnoticed.
 # The net images row maps each manifest line back to the image a call runs (images.net_refs) and asks knight-net for that
 # image's id. Each test below failed before its change: doctor had no net images row.
@@ -1038,7 +1038,7 @@ def test_net_images_fails_an_export_folder_or_parent_that_is_not_only_the_operat
 
 
 # The row held the export folder to the operator but not the files in
-# it, so a 755 folder holding a 666 manifest read as ok, while vm/knight-net.sh build now refuses it. The manifest and
+# it, so a 755 folder holding a 666 manifest read as ok, while sandbox/vm/knight-net.sh build now refuses it. The manifest and
 # each tar it names are held as the folder is. Each test below failed before its change: the row read every such file
 # as ok, and named a link "missing".
 
@@ -2002,7 +2002,7 @@ def test_the_net_relay_row_fails_on_anything_on_the_port_but_knights_relay(relay
 
 
 def test_the_net_relay_row_fails_on_a_turn_left_while_no_relay_is_open(relay_row):
-    left = "a turn may be left in knight-net's guest: vm/knight-net.sh probe no-turn failed"
+    left = "a turn may be left in knight-net's guest: sandbox/vm/knight-net.sh probe no-turn failed"
     relay_row.setattr(doctor.confine, "turn_problems", lambda: [left])
     check = doctor.net_relay()
     assert check.status == doctor.FAIL and left in check.detail
@@ -2045,7 +2045,7 @@ def test_the_net_relay_row_warns_when_knight_nets_status_says_neither_running_no
 
 
 def test_the_net_relay_row_reads_the_turn_of_a_running_knight_net_whose_config_fails(relay_row):
-    left = "a turn may be left in knight-net's guest: vm/knight-net.sh probe no-turn failed"
+    left = "a turn may be left in knight-net's guest: sandbox/vm/knight-net.sh probe no-turn failed"
     relay_row.setattr(doctor.confine, "config_problems", lambda *a, **k: ["vmType is qemu"])
     relay_row.setattr(doctor.confine, "turn_problems", lambda: [left])
     check = doctor.net_relay()

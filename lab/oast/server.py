@@ -5,7 +5,7 @@ callback listener and a blind lab fixture that calls back to it.
 One small program, two roles, picked by the first argument:
 
 - `listener`: Knight's callback listener. It is the exact `listener.py` this folder copies from the repository's
-  `oast/listener.py`, so what the lab records is byte for byte what the parser (`src/knight/parse.py` callback_v1) and
+  `containers/oast/listener.py`, so what the lab records is byte for byte what the parser (`src/knight/parse.py` callback_v1) and
   the verifier read. It waits on `knight-oast.lab.test:8888`, answers every request it records with a fixed empty 200
   and writes one closed record line per interaction, with the raw bytes kept under their own hash; a request line that
   is not three words, a request its deadline or a close cut short, or a method outside the seven it answers, gets no
@@ -40,7 +40,7 @@ from collections.abc import Awaitable, Callable
 
 ROLES = ("listener", "beacon")
 BEACON_PORT = 8080
-# The listener the fixture is pinned to: its lab name and the port oast/listener.py binds (listener.PORT).
+# The listener the fixture is pinned to: its lab name and the port containers/oast/listener.py binds (listener.PORT).
 LISTENER_HOST = "knight-oast.lab.test"
 LISTENER_PORT = 8888
 # The posted weakness: input to this path reaches the out-of-band audit endpoint. Reaching it is the blind weakness.
@@ -52,7 +52,7 @@ ROOT_PATH = "/"
 FETCH_PATH = "/fetch"
 FETCH_PARAM = "url"
 # A call token: the first canonical UUID (eight, four, four, four and twelve lowercase hexadecimal characters joined by
-# four hyphens) that is not part of a longer run, the same shape oast/listener.py reads from a callback's path.
+# four hyphens) that is not part of a longer run, the same shape containers/oast/listener.py reads from a callback's path.
 # A hyphen-free run of 32, upper case, or a missing or extra hyphen is not a token.
 UUID = rb"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 TOKEN = re.compile(rb"(?<![0-9a-f-])(" + UUID + rb")(?![0-9a-f-])")

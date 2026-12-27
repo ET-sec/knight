@@ -1612,7 +1612,7 @@ def _signin_lines():
 
 
 def _api_map_lines():
-    """Output the static API mapper prints, built as api-map/map.py prints it, as tests/fixtures holds no recording of
+    """Output the static API mapper prints, built as containers/api-map/map.py prints it, as tests/fixtures holds no recording of
     it: one script with two endpoints, one whose method sits in its call and one whose method does not."""
     digest = hashlib.sha256(b"sandbox script").hexdigest()
     lines = [
@@ -1715,7 +1715,7 @@ def test_only_the_replay_parser_may_read_the_criteria_table(confined):
     from knight.verify import web
 
     root = repo_root()
-    table = [os.path.realpath(root / name) for name in (web.TABLE_PATH, web.FINDING_SCHEMA)]
+    table = [os.path.realpath(root / name) for name in (web.TABLE_PATH, web.FINDING_SCHEMA_PATH)]
     # The parsers whose child may read the two files: those sandbox.TABLE_PARSERS names, each one this loop opens.
     allowed = {function.__name__ for function in confined.TABLE_PARSERS}
     assert allowed and allowed <= set(parse.PARSERS)

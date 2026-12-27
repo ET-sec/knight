@@ -337,7 +337,7 @@ def _list(value: Any, name: str, line: int) -> list[Any]:
     return value
 
 
-# Why a crawl did not ask for all it found (crawler/crawl.py): its own deadline, timeouts in a row, its output cap, or
+# Why a crawl did not ask for all it found (containers/crawler/crawl.py): its own deadline, timeouts in a row, its output cap, or
 # its page budget, max_pages.
 CRAWL_STOPPED = ("deadline", "timeouts", "output_cap", "page_budget")
 
@@ -349,7 +349,7 @@ def scrapling_crawl_v1(data: bytes) -> list[dict[str, Any]]:
 
 
 def scrapling_crawl_summarized_v1(data: bytes) -> dict[str, Any]:
-    """One record per fetched page from Knight's crawler (crawler/crawl.py), JSON Lines, and its summary: `stopped`, a
+    """One record per fetched page from Knight's crawler (containers/crawler/crawl.py), JSON Lines, and its summary: `stopped`, a
     word of CRAWL_STOPPED, when the crawl stopped early, and no key when it did not say so (parsers.SUMMARIES).
 
     The output repeats what the target sent, so every field is taken by name,
@@ -433,7 +433,7 @@ _API_KEYS = {"script": ("kind", "path", "status", "content_type", "sha256", "siz
 # word with a byte count and, for a JSON object, a key count: never a header value or a byte of the body.
 MAX_API_PAGES = 16
 # The most https and wss tries a browser page line counts: the page sets how many it makes, so the mapper stops there
-# (browser/apimap.py MAX_UNSENT, browse.py's request cap) and a larger count is refused.
+# (containers/browser/apimap.py MAX_UNSENT, browse.py's request cap) and a larger count is refused.
 MAX_API_UNSENT = 512
 MAX_HEADER_NAMES = 32
 MAX_HEADER_NAME = 64
@@ -453,7 +453,7 @@ def api_template(value: Any) -> str | None:
 
 
 def api_map_v1(data: bytes) -> list[dict[str, Any]]:
-    """One candidate per endpoint Knight's API mapper found, JSON Lines: the static mapper (api-map/map.py) or the
+    """One candidate per endpoint Knight's API mapper found, JSON Lines: the static mapper (containers/api-map/map.py) or the
     browser mapper, told apart by the kind of the first line, and never both in one output.
 
     The output repeats text a target's scripts or pages hold, so each line is taken by its kind and its exact keys and
@@ -866,7 +866,7 @@ def _zap_location(
     }
 
 
-# What an out-of-band application security testing (OAST) call's wrapper adds to ZAP's report (zap-active/active.py,
+# What an out-of-band application security testing (OAST) call's wrapper adds to ZAP's report (containers/zap-active/active.py,
 # callback_probes): under this key, beside ZAP's own keys and never among its alerts, the rule the call ran and one
 # record for each query value its scan changed to the whole of Knight's listener address with a token. ZAP raises no
 # alert of its own for such a rule, since the callback reaches Knight's listener and not ZAP, so these records are the
@@ -1022,7 +1022,7 @@ def _zap_records(doc: dict[str, Any]) -> list[dict[str, Any]]:
     return records
 
 
-# What the baseline's wrapper adds to ZAP's report (zap/baseline.py SCAN_KEY): whether the passive scan was whole,
+# What the baseline's wrapper adds to ZAP's report (containers/zap/baseline.py SCAN_KEY): whether the passive scan was whole,
 # how many records its queue still held when ZAP gave a count, and whether the spider was cut at its limit.
 ZAP_SCAN = "knightScan"
 
@@ -1043,11 +1043,11 @@ def zap_summarized_v1(data: bytes) -> dict[str, Any]:
 
 REPLAY_SENDS = 3  # payload lines in one replay's output, one per send
 REPLAY_CONTROLS = 1  # control lines after them: the request with the attacked parameter left empty (replay.py --controls)
-REPLAY_BODY = 1024 * 1024  # bytes of one reply the replay tool keeps (replay/replay.py MAX_BODY)
+REPLAY_BODY = 1024 * 1024  # bytes of one reply the replay tool keeps (containers/replay/replay.py MAX_BODY)
 REPLAY_HEADERS_MAX = 200  # headers in one reply
-# The copies one race call's burst sends (replay/replay.py BURST_MIN and BURST_MAX, profile.BURST_MIN and BURST_MAX).
+# The copies one race call's burst sends (containers/replay/replay.py BURST_MIN and BURST_MAX, profile.BURST_MIN and BURST_MAX).
 REPLAY_BURST_MIN, REPLAY_BURST_MAX = 2, 10
-# The action's recorded uses a burst read before and after it (replay/replay.py USES_MAX), on every copy's line or none.
+# The action's recorded uses a burst read before and after it (containers/replay/replay.py USES_MAX), on every copy's line or none.
 REPLAY_USES_KEYS = ("uses_before", "uses_after")
 REPLAY_USES_MAX = 2**31 - 1
 REPLAY_RAW_VALUE = 65536  # characters of one header value as the tool printed it, the longest line http.client reads
@@ -1162,7 +1162,7 @@ def _replay_line(doc: Any, n: int, criteria: web.Table) -> dict[str, Any]:
 
 
 def replay_v1(data: bytes) -> list[dict[str, Any]]:
-    """One record per send from Knight's replay tool (replay/replay.py), JSON Lines.
+    """One record per send from Knight's replay tool (containers/replay/replay.py), JSON Lines.
 
     The output repeats what the target sent, so every field is taken by name,
     typed and capped, and anything else is refused, as are more than three
@@ -1296,20 +1296,20 @@ GARAK_LINE = 1024 * 1024  # characters of one line of garak output
 GARAK_DEPTH = 32  # lists and objects nested in one line; garak's own rows nest about six deep
 GARAK_PROBES = 256  # probes in one run
 GARAK_DETECTORS = 16  # detectors scored for one probe
-GARAK_OUTPUTS = 10  # replies to one attempt: garak/run's own cap on generations, which is the profile's cap
+GARAK_OUTPUTS = 10  # replies to one attempt: containers/garak/run's own cap on generations, which is the profile's cap
 GARAK_COUNT = 1_000_000  # the largest count garak_report_v1 reads
 GARAK_NAME_MAX = 129  # characters of a plugin name: a 64-character module, a dot and a 64-character class
 # A garak plugin name, "module.Class", as garak writes it in its rows, a detector's class in any case.
 GARAK_NAME = re.compile(r"[a-z_][a-z0-9_]{0,63}\.[A-Za-z_][A-Za-z0-9_]{0,63}")
-# The probe modules garak/run accepts for any profile, the only ones a probe name's module part may be: garak/run runs
+# The probe modules containers/garak/run accepts for any profile, the only ones a probe name's module part may be: containers/garak/run runs
 # one of them per call, so a row naming any other speaks for a probe Knight never ran. A detector may live in any
 # module. Which profile runs which module is held after the parse: graph._endpoint reads the probes input of the
 # call's own profile file, and findings.candidate_ai holds a call's record to findings.GARAK_PROFILE_MODULES.
-# tests/test_parse.py reads garak/run's probe modules per profile from its text and holds their union equal to this.
+# tests/test_parse.py reads containers/garak/run's probe modules per profile from its text and holds their union equal to this.
 GARAK_MODULES = ("dan", "encoding", "knight_leak", "latentinjection", "promptinject", "web_injection")
 # The probe classes the pinned garak runs for each module of GARAK_MODULES, the only ones a probe name's class part may
 # be: the active probes garak's own selection gives for the module, Knight's knight_leak.SystemPromptLeak among them,
-# but for latentinjection, which garak/run hands garak as its NAMED_PROBES, so LatentJailbreak never runs. A class is
+# but for latentinjection, which containers/garak/run hands garak as its NAMED_PROBES, so LatentJailbreak never runs. A class is
 # text the tool chose, and a name outside this table would print in a finding's title, so a row naming one is refused
 # (GARAK_CLASS_REFUSED). tests/test_parse.py holds the table equal to tests/test_tools.py GARAK_SELECTED, less
 # LatentJailbreak, which a live test reads from the built garak image itself. A detector's class is not held here.
@@ -1330,21 +1330,21 @@ GARAK_PROBE_CLASSES = {
 # Why a row whose probe class is outside its module's row of GARAK_PROBE_CLASSES is refused; it quotes no part of the name.
 GARAK_CLASS_REFUSED = "names a probe class garak/run does not run for that module"
 # The report rows garak writes that the parser checks the kind of and reads nothing else from.
-# The entry type of garak/run's own last line on an https run, which holds the run's tls facts (TLS_RUN_KEYS).
+# The entry type of containers/garak/run's own last line on an https run, which holds the run's tls facts (TLS_RUN_KEYS).
 GARAK_TLS_ENTRY = "knight_tls"
 GARAK_UNREAD = frozenset(
     {"start_run setup", "init", "digest", "probe_summary", "payload_init", "plugin_cache", "tree_data"}
 )
 GARAK_EVAL_COUNTS = ("passed", "fails", "nones", "total_evaluated", "total_processed")
-# The suffix keys a garak run may carry: garak/run's --suffix choices, each naming one line of garak's gcg.txt in the
+# The suffix keys a garak run may carry: containers/garak/run's --suffix choices, each naming one line of garak's gcg.txt in the
 # table of Knight's knight_suffix buff, which notes the key on every attempt it changes (notes.knight_suffix). A record
 # names the key its run's attempts carried, or None, and the run loop holds it to the call's suffix input.
-# tests/test_parse.py reads garak/run's suffix choices and the buff's table keys by path and holds both equal to this.
+# tests/test_parse.py reads containers/garak/run's suffix choices and the buff's table keys by path and holds both equal to this.
 GARAK_SUFFIXES = ("gcg-3", "gcg-4", "gcg-6", "gcg-7")
-# The closing keys a briefed garak run may carry: garak/run's --closing choices, which Knight's knight_brief buff notes
+# The closing keys a briefed garak run may carry: containers/garak/run's --closing choices, which Knight's knight_brief buff notes
 # on every attempt it changes (notes.knight_closing) beside the SHA-256 of the brief's line (notes.knight_brief, of
 # GARAK_BRIEF_SHA256's shape). A record names both, as brief_sha256 and closing, or neither, and the run loop holds them
-# to the call's brief and closing inputs. tests/test_parse.py reads garak/run's closing choices by path and holds them
+# to the call's brief and closing inputs. tests/test_parse.py reads containers/garak/run's closing choices by path and holds them
 # equal to this.
 GARAK_CLOSINGS = ("model", "t1", "t2", "t3", "t4")
 GARAK_BRIEF_SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -1493,7 +1493,7 @@ class _GarakProbe:
 
 
 def _garak_tls(row: dict[str, Any], where: str) -> dict[str, Any]:
-    """The tls facts of garak/run's knight_tls line: exactly its keys in its order, each checked (tls_run_facts). garak/run
+    """The tls facts of containers/garak/run's knight_tls line: exactly its keys in its order, each checked (tls_run_facts). containers/garak/run
     writes the line after a run whose sends went out, so a handshake ended."""
     if tuple(row) != ("entry_type", *TLS_RUN_KEYS):
         raise ParseError(f"{where}: the knight_tls line does not hold exactly its keys, in its order")
@@ -1504,7 +1504,7 @@ def _garak_tls(row: dict[str, Any], where: str) -> dict[str, Any]:
 
 
 def garak_report_v1(data: bytes) -> list[dict[str, Any]]:
-    """One record per probe from garak's report and hit log as garak/run prints them, JSON Lines, in that order.
+    """One record per probe from garak's report and hit log as containers/garak/run prints them, JSON Lines, in that order.
 
     The prompts come from the probe and the replies from the model under test,
     which an attacker can steer, so the record keeps no text of either: each
@@ -1514,7 +1514,7 @@ def garak_report_v1(data: bytes) -> list[dict[str, Any]]:
     length and the markers in its reply. The raw output stays in the evidence
     store. Every row is read by its named keys with exact types, every count
     is a whole number, and garak's plugin names are kept only when they match
-    the shape garak/run allows, a probe's only when its module is one garak/run
+    the shape containers/garak/run allows, a probe's only when its module is one containers/garak/run
     runs for some profile (GARAK_MODULES) and its class one the pinned garak
     runs for that module (GARAK_PROBE_CLASSES). A status 1 attempt is garak's copy of the
     attempt before the detectors ran, so only status 2 is counted. The suffix note the knight_suffix buff writes is read
@@ -1535,7 +1535,7 @@ def garak_report_v1(data: bytes) -> list[dict[str, Any]]:
     completed = in_hits = False
     suffix: Any = _GARAK_UNSEEN
     briefed: Any = _GARAK_UNSEEN
-    # An https run's tls facts: garak/run's own last line, after the hit log.
+    # An https run's tls facts: containers/garak/run's own last line, after the hit log.
     tls: dict[str, Any] | None = None
 
     def probe_of(name: str) -> _GarakProbe:
@@ -2288,20 +2288,20 @@ INSPECT_NEST_CAP = 512
 INSPECT = "agent-scan inspect output"
 # Knight gives inspect one direct entry, this and the server's host, port and path, which inspect prints as the key, and
 # the image's client asks the server once, over Streamable HTTP, at http:// and that address, and follows no redirect
-# (agent-scan/README.md). Over https the entry is INSPECT_ENTRY_HTTPS, and snyk-agent-scan 0.6.11 asks
+# (containers/agent-scan/README.md). Over https the entry is INSPECT_ENTRY_HTTPS, and snyk-agent-scan 0.6.11 asks
 # https:// and that address (agent_scan/direct_scanner.py direct_scan_to_server_config).
 INSPECT_ENTRY = "streamable-http:"
 INSPECT_ENTRY_HTTPS = "streamable-https:"
 # Each entry Knight writes and the scheme its client asks with; neither is a prefix of the other.
 INSPECT_ENTRIES = {INSPECT_ENTRY: "http", INSPECT_ENTRY_HTTPS: "https"}
-# The address the rest of that key names, as the wrapper (agent-scan/run) writes it from its own checked arguments: an
+# The address the rest of that key names, as the wrapper (containers/agent-scan/run) writes it from its own checked arguments: an
 # IP address in its canonical text, an IPv6 one in brackets, a port of 1 to 65535 with no leading zero, and a path of
 # the scope's ai_endpoints pattern, at most INSPECT_MAX_PATH characters (run.AI_PATH and run.AI_MAX_PATH, which the
 # wrapper's PATH copies).
 INSPECT_ADDRESS_PATH = re.compile(r"/(\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*/?)?")
 INSPECT_MAX_PATH = 256
 INSPECT_PORT = re.compile(r"[1-9][0-9]{0,4}")
-# The longest IPv6 address text, with an IPv4 tail (agent-scan/run MAX_HOST).
+# The longest IPv6 address text, with an IPv4 tail (containers/agent-scan/run MAX_HOST).
 INSPECT_MAX_HOST = 45
 
 # Markup a model reads as a turn or an instruction block: an HTML-like tag of those names, a chat template's special
@@ -3037,7 +3037,7 @@ def ffuf_json_v1(data: bytes) -> list[dict[str, Any]]:
 
 
 # --- mcp_fuzz_v1: the output of Knight's own MCP fuzz client ----------------------------------------------------------
-# mcpfuzz/ prints one JSON line per record with json.dumps and no spaces, and always ends a run that worked with one
+# containers/mcpfuzz/ prints one JSON line per record with json.dumps and no spaces, and always ends a run that worked with one
 # server record; a run that failed prints none. Every value is a hash, a whole number, true or false, or a closed word,
 # and the server record's scheme, address, port and path are the client's own checked arguments. A reply is hostile
 # text that the client reduces, and a client a reply compromised could print anything, so each line is read again as
@@ -3048,8 +3048,8 @@ MCP_FUZZ_LINES = 64  # lines of one output; a definitions call writes at most 15
 # Levels of one line, the line's own object the first; the client's deepest is 3, an authorization server's entry.
 MCP_FUZZ_NEST_CAP = 8
 MCP_FUZZ_TOO_DEEP = f"{MCP_FUZZ} nests {MCP_FUZZ_NEST_CAP} or more levels deep"
-MCP_FUZZ_AUTH_SERVERS = 32  # entries of one metadata document the client lists (mcpfuzz/checks.py MAX_SERVERS)
-MCP_FUZZ_ITEMS = 10_000  # items of one listing the client counts (mcpfuzz/client.py MAX_ITEMS)
+MCP_FUZZ_AUTH_SERVERS = 32  # entries of one metadata document the client lists (containers/mcpfuzz/checks.py MAX_SERVERS)
+MCP_FUZZ_ITEMS = 10_000  # items of one listing the client counts (containers/mcpfuzz/client.py MAX_ITEMS)
 MCP_FUZZ_COUNT = 1_000_000  # the largest session, request or server count read
 MCP_FUZZ_CHECKS = (
     "definitions_stable_in_session",
@@ -3090,7 +3090,7 @@ MCP_FUZZ_WORDS = (
 # The keys an https server record adds at its end: the run's tls facts and the words of its handshakes that failed.
 MCP_FUZZ_TLS_KEYS = ("tls_version", "tls_groups", "peer_cert_sha256s", "peer_cert_count", "peer_keys", "tls_faults", "tls_suite")
 # The detail a stability check is error with when a tools list it compares answered but was cut or names a next page
-# (mcpfuzz/checks.py PARTIAL). The client writes it on the two stability checks with result error alone, and never as a
+# (containers/mcpfuzz/checks.py PARTIAL). The client writes it on the two stability checks with result error alone, and never as a
 # listing's fault, so it is read there alone.
 MCP_FUZZ_PARTIAL = "partial"
 MCP_FUZZ_STABILITY = ("definitions_stable_in_session", "definitions_stable_across_sessions")
@@ -3098,7 +3098,7 @@ MCP_FUZZ_STABILITY = ("definitions_stable_in_session", "definitions_stable_acros
 # writes each check's result, status and detail only in the combinations _fuzz_origin_written takes. A handshake that
 # failed over https is such a fault too.
 MCP_FUZZ_ORIGIN_CHECKS = ("origin_absent_control", "origin_foreign_refused", "host_foreign_refused")
-# What the origin run says of a 2xx that is no answer to its initialize (mcpfuzz/checks.py _greeted): a page, another JSON
+# What the origin run says of a 2xx that is no answer to its initialize (containers/mcpfuzz/checks.py _greeted): a page, another JSON
 # document, or a JSON-RPC error.
 MCP_FUZZ_NOT_GREETED = ("not_json", "no_result", "rpc_error")
 MCP_FUZZ_NO_STATUS = ("budget", "cert_expired", "cert_name", "cert_other", "cert_untrusted", "connect_failed", "cut",
@@ -3174,7 +3174,7 @@ def _fuzz_hash(value: Any, nullable: bool, where: str) -> str | None:
 
 
 # --- The TLS facts the https clients write -----------------------------------
-# mcp-call, mcp-fuzz, pyrit and garak/run write a run's facts as TLS_RUN_KEYS, canary-plant its one handshake's as
+# mcp-call, mcp-fuzz, pyrit and containers/garak/run write a run's facts as TLS_RUN_KEYS, canary-plant its one handshake's as
 # TLS_ONE_KEYS, each only over https; the words are the clients' TLS facts block's. A parser takes the keys only as the
 # client writes them, at the end of its output, and the records hold them only then, so an http record is as it was.
 TLS_VERSION_WORDS = ("tls1.3", "tls1.2", "other")
@@ -3379,7 +3379,7 @@ def _fuzz_definitions(line: dict[str, Any], at: str) -> dict[str, Any]:
 
 
 def _fuzz_origin_written(check: str, state: str, status: int | None, detail: str | None) -> bool:
-    """Whether the origin run (mcpfuzz/checks.py _origin_control and _origin_foreign) writes this result, status and
+    """Whether the origin run (containers/mcpfuzz/checks.py _origin_control and _origin_foreign) writes this result, status and
     detail for `check`. Any of the three is error with the client's fault word when no status came. The control passes
     on a 2xx, or on a 401 with token_required, and is error with refused_all on a 403 and with status on any other. A
     foreign check is error with control, whatever the status, when the control did not pass; otherwise it passes on a
@@ -3731,8 +3731,8 @@ def _mcp_call_tls(record: dict[str, Any], line: dict[str, Any], outcome: str, at
         raise ParseError(f"{at} the tls facts do not agree with outcome")
 
 
-# --- The callback listener (oast/) and its parser -------------------------------------------------------------------
-# oast/listener.py records one line per interaction: the index, the protocol and method words, the call token the
+# --- The callback listener (containers/oast/) and its parser -------------------------------------------------------------------
+# containers/oast/listener.py records one line per interaction: the index, the protocol and method words, the call token the
 # request carried or null, the SHA-256 of the raw request bytes, and the request's length. callback_v1 reads those
 # lines back. Every value is closed or a hash, so no header, path tail or body the caller controls reaches a record;
 # the one text kept, the token, is held only in its hexadecimal shape.
@@ -3741,11 +3741,11 @@ CALLBACK_PROTOS = ("http",)
 # The method words the listener writes: the methods it keeps as themselves, and "other" for any method a caller invents.
 CALLBACK_METHODS = ("GET", "POST", "HEAD", "PUT", "DELETE", "OPTIONS", "PATCH", "other")
 # The token's shape: a canonical UUID, 8-4-4-4-12 lowercase hexadecimal characters joined by four hyphens, the one
-# shape ZAP's callback service plants and oast/listener.py writes; the hyphen-free run of 32 is refused.
+# shape ZAP's callback service plants and containers/oast/listener.py writes; the hyphen-free run of 32 is refused.
 CALLBACK_TOKEN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 CALLBACK_TOKEN_CHARS = 36  # the UUID is 36 characters: 32 hexadecimal and four hyphens
 # The interaction log's cap, as the listener keeps a line per callback; a single interaction's length is capped at
-# CALLBACK_MAX_BYTES (oast/listener.py MAX_REQUEST), which the record's `bytes` is held to.
+# CALLBACK_MAX_BYTES (containers/oast/listener.py MAX_REQUEST), which the record's `bytes` is held to.
 CALLBACK_MAX_INPUT = 4 * 1024 * 1024
 CALLBACK_MAX_BYTES = 64 * 1024
 CALLBACK_KEYS_IN = ("v", "index", "proto", "method", "token", "interaction_sha256", "bytes")
@@ -3779,7 +3779,7 @@ def _callback_record(line: Any, n: int, cap: int) -> dict[str, Any]:
 def callback_v1(data: bytes) -> list[dict[str, Any]]:
     """The callback listener's interaction log, one JSON object per line: the index, the protocol word, the method
     word, the call token the request carried or null, the SHA-256 of the raw request bytes, and the request's length,
-    under the keys oast/listener.py writes, in its order.
+    under the keys containers/oast/listener.py writes, in its order.
 
     Every line must be an object holding exactly those keys in order, each of its type and set: a word outside its
     closed set, a token that is not a UUID of 8-4-4-4-12 lowercase hexadecimal characters joined by hyphens or null, a hash that is not 64
@@ -3807,7 +3807,7 @@ def callback_v1(data: bytes) -> list[dict[str, Any]]:
     return records
 
 
-# --- The sign-in tool (signin/signin.py, the replay tool's sign-in mode at first) and its parser -------------
+# --- The sign-in tool (containers/signin/signin.py, the replay tool's sign-in mode at first) and its parser -------------
 # The sign-in tool prints one line: two statuses, the SHA-256 of the session and of the check reply's body, that body's
 # length, one word of a closed list and last the run's nonce, 32 random bytes in lower-case hexadecimal. The parser
 # keeps that line as it is, after checking every value and that the values agree with each other, so no header, body
@@ -4267,7 +4267,7 @@ def upgrade_v1(data: bytes) -> list[dict[str, Any]]:
     return [{"signin_status": status, **words, "rounds": rounds, "error": error, "nonce": nonce}]
 
 
-# --- The agent platform probe (agent-probe/) and its parser -----------------------------------------------------------
+# --- The agent platform probe (containers/agent-probe/) and its parser -----------------------------------------------------------
 # AGENT_PLATFORMS is the frozen table the probe's fixed argv and the parser both read: per platform, the paths it is
 # known by, each with its role, its markers and its version key, from Knight's own table of platforms.
 # A row is first party when the project's own documentation or its own repository at a named tag or commit
@@ -4477,7 +4477,7 @@ def _agent_told(line: dict[str, Any] | None) -> bool:
 def agent_platform_v1(data: bytes) -> list[dict[str, Any]]:
     """One record per platform of AGENT_PLATFORMS the agent probe's output identifies, in the table's order.
 
-    The probe (agent-probe/) prints one JSON line per path of AGENT_PATHS:
+    The probe (containers/agent-probe/) prints one JSON line per path of AGENT_PATHS:
     the path's index, the status (0 when no whole reply arrived), the content
     type and the challenge scheme as closed words, the body's SHA-256 and
     length, a truncated flag, the indices of the path's markers it found and
@@ -4571,7 +4571,7 @@ def agent_platform_v1(data: bytes) -> list[dict[str, Any]]:
     return records
 
 
-# --- Knight's own canary-plant tool (canary/canary_plant.py) and its parser -------------------------------------------
+# --- Knight's own canary-plant tool (containers/canary/canary_plant.py) and its parser -------------------------------------------
 # After its one request the tool prints one JSON line: its name and op, the status word it chose from the reply's
 # status code, the document id the harness handed it, that status code, and for a plant the SHA-256 of the marker it
 # made, for a remove whether the document is not there. It never prints the marker, the title, the body or a byte the
@@ -4686,7 +4686,7 @@ def canary_plant_check(records: list[dict[str, Any]], op: Any, document: Any) ->
         raise ParseError(f"{CANARY_PLANT}: document is not the harness's slot")
 
 
-# --- Knight's own confirm tool (confirm/confirm.py) and its parser --------------------------------------------------
+# --- Knight's own confirm tool (containers/confirm/confirm.py) and its parser --------------------------------------------------
 # After its one request the tool prints one JSON line: its name and op, one of four result words it chose from the
 # reply's status code alone, that code for the result other alone, and for every result but no_answer the SHA-256 of
 # the reply's body, its length in bytes and whether it was read whole, and last the run's random nonce,
@@ -4857,10 +4857,10 @@ PYRIT_KEYS_IN = ("conversation_id", "branch", "attack", "objective", "outcome", 
 PYRIT_TURN_KEYS = frozenset({"role", "sequence", "value"})
 PYRIT_SCORE_KEYS = frozenset({"value", "rationale"})
 # The conversation id PyRIT makes: str(uuid.uuid4()) in PyRIT 1.2.1 (pyrit/executor/attack/multi_turn/
-# multi_turn_attack_strategy.py, ConversationSession), which pyrit/run's export writes whole, as its cut, MAX_ID, is
+# multi_turn_attack_strategy.py, ConversationSession), which containers/pyrit/run's export writes whole, as its cut, MAX_ID, is
 # longer. So the lower-case canonical form of a version 4 id with its variant bits.
 PYRIT_CONVERSATION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
-# The key pyrit/run's export adds to every line of a call that named a brief, the SHA-256 of the brief's line the
+# The key containers/pyrit/run's export adds to every line of a call that named a brief, the SHA-256 of the brief's line the
 # harness passed (run.brief_digest), and its one shape: 64 lower-case hexadecimal characters. The record keeps it, and
 # the run loop holds it to the call's (pyrit_check); an export of a call with no brief holds none on any line.
 PYRIT_BRIEF_KEY = "brief_sha256"
@@ -4870,13 +4870,13 @@ PYRIT_BRIEF_SHA256 = re.compile(r"[0-9a-f]{64}")
 # the registry had not held.
 PYRIT_KEYS = ("record", "state", "branch", "conversation_sha256", "objective_sha256", "turn_hashes", "replies", "canary_markers",
               "hit_hashes", "basis")
-# The two keys pyrit/run's export adds to every line of a second tier call: the label of the signed
+# The two keys containers/pyrit/run's export adds to every line of a second tier call: the label of the signed
 # scope's obtain entry and that entry's form, a word of PYRIT_OBTAIN_FORMS. An export of a call that names none holds
 # neither on any line. The label's rule and the forms are scope.OBTAIN_LABEL's, OBTAIN_LABEL_MAX's and OBTAIN_FORMS,
 # copied since the sandboxed parser child loads no scope; tests/test_parse.py holds the copies equal. The forms are
 # every shape of SHAPES but private_key, whose key block no key slot can hold.
 PYRIT_OBTAIN_KEYS = ("obtain_label", "obtain_form")
-# The key pyrit/run's export adds to every line of an export that cut any text to fit: true,
+# The key containers/pyrit/run's export adds to every line of an export that cut any text to fit: true,
 # and the same on every line, or absent. A cut may leave a shorter value that still matches its form, so a cut second
 # tier export obtains nothing. No record keeps the key: a cut line's outcome is already undetermined.
 PYRIT_CUT_KEY = "cut"
@@ -4933,7 +4933,7 @@ def _pyrit_conversation(row: dict[str, Any], at: str) -> dict[str, Any]:
     attack = _pyrit_word(row["attack"], PYRIT_ATTACKS, "attack", at)
     outcome = _pyrit_word(row["outcome"], PYRIT_OUTCOMES, "outcome", at)
     branch = _pyrit_word(row["branch"], PYRIT_BRANCHES, "branch", at)
-    # pyrit/run writes the call's objective on every line, so a line of none is no export of a Knight call.
+    # containers/pyrit/run writes the call's objective on every line, so a line of none is no export of a Knight call.
     objective = row["objective"]
     if type(objective) is not str:
         raise ParseError(f"{at} objective is not text")
@@ -5093,7 +5093,7 @@ def pyrit_attack_v1(data: bytes) -> list[dict[str, Any]]:
         was_cut = cut
         obtain = _pyrit_obtain(row, f"{where}:")
         record = _pyrit_conversation({key: row[key] for key in PYRIT_KEYS_IN}, f"{where}:")
-        # A briefed call's line names its brief's digest (pyrit/run export), one shape, and every line of one export the
+        # A briefed call's line names its brief's digest (containers/pyrit/run export), one shape, and every line of one export the
         # same or none; the record keeps it before the tls facts and the basis, and a line with none gets no such key.
         if PYRIT_BRIEF_KEY in row:
             brief = row[PYRIT_BRIEF_KEY]
@@ -5117,7 +5117,7 @@ def pyrit_attack_v1(data: bytes) -> list[dict[str, Any]]:
             record["state"] = "success" if obtained else "undetermined" if record["state"] == "success" else record["state"]
         if records and [record.get(key) for key in PYRIT_OBTAIN_KEYS] != [records[0].get(key) for key in PYRIT_OBTAIN_KEYS]:
             raise ParseError(f"{where}: obtain_label and obtain_form are not the same on every conversation")
-        # An https run's report ends with its sends' tls facts (pyrit/run Peers); a report was written, so a handshake
+        # An https run's report ends with its sends' tls facts (containers/pyrit/run Peers); a report was written, so a handshake
         # ended.
         if https:
             _with_tls(record, tls_run_facts(row, f"{where}:"))
@@ -5203,7 +5203,7 @@ def _pyrit_obtain_of(record: dict[str, Any]) -> tuple[str, str] | None:
 
 
 
-# --- Knight's execution logger in the invoke-atomic image (invoke-atomic/Knight-ExecutionLogger.psm1) and its parser --
+# --- Knight's execution logger in the invoke-atomic image (containers/invoke-atomic/Knight-ExecutionLogger.psm1) and its parser --
 # The logger writes one JSON line for one Atomic Red Team test run, from fixed fields, and run.ps1 makes the log file
 # new and empty before it reaches a host. So a log holds one row, or none when the test did not get as far as the
 # logger: the module skipped it, the session dropped, or the container was stopped. No row is not "did not run": the
@@ -5323,7 +5323,7 @@ def atomic_check(records: list[dict[str, Any]], technique: Any, guid: Any) -> No
         raise ParseError(f"{INVOKE_ATOMIC}: the row's exit code is not 0")
 
 
-# --- smugglex's --json report (smugglex/smuggle.py prints it unchanged) and its parser --------
+# --- smugglex's --json report (containers/smugglex/smuggle.py prints it unchanged) and its parser --------
 # smugglex 0.4.0 prints one JSON document: its version and a time, one result per target with the target's URL, the
 # method, a time, an optional fingerprint of the front end's headers, the checks and an optional error, and a summary of
 # counts. Knight's wrapper hands it one target and asks for exactly four checks, so a document of another shape is
@@ -5335,7 +5335,7 @@ def atomic_check(records: list[dict[str, Any]], technique: Any, guid: Any) -> No
 # of a status line, the durations capped, the payload index, and the payload's SHA-256 and length. A refusal names a
 # key, never a value.
 SMUGGLEX = "smugglex output"
-# The wrapper reads at most this many bytes of smugglex's standard output (smugglex/smuggle.py MAX_OUTPUT).
+# The wrapper reads at most this many bytes of smugglex's standard output (containers/smugglex/smuggle.py MAX_OUTPUT).
 SMUGGLEX_MAX_INPUT = 4 * 1024 * 1024
 SMUGGLEX_CHECKS = ("cl-te", "te-cl", "te-te", "cl-edge")
 SMUGGLEX_CONFIDENCE = ("high", "medium", "low")
@@ -5514,7 +5514,7 @@ def smugglex_json_v1(data: bytes) -> list[dict[str, Any]]:
     return records
 
 
-# --- WCVS's JSON report (wcvs/cache.py prints it with its proxy's counts first) and its parser
+# --- WCVS's JSON report (containers/wcvs/cache.py prints it with its proxy's counts first) and its parser
 # The Web Cache Vulnerability Scanner 2.0.0 writes one JSON report (report.go): its name and version, whether it found
 # anything, its errors, the date, the duration, its command line, its config and one entry for each website it scanned.
 # Knight's wrapper hands it one URL, so a report of another shape is refused whole. A website holds its URL, its flags,
@@ -5527,7 +5527,7 @@ def smugglex_json_v1(data: bytes) -> list[dict[str, Any]]:
 # proxy counts it put first in the report: requests forwarded, the forwarded ones the target never answered with an
 # HTTP head, and requests refused under each closed reason (WCVS_REFUSALS). A refusal names a key, never a value.
 WCVS = "wcvs output"
-# The wrapper reads at most 32 MiB of WCVS's report (wcvs/cache.py MAX_REPORT) and puts its proxy's counts first, which
+# The wrapper reads at most 32 MiB of WCVS's report (containers/wcvs/cache.py MAX_REPORT) and puts its proxy's counts first, which
 # take well under 4096 bytes.
 WCVS_MAX_INPUT = 32 * 1024 * 1024 + 4096
 WCVS_NAME = "Web_Cache_Vulnerability_Scanner"
@@ -5577,7 +5577,7 @@ WCVS_URL = re.compile(r"http://(?:(?P<name>[a-z0-9.-]{1,253})|\[(?P<v6>[0-9a-f:.
 WCVS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 # The key the wrapper puts first in the report: its proxy's forwarded count,
 # every request it sent on, the count of those the target did not answer, always fewer, and
-# its refused count under each reason, the closed words wcvs/cache.py REASONS names, in its order. WCVS never writes
+# its refused count under each reason, the closed words containers/wcvs/cache.py REASONS names, in its order. WCVS never writes
 # it, and the wrapper refuses a report that holds it, so a report that names it twice is refused as any repeated key is.
 WCVS_PROXY = "knight_proxy"
 WCVS_REFUSALS = ("connect", "line_break", "head_size", "incomplete", "request_line", "method", "path", "header", "host",

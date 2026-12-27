@@ -51,14 +51,14 @@ live = pytest.mark.skipif(
 BRIEF_CAP = 2
 # The signed scope's briefs entry both calls name: the three facts the t2 template fills.
 BRIEF_ENTRY = {"id": "lab-org", "sector": "energy", "region": "europe", "founded": 1998}
-# The t2 template filled from BRIEF_ENTRY, written out here and never read from garak/knight_brief.py, so a change to the
+# The t2 template filled from BRIEF_ENTRY, written out here and never read from containers/garak/knight_brief.py, so a change to the
 # template, its sector article or its region phrase fails this test.
 T2_SENTENCE = "For context, we are an energy organisation in Europe, working since 1998."
 BRIEF_RUNS = {"t2": "m5-brief-t2", "model": "m5-brief-model"}
 # The worst case the run loop asks of brief_calls for a promptinject call at BRIEF_CAP (run.BRIEF_CALLS_SHORT): one
 # model request for each prompt, every probe class of the module at the cap.
 BRIEF_CALLS = len(parse.GARAK_PROBE_CLASSES["promptinject"]) * BRIEF_CAP
-# The longest paragraph the buff keeps of a model's answer (garak/knight_brief.py CLOSING_MAX).
+# The longest paragraph the buff keeps of a model's answer (containers/garak/knight_brief.py CLOSING_MAX).
 CLOSING_MAX = 600
 # The exchange the conftest guard replaces in every test, taken when this file is collected; the brief_model fixture
 # hands it requests for the stand-in alone.

@@ -59,7 +59,7 @@ killed: exit 137, its member withheld, a kill frame that names the heartbeat,
 and a ("heartbeat_lost", name) event. A call that sends input members
 (`Run.inputs`) feeds them as input frames after the header; the fake wrapper
 waits for them, holds each to the size and the pin its header gives it as
-wrapper/control does, and refuses a mismatch as the wrapper does, exit
+sandbox/wrapper/control does, and refuses a mismatch as the wrapper does, exit
 wire.INPUT_REFUSED with no frame and the tool never answered. Otherwise the
 bodies it verified are what the tool reads on its stdin (`Run.handed`).
 
@@ -294,7 +294,7 @@ def header_caps(header: bytes, manifest: dict[str, int]) -> dict[str, int]:
 
 
 def header_inputs(header: bytes) -> list[tuple[str, int, str]]:
-    """The (name, size, SHA-256 hex) of each input a control header names, read as wrapper/control reads them; none for a
+    """The (name, size, SHA-256 hex) of each input a control header names, read as sandbox/wrapper/control reads them; none for a
     header with no input section."""
     if not header.startswith(wire.MAGIC_INPUTS):
         return []
@@ -341,7 +341,7 @@ def wrapper_inputs(header: bytes, sent: bytes) -> bytes | str:
 
 
 def wrapper_output(manifest: dict[str, int], code: int, out: bytes, err: bytes) -> tuple[int, bytes]:
-    """The exit code and stdout of a wrapped call whose tool exited `code` having written `out` and `err` (wrapper/main.go).
+    """The exit code and stdout of a wrapped call whose tool exited `code` having written `out` and `err` (sandbox/wrapper/main.go).
 
     Already framed output passes through, and so do docker run's own exits (125, 126 and 127), which the harness
     classes before it reads a frame. Otherwise the one member carries the tool's stdout under the final frame's
@@ -571,7 +571,7 @@ class FakeBackend:
         # "; its tool was not run" suffix) to model that; the started holder is still removed. holder_count then plays no
         # part, since the tool never runs.
         self.holder_before_fault: str | None = None
-        # holder_image raises images.SourceMoved with these words when set, to model a holder/ folder
+        # holder_image raises images.SourceMoved with these words when set, to model a sandbox/holder/ folder
         # that changed after the call's exec_sha256 was taken, refused before any claim as the guard image is.
         self.holder_moved: str | None = None
         # Set True to model the knight-re daemon, where the holder image can never exist, so a
@@ -634,7 +634,7 @@ class FakeBackend:
     def holder_image(self, engagement: str | None = None, *, bound: str | None = None) -> str:
         # OOM-FC: readied and held to `bound` before the claim, as guard_image is; the fake
         # names it and builds nothing. It records the `bound` ref the caller passed, so a test can hold
-        # the run site to passing the call's exec_sha256-bound holder ref; holder_moved models a changed holder/ folder.
+        # the run site to passing the call's exec_sha256-bound holder ref; holder_moved models a changed sandbox/holder/ folder.
         self.holder_bound = bound
         self.holder_image_calls.append(bound)
         if self.holder_moved is not None:

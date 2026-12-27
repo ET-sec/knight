@@ -12,7 +12,7 @@ the day it lands and the gate cannot be loosened quietly. A key that takes files
 or checks out of either gate, such as ruff's `ignore` or mypy's `ignore_errors`,
 is an error too.
 
-The check of stale slice references reads facts.yaml merged_slices and refuses a
+The check of stale slice references reads config/facts.yaml merged_slices and refuses a
 comment in src/ or a current doc that speaks of a listed slice as still to come.
 scripts/acronyms.py, which only a person runs before a pull request, refuses an
 acronym a branch adds that nothing spells out.
@@ -235,7 +235,7 @@ def test_the_named_test_ignores_and_the_planted_case_exclude_pass(monkeypatch, t
 
 
 # check_stale_slices: a comment or doc that speaks of a merged slice as still to come is refused. Each test below
-# failed before its fix: no check read facts.yaml merged_slices, and "Until slice 1.7" stood in src/knight/commit.py
+# failed before its fix: no check read config/facts.yaml merged_slices, and "Until slice 1.7" stood in src/knight/commit.py
 # long after slice 1.7 merged.
 
 MERGED = 'merged_slices: ["1.7", "3.3", "3.7a pull request 2", "3A"]\nfacts: {}\n'
@@ -251,11 +251,12 @@ def stale(monkeypatch, root: Path) -> list[str]:
 
 def planted(root: Path, files: dict[str, str], registry: str = MERGED) -> Path:
     gitrepo.init(root)
-    (root / "facts.yaml").write_text(registry)
+    (root / "config").mkdir(exist_ok=True)
+    (root / "config/facts.yaml").write_text(registry)
     for name, text in files.items():
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text(text)
-    gitrepo.stage(root, "facts.yaml", *files)
+    gitrepo.stage(root, "config/facts.yaml", *files)
     return root
 
 
@@ -412,7 +413,7 @@ def test_a_forward_reference_to_an_unmerged_pull_request_passes(monkeypatch, tmp
 
 def test_merged_slices_lists_only_the_merged_pull_requests_of_a_slice_still_open():
     # Slices 2.1 and 2.2 each have a second pull request still to come.
-    merged = yaml.safe_load((REPO / "facts.yaml").read_text())["merged_slices"]
+    merged = yaml.safe_load((REPO / "config/facts.yaml").read_text())["merged_slices"]
     assert {"2.1 pull request 1", "2.2 pull request 1"} <= set(merged) and not {"2.1", "2.2"} & set(merged)
 
 
@@ -425,8 +426,8 @@ def test_dated_history_and_untracked_files_are_not_read(monkeypatch, tmp_path):
 
 
 # The rule read Markdown only at the top level and under docs/, so "Until slice 1.7" in
-# wrapper/README.md passed; and an empty merged_slices passed validation, which silenced every reference.
-NESTED = ["wrapper/README.md", "crawler/README.md", "zap/README.md", "lab/lure/README.md", "evals/advisor/README.md",
+# sandbox/wrapper/README.md passed; and an empty merged_slices passed validation, which silenced every reference.
+NESTED = ["sandbox/wrapper/README.md", "containers/crawler/README.md", "containers/zap/README.md", "lab/lure/README.md", "evals/advisor/README.md",
           "templates/x.md", "tests/README.md"]
 
 
@@ -458,7 +459,7 @@ def test_check_repo_runs_the_stale_slice_check(tmp_path, capsys):
                          ids=["missing", "not-a-list", "bad-entry", "a-number", "empty"])
 def test_a_merged_slice_list_that_cannot_be_read_is_an_error(monkeypatch, tmp_path, registry):
     errors = stale(monkeypatch, planted(tmp_path, {"docs/x.md": "Until slice 1.7.\n"}, registry))
-    assert len(errors) == 1 and errors[0].startswith("facts.yaml: merged_slices"), errors
+    assert len(errors) == 1 and errors[0].startswith("config/facts.yaml: merged_slices"), errors
 
 
 # A milestone and its pull requests are entries too, so the list can name "M3b pull
@@ -476,7 +477,7 @@ def test_a_milestone_slice_entry_reads_as_a_slice(monkeypatch, tmp_path, entry):
 def test_a_milestone_entry_in_any_other_shape_is_still_refused(monkeypatch, tmp_path, entry):
     registry = f'merged_slices: ["1.7", "{entry}"]\nfacts: {{}}\n'
     errors = stale(monkeypatch, planted(tmp_path, {"docs/x.md": "Until slice 1.7.\n"}, registry))
-    assert len(errors) == 1 and errors[0].startswith("facts.yaml: merged_slices"), errors
+    assert len(errors) == 1 and errors[0].startswith("config/facts.yaml: merged_slices"), errors
 
 
 # scripts/acronyms.py: an acronym a branch adds is spelled out on first use. Each test below failed before its fix:

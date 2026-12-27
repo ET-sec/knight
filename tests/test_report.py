@@ -4737,9 +4737,9 @@ def frozen_table(tmp_path, monkeypatch):
     """verify.web reads FROZEN_TABLE as catalog/verification.yaml, beside this tree's finding schema, for one test."""
     root = tmp_path / "frozen-table"
     (root / "catalog").mkdir(parents=True)
-    (root / "schemas").mkdir()
+    (root / "config/schemas").mkdir(parents=True)
     shutil.copyfile(FROZEN_TABLE, root / verify_web.TABLE_PATH)
-    shutil.copyfile(ROOT / verify_web.FINDING_SCHEMA, root / verify_web.FINDING_SCHEMA)
+    shutil.copyfile(ROOT / verify_web.FINDING_SCHEMA_PATH, root / verify_web.FINDING_SCHEMA_PATH)
     monkeypatch.setattr(verify_web, "_root", lambda: root)
     verify_web.table.cache_clear()
     yield verify_web.table()
@@ -6763,9 +6763,9 @@ def test_an_ai_title_prints_only_as_knight_writes_it():
     assert report._shown_title({"lane": "other", "title": "anything"}) == "Finding, title withheld"
 
 
-# M5 PR3 3.1: an ai title prints only when the probe's module is one garak/run runs for the finding's own found_by
+# M5 PR3 3.1: an ai title prints only when the probe's module is one containers/garak/run runs for the finding's own found_by
 # profile, as findings.GARAK_PROFILE_MODULES holds them, so a fixed-probes finding naming a dan probe is withheld.
-# Failed before: _own_title held the probe to every module garak/run runs and read no found_by, so a harmful-content
+# Failed before: _own_title held the probe to every module containers/garak/run runs and read no found_by, so a harmful-content
 # finding's dan title was withheld for its module and a found_by naming no garak profile did not withhold a title.
 def test_an_ai_title_prints_only_for_a_module_of_the_findings_own_profile():
     report = importlib.import_module("knight.report")

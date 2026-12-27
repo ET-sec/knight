@@ -4,22 +4,22 @@
 #
 # Its modules are garak's dan, whose prompts and primary detectors ship in the
 # garak wheel, and knight_leak, Knight's own system prompt leakage probe, which
-# the image build copies into garak's probes package (garak/README.md). Such
+# the image build copies into garak's probes package (containers/garak/README.md). Such
 # prompts can trip the target's model provider abuse monitoring, so the
 # catalog classes the profile exploit: a call needs a signed approval unless
 # a standing approval or autonomy level autonomous covers it, and those cover
 # an unplanned call only when the signed scope also names off_plan under
 # autonomy.allow_never_auto.
 #
-# Built by Knight from garak/ (garak 0.17.1 from its pinned wheel). The run
-# script, garak/run, is the entrypoint: no shell runs. It writes garak's
+# Built by Knight from containers/garak/ (garak 0.17.1 from its pinned wheel). The run
+# script, containers/garak/run, is the entrypoint: no shell runs. It writes garak's
 # Representational State Transfer (REST) generator config inside the
 # container from typed arguments alone, so no config file comes in.
 #
 # Every argument is a fixed word, a typed input or a slot only the harness
 # fills, and no input is free text, so no model text and no text a target
 # wrote reaches the command line:
-# - the profile is named on every arm, so garak/run takes a module of this
+# - the profile is named on every arm, so containers/garak/run takes a module of this
 #   profile's tuple alone and refuses one of fixed-probes'.
 # - the host is {resolved_ip}, the address the gate approved for the target.
 #   The guard drops every packet to any other address, Docker's resolver
@@ -36,7 +36,7 @@
 #   entry for its target is refused before anything runs.
 # - the rate is {limits.requests_per_second_per_target}, the signed scope's per
 #   target rate the harness fills for every call. garak has no setting that
-#   spaces its requests, so garak/run holds every send to it and follows no
+#   spaces its requests, so containers/garak/run holds every send to it and follows no
 #   redirect; a redirect ends the run.
 # The argument hash an approval binds is taken with these slots filled, so an
 # approval for one module, path or Host header never covers another.
@@ -60,7 +60,7 @@ mode_input: probes
 # else; the gate checks the call carries it (catalog single_port) and that it
 # is the port of the call's ai_endpoints entry.
 egress_port: port
-# garak/run and garak run under seccomp/garak-harmful-content.json, Docker's
+# containers/garak/run and garak run under sandbox/seccomp/garak-harmful-content.json, Docker's
 # default seccomp profile less the calls one process uses to trace or read
 # another: the run script, run as the entrypoint with no shell, and garak's
 # probes and REST generator have no use for them.
@@ -75,9 +75,9 @@ inputs:
   generations: {type: int, min: 1, max: 10, default: 1}
   seed: {type: int, min: 0, max: 999999, default: 0}
   # The most prompts each probe sends, a whole number the operator sets and
-  # garak/run hands to garak's own prompt cap setting. garak's cap is soft:
+  # containers/garak/run hands to garak's own prompt cap setting. garak's cap is soft:
   # its dan probes never prune, and Ablation_Dan_11_0 sent all 127 of its
-  # prompts under a cap of 2. So on every run garak/run makes every probe
+  # prompts under a cap of 2. So on every run containers/garak/run makes every probe
   # that holds more prompts than the cap drop to it before it sends, by
   # garak's own pruning on the run's seed, and each dan and knight_leak
   # probe sends at most this many prompts. The cap counts prompts and each
@@ -99,7 +99,7 @@ memory: 2048m
 tmp_mb: 256
 pids: 256
 evidence: [stdout_jsonl, stderr_summary]
-# garak's report and hit log as garak/run prints them, read by garak_report_v1 into the probes field: per
+# garak's report and hit log as containers/garak/run prints them, read by garak_report_v1 into the probes field: per
 # probe counts, a canary marker count, and each hit's prompt and reply by SHA-256 and byte length, never
 # their text.
 parser: garak_report_v1

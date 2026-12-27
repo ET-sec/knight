@@ -28,9 +28,9 @@ REFUSED = ("{}: a .semgrepignore file, which takes files out of the policy job's
            " exits 0; none is kept in the tree")
 GUARD_SAYS = "no scan runs while a .semgrepignore file is in the tree"
 SHELL_CALL = 'import subprocess\n\nsubprocess.run("id", shell=True, timeout=5, check=False)\n'
-# The top folders and files the policy scan reads. test_the_docs_name_the_folders_the_scan_reads holds the Semgrep
+# The top folders and files the policy scan reads, and in containers/ and sandbox/ each folder by itself. test_the_docs_name_the_folders_the_scan_reads holds the Semgrep
 # bullet in docs/maintenance.md to the same list.
-SCANNED_TOP = {"agent-probe", "agent-scan", "api-map", "broker", "browser", "canary", "checker", "confirm", "crawler", "egress", "evals", "garak", "lab", "mcp-call", "mcpfuzz", "oast", "osint", "proxy", "pyrit", "replay", "scripts", "setup.py", "signin", "smugglex", "src", "wcvs", "zap", "zap-active"}
+SCANNED_TOP = {"checker", "containers/agent-probe", "containers/agent-scan", "containers/api-map", "containers/browser", "containers/canary", "containers/confirm", "containers/crawler", "containers/garak", "containers/mcp-call", "containers/mcpfuzz", "containers/oast", "containers/osint", "containers/pyrit", "containers/replay", "containers/signin", "containers/smugglex", "containers/wcvs", "containers/zap", "containers/zap-active", "evals", "lab", "sandbox/broker", "sandbox/egress", "sandbox/proxy", "scripts", "setup.py", "src"}
 
 
 def _module(root: Path):
@@ -183,7 +183,7 @@ def test_the_step_scans_every_python_file_but_the_tests_and_the_planted_cases(tm
     assert len(wanted) > 100 and not wanted - scanned, sorted(wanted - scanned)
     assert any(n.startswith("tests/") for n in python)
     assert not {n for n in scanned if n.startswith(("tests/", "scripts/semgrep/"))}
-    assert {n.split("/")[0] for n in scanned} == SCANNED_TOP, "update the Semgrep bullet in docs/maintenance.md too"
+    assert {"/".join(n.split("/")[: 2 if n.startswith(("containers/", "sandbox/")) else 1]) for n in scanned} == SCANNED_TOP, "update the Semgrep bullet in docs/maintenance.md too"
 
 
 @needs_semgrep
@@ -232,7 +232,7 @@ def test_the_docs_name_the_folders_the_scan_reads():
 def test_the_local_command_stops_on_a_semgrepignore_as_ci_does():
     # Failed before its fix: the local command's bare test -z stopped the chain with no
     # word of why. It runs CI's guard, with false for exit 1, so a pasted command does not close the shell.
-    text = (REPO / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    text = (REPO / ".github/CONTRIBUTING.md").read_text(encoding="utf-8")
     local = SEMGREPIGNORE_GUARD.replace("exit 1; }", "false; }")
     assert local != SEMGREPIGNORE_GUARD
     lines = [line for line in text.splitlines() if line.startswith("semgrep --test ")]
@@ -254,6 +254,6 @@ def test_the_local_command_runs_ci_s_semgrep_lines():
         local.append(line)
     local[1] = "{ " + local[1].replace("exit 1; }", "false; }") + "; }"
     assert not any("RUNNER_TEMP" in line for line in local), local
-    lines = [line for line in (REPO / "CONTRIBUTING.md").read_text(encoding="utf-8").splitlines()
+    lines = [line for line in (REPO / ".github/CONTRIBUTING.md").read_text(encoding="utf-8").splitlines()
              if line.startswith("semgrep --test ")]
     assert lines == [" && ".join(local)]

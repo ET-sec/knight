@@ -14,7 +14,7 @@ knight data status [--engagement ENGAGEMENT] [--json]
 - `--engagement` counts that engagement only. A name that cannot be an engagement id is refused with exit 2; a
   name with no files counts zero.
 - `--json` prints the same facts as one JSON object on one line, schema `knight.data-status/1`, described in
-  [schemas/data-status.schema.json](../schemas/data-status.schema.json).
+  [config/schemas/data-status.schema.json](../config/schemas/data-status.schema.json).
 - It exits 0 in every other case.
 
 ## How it reads

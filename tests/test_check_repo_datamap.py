@@ -329,4 +329,4 @@ def test_the_sealed_evidence_row_names_the_proxys_exchange_log_and_its_bound():
     assert "the egress proxy's decrypted exchange log" in sealed.holds, sealed.holds
     assert "container.MAX_OUTPUT per call for tool output" in sealed.cap, sealed.cap
     assert "max_log_bytes (egress.MAX_LOG_BYTES at most) for a proxied call's exchange log" in sealed.cap, sealed.cap
-    assert "the egress proxy in `egress/`" in (REPO / PAGE).read_text(encoding="utf-8")
+    assert "the egress proxy in `sandbox/egress/`" in (REPO / PAGE).read_text(encoding="utf-8")

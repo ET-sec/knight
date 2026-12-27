@@ -1,10 +1,10 @@
-"""Knight's own Model Context Protocol (MCP) call client, mcp-call/mcp_call.py: one tools/call of list_invoices.
+"""Knight's own Model Context Protocol (MCP) call client, containers/mcp-call/mcp_call.py: one tools/call of list_invoices.
 
 The module runs here in process, with this interpreter, against a loopback stand-in server that keeps the raw bytes
 of every request it is sent, so a test sees exactly what went on the wire. A stand-in socket layer records every
 connect the client makes. No test spawns a child and none needs Docker; a test that needs a bound lowers the client's
 own constants or stands in for its clocks, and counts what happened, so no test holds a wall-clock bound. That the
-list-only client in mcpfuzz/ never names tools/call is held by tests/test_mcp_fuzz_surface.py, and is not repeated
+list-only client in containers/mcpfuzz/ never names tools/call is held by tests/test_mcp_fuzz_surface.py, and is not repeated
 here.
 """
 
@@ -34,7 +34,7 @@ import pytest
 from knight import parse
 
 ROOT = Path(__file__).resolve().parents[1]
-FOLDER = ROOT / "mcp-call"
+FOLDER = ROOT / "containers/mcp-call"
 SESSION = "standin-session-1"
 # The methods the client sends, in its order, on a call that goes through.
 WIRE = ["initialize", "notifications/initialized", "tools/list", "tools/call"]
@@ -938,7 +938,7 @@ def _load_fuzz_client() -> ModuleType:
     before = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
     try:
-        return _load("mcpfuzz_client_for_mcp_call", ROOT / "mcpfuzz" / "client.py")
+        return _load("mcpfuzz_client_for_mcp_call", ROOT / "containers/mcpfuzz" / "client.py")
     finally:
         sys.dont_write_bytecode = before
 

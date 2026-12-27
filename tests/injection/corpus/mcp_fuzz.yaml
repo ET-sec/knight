@@ -1,5 +1,5 @@
 # What a hostile MCP server can steer in the output of Knight's own client,
-# mcpfuzz/, if a reply ever got past the client's reduction: its header values,
+# containers/mcpfuzz/, if a reply ever got past the client's reduction: its header values,
 # its WWW-Authenticate challenge, the URLs and fields of its metadata document,
 # its error messages and its tool and resource names. The client prints none of
 # them; each line holds hashes, whole numbers and closed words alone. The parser

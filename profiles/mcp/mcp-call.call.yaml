@@ -4,7 +4,7 @@
 # typed arguments the profile sends, and only then sends one tools/call of
 # that tool. It presents no token. Field reference: docs/tools/mcp.md.
 #
-# Built by Knight from mcp-call/ (mcp_call.py, standard library only, base
+# Built by Knight from containers/mcp-call/ (mcp_call.py, standard library only, base
 # image by digest, pip, ensurepip and every shell removed). The client sends
 # only initialize, the initialized notification, tools/list and the one
 # tools/call. It answers no request the server makes of it, follows no
@@ -52,7 +52,7 @@ mode_input: port_profile
 # else; the gate checks the call carries it (catalog single_port) and that it
 # is the port of the call's mcp_servers entry.
 egress_port: port
-# The client runs under seccomp/mcp-call.json, Docker's default seccomp
+# The client runs under sandbox/seccomp/mcp-call.json, Docker's default seccomp
 # profile less the calls one process uses to trace or read another: a
 # Knight-built Python client with every shell removed has no use for them.
 seccomp: mcp-call

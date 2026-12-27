@@ -1,7 +1,7 @@
 """The knowledge base (KB) of milestone M7: weakness classes as typed data, and the strict reader that is its only door.
 
-kb/ holds one entry per Common Weakness Enumeration (CWE) class, kb/cwe-<number>.yaml, in the form `FORMAT` names
-and schemas/kb.schema.json describes. An entry names the class's sink import names and four fixed ids: an oracle, a
+config/kb/ holds one entry per Common Weakness Enumeration (CWE) class, config/kb/cwe-<number>.yaml, in the form `FORMAT` names
+and config/schemas/kb.schema.json describes. An entry names the class's sink import names and four fixed ids: an oracle, a
 policy, a harness template and a build recipe. The ids are names only, and no M7 code runs them. An entry holds no
 code and no prose beyond its title. Later commits rank sink candidates by exact KB ids through `by_sink`.
 
@@ -9,7 +9,7 @@ code and no prose beyond its title. Later commits rank sink candidates by exact 
 problem it meets, raising `KbError` with the file's name and a fixed reason that echoes nothing the file holds:
 
 - a symlink, a folder or any other file that is not a regular file;
-- a file that is not a .yaml file, except kb/README.md;
+- a file that is not a .yaml file, except config/kb/README.md;
 - a file over `MAX_BYTES`, or one that is not UTF-8;
 - YAML that does not parse, or holds one key twice (read with a loader that refuses it, as `knight.supply` does);
 - YAML that is not a mapping: a list, a string, a number or null;
@@ -97,13 +97,13 @@ _Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping
 
 
 def folder(root: Path | None = None) -> Path:
-    """kb/ in the checkout (`root`, by default the gate's root), where the entries live."""
+    """config/kb/ in the checkout (`root`, by default the gate's root), where the entries live."""
     if root is None:
         # Imported here, as knight.supply does: this module loads without the package's other dependencies.
         from knight.gate import repo_root
 
         root = repo_root()
-    return root / "kb"
+    return root / "config/kb"
 
 
 def _shown(name: str) -> str:
@@ -113,7 +113,7 @@ def _shown(name: str) -> str:
 
 def _read(path: Path) -> bytes:
     """The bytes of one regular file, never following a symlink, refusing one over MAX_BYTES."""
-    shown = f"kb/{_shown(path.name)}"
+    shown = f"config/kb/{_shown(path.name)}"
     info = path.lstat()
     if stat.S_ISLNK(info.st_mode):
         raise KbError(f"{shown}: a symlink")
@@ -180,7 +180,7 @@ def _entry(shown: str, data: bytes) -> Entry:
 
 
 def load(root: Path | None = None) -> dict[str, Entry]:
-    """Every entry in kb/, keyed and ordered by id; raises KbError on the first problem, so none is used then."""
+    """Every entry in config/kb/, keyed and ordered by id; raises KbError on the first problem, so none is used then."""
     where = folder(root)
     try:
         info = where.lstat()
@@ -190,7 +190,7 @@ def load(root: Path | None = None) -> dict[str, Entry]:
         raise KbError("kb: not a folder")
     entries: dict[str, Entry] = {}
     for path in sorted(where.iterdir(), key=lambda each: each.name):
-        shown = f"kb/{_shown(path.name)}"
+        shown = f"config/kb/{_shown(path.name)}"
         data = _read(path)
         if path.name == README:
             continue

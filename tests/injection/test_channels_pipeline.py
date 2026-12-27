@@ -63,7 +63,7 @@ def signed(tmp_path):
     return path, public
 
 
-# garak/run runs only the module the call's probes input names, so garak's answer is a report of one probe of that
+# containers/garak/run runs only the module the call's probes input names, so garak's answer is a report of one probe of that
 # module, with a detector garak runs on it. The fixed-probes profile names garak_report_v1, and the run
 # loop fails a call whose report names another module, so a promptinject report for every planned module would fail
 # each latentinjection, web_injection and encoding call.
@@ -76,7 +76,7 @@ GARAK_PLUGINS = {
 
 
 def garak_answer(argv: list[str], document: bytes) -> bytes:
-    """`document`, the promptinject report families.garak_output prints, as garak/run prints it for the module argv
+    """`document`, the promptinject report families.garak_output prints, as containers/garak/run prints it for the module argv
     names after --probes: the same rows with that module's probe and detector."""
     probe, detector = GARAK_PLUGINS[argv[argv.index("--probes") + 1]]
     rows = [json.loads(line) for line in document.splitlines()]

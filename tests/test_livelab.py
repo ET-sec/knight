@@ -758,7 +758,7 @@ def test_the_m3b_exit_tests_make_ready_every_image_a_call_on_knight_net_can_run(
     # are refused ... holder was not built there". Every call that carries an id runs its tool under a holder of its
     # own (src/knight/container.py HOLDER_FOLDER), and the exit test's hand-written lists of images made ready for
     # knight-net left the holder out. The list now comes from images.net_images(), which the export and
-    # vm/knight-net.sh build read too; an image it names that is not a build folder would be left out of the list, and
+    # sandbox/vm/knight-net.sh build read too; an image it names that is not a build folder would be left out of the list, and
     # this fails. Runs off CI, since the exit module skips without the lab. Failed before its change: the exit module
     # had no net_images.
     import test_m3b_exit

@@ -1,13 +1,13 @@
 # Playwright browse profile for the web lane: one headless Chromium job on one
 # origin, with Chromium's own sandbox on. Field reference: docs/tools/web.md.
 #
-# Built by Knight from browser/ (Playwright pinned by version and hash, the
+# Built by Knight from containers/browser/ (Playwright pinned by version and hash, the
 # base image by digest). browse.py launches Chromium with its sandbox on by
 # name, in a fresh context with downloads and file choosers refused, and its
 # request handler aborts every request to another scheme, host or port; the
 # egress guard drops anything else anyway. The catalog marks this profile as
 # a browser (browser_profiles), so the gate runs it only on knight-net, in the
-# web lane. It runs under seccomp/browser.json, Docker's default profile with
+# web lane. It runs under sandbox/seccomp/browser.json, Docker's default profile with
 # the namespace calls Chromium's sandbox needs, and under runc: gVisor is
 # never named here.
 #

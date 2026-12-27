@@ -7,7 +7,7 @@
 # worked. Every probe body and header value is a constant of the
 # client. Field reference: docs/tools/mcp.md.
 #
-# Built by Knight from mcpfuzz/ (fuzz.py, client.py and checks.py, standard
+# Built by Knight from containers/mcpfuzz/ (fuzz.py, client.py and checks.py, standard
 # library only, base image by digest, pip, ensurepip and every shell removed).
 # The client never sends tools/call, follows no redirect and prints hashes,
 # counts, status codes and closed words, never a reply body or a header value.

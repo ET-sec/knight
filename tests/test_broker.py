@@ -1,10 +1,10 @@
-"""Knight's credential broker, `broker/serve.py`.
+"""Knight's credential broker, `sandbox/broker/serve.py`.
 
 The broker runs in a container of its own inside one call's egress guard. It reads the source's application
 programming interface (API) key once from standard input, serves the tool's requests on loopback one at a time, and
 forwards only the listed method and exact paths to the one address the gate approved, under the endpoint's
 certificate, with its own `Host` and `Authorization` headers. It stops when its standard input closes or its deadline
-passes. Each test here failed before this commit: `broker/serve.py` did not exist.
+passes. Each test here failed before this commit: `sandbox/broker/serve.py` did not exist.
 
 The tests run `serve.main` in a thread of the test process with three seams the production command line cannot
 reach: a listener bound on a free loopback port in place of port 9480, an upstream connector that dials a local
@@ -38,7 +38,7 @@ from pathlib import Path
 import pytest
 
 import dockerargv
-from knight import records, tools
+from knight import layout, records, tools
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
 
@@ -89,7 +89,7 @@ def expected_upstream(path: str = PATH, key: bytes = CANARY) -> bytes:
 
 def load_serve():
     spec = importlib.util.spec_from_file_location(
-        "knight_broker_serve", ROOT / "broker" / "serve.py"
+        "knight_broker_serve", ROOT / "sandbox/broker" / "serve.py"
     )
     mod = importlib.util.module_from_spec(spec)
     # No __pycache__ in the build folder: the image hash would leave it out, so a build refuses it.
@@ -1584,13 +1584,13 @@ def test_the_broker_listens_on_loopback_port_9480_only(serve, monkeypatch):
 
 
 def test_the_broker_image_runs_no_shell_and_as_its_own_user():
-    folder = ROOT / "broker"
+    folder = ROOT / "sandbox/broker"
     assert sorted(p.name for p in folder.iterdir()) == ["Dockerfile", "serve.py"]
     text = (folder / "Dockerfile").read_text()
     lines = [line for line in text.splitlines() if line and not line.startswith("#")]
     osint_from = next(
         line
-        for line in (ROOT / "osint" / "Dockerfile").read_text().splitlines()
+        for line in (ROOT / "containers/osint" / "Dockerfile").read_text().splitlines()
         if line.startswith("FROM")
     )
     assert lines[0] == osint_from and re.fullmatch(
@@ -1612,7 +1612,7 @@ def test_the_broker_image_runs_no_shell_and_as_its_own_user():
     assert "COPY --chmod=0555 serve.py /opt/knight/serve.py" in lines
     assert lines[-2:] == ["USER 65533:65533", 'ENTRYPOINT ["/opt/knight/serve.py"]']
     # A user no tool image uses, so a later guard rule can tell the broker from the tool.
-    for other in ROOT.glob("*/Dockerfile"):
+    for other in [layout.folder(name, ROOT) / "Dockerfile" for name in layout.holding(ROOT)]:
         if other.parent.name != "broker":
             assert "65533" not in other.read_text(), other
     assert (folder / "serve.py").read_text().startswith("#!/usr/local/bin/python\n")
@@ -2276,7 +2276,7 @@ def test_the_harness_bounds_and_codes_are_the_brokers(kb, serve):
     )
     assert kb.MAX_REPLY <= serve.MAX_REPLY
     assert kb.MAX_INTERVAL == serve.MAX_INTERVAL == 3600
-    text = (ROOT / "broker" / "serve.py").read_text()
+    text = (ROOT / "sandbox/broker" / "serve.py").read_text()
     refusals = set(re.findall(r'Refused\("([a-z_]+)"\)', text)) | set(
         re.findall(r'self\.refuse\(conn, "([a-z_]+)"\)', text)
     )
@@ -2285,7 +2285,7 @@ def test_the_harness_bounds_and_codes_are_the_brokers(kb, serve):
     )
     assert set(kb.REFUSAL_CODES) == refusals and set(kb.ERROR_CODES) == errors
     assert set(kb.UID.split(":")) == {"65533"}
-    assert "USER " + kb.UID in (ROOT / "broker" / "Dockerfile").read_text()
+    assert "USER " + kb.UID in (ROOT / "sandbox/broker" / "Dockerfile").read_text()
 
 
 def test_the_broker_harness_is_a_security_module():

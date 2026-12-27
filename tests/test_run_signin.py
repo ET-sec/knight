@@ -612,7 +612,7 @@ def error_line(word):
 
 
 def _replay_words():
-    """signin/signin.py SIGNIN_ERRORS, read from its source, which is never imported here."""
+    """containers/signin/signin.py SIGNIN_ERRORS, read from its source, which is never imported here."""
     tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
     (value,) = [n.value for n in tree.body if isinstance(n, ast.Assign) and [getattr(t, "id", None) for t in n.targets] == ["SIGNIN_ERRORS"]]
     return ast.literal_eval(value)

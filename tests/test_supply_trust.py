@@ -413,7 +413,7 @@ def test_playwright_is_hash_only_and_exempt_by_name_with_its_pins_in_place():
     row = {r.tool: r for r in supply.trust_rows()}["playwright"]
     assert (row.kind, row.identity, row.key_file, row.cooldown_days) == ("pypi_hash", "", "", 7)
     assert "playwright" in supply.NO_IDENTITY_EXEMPT and supply.exempt(row)
-    browser = REPO / "browser"
+    browser = REPO / "containers/browser"
     assert supply._hashed_tree(browser) == []
     assert supply._digest_bases(browser) == []
     assert supply._fetches(browser) == []
@@ -425,7 +425,7 @@ def test_playwright_is_hash_only_and_exempt_by_name_with_its_pins_in_place():
     text = (REPO / "config" / "supply" / "trust.yaml").read_text(encoding="utf-8")
     comment = text.split("  - tool: playwright", 1)[0].rsplit("cooldown_days", 1)[1]
     assert "2026-11-13: no publisher identity is checked for Playwright" in " ".join(comment.replace("#", " ").split())
-    # The catalog names browser/ as Playwright's wrapper, so the folder takes a lock,
+    # The catalog names containers/browser/ as Playwright's wrapper, so the folder takes a lock,
     # and the lock passes the pin check of its hash-only row.
     assert supply.locked_folders()["browser"] == "playwright"
     assert supply.lock_problems() == []

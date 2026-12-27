@@ -31,7 +31,7 @@ RESPONSE = b"HTTP/1.1 200 OK\r\nSet-Cookie: s=KNIGHTPLANTCOOKIE\r\nContent-Lengt
 
 
 def frame(kind: bytes, body: bytes) -> bytes:
-    """One frame as egress/serve.py writes it on its standard output: its length, its kind, its body."""
+    """One frame as sandbox/egress/serve.py writes it on its standard output: its length, its kind, its body."""
     return (1 + len(body)).to_bytes(4, "big") + kind + body
 
 
@@ -320,7 +320,7 @@ def test_proxied_bytes_do_not_count_toward_the_calls_output_cap(verified, home, 
 def replay_root(tmp_path, monkeypatch):
     """A copy of the repository in which the replay profile opts in to the proxy, read in place of the checkout."""
     root = tmp_path / "repo"
-    for name in ("catalog", "profiles", "guard", "holder", "nmap", "zap", "replay", "egress", "wrapper", "seccomp"):
+    for name in ("catalog", "profiles", "sandbox/guard", "sandbox/holder", "containers/nmap", "containers/zap", "containers/replay", "sandbox/egress", "sandbox/wrapper", "sandbox/seccomp"):
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     path = root / "profiles" / "web" / "replay.request.yaml"
@@ -926,7 +926,7 @@ def test_the_reply_parser_caps_each_line_and_reads_a_whitespace_value_under_the_
 
 def test_the_reply_parsers_trailer_walk_bounds_the_trailer_without_materialising_it():
     # The harness reply parser walks a chunked reply's trailer one line at a time from
-    # an index, with no slice copy, exactly as egress/serve.py _chunked_whole now does. The old `raw[at:].split(b"\r\n")`
+    # an index, with no slice copy, exactly as sandbox/egress/serve.py _chunked_whole now does. The old `raw[at:].split(b"\r\n")`
     # built the whole tail and one bytes object per trailer line (~12x its bytes measured here), so a target's chunked
     # reply with a trailer of tiny lines drove knightd's own (uncapped) memory to many times the reply. Before row 10 the
     # proxy's 128 MiB cgroup OOM-killed it on the same trailer and the reply never reached this parse; the allocation-free

@@ -1,6 +1,6 @@
 """knight-net's template and build phase are knight-re's, with a rootless Docker daemon and no second runtime.
 
-These read the files in vm/ and start nothing: the template, the provisioning and the wrapper run only on the Mac
+These read the files in sandbox/vm/ and start nothing: the template, the provisioning and the wrapper run only on the Mac
 (docs/runtime.md). Decision 0020, as amended, says what knight-net is.
 """
 
@@ -25,7 +25,7 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-VM = ROOT / "vm"
+VM = ROOT / "sandbox/vm"
 
 # The one socket forward knight-net's template names in place of knight-re's: Lima's own rootless line, to the same
 # host path, so the Mac finds the daemon where it finds knight-re's.
@@ -56,7 +56,7 @@ SCRIPT_DOCKER_PACKAGES = {
 PACKAGES = " ".join([*(f"{name}={DOCKER_PINS[name]}" for name in DOCKER_ORDER), "uidmap", "dbus-user-session"])
 UNITS = "docker.service docker.socket containerd.service containerd.socket"
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
-# The fixed root probes vm/knight-net.sh probe may run, one file each in vm/probes/.
+# The fixed root probes sandbox/vm/knight-net.sh probe may run, one file each in sandbox/vm/probes/.
 PROBES = {"no-host-folder", "no-route", "no-dns", "no-listener", "no-udp", "no-turn"}
 # What turns knight-re's wrapper into knight-net's before the line diff: the name (and with it the template), the
 # build phase's script, and the calls a run boot has served.
@@ -441,7 +441,7 @@ def test_provision_net_ends_when_both_rootful_paths_stay_gone(tmp_path):
 
 
 # What each of its four items holds.
-SECOND_BUILD = "this guest already holds a rootless Docker daemon; build runs once per instance: vm/knight-net.sh delete, then create"
+SECOND_BUILD = "this guest already holds a rootless Docker daemon; build runs once per instance: sandbox/vm/knight-net.sh delete, then create"
 GENERIC_NAME = "a Unix socket named for docker or containerd listens before the rootless daemon exists; the build stops"
 
 
@@ -626,7 +626,7 @@ def test_provision_net_installs_rootless_docker_from_the_signed_repository_and_n
     text = path.read_text()
     lines = code(path)
     assert subprocess.run(["/bin/sh", "-n", str(path)], capture_output=True, check=False).returncode == 0
-    assert path.stat().st_mode & 0o111, "vm/provision-net.sh is executable, as vm/provision.sh is"
+    assert path.stat().st_mode & 0o111, "sandbox/vm/provision-net.sh is executable, as sandbox/vm/provision.sh is"
     # Docker's signed apt repository, set up line for line as knight-re's build phase sets it up.
     rootful = code(VM / "provision.sh")
     end = next(i for i, line in enumerate(rootful) if line.startswith("apt-get install -y -q docker-ce"))
@@ -683,16 +683,16 @@ def test_the_knight_net_wrapper_differs_from_knight_re_only_in_its_name_and_its_
     path = VM / "knight-net.sh"
     lines = path.read_text().splitlines()
     assert syntax_ok(path)
-    assert path.stat().st_mode & 0o111, "vm/knight-net.sh is executable, as vm/knight-re.sh is"
+    assert path.stat().st_mode & 0o111, "sandbox/vm/knight-net.sh is executable, as sandbox/vm/knight-re.sh is"
     assert lines[0] == "#!/bin/sh" and lines[1].startswith("# knight-net: ")
     # The usage an unknown command prints is lines 3 to 13: one line for each command, probe, turn and unturn among
     # them.
     usage = lines[3:13]
-    assert all(line.startswith("#   vm/knight-net.sh ") for line in usage), usage
+    assert all(line.startswith("#   sandbox/vm/knight-net.sh ") for line in usage), usage
     words = {line.split()[2] for line in usage}
     assert words == {"create", "build", "start", "stop", "delete", "update", "status", "probe", "turn", "unturn"}
-    assert any(line.startswith("#   vm/knight-net.sh probe <name> ") for line in usage)
-    assert any(line.startswith("#   vm/knight-net.sh turn <address> <port> ") for line in usage)
+    assert any(line.startswith("#   sandbox/vm/knight-net.sh probe <name> ") for line in usage)
+    assert any(line.startswith("#   sandbox/vm/knight-net.sh turn <address> <port> ") for line in usage)
     rewritten = (VM / "knight-re.sh").read_text()
     for old, new in RENAME:
         rewritten = rewritten.replace(old, new)
@@ -726,6 +726,35 @@ def test_the_knight_net_wrapper_differs_from_knight_re_only_in_its_name_and_its_
     assert t4 == "replace" and old4 == [USAGE % "10"] and new4 == ['  probe) probe "${2:-}" ;;', *TURN_ARMS, USAGE % "13"], hunks[9]
 
 
+@pytest.mark.parametrize("name", ["knight-net", "knight-re"])
+@pytest.mark.parametrize("config", ["the same", "older", "a link", "missing"])
+def test_a_machine_made_from_another_template_is_refused_with_the_commands_that_make_it_anew(tmp_path, name, config):
+    # The move of the build folders changed a comment of both templates, so every machine made before it is refused.
+    # Failed before: the refusal said "review the change, then update" and nothing of a machine an update left behind.
+    script = VM / f"{name}.sh"
+    lines = code(script)
+    start = next(i for i, line in enumerate(lines) if "lima.yaml" in line and "cmp -s" in line)
+    end = next(i for i in range(start, len(lines)) if lines[i].strip() == "fi")
+    machine = tmp_path / "machine"
+    machine.mkdir()
+    template = (VM / f"{name}.yaml").read_bytes()
+    if config == "a link":
+        (machine / "lima.yaml").symlink_to(VM / f"{name}.yaml")
+    elif config != "missing":
+        (machine / "lima.yaml").write_bytes(template if config == "the same" else b"# A comment an older Knight had.\n" + template)
+    body = [f"HERE={shlex.quote(str(VM))}", f"dir={shlex.quote(str(machine))}", next(line for line in lines if line.startswith("die() ")), *lines[start:end + 1], "echo started"]
+    run = subprocess.run(["/bin/sh", "-c", "\n".join(body)], capture_output=True, text=True, check=False)
+    if config == "the same":
+        assert (run.returncode, run.stdout) == (0, "started\n"), run.stderr
+        return
+    assert run.returncode != 0 and run.stdout == ""
+    said = run.stderr
+    assert "as after an update of Knight" in said and "so it is not started" in said, said
+    assert said.index(f"sandbox/vm/{name}.sh delete") < said.index(f"sandbox/vm/{name}.sh create") < said.index("build and start"), said
+    page = (ROOT / "docs" / "runtime.md").read_text(encoding="utf-8")
+    assert f"anew with `sandbox/vm/{name}.sh delete` and `sandbox/vm/{name}.sh create`, then run `build` and `start`" in page
+
+
 def neighbour_check(path: Path) -> tuple[list[str], int, str]:
     """boot's lines, and where and what its check for the other VM's host agent is."""
     boot = commands(function(path, "boot"))
@@ -738,12 +767,12 @@ def test_each_wrapper_refuses_to_boot_beside_the_other_vm():
     for name, other in (("knight-re", "knight-net"), ("knight-net", "knight-re")):
         path = VM / f"{name}.sh"
         assert syntax_ok(path)
-        assert f"\\/{other}\\/ha\\.pid$/" in path.read_text(), f"vm/{name}.sh boots beside {other}"
+        assert f"\\/{other}\\/ha\\.pid$/" in path.read_text(), f"sandbox/vm/{name}.sh boots beside {other}"
         boot, start, block = neighbour_check(path)
         # Any Lima host agent whose pidfile is the other VM's, under any Lima home, read the way agents reads its own.
         assert '$2 ~ /(^|\\/)limactl$/ && $3 == "hostagent"' in block and '$i == "--pidfile"' in block
         assert f"$(i + 1) ~ /\\/{other}\\/ha\\.pid$/" in block and "END { exit !found }" in block
-        assert f'die "{other} is running; vm/{other}.sh stop first (both VMs do not fit in memory)"' in block
+        assert f'die "{other} is running; sandbox/vm/{other}.sh stop first (both VMs do not fit in memory)"' in block
         # Refused before the stamp, the markers and the start, as the Docker Desktop refusal is.
         desktop = next(i for i, line in enumerate(boot) if line.startswith("  if desktop_running; then die "))
         markers = boot.index('  rm -f "$dir/run.marker" "$dir/build.marker"')
@@ -1068,7 +1097,7 @@ def whole_load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tars: dict[str, 
                on_load: Callable[[Path], str] | None = None,
                cp: str = FAKE_CP,
                mktemp: str | None = None) -> tuple[subprocess.CompletedProcess[str], list[tuple[str, str]], Path]:
-    """vm/knight-net.sh's whole load, run by /bin/sh, over an export folder beside LIMA_HOME holding `tars` and their
+    """sandbox/vm/knight-net.sh's whole load, run by /bin/sh, over an export folder beside LIMA_HOME holding `tars` and their
     manifest, all the operator's alone. A stand-in docker logs the SHA-256 and path of each file it is given to load.
     `on_wait` makes the socket appear only at the wait's first sleep, after it calls on_wait(folder) and runs the shell
     it returns; `on_checked` runs the shell on_checked(folder) returns once the last tar in the folder is hashed;
@@ -1617,7 +1646,7 @@ def test_the_boot_probe_refuses_without_nc_without_ifconfig_and_without_an_addre
 
 # The turn, one fixed root script in the guest per off-lab call. The wrapper's
 # turn and unturn hold the address and port to one IPv4 literal and one port before anything reaches limactl's command
-# line, then run vm/net-turn.sh as root through the probe's path, which checks them again and reads its chain back.
+# line, then run sandbox/vm/net-turn.sh as root through the probe's path, which checks them again and reads its chain back.
 TURN_ARMS = [
     "  turn)",
     '    [ $# -eq 3 ] || die "turn takes an address and a port"',
@@ -1709,7 +1738,7 @@ with open(state_path, "w") as f:
 
 @pytest.fixture
 def guest(tmp_path):
-    """Run vm/net-turn.sh as the guest's root would, with the stand-in iptables first on PATH; returns a runner, the
+    """Run sandbox/vm/net-turn.sh as the guest's root would, with the stand-in iptables first on PATH; returns a runner, the
     table's state and the log of iptables calls."""
     bin_ = tmp_path / "bin"
     bin_.mkdir()
@@ -1739,7 +1768,7 @@ def test_the_turn_script_is_one_fixed_root_script_that_names_one_chain_the_relay
     lines = code(TURN)
     assert f"CHAIN={CHAIN}" in lines and "ALIAS=192.168.5.2" in lines and f"RELAY_PORT={netrelay.RELAY_PORT}" in lines
     assert ipaddress_in("192.168.5.2", netrelay.LIMA_NETWORK)
-    # The nat table's `OUTPUT`, one chain, one `DNAT` rule; nothing of guard/, no other table, no fetch or install.
+    # The nat table's `OUTPUT`, one chain, one `DNAT` rule; nothing of sandbox/guard/, no other table, no fetch or install.
     joined = "\n".join(lines)
     assert "guard" not in joined and not re.search(r"\b(curl|wget|apt|apt-get|docker|pip|python3)\b", joined)
     tables = re.findall(r"iptables -t (\S+)", joined)
@@ -1952,7 +1981,7 @@ def test_knight_net_starts_under_its_own_run_profile_and_refuses_anything_on_the
     assert '-f "$HERE/sandbox-run.sb"' in "\n".join(commands(function(path, "probe")))
     # The usage says which profile start boots under.
     usage = path.read_text().splitlines()[3:11]
-    assert next(line for line in usage if line.startswith("#   vm/knight-net.sh start ")).endswith("start under sandbox-net-run.sb (sandbox-run.sb plus the net relay's one loopback port)")
+    assert next(line for line in usage if line.startswith("#   sandbox/vm/knight-net.sh start ")).endswith("start under sandbox-net-run.sb (sandbox-run.sb plus the net relay's one loopback port)")
 
 
 # The tests cut a probe's Python out of its heredoc
@@ -2138,7 +2167,7 @@ def runs_when_loaded(node: ast.stmt) -> list[ast.AST]:
 
 
 def no_udp(tmp_path: Path) -> ModuleType:
-    """The Python of vm/probes/no-udp.sh as a module. It is loaded only after its top level is seen to hold nothing
+    """The Python of sandbox/vm/probes/no-udp.sh as a module. It is loaded only after its top level is seen to hold nothing
     but the probe's own imports, constants, definitions and a `__main__` guard last, no decorator or call but
     LOAD_CALLS anywhere Python evaluates when it loads, and nothing that binds a name of LOAD_NAMES or a name that
     starts and ends with two underscores, so loading it sends no datagram. An augmented or annotated assignment is

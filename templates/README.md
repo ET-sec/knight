@@ -36,7 +36,7 @@ Every template leaves governing law and jurisdiction blank as [governing law: __
 
 ## How the templates map to the scope file
 
-The scope file is described in [../docs/scope.md](../docs/scope.md) and checked against [../schemas/scope.schema.json](../schemas/scope.schema.json). The policy gate ([../policy/gate.rego](../policy/gate.rego)) reads it on every tool call. The table shows where each scope field comes from.
+The scope file is described in [../docs/scope.md](../docs/scope.md) and checked against [../schemas/scope.schema.json](../config/schemas/scope.schema.json). The policy gate ([../policy/gate.rego](../policy/gate.rego)) reads it on every tool call. The table shows where each scope field comes from.
 
 | Scope field | Comes from | Read by the gate today |
 |-------------|------------|------------------------|

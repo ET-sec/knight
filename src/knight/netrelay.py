@@ -14,7 +14,7 @@ The relay reads nothing it carries, never looks up a name, and only copies bytes
 another live listener share its port. A port that is taken is a refusal,
 never a move to another port. It ends on a `close` line, on SIGTERM or SIGINT, and when its standard input reaches its
 end. Its input is a pipe from the run loop that started it, so a run loop that dies, even by SIGKILL, ends the relay
-too. On macOS it runs under its own sandbox profile, vm/sandbox-netrelay.sb: deny by default, outbound TCP to the
+too. On macOS it runs under its own sandbox profile, sandbox/vm/sandbox-netrelay.sb: deny by default, outbound TCP to the
 approved port only, its one listener, no file writes and no new process.
 
 Residual (plan D, R1): while a call is open, any process on this machine that connects to 127.0.0.1:RELAY_PORT reaches
@@ -44,10 +44,10 @@ import time
 from collections.abc import Callable
 from types import FrameType
 
-from knight import guard
+from knight import guard, layout
 
 # The one loopback port the relay listens on and knight-net's run profile opens (plan D, decision 3): next to Lima's
-# pinned SSH forwarder port, 60022. vm/sandbox-netrelay.sb names the same number, and tests/test_netrelay.py reads
+# pinned SSH forwarder port, 60022. sandbox/vm/sandbox-netrelay.sb names the same number, and tests/test_netrelay.py reads
 # both.
 RELAY_PORT = 60023
 LISTEN = "127.0.0.1"
@@ -67,7 +67,7 @@ LOCAL_DIAL_ERRNOS = frozenset({errno.ENETUNREACH, errno.ENETDOWN, errno.EADDRNOT
 EXIT_REFUSED = 2
 EXIT_TAKEN = 3
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
-PROFILE = ("vm", "sandbox-netrelay.sb")  # under the checkout the gate reads (gate.repo_root)
+PROFILE = ("vm", "sandbox-netrelay.sb")  # the folder's short name (layout.folder) and the file, under gate.repo_root
 
 
 class RelayError(Exception):
@@ -330,7 +330,7 @@ def default_gateways(platform: str | None = None) -> frozenset[ipaddress.IPv4Add
 
 
 def sandboxed_argv(address: str, port: int, *, python: str | None = None, deadline: float | None = None) -> list[str]:
-    """The command that starts one call's relay under its own profile, vm/sandbox-netrelay.sb, on macOS.
+    """The command that starts one call's relay under its own profile, sandbox/vm/sandbox-netrelay.sb, on macOS.
 
     The profile's two parameters come first. `PYTHON` is the one program the profile lets sandbox-exec start, as a
     literal path, and sandbox-exec starts the interpreter by its resolved path, so `PYTHON` is the interpreter's real
@@ -353,7 +353,7 @@ def sandboxed_argv(address: str, port: int, *, python: str | None = None, deadli
         raise RelayError(f"the relay's interpreter {given!r} resolves to {real!r}, which is not a program this user may run")
     from knight.gate import repo_root
 
-    profile = repo_root().joinpath(*PROFILE)
+    profile = layout.folder(PROFILE[0], repo_root()) / PROFILE[1]
     if not profile.is_file():
         raise RelayError(f"the relay's sandbox profile {profile} is not there, and the relay never runs without it")
     return [SANDBOX_EXEC, "-D", f"PYTHON={real}", "-D", f"PORT={port}", "-f", str(profile),

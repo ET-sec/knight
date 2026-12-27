@@ -24,7 +24,7 @@ How each case is asserted:
   which smugglex 0.4.0 names te-cl; its cl-te check, the TE.CL probe, is not vulnerable. On 8081 no record is
   vulnerable. Each check's verdict and confidence, cl-edge's low-confidence report among them, goes in the run's
   record and is asserted no further.
-- WCVS: the wrapper (wcvs/cache.py) exits 0 only when its key check passed and WCVS left a finished report, so exit 0 and
+- WCVS: the wrapper (containers/wcvs/cache.py) exits 0 only when its key check passed and WCVS left a finished report, so exit 0 and
   the proxy's counts line are the key check. Its report goes through parse.wcvs_json_v1. The wrapper hands WCVS one URL,
   the edge's root, with no crawl, and a record keeps no path, only the technique, so the case is read by the technique
   WCVS reports it under: the unkeyed header as a vulnerable forwarding or headers record that counts a reflection.
@@ -164,7 +164,7 @@ def run_tool(key: str, folder: str, prof: dict[str, Any], address: str, port: in
         out = livelab.docker(
             "run", "--rm", "--name", tool, "--network", f"container:{name}", "--read-only",
             "--tmpfs", f"/tmp:rw,noexec,nosuid,size={prof['tmp_mb']}m", "--user", "65534:65534", "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges:true", "--security-opt", f"seccomp={ROOT / 'seccomp' / (prof['seccomp'] + '.json')}",
+            "--security-opt", "no-new-privileges:true", "--security-opt", f"seccomp={ROOT / 'sandbox/seccomp' / (prof['seccomp'] + '.json')}",
             "--memory", prof["memory"], "--pids-limit", str(prof["pids"]), "--cpus", "1", tag, *flags,
             text=False, timeout=prof["timeout_seconds"] + 60,
         )

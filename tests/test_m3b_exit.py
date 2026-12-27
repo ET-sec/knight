@@ -13,8 +13,8 @@
 
 On Linux knight-net is the CI stand-in of tests/test_lab.py, copied here: a LIMA_HOME whose knight-net socket links to
 the lanes daemon's, accepted only beside the root owned CI runner marker, with the real anchor seams set back for the
-whole test. On macOS it is the real knight-net VM, started by vm/knight-net.sh, and the test runs only with
-KNIGHT_NET_TESTS=1 as well; its images are loaded there by vm/knight-net.sh build. The Mac's lanes daemon is Docker
+whole test. On macOS it is the real knight-net VM, started by sandbox/vm/knight-net.sh, and the test runs only with
+KNIGHT_NET_TESTS=1 as well; its images are loaded there by sandbox/vm/knight-net.sh build. The Mac's lanes daemon is Docker
 Desktop, which is quit before knight-net starts, so the macOS mode never asks it anything: it checks
 confine.net_problems() first, and seeds each home from the tools folder KNIGHT_NET_TOOLS names, which bring-up step 1's
 `knight tools install` wrote, in place of livelab's install (tests/test_livelab.py runs this mode against fakes).
@@ -65,7 +65,7 @@ def net_images() -> tuple[str, ...]:
     """Every image a call on knight-net can run, by build folder, as images.net_images() reads it from the profiles:
     the web tools, the resolver, the egress guard and the holder every call that carries an id runs its tool under
     (OOM-FC). The CI stand-in makes each ready on the lanes daemon before knight-net's socket names it; on the Mac
-    vm/knight-net.sh build loaded each, and no build runs on knight-net. tests/test_livelab.py fails when this leaves out
+    sandbox/vm/knight-net.sh build loaded each, and no build runs on knight-net. tests/test_livelab.py fails when this leaves out
     an image images.net_images() names."""
     return tuple(name for kind, name in images.net_images() if kind == "build")
 
@@ -85,7 +85,7 @@ def knight_net(tmp_path, monkeypatch):
     daemons.lanes() reads that socket as knight-net's and refuses, as it should, so no helper resolves it again."""
     if sys.platform == "darwin":
         if os.environ.get("KNIGHT_NET_TESTS") != "1":
-            pytest.skip("on macOS knight-net is its own VM, started by vm/knight-net.sh; set KNIGHT_NET_TESTS=1 with it running")
+            pytest.skip("on macOS knight-net is its own VM, started by sandbox/vm/knight-net.sh; set KNIGHT_NET_TESTS=1 with it running")
         monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
         yield mac_net(), [], None
         return
@@ -122,7 +122,7 @@ def knight_net(tmp_path, monkeypatch):
 def mac_net() -> daemons.Daemon:
     """The real knight-net on the Mac with Juice Shop up on it, reached alone. The lanes daemon there is Docker
     Desktop, and knight-net refuses every call while Docker Desktop's VM runs beside it, so nothing here asks the lanes
-    daemon: vm/knight-net.sh build loaded the images, which ensure only looks up there, and up_net starts Juice Shop."""
+    daemon: sandbox/vm/knight-net.sh build loaded the images, which ensure only looks up there, and up_net starts Juice Shop."""
     problems = confine.net_problems()
     assert problems == [], f"knight-net cannot run a call now: {problems}"
     net = lab.net_daemon()
@@ -140,7 +140,7 @@ def mac_tools() -> dict[str, bytes]:
     from knight import supply
 
     if os.environ.get("KNIGHT_NET_TESTS") != "1":
-        pytest.skip("on macOS knight-net is its own VM, started by vm/knight-net.sh; set KNIGHT_NET_TESTS=1 with it running")
+        pytest.skip("on macOS knight-net is its own VM, started by sandbox/vm/knight-net.sh; set KNIGHT_NET_TESTS=1 with it running")
     folder = os.environ.get(NET_TOOLS)
     if not folder:
         pytest.fail(f"set {NET_TOOLS} to the tools folder knight tools install wrote in bring-up step 1, such as ~/.knight/tools", pytrace=False)

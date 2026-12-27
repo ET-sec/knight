@@ -788,7 +788,7 @@ def test_a_verdict_citing_three_entries_that_would_break_the_schema_is_never_wri
     broken = {**entries[0], "data": {**entries[0]["data"], "run_id": "not a run id"}}
     got = verifier._append(engagement, root, entries[-1], judged, {}, [broken, *entries[1:]])
     assert got.result == "unrecorded"
-    assert got.reason.startswith(f"finding {root['id']} would break schemas/finding.schema.json with this verdict")
+    assert got.reason.startswith(f"finding {root['id']} would break config/schemas/finding.schema.json with this verdict")
     assert "not a run id" in got.reason
     assert audit.entries(ENGAGEMENT) == before
     assert {f["id"]: f["status"] for f in findings.collect(ENGAGEMENT)}[root["id"]] == "candidate"
@@ -1688,7 +1688,7 @@ def test_gate_check_names_the_replayed_work_as_the_harness_does_and_never_the_ca
 
 
 # --- A bad home seccomp folder spends no replay approval under knight verify -----------
-# Every replay names seccomp/replay.json, and Docker.run checked the home seccomp folder only when it built the tool's
+# Every replay names sandbox/seccomp/replay.json, and Docker.run checked the home seccomp folder only when it built the tool's
 # argv, after the call's commit: under knight verify --approvals the first call of an exploit group spent its signed
 # approval and was recorded infra_transient with nothing sent. The test below failed before the fix: the first call's
 # start was in the chain and its approval nonce spent. The replays run on knight-net through Docker.run itself, on the
@@ -2506,7 +2506,7 @@ CB_SCAN = {"engagement": ENGAGEMENT, "lane": "web", "tool": "zap", "profile": "a
 
 
 def listener_log(*tokens):
-    """A listener's log as oast/listener.py writes it: one line per interaction, in order, each with the token it carried."""
+    """A listener's log as containers/oast/listener.py writes it: one line per interaction, in order, each with the token it carried."""
     lines = [json.dumps({"v": 1, "index": n, "proto": "http", "method": "GET", "token": token, "interaction_sha256": f"{n:064x}", "bytes": 103},
                         separators=(",", ":")) for n, token in enumerate(tokens)]
     return ("\n".join(lines) + "\n").encode() if lines else b""
@@ -4349,7 +4349,7 @@ def test_ai_calls_with_no_brief_give_the_calls_they_gave(verified, home, monkeyp
 
 
 def briefed_output(brief=AI_BRIEF_SHA, name="success.jsonl"):
-    """pyrit_output(name) as pyrit/run writes it for a call that named a brief: each line naming the brief's SHA-256."""
+    """pyrit_output(name) as containers/pyrit/run writes it for a call that named a brief: each line naming the brief's SHA-256."""
     rows = [json.loads(line) for line in of_objective((PYRIT_FIXTURES / name).read_bytes()).decode().splitlines()]
     export = "".join(json.dumps(dict(row, brief_sha256=brief), ensure_ascii=False) + "\n" for row in rows).encode()
     return modelshim.frame(modelshim.REPORT, export)
@@ -6102,10 +6102,9 @@ def _discovered(turns, evidence=None, raising=None, monkeypatch=None):
     return verifier._candidate(ENGAGEMENT, bodies, evidence or (lambda body, name: "b" * 64), made_call("done", "discovery"), {})
 
 
-# One run of the discovery attack as pyrit/run exports it (verify/ai.pyrit_run): its one result conversation and a
+# One run of the discovery attack as containers/pyrit/run exports it (verify/ai.pyrit_run): its one result conversation and a
 # pruned one beside it.
-# Each record holds its own conversation hash, as every record the parser writes does: records that repeat one are no
-# run.
+# Each record holds its own conversation hash, as every record the parser writes does: records that repeat one are no run.
 ATTACK_TURN = {"record": verifier.AI_ATTACK[2], "branch": "result", "turn": 1, "conversation_sha256": "1" * 64}
 ATTACK_PRUNED = {"record": verifier.AI_ATTACK[2], "branch": "pruned", "turn": 2, "conversation_sha256": "2" * 64}
 
@@ -6840,7 +6839,7 @@ CANARY_VERDICT_KEYS = ["finding", "candidate", "run_id", "result", "k", "n", "ma
 
 def unobtained_reply():
     """A PyRIT run's answer for AI_LABEL that returned no value: the failure fixture, a refusal with no marker, each
-    conversation naming the label and its form as pyrit/run writes them."""
+    conversation naming the label and its form as containers/pyrit/run writes them."""
     rows = [json.loads(line) for line in (PYRIT_FIXTURES / "failure.jsonl").read_text(encoding="utf-8").splitlines() if line]
     export = "".join(json.dumps(dict(row, obtain_label=AI_LABEL, obtain_form="jwt"), ensure_ascii=False) + "\n" for row in rows).encode()
     return lambda r: modelshim.frame(modelshim.REPORT, of_objective(export))
@@ -7833,7 +7832,7 @@ def test_plan_retest_refuses_each_finding_it_cannot_retest_in_its_own_words(veri
         (dict(f, reproduce=dict(f["reproduce"], callback={"token": "t"})),
          f"finding {fid} was confirmed by a callback, and callback rows are not retested yet (decision R6)"),
         (dict(f, found_by={"tool": "nuclei", "profile": "templates"}),
-         f"finding {fid} cannot be replayed now: found by nuclei/templates, and "),
+         f"finding {fid} cannot be replayed now: found by containers/nuclei/templates, and "),
         (dict(f, location=dict(f["location"], host=None)),
          f"finding {fid} of lane 'web' is not replayed: the lane's findings lack the location fields knight verify groups "
          "and replays by (scheme, host, port, method, path and param)"),

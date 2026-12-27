@@ -49,7 +49,7 @@ import dockerinfo
 import fakebackend
 import gitrepo
 import sealed
-from knight import audit, cli, commit, credential, daemons, dispatch, doctor, evidence, failure, gate, graph, images, keystore, observe, osint, osint_parse, parse, parsers, paths, profile, reconcile, records, run, scope, supply
+from knight import audit, cli, commit, credential, daemons, dispatch, doctor, evidence, failure, gate, graph, images, keystore, layout, observe, osint, osint_parse, parse, parsers, paths, profile, reconcile, records, run, scope, supply
 from knight import broker as kbroker
 from test_observe import inflight_writes
 from test_run import UNBUILT, UNBUILT_TEXT, unbuilt_entry
@@ -668,13 +668,13 @@ def test_a_multibyte_character_split_across_two_strings_decodes_whole():
     assert ranges == ["192.0.2.0/24"]
 
 
-# --- the fetcher (osint/fetch.py) ------------------------------------------------------
+# --- the fetcher (containers/osint/fetch.py) ------------------------------------------------------
 
 
 def fetcher():
     import sys
 
-    spec = importlib.util.spec_from_file_location("osint_fetch", ROOT / "osint" / "fetch.py")
+    spec = importlib.util.spec_from_file_location("osint_fetch", ROOT / "containers/osint" / "fetch.py")
     mod = importlib.util.module_from_spec(spec)
     # No __pycache__ in the build folder: the image hash would leave it out, so a build refuses it.
     before = sys.dont_write_bytecode
@@ -4812,7 +4812,7 @@ def test_destination_takes_only_an_https_address_on_the_guards_port(url, ok):
 def crtsh_with_effect(tmp_path, monkeypatch):
     """A copy of the gate and catalog where crt.sh carries a never-auto effect, as a source that verifies a found secret would."""
     root = tmp_path / "gate-root"
-    for part in ("policy", "catalog", "schemas", "config"):
+    for part in ("policy", "catalog", "config/schemas", "config"):
         shutil.copytree(ROOT / part, root / part)
     cat = root / "catalog" / "tools.yaml"
     data = yaml.safe_load(cat.read_text())
@@ -4825,8 +4825,8 @@ def crtsh_with_effect(tmp_path, monkeypatch):
     gitrepo.stage(root, *gate.RULE_FILES, "scripts/tracked.py")
     # The tool set a lookup records (GA-305a) reads each third-party tool's lock from the gate's root.
     for folder in supply.locked_folders(ROOT):
-        (root / folder).mkdir()
-        shutil.copy(ROOT / folder / supply.LOCK, root / folder / supply.LOCK)
+        layout.folder(folder, root).mkdir(parents=True)
+        shutil.copy(layout.folder(folder, ROOT) / supply.LOCK, layout.folder(folder, root) / supply.LOCK)
     # Only gate.ask and the tool set read the patched root; every other module imported repo_root by name and keeps the
     # real catalog.
     monkeypatch.setattr(osint.gate, "repo_root", lambda: root)
@@ -5073,7 +5073,7 @@ def test_a_fetcher_whose_parent_count_cannot_be_read_fails_closed_and_keeps_no_f
 @needs_opa
 def test_a_fetcher_whose_holder_image_moved_is_not_ready_and_keeps_no_facts(signed, box, monkeypatch):
     # The osint fetcher readies the holder image too, before its claim, as it does its
-    # guard (unbound on the osint path, like the guard image); a holder/ folder changed after its hash raises
+    # guard (unbound on the osint path, like the guard image); a sandbox/holder/ folder changed after its hash raises
     # SourceMoved, so the lookup is not ready and keeps no facts. Replacing the osint holder readying with nothing would
     # let a changed holder run here uncaught.
     moved = "build folder holder changed after its hash was taken; nothing was built or run"
@@ -6805,7 +6805,7 @@ def test_a_brokered_lookup_whose_holder_faults_charges_no_key_budget(signed, box
 def test_the_readied_holder_image_reaches_the_fetchers_holder_with_no_run_time_ensure(signed, box, brokers, monkeypatch):
     # osint._execute readies the holder image and hands it to the fetcher's Isolation; the holder uses
     # it as given and ensures none again at run time. Dropping the hand-off makes the holder fall back to a run-time
-    # ensure, a second call here, so a holder/ folder that changed after the readying would run unbound.
+    # ensure, a second call here, so a sandbox/holder/ folder that changed after the readying would run unbound.
     doc = verified(signed, sources=CENSYS_SOURCES)
     osint.add_key("lab-001", "censys", KEY_CANARY, doc)
     holder_tag = "knight-holder:readied-b3"  # a distinct tag the ready hands off, so a wrong hand-off is told apart

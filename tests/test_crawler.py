@@ -1,4 +1,4 @@
-"""crawler/crawl.py run against a fake Scrapling: the same-origin rule, the request budget, caps, seeds, headers and
+"""containers/crawler/crawl.py run against a fake Scrapling: the same-origin rule, the request budget, caps, seeds, headers and
 output shape.
 
 The crawler folder is an image build folder, and images.source_sha256 refuses one that holds __pycache__, so the
@@ -308,7 +308,7 @@ class FetcherSession:
 
 
 def load_crawler(name="crawl_under_test"):
-    spec = importlib.util.spec_from_file_location(name, ROOT / "crawler" / "crawl.py")
+    spec = importlib.util.spec_from_file_location(name, ROOT / "containers/crawler" / "crawl.py")
     mod = importlib.util.module_from_spec(spec)
     before = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
@@ -594,7 +594,7 @@ def test_the_crawler_loads_without_scrapling_and_leaves_no_bytecode(monkeypatch)
     monkeypatch.setitem(sys.modules, "scrapling", None)  # any import of it would fail
     mod = load_crawler("crawl_without_scrapling")
     assert mod.origin_path(ORIGIN + "/x", "http", "10.0.0.5", 3000) == "/x"
-    assert not (ROOT / "crawler" / "__pycache__").exists()
+    assert not (ROOT / "containers/crawler" / "__pycache__").exists()
 
 
 @pytest.mark.parametrize(
@@ -1223,7 +1223,7 @@ def test_a_seed_that_ends_in_an_error_counts_as_sent_so_the_timeouts_stop_still_
 def test_the_image_keeps_private_addresses_reachable_by_name():
     # Scrapling 0.5.4 refuses every private address when SCRAPLING_INTERNAL_REQUESTS is 0. Its default is 1 today; an
     # approved internal target must not hang on a default, so the image sets it.
-    text = (ROOT / "crawler" / "Dockerfile").read_text(encoding="utf-8")
+    text = (ROOT / "containers/crawler" / "Dockerfile").read_text(encoding="utf-8")
     assert re.findall(r"^ENV .*\bSCRAPLING_INTERNAL_REQUESTS=(\S+)", text, re.M) == ["1"]
     assert text.count("SCRAPLING_INTERNAL_REQUESTS=") == 2, "one line of the comment and the ENV line, and nothing later resets it"
 
@@ -1231,15 +1231,15 @@ def test_the_image_keeps_private_addresses_reachable_by_name():
 def test_the_crawler_lock_holds_no_orjson():
     # orjson 3.13.0 has a Critical flaw with no fixed release on 2026-12-22 (CVE-2026-120506). Scrapling 0.5.4
     # does not need it, and 0.5.1 did.
-    pins = (ROOT / "crawler" / "requirements.txt").read_text(encoding="utf-8")
+    pins = (ROOT / "containers/crawler" / "requirements.txt").read_text(encoding="utf-8")
     names = re.findall(r"^([a-z0-9._-]+)(?:\[[a-z,]+\])?==", pins, re.M)
     assert "scrapling" in names and "orjson" not in names
 
 
 # The crawler imports browserforge and patchright through Scrapling at every crawl, and calls neither.
 # The classes that would use them, Scrapling's stealth browser sessions and its browser fetchers, are never named in
-# crawler/, a session is only ever Scrapling's HTTP fetcher with no impersonation and no disguised headers, and no
-# file of crawler/ imports either package itself. A pin: it held before the row was told true.
+# containers/crawler/, a session is only ever Scrapling's HTTP fetcher with no impersonation and no disguised headers, and no
+# file of containers/crawler/ imports either package itself. A pin: it held before the row was told true.
 STEALTH_NAMES = frozenset({"StealthyFetcher", "StealthySession", "AsyncStealthySession", "DynamicFetcher",
                            "DynamicSession", "AsyncDynamicSession", "HeaderGenerator", "FingerprintGenerator"})
 
@@ -1247,7 +1247,7 @@ STEALTH_NAMES = frozenset({"StealthyFetcher", "StealthySession", "AsyncStealthyS
 def test_no_stealth_class_is_ever_made_in_the_crawler_and_its_one_session_says_who_it_is():
     import ast
 
-    for path in sorted((ROOT / "crawler").rglob("*.py")):
+    for path in sorted((ROOT / "containers/crawler").rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
         names |= {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
@@ -1259,7 +1259,7 @@ def test_no_stealth_class_is_ever_made_in_the_crawler_and_its_one_session_says_w
                 modules = [node.module or ""] if isinstance(node, ast.ImportFrom) else [a.name for a in node.names]
                 assert not any(m.split(".")[0] in ("browserforge", "patchright", "playwright") for m in modules), path
                 assert not any(m.startswith("scrapling.engines") for m in modules), path
-    tree = ast.parse((ROOT / "crawler" / "crawl.py").read_text(encoding="utf-8"))
+    tree = ast.parse((ROOT / "containers/crawler" / "crawl.py").read_text(encoding="utf-8"))
     sessions = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                 and node.func.id == "FetcherSession"]
     assert len(sessions) == 1
@@ -1286,7 +1286,7 @@ def test_the_spider_never_turns_on_the_fingerprint_shapes_or_the_cache_that_reac
     False in its body, and no other line of crawl.py names one. Read as a syntax tree, since Scrapling is not importable here."""
     import ast
 
-    tree = ast.parse((ROOT / "crawler" / "crawl.py").read_text(encoding="utf-8"))
+    tree = ast.parse((ROOT / "containers/crawler" / "crawl.py").read_text(encoding="utf-8"))
     spiders = [node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
                and any(isinstance(base, ast.Name) and base.id == "Spider" for base in node.bases)]
     assert len(spiders) == 1, [spider.name for spider in spiders]

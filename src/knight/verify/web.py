@@ -104,12 +104,14 @@ import yaml
 from knight.verify import VerifyError
 
 TABLE_PATH = "catalog/verification.yaml"
+# The finding schema by the name a refusal gives it, which chains and reports hold, and the file's place in the repository.
 FINDING_SCHEMA = "schemas/finding.schema.json"
+FINDING_SCHEMA_PATH = "config/schemas/finding.schema.json"
 SENDS = 3  # replies one replay call gets back, and the number a verdict needs
 CONTROLS = 1  # control sends a replay of a row that reads the body adds, after the sends (needs_control)
-CRITERIA_MAX = 8  # schemas/finding.schema.json reproduce.criteria maxItems
-VALUE_MAX = 256  # schemas/finding.schema.json criteria value maxLength
-REASON_MAX = 512  # schemas/finding.schema.json verification.reason maxLength
+CRITERIA_MAX = 8  # config/schemas/finding.schema.json reproduce.criteria maxItems
+VALUE_MAX = 256  # config/schemas/finding.schema.json criteria value maxLength
+REASON_MAX = 512  # config/schemas/finding.schema.json verification.reason maxLength
 BASELINE = ("zap", "baseline")
 ACTIVE = ("zap", "active")
 API = ("zap", "api")
@@ -122,7 +124,7 @@ SOURCES = {BASELINE: "zap_baseline", ACTIVE: "zap_active", API: "zap_active"}
 JUDGED_AS = {API: ACTIVE}
 METHODS = ("GET", "HEAD")
 # The methods that change state on the target. The judge never replays one (replayable); only the signed send profile
-# of the replay tool resends one, once (replay/replay.py STATE_METHODS, which tests/test_replay.py holds equal).
+# of the replay tool resends one, once (containers/replay/replay.py STATE_METHODS, which tests/test_replay.py holds equal).
 STATE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 SCHEMES = ("http", "https")
 ROW_KEYS = {"alert_refs", "criteria", "markers"}
@@ -168,7 +170,7 @@ SEEN_ON = (2, 3)
 # phrase of letters. Knight's fixed pattern, matched in full against the evidence, which is text a target shaped and is
 # never compiled, copied or printed; the row's only_with_status_evidence names the status (`_status_line_is`).
 STATUS_LINE = re.compile(r"HTTP/(?:1\.[01]|2) ([1-5][0-9]{2})(?: [A-Za-z][A-Za-z' -]{0,62})?")
-# Copies of replay/replay.py PATH and MAX_PATH: the tool is standard library only and runs in its own image, so it is
+# Copies of containers/replay/replay.py PATH and MAX_PATH: the tool is standard library only and runs in its own image, so it is
 # never imported here, and tests/test_verify.py holds the two to the same answers.
 ORIGIN_FORM = re.compile(r"/(?!/)[\x21\x22\x24-\x5b\x5d-\x7e]*")
 MAX_PATH = 1024
@@ -352,9 +354,9 @@ def _checked(root: Path) -> tuple[dict[str, Any], tuple[str, ...]]:
     so neither uses bytes the check did not see."""
     try:
         doc = yaml.safe_load((root / TABLE_PATH).read_text(encoding="utf-8"))
-        schema = json.loads((root / FINDING_SCHEMA).read_text(encoding="utf-8"))
+        schema = json.loads((root / FINDING_SCHEMA_PATH).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
-        raise VerifyError(f"cannot read {TABLE_PATH} or {FINDING_SCHEMA}: {exc}") from exc
+        raise VerifyError(f"cannot read {TABLE_PATH} or {FINDING_SCHEMA_PATH}: {exc}") from exc
     kinds = schema_kinds(schema)
     problems = table_problems(doc, kinds)
     if problems:
@@ -988,7 +990,7 @@ def fixture_problems(folder: Path) -> list[str]:
 
 
 # --- The race judge (verification.race rows and parse.replay_burst_v1) -------------------------------------
-# A race call resends one recorded state-changing request as a burst of copies released together (replay/replay.py
+# A race call resends one recorded state-changing request as a burst of copies released together (containers/replay/replay.py
 # --burst), and the action it reaches allows `limit` uses. The race part of the table holds one row per single-use action
 # the judge knows, keyed by a name: its method and path, what a success shows (a 2xx status and, when the row names one, a
 # body marker) and the statuses a refused copy gets (owner decision D-R2: the row alone, so every verdict is judged by a
@@ -1000,14 +1002,14 @@ RACE_ROW_KEYS = {"method", "path", "success", "refused"}
 RACE_SUCCESS_KEYS = {"status_is", "marker"}  # status_is required, marker optional
 # A race row may also name a read of the action's recorded uses (D4 A): `uses`,
 # the origin form path the race tool sends a GET of one second before the burst and one second after it, and the member
-# of its JSON reply that holds the count (replay/replay.py USES_FLAG and USES_MEMBER). The harness fills it into the
+# of its JSON reply that holds the count (containers/replay/replay.py USES_FLAG and USES_MEMBER). The harness fills it into the
 # race call's command line (race_uses), so the argument hash binds both GETs, and the judge then reads both counts.
 RACE_USES = "uses"
 RACE_USES_KEYS = {"path", "member"}
 USES_MEMBER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
-# What the race call's --uses names for a finding whose row names no read (replay/replay.py USES_NONE).
+# What the race call's --uses names for a finding whose row names no read (containers/replay/replay.py USES_NONE).
 USES_NONE = "none"
-# The largest count a read gives (replay/replay.py USES_MAX, parse.REPLAY_USES_MAX).
+# The largest count a read gives (containers/replay/replay.py USES_MAX, parse.REPLAY_USES_MAX).
 USES_MAX = 2**31 - 1
 # The copies a race call sends and the uses its action may allow, as run.burst_refusal and profiles/web/replay.race.yaml
 # hold them: 2 to 10 copies, a limit from 1 to below its copies.
@@ -1092,7 +1094,7 @@ def race_row(finding: Mapping[str, Any]) -> dict[str, Any] | None:
 
 
 def race_uses(finding: Mapping[str, Any]) -> str:
-    """The word a race call passes as --uses for this finding (replay/replay.py USES_FLAG): its row's read of the action's
+    """The word a race call passes as --uses for this finding (containers/replay/replay.py USES_FLAG): its row's read of the action's
     uses as one compact JSON object with its keys sorted, the one spelling the tool takes, or USES_NONE when no row
     judges the finding or its row names no read. The harness fills it before the argument hash is taken."""
     row = race_row(finding)
@@ -1203,7 +1205,7 @@ def judge_race(finding: Mapping[str, Any], records: Sequence[Any], *, copies: An
 
 # --- The callback confirmation path (web.callback rows and parse.callback_v1) ---------------------------------------------
 # A blind active-scan alert carries no reply a replay could read; the active image plants a URL pointing at Knight's own
-# callback listener (oast/listener.py), and the lab application reaching that listener is the only proof. The listener
+# callback listener (containers/oast/listener.py), and the lab application reaching that listener is the only proof. The listener
 # records each interaction with the call's token (parse.callback_v1), and this path confirms a finding only by an
 # interaction whose token equals the call's own token, citing the audit chain entry the interaction was recorded in. An
 # interaction whose token matches no live call is recorded and never confirms (Architecture Decision Record (ADR) 0023,

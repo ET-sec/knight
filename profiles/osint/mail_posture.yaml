@@ -1,7 +1,7 @@
 # Mail posture lookup for the osint lane. Field reference: docs/tools/osint.md.
 # Design: docs/osint.md and decision 0018.
 #
-# Built by Knight from osint/. Asks one DNS over HTTPS resolver, the first in
+# Built by Knight from containers/osint/. Asks one DNS over HTTPS resolver, the first in
 # config/knight.toml that the catalog lists, for the domain's MX and TXT
 # records, _dmarc, _mta-sts, and <selector>._domainkey for each DKIM selector
 # the scope lists under osint.dkim_selectors, never a list of common names.

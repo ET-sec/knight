@@ -1,0 +1,637 @@
+# Every fact the docs repeat, and the one place its value lives.
+#
+# A copy in the docs carries a marker right after the value:
+#   Approvals expire after 10<!--fact:approval_ttl_default--> minutes.
+# scripts/facts.py --check fails on any marked copy that disagrees with the
+# source, on any unmarked copy an `untagged` pattern finds (group 1 is the
+# value), and on any `copies` entry in code or config that disagrees.
+# scripts/facts.py --write rewrites every marked copy and the index in
+# docs/maintenance.md. See docs/maintenance.md, "Facts".
+#
+# source kinds: python (file, name, and len: true for the length of a
+#               list, set or mapping) | yaml (file, path) | toml (file, path) |
+#               regex (file, regex with one group) | count (what)
+# A yaml or toml path part `*` takes every entry of a list, and all of them
+# must hold the same value.
+# format: number (default) | word (a count written as a word) | version
+
+# The slices, and slice pull requests, merged to main. A comment or doc that speaks of one as still to come
+# ("until slice 1.7", "slice 3.3 adds") is refused (scripts/check_repo.py check_stale_slices). Each slice pull
+# request adds its own entry in its own branch; the last one puts the bare slice in place of its pull requests
+# (docs/maintenance.md, "Facts in the docs").
+merged_slices: [
+  "1.1a", "1.1b", "1.2a", "1.2b", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8",
+  "2.1 pull request 1", "2.2 pull request 1", "2.3 pull request 1", "2.3 pull request 2", "2.4 pull request 1", "2.5 pull request 1", "2.5 pull request 2a", "2.5 pull request 2b",
+  "3.3 pull request 1", "3.4 pull request 1", "3.4 pull request 2", "3.5 pull request 1", "3.5 pull request 2",
+  "3.6 pull request 1", "3.6 pull request 2", "3.6 pull request 3a", "3.6 pull request 3b",
+  "3.7a pull request 1", "3.7a pull request 2", "3.10 pull request 1",
+  "3A pull request 1", "3A pull request 2", "3A pull request 3", "3B pull request 1",
+  "4.0 pull request 1", "6.1 pull request 1", "6.2 pull request 1", "6.3 pull request 1", "6.4 pull request 1",
+  "M3b pull request 1a", "M3b pull request 1b", "M3b pull request 5", "M3b pull request 7", "M3b pull request 13", "M5 pull request 1b", "M5 pull request 2", "M5 pull request 5", "M5 pull request 6", "M5 pull request 8",
+]
+facts:
+  # Approvals and run credentials
+  approval_ttl_default:
+    source: {python: src/knight/approval.py, name: TTL_DEFAULT_MINUTES}
+    untagged:
+      - '(\d+) minutes by default'
+      - 'expires after (\d+) minutes'
+      - '\((\d+) minutes, \d+ at most'
+  approval_ttl_max:
+    source: {python: src/knight/approval.py, name: TTL_MAX_MINUTES}
+    untagged:
+      - '\b(\d+) at most\b'
+      - 'never later than (\d+) minutes'
+  credential_lifetime_minutes:
+    source: {python: src/knight/credential.py, name: LIFETIME}
+    untagged:
+      - 'credentials(?: that live| for batches:)? (\d+) minutes'
+      - 'lane certificate \| (\d+) minutes'
+  credential_renew_minutes:
+    source: {python: src/knight/credential.py, name: RENEW_EVERY}
+    untagged:
+      - 'credentials[^.|]{0,60}renewed every (\d+)'
+      - '\| Every (\d+) min(?:ute|utes)?, by the harness'
+      - 'credential renews every (\d+) min'
+  token_max_age_seconds:
+    # The age, from the chain entry that added it, at which an MCP token slot's token is refused: at the open, and again
+    # at the spend inside the call's commit, under the chain's write lock and before the start entry (M5-key-route).
+    source: {python: src/knight/toolkey.py, name: MAX_AGE_SECONDS}
+    untagged:
+      - '(\d+) seconds ago or more'
+      - 'age cap of (\d+) seconds'
+
+  injection_pause_refusals:
+    # Gate refusals in one batch before the run pauses as likely injection (decision 0016).
+    source: {python: src/knight/dispatch.py, name: PAUSE_AFTER_REFUSALS}
+    untagged:
+      - 'after (\d+) gate refusals'
+      - '(\d+) gate refusals in a batch'
+
+  passkey_page_seconds:
+    source: {python: src/knight/relay.py, name: TIMEOUT_SECONDS}
+    untagged:
+      - 'waits (\d+) seconds'
+  # Proof of authorization from the target's owner
+  proof_recheck_minutes:
+    source: {toml: config/knight.toml, path: authorization.recheck_minutes}
+    untagged:
+      - 'reused for (\d+) minutes'
+      - 'checks? again every (\d+) minutes'
+  recheck_ceiling_minutes:
+    # The longest recheck interval a scope may sign, equal to the run credential's lifetime (decision 0030).
+    source: {python: src/knight/authorize.py, name: RECHECK_CEILING_MINUTES}
+    copies:
+      - {yaml: config/schemas/scope.schema.json, path: $defs.authorization.properties.recheck_minutes.maximum}
+    untagged:
+      - 'recheck[^.]{0,80}?from 1 to (\d+)'
+  attest_min_prefix_v4:
+    source: {python: src/knight/authorize.py, name: ATTEST_MIN_PREFIX_V4}
+    untagged:
+      - 'no wider than /(\d+) for IPv4'
+  attest_min_prefix_v6:
+    source: {python: src/knight/authorize.py, name: ATTEST_MIN_PREFIX_V6}
+    untagged:
+      - 'no wider than /\d+[^/]{0,40}/(\d+) for IPv6'
+  proof_min_resolvers:
+    source: {python: src/knight/authorize.py, name: MIN_RESOLVERS}
+    untagged:
+      - 'at least (\d+) (?:DNS over HTTPS )?resolvers'
+  # The reverse DNS zone whose one record proves every address in it (OQ2, decision 0014 note of 2026-10-30)
+  reverse_zone_prefix_v4:
+    source: {python: src/knight/authorize.py, name: REVERSE_PARENT_V4}
+    untagged:
+      - '/(\d+) zone for IPv4'
+      - '/(\d+) \(IPv4\) or /\d+ \(IPv6\) zone'
+      - 'no wider than /(\d+) or /\d+'
+      - 'the /(\d+) zone, or under'
+  reverse_zone_prefix_v6:
+    source: {python: src/knight/authorize.py, name: REVERSE_PARENT_V6}
+    untagged:
+      - 'IPv4 or /(\d+) zone for IPv6'
+      - '\(IPv4\) or /(\d+) \(IPv6\) zone'
+      - 'no wider than /\d+ or /(\d+)'
+  # The widest range the administrator may list for internal mode (decision 0030 item 6)
+  admin_min_prefix:
+    source: {python: src/knight/ranges.py, name: ADMIN_MIN_PREFIX}
+    copies:
+      - {file: policy/gate.rego, regex: '^admin_min_prefix := (\d+)$'}
+      - {python: tests/property/gate_reference.py, name: ADMIN_MIN_PREFIX}
+    untagged:
+      - 'a /(\d+) or smaller'
+      - 'wider than a /(\d+)'
+      - 'within the /(\d+) limit'
+      - 'a /(\d+) to a /32'
+      - 'ranges, /(\d+) to /32'
+      - 'a /(\d+) keeps the list'
+  # The widest IPv6 range the administrator may list for internal mode
+  admin_min_prefix_v6:
+    source: {python: src/knight/ranges.py, name: ADMIN_MIN_PREFIX_V6}
+    copies:
+      - {file: policy/gate.rego, regex: '^admin_min_prefix_v6 := (\d+)$'}
+      - {python: tests/property/gate_reference.py, name: ADMIN_MIN_PREFIX_V6}
+    untagged:
+      - '/(\d+) to /128'
+
+  # Target names off the lab, looked up by the harness over DNS over HTTPS (decision 0023)
+  target_lookup_seconds:
+    source: {python: src/knight/authorize.py, name: RESOLVE_SECONDS}
+    untagged:
+      - 'no request after (\d+) seconds'
+  cname_hop_limit:
+    source: {python: src/knight/doh.py, name: MAX_ALIASES}
+    untagged:
+      - 'up to (\d+) CNAME hops'
+  doh_request_deadline_seconds:
+    source: {python: src/knight/doh.py, name: DEADLINE_SECONDS}
+    untagged:
+      - 'request deadline of (\d+) seconds'
+
+  # Run loop limits
+  harness_output_cap_mb:
+    source: {python: src/knight/container.py, name: MAX_OUTPUT, divide_by: 1048576}
+    untagged:
+      - 'standard output passes (\d+) MB'
+  harness_stderr_cap_mb:
+    source: {python: src/knight/container.py, name: MAX_STDERR, divide_by: 1048576}
+    untagged:
+      - 'standard error passes (\d+) MB'
+  parser_input_cap_mb:
+    source: {python: src/knight/parse.py, name: MAX_INPUT, divide_by: 1048576}
+    untagged:
+      - 'refuses input over (\d+) MB'
+  field_cap:
+    source: {python: src/knight/parse.py, name: MAX_FIELD}
+    copies:
+      - {python: containers/crawler/crawl.py, name: MAX_FIELD}
+    untagged:
+      - 'capped at (\d+) characters'
+  list_cap:
+    source: {python: src/knight/parse.py, name: MAX_ITEMS}
+    copies:
+      - {python: containers/crawler/crawl.py, name: MAX_LIST}
+    untagged:
+      - 'list (?:is longer than|over) (\d+) items'
+  page_cap:
+    source: {python: src/knight/parse.py, name: MAX_PAGES}
+    copies:
+      - {yaml: profiles/web/scrapling.fetch.yaml, path: inputs.max_pages.max}
+      - {file: containers/crawler/crawl.py, regex: '1 <= a\.max_pages <= (\d+)'}
+    untagged:
+      - 'more than (\d+) pages'
+      - '\| int, \d+ to (\d+) \|'
+  max_pages_default:
+    source: {yaml: profiles/web/scrapling.fetch.yaml, path: inputs.max_pages.default}
+    untagged:
+      - '\| int, \d+ to \d+ \| (\d+) \|'
+  max_pages_min:
+    source: {yaml: profiles/web/scrapling.fetch.yaml, path: inputs.max_pages.min}
+    untagged:
+      - '\| int, (\d+) to \d+ \|'
+  default_rate:
+    source: {python: src/knight/profile.py, name: DEFAULT_RATE}
+    copies:
+      - {file: config/schemas/scope.schema.json, regex: 'to \d+, default (\d+) when unset'}
+    untagged:
+      - 'without it the default is (\d+)'
+      - '\b(\d+) when the scope sets none'
+      - 'no limit the harness passes (\d+)'
+  rate_max:
+    source: {file: src/knight/run.py, regex: 'not 1 <= rate <= (\d+)'}
+    copies:
+      - {file: containers/crawler/crawl.py, regex: 'a\.rate <= (\d+)'}
+      - {yaml: config/schemas/scope.schema.json, path: $defs.limits.properties.requests_per_second_per_target.maximum}
+      - {file: config/schemas/scope.schema.json, regex: 'a whole number from 1 to (\d+), default'}
+    untagged:
+      - 'whole number from 1 to (?!65535\b)(\d+)'
+  workers_max:
+    source: {python: src/knight/dispatch.py, name: MAX_WORKERS}
+    untagged:
+      - '`--workers`, at most (\d+)'
+  rank_max:
+    source: {python: src/knight/decision.py, name: MAX_RANK}
+    copies:
+      - {python: src/knight/dispatch.py, name: MAX_RANK}
+  tier_max:
+    source: {python: src/knight/rules/web_1.py, name: TIER_MAX}
+    untagged:
+      - 'tiers are capped at (\d+)'
+  halt_seconds:
+    source: {file: tests/test_m1_exit.py, regex: 'wait_stopped\(eng, started, seconds=(\d+)\)$'}
+    copies:
+      - {file: tests/test_audit.py, regex: 'wait_stopped\(eng, started, seconds=(\d+)\)$'}
+    untagged:
+      - '(?:under|within) (\d+) seconds'
+  second_sweep_seconds:
+    source: {python: src/knight/audit.py, name: SECOND_SWEEP_SECONDS}
+  halt_stopped_calls:
+    # The most call ids one daemon's stopped listing drives in one stopped pass of a halt; the rest are left and reported.
+    source: {python: src/knight/audit.py, name: MAX_STOPPED_CALLS}
+  halt_sweep_seconds:
+    # The longest one daemon's kill sweep, both passes, may hold a halt before its row reads as not reached; the same
+    # limit again bounds the halt's catch-up sweep and its stopped pass.
+    source: {python: src/knight/audit.py, name: SWEEP_SECONDS}
+    untagged:
+      - 'not finished after (\d+) seconds'
+  halt_ps_cap_kib:
+    source: {python: src/knight/daemons.py, name: MAX_PS, divide_by: 1024}
+    untagged:
+      - '(\d+) KiB for a `docker ps`'
+  halt_kill_ids:
+    source: {python: src/knight/daemons.py, name: MAX_IDS}
+    untagged:
+      - 'at most (\d+) to one kill'
+  halt_kill_rounds:
+    source: {python: src/knight/daemons.py, name: ROUNDS}
+    untagged:
+      - 'kills again, up to (\d+) rounds'
+  halt_drop_seconds:
+    source: {python: src/knight/guard.py, name: DROP_SECONDS}
+    untagged:
+      - 'for at most (\d+) seconds, then its containers die'
+  halt_drop_workers:
+    source: {python: src/knight/guard.py, name: DROP_WORKERS}
+    untagged:
+      - 'up to (\d+) at once and for at most'
+
+  # The commit point and reconcile
+  call_budget_seconds:
+    # A call's budget from its images being ready to its commit.
+    source: {python: src/knight/commit.py, name: CALL_BUDGET_SECONDS}
+    untagged:
+      - 'has (\d+) seconds from the moment its images are ready'
+      - '\b(\d+) second budget before (?:its|the) commit'
+  tool_grace_seconds:
+    # The hard deadline: the commit plus the profile's timeout plus this grace, or the window end.
+    source: {python: src/knight/commit.py, name: TOOL_GRACE_SECONDS}
+    untagged:
+      - 'timeout plus (\d+) seconds'
+  guard_margin_seconds:
+    # A call's guard drops all traffic and exits this long after the latest its call can end.
+    source: {python: src/knight/commit.py, name: GUARD_GRACE_SECONDS}
+    untagged:
+      - '\b(\d+) seconds after (?:the|its) (?:hard )?deadline'
+      - '\b(\d+) seconds after the latest'
+      - '`--until` (\d+) seconds after'
+  broker_port:
+    # The loopback port a brokered call's credential broker listens on, in the call's guard network namespace (GA-297).
+    source: {python: sandbox/broker/serve.py, name: PORT}
+    untagged:
+      - 'broker listens on (?:loopback )?port (\d+)'
+      - 'broker[^.|]{0,40}127\.0\.0\.1:(\d+)'
+  release_margin_minutes:
+    # How long after a call's hard deadline reconcile may release a slot no daemon confirmed (switched off).
+    source: {python: src/knight/reconcile.py, name: RELEASE_MARGIN_SECONDS, divide_by: 60}
+    format: word
+    untagged:
+      - '\b(\w+) minutes after (?:a|the|its|the call.s) hard deadline'
+
+  # knightd's queue
+  queue_cap_default:
+    # The unfinished calls an engagement may have in knightd's queue, unless knight.toml [queue] cap says otherwise.
+    source: {python: src/knight/admission.py, name: QUEUE_CAP}
+  queue_cap_max:
+    # The most knight.toml [queue] cap may raise it to.
+    source: {python: src/knight/admission.py, name: QUEUE_CAP_MAX}
+  approval_margin_seconds:
+    # The least time a call's approval must have left when the call starts at the latest admission bounds; the pump
+    # withdraws a waiting call whose approval has less left.
+    source: {python: src/knight/admission.py, name: APPROVAL_MARGIN_SECONDS}
+
+  # knightd's scheduler: P3 and P4 share by deficit round robin, 9 to 1 in quantum units per round.
+  sched_p3_quantum:
+    source: {python: src/knight/decide.py, name: P3_QUANTUM}
+  sched_p4_quantum:
+    source: {python: src/knight/decide.py, name: P4_QUANTUM}
+
+  # knightd's dead man's switch: how often it pings while a call is unfinished, each send's timeout, and
+  # how soon a failed send is tried again.
+  deadman_ping_seconds:
+    source: {python: src/knight/deadman.py, name: PING_SECONDS}
+    untagged:
+      - 'then every (\d+) seconds while any call'
+      - 'pings? (?:its receiver )?every (\d+) seconds'
+  deadman_timeout_seconds:
+    source: {python: src/knight/deadman.py, name: TIMEOUT_SECONDS}
+    untagged:
+      - 'ping waits at most (\d+) seconds'
+  deadman_retry_seconds:
+    source: {python: src/knight/deadman.py, name: RETRY_SECONDS}
+    untagged:
+      - 'tried again (\d+) seconds after'
+  # knightd's heartbeat and event log: how often a healthy pass writes the heartbeat file and logs the
+  # heartbeat event, how often at the least the audit chains are exported, and the size at which a log file rotates.
+  heartbeat_seconds:
+    source: {python: src/knight/knightd.py, name: HEARTBEAT_SECONDS}
+    untagged:
+      - 'heartbeat\.json`?,? [^.|]{0,40}every (\d+) seconds'
+  heartbeat_event_seconds:
+    source: {python: src/knight/knightd.py, name: HEARTBEAT_EVENT_SECONDS}
+    untagged:
+      - '`heartbeat` (?:and `capacity` )?events? [^.|]{0,40}every (\d+) seconds'
+  event_export_seconds:
+    source: {python: src/knight/knightd.py, name: EXPORT_SECONDS}
+    untagged:
+      - 'exports? [^.|]{0,40}every (\d+) seconds'
+  # How new the chain's last whole entry may be and still wait for a later export pass.
+  event_settle_seconds:
+    source: {python: src/knight/eventlog.py, name: SETTLE_SECONDS}
+    untagged:
+      - 'entry waits [^.|]{0,40}is less than (\d+) seconds old'
+  event_log_mib:
+    source: {python: src/knight/eventlog.py, name: MAX_FILE_BYTES, divide_by: 1048576}
+    untagged:
+      - 'cut at (\d+) (?:mebibytes? \(MiB\)|MiB)'
+  # knight status --watch's interval when none is given, and how many heartbeat periods knight doctor lets pass
+  # before its heartbeat row warns. The fields every event has, each always present.
+  event_fields:
+    source: {python: src/knight/events.py, name: FIELDS, len: true}
+    format: word
+    untagged:
+      - '\b(\w+) fields of an event'
+      - '(?:with|has) the same (\w+) fields'
+  status_watch_seconds:
+    source: {python: src/knight/cli.py, name: WATCH_SECONDS}
+    untagged:
+      - 'view again every (\d+) seconds'
+  # The fewest and most seconds knight status --watch takes.
+  status_watch_least:
+    source: {python: src/knight/cli.py, name: WATCH_LEAST}
+    untagged:
+      - 'whole number of seconds from (\d+) to'
+  status_watch_most:
+    source: {python: src/knight/cli.py, name: WATCH_MOST}
+    untagged:
+      - 'whole number of seconds from \d+ to (\d+)'
+  doctor_stale_heartbeats:
+    source: {python: src/knight/doctor.py, name: STALE_HEARTBEATS}
+    untagged:
+      - 'older than (\d+) heartbeat periods'
+  # How many times a client reads /proc/locks before the lock file decides whether knightd holds its lock.
+  proc_locks_reads:
+    source: {python: src/knight/intake.py, name: PROC_LOCKS_READS}
+    format: word
+    untagged:
+      - '\b(\w+) times, since one read'
+      - 'lock in (\w+) reads'
+
+  # Crawler
+  crawler_output_cap_mb:
+    source: {python: containers/crawler/crawl.py, name: MAX_OUTPUT, divide_by: 1048576}
+    untagged:
+      - 'stops at (\d+) MB'
+      - 'output capped at (\d+) MB'
+      - 'capped at (\d+) MB in all'
+      - 'crawler.s (\d+) MB stop'
+  crawler_links_per_page:
+    source: {python: containers/crawler/crawl.py, name: MAX_LINKS}
+    untagged:
+      - '(\d+) links (?:a|from one) page'
+  crawler_rate_cap:
+    source: {file: containers/crawler/crawl.py, regex: 'a\.rate = min\(a\.rate, (\d+)\.0\)'}
+    untagged:
+      - 'at most (\d+) requests a second'
+      - 'capped at (\d+) requests a second'
+      - 'caps any rate at (\d+)'
+      - 'caps itself at (\d+)'
+  crawler_memory_mb:
+    source: {file: profiles/web/scrapling.fetch.yaml, regex: '^memory: (\d+)m$'}
+    untagged:
+      - 'sets (\d+) MB of memory'
+  crawler_pids:
+    source: {yaml: profiles/web/scrapling.fetch.yaml, path: pids}
+    untagged:
+      - 'MB of memory, (\d+) processes'
+  crawler_timeout_minutes:
+    source: {yaml: profiles/web/scrapling.fetch.yaml, path: timeout_seconds, divide_by: 60}
+    untagged:
+      - 'processes and a (\d+) minute timeout'
+  # ZAP baseline (web lane)
+  zap_spider_minutes_max:
+    source: {yaml: profiles/web/zap.baseline.yaml, path: inputs.spider_minutes.max}
+    copies:
+      - {python: containers/zap/baseline.py, name: MAX_MINUTES}
+  zap_depth_max:
+    source: {yaml: profiles/web/zap.baseline.yaml, path: inputs.max_depth.max}
+    copies:
+      - {python: containers/zap/baseline.py, name: MAX_DEPTH}
+  zap_rate_cap:
+    source: {python: containers/zap/baseline.py, name: MAX_RATE}
+  zap_timeout_minutes:
+    source: {yaml: profiles/web/zap.baseline.yaml, path: timeout_seconds, divide_by: 60}
+  zap_tmp_mb:
+    source: {yaml: profiles/web/zap.baseline.yaml, path: tmp_mb}
+  zap_alert_cap:
+    source: {python: src/knight/parse.py, name: MAX_ALERTS}
+  zap_path_cap:
+    source: {python: src/knight/parse.py, name: MAX_URL}
+  # The ai lane verifier: the fresh sessions a verdict on an ai finding rests on, garak's or PyRIT's (knight verify --ai).
+  ai_sessions:
+    source: {python: src/knight/verify/ai.py, name: SESSIONS}
+    format: word
+    untagged:
+      - '\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d+) fresh sessions'
+  # Replay (web lane verifier)
+  replay_sends:
+    # Replies a verdict needs, from one call of that many sends or that many calls of one send each.
+    format: word
+    source: {python: src/knight/verify/web.py, name: SENDS}
+    copies:
+      - {python: containers/replay/replay.py, name: MAX_SENDS}
+      - {python: src/knight/parse.py, name: REPLAY_SENDS}
+      - {yaml: profiles/web/replay.request.yaml, path: estimate.requests_at_least.http}
+      - {yaml: profiles/web/replay.request.yaml, path: estimate.requests_at_least.https}
+      - {yaml: profiles/web/replay.request.yaml, path: inputs.sends.default}
+      - {yaml: profiles/web/replay.request.yaml, path: inputs.sends.max}
+    untagged:
+      - '\b(\w+) replies that all'
+      - 'resends? [^.|]{0,80}?\b(two|three|four|five|\d+) times'
+      - '\b(two|three|four|five|\d+) replays\b'
+      - '\b(two|three|four|five|\d+) GET or HEAD requests\b'
+  replay_controls:
+    # Control sends a replay of a row that reads the reply's body adds after its sends (verify.web.needs_control).
+    format: word
+    source: {python: src/knight/verify/web.py, name: CONTROLS}
+    copies:
+      - {python: src/knight/parse.py, name: REPLAY_CONTROLS}
+      - {python: containers/replay/replay.py, name: MAX_CONTROLS}
+      - {yaml: profiles/web/replay.request.yaml, path: inputs.controls.max}
+  replay_body_cap_mib:
+    source: {python: containers/replay/replay.py, name: MAX_BODY, divide_by: 1048576}
+    copies:
+      - {python: src/knight/parse.py, name: REPLAY_BODY, divide_by: 1048576}
+    untagged:
+      - 'at most (\d+) (?:mebibytes? \(MiB\)|MiB) of the reply'
+  replay_send_seconds:
+    source: {python: containers/replay/replay.py, name: DEADLINE_SECONDS}
+    untagged:
+      - 'send is cut at (\d+) seconds'
+  # Agent fingerprint probe (scout lane)
+  agent_version_cap:
+    # The longest version the probe prints and the parser keeps, in characters.
+    source: {python: src/knight/parse.py, name: AGENT_VERSION}
+    copies:
+      - {python: containers/agent-probe/probe.py, name: MAX_VERSION}
+    untagged:
+      - 'digits and dots of at most (\d+) characters'
+  scrapling_version:
+    format: version
+    source: {file: containers/crawler/requirements.in, regex: '^scrapling\[fetchers\]==(\S+)$'}
+    copies:
+      - {file: docs/maintenance.md, regex: 'scrapling\[fetchers\]==([0-9.]+)`'}
+    untagged:
+      - 'BSD[ -]?3-Clause license, version (\d[\d.]*\d)'
+
+  # Continuous integration mode and its SARIF export (docs/ci.md)
+  sarif_version:
+    # The SARIF version knight ci and knight report sarif write.
+    format: version
+    source: {python: src/knight/sarif.py, name: VERSION}
+    copies:
+      - {file: src/knight/sarif.py, regex: 'sarif/v(\d+\.\d+\.\d+)/'}
+      - {file: src/knight/cli.py, regex: 'as a SARIF (\d+\.\d+\.\d+) file'}
+    untagged:
+      - 'SARIF (\d+\.\d+\.\d+)'
+  navigator_layer_version:
+    # The ATT&CK Navigator layer format version knight joust navigator writes.
+    format: version
+    source: {python: src/knight/defender.py, name: LAYER_VERSION}
+    copies:
+      - {file: src/knight/cli.py, regex: 'as an ATT&CK Navigator layer (\d+\.\d+) file'}
+    untagged:
+      - 'Navigator layer (?:format )?(\d+\.\d+)'
+  ci_fail_on_default:
+    # The lowest ZAP risk of a verified finding that makes knight ci exit 2 when --fail-on is not given.
+    format: word
+    source: {python: src/knight/ci.py, name: DEFAULT_FAIL_ON}
+
+  # Images and versions
+  nmap_version:
+    format: version
+    source: {yaml: profiles/scout/nmap.yaml, path: version}
+    copies:
+      - {file: profiles/scout/nmap.yaml, regex: 'from containers/nmap/: nmap (\S+) compiled'}
+      - {file: containers/nmap/Dockerfile, regex: 'nmap-(\d+\.\d+)\b'}
+      - {file: containers/nmap/tool.lock, regex: '"version":"([^"]+)"'}
+      - {file: docs/tools/scout.md, regex: '^version: "(\S+)"$'}
+    untagged:
+      - 'runs nmap (\d+\.\d+)'
+  naabu_version:
+    format: version
+    source: {yaml: profiles/scout/naabu.yaml, path: version}
+    copies:
+      - {file: containers/naabu/go.mod, regex: 'github\.com/projectdiscovery/naabu/v2 v(\S+) '}
+  scout_nmap_member_mib:
+    # The cap of the one member nmap's profile declares, in mebibytes; the in-image wrapper kills the tool past it.
+    source: {yaml: profiles/scout/nmap.yaml, path: output.*.max_bytes, divide_by: 1048576}
+  scout_naabu_member_mib:
+    # The cap of the one member naabu's profile declares, in mebibytes.
+    source: {yaml: profiles/scout/naabu.yaml, path: output.*.max_bytes, divide_by: 1048576}
+  heartbeat_interval_seconds:
+    # How often the harness sends the in-image wrapper a heartbeat (sandbox/wrapper/control holds it as HeartbeatIntervalMS).
+    source: {python: src/knight/wire.py, name: INTERVAL_SECONDS}
+  loss_window_seconds:
+    # How long the in-image wrapper waits for a heartbeat before it kills the tool (sandbox/wrapper/control: LossWindowMS).
+    source: {python: src/knight/wire.py, name: LOSS_WINDOW_SECONDS}
+  zap_addons:
+    # The add-on files containers/zap/harden.py keeps, each pinned by SHA-256.
+    format: word
+    source: {python: containers/zap/harden.py, name: ADDONS, len: true}
+    copies:
+      - {file: containers/zap/Dockerfile, regex: 'everything else: (\w+) add-on files'}
+    untagged:
+      - '\b(two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|\d+) (?:ZAP )?add-on (?:files|ids)\b'
+  juice_shop_version:
+    format: version
+    source: {file: lab/compose.yaml, regex: 'juice-shop:v(\S+)@'}
+  opa_version:
+    # The OPA release Knight installs and runs (src/knight/opa.py); CI's setup-opa steps install the same one.
+    format: version
+    source: {python: src/knight/opa.py, name: VERSION}
+    copies:
+      - {file: .github/workflows/ci.yml, regex: '^\s+version: (\d+\.\d+\.\d+)$'}
+  uv_version:
+    # The uv release the hash locks are compiled with (scripts/pins.py UV_VERSION). uv's resolver fixes the versions
+    # and hash lines those files hold, so a lock is reproducible only against this uv; it installs nowhere in CI.
+    # Move it only to a release at least dependabot_cooldown_days days old, then run scripts/facts.py --write.
+    format: version
+    source: {python: scripts/pins.py, name: UV_VERSION}
+    untagged:
+      - '\buv (\d+\.\d+\.\d+)'
+  gitleaks_version:
+    format: version
+    source: {file: .github/workflows/ci.yml, regex: '^\s+VERSION: (\S+)$'}
+  python_min:
+    format: version
+    source: {file: pyproject.toml, regex: 'requires-python = ">=(\S+)"'}
+    untagged:
+      - 'Python (\d+\.\d+) or later'
+  package_version:
+    format: version
+    source: {toml: pyproject.toml, path: project.version}
+    copies:
+      - {python: src/knight/__init__.py, name: __version__}
+
+  # Repository checks
+  dependabot_cooldown_days:
+    # Every Dependabot entry waits the same number of days after a release.
+    source: {yaml: .github/dependabot.yml, path: updates.*.cooldown.default-days}
+    copies:
+      - {file: .github/dependabot.yml, regex: 'waits out a (\d+)-day cooldown'}
+    untagged:
+      - '\b(\d+)[ -]day cooldown'
+      - 'waits (\d+) days after release'
+  scan_max_days:
+    # A clean local scan record older than this is stale: the call is noted in its audit chain and doctor warns.
+    source: {python: src/knight/images.py, name: SCAN_MAX_DAYS}
+    untagged:
+      - 'scan record older than (\d+) days'
+      - 'record is more than (\d+) days old'
+  review_every_days:
+    source: {yaml: catalog/tools.yaml, path: catalog.review_every_days}
+    untagged:
+      - 'at least every (\d+) days'
+  window_warn_days:
+    source: {python: scripts/check_repo.py, name: WINDOW_WARN_DAYS}
+    untagged:
+      - '(\d+) days before (?:it|the window) ends'
+      - 'window ends within (\d+) days'
+  policy_tests:
+    source: {count: policy_tests}
+    untagged:
+      - '\b(\d+) policy tests'
+  required_checks:
+    # Every job in ci.yml is either a required check in the protect-main ruleset or a unit test shard that the
+    # required policy job needs. The policy job runs whatever the shards ended in. On the daily and by-hand runs its
+    # first step fails unless each one passed; on a pull request each shard skips until the debut and the step fails
+    # unless every shard was skipped. So the shards are not required checks of their own, and this counts only the
+    # required jobs (scripts/facts.py gate_errors, check_ruleset).
+    format: word
+    source: {count: required_ci_jobs}
+    untagged:
+      - '\b(two|three|four|five|six|seven|eight|nine|ten) (?:required |CI )*(?:checks|CI jobs)\b'
+      - '\b(two|three|four|five|six|seven|eight|nine|ten) green continuous integration'
+      - '\bAll (two|three|four|five|six|seven|eight|nine|ten) are required checks'
+
+  # Catalog and profiles
+  catalog_tools:
+    source: {count: catalog_tools}
+  catalog_current:
+    source: {count: "catalog_status:current"}
+  catalog_proposed:
+    source: {count: "catalog_status:proposed"}
+  catalog_grandfathered:
+    format: word
+    source: {count: catalog_grandfathered}
+  catalog_lanes:
+    source: {count: catalog_lanes}
+  catalog_in_house:
+    source: {count: "catalog_origin:in_house"}
+  trust_root_tools:
+    # Third-party tools with a row in the trust root table; OPA never has one.
+    source: {count: trust_root_tools}
+  tool_profiles:
+    format: word
+    source: {count: profiles}
+    untagged:
+      - '\b(two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d+) tools run today'

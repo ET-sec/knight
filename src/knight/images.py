@@ -26,7 +26,7 @@ in-image wrapper: their hash covers the wrapper tree under wrapper/ beside
 the folder's own files, and `stage_wrapper` copies that tree into the build
 context, so an edit to the wrapper gives each of those images a new tag. `bake` copies the folder alone and
 stages no wrapper tree. The folders in STAGED take single files from other
-folders the same way: zap-active's hash covers zap/harden.py as its own
+folders the same way: zap-active's hash covers containers/zap/harden.py as its own
 harden.py, and `stage_wrapper` copies the file into its build context, so one
 script strips and checks both ZAP images and an edit to it moves both tags.
 
@@ -61,10 +61,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from knight import approval, audit, confine, daemons, observe, onekey, parse, supply
+from knight import approval, audit, confine, daemons, layout, observe, onekey, parse, supply
 from knight.gate import repo_root
 
-FOLDER = re.compile(r"[a-z0-9_-]+")
+FOLDER = layout.NAME
 # The build folders whose image carries the in-image wrapper (wrapper/, at container.WRAPPER). The wrapper tree is
 # hashed into each one's folder hash as paths under wrapper/, and staged into each one's build context there
 # (`stage_wrapper`), so a wrapper edit moves the tag and `build:<folder>@<hash>`. Every other folder hashes and builds
@@ -72,14 +72,14 @@ FOLDER = re.compile(r"[a-z0-9_-]+")
 # zap-active joined for ZAP's API scan, zap.api, the one profile of that image that declares an output manifest;
 # its active scan declares none and still runs unwrapped.
 WRAPPED = ("naabu", "nmap", "zap-active")
-# The wrapper tree's folder in the repository, and its path in a build context.
+# The wrapper tree's short name (layout.place says where it stands), and its path in a build context.
 WRAPPER_TREE = "wrapper"
 # The build folders whose image takes files held in another folder: each row is (the file's name in the build
-# context, its path in the repository). The file hashes into the folder's hash as that name, as a copy holding it
+# context, the short name of the build folder that holds it under that name). The file hashes into the folder's hash as that name, as a copy holding it
 # would, and `stage_wrapper` copies it into each build context, so an edit to it moves the folder's tag; a folder
 # holding a file of that name of its own refuses. zap-active builds with zap's harden.py, so one script and one set of
 # pins strip and check both ZAP images.
-STAGED: dict[str, tuple[tuple[str, str], ...]] = {"zap-active": (("harden.py", "zap/harden.py"),)}
+STAGED: dict[str, tuple[tuple[str, str], ...]] = {"zap-active": (("harden.py", "zap"),)}
 BUILD_SECONDS = 1800
 # How often a running build reads the wall clock against its window's end, as the guard reads it:
 # a host that sleeps moves the wall clock and not the monotonic one a single wait would count.
@@ -153,18 +153,19 @@ class NotInstalled(ImageError):
 def third_party(name: str, root: Path | None = None) -> bool:
     """Whether build folder `name` carries a tool.lock, a link in its place included: a third-party tool's folder,
     whose image only knight tools install builds (supply.install)."""
-    committed = (root or repo_root()) / name / LOCK
+    committed = layout.folder(name, root or repo_root()) / LOCK
     return committed.is_symlink() or committed.exists()
 
 
 def _folder(name: str, root: Path | None = None) -> Path:
     if not FOLDER.fullmatch(name):
         raise ImageError(f"build folder {name!r} must be one folder name")
-    path = (root or repo_root()) / name
-    if path.is_symlink():
-        raise ImageError(f"build folder {name} is a symbolic link; make it a real folder in the repository")
+    base = root or repo_root()
+    path = layout.folder(name, base)
+    if (link := layout.linked(name, base)) is not None:
+        raise ImageError(f"build folder {name} is a symbolic link{'' if link == layout.place(name) else f' at {link}/'}; make it a real folder in the repository")
     if not (path / "Dockerfile").is_file():
-        raise ImageError(f"build folder {name} has no Dockerfile; add one, or fix `build` in the profile")
+        raise ImageError(f"build folder {name} has no Dockerfile at {layout.place(name)}/; add one, or fix `build` in the profile")
     return path
 
 
@@ -188,9 +189,10 @@ def _staged_files(name: str, root: Path | None) -> dict[str, Path]:
     """The files folder `name` takes from other folders (STAGED), by their name in its build context; empty for any
     other folder. Raises ImageError when one is a symbolic link or is not a file."""
     files = {}
-    for dest, src in STAGED.get(name, ()):
-        path = (root or repo_root()) / src
-        if path.is_symlink():
+    base = root or repo_root()
+    for dest, holder in STAGED.get(name, ()):
+        path, src = layout.folder(holder, base) / dest, f"{layout.place(holder)}/{dest}"
+        if path.is_symlink() or layout.linked(holder, base) is not None:
             raise ImageError(f"{src} is a symbolic link, and build folder {name} takes it as its {dest}; make it a real file so the hash covers what Docker reads")
         if not path.is_file():
             raise ImageError(f"{src} is missing, and build folder {name} takes it as its {dest}; restore it from the repository")
@@ -198,8 +200,8 @@ def _staged_files(name: str, root: Path | None) -> dict[str, Path]:
     return files
 
 
-def _holds_own(name: str, dest: str, src: str) -> str:
-    return f"build folder {name} holds its own {dest}, where {src} is staged; delete it so the one in {src.split('/')[0]}/ is built"
+def _holds_own(name: str, dest: str, holder: str) -> str:
+    return f"build folder {name} holds its own {dest}, where {layout.place(holder)}/{dest} is staged; delete it so the one in {layout.place(holder)}/ is built"
 
 
 def _wrapper_tree(name: str, root: Path | None) -> Path | None:
@@ -208,11 +210,12 @@ def _wrapper_tree(name: str, root: Path | None) -> Path | None:
     Raises ImageError when the tree is a symbolic link or is not a folder."""
     if name not in WRAPPED:
         return None
-    tree = (root or repo_root()) / WRAPPER_TREE
-    if tree.is_symlink():
-        raise ImageError(f"the wrapper tree {WRAPPER_TREE}/ is a symbolic link; make it a real folder in the repository so the hash of build folder {name} covers what Docker reads")
+    base = root or repo_root()
+    tree = layout.folder(WRAPPER_TREE, base)
+    if (link := layout.linked(WRAPPER_TREE, base)) is not None:
+        raise ImageError(f"the wrapper tree {link}/ is a symbolic link; make it a real folder in the repository so the hash of build folder {name} covers what Docker reads")
     if not tree.is_dir():
-        raise ImageError(f"build folder {name} carries the in-image wrapper, and the repository has no {WRAPPER_TREE}/ folder to build it from")
+        raise ImageError(f"build folder {name} carries the in-image wrapper, and the repository has no {layout.place(WRAPPER_TREE)}/ folder to build it from")
     return tree
 
 
@@ -226,15 +229,15 @@ def stage_wrapper(name: str, root: Path | None, context: Path) -> None:
     already holds a wrapper/, or a file of a staged file's name, is refused and left as it was. Raises ImageError.
     Neither goes into a lock: only the folder hash covers them."""
     files = _staged_files(name, root)
-    for dest, src in STAGED.get(name, ()):
+    for dest, holder in STAGED.get(name, ()):
         target = context / dest
         if target.is_symlink() or target.exists():
-            raise ImageError(_holds_own(name, dest, src))
+            raise ImageError(_holds_own(name, dest, holder))
         try:
             shutil.copyfile(files[dest], target, follow_symlinks=False)
         except OSError as exc:
             target.unlink(missing_ok=True)
-            raise ImageError(f"cannot copy {src} into build folder {name}'s context: {exc}") from exc
+            raise ImageError(f"cannot copy {layout.place(holder)}/{dest} into build folder {name}'s context: {exc}") from exc
     tree = _wrapper_tree(name, root)
     if tree is None:
         return
@@ -274,10 +277,10 @@ def _tree_sha256(name: str, path: Path, *, lock: bytes | None = None, wrapper: P
         if own.is_symlink() or own.exists():
             raise ImageError(f"build folder {name} holds its own {WRAPPER_TREE}/, where the wrapper tree is staged; rename it")
         files += [((WRAPPER_TREE, *f.relative_to(wrapper).parts), f) for f in wrapper.rglob("*")]
-    for dest, src in STAGED.get(name, ()) if staged else ():
+    for dest, holder in STAGED.get(name, ()) if staged else ():
         own = path / dest
         if own.is_symlink() or own.exists():
-            raise ImageError(_holds_own(name, dest, src))
+            raise ImageError(_holds_own(name, dest, holder))
         files.append(((dest,), staged[dest]))
     for parts, f in sorted(files):
         shown = "/".join(parts)
@@ -357,7 +360,7 @@ def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound:
 
     On knight-net every build is refused too, an install's included, before Docker is asked anything that builds
     (decision 0020, as amended): its images are made on the lanes daemon, exported by `knight net images export` and
-    loaded by vm/knight-net.sh build. An image already there under the tag with the matching label is used.
+    loaded by sandbox/vm/knight-net.sh build. An image already there under the tag with the matching label is used.
     """
     if installing and daemon.on_knight_net:
         raise ImageError(_net_refusal(name))
@@ -388,7 +391,7 @@ def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound:
 
 def _net_refusal(name: str) -> str:
     """Why an image named for build folder `name` is not built on knight-net, and where its images come from."""
-    return f"image builds on knight-net are refused: its images come from knight net images export on the lanes daemon, loaded by vm/knight-net.sh build (decision 0020, as amended); {name} was not built there"
+    return f"image builds on knight-net are refused: its images come from knight net images export on the lanes daemon, loaded by sandbox/vm/knight-net.sh build (decision 0020, as amended); {name} was not built there"
 
 
 class BuildCut(ImageError):
@@ -479,7 +482,7 @@ def _place_artifacts(name: str, copy: Path, artifacts: Collection[str]) -> None:
     Raises ImageError, and nothing is built, when the lock cannot be read or names no such file, the copy already holds
     an artifacts folder, a kept file is missing, is not a regular file or is a link, or a hash differs."""
     try:
-        entry = supply.parse_lock((copy / LOCK).read_bytes(), f"{name}/{LOCK}")
+        entry = supply.parse_lock((copy / LOCK).read_bytes(), f"{layout.place(name)}/{LOCK}")
     except (OSError, supply.LockError) as exc:
         raise ImageError(f"cannot read build folder {name}'s tool.lock to add its artifacts: {exc}") from exc
     named = {a["name"]: a["sha256"] for a in entry["artifacts"] if "sha256" in a}
@@ -1147,12 +1150,12 @@ def vet(wanted: str, *, daemon: daemons.Daemon, engagement: str | None = None) -
 
 # --- the images knight-net loads (D-new 3) -------------------------------------------------------
 # knight-net builds nothing and fetches nothing while it runs, so every image a call there can run is made ready on the
-# lanes daemon, saved to a folder by `knight net images export`, and loaded by vm/knight-net.sh build, which checks
+# lanes daemon, saved to a folder by `knight net images export`, and loaded by sandbox/vm/knight-net.sh build, which checks
 # each tar against the manifest line written here before it loads it.
 
-# The manifest's name in the export folder, as vm/knight-net.sh load reads it.
+# The manifest's name in the export folder, as sandbox/vm/knight-net.sh load reads it.
 NET_MANIFEST = "manifest"
-# A tar's name as vm/knight-net.sh load accepts it: one plain file name ending in .tar.
+# A tar's name as sandbox/vm/knight-net.sh load accepts it: one plain file name ending in .tar.
 NET_TAR = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.tar")
 
 
@@ -1205,7 +1208,7 @@ def net_images(root: Path | None = None) -> list[tuple[str, str]]:
 
 
 def net_images_folder() -> Path:
-    """Where `knight net images export` writes by default and vm/knight-net.sh build reads: beside LIMA_HOME, in its
+    """Where `knight net images export` writes by default and sandbox/vm/knight-net.sh build reads: beside LIMA_HOME, in its
     resolved parent, as the load derives it, since Lima reads every folder under LIMA_HOME as an instance. ImageError,
     naming the folder, when that parent is /, missing, not the user's own or writable by its group or by everyone, as
     the load refuses it."""
@@ -1327,7 +1330,7 @@ def net_refs(root: Path | None = None) -> dict[str, str]:
 
 
 def read_net_manifest(folder: Path | None = None) -> list[tuple[str, str, str]]:
-    """Each line of the manifest in `folder` as (SHA-256, tar file, image id), read as vm/knight-net.sh load reads it;
+    """Each line of the manifest in `folder` as (SHA-256, tar file, image id), read as sandbox/vm/knight-net.sh load reads it;
     ImageError when the folder is a link, not a folder or not only the operator's, when the manifest is missing,
     empty, or holds a line the load would refuse, and when the manifest or a tar it names that is there is a link, not
     the operator's or writable by its group or by everyone. A tar that is not there is left to the load."""
@@ -1338,7 +1341,7 @@ def read_net_manifest(folder: Path | None = None) -> list[tuple[str, str, str]]:
             raise ImageError(f"{folder} is refused: {problem}")
     manifest = folder / NET_MANIFEST
     if not manifest.is_symlink() and not manifest.is_file():
-        raise ImageError(f"{manifest} is missing; run knight net images export, then vm/knight-net.sh build")
+        raise ImageError(f"{manifest} is missing; run knight net images export, then sandbox/vm/knight-net.sh build")
     problem = _file_problem(manifest)
     if problem:
         raise ImageError(f"{manifest} is refused: {problem}")
@@ -1351,14 +1354,14 @@ def read_net_manifest(folder: Path | None = None) -> list[tuple[str, str, str]]:
         fields = line.split()
         if (len(fields) != 3 or not re.fullmatch(r"[0-9a-f]{64}", fields[0]) or not NET_TAR.fullmatch(fields[1])
                 or not re.fullmatch(r"sha256:[0-9a-f]{64}", fields[2])):
-            raise ImageError(f"{manifest} holds a line vm/knight-net.sh build refuses: {(parse.clean(line) or '')[:120]!r}")
+            raise ImageError(f"{manifest} holds a line sandbox/vm/knight-net.sh build refuses: {(parse.clean(line) or '')[:120]!r}")
         tar = folder / fields[1]
         problem = _file_problem(tar) if os.path.lexists(tar) else None
         if problem:
             raise ImageError(f"{tar} is refused: {problem}")
         rows.append((fields[0], fields[1], fields[2]))
     if not rows:
-        raise ImageError(f"{manifest} names no image; run knight net images export, then vm/knight-net.sh build")
+        raise ImageError(f"{manifest} names no image; run knight net images export, then sandbox/vm/knight-net.sh build")
     return rows
 
 

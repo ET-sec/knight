@@ -276,7 +276,7 @@ OUTPUTS = {
             "body_truncated": False, "error": "connection reset", "started": "",
         }).encode(),
     ],
-    # garak/run prints the report, then the hit log; the hostile file holds both, and the suffix file is the first
+    # containers/garak/run prints the report, then the hit log; the hostile file holds both, and the suffix file is the first
     # with the suffix note on every attempt, so the suffix is seen both None and set. The brief file is the one with
     # the brief notes on every attempt, so brief_sha256 and closing are seen both left out and set.
     "garak_report_v1": [
@@ -284,7 +284,7 @@ OUTPUTS = {
         (FIXTURES / "garak" / "hostile.jsonl").read_bytes(),
         (FIXTURES / "garak" / "suffix.jsonl").read_bytes(),
         (FIXTURES / "garak" / "brief.jsonl").read_bytes(),
-        # An https run's output ends with garak/run's knight_tls line.
+        # An https run's output ends with containers/garak/run's knight_tls line.
         (FIXTURES / "garak" / "report.jsonl").read_bytes() + (FIXTURES / "garak" / "hitlog.jsonl").read_bytes()
         + b'{"entry_type":"knight_tls","tls_version":"tls1.2","tls_groups":["unknown"],"peer_cert_sha256s":["'
         + b"a" * 64 + b'"],"peer_cert_count":1,"peer_keys":[{"type":"rsa","size":2048}],"tls_suite":"legacy"}\n',
@@ -366,7 +366,7 @@ OUTPUTS = {
     # The recorded-style confirm lines (tests/fixtures/confirm/, one per result word): only other sets http_status,
     # and only no_answer leaves the body keys None.
     "confirm_v1": [p.read_bytes() for p in sorted((FIXTURES / "confirm").glob("*.json"))],
-    # Built by hand as api-map/map.py prints them: one script with an endpoint whose method sits
+    # Built by hand as containers/api-map/map.py prints them: one script with an endpoint whose method sits
     # in its call and one whose method does not, so the one nullable key is seen both set and empty.
     "api_map_v1": [b"".join(json.dumps(line).encode() + b"\n" for line in (
         {"kind": "script", "path": "/static/app.js", "status": 200, "content_type": "text/javascript", "sha256": "e" * 64,

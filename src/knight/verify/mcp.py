@@ -32,7 +32,7 @@ finding's (the first) and the second's, and what changed between them, so a
 later step could reopen a finding on a third look without a new shape.
 
 A server that lists no tools is inconclusive. The image's client asks
-tools/list whatever the server advertised (agent-scan/README.md, change 1),
+tools/list whatever the server advertised (containers/agent-scan/README.md, change 1),
 but an empty list, and method not found from a server that advertised no
 tools, say nothing of any one tool, and a server that answered the second
 look with no tools would otherwise clear a finding by listing nothing. The

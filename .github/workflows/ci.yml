@@ -231,6 +231,7 @@ jobs:
           tests/test_home.py
           tests/test_images.py
           tests/test_kb.py
+          tests/test_layout.py
           tests/test_knightd.py
           tests/test_loot.py
           tests/test_m1_exit.py
@@ -1910,7 +1911,7 @@ jobs:
       - run: pip install --require-hashes -r scripts/requirements.txt
       - name: Docs, catalog, scope schema and workflow pin checks
         run: python scripts/check_repo.py ${{ github.event_name == 'schedule' && '--strict-freshness' || '' }}
-      # The in-image wrapper (wrapper/): Go, standard library only, which check_go_sources above enforces. Its checks
+      # The in-image wrapper (sandbox/wrapper/): Go, standard library only, which check_go_sources above enforces. Its checks
       # are steps of this job because every ci.yml job is a required check. Like setup-python, setup-go checks no
       # hash; GOTOOLCHAIN=local keeps Go from fetching a release other than the one it pins.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -1922,30 +1923,30 @@ jobs:
           GOTOOLCHAIN: local
         run: go version | grep -F ' go1.27.5 '
       - name: Vet the wrapper
-        working-directory: wrapper
+        working-directory: sandbox/wrapper
         env:
           GOTOOLCHAIN: local
         run: go vet ./...
       - name: Race tests of the wrapper, including every golden frame vector under tests/fixtures/frames/
-        working-directory: wrapper
+        working-directory: sandbox/wrapper
         env:
           GOTOOLCHAIN: local
         run: go test -race ./...
       # The fuzz run starts from every golden vector, for a fixed 30 seconds so the job stays inside its timeout.
       - name: Fuzz the frame codec for 30 seconds
-        working-directory: wrapper
+        working-directory: sandbox/wrapper
         env:
           GOTOOLCHAIN: local
         run: go test -run '^$' -fuzz FuzzRead -fuzztime 30s ./frames
       # The control reader's fuzz run starts from every control vector, for 15 seconds for the same reason.
       - name: Fuzz the control reader for 15 seconds
-        working-directory: wrapper
+        working-directory: sandbox/wrapper
         env:
           GOTOOLCHAIN: local
         run: go test -run '^$' -fuzz FuzzRead -fuzztime 15s ./control
       # go list reads imports as the Go parser does, so this catches an import of "C" that check_go_sources missed.
       - name: No wrapper file uses cgo
-        working-directory: wrapper
+        working-directory: sandbox/wrapper
         env:
           GOTOOLCHAIN: local
           CGO_ENABLED: "1"
@@ -1954,14 +1955,14 @@ jobs:
           test -z "$files" || { echo "cgo files: $files"; exit 1; }
       # An exact release, which go install checks against the Go checksum database before it builds it.
       - name: Vulnerability scan of the wrapper
-        working-directory: wrapper
+        working-directory: sandbox/wrapper
         env:
           GOTOOLCHAIN: local
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
           "$(go env GOPATH)/bin/govulncheck" ./...
       - name: Static builds of the wrapper for linux amd64 and arm64
-        working-directory: wrapper
+        working-directory: sandbox/wrapper
         env:
           GOTOOLCHAIN: local
           CGO_ENABLED: "0"

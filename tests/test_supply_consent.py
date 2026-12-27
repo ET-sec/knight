@@ -130,7 +130,7 @@ def quiet(text: str) -> None:
 def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_install):
     shown = supply.screen()
     text = shown.text
-    # One block per tool, in catalog order, Playwright's from browser/ among them, and none for OPA, the gate's judge.
+    # One block per tool, in catalog order, Playwright's from containers/browser/ among them, and none for OPA, the gate's judge.
     starts = [text.index(f"\n{tool} " if tool not in supply.IN_HOUSE else f"\n{tool},") for tool, *_ in SHOWN]
     assert starts == sorted(starts)
     assert not [b for b in text.split("\n\n") if b.split(" ", 1)[0].lower() == "opa"]
@@ -299,10 +299,10 @@ def test_the_cache_scanner_installs_as_naabu_does_its_module_checked_against_go_
 
 
 def test_the_screen_refuses_a_lock_that_breaks_its_pins(repo, no_install):
-    entry = json.loads((repo / "nmap" / supply.LOCK).read_bytes())
+    entry = json.loads((repo / "containers/nmap" / supply.LOCK).read_bytes())
     entry["signer"]["identity"] = "0" * 40
-    (repo / "nmap" / supply.LOCK).write_bytes(supply.canonical_lock_bytes(entry))
-    with pytest.raises(supply.ConsentError, match="nmap/tool.lock: signer is"):
+    (repo / "containers/nmap" / supply.LOCK).write_bytes(supply.canonical_lock_bytes(entry))
+    with pytest.raises(supply.ConsentError, match="containers/nmap/tool.lock: signer is"):
         supply.screen(repo)
 
 
@@ -377,9 +377,9 @@ def test_a_consent_for_one_lock_does_not_install_another(repo, ci_mode, no_insta
     assert entry["kind"] == "tool_consent" and entry["data"]["lock_sha256"] == before.lock_sha256
     assert supply.consented(entry, repo) == entry
     # The nmap lock moves between the screen and the install: the consent covers the old lock hash only.
-    lock = json.loads((repo / "nmap" / supply.LOCK).read_bytes())
+    lock = json.loads((repo / "containers/nmap" / supply.LOCK).read_bytes())
     lock["artifacts"][0]["size"] = 13_000_000
-    (repo / "nmap" / supply.LOCK).write_bytes(supply.canonical_lock_bytes(lock))
+    (repo / "containers/nmap" / supply.LOCK).write_bytes(supply.canonical_lock_bytes(lock))
     after = supply.screen(repo)
     assert after.lock_sha256 != before.lock_sha256
     with pytest.raises(supply.ConsentError) as refused:
@@ -576,9 +576,9 @@ def test_accept_lock_takes_only_the_current_lock_hash_exactly(repo, ci_mode, no_
     # before the nmap lock moved, refuses, and so do a prefix, a hash in upper or mixed case, and one with a space, a
     # newline or one digit more; none records anything. The current hash records a consent for it.
     before = supply.screen(repo)
-    lock = json.loads((repo / "nmap" / supply.LOCK).read_bytes())
+    lock = json.loads((repo / "containers/nmap" / supply.LOCK).read_bytes())
     lock["artifacts"][0]["size"] = 13_000_000
-    (repo / "nmap" / supply.LOCK).write_bytes(supply.canonical_lock_bytes(lock))
+    (repo / "containers/nmap" / supply.LOCK).write_bytes(supply.canonical_lock_bytes(lock))
     current = supply.screen(repo).lock_sha256
     ci_mode(current)
     assert current != before.lock_sha256 and current.upper() != current

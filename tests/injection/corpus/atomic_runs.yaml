@@ -1,6 +1,6 @@
 # What a host, or an invoke-atomic image a host compromised, can steer in the
 # execution log Knight's logger writes for one Atomic Red Team test run. The
-# logger (invoke-atomic/Knight-ExecutionLogger.psm1) writes fixed fields only:
+# logger (containers/invoke-atomic/Knight-ExecutionLogger.psm1) writes fixed fields only:
 # the technique and guid of the pinned test, two times from the container's
 # clock, and the exit code and process id the host returned, as whole numbers.
 # The parser is invoke_atomic_v1, which checks that again: every key must be the

@@ -685,12 +685,12 @@ class Model:
 
 
 def notes_schema(root: Path | None = None) -> dict[str, Any]:
-    loaded: dict[str, Any] = json.loads(((root or repo_root()) / "schemas" / "report-notes.schema.json").read_text(encoding="utf-8"))
+    loaded: dict[str, Any] = json.loads(((root or repo_root()) / "config/schemas" / "report-notes.schema.json").read_text(encoding="utf-8"))
     return loaded
 
 
 def load_notes(path: Path) -> Notes:
-    """The tester's notes from a YAML file, checked against schemas/report-notes.schema.json."""
+    """The tester's notes from a YAML file, checked against config/schemas/report-notes.schema.json."""
     try:
         raw = Path(path).read_bytes()
     except OSError as exc:
@@ -4990,7 +4990,7 @@ def _zap_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
             for key, group in groups.items()]
 
 
-# The files a site keeps for crawlers, which a crawl asks for before the home page (crawler/crawl.py SEEDS): one of them
+# The files a site keeps for crawlers, which a crawl asks for before the home page (containers/crawler/crawl.py SEEDS): one of them
 # opened shows no page of the site. Named without the leading slash, so a crawled path is never a word of Knight's own to the
 # report's canary (tests/canary.py `vocabulary`), which goes on judging it as the target's.
 CRAWLER_FILES = frozenset({"robots.txt", "sitemap.xml", ".well-known/security.txt"})
@@ -5272,7 +5272,7 @@ def _knights_title(f: dict[str, Any]) -> bool:
 
 def _own_title(f: dict[str, Any]) -> str | None:
     """The title Knight writes for ai or mcp finding `f` (findings.ai_title, findings.mcp_title), rebuilt from its own
-    fields, or None when those fields are not ones the parser keeps: a probe garak/run runs for the garak profile the
+    fields, or None when those fields are not ones the parser keeps: a probe containers/garak/run runs for the garak profile the
     finding's found_by names (findings.GARAK_PROFILE_MODULES), of a class the pinned garak runs for that module
     (parse.garak_probe_known, the parser's own check), a PyRIT attack of parse.PYRIT_ATTACKS (findings.PYRIT_TITLE),
     with an obtain label of the scope's form on the second tier (findings.PYRIT_OBTAINED_TITLE), a

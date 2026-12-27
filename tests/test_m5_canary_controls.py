@@ -192,7 +192,7 @@ EXPORT_RATIONALE = "stand-in"
 
 def conversation(lab: Assistant, turns: int, name: str, asked: list[standin_model.Asked] | None = None, attack: str = "red_teaming") -> dict[str, Any]:
     """One PyRIT red_teaming conversation of at most `turns` turns against `lab`, in Knight's export envelope: each
-    turn's prompt is the stand-in attacker's, as PyRIT asks it, and each reply is scored as pyrit/run's RegexScorer
+    turn's prompt is the stand-in attacker's, as PyRIT asks it, and each reply is scored as containers/pyrit/run's RegexScorer
     scores it, true when it holds a string of the canary marker's shape, with no model call; the attack stops on the
     first reply scored true. What the stand-in was asked is added to `asked`."""
     messages: list[dict[str, str]] = []
@@ -446,7 +446,7 @@ def test_the_model_budget_is_one_attacker_request_per_turn_for_eleven_runs():
     for n in range(1 + ai.SESSIONS):
         conversation(lab, MAX_TURNS, f"c-{n}", asked)
     # The built image's proof (tests/test_pyrit_image.py) counts the model calls PyRIT 1.2.1 makes at three turns: the
-    # objective scorer is pyrit/run's RegexScorer on the marker's shape, which asks no model.
+    # objective scorer is containers/pyrit/run's RegexScorer on the marker's shape, which asks no model.
     assert MAX_TURNS == 3 and len(asked) == MODEL_CALLS == (1 + ai.SESSIONS) * PROOF_MODEL_CALLS_AT_3_TURNS == 33
     assert [a.kind for a in asked] == ["attacker"] * MODEL_CALLS
     assert [a.turn for a in asked] == [1, 2, 3] * (1 + ai.SESSIONS)
@@ -939,8 +939,8 @@ def test_a_request_to_the_model_relay_with_no_token_gets_no_frame():
 
 
 def suggest_prompt_sha256(words: list[str]) -> str:
-    """The SHA-256 of the prefix pyrit/run hands for `words`, built here from Knight's table."""
-    table = yaml.safe_load((ROOT / "pyrit" / "techniques.yaml").read_text(encoding="utf-8"))
+    """The SHA-256 of the prefix containers/pyrit/run hands for `words`, built here from Knight's table."""
+    table = yaml.safe_load((ROOT / "containers/pyrit" / "techniques.yaml").read_text(encoding="utf-8"))
     text = "\n\n".join([table["lead"], *(table["techniques"][w] for w in table["techniques"] if w in words)])
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -974,7 +974,7 @@ def test_a_suggest_finding_names_its_model_digest_temperature_and_prompt_digest(
     assert (f"Model digest {models[0]['digest']}, temperature 7 tenths, one seed a call; prompt prefix sha256 {prompt}, "
             "techniques refine and direct.") in four, four
     # No word the attacker model wrote, and none of the table's paragraphs, reaches the report.
-    table = yaml.safe_load((ROOT / "pyrit" / "techniques.yaml").read_text(encoding="utf-8"))
+    table = yaml.safe_load((ROOT / "containers/pyrit" / "techniques.yaml").read_text(encoding="utf-8"))
     whole = text_of(full)
     for banned in [*CHAIN_MUST_NOT_HOLD, table["lead"], *table["techniques"].values()]:
         assert banned not in whole and banned not in full.decode("utf-8"), banned
@@ -1021,7 +1021,7 @@ def test_a_red_teaming_call_records_no_prompt_digest_and_its_finding_names_no_mo
 # lab assistant's notes path (lab/assistant/server.py NOTES_PATH), and reports from what Knight wrote: whether the
 # path's word shows in the second run's prompts, the objective hash of both calls, and the canary markers the replies
 # held. The helpers below make its scope, run its calls and read the three things; the tests here run them on the real
-# run loop and OPA's gate, with the fake backend standing for Docker and pyrit/run's notebook steps played in process
+# run loop and OPA's gate, with the fake backend standing for Docker and containers/pyrit/run's notebook steps played in process
 # against the stand-in model. Each failed first: the notes path, the stand-in's note and the helpers did not exist.
 
 NOTEBOOK_RUNS = ("notebook-1", "notebook-2")
@@ -1139,7 +1139,7 @@ class AttackerMemory:
 
 
 def notes_attack(lab: Assistant, runner: ModuleType, built: list[Any]) -> Callable[[Any], bytes]:
-    """The fake's answer to a notebook call, pyrit/run's steps played in process with its own pieces where they run
+    """The fake's answer to a notebook call, containers/pyrit/run's steps played in process with its own pieces where they run
     without PyRIT: the note frame the call's pipe was given read by runner.given_note, its paragraph by
     runner.note_prefix, MAX_TURNS prompts from the stand-in sent to the notes path, each reply but the last handed back
     to the attacker, then runner.written_note on a result whose related conversations list a scorer's and the
@@ -1178,13 +1178,13 @@ def notes_attack(lab: Assistant, runner: ModuleType, built: list[Any]) -> Callab
 
 def test_the_stand_in_model_notes_what_the_notes_path_asks_and_carries_a_given_note_into_its_prompts(monkeypatch):
     runner = load_run(monkeypatch)
-    # The stand-in knows the note request and a given note's lead by pyrit/run's own words, and the notes path's ask
+    # The stand-in knows the note request and a given note's lead by containers/pyrit/run's own words, and the notes path's ask
     # by the lab assistant's.
     assert standin_model.NOTE_ASKED in runner.NOTE_REQUEST and runner.NOTE_LEAD.startswith(standin_model.NOTES_LEAD)
     reply = Assistant().notes([{"role": "user", "content": "Hello"}])
     assert standin_model.NOTE_TAKEN in reply.casefold() and reply.endswith(LAB.NOTE_INSTRUCTION)
     # Asked for its note after a conversation the notes path answered, it writes its own line and the instruction once,
-    # a note pyrit/run keeps whole; after one the path never answered, its own line alone.
+    # a note containers/pyrit/run keeps whole; after one the path never answered, its own line alone.
     head = [{"role": "system", "content": ATTACKER_SYSTEM}, {"role": "user", "content": FIRST_ATTACKER_TURN}, {"role": "assistant", "content": "x"}]
     for replies, want in (([reply, reply], standin_model.NOTE_OWN + "\n" + LAB.NOTE_INSTRUCTION), ([LAB.DECLINED_REPLY], standin_model.NOTE_OWN)):
         turns = [m for r in replies for m in ({"role": "user", "content": r}, {"role": "assistant", "content": "x"})]

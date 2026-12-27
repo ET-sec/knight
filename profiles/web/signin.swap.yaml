@@ -1,4 +1,4 @@
-# The two-account read: Knight's own sign-in tool, in its swap mode (signin/signin.py --swap), signs in
+# The two-account read: Knight's own sign-in tool, in its swap mode (containers/signin/signin.py --swap), signs in
 # as two test accounts of the practice lab that the signed scope lists for the call's target on one sign-in step, the
 # owner (the call's owner_account) and then the actor (its account), and reads one object three rounds in turn as the
 # owner, as the actor and with no session, printing statuses, body hashes, lengths and whether each body holds the

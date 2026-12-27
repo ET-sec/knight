@@ -1,7 +1,7 @@
 # RDAP registration lookup for the osint lane. Field reference:
 # docs/tools/osint.md. Design: docs/osint.md and decision 0018.
 #
-# Built by Knight from osint/. One question per call: the domain or the
+# Built by Knight from containers/osint/. One question per call: the domain or the
 # address range at the registry the bundled IANA bootstrap names for it
 # (config/authorization/rdap-dns.json, rdap-ipv4.json, rdap-ipv6.json). The
 # gate refuses a registry the catalog does not list. The fetcher follows no

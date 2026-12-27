@@ -482,7 +482,7 @@ def test_ingest_refuses_a_scope_that_names_no_alert_priority(tmp_path, home, doc
     with pytest.raises(joust.JoustError, match="^the scope's signature was not verified$"):
         joust.alert_priority(scope.unverified({**bare[0], "joust": {"alert_priority": "Warning"}}))
     # The schema names Falco's eight priorities, the parser's own table, and nothing else.
-    schema = json.loads((ROOT / "schemas" / "scope.schema.json").read_text(encoding="utf-8"))["$defs"]["scope"]["properties"]["joust"]
+    schema = json.loads((ROOT / "config/schemas" / "scope.schema.json").read_text(encoding="utf-8"))["$defs"]["scope"]["properties"]["joust"]
     assert tuple(schema["properties"]["alert_priority"]["enum"]) == parse.FALCO_PRIORITIES
     assert schema["additionalProperties"] is False and schema["required"] == ["alert_priority"]
     for n, block in enumerate(("  joust:\n    alert_priority: warning\n", "  joust:\n    alert_priority: Warn\n", "  joust: {}\n",

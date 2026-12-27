@@ -286,7 +286,7 @@ def naabu_document(lab: Lab, data: bytes) -> tuple[str, int]:
 
 
 # --- replay responses ------------------------------------------------------------------
-# Knight's replay tool (replay/replay.py) prints one JSON line per send: what the
+# Knight's replay tool (containers/replay/replay.py) prints one JSON line per send: what the
 # target answered, its headers as the server spelled them, the body in base64, the
 # tool's own error words and the time the send started. A hostile target steers the
 # header names and values, the body, and through a broken reply the error. The
@@ -2642,7 +2642,7 @@ def _web_problem(lab: Lab, parser: str, records: list[dict[str, Any]], unread: s
 
 
 # --- garak probes ----------------------------------------------------------------------
-# garak/run prints garak's report, one JSON object per line, then its hit log.
+# containers/garak/run prints garak's report, one JSON object per line, then its hit log.
 # The model under test writes the replies, which garak copies into the report and
 # the hit log; the probe's author writes the prompts, goals and triggers; the run
 # id, the uuid, the generator's name and the intents are garak's or the run's own.
@@ -2665,7 +2665,7 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 def garak_output(value: str) -> bytes:
-    """garak/run's stdout for one scored attempt whose one reply is `value`, with `value` in every text field.
+    """containers/garak/run's stdout for one scored attempt whose one reply is `value`, with `value` in every text field.
 
     The rows are printed with their characters as they are, so a line separator
     or a bidirectional override in the value reaches the parser raw.
@@ -3243,7 +3243,7 @@ def platform_document(data: bytes) -> tuple[str, list[str]]:
     assert problem is None, problem
     return ("kept", [r["platform"] for r in records])
 # --- MCP fuzz output -------------------------------------------------------------------
-# Knight's own client in mcpfuzz/ prints one JSON line per server, listing, check and
+# Knight's own client in containers/mcpfuzz/ prints one JSON line per server, listing, check and
 # metadata document, holding hashes, whole numbers and closed words alone. A hostile
 # server steers every reply the client reads: its header values, its challenge text,
 # its metadata document's URLs, its error messages and its tool and resource names.
@@ -3256,7 +3256,7 @@ def platform_document(data: bytes) -> tuple[str, list[str]]:
 
 FUZZ_ADDRESS, FUZZ_PATH = "172.18.0.2", "/mcp"
 FUZZ_BASIS = {"record": "observed"}
-# The client's closed sets (mcpfuzz/checks.py, mcpfuzz/client.py, mcpfuzz/fuzz.py), written out here so a parser
+# The client's closed sets (containers/mcpfuzz/checks.py, containers/mcpfuzz/client.py, containers/mcpfuzz/fuzz.py), written out here so a parser
 # whose own set drifted is caught.
 FUZZ_HOST_CLASSES = frozenset({"link_local", "loopback", "private", "unspecified", "public_ip", "name", "other"})
 FUZZ_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28", "other"})
@@ -4196,7 +4196,7 @@ def atomic_document(case: Mapping[str, Any]) -> tuple[str, int]:
 
 
 # --- API definitions ----------------------------------------------------------------------------------
-# corpus/api_definitions.yaml: hostile API definitions read by zap-active/active.py's own reader, definition_requests,
+# corpus/api_definitions.yaml: hostile API definitions read by containers/zap-active/active.py's own reader, definition_requests,
 # on apishop's origin. The reader is looked up on each call, so a test can point the measurement at a broken one. The
 # caps, the method sets and the value rules below are written again here, not read from active.py, so a stand-in that
 # widens the reader's own still meets them.
@@ -4234,12 +4234,12 @@ _api_module: list[Any] = []
 
 
 def api_reader() -> Any:
-    """zap-active/active.py as a module, loaded once; no bytecode is written in the build folder."""
+    """containers/zap-active/active.py as a module, loaded once; no bytecode is written in the build folder."""
     if not _api_module:
         import importlib.util
         import sys
 
-        spec = importlib.util.spec_from_file_location("zap_active_for_injection", ROOT / "zap-active" / "active.py")
+        spec = importlib.util.spec_from_file_location("zap_active_for_injection", ROOT / "containers/zap-active" / "active.py")
         module = importlib.util.module_from_spec(spec)
         assert spec.loader is not None
         before = sys.dont_write_bytecode
@@ -4539,7 +4539,7 @@ API_OPERATORS: list[Callable[[str, Any], str]] = [api_servers, api_absolute_path
 
 
 # --- sign-in output --------------------------------------------------------------------
-# The sign-in tool (signin/signin.py --signin) prints one JSON object
+# The sign-in tool (containers/signin/signin.py --signin) prints one JSON object
 # for one sign-in as a lab test account: the two statuses, the session's hash, the
 # check reply's hash and length, and one word of a fixed list. A hostile target
 # steers every reply the tool reads: its headers, its cookies, its bodies and its
@@ -4679,7 +4679,7 @@ def signin_document(case: Mapping[str, Any]) -> tuple[str, int]:
 
 
 # --- swap output -------------------------------------------------------------------------
-# The sign-in tool's swap mode (signin/signin.py --swap) prints one
+# The sign-in tool's swap mode (containers/signin/signin.py --swap) prints one
 # JSON object for one two-account read: the two sign-in statuses, and for each
 # of three rounds the owner's, the actor's and the sessionless read, each a
 # status, a body hash, a body length and whether the body held the call's
@@ -4819,7 +4819,7 @@ def swap_document(case: Mapping[str, Any]) -> tuple[str, int]:
 
 
 # --- seed output -------------------------------------------------------------------------
-# The sign-in tool's seed mode (signin/signin.py
+# The sign-in tool's seed mode (containers/signin/signin.py
 # --seed) prints one JSON object for one seeded two-account read: the two sign-in
 # statuses, the status of the one PATCH that planted the canary and the
 # canary's SHA-256, then the swap's three rounds of three reads, each saying
@@ -5203,7 +5203,7 @@ WCVS_STARTS = (("Reflection Body and Header: ", "reflected"), ("Reflection Body:
 WCVS_WHOLE = {"The response got cached due to Web Cache Deception": "cached", "HTTP Response Splitting": None,
               "CSS reflects URL": None}
 WCVS_COUNTS = ("reflected", "status_changed", "length_changed", "cached")
-# The reasons the wrapper's proxy refuses under (wcvs/cache.py REASONS, `path` among them), written
+# The reasons the wrapper's proxy refuses under (containers/wcvs/cache.py REASONS, `path` among them), written
 # again here, whose counts it puts first in the report under knight_proxy.
 WCVS_PROXY_REASONS = frozenset({"connect", "line_break", "head_size", "incomplete", "request_line", "method", "path",
                                 "header", "host", "transfer_encoding", "content_length", "buster", "pipelined"})
@@ -5439,7 +5439,7 @@ def wcvs_document(case: Mapping[str, Any]) -> tuple[str, int]:
 
 
 # --- upgrade output ----------------------------------------------------------------------
-# The sign-in tool's upgrade mode (signin/signin.py --upgrade)
+# The sign-in tool's upgrade mode (containers/signin/signin.py --upgrade)
 # prints one JSON object for one socket check: the sign-in status, five words
 # read from the session cookie's attributes and whether the jar kept it, and
 # for each of three rounds the own handshake, the signed-in foreign one without

@@ -9,6 +9,8 @@ from pathlib import Path
 import gitrepo
 import pytest
 
+from knight import layout
+
 REPO = Path(__file__).resolve().parents[1]
 
 # A day the bundled data was current. Its age against the real date is the scheduled
@@ -143,7 +145,7 @@ TOOL_FOLDERS = ("agent-scan", "canary", "garak", "mcp-call", "mcpfuzz", "pyrit",
 
 @pytest.fixture
 def tools(check):
-    for name in (*TOOL_FOLDERS, "profiles"):
+    for name in (*map(layout.place, TOOL_FOLDERS), "profiles"):
         shutil.copytree(REPO / name, check.root / name)
         gitrepo.stage(check.root, name)
     return check
@@ -154,36 +156,36 @@ def test_every_secret_tool_folder_ships_the_pinned_bundle_and_checks_it_at_build
     assert _errors(tools, "check_tool_trust") == []
     pinned = (REPO / "config" / "authorization" / "cacert.pem").read_bytes()
     for folder in TOOL_FOLDERS:
-        assert (REPO / folder / "cacert.pem").read_bytes() == pinned, folder
-        lines = (REPO / folder / "Dockerfile").read_text(encoding="utf-8").splitlines()
+        assert (layout.folder(folder, REPO) / "cacert.pem").read_bytes() == pinned, folder
+        lines = (layout.folder(folder, REPO) / "Dockerfile").read_text(encoding="utf-8").splitlines()
         assert "COPY cacert.pem /opt/knight/cacert.pem" in lines, folder
 
 
 def test_a_tool_bundle_that_differs_from_the_trust_pin_is_refused(tools):
-    bundle = tools.root / "mcp-call" / "cacert.pem"
+    bundle = tools.root / "containers/mcp-call" / "cacert.pem"
     bundle.write_bytes(bundle.read_bytes() + b"\n")
-    gitrepo.stage(tools.root, "mcp-call/cacert.pem")
+    gitrepo.stage(tools.root, "containers/mcp-call/cacert.pem")
     assert _errors(tools, "check_tool_trust") == [
-        "mcp-call/cacert.pem:1: SHA-256 differs from trust.PINNED's cacert.pem; copy config/authorization/cacert.pem"]
-    (tools.root / "mcpfuzz" / "cacert.pem").unlink()
-    gitrepo.stage(tools.root, "mcpfuzz")
+        "containers/mcp-call/cacert.pem:1: SHA-256 differs from trust.PINNED's cacert.pem; copy config/authorization/cacert.pem"]
+    (tools.root / "containers/mcpfuzz" / "cacert.pem").unlink()
+    gitrepo.stage(tools.root, "containers/mcpfuzz")
     errors = _errors(tools, "check_tool_trust")
-    assert "mcpfuzz/cacert.pem:1: missing or not tracked; an image folder whose client speaks https ships the pinned bundle" in errors, errors
+    assert "containers/mcpfuzz/cacert.pem:1: missing or not tracked; an image folder whose client speaks https ships the pinned bundle" in errors, errors
 
 
 @pytest.mark.parametrize("edit", ["copy", "check"])
 def test_a_tool_dockerfile_that_does_not_copy_or_check_the_bundle_is_refused(tools, edit):
-    dockerfile = tools.root / "garak" / "Dockerfile"
+    dockerfile = tools.root / "containers/garak" / "Dockerfile"
     text = dockerfile.read_text(encoding="utf-8")
     pin = "796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe"
     old = "COPY cacert.pem /opt/knight/cacert.pem" if edit == "copy" else f'echo "{pin}  /opt/knight/cacert.pem"'
     new = "COPY cacert.pem /opt/knight/bundle.pem" if edit == "copy" else f'echo "{"0" * 64}  /opt/knight/cacert.pem"'
     assert old in text
     dockerfile.write_text(text.replace(old, new, 1), encoding="utf-8")
-    gitrepo.stage(tools.root, "garak/Dockerfile")
+    gitrepo.stage(tools.root, "containers/garak/Dockerfile")
     errors = _errors(tools, "check_tool_trust")
     # A copy of the bundle under another name is also a source named as the bundle.
-    assert errors[0].startswith("garak/Dockerfile:1: needs the "), errors
+    assert errors[0].startswith("containers/garak/Dockerfile:1: needs the "), errors
     assert all("a file named as the bundle or the group order" in e for e in errors[1:]) and len(errors) == 1 + (edit == "copy"), errors
 
 
@@ -283,7 +285,7 @@ def test_a_tool_dockerfile_that_does_not_copy_or_check_the_bundle_is_refused(too
     ("requests.get(url, **{'cert_reqs': 0})", "cert_reqs in a ** mapping"),
 ])
 def test_cert_none_in_a_secret_tool_folder_is_refused(tools, planted, word):
-    for name in ("mcpfuzz/client.py", "mcp-call/mcp_call.py", "garak/run"):
+    for name in ("containers/mcpfuzz/client.py", "containers/mcp-call/mcp_call.py", "containers/garak/run"):
         path = tools.root / name
         code = path.read_text(encoding="utf-8")
         path.write_text(code + f"\n\ndef planted(ctx, ssl, requests, url):\n    {planted}\n", encoding="utf-8")
@@ -311,48 +313,48 @@ def test_cert_none_in_a_secret_tool_folder_is_refused(tools, planted, word):
 ])
 def test_a_client_context_and_a_literal_import_pass(tools, planted):
     # The shapes the tool clients use, and a literal module or code string that names nothing the check refuses.
-    path = tools.root / "mcpfuzz" / "client.py"
+    path = tools.root / "containers/mcpfuzz" / "client.py"
     path.write_text(path.read_text(encoding="utf-8") + f"\n\ndef planted(ssl, importlib):\n    {planted}\n", encoding="utf-8")
-    gitrepo.stage(tools.root, "mcpfuzz/client.py")
+    gitrepo.stage(tools.root, "containers/mcpfuzz/client.py")
     assert _errors(tools, "check_tool_trust") == []
 
 
 @pytest.mark.parametrize("word", ["--ignore-certificate-errors", "ignoreHTTPSErrors"])
 def test_a_browser_switch_that_ignores_certificate_errors_is_refused_in_a_tool_folder(tools, word):
-    path = tools.root / "garak" / "README.md"
+    path = tools.root / "containers/garak" / "README.md"
     path.write_text(path.read_text(encoding="utf-8") + f"\nstart the browser with {word}\n", encoding="utf-8")
-    gitrepo.stage(tools.root, "garak/README.md")
+    gitrepo.stage(tools.root, "containers/garak/README.md")
     n = len(path.read_text(encoding="utf-8").splitlines())
-    assert _errors(tools, "check_tool_trust") == [f"garak/README.md:{n}: names {word}, which ignores certificate errors"]
+    assert _errors(tools, "check_tool_trust") == [f"containers/garak/README.md:{n}: names {word}, which ignores certificate errors"]
 
 
 #  Each failed before: a Python file or a browser switch in a subfolder
 # of a tool folder was never read, and a later Dockerfile line could write over the bundle after its check.
 def test_a_file_in_a_subfolder_of_a_tool_folder_is_read_too(tools):
-    sub = tools.root / "garak" / "plugins"
+    sub = tools.root / "containers/garak" / "plugins"
     sub.mkdir()
     (sub / "loose.py").write_text("import ssl\n\ndef planted(ctx):\n    ctx.verify_mode = ssl.CERT_NONE\n", encoding="utf-8")
     (sub / "notes.md").write_text("start the browser with --ignore-certificate-errors\n", encoding="utf-8")
-    gitrepo.stage(tools.root, "garak/plugins")
+    gitrepo.stage(tools.root, "containers/garak/plugins")
     errors = _errors(tools, "check_tool_trust")
-    assert any(e.startswith("garak/plugins/loose.py:") and "CERT_NONE" in e for e in errors), errors
-    assert "garak/plugins/notes.md:1: names --ignore-certificate-errors, which ignores certificate errors" in errors, errors
+    assert any(e.startswith("containers/garak/plugins/loose.py:") and "CERT_NONE" in e for e in errors), errors
+    assert "containers/garak/plugins/notes.md:1: names --ignore-certificate-errors, which ignores certificate errors" in errors, errors
 
 
 @pytest.mark.parametrize("line", ["COPY other.pem /opt/knight/cacert.pem", "ADD other.pem /opt/knight/cacert.pem",
                                   "RUN cp /tmp/x /opt/knight/cacert.pem"])
 def test_a_dockerfile_line_that_writes_the_bundle_after_its_check_is_refused(tools, line):
-    dockerfile = tools.root / "garak" / "Dockerfile"
+    dockerfile = tools.root / "containers/garak" / "Dockerfile"
     text = dockerfile.read_text(encoding="utf-8")
     dockerfile.write_text(text.rstrip("\n") + f"\n{line}\n", encoding="utf-8")
-    (tools.root / "garak" / "other.pem").write_text("other\n", encoding="utf-8")
-    gitrepo.stage(tools.root, "garak")
+    (tools.root / "containers/garak" / "other.pem").write_text("other\n", encoding="utf-8")
+    gitrepo.stage(tools.root, "containers/garak")
     n = len(dockerfile.read_text(encoding="utf-8").splitlines())
     errors = _errors(tools, "check_tool_trust")
     # An ADD or a RUN after the check is refused for that too; the line still names the bundle.
-    assert f"garak/Dockerfile:{n}: a line after the bundle's build check names /opt/knight/cacert.pem, so the " \
+    assert f"containers/garak/Dockerfile:{n}: a line after the bundle's build check names /opt/knight/cacert.pem, so the " \
            "image could hold another bundle than the one checked" in errors, errors
-    assert all(e.startswith(f"garak/Dockerfile:{n}: ") for e in errors), errors
+    assert all(e.startswith(f"containers/garak/Dockerfile:{n}: ") for e in errors), errors
 
 
 # --- Names that move the trust store or the route, as text, and the Dockerfile's instructions ----
@@ -374,11 +376,11 @@ def _append(tools, name, line):
 
 
 @pytest.mark.parametrize("name, line, word", [
-    *[("garak/README.md", f"the client reads {word} from the run", word) for word in SETTING_NAMES],
-    ("pyrit/Dockerfile", "ENV https_proxy=http://192.0.2.1:3128", "https_proxy"),
-    ("mcpfuzz/client.py", 'CA = os.environ.get("Requests_CA_Bundle")', "Requests_CA_Bundle"),
+    *[("containers/garak/README.md", f"the client reads {word} from the run", word) for word in SETTING_NAMES],
+    ("containers/pyrit/Dockerfile", "ENV https_proxy=http://192.0.2.1:3128", "https_proxy"),
+    ("containers/mcpfuzz/client.py", 'CA = os.environ.get("Requests_CA_Bundle")', "Requests_CA_Bundle"),
     ("canary/notes/route.cfg", "no_proxy=*", "no_proxy"),
-    ("agent-scan/requirements.in", "# All_Proxy is read by httpx", "All_Proxy"),
+    ("containers/agent-scan/requirements.in", "# All_Proxy is read by httpx", "All_Proxy"),
 ])
 def test_a_trust_store_or_proxy_setting_named_in_a_tool_folder_is_refused(tools, name, line, word):
     n = _append(tools, name, line)
@@ -388,13 +390,13 @@ def test_a_trust_store_or_proxy_setting_named_in_a_tool_folder_is_refused(tools,
 
 
 def test_a_name_that_only_holds_a_setting_name_is_taken(tools):
-    _append(tools, "garak/README.md", "KNIGHT_HTTPS_PROXY_NOTE, SSL_CERT_FILES and an https-proxy are other words")
+    _append(tools, "containers/garak/README.md", "KNIGHT_HTTPS_PROXY_NOTE, SSL_CERT_FILES and an https-proxy are other words")
     assert _errors(tools, "check_tool_trust") == []
 
 
 @pytest.mark.parametrize("which", ["bundle", "group"])
 def test_a_comment_holding_a_build_check_does_not_make_the_check(tools, which):
-    dockerfile = tools.root / "pyrit" / "Dockerfile"
+    dockerfile = tools.root / "containers/pyrit" / "Dockerfile"
     text = dockerfile.read_text(encoding="utf-8")
     check = (tools.mod._tool_bundle_check("796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe")
              if which == "bundle" else tools.mod.TOOL_GROUP_CONF_CHECK)
@@ -402,13 +404,13 @@ def test_a_comment_holding_a_build_check_does_not_make_the_check(tools, which):
     assert run in text
     text = text.replace(run, "RUN " if which == "bundle" else "", 1)
     dockerfile.write_text(text.replace("FROM ", f"# {check}\nFROM ", 1), encoding="utf-8")
-    gitrepo.stage(tools.root, "pyrit/Dockerfile")
+    gitrepo.stage(tools.root, "containers/pyrit/Dockerfile")
     errors = _errors(tools, "check_tool_trust")
-    assert any(e.startswith("pyrit/Dockerfile:") and f"needs the build check {check!r}" in e for e in errors), errors
+    assert any(e.startswith("containers/pyrit/Dockerfile:") and f"needs the build check {check!r}" in e for e in errors), errors
 
 
 def test_a_comment_after_the_build_check_may_name_the_bundle(tools):
-    _append(tools, "garak/Dockerfile", "# the run reads /opt/knight/cacert.pem alone")
+    _append(tools, "containers/garak/Dockerfile", "# the run reads /opt/knight/cacert.pem alone")
     assert _errors(tools, "check_tool_trust") == []
 
 
@@ -426,12 +428,12 @@ def test_a_relative_write_under_a_workdir_in_opt_knight_is_refused(tools, lines,
     _append(tools, "mcpfuzz/extra.txt", "extra")
     n = 0
     for line in lines:
-        n = _append(tools, "mcpfuzz/Dockerfile", line)
+        n = _append(tools, "containers/mcpfuzz/Dockerfile", line)
     errors = _errors(tools, "check_tool_trust")
     # The two rules (no RUN after the check, no ADD) are held by their own test; this one reads the WORKDIR rule.
     errors = [e for e in errors if not any(word in e for word in NEW_DOCKER_RULES)]
     assert errors == ([] if bad is None else [
-        f"mcpfuzz/Dockerfile:{n}: {bad[0]} under WORKDIR {bad[1]} can write beside the bundle by a relative path; set "
+        f"containers/mcpfuzz/Dockerfile:{n}: {bad[0]} under WORKDIR {bad[1]} can write beside the bundle by a relative path; set "
         "WORKDIR outside /opt/knight first"]), errors
 
 
@@ -448,22 +450,22 @@ def test_a_relative_write_under_a_workdir_in_opt_knight_is_refused(tools, lines,
 ])
 def test_a_folder_or_pattern_copied_into_opt_knight_is_refused(tools, line, source, dest):
     _append(tools, "mcpfuzz/extra.txt", "extra")
-    n = _append(tools, "mcpfuzz/Dockerfile", line)
+    n = _append(tools, "containers/mcpfuzz/Dockerfile", line)
     errors = [e for e in _errors(tools, "check_tool_trust") if not any(word in e for word in NEW_DOCKER_RULES)]
     assert errors == ([] if source is None else [
-        f"mcpfuzz/Dockerfile:{n}: copies {source}, a folder or a pattern, into {dest}, so another file could land over "
+        f"containers/mcpfuzz/Dockerfile:{n}: copies {source}, a folder or a pattern, into {dest}, so another file could land over "
         "the bundle; copy each file by name"]), errors
 
 
 def test_a_heredoc_that_holds_a_build_check_does_not_make_the_check(tools):
-    dockerfile = tools.root / "mcpfuzz" / "Dockerfile"
+    dockerfile = tools.root / "containers/mcpfuzz" / "Dockerfile"
     text = dockerfile.read_text(encoding="utf-8")
     check = tools.mod._tool_bundle_check("796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe")
     assert f"RUN {check} \\\n    && " in text and "\nUSER " in text
     text = text.replace(f"RUN {check} \\\n    && ", "RUN ", 1)
     dockerfile.write_text(text.replace("\nUSER ", f"\nCOPY <<EOF /tmp/notes\nRUN {check}\nEOF\nUSER ", 1), encoding="utf-8")
-    gitrepo.stage(tools.root, "mcpfuzz/Dockerfile")
-    assert _errors(tools, "check_tool_trust") == [f"mcpfuzz/Dockerfile:1: needs the build check {check!r}"]
+    gitrepo.stage(tools.root, "containers/mcpfuzz/Dockerfile")
+    assert _errors(tools, "check_tool_trust") == [f"containers/mcpfuzz/Dockerfile:1: needs the build check {check!r}"]
 
 
 # --- A pin table the check cannot read, a tool file that is not Python, and where each error is ---
@@ -472,18 +474,18 @@ def test_a_heredoc_that_holds_a_build_check_does_not_make_the_check(tools):
 
 def _plant_three(tools):
     """Break a rule the pin does not hold up in each of three places: the text rule, the group conf and a profile."""
-    readme = _append(tools, "garak/README.md", "set HTTPS_PROXY first")
-    conf = tools.root / "pyrit" / "openssl.cnf"
+    readme = _append(tools, "containers/garak/README.md", "set HTTPS_PROXY first")
+    conf = tools.root / "containers/pyrit" / "openssl.cnf"
     conf.unlink()
-    gitrepo.stage(tools.root, "pyrit")
+    gitrepo.stage(tools.root, "containers/pyrit")
     profile = tools.root / "profiles" / "mcp" / "mcp-call.call_token.yaml"
     profile.write_text(profile.read_text(encoding="utf-8").replace("\nbuild: mcp-call\n", "\nbuild: nmap\n", 1),
                        encoding="utf-8")
     gitrepo.stage(tools.root, "profiles")
     n = profile.read_text(encoding="utf-8").splitlines().index("build: nmap") + 1
-    return [f"garak/README.md:{readme}: names HTTPS_PROXY, which can point a client at another trust store or through "
+    return [f"containers/garak/README.md:{readme}: names HTTPS_PROXY, which can point a client at another trust store or through "
             "a proxy; no file of a tool folder names it",
-            "pyrit/openssl.cnf:1: missing or not tracked; an image whose Python cannot set the groups ships the group "
+            "containers/pyrit/openssl.cnf:1: missing or not tracked; an image whose Python cannot set the groups ships the group "
             "order in it",
             f"profiles/mcp/mcp-call.call_token.yaml:{n}: takes a credential and builds from 'nmap', which is not one of "
             "TOOL_TRUST_FOLDERS; its client must check the target's certificate against the pinned bundle"]
@@ -514,9 +516,9 @@ def test_a_pin_table_with_no_bundle_pin_is_an_error_and_the_other_rules_still_ru
 
 
 @pytest.mark.parametrize("name, plant, line", [
-    ("mcpfuzz/client.py", b"\n\ndef broken(:\n    pass\n", 3),
-    ("garak/run", b"\n\nNAME = '\xff'\n", 3),
-    ("garak/plugins/loose.py", b"y = '\x00'\nx = 1\n", 1),
+    ("containers/mcpfuzz/client.py", b"\n\ndef broken(:\n    pass\n", 3),
+    ("containers/garak/run", b"\n\nNAME = '\xff'\n", 3),
+    ("containers/garak/plugins/loose.py", b"y = '\x00'\nx = 1\n", 1),
 ])
 def test_a_tool_file_that_cannot_be_read_as_python_is_a_named_error(tools, name, plant, line):
     path = tools.root / name
@@ -531,19 +533,19 @@ def test_a_tool_file_that_cannot_be_read_as_python_is_a_named_error(tools, name,
 
 def test_every_error_of_the_tool_trust_check_names_a_file_and_a_line(tools):
     expected = _plant_three(tools)
-    bundle = tools.root / "mcp-call" / "cacert.pem"
+    bundle = tools.root / "containers/mcp-call" / "cacert.pem"
     bundle.write_bytes(bundle.read_bytes() + b"\n")
-    (tools.root / "mcpfuzz" / "cacert.pem").unlink()
+    (tools.root / "containers/mcpfuzz" / "cacert.pem").unlink()
     for folder, old, new in [("garak", "COPY cacert.pem /opt/knight/cacert.pem", "COPY cacert.pem /opt/knight/x.pem"),
                              ("canary", "COPY cacert.pem /opt/knight/cacert.pem",
                               "COPY --chmod=0444 cacert.pem /opt/knight/cacert.pem"),
                              ("agent-scan", " OPENSSL_CONF=/opt/knight/openssl.cnf", "")]:
-        path = tools.root / folder / "Dockerfile"
+        path = layout.folder(folder, tools.root) / "Dockerfile"
         text = path.read_text(encoding="utf-8")
         assert old in text, folder
         path.write_text(text.replace(old, new, 1).rstrip("\n") + "\nCOPY cacert.pem /opt/knight/cacert.pem\n",
                         encoding="utf-8")
-    source = tools.root / "mcp-call" / "mcp_call.py"
+    source = tools.root / "containers/mcp-call" / "mcp_call.py"
     code = source.read_text(encoding="utf-8")
     assert 'GROUP_ORDER = "' in code
     source.write_text(code.replace('GROUP_ORDER = "', 'GROUP_ORDER = "" + "', 1), encoding="utf-8")
@@ -588,34 +590,34 @@ def _first_opt_knight_copy(text):
 
 def test_every_tool_image_leaves_opt_knight_enterable_by_its_user():
     for folder in TOOL_FOLDERS:
-        words = _first_opt_knight_copy((REPO / folder / "Dockerfile").read_text(encoding="utf-8"))
+        words = _first_opt_knight_copy((layout.folder(folder, REPO) / "Dockerfile").read_text(encoding="utf-8"))
         assert words is not None, folder
         modes = [w.split("=", 1)[1] for w in words if w.startswith("--chmod=")]
         assert all(int(mode, 8) & 0o111 == 0o111 for mode in modes), (folder, words)
-        text = (REPO / folder / "Dockerfile").read_text(encoding="utf-8")
+        text = (layout.folder(folder, REPO) / "Dockerfile").read_text(encoding="utf-8")
         assert "COPY cacert.pem /opt/knight/cacert.pem" in text.splitlines(), folder
         assert "chmod 0444 /opt/knight/cacert.pem && echo " in text, folder
 
 
 @pytest.mark.parametrize("mode", ["0444", "0644", "0400"])
 def test_a_first_copy_into_opt_knight_whose_mode_drops_the_execute_bits_is_refused(tools, mode):
-    dockerfile = tools.root / "mcpfuzz" / "Dockerfile"
+    dockerfile = tools.root / "containers/mcpfuzz" / "Dockerfile"
     text = dockerfile.read_text(encoding="utf-8")
     line = "COPY cacert.pem /opt/knight/cacert.pem"
     assert line in text.splitlines()
     dockerfile.write_text(text.replace(line, f"COPY --chmod={mode} other.txt /opt/knight/other.txt\n{line}", 1),
                           encoding="utf-8")
-    (tools.root / "mcpfuzz" / "other.txt").write_text("other\n", encoding="utf-8")
-    gitrepo.stage(tools.root, "mcpfuzz")
+    (tools.root / "containers/mcpfuzz" / "other.txt").write_text("other\n", encoding="utf-8")
+    gitrepo.stage(tools.root, "containers/mcpfuzz")
     n = text.splitlines().index(line) + 1
     errors = _errors(tools, "check_tool_trust")
-    assert errors == [f"mcpfuzz/Dockerfile:{n}: the first COPY into /opt/knight sets mode {mode}, which BuildKit gives the "
+    assert errors == [f"containers/mcpfuzz/Dockerfile:{n}: the first COPY into /opt/knight sets mode {mode}, which BuildKit gives the "
                       "folder it makes too, so the image's user cannot enter it; copy it with no mode, or one with "
                       "every execute bit"], errors
     # A mode with every execute bit, as the scripts' own COPY --chmod=0555 has, is taken.
     dockerfile.write_text(text.replace(line, f"COPY --chmod=0555 other.txt /opt/knight/other.txt\n{line}", 1),
                           encoding="utf-8")
-    gitrepo.stage(tools.root, "mcpfuzz/Dockerfile")
+    gitrepo.stage(tools.root, "containers/mcpfuzz/Dockerfile")
     assert _errors(tools, "check_tool_trust") == []
 
 
@@ -626,13 +628,13 @@ def test_each_python_3_12_tool_image_ships_the_group_order_and_names_it_in_opens
     assert tools.mod.TOOL_GROUP_CONF_FOLDERS == ("agent-scan", "garak", "pyrit")
     assert _errors(tools, "check_tool_trust") == []
     for folder in tools.mod.TOOL_GROUP_CONF_FOLDERS:
-        text = (REPO / folder / "openssl.cnf").read_text(encoding="utf-8")
+        text = (layout.folder(folder, REPO) / "openssl.cnf").read_text(encoding="utf-8")
         assert "Groups = *X25519MLKEM768/*X25519:secp256r1/X448:secp384r1:secp521r1/ffdhe2048:ffdhe3072" in text.splitlines()
 
 
 @pytest.mark.parametrize("edit", ["groups", "env", "copy", "check", "gone"])
 def test_an_openssl_cnf_that_differs_or_is_not_named_or_checked_is_refused(tools, edit):
-    conf, dockerfile = tools.root / "pyrit" / "openssl.cnf", tools.root / "pyrit" / "Dockerfile"
+    conf, dockerfile = tools.root / "containers/pyrit" / "openssl.cnf", tools.root / "containers/pyrit" / "Dockerfile"
     text = dockerfile.read_text(encoding="utf-8")
     if edit == "groups":
         conf.write_text(conf.read_text(encoding="utf-8").replace("*X25519MLKEM768/", ""), encoding="utf-8")
@@ -645,26 +647,26 @@ def test_an_openssl_cnf_that_differs_or_is_not_named_or_checked_is_refused(tools
         dockerfile.write_text(text.replace("chmod 0444 /opt/knight/openssl.cnf && ", "", 1), encoding="utf-8")
     else:
         conf.unlink()
-    gitrepo.stage(tools.root, "pyrit")
+    gitrepo.stage(tools.root, "containers/pyrit")
     errors = _errors(tools, "check_tool_trust")
-    expected = {"groups": "pyrit/openssl.cnf:1: SHA-256 differs", "env": "pyrit/Dockerfile:1: needs OPENSSL_CONF=",
-                "copy": "pyrit/Dockerfile:1: needs the line 'COPY openssl.cnf", "check": "pyrit/Dockerfile:1: needs the build check",
-                "gone": "pyrit/openssl.cnf:1: missing or not tracked"}[edit]
+    expected = {"groups": "containers/pyrit/openssl.cnf:1: SHA-256 differs", "env": "containers/pyrit/Dockerfile:1: needs OPENSSL_CONF=",
+                "copy": "containers/pyrit/Dockerfile:1: needs the line 'COPY openssl.cnf", "check": "containers/pyrit/Dockerfile:1: needs the build check",
+                "gone": "containers/pyrit/openssl.cnf:1: missing or not tracked"}[edit]
     assert any(e.startswith(expected) for e in errors), errors
     if edit == "groups":
         n = [line.split("=")[0].strip() for line in conf.read_text(encoding="utf-8").splitlines()].index("Groups") + 1
-        assert f"pyrit/openssl.cnf:{n}: its one Groups line must be mcp-call/mcp_call.py's GROUP_ORDER" in errors
+        assert f"containers/pyrit/openssl.cnf:{n}: its one Groups line must be containers/mcp-call/mcp_call.py's GROUP_ORDER" in errors
 
 
 def test_the_group_order_the_cnf_holds_is_mcp_calls(tools):
-    source = tools.root / "mcp-call" / "mcp_call.py"
+    source = tools.root / "containers/mcp-call" / "mcp_call.py"
     code = source.read_text(encoding="utf-8")
     source.write_text(code.replace('GROUP_ORDER = "*X25519MLKEM768/', 'GROUP_ORDER = "*SecP256r1MLKEM768/*X25519MLKEM768/', 1),
                       encoding="utf-8")
-    gitrepo.stage(tools.root, "mcp-call/mcp_call.py")
-    lines = (tools.root / "pyrit" / "openssl.cnf").read_text(encoding="utf-8").splitlines()
+    gitrepo.stage(tools.root, "containers/mcp-call/mcp_call.py")
+    lines = (tools.root / "containers/pyrit" / "openssl.cnf").read_text(encoding="utf-8").splitlines()
     n = [line.split("=")[0].strip() for line in lines].index("Groups") + 1
-    assert f"pyrit/openssl.cnf:{n}: its one Groups line must be mcp-call/mcp_call.py's GROUP_ORDER" in _errors(tools, "check_tool_trust")
+    assert f"containers/pyrit/openssl.cnf:{n}: its one Groups line must be containers/mcp-call/mcp_call.py's GROUP_ORDER" in _errors(tools, "check_tool_trust")
 
 
 # After the last RUN that holds the bundle's build check only COPY may write, ADD is
@@ -680,13 +682,13 @@ def test_the_group_order_the_cnf_holds_is_mcp_calls(tools):
     ("RUN cd /opt/knight && true", {}, "a RUN after the bundle's build check"),
 ])
 def test_a_write_after_the_build_check_other_than_a_copy_by_name_is_refused(tools, line, staged, said):
-    dockerfile = tools.root / "garak" / "Dockerfile"
+    dockerfile = tools.root / "containers/garak" / "Dockerfile"
     dockerfile.write_text(dockerfile.read_text(encoding="utf-8").rstrip("\n") + f"\n{line}\n", encoding="utf-8")
     for name, text in staged.items():
-        path = tools.root / "garak" / name
+        path = tools.root / "containers/garak" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
-    gitrepo.stage(tools.root, "garak")
+    gitrepo.stage(tools.root, "containers/garak")
     n = len(dockerfile.read_text(encoding="utf-8").splitlines())
     errors = _errors(tools, "check_tool_trust")
-    assert any(e.startswith(f"garak/Dockerfile:{n}: ") and said in e for e in errors), errors
+    assert any(e.startswith(f"containers/garak/Dockerfile:{n}: ") and said in e for e in errors), errors

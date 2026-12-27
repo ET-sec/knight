@@ -21,7 +21,7 @@
 # an active-scan finding on https is not replay-verified until then
 # (LIMITATIONS.md).
 #
-# Built by Knight from replay/ (replay.py, standard library only, base image
+# Built by Knight from containers/replay/ (replay.py, standard library only, base image
 # by digest, pip, ensurepip and every shell removed). The tool dials the
 # address the gate approved ({resolved_ip}) on the one port the call names
 # directly, with no proxy. For https it sets Server Name Indication to the
@@ -49,7 +49,7 @@
 # control's arguments are part of the call's argv, so the argument hash an
 # approval signs binds it; a call with controls 0 has the argv it had before.
 #
-# Every replay runs under seccomp/replay.json, Docker's default seccomp
+# Every replay runs under sandbox/seccomp/replay.json, Docker's default seccomp
 # profile less the calls one process uses to trace or read another, as ZAP's
 # active profile does, so a replay of exploit work never runs under Docker's
 # default. The file's SHA-256 is bound into exec_sha256.

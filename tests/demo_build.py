@@ -69,7 +69,7 @@ LEFT_OUT: dict[str, str] = {
     KEYS: "the build's wrapped root and writer card; an install makes both from demo.SEED, so no key is committed",
     "tools/install.lock": "the tool install lock; the demo installs and runs no tool",
     "tools/manifest.json": "the installed tool manifest; the demo installs and runs no tool",
-    "seccomp/": "the private copies of the seccomp profile the build's replay calls ran under, which Docker reads; seccomp/ in the repository holds the profile",
+    "seccomp/": "the private copies of the seccomp profile the build's replay calls ran under, which Docker reads; sandbox/seccomp/ in the repository holds the profile",
 }
 
 

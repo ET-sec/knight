@@ -83,7 +83,7 @@ def lab_with_effect(tmp_path, monkeypatch):
     repo = Path(__file__).resolve().parents[1]
     root = tmp_path / "gate-root"
     shutil.copytree(repo / "policy", root / "policy")
-    for part in ("catalog", "schemas", "config"):
+    for part in ("catalog", "config/schemas", "config"):
         shutil.copytree(repo / part, root / part)
     cat = root / "catalog" / "tools.yaml"
     data = yaml.safe_load(cat.read_text())

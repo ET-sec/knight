@@ -272,7 +272,7 @@ def test_upgrade_v1_refuses_rounds_or_a_redirect_with_a_sign_in_status_that_cann
 
 
 def _tool_constants(*names: str) -> dict:
-    """These module constants of signin/signin.py, each a tuple of literals, read from its source."""
+    """These module constants of containers/signin/signin.py, each a tuple of literals, read from its source."""
     tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
     return {t.id: ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
             for t in n.targets if isinstance(t, ast.Name) and t.id in names}

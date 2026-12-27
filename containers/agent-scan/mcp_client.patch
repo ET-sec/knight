@@ -1,0 +1,390 @@
+Knight's change to snyk-agent-scan 0.6.11's agent_scan/mcp_client.py. The Dockerfile copies containers/agent-scan/mcp_client.py,
+the file this diff gives, over the installed one; this diff is the record of what changed, and nothing applies it.
+Upstream file: agent_scan/mcp_client.py in snyk_agent_scan-0.6.11-py3-none-any.whl (the wheel tool.lock pins),
+SHA-256 9fe3cee7172737c35a043097b2784f12ed5ff76e25a1d24e5b17fc894cf5f2d7, as the wheel's RECORD lists it.
+The two lines on top of the file are the notice of a changed file that the Apache License 2.0, section 4 (b), asks for.
+Seven changes, by the upstream lines each one changes:
+(1) tools/list, upstream lines 271 to 277: it is asked whatever the server's capabilities say, and a failed tools/list
+is raised, so inspect reports the server's error, never an empty list of tools. The one exception: a server that
+advertised no tools and answers the first request with method not found lists no tools.
+(2) Paging, upstream lines 250, 259, 266 and 274, with new code after lines 19, 79, 251, 260 and 267: each list the
+client asks for (tools/list, prompts/list, resources/list, resources/templates/list) is read page by page until
+nextCursor is null, under a bound of 257 items and 64 pages. Past the bound, or on a cursor that is not a non-empty
+string, a cursor the server named before or a page that holds no item and still names a cursor, the client raises
+ListPastBound, which the handlers after lines 251, 260 and 267 raise again, so a failed prompt or resource list does
+not swallow it. Two imports after line 19 give it McpError, METHOD_NOT_FOUND and PaginatedRequestParams.
+(3) A remote server, upstream lines 318 to 390: it is asked once, at exactly the URL it was given, over Streamable
+HTTP: no path taken off or added, no other URL and no server-sent events transport, and no redirect followed (6). The
+three imports only the removed loop used, upstream lines 5, 9 and 10, go with it.
+(4) One upstream comment, upstream line 407, reads "any" in lower case, so the repository's acronym check passes.
+(5) The OAuth path, upstream lines 102 to 107 and 109 to 125, with new code after line 79: the client builds no OAuth
+client, so the fixed redirect address upstream names is gone; a call that names OAuth tokens raises OAuthRemoved in
+fixed words before any connection is made, and every connection is made with no auth. Knight never gives inspect OAuth
+tokens. The three imports only that path used, upstream lines 15, 19 and 25, go with it.
+(6) Redirects, new code after upstream lines 83 and 86: the client is made with max_redirects=0. The MCP library, mcp
+1.30.0, follows a same-origin 307 or 308 by itself up to that number, whatever follow_redirects says, on every POST,
+GET and DELETE of a session; with none allowed it stops at the first redirect, a redirected POST raises, and inspect
+reports the server's error. No request goes past the URL the client was given.
+(7) https, new code after upstream lines 4 and 47 and in the client made after line 86:
+over https the client checks the server's certificate against the image's pinned bundle, /opt/knight/cacert.pem,
+alone, never the machine's store or certifi, at TLS 1.2 at least, and against the scope entry's target, which the run
+script hands over in KNIGHT_SERVER_NAME; it sends that name as Server Name Indication (httpx's sni_hostname request
+extension) and in the Host header, while the connection goes to the address in the URL. A request with no name is
+refused before it connects, and, since the run sets the name on an https run alone, so is a request in clear while it
+is set. The import of ssl comes with it.
+
+--- a/agent_scan/mcp_client.py
++++ b/agent_scan/mcp_client.py
+@@ -1,28 +1,27 @@
++# From Snyk Agent Scan 0.6.11, agent_scan/mcp_client.py. Copyright 2025 Invariant Labs AG. Apache License 2.0.
++# Changed by Knight: mcp_client.patch beside this file lists each change.
+ import asyncio
+ import logging
+ import os
+ import socket
+-import sys
++import ssl
+ from collections.abc import AsyncIterator
+ from contextlib import asynccontextmanager
+ from ipaddress import ip_address, ip_network
+-from typing import Literal
+-from urllib.parse import urlparse
+ 
+ import httpx
+ import pyjson5
+ from mcp import ClientSession, StdioServerParameters
+-from mcp.client.auth import OAuthClientProvider
+ from mcp.client.sse import sse_client
+ from mcp.client.stdio import stdio_client
+ from mcp.client.streamable_http import streamable_http_client
+-from mcp.shared.auth import OAuthClientMetadata
++from mcp.shared.exceptions import McpError
++from mcp.types import METHOD_NOT_FOUND, PaginatedRequestParams
+ 
+ from agent_scan.models import (
+     ClaudeCodeConfigFile,
+     ClaudeConfigFile,
+     ConfigWithoutMCP,
+-    FileTokenStorage,
+     MCPConfig,
+     OpenCodeConfigFile,
+     PluginMCPConfigFile,
+@@ -45,6 +44,43 @@
+ _BLOCKED_MCP_NETWORKS = tuple(
+     ip_network(network) for network in ("169.254.0.0/16", "fe80::/10", "fd00:ec2::254/128", "100.100.100.200/32")
+ )
++
++
++# Knight: an https server's certificate is checked against the image's pinned bundle alone, never the
++# machine's store or certifi, and against the scope entry's target, which the run script hands over in
++# KNIGHT_SERVER_NAME and this client sends as Server Name Indication and in the Host header, while the connection goes
++# to the address in the URL. TLS 1.2 at least; the image's openssl.cnf offers the hybrid X25519MLKEM768 first.
++KNIGHT_BUNDLE = "/opt/knight/cacert.pem"
++KNIGHT_SERVER_NAME_ENV = "KNIGHT_SERVER_NAME"
++KNIGHT_NO_NAME = "the run gave no server name, so no https connection is made"
++KNIGHT_NOT_HTTPS = "the run is https, so no request is made in clear"
++
++
++def _knight_tls_context() -> ssl.SSLContext:
++    """The one TLS context of a remote server: KNIGHT_BUNDLE alone, TLS 1.2 at least, the certificate and its name both
++    checked. Raises RuntimeError when either check is off, which no code here does."""
++    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
++    context.minimum_version = ssl.TLSVersion.TLSv1_2
++    context.load_verify_locations(cafile=KNIGHT_BUNDLE)
++    if context.verify_mode != ssl.CERT_REQUIRED or context.check_hostname is not True:
++        raise RuntimeError("the TLS context must check the certificate and its name")
++    return context
++
++
++async def _knight_server_name(request: httpx.Request) -> None:
++    """Over https, check the certificate against the server name and send it as the Host header; a request with no name
++    is refused before it connects. The run sets the name on an https run alone, so a request in clear while it is set
++    is refused before it connects too, whatever the scanner made of its entry."""
++    name = os.environ.get(KNIGHT_SERVER_NAME_ENV)
++    if request.url.scheme != "https":
++        if name:
++            raise httpx.ConnectError(KNIGHT_NOT_HTTPS, request=request)
++        return
++    if not name:
++        raise httpx.ConnectError(KNIGHT_NO_NAME, request=request)
++    request.extensions["sni_hostname"] = name
++    named = f"[{name}]" if ":" in name else name
++    request.headers["Host"] = named if request.url.port in (None, 443) else f"{named}:{request.url.port}"
+ 
+ 
+ class UnsafeMCPDestination(httpx.ConnectError):
+@@ -77,16 +113,73 @@
+     # The transport resolves again when connecting, leaving a residual DNS-rebinding window.
+ 
+ 
++# Knight: each list the client asks for is read page by page until the server's nextCursor is null, under a hard
++# bound. Knight's parser reads at most 256 tools of one server (parse.INSPECT_TOOLS), so one item more is enough for it
++# to see a list past its cap; LIST_PAGES pages hold 256 tools at four a page.
++LIST_ITEMS = 257
++LIST_PAGES = 64
++
++
++class ListPastBound(Exception):
++    """A list the server paged past Knight's bound, or paged in a way Knight does not follow."""
++
++
++async def _list_all(method, field: str, name: str, *, unlisted: bool = False) -> list:
++    """Every item of one MCP list method, read page by page until nextCursor is null. More than LIST_ITEMS items, more
++    than LIST_PAGES pages, a cursor that is not a non-empty string or that the server named before, or a page that holds
++    no item and still names a cursor raises ListPastBound, so a partial list is never taken for the whole. When
++    `unlisted`, method not found on the first request is a server that lists none; on any later page it is an error."""
++    items: list = []
++    seen: set[str] = set()
++    cursor: str | None = None
++    for _ in range(LIST_PAGES):
++        try:
++            page = await (method() if cursor is None else method(params=PaginatedRequestParams(cursor=cursor)))
++        except McpError as e:
++            if unlisted and cursor is None and e.error.code == METHOD_NOT_FOUND:
++                return []
++            raise
++        got = list(getattr(page, field))
++        items += got
++        if len(items) > LIST_ITEMS:
++            raise ListPastBound(f"{name} holds more than {LIST_ITEMS} items")
++        cursor = page.nextCursor
++        if cursor is None:
++            return items
++        if not isinstance(cursor, str) or not cursor:
++            raise ListPastBound(f"{name} named a cursor that is not a non-empty string")
++        if cursor in seen:
++            raise ListPastBound(f"{name} named a cursor it named before")
++        if not got:
++            raise ListPastBound(f"{name} named a cursor on a page that holds no item")
++        seen.add(cursor)
++    raise ListPastBound(f"{name} runs past {LIST_PAGES} pages")
++
++
++# Knight: what the client says when it is asked for the OAuth path upstream builds here, which the patch removes.
++OAUTH_REFUSED = "the patched client has no OAuth path: Knight never gives inspect OAuth tokens, so no OAuth client is made"
++
++
++class OAuthRemoved(Exception):
++    """A call that asked the patched client for the OAuth path upstream builds."""
++
++
+ def _create_mcp_http_client_without_redirects(
+     headers: dict[str, str] | None = None,
+     timeout: httpx.Timeout | float | None = None,
+     auth: httpx.Auth | None = None,
+ ) -> httpx.AsyncClient:
+     """Create a remote MCP client that never forwards requests across redirects."""
++    # Knight: the MCP library follows a same-origin 307 or 308 by itself, up to the client's max_redirects, whatever
++    # follow_redirects says (mcp 1.30.0 shared/_httpx_utils.py stream_within_origin). With none allowed it stops at the
++    # first redirect and hands it back, which the transport raises as an error on a POST, so no request goes past the
++    # URL the client was given.
+     return httpx.AsyncClient(
+         auth=auth,
+         follow_redirects=False,
+-        event_hooks={"request": [_guard_mcp_destination]},
++        max_redirects=0,
++        verify=_knight_tls_context(),
++        event_hooks={"request": [_guard_mcp_destination, _knight_server_name]},
+         headers=headers,
+         timeout=timeout,
+     )
+@@ -99,30 +192,11 @@
+     timeout: int,
+     token: TokenAndClientInfo | None = None,
+ ):
+-    async def handle_redirect(auth_url: str) -> None:
+-        raise NotImplementedError(f"handle_redirect is not implemented {auth_url}")
+-
+-    async def handle_callback(auth_code: str, state: str | None) -> tuple[str, str | None]:
+-        raise NotImplementedError(f"handle_callback is not implemented {auth_code} {state}")
+-
++    # Knight: the OAuth path is removed. Knight never gives inspect OAuth tokens, so a call that names any is refused
++    # in fixed words before a client is made, and every connection is made with no auth.
+     if token:
+-        oauth_client_provider = OAuthClientProvider(
+-            server_url=token.mcp_server_url,
+-            client_metadata=OAuthClientMetadata(
+-                client_name="mcp-scan",
+-                grant_types=["authorization_code", "refresh_token"],
+-                response_types=["code"],
+-                redirect_uris=["http://localhost:3030/callback"],
+-            ),
+-            storage=FileTokenStorage(data=token),
+-            redirect_handler=handle_redirect,
+-            callback_handler=handle_callback,
+-        )
+-    else:
+-        oauth_client_provider = None
+-    async with _create_mcp_http_client_without_redirects(
+-        auth=oauth_client_provider, headers=headers, timeout=timeout
+-    ) as custom_client:
++        raise OAuthRemoved(OAUTH_REFUSED)
++    async with _create_mcp_http_client_without_redirects(auth=None, headers=headers, timeout=timeout) as custom_client:
+         async with streamable_http_client(url=url, http_client=custom_client) as (read, write, _):
+             yield read, write
+ 
+@@ -247,8 +321,10 @@
+                 if isinstance(server_config, StdioServer) or meta.capabilities.prompts:
+                     logger.debug("Fetching prompts")
+                     try:
+-                        prompts += (await session.list_prompts()).prompts
++                        prompts += await _list_all(session.list_prompts, "prompts", "prompts/list")
+                         logger.debug("Found %d prompts", len(prompts))
++                    except ListPastBound:
++                        raise
+                     except Exception:
+                         logger.exception("Failed to list prompts")
+ 
+@@ -256,25 +332,32 @@
+                 if isinstance(server_config, StdioServer) or meta.capabilities.resources:
+                     logger.debug("Fetching resources")
+                     try:
+-                        resources += (await session.list_resources()).resources
++                        resources += await _list_all(session.list_resources, "resources", "resources/list")
+                         logger.debug("Found %d resources", len(resources))
++                    except ListPastBound:
++                        raise
+                     except Exception:
+                         logger.exception("Failed to list resources")
+ 
+                     logger.debug("Fetching resource templates")
+                     try:
+-                        resource_templates += (await session.list_resource_templates()).resourceTemplates
++                        resource_templates += await _list_all(
++                            session.list_resource_templates, "resourceTemplates", "resources/templates/list"
++                        )
+                         logger.debug("Found %d resource templates", len(resource_templates))
++                    except ListPastBound:
++                        raise
+                     except Exception:
+                         logger.exception("Failed to list resource templates")
+ 
+-                if isinstance(server_config, StdioServer) or meta.capabilities.tools:
+-                    logger.debug("Fetching tools")
+-                    try:
+-                        tools += (await session.list_tools()).tools
+-                        logger.debug("Found %d tools", len(tools))
+-                    except Exception:
+-                        logger.exception("Failed to list tools")
++                logger.debug("Fetching tools")
++                # Knight: tools/list is asked whatever the server's capabilities say, and a failed tools/list is the
++                # server's error, never an empty list of tools. The one exception: a server that advertised no tools
++                # and answers the first request with method not found lists no tools.
++                tools += await _list_all(
++                    session.list_tools, "tools", "tools/list", unlisted=not meta.capabilities.tools
++                )
++                logger.debug("Found %d tools", len(tools))
+                 logger.info("Server check completed successfully")
+                 return ServerSignature(
+                     metadata=meta,
+@@ -315,79 +398,29 @@
+         return result, server_config
+     else:
+         logger.debug(f"Remote server with url: {server_config.url}, type: {server_config.type or 'none'}")
+-        strategy: list[tuple[Literal["sse", "http"], str]] = []
+-        original_url = server_config.url.rstrip("/")
+-        original_type = server_config.type
+-
+-        base_url = original_url
+-        url_path = urlparse(base_url).path
+-        if url_path.endswith("/sse"):
+-            base_url = base_url[: -len("/sse")]
+-        elif url_path.endswith("/mcp"):
+-            base_url = base_url[: -len("/mcp")]
+-        url_without_end = base_url
+-        url_with_mcp = base_url + "/mcp"
+-        url_with_sse = base_url + "/sse"
+-
+-        if server_config.type == "http" or server_config.type is None:
+-            strategy.append(("http", url_with_mcp))
+-            strategy.append(("http", url_without_end))
+-            strategy.append(("sse", url_with_mcp))
+-            strategy.append(("sse", url_without_end))
+-            strategy.append(("http", url_with_sse))
+-            strategy.append(("sse", url_with_sse))
+-        else:
+-            strategy.append(("sse", url_with_mcp))
+-            strategy.append(("sse", url_without_end))
+-            strategy.append(("http", url_with_mcp))
+-            strategy.append(("http", url_without_end))
+-            strategy.append(("sse", url_with_sse))
+-            strategy.append(("http", url_with_sse))
+-
+-        exceptions: list[Exception] = []
+-        for protocol, url in strategy:
+-            try:
+-                server_config.type = protocol
+-                server_config.url = url
+-                logger.debug(f"Trying {protocol} with url: {url}")
+-                result = await asyncio.wait_for(
+-                    _check_server_pass(
+-                        server_config,
+-                        timeout,
+-                        traffic_capture,
+-                        token,
+-                        server_name=server_name,
+-                        config_path=config_path,
+-                        stream_stderr=False,  # stream_stderr is stdio-only
+-                    ),
++        # Knight: the server is asked once, at exactly the URL it was given, over Streamable HTTP. No path is taken
++        # off or added, no other URL or transport is tried, and no redirect is followed, the library's same-origin
++        # ones included (_create_mcp_http_client_without_redirects).
++        server_config.type = "http"
++        try:
++            result = await asyncio.wait_for(
++                _check_server_pass(
++                    server_config,
+                     timeout,
+-                )
+-                logger.debug("Server check completed within timeout")
+-                return result, server_config
+-            except asyncio.TimeoutError as e:
+-                logger.debug("Server check timed out")
+-                exceptions.append(e)
+-                continue
+-            except Exception as e:
+-                if refused := _find_unsafe_destination(e):
+-                    server_config.url = original_url
+-                    server_config.type = original_type
+-                    raise refused from e
+-                logger.debug("Server check failed")
+-                exceptions.append(e)
+-                continue
+-
+-        # No strategy worked. Reset server_config to the URL the user originally
+-        # configured (trailing slash stripped) and the original transport, so
+-        # callers don't see it stuck on the last-tried mutated URL.
+-        server_config.url = original_url
+-        server_config.type = original_type
+-
+-        # if python 3.11 or higher, use ExceptionGroup
+-        if sys.version_info >= (3, 11):
+-            raise ExceptionGroup("Could not connect to remote server", exceptions)  # noqa: F821
+-        else:
+-            raise Exception("Could not connect to remote server.") from exceptions[0]
++                    traffic_capture,
++                    token,
++                    server_name=server_name,
++                    config_path=config_path,
++                    stream_stderr=False,  # stream_stderr is stdio-only
++                ),
++                timeout,
++            )
++        except Exception as e:
++            if refused := _find_unsafe_destination(e):
++                raise refused from e
++            raise
++        logger.debug("Server check completed within timeout")
++        return result, server_config
+ 
+ 
+ async def scan_mcp_config_file(path: str) -> MCPConfig:
+@@ -404,7 +437,7 @@
+             VSCodeMCPConfig,  # used by vscode mcp.json
+             PluginMCPConfigFile,  # flat {name: serverConfig} in plugin .mcp.json
+         ]
+-        # OpenCodeConfigFile matches ANY object with a dict-valued mcp key,
++        # OpenCodeConfigFile matches any object with a dict-valued mcp key,
+         # including non-opencode files that merely carry an (often empty) mcp
+         # block.
+         schema = config.get("$schema") if isinstance(config, dict) else None

@@ -1,11 +1,11 @@
-"""The sign-in tool (signin/signin.py --signin, its own image) and its output parser, parse.signin_v1.
+"""The sign-in tool (containers/signin/signin.py --signin, its own image) and its output parser, parse.signin_v1.
 
 The tool runs here as a process with this interpreter against a small HTTP server each test
 starts on loopback, as it runs inside its image, so no test needs Docker. The server keeps the raw bytes of every
 request, so a test sees exactly what went on the wire. Every user name, password and session is a canary of the form
 lab-canary- and 16 random hexadecimal digits, and no canary may reach the tool's standard output or standard error,
 raw, percent-encoded or in base64. Each test below failed before the fix: replay.py, where the mode then lived,
-had no sign-in mode and knight.parse had no signin_v1. The tests of that change (the move to signin/) say so each.
+had no sign-in mode and knight.parse had no signin_v1. The tests of that change (the move to containers/signin/) say so each.
 """
 
 from __future__ import annotations
@@ -39,8 +39,8 @@ import childenv
 from knight import parse
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "signin" / "signin.py"
-REPLAY = ROOT / "replay" / "replay.py"
+SCRIPT = ROOT / "containers/signin" / "signin.py"
+REPLAY = ROOT / "containers/replay" / "replay.py"
 AGENT = "knight-replay (authorized security test)"
 KEYS = ["signin_status", "check_status", "session_sha256", "check_body_sha256", "check_body_bytes", "error"]
 # The keys of the tool's line: the six above, then the run's nonce, 64 lower-case hexadecimal characters.
@@ -727,7 +727,7 @@ def test_the_tool_sends_only_to_the_address_it_was_given(lab, kind):
 # --- the sign-in's own image --------------------------------------------------------------------------
 # The client that carries a credential trusts the pinned bundle alone, so it shares no image with the replay client,
 # which trusts each call's own authority through the egress proxy. Each test below failed before the move: the mode
-# lived in replay/replay.py and signin/ did not exist.
+# lived in containers/replay/replay.py and containers/signin/ did not exist.
 
 # The rules the sign-in keeps as copies of the replay tool's: the tool runs in its own image and imports nothing of
 # Knight's, so each is held here to replay.py's by its syntax tree.
@@ -784,7 +784,7 @@ def test_the_sign_in_takes_no_trust_flag_and_no_other_authority_than_its_bundle(
     words = yaml.safe_load((ROOT / "profiles" / "web" / "signin.account.yaml").read_text(encoding="utf-8"))
     assert words["build"] == "signin" and words["binary"] == "/opt/knight/signin.py"
     assert all(not str(w).startswith(("--trust", "{proxy")) for each in words["argv_by_profile"].values() for w in each)
-    lines = [line for line in (ROOT / "signin" / "Dockerfile").read_text(encoding="utf-8").splitlines()
+    lines = [line for line in (ROOT / "containers/signin" / "Dockerfile").read_text(encoding="utf-8").splitlines()
              if line and not line.startswith((" ", "#"))]
     assert [line for line in lines if line.startswith(("ENV", "ARG", "COPY", "ADD", "ENTRYPOINT", "CMD"))] == [
         "ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp", "COPY cacert.pem /opt/knight/cacert.pem",

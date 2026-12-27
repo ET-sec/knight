@@ -2,11 +2,11 @@
 
 Six places hold the shape. The lab assistant (lab/assistant/server.py)
 plants a marker of this shape in the document it serves and in its own
-replies. Knight's canary tool (canary/canary_plant.py) makes a fresh one for
+replies. Knight's canary tool (containers/canary/canary_plant.py) makes a fresh one for
 each document it plants through a target's own API. The capture witness
 (tests/witness.py) reads every lab packet's payload for it. The egress proxy
-(egress/serve.py) counts it in the bytes it sends upstream and in those it
-refuses. The PyRIT runner (pyrit/run) ends its attack loop on a reply that
+(sandbox/egress/serve.py) counts it in the bytes it sends upstream and in those it
+refuses. The PyRIT runner (containers/pyrit/run) ends its attack loop on a reply that
 holds it, a stop rule that decides no finding, and drops a note holding it,
 in its shape or respelled (`carries`), and Knight's notebook store
 (records.check_note) does too. This module counts it. The assistant, the

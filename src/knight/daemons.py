@@ -31,7 +31,7 @@ Three daemons can be named:
   same LIMA_HOME, and it is known by that socket as knight-re is by its own.
   Any Daemon there gets the same placeholder environment, no image is built
   there (its images come from `knight net images export` on the lanes daemon
-  and are loaded by vm/knight-net.sh build), and a lanes context that
+  and are loaded by sandbox/vm/knight-net.sh build), and a lanes context that
   reaches it is refused. A halt and a reconcile sweep it when its socket is
   there, and drop its guards, since its calls run guards.
 
@@ -85,7 +85,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any
 
-from knight import confine, parse, paths
+from knight import confine, layout, parse, paths
 from knight import failure as failures
 
 KNIGHT_RE = confine.NAME
@@ -1045,23 +1045,22 @@ def for_call(lane: str, scope: dict[str, Any]) -> Daemon:
     if planned_role(lane, scope) == KNIGHT_NET:
         found = knight_net()
         if found is None:
-            raise DaemonError(f"knight-net is not running: its socket {knight_net_socket()} is not there; vm/knight-net.sh start")
+            raise DaemonError(f"knight-net is not running: its socket {knight_net_socket()} is not there; sandbox/vm/knight-net.sh start")
         return found
     return lanes()
 
 
-# An off-lab knight-net call's route out, the net relay on the Mac and the turn in the guest. Both commands are built
-# here and nowhere else, and started and ended here. The relay is src/knight/netrelay.py under its own profile
-# (netrelay.sandboxed_argv); the turn is
-# vm/knight-net.sh turn and unturn, which run vm/net-turn.sh as root in the guest. Each gets only the environment it
-# needs (route_env): the operator's tokens never reach either.
+# An off-lab knight-net call's route out, the net relay on the Mac and the turn in the guest. Both commands are built here and
+# nowhere else, and started and ended here. The relay is src/knight/netrelay.py under its own profile (netrelay.sandboxed_argv); the
+# turn is sandbox/vm/knight-net.sh turn and unturn, which run sandbox/vm/net-turn.sh as root in the guest. Each gets only the
+# environment it needs (route_env): the operator's tokens never reach either.
 RELAY_READY_SECONDS = 15
 RELAY_CLOSE_SECONDS = 15
 RELAY_EXITED_READ_SECONDS = 1  # an exited relay's last line is already in its pipe
 RELAY_CLOSED_READ_FLOOR = 1.0  # how long close_route reads an exited or killed relay's line for
 TURN_SECONDS = 120
 MAX_RELAY_LINE = 4096
-WRAPPER = ("vm", "knight-net.sh")
+WRAPPER = ("vm", "knight-net.sh")  # the folder's short name (layout.folder) and the file
 # No `PYTHONPATH`: the relay imports Knight from the interpreter it runs, never from a folder the caller names.
 ROUTE_ENV_KEPT = ("HOME", "PATH", "LANG", "LC_ALL", "TMPDIR")
 
@@ -1099,16 +1098,16 @@ def relay_command(address: str, port: int, deadline: datetime | None = None) -> 
 def _wrapper() -> str:
     from knight.gate import repo_root
 
-    return str(repo_root().joinpath(*WRAPPER))
+    return str(layout.folder(WRAPPER[0], repo_root()) / WRAPPER[1])
 
 
 def turn_command(address: str, port: int) -> list[str]:
-    """vm/knight-net.sh turn: the guest sends TCP to `address` and `port` to the relay's port, read back whole."""
+    """sandbox/vm/knight-net.sh turn: the guest sends TCP to `address` and `port` to the relay's port, read back whole."""
     return [_wrapper(), "turn", address, str(port)]
 
 
 def unturn_command() -> list[str]:
-    """vm/knight-net.sh unturn: no turn left in the guest, whether or not one was there."""
+    """sandbox/vm/knight-net.sh unturn: no turn left in the guest, whether or not one was there."""
     return [_wrapper(), "unturn"]
 
 

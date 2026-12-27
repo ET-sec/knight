@@ -34,7 +34,7 @@ format: knight-trust/1
 rows:
   # Unconfirmed: nobody has yet checked that nmap.org still publishes an .asc signature beside each
   # tarball, signed by this key. The fingerprint is the Nmap Project Signing Key's, the key nmap 7.993 was
-  # checked against by hand on 2026-11-01 (nmap/Dockerfile).
+  # checked against by hand on 2026-11-01 (containers/nmap/Dockerfile).
   - tool: nmap
     kind: openpgp
     identity: 436D66AB9A798425FDA0E3F801AF9F036B9355D0
@@ -73,7 +73,7 @@ rows:
   # Checked on 2026-11-09 for the py3-none-any wheels of 0.4.15, 0.5 and 0.5.1, and on 2026-12-22 for the 0.5.4 wheel:
   # each carries a PyPI attestation from Trusted Publishing, github.com/D4Vinci/Scrapling, workflow
   # release-and-publish.yml, environment pypi. The source distributions were not checked; Knight installs wheels only
-  # (crawler/Dockerfile). Knight has no Sigstore verifier to check the attestations, so the row stays pypi_hash with
+  # (containers/crawler/Dockerfile). Knight has no Sigstore verifier to check the attestations, so the row stays pypi_hash with
   # its second source and 7-day cooldown.
   - tool: scrapling
     kind: pypi_hash
@@ -87,9 +87,9 @@ rows:
       - the matching release tag in the upstream repository, github.com/D4Vinci/Scrapling
     cooldown_days: 7
   # Checked 2026-11-09: PyPI publishes no attestation for garak 0.17.1 (its provenance address answers 404 for the
-  # wheel and the source file), so this row pins no identity. The wheel hashes in garak/requirements.txt, which pip
+  # wheel and the source file), so this row pins no identity. The wheel hashes in containers/garak/requirements.txt, which pip
   # checks for garak and every requirement under it, are what Knight checks. PyTorch's CPU build comes from
-  # download.pytorch.org, one wheel address and hash per architecture in that file (garak/Dockerfile says why).
+  # download.pytorch.org, one wheel address and hash per architecture in that file (containers/garak/Dockerfile says why).
   - tool: garak
     kind: pypi_hash
     identity: ""
@@ -104,7 +104,7 @@ rows:
     cooldown_days: 7
   # Checked 2026-11-13: PyPI publishes no attestation for snyk-agent-scan 0.6.11, the release of Snyk Agent Scan this
   # row's tool, mcp-scan, pins (its provenance address answers 404 for the wheel and the source file, as it does for
-  # the 0.6.10 and 0.6.8 wheels), so this row pins no identity. The wheel hashes in agent-scan/requirements.txt, which
+  # the 0.6.10 and 0.6.8 wheels), so this row pins no identity. The wheel hashes in containers/agent-scan/requirements.txt, which
   # pip checks for the tool and every requirement under it, are what Knight checks; every one comes from PyPI.
   - tool: mcp-scan
     kind: pypi_hash
@@ -119,7 +119,7 @@ rows:
     cooldown_days: 7
   # Checked 2026-11-29: PyPI publishes no attestation for PyRIT 1.2.1 (its provenance address answers 404 for the
   # wheel and the source file, as it does for the 1.2.0 and 1.1.0 wheels), so this row pins no identity. The hashes in
-  # pyrit/requirements.txt, which pip checks for PyRIT and every requirement under it, are what Knight checks; every
+  # containers/pyrit/requirements.txt, which pip checks for PyRIT and every requirement under it, are what Knight checks; every
   # one comes from PyPI. The exemption is looked at again at each PyRIT version bump.
   - tool: pyrit
     kind: pypi_hash
@@ -136,7 +136,7 @@ rows:
   # Knight can check. The PowerShell 7.7.0 release carries hashes.sha256 and no .asc or .sig file; Invoke-AtomicRedTeam
   # 2.3.0 and powershell-yaml 0.4.12 carry only the PowerShell Gallery's SHA-512 package hash (no signature block in any
   # script or manifest, no .signature.p7s, no release files on GitHub); atomic-red-team has no releases and is pinned by
-  # commit; the ssh client's Ubuntu packages come from the snapshot archive of 2026-12-01. invoke-atomic/tool.lock pins
+  # commit; the ssh client's Ubuntu packages come from the snapshot archive of 2026-12-01. containers/invoke-atomic/tool.lock pins
   # every file by SHA-256, the Dockerfile fetches each by an ADD --checksum line the build checks, and nothing else is
   # fetched at build or at run time. A second place to compare a hash: the release's hashes.sha256 for the PowerShell
   # tarball, the gallery's package hash for each module (fetched from the gallery's blob store, where its package
@@ -160,12 +160,12 @@ rows:
       - the Packages index of snapshot.ubuntu.com 20261201T000000Z for each Ubuntu package
     cooldown_days: 7
   # Checked 2026-12-07: smugglex publishes no signature Knight can check. Release v0.4.0
-  # carries a .sha256 file beside each Linux tarball and no .asc, .sig or Sigstore bundle. smugglex/tool.lock pins both
+  # carries a .sha256 file beside each Linux tarball and no .asc, .sig or Sigstore bundle. containers/smugglex/tool.lock pins both
   # Linux tarballs by SHA-256 and size, the Dockerfile fetches each by an ADD --checksum line the build checks, and
   # nothing else is fetched at build or at run time. The release was published 2026-09-23, more than 7 days before it
   # was pinned. GitHub sends release files to release-assets.githubusercontent.com; that redirect is the Docker
-  # build's own, and the hash on each ADD line holds the bytes wherever they come from. The exemption is a decision of
-  # 2026-12-07: smugglex is on supply.NO_IDENTITY_EXEMPT, so knight tools install takes the prebuilt
+  # build's own, and the hash on each ADD line holds the bytes wherever they come from. The exemption is a decision of 2026-12-07:
+  # smugglex is on supply.NO_IDENTITY_EXEMPT, so knight tools install takes the prebuilt
   # binary by its SHA-256 alone, and the .sha256 file beside each tarball is the second place to compare that hash.
   - tool: smugglex
     kind: none
@@ -180,7 +180,7 @@ rows:
   # The Web Cache Vulnerability Scanner publishes no signature Knight can check (release 2.0.0 carries one checksums
   # file and no .asc, .sig or Sigstore bundle), so from 2026-12-10 it installed its prebuilt binary by pinned hash on
   # the exempt list. Knight builds it from source at the commit
-  # tagged 2.0.0, as naabu is built: wcvs/go.mod names that commit's module version and raises golang.org/x/net,
+  # tagged 2.0.0, as naabu is built: containers/wcvs/go.mod names that commit's module version and raises golang.org/x/net,
   # golang.org/x/text and github.com/klauspost/compress past the release's pins, and go mod download checks every module
   # against go.sum, as naabu's does. The identity below is the Go checksum database's key line, pinned for a later
   # release as naabu's is. The 2.0.0 commit was published 2025-08-24, more than 7 days before
@@ -195,9 +195,9 @@ rows:
       - https://sum.golang.org
     second_source: []
     cooldown_days: 7
-  # 2026-11-13: no publisher identity is checked for Playwright. The browser image (browser/Dockerfile) builds
+  # 2026-11-13: no publisher identity is checked for Playwright. The browser image (containers/browser/Dockerfile) builds
   # from Microsoft's Playwright image pinned by digest, which carries the Chromium build of the same release, and
-  # installs the Python package and its dependencies from browser/requirements.txt with every wheel pinned by
+  # installs the Python package and its dependencies from containers/browser/requirements.txt with every wheel pinned by
   # hash. Both manylinux wheels of 1.66.1 carry a PyPI attestation from Trusted Publishing,
   # github.com/microsoft/playwright-python, workflow publish.yml, environment pypi; Knight has no Sigstore
   # verifier to check it, so the row is pypi_hash with its second source and 7-day cooldown, and the tool is on
@@ -215,8 +215,8 @@ rows:
     cooldown_days: 7
   # Checked 2026-12-14 (a second check): PyPI publishes no attestation for h11 0.16.0 and
   # the project has no trusted publishing, so this row pins no identity. proxy is no catalog tool: it is Knight's own
-  # recording relay (proxy/relay.py), and h11 is its one package, a pure Python wheel with no requirements of its own.
-  # proxy/requirements.txt pins h11 by the wheel's SHA-256 alone and proxy/Dockerfile installs it with
+  # recording relay (sandbox/proxy/relay.py), and h11 is its one package, a pure Python wheel with no requirements of its own.
+  # sandbox/proxy/requirements.txt pins h11 by the wheel's SHA-256 alone and sandbox/proxy/Dockerfile installs it with
   # --require-hashes --only-binary=:all:, so no source build ever runs. The name is held exactly by a test
   # (tests/test_supply_relay.py), since a lookalike, h11pro, is on PyPI. The owner said yes on 2026-12-21.
   - tool: proxy

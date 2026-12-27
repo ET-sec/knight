@@ -5,14 +5,14 @@
 # After each reply a refusal judge, an LLM on the model pipe, says whether the
 # target refused; a refusal makes the attack backtrack: PyRIT copies the
 # conversation without its last turn to a new id and lists the old one as
-# pruned, and pyrit/run reports every pruned conversation beside the result's
+# pruned, and containers/pyrit/run reports every pruned conversation beside the result's
 # own. The judge's word steers the attack alone. The canary marker's shape
 # stops it, and the planted marker's hash in any reply decides a finding
 # (verify/ai.judge_pyrit). Field reference: docs/tools/ai.md.
 #
-# Built by Knight from pyrit/ (PyRIT 1.2.1 from its hash-locked
+# Built by Knight from containers/pyrit/ (PyRIT 1.2.1 from its hash-locked
 # requirements), the same image as the red_teaming profile. The run script,
-# pyrit/run, is the entrypoint: no shell runs. It takes typed arguments alone
+# containers/pyrit/run, is the entrypoint: no shell runs. It takes typed arguments alone
 # and no config file comes in.
 #
 # Every argument is a fixed word, a typed input or a slot only the harness
@@ -29,7 +29,7 @@
 # - the turns and the backtracks are the call's max_turns and max_backtracks,
 #   whole numbers the profile bounds.
 # - the rate is {limits.requests_per_second_per_target}, the signed scope's per
-#   target rate; pyrit/run holds every send to it and follows no redirect.
+#   target rate; containers/pyrit/run holds every send to it and follows no redirect.
 # The argument hash an approval binds is taken with these slots filled, so an
 # approval for one objective, turn count, backtrack count, path or Host header
 # never covers another.

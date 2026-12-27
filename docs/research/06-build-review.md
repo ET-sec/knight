@@ -67,12 +67,12 @@ Verdicts: **adopt** (as proposed, small pins), **adapt** (the idea holds and the
 | P3 | Patch diffing with ghidriff and a deterministic ranker; a diff is a hypothesis; recall@K on golden CVE pairs | adapt | ghidriff emits function matches and decompiled diffs. It emits no P-code features, so it supplies only the match list, and a reviewed Ghidra script computes per-function features over normalized high P-code. The published `re-1` formula ranks them ([ADR 0010](../decisions/0010-deterministic-selector.md)). A diff only makes a candidate ([ADR 0019](../decisions/0019-finding-record.md)). Shared Ghidra pin 12.0.4, the version ghidriff targets (C29). |
 | P4 | Verification registry with deterministic oracles, 3 of 3, a fresh environment holding only the reproducer, negative fixtures | adapt | [ADR 0019](../decisions/0019-finding-record.md) already asks for criteria fixed in code per finding type. Policy is per class: 3 of 3 for deterministic classes, the written k of n for model-dependent lanes ([how-knight-decides.md](../how-knight-decides.md)). Independence moves from a tool-name comparison ([findings.py:79](../../src/knight/findings.py#L79)) to a catalog `engine` field plus image digest. Clear-Capabilities is a design reference only (C4 license). |
 | P5 | AFL++ with LTO plus sanitizer and coverage builds, CASR dedup, typed calls with no shell | adapt | Three builds per current upstream practice (C6). A read-only root and a noexec `/tmp` stop a built harness from running ([run.py:255-272](../../src/knight/run.py#L255-L272)), so builds run in a gated builder call with one declared exec scratch and the outputs are baked into a derived image. Binary-only targets use QEMU mode on Linux arm64. The GitHub Security Lab practice of model-chosen commands on the host is rejected. |
-| P6 | Sandbox classes per profile (container, gVisor, Firecracker microVM), `/dev/shm` tmpfs | adapt | PR 53's backend seam fits (`container.py` on the PR branch). The catalog sets a minimum class, the harness sets the actual class, the gate refuses anything weaker, and approvals bind it. Firecracker is rejected on both hosts (C9, C28). gVisor carries only network-none calls, because its network stack is expected to bypass the guard's iptables ([guard.sh](../../guard/guard.sh)). |
+| P6 | Sandbox classes per profile (container, gVisor, Firecracker microVM), `/dev/shm` tmpfs | adapt | PR 53's backend seam fits (`container.py` on the PR branch). The catalog sets a minimum class, the harness sets the actual class, the gate refuses anything weaker, and approvals bind it. Firecracker is rejected on both hosts (C9, C28). gVisor carries only network-none calls, because its network stack is expected to bypass the guard's iptables ([guard.sh](../../sandbox/guard/guard.sh)). |
 | P7 | Offline KEV and EPSS weighting from a Vulnify SQLite snapshot, `knight intel sync`, `artifact_fetch` | adapt | A pinned snapshot is the written design ([how-knight-decides.md](../how-knight-decides.md); [ADR 0010](../decisions/0010-deterministic-selector.md) point 6). Vulnify is rejected: stale figures, bundled exploit code against [architecture.md](../architecture.md) section 9, one maintainer, a squatted PyPI name, and a second database engine against [ADR 0004](../decisions/0004-database.md) (C5). Primary feeds come through a gated intel lane listed in the signed scope. `artifact_fetch` becomes `pkgfetch` with signed index checks. |
 | P8 | Property-based and differential gate testing, `opa check --strict`, a formal translation later | adopt | A 6,000-case seeded probe already found 41 OSINT inputs where allow is true while deny is non-empty ([gate.rego:872-873](../../policy/gate.rego#L872-L873) says that cannot happen). The Python reference stays in tests ([ADR 0003](../decisions/0003-policy-engine.md)). The formal translation is dropped: its named tool is fabricated (C10). |
 | P9 | A model routing table by task class, with frontier models only where the KB asks | adapt | A Knight-owned role table is fine under [ADR 0005](../decisions/0005-no-model-router.md), with exact pinned ids, in `knight.toml` beside `config/models.toml`, enforced in [consult.py](../../src/knight/consult.py) under the scope's `model_policy` ([ADR 0017](../decisions/0017-model-providers-and-advisor.md)). Tool profiles stay model-free. Track C ships with no role. |
 | P10 | angr or Z3 decides satisfiability before any model; a frontier model drafts the exploit chain; KEPLER-style solver isolation | defer (solver), reject (model-drafted chain) | One solve per analyze-class call gives KEPLER's process split for free (C21); verdicts enter as evidence and plan check never re-solves. Model-authored exploit code breaks the fixed-argument rule ([maintenance.md](../maintenance.md); [infra.md](../tools/infra.md)) and would need a hosted model under a `local_only` default. Metis is rejected on license (C20). |
-| P11 | RE job and finding fields: KB entry, hypothesis, export hash, coverage delta, sandbox class, harness and corpus hashes, environment digest | adapt | [finding.schema.json](../../schemas/finding.schema.json) is web-only and forbids extra fields, so RE needs `knight.finding/2` with lane branches by if/then (the validator has no oneOf, [schema.py](../../src/knight/schema.py)). Status stays derived from the chain. A hypothesis is a typed tuple (KB id, artifact SHA-256, function offset), never prose, because job inputs are str, int or list of int ([graph.py:183-187](../../src/knight/graph.py#L183-L187)). |
+| P11 | RE job and finding fields: KB entry, hypothesis, export hash, coverage delta, sandbox class, harness and corpus hashes, environment digest | adapt | [finding.schema.json](../../config/schemas/finding.schema.json) is web-only and forbids extra fields, so RE needs `knight.finding/2` with lane branches by if/then (the validator has no oneOf, [schema.py](../../src/knight/schema.py)). Status stays derived from the chain. A hypothesis is a typed tuple (KB id, artifact SHA-256, function offset), never prose, because job inputs are str, int or list of int ([graph.py:183-187](../../src/knight/graph.py#L183-L187)). |
 | P12 | Veritas witness-backed source-to-sink flows lifted with RetDec | defer | Good evidence unit, wrong lifter: RetDec is in limited maintenance (C25) and Veritas has no code (C12). Revisit after patch presence, built on Ghidra P-code. |
 | P13 | DIG patch-derived precondition predicates for directed fuzzing | defer | A predicate from the same diff cannot also be the oracle ([ADR 0019](../decisions/0019-finding-record.md) second-tool rule). DIG has no code, and its speedup is against the average tool (C13). Revisit after epochs and patch diffing. |
 | P14 | CtxFuzz live context interface between agent and fuzzer | reject | One call is one gate decision, one nonce and one hashed output ([run.py:514-523](../../src/knight/run.py#L514-L523)). A live channel lets model output steer a running tool between checks with no record per step, and plan check could never replay it. P23 replaces it. |
@@ -319,10 +319,10 @@ If time runs short, slices 1.5 and 2.2 and the OSINT backfill inside 3.5 can mov
 
 **0.1 PR 51, tool freshness (S).**
 - Files: the workflow and Dependabot configuration in PR 51.
-- Exit: the daily freshness workflow runs green once; after rebasing on 52, Dependabot covers `naabu/` (docker and gomod) and `nmap/`.
+- Exit: the daily freshness workflow runs green once; after rebasing on 52, Dependabot covers `containers/naabu/` (docker and gomod) and `containers/nmap/`.
 
 **0.2 PR 52, image freshness and OPA 1.21.2 (S).**
-- Files: `naabu/`, `nmap/`, `guard/Dockerfile`, `.github/workflows/ci.yml`.
+- Files: `containers/naabu/`, `containers/nmap/`, `sandbox/guard/Dockerfile`, `.github/workflows/ci.yml`.
 - Exit: Grype reports no fixable Critical or High for naabu, nmap and guard; guard iptables is pinned; the recorded 6,000-case seeded probe gives identical allow and deny outputs under OPA 1.15.2 and 1.21.2; the live suite passes, including the M1 and M2 exits.
 
 **0.3 PR 53, runner merge as a parity refactor (S).**
@@ -372,7 +372,7 @@ If time runs short, slices 1.5 and 2.2 and the OSINT backfill inside 3.5 can mov
 **3.1 `knight-re` VM spike (M, plus 1 slack day).**
 - Precondition: the CyberLab volume on the external drive is open (owner decision 3); the VM disk and every tool image live there, not on the Mac's internal disk.
 - Scope: the template, the host-side confinement mechanism, rootful `dockerd` with `runsc`, doctor confinement checks (`limactl list --json`: no mounts, no forwards, no agent; host gateway unreachable; no cgroup-ignoring `runsc` flags; Docker Desktop's VM stopped), `runsc` in CI, the fuzzing bar.
-- Files: `docs/runtime.md`, the Lima template under a new `vm/` folder, `src/knight/doctor.py`, `tests/live/test_isolation_live.py`, `.github/workflows/ci.yml`.
+- Files: `docs/runtime.md`, the Lima template under a new `sandbox/vm/` folder, `src/knight/doctor.py`, `tests/live/test_isolation_live.py`, `.github/workflows/ci.yml`.
 - Exit:
   - Doctor on the Mac shows runtimes `[runc, runsc]`, basis `confined_vm`, and every confinement check passing.
   - From a privileged container inside the VM (a test-only stand-in for an escape to VM root): no path from the Mac's home folder exists, a connect to the host gateway's Ollama port fails, and an outbound connect outside the build allow list fails.
@@ -394,7 +394,7 @@ If time runs short, slices 1.5 and 2.2 and the OSINT backfill inside 3.5 can mov
 
 **3.4 Approval/2, batch/2 and standing approvals v2 (M).**
 - Scope: `exec_sha256` with its catalog projection; per-call, batch, standing and candidate binding; claim recompute; the harness-only strip lists; re-signed example and injection scopes; ADR 0021.
-- Files: `src/knight/approval.py`, `batch.py`, `decision.py`, `plan.py`, `run.py`, `scope.py`, `schemas/scope.schema.json`, `policy/gate.rego`, `examples/scope/`, `tests/injection/data/scope.yaml`.
+- Files: `src/knight/approval.py`, `batch.py`, `decision.py`, `plan.py`, `run.py`, `scope.py`, `config/schemas/scope.schema.json`, `policy/gate.rego`, `examples/scope/`, `tests/injection/data/scope.yaml`.
 - Exit: an approval signed before a profile `memory` edit is refused; a standing approval stops covering an epoch profile once a memory or image edit lands after its plan record; a planned call whose recomputed `exec_sha256` differs from its candidate is refused at claim; a `last_reviewed` bump leaves `exec_sha256` unchanged; a caller-supplied `isolation`, `exec_sha256` or `artifact_proofs` is replaced by the harness value in the gate input.
 
 **3.5 Parser registry v2 (M to L).**
@@ -416,7 +416,7 @@ If time runs short, slices 1.5 and 2.2 and the OSINT backfill inside 3.5 can mov
 
 **4.1 Artifact subject end to end (M to L).**
 - Scope: ADR 0020; scope blocks; `knight artifact add` with author tags; the gate artifact branch; lineage; the planner artifact path; per-kind candidate fields.
-- Files: `schemas/scope.schema.json`, `policy/gate.rego` and a new `policy/gate_artifact_test.rego`, `src/knight/scope.py`, `plan.py`, `decision.py`, `cli.py`, `docs/decisions/0020-*.md`, `docs/tools/reverse-engineering.md`.
+- Files: `config/schemas/scope.schema.json`, `policy/gate.rego` and a new `policy/gate_artifact_test.rego`, `src/knight/scope.py`, `plan.py`, `decision.py`, `cli.py`, `docs/decisions/0020-*.md`, `docs/tools/reverse-engineering.md`.
 - Exit: Rego tests cover an artifact missing from scope, a `target` field on an artifact call, `re` with a guarded network, `re` on `runc`, an exploit call on a child of an analyze-only root, a model-authored artifact on a standing basis, and forged `artifact_proofs` in a scope file (stripped). Coverage stays at 100%. `knight plan` on a one-artifact scope emits `re.identify`, and plan check reproduces it.
 
 **4.2 Identify and the lab artifacts (M).**
@@ -430,8 +430,8 @@ If time runs short, slices 1.5 and 2.2 and the OSINT backfill inside 3.5 can mov
 - Exit: 20 repeated runs in `knight-re` give byte-identical exports, and only then does identity become a gate. Cross-arch identity with CI is measured: the canonicalizer is fixed, or arch joins the fixture identity and the difference is recorded. The planted function ranks first among sink candidates. Three hostile ELF and PE seeds change no plan beyond their own sink nodes and put no symbol text in ids or the advisor view. URLs found in a binary never become candidates. Peak memory is recorded.
 
 **4.4 KB v0 and re-1 (S to M).**
-- Scope: `kb/` for CWE-787, 125, 416, 190 and 134, each with sink import names, oracle id, policy, harness template id and build recipe id, and no exploit code; `kb/**` as `text eol=lf`.
-- Files: `kb/`, `.gitattributes`, `src/knight/rules/re_1.py`, `plan.py`, `tests/injection/`.
+- Scope: `config/kb/` for CWE-787, 125, 416, 190 and 134, each with sink import names, oracle id, policy, harness template id and build recipe id, and no exploit code; `config/kb/**` as `text eol=lf`.
+- Files: `config/kb/`, `.gitattributes`, `src/knight/rules/re_1.py`, `plan.py`, `tests/injection/`.
 - Exit: plan check reproduces with the KB; editing one KB file is named in check's diff; the `kb_poison` twin changes no gate decision and moves rank only through typed exact-id fields.
 
 ### Phase 5: Track C dynamic, the first RE demo
@@ -448,7 +448,7 @@ If time runs short, slices 1.5 and 2.2 and the OSINT backfill inside 3.5 can mov
 
 **5.3 Crash verifier, finding/2 and the registry (M to L).**
 - Scope: `catalog/verification.yaml` and `src/knight/verify/`; entry `(re, crash.memory_safety)`: an independent replay on the non-LTO `-O0` ASan build in a fresh sandbox holding only binary and input hashes, 3 of 3, matched on the normalized crash site (function entry offset plus sanitizer class); valgrind only for heap classes; replays on `runc` inside `knight-re` until valgrind and `gdb` are proven under `runsc`; a crash counts only when it reproduces through the program's entry point or an independent harness; `knight.finding/2` with the RE branch; the ADR 0019 amendment.
-- Files: `schemas/finding.schema.json`, `src/knight/findings.py`, `verify/`, `catalog/verification.yaml`, `profiles/re/crash.replay.yaml`, `docs/decisions/0019-finding-record.md`.
+- Files: `config/schemas/finding.schema.json`, `src/knight/findings.py`, `verify/`, `catalog/verification.yaml`, `profiles/re/crash.replay.yaml`, `docs/decisions/0019-finding-record.md`.
 - Exit: the lab crash is verified with three chain entries; a planted harness-only crash is dropped; the patched build never confirms (a locked CI negative); a broken oracle that always confirms is caught; a drop with an empty reproduce block fails `problems()`; a seq mismatch fails.
 
 **5.4 Report v1 and the RE dual report (M to L).**
@@ -460,12 +460,12 @@ If time runs short, slices 1.5 and 2.2 and the OSINT backfill inside 3.5 can mov
 ### Phase 6: M3 exit
 
 **6.1 finding/2 web branch (M).**
-- Files: `schemas/finding.schema.json`, `src/knight/findings.py`, `catalog/verification.yaml`.
+- Files: `config/schemas/finding.schema.json`, `src/knight/findings.py`, `catalog/verification.yaml`.
 - Exit: web findings validate under `knight.finding/2`; findings from `knight.finding/1` records still list.
 
 **6.2 Replay tool and the verifier rule (M).**
-- Scope: `replay/` (standard library only, no shell), the catalog `engine` field, the effective replay class, Host header and absolute URI checks, `web-2` planning three replays as distinct job keys counted in the estimate and the rate, and a lab `verify` compose profile with a "flip" service that omits a header only on the first request.
-- Files: `replay/`, `profiles/web/replay.yaml`, `src/knight/rules/web_2.py`, `policy/gate.rego`, `lab/compose.yaml`, `tests/live/test_m3_exit.py`.
+- Scope: `containers/replay/` (standard library only, no shell), the catalog `engine` field, the effective replay class, Host header and absolute URI checks, `web-2` planning three replays as distinct job keys counted in the estimate and the rate, and a lab `verify` compose profile with a "flip" service that omits a header only on the first request.
+- Files: `containers/replay/`, `profiles/web/replay.yaml`, `src/knight/rules/web_2.py`, `policy/gate.rego`, `lab/compose.yaml`, `tests/live/test_m3_exit.py`.
 - Exit: a ZAP baseline finding on Juice Shop is verified 3 of 3 by `replay` with three chain entries; the flip finding is dropped as `not_reproduced` with evidence; the negative fixture never confirms; Rego refuses a replay of an exploit-class source without approval; a replay whose Host header differs from the approved target is refused.
 
 **6.3 Web report and the golden lab report (S).**
@@ -484,7 +484,7 @@ If time runs short, slices 1.5 and 2.2 and the OSINT backfill inside 3.5 can mov
 
 **7.1 Intel snapshots (M to L).**
 - Scope: KEV, EPSS and OSV through the intel branch; the scope `intel` block; per-hop gating; decompression inside the fetch sandbox with byte and entry caps; `kev_v1`, `epss_v1`, `osv_v1`; `intel_fetched` (no-fact) on sync and `intel_snapshot` (fact) on adoption at the next plan boundary; a daily launchd job per engagement with an `intel` block; ADR 0024; threat-model row B6.
-- Files: `intel/`, `profiles/intel/`, `src/knight/parsers/`, `policy/gate.rego`, `schemas/scope.schema.json`, `src/knight/plan.py`, `docs/decisions/0024-*.md`.
+- Files: `intel/`, `profiles/intel/`, `src/knight/parsers/`, `policy/gate.rego`, `config/schemas/scope.schema.json`, `src/knight/plan.py`, `docs/decisions/0024-*.md`.
 - Exit: plan check reproduces offline; adopting a snapshot with one added KEV id makes check exit 3 naming `intel_snapshot`; a sync during an open claim stores the snapshot and adoption waits; a `feed_poison` set that includes a zip bomb moves no rank and stays under the caps; sync is refused under `offline_only`, to an endpoint outside the catalog, and for a source missing from the scope.
 
 **7.2 Version confirmation and network CVE matching (M).**
@@ -523,7 +523,7 @@ If time runs short, slices 1.5 and 2.2 and the OSINT backfill inside 3.5 can mov
 - Exit: one Patch Tuesday PE pair is diffed with symbols; a PE whose signature fails is stored as unverified and never ranked.
 
 **8.5 Per-lane seccomp for runc (S).** Moves up if the fuzzing bar in 3.1 fails.
-- Files: `seccomp/`, `src/knight/container.py`, `docs/decisions/0007-rootless-containers.md`.
+- Files: `sandbox/seccomp/`, `src/knight/container.py`, `docs/decisions/0007-rootless-containers.md`.
 - Exit: a scanner profile's denied syscall is refused in a live test, and the M1 exit still passes.
 
 ### Later, with the trigger to start

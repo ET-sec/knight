@@ -33,9 +33,9 @@
 # burst. Each copy's line carries the request hash once its last byte was written; a copy whose printed hash differs,
 # or a count of lines other than sends, fails the call.
 #
-# Built by Knight from replay/ (replay.py, standard library only, base image by digest, pip, ensurepip and every shell
+# Built by Knight from containers/replay/ (replay.py, standard library only, base image by digest, pip, ensurepip and every shell
 # removed). Each copy's reply is cut with the burst at 20 seconds and keeps at most 1 MiB. Runs under
-# seccomp/replay.json; the file's SHA-256 is bound into exec_sha256.
+# sandbox/seccomp/replay.json; the file's SHA-256 is bound into exec_sha256.
 id: replay.race
 tool: replay
 lane: web
@@ -73,7 +73,7 @@ argv_by_profile:
 forbidden_flags: [--proxy, --trust]
 capabilities: []
 # The burst's one 20 second cut fits inside this, and with a read so do the two 10 second reads and the second either
-# side of the burst: 42 seconds at most (replay/replay.py DEADLINE_SECONDS, USES_SECONDS and USES_GAP_SECONDS, which
+# side of the burst: 42 seconds at most (containers/replay/replay.py DEADLINE_SECONDS, USES_SECONDS and USES_GAP_SECONDS, which
 # tests/test_replay.py holds under this).
 timeout_seconds: 60
 memory: 128m

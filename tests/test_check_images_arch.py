@@ -304,7 +304,7 @@ def test_the_run_exits_1_naming_each_refused_image_and_0_when_every_image_has_bo
 
 def test_the_images_checked_are_every_image_scripts_pins_finds_in_the_repository():
     targets = arch.targets(REPO)
-    zap_from = next(line.split()[1] for line in (REPO / "zap" / "Dockerfile").read_text().splitlines()
+    zap_from = next(line.split()[1] for line in (REPO / "containers/zap" / "Dockerfile").read_text().splitlines()
                     if line.startswith("FROM "))
     assert zap_from in targets
     assert len(targets) == len(set(targets))

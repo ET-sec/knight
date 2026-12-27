@@ -790,7 +790,7 @@ TOOL_KEY_MIN, TOOL_KEY_MAX = 16, 4096
 # the ampersand, the angle brackets, the apostrophe and the plus sign as character references (Python's html.escape and
 # Go's html/template), and an escaped copy of the key in a reply would pass the broker's scrub. The brackets are those
 # of the scrub's marker, `[withheld]`, so no key can straddle a marker the scrub wrote and be made whole by it.
-# broker/serve.py KEY_REFUSED is this table again.
+# sandbox/broker/serve.py KEY_REFUSED is this table again.
 TOOL_KEY_REFUSED = b"\"&'+<>[\\]"
 # A key id as write_tool_key makes it, and a source as the scope schema names one.
 KEY_ID = re.compile(r"[0-9a-f]{16}")
@@ -1078,7 +1078,7 @@ def remove_tool_key(engagement: str, source: str) -> None:
 # derives from the writer card's name key under the label NOTEBOOK (`_queue_key`), with associated data that binds the
 # engagement, the slot and the two digests of its key. Whoever holds the writer card opens it, as a tool key, so the
 # harness reads a slot back without the engagement's root. A note is checked before it is sealed and again once it is
-# opened (`check_note`): the rule of pyrit/run's own check (note_passes), the canary marker in its own shape or
+# opened (`check_note`): the rule of containers/pyrit/run's own check (note_passes), the canary marker in its own shape or
 # respelled (canary.carries) among it, and also not empty, since an empty note is no note to keep. No refusal quotes a
 # byte of it.
 NOTEBOOK_DIR = "notebook"

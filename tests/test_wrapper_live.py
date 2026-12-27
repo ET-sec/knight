@@ -9,8 +9,8 @@ runs a scout nmap call against the bundled lab through run.execute. Two tests he
 probe's source and holds it to the attempts listed below, and one drives the probe_image fixture with Docker stubbed
 and holds it to a private home and anchor seams of its own.
 
-The test tool's image is built here from tests/live/images/wrapper-probe/: the wrapper stage of nmap/Dockerfile, with
-wrapper/ staged into the context by images.stage_wrapper, beside a POSIX sh probe. The probe acts only inside its own
+The test tool's image is built here from tests/live/images/wrapper-probe/: the wrapper stage of containers/nmap/Dockerfile, with
+sandbox/wrapper/ staged into the context by images.stage_wrapper, beside a POSIX sh probe. The probe acts only inside its own
 container, on process 1, on its own streams and on its own child, and attempts exactly seven things: it holds
 /proc/1/fd/0 open, writes bytes to /proc/1/fd/1 and to its own stdout, reads /proc/1/mem once, reads /proc/1/environ
 once, outlives its deadline, starts one child with setsid that leaves its process group, and exits on its own while
@@ -48,7 +48,7 @@ member's bytes.
    deadline, with the member withheld, and nothing follows it (frames.py, version 4). Every other process is gone before that frame: the probe's child in a session
    of its own, which a kill of the probe's process group misses, writes a line every tenth of a second once the
    probe is gone, and none of them reaches the wrapper's stderr, so the wrapper's kill of every process (process 1's
-   kill(-1) in wrapper/supervise) ended it with the probe. Without that kill the child would hold the tool's stdout
+   kill(-1) in sandbox/wrapper/supervise) ended it with the probe. Without that kill the child would hold the tool's stdout
    through the drain grace and its lines would be copied before the kill frame. The child's start line shows the
    tool ran, so the deadline that passed before the tool started, which the wrapper reports the same way, cannot
    stand in for the kill, and the deadline falls DEADLINE seconds out, well after the container starts.
@@ -58,7 +58,7 @@ member's bytes.
    second after the probe is gone the child starts writing a line every tenth of a second, and none of them reaches
    the wrapper's stderr, so the child was gone before the wrapper stopped reading that stderr and wrote the final
    frame. The kill of the probe's process group misses the child, so what ends it is the sweep the wrapper makes as
-   process 1 once the tool has exited and its stdout has reached its end (`killAndReapAll` in wrapper/supervise).
+   process 1 once the tool has exited and its stdout has reached its end (`killAndReapAll` in sandbox/wrapper/supervise).
    Without that sweep the child would write through the drain grace, onto the wrapper's stderr.
 8. A wrapped nmap scan of the bundled lab records `framed`, with its one member sealed as evidence.
 9. A wrong input hash never starts the tool: the control header pins the hash of one body and the input frames after
@@ -91,7 +91,7 @@ the same way, so the knight-re data root stays the owner's to check.
     zero bytes, and the wrapper kills the probe at the cap, withholds the member and ends the stream in a kill frame
     that names `oversize`, so nothing is sealed.
 
-Item 6 proves the kill(-1) the wrapper sends when it kills the tool (`signalEvery` in wrapper/supervise), and item 7
+Item 6 proves the kill(-1) the wrapper sends when it kills the tool (`signalEvery` in sandbox/wrapper/supervise), and item 7
 the sweep after the tool exits. Item 7 was run against a wrapper with the sweep removed, on
 Docker Desktop under runc: it fails there, with the child's `survived` lines on the wrapper's stderr, and passes
 with the sweep in place.
@@ -174,7 +174,7 @@ WRITTEN_SECONDS = 2
 
 @pytest.fixture(scope="module")
 def probe_image(tmp_path_factory: pytest.TempPathFactory) -> str:
-    """The test tool image, built on the lanes daemon from a copy of its folder with wrapper/ staged in, as Knight
+    """The test tool image, built on the lanes daemon from a copy of its folder with sandbox/wrapper/ staged in, as Knight
     stages it for nmap and naabu (images.stage_wrapper, which stages only for a folder in images.WRAPPED).
 
     A module fixture is set up before tests/conftest.py's private home, anchor seams and tripwire, so it sets its own

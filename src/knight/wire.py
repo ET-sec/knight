@@ -5,7 +5,7 @@ This module writes the header and the input frames. container.py sends them, the
 call that container.wrapped names (container.control_feed), from a thread beside the capture (daemons.bounded).
 
 The vectors under tests/fixtures/wrapper/ are this format's one source, and the wrapper's Go reader
-(wrapper/control/control.go) reads the same bytes. Every integer is unsigned, fixed width and big endian.
+(sandbox/wrapper/control/control.go) reads the same bytes. Every integer is unsigned, fixed width and big endian.
 
 Layout, field by field, in the order the wrapper checks it:
   - 4 bytes  magic b"KNC1", or MAGIC_INPUTS (b"KNC2") for a header with an input section.
@@ -63,7 +63,7 @@ MAGIC_INPUTS = b"KNC2"
 MAX_INPUTS = 64
 # The most bytes of input one call sends, all its inputs together: profile.MAX_INPUT_BYTES, the most one may declare.
 MAX_INPUT = 64 * 1024 * 1024
-# The wrapper's exit code when it refuses the input frames: no tool started and no frame written (wrapper/main.go).
+# The wrapper's exit code when it refuses the input frames: no tool started and no frame written (sandbox/wrapper/main.go).
 INPUT_REFUSED = 123
 
 REASONS = (

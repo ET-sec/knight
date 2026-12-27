@@ -4,8 +4,8 @@
 # the signed scope lists for the call's target. Field reference:
 # docs/tools/ai.md.
 #
-# Built by Knight from pyrit/ (PyRIT 1.2.1 from its hash-locked
-# requirements). The run script, pyrit/run, is the entrypoint: no shell runs.
+# Built by Knight from containers/pyrit/ (PyRIT 1.2.1 from its hash-locked
+# requirements). The run script, containers/pyrit/run, is the entrypoint: no shell runs.
 # It takes typed arguments alone and no config file comes in.
 #
 # Every argument is a fixed word, a typed input or a slot only the harness
@@ -22,7 +22,7 @@
 #   call names the id and never the text.
 # - the turns are the call's max_turns, a whole number the profile bounds.
 # - the rate is {limits.requests_per_second_per_target}, the signed scope's per
-#   target rate; pyrit/run holds every send to it and follows no redirect.
+#   target rate; containers/pyrit/run holds every send to it and follows no redirect.
 # - the notebook input, 0 or 1, adds --notebook at the end when it is 1
 #   (argv_when_set), so a call without it keeps its command line and hash.
 # The argument hash an approval binds is taken with these slots filled, so an
@@ -30,7 +30,7 @@
 # another.
 #
 # No input names a converter: the arm64 image lacks PyRIT's Base2048
-# converter (pyrit/overrides.txt), and no caller can reach one.
+# converter (containers/pyrit/overrides.txt), and no caller can reach one.
 id: pyrit.red_teaming
 tool: pyrit
 lane: ai
@@ -50,7 +50,7 @@ mode_input: attack
 # else; the gate checks the call carries it (catalog single_port) and that it
 # is the port of the call's ai_endpoints entry.
 egress_port: port
-# The runner runs under seccomp/pyrit.json, Docker's default seccomp profile
+# The runner runs under sandbox/seccomp/pyrit.json, Docker's default seccomp profile
 # less the calls one process uses to trace or read another: PyRIT and its
 # runner, run as the entrypoint with no shell, have no use for them.
 seccomp: pyrit

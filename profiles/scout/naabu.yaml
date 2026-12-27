@@ -8,10 +8,10 @@
 # host discovery is skipped (-Pn) and the update check is off (-duc).
 #
 # naabu itself turns -rate 1000 into 1500 when it runs unprivileged
-# (pkg/runner/validate.go, ValidateOptions). Knight's build in naabu/ removes
+# (pkg/runner/validate.go, ValidateOptions). Knight's build in containers/naabu/ removes
 # that branch, so naabu sends at exactly the rate given here.
 #
-# Built by Knight from naabu/: the same naabu release compiled from source
+# Built by Knight from containers/naabu/: the same naabu release compiled from source
 # with a current Go on patched Alpine, every Go module pinned by hash in
 # go.sum, running as nobody. ProjectDiscovery's own image carried fixable
 # Critical and High bugs in its Alpine packages and in the Go it was built
@@ -53,8 +53,8 @@ evidence: [stdout_jsonl]
 estimate:
   requests_at_least: {top100: 100, top1000: 1000}
   more_when: naabu retries each port that does not answer, up to 3 times
-# The one member the in-image wrapper fills from naabu's stdout (wrapper/,
-# built into naabu/'s image), so a sweep runs under the wrapper and records
+# The one member the in-image wrapper fills from naabu's stdout (sandbox/wrapper/,
+# built into containers/naabu/'s image), so a sweep runs under the wrapper and records
 # framed. A sweep that finds no open port writes nothing, so the member may
 # arrive empty. The cap is 1 MiB: the largest honest sweep is top1000 with
 # every port open, one JSON line of about 100 bytes each, about 100 KiB.

@@ -116,7 +116,7 @@ def _replies(value: Any, text: str) -> Any:
 
 
 def garak_document(value: str, part: str | None) -> bytes:
-    """garak/run's stdout with `value` in the replies alone, in the transcript alone (every text but the replies), or
+    """containers/garak/run's stdout with `value` in the replies alone, in the transcript alone (every text but the replies), or
     everywhere for the plain setup, built from families.garak_output."""
     if part is None:
         return families.garak_output(value)

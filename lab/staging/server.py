@@ -289,7 +289,7 @@ def origin(request: Request) -> Reply:
     if path == "/account" or path.startswith("/account/"):
         return _page(200, "account", f"<p>{ACCOUNT}</p>", ("Cache-Control", "no-store, private"))
     if path == "/":
-        # The one URL the cache scanner's profile tests (wcvs/cache.py runs it on / alone): public, so the key check
+        # The one URL the cache scanner's profile tests (containers/wcvs/cache.py runs it on / alone): public, so the key check
         # sees a hit on its own knightcb value, and it writes the unkeyed header as /poison/ does.
         links = "".join(f'<a href="{name}">{name}</a>\n' for name in ("/poison/", "/clean/", "/vary/", "/account/"))
         return _page(200, "staging", _link(request.header(UNKEYED) or HOSTS["edge"]) + "\n" + links, public)

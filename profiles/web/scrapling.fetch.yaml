@@ -1,7 +1,7 @@
 # Scrapling fetch profile for the web lane: a same-host crawl with Scrapling's
 # HTTP fetcher, no browser and no disguise. Field reference: docs/tools/web.md.
 #
-# Built by Knight from crawler/ (Scrapling pinned by version and hash, base
+# Built by Knight from containers/crawler/ (Scrapling pinned by version and hash, base
 # image by digest). The crawler connects to {resolved_ip}, the address the
 # gate approved, and sends the in-scope name as the Host header; it refuses to
 # follow a link to any other scheme, address or port, and the egress guard

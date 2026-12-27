@@ -1,0 +1,57 @@
+# knight-net: the VM every web call of a knight-net engagement runs in (decision 0020, as amended).
+# Built from sandbox/vm/knight-re.yaml, and differs from it only in these lines and the Docker socket forward, which
+# reaches the rootless daemon. Started only through sandbox/vm/knight-net.sh, under knight-re's sandbox profiles.
+vmType: vz
+arch: aarch64
+cpus: 4
+memory: 5GiB
+disk: 40GiB
+images:
+  # Ubuntu 24.04 release-20260926, checked against Ubuntu's SHA256SUMS.
+  # The copy on the CyberLab volume is used so the run phase needs no download.
+  - location: /Volumes/CyberLab/images/ubuntu/ubuntu-24.04-server-cloudimg-arm64.img
+    arch: aarch64
+    digest: sha256:1d6bffe64b848468ac97f821d369a4846d983de1800ccf6b5ec8853e85cefc55
+mounts: []
+mountType: null
+containerd:
+  system: false
+  user: false
+ssh:
+  # Fixed so the sandbox profiles can allow this one loopback port (Lima's SSH forwarder).
+  localPort: 60022
+  forwardAgent: false
+  forwardX11: false
+  loadDotSSHPubKeys: false
+  overVsock: true
+portForwards:
+  # The Docker socket is the only host channel.
+  - guestSocket: "/run/user/{{.UID}}/docker.sock"
+    hostSocket: "{{.Dir}}/sock/docker.sock"
+  # Every guest listener is ignored, whatever address it binds. Lima fills a 0.0.0.0 rule
+  # with guestIPMustBeZero: true, which matches only a 0.0.0.0 bind, and then its own
+  # built-in rule forwards guest 127.0.0.1 and ::1 listeners to the Mac's 127.0.0.1
+  # (found 2026-10-23). The explicit loopback rule stays in case that default moves again.
+  # The sandbox profiles deny every listener but Lima's SSH forwarder as the second layer.
+  - guestIP: "127.0.0.1"
+    guestPortRange: [1, 65535]
+    proto: any
+    ignore: true
+  - guestIP: "0.0.0.0"
+    guestIPMustBeZero: false
+    guestPortRange: [1, 65535]
+    proto: any
+    ignore: true
+# Lima's host resolver opens UDP and TCP listeners on the Mac's loopback, which the
+# sandbox profiles deny. With it off and these servers named, the guest asks them
+# directly over the user-mode network: answered in the build phase, refused in the
+# run phase like every other IP connection, and macOS's resolver is never involved.
+hostResolver:
+  enabled: false
+# The caller's proxy variables stay on the Mac (the wrapper starts Lima with none anyway).
+propagateProxyEnv: false
+dns:
+  - 1.1.1.1
+  - 9.9.9.9
+video:
+  display: none

@@ -1,11 +1,11 @@
-"""browser/browse.py, the entrypoint of the browser image, driven offline through a fake Playwright: Chromium's own
+"""containers/browser/browse.py, the entrypoint of the browser image, driven offline through a fake Playwright: Chromium's own
 sandbox on by name and no switch that turns it off, a typed step list refused whole before the browser starts, the
 request handler that aborts every request off the approved origin, downloads and file choosers refused, a fresh
 context every job, and the caps on steps, pages, bytes and time. Then the egress layers out of the page's reach: the
 launch switches, the target tripwire, the browser level request ledger, the HTTP Archive (HAR) pass over socket
 entries and the watchdog.
 
-Two live tests run the image itself under seccomp/browser.json: Chromium's renderer runs under its own sandbox, and
+Two live tests run the image itself under sandbox/seccomp/browser.json: Chromium's renderer runs under its own sandbox, and
 the calls the profile does not add stay refused. They skip unless KNIGHT_LAB_TESTS=1, and the lab job runs them
 where Docker is. The live egress tests on the lab network are in tests/live/test_browser_egress_live.py.
 """
@@ -34,7 +34,7 @@ from knight import anchor, daemons, lab
 from livelab import lab_tools  # noqa: F401 (the debut tools in each live lab test's home)
 
 ROOT = Path(__file__).resolve().parents[1]
-BROWSE = ROOT / "browser" / "browse.py"
+BROWSE = ROOT / "containers/browser" / "browse.py"
 # Chromium switches that turn its own sandbox, or a layer of it, off. None may reach the browser.
 SANDBOX_OFF = ("--no-sandbox", "--disable-setuid-sandbox", "--disable-namespace-sandbox", "--disable-seccomp-filter-sandbox")
 ARGV = ["--address", "10.20.30.40", "--host", "shop.lab.test", "--port", "3000", "--scheme", "http", "--timeout", "300"]
@@ -448,7 +448,7 @@ def test_the_browser_launch_enables_chromium_sandbox_and_passes_no_sandbox_switc
         assert not [a for a in argv if a == switch or a.startswith(switch + "=")], switch
     assert not [a for a in argv if a.startswith(("--disable-web-security", "--user-data-dir", "--load-extension",
                                                   "--remote-debugging", "--single-process", "--no-zygote"))]
-    # The in-scope name maps to the approved address and nothing else resolves, as crawler/ connects to the address
+    # The in-scope name maps to the approved address and nothing else resolves, as containers/crawler/ connects to the address
     # and sends the name as the Host header. The resolver rule stays `MAP * ~NOTFOUND`, though the live proxy test
     # swaps it for one that names its listener (M2). Then the egress switches, each set where page script cannot
     # reach it.
@@ -1551,11 +1551,11 @@ def _fail(init, on):
     return wrapped
 
 
-# --- live: the image under seccomp/browser.json (live tests) ---------------------------------
+# --- live: the image under sandbox/seccomp/browser.json (live tests) ---------------------------------
 
 HARDENED = ("run", "--rm", "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,nosuid,size=256m", "--user",
             "65534:65534", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--security-opt",
-            f"seccomp={ROOT / 'seccomp' / 'browser.json'}", "--memory", "2g", "--pids-limit", "512",
+            f"seccomp={ROOT / 'sandbox/seccomp' / 'browser.json'}", "--memory", "2g", "--pids-limit", "512",
             "--entrypoint", "/usr/bin/python3")
 # Launches Chromium through browse.py's own launch function, opens a page with no network, and reads from /proc each
 # process's argv, seccomp mode, filter count, process ID (PID) namespace chain and user namespace; chromium_roles
@@ -1628,7 +1628,7 @@ def chromium_roles(found):
     return procs, browsers, renderers
 
 
-# What SANDBOX_PROBE found in the browser image under seccomp/browser.json with the sandbox on, long switches and the
+# What SANDBOX_PROBE found in the browser image under sandbox/seccomp/browser.json with the sandbox on, long switches and the
 # probe's own source trimmed. It was found in the image of Playwright 1.64.0 (Chromium build 1248), and SHELL is moved to
 # build 1260's path by hand: the next live run records it again. The browser process kept its argv, NUL-separated; Chromium rewrote each child's
 # process title into one string, which the kernel shows as one argv word.
@@ -1764,7 +1764,7 @@ def test_the_image_keeps_chromium_only_and_removes_playwrights_firefox_and_webki
     fix: the RUN step removed neither. KEPT is the builds of the base the Dockerfile names, so a base
     that moves moves KEPT with it; failed on 1.64.0's base, whose builds are 1248."""
     assert SHELL.startswith(f"/ms-playwright/{KEPT[1]}/")
-    dockerfile = (ROOT / "browser" / "Dockerfile").read_text(encoding="utf-8")
+    dockerfile = (ROOT / "containers/browser" / "Dockerfile").read_text(encoding="utf-8")
     assert [line.split(" ", 1)[1].startswith(BASE) for line in dockerfile.splitlines() if line.startswith("FROM ")] == [True]
     [run] = run_steps(dockerfile)
     commands = [c.strip() for c in run.removeprefix("RUN ").split("&&")]
@@ -1788,7 +1788,7 @@ def test_the_browse_profile_fills_typed_inputs_and_is_built_from_browser(browse)
     prof = profile.load("web", "playwright", catalog_profile="browse")
     assert prof.data["build"] == "browser" and prof.data["parser"] == "playwright_har_v1"
     # The profile's binary is the image's own entrypoint, so the argv the profile builds is what browse.py reads.
-    (entry,) = re.findall(r'(?m)^ENTRYPOINT \["([^"]+)"\]$', (ROOT / "browser" / "Dockerfile").read_text())
+    (entry,) = re.findall(r'(?m)^ENTRYPOINT \["([^"]+)"\]$', (ROOT / "containers/browser" / "Dockerfile").read_text())
     assert prof.data["binary"] == entry == "/opt/knight/browse.py"
     for scheme, port in (("http", 3000), ("https", 8443)):
         argv = prof.argv({"scheme": scheme, "port": port, "steps": [OPEN, CLICK]}, {"resolved_ip": "10.20.30.40", "target": "shop.lab.test"})
@@ -1834,7 +1834,7 @@ def test_the_browse_profile_names_seccomp_browser_and_class_scan_and_no_gvisor()
     from knight import profile
 
     prof = profile.load("web", "playwright", catalog_profile="browse")
-    assert prof.data["seccomp"] == "browser" and (ROOT / "seccomp" / "browser.json").is_file()
+    assert prof.data["seccomp"] == "browser" and (ROOT / "sandbox/seccomp" / "browser.json").is_file()
     # No isolation key, so the call runs under runc, Docker's default runtime, and never under gVisor.
     assert "isolation" not in prof.data and prof.isolation == "runc"
     assert prof.tool_class == "scan" and prof.data["capabilities"] == []

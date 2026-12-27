@@ -4,7 +4,7 @@ tests/test_zap.py starts the image with this script as the entrypoint and the
 jar's path as its one argument. It reads
 org/parosproxy/paros/model/HistoryReference.class from the jar and prints one
 JSON line: every static final int field that carries a ConstantValue, by name.
-zap/baseline.py judges ZAP's history by these numbers, so the test holds the
+containers/zap/baseline.py judges ZAP's history by these numbers, so the test holds the
 wrapper's copies to the jar the image ships.
 """
 import json

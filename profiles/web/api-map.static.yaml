@@ -2,7 +2,7 @@
 # application's own scripts name, read with no account. Field reference:
 # docs/tools/web.md.
 #
-# Built by Knight from api-map/ (standard library only, base image by digest).
+# Built by Knight from containers/api-map/ (standard library only, base image by digest).
 # The mapper connects to {resolved_ip}, the address the gate approved, and
 # sends the in-scope name as the Host header. It sends GET alone, with no
 # cookie and no Authorization header, follows no redirect, and asks only for

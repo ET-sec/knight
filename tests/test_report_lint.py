@@ -1398,7 +1398,7 @@ def _held(at: str, text: str) -> dict[str, Any]:
 def test_every_name_the_signed_scope_holds_is_learned_from_the_scope_alone() -> None:
     # Point 1. Failed before: an organization was learned only once a lookup had asked for it, a contact never.
     r = report()
-    schema = json.loads((Path(__file__).resolve().parents[1] / "schemas" / "scope.schema.json").read_text())
+    schema = json.loads((Path(__file__).resolve().parents[1] / "config/schemas" / "scope.schema.json").read_text())
     named = json.dumps(schema)
     for at in r.SCOPE_NAMES:
         assert f'"{at.rpartition(".")[2]}"' in named, at

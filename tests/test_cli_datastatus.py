@@ -1,5 +1,5 @@
 """knight data status on the command line (data map, DM2b): the text, --json held to
-schemas/data-status.schema.json, --engagement, and the exit codes: 0 always but for a bad engagement name, 2."""
+config/schemas/data-status.schema.json, --engagement, and the exit codes: 0 always but for a bad engagement name, 2."""
 from __future__ import annotations
 
 import json
@@ -10,7 +10,7 @@ from knight import cli, datastatus, records, schema
 from test_datastatus import ENG, EVIL_LINK, build, guard, put
 
 ROOT = Path(__file__).resolve().parents[1]
-SCHEMA = ROOT / "schemas" / "data-status.schema.json"
+SCHEMA = ROOT / "config/schemas" / "data-status.schema.json"
 
 
 def run(capsys, *argv: str) -> tuple[int, str, str]:
@@ -103,5 +103,5 @@ def test_the_page_says_what_the_command_prints():
     for state in engagement["state"]["enum"]:
         assert f"`{state}`" in page, state
     assert f"`{datastatus.CLOSE_DUE}`" in page and "`--engagement`" in page and "`--json`" in page
-    assert "schemas/data-status.schema.json" in page and "`knight.data-status/1`" in page
+    assert "config/schemas/data-status.schema.json" in page and "`knight.data-status/1`" in page
     assert "](data-status.md)" in (ROOT / "docs" / "README.md").read_text(encoding="utf-8")

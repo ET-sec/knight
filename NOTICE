@@ -13,13 +13,13 @@ https://nmap.org/npsl/. Knight does not ship it.
 
 Knight's repository does include these files by others:
 
-- agent-scan/mcp_client.py is agent_scan/mcp_client.py of Snyk Agent Scan
-  0.6.11, changed by Knight, and agent-scan/mcp_client.patch lists each change.
+- containers/agent-scan/mcp_client.py is agent_scan/mcp_client.py of Snyk Agent Scan
+  0.6.11, changed by Knight, and containers/agent-scan/mcp_client.patch lists each change.
   Copyright 2025 Invariant Labs AG. Apache License, Version 2.0.
   https://github.com/snyk/agent-scan
-- seccomp/docker-default.json is Docker's default system call profile,
+- sandbox/seccomp/docker-default.json is Docker's default system call profile,
   unchanged, from the moby project's profiles repository. The other
-  seccomp/*.json files are that profile with the changes seccomp/README.md
+  sandbox/seccomp/*.json files are that profile with the changes sandbox/seccomp/README.md
   lists. Apache License, Version 2.0. https://github.com/moby/profiles
 - cacert.pem, in config/authorization/ and in each tool folder that holds a
   copy, is Mozilla's list of root certificate authorities, as extracted by the

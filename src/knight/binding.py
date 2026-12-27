@@ -68,7 +68,7 @@ edit to a profile's memory, its image or its capabilities leaves it alone.
   forward moves the hash of every call run through it. A profile with no
   map has no such member, so its hash is the one it had before;
 - `seccomp_sha256`: only for a profile that names a seccomp profile
-  (profile.py), the SHA-256 of the file seccomp/<name>.json that
+  (profile.py), the SHA-256 of the file sandbox/seccomp/<name>.json that
   container_argv hands Docker, so an edit to the file moves the hash of
   every call run under it. A named file that is gone is a BindingError. A
   profile that names none has no such member, so its hash is the one it had
@@ -114,7 +114,7 @@ from typing import Any
 
 import yaml
 
-from knight import container, images, profile, relaycall, supply, tools
+from knight import container, images, layout, profile, relaycall, supply, tools
 
 FORMAT = "knight-exec/1"
 # The class a profile with no `isolation` key runs under (profile.DEFAULT_ISOLATION); a profile that names one hashes
@@ -125,7 +125,7 @@ ISOLATION_MIN = "runc"
 # A tool runs behind a guard open to one address (container.GUARDED); there is `none` (container.NONE) as well, which no profile uses yet.
 NETWORK_MODE = container.GUARDED
 # The fixed port the egress guard opens for Knight's callback listener on an out-of-band application security testing
-# (OAST) call, the one oast/listener.py binds. The listener's runtime address is a harness-only input the gate reads
+# (OAST) call, the one containers/oast/listener.py binds. The listener's runtime address is a harness-only input the gate reads
 # at call time and varies per lab-up, so it is never bound here; only the membership and this fixed port are.
 CALLBACK_PORT = 8888
 # Copies of the limits container.container_argv passes when a profile names none. A change to its literals reaches
@@ -402,7 +402,7 @@ def _seccomp_sha256(prof: profile.Profile, name: str, root: Path | None) -> str:
     """The SHA-256 of the seccomp file the profile names (profile.seccomp_path), in lower-case hex. A file that is gone
     or cannot be read is a BindingError, so the call is refused before the gate and never hashed as Docker's default."""
     path = profile.seccomp_path(name, root)
-    shown = f"{profile.SECCOMP_FOLDER}/{name}.json"
+    shown = f"{layout.place(profile.SECCOMP_FOLDER)}/{name}.json"
     if not path.is_file():
         raise BindingError(f"profile {prof.data.get('id')!r} names seccomp {name!r}, and {shown} is not a file")
     try:

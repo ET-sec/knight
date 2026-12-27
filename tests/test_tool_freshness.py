@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 from test_supply_fetch import FakeHTTPS, Keys, no_network  # noqa: F401  no_network fails any test that reaches a socket
 
-from knight import supply, tools
+from knight import layout, supply, tools
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -439,7 +439,7 @@ def apkindex(*packages):
 
 
 def apk_pin(package, revision, line):
-    return pins.ApkPin("guard/Dockerfile", line, package, revision, "v3.24")
+    return pins.ApkPin("sandbox/guard/Dockerfile", line, package, revision, "v3.24")
 
 
 def test_a_dropped_alpine_revision_is_reported(tmp_path, monkeypatch):
@@ -461,13 +461,13 @@ def test_a_dropped_alpine_revision_is_reported(tmp_path, monkeypatch):
     r = tf.finish(tf.lookups(TODAY), tmp_path)
     got = [(x["name"], x["kind"], x["pinned"], x["latest"], x["behind"], x["used_in"]) for x in r["rows"]]
     assert got == [
-        ("iptables (Alpine v3.24)", "apk", "1.8.13-r0", "1.8.13-r1 (1.8.13-r0 dropped)", True, ["guard/Dockerfile:11"]),
-        ("zlib (Alpine v3.24)", "apk", "1.4-r0", "1.4-r0", False, ["guard/Dockerfile:11", "guard/Dockerfile:30"]),
-        ("gone (Alpine v3.24)", "apk", "1.0-r0", "not in the index (1.0-r0 dropped)", True, ["guard/Dockerfile:11"])]
+        ("iptables (Alpine v3.24)", "apk", "1.8.13-r0", "1.8.13-r1 (1.8.13-r0 dropped)", True, ["sandbox/guard/Dockerfile:11"]),
+        ("zlib (Alpine v3.24)", "apk", "1.4-r0", "1.4-r0", False, ["sandbox/guard/Dockerfile:11", "sandbox/guard/Dockerfile:30"]),
+        ("gone (Alpine v3.24)", "apk", "1.0-r0", "not in the index (1.0-r0 dropped)", True, ["sandbox/guard/Dockerfile:11"])]
     assert r["errors"] == [] and r["findings"] is True
     assert sorted(asked) == sorted(served)  # each index is read once, however many pins it serves
     body = tf.render(tf.vet(r))
-    assert "| iptables (Alpine v3.24) (guard/Dockerfile:11) | 1.8.13-r0 | 1.8.13-r1 (1.8.13-r0 dropped) | n/a | n/a | none |" in body
+    assert "| iptables (Alpine v3.24) (sandbox/guard/Dockerfile:11) | 1.8.13-r0 | 1.8.13-r1 (1.8.13-r0 dropped) | n/a | n/a | none |" in body
     did, fake = sync(monkeypatch, [], tf.vet(r))
     assert did.startswith("opened")
 
@@ -542,28 +542,28 @@ def fakes(tmp_path):
 
 
 def base_pin():
-    return image_pin(name="guard base", file="guard/Dockerfile", line=1, repository="library/alpine", tag="3.23.6",
-                     ref=f"alpine:3.23.6@{D1}", used_in=["guard/Dockerfile:1"], base=True)
+    return image_pin(name="guard base", file="sandbox/guard/Dockerfile", line=1, repository="library/alpine", tag="3.23.6",
+                     ref=f"alpine:3.23.6@{D1}", used_in=["sandbox/guard/Dockerfile:1"], base=True)
 
 
 def test_a_build_folder_is_built_and_its_image_scanned_and_its_base_is_not(tmp_path, monkeypatch, fakes):
-    monkeypatch.setattr(tf, "find_pins", StubPins([base_pin(), image_pin()], builds=[("guard", "guard/Dockerfile")]))
+    monkeypatch.setattr(tf, "find_pins", StubPins([base_pin(), image_pin()], builds=[("sandbox/guard", "sandbox/guard/Dockerfile")]))
     monkeypatch.setattr(tf, "Registry", FakeRegistry(tags=["3.23.6", "1.2.3"]))
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=fakes["docker"])
     assert r["errors"] == []
     calls = fakes["log"].read_text().splitlines()
-    assert any(c.startswith("docker build") and "-f guard/Dockerfile" in c and c.endswith(" guard") for c in calls)
+    assert any(c.startswith("docker build") and "-f sandbox/guard/Dockerfile" in c and c.endswith(" sandbox/guard") for c in calls)
     scanned = sorted(c.split()[1] for c in calls if c.startswith("grype"))
-    assert scanned == ["docker:knight-freshness/guard-dockerfile:check", f"registry:docker.io/example/probe@{D1}"]
+    assert scanned == ["docker:knight-freshness/sandbox-guard-dockerfile:check", f"registry:docker.io/example/probe@{D1}"]
     rows = {x["name"]: x for x in r["rows"]}
-    built = rows["guard image, built here"]
+    built = rows["sandbox/guard image, built here"]
     assert (built["kind"], built["scanned"], [a["id"] for a in built["advisories"]]) == ("build", True, ["CVE-2026-5"])
     base = rows["guard base"]
     assert (base["scanned"], base["advisories"]) == (False, [])
     assert base["not_scanned"] == "base image: the image built from it is scanned"
     assert r["findings"] is True
     body = (tmp_path / "out" / "issue.md").read_text()
-    assert "| guard image, built here (guard/Dockerfile) | n/a | n/a | n/a | 1 |" in body
+    assert "| sandbox/guard image, built here (sandbox/guard/Dockerfile) | n/a | n/a | n/a | 1 |" in body
 
 
 def test_the_local_scan_record_holds_the_image_id_and_the_fixable_rows(tmp_path):
@@ -613,10 +613,10 @@ def test_a_scan_whose_version_is_unknown_still_fails(tmp_path):
 
 
 def test_a_failed_build_is_an_error_row_and_its_base_is_not_scanned_instead(tmp_path, monkeypatch, fakes):
-    monkeypatch.setattr(tf, "find_pins", StubPins([base_pin()], builds=[("guard", "guard/Dockerfile")]))
+    monkeypatch.setattr(tf, "find_pins", StubPins([base_pin()], builds=[("sandbox/guard", "sandbox/guard/Dockerfile")]))
     monkeypatch.setattr(tf, "Registry", FakeRegistry(tags=["3.23.6"]))
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=fakes["broken"])
-    assert any("guard/Dockerfile: build failed" in e and "failed to solve" in e for e in r["errors"])
+    assert any("sandbox/guard/Dockerfile: build failed" in e and "failed to solve" in e for e in r["errors"])
     assert not (fakes["log"].exists() and "grype" in fakes["log"].read_text())
     built = next(x for x in r["rows"] if x["kind"] == "build")
     assert built["scanned"] is False
@@ -625,10 +625,10 @@ def test_a_failed_build_is_an_error_row_and_its_base_is_not_scanned_instead(tmp_
 
 
 def test_no_builder_on_the_machine_is_an_error(tmp_path, monkeypatch, fakes):
-    monkeypatch.setattr(tf, "find_pins", StubPins([base_pin()], builds=[("guard", "guard/Dockerfile")]))
+    monkeypatch.setattr(tf, "find_pins", StubPins([base_pin()], builds=[("sandbox/guard", "sandbox/guard/Dockerfile")]))
     monkeypatch.setattr(tf, "Registry", FakeRegistry(tags=["3.23.6"]))
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=str(tmp_path / "no-docker-here"))
-    assert any("guard/Dockerfile: build failed" in e for e in r["errors"])
+    assert any("sandbox/guard/Dockerfile: build failed" in e for e in r["errors"])
 
 
 def test_scans_and_builds_have_their_own_time_budgets(tmp_path, monkeypatch, fakes):
@@ -640,7 +640,7 @@ def test_scans_and_builds_have_their_own_time_budgets(tmp_path, monkeypatch, fak
         return real(cmd, **kwargs)
 
     monkeypatch.setattr(tf.subprocess, "run", spy)
-    monkeypatch.setattr(tf, "find_pins", StubPins([base_pin(), image_pin()], builds=[("guard", "guard/Dockerfile")]))
+    monkeypatch.setattr(tf, "find_pins", StubPins([base_pin(), image_pin()], builds=[("sandbox/guard", "sandbox/guard/Dockerfile")]))
     monkeypatch.setattr(tf, "Registry", FakeRegistry(tags=["3.23.6", "1.2.3"]))
     tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=fakes["docker"])
     assert ("docker", 900) in seen and ("grype", 420) in seen
@@ -710,18 +710,18 @@ def locked_repo(tmp_path, monkeypatch, keys, tool="nmap") -> tuple[Path, bytes]:
     """A checkout holding one locked folder, nmap, whose lock names STAGED_BODY and keys.fingerprint["a"], for `tool`,
     whose trust row pins that key, and the wrapper tree the nmap image carries (images.WRAPPED)."""
     root = tmp_path / "repo"
-    shutil.copytree(REPO / "wrapper", root / "wrapper")
+    shutil.copytree(REPO / "sandbox/wrapper", root / "sandbox/wrapper")
     shutil.copytree(REPO / "catalog", root / "catalog")
-    (root / "nmap").mkdir(parents=True)
+    (root / "containers/nmap").mkdir(parents=True)
     name, tarball, signature = staged_names(tool)
-    (root / "nmap" / "Dockerfile").write_text(f"FROM scratch\nCOPY artifacts/{name} /src/nmap.tar.bz2\n")
+    (root / "containers/nmap" / "Dockerfile").write_text(f"FROM scratch\nCOPY artifacts/{name} /src/nmap.tar.bz2\n")
     entry = {"artifacts": [{"name": name, "sha256": hashlib.sha256(STAGED_BODY).hexdigest(),
                             "size": None, "url": tarball}],
              "folder": "nmap", "format": supply.LOCK_FORMAT, "released": "2026-10-01", "signature": signature,
              "signer": {"identity": keys.fingerprint["a"], "kind": "openpgp"}, "tier": "repo", "tool": tool,
              "version": "7.993"}
     lock = supply.canonical_lock_bytes(entry)
-    (root / "nmap" / supply.LOCK).write_bytes(lock)
+    (root / "containers/nmap" / supply.LOCK).write_bytes(lock)
     key = keys.public["a"]
     pinned = supply.TrustRow(tool=tool, kind="openpgp", identity=keys.fingerprint["a"], key_file="keys/nmap.asc",
                              file_sha256=hashlib.sha256(key).hexdigest(), key=key, hosts=("nmap.org",),
@@ -741,7 +741,7 @@ def capturing_docker(tmp_path) -> tuple[str, Path, Path]:
 
 
 def locked_build_rows(monkeypatch, folder="nmap"):
-    monkeypatch.setattr(tf, "find_pins", StubPins([], builds=[(folder, f"{folder}/Dockerfile")]))
+    monkeypatch.setattr(tf, "find_pins", StubPins([], builds=[(layout.place(folder), f"{layout.place(folder)}/Dockerfile")]))
 
 
 def test_a_locked_folder_is_built_from_a_staged_context_with_verified_artifacts(tmp_path, monkeypatch, gpg_keys,
@@ -756,12 +756,12 @@ def test_a_locked_folder_is_built_from_a_staged_context_with_verified_artifacts(
     # The builder read a copy of the folder, not the folder: the copy holds the lock and the verified tarball.
     assert (seen / "artifacts" / "nmap-7.993.tar.bz2").read_bytes() == STAGED_BODY
     assert (seen / supply.LOCK).read_bytes() == lock
-    assert (seen / "Dockerfile").read_text() == (root / "nmap" / "Dockerfile").read_text()
+    assert (seen / "Dockerfile").read_text() == (root / "containers/nmap" / "Dockerfile").read_text()
     [call] = log.read_text().splitlines()
     context = call.split()[-1]
-    assert Path(context) != root / "nmap" and not Path(context).exists()  # the staged context is gone after the build
-    assert f"-f {context}/Dockerfile" in call and "-t knight-freshness/nmap-dockerfile:check" in call
-    assert not (root / "nmap" / "artifacts").exists()
+    assert Path(context) != root / "containers/nmap" and not Path(context).exists()  # the staged context is gone after the build
+    assert f"-f {context}/Dockerfile" in call and "-t knight-freshness/containers-nmap-dockerfile:check" in call
+    assert not (root / "containers/nmap" / "artifacts").exists()
     assert [u for h in routes["seen"] for u in h.seen] == [STAGED_SIGNATURE, STAGED_TARBALL]
     built = r["rows"][0]
     assert (built["kind"], built["scanned"], built["not_scanned"]) == ("build", True, "")
@@ -778,13 +778,13 @@ def test_a_failed_verification_is_reported_and_nothing_is_built(tmp_path, monkey
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
     assert not log.exists() and not seen.exists()
     assert not (fakes["log"].exists() and "grype" in fakes["log"].read_text())
-    [error] = [e for e in r["errors"] if e.startswith("nmap/Dockerfile: ")]
+    [error] = [e for e in r["errors"] if e.startswith("containers/nmap/Dockerfile: ")]
     assert "fetch refused, not built" in error and "does not verify against the pinned key" in error
     built = r["rows"][0]
     assert built["scanned"] is False and built["not_scanned"].startswith("fetch refused, not built: ")
-    assert "| nmap image, built here (nmap/Dockerfile) | n/a | n/a | n/a | not scanned: fetch refused, not built" in \
+    assert "| containers/nmap image, built here (containers/nmap/Dockerfile) | n/a | n/a | n/a | not scanned: fetch refused, not built" in \
         (tmp_path / "out" / "issue.md").read_text()
-    assert not (root / "nmap" / "artifacts").exists()
+    assert not (root / "containers/nmap" / "artifacts").exists()
     assert not supply.machine_lock_path().parent.exists()
     # The issue never closes over a refusal: it is an error, so the run fails and the issue says so.
     did, _ = sync(monkeypatch, [issue(7)], tf.vet(r))
@@ -807,12 +807,12 @@ def unsigned_repo(tmp_path, monkeypatch, tool, edit=None):
     """A checkout holding the real zap folder as folder `probe`, whose lock names `tool`, and a trust row for `tool`
     that pins no identity, as ZAP's does. `edit` changes the lock entry before it is written."""
     root = tmp_path / "repo"
-    shutil.copytree(REPO / "zap", root / "probe")
+    shutil.copytree(REPO / "containers/zap", root / "containers/probe")
     shutil.copytree(REPO / "catalog", root / "catalog")
     entry = supply.read_lock("zap", REPO) | {"tool": tool, "folder": "probe"}
     if edit:
         edit(entry)
-    (root / "probe" / supply.LOCK).write_bytes(supply.canonical_lock_bytes(entry))
+    (root / "containers/probe" / supply.LOCK).write_bytes(supply.canonical_lock_bytes(entry))
     zap = {row.tool: row for row in supply.trust_rows(REPO)}["zap"]
     row = supply.TrustRow(tool=tool, kind=zap.kind, identity="", key_file="", file_sha256="", key=b"", hosts=zap.hosts,
                           second_source=zap.second_source, cooldown_days=zap.cooldown_days)
@@ -853,8 +853,8 @@ def test_each_listed_tool_passes_the_scan_with_no_identity(tmp_path, monkeypatch
     assert r["errors"] == []
     # Built from the checkout folder as it is, its committed lock included, with nothing fetched on the host.
     [call] = log.read_text().splitlines()
-    assert call.endswith(f"-f {folder}/Dockerfile -t knight-freshness/{folder}-dockerfile:check {folder}")
-    assert (seen / supply.LOCK).read_bytes() == (REPO / folder / supply.LOCK).read_bytes()
+    assert call.endswith(f"-f {layout.place(folder)}/Dockerfile -t knight-freshness/{layout.place(folder).replace('/', '-')}-dockerfile:check {layout.place(folder)}")
+    assert (seen / supply.LOCK).read_bytes() == (layout.folder(folder, REPO) / supply.LOCK).read_bytes()
     assert not (seen / "artifacts").exists()
     assert [u for h in routes["seen"] for u in h.seen] == []
 
@@ -868,21 +868,21 @@ def test_a_freshness_stage_holds_the_wrapper_tree_at_the_path_the_dockerfile_cop
                                                                                     request, folder):
     # nmap and naabu carry the in-image wrapper (images.WRAPPED), and their Dockerfiles copy it from the context, so
     # the context supply.stage makes for the daily scan holds the wrapper tree as images._build's private copy does.
-    text = (REPO / folder / "Dockerfile").read_text()
+    text = (layout.folder(folder, REPO) / "Dockerfile").read_text()
     sources = [[w for w in line.split()[1:] if not w.startswith("--")][0] for line in text.splitlines() if line.startswith("COPY ")]
     copied = [source for source in sources if source.startswith("wrapper")]
     assert copied == ["wrapper/"], f"{folder}/Dockerfile copies the wrapper tree from {copied}"
     if folder == "nmap":
         keys = request.getfixturevalue("gpg_keys")
         root, _ = locked_repo(tmp_path, monkeypatch, keys)
-        (root / "nmap" / "Dockerfile").write_text(text)
+        (root / "containers/nmap" / "Dockerfile").write_text(text)
         routes[STAGED_TARBALL] = (200, {}, STAGED_BODY)
         routes[STAGED_SIGNATURE] = (200, {}, keys.sign("a", STAGED_BODY))
     locked_build_rows(monkeypatch, folder)
     docker, _, seen = capturing_docker(tmp_path)
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
     assert r["errors"] == []
-    assert _files_under(seen / copied[0]) == _files_under(REPO / "wrapper")
+    assert _files_under(seen / copied[0]) == _files_under(REPO / "sandbox/wrapper")
     assert (r["rows"][0]["scanned"], r["rows"][0]["not_scanned"]) == (True, "")
     code, _ = issue_run(monkeypatch, tmp_path)
     assert code == 0
@@ -901,7 +901,7 @@ def test_a_proposed_tool_the_owner_has_not_agreed_to_is_not_built_and_its_row_sa
     assert not log.exists() and not seen.exists() and [u for h in routes["seen"] for u in h.seen] == []
     assert f"not scanned: {why}" in (tmp_path / "out" / "issue.md").read_text(encoding="utf-8")
     with pytest.raises(tf.NotAgreed, match="so this install refuses invoke-atomic"):
-        tf.build_image("invoke-atomic", "invoke-atomic/Dockerfile", docker)
+        tf.build_image("containers/invoke-atomic", "containers/invoke-atomic/Dockerfile", docker)
 
 
 def test_a_proposed_tool_off_the_unsigned_list_too_is_a_quiet_row_until_its_yes_and_then_an_error(tmp_path, monkeypatch, routes, fakes):
@@ -915,7 +915,7 @@ def test_a_proposed_tool_off_the_unsigned_list_too_is_a_quiet_row_until_its_yes_
     assert row["not_scanned"].startswith("not built: Knight pins no identity for invoke-atomic's upstream") and r["errors"] == []
     monkeypatch.setattr(supply, "PROPOSED_AGREED", {"invoke-atomic": ("2026-12-22", "a yes in a test", "a test")})
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
-    [error] = [e for e in r["errors"] if e.startswith("invoke-atomic/Dockerfile: ")]
+    [error] = [e for e in r["errors"] if e.startswith("containers/invoke-atomic/Dockerfile: ")]
     assert "fetch refused, not built" in error and "pins no identity" in error and not log.exists()
 
 
@@ -927,7 +927,8 @@ def _in_use() -> set[str]:
     """Each build folder the scan owes a row and a scan: every tool's the gate lets run, every image a runnable profile of a
     current tool names, and Knight's own builds behind a call."""
     listed = supply._catalog_tools(REPO)
-    return {entry["wrapper"].strip("/") for entry in listed.values() if entry["status"] in supply.RUNNABLE and entry.get("wrapper")} | set(tools.folders(REPO))
+    named = {entry["wrapper"].strip("/") for entry in listed.values() if entry["status"] in supply.RUNNABLE and entry.get("wrapper")} | set(tools.folders(REPO))
+    return set(map(layout.place, named))
 
 
 def _unscanned(rows: list[dict], folders: set[str]) -> set[str]:
@@ -942,22 +943,22 @@ def test_every_tool_in_use_has_its_row_and_is_scanned(tmp_path, monkeypatch, rou
     real = supply.stage
 
     def stage(folder, lock, work, *, root):
-        return shutil.copytree(root / folder, work / folder) if folder == "nmap" else real(folder, lock, work, root=root)
+        return shutil.copytree(layout.folder(folder, root), work / folder) if folder == "nmap" else real(folder, lock, work, root=root)
 
     monkeypatch.setattr(supply, "stage", stage)
     built = pins.build_files(REPO)
     monkeypatch.setattr(tf, "find_pins", StubPins([], builds=built))
     in_use = _in_use()
-    assert {"nmap", "naabu", "zap", "zap-active", "browser", "crawler", "garak", "pyrit", "agent-scan", "guard"} <= in_use and len(in_use) >= 20, in_use
+    assert set(map(layout.place, ("nmap", "naabu", "zap", "zap-active", "browser", "crawler", "garak", "pyrit", "agent-scan", "guard"))) <= in_use and len(in_use) >= 20, in_use
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=fakes["docker"])
-    assert _unscanned(r["rows"], in_use | {b[0] for b in built}) == {"invoke-atomic"} and r["errors"] == []
-    assert {row["target"]["build"][0] for row in r["rows"] if row["not_scanned"]} == {"invoke-atomic"}
+    assert _unscanned(r["rows"], in_use | {b[0] for b in built}) == {"containers/invoke-atomic"} and r["errors"] == []
+    assert {row["target"]["build"][0] for row in r["rows"] if row["not_scanned"]} == {"containers/invoke-atomic"}
     # The check above sees a slip: a folder the scan calls quiet, and one it has no row for.
     held = supply.status_refusal
     monkeypatch.setattr(supply, "status_refusal", lambda row, root=None: "a planted slip" if row.tool == "garak" else held(row, root))
-    monkeypatch.setattr(tf, "find_pins", StubPins([], builds=[b for b in built if b[0] != "zap"]))
+    monkeypatch.setattr(tf, "find_pins", StubPins([], builds=[b for b in built if b[0] != "containers/zap"]))
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=fakes["docker"])
-    assert _unscanned(r["rows"], in_use) == {"garak", "zap"}
+    assert _unscanned(r["rows"], in_use) == {"containers/garak", "containers/zap"}
 
 
 def test_a_tool_in_use_that_its_trust_row_refuses_is_never_quiet(monkeypatch):
@@ -981,7 +982,7 @@ def test_a_current_tool_off_the_unsigned_list_is_an_error_and_not_a_quiet_row(tm
     locked_build_rows(monkeypatch, "zap")
     docker, log, _ = capturing_docker(tmp_path)
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
-    [error] = [e for e in r["errors"] if e.startswith("zap/Dockerfile: ")]
+    [error] = [e for e in r["errors"] if e.startswith("containers/zap/Dockerfile: ")]
     assert "fetch refused, not built" in error and "pins no identity" in error and not log.exists()
 
 
@@ -1000,8 +1001,8 @@ def test_a_lock_that_names_a_quiet_tool_does_not_hide_the_folder_it_lies_in(tmp_
     unsigned_repo(tmp_path, monkeypatch, "invoke-atomic")
     docker, log, _ = capturing_docker(tmp_path)
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
-    [error] = [e for e in r["errors"] if e.startswith("probe/Dockerfile: ")]
-    assert "fetch refused, not built: probe/tool.lock names invoke-atomic, and the catalog builds no tool from probe/" in error and not log.exists()
+    [error] = [e for e in r["errors"] if e.startswith("containers/probe/Dockerfile: ")]
+    assert "fetch refused, not built: containers/probe/tool.lock names invoke-atomic, and the catalog builds no tool from containers/probe/" in error and not log.exists()
 
 
 def test_a_tool_off_the_list_with_no_identity_fails_the_job(tmp_path, monkeypatch, routes, fakes):
@@ -1010,18 +1011,18 @@ def test_a_tool_off_the_list_with_no_identity_fails_the_job(tmp_path, monkeypatc
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
     assert not log.exists()
     assert [u for h in routes["seen"] for u in h.seen] == []
-    [error] = [e for e in r["errors"] if e.startswith("probe/Dockerfile: ")]
+    [error] = [e for e in r["errors"] if e.startswith("containers/probe/Dockerfile: ")]
     assert "fetch refused, not built" in error and "pins no identity" in error
     assert "not one of the tools the daily scan builds without one (garak, invoke-atomic, mcp-scan, playwright, proxy, pyrit, " \
            "scrapling, smugglex, zap)" in error
     # The refused row stays loud: its own row and the list of what could not be checked both say so.
     assert r["rows"][0]["not_scanned"].startswith("fetch refused, not built: ")
     body = (tmp_path / "out" / "issue.md").read_text()
-    assert "| probe image, built here (probe/Dockerfile) | n/a | n/a | n/a | not scanned: fetch refused, not built" in body
-    assert "- probe/Dockerfile: fetch refused, not built" in body
+    assert "| containers/probe image, built here (containers/probe/Dockerfile) | n/a | n/a | n/a | not scanned: fetch refused, not built" in body
+    assert "- containers/probe/Dockerfile: fetch refused, not built" in body
     code, fake = issue_run(monkeypatch, tmp_path)
     assert code == 1
-    assert "probe/Dockerfile: fetch refused, not built" in fake.calls[-1][-1]
+    assert "containers/probe/Dockerfile: fetch refused, not built" in fake.calls[-1][-1]
 
 
 @pytest.mark.parametrize("tool", ["zap", "scrapling"])
@@ -1035,7 +1036,7 @@ def test_a_listed_tool_with_an_identity_that_fails_verification_fails_the_job(tm
     locked_build_rows(monkeypatch)
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
     assert not log.exists() and not seen.exists()
-    [error] = [e for e in r["errors"] if e.startswith("nmap/Dockerfile: ")]
+    [error] = [e for e in r["errors"] if e.startswith("containers/nmap/Dockerfile: ")]
     assert "fetch refused, not built" in error and "does not verify against the pinned key" in error
     code, _ = issue_run(monkeypatch, tmp_path)
     assert code == 1
@@ -1050,8 +1051,8 @@ def test_a_listed_tool_whose_lock_disagrees_with_its_folder_fails_the_job(tmp_pa
     docker, log, _ = capturing_docker(tmp_path)
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
     assert not log.exists()
-    [error] = [e for e in r["errors"] if e.startswith("probe/Dockerfile: ")]
-    assert "fetch refused, not built" in error and "probe/tool.lock" in error
+    [error] = [e for e in r["errors"] if e.startswith("containers/probe/Dockerfile: ")]
+    assert "fetch refused, not built" in error and "containers/probe/tool.lock" in error
     code, _ = issue_run(monkeypatch, tmp_path)
     assert code == 1
 
@@ -1061,7 +1062,7 @@ def test_a_folder_with_no_tool_lock_builds_from_the_checkout_as_before(tmp_path,
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=fakes["docker"])
     assert r["errors"] == []
     [call] = [c for c in fakes["log"].read_text().splitlines() if c.startswith("docker build")]
-    assert call.endswith("-f guard/Dockerfile -t knight-freshness/guard-dockerfile:check guard")
+    assert call.endswith("-f sandbox/guard/Dockerfile -t knight-freshness/sandbox-guard-dockerfile:check sandbox/guard")
 
 
 def test_a_folder_with_no_tool_lock_that_takes_a_staged_file_builds_from_a_copy_holding_it(tmp_path, monkeypatch, fakes):
@@ -1071,13 +1072,13 @@ def test_a_folder_with_no_tool_lock_that_takes_a_staged_file_builds_from_a_copy_
     docker, log, seen = capturing_docker(tmp_path)
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
     assert r["errors"] == []
-    assert (seen / "harden.py").read_bytes() == (REPO / "zap" / "harden.py").read_bytes()
-    assert (seen / "Dockerfile").read_bytes() == (REPO / "zap-active" / "Dockerfile").read_bytes()
-    assert not (REPO / "zap-active" / "harden.py").exists()
+    assert (seen / "harden.py").read_bytes() == (REPO / "containers/zap" / "harden.py").read_bytes()
+    assert (seen / "Dockerfile").read_bytes() == (REPO / "containers/zap-active" / "Dockerfile").read_bytes()
+    assert not (REPO / "containers/zap-active" / "harden.py").exists()
     [call] = log.read_text().splitlines()
     context = call.split()[-1]
-    assert Path(context) != REPO / "zap-active" and not Path(context).exists()
-    assert f"-f {context}/Dockerfile" in call and "-t knight-freshness/zap-active-dockerfile:check" in call
+    assert Path(context) != REPO / "containers/zap-active" and not Path(context).exists()
+    assert f"-f {context}/Dockerfile" in call and "-t knight-freshness/containers-zap-active-dockerfile:check" in call
 
 
 def test_naabu_is_staged_with_its_lock_and_nothing_fetched_on_the_host(tmp_path, monkeypatch, routes, fakes):
@@ -1085,8 +1086,8 @@ def test_naabu_is_staged_with_its_lock_and_nothing_fetched_on_the_host(tmp_path,
     docker, log, seen = capturing_docker(tmp_path)
     r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
     assert r["errors"] == []
-    assert (seen / supply.LOCK).read_bytes() == (REPO / "naabu" / supply.LOCK).read_bytes()
-    assert (seen / "go.sum").read_bytes() == (REPO / "naabu" / "go.sum").read_bytes()
+    assert (seen / supply.LOCK).read_bytes() == (REPO / "containers/naabu" / supply.LOCK).read_bytes()
+    assert (seen / "go.sum").read_bytes() == (REPO / "containers/naabu" / "go.sum").read_bytes()
     assert not (seen / "artifacts").exists()
     assert [u for h in routes["seen"] for u in h.seen] == []
 
@@ -1148,14 +1149,14 @@ def test_a_malformed_report_is_reported_and_changes_nothing_else(monkeypatch, tm
 
 
 def test_the_scan_step_stops_before_its_deadline_and_says_what_it_skipped(tmp_path, monkeypatch, fakes):
-    monkeypatch.setattr(tf, "find_pins", StubPins([image_pin()], builds=[("guard", "guard/Dockerfile")]))
+    monkeypatch.setattr(tf, "find_pins", StubPins([image_pin()], builds=[("sandbox/guard", "sandbox/guard/Dockerfile")]))
     monkeypatch.setattr(tf, "Registry", FakeRegistry(tags=["1.2.3"]))
     # Room for one scan, not for a build: the build is not started, and is an error.
     r = tf.finish(tf.scan_rows(tf.lookups(TODAY), fakes["grype"], fakes["docker"], budget=500), tmp_path)
     rows = {x["kind"]: x for x in r["rows"]}
     assert rows["image"]["scanned"] is True
     assert rows["build"]["scanned"] is False
-    assert any("guard/Dockerfile: not built or scanned: the scan step's" in e for e in r["errors"])
+    assert any("sandbox/guard/Dockerfile: not built or scanned: the scan step's" in e for e in r["errors"])
     assert "docker build" not in fakes["log"].read_text()
     assert (tmp_path / "report.json").exists()
 
@@ -1332,7 +1333,7 @@ def test_a_revision_only_the_aarch64_index_dropped_is_stale(tmp_path, monkeypatc
     assert got["behind"] is True and got["latest"] == "aarch64 1.8.13-r1 (1.8.13-r0 dropped)"
     assert got["stale"] == [{"arch": "aarch64", "branch": "v3.24", "index": "1.8.13-r1"}]
     assert tf.stale_apk_lines(tf.vet(r)) == [
-        "stale apk pin: iptables pinned 1.8.13-r0, Alpine v3.24 aarch64 index holds 1.8.13-r1, guard/Dockerfile:11"]
+        "stale apk pin: iptables pinned 1.8.13-r0, Alpine v3.24 aarch64 index holds 1.8.13-r1, sandbox/guard/Dockerfile:11"]
 
 
 def test_an_unreadable_aarch64_index_is_an_error_never_current(tmp_path, monkeypatch):
@@ -1356,7 +1357,7 @@ def test_the_issue_job_fails_with_one_plain_line_per_stale_pin_place_and_archite
     code, fake = run_issue(monkeypatch, tmp_path, [], r)
     assert code == 1 and fake.verbs() == ["create"]
     out = capsys.readouterr().out.splitlines()
-    want = [f"stale apk pin: {p} pinned {v}, Alpine v3.24 {a} index holds {i}, guard/Dockerfile:{n}"
+    want = [f"stale apk pin: {p} pinned {v}, Alpine v3.24 {a} index holds {i}, sandbox/guard/Dockerfile:{n}"
             for p, v, i, n in (("iptables", "1.8.13-r0", "1.8.13-r1", 11), ("iptables", "1.8.13-r0", "1.8.13-r1", 30),
                                ("zlib", "1.4-r0", "no such package", 12))
             for a in ("x86_64", "aarch64")]
@@ -1374,7 +1375,7 @@ def test_a_stale_line_holds_no_markup_or_line_break_the_index_wrote(tmp_path, mo
     r = stale_report(tmp_path, monkeypatch)
     r["rows"][0]["stale"][0]["index"] = "1.8<b>|x`y"
     (line, *_) = tf.stale_apk_lines(tf.vet(r))
-    assert line == "stale apk pin: iptables pinned 1.8.13-r0, Alpine v3.24 x86_64 index holds 1.8 b x y, guard/Dockerfile:11"
+    assert line == "stale apk pin: iptables pinned 1.8.13-r0, Alpine v3.24 x86_64 index holds 1.8 b x y, sandbox/guard/Dockerfile:11"
 
 
 @pytest.mark.parametrize("bad", [
@@ -1423,7 +1424,7 @@ def test_each_branch_is_read_from_its_own_index(tmp_path, monkeypatch):
     asked = []
     monkeypatch.setattr(tf, "http", lambda url, headers=None, method="GET": asked.append(url) or ((200, {}, served[url]) if url in served else (404, {}, b"")))
     monkeypatch.setattr(tf, "find_pins", StubPins([], apk=[apk_pin("iptables", "1.8.13-r0", 11),
-                                                          pins.ApkPin("nmap/Dockerfile", 4, "iptables", "1.8.11-r1", "v3.23")]))
+                                                          pins.ApkPin("containers/nmap/Dockerfile", 4, "iptables", "1.8.11-r1", "v3.23")]))
     r = tf.finish(tf.lookups(TODAY), tmp_path)
     assert sorted(asked) == sorted(served) and [x["behind"] for x in r["rows"]] == [False, False] and r["errors"] == []
 
@@ -1447,5 +1448,5 @@ def test_a_control_character_never_reaches_a_stale_line_or_the_issue(tmp_path, m
     r = stale_report(tmp_path, monkeypatch)
     r["rows"][0]["stale"][0]["index"] = "1.8\x1b[31m\x07\x9bx\x7f"
     (line, *_) = tf.stale_apk_lines(tf.vet(r))
-    assert line == "stale apk pin: iptables pinned 1.8.13-r0, Alpine v3.24 x86_64 index holds 1.8 31m x , guard/Dockerfile:11"
+    assert line == "stale apk pin: iptables pinned 1.8.13-r0, Alpine v3.24 x86_64 index holds 1.8 31m x , sandbox/guard/Dockerfile:11"
     assert tf.cell("a\x00b\x1bc\x85d") == "a b c d"

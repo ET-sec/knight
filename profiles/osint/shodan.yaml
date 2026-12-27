@@ -1,7 +1,7 @@
 # Shodan host lookup for the osint lane. Field reference:
 # docs/tools/osint.md. Design: docs/osint.md and decision 0018.
 #
-# Built by Knight from osint/. One question per call: the host record of one
+# Built by Knight from containers/osint/. One question per call: the host record of one
 # IPv4 address the signed scope lists, from the Shodan API, with minify=true
 # so Shodan sends the ports and general host information without banners.
 # The fetcher holds no key and reaches no outside host: it asks the call's

@@ -90,7 +90,7 @@ def knight_net(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Net]
     `knight run`, so none is given."""
     if sys.platform == "darwin":
         if os.environ.get("KNIGHT_NET_TESTS") != "1":
-            pytest.skip("on macOS knight-net is its own VM, started by vm/knight-net.sh; set KNIGHT_NET_TESTS=1 with it running")
+            pytest.skip("on macOS knight-net is its own VM, started by sandbox/vm/knight-net.sh; set KNIGHT_NET_TESTS=1 with it running")
         monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
         yield mac_net(), None
         return

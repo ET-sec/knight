@@ -29,7 +29,7 @@ the test traffic to the targets themselves is never a row.
 The check reads the Python modules under `src/knight` and nothing else:
 
 - Tests, scripts and the advisor evaluations in `evals/` are not checked.
-- The broker in `broker/`, the egress proxy in `egress/`, the in-image wrappers in `wrapper/` and the bundled lab in
+- The broker in `sandbox/broker/`, the egress proxy in `sandbox/egress/`, the in-image wrappers in `sandbox/wrapper/` and the bundled lab in
   `lab/` are not checked.
 - The guard, the crawler and the osint images write only inside their containers, which run with `--rm` and
   `--read-only`.
@@ -595,7 +595,7 @@ The check reads the Python modules under `src/knight` and nothing else:
 
 ### knight-net-shared
 
-- Where: `~/.knight/knight-net/ whatever KNIGHT_HOME names (paths.net_shared_dir), beside the generation vm/knight-net.sh create writes: generation-<generation>.spent, written once, when an exploit class call is about to open a route off the lab, when a call may still run, and when confinement rows failed; generation-<generation>.touched, one line appended per off-lab route about to open on that generation; generation-<generation>.engagement, the engagement the generation first served; and route.lock, the one route lock; the folder itself is held owner-only (daemons.net_shared_private)`
+- Where: `~/.knight/knight-net/ whatever KNIGHT_HOME names (paths.net_shared_dir), beside the generation sandbox/vm/knight-net.sh create writes: generation-<generation>.spent, written once, when an exploit class call is about to open a route off the lab, when a call may still run, and when confinement rows failed; generation-<generation>.touched, one line appended per off-lab route about to open on that generation; generation-<generation>.engagement, the engagement the generation first served; and route.lock, the one route lock; the folder itself is held owner-only (daemons.net_shared_private)`
 - Holds: for a spent mark, the first reason; for a touched mark, one line per route naming its call; for the engagement mark, one engagement id; the route lock holds nothing
 - Cap: run.NET_STAMP_MAX for what is read; the touched mark has no bound on what is appended, one line per off-lab route, and a mark too long to read whole is never a call's own
 - Lifetime: kept: a recreate of knight-net gives a new generation, and nothing removes the old generation's marks; the route lock is kept and held only while a route is open
@@ -605,7 +605,7 @@ The check reads the Python modules under `src/knight` and nothing else:
 ### knight-net-image-export
 
 - Where: `operator path: the folder knight net images export names, by default knight-net-images beside LIMA_HOME`
-- Holds: one docker save tar of each image knight-net runs, and the manifest vm/knight-net.sh load checks them against
+- Holds: one docker save tar of each image knight-net runs, and the manifest sandbox/vm/knight-net.sh load checks them against
 - Cap: none
 - Lifetime: kept: each export replaces the tars it saves and then the manifest
 - Gap: method 1
@@ -638,7 +638,7 @@ The check reads the Python modules under `src/knight` and nothing else:
 ### seccomp-copy
 
 - Where: `H/seccomp/<SHA-256>.json, in an owner-only seccomp folder of this user`
-- Holds: the bytes of the seccomp profile a profile names (a repository file under seccomp/), copied so Docker reads them for an exploit class call; no client content
+- Holds: the bytes of the seccomp profile a profile names (a repository file under sandbox/seccomp/), copied so Docker reads them for an exploit class call; no client content
 - Cap: one file per distinct seccomp profile; the repository holds a fixed, small set
 - Lifetime: a checked copy made before each exploit class call and read by Docker; reused and overwritten, not destroyed at close
 - Written by: `src/knight/container.py` `_seccomp_copy`

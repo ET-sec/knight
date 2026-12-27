@@ -995,7 +995,7 @@ def test_a_profile_naming_seccomp_runs_with_its_file_and_no_other_word_moves(mon
     # The file Docker reads is a private copy of the bytes the call's
     # exec_sha256 bound (test_a_seccomp_file_is_read_once_and_held_to_the_hash_its_call_bound).
     named = profile.Profile({**PROF.data, "seccomp": "zap-active"})
-    path = Path(__file__).resolve().parents[1] / "seccomp" / "zap-active.json"
+    path = Path(__file__).resolve().parents[1] / "sandbox/seccomp" / "zap-active.json"
     assert path.is_file() and "seccomp" not in PROF.data
     bound = hashlib.sha256(path.read_bytes()).hexdigest()
     copy = Path(os.environ["KNIGHT_HOME"]) / "seccomp" / f"{bound}.json"
@@ -1033,9 +1033,9 @@ def test_a_profile_naming_seccomp_runs_with_its_file_and_no_other_word_moves(mon
 def test_a_seccomp_file_is_read_once_and_held_to_the_hash_its_call_bound(monkeypatch, tmp_path):
     named = profile.Profile({**PROF.data, "seccomp": "zap-active"})
     root = tmp_path / "repo"
-    (root / "seccomp").mkdir(parents=True)
-    source = root / "seccomp" / "zap-active.json"
-    data = (Path(__file__).resolve().parents[1] / "seccomp" / "zap-active.json").read_bytes()
+    (root / "sandbox/seccomp").mkdir(parents=True)
+    source = root / "sandbox/seccomp" / "zap-active.json"
+    data = (Path(__file__).resolve().parents[1] / "sandbox/seccomp" / "zap-active.json").read_bytes()
     source.write_bytes(data)
     bound = hashlib.sha256(data).hexdigest()
     monkeypatch.setattr(profile, "repo_root", lambda: root)
@@ -1058,7 +1058,7 @@ def test_a_seccomp_file_is_read_once_and_held_to_the_hash_its_call_bound(monkeyp
     # A file that changed after the call was bound is refused, and so is a call that bound no hash.
     source.write_bytes(data + b"\n")
     moved = hashlib.sha256(data + b"\n").hexdigest()
-    why = (f"profile {PROF.data['id']!r} names seccomp 'zap-active', and seccomp/zap-active.json has SHA-256 {moved}, not {bound}, "
+    why = (f"profile {PROF.data['id']!r} names seccomp 'zap-active', and sandbox/seccomp/zap-active.json has SHA-256 {moved}, not {bound}, "
            f"the one the call's exec_sha256 bound; nothing was run")
     with pytest.raises(container.SeccompError, match=rf"^{re.escape(why)}$"):
         build(bound)
@@ -4310,7 +4310,7 @@ def test_a_key_whose_write_fails_is_zeroed_all_the_same():
 def test_docker_run_hands_on_the_seccomp_hash_its_isolation_bound(backend, monkeypatch):
     box, log, _ = backend
     named = profile.Profile({**PROF.data, "seccomp": "zap-active"})
-    bound = hashlib.sha256((Path(__file__).resolve().parents[1] / "seccomp" / "zap-active.json").read_bytes()).hexdigest()
+    bound = hashlib.sha256((Path(__file__).resolve().parents[1] / "sandbox/seccomp" / "zap-active.json").read_bytes()).hexdigest()
     seen: list[list[str]] = []
     inner = container._capture
     monkeypatch.setattr(container, "_capture", lambda cmd, name, timeout, **k: seen.append(list(cmd)) or inner(cmd, name, timeout, **k))
@@ -4340,9 +4340,9 @@ def test_docker_run_hands_on_the_seccomp_hash_its_isolation_bound(backend, monke
 
 def test_each_seccomp_failure_before_docker_is_a_run_error_that_names_it(monkeypatch, tmp_path):
     root = tmp_path / "repo"
-    (root / "seccomp").mkdir(parents=True)
-    source = root / "seccomp" / "zap-active.json"
-    data = (Path(__file__).resolve().parents[1] / "seccomp" / "zap-active.json").read_bytes()
+    (root / "sandbox/seccomp").mkdir(parents=True)
+    source = root / "sandbox/seccomp" / "zap-active.json"
+    data = (Path(__file__).resolve().parents[1] / "sandbox/seccomp" / "zap-active.json").read_bytes()
     source.write_bytes(data)
     bound = hashlib.sha256(data).hexdigest()
     monkeypatch.setattr(profile, "repo_root", lambda: root)
@@ -4352,8 +4352,8 @@ def test_each_seccomp_failure_before_docker_is_a_run_error_that_names_it(monkeyp
         return container.container_argv(prof, ARGV, f"container:{NAME}-guard", NAME, "r1", "lab-001", "scout", "knight-nmap:test",
                                         daemon=daemons.lanes(), seccomp=container._seccomp_copy(prof, bound))
 
-    # A name that is not a plain file name of seccomp/ (a profile built without validate) is refused as validate words it.
-    with pytest.raises(container.RunError, match=r"^seccomp '\.\./zap-active' must name a file of seccomp/ by its plain name, such as zap-active$"):
+    # A name that is not a plain file name of sandbox/seccomp/ (a profile built without validate) is refused as validate words it.
+    with pytest.raises(container.RunError, match=r"^seccomp '\.\./zap-active' must name a file of sandbox/seccomp/ by its plain name, such as zap-active$"):
         build(profile.Profile({**PROF.data, "seccomp": "../zap-active"}))
     named = profile.Profile({**PROF.data, "seccomp": "zap-active"})
     # A file that is there and cannot be read.
@@ -4366,13 +4366,13 @@ def test_each_seccomp_failure_before_docker_is_a_run_error_that_names_it(monkeyp
 
     with monkeypatch.context() as m:
         m.setattr(Path, "read_bytes", unreadable)
-        why = f"profile {PROF.data['id']!r} names seccomp 'zap-active', and seccomp/zap-active.json cannot be read: denied for the test"
+        why = f"profile {PROF.data['id']!r} names seccomp 'zap-active', and sandbox/seccomp/zap-active.json cannot be read: denied for the test"
         with pytest.raises(container.RunError, match=rf"^{re.escape(why)}$"):
             build(named)
     # A private copy that cannot be written.
     with monkeypatch.context() as m:
         m.setattr(container.paths, "replace_private", lambda path, data: (_ for _ in ()).throw(OSError("no space for the test")))
-        with pytest.raises(container.RunError, match=r"^cannot keep a private copy of seccomp/zap-active\.json for Docker to read: no space for the test$"):
+        with pytest.raises(container.RunError, match=r"^cannot keep a private copy of sandbox/seccomp/zap-active\.json for Docker to read: no space for the test$"):
             build(named)
     # With nothing failing, the same call builds.
     assert any(w.startswith("seccomp=") for w in dockerargv.args(build(named)))
@@ -4388,7 +4388,7 @@ def _seccomp_build():
     """A container_argv builder for the zap-active seccomp file the repository holds, with the hash it has bound, its
     checked copy made first as Docker.run makes it before the commit."""
     named = profile.Profile({**PROF.data, "seccomp": "zap-active"})
-    bound = hashlib.sha256((Path(__file__).resolve().parents[1] / "seccomp" / "zap-active.json").read_bytes()).hexdigest()
+    bound = hashlib.sha256((Path(__file__).resolve().parents[1] / "sandbox/seccomp" / "zap-active.json").read_bytes()).hexdigest()
 
     def build():
         return container.container_argv(named, ARGV, f"container:{NAME}-guard", NAME, "r1", "lab-001", "scout", "knight-nmap:test",

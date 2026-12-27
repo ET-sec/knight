@@ -3,7 +3,7 @@
 tests/fixtures/wrapper/ and its manifest.json are the control format's one source. Each vector there is either
 a header the wrapper accepts, with its fields, the input bodies a header with inputs is followed by and the
 heartbeats after it, or a refusal with one reason code and the check the Go reader gives
-(wrapper/control/control_test.go reads the same files). This module holds
+(sandbox/wrapper/control/control_test.go reads the same files). This module holds
 src/knight/wire.py to them: it writes every accepted vector's bytes exactly, and it refuses the fields of every
 refused vector a writer could be handed, for the same reason the wrapper would. A vector whose fault is in the
 bytes alone (a bad magic, a cut stream, a byte that is not a heartbeat, input frames that break the frame format
@@ -24,8 +24,8 @@ from knight import container, frames, run, wire
 
 REPO = Path(__file__).resolve().parents[1]
 FIXTURES = REPO / "tests" / "fixtures" / "wrapper"
-CONTROL_GO = REPO / "wrapper" / "control" / "control.go"
-MAIN_GO = REPO / "wrapper" / "main.go"
+CONTROL_GO = REPO / "sandbox/wrapper" / "control" / "control.go"
+MAIN_GO = REPO / "sandbox/wrapper" / "main.go"
 # Reasons only a reader of the bytes can give: the writer never produces a bad magic, a cut stream or a bad heartbeat,
 # and the wrapper's checks of the input frames and their pins hold the bytes after the header, which the header writer
 # never sees.
@@ -121,10 +121,10 @@ def test_the_heartbeat_interval_is_under_half_the_loss_window() -> None:
 
 
 def test_the_wrapper_readme_marks_the_heartbeat_interval_and_the_loss_window() -> None:
-    """wrapper/README.md gives the heartbeat interval and the
+    """sandbox/wrapper/README.md gives the heartbeat interval and the
     loss window as marked copies of their facts, so scripts/facts.py --check holds them to wire.py, and writes no
     figure for either that the check cannot see."""
-    text = (REPO / "wrapper" / "README.md").read_text(encoding="utf-8")
+    text = (REPO / "sandbox/wrapper" / "README.md").read_text(encoding="utf-8")
     interval, window = round(wire.INTERVAL_SECONDS), round(wire.LOSS_WINDOW_SECONDS)
     assert f"heartbeat byte every {interval}<!--fact:heartbeat_interval_seconds--> second" in text
     assert f"no heartbeat has come for {window}<!--fact:loss_window_seconds--> seconds" in text

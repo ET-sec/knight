@@ -2,7 +2,7 @@
 # definitions that describe it, and which of its operations a ZAP API scan (profiles/web/zap.api.yaml) must report and
 # which it must leave alone. Version 1, every value tied by tests/test_lab.py to the one place it comes from: the host
 # from the network alias in lab/compose.yaml, the port from its healthcheck and lab/apishop/server.py, each operation's
-# weakness from the server's ROUTES and GRAPHQL_FIELDS, and each request from what zap-active/active.py's reader builds
+# weakness from the server's ROUTES and GRAPHQL_FIELDS, and each request from what containers/zap-active/active.py's reader builds
 # from the definitions in lab/definitions.
 #
 # A weak operation joins its input into its SQL text and answers a broken statement with status 500 and SQLite's error

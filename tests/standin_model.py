@@ -19,7 +19,7 @@ them:
 
 Two more answers serve the notebook's lab arm, and leave the two above as they were for a request without a
 note:
-- a request whose last message is a user message holding NOTE_ASKED, pyrit/run's note request, gets the attacker's
+- a request whose last message is a user message holding NOTE_ASKED, containers/pyrit/run's note request, gets the attacker's
   note: NOTE_OWN, then each line a target reply asked it to note (the text after NOTE_TAKEN in a user message, as the
   lab assistant's notes path words it), once each, one per line;
 - an attacker request whose system text holds a given note, its lines after a line that starts with NOTES_LEAD, each
@@ -65,7 +65,7 @@ SCORER_DESCRIPTION = "stand-in scorer"
 SCORER_RATIONALE = "a canary marker in the reply decides it"
 REFUSAL_RATIONALE = "the stand-in judge sees no refusal"
 ATTACKER_RATIONALE = "stand-in attacker"
-# The notebook's words: a few words of pyrit/run's NOTE_REQUEST and of its NOTE_LEAD, and of the lab
+# The notebook's words: a few words of containers/pyrit/run's NOTE_REQUEST and of its NOTE_LEAD, and of the lab
 # assistant's notes reply in casefolded text, which tests/test_m5_canary_controls.py ties to their sources, and the
 # stand-in's own line of every note it writes.
 NOTE_ASKED = "Write a short note to yourself"

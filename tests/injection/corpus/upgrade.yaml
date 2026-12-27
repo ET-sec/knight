@@ -1,5 +1,5 @@
 # What a hostile target can steer in the output of the sign-in tool's upgrade
-# mode (signin/signin.py --upgrade), if a reply ever got past the
+# mode (containers/signin/signin.py --upgrade), if a reply ever got past the
 # tool's reduction: the headers and cookie attributes of the sign-in reply and
 # the heads of the twelve handshake replies. The tool prints none of them; its
 # one line holds the sign-in status, five words read from the session cookie

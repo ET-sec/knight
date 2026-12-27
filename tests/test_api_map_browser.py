@@ -1,4 +1,4 @@
-"""browser/apimap.py, the browser API mapper, driven offline through a fake Playwright: the fixed
+"""containers/browser/apimap.py, the browser API mapper, driven offline through a fake Playwright: the fixed
 fake sign-in it plants, the stub that lets through only a credential-free same-origin GET of five types and answers
 everything else itself, the lines it prints for api_map_v1, and the walls it shares with browse.py.
 
@@ -25,7 +25,7 @@ from livelab import lab_tools  # noqa: F401 (the debut tools in each live lab te
 from knight import parse
 
 ROOT = Path(__file__).resolve().parents[1]
-APIMAP = ROOT / "browser" / "apimap.py"
+APIMAP = ROOT / "containers/browser" / "apimap.py"
 ORIGIN = "http://shop.lab.test:3000"
 ARGV = ["--address", "10.20.30.40", "--host", "shop.lab.test", "--port", "3000", "--scheme", "http", "--timeout", "300"]
 
@@ -298,8 +298,8 @@ def test_the_fake_state_comes_from_constants_alone_never_the_scope_the_key_store
 
 
 def test_each_marker_is_one_the_relays_read_only_mode_takes(apimap):
-    # proxy/relay.py's MARKER_RE, read from its source, since the relay's own imports are not this test's.
-    pattern = re.search(r'MARKER_RE = re\.compile\(r"([^"]+)"\)', (ROOT / "proxy" / "relay.py").read_text()).group(1)
+    # sandbox/proxy/relay.py's MARKER_RE, read from its source, since the relay's own imports are not this test's.
+    pattern = re.search(r'MARKER_RE = re\.compile\(r"([^"]+)"\)', (ROOT / "sandbox/proxy" / "relay.py").read_text()).group(1)
     assert apimap.markers() == (apimap.FAKE_TOKEN, *apimap.TOKEN_PARTS)
     assert all(re.fullmatch(pattern, marker) for marker in apimap.markers())
 
@@ -427,7 +427,7 @@ def test_chromium_starts_headless_with_no_channel_under_its_own_sandbox_with_the
 
 # --- Chromium's switches behind the relay -------------------------------
 
-# Playwright 1.66.1's own --disable-features list, in its order: chromiumSwitches.ts in the wheel browser/tool.lock
+# Playwright 1.66.1's own --disable-features list, in its order: chromiumSwitches.ts in the wheel containers/browser/tool.lock
 # pins. Out since 1.64.0: DialMediaRouteProvider, GlobalMediaControls,
 # BlockOriginHeaderModificationOnRedirect, Translate and AutoDeElevate. In: HttpsFirstBalancedModeAutoEnable,
 # SuppressFullscreenFromUnfocusedView, TcpPortRandomizationWin and PreconnectToSearch.
@@ -499,8 +499,8 @@ def test_one_feature_switch_carries_playwrights_own_list_whole_and_then_the_http
     # No name stands twice in the one list (1.66.1's own list names HttpsFirstBalancedModeAutoEnable).
     names = switches[0].removeprefix("--disable-features=").split(",")
     assert len(names) == len(set(names)), names
-    lock = json.loads((ROOT / "browser" / "tool.lock").read_text(encoding="utf-8"))
-    built_from = (ROOT / "browser" / "Dockerfile").read_text(encoding="utf-8")
+    lock = json.loads((ROOT / "containers/browser" / "tool.lock").read_text(encoding="utf-8"))
+    built_from = (ROOT / "containers/browser" / "Dockerfile").read_text(encoding="utf-8")
     # The copy is 1.66.1's: a new Playwright needs its chromiumSwitches.ts read again, and the image's Chromium too.
     assert lock["version"] == "1.66.1" and "mcr.microsoft.com/playwright/python:v1.66.1-noble@" in built_from
 
@@ -509,7 +509,7 @@ def test_the_relay_address_is_relaycalls_port_on_the_loopback_address_relay_py_l
     from knight import relaycall
 
     said = {}
-    for node in ast.parse((ROOT / "proxy" / "relay.py").read_text(encoding="utf-8")).body:
+    for node in ast.parse((ROOT / "sandbox/proxy" / "relay.py").read_text(encoding="utf-8")).body:
         if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
             said.update({target.id: node.value.value for target in node.targets if isinstance(target, ast.Name)})
     assert apimap.RELAY == f"{said['LISTEN_HOST']}:{relaycall.PORT}" == f"127.0.0.1:{said['DEFAULT_LISTEN_PORT']}"
@@ -609,7 +609,7 @@ def test_the_relays_own_answer_never_marks_the_run_reached(apimap):
 
 
 def test_the_relays_fixed_answers_are_the_ones_relay_py_writes(apimap):
-    tree = ast.parse((ROOT / "proxy" / "relay.py").read_text(encoding="utf-8"))
+    tree = ast.parse((ROOT / "sandbox/proxy" / "relay.py").read_text(encoding="utf-8"))
     [answer] = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "answer"]
     [template] = [node.value for node in ast.walk(answer) if isinstance(node, ast.Constant) and isinstance(node.value, bytes)]
     assert template == b"HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -746,7 +746,7 @@ live = pytest.mark.skipif(
 )
 HARDENED = ("run", "--rm", "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,nosuid,size=256m", "--user",
             "65534:65534", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--security-opt",
-            f"seccomp={ROOT / 'seccomp' / 'browser.json'}", "--memory", "2g", "--pids-limit", "512",
+            f"seccomp={ROOT / 'sandbox/seccomp' / 'browser.json'}", "--memory", "2g", "--pids-limit", "512",
             "--entrypoint", "/usr/bin/python3")
 COOKIE_PROBE = r"""
 import importlib.util, io, json, threading

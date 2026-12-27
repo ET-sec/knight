@@ -1,10 +1,10 @@
-"""Knight's recording proxy, `proxy/relay.py` (plan B, commit B1a: the relay and its framing).
+"""Knight's recording proxy, `sandbox/proxy/relay.py` (plan B, commit B1a: the relay and its framing).
 
 The proxy is the browser's one door out. It listens on 127.0.0.1 alone, dials only the address and
 port its own arguments name (C1), reads Hypertext Transfer Protocol (HTTP) 1.1 through h11 with Knight's own framing
 check on top of it in both directions (C2), honours one upgrade, websocket on the origin (C3), and writes an HTTP
 Archive (HAR) 1.2 capture that holds hashes and lengths and no text of any body. Each test here failed before this
-commit: `proxy/relay.py` did not exist.
+commit: `sandbox/proxy/relay.py` did not exist.
 
 Every test runs the relay in a thread of the test process against the test's own loopback target, `Upstream`, which
 logs each connection and every byte it read. A browser is a raw socket that writes bytes the test chose, so a test
@@ -34,7 +34,7 @@ import pytest
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
 
 ROOT = Path(__file__).resolve().parents[1]
-RELAY = ROOT / "proxy" / "relay.py"
+RELAY = ROOT / "sandbox/proxy" / "relay.py"
 NAME = "app.example.test"
 OTHER = "other.example.test"
 LOOPBACK = "127.0.0.1"
@@ -1284,7 +1284,7 @@ def test_the_capture_comes_in_chunks_after_every_refusal_and_its_done_event_name
     assert json.loads(capture)["log"]["_proxy"]["counts"]["requests_forwarded"] == 1
 
 
-# Each limit proxy/relay.py and src/knight/relaycall.py both hold is written in both files, so each
+# Each limit sandbox/proxy/relay.py and src/knight/relaycall.py both hold is written in both files, so each
 # pair is pinned equal by name here, the relay imported by its path (load_relay). A changed copy of any one, on either
 # side, fails its case.
 @pytest.mark.parametrize("name", ["MAX_REQUESTS", "CAPTURE_MAX", "CHUNK", "MAX_MARKERS", "EVENT_MAX", "ERRORS", "COUNTS"])

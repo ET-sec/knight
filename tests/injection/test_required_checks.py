@@ -3,7 +3,7 @@
 The exit criterion of the recorded advisor attacks ends with "the
 required-check count is unchanged". Every job in .github/workflows/ci.yml is
 either a required check on main or one of the unit test shards the required
-`policy` job needs (facts.yaml, `required_checks`), and scripts/facts.py
+`policy` job needs (config/facts.yaml, `required_checks`), and scripts/facts.py
 counts that fact as the ci.yml jobs outside `policy`'s needs. The count is nine
 since the fifth lab job lab-5 landed, and AGENTS.md names the nine jobs beside the
 `required_checks` marker. The recorded attacks run in those shards, which
@@ -101,7 +101,7 @@ def test_ci_has_the_nine_jobs_the_docs_count() -> None:
     assert facts.gate_needs(ci) == list(SHARDS)
     assert facts.ci_check_names(ci) == set(BEFORE)
     assert facts.count("required_ci_jobs") == len(BEFORE)
-    fact = yaml.safe_load((REPO / "facts.yaml").read_text(encoding="utf-8"))["facts"]["required_checks"]
+    fact = yaml.safe_load((REPO / "config/facts.yaml").read_text(encoding="utf-8"))["facts"]["required_checks"]
     assert (fact["format"], fact["source"]) == ("word", {"count": "required_ci_jobs"})
     assert facts.render({"format": "word", "value": facts.read_source(fact["source"])}) == word
 

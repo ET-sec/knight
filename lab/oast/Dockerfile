@@ -1,7 +1,7 @@
 # The oast lab profile's image (lab/oast/server.py): Knight's own out-of-band
 # application security testing (OAST) callback listener and a blind fixture that
 # calls back to it. One image, two roles picked by the command: `listener` runs
-# the copy of oast/listener.py this folder holds, `beacon` runs the blind
+# the copy of containers/oast/listener.py this folder holds, `beacon` runs the blind
 # fixture. Standard library only, so nothing is installed. Base pinned by digest,
 # the same base the lure uses, so the lab images move to a new base together. No
 # package is installed. pip, ensurepip and every shell are removed, and the build

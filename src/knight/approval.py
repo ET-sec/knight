@@ -83,7 +83,7 @@ REQUIRED = ("engagement", "run_id", "lane", "tool", "target", "args_sha256", "ex
 TTL_DEFAULT_MINUTES = 10
 TTL_MAX_MINUTES = 30
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
-# The id a scope's test account is named by and a call names it by: the pattern of schemas/scope.schema.json's accounts
+# The id a scope's test account is named by and a call names it by: the pattern of config/schemas/scope.schema.json's accounts
 # `id` and of policy/gate.rego `account_id`, which tests/test_approval.py holds equal to this text. Kept here, where
 # batch.py reads it too: accounts.py imports records, which imports this module, and naming.py is frozen in rule set
 # web-1. Use ACCOUNT_ID.fullmatch, since a search or a match would let a trailing newline pass `$`.

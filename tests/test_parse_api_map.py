@@ -1,4 +1,4 @@
-"""parse.api_map_v1: the static API mapper's output (api-map/map.py)
+"""parse.api_map_v1: the static API mapper's output (containers/api-map/map.py)
 becomes typed endpoint candidates, and anything else is dropped or refused.
 
 Each test failed before the commit: parse had no api_map_v1."""

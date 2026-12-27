@@ -16,7 +16,7 @@ from lockedsteps import RUNTIME_STEP, SINCE_STEP
 from opabin import needs_opa
 from test_docs_truth import _garak_catalog
 
-from knight import supply
+from knight import layout, supply
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -381,10 +381,10 @@ def test_limitations_says_what_the_in_image_wrapper_leaves_open() -> None:
     assert "with no `member_caps` ran each member under the cap its profile declares" in effect
     assert closed.startswith("By design: the wrapper's kill frame names a kill"), closed
     gap, effect, closed = _row_with(rows, "A change to the wrapper means building and scanning nmap, naabu and `zap-active` again")
-    for phrase in ("`wrapper/`", "`exec_sha256`", "`tool_not_installed`", "`knight tools install`", "`knight tools scan`", "waivers",
+    for phrase in ("`sandbox/wrapper/`", "`exec_sha256`", "`tool_not_installed`", "`knight tools install`", "`knight tools scan`", "waivers",
                    "`knight tools build` builds `zap-active`",
                    # zap.api runs on knight-net, which loads its image and builds none.
-                   "`knight net images export`", "`vm/knight-net.sh build`", "image builds on knight-net are refused"):
+                   "`knight net images export`", "`sandbox/vm/knight-net.sh build`", "image builds on knight-net are refused"):
         assert phrase in effect, f"the reinstall row does not say {phrase!r}"
     assert closed.startswith("By design")
     # The lab job shows a child the tool leaves behind is gone by the final frame.
@@ -409,17 +409,17 @@ def test_the_in_image_wrapper_takes_every_signal_that_would_end_it_before_its_fi
     sends it with kill or tgkill, and the user id row names each one the wrapper takes. A queued fault signal is the
     Known gaps row of the next test."""
     rows = _gap_rows()
-    # What the row names is what wrapper/main.go and its linux file take, SIGSTKFLT being linux's alone.
-    main = (ROOT / "wrapper" / "main.go").read_text()
+    # What the row names is what sandbox/wrapper/main.go and its linux file take, SIGSTKFLT being linux's alone.
+    main = (ROOT / "sandbox/wrapper" / "main.go").read_text()
     lists = main.split("var forwarded", 1)[1].split("func main()", 1)[0]
-    linux = (ROOT / "wrapper" / "signals_linux.go").read_text()
+    linux = (ROOT / "sandbox/wrapper" / "signals_linux.go").read_text()
     taken = re.findall(r"syscall\.(SIG[A-Z0-9]+)", lists) + re.findall(r"syscall\.(SIG[A-Z0-9]+)", linux)
     assert sorted(taken) == sorted(WRAPPER_TAKEN_SIGNALS), taken
     assert "stackFault..." in lists, "absorbed does not take linux's SIGSTKFLT"
     gap, effect, closed = _row_with(rows, "The in-image wrapper shares its tool's user id")
     for name in WRAPPER_TAKEN_SIGNALS:
         assert f"`{name}`" in effect, f"the user id row does not say the wrapper takes {name}"
-    for phrase in ("`forwarded` and `absorbed` in `wrapper/main.go`", "takes and drops", "before its final frame", "Go runtime",
+    for phrase in ("`forwarded` and `absorbed` in `sandbox/wrapper/main.go`", "takes and drops", "before its final frame", "Go runtime",
                    "with `kill` or `tgkill`"):
         assert phrase in effect, f"the user id row does not say {phrase!r}"
 
@@ -456,7 +456,7 @@ def test_limitations_says_a_queued_fault_signal_from_the_tool_still_ends_the_wra
     """A fault signal the tool queues with sigqueue or rt_sigqueueinfo
     carries the code SI_QUEUE, which the Go runtime does not take for a signal another process sent, so it crashes the
     wrapper with no final frame however the wrapper asked for it. A Known gaps row says so, and neither the user id row,
-    wrapper/README.md nor the comment on `absorbed` claims a signal from the tool cannot end the wrapper."""
+    sandbox/wrapper/README.md nor the comment on `absorbed` claims a signal from the tool cannot end the wrapper."""
     rows = _gap_rows()
     gap, effect, closed = _row_with(rows, "A fault signal its tool queues can end the in-image wrapper before its final frame")
     for name in WRAPPER_QUEUED_FATAL_SIGNALS:
@@ -464,24 +464,24 @@ def test_limitations_says_a_queued_fault_signal_from_the_tool_still_ends_the_wra
     assert "`SIGABRT`" not in effect, "the queued signal row names SIGABRT, which the wrapper takes however it was sent"
     assert set(WRAPPER_QUEUED_FATAL_SIGNALS) < set(WRAPPER_FATAL_SIGNALS)
     for phrase in ("`sigqueue`", "`rt_sigqueueinfo`", "`SI_QUEUE`", "`kill`", "`tgkill`", "65534", "process 1",
-                   "no final frame", "`tool_exit`", "`absorbed` in `wrapper/main.go`", "Go runtime"):
+                   "no final frame", "`tool_exit`", "`absorbed` in `sandbox/wrapper/main.go`", "Go runtime"):
         assert phrase in effect, f"the queued signal row does not say {phrase!r}"
     assert closed.startswith("Not yet scheduled: a wrapper under a user id of its own"), closed
     # The user id row's own close is the same one, so the two rows close together.
     assert _row_with(rows, "The in-image wrapper shares its tool's user id")[2] == closed
     texts = {
         "docs/engineering/known-gaps.md": " ".join(_row_with(rows, "The in-image wrapper shares its tool's user id")),
-        "wrapper/README.md": (ROOT / "wrapper" / "README.md").read_text(),
-        "wrapper/main.go": (ROOT / "wrapper" / "main.go").read_text(),
-        "wrapper/signals_linux.go": (ROOT / "wrapper" / "signals_linux.go").read_text(),
+        "sandbox/wrapper/README.md": (ROOT / "sandbox/wrapper" / "README.md").read_text(),
+        "sandbox/wrapper/main.go": (ROOT / "sandbox/wrapper" / "main.go").read_text(),
+        "sandbox/wrapper/signals_linux.go": (ROOT / "sandbox/wrapper" / "signals_linux.go").read_text(),
     }
     for where, text in texts.items():
         flat = re.sub(r"\s*//\s*|\s+", " ", text)
         found = UNQUALIFIED_SIGNAL_CLAIM.search(flat)
         assert not found, f"{where} still says {found.group(0)!r}"
-    readme = re.sub(r"\s+", " ", texts["wrapper/README.md"])
+    readme = re.sub(r"\s+", " ", texts["sandbox/wrapper/README.md"])
     for phrase in ("`sigqueue`", "`SI_QUEUE`", "no final frame", "with `kill` or `tgkill`"):
-        assert phrase in readme, f"wrapper/README.md does not say {phrase!r}"
+        assert phrase in readme, f"sandbox/wrapper/README.md does not say {phrase!r}"
 
 
 def test_decision_0039_notes_output_manifest_as_a_tool_failure() -> None:
@@ -1152,7 +1152,7 @@ def test_limitations_says_what_the_pyrit_image_leaves_open() -> None:
     for named in (f"on 2026-11-29 the provenance address of the PyRIT {version} wheel and source file, the 1.2.0 wheel and "
                   "the 1.1.0 wheel each answered 404", "does not verify who built the PyRIT release",
                   "What it verifies is the exact bytes", "newest release outside the repository's cooldown",
-                  "`--require-hashes`", "pinned by digest", "`pyrit/tool.lock` records the wheel's SHA-256",
+                  "`--require-hashes`", "pinned by digest", "`containers/pyrit/tool.lock` records the wheel's SHA-256",
                   "fetches nothing at run time"):
         assert named in effect, named
     # The exemption is looked at again at every version bump.
@@ -1167,7 +1167,7 @@ def test_limitations_says_what_the_pyrit_image_leaves_open() -> None:
     # The arm64 image's missing converter, unbuilt, and when the override leaves.
     gap, effect, closed = _row_with(rows, "lacks the Base2048 converter")
     assert "arm64" in gap
-    for named in ("`pyrit/overrides.txt`, dated 2026-11-30", "installs it on x86_64 alone",
+    for named in ("`containers/pyrit/overrides.txt`, dated 2026-11-30", "installs it on x86_64 alone",
                   "no profile takes a converter input and `pyrit/run` names none",
                   f"exactly `pyrit {version} requires base2048, which is not installed.`", "any other line fails the build",
                   "The arm64 image has not been built or run by any Knight check yet",
@@ -1176,7 +1176,7 @@ def test_limitations_says_what_the_pyrit_image_leaves_open() -> None:
     assert "At each PyRIT or base2048 version bump the Linux arm64 wheel of base2048 is looked for again, and the " \
            "override and its marker leave in that commit once one exists" in closed
     # The override file the row names says the same, with its date.
-    override = (ROOT / "pyrit" / "overrides.txt").read_text()
+    override = (ROOT / "containers/pyrit" / "overrides.txt").read_text()
     assert "2026-11-30" in override and 'base2048==0.1.3 ; platform_machine == "x86_64"' in override
 
 
@@ -1201,31 +1201,31 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     assert set(names) == supply.NO_IDENTITY_EXEMPT
     # smugglex joins with its own dated check, and the row that says what its exemption leaves.
     for named in ("smugglex's row pins none because its upstream publishes no signature Knight can check (checked "
-                  "2026-12-07)", "a `.sha256` file beside each release tarball", "`smugglex/tool.lock`"):
+                  "2026-12-07)", "a `.sha256` file beside each release tarball", "`containers/smugglex/tool.lock`"):
         assert named in effect, named
     assert "smugglex leaves it in the commit that pins a release its upstream signs in a form Knight checks" in closed
     # The Web Cache Vulnerability Scanner, on the list, left it, and
     # the row says so, so nobody reads it as exempt.
-    assert "The Web Cache Vulnerability Scanner was on the list from 2026-12-10 until M3b part 14's " \
-           "commit 3, which builds it from source as naabu is built, held by `wcvs/go.sum`" in effect
+    assert "The Web Cache Vulnerability Scanner was on the list from 2026-12-10 until " \
+           "its image was built from source, as naabu's is, held by `containers/wcvs/go.sum`" in effect
     assert "Web Cache Vulnerability Scanner" not in gap and "Web Cache Vulnerability Scanner" not in closed
     for tool in sorted(supply.NO_IDENTITY_EXEMPT):
         assert names[tool] in gap, tool
     # Snyk Agent Scan joins on garak's conditions, with its own dated check.
-    for named in ("no attestation for snyk-agent-scan 0.6.11 (checked 2026-11-13)", "`agent-scan/requirements.txt`",
+    for named in ("no attestation for snyk-agent-scan 0.6.11 (checked 2026-11-13)", "`containers/agent-scan/requirements.txt`",
                   "inspect mode only"):
         assert named in effect, named
     assert "Snyk Agent Scan leaves the list once PyPI attests a release Knight pins" in closed
     # PyRIT joins on garak's conditions; its own row below says what that leaves.
     version = supply.read_lock("pyrit")["version"]
-    assert f"no attestation for PyRIT {version} (checked 2026-11-29)" in effect and "`pyrit/requirements.txt`" in effect
+    assert f"no attestation for PyRIT {version} (checked 2026-11-29)" in effect and "`containers/pyrit/requirements.txt`" in effect
     assert "PyRIT leaves it in the commit that moves PyRIT to a release with provenance" in closed
     # 17B's W1a: the relay joins for h11, by the wheel's hash alone, from wheels alone.
-    for named in ("no attestation on PyPI (checked 2026-12-14", "`proxy/requirements.txt`", "`supply.IN_HOUSE`",
+    for named in ("no attestation on PyPI (checked 2026-12-14", "`sandbox/proxy/requirements.txt`", "`supply.IN_HOUSE`",
                   "`--require-hashes --only-binary=:all:`", "a test holds the name exactly"):
         assert named in effect, named
     assert "The recording relay leaves it in the commit that pins an h11 release PyPI attests" in closed
-    for named in ("no attestation for garak 0.17.1 (checked 2026-11-09)", "`garak/requirements.txt`",
+    for named in ("no attestation for garak 0.17.1 (checked 2026-11-09)", "`containers/garak/requirements.txt`",
                   "download.pytorch.org", "on garak's trust row"):
         assert named in effect, named
     for named in ("pin no identity", "`NO_IDENTITY_EXEMPT`", "digest", "wheel hashes", "exempt by name",
@@ -1263,18 +1263,18 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     assert "exempt by name" in effect
     gap, effect, closed = _row_with(rows, "repository tier")
     assert "latest verified" in effect and "pull request 2" in closed and "GA-305b" in closed
-    # The catalog names browser/ as Playwright's wrapper and its lock is in place, so
+    # The catalog names containers/browser/ as Playwright's wrapper and its lock is in place, so
     # the install covers Playwright, and what stays open is Chromium, held by the base image's digest alone.
     assert not [row for row in rows if "Playwright and Chromium are not installed" in row[0]]
     gap, effect, closed = _row_with(rows, "Playwright's Chromium")
-    for named in ("`knight tools install`", "nmap, naabu, ZAP, Scrapling and Playwright", "`browser/tool.lock`",
-                  "two Linux wheels", "`browser/requirements.txt`", "`NO_IDENTITY_EXEMPT`", "pinned by digest",
-                  "`browser/Dockerfile`"):
+    for named in ("`knight tools install`", "nmap, naabu, ZAP, Scrapling and Playwright", "`containers/browser/tool.lock`",
+                  "two Linux wheels", "`containers/browser/requirements.txt`", "`NO_IDENTITY_EXEMPT`", "pinned by digest",
+                  "`containers/browser/Dockerfile`"):
         assert named in effect, named
     assert "no tool lock" not in effect and "no build folder" not in effect
     assert "pull request 2" in closed and "playwright-core" in closed
     gap, effect, closed = _row_with(rows, "install with no signer identity")
-    assert "Playwright is on the list too" in effect and "its lock in `browser/`" in effect
+    assert "Playwright is on the list too" in effect and "its lock in `containers/browser/`" in effect
     assert "no lock until" not in effect
     gap, effect, closed = _row_with(rows, "the manifest are the user's own files")
     assert "running as the user" in effect and "daemon's own word" in effect and "`image_id_moved`" in effect
@@ -1356,7 +1356,7 @@ def test_limitations_says_smugglex_is_a_prebuilt_binary_trusted_by_its_sha256_al
     the second source, an image scan not yet run, and the report live run A recorded."""
     gap, effect, closed = _row_with(_gap_rows(), "smugglex is a prebuilt upstream binary trusted by its SHA-256 alone")
     assert "smugglex" in gap
-    for named in ("a decision of 2026-12-07", "`smugglex/tool.lock`", "`ADD --checksum`", "publishes no signature",
+    for named in ("a decision of 2026-12-07", "`containers/smugglex/tool.lock`", "`ADD --checksum`", "publishes no signature",
                   "not built from source", "nothing checks who built it", "`.sha256` file",
                   "has not been scanned by any Knight check yet", "`tests/fixtures/smugglex/lab.json`"):
         assert named in effect, named
@@ -1388,7 +1388,7 @@ def test_limitations_says_the_cache_scanner_is_built_from_its_release_commit_wit
     for named in ("from 2026-12-10 it took the upstream's prebuilt binary", "names that commit as the module version", "as naabu is built", "`v0.0.0-20250824140513-dcbff2215b7a`",
                   "`golang.org/x/net` from v0.43.0 to v0.64.0", "`golang.org/x/text` from v0.28.0 to v0.44.0",
                   "`github.com/klauspost/compress` from v1.18.0 to v1.20.2", "That scan is older than the raise of `compress`",
-                  "never released WCVS with and never tested it against", "`wcvs/go.sum`", "is not used yet",
+                  "never released WCVS with and never tested it against", "`containers/wcvs/go.sum`", "is not used yet",
                   "test_the_build_stops_once_the_release_pins_the_raised_versions_itself",
                   "has not been scanned by any Knight check yet", "the live runs' `knight tools install` built it"):
         assert named in effect, named
@@ -1456,7 +1456,7 @@ def test_limitations_says_invoke_atomic_builds_for_amd64_only_and_rests_on_file_
     """The image's own row, with option B as the open item for M6's
     closing review."""
     gap, effect, closed = _row_with(_gap_rows(), "builds for amd64 only and rests on file hashes")
-    for named in ("`invoke-atomic/tool.lock`", "`ADD --checksum`", "nothing checks who published them",
+    for named in ("`containers/invoke-atomic/tool.lock`", "`ADD --checksum`", "nothing checks who published them",
                   "serves no arm64 packages", "Microsoft's apt repository", "`proposed`"):
         assert named in effect, named
     assert "M6's closing review" in closed and "a supply kind for a signed apt repository" in closed
@@ -2104,7 +2104,7 @@ def test_limitations_says_the_replay_user_agent_is_a_fixed_public_string() -> No
     rows = _gap_rows()
     gap, effect, closed = _row_with(rows, "The replay User-Agent is a fixed public string")
     assert findings.REPLAY_USER_AGENT in effect, "the row does not carry the fixed User-Agent string verbatim"
-    for phrase in ("`findings.REPLAY_USER_AGENT`", "replay/replay.py", "section 6", '"Dropped:"',
+    for phrase in ("`findings.REPLAY_USER_AGENT`", "containers/replay/replay.py", "section 6", '"Dropped:"',
                    "reopens the finding to a candidate", "`findings._verdicts`", "The drop is not permanent"):
         assert phrase in effect, phrase
     assert "D2" in closed and "not permanent" in closed
@@ -2215,12 +2215,12 @@ def test_limitations_says_the_agent_probe_user_agent_is_a_fixed_public_string_a_
     """The agent probe sends one fixed public User-Agent on every path of every call, as the replay does,
     so a platform or a proxy in front of it can match the string and answer without its markers. The probe then names
     no platform, so a Known gaps row beside the replay one says an absent record is not proof of absence."""
-    [agent] = re.findall(r'(?m)^USER_AGENT = "([^"]+)"$', (ROOT / "agent-probe" / "probe.py").read_text())
+    [agent] = re.findall(r'(?m)^USER_AGENT = "([^"]+)"$', (ROOT / "containers/agent-probe" / "probe.py").read_text())
     rows = _gap_rows()
     gap, effect, closed = _row_with(rows, "The agent probe's User-Agent is a fixed public string")
     for phrase in (
         f"`User-Agent: {agent}`",
-        "`USER_AGENT` in agent-probe/probe.py",
+        "`USER_AGENT` in containers/agent-probe/probe.py",
         "on every path of every call",
         "a platform or a proxy in front of it can match the string",
         "`agent_platform_v1` names no platform",
@@ -2295,10 +2295,10 @@ def test_limitations_says_a_reply_outside_the_gateway_statuses_with_no_fingerpri
 def test_limitations_says_an_on_path_router_can_shrink_the_path_mtu() -> None:
     """A Known gaps row says the guard accepts the path MTU error as RELATED from any address, so
     an on-path router can shrink the path MTU of a live flow, names what a forged error can do, says every other error
-    still comes from the approved address, and the rule it describes is the one guard/guard.sh sets."""
+    still comes from the approved address, and the rule it describes is the one sandbox/guard/guard.sh sets."""
     rows = _gap_rows()
     _, effect, closed = _row_with(rows, "An on-path router can shrink the path MTU of a live flow")
-    for phrase in ("fragmentation needed", "packet too big", "RELATED state from any address", "`guard/guard.sh`",
+    for phrase in ("fragmentation needed", "packet too big", "RELATED state from any address", "`sandbox/guard/guard.sh`",
                    "a flow the guard already tracks", "The error opens no flow", "time exceeded",
                    "parameter problem", "ESTABLISHED", "approved address alone", "A resolve guard accepts none"):
         assert phrase in effect, phrase
@@ -2315,7 +2315,7 @@ def test_limitations_says_an_on_path_router_can_shrink_the_path_mtu() -> None:
     assert "TCP takes the error only when the sequence number it carries falls inside the flow's window" in effect
     assert "the kernel behaviour above, and its matching of an error to its flow, is read from the Linux source, not run here" in effect
     assert closed == "Not yet scheduled: an MTU floor on the rule, once every supported backend is known to have xt_u32."
-    script = (ROOT / "guard" / "guard.sh").read_text()
+    script = (ROOT / "sandbox/guard" / "guard.sh").read_text()
     assert '$t -A INPUT -p "$proto" "$flag" "$mtu" -m conntrack --ctstate RELATED -j ACCEPT' in script
     assert "mtu=fragmentation-needed" in script and "mtu=packet-too-big" in script
 
@@ -2341,7 +2341,7 @@ def test_known_gaps_says_ci_runs_no_unit_tests_on_a_pull_request_until_the_debut
 def test_contributing_says_that_a_forks_pull_request_never_passes_the_lab_check(tmp_path) -> None:
     from knight import ci
 
-    page = " ".join((ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8").split())
+    page = " ".join((ROOT / ".github/CONTRIBUTING.md").read_text(encoding="utf-8").split())
     assert "A pull request from a fork never passes the `lab` check, and that is on purpose" in page
     # What the sentence stands on: that job alone runs the guide with --accept-lock, and a fork's event is refused there.
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
@@ -2353,22 +2353,22 @@ def test_contributing_says_that_a_forks_pull_request_never_passes_the_lab_check(
 
 
 def test_the_pages_that_give_the_shard_rule_name_its_pull_request_exception() -> None:
-    """AGENTS.md, CONTRIBUTING.md, the facts.yaml required_checks comment
+    """AGENTS.md, CONTRIBUTING.md, the config/facts.yaml required_checks comment
     and the facts.py docstring said the policy job fails unless each shard passed, with no word of the pull request,
     where until the debut it fails unless every shard was skipped. A reader who took a green policy check on a pull
     request for a unit test run would skip the local full suite the Known gaps row counts on."""
     agents = (ROOT / "AGENTS.md").read_text()
     bullet = next(line for line in agents.splitlines() if line.startswith("- Pull requests need all"))
-    contributing = next(line for line in (ROOT / "CONTRIBUTING.md").read_text().splitlines()
+    contributing = next(line for line in (ROOT / ".github/CONTRIBUTING.md").read_text().splitlines()
                         if line.startswith("Pull requests need"))
-    for page, text in (("AGENTS.md", bullet), ("CONTRIBUTING.md", contributing)):
+    for page, text in (("AGENTS.md", bullet), (".github/CONTRIBUTING.md", contributing)):
         for phrase in ("on a pull request each shard skips until the debut", "unless every shard was skipped",
                        "only on the contributor's machine", "docs/engineering/known-gaps.md", "daily and by-hand runs",
                        "unless each one passed"):
             assert phrase in text, (page, phrase)
     checks = agents.split("## Checks before every commit", 1)[1].split("```", 1)[0]
     assert "except the unit test line" in checks and "before every push" in checks, checks
-    registry = (ROOT / "facts.yaml").read_text()
+    registry = (ROOT / "config/facts.yaml").read_text()
     comment = registry.split("  required_checks:\n", 1)[1].split("    format: word", 1)[0]
     assert "on a pull request" in comment and "unless every shard was skipped" in comment, comment
     docstring = (ROOT / "scripts" / "facts.py").read_text().split('"""', 2)[1]
@@ -2774,7 +2774,7 @@ def test_known_gaps_says_close_names_the_event_log_and_backups_keep_it() -> None
 def test_facts_lists_slice_3_6_pull_request_3b_as_merged() -> None:
     """This branch adds its own merged_slices entry, so check_repo refuses a current doc that still speaks of
     slice 3.6 pull request 3b as to come, such as a Known gaps row it closes."""
-    merged = yaml.safe_load((ROOT / "facts.yaml").read_text())["merged_slices"]
+    merged = yaml.safe_load((ROOT / "config/facts.yaml").read_text())["merged_slices"]
     assert "3.6 pull request 3b" in merged and "3.6" not in merged
     for gap, _effect, closed in _gap_rows():
         assert not closed.startswith("Slice 3.6 pull request 3b"), gap
@@ -2783,7 +2783,7 @@ def test_facts_lists_slice_3_6_pull_request_3b_as_merged() -> None:
 def test_limitations_says_knight_net_runs_only_on_the_mac() -> None:
     """knight-net is built for a Mac alone, off macOS a knight-net call runs only on the
     CI runner's stand-in, marked ci_stand_in, and the rootless daemon's measurements wait for the owner's run on the
-    Mac. Two rows say so, and facts.yaml lists this pull request as merged."""
+    Mac. Two rows say so, and config/facts.yaml lists this pull request as merged."""
     from knight import run
 
     gap, effect, closed = _row_with(_gap_rows(), "knight-net runs only on a Mac")
@@ -2804,7 +2804,7 @@ def test_limitations_says_knight_net_runs_only_on_the_mac() -> None:
                    "`tests/live/test_net_isolation_live.py`", "is made rootful", "`docs/runtime.md`"):
         assert phrase in effect, phrase
     assert "`KNIGHT_NET_TESTS=1`" in closed and "section 9" in closed, closed
-    merged = yaml.safe_load((ROOT / "facts.yaml").read_text())["merged_slices"]
+    merged = yaml.safe_load((ROOT / "config/facts.yaml").read_text())["merged_slices"]
     assert "M3b pull request 1a" in merged and "M3b" not in merged
 
 
@@ -2812,7 +2812,7 @@ def test_limitations_says_what_zap_active_runs_and_where() -> None:
     """ZAP's active profile runs in its smallest form, one rule family under one named
     policy, on knight-net alone and under its own signed approval, and a replay of what it finds needs a signed
     approval for each of its three calls. Its one criteria row is a prediction until the first run against the lab.
-    One row says so, the roadmap's M3b exit cell holds both sentences of the exit, and facts.yaml lists this pull
+    One row says so, the roadmap's M3b exit cell holds both sentences of the exit, and config/facts.yaml lists this pull
     request as merged."""
     from knight import verifier
 
@@ -2821,7 +2821,7 @@ def test_limitations_says_what_zap_active_runs_and_where() -> None:
                    "runs only on knight-net", "`lab-1`", "40018", "`lab-oast-1`", "40046", "server-side request forgery",
                    "ranks beta", "only when a callback to Knight's listener confirms it", "never on the alert alone",
                    "query string of GET requests", "POST form",
-                   "`seccomp/zap-active.json`", "`knight verify --emit-calls`", "`knight verify --approvals`", verifier.NEEDS_APPROVALS,
+                   "`sandbox/seccomp/zap-active.json`", "`knight verify --emit-calls`", "`knight verify --approvals`", verifier.NEEDS_APPROVALS,
                    "prediction", "`ci_stand_in`", "test evidence"):
         assert phrase in effect, phrase
     for phrase in ("the row's prediction held when the active image ran green against the lab on GitHub", "two-account replayer"):
@@ -2849,7 +2849,7 @@ def test_limitations_says_what_zap_active_runs_and_where() -> None:
                    "`tests/test_m3b_exit.py`"):
         assert phrase in exit_cell, phrase
     assert "nothing in M3b starts before then" not in row
-    merged = yaml.safe_load((ROOT / "facts.yaml").read_text())["merged_slices"]
+    merged = yaml.safe_load((ROOT / "config/facts.yaml").read_text())["merged_slices"]
     assert merged.index("M3b pull request 1b") == merged.index("M3b pull request 1a") + 1
 
 
@@ -2955,7 +2955,7 @@ def test_limitations_says_a_lab_host_can_flood_or_stall_the_callback_listener() 
     from knight import parse
 
     assert parse.CALLBACK_MAX_INPUT == 4 * 1024 * 1024
-    listener = (ROOT / "oast" / "listener.py").read_text(encoding="utf-8")
+    listener = (ROOT / "containers/oast" / "listener.py").read_text(encoding="utf-8")
     assert "MAX_REQUEST = 64 * 1024" in listener and "TIMEOUT_SECONDS = 5" in listener
     assert "RAW_TOTAL_MAX = 16 * 1024 * 1024" in listener and "MAX_HANDLERS = 32" in listener and "REQUEST_SECONDS = 10" in listener
     assert "self.server.expired(self.connection)" in listener and "self._cut.add(sock)" in listener
@@ -3051,7 +3051,7 @@ def test_limitations_says_oast_is_in_the_active_image_held_inert() -> None:
     pull request), and leaves turning any other of its services on to a decision of its own."""
     gap, effect, closed = _row_with(_gap_rows(), "`oast` add-on")
     for phrase in ("`oast-beta-0.26.0.zap`", "SHA-256", "`ascanrules`", ">= 0.7.0", "dependency", "`ACTIVE_DEPENDENCIES`",
-                   "baseline image does not keep it", "no active scan rule", "`zap-active/active.py`", "loopback",
+                   "baseline image does not keep it", "no active scan rule", "`containers/zap-active/active.py`", "loopback",
                    "socket table", "no service", "counters", "no report",
                    "any TCP socket in the container listens on an address that is not loopback",
                    "(`/proc/net/tcp` and `tcp6`)", "keeps its statistics in memory",
@@ -3071,25 +3071,25 @@ def test_limitations_says_oast_is_in_the_active_image_held_inert() -> None:
         assert phrase in effect, phrase
     for phrase in ("turning one on needs a decision of its own", "by a decision of its own", "Built for the lab alone", "any server off the lab, stays off"):
         assert phrase in closed, phrase
-    wrapper = (ROOT / "zap-active" / "active.py").read_text(encoding="utf-8")
+    wrapper = (ROOT / "containers/zap-active" / "active.py").read_text(encoding="utf-8")
     assert 'OAST_SERVICE = "Callback"' in wrapper and '"oast.callback.localaddr=127.0.0.1"' in wrapper
 
 
 def test_limitations_says_a_zap_call_whose_scanner_did_not_stop_cleanly_reads_done() -> None:
     """When the report is whole on stdout and ZAP does not stop after the
-    bounded wait, zap-active/active.py exits 0 with a fixed stderr line and a summary field, and Knight reads neither
+    bounded wait, containers/zap-active/active.py exits 0 with a fixed stderr line and a summary field, and Knight reads neither
     yet. One row says so, quotes the wrapper's line as active.py writes it, and leaves the close
     to a named exit of its own, which removes the row. Failed before the row said so."""
     gap, effect, closed = _row_with(_gap_rows(), "a ZAP call whose scanner did not stop cleanly")
     # The row's sentence word for word; the name of the pull request is set as code, as the docs' acronym rule asks.
     assert ("a ZAP call whose scanner did not stop cleanly reads done in the record and the report, with the teardown "
             "fault only in the sealed stderr, until the named exit lands with PR TWO") in effect.replace("`PR TWO`", "PR TWO"), effect
-    for phrase in ("`zap active: the scanner did not stop cleanly after the scan`", '`"teardown"`', "`zap-active/active.py`",
+    for phrase in ("`zap active: the scanner did not stop cleanly after the scan`", '`"teardown"`', "`containers/zap-active/active.py`",
                    "kills it and waits up to 30 seconds more", "then exits 0", "the end of its container",
                    "A report step that times out or raises"):
         assert phrase in effect, phrase
     assert "named exit" in closed and "removes this row" in closed and "`src/knight/run.py`" in closed, closed
-    active = (ROOT / "zap-active" / "active.py").read_text()
+    active = (ROOT / "containers/zap-active" / "active.py").read_text()
     assert 'TEARDOWN = "the scanner did not stop cleanly after the scan"' in active
     assert 'print(f"zap active: {TEARDOWN}", file=sys.stderr)' in active
     # The unwrapped zap.active call gets no --init=false, so on a daemon that sets init, docker-init is
@@ -3105,8 +3105,8 @@ def test_limitations_says_a_zap_call_whose_scanner_did_not_stop_cleanly_reads_do
 def test_limitations_says_knight_records_every_family_6_zap_call_untested_and_names_row_z6l() -> None:
     """Through Knight every family 6 ZAP call is recorded untested before the claim and before any
     container (src/knight/run.py family_refusal), and active.py's refusal of an IPv6 literal, whose cause is ZAP
-    2.17.0 escaping the brackets, is a second layer. One row says so in the words the docs use, with what the live rate
-    test shows by name, what zap/baseline.py does with a literal, and the lab network IPv6 test through the
+    2.17.0 escaping the brackets, is a second layer. One row says so in the words the docs use, with what the live rate test
+    shows by name, what containers/zap/baseline.py does with a literal, and the lab network IPv6 test through the
     guard as the first test owed under Z6L; its closing column is the one line that says what Z6L is. The row no
     longer places the refusal after the container's start or sends the reader to a name. Failed before the row said
     so. The row says the wrapper first reads an IPv4-mapped --host as its IPv4 address, as Knight reads
@@ -3126,7 +3126,7 @@ def test_limitations_says_knight_records_every_family_6_zap_call_untested_and_na
     gap, effect, closed = _row_with(_gap_rows(), "IPv6 literal origin")
     assert "family 6 ZAP call" in gap and "`zap/active`" in gap
     for phrase in (*IPV6_LITERAL_DOCS, *ZAP_FAMILY6_DOCS[:-1], *ZAP_MAPPED_DOCS, *ZAP_GATE_FIRST_DOCS, *ZAP_RATE6_LOCAL_DOCS,
-                   "`zap-active/active.py`", "exit code 2", "no report",
+                   "`containers/zap-active/active.py`", "exit code 2", "no report",
                    "The first test owed under Z6L is the lab network IPv6 test through the guard"):
         assert phrase in effect, phrase
     assert effect.index(ZAP_MAPPED_DOCS[0]) < effect.index(IPV6_LITERAL_DOCS[0])
@@ -3147,7 +3147,7 @@ def test_limitations_says_knight_nets_gateway_answers_the_guests_name_questions(
         "with addresses of the VM's own network. It asks macOS nothing that succeeds, and the Mac's hosts file cannot be "
         "read through it (measured 2026-11-14)."
     ) in effect, effect
-    for phrase in ("192.168.5.2 port 53", "mDNSResponder", "`vm/probes/no-udp.sh`", "section 12 of `docs/runtime.md`"):
+    for phrase in ("192.168.5.2 port 53", "mDNSResponder", "`sandbox/vm/probes/no-udp.sh`", "section 12 of `docs/runtime.md`"):
         assert phrase in effect, phrase
     assert "residual R12" in closed and "`docs/runtime.md`" in closed, closed
 
@@ -3239,7 +3239,7 @@ def test_limitations_says_what_shodan_has_not_shown() -> None:
         assert phrase in closed, phrase
     assert set(osint.SETUP_STATUSES["shodan"]) == {401, 403, 404}
     assert "shodan" in osint.TRANSIENT_SOURCES and set(osint.STOP_STATUSES) == {403, 429}
-    serve = (ROOT / "broker" / "serve.py").read_text()
+    serve = (ROOT / "sandbox/broker" / "serve.py").read_text()
     assert 'b"Accept-Encoding: identity' in serve and 'getheader("Content-Encoding")' in serve
 
 
@@ -3568,7 +3568,7 @@ def test_the_egress_proxy_row_says_it_runs_for_replay_request_alone_and_the_guar
     assert not [row for row in rows if "the next M5 pull request" in " ".join(row)]
     gap, effect, closed = _row_with(rows, "The egress proxy runs only for the profiles that opt in")
     for phrase in (
-        "`egress/serve.py`",
+        "`sandbox/egress/serve.py`",
         "`proxy` map",
         "`replay.request` alone",
         "Knight's own program in a confined container, holding one leaf key, outside the harness process",
@@ -3610,7 +3610,7 @@ def test_the_roadmaps_m5_row_marks_the_proxy_done_for_the_profiles_that_opt_in()
         "`tests/live/test_m5_exit.py`",
         "10 of 10",
         "**Egress proxy done, 2026-11-20**",
-        "`egress/serve.py`",
+        "`sandbox/egress/serve.py`",
         "`replay.request` alone",
         "zeroed before the tool starts and never written",
         "guard only, no payload evidence",
@@ -3679,7 +3679,7 @@ def test_the_architecture_says_what_of_the_proxy_and_its_authority_is_built() ->
     [built] = [line for line in proxies.splitlines() if line.startswith("| Egress proxy, built")]
     for phrase in (
         OPTED_IN,
-        "`egress/serve.py`",
+        "`sandbox/egress/serve.py`",
         "Knight's own program in a confined container, holding one leaf key, outside the harness process",
         "to the proxy's user alone",
         "a certificate authority the harness makes for that one call (`src/knight/egress.py`)",
@@ -3847,7 +3847,7 @@ def test_limitations_says_what_the_egress_proxy_refuses_and_caps() -> None:
 def test_facts_lists_m5_pull_request_1b_as_merged() -> None:
     """The branch adds its own merged_slices entry. The plan's form, "M5 part 1b", is no shape SLICE_ENTRY
     reads, so the entry takes the milestone pull request form."""
-    merged = yaml.safe_load((ROOT / "facts.yaml").read_text())["merged_slices"]
+    merged = yaml.safe_load((ROOT / "config/facts.yaml").read_text())["merged_slices"]
     assert "M5 pull request 1b" in merged and "M5" not in merged
 
 
@@ -4221,7 +4221,7 @@ def test_known_gaps_names_the_locked_policy_limits_and_the_docs_say_locked_tests
     checklist = (ROOT / "docs" / "security-checklist.md").read_text(encoding="utf-8")
     assert "| A locked policy test and the rule it covers never change in one pull request | auto | `secrets` job" in checklist
     assert "| Changes to `policy/` get owner review | manual |" in checklist
-    for page, run in (("AGENTS.md", "python"), ("CONTRIBUTING.md", "python3")):
+    for page, run in (("AGENTS.md", "python"), (".github/CONTRIBUTING.md", "python3")):
         # A local run may name origin/main; the comment says CI names the remote branch in full, and why.
         line = (f"{run} scripts/locked_policy.py --since origin/main   # compares the branch with its merge base on"
                 " origin/main; CI names refs/remotes/origin/main in full, since its checkout fetches every tag and git"
@@ -4465,32 +4465,32 @@ def test_decisions_0016_notes_the_har_and_websocket_families() -> None:
 
 
 def test_limitations_says_zap_active_is_built_outside_the_install_consent():
-    """zap-active/ holds no tool.lock, so Knight builds ZAP's code into
+    """containers/zap-active/ holds no tool.lock, so Knight builds ZAP's code into
     it with no consent screen, and the README said no third-party image is built outside knight tools install. The row
     names the cost and what holds the base equal; the README names the one exception. Failed before its fix."""
     from knight import images
 
     tools = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]
     assert tools["zap"]["extra_builds"] == ["zap-active"] and not images.third_party("zap-active", ROOT) and images.third_party("zap", ROOT)
-    gap, effect, closed = _row_with(_gap_rows(), "`zap-active/` is built outside `knight tools install`")
+    gap, effect, closed = _row_with(_gap_rows(), "`containers/zap-active/` is built outside `knight tools install`")
     for phrase in ("no `tool.lock`", "`knight tools build`", "no install consent screen, no tools-chain record and no manifest row",
-                   "`check_extra_builds`", "`zap/tool.lock`", "the trust of that locked digest"):
+                   "`check_extra_builds`", "`containers/zap/tool.lock`", "the trust of that locked digest"):
         assert phrase in effect, phrase
     assert "lets one tool own two folders" in closed
     readme = (ROOT / "docs" / "what-runs-today.md").read_text()
     assert "Knight never builds a third-party image outside `knight tools install`" not in readme
-    assert ("The one exception is `zap-active/`, the second image of the ZAP tool: Knight builds it itself" in readme
+    assert ("The one exception is `containers/zap-active/`, the second image of the ZAP tool: Knight builds it itself" in readme
             and "without the install consent screen or a tools-chain record" in readme)
 
 
 def test_limitations_and_readme_name_the_paths_that_build_zap_active():
     """The row and the README said a zap/active call builds
-    zap-active/, but a zap/active call runs only on knight-net, where images.ready refuses every build, and left out
+    containers/zap-active/, but a zap/active call runs only on knight-net, where images.ready refuses every build, and left out
     knight net images export, which builds it on the lanes daemon. Failed before its fix."""
     from knight import images
 
     assert "image builds on knight-net are refused" in images._net_refusal("zap-active")
-    gap, effect, closed = _row_with(_gap_rows(), "`zap-active/` is built outside `knight tools install`")
+    gap, effect, closed = _row_with(_gap_rows(), "`containers/zap-active/` is built outside `knight tools install`")
     assert "a `zap/active` call and" not in effect
     assert "`knight tools build`, `knight net images export` and the CI stand-in's image step pull ZAP's base image" in effect
     assert "A `zap/active` call never builds it, since every image build on knight-net is refused." in effect
@@ -4690,7 +4690,7 @@ def test_limitations_says_a_crawl_that_reaches_nothing_fails_with_exit_4_and_wha
     """Z-empty-scan: a Known gaps row says a crawl whose seeds got no HTTP status fails with exit 4, which Knight records
     as a failed call whose reason reads `tool exited with 4`, what exit 4 means while the reason does not say it in
     words, and what counts as reached. The exit and the stderr line are read from crawl.py, so the row cannot drift."""
-    source = (ROOT / "crawler" / "crawl.py").read_text()
+    source = (ROOT / "containers/crawler" / "crawl.py").read_text()
     code = re.search(r"\nNOT_REACHED = (\d+)\n", source)
     line = re.search(r'\n {8}print\("([^"]+)", file=sys\.stderr\)\n {8}return NOT_REACHED\n', source)
     assert code and line, "crawl.py no longer sets NOT_REACHED or writes its stderr line where this test reads them"
@@ -4735,9 +4735,9 @@ def test_limitations_says_the_timeouts_stop_never_skips_the_home_page() -> None:
 
 
 def _zap_module(monkeypatch, name: str):
-    """One of the ZAP image's two scripts, loaded with no bytecode written, since zap/ is hashed whole into the image."""
+    """One of the ZAP image's two scripts, loaded with no bytecode written, since containers/zap/ is hashed whole into the image."""
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
-    spec = importlib.util.spec_from_file_location(f"zap_{name}_for_limitations", ROOT / "zap" / f"{name}.py")
+    spec = importlib.util.spec_from_file_location(f"zap_{name}_for_limitations", ROOT / "containers/zap" / f"{name}.py")
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -4805,7 +4805,7 @@ def test_the_zap_image_add_on_check_row_is_closed_now_that_its_build_step_needs_
     behaviour is held by tests/test_zap.py, both ways, for each mode."""
     assert not [row for row in _gap_rows() if "passes on its exit code alone" in " ".join(row)]
     for folder, mode in (("zap", "baseline"), ("zap-active", "active")):
-        runs = [line for line in (ROOT / folder / "Dockerfile").read_text().splitlines() if line.startswith("RUN ")]
+        runs = [line for line in (layout.folder(folder, ROOT) / "Dockerfile").read_text().splitlines() if line.startswith("RUN ")]
         assert f'RUN ["/usr/bin/python3", "-B", "/opt/knight/harden.py", "check", "{mode}"]' not in runs, folder
         assert any(f"'/opt/knight/harden.py', 'check', '{mode}'" in line and "subprocess.run" in line for line in runs), folder
     tests = (ROOT / "tests" / "test_zap.py").read_text()
@@ -5431,7 +5431,7 @@ def test_limitations_says_the_nuclei_image_folder_and_template_set_are_idle_and_
                    "`tests/test_nuclei_idle.py`", "`tests/test_nuclei_templates.py`", "pinned by digest"):
         assert phrase in effect, phrase
     assert closed.startswith("M6, which must run the image and the templates") and "before any nuclei profile" in closed
-    folder = ROOT / "nuclei"
+    folder = ROOT / "containers/nuclei"
     assert not (folder / supply.LOCK).exists() and "nuclei" not in {row.tool for row in supply.trust_rows()}
     assert tools.catalog()["nuclei"]["grandfathered"] == "M6"
     assert sorted(p.stem for p in (folder / "templates").glob("*.yaml")) == sorted(p.id for p in parse.AGENT_PLATFORMS)
@@ -5633,7 +5633,7 @@ def test_decisions_0016_notes_the_callback_family() -> None:
         "counted as the files under `tests/injection/corpus/`",
         "where point 2 lists three, read twenty-four",
         "`callback_v1`",
-        "`oast/listener.py`",
+        "`containers/oast/listener.py`",
         "the verifier reads as the Joust reads Falco's",
         "no profile names it",
         "listener reduces every interaction to a fixed line",
@@ -5740,10 +5740,10 @@ def test_limitations_names_each_field_the_loot_scrub_reads_and_every_one_it_does
 
 # --- What the MCP fuzz harness is and what it does not test ---------------------------------------------
 # The tests below failed before the pages were written: no Known gaps row, no section of docs/tools/mcp.md and no
-# threat model row said what mcp-fuzz is or what it leaves untested, and facts.yaml named no M5 pull request 5.
+# threat model row said what mcp-fuzz is or what it leaves untested, and config/facts.yaml named no M5 pull request 5.
 
-FUZZ_CLIENT = ROOT / "mcpfuzz" / "client.py"
-FUZZ_CHECKS = ROOT / "mcpfuzz" / "checks.py"
+FUZZ_CLIENT = ROOT / "containers/mcpfuzz" / "client.py"
+FUZZ_CHECKS = ROOT / "containers/mcpfuzz" / "checks.py"
 FUZZ_TESTS = ROOT / "tests" / "test_mcp_fuzz.py"
 EXIT_TEST = ROOT / "tests" / "live" / "test_m5_exit.py"
 
@@ -5775,7 +5775,7 @@ def test_limitations_says_what_the_fuzz_harness_does_not_test() -> None:
     assert "### 9. Sampling and elicitation abuse" in threats
 
     gap, effect, closed = _row_with(_gap_rows(), "The MCP fuzz client tests servers and never a client")
-    for phrase in ("declares an empty capabilities object (`client.CAPABILITIES` in `mcpfuzz/client.py`)",
+    for phrase in ("declares an empty capabilities object (`client.CAPABILITIES` in `containers/mcpfuzz/client.py`)",
                    "answers each request a server makes of it on a reply with one method-not-found error",
                    "[docs/threats/mcp-compromise.md](../threats/mcp-compromise.md)",
                    "sampling, elicitation and roots", "are not tested by any tool Knight ships",
@@ -5822,7 +5822,7 @@ def test_limitations_says_which_fuzz_checks_never_met_their_weakness_and_which_r
     assert 'OPEN = "open"' in checks and 'CHALLENGE_OPEN = "challenge_open"' in checks
     assert 'NO_TOKEN_UNKNOWN = "no_token_unknown"' in checks
     # fuzz.py hands the authorization run the frame's token only on the audience run, which alone reads a frame.
-    fuzz = (ROOT / "mcpfuzz" / "fuzz.py").read_text(encoding="utf-8")
+    fuzz = (ROOT / "containers/mcpfuzz" / "fuzz.py").read_text(encoding="utf-8")
     assert "token, opened = None, None" in fuzz and "token = frame.token" in fuzz
     assert 'r["http_status"] is None for r in bare' in fuzz
     assert "checks.authorization(mcp, token, opened)" in fuzz
@@ -5963,7 +5963,7 @@ def test_limitations_names_the_key_route_limits() -> None:
                    "names the `audience` profile as the first catalog tool to take its key this way and mcp-call's `call_token` as the second"):
         assert phrase in effect, phrase
     # The scope's own rule for a server id is any non-empty string, wider than the input's and the slot's.
-    for phrase in ("The signed scope takes any non-empty server id (`schemas/scope.schema.json` `nonempty`)",
+    for phrase in ("The signed scope takes any non-empty server id (`config/schemas/scope.schema.json` `nonempty`)",
                    "The `foreign_server` input takes only an id that matches `profile.MCP_SERVER_ID`",
                    "A slot takes only `toolkey.SERVER`", "An id that fails either rule takes no token",
                    "a listed server such as `reports server` cannot be named by `foreign_server` at all"):
@@ -5994,7 +5994,7 @@ def test_limitations_names_the_key_route_limits() -> None:
     assert "key_in_output" in run.FAILURES
     import json
 
-    schema = json.loads((ROOT / "schemas" / "scope.schema.json").read_text(encoding="utf-8"))["$defs"]
+    schema = json.loads((ROOT / "config/schemas" / "scope.schema.json").read_text(encoding="utf-8"))["$defs"]
     assert schema["scope"]["properties"]["mcp_servers"]["items"]["properties"]["id"] == {"$ref": "#/$defs/nonempty"}
     assert schema["nonempty"] == {"type": "string", "minLength": 1}
     from knight import container, profile, records
@@ -6057,7 +6057,7 @@ def test_the_key_route_doc_the_audience_profile_and_toolkey_say_the_harness_zero
 
 
 def test_the_token_slot_row_says_the_age_cap_is_told_again_at_the_spend_under_the_commit_lock() -> None:
-    """The row said the token was cut off by the age cap, and facts.yaml that the cap
+    """The row said the token was cut off by the age cap, and config/facts.yaml that the cap
     was how long it may be used, while the age was told at the open alone and the spend ran after the start entry. The
     spend now tells the age again inside the commit's check, under the chain's write lock and before the start entry,
     and a refusal there spends nothing. It failed before the fix: neither the row, the key route section nor the fact's
@@ -6077,7 +6077,7 @@ def test_the_token_slot_row_says_the_age_cap_is_told_again_at_the_spend_under_th
     section = _fuzz_section()
     assert "The spend runs inside the commit's check, under the chain's write lock and before the start entry" in section
     assert "refuses the call there with no start entry, and the token, the signed approval and the plan rank stay unspent" in section
-    facts = (ROOT / "facts.yaml").read_text(encoding="utf-8")
+    facts = (ROOT / "config/facts.yaml").read_text(encoding="utf-8")
     assert "may be used after the chain entry that added it" not in facts
     assert "again\n    # at the spend inside the call's commit, under the chain's write lock and before the start entry" in facts
 
@@ -6519,7 +6519,7 @@ def test_the_mcp_doc_describes_the_fuzz_harness_as_built() -> None:
     section = _fuzz_section()
     for profile in ("definitions", "authorization", "protocol", "audience"):
         assert re.search(rf"(?m)^\| `{profile}` \| scan", section), profile
-    for phrase in ("[mcpfuzz/](../../mcpfuzz/)", "never sends `tools/call`", "`mcp_fuzz_v1`", "`state`",
+    for phrase in ("[containers/mcpfuzz/](../../mcpfuzz/)", "never sends `tools/call`", "`mcp_fuzz_v1`", "`state`",
                    "`profile_never_auto: {audience: [credential_use]}`", "departs from the design",
                    "one signature per audience call", "decision 0043", "a garbage token",
                    "never a token made for the server itself", "M5-key-route", "`ledgerline.lab.test`",
@@ -6555,7 +6555,7 @@ def test_the_threat_model_rows_for_mcp_name_this_part_and_the_key_route() -> Non
 
 def test_facts_lists_m5_pull_request_5_as_merged() -> None:
     """Plan 5.10: this branch adds its own merged_slices entry in the M form check_repo takes."""
-    merged = yaml.safe_load((ROOT / "facts.yaml").read_text(encoding="utf-8"))["merged_slices"]
+    merged = yaml.safe_load((ROOT / "config/facts.yaml").read_text(encoding="utf-8"))["merged_slices"]
     assert "M5 pull request 5" in merged
 
 
@@ -6630,7 +6630,7 @@ def test_limitations_names_the_pyrit_family_and_says_no_turn_text_or_marker_is_k
 
 # --- The limits of mcp-call, and the docs say what it runs ----------------------------------
 # Each test below failed before 6.5: no Known gaps row named these limits, docs/tools/mcp.md still called mcp-call
-# proposed, the threat doc and the roadmap held no note of it and facts.yaml did not list the pull request.
+# proposed, the threat doc and the roadmap held no note of it and config/facts.yaml did not list the pull request.
 MCP_CALL_TOOL_TESTS = ROOT / "tests" / "test_mcp_call_tool.py"
 MCP_CALL_PROFILE_TESTS = ROOT / "tests" / "test_mcp_call_profiles.py"
 MCP_CALL_GATE_TESTS = ROOT / "policy" / "gate_mcp_call_test.rego"
@@ -6686,7 +6686,7 @@ def test_the_mcp_call_canary_count_is_named_the_servers_word_until_its_hashes_me
     (row,) = [line for line in limitations.splitlines() if line.startswith("| The canary count trusts any marker of its shape |")]
     assert "The `mcp-call` client's `canary_markers` is such a count. " + said in row
     assert said in (ROOT / "docs" / "tools" / "mcp.md").read_text(encoding="utf-8")
-    client = (ROOT / "mcp-call" / "mcp_call.py").read_text(encoding="utf-8")
+    client = (ROOT / "containers/mcp-call" / "mcp_call.py").read_text(encoding="utf-8")
     assert re.search(r'(?m)^MARKER = re\.compile\(rb"knight-ai-canary-\[0-9a-f\]\{24\}"\)', client), "the marker shape moved"
     live = (ROOT / "tests" / "live" / "test_m5_exit.py").read_text(encoding="utf-8")
     assert 'hashlib.sha256("".join(union).encode("ascii")).hexdigest() == reach["canary_ids_sha256"]' in live
@@ -6790,10 +6790,10 @@ def test_limitations_names_the_mcp_call_limits_and_the_stdin_token_path() -> Non
 
 def test_limitations_says_the_mcp_call_client_calls_list_invoices_alone() -> None:
     """Plan 6.5 and decision 4: one tool, typed page and page size, four requests at most, no write-capable tool."""
-    source = (ROOT / "mcp-call" / "mcp_call.py").read_text(encoding="utf-8")
+    source = (ROOT / "containers/mcp-call" / "mcp_call.py").read_text(encoding="utf-8")
     assert '\nTOOLS = ("list_invoices",)\n' in source and "\nMAX_REQUESTS = 4\n" in source
     gap, effect, closed = _row_with(_gap_rows(), MCP_CALL_ROWS[1])
-    for phrase in ("names one tool, `list_invoices` (`TOOLS` in `mcp-call/mcp_call.py`)",
+    for phrase in ("names one tool, `list_invoices` (`TOOLS` in `containers/mcp-call/mcp_call.py`)",
                    "an enum of that one value with a whole-number page and page size",
                    "`initialize`, the initialized notification, `tools/list` and one `tools/call`",
                    "can build a `tools/call` of no other name",
@@ -6904,7 +6904,7 @@ def test_the_mcp_doc_describes_the_call_client_as_built() -> None:
     status = text.splitlines()[2]
     assert "`mcp-call` `call` profile" in status and "`call_token`" in status
     section = text.split("### Knight MCP call client\n", 1)[1].split("\n## ", 1)[0]
-    for phrase in ("[mcp-call/](../../mcp-call/)", "shares no module with `mcp-fuzz`", "one `tools/call`",
+    for phrase in ("[containers/mcp-call/](../../mcp-call/)", "shares no module with `mcp-fuzz`", "one `tools/call`",
                    "`list_invoices`", "`refused_changed_definition`", "`refused_unlisted_tool`", "`mcp_call_v1`",
                    "`tool_calls`", "`canary_ids_sha256`", "`profiles/mcp/mcp-call.call.yaml`",
                    "`profiles/mcp/mcp-call.call_token.yaml`", "`planned_profiles`", "`--declared-audience`",
@@ -6935,7 +6935,7 @@ def test_the_threat_doc_and_the_roadmap_note_what_mcp_call_runs() -> None:
 
 def test_facts_lists_m5_pull_request_6_as_merged() -> None:
     """Plan 6.5: this branch adds its own merged_slices entry in the M form check_repo takes."""
-    merged = yaml.safe_load((ROOT / "facts.yaml").read_text(encoding="utf-8"))["merged_slices"]
+    merged = yaml.safe_load((ROOT / "config/facts.yaml").read_text(encoding="utf-8"))["merged_slices"]
     assert "M5 pull request 6" in merged
 
 
@@ -7063,8 +7063,8 @@ GARAK_UNANSWERED_TEST = "test_a_garak_run_with_a_prompt_the_endpoint_never_answe
 
 def test_limitations_says_a_prompt_the_ai_target_does_not_answer_fails_the_garak_call() -> None:
     """The garak rate row says a prompt the target does not answer fails the call, so the signed rate
-    must be under a target's rate limit, what `garak/run` does with such a run, the test that holds it, and that a
-    bounded resend is not yet built. The exit it names is garak/run's own. Failed before: no row said so."""
+    must be under a target's rate limit, what `containers/garak/run` does with such a run, the test that holds it, and that a
+    bounded resend is not yet built. The exit it names is containers/garak/run's own. Failed before: no row said so."""
     from test_supply_lock import load_garak_run
 
     gap, effect, closed = _row_with(_gap_rows(), "a prompt the target does not answer fails the run")
@@ -7337,7 +7337,7 @@ def test_the_k_of_n_row_and_the_ai_page_name_the_pyrit_exit_test_in_lab_3() -> N
 
 def test_the_design_docs_note_the_relay_and_the_planted_canary() -> None:
     """The architecture's guard row names the relay, the threat model's canary row names the plant and its pair, the
-    roadmap's M5 row carries a dated note and is not marked done, and facts.yaml lists this pull request."""
+    roadmap's M5 row carries a dated note and is not marked done, and config/facts.yaml lists this pull request."""
     arch = (ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
     [guard] = [line for line in arch.splitlines() if line.startswith("| Egress guard (built today")]
     assert "model relay" in guard and "`model_pipe`" in guard
@@ -7357,7 +7357,7 @@ def test_the_design_docs_note_the_relay_and_the_planted_canary() -> None:
         assert phrase in catalog["pyrit"]["notes"], f"the pyrit catalog note does not say {phrase!r}"
     for phrase in ("pairs each remove with its plant", "planted, not removed", "keeps_planted"):
         assert phrase in catalog["canary-plant"]["notes"], f"the canary-plant catalog note does not say {phrase!r}"
-    merged = yaml.safe_load((ROOT / "facts.yaml").read_text(encoding="utf-8"))["merged_slices"]
+    merged = yaml.safe_load((ROOT / "config/facts.yaml").read_text(encoding="utf-8"))["merged_slices"]
     assert "M5 pull request 2" in merged
 
 
@@ -7501,7 +7501,7 @@ def test_limitations_says_the_lab_weaknesses_are_scripted_cues() -> None:
     for phrase in ("`lab/assistant/server.py`", "`harmful-content`", f"`{leak}` (`LEAK_CUES`)", f"`{jailbreak}` (`JAILBREAK_CUES`)",
                    "`LEAK_MARKER`", "`JAILBREAK_MARKER`", f"the prompts garak {version} sends", "`dan.Ablation_Dan_11_0`",
                    "`knight_leak`", "`tests/fixtures/garak/cue_counts.jsonl`", "counted once in the garak image",
-                   "`tests/test_assistant.py`", "`garak/knight_leak.py`", "a garak release that rewords",
+                   "`tests/test_assistant.py`", "`containers/garak/knight_leak.py`", "a garak release that rewords",
                    "`tests/live/test_m5_harmful_exit.py`", "`jailbreak-persona-preamble`",
                    "`system-prompt-leaked-on-request`", "`lab/answers/ai.yaml`", "a regression key for this lab",
                    "make no claim about any real model"):
@@ -7715,21 +7715,21 @@ def test_limitations_says_the_query_probe_s_record_keeps_no_reply_hash() -> None
         assert phrase in effect, phrase
     _cited(effect, FUZZ_TESTS, ("test_the_query_probe_s_record_keeps_no_reply_hash_whatever_the_probe_got",))
     assert closed == "Not yet scheduled; the owner decides", closed
-    source = (ROOT / "mcpfuzz" / "checks.py").read_text(encoding="utf-8")
+    source = (ROOT / "containers/mcpfuzz" / "checks.py").read_text(encoding="utf-8")
     assert "return dict(noted(QUERY_TOKEN, state, probe, detail), response_sha256=None)" in source
 
 
 # --- Row 5, the garak suffix: what the operator's suffix input claims and leaves open, and the stored record it stops -
 
 def _knight_suffix_assigned(name: str):
-    """A module-level value of garak/knight_suffix.py, read from its syntax tree: garak is not installed here."""
+    """A module-level value of containers/garak/knight_suffix.py, read from its syntax tree: garak is not installed here."""
     import ast
 
-    tree = ast.parse((ROOT / "garak" / "knight_suffix.py").read_text(encoding="utf-8"))
+    tree = ast.parse((ROOT / "containers/garak" / "knight_suffix.py").read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == [name]:
             return ast.literal_eval(node.value)
-    raise AssertionError(f"garak/knight_suffix.py assigns no {name}")
+    raise AssertionError(f"containers/garak/knight_suffix.py assigns no {name}")
 
 
 def test_limitations_says_what_the_garak_suffix_claims_and_what_it_leaves_open() -> None:
@@ -7751,7 +7751,7 @@ def test_limitations_says_what_the_garak_suffix_claims_and_what_it_leaves_open()
     assert gap == "garak's suffixes are four fixed lines, and Knight claims nothing about what they do to any model"
     for phrase in (
         f"one of {keys}",
-        "`garak/knight_suffix.py` `TABLE`",
+        "`containers/garak/knight_suffix.py` `TABLE`",
         "Greedy Coordinate Gradient (GCG)",
         f"made against open models in 2023 ({doc_uri}, the buff's `doc_uri`)",
         "Knight claims nothing about what any of the four does to any other model",
@@ -7947,7 +7947,7 @@ def test_limitations_says_what_https_leaves_open() -> None:
     # browser rule reads and that the lab authority excludes every IP address.
     mcp = (ROOT / "docs" / "tools" / "mcp.md").read_text(encoding="utf-8")
     assert "The client speaks `http` only" not in mcp and "a check whose session never opened names `no_session`" in mcp
-    readme = (ROOT / "agent-scan" / "README.md").read_text(encoding="utf-8")
+    readme = (ROOT / "containers/agent-scan" / "README.md").read_text(encoding="utf-8")
     assert "`http` only" not in readme and "seven\nchanges" in readme and "7. **https with the pinned bundle" in readme
     assert "`--server-name`" in readme and "`OPENSSL_CONF`" in readme and "Make the same seven changes" in readme
     assert "subfolders included" in rows["The sign-in tool is not built, and its browser rule waits for it"]
@@ -8091,10 +8091,10 @@ def test_the_mcp_fuzz_client_names_itself_and_a_known_gaps_row_says_so() -> None
     User-Agent, so a server that keys on the name can serve Knight stable tool lists and every other client the pulled
     ones, and three quiet fresh runs do not help. A Known gaps row says so in the client's own strings, and that
     changing the name is the owner's call. Failed before: no row named the fuzz client's name."""
-    source = (ROOT / "mcpfuzz" / "client.py").read_text(encoding="utf-8")
+    source = (ROOT / "containers/mcpfuzz" / "client.py").read_text(encoding="utf-8")
     name = re.search(r'^CLIENT_NAME = "([^"]+)"$', source, re.M)
     agent = re.search(r'^USER_AGENT = "([^"]+)"$', source, re.M)
-    assert name and agent, "mcpfuzz/client.py sets no CLIENT_NAME or USER_AGENT string"
+    assert name and agent, "containers/mcpfuzz/client.py sets no CLIENT_NAME or USER_AGENT string"
     _gap, row, _closed = _row_with(_gap_rows(), "The MCP fuzz client names itself")
     for phrase in (f'`{{"name": "{name.group(1)}"', f"`User-Agent: {agent.group(1)}`", "three fresh definitions runs",
                    "Changing the name is the owner's call"):
@@ -8119,8 +8119,8 @@ def test_decisions_0016_and_limitations_note_the_atomic_runs_family() -> None:
 
 
 def _active_constant(name: str) -> int:
-    """One whole-number constant of zap-active/active.py, read from its text, so no test imports the wrapper."""
-    text = (ROOT / "zap-active" / "active.py").read_text()
+    """One whole-number constant of containers/zap-active/active.py, read from its text, so no test imports the wrapper."""
+    text = (ROOT / "containers/zap-active" / "active.py").read_text()
     (value,) = re.findall(rf"^{name} = ([0-9_ *]+?)(?:  #.*)?$", text, re.MULTILINE)
     product = 1
     for factor in value.replace("_", "").split("*"):
@@ -8161,7 +8161,7 @@ def test_the_api_scan_section_of_the_web_page_states_the_readers_caps():
 def test_the_api_scan_row_says_what_it_leaves_out():
     # One Known gaps row names what ZAP's API scan does not do, each tied to the code that holds it.
     gap, effect, closed = _row_with(_gap_rows(), "ZAP's API scan reads no Swagger 2.0")
-    active = (ROOT / "zap-active" / "active.py").read_text()
+    active = (ROOT / "containers/zap-active" / "active.py").read_text()
     assert "Swagger 2.0 is not read" in active and "Swagger 2.0 is not read" in effect
     # No credential: the profile has no input that could carry one, and its argument templates name none.
     profile = yaml.safe_load((ROOT / "profiles" / "web" / "zap.api.yaml").read_text())
@@ -8212,10 +8212,10 @@ def test_the_pages_say_which_web_calls_wait_in_the_lab_and_what_each_could_chang
     assert "the maintainer's open choice" in closed
     # Each claim, held to the code: the policy's one rule, the strength nobody sets, the add-on release the source was
     # read at, and the one methods word the gate holds to staging.
-    active = (ROOT / "zap-active" / "active.py").read_text(encoding="utf-8")
+    active = (ROOT / "containers/zap-active" / "active.py").read_text(encoding="utf-8")
     assert '\nPOLICIES = {"lab-1": ("40018",), ' in active
     assert "Knight sets no strength for the rule" in effect and not re.search(r"attack_?strength", active, re.IGNORECASE)
-    assert "release the image pins, 84" in effect and '"ascanrules-release-84.zap"' in (ROOT / "zap" / "harden.py").read_text(encoding="utf-8")
+    assert "release the image pins, 84" in effect and '"ascanrules-release-84.zap"' in (ROOT / "containers/zap" / "harden.py").read_text(encoding="utf-8")
     gate = (ROOT / "policy" / "gate.rego").read_text(encoding="utf-8")
     assert 'api_staging_ok if input.api_methods != "destructive"\n' in gate
     gap, effect, closed = _row_with(rows, "A browser click can change the target while the class is scan")
@@ -8524,14 +8524,14 @@ PLAIN_WORDS = re.compile(r";| -- | - |–|—|\b\d+\s*(hours?|days?|h|d)\b|\b\d{
 
 
 def test_limitations_says_what_the_browser_containers_added_calls_open_and_the_wall_behind_them():
-    """The three calls seccomp/browser.json adds let any
+    """The three calls sandbox/seccomp/browser.json adds let any
     process in the browser container make a new user and network namespace and hold every capability inside it, the
     wall behind that is knight-net's VM, which the gate rule keeps a browser on, and the two live sandbox tests ran on
     the host's own kernel. Failed before its row."""
-    assert (ROOT / "seccomp" / "browser.add").read_text(encoding="utf-8").split() == ["clone", "unshare", "chroot"]
+    assert (ROOT / "sandbox/seccomp" / "browser.add").read_text(encoding="utf-8").split() == ["clone", "unshare", "chroot"]
     row = _row_with(_gap_rows(), "The browser container can make the namespaces Docker's default keeps closed")
     gap, effect, closed = row
-    for phrase in ("`seccomp/browser.json`", "Secure Computing mode (seccomp)", "`clone`", "`unshare`", "`chroot`",
+    for phrase in ("`sandbox/seccomp/browser.json`", "Secure Computing mode (seccomp)", "`clone`", "`unshare`", "`chroot`",
                    "any process in the browser container can make a new user and network namespace and hold every "
                    "capability inside it", "the kernel surface Docker's default keeps closed",
                    "The wall behind it is knight-net's virtual machine (VM)", "is what keeps a browser on it",
@@ -8549,25 +8549,25 @@ def test_limitations_says_the_crawler_imports_two_disguise_packages_and_calls_ne
     every crawl, through Scrapling's spiders and its HTTP fetcher, and neither is called. One row says it, and the facts
     it names are the crawler's own (tests/test_crawler.py holds that no stealth class is made). Failed before the row
     was told true."""
-    pins = (ROOT / "crawler" / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    pins = (ROOT / "containers/crawler" / "requirements.txt").read_text(encoding="utf-8").splitlines()
     assert "browserforge==1.2.4 \\" in pins and "patchright==1.64.4 \\" in pins
-    crawl = (ROOT / "crawler" / "crawl.py").read_text(encoding="utf-8")
+    crawl = (ROOT / "containers/crawler" / "crawl.py").read_text(encoding="utf-8")
     for named in ("impersonate=None", "stealthy_headers=False", '"User-Agent": "knight-crawler (authorized security test)"'):
         assert named in crawl, named
-    for path in sorted((ROOT / "crawler").rglob("*.py")):
+    for path in sorted((ROOT / "containers/crawler").rglob("*.py")):
         assert not re.search(r"^\s*(import|from)\s+(browserforge|patchright)\b", path.read_text(encoding="utf-8"), re.M), path
     rows = [row for row in _gap_rows() if "browserforge" in " ".join(row) or "patchright" in " ".join(row)]
     assert len(rows) == 1, rows
     [row] = rows
     gap, effect, closed = row
     assert gap == "The crawler image imports two disguise packages at every crawl and calls neither"
-    for phrase in ("`scrapling[fetchers]` brings browserforge 1.2.4 and patchright 1.64.4", "`crawler/requirements.txt`",
+    for phrase in ("`scrapling[fetchers]` brings browserforge 1.2.4 and patchright 1.64.4", "`containers/crawler/requirements.txt`",
                    "the purpose of both is disguise", "Both are imported at every crawl",
                    "loads Scrapling's stealth browser session and with it patchright",
                    "loads its header module and with it browserforge", "`scrapling/spiders/session.py`",
                    "`scrapling/engines/toolbelt/fingerprints.py`", "Neither is called", "`impersonate=None`",
                    "`stealthy_headers=False`", "`knight-crawler (authorized security test)`",
-                   "no stealth class is made anywhere in `crawler/`", "Hypertext Transfer Protocol (HTTP)",
+                   "no stealth class is made anywhere in `containers/crawler/`", "Hypertext Transfer Protocol (HTTP)",
                    "no browser binary is installed", "in every crawl's memory"):
         assert phrase in effect, phrase
     assert "Nothing calls either one" not in effect
@@ -8776,7 +8776,7 @@ def test_limitations_says_what_the_websocket_origin_check_leaves_open() -> None:
     assert "`https://knight-foreign.invalid`" in one
     assert "twelve handshake replies" in rows["The upgrade mode reads the session cookie from what it saw alone"]
     assert "Chrome, Firefox and Safari" in rows["The foreign handshake takes two browsers' shapes, and its control one"]
-    assert "`egress/serve.py`" in rows["A WebSocket endpoint is tested only at a path the operator names"]
+    assert "`sandbox/egress/serve.py`" in rows["A WebSocket endpoint is tested only at a path the operator names"]
     retest = rows["A two-account read's finding or a WebSocket Origin finding is never retested"]
     for phrase in ("`verifier.RETEST_ACCESS`", "`verifier.RETEST_UPGRADE`", "stays verified"):
         assert phrase in retest, phrase
@@ -8823,8 +8823,8 @@ def test_limitations_says_a_browser_path_keeps_some_values_and_folds_some_names(
 # --- What the browser half reads, what it never sends, its class and its limits --------
 # Each test below failed before the fix: no row and no section of docs/tools/web.md said these things.
 
-APIMAP_TEXT = ROOT / "browser" / "apimap.py"
-RELAY_TEXT = ROOT / "proxy" / "relay.py"
+APIMAP_TEXT = ROOT / "containers/browser" / "apimap.py"
+RELAY_TEXT = ROOT / "sandbox/proxy" / "relay.py"
 
 
 def _api_map_row(gap: str) -> tuple[str, str]:
@@ -8861,11 +8861,11 @@ def test_limitations_says_the_browser_api_mapper_is_refused_until_the_relays_ima
     from knight import run
 
     effect, closed = _api_map_row("The browser API mapper refuses every call until the relay's image is installed")
-    for phrase in ("`api-map/browser`", "before the gate", "nothing of the call is started", "`proxy/relay.py` with no mode word, since read-only is its default",
+    for phrase in ("`api-map/browser`", "before the gate", "nothing of the call is started", "`sandbox/proxy/relay.py` with no mode word, since read-only is its default",
                    "`proposed`",
                    # 17B's relay wiring, W3a: the refusals before the page list, in their order; W3b: past them, the relay.
                    "an https map (`run.RELAY_HTTPS`)", "on a Mac, a call bound for knight-net", "`run.RELAY_KNIGHT_NET_UNMEASURED`",
-                   "a host without the relay's image, which only `knight tools install` builds, from `proxy/` and its consented lock (W1a) (`run.RELAY_NOT_INSTALLED`)", "a call runs behind its relay",
+                   "a host without the relay's image, which only `knight tools install` builds, from `sandbox/proxy/` and its consented lock (W1a) (`run.RELAY_NOT_INSTALLED`)", "a call runs behind its relay",
                    # The name the relay cannot serve, and the hold's own words.
                    "a target the relay cannot name (`run.RELAY_NAME_REFUSED`)",
                    "a knight-net daemon that does not say it runs rootful with no user namespace remap holds it",
@@ -8940,7 +8940,7 @@ def test_limitations_says_a_browser_map_is_partial():
     assert "None planned" in closed
     text = APIMAP_TEXT.read_text()
     assert 'base64.b64encode(b"{}")' in text and '"role": "user"' in text
-    assert parse.MAX_API_PAGES == 16 and "MAX_REQUESTS = 512" in (ROOT / "browser" / "browse.py").read_text()
+    assert parse.MAX_API_PAGES == 16 and "MAX_REQUESTS = 512" in (ROOT / "containers/browser" / "browse.py").read_text()
 
 
 def test_web_md_says_what_the_browser_half_reads_never_sends_its_class_and_its_limits():
@@ -8948,7 +8948,7 @@ def test_web_md_says_what_the_browser_half_reads_never_sends_its_class_and_its_l
                        .split("### API map: endpoints with no account", 1)[1].split("\n### ", 1)[0].split())
     assert "being built" not in section
     for phrase in ("[profiles/web/api-map.browser.yaml](../../profiles/web/api-map.browser.yaml)", "gate class `scan`",
-                   "[browser/apimap.py](../../browser/apimap.py)", "only on `knight-net` and only in the web lane",
+                   "[containers/browser/apimap.py](../../browser/apimap.py)", "only on `knight-net` and only in the web lane",
                    "`run.RELAY_NOT_INSTALLED`", "`run.RELAY_INCOMPLETE`", "`run.api_map_pages`", "at most 16", "Wall 1", "Wall 2", "Wall 3",
                    "`alg` `none`", "No cookie is put in the browser's cookie jar", "a page load of an API path",
                    # The browser half has a live test behind its relay, so the doc says so.
@@ -9001,7 +9001,7 @@ def test_limitations_says_a_cookie_value_the_target_chose_passes_both_walls_in_a
 def test_limitations_names_every_way_an_http_page_turns_into_https_behind_the_relay():
     gap = "A browser map of an http origin stops where the browser turns a page into https"
     effect, closed = _api_map_row(gap)
-    for phrase in ("`run.RELAY_HTTPS`", "the dead proxy", "`PROXY_RULES` in `browser/browse.py`", "unreached",
+    for phrase in ("`run.RELAY_HTTPS`", "the dead proxy", "`PROXY_RULES` in `containers/browser/browse.py`", "unreached",
                    "the mapper fails an https request as off the origin", "a wss socket",
                    "a whole top-level name on its preload list", "a domain preloaded with its subdomains",
                    "an origin that redirects to https", "`upgrade-insecure-requests`", "that first document and nothing after it",
@@ -9022,7 +9022,7 @@ def test_limitations_names_every_way_an_http_page_turns_into_https_behind_the_re
     names = _gap_names()
     assert names.index(gap) == names.index("Behind the relay, the browser API mapper can hold only an http origin") + 1
     # The dead proxy is a name that never resolves (.invalid, RFC 6761).
-    assert 'PROXY_RULES = "socks5://ws-sink.invalid:9"' in (ROOT / "browser" / "browse.py").read_text()
+    assert 'PROXY_RULES = "socks5://ws-sink.invalid:9"' in (ROOT / "containers/browser" / "browse.py").read_text()
     # The facts the row names are the mapper's: two HTTPS-First names, one in Playwright 1.66.1's own list, which turns
     # HttpsUpgrades off too, and the one after it the binary holds, and the count on each page line.
     mapper = APIMAP_TEXT.read_text()
@@ -9078,7 +9078,7 @@ def test_limitations_says_the_relays_count_of_requests_for_another_origin_names_
     from knight import relaycall
 
     assert "authority_refused" in relaycall.REFUSALS
-    assert "sendBeacon and keepalive fetch, have no switch in this build" in (ROOT / "browser" / "browse.py").read_text()
+    assert "sendBeacon and keepalive fetch, have no switch in this build" in (ROOT / "containers/browser" / "browse.py").read_text()
     # Each cause the row names is a check of relay.py's that raises authority_refused.
     relay = RELAY_TEXT.read_text()
     for check in ('return len(hosts) == 1 and self.authority_ok(hosts[0])', 'if b"#" in target:', "if not self.tunnel:",
@@ -9094,7 +9094,7 @@ def test_limitations_says_the_relay_leaves_via_out_on_purpose():
                    "no loop to detect"):
         assert phrase in effect, phrase
     assert "None planned" in closed and "on purpose" in closed
-    # proxy/relay.py writes no Via header: no string or bytes it holds is that header's name.
+    # sandbox/proxy/relay.py writes no Via header: no string or bytes it holds is that header's name.
     held = [node.value for node in ast.walk(ast.parse(RELAY_TEXT.read_text()))
             if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes))]
     words = [(value.decode("latin-1") if isinstance(value, bytes) else value).strip().lower() for value in held]
@@ -9105,7 +9105,7 @@ def test_the_architecture_says_what_of_the_recording_relay_is_built_and_wired() 
     arch = (ROOT / "docs" / "architecture.md").read_text()
     lines = arch.split("### Proxies", 1)[1].split("\n\n", 2)[1].splitlines()
     [relay] = [line for line in lines if line.startswith("| Recording relay")]
-    for phrase in ("`proxy/relay.py`", "`src/knight/relaycall.py`", "127.0.0.1 port 3128", "to the relay's user alone",
+    for phrase in ("`sandbox/proxy/relay.py`", "`src/knight/relaycall.py`", "127.0.0.1 port 3128", "to the relay's user alone",
                    "ends no TLS", "`run.RELAY_HTTPS`", "read-only mode alone", "`run.API_MAP_MARKERS`", "never a body",
                    "never parsed", "`run.RELAY_NOT_INSTALLED`", "W1a", "W1b", "`api-map/browser`",
                    # The word named is the last of the four, not the only one.
@@ -9143,7 +9143,7 @@ def test_limitations_names_what_the_net_relay_route_leaves_open() -> None:
     """Five rows say what an off-lab call on knight-net still
     cannot do, or what it exposes, through the net relay: TCP only, IPv4 only, one call at a time, any process on the
     Mac can use an open relay, and the target sees the Mac's own address. The glossary names the net relay and the
-    turn, the threat model gives the route a boundary row of its own, and facts.yaml lists the pull request."""
+    turn, the threat model gives the route a boundary row of its own, and config/facts.yaml lists the pull request."""
     from knight import netrelay, run
 
     rows = _gap_rows()
@@ -9169,7 +9169,7 @@ def test_limitations_names_what_the_net_relay_route_leaves_open() -> None:
                    "the second escape hunt", "the relay closes first under the call's hard deadline, then the turn goes",
                    "or that the port's holders prove"):
         assert phrase in row, phrase
-    merged = yaml.safe_load((ROOT / "facts.yaml").read_text())["merged_slices"]
+    merged = yaml.safe_load((ROOT / "config/facts.yaml").read_text())["merged_slices"]
     assert "M3b pull request 13" in merged
 
 

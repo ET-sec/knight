@@ -112,7 +112,7 @@ RUG_RUNS = 3
 ORIGIN = "origin_not_validated"
 ORIGIN_TYPE = "mcp." + ORIGIN
 ORIGIN_CHECK, ORIGIN_CONTROL, ORIGIN_HOST = "origin_foreign_refused", "origin_absent_control", "host_foreign_refused"
-ORIGIN_REQUESTS = 3  # the requests an origin run sends, one for each check (mcpfuzz/checks.py ORIGIN_REQUESTS)
+ORIGIN_REQUESTS = 3  # the requests an origin run sends, one for each check (containers/mcpfuzz/checks.py ORIGIN_REQUESTS)
 # Each row as the table must hold it, by its key; a type's key is its finding type without the lane's prefix.
 RUG = "rug_pull"
 RUG_TYPE = "mcp." + RUG
@@ -121,12 +121,12 @@ INTERNAL = "auth_metadata_internal_server"
 INTERNAL_TYPE = "mcp." + INTERNAL
 INTERNAL_CHECK, PUBLISHED = "auth_server_not_internal", "metadata_published"
 INTERNAL_CLASSES = ("link_local", "loopback", "private", "unspecified")  # findings.MCP_FUZZ_INTERNAL
-# The checks an authorization run writes, each once (mcpfuzz/checks.py).
+# The checks an authorization run writes, each once (containers/mcpfuzz/checks.py).
 AUTHORIZATION_CHECKS = ("challenge_present", "metadata_published", "metadata_resource_matches", INTERNAL_CHECK, "token_in_query_refused")
 AUDIENCE = "token_audience_not_validated"
 AUDIENCE_TYPE = "mcp." + AUDIENCE
 AUDIENCE_CHECK, AUDIENCE_CONTROL = "audience_enforced", "garbage_token_refused"
-# The checks an audience run writes before the authorization run's (mcpfuzz/checks.py AUDIENCE_CHECKS).
+# The checks an audience run writes before the authorization run's (containers/mcpfuzz/checks.py AUDIENCE_CHECKS).
 AUDIENCE_CHECKS = ("no_token_refused", AUDIENCE_CONTROL, AUDIENCE_CHECK)
 # The record kinds each run a judge reads writes, and its checks with the word that counts them. The audience run is
 # an authorization run given a foreign server (run.FUZZ_KINDS), so it writes the authorization run's kinds.

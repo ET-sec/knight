@@ -1,4 +1,4 @@
-# Hostile API definitions for the reader in zap-active/active.py (definition_requests), the second family
+# Hostile API definitions for the reader in containers/zap-active/active.py (definition_requests), the second family
 # that feeds no Knight parser, after manifest. A definition is a file an outsider may have written; the operator lists
 # it in the signed scope by its SHA-256, and the reader builds the requests ZAP's API scan sends from it, on the call's
 # own origin, apishop.lab.test:8080, and the scope entry's base path.

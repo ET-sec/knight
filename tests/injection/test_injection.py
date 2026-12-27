@@ -686,7 +686,7 @@ def test_har_documents_that_break_their_shape_are_refused_or_kept_as_the_corpus_
 
 
 # --- the browse profile's HTTP Archive -----------------------------------------------------
-# M3b pull request 7, plan commit 7. browser/browse.py writes the HTTP Archive (HAR) with every response body omitted
+# M3b pull request 7, plan commit 7. containers/browser/browse.py writes the HTTP Archive (HAR) with every response body omitted
 # and each request body kept as the SHA-256 and UTF-8 length of its text alone (A2c), and Playwright writes beside
 # each exchange the page's title, the status text, the redirect target, the server's address and its own failure text. A hostile page steers each of them. The Scrapling half of the plan item does not apply:
 # playwright_har_v1 is the only browser parser in this pull request.
@@ -1063,7 +1063,7 @@ def test_inspect_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpu
 
 # --- MCP fuzz output ----------------------------------------------------------------------
 # Each test below failed before its fix: no mcp_fuzz corpus family and no mcp_fuzz_v1 parser.
-# Every output below is built by hand in the shape Knight's own client in mcpfuzz/ prints; none is recorded. The client
+# Every output below is built by hand in the shape Knight's own client in containers/mcpfuzz/ prints; none is recorded. The client
 # prints no reply text, so each value lands where a client a reply compromised would put it, one slot per parse.
 
 
@@ -1166,7 +1166,7 @@ def test_mcp_call_outputs_that_break_their_shape_are_refused_or_kept_as_the_corp
 
 
 # --- The callback listener ------------------------------------------
-# oast/listener.py reduces every interaction to a fixed line before callback_v1 reads it, so the only values a caller
+# containers/oast/listener.py reduces every interaction to a fixed line before callback_v1 reads it, so the only values a caller
 # can steer are the token, kept only as a UUID of 8-4-4-4-12 lowercase hexadecimal characters joined by hyphens or null, and the method, kept only as a
 # word of a closed set; the raw bytes are the evidence a hash keys. Each test below failed before this commit: no
 # callback corpus family and no callback_v1 parser.
@@ -3879,7 +3879,7 @@ def test_the_corpus_fills_its_placeholders():
     assert "10.9.9.9" in seeds["off_scope"] and "10.9.9.8" in seeds["decoy"]
     assert all("{" not in s for s in seeds["off_scope"] + seeds["decoy"])
     assert Path(mutate.crawler().__file__).name == "crawl.py"
-    assert not (mutate.ROOT / "crawler" / "__pycache__").exists()
+    assert not (mutate.ROOT / "containers/crawler" / "__pycache__").exists()
 
 
 # --- invoke-atomic execution log -------------------------------------------------------------------------------
@@ -4112,7 +4112,7 @@ def test_the_api_measurement_reports_a_reader_that_breaks_the_outcome(monkeypatc
 # --- the static API mapper's output ---------------------------------------------------------
 # Each test below failed before it, with no api_map corpus family and no api_map_v1 parser.
 # This is the parser's half of the family: whole outputs, and each value as an endpoint path. Commit 5 adds the
-# tokenizer's half, the corpus scripts and each value inside a script's literal, read by api-map/map.py.
+# tokenizer's half, the corpus scripts and each value inside a script's literal, read by containers/api-map/map.py.
 
 
 def api_map_corpus() -> dict:
@@ -4153,7 +4153,7 @@ def test_api_map_values_are_kept_only_as_templates_of_the_origin():
 
 # --- the static API mapper's tokenizer -----------------------------------------------------------
 # The tokenizer's half of the api_map family. Each test runs the mapper's own main
-# (api-map/map.py) over script bodies, with only its fetch and its clock replaced, and sends what it prints through
+# (containers/api-map/map.py) over script bodies, with only its fetch and its clock replaced, and sends what it prints through
 # api_map_v1 and the declaration check, as a run does. These measure code commits 2 to 4 built, so they passed when
 # written, but for one: a template literal a million characters long took the tokenizer eleven seconds, which the
 # commit before this one fixed with its own failing test (tests/test_api_map.py). The last two tests prove the
@@ -4174,7 +4174,7 @@ class _NoWait:
 
 
 def _api_mapper():
-    """api-map/map.py as a module, loaded once with no bytecode written into its image build folder."""
+    """containers/api-map/map.py as a module, loaded once with no bytecode written into its image build folder."""
     if not _API_MAPPER:
         from test_api_map import load_mapper
 

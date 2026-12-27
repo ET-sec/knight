@@ -172,7 +172,7 @@ def test_runnable_looks_in_every_lane(monkeypatch):
 def test_tools_list_text_for_unwrapped_and_profileless_tools(capsys):
     cli.main(["tools", "list"])
     lines = capsys.readouterr().out.splitlines()
-    # The catalog names browser/ as Playwright's wrapper, so Burp is the unwrapped one.
+    # The catalog names containers/browser/ as Playwright's wrapper, so Burp is the unwrapped one.
     playwright = next(i for i, line in enumerate(lines) if line.startswith("playwright "))
     assert "wrapped by browser/" in lines[playwright]
     nmap = next(i for i, line in enumerate(lines) if line.startswith("nmap "))
@@ -412,7 +412,7 @@ def test_the_image_is_built_only_after_the_gate_says_yes(verified, home, docker,
 
 
 def test_a_failing_resolver_build_refuses_before_any_claim_or_container(verified, home, docker, allow_all, monkeypatch):
-    # A crawl of a hostname resolves it with nmap's list scan, and nmap is built from nmap/ too: that build
+    # A crawl of a hostname resolves it with nmap's list scan, and nmap is built from containers/nmap/ too: that build
     # happens with the crawler's, before any claim, and a failure starts nothing.
     claims = []
     monkeypatch.setattr(run.decision, "claim", lambda *a, **k: claims.append(a))
@@ -440,7 +440,7 @@ def test_a_call_to_an_address_builds_no_resolver(verified, home, docker, allow_a
 
 
 def test_a_resolver_folder_edited_after_the_hash_is_never_built_or_run(verified, home, docker, allow_all, monkeypatch):
-    # A crawl of a lab name is looked up in nmap's image, and nmap/ is part of the call's exec_sha256: a folder that
+    # A crawl of a lab name is looked up in nmap's image, and containers/nmap/ is part of the call's exec_sha256: a folder that
     # moved after the hash is refused before the build, as the tool's own folder is.
     moved_after_the_gate(monkeypatch, "nmap")
     result = run.execute(dict(CRAWL), verified[0], verified[2])
@@ -454,7 +454,7 @@ def test_the_lookup_runs_the_resolver_profile_the_hash_covers(verified, home, do
     # The scout lane's nmap profile is read once, before the hash: an edit to its resolve step after the gate is not
     # what the lookup runs.
     root = tmp_path / "repo"
-    for name in ("catalog", "profiles", "guard", "holder", "nmap", "wrapper", "crawler"):
+    for name in ("catalog", "profiles", "sandbox/guard", "sandbox/holder", "containers/nmap", "sandbox/wrapper", "containers/crawler"):
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     hashed = binding.exec_sha256("web", "scrapling", "fetch", CRAWL["inputs"])

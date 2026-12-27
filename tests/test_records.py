@@ -1309,11 +1309,11 @@ def test_a_slot_binds_the_signed_endpoint_entry_and_the_objective_text_its_ids_n
             records.note_slot(bad)
 
 
-# A note holding the canary marker is dropped whole (Q5 A) by pyrit/run and by the harness alike,
+# A note holding the canary marker is dropped whole (Q5 A) by containers/pyrit/run and by the harness alike,
 # in the marker's own shape or respelled: in another case, its hex split by spaces or dashes, its prefix and hex on two
 # lines, its prefix alone, or a run of 24 hex digits with no prefix. Each note here is one tests/test_run.py and
 # tests/test_pyrit_image.py read too, so the two sides are held to one list. Failed first: check_note looked for no
-# marker at all, and pyrit/run's note_passes for the exact shape alone.
+# marker at all, and containers/pyrit/run's note_passes for the exact shape alone.
 
 
 def fullwidth(text: str) -> str:
@@ -2364,13 +2364,13 @@ def test_evidence_bytes_opens_evidence_of_the_readers_own_engagement_only():
 
 USE = re.compile(r"\bevidence_bytes\b")
 # The folders of the repository that hold Python a release runs, tests left out.
-SHIPPED = ("src", "scripts", "egress", "bin", "lab", "broker", "wrapper", "guard", "mcpfuzz", "canary", "agent-probe")
+SHIPPED = ("src", "scripts", "lab", "containers", "sandbox")
 
 
 def shipped_python() -> dict[str, str]:
     """Every Python file under a folder of SHIPPED, by its path from the repository's root, with its text."""
     return {str(path.relative_to(ROOT)): path.read_text(encoding="utf-8")
-            for top in SHIPPED if (ROOT / top).is_dir() for path in sorted((ROOT / top).rglob("*.py"))}
+            for top in SHIPPED for path in sorted((ROOT / top).rglob("*.py"))}
 
 
 def uses_of(tree: ast.AST, name: str) -> list[ast.AST]:
@@ -2385,7 +2385,7 @@ def test_report_lint_and_the_reader_are_the_only_callers_of_evidence_bytes_in_sr
     # is one caller, and the quarantined reader (reader.py), which decodes a PyRIT call's report frame for the
     # local model, is the other. A third caller is a third place hostile output is read: it fails here first.
     files = shipped_python()
-    assert "src/knight/records.py" in files and len(files) > 50
+    assert "src/knight/records.py" in files and len(files) > 50 and {name.split("/")[0] for name in files} == set(SHIPPED)
     # No shipped file but records.py, report.py and reader.py spells the method's name, in code, a comment or a string.
     named = {path for path, text in files.items() if USE.search(text)}
     assert "src/knight/records.py" in named and named <= {"src/knight/records.py", "src/knight/report.py", "src/knight/reader.py"}, sorted(named)

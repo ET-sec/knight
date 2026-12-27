@@ -1,10 +1,10 @@
 """knight-net's own isolation from the Mac's side, and the measurements its rootless daemon must pass (C8).
 
-Runs on a Mac with the CyberLab volume open, knight-net built by `vm/knight-net.sh build` and started by
-`vm/knight-net.sh start` (the run sandbox profile). Opt in with KNIGHT_NET_TESTS=1.
+Runs on a Mac with the CyberLab volume open, knight-net built by `sandbox/vm/knight-net.sh build` and started by
+`sandbox/vm/knight-net.sh start` (the run sandbox profile). Opt in with KNIGHT_NET_TESTS=1.
 
 knight-net's daemon is rootless, so a privileged container on it is not VM root (D-new 7). Each VM-root check is one
-of the fixed probes in vm/probes, run as root in the guest by `vm/knight-net.sh probe`, which prints only pass or fail;
+of the fixed probes in sandbox/vm/probes, run as root in the guest by `sandbox/vm/knight-net.sh probe`, which prints only pass or fail;
 the Mac's side of a probe (a canary it must not reach, the host agent's log and the Mac's listeners) is read here.
 
 The rest runs on knight-net's own daemon (daemons.knight_net) with the images `knight net images export` gave it: a
@@ -46,12 +46,12 @@ pytestmark = pytest.mark.skipif(
     reason="set KNIGHT_NET_TESTS=1 on a Mac with knight-net running",
 )
 
-VM = Path(__file__).resolve().parents[2] / "vm"
-# Pinned by index digest; vm/provision-net.sh pulls exactly this while the build profile allows it.
+VM = Path(__file__).resolve().parents[2] / "sandbox/vm"
+# Pinned by index digest; sandbox/vm/provision-net.sh pulls exactly this while the build profile allows it.
 ALPINE = "alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a"
-# The port vm/probes/no-route.sh dials on the Mac through Lima's gateway and its host name.
+# The port sandbox/vm/probes/no-route.sh dials on the Mac through Lima's gateway and its host name.
 CANARY = 47801
-# What vm/probes/no-listener.sh holds in the guest, as the host agent's log names each one.
+# What sandbox/vm/probes/no-listener.sh holds in the guest, as the host agent's log names each one.
 GUEST_LISTENERS = ("TCP 127.0.0.1:47811", "UDP 127.0.0.1:47812", "TCP [::1]:47813", "TCP 0.0.0.0:47814",
                    "TCP 127.0.0.1:17890", "TCP 127.0.0.1:11434")
 GUEST_PORTS = (47811, 47812, 47813, 47814, 17890, 11434)
@@ -63,7 +63,7 @@ JUICE_PORT = 3000
 def vm():
     inst = confine.instance(confine.NET)
     if inst is None or inst.get("status") != "Running":
-        pytest.fail("knight-net is not running; vm/knight-net.sh start")
+        pytest.fail("knight-net is not running; sandbox/vm/knight-net.sh start")
     return inst
 
 
@@ -71,7 +71,7 @@ def vm():
 def net(vm):
     found = daemons.knight_net()
     if found is None:
-        pytest.fail(f"knight-net's docker socket {daemons.knight_net_socket()} is not there; vm/knight-net.sh start")
+        pytest.fail(f"knight-net's docker socket {daemons.knight_net_socket()} is not there; sandbox/vm/knight-net.sh start")
     return found
 
 
@@ -598,7 +598,7 @@ def test_juice_shop_is_healthy_on_the_internal_lab_network(net, juice):
 
 
 def test_the_loaded_zap_image_passes_its_own_check(net):
-    # knight-net builds nothing, so the image is the one vm/knight-net.sh build loaded, under the tag and label of
+    # knight-net builds nothing, so the image is the one sandbox/vm/knight-net.sh build loaded, under the tag and label of
     # this checkout's zap folder.
     tag = images.tag("zap")
     label = livelab.docker("image", "inspect", "--format", '{{ index .Config.Labels "knight.src" }}', tag, daemon=net)

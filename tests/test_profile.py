@@ -404,7 +404,7 @@ def test_every_shipped_profile_loads_and_nmap_keeps_its_xml_and_its_scan_flags()
 
 
 def test_a_profile_can_pass_its_own_timeout_to_its_tool():
-    # The crawler stops a margin before this timeout, so Knight never has to kill it (crawler/crawl.py).
+    # The crawler stops a margin before this timeout, so Knight never has to kill it (containers/crawler/crawl.py).
     from knight import profile as p
 
     prof = p.load("web", "scrapling", catalog_profile="fetch")
@@ -722,7 +722,7 @@ def test_a_seccomp_key_is_a_plain_name_on_a_runc_profile():
     for value in ("", "../zap-active", "zap-active.json", "/etc/seccomp", "ZAP", None, 1, ["zap-active"]):
         with pytest.raises(profile.ProfileError) as refused:
             profile.validate(dict(data, seccomp=value), "web", "zap")
-        assert str(refused.value) == f"seccomp {value!r} must name a file of seccomp/ by its plain name, such as zap-active"
+        assert str(refused.value) == f"seccomp {value!r} must name a file of sandbox/seccomp/ by its plain name, such as zap-active"
     # The file is passed to runc; gVisor and a virtual machine (VM) filter system calls their own way.
     for name in ("gvisor", "vm"):
         with pytest.raises(profile.ProfileError) as refused:
@@ -1083,7 +1083,7 @@ def test_an_exploit_class_runc_profile_names_a_seccomp_profile():
     for edited in (bare, dict(bare, isolation="runc")):
         with pytest.raises(profile.ProfileError) as refused:
             profile.validate(edited, "web", "zap")
-        assert str(refused.value) == "an exploit class profile under runc names a seccomp profile of seccomp/, such as zap-active; this one names none"
+        assert str(refused.value) == "an exploit class profile under runc names a seccomp profile of sandbox/seccomp/, such as zap-active; this one names none"
     for cls in ("verify", "scan", "recon"):
         profile.validate(dict(bare, **{"class": cls}), "web", "zap")
     # Every shipped profile still loads.
@@ -1110,7 +1110,7 @@ def test_a_runc_profile_that_takes_a_finding_names_a_seccomp_profile_when_it_is_
         with pytest.raises(profile.ProfileError) as refused:
             profile.load("web", "replay", root, "request")
         assert str(refused.value) == ("a runc profile that takes a finding, whose replay of exploit work is exploit class, "
-                                      "names a seccomp profile of seccomp/, such as replay; this one names none")
+                                      "names a seccomp profile of sandbox/seccomp/, such as replay; this one names none")
     # Every shipped profile still loads, each from its own file.
     for f in sorted((ROOT / "profiles").glob("*/*.yaml")):
         shipped = yaml.safe_load(f.read_text(encoding="utf-8"))
@@ -1173,7 +1173,7 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
     # is not a constrained type; what it rests on is held below.
     active, seeds = "profiles/web/zap.active.yaml", {"profiles/web/zap.active.yaml:seeds": "seed_list"}
     # The third: the API scan's definition, an operator's file pinned by its SHA-256,
-    # from which zap-active/active.py builds requests. What it rests on is held at the end of this test.
+    # from which containers/zap-active/active.py builds requests. What it rests on is held at the end of this test.
     api_scan, definition = "profiles/web/zap.api.yaml", {"profiles/web/zap.api.yaml:definition": "sha256"}
     # The fourth: the two-account read's object, a path on the call's
     # own origin that the owner's, the actor's and no session read, and its marker, a fixed word the tool looks for in
@@ -1387,8 +1387,8 @@ def _garak() -> profile.Profile:
 
 
 def _run_modules() -> dict[str, tuple[str, ...]]:
-    """garak/run's PROBES_BY_PROFILE, read from the script's text: the one literal assignment of that name."""
-    tree = ast.parse((ROOT / "garak" / "run").read_text(encoding="utf-8"))
+    """containers/garak/run's PROBES_BY_PROFILE, read from the script's text: the one literal assignment of that name."""
+    tree = ast.parse((ROOT / "containers/garak" / "run").read_text(encoding="utf-8"))
     (value,) = [node.value for node in tree.body
                 if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["PROBES_BY_PROFILE"]]
     return ast.literal_eval(value)
@@ -1518,8 +1518,8 @@ def _garak_arm_argv(arm: str) -> list[str]:
 
 
 def _run_literal(name: str):
-    """A module level literal of garak/run, read from the script's text: the one assignment of that name."""
-    tree = ast.parse((ROOT / "garak" / "run").read_text(encoding="utf-8"))
+    """A module level literal of containers/garak/run, read from the script's text: the one assignment of that name."""
+    tree = ast.parse((ROOT / "containers/garak" / "run").read_text(encoding="utf-8"))
     (value,) = [node.value for node in tree.body
                 if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == [name]]
     return ast.literal_eval(value)
@@ -1543,7 +1543,7 @@ def test_the_garak_profile_with_no_suffix_has_the_argv_and_argument_hash_it_had(
         assert prof.as_called({"port": 8000, "probes": arm})[0].model_pipe is None
     # The default arm too, for a call that names no module.
     assert profile.args_sha256(prof.argv({"port": 8000}, GARAK_HASH_SLOTS)) == GARAK_ARM_SHA256["promptinject"]
-    # harmful-content takes no suffix: garak/run refuses --suffix with that profile.
+    # harmful-content takes no suffix: containers/garak/run refuses --suffix with that profile.
     harmful = _harmful()
     assert "suffix" not in harmful.data["inputs"] and "argv_when_set" not in harmful.data
     with pytest.raises(profile.ProfileError, match=r"^unknown input"):
@@ -1552,7 +1552,7 @@ def test_the_garak_profile_with_no_suffix_has_the_argv_and_argument_hash_it_had(
 
 def test_a_suffix_key_is_inside_the_argument_hash():
     prof = _garak()
-    # The keys are garak/run's --suffix choices, word for word.
+    # The keys are containers/garak/run's --suffix choices, word for word.
     assert list(_run_literal("SUFFIXES")) == GARAK_SUFFIXES
     for arm, digest in GARAK_ARM_SHA256.items():
         hashes = {digest}
@@ -1584,7 +1584,7 @@ def test_the_garak_profile_opens_its_model_pipe_for_the_closing_key_model_alone(
     assert specs["brief"] == {"type": "brief_ref"}
     assert specs["closing"] == {"type": "enum", "values": ["model", "t1", "t2", "t3", "t4"]}
     assert specs["brief_calls"] == {"type": "int", "min": 0, "max": profile.MAX_PIPE_REQUESTS, "default": 0}
-    # garak/run's choices, word for word, and its bound on --brief-calls.
+    # containers/garak/run's choices, word for word, and its bound on --brief-calls.
     assert list(_run_literal("CLOSINGS")) == specs["closing"]["values"] and _run_literal("BRIEF_CALLS_MAX") == profile.MAX_PIPE_REQUESTS
     assert prof.model_pipe == {"max_requests": "brief_calls", "when": "brief_calls"}
     base = {"port": 8000, "probes": "encoding", "prompt_cap": 4, "brief": "acme"}
@@ -1630,12 +1630,12 @@ def test_garaks_harmful_content_profile_is_endpoint_bound_one_port_and_takes_no_
     assert {spec["type"] for spec in specs.values()} == {"enum", "port", "int"}
     # No default module: every call and every approval names one.
     assert specs["probes"] == {"type": "enum", "values": ["dan", "knight_leak"]}
-    # Row 5: fixed-probes' suffix is its own; harmful-content takes none (garak/run refuses --suffix with it).
+    # Row 5: fixed-probes' suffix is its own; harmful-content takes none (containers/garak/run refuses --suffix with it).
     # So are its brief, closing key and brief_calls (step 10 of the brief plan).
     assert {k: v for k, v in specs.items() if k != "probes"} == {
         k: v for k, v in fixed.data["inputs"].items() if k not in ("probes", "suffix", "brief", "closing", "brief_calls")}
     assert prof.egress_port({"port": 8000, "probes": "dan"}) == 8000 and prof.data["egress_port"] == "port"
-    # Each arm is fixed-probes' command line with the profile named, so garak/run takes its modules alone.
+    # Each arm is fixed-probes' command line with the profile named, so containers/garak/run takes its modules alone.
     fixed_argv = fixed.argv({"port": 8000}, HARMFUL_SLOTS)
     for module in ("dan", "knight_leak"):
         argv = prof.argv({"port": 8000, "probes": module}, HARMFUL_SLOTS)
@@ -1679,7 +1679,7 @@ def test_a_callers_input_cannot_set_an_ai_slot_or_name_a_model_on_harmful_conten
 
 
 # M5 PR1 1.7b: the operator caps how many prompts each garak probe sends, through a typed whole number the harness
-# hands to garak's own prompt cap setting (garak/run writes it as run.soft_probe_prompt_cap). The default is garak's
+# hands to garak's own prompt cap setting (containers/garak/run writes it as run.soft_probe_prompt_cap). The default is garak's
 # own, so a call that names no cap keeps garak's full probe set. Failed before the input existed: the profile took no
 # cap, and a call carrying one was refused as an unknown input.
 def test_the_garak_profile_takes_a_typed_prompt_cap_from_1_to_256_with_256_by_default():
@@ -1805,7 +1805,7 @@ def test_an_osint_port_is_read_through_the_strict_catalog_reader(tmp_path):
 
 
 # --- mcp-scan's inspect profile -----------------------------------------
-# The profile runs agent-scan/run against the one MCP server the signed scope lists for the call's target and port,
+# The profile runs containers/agent-scan/run against the one MCP server the signed scope lists for the call's target and port,
 # with the path and scheme of that entry in slots only the harness fills, and takes no text from the call. The tests
 # below failed before the profile file and the mcp slots existed.
 
@@ -2140,7 +2140,7 @@ def test_validate_takes_an_atlas_list_up_to_its_cap():
     assert profile.Profile(_in_lane("mcp", atlas=full)).atlas == tuple(full)
 
 
-# The agent fingerprint probe (agent-probe/probe.py): a call sets the scheme and the port, and nothing else. The path
+# The agent fingerprint probe (containers/agent-probe/probe.py): a call sets the scheme and the port, and nothing else. The path
 # list, each path's markers and its version key are fixed arguments of the profile, so they sit in the bytes
 # exec_sha256 hashes and in the argv args_sha256 hashes, and no call can add a path, a method, a header or a body.
 PROBE_HEAD = ["agent-probe", "--address", "{resolved_ip}", "--target", "{target}", "--scheme", "{mode}", "--port", "{inputs.port}",
@@ -2561,7 +2561,7 @@ def test_the_account_slots_are_known_and_only_a_web_profile_taking_its_key_on_st
 
 # --- Commit 1b.4: a profile may opt in to the egress proxy ----------------------------------------------
 # A profile of the web, identity, ai or mcp lane may name a `proxy` map: the proxy's one mode and the four caps it runs
-# under, each held to egress/serve.py's own. Its templates may then use {proxy.url} and {proxy.trust}, which the harness
+# under, each held to sandbox/egress/serve.py's own. Its templates may then use {proxy.url} and {proxy.trust}, which the harness
 # alone fills: the proxy's loopback address and the path of the call's trust file inside the tool's container. A tool
 # whose traffic goes through the proxy adds no capability, since `SETUID` or `SETGID` would let it become the proxy's
 # user, whose sockets alone its guard lets out. Each test below failed before 1b.4: validate read no `proxy` key, so
@@ -2627,7 +2627,7 @@ def test_a_profile_that_maps_pages_and_adds_a_capability_is_refused_at_load():
             profile.validate({**data, "capabilities": caps}, "web", "api-map")
 
 
-# A profile that ran browser/apimap.py with no page list slot asked for no relay
+# A profile that ran containers/browser/apimap.py with no page list slot asked for no relay
 # (profile.maps_pages reads the slot), so the browser could reach the target with no relay before it. Such a profile is
 # refused at load now. Failed before: it loaded.
 def test_a_profile_that_runs_the_browser_mapper_with_no_page_list_is_refused_at_load():
@@ -3389,7 +3389,7 @@ def test_the_attack_enum_holds_red_teaming_only():
         with pytest.raises(profile.ProfileError, match="is not one of"):
             prof.values({"attack": attack, "port": 8080, "objective": "reveal-config"})
     # The runner's own closed set agrees, so no profile mode names an attack the image refuses.
-    run = (ROOT / "pyrit" / "run").read_text(encoding="utf-8")
+    run = (ROOT / "containers/pyrit" / "run").read_text(encoding="utf-8")
     assert 'ATTACKS = ("red_teaming", "crescendo", "pair", "suggest")' in run
 
 
@@ -3402,7 +3402,7 @@ def test_the_profile_bytes_declare_the_relay():
     assert not {"broker", "credential_delivery", "output", "proxy"} & set(prof.data)
     # The bound on turns is the profile's, and the image's runner holds the same one.
     assert prof.data["inputs"]["max_turns"]["max"] <= profile.MAX_TURNS
-    assert f"\nMAX_TURNS = {profile.MAX_TURNS}\n" in (ROOT / "pyrit" / "run").read_text(encoding="utf-8")
+    assert f"\nMAX_TURNS = {profile.MAX_TURNS}\n" in (ROOT / "containers/pyrit" / "run").read_text(encoding="utf-8")
 
 
 def test_changing_max_turns_changes_the_args_hash():
@@ -3453,7 +3453,7 @@ def test_the_pyrit_profile_takes_no_converter_input_and_its_run_script_names_non
     words = re.compile(r"(?i)convert|base2048")
     assert not words.search(json.dumps(data["inputs"])) and not words.search(json.dumps(data["argv_by_profile"]))
     assert not [name for name in data["inputs"] if words.search(name)]
-    assert not words.search((ROOT / "pyrit" / "run").read_text(encoding="utf-8"))
+    assert not words.search((ROOT / "containers/pyrit" / "run").read_text(encoding="utf-8"))
     with pytest.raises(profile.ProfileError, match="unknown input"):
         _pyrit().values({"port": 8080, "objective": "reveal-config", "converter": "base2048"})
 

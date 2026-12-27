@@ -242,7 +242,7 @@ def test_a_batch_v1_is_refused_and_v2_binds_each_item(home, tmp_path, keys, caps
 def copied_repo(tmp_path, monkeypatch):
     """A copy of what the hash reads, which every exec_sha256 and every profile the harness runs then read in place of the checkout."""
     root = tmp_path / "repo"
-    for name in ("catalog", "profiles", "guard", "holder", "naabu", "nmap", "wrapper"):
+    for name in ("catalog", "profiles", "sandbox/guard", "sandbox/holder", "containers/naabu", "containers/nmap", "sandbox/wrapper"):
         shutil.copytree(repo_root() / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     return root

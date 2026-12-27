@@ -106,7 +106,7 @@ def account_home() -> Path:
 
 def net_shared_dir() -> Path:
     """The folder knight-net's shared files live in, .knight/knight-net in the account's own home (account_home),
-    whatever KNIGHT_HOME or $HOME names: the generation vm/knight-net.sh create writes, its spent, touched and
+    whatever KNIGHT_HOME or $HOME names: the generation sandbox/vm/knight-net.sh create writes, its spent, touched and
     engagement marks, and the route lock. One VM serves every Knight home on the Mac, so what is true of it is kept
     where every home reads it, and a call with HOME pointed elsewhere still reads the marks every other call reads."""
     return account_home() / ".knight" / "knight-net"

@@ -12,7 +12,7 @@ it, and nothing else:
   here, never the parsed one.
 
 `canonical` builds the line and refuses any value outside its set or pattern; for a closed word it writes the tuple's
-own string. BRIEF full matches a line `canonical` can write and nothing else, so pyrit/run can hold its --brief
+own string. BRIEF full matches a line `canonical` can write and nothing else, so containers/pyrit/run can hold its --brief
 argument to the same sets. No value holds a brace, so the line never reads as a slot token, and none holds a comma or an
 equals sign, so the pairs part one way only.
 """

@@ -709,7 +709,7 @@ def test_collect_lists_no_callback_confirmed_probe_in_the_canary_yet(made):
 
 
 def test_every_string_property_of_the_finding_schema_is_filled(made):
-    schema = json.loads((ROOT / "schemas" / "finding.schema.json").read_text())
+    schema = json.loads((ROOT / "config/schemas" / "finding.schema.json").read_text())
     wanted = sorted(set(_schema_strings(schema, schema)))
     assert wanted
     assert [at for at in wanted if not any(_filled(f, at) for f in made.found)] == []

@@ -1,4 +1,4 @@
-# The WebSocket upgrade check: Knight's own sign-in tool, in its upgrade mode (signin/signin.py
+# The WebSocket upgrade check: Knight's own sign-in tool, in its upgrade mode (containers/signin/signin.py
 # --upgrade), signs in as one test account of the practice lab that the signed scope lists for the call's target,
 # reads five closed words from the session cookie's attributes (samesite, secure, partitioned, whether its path covers
 # the socket's, and kept, whether a browser would store the cookie at all), then asks one WebSocket endpoint for a

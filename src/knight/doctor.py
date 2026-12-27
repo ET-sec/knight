@@ -659,12 +659,12 @@ def _re_instance() -> tuple[dict | None, Check | None]:
     except confine.ConfineError as exc:
         return None, Check("knight-re", WARN, f"{exc}; artifact calls are refused until knight-re runs")
     if inst is None:
-        return None, Check("knight-re", WARN, "not created; vm/knight-re.sh create, build, then start (artifact calls are refused until then)")
+        return None, Check("knight-re", WARN, "not created; sandbox/vm/knight-re.sh create, build, then start (artifact calls are refused until then)")
     problems = confine.config_problems(inst)
     if problems:
         return None, Check("knight-re", FAIL, "; ".join(problems))
     if inst.get("status") != "Running":
-        return None, Check("knight-re", WARN, f"{inst.get('status', 'unknown').lower()}; vm/knight-re.sh start runs it confined")
+        return None, Check("knight-re", WARN, f"{inst.get('status', 'unknown').lower()}; sandbox/vm/knight-re.sh start runs it confined")
     return inst, None
 
 
@@ -691,7 +691,7 @@ def re_vm() -> Check:
         return Check("knight-re", FAIL, str(exc))
     if profile != "run":
         why = {"none": "its host agent is not sandboxed, so the guest can reach the host and the internet",
-               "build": "it runs under the build profile, which allows the internet; restart it with vm/knight-re.sh start"}
+               "build": "it runs under the build profile, which allows the internet; restart it with sandbox/vm/knight-re.sh start"}
         return Check("knight-re", FAIL, why.get(profile, "the host agent's sandbox profile cannot be identified"))
     try:
         problems = (confine.profile_problems(inst) + confine.master_problems(inst)
@@ -699,9 +699,9 @@ def re_vm() -> Check:
     except confine.ConfineError as exc:
         return Check("knight-re", FAIL, str(exc))
     if problems:
-        return Check("knight-re", FAIL, "; ".join(problems) + "; restart it with vm/knight-re.sh start")
+        return Check("knight-re", FAIL, "; ".join(problems) + "; restart it with sandbox/vm/knight-re.sh start")
     if not confine.guest_alive(inst):
-        return Check("knight-re", FAIL, "limactl says it runs but the guest does not answer; vm/knight-re.sh stop, then start")
+        return Check("knight-re", FAIL, "limactl says it runs but the guest does not answer; sandbox/vm/knight-re.sh stop, then start")
     try:
         if confine.docker_desktop_vm_running():
             return Check("knight-re", FAIL, "Docker Desktop's VM runs beside knight-re; quit it (both do not fit in memory)")
@@ -748,7 +748,7 @@ def _net_instance() -> Check | None:
     except confine.ConfineError as exc:
         return Check("knight-net", WARN, f"{exc}; calls of a scope naming knight-net are refused until knight-net runs")
     if inst is None:
-        return Check("knight-net", WARN, "not created; vm/knight-net.sh create, build, then start (calls of a scope "
+        return Check("knight-net", WARN, "not created; sandbox/vm/knight-net.sh create, build, then start (calls of a scope "
                                          "naming knight-net are refused until then)")
     problems = confine.config_problems(inst, confine.NET)
     if problems:
@@ -841,7 +841,7 @@ def net_runtimes() -> Check:
 
 def net_images_loaded() -> Check:
     """Each image knight-net's manifest records is on knight-net's daemon, under the name a call runs it by, with the
-    id knight net images export recorded: what vm/knight-net.sh build loaded is what the export saved.
+    id knight net images export recorded: what sandbox/vm/knight-net.sh build loaded is what the export saved.
 
     Each manifest line is mapped back to its image by its tar's name (images.net_refs). A line naming no image a call
     runs now, an image a call runs that the manifest does not hold, an image knight-net does not have and one whose id
@@ -874,7 +874,7 @@ def _net_images_check() -> Check:
         refs = images.net_refs()
     except images.ImageError as exc:
         return Check(name, FAIL, str(exc))
-    reload = "; run knight net images export, then vm/knight-net.sh build"
+    reload = "; run knight net images export, then sandbox/vm/knight-net.sh build"
     problems = []
     for _, file, recorded in rows:
         ref = refs.pop(file, None)

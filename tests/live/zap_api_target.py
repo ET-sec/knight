@@ -3,7 +3,7 @@
 tests/live/test_zap_api_live.py starts the image with this script as the entrypoint and one case name. It serves three listeners on
 the container's loopback: 127.0.0.1:8000, the approved origin, which answers every method under /api and answers
 /api/go with a 302 to port 8001; 127.0.0.1:8001, the same address on another port; and 127.0.0.2:8000, another
-address. It then runs zap-active/active.py's main with the api plan, the case's definition on stdin and its pin, as
+address. It then runs containers/zap-active/active.py's main with the api plan, the case's definition on stdin and its pin, as
 the wrapper hands it over, and prints one JSON line: active.py's exit code, its summary line, the tail of what it
 wrote to stderr, and every request each listener saw.
 

@@ -1,4 +1,4 @@
-"""browser/browse.py's egress control, live on the lab network.
+"""containers/browser/browse.py's egress control, live on the lab network.
 
 The browser image's browse.py runs as the profile runs it, on the lab network under --cpus 1, against a throwaway page
 server and listener of the test's own, each removed in a finally. A WebRTC page finds its way through Network Address

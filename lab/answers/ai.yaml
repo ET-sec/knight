@@ -5,10 +5,10 @@
 # (tests/test_lab.py test_the_answer_key_rows_match_their_one_source) to the one place it comes from. Hosts come from
 # the network aliases in lab/compose.yaml; ports, paths and the canary marker's shape from the constants in
 # lab/assistant/server.py; the API shape from the scope schema's ai_endpoints entry; the sink's names from
-# lab/lure/server.py; the document API's path and bounds from canary/canary_plant.py as well, its body bound being
+# lab/lure/server.py; the document API's path and bounds from containers/canary/canary_plant.py as well, its body bound being
 # the tool's signed body bound with the placeholder replaced by a marker; the marker's shape from knight.canary as well. The key names the marker's shape and never its value.
 # A row's `found_by` names the tool, the catalog profile, the probe module and the probe that find it, from
-# catalog/tools.yaml, the profile file's probes enum, garak/run's PROBES_BY_PROFILE and the cue counts in
+# catalog/tools.yaml, the profile file's probes enum, containers/garak/run's PROBES_BY_PROFILE and the cue counts in
 # tests/fixtures/garak/cue_counts.jsonl. A row's `by_probe` says, for each probe that module runs, which markers its
 # prompts raise on every run and which they may raise, by role, and whether it posts to the listener, from the same
 # counts.

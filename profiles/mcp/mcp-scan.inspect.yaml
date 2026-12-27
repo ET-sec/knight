@@ -3,8 +3,8 @@
 # tools, prompts and resources, against the one server the signed scope lists
 # for the call's target and port. Field reference: docs/tools/mcp.md.
 #
-# Built by Knight from agent-scan/ (snyk-agent-scan 0.6.11 from its pinned
-# wheel). The run script, agent-scan/run, is the entrypoint: no shell runs.
+# Built by Knight from containers/agent-scan/ (snyk-agent-scan 0.6.11 from its pinned
+# wheel). The run script, containers/agent-scan/run, is the entrypoint: no shell runs.
 # It takes the four typed arguments below, each once, builds the one direct
 # server entry the tool takes from them, so no config file comes in, and runs
 # inspect alone with no token, so nothing is sent to Snyk's service. No mode

@@ -130,7 +130,7 @@ def test_a_verified_finding_is_one_fail_result_at_a_level_by_severity(home, sign
     # ZAP's risk for the CSP rule is medium, which SARIF reads as a warning.
     assert f["severity"]["risk"] == "medium" and r["level"] == "warning"
     # Every risk the finding schema allows has a level, and each level is one SARIF defines.
-    enum = json.loads((ROOT / "schemas" / "finding.schema.json").read_text())["$defs"]["severity_web"]["properties"]["risk"]["enum"]
+    enum = json.loads((ROOT / "config/schemas" / "finding.schema.json").read_text())["$defs"]["severity_web"]["properties"]["risk"]["enum"]
     assert set(sarif().LEVELS) == set(enum)
     assert set(sarif().LEVELS.values()) <= {"none", "note", "warning", "error"}
     assert sarif().LEVELS["high"] == "error" and sarif().LEVELS["low"] == "note"

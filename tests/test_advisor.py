@@ -329,7 +329,7 @@ def test_a_pattern_must_match_the_whole_value(v):
 
 
 def test_the_schema_file_is_the_schema_in_code():
-    on_disk = json.loads((ROOT / "schemas" / "advisor-proposals.schema.json").read_text(encoding="utf-8"))
+    on_disk = json.loads((ROOT / "config/schemas" / "advisor-proposals.schema.json").read_text(encoding="utf-8"))
     assert on_disk == advisor.PROPOSAL_SCHEMA
     assert advisor.PROPOSAL_SCHEMA["properties"]["proposals"]["maxItems"] == advisor.MAX_PROPOSALS == 5
 

@@ -631,7 +631,7 @@ def test_a_table_that_does_not_load_leaves_every_module_importable(tmp_path):
     # A checkout whose table has an unknown kind: importing the command line must not fail, or knight halt and knight
     # doctor would stop before main runs. The table is read, and refused, when the verifier or the replay parser needs it.
     shutil.copytree(ROOT / "src" / "knight", tmp_path / "src" / "knight", ignore=shutil.ignore_patterns("__pycache__", "_resources"))
-    for name in ("policy/gate.rego", "schemas/finding.schema.json"):
+    for name in ("policy/gate.rego", "config/schemas/finding.schema.json"):
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(ROOT / name, tmp_path / name)
     (tmp_path / ".git").write_text("gitdir: elsewhere\n")
@@ -660,7 +660,7 @@ def test_a_table_that_does_not_load_leaves_every_module_importable(tmp_path):
 
 def test_a_row_whose_drop_reason_could_outgrow_the_schema_is_refused():
     # A not_reproduced reason names every missed criterion for every send, in the table's words. A row whose reason could
-    # run past the 512 characters schemas/finding.schema.json allows a verification reason would write a verdict the
+    # run past the 512 characters config/schemas/finding.schema.json allows a verification reason would write a verdict the
     # reader then refuses for good, so the table check refuses the row first.
     kinds = web.table().kinds
     doc = copy.deepcopy(web.table().doc)
@@ -726,7 +726,7 @@ def test_a_body_marker_is_found_missed_or_left_unjudged_when_the_body_was_cut(mo
 def test_the_schema_bounds_of_replays_follow_the_sends_constant():
     # A finding/2 web block lists the replay entries a verdict rests on, each with the sends it carried, and the sends
     # add up to the number a verdict needs: no entry carries more than web.SENDS, and no list holds more entries.
-    schema = json.loads((ROOT / "schemas" / "finding.schema.json").read_text(encoding="utf-8"))
+    schema = json.loads((ROOT / "config/schemas" / "finding.schema.json").read_text(encoding="utf-8"))
     replays = schema["$defs"]["reproduce_web"]["properties"]["replays"]
     sends = replays["items"]["properties"]["sends"]
     assert (sends["minimum"], sends["maximum"]) == (1, web.SENDS)
@@ -756,10 +756,10 @@ def test_a_path_the_replay_tool_would_refuse_is_not_replayable():
 
 
 def replay_tool():
-    """The replay tool loaded as tests/test_replay.py loads it, from replay/replay.py; src/knight never imports it."""
+    """The replay tool loaded as tests/test_replay.py loads it, from containers/replay/replay.py; src/knight never imports it."""
     import importlib.util
 
-    spec = importlib.util.spec_from_file_location("replay_tool", ROOT / "replay" / "replay.py")
+    spec = importlib.util.spec_from_file_location("replay_tool", ROOT / "containers/replay" / "replay.py")
     mod = importlib.util.module_from_spec(spec)
     before = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
@@ -1668,7 +1668,7 @@ def test_request_bytes_with_a_body_bind_the_content_type_and_length():
 
 # --- A blind finding confirmed by an out-of-band application security testing (OAST) callback -------
 # A blind-class ZAP active alert (web.callback in the table) carries no reply a replay could read; it is confirmed only
-# when the lab application calls back to Knight's own listener (oast/listener.py) carrying the call's own token, and the
+# when the lab application calls back to Knight's own listener (containers/oast/listener.py) carrying the call's own token, and the
 # confirmed verdict cites the audit chain entry that recorded the interaction. An interaction whose token matches no live
 # call, a stray or a spoofed callback, is recorded by the listener and never confirms a finding (hazard C). The real
 # wiring of ZAP's correlation id into Knight's per-call token, and the harness that hands the listener's interactions to
@@ -1709,8 +1709,8 @@ def test_the_callback_token_shape_is_the_scanners_uuid_and_the_homes_agree():
             sys.dont_write_bytecode = before
         return mod
 
-    listener, beacon = load("oast/listener.py"), load("lab/oast/server.py")
-    assert not (ROOT / "oast" / "__pycache__").exists() and not (ROOT / "lab" / "oast" / "__pycache__").exists()
+    listener, beacon = load("containers/oast/listener.py"), load("lab/oast/server.py")
+    assert not (ROOT / "containers/oast" / "__pycache__").exists() and not (ROOT / "lab" / "oast" / "__pycache__").exists()
     assert web.CALLBACK_TOKEN.pattern == parse.CALLBACK_TOKEN.pattern
     good = "cafecafe-cafe-cafe-cafe-cafecafecafe"  # gitleaks:allow
     assert parse.CALLBACK_TOKEN.fullmatch(good) and web.CALLBACK_TOKEN.fullmatch(good)
@@ -2057,7 +2057,7 @@ SNAP_MARK_ONLY = {k: v for k, v in SNAP.items() if k != "end"}  # a listener blo
 
 
 def raw_log(*tokens):
-    """A listener's log as oast/listener.py writes it, as bytes: one line per interaction, index 0 first."""
+    """A listener's log as containers/oast/listener.py writes it, as bytes: one line per interaction, index 0 first."""
     return b"".join(json.dumps({"v": 1, "index": n, "proto": "http", "method": "GET", "token": token, "interaction_sha256": f"{n:064x}", "bytes": 103},
                                separators=(",", ":")).encode() + b"\n" for n, token in enumerate(tokens))
 
@@ -2719,7 +2719,7 @@ USES_PROBLEM = ("uses holds path, an origin form path of at most 1024 characters
         {"path": "/api/coupons/uses", "member": 7}, {"path": 7, "member": "uses"})],
 ])
 def test_a_race_row_the_judge_cannot_use_is_refused(change, problem):
-    kinds = web.schema_kinds(json.loads((ROOT / web.FINDING_SCHEMA).read_text(encoding="utf-8")))
+    kinds = web.schema_kinds(json.loads((ROOT / web.FINDING_SCHEMA_PATH).read_text(encoding="utf-8")))
     assert web.table_problems(race_doc(), kinds) == []
     assert web.table_problems(race_doc(**change), kinds) == [f"{web.TABLE_PATH}: race.coupon_redeem: {problem}"]
     two = race_doc()
@@ -2750,7 +2750,7 @@ def without_uses(monkeypatch):
 
 
 def test_a_race_row_may_name_a_read_of_the_actions_uses():
-    kinds = web.schema_kinds(json.loads((ROOT / web.FINDING_SCHEMA).read_text(encoding="utf-8")))
+    kinds = web.schema_kinds(json.loads((ROOT / web.FINDING_SCHEMA_PATH).read_text(encoding="utf-8")))
     assert web.table_problems(race_doc(uses=dict(USES)), kinds) == []
     assert web.table_problems(race_doc(uses={"path": "/api/coupons/uses?x=1", "member": "_n0"}), kinds) == []
     # A path of exactly 1024 characters is taken, as the tool takes it.
@@ -2859,8 +2859,8 @@ def test_a_table_without_the_race_part_judges_no_race_and_a_broken_one_stops_the
     doc = yaml.safe_load((ROOT / web.TABLE_PATH).read_text(encoding="utf-8"))
     records = race_copies((200, REDEEMED), (200, REDEEMED))
     (tmp_path / "catalog").mkdir()
-    (tmp_path / "schemas").mkdir()
-    shutil.copy(ROOT / web.FINDING_SCHEMA, tmp_path / web.FINDING_SCHEMA)
+    (tmp_path / "config/schemas").mkdir(parents=True)
+    shutil.copy(ROOT / web.FINDING_SCHEMA_PATH, tmp_path / web.FINDING_SCHEMA_PATH)
     try:
         with monkeypatch.context() as patch:
             patch.setattr(web, "_root", lambda: tmp_path)

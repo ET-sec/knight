@@ -1680,7 +1680,7 @@ def test_a_close_whose_ml_dsa_half_does_not_hold_is_refused_before_the_passkey_i
 def secret_forms(secret: bytes) -> list[bytes]:
     """`secret` as a writer could leak it: raw; percent-encoded as quote writes it and with every byte escaped, in upper
     and in lower case; and base64 in both alphabets as the stable core at each of the three offsets a prefix can leave
-    it at, which a padded, an unpadded and an embedded copy each hold (broker/serve.py base64_cores)."""
+    it at, which a padded, an unpadded and an embedded copy each hold (sandbox/broker/serve.py base64_cores)."""
     forms = [secret, urllib.parse.quote_from_bytes(secret, safe="").encode("ascii"),
              "".join(f"%{b:02X}" for b in secret).encode("ascii"), "".join(f"%{b:02x}" for b in secret).encode("ascii")]
     for offset in (0, 1, 2):

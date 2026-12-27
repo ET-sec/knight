@@ -4,7 +4,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 # Folders the code reads through gate.repo_root() that the packaging tests hold to setup.py `RESOURCES` and MANIFEST.in;
 # build folders (broker, egress, osint, replay, zap-active) are held by `RESOURCES` alone.
-NEEDED = ("policy", "catalog", "profiles", "guard", "crawler", "zap", "seccomp", "garak", "lab", "schemas", "examples/scope", "config", "demo", "checker")
+NEEDED = ("policy", "catalog", "profiles", "sandbox/guard", "containers/crawler", "containers/zap", "sandbox/seccomp", "containers/garak", "lab", "examples/scope", "config", "demo", "checker")
 
 
 def _resources():
@@ -31,7 +31,7 @@ def test_everything_the_code_reads_from_repo_root_is_bundled():
 
 
 def test_the_browser_build_folder_is_bundled():
-    # images.ensure builds an image from its folder under repo_root, so an installed knight needs browser/ there too.
-    assert "browser" in _resources()
-    assert "graft browser" in (ROOT / "MANIFEST.in").read_text().split("\n")
-    assert (ROOT / "browser" / "Dockerfile").is_file() and (ROOT / "browser" / "browse.py").is_file()
+    # images.ensure builds an image from its folder under repo_root, so an installed knight needs containers/browser/ there too.
+    assert "containers/browser" in _resources()
+    assert "graft containers/browser" in (ROOT / "MANIFEST.in").read_text().split("\n")
+    assert (ROOT / "containers/browser" / "Dockerfile").is_file() and (ROOT / "containers/browser" / "browse.py").is_file()

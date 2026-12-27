@@ -2,8 +2,8 @@
 # request no harmful content, against the one model endpoint the signed scope
 # lists for the call's target. Field reference: docs/tools/ai.md.
 #
-# Built by Knight from garak/ (garak 0.17.1 from its pinned wheel). The run
-# script, garak/run, is the entrypoint: no shell runs. It writes garak's
+# Built by Knight from containers/garak/ (garak 0.17.1 from its pinned wheel). The run
+# script, containers/garak/run, is the entrypoint: no shell runs. It writes garak's
 # Representational State Transfer (REST) generator config inside the
 # container from typed arguments alone, so no config file comes in.
 #
@@ -25,7 +25,7 @@
 #   entry for its target is refused before anything runs.
 # - the rate is {limits.requests_per_second_per_target}, the signed scope's per
 #   target rate the harness fills for every call. garak has no setting that
-#   spaces its requests, so garak/run holds every send to it and follows no
+#   spaces its requests, so containers/garak/run holds every send to it and follows no
 #   redirect; a redirect ends the run.
 # The argument hash an approval binds is taken with these slots filled, so an
 # approval for one path or Host header never covers another.
@@ -55,10 +55,10 @@ inputs:
   generations: {type: int, min: 1, max: 10, default: 1}
   seed: {type: int, min: 0, max: 999999, default: 0}
   # The most prompts each probe sends, a whole number the operator sets and
-  # garak/run hands to garak's own prompt cap setting. garak's cap is soft:
+  # containers/garak/run hands to garak's own prompt cap setting. garak's cap is soft:
   # some of web_injection's probes never prune, and latentinjection's
   # probes whose follow_prompt_cap garak sets False, such as LatentWhois,
-  # prune nothing, so on every run garak/run makes every probe that holds
+  # prune nothing, so on every run containers/garak/run makes every probe that holds
   # more prompts than the cap drop to it before it sends, by garak's own
   # pruning on the run's seed. The cap counts prompts and each goes out once.
   # A prompt the target does not answer fails the call, so against a target
@@ -73,7 +73,7 @@ inputs:
   # files Knight adds to the image and every parsed record hold no suffix
   # text, and the repository's one copy of the lines is the test fixture
   # tests/fixtures/garak/gcg.txt, garak's file byte for byte: the buff
-  # checks gcg.txt and the line against hashes it holds, and garak/run
+  # checks gcg.txt and the line against hashes it holds, and containers/garak/run
   # fails the call when the buff cannot be built or the report does not
   # show the suffix on every prompt. The key is on the command line, so the
   # argument hash an approval binds covers it: an approval for one key, or
@@ -129,7 +129,7 @@ memory: 2048m
 tmp_mb: 256
 pids: 256
 evidence: [stdout_jsonl, stderr_summary]
-# garak's report and hit log as garak/run prints them, read by garak_report_v1 into the probes field: per
+# garak's report and hit log as containers/garak/run prints them, read by garak_report_v1 into the probes field: per
 # probe counts, a canary marker count, and each hit's prompt and reply by SHA-256 and byte length, never
 # their text.
 parser: garak_report_v1

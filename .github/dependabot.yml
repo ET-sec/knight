@@ -24,46 +24,46 @@ updates:
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
-  # The crawler's lock file, compiled from requirements.in with hashes (crawler/README.md).
+  # The crawler's lock file, compiled from requirements.in with hashes (containers/crawler/README.md).
   - package-ecosystem: pip
-    directory: /crawler
+    directory: /containers/crawler
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
-  # garak's lock file, compiled from requirements.in with hashes (garak/README.md).
+  # garak's lock file, compiled from requirements.in with hashes (containers/garak/README.md).
   - package-ecosystem: pip
-    directory: /garak
+    directory: /containers/garak
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
-  # Snyk Agent Scan's lock file, compiled from requirements.in with hashes (agent-scan/README.md).
+  # Snyk Agent Scan's lock file, compiled from requirements.in with hashes (containers/agent-scan/README.md).
   - package-ecosystem: pip
-    directory: /agent-scan
+    directory: /containers/agent-scan
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
-  # PyRIT's lock file, compiled from requirements.in and overrides.txt with hashes (pyrit/README.md).
+  # PyRIT's lock file, compiled from requirements.in and overrides.txt with hashes (containers/pyrit/README.md).
   - package-ecosystem: pip
-    directory: /pyrit
+    directory: /containers/pyrit
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
-  # The recording relay's lock file, h11 alone by the wheel's hash (proxy/requirements.txt).
+  # The recording relay's lock file, h11 alone by the wheel's hash (sandbox/proxy/requirements.txt).
   - package-ecosystem: pip
-    directory: /proxy
+    directory: /sandbox/proxy
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
-  # naabu is built from source against this module file (naabu/Dockerfile).
+  # naabu is built from source against this module file (containers/naabu/Dockerfile).
   - package-ecosystem: gomod
-    directory: /naabu
+    directory: /containers/naabu
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
-  # The in-image wrapper's module (wrapper/README.md). It lists no requirement today, so this entry proposes
+  # The in-image wrapper's module (sandbox/wrapper/README.md). It lists no requirement today, so this entry proposes
   # nothing until one is added, and check_repo.py fails a requirement there.
   - package-ecosystem: gomod
-    directory: /wrapper
+    directory: /sandbox/wrapper
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
@@ -82,19 +82,19 @@ updates:
   # folder cannot be forgotten.
   - package-ecosystem: docker
     directories:
-      - /agent-probe
-      - /agent-scan
-      - /api-map
-      - /broker
-      - /browser
-      - /canary
-      - /confirm
-      - /crawler
-      - /egress
-      - /garak
-      - /guard
-      - /holder
-      - /invoke-atomic
+      - /containers/agent-probe
+      - /containers/agent-scan
+      - /containers/api-map
+      - /sandbox/broker
+      - /containers/browser
+      - /containers/canary
+      - /containers/confirm
+      - /containers/crawler
+      - /sandbox/egress
+      - /containers/garak
+      - /sandbox/guard
+      - /sandbox/holder
+      - /containers/invoke-atomic
       - /lab/accounts
       - /lab/agents
       - /lab/apishop
@@ -106,21 +106,21 @@ updates:
       - /lab/lure
       - /lab/oast
       - /lab/staging
-      - /mcp-call
-      - /mcpfuzz
-      - /naabu
-      - /nmap
-      - /nuclei
-      - /oast
-      - /osint
-      - /proxy
-      - /pyrit
-      - /replay
-      - /signin
-      - /smugglex
-      - /wcvs
-      - /zap
-      - /zap-active
+      - /containers/mcp-call
+      - /containers/mcpfuzz
+      - /containers/naabu
+      - /containers/nmap
+      - /containers/nuclei
+      - /containers/oast
+      - /containers/osint
+      - /sandbox/proxy
+      - /containers/pyrit
+      - /containers/replay
+      - /containers/signin
+      - /containers/smugglex
+      - /containers/wcvs
+      - /containers/zap
+      - /containers/zap-active
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }

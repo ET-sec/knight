@@ -1,7 +1,7 @@
 """The in-image wrapper's Go codec reads every golden frame vector, so a vector added on the Python side gets a Go row.
 
 tests/fixtures/frames/ and its manifest.json are the frame format's one source (src/knight/frames.py). The Go
-test in wrapper/frames/frames_test.go reads each vector through that manifest, and names each one once in its
+test in sandbox/wrapper/frames/frames_test.go reads each vector through that manifest, and names each one once in its
 goldenRows table, as tests/test_frames.py names them in VECTORS. This test holds the table to the manifest and
 the folder, so a vector added without a Go row fails here, in the Python suite, as well as in the Go steps of the repo-checks job.
 """
@@ -14,7 +14,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 FIXTURES = REPO / "tests" / "fixtures" / "frames"
-GO_TEST = REPO / "wrapper" / "frames" / "frames_test.go"
+GO_TEST = REPO / "sandbox/wrapper" / "frames" / "frames_test.go"
 TABLE = re.compile(r"^var goldenRows = \[\]string\{\n(.*?)^\}", re.MULTILINE | re.DOTALL)
 
 

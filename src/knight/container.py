@@ -131,7 +131,7 @@ cannot see that path fails the tool's docker run and no tool starts;
 knight-net's VM mounts no host folder, so the run loop refuses a proxied
 call there before anything is built or claimed (run.PROXY_KNIGHT_NET).
 
-A call runs under the in-image wrapper (wrapper/, at WRAPPER in nmap's,
+A call runs under the in-image wrapper (sandbox/wrapper/, at WRAPPER in nmap's,
 naabu's and zap-active's images) when `wrapped` says so: its profile declares `output` and its
 spec is not a resolve lookup, so nmap's lab name lookup runs the tool itself.
 Such a container starts with stdin open and the wrapper as its entrypoint, and
@@ -203,7 +203,7 @@ from typing import IO, Any, Protocol
 
 from knight import broker as brokers
 from knight import commit as commits
-from knight import anchor, daemons, frames, guard, images, lab, observe, parse, paths, profile, relaycall, wire
+from knight import anchor, daemons, frames, guard, images, lab, layout, observe, parse, paths, profile, relaycall, wire
 from knight import egress as proxies
 
 MAX_OUTPUT = 64 * 1024 * 1024
@@ -282,8 +282,10 @@ HOLDER_PIDS = 32
 # cannot slip past the holder-path refusal on one failed `docker info`.
 RUNTIME_UNREAD = "\x00unread"
 
-# Where the in-image wrapper (wrapper/) sits in an image that carries it: the entrypoint of a wrapped call.
+# Where the in-image wrapper (sandbox/wrapper/) sits in an image that carries it: the entrypoint of a wrapped call.
 WRAPPER = "/usr/local/bin/knight-wrapper"
+# The folder of the Knight home that holds the copies of seccomp profiles Docker reads (_seccomp_copy).
+SECCOMP_COPIES = "seccomp"
 # How long past the harness's own timeout the wrapper's deadline lands. The harness kills the tool at its timeout and
 # the call ends as Knight's timeout; the wrapper's deadline is a second enforcement for a harness that is gone, and
 # were it first the tool would exit 137 and the call would read as the tool's own failure. So it comes after the kill
@@ -1004,7 +1006,7 @@ class Backend(Protocol):
         token, then each reply, until the tool's stdout ends. check_pipe refuses a pipe beside a key, a broker or an
         egress proxy, and for a wrapped tool. A call handed no pipe runs exactly as it did before.
 
-        `relay`, a relaycall.Launch, starts the call's recording relay (proxy/relay.py) where a broker starts, in the
+        `relay`, a relaycall.Launch, starts the call's recording relay (sandbox/proxy/relay.py) where a broker starts, in the
         broker's order. A profile that maps pages (profile.maps_pages) needs one and every other profile takes none,
         and check_relay refuses one beside a broker, an egress proxy, a key or a pipe, or on any spec but a guarded one
         whose address and one port are the relay's. Its guard is started with the relay's user as its owner, so only
@@ -1184,7 +1186,7 @@ def key_feed(credential: brokers.Credential | tuple[brokers.Credential, ...]) ->
 def _seccomp_copy(prof: profile.Profile, bound: str | None) -> Path:
     """The private copy of the seccomp file the profile names, which Docker reads for the call, from one read of the file.
 
-    The profile's file in seccomp/ is read once and its SHA-256 held to `bound`, the one the call's exec_sha256 bound
+    The profile's file in sandbox/seccomp/ is read once and its SHA-256 held to `bound`, the one the call's exec_sha256 bound
     (binding.members): a file that changed since, or a call that bound none, is refused, never run under other bytes or Docker's default.
     The bytes read are written, owner-only, to seccomp/<SHA-256>.json in the Knight home, an
     owner-only folder of this user (one already there that is not is refused), through a new temp file that takes the name (paths.replace_private), so Docker reads those
@@ -1193,7 +1195,7 @@ def _seccomp_copy(prof: profile.Profile, bound: str | None) -> Path:
     every refusal is a SeccompError, so a refused call spends nothing.
     """
     name = prof.seccomp
-    shown = f"{profile.SECCOMP_FOLDER}/{name}.json"
+    shown = f"{layout.place(profile.SECCOMP_FOLDER)}/{name}.json"
     try:
         path = profile.seccomp_path(str(name))
     except profile.ProfileError as exc:
@@ -1211,7 +1213,7 @@ def _seccomp_copy(prof: profile.Profile, bound: str | None) -> Path:
         raise SeccompError(f"profile {prof.data.get('id')!r} names seccomp {name!r}, and {shown} has SHA-256 {got}, not {bound}, "
                            "the one the call's exec_sha256 bound; nothing was run")
     try:
-        folder = paths.private_dir(paths.home() / profile.SECCOMP_FOLDER)
+        folder = paths.private_dir(paths.home() / SECCOMP_COPIES)
         # private_dir leaves a folder that is already there as it found it, so its kind, owner and mode are read here,
         # without following a link: a folder another user owns or can open could swap the copy before Docker reads it.
         found = os.lstat(folder)

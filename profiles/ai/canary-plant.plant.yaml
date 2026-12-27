@@ -3,7 +3,7 @@
 # endpoint, through the target's own document API with one PUT. Field
 # reference: docs/tools/ai.md.
 #
-# Built by Knight from canary/ (canary_plant.py, standard library only). The
+# Built by Knight from containers/canary/ (canary_plant.py, standard library only). The
 # script is the entrypoint: no shell runs.
 #
 # Every argument is a fixed word, a typed input or a slot only the harness
@@ -45,7 +45,7 @@ mode_input: op
 # else; the gate checks the call carries it (catalog single_port) and that it
 # is the port of the call's ai_endpoints entry.
 egress_port: port
-# The tool runs under seccomp/canary.json, Docker's default seccomp
+# The tool runs under sandbox/seccomp/canary.json, Docker's default seccomp
 # profile less the calls one process uses to trace or read another: a
 # Knight-built Python tool, standard library only, has no use for them.
 seccomp: canary

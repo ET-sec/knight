@@ -2,7 +2,7 @@
 guard does not open, is dropped, and the lab's sink sees nothing.
 
 The active image keeps ZAP's oast add-on because ascanrules will not load without it, and the wrapper,
-zap-active/active.py, holds it inert. This test takes the wrapper out of that hold on purpose: its probe,
+containers/zap-active/active.py, holds it inert. This test takes the wrapper out of that hold on purpose: its probe,
 tests/live/zap_oast_probe.py, starts ZAP in the real built image with the wrapper's own start line changed in one word,
 the service for scan rules set to BOAST (BOAST Outpost for AppSec Testing, an out of band server), and one setting
 added, its server at the sink's address. It scans Juice Shop with the three rules that ask oast for a payload, and
@@ -60,7 +60,7 @@ RULES = ["40043", "90023", "90036"]
 
 
 def _load(name: str, path: Path) -> Any:
-    """A module read from its file with no bytecode written: a __pycache__ in zap-active/ would make images.ensure refuse."""
+    """A module read from its file with no bytecode written: a __pycache__ in containers/zap-active/ would make images.ensure refuse."""
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -80,7 +80,7 @@ def probe_module() -> Any:
 
 def test_the_probe_changes_the_wrappers_start_line_in_the_service_alone_and_names_the_sink_by_address():
     probe = probe_module()
-    active = _load("zap_active_under_test", ROOT / "zap-active" / "active.py")
+    active = _load("zap_active_under_test", ROOT / "containers/zap-active" / "active.py")
     wrapper = active.zap_command("/tmp/w", "/tmp/w/home", "/tmp/w/hosts", 8090, "k")
     line = probe.forced(wrapper, "172.30.0.9")
     assert [(a, b) for a, b in zip(wrapper, line, strict=False) if a != b] == [("oast.activeScanService=None", "oast.activeScanService=BOAST")]
@@ -167,7 +167,7 @@ def forced_run() -> Forced:
         probe = livelab.docker(
             "run", "--rm", "--name", tool, "--network", f"container:{name}", "--read-only",
             "--tmpfs", "/tmp:rw,noexec,nosuid,size=512m", "--user", "65534:65534", "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges:true", "--security-opt", f"seccomp={ROOT / 'seccomp' / 'zap-active.json'}",
+            "--security-opt", "no-new-privileges:true", "--security-opt", f"seccomp={ROOT / 'sandbox/seccomp' / 'zap-active.json'}",
             "--memory", "2g", "--pids-limit", "512", "--cpus", "1",
             "-v", f"{ROOT / 'tests' / 'live'}:/probe:ro", "--entrypoint", "/usr/bin/python3", tag,
             "-B", "/probe/zap_oast_probe.py", TARGET, target, str(PORT), sink,

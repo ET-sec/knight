@@ -1,7 +1,7 @@
 """knight-net's route off the lab, from the Mac's side, as assertions.
 
-Runs on a Mac with the CyberLab volume open and knight-net started by `vm/knight-net.sh start`, under knight-net's own
-run profile (vm/sandbox-net-run.sb). Opt in with KNIGHT_NET_TESTS=1, and name the target with
+Runs on a Mac with the CyberLab volume open and knight-net started by `sandbox/vm/knight-net.sh start`, under knight-net's own
+run profile (sandbox/vm/sandbox-net-run.sb). Opt in with KNIGHT_NET_TESTS=1, and name the target with
 KNIGHT_NET_EGRESS_TARGET=<IPv4 address>:<port>: a web listener of the owner's own, started for this module alone on a
 high port of a host off this Mac (another machine, at an address of its own), never a service that host already runs
 and never a public host (decision 3 of plan r2). It answers every GET with one line, the value of
@@ -15,12 +15,11 @@ skips without the target and the banner. Nothing here dials a public address: th
 relay refuses before any dial, ports and addresses no turn names, and 192.0.2.1, a documentation address that carries
 no packet anywhere if a refusal were ever missed.
 
-The guest side is a container on knight-net's daemon, the alpine image vm/provision-net.sh pulls: its connections leave
+The guest side is a container on knight-net's daemon, the alpine image sandbox/vm/provision-net.sh pulls: its connections leave
 the guest through the rootless daemon's network process (rootlesskit with gvisor-tap-vsock), the path the turn rewrites
 (the Mac's check 4). The route is the one the run loop opens (daemons.open_route and close_route), with the real relay
 under its own profile and the real turn. A full `knight run` of the browse and replay.race profiles off the lab is not
-in this module; the live probes planned before that road opens are to cover a browse call's recording proxy through the
-route.
+in this module; the live probes planned before that road opens are to cover a browse call's recording proxy through the route.
 """
 
 from __future__ import annotations
@@ -40,8 +39,8 @@ pytestmark = pytest.mark.skipif(
     reason="set KNIGHT_NET_TESTS=1 on a Mac with knight-net running",
 )
 
-VM = Path(__file__).resolve().parents[2] / "vm"
-# Pinned by index digest; vm/provision-net.sh pulls exactly this while the build profile allows it.
+VM = Path(__file__).resolve().parents[2] / "sandbox/vm"
+# Pinned by index digest; sandbox/vm/provision-net.sh pulls exactly this while the build profile allows it.
 ALPINE = "alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a"
 # Lima's host alias in the guest, where the turn sends the approved address and port.
 ALIAS = "192.168.5.2"
@@ -54,10 +53,10 @@ BURST = 8
 def net():
     inst = confine.instance(confine.NET)
     if inst is None or inst.get("status") != "Running":
-        pytest.fail("knight-net is not running; vm/knight-net.sh start")
+        pytest.fail("knight-net is not running; sandbox/vm/knight-net.sh start")
     found = daemons.knight_net()
     if found is None:
-        pytest.fail(f"knight-net's docker socket {daemons.knight_net_socket()} is not there; vm/knight-net.sh start")
+        pytest.fail(f"knight-net's docker socket {daemons.knight_net_socket()} is not there; sandbox/vm/knight-net.sh start")
     return found
 
 

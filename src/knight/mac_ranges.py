@@ -14,7 +14,7 @@ from typing import Any
 from knight import addresses
 
 # On a Mac every lanes daemon is a Linux VM, and Colima's is Lima's, whose user-mode network maps 192.168.5.2
-# (host.lima.internal) to the Mac's own loopback (docs/research/06-build-review.md, vm/probes/no-route.sh). No
+# (host.lima.internal) to the Mac's own loopback (docs/research/06-build-review.md, sandbox/vm/probes/no-route.sh). No
 # interface of the Mac shows that network, so authorize.host_networks never lists it, and a scope that covers it would
 # open the operator's own services. On Linux 192.168.5.0/24 is a common office network, and a client's reach there is
 # never cut in silence, so these rows are read on macOS alone (never_kind's `platform`). The gate holds the same rows

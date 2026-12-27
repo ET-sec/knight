@@ -20,7 +20,7 @@
 # parameter of the URL path and of Location among them, and reads the capture
 # with the body as text and as base64.
 #
-# The browse profile's capture (browser/browse.py) omits every body, and
+# The browse profile's capture (containers/browser/browse.py) omits every body, and
 # Playwright writes the page's title, the status text, the redirect target,
 # the server's address and its own failure text beside each exchange. The
 # parser reads none of them. tests/injection/test_injection.py feeds each

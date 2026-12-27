@@ -146,15 +146,15 @@ def test_the_wrapper_docs_say_what_slice_3_6_built():
         assert phrase in wrapped[0], f"the wrapper sentence of docs/architecture.md does not say {phrase!r}"
     # docs/runtime.md: the shell script is the VM wrapper everywhere, defined beside the in-image wrapper it is not.
     runtime = (ROOT / "docs" / "runtime.md").read_text()
-    assert not re.search(r"(?i)\bthe wrapper\b", runtime), "docs/runtime.md says the wrapper where it means vm/knight-re.sh"
-    assert "the VM wrapper (`vm/knight-re.sh`" in runtime and "in-image wrapper" in runtime
+    assert not re.search(r"(?i)\bthe wrapper\b", runtime), "docs/runtime.md says the wrapper where it means sandbox/vm/knight-re.sh"
+    assert "the VM wrapper (`sandbox/vm/knight-re.sh`" in runtime and "in-image wrapper" in runtime
     seventh = runtime.split("## 7. Operator rules", 1)[1].split("\n## ", 1)[0]
     assert "preload" not in seventh and "knight tools bake" not in seventh
     # docs/tools/scout.md: the builder raise names every place a Go release lives, and the output paragraph says frames
     # arrive as the capture reads them.
     scout = (ROOT / "docs" / "tools" / "scout.md").read_text()
     builder = next(line for line in scout.splitlines() if line.startswith("- **The wrapper's Go builder.**"))
-    for phrase in ("`go-version`", "`wrapper/go.mod`", "`tests/fixtures/binding/exec_sha256.json`", "`knight tools scan`"):
+    for phrase in ("`go-version`", "`sandbox/wrapper/go.mod`", "`tests/fixtures/binding/exec_sha256.json`", "`knight tools scan`"):
         assert phrase in builder, f"the wrapper builder bullet does not say {phrase!r}"
     output = next(line for line in scout.splitlines() if line.startswith("The real nmap and naabu profiles end with"))
     assert "as it arrives" in output and "kill frame" in output and "final frame" in output
@@ -167,8 +167,8 @@ def test_the_wrapper_docs_say_what_slice_3_6_built():
     for phrase in ("`check_go_sources`", "`GO_FOLDERS`", "Dependabot", "decision 0041", "`.github/CODEOWNERS`", "`import \"C\"`"):
         assert phrase in module, f"the Go module steps do not say {phrase!r}"
     digest = go.split("### Refreshing the builder digest", 1)[1]
-    for phrase in ("`naabu/Dockerfile`", "`nmap/Dockerfile`", "`tests/live/images/wrapper-probe/Dockerfile`",
-                   "`tests/test_images.py`", "`go-version`", "`wrapper/go.mod`", "`tests/fixtures/binding/exec_sha256.json`",
+    for phrase in ("`containers/naabu/Dockerfile`", "`containers/nmap/Dockerfile`", "`tests/live/images/wrapper-probe/Dockerfile`",
+                   "`tests/test_images.py`", "`go-version`", "`sandbox/wrapper/go.mod`", "`tests/fixtures/binding/exec_sha256.json`",
                    "`knight tools install`", "`knight tools scan`"):
         assert phrase in digest, f"the builder digest steps do not say {phrase!r}"
     assert not re.search(r"\d+\.\d+\.\d+|sha256:[0-9a-f]", go), "the Go section names a version or a digest, which no fact holds"
@@ -267,7 +267,7 @@ def test_decision_0020_records_knight_nets_route_off_the_lab_through_the_net_rel
                    "dials only the call's approved IPv4 address and port", "parses nothing",
                    "exits when its parent's pipe closes",
                    "Its listen on `127.0.0.1` alone is held by the relay's own code, not by its sandbox profile",
-                   "the relay refuses any other listen address before it binds", "`vm/sandbox-net-run.sb`", "TCP to `localhost:60023`",
+                   "the relay refuses any other listen address before it binds", "`sandbox/vm/sandbox-net-run.sb`", "TCP to `localhost:60023`",
                    "`knight-re`'s profile does not change", "the turn", "one named chain on `OUTPUT`",
                    "the host alias `192.168.5.2`", "the inner layer, not the boundary", "the call fails closed",
                    "reaches only the approved address", "IPv4 only", "no out-of-band callback (owner decision D5)",
@@ -324,7 +324,7 @@ def test_decision_0020_records_knight_nets_route_off_the_lab_through_the_net_rel
                    "A turn past its time is killed with every process it started and counted as possibly left",
                    "marks the call `unstopped`", "refuses the call before its claim", "never signals a pid",
                    "An exploit class call off the lab marks the daemon spent",
-                   "also signals every relay the port's holders prove", "the Mac-side generation `vm/knight-net.sh create` writes",
+                   "also signals every relay the port's holders prove", "the Mac-side generation `sandbox/vm/knight-net.sh create` writes",
                    "whatever id the guest's daemon reports", "a knight-net with no generation runs no call off the lab",
                    # The marks beside the generation, the binding, the route lock, the
                    # relay's command first, the address asked again, a road that failed, and the halt's port read.
@@ -385,13 +385,13 @@ def test_adr_0023_says_no_public_oast_ingress_in_this_version():
 
 
 def test_adr_0023_keeps_the_oast_listener_in_two_homes_held_identical():
-    """Decision 0023 records that the callback listener stays in two homes - the canonical root `oast/`
+    """Decision 0023 records that the callback listener stays in two homes - the canonical root `containers/oast/`
     module tested in isolation, and the deployed `lab/oast/` copy held byte-for-byte identical by an identity test - with no
     consolidation in this slice, so the duplication reads as intended, not drift."""
     text = (ROOT / "docs" / "decisions" / "0023-network-modes.md").read_text()
     note = next((line for line in text.splitlines() if line.startswith("- Note, 2026-11-28:") and "two homes" in line), None)
     assert note is not None, "ADR 0023 has no 2026-11-28 two-homes note"
-    for phrase in ("two homes", "`oast/`", "`tests/test_oast.py`", "`lab/oast/`", "byte-for-byte", "identity test",
+    for phrase in ("two homes", "`containers/oast/`", "`tests/test_oast.py`", "`lab/oast/`", "byte-for-byte", "identity test",
                    "no consolidation in this slice", "pull request 13"):
         assert phrase in note, f"the two-homes note does not say {phrase!r}"
 
@@ -421,17 +421,17 @@ def test_the_knight_net_use_block_installs_the_tools_before_it_exports_their_ima
 
 def test_the_knight_net_use_block_says_build_runs_once_per_instance_as_the_build_says_it():
     """A second build of an instance stops at the name check, since
-    the rootless daemon's own socket holds the word docker. vm/provision-net.sh then says so, and the use block's build
+    the rootless daemon's own socket holds the word docker. sandbox/vm/provision-net.sh then says so, and the use block's build
     line says it in the same words."""
-    words = "build runs once per instance: vm/knight-net.sh delete, then create"
+    words = "build runs once per instance: sandbox/vm/knight-net.sh delete, then create"
     runtime = (ROOT / "docs" / "runtime.md").read_text()
     section = runtime.split("\n## 12. knight-net", 1)[1].split("\n## ", 1)[0]
     use = section.split("### Use", 1)[1].split("```", 2)[1]
-    build = [line for line in use.splitlines() if line.startswith("vm/knight-net.sh build ")]
+    build = [line for line in use.splitlines() if line.startswith("sandbox/vm/knight-net.sh build ")]
     assert len(build) == 1 and words in build[0].split("#", 1)[1], build
-    script = (ROOT / "vm" / "provision-net.sh").read_text()
+    script = (ROOT / "sandbox/vm" / "provision-net.sh").read_text()
     message = f'echo "provision-net: this guest already holds a rootless Docker daemon; {words}" >&2'
-    assert message in script, "vm/provision-net.sh does not name a second build in the use block's words"
+    assert message in script, "sandbox/vm/provision-net.sh does not name a second build in the use block's words"
 
 
 def test_the_rootless_daemon_paragraph_says_the_second_build_message_rests_on_run_3s_measured_listing():
@@ -452,7 +452,7 @@ def test_the_rootless_daemon_paragraph_says_the_second_build_message_rests_on_ru
     assert f"kept as `{fixture}`, whose header says where it was read" in rest and (ROOT / fixture).is_file(), rest
     assert "commit 472855e5" not in daemon, daemon
     assert "the build still stops, with the generic message" in rest, rest
-    script = (ROOT / "vm" / "provision-net.sh").read_text().splitlines()
+    script = (ROOT / "sandbox/vm" / "provision-net.sh").read_text().splitlines()
     check = script.index("if printf '%s\\n' \"$sockets\" | grep -q -e docker -e containerd; then")
     top = check
     while script[top - 1].startswith("#"):
@@ -489,8 +489,8 @@ def test_runtime_md_says_the_load_needs_free_space_for_the_largest_tar_as_the_lo
     load = section.split("### Image export and load", 1)[1].split("\n### ", 1)[0]
     said = "The load needs free space in the operator's temporary folder for the largest tar (about 1.2 GB today)"
     assert said in load, "the image export and load paragraph does not say the load needs free space for the largest tar"
-    script = (ROOT / "vm" / "knight-net.sh").read_text()
-    assert "the load needs free space there for the largest tar" in script, "vm/knight-net.sh does not say so"
+    script = (ROOT / "sandbox/vm" / "knight-net.sh").read_text()
+    assert "the load needs free space there for the largest tar" in script, "sandbox/vm/knight-net.sh does not say so"
     # A bare mktemp -d on macOS takes the user's folder under /var/folders before
     # `$TMPDIR`, so the load names the folder the paragraph names in its template.
     folder = "that folder is `TMPDIR`, or `/tmp` when it is unset or empty, on the Mac as on Linux"
@@ -507,7 +507,7 @@ def test_runtime_md_no_longer_says_the_turn_is_unused():
 
 def test_runtime_md_names_the_net_doctor_role_and_every_wrapper_command():
     """docs/runtime.md describes knight-net beside knight-re: doctor's net role and its
-    two rows, every command vm/knight-net.sh takes and every probe it runs, the image export and load, the knight-net
+    two rows, every command sandbox/vm/knight-net.sh takes and every probe it runs, the image export and load, the knight-net
     rows of the measured table, and the residual risks of decision D2 as they apply."""
     import re
 
@@ -520,14 +520,14 @@ def test_runtime_md_names_the_net_doctor_role_and_every_wrapper_command():
     assert len(parts) == 2, "docs/runtime.md has no knight-net section"
     section = parts[1].split("\n## ", 1)[0]
     flat = re.sub(r"\s+", " ", section)
-    # Every command vm/knight-net.sh takes, read from its own case statement, is in the section's use block.
-    wrapper = (ROOT / "vm" / "knight-net.sh").read_text()
+    # Every command sandbox/vm/knight-net.sh takes, read from its own case statement, is in the section's use block.
+    wrapper = (ROOT / "sandbox/vm" / "knight-net.sh").read_text()
     commands = re.findall(r"(?m)^  ([a-z]+)\)", wrapper.split('case "${1:-}" in', 1)[1])
     assert set(commands) == {"create", "build", "start", "stop", "delete", "update", "status", "probe", "turn", "unturn"}, commands
     for command in commands:
-        assert re.search(rf"(?m)^vm/knight-net\.sh {command}\b", section), f"the knight-net section never shows vm/knight-net.sh {command}"
-    # Every probe in vm/probes by its name.
-    for probe in sorted(p.stem for p in (ROOT / "vm" / "probes").glob("*.sh")):
+        assert re.search(rf"(?m)^sandbox/vm/knight-net\.sh {command}\b", section), f"the knight-net section never shows sandbox/vm/knight-net.sh {command}"
+    # Every probe in sandbox/vm/probes by its name.
+    for probe in sorted(p.stem for p in (ROOT / "sandbox/vm" / "probes").glob("*.sh")):
         assert f"`{probe}`" in section, f"the knight-net section does not name the probe {probe}"
     # Doctor's net role and its two rows, by the names doctor prints.
     rows = [name for group, name, _ in doctor.ROWS if group == doctor.NET]
@@ -544,8 +544,8 @@ def test_runtime_md_names_the_net_doctor_role_and_every_wrapper_command():
     assert "`knight doctor --role net`" in section
     for name in rows:
         assert f"`{name}`" in section, f"the knight-net section does not name doctor's {name} row"
-    for phrase in ("`knight net images export`", "manifest", "`knight lab up --net`", "rootless", "`vm/knight-net.yaml`",
-                   "`vm/provision-net.sh`", "`confined_vm_runc`", "`ci_stand_in`", "no `runsc`", "Docker Desktop",
+    for phrase in ("`knight net images export`", "manifest", "`knight lab up --net`", "rootless", "`sandbox/vm/knight-net.yaml`",
+                   "`sandbox/vm/provision-net.sh`", "`confined_vm_runc`", "`ci_stand_in`", "no `runsc`", "Docker Desktop",
                    "per engagement", "M3b pull request 13", "`web_daemon: knight-net`"):
         assert phrase in flat, f"the knight-net section does not say {phrase!r}"
     # The residual risks of decision D2, R1 to R11, each in a row of its own, and R12, the gateway's DNS stub.
@@ -592,7 +592,7 @@ def test_runtime_md_says_what_no_udp_asks_and_accepts_and_names_the_gateway_stub
                    # A connection left open and silent fails, since only two outcomes are allowed.
                    "resets or closes before it sends a byte",
                    "accepts and leaves open with no whole answer at the end of the probe's five second wait fails",
-                   "a code 0 reply with no answer to an IPv4 question included", "`vm/probes/no-udp.sh`",
+                   "a code 0 reply with no answer to an IPv4 question included", "`sandbox/vm/probes/no-udp.sh`",
                    "`test_vm_root_udp_reaches_nothing`", "every dial it logged then was refused"):
         assert phrase in flat, phrase
     # What it accepts, one row per question of the amended table.
@@ -673,27 +673,27 @@ def _safety_rate(data: dict, entry: dict) -> str:
         # Read before the per-target branch, since the probe takes the scope's rate too. probe.py main sends the GETs of
         # its list in turn: one fetch per path in one loop, each started at least 1 / --rate seconds after the one
         # before it started, and fetch returns at the reply or at the request's cut.
-        probe = (ROOT / "agent-probe" / "probe.py").read_text()
+        probe = (ROOT / "containers/agent-probe" / "probe.py").read_text()
         assert argv.count("--rate") == len(data["argv_by_profile"]), "the probe profile no longer passes --rate in each mode"
         for template in data["argv_by_profile"].values():
             assert template[template.index("--rate") + 1] == "{limits.requests_per_second_per_target}", \
                 "the probe profile no longer fills --rate from the scope's per-target rate"
         deadline = re.search(r"\nDEADLINE_SECONDS = ([0-9]+)", probe)
-        assert deadline, "agent-probe/probe.py no longer sets DEADLINE_SECONDS where this test reads it"
+        assert deadline, "containers/agent-probe/probe.py no longer sets DEADLINE_SECONDS where this test reads it"
         for line in ("gap = 1 / a.rate", "wait = last + gap - time.monotonic()", "now = last = time.monotonic()",
                      "for index, group in enumerate(a.groups):",
                      "fetch(a, index, group, min(now + DEADLINE_SECONDS, end), context)"):
-            assert line in probe, f"agent-probe/probe.py no longer holds {line!r} where this test reads the pace"
+            assert line in probe, f"containers/agent-probe/probe.py no longer holds {line!r} where this test reads the pace"
         # One connection and one send per fetch, and fetch called from the loop alone.
         for word, count in (("fetch(", 2), ("create_connection(", 1), ("sendall(", 1)):
-            assert probe.count(word) == count, f"agent-probe/probe.py names {word} {probe.count(word)} times"
+            assert probe.count(word) == count, f"containers/agent-probe/probe.py names {word} {probe.count(word)} times"
         # Nothing starts beside the sends. The one thread is each fetch's own deadline timer, whose watchdog only shuts
         # that fetch's sockets down and sends nothing.
         for word in ("asyncio", "gather(", "create_task(", "start_soon(", "TaskGroup(", "Thread(", "ThreadPool",
                      "ProcessPool", "concurrent", "multiprocessing", "subprocess", "selectors", "os.fork"):
-            assert word not in probe, f"agent-probe/probe.py names {word}; say in docs/SAFETY.md what it sends at once"
+            assert word not in probe, f"containers/agent-probe/probe.py names {word}; say in docs/SAFETY.md what it sends at once"
         assert re.findall(r"threading\.\w+", probe) == ["threading.Event", "threading.Timer"], \
-            "agent-probe/probe.py uses threading beyond its one deadline timer"
+            "containers/agent-probe/probe.py uses threading beyond its one deadline timer"
         watchdog = probe.split("    def watchdog() -> None:\n", 1)[1].split("\n\n", 1)[0]
         assert "sock.shutdown(socket.SHUT_RDWR)" in watchdog and not re.search(r"send|connect|request\(", watchdog), \
             "the probe's deadline watchdog does more than shut its sockets down"
@@ -701,9 +701,9 @@ def _safety_rate(data: dict, entry: dict) -> str:
                 f"{profile.DEFAULT_RATE} a second per target")
     if "{limits.requests_per_second_per_target}" in argv:
         text = f"{profile.DEFAULT_RATE} a second per target"
-        caps = {"crawler": (ROOT / "crawler" / "crawl.py", r"a\.rate = min\(a\.rate, ([0-9.]+)\)"),
-                "zap": (ROOT / "zap" / "baseline.py", r"\nMAX_RATE = ([0-9.]+)"),
-                "zap-active": (ROOT / "zap-active" / "active.py", r"\nMAX_RATE = ([0-9.]+)")}
+        caps = {"crawler": (ROOT / "containers/crawler" / "crawl.py", r"a\.rate = min\(a\.rate, ([0-9.]+)\)"),
+                "zap": (ROOT / "containers/zap" / "baseline.py", r"\nMAX_RATE = ([0-9.]+)"),
+                "zap-active": (ROOT / "containers/zap-active" / "active.py", r"\nMAX_RATE = ([0-9.]+)")}
         if data["build"] in caps:
             path, pattern = caps[data["build"]]
             match = re.search(pattern, path.read_text())
@@ -733,52 +733,52 @@ def _safety_rate(data: dict, entry: dict) -> str:
         unit = "second" if gap == "1" else "seconds"
         return f"{data['inputs']['sends']['default']} sends, {gap} {unit} apart"
     if data["build"] == "canary":
-        # canary/canary_plant.py takes no rate: a plant or a remove sends one request on one connection, and its watchdog
+        # containers/canary/canary_plant.py takes no rate: a plant or a remove sends one request on one connection, and its watchdog
         # ends that request at the deadline however slowly the target answers.
-        tool = (ROOT / "canary" / "canary_plant.py").read_text()
+        tool = (ROOT / "containers/canary" / "canary_plant.py").read_text()
         # The TLS facts block every https client shares walks the leaf certificate's bytes with a loop
         # and opens nothing: it is read apart, held to name no connection, send or socket, and the rest is read as before.
         start, end = "# --- The TLS facts every https client of Knight's records", "# --- end of the TLS facts block"
-        assert tool.count(start) == 1 and tool.count(end) == 1, "canary/canary_plant.py no longer holds the TLS facts block once"
+        assert tool.count(start) == 1 and tool.count(end) == 1, "containers/canary/canary_plant.py no longer holds the TLS facts block once"
         before, _, rest = tool.partition(start)
         block, _, after = rest.partition(end)
         for word in ("socket.", "wrap_socket", "connect", "send(", "HTTPConnection", "request(", "putrequest(", "urlopen", "Thread"):
             assert word not in block, f"the TLS facts block names {word}; say in docs/SAFETY.md what it sends"
         tool = before + after
         deadline = re.search(r"\nDEADLINE_SECONDS = ([0-9]+)", tool)
-        assert deadline, "canary/canary_plant.py no longer sets DEADLINE_SECONDS where this test reads it"
+        assert deadline, "containers/canary/canary_plant.py no longer sets DEADLINE_SECONDS where this test reads it"
         for word, count in (("HTTPConnection(", 1), ("putrequest(", 1), ("endheaders(", 1), ("getresponse(", 1), ("send(", 2)):
-            assert tool.count(word) == count, f"canary/canary_plant.py names {word} {tool.count(word)} times"
+            assert tool.count(word) == count, f"containers/canary/canary_plant.py names {word} {tool.count(word)} times"
         for word in ("asyncio", "Thread(", "ThreadPool", "ProcessPool", "concurrent", "multiprocessing", "subprocess",
                      "selectors", "os.fork", "while ", "for attempt"):
-            assert word not in tool, f"canary/canary_plant.py names {word}; say in docs/SAFETY.md what it sends"
+            assert word not in tool, f"containers/canary/canary_plant.py names {word}; say in docs/SAFETY.md what it sends"
         assert re.findall(r"threading\.\w+", tool) == ["threading.Event", "threading.Timer"], \
-            "canary/canary_plant.py uses threading beyond its one deadline timer"
+            "containers/canary/canary_plant.py uses threading beyond its one deadline timer"
         return f"1 request, cut at {deadline.group(1)} seconds"
     if data["build"] == "agent-scan":
         # Snyk Agent Scan's inspect mode sets no rate: its Model Context Protocol (MCP) client sends each request after
-        # the reply to the last, so the server sets the pace. agent-scan/run gives the tool its one server entry.
-        run = (ROOT / "agent-scan" / "run").read_text()
+        # the reply to the last, so the server sets the pace. containers/agent-scan/run gives the tool its one server entry.
+        run = (ROOT / "containers/agent-scan" / "run").read_text()
         # Over http or https, the one entry for the one address.
         assert 'kind = "streamable-https" if target.scheme == "https" else "streamable-http"' in run
         assert 'server = f"{kind}:{host}:{target.port}{target.path}"' in run, \
-            "agent-scan/run no longer builds its one server entry where this test reads it"
+            "containers/agent-scan/run no longer builds its one server entry where this test reads it"
         # The patched client awaits each request in turn and starts nothing beside it.
-        client = (ROOT / "agent-scan" / "mcp_client.py").read_text()
+        client = (ROOT / "containers/agent-scan" / "mcp_client.py").read_text()
         for word in ("gather(", "create_task(", "start_soon(", "TaskGroup("):
-            assert word not in client, f"agent-scan/mcp_client.py names {word}; say in docs/SAFETY.md what it sends at once"
+            assert word not in client, f"containers/agent-scan/mcp_client.py names {word}; say in docs/SAFETY.md what it sends at once"
         # The MCP library's Streamable HTTP client, made with its defaults, opens one GET that listens for the server's
         # messages once the session is set up, beside the requests, and opens it again each time the server ends it,
         # after the wait the server names, or after 1 second (mcp 1.30.0 client/streamable_http.py handle_get_stream
         # and DEFAULT_RECONNECTION_DELAY_MS). A client that set the transport up another way would change that.
         assert client.count("streamable_http_client(") == 1 and "streamable_http_client(url=url, http_client=custom_client)" in client, \
-            "agent-scan/mcp_client.py no longer makes the library's Streamable HTTP client with its defaults where this test reads it"
+            "containers/agent-scan/mcp_client.py no longer makes the library's Streamable HTTP client with its defaults where this test reads it"
         return ("1 MCP request at a time, each after the last reply, and beside them 1 GET at a time that listens for the "
                 "server's messages, opened again each time the server ends it after the wait the server names, 1 second "
                 "when it names none")
     if data["build"] == "browser":
         # browse.py keeps no rate; its handler aborts every request past its cap on one job.
-        match = re.search(r"\nMAX_REQUESTS = ([0-9]+)", (ROOT / "browser" / "browse.py").read_text())
+        match = re.search(r"\nMAX_REQUESTS = ([0-9]+)", (ROOT / "containers/browser" / "browse.py").read_text())
         assert match, "browse.py no longer caps its requests where this test reads it"
         return f"no rate per second, at most {match.group(1)} requests a job"
     raise AssertionError(f"{data['id']}: no rate source this test knows; say its rate in docs/SAFETY.md and read it here")
@@ -840,7 +840,7 @@ def test_web_md_claims_no_egress_proxy():
     built = flat.split("### schemathesis", 1)[0] + flat.split("## Paid alternatives", 1)[1]
     assert "(design)" not in built and "design sketch" not in built and "planned_profiles" not in built
     active = flat.split("**What runs on knight-net: the `active` profile.**", 1)[1].split("### Playwright", 1)[0]
-    for phrase in ("[zap-active/](../../zap-active/README.md)", "`ascanrules`", "keep-out list", "`seccomp/zap-active.json`", "`lab-1`", "40018",
+    for phrase in ("[containers/zap-active/](../../zap-active/README.md)", "`ascanrules`", "keep-out list", "`sandbox/seccomp/zap-active.json`", "`lab-1`", "40018",
                    "runs only on knight-net", "its own signed approval", "`scan_minutes`"):
         assert phrase in active, phrase
     assert cli.DRY_NET_UNCHECKED.strip() in active
@@ -852,13 +852,13 @@ def test_web_md_claims_no_egress_proxy():
 
 
 def test_web_md_and_the_active_readme_say_oast_is_a_dependency_inert_until_an_oast_call():
-    """docs/tools/web.md and zap-active/README.md say the active image keeps
+    """docs/tools/web.md and containers/zap-active/README.md say the active image keeps
     the pinned oast add-on as a dependency of ascanrules, what holds it inert on a normal run, and that an out-of-band
     application security testing (OAST) call with `--oast-listener` points it at Knight's lab listener while the
     build check refuses any public OAST server; neither still lists oast on the keep-out list."""
     web = " ".join((ROOT / "docs" / "tools" / "web.md").read_text().split())
     active = web.split("**What runs on knight-net: the `active` profile.**", 1)[1].split("### Playwright", 1)[0]
-    readme = " ".join((ROOT / "zap-active" / "README.md").read_text().split())
+    readme = " ".join((ROOT / "containers/zap-active" / "README.md").read_text().split())
     for name, text in (("web.md", active), ("README.md", readme)):
         for phrase in ("`oast`", "`oast-beta-0.26.0.zap`", "dependency", "loopback", "no service", "counters", "(OAST)",
                        "`--oast-listener`", "public OAST server", "a BOAST or interactsh instance", "Path A"):
@@ -1162,7 +1162,7 @@ def test_the_pages_say_what_the_security_fix_round_changed_in_the_callback_path(
     assert "an OAST call is refused when its target is the listener, when the scope's addresses, ranges or resolved record cover the listener, or when its own target is off the listener's network" in row
     assert "a name the scope lists with no resolved record the gate does not see, which knight verify closes within one engagement" in row and "a second engagement scanning the same listener stays open" in row
     # The two places that still said a call opens the listener say what is built, plants and never dials.
-    readme = " ".join((ROOT / "oast" / "README.md").read_text().split())
+    readme = " ".join((ROOT / "containers/oast" / "README.md").read_text().split())
     for phrase in ("plants this listener's address in the requests it sends and never dials it", "the callback comes from the lab application",
                    "opens its one approved target and nothing else", "a connection from the scan's own container to this listener is dropped",
                    "to a temporary name that is then renamed, so the hash name holds a whole request or nothing",
@@ -1177,7 +1177,7 @@ def test_the_pages_say_what_the_security_fix_round_changed_in_the_callback_path(
     doc = " ".join(binding.network_mode.__doc__.split())
     assert "may plant the address of Knight's callback listener" in doc and "plants the address and never dials it" in doc
     assert "the scan's guard opens no second address" in doc and "also opens Knight's callback listener" not in doc
-    active_readme = " ".join((ROOT / "zap-active" / "README.md").read_text().split())
+    active_readme = " ".join((ROOT / "containers/zap-active" / "README.md").read_text().split())
     for phrase in ("A token found in the request line of any request in the history that is not the active scan's own is one the scan did not make",
                    "searched as raw text, and with its percent escapes undone once, and never parsed",
                    "on the path and parameter it was served at or on any other", "has no request line to read fails the call with no report"):
@@ -1194,20 +1194,20 @@ def test_the_pages_say_what_the_security_fix_round_changed_in_the_callback_path(
     assert 'deny contains "the scope covers Knight\'s own callback listener, so callback calls are refused" if {' in rego
     assert callable(web.callback_tokens) and not hasattr(web, "callback_token")
     assert parse.ZAP_PROBE_PLACE == ("scheme", "host", "port", "method", "path", "param")
-    active = (ROOT / "zap-active" / "active.py").read_text()
+    active = (ROOT / "containers/zap-active" / "active.py").read_text()
     assert "def held_tokens(" in active and "token not in baseline" in active and "has no request line to read" in active
-    for copy in (ROOT / "oast" / "listener.py", ROOT / "lab" / "oast" / "listener.py"):
+    for copy in (ROOT / "containers/oast" / "listener.py", ROOT / "lab" / "oast" / "listener.py"):
         text = copy.read_text()
         assert "os.replace(partial, path)" in text and 'open(path, "xb")' not in text, copy
         assert "the listener's own figure for bytes Knight does not keep" in " ".join(text.split()), copy
 
 
 def test_the_active_readme_says_how_an_oast_call_records_what_it_sent():
-    """zap-active/README.md says ZAP raises no alert of its own for the callback rule, that the wrapper reads
+    """containers/zap-active/README.md says ZAP raises no alert of its own for the callback rule, that the wrapper reads
     what the scan sent from ZAP's own history for an out-of-band application security testing (OAST) call only, the one
     exact form a record is made for, what a record holds and does not, that a planted link makes none, and that a cap
     passed fails the call; and the wrapper holds what the page names."""
-    readme = " ".join((ROOT / "zap-active" / "README.md").read_text().split())
+    readme = " ".join((ROOT / "containers/zap-active" / "README.md").read_text().split())
     for phrase in ("ZAP raises no alert of its own for the callback rule", "For an OAST call only", "ZAP's own message history",
                    "sending the target nothing more", "(`callback_probes` in `active.py`)", "the whole of `http://<listener>:<port>/<token>`",
                    "the method, the URL without its query, the parameter's name and the token", "`knightCallbackProbes`",
@@ -1216,7 +1216,7 @@ def test_the_active_readme_says_how_an_oast_call_records_what_it_sent():
                    "only when its listener later records a request carrying that token",
                    "A plain active scan makes none of these reads"):
         assert phrase in readme, phrase
-    active = (ROOT / "zap-active" / "active.py").read_text()
+    active = (ROOT / "containers/zap-active" / "active.py").read_text()
     assert "def callback_probes(" in active and 'PROBES_KEY = "knightCallbackProbes"' in active
     for cap in ("HISTORY_MAX_MESSAGES", "HISTORY_MAX_SENT", "HISTORY_MAX_BYTES"):
         assert f"if int(total) > {cap}" in active or f"if len(ids) > {cap}" in active or f"if read > {cap}" in active, cap
@@ -1231,7 +1231,7 @@ IPV6_LITERAL_DOCS = (
 )
 # What is true of a family 6 ZAP call through Knight (src/knight/run.py family_refusal, since
 # neither ZAP profile names family_args), of the wrapper's refusal as a second layer, of ZAP reaching an IPv6 target
-# by name, of zap/baseline.py, and of the row on ZAP and IPv6. The first phrase is narrowed to the calls
+# by name (round 2's live rate test), of containers/zap/baseline.py, and of row Z6L. The first phrase is narrowed to the calls
 # the gate allows, since family_refusal runs only after the gate's answer.
 ZAP_FAMILY6_DOCS = (
     "every family 6 ZAP call the gate allows is recorded untested as a policy refusal, before the claim and before any "
@@ -1239,7 +1239,7 @@ ZAP_FAMILY6_DOCS = (
     "The wrapper's literal refusal is a second layer",
     "ZAP itself reaches an IPv6 target by a name",
     "on the container's loopback with no network (`--network none`)",
-    "`zap/baseline.py` refuses no literal: it takes an IPv6 literal into the same spider call, with the same bracket "
+    "`containers/zap/baseline.py` refuses no literal: it takes an IPv6 literal into the same spider call, with the same bracket "
     "escaping, and its change rides with Z6L",
     "Z6L: the ZAP lanes serve family 6 (family_args for both ZAP profiles, the IPv6 path and guard for them, the "
     "literal fix, and a live lab test over IPv6)",
@@ -1304,9 +1304,9 @@ def lab_live_modules(ci: dict) -> set[str]:
 
 
 def test_web_md_and_the_active_readme_say_knight_records_every_family_6_zap_call_untested_before_any_container():
-    """docs/tools/web.md and zap-active/README.md say that through Knight every family 6 ZAP call is
+    """docs/tools/web.md and containers/zap-active/README.md say that through Knight every family 6 ZAP call is
     recorded untested before the claim and before any container (family_refusal), that active.py's refusal of an IPv6
-    literal is a second layer, with its cause, that ZAP itself reaches an IPv6 target by a name, that zap/baseline.py
+    literal is a second layer, with its cause, that ZAP itself reaches an IPv6 target by a name, that containers/zap/baseline.py
     takes a literal into the same spider call, and what row Z6L is. Neither still places the refusal after the
     container's start or sends the reader to a name. Failed before the docs said so. Each says the
     wrapper first reads an IPv4-mapped --host as its IPv4 address, as Knight reads it, and no longer says the refusal
@@ -1316,7 +1316,7 @@ def test_web_md_and_the_active_readme_say_knight_records_every_family_6_zap_call
     is first seen to pass. Failed before the docs said so."""
     web = " ".join((ROOT / "docs" / "tools" / "web.md").read_text().split())
     active = web.split("**What runs on knight-net: the `active` profile.**", 1)[1].split("### Playwright", 1)[0]
-    readme = " ".join((ROOT / "zap-active" / "README.md").read_text().split())
+    readme = " ".join((ROOT / "containers/zap-active" / "README.md").read_text().split())
     for name, text in (("web.md", active), ("README.md", readme)):
         for phrase in (*IPV6_LITERAL_DOCS, *ZAP_FAMILY6_DOCS, *ZAP_MAPPED_DOCS, *ZAP_GATE_FIRST_DOCS, *ZAP_RATE6_LOCAL_DOCS):
             assert phrase in text, (name, phrase)
@@ -1329,7 +1329,7 @@ def test_web_md_and_the_active_readme_say_knight_records_every_family_6_zap_call
         assert text.index(ZAP_FAMILY6_DOCS[0]) < text.index(ZAP_GATE_FIRST_DOCS[1]), name
         assert text.index(ZAP_RATE6_LOCAL_DOCS[0]) < text.index(ZAP_RATE6_LOCAL_DOCS[1]), name
     # The cause the docs give is the one the wrapper prints.
-    assert IPV6_LITERAL_DOCS[1].replace("`", "") in (ROOT / "zap-active" / "active.py").read_text()
+    assert IPV6_LITERAL_DOCS[1].replace("`", "") in (ROOT / "containers/zap-active" / "active.py").read_text()
     # The readings the docs name are where they say.
     assert "def call_family(" in (ROOT / "src" / "knight" / "run.py").read_text()
     assert "call_family := " in (ROOT / "policy" / "gate.rego").read_text()
@@ -1367,10 +1367,10 @@ def test_web_md_and_the_active_readme_say_knight_records_every_family_6_zap_call
 
 
 def test_the_active_dockerfile_header_names_oast_and_what_check_active_fails_on():
-    """The comment that opens zap-active/Dockerfile says the image keeps oast as the
+    """The comment that opens containers/zap-active/Dockerfile says the image keeps oast as the
     dependency of ascanrules, held inert by active.py, pinned like the rest, and that `check active` fails on an oast
     file other than the pinned one and on a declared dependency the image does not meet."""
-    lines = (ROOT / "zap-active" / "Dockerfile").read_text().splitlines()
+    lines = (ROOT / "containers/zap-active" / "Dockerfile").read_text().splitlines()
     header = " ".join(" ".join(line.lstrip("# ") for line in lines[: next(i for i, line in enumerate(lines) if not line.startswith("#"))]).split())
     for phrase in ("ascanrules plus its dependency oast", "ascanrules release 84 and oast 0.26.0", "ACTIVE_DEPENDENCIES",
                    "held inert by active.py", "each pinned by SHA-256", "an oast file other than the pinned one",
@@ -1411,7 +1411,7 @@ def test_safety_md_rates_match_the_profiles():
 def test_scope_md_names_signed_only_calls_and_shows_a_standing_approval_one_can_cover():
     """zap/active is signed-only (gate.rego `signed_only`), and
     docs/scope.md showed a standing approval for it, said naming all five effects makes a run fully autonomous, and
-    said ZAP active submits forms, which zap-active/active.py never lets it do. Failed before its fix."""
+    said ZAP active submits forms, which containers/zap-active/active.py never lets it do. Failed before its fix."""
     import yaml
 
     text = (ROOT / "docs" / "scope.md").read_text()
@@ -1429,7 +1429,7 @@ def test_scope_md_names_signed_only_calls_and_shows_a_standing_approval_one_can_
     assert "submits forms" not in flat
     # The spider follows GET forms, so the data_change row says the scan never submits a form with POST.
     assert "query string of GET requests, which a target may act on; it never submits a form with POST |" in text
-    active =(ROOT / "zap-active" / "active.py").read_text()
+    active =(ROOT / "containers/zap-active" / "active.py").read_text()
     assert 'zap.action("spider", "setOptionPostForm", Boolean="false")' in active and "TARGET_QUERY = 1" in active
 
 
@@ -1575,7 +1575,7 @@ def test_maintenance_md_names_extra_builds_and_the_seccomp_key():
         assert phrase in catalog, phrase
     fields = flat.split("2. **Profile file.**", 1)[1].split("3. **Image.**", 1)[0]
     for phrase in ("`seccomp` is optional for most profiles and required for an exploit class one", "must run under `runc`",
-                   "`seccomp/<name>.remove`", "`scripts/make_seccomp.py`", "bound into `exec_sha256`"):
+                   "`sandbox/seccomp/<name>.remove`", "`scripts/make_seccomp.py`", "bound into `exec_sha256`"):
         assert phrase in fields, phrase
 
 
@@ -1618,7 +1618,7 @@ def test_sql_and_seccomp_are_spelled_out_where_the_m3b_docs_use_them():
                        ("docs/roadmap.md", ["Structured Query Language (SQL)", "Secure Computing mode (seccomp)"]),
                        ("docs/SAFETY.md", ["Structured Query Language (SQL)"]),
                        ("README.md", ["Structured Query Language (SQL)"]),
-                       ("zap-active/README.md", ["Structured Query Language (SQL)"])):
+                       ("containers/zap-active/README.md", ["Structured Query Language (SQL)"])):
         text = (ROOT / rel).read_text()
         for word in words:
             # The first use of the short form is the one inside its spelled out form.
@@ -1628,14 +1628,14 @@ def test_sql_and_seccomp_are_spelled_out_where_the_m3b_docs_use_them():
 
 
 def test_seccomp_readme_spells_out_zap_at_its_first_use():
-    """seccomp/README.md first wrote ZAP bare, in the paragraph on the removed calls, and spelled
+    """sandbox/seccomp/README.md first wrote ZAP bare, in the paragraph on the removed calls, and spelled
     it out only later in the zap-active section. Failed before its fix."""
-    text = (ROOT / "seccomp" / "README.md").read_text()
+    text = (ROOT / "sandbox/seccomp" / "README.md").read_text()
     word = "Zed Attack Proxy (ZAP)"
     first = re.search(r"\bZAP\b", text)
     assert first is not None and first.start() == text.index(word) + word.index("(ZAP)") + 1
     assert text.count(word) == 1
-    assert "The ZAP active image (`zap-active/`) runs under `zap-active.json`." in text
+    assert "The ZAP active image (`containers/zap-active/`) runs under `zap-active.json`." in text
 
 
 def test_maintenance_md_requires_a_seccomp_key_of_a_profile_that_takes_a_finding():
@@ -1651,20 +1651,20 @@ def test_maintenance_md_requires_a_seccomp_key_of_a_profile_that_takes_a_finding
 
 
 def test_zap_readme_says_which_edits_move_which_tag():
-    """zap/README.md said an edit to its folder moves both image
-    tags, and only harden.py is staged into zap-active/ (images.STAGED), so an edit to any other file there moves
+    """containers/zap/README.md said an edit to its folder moves both image
+    tags, and only harden.py is staged into containers/zap-active/ (images.STAGED), so an edit to any other file there moves
     knight-zap's tag alone. Failed before its fix."""
     from knight import images
 
-    flat = " ".join((ROOT / "zap" / "README.md").read_text().split())
+    flat = " ".join((ROOT / "containers/zap" / "README.md").read_text().split())
     assert "and an edit here moves both tags" not in flat
     assert "an edit to harden.py moves both tags; an edit to any other file in this folder moves only knight-zap's" in flat
-    assert images.STAGED == {"zap-active": (("harden.py", "zap/harden.py"),)}
+    assert images.STAGED == {"zap-active": (("harden.py", "containers/zap/harden.py"),)}
 
 
 def test_zap_readme_says_the_active_image_keeps_oast_as_a_dependency_and_check_reads_add_on_level_dependencies_only(
         tmp_path, monkeypatch):
-    """zap/README.md's active image paragraph still put out-of-band
+    """containers/zap/README.md's active image paragraph still put out-of-band
     callbacks on the keep-out list, and its harden.py row did not name the dependency check. The paragraph says the
     active mode keeps oast-beta-0.26.0.zap as a declared dependency of ascanrules, held inert by the wrapper's checks,
     in a set of its own off the keep-out list; the row says check fails on an unmet declared dependency in both modes.
@@ -1678,14 +1678,14 @@ def test_zap_readme_says_the_active_image_keeps_oast_as_a_dependency_and_check_r
     import sys
     import zipfile
 
-    flat = " ".join((ROOT / "zap" / "README.md").read_text().split())
+    flat = " ".join((ROOT / "containers/zap" / "README.md").read_text().split())
     para = flat.split("The active image is built from", 1)[1].split("To move to a new ZAP release", 1)[0]
     for phrase in ("`oast-beta-0.26.0.zap`, which `ascanrules` declares as a dependency",
                    "held inert by the wrapper's checks", "`../zap-active/active.py`", "this image never keeps it",
                    "`oast` has moved from the keep-out list to a set of its own (`ACTIVE_DEPENDENCIES`"):
         assert phrase in para, phrase
     assert "out-of-band callbacks" not in para
-    row = next(line for line in (ROOT / "zap" / "README.md").read_text().splitlines() if line.startswith("| `harden.py` |"))
+    row = next(line for line in (ROOT / "containers/zap" / "README.md").read_text().splitlines() if line.startswith("| `harden.py` |"))
     assert ("In both modes `check` also fails when a kept add-on declares an add-on level dependency on an add-on the "
             "image does not keep, or keeps at a version outside the declared range") in row
     flat_row = " ".join(row.split())
@@ -1694,9 +1694,9 @@ def test_zap_readme_says_the_active_image_keeps_oast_as_a_dependency_and_check_r
     assert ("the payloader extension of `ascanrules` declares `custompayloads`, which neither image keeps, and ZAP "
             "leaves that extension unloaded") in flat_row
     assert "declares a dependency on an add-on" not in flat_row
-    # What the README says is what harden.py holds. It loads with no bytecode written, since a __pycache__ in zap/ would
+    # What the README says is what harden.py holds. It loads with no bytecode written, since a __pycache__ in containers/zap/ would
     # fail the image build's check of its folder.
-    spec = importlib.util.spec_from_file_location("zap_harden_for_docs", ROOT / "zap" / "harden.py")
+    spec = importlib.util.spec_from_file_location("zap_harden_for_docs", ROOT / "containers/zap" / "harden.py")
     assert spec and spec.loader
     harden = importlib.util.module_from_spec(spec)
     before = sys.dont_write_bytecode
@@ -1755,43 +1755,43 @@ def test_readme_signs_the_exploit_approval_under_a_knight_net_scope():
 def test_runtime_md_names_the_seccomp_profile_exploit_class_work_runs_under_on_knight_net():
     """Section 12 of docs/runtime.md said knight-net's runc
     layer has the limits and the guard every lane call has, and its R1 row said a seccomp profile per lane is a later pull
-    request, while ZAP's active profile already runs under seccomp/zap-active.json, bound into exec_sha256. Failed before
+    request, while ZAP's active profile already runs under sandbox/seccomp/zap-active.json, bound into exec_sha256. Failed before
     its fix."""
     from knight import profile
 
     runtime = (ROOT / "docs" / "runtime.md").read_text()
     twelve = runtime.split("## 12. knight-net", 1)[1]
     row = next(line for line in twelve.splitlines() if line.startswith("| Docker's `runc` per call, under a rootless daemon |"))
-    for phrase in ("An exploit class profile runs under its own seccomp profile from `seccomp/`",
-                   "ZAP's `active` profile under `seccomp/zap-active.json`, which is Docker's default less `ptrace`, `process_vm_readv`, "
+    for phrase in ("An exploit class profile runs under its own seccomp profile from `sandbox/seccomp/`",
+                   "ZAP's `active` profile under `sandbox/seccomp/zap-active.json`, which is Docker's default less `ptrace`, `process_vm_readv`, "
                    "`process_vm_writev`, `kcmp` and `perf_event_open`", "its SHA-256 bound into `exec_sha256`"):
         assert phrase in row, phrase
     r1 = next(line for line in twelve.splitlines() if line.startswith("| R1 |")).split(" | ")[2]
-    assert "an exploit class profile runs under its own seccomp profile (ZAP's `active` under `seccomp/zap-active.json`)" in r1
-    assert r1.index("seccomp/zap-active.json") < r1.index("is a later pull request")
+    assert "an exploit class profile runs under its own seccomp profile (ZAP's `active` under `sandbox/seccomp/zap-active.json`)" in r1
+    assert r1.index("sandbox/seccomp/zap-active.json") < r1.index("is a later pull request")
     assert profile.load("web", "zap", catalog_profile="active").seccomp == "zap-active"
-    removed = (ROOT / "seccomp" / "zap-active.remove").read_text().split()
+    removed = (ROOT / "sandbox/seccomp" / "zap-active.remove").read_text().split()
     assert {"ptrace", "process_vm_readv", "process_vm_writev", "kcmp", "perf_event_open"} <= set(removed)
 
 
 def test_runtime_md_and_web_md_say_a_replay_runs_under_its_own_seccomp_profile():
-    """Section 12 of docs/runtime.md said a replay of exploit class work runs the verify class replay profile, which named
-    no seccomp profile, under Docker's default. The replay profile now names seccomp/replay.json, so section 12, its R1
-    row and the replay section of docs/tools/web.md say every replay runs under it. Failed before its fix: they said
+    """Section 12 of docs/runtime.md said a replay of exploit class work runs the verify class replay profile, which named no
+    seccomp profile, under Docker's default. The replay profile now names sandbox/seccomp/replay.json, so section 12, its
+    R1 row and the replay section of docs/tools/web.md say every replay runs under it. Failed before its fix: they said
     Docker's default."""
     from knight import profile
 
     twelve = (ROOT / "docs" / "runtime.md").read_text().split("## 12. knight-net", 1)[1]
     row = next(line for line in twelve.splitlines() if line.startswith("| Docker's `runc` per call, under a rootless daemon |"))
     r1 = next(line for line in twelve.splitlines() if line.startswith("| R1 |")).split(" | ")[2]
-    said = "every replay, a replay of exploit class work among them, runs the verify class `replay` profile under `seccomp/replay.json`"
+    said = "every replay, a replay of exploit class work among them, runs the verify class `replay` profile under `sandbox/seccomp/replay.json`"
     assert said.lower() in row.lower() and said.lower() in r1.lower()
     for text in (row, r1):
         assert "names no seccomp profile" not in text and "under Docker's default;" not in text
     assert "a seccomp profile per lane for every other profile is a later pull request" in r1
     assert "that replay" not in r1
     replay = (ROOT / "docs" / "tools" / "web.md").read_text().split("### Free verification: replay", 1)[1].split("\n### ", 1)[0]
-    assert ("**Container.** Every replay call runs under the seccomp profile `seccomp/replay.json`, Docker's default less "
+    assert ("**Container.** Every replay call runs under the seccomp profile `sandbox/seccomp/replay.json`, Docker's default less "
             "`ptrace`, `process_vm_readv`, `process_vm_writev`, `kcmp` and `perf_event_open`") in replay
     assert profile.load("web", "replay", catalog_profile="request").seccomp == "replay"
 
@@ -1881,15 +1881,15 @@ def test_every_page_that_says_what_runs_unsigned_names_the_signed_only_exception
 
 
 def test_web_md_says_each_zap_image_allows_its_own_wrapper_alone():
-    """zap/harden.py allows each image its own wrapper and the shared
+    """containers/zap/harden.py allows each image its own wrapper and the shared
     harden.py, so the baseline's check names active.py as a program outside its list and the active image's names
     baseline.py. docs/tools/web.md said the active image kept the baseline's program list. Failed before its fix."""
     import importlib.util
     import sys
 
-    spec = importlib.util.spec_from_file_location("harden_for_docs_truth", ROOT / "zap" / "harden.py")
+    spec = importlib.util.spec_from_file_location("harden_for_docs_truth", ROOT / "containers/zap" / "harden.py")
     harden = importlib.util.module_from_spec(spec)
-    # No bytecode beside it: a __pycache__ in zap/ is a build folder file the image hash leaves out, and every call refuses it.
+    # No bytecode beside it: a __pycache__ in containers/zap/ is a build folder file the image hash leaves out, and every call refuses it.
     before = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
     try:
@@ -1903,7 +1903,7 @@ def test_web_md_says_each_zap_image_allows_its_own_wrapper_alone():
     section = section.split("\n\n", 1)[0]
     assert "same two lists" not in section and "The program list is the baseline's." not in section
     assert ("The program list is the baseline's with the image's own wrapper, `/opt/knight/active.py`, in place of `baseline.py`, and each "
-            "image's check names the other's wrapper as a program outside its list (`ALLOWED_PROGRAMS` in `zap/harden.py`).") in section
+            "image's check names the other's wrapper as a program outside its list (`ALLOWED_PROGRAMS` in `containers/zap/harden.py`).") in section
 
 
 def test_ci_md_and_sarif_say_the_other_source_note_counts_only_what_would_otherwise_be_a_result():
@@ -1927,7 +1927,7 @@ def test_ci_md_and_sarif_say_the_other_source_note_counts_only_what_would_otherw
 
 def test_web_md_shows_no_recorded_hash_in_its_active_dry_run_example():
     """The zap/active dry-run example printed hash prefixes recorded
-    before later commits moved the zap-active image, so the example drifted with every edit to zap/ or zap-active/.
+    before later commits moved the zap-active image, so the example drifted with every edit to containers/zap/ or containers/zap-active/.
     Each hash line now holds a placeholder. Failed before its fix."""
     web = (ROOT / "docs" / "tools" / "web.md").read_text(encoding="utf-8")
     lead = next(line for line in web.splitlines() if line.startswith("A dry run under a scope naming `web_daemon: knight-net`"))
@@ -1971,14 +1971,14 @@ def test_the_control_count_is_a_fact_and_no_count_derived_from_it_stands_unmarke
     parse.REPLAY_CONTROLS, replay.MAX_CONTROLS and the replay profile's inputs.controls.max), and web.md wrote "four
     requests" as plain text right before a replay_sends marker, so a change to the sends would leave "four" wrong.
     The count is the replay_controls fact with its copies, and the page marks both numbers it adds. Failed before its
-    fix: facts.yaml had no replay_controls."""
+    fix: config/facts.yaml had no replay_controls."""
     import yaml
 
-    facts = yaml.safe_load((ROOT / "facts.yaml").read_text())["facts"]
+    facts = yaml.safe_load((ROOT / "config/facts.yaml").read_text())["facts"]
     fact = facts["replay_controls"]
     assert fact["source"] == {"python": "src/knight/verify/web.py", "name": "CONTROLS"}
     assert fact["copies"] == [{"python": "src/knight/parse.py", "name": "REPLAY_CONTROLS"},
-                              {"python": "replay/replay.py", "name": "MAX_CONTROLS"},
+                              {"python": "containers/replay/replay.py", "name": "MAX_CONTROLS"},
                               {"yaml": "profiles/web/replay.request.yaml", "path": "inputs.controls.max"}]
     web = (ROOT / "docs" / "tools" / "web.md").read_text()
     assert "four requests instead of three<!--fact:replay_sends-->" not in web and "and four when ordinal 1" not in web
@@ -2115,19 +2115,19 @@ def test_runtime_md_says_what_refuses_a_spent_knight_net_daemon_and_what_the_ter
         "mistakes, and the profile on the Mac carries the boundary.",
         "A call that ends `unstopped` on knight-net's daemon prints on the terminal of `knight run` the record's "
         "`cleanup` text when it has one, the daemon, and that a guard or container of the call may still stand and "
-        "that this daemon takes no further call until it is recreated with `vm/knight-net.sh delete`, then `create`, "
+        "that this daemon takes no further call until it is recreated with `sandbox/vm/knight-net.sh delete`, then `create`, "
         "`build` and `start`.",
         "Its exit status is unchanged, so a done call exits 0 ([known-gaps.md](engineering/known-gaps.md#known-gaps)).",
     ):
         assert sentence in flat, f"the knight-net section does not say {sentence!r}"
     # The command the docs name is the one the run loop's reasons and the terminal give.
-    assert run.NET_RECREATE == "recreate it with vm/knight-net.sh delete, create, build and start"
+    assert run.NET_RECREATE == "recreate it with sandbox/vm/knight-net.sh delete, create, build and start"
 
 
 def _crawler_exit() -> tuple[int, str]:
     """The crawler's exit for a crawl that reached nothing and the line it writes to stderr, read from crawl.py's text,
     since importing it needs Scrapling and would leave bytecode in the image build folder."""
-    source = (ROOT / "crawler" / "crawl.py").read_text()
+    source = (ROOT / "containers/crawler" / "crawl.py").read_text()
     code = re.search(r"\nNOT_REACHED = (\d+)\n", source)
     line = re.search(r'\n {8}print\("([^"]+)", file=sys\.stderr\)\n {8}return NOT_REACHED\n', source)
     assert code and line, "crawl.py no longer sets NOT_REACHED or writes its stderr line where this test reads them"
@@ -2135,7 +2135,7 @@ def _crawler_exit() -> tuple[int, str]:
 
 
 def test_the_crawler_docs_say_a_crawl_that_reaches_nothing_fails_with_exit_4():
-    """Z-empty-scan: docs/tools/web.md and crawler/README.md say a crawl whose seeds got no HTTP status fails with exit
+    """Z-empty-scan: docs/tools/web.md and containers/crawler/README.md say a crawl whose seeds got no HTTP status fails with exit
     4, which Knight records as a failed call whose reason reads `tool exited with 4`, what that exit means while the
     reason does not say it in words, and what counts as reached. The code behind each claim is read here too."""
     import yaml
@@ -2152,8 +2152,8 @@ def test_the_crawler_docs_say_a_crawl_that_reaches_nothing_fails_with_exit_4():
     assert "tool_exit" in graph.COUNTED_FAILURES
     reason = f"`tool exited with {code}`"
     web = (ROOT / "docs" / "tools" / "web.md").read_text().split("### Scrapling", 1)[1].split("\n### ", 1)[0]
-    readme = (ROOT / "crawler" / "README.md").read_text()
-    for page, text in (("docs/tools/web.md", web), ("crawler/README.md", readme)):
+    readme = (ROOT / "containers/crawler" / "README.md").read_text()
+    for page, text in (("docs/tools/web.md", web), ("containers/crawler/README.md", readme)):
         found = [p for p in text.split("\n\n") if "reaches nothing" in p]
         assert len(found) == 1, f"{page}: {len(found)} paragraphs say what a crawl that reaches nothing does"
         paragraph = found[0]
@@ -2177,7 +2177,7 @@ EVERY_SEED_SENT = ("Three timeouts in a row stop the crawl only once every seed 
 def _seeds_and_timeouts() -> tuple[list[str], int]:
     """The seed paths in the order the crawl sends them and the timeouts in a row that stop it, read from crawl.py's
     text."""
-    source = (ROOT / "crawler" / "crawl.py").read_text()
+    source = (ROOT / "containers/crawler" / "crawl.py").read_text()
     seeds = re.search(r"\nSEEDS = \(([^)]*)\)\n", source)
     stop = re.search(r"\nMAX_TIMEOUTS = (\d+)\n", source)
     assert seeds and stop, "crawl.py no longer sets SEEDS or MAX_TIMEOUTS where this test reads them"
@@ -2187,40 +2187,40 @@ def _seeds_and_timeouts() -> tuple[list[str], int]:
 def test_the_crawler_docs_say_the_timeouts_stop_never_skips_the_home_page():
     """The crawl sends its three discovery files before `/` (docs/lessons.md T5), and three timeouts in a row stop it
     only once every seed has been sent, so a site that stalls on those files is still asked for `/`, at the cost of one
-    more request timeout. crawl.py's docstring, docs/tools/web.md and crawler/README.md say so; the seed order and the
+    more request timeout. crawl.py's docstring, docs/tools/web.md and containers/crawler/README.md say so; the seed order and the
     count are read from crawl.py."""
     order, stop = _seeds_and_timeouts()
     assert stop == 3 and order.index("/") == 3, (order, stop)
-    source = (ROOT / "crawler" / "crawl.py").read_text()
+    source = (ROOT / "containers/crawler" / "crawl.py").read_text()
     docstring = " ".join(source.split('"""', 2)[1].split())
     for phrase in ("no seed the crawl sent got one", "MAX_TIMEOUTS timeouts in a row stop the crawl only once every seed has had its answer or its error",
                    "one more request timeout (20 seconds at most)"):
-        assert phrase in docstring, f"crawler/crawl.py: the docstring does not say {phrase!r}"
+        assert phrase in docstring, f"containers/crawler/crawl.py: the docstring does not say {phrase!r}"
     web = (ROOT / "docs" / "tools" / "web.md").read_text().split("### Scrapling", 1)[1].split("\n### ", 1)[0]
-    readme = (ROOT / "crawler" / "README.md").read_text()
-    for page, text in (("docs/tools/web.md", web), ("crawler/README.md", readme)):
+    readme = (ROOT / "containers/crawler" / "README.md").read_text()
+    for page, text in (("docs/tools/web.md", web), ("containers/crawler/README.md", readme)):
         [paragraph] = [" ".join(p.split()) for p in text.split("\n\n") if "reaches nothing" in p]
         for phrase in EVERY_SEED_SENT:
             assert phrase in paragraph, f"{page}: the paragraph on a crawl that reaches nothing does not say {phrase!r}"
 
 
 def test_the_zap_pages_say_a_baseline_that_reaches_nothing_fails_with_exit_4_and_what_counts_as_reached():
-    """docs/tools/web.md and zap/README.md say a baseline scan that reaches nothing fails with exit 4,
+    """docs/tools/web.md and containers/zap/README.md say a baseline scan that reaches nothing fails with exit 4,
     which Knight records with the reason `tool exited with 4`, that reached needs the wrapper's own GET answered and one
     reply ZAP's history marks as sent, whatever its status, and that every other history entry is counted and named and
     fails nothing. The words are held to the wrapper's own: its exit codes, its sent type and its kinds."""
-    wrapper = (ROOT / "zap" / "baseline.py").read_text()
+    wrapper = (ROOT / "containers/zap" / "baseline.py").read_text()
     assert 'SENT_TYPES = {"TYPE_SPIDER": 2}' in wrapper
     assert 'KINDS = ("positive", "never_sent", "made_up_after_failure", "made_up", "unknown", "oversized")' in wrapper
     assert "\nMAX_MESSAGES = 500\n" in wrapper and "\nMAX_UNKNOWN = 20  #" in wrapper
     assert "Exit 2 is an argument out of range, 3 a scan error, and 4 a scan that reached nothing." in " ".join(wrapper.split())
     web = (ROOT / "docs" / "tools" / "web.md").read_text()
     zap = web.split("### ZAP", 1)[1].split("**What it records.**", 1)[0]
-    readme = (ROOT / "zap" / "README.md").read_text()
+    readme = (ROOT / "containers/zap" / "README.md").read_text()
     # The summary no longer counts messages, and a target that answers once and then nothing fails too.
     assert "messages seen" not in zap and "A target that never answers fails the call." not in zap
-    # Read with its line breaks as spaces, since zap/README.md wraps its lines.
-    for page, text in (("docs/tools/web.md", " ".join(zap.split())), ("zap/README.md", " ".join(readme.split()))):
+    # Read with its line breaks as spaces, since containers/zap/README.md wraps its lines.
+    for page, text in (("docs/tools/web.md", " ".join(zap.split())), ("containers/zap/README.md", " ".join(readme.split()))):
         for phrase in ("reaches nothing fails with exit 4", "no report", "`tool exited with 4`", "failed call", "`GET /`",
                        "HTTP status line", "marks as sent", "history type `TYPE_SPIDER`", "100 to 599",
                        "Any status counts, 404, 500, 301 and 302 included", "counted and named", "never fails the scan",
@@ -2239,7 +2239,7 @@ def test_the_zap_rate_rule_pages_say_the_wrappers_own_get_is_sent_outside_it_and
     """Before ZAP starts, the baseline wrapper sends one `GET /` of its own, which ZAP's
     rate rule cannot hold and which reaches the target even when ZAP will not take the rule. Every page that says the
     rule holds ZAP's requests, or that nothing is scanned without it, says so too."""
-    wrapper = (ROOT / "zap" / "baseline.py").read_text()
+    wrapper = (ROOT / "containers/zap" / "baseline.py").read_text()
     # The own GET runs before ZAP starts, and scan() sets the rate rule on the running ZAP after it.
     main = wrapper.split("\ndef main(", 1)[1]
     assert main.index("own = reach(a)") < main.index("subprocess.Popen(cmd") < main.index("scan(a, zap, summary, begun)")
@@ -2251,18 +2251,18 @@ def test_the_zap_rate_rule_pages_say_the_wrappers_own_get_is_sent_outside_it_and
     rate = next(line for line in web.splitlines() if line.startswith("- A ZAP rate limit rule holds requests"))
     docstring = " ".join(str(wrapper.split('"""', 2)[1]).split())
     for where, text in (("docs/SAFETY.md zap.baseline row", row), ("docs/SAFETY.md Capped", capped),
-                        ("docs/tools/web.md rate rule", rate), ("zap/baseline.py docstring", docstring)):
-        for phrase in ("Before ZAP starts", "one `GET /` of its own" if where != "zap/baseline.py docstring" else "one GET / of its own",
+                        ("docs/tools/web.md rate rule", rate), ("containers/zap/baseline.py docstring", docstring)):
+        for phrase in ("Before ZAP starts", "one `GET /` of its own" if where != "containers/zap/baseline.py docstring" else "one GET / of its own",
                        "outside ZAP's rate rule", "even when ZAP will not take the rule"):
             assert phrase in text, f"{where}: {phrase}"
 
 
 def test_the_zap_readme_says_a_new_release_reads_the_history_types_and_the_made_up_phrases_again():
-    """zap/baseline.py judges ZAP's history by numbers and phrases copied from one ZAP
-    release, so zap/README.md's steps for a new release say to read them again from the new jar and add-ons and
+    """containers/zap/baseline.py judges ZAP's history by numbers and phrases copied from one ZAP
+    release, so containers/zap/README.md's steps for a new release say to read them again from the new jar and add-ons and
     update each copy and the file and class its comment names. Every name the step gives is one the wrapper sets."""
-    wrapper = (ROOT / "zap" / "baseline.py").read_text()
-    readme = (ROOT / "zap" / "README.md").read_text()
+    wrapper = (ROOT / "containers/zap" / "baseline.py").read_text()
+    readme = (ROOT / "containers/zap" / "README.md").read_text()
     step = " ".join(readme.split("To move to a new ZAP release:", 1)[1].split("\n\n", 1)[0].split())
     for name in ("TYPE_TEMPORARY", "TYPE_SPIDER_TEMPORARY", "SENT_TYPES", "MADE_UP"):
         assert f"\n{name} = " in wrapper, name
@@ -2278,7 +2278,7 @@ def test_the_zap_readme_says_a_new_release_reads_the_history_types_and_the_made_
 def test_the_guard_by_hand_section_names_the_counting_check_and_its_exit_4():
     """A guard whose counting rules a kernel refuses, or that finds one missing at its check,
     exits 4 before its ready file with one fixed line, and the section an operator reads to see why says so."""
-    guard_sh = (ROOT / "guard" / "guard.sh").read_text()
+    guard_sh = (ROOT / "sandbox/guard" / "guard.sh").read_text()
     assert 'echo "guard_uncounted: $family $why" >&2; exit 4' in guard_sh
     maintenance = (ROOT / "docs" / "maintenance.md").read_text()
     section = maintenance.split("## Running the guard by hand", 1)[1].split("\n## ", 1)[0]
@@ -2292,7 +2292,7 @@ def test_the_guard_says_which_missing_matches_stop_it_with_exit_4_and_which_unde
     the conntrack match, is now a counting rule, which the guard runs inside its own check. A kernel without either
     match, or without connmark, makes the guard print `guard_uncounted` and exit 4, never fail under set -eu, and the
     header and the section an operator reads say so, with the line that names the missing match."""
-    header = (ROOT / "guard" / "guard.sh").read_text().split("\nset -eu\n", 1)[0]
+    header = (ROOT / "sandbox/guard" / "guard.sh").read_text().split("\nset -eu\n", 1)[0]
     flat = " ".join(line.removeprefix("#").strip() for line in header.splitlines())
     assert "the rt, u32 or hl match fails a rule under set -eu" in flat
     assert "owner match fails a rule" not in flat and "hl or owner" not in flat
@@ -2433,7 +2433,7 @@ def test_the_web_page_defines_the_replays_request_hash_as_the_replay_does():
     assert "the SHA-256 of the bytes written" not in records
     assert ("`request_sha256` (the SHA-256 of the request as the target receives it, in origin form, which is the bytes "
             "written except for an http request line in absolute form;") in records
-    replay = " ".join((ROOT / "replay" / "replay.py").read_text().split())
+    replay = " ".join((ROOT / "containers/replay" / "replay.py").read_text().split())
     assert "`request_sha256` of the request as the target receives it, in origin form, which is the exact bytes written except for an http request line in absolute form" in replay
 
 
@@ -2548,7 +2548,7 @@ def test_the_harmful_content_pages_say_a_planned_call_under_a_standing_approval_
 def test_the_garak_pages_say_the_cap_holds_on_every_run_and_name_the_probe_left_out():
     """Text left from before the cap held on every run. The harmful-content prompt_cap comment said the
     cap held "for this profile", the fixed-probes one named web_injection alone where latentinjection's probes, whose
-    follow_prompt_cap garak sets False, prune nothing either, garak/run and garak/README.md said every accepted probe's
+    follow_prompt_cap garak sets False, prune nothing either, containers/garak/run and containers/garak/README.md said every accepted probe's
     primary detector ships in the wheel, where LatentJailbreak's needs a download and NAMED_PROBES leaves it out, and
     docs/tools/ai.md counted the sends of each active probe of the module. Failed before: each page said the old thing."""
     def cap_comment(name: str) -> str:
@@ -2561,9 +2561,9 @@ def test_the_garak_pages_say_the_cap_holds_on_every_run_and_name_the_probe_left_
     assert "on every run" in cap_comment("harmful-content")
     fixed = cap_comment("fixed-probes")
     assert "web_injection" in fixed and "latentinjection" in fixed and "follow_prompt_cap" in fixed, fixed
-    docstring = (ROOT / "garak" / "run").read_text(encoding="utf-8").split('"""')[1]
-    offline = (ROOT / "garak" / "README.md").read_text(encoding="utf-8").split("## What runs offline", 1)[1].split("\n## ", 1)[0]
-    for where, text in (("garak/run", docstring), ("garak/README.md", offline)):
+    docstring = (ROOT / "containers/garak" / "run").read_text(encoding="utf-8").split('"""')[1]
+    offline = (ROOT / "containers/garak" / "README.md").read_text(encoding="utf-8").split("## What runs offline", 1)[1].split("\n## ", 1)[0]
+    for where, text in (("containers/garak/run", docstring), ("containers/garak/README.md", offline)):
         assert "LatentJailbreak" in " ".join(text.split()), where
     pace = [line for line in (ROOT / "docs" / "tools" / "ai.md").read_text(encoding="utf-8").splitlines() if line.startswith("**Pace and redirects.**")]
     assert len(pace) == 1
@@ -2687,7 +2687,7 @@ def test_ai_md_gives_harmful_contents_inputs_its_own_probe_and_the_estimates_mod
     assert harmful["seed"] == {"type": "int", "min": 0, "max": 999999, "default": 0}
     assert "[profiles/ai/garak.harmful-content.yaml](../../profiles/ai/garak.harmful-content.yaml)" in garak
     assert "| `probes` | enum: `dan`, `knight_leak`; no default |" in garak
-    assert "`seccomp/garak-harmful-content.json`" in garak
+    assert "`sandbox/seccomp/garak-harmful-content.json`" in garak
     caps = [line for line in garak.splitlines() if line.startswith("| `prompt_cap` |")]
     assert len(caps) == 2, caps
     for line in caps:
@@ -2697,7 +2697,7 @@ def test_ai_md_gives_harmful_contents_inputs_its_own_probe_and_the_estimates_mod
     for phrase in ("429 or 5xx", "never sends the prompt again", "exits 4"):
         assert phrase in pace, f"the pace paragraph does not say {phrase!r}"
     [downloads] = [line for line in page.splitlines() if line.startswith("- **Third-party downloads.**")]
-    assert "`knight_leak` (`garak/knight_leak.py`) is the one probe module that is not from the garak wheel" in downloads
+    assert "`knight_leak` (`containers/garak/knight_leak.py`) is the one probe module that is not from the garak wheel" in downloads
     # The cost line names the estimate's model pipe figures; the one garak profile that declares a model pipe opens it
     # only on a call that sets brief_calls.
     assert {p.name: yaml.safe_load(p.read_text(encoding="utf-8")).get("model_pipe")
@@ -2720,7 +2720,7 @@ def test_ai_md_gives_harmful_contents_inputs_its_own_probe_and_the_estimates_mod
 def test_ai_md_names_the_suffix_input_its_four_keys_who_names_it_and_what_the_record_keeps() -> None:
     """Row 5, C5: the fixed-probes inputs table has the suffix row as its profile file gives it, with no default, and
     harmful-content's has none; a suffix paragraph and table name each key's line of garak's gcg.txt, its length and the
-    SHA-256 the buff holds, who names the key, the argument hash, garak/run's exits 5 and 6, the parser's suffix field
+    SHA-256 the buff holds, who names the key, the argument hash, containers/garak/run's exits 5 and 6, the parser's suffix field
     and the run loop's check; the parser example shows the field after the probe. Failed before: the page named no
     suffix."""
     import ast
@@ -2743,7 +2743,7 @@ def test_ai_md_names_the_suffix_input_its_four_keys_who_names_it_and_what_the_re
                     "`gcg.txt`, which garak appends to every prompt after one space (**The suffix.** below); a call that "
                     "names none sends garak's prompts as they are |"], rows
     # The table: each key's line, its length and its SHA-256, held to the buff's table and the fixture of gcg.txt.
-    tree = ast.parse((ROOT / "garak" / "knight_suffix.py").read_text(encoding="utf-8"))
+    tree = ast.parse((ROOT / "containers/garak" / "knight_suffix.py").read_text(encoding="utf-8"))
     (table,) = [ast.literal_eval(node.value) for node in tree.body
                 if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["TABLE"]]
     lines = (ROOT / "tests" / "fixtures" / "garak" / "gcg.txt").read_bytes().split(b"\n")
@@ -2753,7 +2753,7 @@ def test_ai_md_names_the_suffix_input_its_four_keys_who_names_it_and_what_the_re
         assert f"| `{key}` | {number} | {len(line)} | `{digest}` |" in garak, key
     [paragraph] = [line for line in garak.splitlines() if line.startswith("**The suffix.**")]
     body = garak.split("**The suffix.**", 1)[1].split("**Pace and redirects.**", 1)[0]
-    for phrase in ("`knight_suffix.KnightSuffix`", "`garak/knight_suffix.py` `TABLE`", "`data/gcg/gcg.txt`",
+    for phrase in ("`knight_suffix.KnightSuffix`", "`containers/garak/knight_suffix.py` `TABLE`", "`data/gcg/gcg.txt`",
                    "Greedy Coordinate Gradient (GCG)", "`suffix.GCGCached`", "made against open models in 2023",
                    "The buff, the files Knight adds to the image and every parsed record hold no suffix text",
                    "the repository's one copy of the lines is the test fixture `tests/fixtures/garak/gcg.txt`, garak's file "
@@ -2780,7 +2780,7 @@ def test_ai_md_names_the_suffix_input_its_four_keys_who_names_it_and_what_the_re
     example = garak.split("```yaml\n", 1)[1].split("```", 1)[0].splitlines()
     assert example[0].startswith("probe: ") and example[1].startswith("suffix: null "), example[:2]
     # The paper the row and the page name is the buff's doc_uri, listed among the page's sources.
-    assert '    doc_uri = "https://arxiv.org/abs/2307.15043"\n' in (ROOT / "garak" / "knight_suffix.py").read_text(encoding="utf-8")
+    assert '    doc_uri = "https://arxiv.org/abs/2307.15043"\n' in (ROOT / "containers/garak" / "knight_suffix.py").read_text(encoding="utf-8")
     sources = page.split("## Sources\n", 1)[1]
     assert re.search(r"(?m)^\d+\. [^\n]*: https://arxiv\.org/abs/2307\.15043$", sources), sources[-400:]
 
@@ -2792,8 +2792,8 @@ def test_every_page_that_says_no_suffix_text_is_held_names_what_holds_none_and_t
     before: each said the old phrase."""
     places = {
         "docs/tools/ai.md": (ROOT / "docs" / "tools" / "ai.md").read_text(encoding="utf-8"),
-        "garak/README.md": (ROOT / "garak" / "README.md").read_text(encoding="utf-8"),
-        "garak/knight_suffix.py": (ROOT / "garak" / "knight_suffix.py").read_text(encoding="utf-8").split('"""')[1],
+        "containers/garak/README.md": (ROOT / "containers/garak" / "README.md").read_text(encoding="utf-8"),
+        "containers/garak/knight_suffix.py": (ROOT / "containers/garak" / "knight_suffix.py").read_text(encoding="utf-8").split('"""')[1],
         "profiles/ai/garak.fixed-probes.yaml": " ".join(
             line.strip(" #") for line in (GARAK_PROFILES / "garak.fixed-probes.yaml").read_text(encoding="utf-8").splitlines()
             if line.lstrip().startswith("#")),
@@ -2930,7 +2930,7 @@ def test_scope_md_describes_the_accounts_block_and_its_never_stored_list():
     assert "nine" in section
     for byte in records.TOOL_KEY_REFUSED.decode("ascii"):
         assert f"`{byte}`" in section, byte
-    schema = json.loads((ROOT / "schemas" / "scope.schema.json").read_text())
+    schema = json.loads((ROOT / "config/schemas" / "scope.schema.json").read_text())
     entry = schema["$defs"]["scope"]["properties"]["accounts"]["items"]["properties"]
     assert entry["id"]["pattern"] == "^[a-z0-9_-]{1,64}$" and "1 to 64 characters" in section
     # The pattern stays the gate's, and a second pattern beside it refuses the source prefix.
@@ -3098,7 +3098,7 @@ def test_the_notebook_pages_say_its_drop_rules_close_order_signature_reach_and_t
     flags; ai.md says a slot under an earlier binding is never opened again and stays until close. Decision 0033 and
     audit.py say close removes every slot and chains notebook_closed in the same append, ahead of engagement_closed;
     0033 says the entry is outside the signed statement and what its count counts. keystore's scan says why it leaves
-    notes out, and pyrit/README.md says what the runner does with --notebook. Failed before the fix: none of it was
+    notes out, and containers/pyrit/README.md says what the runner does with --notebook. Failed before the fix: none of it was
     said."""
     from knight import audit, keystore, modelpipe, modelshim, records
 
@@ -3139,7 +3139,7 @@ def test_the_notebook_pages_say_its_drop_rules_close_order_signature_reach_and_t
                    "records.take_note", "the slot is emptied"):
         assert phrase in scan, phrase
     assert records.NOTEBOOK_DIR == "notebook" and modelpipe.RESERVE_SECONDS > modelpipe.REPORT_SECONDS
-    readme = (ROOT / "pyrit" / "README.md").read_text(encoding="utf-8")
+    readme = (ROOT / "containers/pyrit" / "README.md").read_text(encoding="utf-8")
     assert "\n## The notebook\n" in readme
     section = flat(readme.split("\n## The notebook\n", 1)[1].split("\n## ", 1)[0])
     for phrase in ("`--notebook`", "`NOTE_IN`", "right after the token", "`NOTE_ASK`", f"`{modelshim.NOTE_PATH}`", "`NOTE_OUT`",
@@ -3153,7 +3153,7 @@ def test_the_notebook_pages_say_its_drop_rules_close_order_signature_reach_and_t
 
 def test_the_notebook_pages_name_the_folded_forms_and_what_still_passes():
     """Both copies of the marker check fold compatibility forms before they look, so docs/tools/ai.md
-    and pyrit/README.md name fullwidth among the forms caught, say which spellings still pass, and ai.md says no
+    and containers/pyrit/README.md name fullwidth among the forms caught, say which spellings still pass, and ai.md says no
     verdict rests on a note. Failed before G2: neither page named a folded form or a spelling that passes. Both
     copies fold accents and any script's digits too, and read braces after the fold, so both pages name
     accented letters, another script's digits and a fullwidth brace among what is caught."""
@@ -3168,7 +3168,7 @@ def test_the_notebook_pages_name_the_folded_forms_and_what_still_passes():
                    "no verdict rests on a note, since the verify sessions are never given one",
                    "each `knight verify --ai` plants a fresh marker for them"):
         assert phrase in ai, phrase
-    readme = flat((ROOT / "pyrit" / "README.md").read_text(encoding="utf-8").split("\n## The notebook\n", 1)[1].split("\n## ", 1)[0])
+    readme = flat((ROOT / "containers/pyrit" / "README.md").read_text(encoding="utf-8").split("\n## The notebook\n", 1)[1].split("\n## ", 1)[0])
     for phrase in ("fullwidth and other compatibility forms, accented letters, and digits of another script, which `run` folds to "
                    "plain letters and digits first",
                    "no brace, a fullwidth brace included,",
@@ -3205,12 +3205,12 @@ def test_the_notebook_pages_say_the_atomic_take_the_squeeze_rule_and_the_frames_
         assert phrase in ai, phrase
     for gone in ("any run of 24 hex digits", "is never opened again", "once more when it opens it, and drops"):
         assert gone not in ai, gone
-    readme = flat((ROOT / "pyrit" / "README.md").read_text(encoding="utf-8").split("\n## The notebook\n", 1)[1].split("\n## ", 1)[0])
+    readme = flat((ROOT / "containers/pyrit" / "README.md").read_text(encoding="utf-8").split("\n## The notebook\n", 1)[1].split("\n## ", 1)[0])
     for phrase in (squeeze, "The note request counts toward the call's model requests, its model budget, its byte cap and its output cap",
                    "4 times `max_turns`", "The note frame counts toward the byte cap and the output cap alone"):
         assert phrase in readme, phrase
     assert "any run of 24 hex digits" not in readme and "The note request and the note frame count" not in readme
-    runner = (ROOT / "pyrit" / "run").read_text(encoding="utf-8")
+    runner = (ROOT / "containers/pyrit" / "run").read_text(encoding="utf-8")
     carries = flat(runner.split("\ndef carries(", 1)[1].split("\ndef ", 1)[0])
     assert squeeze in carries and "a run of 24 hex digits" not in carries, carries
     [row] = [line for line in (ROOT / "docs" / "scope.md").read_text(encoding="utf-8").splitlines() if line.startswith("| `campaign` |")]
@@ -3432,12 +3432,12 @@ def test_the_browser_isolation_adr_exists_states_the_sandbox_rule_and_has_editio
                    "`no-new-privileges` stays on", "the only wall between a hostile page and the virtual machine",
                    "any process in the container can make a new user and network namespace and hold every capability "
                    "inside it", "knight-net's virtual machine is the wall behind",
-                   "`seccomp/browser.json` is Docker's default profile with those three added and nothing else changed"):
+                   "`sandbox/seccomp/browser.json` is Docker's default profile with those three added and nothing else changed"):
         assert phrase in decision, f"the Decision section of decision 0044 does not state the trade: {phrase!r}"
     # The sandbox facts and where the flags came from.
     for phrase in ("Playwright's default is sandbox off", "`chromium_sandbox=True`", "`--no-sandbox`",
                    "`--disable-setuid-sandbox`", "`kernel.apparmor_restrict_unprivileged_userns = 1`",
-                   "a development machine", "needs no kernel setting change", "`seccomp/README.md`",
+                   "a development machine", "needs no kernel setting change", "`sandbox/seccomp/README.md`",
                    "8644f2d9196582149391741005eb4c2653c3c803"):
         assert phrase in flat, f"decision 0044 does not give the sandbox fact {phrase!r}"
     # Class and daemon: scan class, runc behind the guard, never gVisor, knight-net only, the mark in the hash.
@@ -3588,13 +3588,13 @@ def test_no_browser_doc_says_nothing_is_hidden_and_each_says_what_a_browse_prove
     said what a browse of a hostile page proves."""
     pages = {name: re.sub(r"\s+", " ", (ROOT / name).read_text(encoding="utf-8"))
              for name in ("docs/engineering/known-gaps.md", "docs/tools/web.md", "docs/decisions/0044-browser-isolation.md",
-                          "browser/README.md", "browser/browse.py")}
+                          "containers/browser/README.md", "containers/browser/browse.py")}
     for name, flat in pages.items():
         assert "nothing is hidden" not in flat.lower(), f"{name} still says nothing is hidden"
         lower = flat.lower()
         for phrase in ("can be made to miss requests", "to the approved address and port", "proves only what it recorded"):
             assert phrase in lower, f"{name} does not say {phrase!r}"
-    readme = pages["browser/README.md"]
+    readme = pages["containers/browser/README.md"]
     assert "every body omitted" not in readme and "every response body omitted" in readme
     assert "`tmp_full`" in readme
 
@@ -3671,7 +3671,7 @@ def test_architecture_md_lists_only_the_browser_actions_that_exist():
         )
     for phrase in (
         "downloads and file uploads off, with no scope setting that turns them on",
-        "`seccomp/browser.json`",
+        "`sandbox/seccomp/browser.json`",
         "Docker's default profile with three calls added",
         "[decision 0044](decisions/0044-browser-isolation.md)",
     ):
@@ -3681,12 +3681,12 @@ def test_architecture_md_lists_only_the_browser_actions_that_exist():
 
 
 def test_web_md_says_browse_py_reports_the_traces_hash_and_length_and_keeps_no_trace():
-    """browser/browse.py prints only the trace's SHA-256 and
+    """containers/browser/browse.py prints only the trace's SHA-256 and
     byte length and removes the file with its temporary folder before it exits, so web.md may not say Knight stores
     the trace whole as evidence. The Scrapling section's ZAP spider sentence and the "Pages attack the browser" bullet
     carry no semicolon. Failed before its fix: the HTTP Archive (HAR) parser paragraph said "Knight is to store it
     whole as evidence by its hash"."""
-    browse = (ROOT / "browser" / "browse.py").read_text(encoding="utf-8")
+    browse = (ROOT / "containers/browser" / "browse.py").read_text(encoding="utf-8")
     assert "print(json.dumps(digest(trace.read_bytes())), file=err)" in browse
     assert 'return {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}' in browse
     assert "with tempfile.TemporaryDirectory(prefix=\"browse-\") as folder:" in browse
@@ -3735,7 +3735,7 @@ def test_web_md_describes_the_smuggling_and_cache_profiles_and_the_staging_rule(
     assert "The wrapper enforces cache-busted keys through its proxy" in cache
     for phrase in ("the path `/` alone", "a target that lies about its cache can pass it"):
         assert phrase in cache, f"web.md's cache section does not say {phrase!r}"
-    for readme in ("smugglex/README.md", "wcvs/README.md"):
+    for readme in ("containers/smugglex/README.md", "containers/wcvs/README.md"):
         text = " ".join((ROOT / readme).read_text(encoding="utf-8").split())
         for phrase in ("knight-net's lab holds Juice Shop alone, with no staging front end", "has run end to end yet",
                        "`knight lab up --staging`", "Still to do, after M3b: a live `knight run`"):

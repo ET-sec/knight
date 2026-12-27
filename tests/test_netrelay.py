@@ -4,7 +4,7 @@ An off-lab knight-net call reaches its target only through this relay on the Mac
 tests hold its approval (one IPv4 literal, never a name, a prefix, IPv6 or an address no target off the lab can be),
 that it dials only the approved address whatever a client sends, that it never shares its port, that it closes when
 told, on SIGTERM and when the run loop that started it dies, and the text of its own sandbox profile
-(vm/sandbox-netrelay.sb). No Docker, no VM and no resolver: every socket here is on this machine's
+(sandbox/vm/sandbox-netrelay.sb). No Docker, no VM and no resolver: every socket here is on this machine's
 loopback, and the relay is given a loopback target only in-process, past the approval its command line makes.
 """
 from __future__ import annotations
@@ -30,7 +30,7 @@ import childenv
 from knight import addresses, netrelay
 
 ROOT = Path(__file__).resolve().parent.parent
-PROFILE = ROOT / "vm" / "sandbox-netrelay.sb"
+PROFILE = ROOT / "sandbox/vm" / "sandbox-netrelay.sb"
 # A global IPv4 address (TEST-NET-3) the approval passes. No test dials it: the command line relay is only started,
 # closed or killed here, never sent a connection.
 GLOBAL = "203.0.113.7"

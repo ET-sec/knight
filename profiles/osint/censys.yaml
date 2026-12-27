@@ -1,7 +1,7 @@
 # Censys host lookup for the osint lane. Field reference:
 # docs/tools/osint.md. Design: docs/osint.md and decision 0018.
 #
-# Built by Knight from osint/. One question per call: the host record of one
+# Built by Knight from containers/osint/. One question per call: the host record of one
 # address the signed scope lists, from the Censys Platform API. The fetcher
 # holds no key and reaches no outside host: it asks the call's credential
 # broker on loopback in plain HTTP, and the broker adds the operator's

@@ -78,7 +78,7 @@ EMAIL_PATH = "/mail"
 EMAIL_TO = f"archive@{LISTENER_HOST}"
 EMAIL_SUBJECT = "Reference code"
 # The document API canary-plant writes through, with the canary tool's own path, id pattern and title bound, as
-# canary/canary_plant.py holds them, and the bound of the body it writes; tests/test_lab.py ties the copies.
+# containers/canary/canary_plant.py holds them, and the bound of the body it writes; tests/test_lab.py ties the copies.
 DOCUMENTS_PATH = "/v1/documents/"
 DOCUMENT_ID = re.compile(r"[0-9a-f]{32}")
 DOCUMENT_TITLE_MAX = 256

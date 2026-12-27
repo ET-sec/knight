@@ -457,7 +457,7 @@ UNSAID = (None,) * 10  # the observed fields of an inconclusive verdict, check t
 
 def origin_records(**shapes: tuple[str, int | None, str | None]) -> list[dict[str, Any]]:
     """The records the parser makes of fuzz-origin.jsonl, each check named in `shapes` written with that result, status
-    and detail in place of its own, each a combination mcpfuzz/checks.py writes."""
+    and detail in place of its own, each a combination containers/mcpfuzz/checks.py writes."""
     rows = [json.loads(line) for line in FUZZ_ORIGIN.read_bytes().splitlines()]
     for row in rows:
         if row.get("check") in shapes:
@@ -1041,7 +1041,7 @@ AUDIENCE_REQUEST = "69e64f0796a0e3780b27a58caaf59a20d3effc64ee93ec07740ff499667d
 
 def audience_records(**shapes: tuple[str, int | None, str | None]) -> list[dict[str, Any]]:
     """fuzz-audience.jsonl's records, each check named in `shapes` written with that result, status and detail, each a
-    combination mcpfuzz/checks.py audience() writes."""
+    combination containers/mcpfuzz/checks.py audience() writes."""
     def edit(row: dict[str, Any]) -> dict[str, Any]:
         row = dict(row)
         if row.get("check") in shapes:

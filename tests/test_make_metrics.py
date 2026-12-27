@@ -47,6 +47,7 @@ def tree(tmp_path: Path, mm, change=None) -> Path:  # noqa: ANN001 - the module 
     key = tmp_path.joinpath(*mm.ANSWER_KEY)
     key.parent.mkdir(parents=True)
     shutil.copyfile(ROOT.joinpath(*mm.ANSWER_KEY), key)
+    (tmp_path / mm.OUTPUT).parent.mkdir()
     return tmp_path
 
 

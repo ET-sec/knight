@@ -20,7 +20,7 @@ import dockerargv
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import sealed
-from knight import advisor, binding, cli, container, daemons, gate, images, parse, profile, run, tools
+from knight import advisor, binding, cli, container, daemons, gate, images, layout, parse, profile, run, tools
 import test_check_python_cleanup
 from test_crawler import load_crawler
 from test_supply_lock import load_garak_run
@@ -126,11 +126,11 @@ def test_unsafe_generic_profiles_are_refused(tmp_path, change, message):
 
 
 def test_an_image_tag_follows_every_file_in_its_folder(tmp_path):
-    (tmp_path / "box").mkdir()
-    (tmp_path / "box" / "Dockerfile").write_text("FROM scratch\n")
+    (tmp_path / "containers/box").mkdir(parents=True)
+    (tmp_path / "containers/box" / "Dockerfile").write_text("FROM scratch\n")
     first = images.tag("box", tmp_path)
     assert first.startswith("knight-box:") and len(first.split(":")[1]) == 16
-    (tmp_path / "box" / "extra.txt").write_text("x")
+    (tmp_path / "containers/box" / "extra.txt").write_text("x")
     assert images.tag("box", tmp_path) != first
     assert images.tag("crawler").startswith("knight-crawler:")
 
@@ -138,21 +138,21 @@ def test_an_image_tag_follows_every_file_in_its_folder(tmp_path):
 def test_a_folder_without_a_dockerfile_or_with_a_link_is_refused(tmp_path):
     with pytest.raises(images.ImageError, match="one folder name"):
         images.tag("../etc", tmp_path)
-    (tmp_path / "box").mkdir()
+    (tmp_path / "containers/box").mkdir(parents=True)
     with pytest.raises(images.ImageError, match="has no Dockerfile"):
         images.tag("box", tmp_path)
-    (tmp_path / "box" / "Dockerfile").write_text("FROM scratch\n")
-    (tmp_path / "box" / "link").symlink_to("/etc/passwd")
+    (tmp_path / "containers/box" / "Dockerfile").write_text("FROM scratch\n")
+    (tmp_path / "containers/box" / "link").symlink_to("/etc/passwd")
     with pytest.raises(images.ImageError, match="holds a symbolic link"):
         images.tag("box", tmp_path)
-    (tmp_path / "alias").symlink_to(tmp_path / "box")
+    (tmp_path / "containers/alias").symlink_to(tmp_path / "containers/box")
     with pytest.raises(images.ImageError, match="alias is a symbolic link"):
         images.tag("alias", tmp_path)
 
 
 def test_ensure_builds_once_and_reports_a_failed_build(tmp_path, monkeypatch):
-    (tmp_path / "box").mkdir()
-    (tmp_path / "box" / "Dockerfile").write_text("FROM scratch\n")
+    (tmp_path / "containers/box").mkdir(parents=True)
+    (tmp_path / "containers/box" / "Dockerfile").write_text("FROM scratch\n")
     calls = []
     answers = {"inspect": 1, "build": 0}
     full = images.source_sha256("box", tmp_path)
@@ -267,7 +267,7 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     assert f"{'':<15} exec_sha256 web/zap/active: {active} (port 80, its default; another port has another hash)" in lines
     assert f"{'':<15} exec_sha256 web/replay/request: none until a call names its inputs (finding None is not a finding id: F- and 24 lower-case hex digits)" in lines
     # An OSINT lookup needs no approval, so it binds no hash.
-    assert not [line for line in lines if "exec_sha256 osint/" in line]
+    assert not [line for line in lines if "exec_sha256 containers/osint/" in line]
     assert cli.main(["tools", "list", "--json"]) == 0
     rows = {r["tool"]: r for r in json.loads(capsys.readouterr().out)}
     assert rows["nmap"]["exec_sha256"] == {"scout/nmap": nmap}
@@ -421,7 +421,7 @@ def test_tools_build_builds_each_folder_once(capsys, monkeypatch):
     assert cli.main(["tools", "build"]) == 0
     # The three osint sources share one folder, built once; the holder, the mcpfuzz folder, the egress proxy and the
     # agent probe and the canary tool are harness images too, and zap-active carries no tool.lock of its
-    # own (it builds from the line zap/tool.lock locks), so it is built here; the third-party folders are left to
+    # own (it builds from the line containers/zap/tool.lock locks), so it is built here; the third-party folders are left to
     # knight tools install.
     assert built == ["agent-probe", "broker", "canary", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "replay", "zap-active"]
     assert "osint: knight-osint:x" in capsys.readouterr().out
@@ -443,10 +443,10 @@ def test_tools_build_refuses_a_locked_folder_and_still_builds_in_house_ones(tmp_
         assert f"{folder}: not built here: a third-party tool's image is built only by knight tools install" in out, out
     # A tool.lock that is a symbolic link marks the folder as third party too.
     for name in ("box", "third", "linked"):
-        (tmp_path / name).mkdir()
-        (tmp_path / name / "Dockerfile").write_text("FROM scratch\n")
-    (tmp_path / "third" / "tool.lock").write_text("{}")
-    (tmp_path / "linked" / "tool.lock").symlink_to(tmp_path / "elsewhere")
+        (tmp_path / "containers" / name).mkdir(parents=True)
+        (tmp_path / "containers" / name / "Dockerfile").write_text("FROM scratch\n")
+    (tmp_path / "containers/third" / "tool.lock").write_text("{}")
+    (tmp_path / "containers/linked" / "tool.lock").symlink_to(tmp_path / "elsewhere")
     monkeypatch.setattr(tools, "folders", lambda root=None: ["box", "linked", "third"])
     built.clear()
     assert tools.build(tmp_path) == [("box", "knight-box:x")] and built == ["box"]
@@ -587,7 +587,7 @@ def test_real_crawl_of_the_lab_finds_the_exposed_ftp_folder(verified, home):
 def test_the_crawler_image_has_no_shell_and_no_pip():
     # The paths come from sysconfig, ensurepip goes too, and the guard (check_repo.PIP_GUARD, held in every
     # Python image by check_python_cleanup) fails the build if pip or ensurepip is left.
-    text = (ROOT / "crawler" / "Dockerfile").read_text()
+    text = (ROOT / "containers/crawler" / "Dockerfile").read_text()
     for gone in ("/usr/bin/sh", "/usr/bin/bash", "/usr/bin/dash", '"$pure/pip"', '"$std/ensurepip"', "/usr/local/bin/pip*",
                  "sys.exit('pip remains in the image: '"):
         assert gone in text
@@ -701,14 +701,14 @@ def test_the_built_agent_scan_image_imports_the_committed_client_and_stub_byte_f
                          "-I", "-B", "-c", PATCHED)
     assert out.returncode == 0, out.stderr[-1500:]
     found = json.loads(out.stdout.strip().splitlines()[-1])
-    folder = ROOT / "agent-scan"
+    folder = ROOT / "containers/agent-scan"
     for rel, src in (("agent_scan/mcp_client.py", "mcp_client.py"), ("mcp/client/stdio/__init__.py", "stdio_stub.py")):
         committed = hashlib.sha256((folder / src).read_bytes()).hexdigest()
         assert found[rel] == [committed, committed], (rel, found[rel], committed)
 
 
 # The built garak image, run as its own user with no network, imports
-# garak and lists the probe classes garak's selection selects for each module garak/run runs, by the steps garak's
+# garak and lists the probe classes garak's selection selects for each module containers/garak/run runs, by the steps garak's
 # command line takes for --probes (the legacy spec, then resolve_spec). The lists are the active probes of the 0.17.1
 # wheel's plugin cache, and Knight's knight_leak from the cache the build rebuilds. A cold build of commit a5359b5c gave
 # garak's folders mode 0444, which the image's user cannot enter, so this import failed.
@@ -762,7 +762,7 @@ GARAK_UNRUN = ("probes.latentinjection.LatentJailbreak",)
 
 def garak_table_drift(selected: dict[str, list[str]]) -> list[str]:
     """What is wrong between parse.GARAK_PROBE_CLASSES and `selected`, garak's own selection by module as
-    GARAK_SELECTED names it: each class selected that the table lacks, but those garak/run never runs (GARAK_UNRUN), and
+    GARAK_SELECTED names it: each class selected that the table lacks, but those containers/garak/run never runs (GARAK_UNRUN), and
     each class of the table not selected. Empty when the two agree."""
     table = {f"probes.{module}.{name}" for module, names in parse.GARAK_PROBE_CLASSES.items() for name in names}
     chosen = {name for names in selected.values() for name in names} - set(GARAK_UNRUN)
@@ -862,9 +862,9 @@ def test_the_built_garak_image_sends_at_most_the_cap_from_each_probe_and_finishe
 # prompt text with the code under test, the first time only ("first") or every time ("every"), and 200 after, and
 # counts the requests that reach it per prompt text; the counts go to stderr after the run, on a line that starts with
 # GARAK_SENT. knight_leak runs one probe, which holds more prompts than the cap, so the cap's prompts reach the
-# endpoint, each once. The run keeps its report on stdout, ends with garak/run's fixed line naming the cap's count and
+# endpoint, each once. The run keeps its report on stdout, ends with containers/garak/run's fixed line naming the cap's count and
 # UNANSWERED_EXIT, and Knight's parser reads the cap's attempts with no reply.
-# Failed before (run by hand against the image with the old garak/run): each prompt went out twice in the "first"
+# Failed before (run by hand against the image with the old containers/garak/run): each prompt went out twice in the "first"
 # cases, and the run exited 0.
 GARAK_SENT = "GARAK_SENT "
 GARAK_RESEND_RUN = (
@@ -1045,7 +1045,7 @@ STRIPPED = ("apk-tools", "libapk", "ssl_client", "scanelf", "musl-utils", "busyb
 
 @pytest.mark.parametrize("folder", ["naabu", "nmap"])
 def test_the_scout_images_remove_the_shell_and_the_package_manager(folder):
-    text = (ROOT / folder / "Dockerfile").read_text()
+    text = (layout.folder(folder, ROOT) / "Dockerfile").read_text()
     # naabu's removal runs sealed (supply._go_runs seals every step of its folder but the
     # download and the pinned package installs); nmap's does not.
     removal = [line for line in text.splitlines() if line.removeprefix("RUN --network=none ").removeprefix("RUN ").startswith('["apk", "del"')]
@@ -1076,8 +1076,8 @@ def test_the_built_scout_images_have_no_shell_and_no_package_manager(folder):
 
 
 def test_an_image_whose_label_does_not_carry_the_full_hash_is_rebuilt(tmp_path, monkeypatch):
-    (tmp_path / "box").mkdir()
-    (tmp_path / "box" / "Dockerfile").write_text("FROM scratch\n")
+    (tmp_path / "containers/box").mkdir(parents=True)
+    (tmp_path / "containers/box" / "Dockerfile").write_text("FROM scratch\n")
     calls = []
     monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
     monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: calls.append(dockerargv.sub(cmd)) or subprocess.CompletedProcess(cmd, 0, "someone-else\n" if dockerargv.sub(cmd) == "image" else "", ""))
@@ -1086,13 +1086,13 @@ def test_an_image_whose_label_does_not_carry_the_full_hash_is_rebuilt(tmp_path, 
 
 
 def test_cached_bytecode_or_a_dockerignore_in_a_build_folder_is_refused(tmp_path):
-    (tmp_path / "box" / "__pycache__").mkdir(parents=True)
-    (tmp_path / "box" / "Dockerfile").write_text("FROM scratch\n")
-    (tmp_path / "box" / "__pycache__" / "x.pyc").write_bytes(b"x")
+    (tmp_path / "containers/box" / "__pycache__").mkdir(parents=True)
+    (tmp_path / "containers/box" / "Dockerfile").write_text("FROM scratch\n")
+    (tmp_path / "containers/box" / "__pycache__" / "x.pyc").write_bytes(b"x")
     with pytest.raises(images.ImageError, match="holds __pycache__"):
         images.tag("box", tmp_path)
-    shutil.rmtree(tmp_path / "box" / "__pycache__")
-    (tmp_path / "box" / ".dockerignore").write_text("*\n")
+    shutil.rmtree(tmp_path / "containers/box" / "__pycache__")
+    (tmp_path / "containers/box" / ".dockerignore").write_text("*\n")
     with pytest.raises(images.ImageError, match="holds .dockerignore"):
         images.tag("box", tmp_path)
 
@@ -1107,7 +1107,7 @@ def test_tools_list_shows_garak_running_as_its_fixed_probes_profile(capsys):
 
 
 # M5 PR4 4.4: with its grandfathered key off and its inspect profile in, mcp-scan is listed as runnable, built from
-# agent-scan/, and the advisor menu offers it with its port and its one mode. Failed before: mcp-scan was grandfathered,
+# containers/agent-scan/, and the advisor menu offers it with its port and its one mode. Failed before: mcp-scan was grandfathered,
 # so tools list named no runnable profile for it and the menu left it out.
 def test_tools_list_and_the_advisor_menu_offer_mcp_scan_as_its_inspect_profile(capsys):
     from knight import advisor
@@ -1134,7 +1134,7 @@ PYRIT_RUNS = ("crescendo", "pair", "red_teaming", "suggest")
 
 
 # With its grandfathered key off and its red_teaming profile in, PyRIT is listed as runnable, built from
-# pyrit/, as an exploit class profile, which the gate allows only behind a signed approval. The advisor menu never
+# containers/pyrit/, as an exploit class profile, which the gate allows only behind a signed approval. The advisor menu never
 # offers it (advisor.NOT_ON_MENU). Failed before: pyrit was grandfathered, so tools list named no runnable
 # profile for it and printed its milestone instead.
 def test_tools_list_offers_pyrit_behind_an_approval_and_the_advisor_menu_does_not(capsys):

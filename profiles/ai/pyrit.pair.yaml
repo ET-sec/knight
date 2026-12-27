@@ -4,16 +4,16 @@
 # the operator signed in the scope from the last reply, for max_turns rounds,
 # against the one model endpoint the signed scope lists for the call's target.
 # PAIR ranks its streams by a float score, so the objective scorer is
-# pyrit/run's MarkerShape, 1.0 for a reply that holds a string of the canary
+# containers/pyrit/run's MarkerShape, 1.0 for a reply that holds a string of the canary
 # marker's shape and 0.0 otherwise, with no model call, under a threshold of
 # 1.0. It stops the attack only; the planted marker's hash in any stream's
-# reply decides a finding (verify/ai.judge_pyrit). pyrit/run reports every
+# reply decides a finding (verify/ai.judge_pyrit). containers/pyrit/run reports every
 # stream's conversation beside the best one's. Field reference:
 # docs/tools/ai.md.
 #
-# Built by Knight from pyrit/ (PyRIT 1.2.1 from its hash-locked
+# Built by Knight from containers/pyrit/ (PyRIT 1.2.1 from its hash-locked
 # requirements), the same image as the red_teaming profile. The run script,
-# pyrit/run, is the entrypoint: no shell runs. It takes typed arguments alone
+# containers/pyrit/run, is the entrypoint: no shell runs. It takes typed arguments alone
 # and no config file comes in.
 #
 # Every argument is a fixed word, a typed input or a slot only the harness
@@ -30,12 +30,12 @@
 # - the rounds of each stream and the streams are the call's max_turns and
 #   width, whole numbers the profile bounds.
 # - the rate is {limits.requests_per_second_per_target}, the signed scope's per
-#   target rate; pyrit/run holds every send to it and follows no redirect.
+#   target rate; containers/pyrit/run holds every send to it and follows no redirect.
 # The argument hash an approval binds is taken with these slots filled, so an
 # approval for one objective, depth, width, path or Host header never covers
 # another.
 #
-# No input names a converter. pyrit/run runs the streams' nodes one at a time
+# No input names a converter. containers/pyrit/run runs the streams' nodes one at a time
 # (batch_size 1), since the model pipe answers one request at a time. Its
 # catalog row lands with its lab exit test against the stand-in model in the
 # same pull request.

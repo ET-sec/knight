@@ -25,8 +25,8 @@ WHY = "turns Chromium's own sandbox off; the browser launches with chromium_sand
 
 @pytest.fixture
 def check(tmp_path, monkeypatch):
-    """check_browser_sandbox over copies of browser/, crawler/, profiles/ and scripts/ that git tracks."""
-    for d in ("browser", "crawler", "profiles", "scripts"):
+    """check_browser_sandbox over copies of containers/browser/, containers/crawler/, profiles/ and scripts/ that git tracks."""
+    for d in ("containers/browser", "containers/crawler", "profiles", "scripts"):
         shutil.copytree(REPO / d, tmp_path / d)
     gitrepo.init(tmp_path)
     spec = importlib.util.spec_from_file_location("check_repo_browser_under_test", REPO / "scripts" / "check_repo.py")
@@ -55,24 +55,24 @@ def append(path: Path, text: str) -> int:
 def test_no_sandbox_in_a_browser_file_fails_the_check(check, monkeypatch, capsys):
     assert check() == []
     root = check.root
-    browse = root / "browser" / "browse.py"
+    browse = root / "containers/browser" / "browse.py"
     at = append(browse, 'EXTRA = ["--no-sandbox"]')
-    assert check() == [f"browser/browse.py:{at}: --no-sandbox {WHY}"]
-    browse.write_text((REPO / "browser" / "browse.py").read_text(encoding="utf-8"), encoding="utf-8")
-    at = append(root / "browser" / "Dockerfile", 'ENV CHROMIUM_FLAGS="--disable-setuid-sandbox"')
-    assert check() == [f"browser/Dockerfile:{at}: --disable-setuid-sandbox {WHY}"]
-    shutil.copy(REPO / "browser" / "Dockerfile", root / "browser" / "Dockerfile")
+    assert check() == [f"containers/browser/browse.py:{at}: --no-sandbox {WHY}"]
+    browse.write_text((REPO / "containers/browser" / "browse.py").read_text(encoding="utf-8"), encoding="utf-8")
+    at = append(root / "containers/browser" / "Dockerfile", 'ENV CHROMIUM_FLAGS="--disable-setuid-sandbox"')
+    assert check() == [f"containers/browser/Dockerfile:{at}: --disable-setuid-sandbox {WHY}"]
+    shutil.copy(REPO / "containers/browser" / "Dockerfile", root / "containers/browser" / "Dockerfile")
     # Any build folder, any profile and any script, whatever its kind of file.
     profile = sorted((root / "profiles").glob("*/*.yaml"))[0]
     p_at = append(profile, "# chromium --no-sandbox --headless")
     s_at = append(root / "scripts" / "pins.py", "# chromium --no-sandbox")
-    c_at = append(root / "crawler" / "crawl.py", "FLAGS = ('--disable-setuid-sandbox=1',)")
-    assert check() == [f"crawler/crawl.py:{c_at}: --disable-setuid-sandbox {WHY}",
+    c_at = append(root / "containers/crawler" / "crawl.py", "FLAGS = ('--disable-setuid-sandbox=1',)")
+    assert check() == [f"containers/crawler/crawl.py:{c_at}: --disable-setuid-sandbox {WHY}",
                        f"{profile.relative_to(root).as_posix()}:{p_at}: --no-sandbox {WHY}",
                        f"scripts/pins.py:{s_at}: --no-sandbox {WHY}"]
     # run() runs the rule: every other check stands down, so the errors printed are these. A file git does not track
     # is not read, and the checker's own source, which names the spellings, is passed.
-    (root / "browser" / "draft.py").write_text('FLAGS = ["--no-sandbox"]\n', encoding="utf-8")
+    (root / "containers/browser" / "draft.py").write_text('FLAGS = ["--no-sandbox"]\n', encoding="utf-8")
     for name in [n for n in vars(check.mod) if n.startswith("check_") and n != "check_browser_sandbox"]:
         monkeypatch.setattr(check.mod, name, lambda *args, **kwargs: None)
     assert check.mod.run(ARGS) == 1
@@ -89,14 +89,14 @@ def test_no_sandbox_in_a_browser_file_fails_the_check(check, monkeypatch, capsys
     ('{"chromiumSandbox": false}', '"chromiumSandbox": false'),
 ])
 def test_a_chromium_sandbox_false_option_fails_the_check(check, line, spelling):
-    at = append(check.root / "browser" / "browse.py", line)
-    assert check() == [f"browser/browse.py:{at}: {spelling} {WHY}"]
+    at = append(check.root / "containers/browser" / "browse.py", line)
+    assert check() == [f"containers/browser/browse.py:{at}: {spelling} {WHY}"]
 
 
 def test_the_sandbox_on_spellings_pass(check):
     for line in ("browser.launch(chromium_sandbox=True)", "const options = { chromiumSandbox: true };",
                  "# the sandbox is on", "NAME = 'no-sandbox-exec'"):
-        append(check.root / "browser" / "browse.py", line)
+        append(check.root / "containers/browser" / "browse.py", line)
     assert check() == []
 
 
@@ -119,12 +119,12 @@ UNSHIPPED = {"lanes": ["web", "ai", "identity"], "class": "scan", "status": "cur
 
 @pytest.fixture
 def marks(tmp_path, monkeypatch):
-    """check_catalog over a copied catalog, profiles/ and the real browser/ folder, with Playwright as it stood before
+    """check_catalog over a copied catalog, profiles/ and the real containers/browser/ folder, with Playwright as it stood before
     its browse profile shipped and given a browse profile; `marks(files, **entry)` writes each profile file, sets the
     keys on Playwright's entry and returns the errors."""
     run = _checker(tmp_path, monkeypatch, ("catalog", "profiles", "docs/tools"))
-    shutil.rmtree(tmp_path / "browser")
-    shutil.copytree(REPO / "browser", tmp_path / "browser")
+    shutil.rmtree(tmp_path / "containers/browser")
+    shutil.copytree(REPO / "containers/browser", tmp_path / "containers/browser")
     (tmp_path / "profiles" / "web" / "playwright.browse.yaml").unlink()
     # The grandfather list held Playwright then; the real list no longer does.
     monkeypatch.setattr(run.mod, "GRANDFATHER_CEILING", run.mod.GRANDFATHER_CEILING | {"playwright"})
@@ -157,26 +157,26 @@ def browse_file(lane="web", build="browser"):
     return (f"profiles/{lane}/playwright.browse.yaml", BROWSE.format(lane=lane, build=build))
 
 
-UNMARKED = ("catalog: profiles/{lane}/playwright.browse.yaml builds browser/, a browser image folder, so playwright's "
+UNMARKED = ("catalog: profiles/{lane}/playwright.browse.yaml builds containers/browser/, a browser image folder, so playwright's "
             "browser_profiles must list its catalog profile browse; the gate runs a browser only on knight-net, in the "
             "web lane")
 SHAPE = "catalog: playwright browser_profiles must be a non-empty list of profiles the tool's profiles map names"
 
 
 def test_the_browser_folder_is_the_one_built_from_playwrights_image(marks):
-    """Today browser/ alone builds from Playwright's image. crawler/, which installs the playwright package but no
+    """Today containers/browser/ alone builds from Playwright's image. containers/crawler/, which installs the playwright package but no
     browser, is not a browser folder, and a new folder built from any Playwright image, by any tag or digest, is."""
     root = marks.root
-    shutil.copytree(REPO / "crawler", root / "crawler", dirs_exist_ok=True)
+    shutil.copytree(REPO / "containers/crawler", root / "containers/crawler", dirs_exist_ok=True)
     gitrepo.stage(root, ".")
-    assert marks.mod.browser_folders(root) == {"browser"}
-    assert marks.mod.browser_folders(REPO) == {"browser"}
+    assert marks.mod.browser_folders(root) == {"containers/browser"}
+    assert marks.mod.browser_folders(REPO) == {"containers/browser"}
     (root / "headless").mkdir()
     (root / "headless" / "Containerfile").write_text("FROM mcr.microsoft.com/playwright:v1.65.0-noble@sha256:" + "a" * 64 + "\n")
     (root / "plain").mkdir()
     (root / "plain" / "Dockerfile").write_text("FROM python:3.12-slim@sha256:" + "b" * 64 + "\n")
     gitrepo.stage(root, ".")
-    assert marks.mod.browser_folders(root) == {"browser", "headless"}
+    assert marks.mod.browser_folders(root) == {"containers/browser", "headless"}
 
 
 @pytest.mark.parametrize("registry", ["MCR.Microsoft.com", "mcr.microsoft.com:443", "Mcr.Microsoft.Com:5000"])
@@ -192,7 +192,7 @@ def test_a_browser_folder_names_the_registry_as_docker_reads_it(marks, registry)
     (root / "other").mkdir()
     (root / "other" / "Dockerfile").write_text(f"FROM {registry}/playwrightish/python{digest}\n")
     gitrepo.stage(root, ".")
-    assert marks.mod.browser_folders(root) == {"browser", "shouty", "copied"}
+    assert marks.mod.browser_folders(root) == {"containers/browser", "shouty", "copied"}
 
 
 def test_an_unmarked_profile_built_from_a_browser_folder_fails_the_check(marks):
@@ -209,20 +209,20 @@ def test_an_unmarked_profile_built_from_a_browser_folder_fails_the_check(marks):
                                                               "build: browser\n", encoding="utf-8")
     gitrepo.stage(marks.root, ".")
     assert marks.run() == [
-        "catalog: profiles/web/playwright.yaml builds browser/, a browser image folder, so it needs a catalog_profile "
+        "catalog: profiles/web/playwright.yaml builds containers/browser/, a browser image folder, so it needs a catalog_profile "
         "that playwright's browser_profiles lists; the gate runs a browser only on knight-net, in the web lane"]
 
 
 def test_a_marked_profile_must_build_from_a_browser_folder(marks):
     gitrepo.stage(marks.root, ".")
     assert marks.run(lambda t: t["scrapling"].update(browser_profiles=["fetch"])) == [
-        "catalog: profiles/web/scrapling.fetch.yaml builds crawler/ as scrapling's browser profile fetch, and a "
-        "browser profile builds from a browser image folder (browser/)"]
+        "catalog: profiles/web/scrapling.fetch.yaml builds containers/crawler/ as scrapling's browser profile fetch, and a "
+        "browser profile builds from a browser image folder (containers/browser/)"]
     no_build = ("profiles/web/playwright.browse.yaml", "id: playwright.browse\ntool: playwright\nlane: web\n"
                 "catalog_profile: browse\nclass: scan\n")
     assert marks([no_build], browser_profiles=["browse"]) == [
         "catalog: profiles/web/playwright.browse.yaml builds no folder as playwright's browser profile browse, and a "
-        "browser profile builds from a browser image folder (browser/)"]
+        "browser profile builds from a browser image folder (containers/browser/)"]
 
 
 @pytest.mark.parametrize("value", [[], "browse", ["nosuch"], ["browse", 3], {"browse": True}])

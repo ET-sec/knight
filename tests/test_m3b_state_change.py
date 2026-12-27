@@ -363,7 +363,7 @@ def test_the_race_on_the_guarded_redeem_takes_one_use_and_is_judged_not_a_race(r
 #    so it proves nothing about the approval, the change log or the rate; tests 6 to 8 and tests/test_replay.py hold
 #    those.
 
-REPLAY_SECCOMP = Path(__file__).resolve().parents[1] / "seccomp" / "replay.json"
+REPLAY_SECCOMP = Path(__file__).resolve().parents[1] / "sandbox/seccomp" / "replay.json"
 
 
 def burst_by_hand(row: dict[str, Any], code: str) -> tuple[list[dict[str, Any]], str]:

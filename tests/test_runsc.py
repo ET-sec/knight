@@ -20,7 +20,7 @@ from knight import confine, container, daemons, profile
 pytestmark = pytest.mark.skipif(os.environ.get("KNIGHT_RUNSC_TESTS") != "1",
                                 reason="set KNIGHT_RUNSC_TESTS=1 where a Docker daemon has runsc registered")
 
-# Pinned by index digest; vm/provision.sh pulls exactly this into knight-re.
+# Pinned by index digest; sandbox/vm/provision.sh pulls exactly this into knight-re.
 ALPINE = "alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a"
 LOCKED = ["--rm", "--network", "none", "--cap-drop", "ALL", "--user", "65534:65534", "--read-only",
           "--security-opt", "no-new-privileges"]

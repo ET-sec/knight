@@ -3,7 +3,7 @@
 # back, so the verifier can judge a scanner's finding with a second tool.
 # Field reference: docs/tools/web.md.
 #
-# Built by Knight from replay/ (replay.py, standard library only, base image
+# Built by Knight from containers/replay/ (replay.py, standard library only, base image
 # by digest, pip, ensurepip and every shell removed). The
 # call runs through Knight's egress proxy (the proxy map below): the tool
 # dials only the proxy, {proxy.url}, which forwards to {resolved_ip}, the
@@ -36,7 +36,7 @@
 # control's arguments are part of the call's argv, so the argument hash an
 # approval signs binds it; a call with controls 0 has the argv it had before.
 #
-# Every replay runs under seccomp/replay.json, Docker's default seccomp
+# Every replay runs under sandbox/seccomp/replay.json, Docker's default seccomp
 # profile less the calls one process uses to trace or read another, as ZAP's
 # active profile does, so a replay of exploit work never runs under Docker's
 # default. The file's SHA-256 is bound into exec_sha256.

@@ -1,6 +1,6 @@
 # What a hostile front end, or a smugglex image it compromised, can steer in
 # the one JSON report smugglex prints for the URL Knight's wrapper
-# (smugglex/smuggle.py) gave it: the fingerprint of the front end's headers,
+# (containers/smugglex/smuggle.py) gave it: the fingerprint of the front end's headers,
 # the text of a status line, the detection signals and diagnostics, and the
 # payload, which names the target. The parser is smugglex_json_v1, which keeps
 # none of that text: the target's scheme, address and port as it parsed them

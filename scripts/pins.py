@@ -75,7 +75,7 @@ SETUP_ACTIONS = {"open-policy-agent/setup-opa": "open-policy-agent/opa"}
 # The uv release the repository's hash locks are compiled with. uv's resolver decides the exact versions and hash
 # lines a `uv pip compile` writes, so a lock is reproducible only against a fixed uv: two people on different uv
 # versions can regenerate the same inputs into different files. The version is recorded here, the one place, and is
-# the uv_version fact (facts.yaml), copied into docs/maintenance.md, which says where it lives and how to move it.
+# the uv_version fact (config/facts.yaml), copied into docs/maintenance.md, which says where it lives and how to move it.
 # uv installs nowhere in CI, so no workflow reads this; scripts/check_repo.py check_uv_version holds every lock whose
 # header names a uv command to a recorded version, and scripts/facts.py holds the doc copies equal to it.
 UV_VERSION = "0.13.6"

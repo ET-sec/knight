@@ -1,7 +1,7 @@
 """Slice 3.1 exit: the knight-re VM is confined from the Mac's side.
 
 Runs on a Mac with the CyberLab volume open and knight-re started by
-`vm/knight-re.sh start` (the run sandbox profile). Opt in with KNIGHT_RE_TESTS=1.
+`sandbox/vm/knight-re.sh start` (the run sandbox profile). Opt in with KNIGHT_RE_TESTS=1.
 A privileged container on the VM's own network stands in for an escape to VM root.
 gVisor inside the VM is tested by tests/test_runsc.py.
 """
@@ -27,7 +27,7 @@ pytestmark = pytest.mark.skipif(
     reason="set KNIGHT_RE_TESTS=1 on a Mac with knight-re running",
 )
 
-# Pinned by index digest; vm/provision.sh pulls exactly this while the build profile allows it.
+# Pinned by index digest; sandbox/vm/provision.sh pulls exactly this while the build profile allows it.
 ALPINE = "alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a"
 
 
@@ -35,7 +35,7 @@ ALPINE = "alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368
 def vm():
     inst = confine.instance()
     if inst is None or inst.get("status") != "Running":
-        pytest.fail("knight-re is not running; vm/knight-re.sh start")
+        pytest.fail("knight-re is not running; sandbox/vm/knight-re.sh start")
     return inst
 
 
@@ -175,7 +175,7 @@ def test_guest_listeners_never_reach_the_mac(vm):
 def test_run_profile_denies_every_listener_but_ssh(tmp_path):
     # The profile alone, outside Lima. nc stands in for limactl (the profile lets only the
     # LIMACTL path run, and Python's own files sit under HOME, which it denies).
-    here = Path(__file__).resolve().parents[2] / "vm"
+    here = Path(__file__).resolve().parents[2] / "sandbox/vm"
     home = os.path.realpath(os.path.expanduser("~"))
     tmp = os.path.realpath(tempfile.gettempdir())
 
@@ -272,7 +272,7 @@ def test_the_profile_cannot_launch_an_app_outside_itself(tmp_path):
     app = tmp_path / "lure.app" / "Contents"
     (app / "MacOS").mkdir(parents=True)
     lure = app / "MacOS" / "lure"
-    here = Path(__file__).resolve().parents[2] / "vm"
+    here = Path(__file__).resolve().parents[2] / "sandbox/vm"
     home = os.path.realpath(os.path.expanduser("~"))
     hits = []
     handler = type("Hit", (http.server.BaseHTTPRequestHandler,), {

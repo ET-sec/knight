@@ -4,7 +4,7 @@ import rego.v1
 
 import data.knight.gate_test as g
 
-# Knight's agent fingerprint probe (agent-probe/probe.py) sends GET only to a fixed list of paths on one origin and
+# Knight's agent fingerprint probe (containers/agent-probe/probe.py) sends GET only to a fixed list of paths on one origin and
 # port. Its catalog entry is recon class in the scout lane, and its one profile reaches one port, so the call must
 # carry it. The entry entered as proposed, which the gate refuses, and was promoted to current with its live test;
 # the first test holds that the status alone decides, with the entry put back to proposed. Each

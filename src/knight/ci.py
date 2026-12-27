@@ -465,7 +465,7 @@ def notes(path: Path | None) -> report.Notes:
         except report.ReportError as exc:
             # Fixed text: a YAML or schema error quotes the file's own values.
             raise CiError(f"the notes file {path} cannot be read, or does not match the notes schema "
-                          "(schemas/report-notes.schema.json); knight report lint names what is wrong") from exc
+                          "(config/schemas/report-notes.schema.json); knight report lint names what is wrong") from exc
     s = report.notes_schema()
     wrong: list[str] = []
     schema.validate(NOTES, s, s, "notes", wrong)

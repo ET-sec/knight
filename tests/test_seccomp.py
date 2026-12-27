@@ -1,5 +1,5 @@
-"""seccomp/: Knight's seccomp profiles, each Docker's default with the names of a removal list taken out of its allow
-rules (scripts/make_seccomp.py), the vendored default held to the SHA-256 seccomp/README.md records, and the
+"""sandbox/seccomp/: Knight's seccomp profiles, each Docker's default with the names of a removal list taken out of its allow
+rules (scripts/make_seccomp.py), the vendored default held to the SHA-256 sandbox/seccomp/README.md records, and the
 check_repo rule that holds every exploit class profile to one."""
 
 import argparse
@@ -15,7 +15,7 @@ import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[1]
-SECCOMP = REPO / "seccomp"
+SECCOMP = REPO / "sandbox/seccomp"
 # The plan's starting removal list, and the part of it Docker's default allows, which is what zap-active.remove holds.
 STARTING = ("ptrace", "process_vm_readv", "process_vm_writev", "kcmp", "keyctl", "add_key", "request_key", "userfaultfd",
             "perf_event_open", "io_uring_setup", "io_uring_enter", "io_uring_register")
@@ -42,7 +42,7 @@ def removal(path: Path) -> list[str]:
 @pytest.fixture
 def tree(tmp_path, monkeypatch):
     """check_repo's seccomp check over a copied catalog, profiles and seccomp folder that git tracks."""
-    for d in ("catalog", "profiles", "seccomp"):
+    for d in ("catalog", "profiles", "sandbox/seccomp"):
         shutil.copytree(REPO / d, tmp_path / d)
     gitrepo.init(tmp_path)
     mod = _script("check_repo")
@@ -89,16 +89,16 @@ def test_the_zap_active_profile_is_dockers_default_minus_the_removal_list():
 
 def test_the_checker_refuses_a_generated_file_the_generator_would_not_write(tree):
     assert tree() == []
-    path = tree.root / "seccomp" / "zap-active.json"
+    path = tree.root / "sandbox/seccomp" / "zap-active.json"
     doc = json.loads(path.read_bytes())
     doc["syscalls"][0]["names"].append("ptrace")
     path.write_text(json.dumps(doc, indent="\t") + "\n", encoding="utf-8")
-    assert tree() == ["seccomp/zap-active.json: is not what scripts/make_seccomp.py writes from seccomp/docker-default.json and seccomp/zap-active.remove; run it"]
+    assert tree() == ["sandbox/seccomp/zap-active.json: is not what scripts/make_seccomp.py writes from sandbox/seccomp/docker-default.json and sandbox/seccomp/zap-active.remove; run it"]
     path.unlink()
     # profiles/web/zap.active.yaml and zap.api.yaml name the profile, so its loss is refused at each too.
-    assert tree() == ["seccomp/zap-active.remove: has no seccomp/zap-active.json beside it; run scripts/make_seccomp.py",
-                      "profiles/web/zap.active.yaml: seccomp 'zap-active' names no seccomp/zap-active.json",
-                      "profiles/web/zap.api.yaml: seccomp 'zap-active' names no seccomp/zap-active.json"]
+    assert tree() == ["sandbox/seccomp/zap-active.remove: has no sandbox/seccomp/zap-active.json beside it; run scripts/make_seccomp.py",
+                      "profiles/web/zap.active.yaml: seccomp 'zap-active' names no sandbox/seccomp/zap-active.json",
+                      "profiles/web/zap.api.yaml: seccomp 'zap-active' names no sandbox/seccomp/zap-active.json"]
 
 
 def test_every_removed_name_is_one_the_default_allows(tree):
@@ -107,13 +107,13 @@ def test_every_removed_name_is_one_the_default_allows(tree):
     # The starting list was trimmed to the names the default allows: the others it already refuses.
     assert [n for n in STARTING if n in allowed(default)] == REMOVED
     assert not {"keyctl", "add_key", "request_key", "userfaultfd", "io_uring_setup", "io_uring_enter", "io_uring_register"} & allowed(default)
-    remove = tree.root / "seccomp" / "zap-active.remove"
+    remove = tree.root / "sandbox/seccomp" / "zap-active.remove"
     remove.write_text(remove.read_text(encoding="utf-8") + "keyctl\n", encoding="utf-8")
-    assert "seccomp/zap-active.remove: keyctl is not a name seccomp/docker-default.json allows, so removing it changes nothing" in tree()
+    assert "sandbox/seccomp/zap-active.remove: keyctl is not a name sandbox/seccomp/docker-default.json allows, so removing it changes nothing" in tree()
     remove.write_text("ptrace\nptrace\n", encoding="utf-8")
-    assert "seccomp/zap-active.remove: names ptrace more than once" in tree()
+    assert "sandbox/seccomp/zap-active.remove: names ptrace more than once" in tree()
     remove.write_text("", encoding="utf-8")
-    assert "seccomp/zap-active.remove: names no syscall" in tree()
+    assert "sandbox/seccomp/zap-active.remove: names no syscall" in tree()
 
 
 def test_the_vendored_default_matches_its_recorded_sha256(tree):
@@ -124,13 +124,13 @@ def test_the_vendored_default_matches_its_recorded_sha256(tree):
     assert url == f"https://raw.githubusercontent.com/moby/profiles/{commit}/seccomp/default.json"
     assert hashlib.sha256((SECCOMP / "docker-default.json").read_bytes()).hexdigest() == recorded
     # One byte changed in the vendored file, or a README that records no SHA-256, fails the checker.
-    vendored = tree.root / "seccomp" / "docker-default.json"
+    vendored = tree.root / "sandbox/seccomp" / "docker-default.json"
     vendored.write_bytes(vendored.read_bytes().replace(b"SCMP_ACT_ERRNO", b"SCMP_ACT_ALLOW", 1))
     got = hashlib.sha256(vendored.read_bytes()).hexdigest()
-    assert f"seccomp/docker-default.json: its SHA-256 is {got}, not the {recorded} seccomp/README.md records" in tree()
-    readme = tree.root / "seccomp" / "README.md"
+    assert f"sandbox/seccomp/docker-default.json: its SHA-256 is {got}, not the {recorded} sandbox/seccomp/README.md records" in tree()
+    readme = tree.root / "sandbox/seccomp" / "README.md"
     readme.write_text(text.replace(f"- SHA-256: `{recorded}`", "- SHA-256: none"), encoding="utf-8")
-    assert "seccomp/README.md: records no source, commit and SHA-256 for seccomp/docker-default.json" in tree()
+    assert "sandbox/seccomp/README.md: records no source, commit and SHA-256 for sandbox/seccomp/docker-default.json" in tree()
 
 
 def _exploit(tree, **keys):
@@ -145,9 +145,9 @@ def _exploit(tree, **keys):
 
 def test_an_exploit_class_profile_with_no_seccomp_fails_check_repo(tree, monkeypatch, capsys):
     at = "profiles/web/zap.baseline.yaml"
-    assert _exploit(tree) == [f"{at}: an exploit class profile names no seccomp profile; name one of seccomp/ (C3)"]
+    assert _exploit(tree) == [f"{at}: an exploit class profile names no seccomp profile; name one of sandbox/seccomp/ (C3)"]
     assert _exploit(tree, seccomp="zap-active") == []
-    assert _exploit(tree, seccomp="nosuch") == [f"{at}: seccomp 'nosuch' names no seccomp/nosuch.json"]
+    assert _exploit(tree, seccomp="nosuch") == [f"{at}: seccomp 'nosuch' names no sandbox/seccomp/nosuch.json"]
     assert _exploit(tree, seccomp="docker-default") == [f"{at}: seccomp 'docker-default' names Docker's default itself, not a Knight profile cut from it"]
     assert _exploit(tree, seccomp="zap-active", isolation="gvisor") == [f"{at}: seccomp 'zap-active' is for a runc profile, and this one names isolation 'gvisor'"]
     # The checker runs the rule: every other check stands down, so the one error printed is this one.
@@ -156,7 +156,7 @@ def test_an_exploit_class_profile_with_no_seccomp_fails_check_repo(tree, monkeyp
         monkeypatch.setattr(tree.mod, name, lambda *args, **kwargs: None)
     assert tree.mod.run(ARGS) == 1
     out = capsys.readouterr().out
-    assert f"error: {at}: an exploit class profile names no seccomp profile; name one of seccomp/ (C3)" in out.splitlines()
+    assert f"error: {at}: an exploit class profile names no seccomp profile; name one of sandbox/seccomp/ (C3)" in out.splitlines()
     assert "1 errors, 0 warnings" in out
 
 
@@ -165,25 +165,25 @@ def test_an_exploit_class_profile_whose_seccomp_profile_keeps_a_tracing_call_fai
     ptrace, process_vm_readv and process_vm_writev. Failed before its fix: a list without ptrace passed."""
     floor = ("ptrace", "process_vm_readv", "process_vm_writev")
     make = _script("make_seccomp")
-    default = (tree.root / "seccomp" / "docker-default.json").read_bytes()
-    remove = tree.root / "seccomp" / "zap-active.remove"
+    default = (tree.root / "sandbox/seccomp" / "docker-default.json").read_bytes()
+    remove = tree.root / "sandbox/seccomp" / "zap-active.remove"
     at = "profiles/web/zap.active.yaml"
     for kept in floor:
         names = [n for n in REMOVED if n != kept]
         remove.write_text("".join(f"{n}\n" for n in names), encoding="utf-8")
         # The generated file matches its list, so the one error is the floor's.
-        (tree.root / "seccomp" / "zap-active.json").write_bytes(make.cut(default, names))
+        (tree.root / "sandbox/seccomp" / "zap-active.json").write_bytes(make.cut(default, names))
         # Both exploit class profiles that run under the file, the active scan and the API scan, are refused.
         assert tree() == [f"{p}: seccomp 'zap-active' leaves {kept} allowed; an exploit class profile's seccomp profile "
                           "removes at least ptrace, process_vm_readv and process_vm_writev (C3)" for p in (at, "profiles/web/zap.api.yaml")]
     # kcmp and perf_event_open are belt and braces: a list of the three alone passes.
     names = list(floor)
     remove.write_text("".join(f"{n}\n" for n in names), encoding="utf-8")
-    (tree.root / "seccomp" / "zap-active.json").write_bytes(make.cut(default, names))
+    (tree.root / "sandbox/seccomp" / "zap-active.json").write_bytes(make.cut(default, names))
     assert tree() == []
     # The floor is the exploit class's: a scan class profile may name a profile cut by less.
     remove.write_text("kcmp\n", encoding="utf-8")
-    (tree.root / "seccomp" / "zap-active.json").write_bytes(make.cut(default, ["kcmp"]))
+    (tree.root / "sandbox/seccomp" / "zap-active.json").write_bytes(make.cut(default, ["kcmp"]))
     for name in ("zap.active.yaml", "zap.api.yaml"):
         path = tree.root / "profiles" / "web" / name
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -195,7 +195,7 @@ def test_an_exploit_class_profile_whose_seccomp_profile_keeps_a_tracing_call_fai
 
 def test_a_replay_runs_under_a_knight_seccomp_profile_cut_by_at_least_the_floor():
     """A replay of exploit work runs the verify class replay profile, which named no seccomp
-    profile, so Docker's default applied to it. The profile names seccomp/replay.json, cut by at least the floor an
+    profile, so Docker's default applied to it. The profile names sandbox/seccomp/replay.json, cut by at least the floor an
     exploit class profile is held to, its SHA-256 is bound into the call's exec_sha256, and the container runs under a
     copy of those bytes. Failed before its fix: the replay profile named none."""
     import os
@@ -224,10 +224,10 @@ def test_a_replay_runs_under_a_knight_seccomp_profile_cut_by_at_least_the_floor(
 
 def test_the_mcp_call_profiles_run_under_a_knight_seccomp_profile_cut_by_the_floor():
     """The mcp-call call and call_token profiles are exploit class under runc, so
-    each names seccomp/mcp-call.json, cut by the same five names as zap-active and replay and by at least the floor, its
+    each names sandbox/seccomp/mcp-call.json, cut by the same five names as zap-active and replay and by at least the floor, its
     SHA-256 bound into the call's exec_sha256, and the container runs under a copy of those bytes. Both profiles are
-    covered, call which presents no token and call_token which takes one on standard input. Failed before the change:
-    both profiles named no seccomp, so Docker's default applied and profile.load refused them."""
+    covered, call which presents no token and call_token which takes one on standard input. Failed before the change: both
+    profiles named no seccomp, so Docker's default applied and profile.load refused them."""
     import os
 
     import dockerargv
@@ -254,7 +254,7 @@ def test_the_mcp_call_profiles_run_under_a_knight_seccomp_profile_cut_by_the_flo
 
 def test_the_canary_plant_profiles_run_under_a_knight_seccomp_profile_cut_by_the_floor():
     """The canary-plant plant and remove profiles are exploit class under
-    runc, so each names seccomp/canary.json, cut by the same five names as mcp-call and by at least the floor, its
+    runc, so each names sandbox/seccomp/canary.json, cut by the same five names as mcp-call and by at least the floor, its
     SHA-256 bound into the call's exec_sha256, and the container runs under a copy of those bytes. Failed before the
     change: both profiles named no seccomp, so profile.load refused them."""
     import os
@@ -282,7 +282,7 @@ def test_the_canary_plant_profiles_run_under_a_knight_seccomp_profile_cut_by_the
 
 def test_the_pyrit_red_teaming_profile_runs_under_a_knight_seccomp_profile_cut_by_the_floor():
     """PyRIT's red_teaming profile is exploit class under runc, so it
-    names seccomp/pyrit.json, cut by the same five names as canary and mcp-call and by at least the floor, its SHA-256
+    names sandbox/seccomp/pyrit.json, cut by the same five names as canary and mcp-call and by at least the floor, its SHA-256
     bound into the call's exec_sha256, and the container runs under a copy of those bytes. Failed before the merge's
     fix: the profile named no seccomp, so profile.load refused it."""
     import os
@@ -314,8 +314,8 @@ def test_a_profile_that_takes_a_finding_is_held_to_the_floor_whatever_its_own_cl
     class by the gate's call_class, so check_repo holds the seccomp profile it names to SECCOMP_FLOOR as it holds an
     exploit class profile's. Failed before its fix: a replay.remove without ptrace passed with 0 errors."""
     make = _script("make_seccomp")
-    default = (tree.root / "seccomp" / "docker-default.json").read_bytes()
-    remove = tree.root / "seccomp" / "replay.remove"
+    default = (tree.root / "sandbox/seccomp" / "docker-default.json").read_bytes()
+    remove = tree.root / "sandbox/seccomp" / "replay.remove"
     full = removal(remove)
     assert tree() == []
     for kept in tree.mod.SECCOMP_FLOOR:
@@ -324,7 +324,7 @@ def test_a_profile_that_takes_a_finding_is_held_to_the_floor_whatever_its_own_cl
         # replay.active, replay.request, replay.send and replay.race all take a finding and name seccomp 'replay', so the generated file's floor
         # violation is reported for each, named by its profile file: the first two as profiles that take a finding, and
         # replay.send and replay.race, exploit class in their own files, in the words for an exploit class profile.
-        (tree.root / "seccomp" / "replay.json").write_bytes(make.cut(default, names))
+        (tree.root / "sandbox/seccomp" / "replay.json").write_bytes(make.cut(default, names))
         tail = (f"seccomp 'replay' leaves {kept} allowed; the seccomp profile of a profile that takes a finding, "
                 "whose replay of exploit work is exploit class, removes at least ptrace, process_vm_readv and process_vm_writev (C3)")
         exploit = f"seccomp 'replay' leaves {kept} allowed; an exploit class profile's seccomp profile removes at least ptrace, process_vm_readv and process_vm_writev (C3)"
@@ -340,7 +340,7 @@ def test_a_profile_that_takes_a_finding_names_a_seccomp_profile(tree):
     assert data["class"] == "verify" and data["inputs"]["finding"] == {"type": "finding"}
     path.write_text(yaml.safe_dump({k: v for k, v in data.items() if k != "seccomp"}, sort_keys=False), encoding="utf-8")
     assert tree() == ["profiles/web/replay.request.yaml: a profile that takes a finding, whose replay of exploit work is exploit class, "
-                      "names no seccomp profile; name one of seccomp/ (C3)"]
+                      "names no seccomp profile; name one of sandbox/seccomp/ (C3)"]
     # A verify profile that takes no finding is not held to it.
     data["inputs"] = {k: v for k, v in data["inputs"].items() if k != "finding"}
     path.write_text(yaml.safe_dump({k: v for k, v in data.items() if k != "seccomp"}, sort_keys=False), encoding="utf-8")
@@ -357,7 +357,7 @@ def test_a_profile_with_its_own_resolve_step_and_a_seccomp_key_fails_check_repo(
 
 def test_the_replay_send_profile_runs_under_the_replay_seccomp_profile():
     """The send profile is exploit class under runc, so it names a seccomp profile (profile.validate,
-    check_repo's check_seccomp). It names seccomp/replay.json, the file every replay runs under, cut by at least the
+    check_repo's check_seccomp). It names sandbox/seccomp/replay.json, the file every replay runs under, cut by at least the
     floor, and its SHA-256 is bound into the call's exec_sha256. Failed before the profile file existed."""
     from knight import binding, profile
 
@@ -376,7 +376,7 @@ def test_the_replay_send_profile_runs_under_the_replay_seccomp_profile():
 
 def test_the_garak_harmful_content_profile_runs_under_a_knight_seccomp_profile_cut_by_the_floor():
     """garak's harmful-content profile is exploit class under runc,
-    so it names seccomp/garak-harmful-content.json, its own file, cut by the same five names as pyrit, canary and
+    so it names sandbox/seccomp/garak-harmful-content.json, its own file, cut by the same five names as pyrit, canary and
     mcp-call and by at least the floor, its SHA-256 bound into the call's exec_sha256, and the container runs under a
     copy of those bytes. fixed-probes, scan class, keeps Docker's default. Failed before: the profile named no seccomp,
     so profile.load and check_repo refused it."""
@@ -435,7 +435,7 @@ def test_no_profile_knight_writes_lets_32_bit_code_or_socketcall_past_the_socket
 def test_check_repo_finds_the_shipped_seccomp_folder_clean(tree):
     """check_seccomp held an add list's file to Docker's default as vendored, so the native
     browser.json was red. It holds it to the default as make_seccomp.native leaves it now. Failed before: one error,
-    seccomp/browser.json drops or changes a rule or key of the default."""
+    sandbox/seccomp/browser.json drops or changes a rule or key of the default."""
     assert tree() == []
 
 
@@ -443,7 +443,7 @@ def test_check_repo_finds_the_shipped_seccomp_folder_clean(tree):
 def test_the_check_still_names_an_add_lists_file_that_drops_a_rule_or_takes_a_32_bit_brother_back(tree, fault):
     """The check must still bite on the native default. Passed before too, for the rule; the
     32-bit brother is new with A063."""
-    path = tree.root / "seccomp" / "browser.json"
+    path = tree.root / "sandbox/seccomp" / "browser.json"
     doc = json.loads(path.read_bytes())
     if fault == "a-rule-taken-out":
         doc["syscalls"] = doc["syscalls"][1:]
@@ -451,7 +451,7 @@ def test_the_check_still_names_an_add_lists_file_that_drops_a_rule_or_takes_a_32
         doc["archMap"][0]["subArchitectures"] = ["SCMP_ARCH_X86"]
     path.write_text(json.dumps(doc, indent="\t") + "\n")
     errors = tree()
-    assert any("seccomp/browser.json: drops or changes a rule or key of seccomp/docker-default.json" in e for e in errors), errors
+    assert any("sandbox/seccomp/browser.json: drops or changes a rule or key of sandbox/seccomp/docker-default.json" in e for e in errors), errors
 
 
 def test_the_browser_profile_is_dockers_default_plus_the_add_list_and_removes_nothing():
@@ -510,12 +510,12 @@ def test_every_added_name_is_a_namespace_call_the_sandbox_needs(tree):
     make = _script("make_seccomp")
     assert sorted(make.ADD_RULES) == sorted(SANDBOX_CALLS)
     assert tree() == []
-    add = tree.root / "seccomp" / "browser.add"
-    at = "seccomp/browser.add"
+    add = tree.root / "sandbox/seccomp" / "browser.add"
+    at = "sandbox/seccomp/browser.add"
     for name in ("mount", "setns", "pivot_root", "ptrace", "clone3"):
         add.write_text("clone\nunshare\nchroot\n" + name + "\n", encoding="utf-8")
         assert tree() == [f"{at}: {name} is not one of the namespace calls Chromium's sandbox needs (clone, unshare, chroot)",
-                          f"seccomp/browser.json: is not what scripts/make_seccomp.py writes from seccomp/docker-default.json and {at}; run it"]
+                          f"sandbox/seccomp/browser.json: is not what scripts/make_seccomp.py writes from sandbox/seccomp/docker-default.json and {at}; run it"]
     add.write_text("clone\nclone\n", encoding="utf-8")
     assert f"{at}: names clone more than once" in tree()
     add.write_text("", encoding="utf-8")
@@ -523,23 +523,23 @@ def test_every_added_name_is_a_namespace_call_the_sandbox_needs(tree):
     add.write_text("clone\nunshare\nchroot\n", encoding="utf-8")
     assert tree() == []
     # A stem either adds or removes, never both.
-    (tree.root / "seccomp" / "browser.remove").write_text("ptrace\n", encoding="utf-8")
-    assert f"{at}: seccomp/browser.remove sits beside it; a Knight seccomp profile either adds to the default or removes from it" in tree()
-    (tree.root / "seccomp" / "browser.remove").unlink()
+    (tree.root / "sandbox/seccomp" / "browser.remove").write_text("ptrace\n", encoding="utf-8")
+    assert f"{at}: sandbox/seccomp/browser.remove sits beside it; a Knight seccomp profile either adds to the default or removes from it" in tree()
+    (tree.root / "sandbox/seccomp" / "browser.remove").unlink()
     # A generated file that drops or changes a rule of the default is refused even when it is otherwise the add list's.
-    path = tree.root / "seccomp" / "browser.json"
+    path = tree.root / "sandbox/seccomp" / "browser.json"
     doc = json.loads(path.read_bytes())
     doc["syscalls"][0]["names"].remove("read")
     path.write_text(json.dumps(doc, indent="\t") + "\n", encoding="utf-8")
-    assert tree() == [f"seccomp/browser.json: is not what scripts/make_seccomp.py writes from seccomp/docker-default.json and {at}; run it",
-                      "seccomp/browser.json: drops or changes a rule or key of seccomp/docker-default.json; an add list only appends rules after the default's"]
+    assert tree() == [f"sandbox/seccomp/browser.json: is not what scripts/make_seccomp.py writes from sandbox/seccomp/docker-default.json and {at}; run it",
+                      "sandbox/seccomp/browser.json: drops or changes a rule or key of sandbox/seccomp/docker-default.json; an add list only appends rules after the default's"]
     path.unlink()
     # The browse profile and the browser API map (17B) name the browser profile, so each is named too:
-    # both run Chromium with its sandbox on (browser/apimap.py launch, chromium_sandbox=True), which makes the clone,
+    # both run Chromium with its sandbox on (containers/browser/apimap.py launch, chromium_sandbox=True), which makes the clone,
     # unshare and chroot calls Docker's default refuses a container with no capability.
-    assert tree() == [f"{at}: has no seccomp/browser.json beside it; run scripts/make_seccomp.py",
-                      "profiles/web/api-map.browser.yaml: seccomp 'browser' names no seccomp/browser.json",
-                      "profiles/web/playwright.browse.yaml: seccomp 'browser' names no seccomp/browser.json"]
+    assert tree() == [f"{at}: has no sandbox/seccomp/browser.json beside it; run scripts/make_seccomp.py",
+                      "profiles/web/api-map.browser.yaml: seccomp 'browser' names no sandbox/seccomp/browser.json",
+                      "profiles/web/playwright.browse.yaml: seccomp 'browser' names no sandbox/seccomp/browser.json"]
 
 
 def _clone3(doc: dict) -> list[dict]:
@@ -569,21 +569,21 @@ def test_the_browser_profile_keeps_the_defaults_clone3_answer_and_no_add_list_ma
     with pytest.raises(KeyError, match="clone3"):
         make.extend(default_bytes, ["clone", "unshare", "chroot", "clone3"])
     # The script exits 1 with the reason and writes nothing.
-    folder = tmp_path / "script" / "seccomp"
+    folder = tmp_path / "script" / "sandbox/seccomp"
     shutil.copytree(SECCOMP, folder)
     (folder / "browser.add").write_text("clone\nunshare\nchroot\nclone3\n", encoding="utf-8")
     before = (folder / "browser.json").read_bytes()
-    monkeypatch.setattr(make, "ROOT", folder.parent)
+    monkeypatch.setattr(make, "ROOT", tmp_path / "script")
     assert make.main() == 1
     assert capsys.readouterr().err == "refused: browser.add names clone3, not one of clone, unshare, chroot\n"
     assert (folder / "browser.json").read_bytes() == before
     # check_repo refuses the add list, and a browser.json edited by hand to allow clone3 or to answer it otherwise.
-    add, path = tree.root / "seccomp" / "browser.add", tree.root / "seccomp" / "browser.json"
+    add, path = tree.root / "sandbox/seccomp" / "browser.add", tree.root / "sandbox/seccomp" / "browser.json"
     add.write_text("clone\nunshare\nchroot\nclone3\n", encoding="utf-8")
-    assert "seccomp/browser.add: clone3 is not one of the namespace calls Chromium's sandbox needs (clone, unshare, chroot)" in tree()
+    assert "sandbox/seccomp/browser.add: clone3 is not one of the namespace calls Chromium's sandbox needs (clone, unshare, chroot)" in tree()
     add.write_text("clone\nunshare\nchroot\n", encoding="utf-8")
     assert tree() == []
-    stale = "seccomp/browser.json: is not what scripts/make_seccomp.py writes from seccomp/docker-default.json and seccomp/browser.add; run it"
+    stale = "sandbox/seccomp/browser.json: is not what scripts/make_seccomp.py writes from sandbox/seccomp/docker-default.json and sandbox/seccomp/browser.add; run it"
     doc = json.loads(path.read_bytes())
     doc["syscalls"].append({"names": ["clone3"], "action": "SCMP_ACT_ALLOW", "comment": "Chromium"})
     path.write_text(json.dumps(doc, indent="\t", ensure_ascii=False) + "\n", encoding="utf-8")
@@ -593,4 +593,4 @@ def test_the_browser_profile_keeps_the_defaults_clone3_answer_and_no_add_list_ma
     enosys["action"] = "SCMP_ACT_ALLOW"
     del enosys["errnoRet"]
     path.write_text(json.dumps(doc, indent="\t", ensure_ascii=False) + "\n", encoding="utf-8")
-    assert tree() == [stale, "seccomp/browser.json: drops or changes a rule or key of seccomp/docker-default.json; an add list only appends rules after the default's"]
+    assert tree() == [stale, "sandbox/seccomp/browser.json: drops or changes a rule or key of sandbox/seccomp/docker-default.json; an add list only appends rules after the default's"]

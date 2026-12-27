@@ -40,7 +40,7 @@
 # The https argv below never runs until the profile has a trust source
 # (LIMITATIONS.md).
 #
-# Built by Knight from replay/ (replay.py, standard library only, base image
+# Built by Knight from containers/replay/ (replay.py, standard library only, base image
 # by digest, pip, ensurepip and every shell removed). The tool dials the
 # address the gate approved ({resolved_ip}) on the one port the call names
 # directly. The Host header is the call's target, with :port when the port is
@@ -52,7 +52,7 @@
 # that found it, and the SHA-256 of the request built for it, body included.
 # A send whose own printed request hash differs fails the call.
 #
-# Runs under seccomp/replay.json, Docker's default seccomp profile less the
+# Runs under sandbox/seccomp/replay.json, Docker's default seccomp profile less the
 # calls one process uses to trace or read another. The file's SHA-256 is bound
 # into exec_sha256.
 id: replay.send

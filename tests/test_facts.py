@@ -54,7 +54,8 @@ def repo(tmp_path, monkeypatch):
     (tmp_path / ".github/workflows/ci.yml").write_text("jobs:\n  a: {}\n  b: {}\n  c: {}\n")
     (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.0.1"\n')
     (tmp_path / "p.yaml").write_text("inputs:\n  max_pages: {max: 500}\n")
-    (tmp_path / "facts.yaml").write_text(REGISTRY)
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/facts.yaml").write_text(REGISTRY)
     (tmp_path / "scripts").mkdir()
     (tmp_path / "scripts/ci-floor.toml").write_text("collected = 10\n")
     (tmp_path / "docs").mkdir()
@@ -62,7 +63,7 @@ def repo(tmp_path, monkeypatch):
         f"# M\n\n{facts.INDEX_START}\n{facts.INDEX_END}\n"
     )
     monkeypatch.setattr(facts, "ROOT", tmp_path)
-    monkeypatch.setattr(facts, "REGISTRY", tmp_path / "facts.yaml")
+    monkeypatch.setattr(facts, "REGISTRY", tmp_path / "config/facts.yaml")
     monkeypatch.setattr(facts, "INDEX_FILE", tmp_path / "docs/maintenance.md")
     gitrepo.stage(tmp_path, ".")
     facts.run(fix=True)  # fill the index
@@ -248,10 +249,10 @@ def test_a_malformed_marker_fails(repo):
 
 
 def test_tag_refuses_a_spot_two_facts_claim(repo):
-    reg = (repo / "facts.yaml").read_text().replace(
+    reg = (repo / "config/facts.yaml").read_text().replace(
         "    source: {python: src/a.py, name: LIFE}\n",
         "    source: {python: src/a.py, name: LIFE}\n    untagged: ['expires after (\\d+) minutes']\n")
-    (repo / "facts.yaml").write_text(reg)
+    (repo / "config/facts.yaml").write_text(reg)
     p = write(repo, "It expires after 10 minutes.\n")
     errors = facts.run(tag=True)
     assert errors[0] == "README.md:1: patterns of life, ttl all match here; narrow them"
@@ -443,7 +444,7 @@ def test_the_gate_step_without_its_pull_request_branch_is_refused(repo):
 
 def test_the_gate_steps_floor_comes_from_scripts_ci_floor_toml(repo):
     """The floor lives in its own file, so raising it is one edit there, and the check then asks for the step that
-    reads the new value; facts.yaml names sources only, and the floor is no fact the docs repeat."""
+    reads the new value; config/facts.yaml names sources only, and the floor is no fact the docs repeat."""
     ci = repo / ".github/workflows/ci.yml"
     ci.write_text(GATED)
     facts.run(fix=True)
@@ -524,7 +525,7 @@ def test_the_real_registry_holds(monkeypatch):
 
 
 def add_fact(repo: Path, text: str) -> None:
-    (repo / "facts.yaml").write_text((repo / "facts.yaml").read_text() + textwrap.indent(textwrap.dedent(text), "  "))
+    (repo / "config/facts.yaml").write_text((repo / "config/facts.yaml").read_text() + textwrap.indent(textwrap.dedent(text), "  "))
 
 
 DEPENDABOT = "updates:\n  - {{cooldown: {{default-days: {a}}}}}\n  - {{cooldown: {{default-days: {b}}}}}\n"
@@ -571,7 +572,7 @@ def test_a_stale_cooldown_or_add_on_count_is_found_unmarked(name, phrase, value)
     import re
 
     import yaml
-    patterns = yaml.safe_load((REPO / "facts.yaml").read_text())["facts"][name]["untagged"]
+    patterns = yaml.safe_load((REPO / "config/facts.yaml").read_text())["facts"][name]["untagged"]
     assert any((m := re.search(p, phrase, re.IGNORECASE)) and m.group(1) == value for p in patterns)
 
 
@@ -588,7 +589,7 @@ def test_the_length_of_a_number_is_refused_not_a_crash(repo):
     errors = []
     facts.load(errors)
     assert errors == ["src/a.py: TTL has no length"]
-    assert "facts.yaml" not in str(facts.run())  # run() reports, it does not raise
+    assert "config/facts.yaml" not in str(facts.run())  # run() reports, it does not raise
 
 
 # --- The limits of a lookup of a target name off the lab are facts ------------------------------
@@ -623,7 +624,7 @@ def test_a_stale_target_lookup_limit_is_found_unmarked(name, phrase, value):
     import re
 
     import yaml
-    patterns = yaml.safe_load((REPO / "facts.yaml").read_text())["facts"].get(name, {}).get("untagged", [])
+    patterns = yaml.safe_load((REPO / "config/facts.yaml").read_text())["facts"].get(name, {}).get("untagged", [])
     assert any((m := re.search(p, phrase, re.IGNORECASE)) and m.group(1) == value for p in patterns)
 
 
@@ -636,7 +637,7 @@ def test_a_new_copy_of_the_resolver_floor_is_found_unmarked():
     import re
 
     import yaml
-    patterns = yaml.safe_load((REPO / "facts.yaml").read_text())["facts"]["proof_min_resolvers"]["untagged"]
+    patterns = yaml.safe_load((REPO / "config/facts.yaml").read_text())["facts"]["proof_min_resolvers"]["untagged"]
     assert any((m := re.search(p, "through at least 2 DNS over HTTPS resolvers", re.IGNORECASE)) and m.group(1) == "2" for p in patterns)
 
 

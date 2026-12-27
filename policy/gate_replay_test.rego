@@ -5,7 +5,7 @@ import rego.v1
 import data.knight.gate
 import data.knight.gate_test as g
 
-# The replay tool resends one GET or HEAD request to one port of a target in scope (replay/replay.py). It is verify
+# The replay tool resends one GET or HEAD request to one port of a target in scope (containers/replay/replay.py). It is verify
 # class, which the gate allows with no approval, and its one profile reaches one port, so the call must carry it.
 # The harness names the work a replay repeats in replay_of, from the finding the audit chain vouches for (run.py), and
 # the gate allows a replay only of recon, scan or exploit work. A replay of exploit work is exploit class itself, so

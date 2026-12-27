@@ -638,7 +638,7 @@ def test_for_call_refuses_a_knight_net_scope_when_knight_nets_socket_is_not_ther
     sock = tmp_path / "vms" / "knight-net" / "sock" / "docker.sock"
     with pytest.raises(daemons.DaemonError) as refused:
         daemons.for_call("web", {"engagement": "lab-001", "web_daemon": "knight-net"})
-    assert str(refused.value) == f"knight-net is not running: its socket {sock} is not there; vm/knight-net.sh start"
+    assert str(refused.value) == f"knight-net is not running: its socket {sock} is not there; sandbox/vm/knight-net.sh start"
 
 
 def test_created_lists_with_all_and_a_status_filter(monkeypatch):
@@ -2034,7 +2034,7 @@ def test_the_routes_commands_are_the_relays_sandboxed_one_and_the_wrappers_turn(
     from knight import gate, netrelay
 
     assert daemons.relay_command("203.0.113.7", 443) == netrelay.sandboxed_argv("203.0.113.7", 443)
-    wrapper = str(gate.repo_root() / "vm" / "knight-net.sh")
+    wrapper = str(gate.repo_root() / "sandbox/vm" / "knight-net.sh")
     assert daemons.turn_command("203.0.113.7", 443) == [wrapper, "turn", "203.0.113.7", "443"]
     assert daemons.unturn_command() == [wrapper, "unturn"]
 

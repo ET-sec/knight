@@ -1,6 +1,6 @@
 """A relay call in container.Docker and tests/fakebackend.py (17B's relay wiring, W2).
 
-A browser map call runs the recording relay (proxy/relay.py) beside its tool, in its guard's network namespace, as a
+A browser map call runs the recording relay (sandbox/proxy/relay.py) beside its tool, in its guard's network namespace, as a
 proxied call runs the egress proxy: once the guard is up and the commit written, the relay starts and says it is ready
 before any tool starts, and it is closed in the `finally`, before the guard is removed. The guard opens the call's one
 address and port to the relay's user alone. Every backend holds the relay to the profile both ways

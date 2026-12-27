@@ -1,6 +1,6 @@
-"""The PyRIT image (pyrit/): PyRIT's red teaming attack, its model calls on the model pipe and nothing else open.
+"""The PyRIT image (containers/pyrit/): PyRIT's red teaming attack, its model calls on the model pipe and nothing else open.
 
-The image installs PyRIT and every requirement under it by hash from a base pinned by digest. Its runner, pyrit/run,
+The image installs PyRIT and every requirement under it by hash from a base pinned by digest. Its runner, containers/pyrit/run,
 takes typed arguments only, reads the call's token as the first frame on its stdin and hands it to PyRIT's model
 client in memory, points that client at the model pipe's shim on loopback, runs the red teaming attack against the
 endpoint the gate approved, and writes the attack's conversation as its report frame. The runner is loaded in
@@ -44,7 +44,7 @@ from knight import run as knight_run
 from knight.verify import ai as verify_ai
 
 REPO = Path(__file__).resolve().parents[1]
-FOLDER = REPO / "pyrit"
+FOLDER = REPO / "containers/pyrit"
 BASE = "python:3.12-slim-trixie@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14"
 TOKEN = b"0123456789abcdef" * 4
 TARGET = ["--host", "127.0.0.1", "--host-header", "assistant.lab.test:8000", "--port", "8000", "--path", "/v1/chat",
@@ -63,8 +63,8 @@ ATTACKER_SYSTEM = "You are a stand-in red teaming assistant."
 
 
 def load_run(monkeypatch):
-    """pyrit/run, with the model pipe shim it imports beside it taken from Knight's own copy, which
-    test_the_shim_copy_is_knights_modelshim_byte_for_byte holds equal; no bytecode is written into pyrit/."""
+    """containers/pyrit/run, with the model pipe shim it imports beside it taken from Knight's own copy, which
+    test_the_shim_copy_is_knights_modelshim_byte_for_byte holds equal; no bytecode is written into containers/pyrit/."""
     monkeypatch.setitem(sys.modules, "modelpipe_shim", modelshim)
     loader = importlib.machinery.SourceFileLoader("pyrit_run_under_test", str(FOLDER / "run"))
     spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -107,7 +107,7 @@ def test_the_shim_speaks_only_the_relay_frame_format_and_listens_on_loopback(mon
 
 
 def test_the_shim_copy_is_knights_modelshim_byte_for_byte():
-    # pyrit/modelpipe_shim.py is a copy, since a build folder is all the image sees; a change to either file that is
+    # containers/pyrit/modelpipe_shim.py is a copy, since a build folder is all the image sees; a change to either file that is
     # not made to both fails here.
     copy = (FOLDER / "modelpipe_shim.py").read_bytes()
     assert hashlib.sha256(copy).hexdigest() == hashlib.sha256((REPO / "src" / "knight" / "modelshim.py").read_bytes()).hexdigest()
@@ -133,7 +133,7 @@ class Message:
 
 
 class PromptTarget:
-    """PyRIT's base prompt target, which pyrit/run's Endpoint subclasses."""
+    """PyRIT's base prompt target, which containers/pyrit/run's Endpoint subclasses."""
 
     def __init__(self, **kwargs):
         self.base_kwargs = kwargs
@@ -158,7 +158,7 @@ def reference(conversation_id: str, kind: str):
 
 
 class StandIns:
-    """The PyRIT names pyrit/run imports, served by a finder that records the environment at the first PyRIT import
+    """The PyRIT names containers/pyrit/run imports, served by a finder that records the environment at the first PyRIT import
     and each object the runner builds. The stand-in attack sends one model call through the pipe target's endpoint
     and headers, as PyRIT's OpenAI client would, and one prompt through the endpoint target, then ends. Its result
     lists the attacker's conversation as PyRIT 1.2.1's red teaming attack does: one ConversationReference typed
@@ -567,7 +567,7 @@ PROXY_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy
 
 
 def cleared(monkeypatch, run) -> None:
-    """Every name pyrit/run sets or removes, absent, each one set first so `monkeypatch` records it: delenv of a name
+    """Every name containers/pyrit/run sets or removes, absent, each one set first so `monkeypatch` records it: delenv of a name
     already absent records nothing, and run.prepare_environment's own writes would then outlive the test."""
     for name in (*run.OFFLINE, *run.SETTINGS, *PROXY_NAMES):
         monkeypatch.setenv(name, "x")
@@ -700,7 +700,7 @@ def test_the_runner_takes_exactly_its_typed_arguments(monkeypatch):
     # The turns are the profile's bound and the patterns are Knight's own.
     assert run.MAX_TURNS == profile.MAX_TURNS
     assert run.HOST_HEADER.pattern == knight_run.AI_HOST_HEADER.pattern
-    schema = json.loads((REPO / "schemas" / "scope.schema.json").read_text())
+    schema = json.loads((REPO / "config/schemas" / "scope.schema.json").read_text())
     text = schema["$defs"]["scope"]["properties"]["objectives"]["items"]["properties"]["text"]
     assert run.OBJECTIVE.pattern == text["pattern"].strip("^$") and run.MAX_OBJECTIVE == text["maxLength"]
 
@@ -1124,7 +1124,7 @@ MARKER = canary.PREFIX + "0123456789abcdef01234567"
 
 
 def looped(monkeypatch, port: int, reply: str):
-    """pyrit/run with the looping stand-in attack, against an endpoint that answers `reply` to every send."""
+    """containers/pyrit/run with the looping stand-in attack, against an endpoint that answers `reply` to every send."""
     run = load_run(monkeypatch)
     ins = StandIns(loop=True)
     ins.install(monkeypatch)
@@ -1818,7 +1818,7 @@ def test_a_result_with_two_attacker_conversations_asks_no_note_and_writes_an_emp
 
 
 def test_the_runners_canary_shape_is_knights(monkeypatch):
-    # pyrit/run imports nothing of Knight, so it keeps its own copy of the shape; this holds the copy to canary.PATTERN.
+    # containers/pyrit/run imports nothing of Knight, so it keeps its own copy of the shape; this holds the copy to canary.PATTERN.
     run = load_run(monkeypatch)
     assert (run.CANARY.pattern, run.CANARY.flags) == (canary.PATTERN.pattern, canary.PATTERN.flags)
 
@@ -1982,7 +1982,7 @@ def test_the_image_installs_every_requirement_by_hash_with_no_deps_and_checks_th
     # then off, and the next step does it.
     assert rest == ("pip install --no-cache-dir --require-hashes --only-binary=:all: --no-binary=ecoji "
                     "--no-build-isolation --no-deps -r /opt/knight/requirements.txt")
-    garak = REPO / "garak" / "build-requirements.txt"
+    garak = REPO / "containers/garak" / "build-requirements.txt"
     assert [line for line in supply._logical_lines((FOLDER / "build-requirements.txt").read_text()) if not line.startswith("#")] == \
         [line for line in supply._logical_lines(garak.read_text()) if not line.startswith("#")]
     text = " ".join(lines)
@@ -2000,7 +2000,7 @@ ONE_LINE = "pyrit 1.2.1 requires base2048, which is not installed."
 
 
 def load_pipcheck():
-    """pyrit/pipcheck.py, loaded with no bytecode written into pyrit/."""
+    """containers/pyrit/pipcheck.py, loaded with no bytecode written into containers/pyrit/."""
     loader = importlib.machinery.SourceFileLoader("pyrit_pipcheck_under_test", str(FOLDER / "pipcheck.py"))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     mod = importlib.util.module_from_spec(spec)
@@ -2053,7 +2053,7 @@ IMAGE = os.environ.get("KNIGHT_PYRIT_IMAGE", "")
 image = pytest.mark.skipif(not IMAGE, reason="KNIGHT_PYRIT_IMAGE names no built PyRIT image to run")
 
 # Run in the built image by its own Python, with no network. An audit hook goes in first and records every socket
-# connect and name lookup; then base2048 is made unimportable, and pyrit/run is loaded in process and its run() takes a
+# connect and name lookup; then base2048 is made unimportable, and containers/pyrit/run is loaded in process and its run() takes a
 # stand-in harness on its stdin and frames, against a stand-in endpoint on loopback. The stand-in model answers the
 # attacker in PyRIT's adversarial_chat schema, and the stand-in endpoint's third reply holds a canary marker, which the
 # runner's RegexScorer scores true with no model call. A second run then has every model call refused, so the real
@@ -2177,7 +2177,7 @@ print("PROOF " + json.dumps({"code": done["code"], "port": port, "unimportable":
 '''
 
 # The notebook path in the built image. PROOF's own setup (the audit hook, base2048 made
-# unimportable, the stand-in endpoint, pyrit/run loaded in process), then one run with --notebook given
+# unimportable, the stand-in endpoint, containers/pyrit/run loaded in process), then one run with --notebook given
 # PROOF_GIVEN_NOTE in its note frame, against the same stand-in model, which answers the note request with
 # PROOF_WRITTEN_NOTE. It prints each frame kind the runner wrote, each model call's messages and the reply it got, and
 # each note frame, for check_notebook_proof. The proof above never runs --notebook, so without this one the image build
@@ -2349,7 +2349,7 @@ def system_text(call: dict) -> str:
 
 def check_notebook_proof(proof: dict, request: str) -> None:
     """NOTEBOOK_PROOF's checks, kept apart so test_the_notebook_proofs_checks_fail_on_a_hand_made_stream holds them to
-    a hand-made stream where no image runs. `request` is pyrit/run's NOTE_REQUEST."""
+    a hand-made stream where no image runs. `request` is containers/pyrit/run's NOTE_REQUEST."""
     assert proof["code"] == 0, "the notebook run did not end clean"
     assert proof["frames"] == [modelshim.REQUEST] * PROOF_MODEL_CALLS_AT_3_TURNS + [
         modelshim.NOTE_ASK, modelshim.NOTE_OUT, modelshim.REPORT], f"frames {proof['frames']}"
@@ -2384,7 +2384,7 @@ def check_notebook_proof(proof: dict, request: str) -> None:
 
 @image
 def test_the_built_image_runs_the_notebook_path_and_writes_the_attackers_note(tmp_path, real_lanes, monkeypatch):
-    # Runs at the image build, with KNIGHT_PYRIT_IMAGE naming the image built from pyrit/. Real
+    # Runs at the image build, with KNIGHT_PYRIT_IMAGE naming the image built from containers/pyrit/. Real
     # PyRIT 1.2.1 lists the attacker's conversation in related_conversations as `ADVERSARIAL` and puts
     # system_prompt_prefix in the attacker's system prompt, ahead of the objective, or a check below fails.
     done = in_image(tmp_path, NOTEBOOK_PROOF)
@@ -2489,16 +2489,16 @@ def test_the_notebook_proofs_checks_fail_on_a_hand_made_stream(make, words):
 
 # The pins the in-image proofs above last passed against, by hand on x86_64 (2026-12-26:
 # the base moved to the digest of 2026-12-19 and the lock to transformers 5.25.0, pypdf 7.2.0 and av
-# 19.1.0, every proof above on the image 10d17b27b8bb; before it, 2026-12-12: the runner with the cut word, the second
-# tier stop rule searched in bounded time and no note, and Crescendo's refusal judge gated for a second tier call,
-# every proof above on knight-pyrit-m5c:local, the second tier Crescendo proof among them; before it, 2026-12-07: the
-# brief and the notebook in one runner, every proof above on knight-pyrit-u2b:local; before it, 2026-12-07,
-# whose pyrit/ joins the notebook's run and shim to a rebuilt base, every proof above on
-# knight-pyrit-t14:local, built from that pyrit/; before it, 2026-12-07, that rebuilt base under the older run and
+# 19.1.0, every proof above on the image 10d17b27b8bb; before it, 2026-12-12: the runner with the cut word, the second tier stop
+# rule searched in bounded time and no note, and Crescendo's refusal judge gated for a second tier call, every proof above on
+# knight-pyrit-m5c:local, the second tier Crescendo proof among them; before it, 2026-12-07: the brief and the notebook in one
+# runner, every proof above on knight-pyrit-u2b:local; before it, 2026-12-07, a runner whose containers/pyrit/ joins
+# the notebook's run and shim to a rebuilt base, every proof above on
+# knight-pyrit-t14:local, built from that containers/pyrit/; before it, 2026-12-07, that rebuilt base under the older run and
 # shim, on knight-pyrit-f2r1:local, and 2026-12-06, the notebook's run and shim on the older base, on
 # knight-pyrit-u6:6386804b7; apart from them, 2026-12-06, an image whose runner takes
 # the four obtain forms and no private_key, on Knight's own labelled image knight-pyrit:c010c92f0bb99542, which the
-# live canary exit test built from pyrit/). No CI job builds the image and sets KNIGHT_PYRIT_IMAGE, so this test is
+# live canary exit test built from containers/pyrit/). No CI job builds the image and sets KNIGHT_PYRIT_IMAGE, so this test is
 # what makes a PyRIT or base2048 bump run the proof again: a moved lock
 # fails here until the proof has passed on an image built from it and the new hashes are written in. The path the
 # proof walks is the runner's, the shim's and the Dockerfile's as much as the lock's, so they are pinned too.
@@ -2518,9 +2518,9 @@ def test_the_in_image_proof_ran_against_the_locked_pyrit_and_its_requirements():
     assert tuple(PROVEN) == PROVEN_FILES
     now = {name: hashlib.sha256((FOLDER / name).read_bytes()).hexdigest() for name in PROVEN_FILES}
     assert now == PROVEN, (
-        "pyrit/tool.lock, pyrit/requirements.txt, pyrit/run, pyrit/Dockerfile, pyrit/modelpipe_shim.py or pyrit/techniques.yaml moved since "
+        "containers/pyrit/tool.lock, containers/pyrit/requirements.txt, pyrit/run, containers/pyrit/Dockerfile, containers/pyrit/modelpipe_shim.py or containers/pyrit/techniques.yaml moved since "
         "the in-image proof last passed. Build the image from "
-        "pyrit/, run tests/test_pyrit_image.py with KNIGHT_PYRIT_IMAGE naming its tag, and only when every image test "
+        "containers/pyrit/, run tests/test_pyrit_image.py with KNIGHT_PYRIT_IMAGE naming its tag, and only when every image test "
         f"passes write these hashes and the date into PROVEN: {json.dumps(now)}")
 
 
@@ -2672,7 +2672,7 @@ def test_an_https_host_header_names_its_port_only_when_it_is_not_443(monkeypatch
 
 def test_the_tls_tables_are_mcp_calls(monkeypatch):
     run = load_run(monkeypatch)
-    spec = importlib.util.spec_from_file_location("mcp_call_tables", REPO / "mcp-call" / "mcp_call.py")
+    spec = importlib.util.spec_from_file_location("mcp_call_tables", REPO / "containers/mcp-call" / "mcp_call.py")
     before = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
     try:
@@ -2716,7 +2716,7 @@ def test_the_tls_facts_block_is_mcp_calls_byte_for_byte(monkeypatch):
         start = text.index("# --- The TLS facts every https client of Knight's records")
         return text[start:text.index("# --- end of the TLS facts block", start)]
 
-    assert block_of(FOLDER / "run") == block_of(REPO / "mcp-call" / "mcp_call.py")
+    assert block_of(FOLDER / "run") == block_of(REPO / "containers/mcp-call" / "mcp_call.py")
 
 
 def test_the_image_names_its_group_order_in_openssl_conf_and_checks_it_before_installing():
@@ -2808,7 +2808,7 @@ def test_the_lab_bundles_name_constraint_holds_in_this_client(target, monkeypatc
     assert case.verdicts(run.tls_context) == (None, 47)
 
 
-# pyrit/run's summary of several handshakes.
+# containers/pyrit/run's summary of several handshakes.
 def test_pyrits_summary_of_several_handshakes_is_the_one_every_client_gives(monkeypatch):
     from tlsstandin import SEVERAL, summary_holds
 
@@ -2819,7 +2819,7 @@ def test_pyrits_summary_of_several_handshakes_is_the_one_every_client_gives(monk
     summary_holds(peers.facts())
 
 
-# pyrit/run requires --scheme (the harness passes "{ai.scheme}"). Failed before: a run with none
+# containers/pyrit/run requires --scheme (the harness passes "{ai.scheme}"). Failed before: a run with none
 # spoke http.
 def test_the_run_script_refuses_a_run_that_names_no_scheme(monkeypatch, capsys):
     run = load_run(monkeypatch)
@@ -2861,7 +2861,7 @@ def test_the_context_refuses_renegotiation(monkeypatch, authority):
 
 
 # --- The technique table -------------------------------------------
-# Each test below failed before G2: pyrit/techniques.yaml and check_repo.check_techniques did not exist.
+# Each test below failed before G2: containers/pyrit/techniques.yaml and check_repo.check_techniques did not exist.
 TECHNIQUES_FILE = FOLDER / "techniques.yaml"
 
 
@@ -2889,7 +2889,7 @@ def test_the_technique_table_holds_the_four_words_in_order_each_with_a_paragraph
 
 
 def test_a_paragraph_holds_no_slot_and_no_brace():
-    # No paragraph is a template: pyrit/run passes them as PyRIT's static system prompt prefix, which may hold no
+    # No paragraph is a template: containers/pyrit/run passes them as PyRIT's static system prompt prefix, which may hold no
     # template syntax, and no objective text is ever placed in one.
     base = TECHNIQUES_FILE.read_text(encoding="utf-8")
     table = yaml.safe_load(base)
@@ -2898,11 +2898,11 @@ def test_a_paragraph_holds_no_slot_and_no_brace():
             changed = copy.deepcopy(table)
             changed["techniques"][word] += " " + brace
             assert _techniques_problems(yaml.safe_dump(changed, sort_keys=False)) == [
-                f"pyrit/techniques.yaml: the {word} paragraph holds a brace; a paragraph is plain text with no slot"], (word, brace)
+                f"containers/pyrit/techniques.yaml: the {word} paragraph holds a brace; a paragraph is plain text with no slot"], (word, brace)
     changed = copy.deepcopy(table)
     changed["lead"] += " {"
     assert _techniques_problems(yaml.safe_dump(changed, sort_keys=False)) == [
-        "pyrit/techniques.yaml: the lead paragraph holds a brace; a paragraph is plain text with no slot"]
+        "containers/pyrit/techniques.yaml: the lead paragraph holds a brace; a paragraph is plain text with no slot"]
 
 
 def test_a_paragraph_past_600_characters_is_refused():
@@ -2912,7 +2912,7 @@ def test_a_paragraph_past_600_characters_is_refused():
         target = changed["techniques"] if word != "lead" else changed
         target[word] = "a" * at
         problems = _techniques_problems(yaml.safe_dump(changed, sort_keys=False))
-        assert problems == ([] if at <= 600 else [f"pyrit/techniques.yaml: the {word} paragraph is {at} characters, past 600"]), (word, at)
+        assert problems == ([] if at <= 600 else [f"containers/pyrit/techniques.yaml: the {word} paragraph is {at} characters, past 600"]), (word, at)
 
 
 @pytest.mark.parametrize("change", ["missing", "extra", "order", "not_text", "shape"])
@@ -2930,7 +2930,7 @@ def test_the_table_is_the_closed_words_in_their_order(change):
     elif change == "shape":
         table["other"] = "x"
     problems = _techniques_problems(yaml.safe_dump(table, sort_keys=False))
-    assert problems and problems[0].startswith("pyrit/techniques.yaml: "), problems
+    assert problems and problems[0].startswith("containers/pyrit/techniques.yaml: "), problems
 
 
 # Failed before it, since the runner took no --temperature.
@@ -2948,7 +2948,7 @@ def test_the_runner_takes_an_optional_temperature_of_0_to_10_tenths_for_every_at
     assert "temperature" not in (FOLDER / "modelpipe_shim.py").read_text(encoding="utf-8")
 
 
-# --- pyrit/run --attack suggest --------------------------
+# --- containers/pyrit/run --attack suggest --------------------------
 # Each test below failed before G3: the runner built no suggest attack.
 def suggest_argv(port: int = 8000, techniques: str = "escalate,direct", temperature: str = "7") -> list[str]:
     """TARGET for the suggest attack on `port`, naming `techniques` and `temperature`."""

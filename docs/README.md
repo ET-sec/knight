@@ -8,7 +8,7 @@ The [front page](../README.md) says what Knight is for, shows a demo and gets yo
 |---|---|
 | [example-report.md](example-report.md) | The report `knight demo` writes from a recorded test of the practice lab |
 | [../README.md](../README.md) | What Knight is for, its tools, a demo and the first steps |
-| [../METRICS.md](../METRICS.md) | The numbers of that recorded test. A script writes this page. |
+| [../METRICS.md](METRICS.md) | The numbers of that recorded test. A script writes this page. |
 | [../LIMITATIONS.md](../LIMITATIONS.md) | What to mind before you use Knight on a real test |
 
 ## You want to try Knight
@@ -29,7 +29,7 @@ The [front page](../README.md) says what Knight is for, shows a demo and gets yo
 | [../demo/README.md](../demo/README.md) | What the recorded demo holds |
 | [../examples/scope/lab.yaml](../examples/scope/lab.yaml) | A ready scope for the practice lab |
 | [../templates/](../templates/) | Authorization letter, rules of engagement and forms for a real test |
-| [../DISCLAIMER.md](../DISCLAIMER.md) | Authorized use only, no warranty, no legal advice |
+| [../DISCLAIMER.md](DISCLAIMER.md) | Authorized use only, no warranty, no legal advice |
 
 ## You want to judge the design
 
@@ -62,7 +62,7 @@ The [front page](../README.md) says what Knight is for, shows a demo and gets yo
 
 | Page | What it gives you |
 |---|---|
-| [../CONTRIBUTING.md](../CONTRIBUTING.md) | How to send a change |
+| [../CONTRIBUTING.md](../.github/CONTRIBUTING.md) | How to send a change |
 | [code-map.md](code-map.md) | Where each part of the code is, the file to open first, and the names that mislead |
 | [glossary.md](glossary.md) | Knight's own words, each with a plain one |
 | [maintenance.md](maintenance.md) | The maintainer's handbook |
@@ -70,9 +70,9 @@ The [front page](../README.md) says what Knight is for, shows a demo and gets yo
 | [events.md](events.md) | The event log of the background service |
 | [roadmap.md](roadmap.md) | Ground rules, what is built and what comes next |
 | [lessons.md](lessons.md) | Problems met while building, and their fixes |
-| [../GOVERNANCE.md](../GOVERNANCE.md) | Who decides |
-| [../CODE_OF_CONDUCT.md](../CODE_OF_CONDUCT.md) | Expected behavior |
-| [../SECURITY.md](../SECURITY.md) | How to report a hole in Knight, in private |
+| [../GOVERNANCE.md](../.github/GOVERNANCE.md) | Who decides |
+| [../CODE_OF_CONDUCT.md](../.github/CODE_OF_CONDUCT.md) | Expected behavior |
+| [../SECURITY.md](../.github/SECURITY.md) | How to report a hole in Knight, in private |
 | [../AGENTS.md](../AGENTS.md) | Rules for automated coding tools that work on this repository |
 
 ## Background reading

@@ -146,7 +146,7 @@ def api_target(case):
     tag = images.ensure("zap-active", daemon=daemons.lanes())
     probe = livelab.docker(
         "run", "--rm", "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=512m", "--user", "65534:65534",
-        "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--security-opt", f"seccomp={ROOT / 'seccomp' / 'zap-active.json'}",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--security-opt", f"seccomp={ROOT / 'sandbox/seccomp' / 'zap-active.json'}",
         "--memory", "2g", "--pids-limit", "512", "--cpus", "1",
         "-v", f"{ROOT / 'tests' / 'live'}:/probe:ro", "--entrypoint", "/usr/bin/python3", tag, "-B", "/probe/zap_api_target.py", case,
         timeout=900,
@@ -254,7 +254,7 @@ def scan(key: str, definition: str, kind: str, fmt: str, base_path: str, methods
         probe = livelab.docker(
             "run", "--rm", "-i", "--name", tool, "--network", f"container:{name}", "--read-only",
             "--tmpfs", "/tmp:rw,noexec,nosuid,size=512m", "--user", "65534:65534", "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges:true", "--security-opt", f"seccomp={ROOT / 'seccomp' / 'zap-active.json'}",
+            "--security-opt", "no-new-privileges:true", "--security-opt", f"seccomp={ROOT / 'sandbox/seccomp' / 'zap-active.json'}",
             "--memory", "2g", "--pids-limit", "512", "--cpus", "1",
             "-v", f"{ROOT / 'tests' / 'live'}:/probe:ro", "--entrypoint", "/usr/bin/python3", tag,
             "-B", "/probe/zap_api_run.py", TARGET, target, str(PORT), kind, fmt, base_path, methods, values, str(minutes),

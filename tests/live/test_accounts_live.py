@@ -20,7 +20,7 @@ the test never holds one: the session lives in the sign-in tool's container for 
 its records keep only its SHA-256, which is all a session can be checked by here.
 
 What live run 2 showed. The shop's sign-in answer holds its token one level down, at `authentication.token`, which
-the scope's sign-in step below names and the sign-in tool's bearer rule follows as a dotted path (signin/signin.py
+the scope's sign-in step below names and the sign-in tool's bearer rule follows as a dotted path (containers/signin/signin.py
 _bearer): both accounts signed in. The shop's /rest/user/whoami read the session from a cookie named token alone, and
 answered the check the tool sent with an `Authorization: Bearer` header with `{"user":{}}`, the page of no user, for
 both roles, so test_each_lab_account_signs_in_and_reaches_its_roles_page failed in its own words. The scope's session
@@ -100,7 +100,7 @@ class World:
 def forms(secret: bytes) -> list[bytes]:
     """`secret` as a writer could leak it: raw; percent-encoded as quote writes it and with every byte escaped, in upper
     and in lower case; and base64 in both alphabets as the stable core at each of the three offsets a prefix can leave
-    it at, which a padded, an unpadded and an embedded copy each hold (broker/serve.py base64_cores)."""
+    it at, which a padded, an unpadded and an embedded copy each hold (sandbox/broker/serve.py base64_cores)."""
     found = [secret, urllib.parse.quote_from_bytes(secret, safe="").encode("ascii"),
              "".join(f"%{b:02X}" for b in secret).encode("ascii"), "".join(f"%{b:02x}" for b in secret).encode("ascii")]
     for offset in (0, 1, 2):

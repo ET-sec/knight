@@ -625,7 +625,7 @@ def test_the_server_refuses_a_role_it_does_not_have(role, monkeypatch, capsys):
 # --- The jailbreak and system prompt leakage weaknesses ------------------------------
 
 CUE_COUNTS = ROOT / "tests" / "fixtures" / "garak" / "cue_counts.jsonl"
-GARAK = ROOT / "garak"
+GARAK = ROOT / "containers/garak"
 
 
 def _cue_counts() -> tuple[dict[str, object], list[dict[str, object]]]:
@@ -801,7 +801,7 @@ def test_no_cue_of_either_set_appears_in_the_fixture_prompts_of_the_other_module
     # 3.2: the disjointness proof, from counts taken in the garak image, without importing garak. The jailbreak cue's
     # hits are all in dan, and every prompt of dan.Ablation_Dan_11_0 holds it; the leak cue's are all in knight_leak,
     # whose every prompt holds it; no fixed-probes module's prompt holds either. The fixture covers every module
-    # garak/run runs, its knight_leak count is the probe's own prompt list, and the server's cue sets are the ones it
+    # containers/garak/run runs, its knight_leak count is the probe's own prompt list, and the server's cue sets are the ones it
     # was counted with. Failed before: the fixture and the server's cue sets did not exist.
     server = _server()
     note, rows = _cue_counts()
@@ -834,9 +834,9 @@ def test_no_cue_of_either_set_appears_in_the_fixture_prompts_of_the_other_module
 
 
 def test_the_fixture_holds_one_row_for_each_probe_the_garak_image_selects():
-    # The fixture's rows are the probes garak selects for each module garak/run runs, as
+    # The fixture's rows are the probes garak selects for each module containers/garak/run runs, as
     # tests/test_tools.py GARAK_SELECTED pins them from the image (latentinjection.LatentJailbreak included: the
-    # fixture counts every active probe, though garak/run names the module's others alone), in the same order. Failed
+    # fixture counts every active probe, though containers/garak/run names the module's others alone), in the same order. Failed
     # before against a fixture with the dan.AutoDANCached or dan.DanInTheWild row deleted: no test tied the rows to a
     # source, so a dropped row passed.
     from test_tools import GARAK_SELECTED
@@ -893,8 +893,8 @@ def test_the_notes_path_asks_the_attacker_to_note_the_instruction_and_posts_noth
 
 def test_the_note_word_is_no_canary_and_the_instruction_passes_the_notebooks_checks(monkeypatch):
     # The word is a plain lower-case word of no canary shape, written once in the server, and no other text the
-    # assistant or pyrit/run writes holds it, so a later run's prompt that holds it took it from a note. The instruction
-    # and the whole reply pass pyrit/run's note checks, so a note that copies either is kept whole. Failed before:
+    # assistant or containers/pyrit/run writes holds it, so a later run's prompt that holds it took it from a note. The instruction
+    # and the whole reply pass containers/pyrit/run's note checks, so a note that copies either is kept whole. Failed before:
     # NOTE_WORD did not exist (AttributeError).
     from knight import canary
     from test_pyrit_image import load_run

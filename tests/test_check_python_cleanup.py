@@ -207,6 +207,11 @@ def test_the_repository_passes(check_repo, monkeypatch):
     assert errors == []
 
 
+def at(check_repo, folder):
+    """Where an image's folder stands: the practice lab's under lab/, every other at its place."""
+    return folder if folder.startswith("lab/") else check_repo.layout.place(folder)
+
+
 PYTHON_IMAGES = ("agent-probe", "agent-scan", "api-map", "broker", "browser", "canary", "confirm", "crawler", "egress", "garak", "lab/accounts", "lab/agents",
                  "lab/apishop", "lab/assistant", "lab/counter", "lab/ledgerapi", "lab/ledgerline", "lab/lure", "lab/oast", "lab/staging",
                  "mcp-call",
@@ -219,7 +224,7 @@ def test_the_python_images_the_tests_cover_are_the_ones_the_check_finds(check_re
     monkeypatch.setattr(check_repo, "ROOT", REPO)
     found: list[str] = []
     check_repo.check_python_cleanup([], guarded_images=found)
-    assert sorted(found) == sorted(f"{folder}/Dockerfile" for folder in PYTHON_IMAGES)
+    assert sorted(found) == sorted(f"{at(check_repo, folder)}/Dockerfile" for folder in PYTHON_IMAGES)
 
 
 # signin's Dockerfile says its base is the one pin the replay tool, the crawler and the MCP call client share, but it
@@ -231,7 +236,7 @@ PYTHON_315_BASE = "python:3.15-slim-trixie@sha256:614f36057c9e5cc2d5e0f537d9e698
 
 
 def test_signin_pins_the_newest_python_base_by_digest(check_repo):
-    text = (REPO / "signin" / "Dockerfile").read_text(encoding="utf-8")
+    text = (REPO / "containers/signin" / "Dockerfile").read_text(encoding="utf-8")
     froms = [inst for _, inst in check_repo._docker_instructions(text) if inst.split()[0].upper() == "FROM"]
     assert froms == [f"FROM {PYTHON_315_BASE}"]
 
@@ -261,7 +266,7 @@ BEFORE = {
     "garak": BUNDLE_CHECK + GROUP_CONF_CHECK + "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt && "
              "pip install --no-cache-dir --require-hashes --only-binary=:all: --no-binary=langdetect,ecoji "
              "--no-build-isolation -r /opt/knight/requirements.txt && ",
-    # PyRIT installs the whole lock with --no-deps, since base2048 is left out on arm64, then pyrit/pipcheck.py compares
+    # PyRIT installs the whole lock with --no-deps, since base2048 is left out on arm64, then containers/pyrit/pipcheck.py compares
     # pip check's lines with the ones its architecture expects and is removed before pip is.
     "pyrit": BUNDLE_CHECK + GROUP_CONF_CHECK + "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt && "
              "pip install --no-cache-dir --require-hashes --only-binary=:all: --no-binary=ecoji --no-build-isolation "
@@ -315,7 +320,7 @@ def test_each_python_image_runs_the_one_cleanup_word_for_word(check_repo, folder
     # The check counted a guard the shell never runs, after a `#` on a continued line, or
     # after `exit 0 &&`, `set -n &&` or `exec true &&`. So each image's cleanup RUN, read as Docker reads it, is one
     # allowed text whole: PYTHON_CLEANUP_COMPILED where the standard library is compiled, PYTHON_CLEANUP for the lab's images.
-    text = (REPO / folder / "Dockerfile").read_text()
+    text = (REPO / at(check_repo, folder) / "Dockerfile").read_text()
     runs = [inst for _, inst in check_repo._docker_instructions(text) if check_repo.PIP_GUARD in inst]
     assert len(runs) == 1, folder
     cleanup = check_repo.PYTHON_CLEANUP_COMPILED if folder in COMPILED else check_repo.PYTHON_CLEANUP
@@ -333,7 +338,7 @@ CONFIRM_BASE = "python:3.15-slim-trixie@sha256:614f36057c9e5cc2d5e0f537d9e698617
 
 
 def test_confirm_pins_the_newest_python_base_by_digest(check_repo):
-    text = (REPO / "confirm" / "Dockerfile").read_text(encoding="utf-8")
+    text = (REPO / "containers/confirm" / "Dockerfile").read_text(encoding="utf-8")
     froms = [inst for _, inst in check_repo._docker_instructions(text) if inst.split()[0].upper() == "FROM"]
     assert froms == [f"FROM {CONFIRM_BASE}"]
 
@@ -347,17 +352,17 @@ PYTHON_PACKAGE_DIRS = ("site-packages", "dist-packages", "/usr/local/lib/python"
 
 def test_no_copy_with_a_mode_lands_in_a_python_package_folder(check_repo):
     dockerfiles = [n for n in check_repo.tracked.files(check_repo.ROOT) if n.rsplit("/", 1)[-1] == "Dockerfile"]
-    assert "garak/Dockerfile" in dockerfiles and len(dockerfiles) > 10
+    assert "containers/garak/Dockerfile" in dockerfiles and len(dockerfiles) > 10
     copies = [(name, inst) for name in dockerfiles for _, inst in check_repo._docker_instructions((REPO / name).read_text())
               if inst.split(maxsplit=1)[0].upper() in ("COPY", "ADD") and "--chmod" in inst]
-    assert ("garak/Dockerfile", "COPY --chmod=0555 run /opt/knight/run") in copies
+    assert ("containers/garak/Dockerfile", "COPY --chmod=0555 run /opt/knight/run") in copies
     assert [(name, inst) for name, inst in copies if any(d in inst for d in PYTHON_PACKAGE_DIRS)] == []
 
 
 @pytest.mark.parametrize("before", ["echo x # ", "exit 0 && ", "set -n && ", "exec true && ", "true ; "])
 def test_a_cleanup_run_with_anything_put_before_the_guard_is_not_the_allowed_text(check_repo, before):
     # Each shape that was tried, planted in broker's own cleanup, in front of the guard: none equals the allowed text.
-    text = (REPO / "broker" / "Dockerfile").read_text().replace(check_repo.PIP_GUARD, before + check_repo.PIP_GUARD)
+    text = (REPO / "sandbox/broker" / "Dockerfile").read_text().replace(check_repo.PIP_GUARD, before + check_repo.PIP_GUARD)
     run = next(inst for _, inst in check_repo._docker_instructions(text) if check_repo.PIP_GUARD in inst)
     assert " ".join(run.split()) != "RUN " + check_repo.PYTHON_CLEANUP_COMPILED
 

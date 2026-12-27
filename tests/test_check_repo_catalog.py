@@ -30,30 +30,30 @@ class _NoAliases(yaml.SafeDumper):
 def _checker(tmp_path, monkeypatch, dirs):
     for d in dirs:
         shutil.copytree(REPO / d, tmp_path / d)
-    (tmp_path / "crawler").mkdir()
-    (tmp_path / "browser").mkdir()
-    # The browse profile builds from browser/, which is a browser folder by the image its Dockerfile names.
-    shutil.copy(REPO / "browser" / "Dockerfile", tmp_path / "browser" / "Dockerfile")
-    (tmp_path / "zap").mkdir()
-    (tmp_path / "zap-active").mkdir()
-    (tmp_path / "osint").mkdir()
-    (tmp_path / "replay").mkdir()
-    (tmp_path / "signin").mkdir()
-    (tmp_path / "api-map").mkdir()
-    (tmp_path / "naabu").mkdir()
-    (tmp_path / "nmap").mkdir()
-    (tmp_path / "garak").mkdir()
-    (tmp_path / "pyrit").mkdir()
-    (tmp_path / "agent-scan").mkdir()
-    (tmp_path / "mcpfuzz").mkdir()
-    (tmp_path / "mcp-call").mkdir()
-    (tmp_path / "agent-probe").mkdir()
-    (tmp_path / "canary").mkdir()
-    (tmp_path / "invoke-atomic").mkdir()
+    (tmp_path / "containers/crawler").mkdir(parents=True)
+    (tmp_path / "containers/browser").mkdir(parents=True)
+    # The browse profile builds from containers/browser/, which is a browser folder by the image its Dockerfile names.
+    shutil.copy(REPO / "containers/browser" / "Dockerfile", tmp_path / "containers/browser" / "Dockerfile")
+    (tmp_path / "containers/zap").mkdir(parents=True)
+    (tmp_path / "containers/zap-active").mkdir(parents=True)
+    (tmp_path / "containers/osint").mkdir(parents=True)
+    (tmp_path / "containers/replay").mkdir(parents=True)
+    (tmp_path / "containers/signin").mkdir(parents=True)
+    (tmp_path / "containers/api-map").mkdir(parents=True)
+    (tmp_path / "containers/naabu").mkdir(parents=True)
+    (tmp_path / "containers/nmap").mkdir(parents=True)
+    (tmp_path / "containers/garak").mkdir(parents=True)
+    (tmp_path / "containers/pyrit").mkdir(parents=True)
+    (tmp_path / "containers/agent-scan").mkdir(parents=True)
+    (tmp_path / "containers/mcpfuzz").mkdir(parents=True)
+    (tmp_path / "containers/mcp-call").mkdir(parents=True)
+    (tmp_path / "containers/agent-probe").mkdir(parents=True)
+    (tmp_path / "containers/canary").mkdir(parents=True)
+    (tmp_path / "containers/invoke-atomic").mkdir(parents=True)
     # The confirm tool's code folder, which its catalog entry names.
-    (tmp_path / "confirm").mkdir()
-    (tmp_path / "smugglex").mkdir()
-    (tmp_path / "wcvs").mkdir()
+    (tmp_path / "containers/confirm").mkdir(parents=True)
+    (tmp_path / "containers/smugglex").mkdir(parents=True)
+    (tmp_path / "containers/wcvs").mkdir(parents=True)
     gitrepo.init(tmp_path)
     gitrepo.stage(tmp_path, ".")
     spec = importlib.util.spec_from_file_location("check_repo_under_test", REPO / "scripts" / "check_repo.py")
@@ -495,22 +495,22 @@ def test_a_profile_without_a_catalog_profile_is_held_to_the_tool_class(check):
 
 
 def test_a_profile_must_build_its_tool_wrapper_folder(check):
-    (check.root / "guard").mkdir()
+    (check.root / "sandbox/guard").mkdir(parents=True)
     errors = check(lambda t: t["scrapling"].update(wrapper="guard/"))
-    assert "catalog: profiles/web/scrapling.fetch.yaml builds crawler/, which is not scrapling's wrapper folder" in errors
+    assert "catalog: profiles/web/scrapling.fetch.yaml builds containers/crawler/, which is not scrapling's wrapper folder" in errors
     errors = check(lambda t: t["scrapling"].pop("wrapper"))
-    assert "catalog: profiles/web/scrapling.fetch.yaml builds crawler/, which is not scrapling's wrapper folder" in errors
+    assert "catalog: profiles/web/scrapling.fetch.yaml builds containers/crawler/, which is not scrapling's wrapper folder" in errors
 
 
 def test_zap_active_base_must_equal_zaps_locked_base(check):
-    # zap's second image builds from zap-active/, which the catalog names under extra_builds; wrapper stays zap/.
+    # zap's second image builds from containers/zap-active/, which the catalog names under extra_builds; wrapper stays containers/zap/.
     tools = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]
     assert tools["zap"]["wrapper"] == "zap/" and tools["zap"]["extra_builds"] == ["zap-active"]
     root = check.root
-    shutil.copy(REPO / "zap" / "tool.lock", root / "zap" / "tool.lock")
-    shutil.copy(REPO / "nmap" / "Dockerfile", root / "nmap" / "Dockerfile")
-    real = (REPO / "zap-active" / "Dockerfile").read_text()
-    (root / "zap-active" / "Dockerfile").write_text(real)
+    shutil.copy(REPO / "containers/zap" / "tool.lock", root / "containers/zap" / "tool.lock")
+    shutil.copy(REPO / "containers/nmap" / "Dockerfile", root / "containers/nmap" / "Dockerfile")
+    real = (REPO / "containers/zap-active" / "Dockerfile").read_text()
+    (root / "containers/zap-active" / "Dockerfile").write_text(real)
 
     def run():
         errors = []
@@ -519,40 +519,40 @@ def test_zap_active_base_must_equal_zaps_locked_base(check):
 
     assert run() == []
     # The checker reads images.STAGED from its source, since the repo-checks job does not install what knight.images imports.
-    assert check.mod._staged_table() == {"zap-active": (("harden.py", "zap/harden.py"),)}
-    locked = json.loads((REPO / "zap" / "tool.lock").read_text())["artifacts"][0]["ref"]
+    assert check.mod._staged_table() == {"zap-active": (("harden.py", "zap"),)}
+    locked = json.loads((REPO / "containers/zap" / "tool.lock").read_text())["artifacts"][0]["ref"]
     assert f"FROM {locked}\n" in real
-    # A base bumped in zap-active/Dockerfile alone, or in zap/tool.lock alone, fails: both FROM lines move together.
+    # A base bumped in containers/zap-active/Dockerfile alone, or in containers/zap/tool.lock alone, fails: both FROM lines move together.
     other = locked.split("@")[0] + "@sha256:" + "0" * 64
-    (root / "zap-active" / "Dockerfile").write_text(real.replace(f"FROM {locked}\n", f"FROM {other}\n"))
-    assert run() == [f"zap-active/Dockerfile: its base {other} is not {locked}, the base zap/tool.lock locks; zap's images move to a new base together"]
-    (root / "zap-active" / "Dockerfile").write_text(real.replace(f"FROM {locked}\n", f"FROM {locked}\nFROM {locked}\n"))
-    assert run() == ["zap-active/Dockerfile: needs exactly one FROM line with no stage name, last, the base zap/tool.lock locks"]
+    (root / "containers/zap-active" / "Dockerfile").write_text(real.replace(f"FROM {locked}\n", f"FROM {other}\n"))
+    assert run() == [f"containers/zap-active/Dockerfile: its base {other} is not {locked}, the base containers/zap/tool.lock locks; zap's images move to a new base together"]
+    (root / "containers/zap-active" / "Dockerfile").write_text(real.replace(f"FROM {locked}\n", f"FROM {locked}\nFROM {locked}\n"))
+    assert run() == ["containers/zap-active/Dockerfile: needs exactly one FROM line with no stage name, last, the base containers/zap/tool.lock locks"]
     # Since the API scan, the image takes two named stages before it: the PyYAML files of that same base,
-    # and the in-image wrapper built by the Go builder nmap/Dockerfile pins. A stage from any other image fails.
-    go = next(line for line in (REPO / "nmap" / "Dockerfile").read_text().splitlines() if line.startswith("FROM golang:")).split()[1]
+    # and the in-image wrapper built by the Go builder containers/nmap/Dockerfile pins. A stage from any other image fails.
+    go = next(line for line in (REPO / "containers/nmap" / "Dockerfile").read_text().splitlines() if line.startswith("FROM golang:")).split()[1]
     assert f"FROM {locked} AS pyyaml\n" in real and f"FROM {go} AS wrapper\n" in real
-    (root / "zap-active" / "Dockerfile").write_text(real.replace(f"FROM {locked} AS pyyaml\n", f"FROM {other} AS pyyaml\n"))
-    assert run() == [f"zap-active/Dockerfile: its stage pyyaml builds from {other}, which is neither the base zap/tool.lock locks nor the Go builder nmap/Dockerfile pins"]
+    (root / "containers/zap-active" / "Dockerfile").write_text(real.replace(f"FROM {locked} AS pyyaml\n", f"FROM {other} AS pyyaml\n"))
+    assert run() == [f"containers/zap-active/Dockerfile: its stage pyyaml builds from {other}, which is neither the base containers/zap/tool.lock locks nor the Go builder containers/nmap/Dockerfile pins"]
     elsewhere = go.split("@")[0] + "@sha256:" + "1" * 64
-    (root / "zap-active" / "Dockerfile").write_text(real.replace(f"FROM {go} AS wrapper\n", f"FROM {elsewhere} AS wrapper\n"))
-    assert run() == [f"zap-active/Dockerfile: its stage wrapper builds from {elsewhere}, which is neither the base zap/tool.lock locks nor the Go builder nmap/Dockerfile pins"]
-    (root / "zap-active" / "Dockerfile").write_text(real.replace(f"FROM {go} AS wrapper\n", f"FROM {go}\n"))
-    assert run() == ["zap-active/Dockerfile: needs exactly one FROM line with no stage name, last, the base zap/tool.lock locks"]
-    (root / "zap-active" / "Dockerfile").write_text(real.replace(f"FROM {locked}\n", f"FROM {locked} AS final\n"))
-    assert run() == ["zap-active/Dockerfile: needs exactly one FROM line with no stage name, last, the base zap/tool.lock locks"]
-    (root / "zap-active" / "Dockerfile").write_text(real)
+    (root / "containers/zap-active" / "Dockerfile").write_text(real.replace(f"FROM {go} AS wrapper\n", f"FROM {elsewhere} AS wrapper\n"))
+    assert run() == [f"containers/zap-active/Dockerfile: its stage wrapper builds from {elsewhere}, which is neither the base containers/zap/tool.lock locks nor the Go builder containers/nmap/Dockerfile pins"]
+    (root / "containers/zap-active" / "Dockerfile").write_text(real.replace(f"FROM {go} AS wrapper\n", f"FROM {go}\n"))
+    assert run() == ["containers/zap-active/Dockerfile: needs exactly one FROM line with no stage name, last, the base containers/zap/tool.lock locks"]
+    (root / "containers/zap-active" / "Dockerfile").write_text(real.replace(f"FROM {locked}\n", f"FROM {locked} AS final\n"))
+    assert run() == ["containers/zap-active/Dockerfile: needs exactly one FROM line with no stage name, last, the base containers/zap/tool.lock locks"]
+    (root / "containers/zap-active" / "Dockerfile").write_text(real)
     # The folder holds no lock of its own and no harden.py of its own: zap's lock and zap's harden.py are the ones.
-    (root / "zap-active" / "tool.lock").write_text("{}")
-    (root / "zap-active" / "harden.py").write_text("ADDONS = {}\n")
+    (root / "containers/zap-active" / "tool.lock").write_text("{}")
+    (root / "containers/zap-active" / "harden.py").write_text("ADDONS = {}\n")
     assert run() == [
-        "zap-active/harden.py: zap-active holds its own harden.py; the build stages zap/harden.py there, so delete it",
-        "zap-active/tool.lock: zap-active holds its own tool lock; zap's image is locked once, in zap/tool.lock, so delete it",
+        "containers/zap-active/harden.py: zap-active holds its own harden.py; the build stages containers/zap/harden.py there, so delete it",
+        "containers/zap-active/tool.lock: zap-active holds its own tool lock; zap's image is locked once, in containers/zap/tool.lock, so delete it",
     ]
-    (root / "zap-active" / "tool.lock").unlink()
-    (root / "zap-active" / "harden.py").unlink()
-    (root / "zap" / "tool.lock").unlink()
-    assert run()[0].startswith("zap-active/Dockerfile: cannot read zap/tool.lock to compare its base: ")
+    (root / "containers/zap-active" / "tool.lock").unlink()
+    (root / "containers/zap-active" / "harden.py").unlink()
+    (root / "containers/zap" / "tool.lock").unlink()
+    assert run()[0].startswith("containers/zap-active/Dockerfile: cannot read containers/zap/tool.lock to compare its base: ")
     # The catalog key itself: existing folders around a third-party tool that has a wrapper, which a profile may build.
     assert "catalog: zap extra_builds ['nowhere'] must list existing folders, each a second image Knight builds around a third_party tool's wrapper" in check(
         lambda t: t["zap"].update(extra_builds=["nowhere"]))
@@ -561,14 +561,14 @@ def test_zap_active_base_must_equal_zaps_locked_base(check):
     profile = root / "profiles" / "web" / "zap.baseline.yaml"
     profile.write_text(profile.read_text().replace("build: zap\n", "build: zap-active\n"))
     assert check() == []
-    assert "catalog: profiles/web/zap.baseline.yaml builds zap-active/, which is not zap's wrapper folder" in check(lambda t: t["zap"].pop("extra_builds"))
+    assert "catalog: profiles/web/zap.baseline.yaml builds containers/zap-active/, which is not zap's wrapper folder" in check(lambda t: t["zap"].pop("extra_builds"))
 
 
 def test_an_in_house_tool_builds_from_its_code_folder(check):
     def no_code(tools):
         del tools["crtsh"]["code"]
 
-    assert "catalog: profiles/osint/crtsh.yaml builds osint/, which is not crtsh's code folder" in check(no_code)
+    assert "catalog: profiles/osint/crtsh.yaml builds containers/osint/, which is not crtsh's code folder" in check(no_code)
 
     def missing(tools):
         tools["rdap"]["code"] = "nowhere/"
@@ -582,9 +582,9 @@ def test_an_in_house_tool_builds_from_its_code_folder(check):
 
 
 def test_an_in_house_tool_names_an_extra_build_folder_only_from_the_closed_list(check):
-    """api-map's browser profile builds from browser/, the browser image's folder, by
-    one listed pair. No general permission: any other in_house tool naming another folder, and api-map naming any
-    folder but browser/, is still not its code folder. Failed before 6d: the browser profile was refused."""
+    """api-map's browser profile builds from containers/browser/, part 7's image folder,
+    by one listed pair. No general permission: any other in_house tool naming another folder, and api-map naming any
+    folder but containers/browser/, is still not its code folder. Failed before 6d: the browser profile was refused."""
     assert check.mod.IN_HOUSE_EXTRA_BUILDS == frozenset({("api-map", "browser")})
     assert not [e for e in check() if "api-map" in e]
 
@@ -592,22 +592,22 @@ def test_an_in_house_tool_names_an_extra_build_folder_only_from_the_closed_list(
         path = check.root / "profiles" / "web" / name
         path.write_text(path.read_text().replace(old, new))
 
-    # Another in_house tool may not build from browser/, the listed folder.
+    # Another in_house tool may not build from containers/browser/, the listed folder.
     rewrite("api-map.static.yaml", "build: api-map\n", "build: browser\n")
     rewrite("api-map.browser.yaml", "build: browser\n", "build: crawler\n")
     errors = check()
-    # The static profile is api-map's too, so the pair lets it build browser/; it is then held to the browser mark.
-    assert "catalog: profiles/web/api-map.static.yaml builds browser/, which is not api-map's code folder" not in errors
-    assert any(e.startswith("catalog: profiles/web/api-map.static.yaml builds browser/, a browser image folder") for e in errors)
+    # The static profile is api-map's too, so the pair lets it build containers/browser/; it is then held to the browser mark.
+    assert "catalog: profiles/web/api-map.static.yaml builds containers/browser/, which is not api-map's code folder" not in errors
+    assert any(e.startswith("catalog: profiles/web/api-map.static.yaml builds containers/browser/, a browser image folder") for e in errors)
     # api-map may not build from a third-party tool's folder the list does not name.
-    assert "catalog: profiles/web/api-map.browser.yaml builds crawler/, which is not api-map's code folder" in errors
+    assert "catalog: profiles/web/api-map.browser.yaml builds containers/crawler/, which is not api-map's code folder" in errors
     rewrite("api-map.static.yaml", "build: browser\n", "build: api-map\n")
     rewrite("api-map.browser.yaml", "build: crawler\n", "build: browser\n")
     assert not [e for e in check() if "api-map" in e]
     # The pair names api-map alone: the same folder from another in_house tool is refused.
     path = check.root / "profiles" / "osint" / "crtsh.yaml"
     path.write_text(path.read_text().replace("build: osint\n", "build: browser\n"))
-    assert "catalog: profiles/osint/crtsh.yaml builds browser/, which is not crtsh's code folder" in check()
+    assert "catalog: profiles/osint/crtsh.yaml builds containers/browser/, which is not crtsh's code folder" in check()
 
 
 
@@ -620,9 +620,9 @@ def test_the_agent_probe_is_current_in_house_with_its_folder_and_needs_its_profi
     # The in-house entry with its folder passes.
     assert check() == []
     # Without its folder it fails.
-    (check.root / "agent-probe").rmdir()
+    (check.root / "containers/agent-probe").rmdir()
     assert "catalog: agent-probe code agent-probe/ must be an existing folder holding an in_house tool's code" in check()
-    (check.root / "agent-probe").mkdir()
+    (check.root / "containers/agent-probe").mkdir(parents=True)
     # A copy with the profile file removed fails, since the gate would allow a call Knight has no profile to run.
     (check.root / "profiles" / "scout" / "agent-probe.fingerprint.yaml").unlink()
     errors = check()
@@ -637,7 +637,7 @@ def test_an_osint_source_needs_its_osint_map(check):
 
 
 def test_a_verification_row_with_an_unknown_kind_fails(tmp_path, monkeypatch):
-    check = _checker(tmp_path, monkeypatch, ("catalog", "schemas", "tests/fixtures/replay", "tests/fixtures/verify", "profiles/ai"))
+    check = _checker(tmp_path, monkeypatch, ("catalog", "config/schemas", "tests/fixtures/replay", "tests/fixtures/verify", "profiles/ai"))
     path = check.root / "catalog" / "verification.yaml"
     real = yaml.safe_load(path.read_text())
 
@@ -664,7 +664,7 @@ def test_a_verification_row_with_an_unknown_kind_fails(tmp_path, monkeypatch):
 
 
 def test_the_ai_rows_match_the_garak_profiles_probes_and_the_canary_oracle(tmp_path, monkeypatch):
-    check = _checker(tmp_path, monkeypatch, ("catalog", "schemas", "tests/fixtures/replay", "tests/fixtures/verify", "profiles/ai"))
+    check = _checker(tmp_path, monkeypatch, ("catalog", "config/schemas", "tests/fixtures/replay", "tests/fixtures/verify", "profiles/ai"))
     path = check.root / "catalog" / "verification.yaml"
     real = yaml.safe_load(path.read_text())
 
@@ -685,7 +685,7 @@ def test_the_ai_rows_match_the_garak_profiles_probes_and_the_canary_oracle(tmp_p
 def test_the_harmful_content_rows_match_the_harmful_content_profiles_probes(tmp_path, monkeypatch):
     # check_ai_verification held ai.garak_fixed_probes alone to its profile's probes, so a row less or
     # more under ai.garak_harmful_content passed. Failed before: neither edit gave an error.
-    check = _checker(tmp_path, monkeypatch, ("catalog", "schemas", "tests/fixtures/replay", "tests/fixtures/verify", "profiles/ai"))
+    check = _checker(tmp_path, monkeypatch, ("catalog", "config/schemas", "tests/fixtures/replay", "tests/fixtures/verify", "profiles/ai"))
     path = check.root / "catalog" / "verification.yaml"
     real = yaml.safe_load(path.read_text())
 
@@ -767,9 +767,9 @@ def _edit_profile(check, rel, edit):
 
 
 def _dockerfile(check, text):
-    path = check.root / "osint" / "Dockerfile"
+    path = check.root / "containers/osint" / "Dockerfile"
     path.write_text(text)
-    gitrepo.stage(check.root, "osint/Dockerfile")
+    gitrepo.stage(check.root, "containers/osint/Dockerfile")
 
 
 def _key_errors(check, edit=None):
@@ -806,9 +806,9 @@ REFUSED_DELIVERY = {
     "catalog-key-file": (None, lambda t: t["censys"].setdefault("osint", {}).update(key_file="/run/key"), f"catalog: censys names key_file at osint.key_file; {KEY_RULE}"),
     "key-slot": (lambda c: _edit_profile(c, CENSYS, _argv("{key}")), None, f"catalog: {CENSYS} passes the slot {{key}} in argv_by_profile.host; {KEY_RULE}"),
     "token-slot": (lambda c: _edit_profile(c, CENSYS, _argv("--token={broker.api_token}")), None, f"catalog: {CENSYS} passes the slot {{broker.api_token}} in argv_by_profile.host; {KEY_RULE}"),
-    "image-env": (lambda c: _dockerfile(c, "FROM scratch\nENV HOME=/tmp CENSYS_API_KEY=abc\n"), None, f"osint/Dockerfile:2: ENV names CENSYS_API_KEY, a key; {KEY_RULE}"),
-    "image-env-old-form": (lambda c: _dockerfile(c, "FROM scratch\n# a comment\nENV shodan_token \\\n  abc\n"), None, f"osint/Dockerfile:3: ENV names shodan_token, a key; {KEY_RULE}"),
-    "image-env-secret": (lambda c: _dockerfile(c, "FROM scratch\nENV API_SECRET=x\n"), None, f"osint/Dockerfile:2: ENV names API_SECRET, a key; {KEY_RULE}"),
+    "image-env": (lambda c: _dockerfile(c, "FROM scratch\nENV HOME=/tmp CENSYS_API_KEY=abc\n"), None, f"containers/osint/Dockerfile:2: ENV names CENSYS_API_KEY, a key; {KEY_RULE}"),
+    "image-env-old-form": (lambda c: _dockerfile(c, "FROM scratch\n# a comment\nENV shodan_token \\\n  abc\n"), None, f"containers/osint/Dockerfile:3: ENV names shodan_token, a key; {KEY_RULE}"),
+    "image-env-secret": (lambda c: _dockerfile(c, "FROM scratch\nENV API_SECRET=x\n"), None, f"containers/osint/Dockerfile:2: ENV names API_SECRET, a key; {KEY_RULE}"),
 }
 
 
@@ -1226,7 +1226,7 @@ def test_the_three_cloud_range_tools_are_catalogued_as_proposed_exploit_class_to
     assert isinstance(t["notes"], str) and not re.search(r"\d\.\d|\bv\d|sha256", t["notes"])
     # The gate refuses the tool for its status alone (policy/gate.rego tool_runnable), so the notes credit the refusal
     # to the status. A missing profile, image or pin plays no part in the gate, and the scope has no cloud account target
-    # kind that could list the sandbox account the notes ask for: its cloud_accounts subjects (schemas/scope.schema.json)
+    # kind that could list the sandbox account the notes ask for: its cloud_accounts subjects (config/schemas/scope.schema.json)
     # are the open source intelligence lane's, which policy/gate.rego osint_subject_ok takes for lookups only. No cloud
     # account target decision record exists yet, so the notes name the milestone and no record.
     assert "the gate refuses it because its status is proposed" in t["notes"]
@@ -1415,7 +1415,7 @@ def test_sqlmap_or_ffuf_set_to_current_fails_the_checker_for_want_of_a_profile_f
 def test_mcp_fuzz_is_in_house_with_a_code_folder_and_each_profile_file_matches_its_catalog_profile_and_single_port(check):
     t = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["mcp-fuzz"]
     assert t["status"] == "current" and t["origin"] == "in_house" and t["code"] == "mcpfuzz/"
-    assert (REPO / "mcpfuzz" / "Dockerfile").is_file()
+    assert (REPO / "containers/mcpfuzz" / "Dockerfile").is_file()
     assert not {"wrapper", "endpoint_bound", "grandfathered", "never_auto"} & set(t)
     assert t["profiles"] == {"definitions": "scan", "authorization": "scan", "protocol": "scan", "audience": "scan",
                              "origin": "scan"}
@@ -1441,7 +1441,7 @@ def test_mcp_fuzz_is_in_house_with_a_code_folder_and_each_profile_file_matches_i
     assert any("mcp-fuzz.authorization.yaml egress_port and mcp-fuzz's single_port list disagree" in e for e in check(off))
     # Another code folder, or one that does not exist, or a third-party origin.
     (check.root / "other").mkdir()
-    assert sum("builds mcpfuzz/, which is not mcp-fuzz's code folder" in e for e in check(lambda t: t["mcp-fuzz"].update(code="other/"))) == 5
+    assert sum("builds containers/mcpfuzz/, which is not mcp-fuzz's code folder" in e for e in check(lambda t: t["mcp-fuzz"].update(code="other/"))) == 5
     assert "catalog: mcp-fuzz code nope/ must be an existing folder holding an in_house tool's code" in check(lambda t: t["mcp-fuzz"].update(code="nope/"))
     assert any("mcp-fuzz code mcpfuzz/ must be an existing folder" in e for e in check(lambda t: t["mcp-fuzz"].update(origin="third_party")))
 
@@ -1533,7 +1533,7 @@ def test_call_token_is_exploit_class_with_data_change_never_auto_and_both_profil
 def test_mcp_call_is_in_house_with_a_code_folder_two_profiles_and_a_profile_file_for_each(check):
     t = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["mcp-call"]
     assert t["status"] == "current" and t["origin"] == "in_house" and t["code"] == "mcp-call/" and t["class"] == "exploit"
-    assert (REPO / "mcp-call" / "Dockerfile").is_file() and (REPO / "mcp-call" / "mcp_call.py").is_file()
+    assert (REPO / "containers/mcp-call" / "Dockerfile").is_file() and (REPO / "containers/mcp-call" / "mcp_call.py").is_file()
     assert not {"wrapper", "endpoint_bound", "grandfathered"} & set(t)
     # call_token carries credential_use under profile_never_auto (it presents a token).
     assert t["profile_never_auto"] == {"call_token": ["credential_use"]}
@@ -1556,7 +1556,7 @@ def test_mcp_call_is_in_house_with_a_code_folder_two_profiles_and_a_profile_file
                for e in check(lambda t: t["mcp-call"].update(single_port=["call_token"])))
     # Another code folder, or one that does not exist, or a third-party origin.
     (check.root / "other").mkdir()
-    assert any("builds mcp-call/, which is not mcp-call's code folder" in e for e in check(lambda t: t["mcp-call"].update(code="other/")))
+    assert any("builds containers/mcp-call/, which is not mcp-call's code folder" in e for e in check(lambda t: t["mcp-call"].update(code="other/")))
     assert "catalog: mcp-call code nope/ must be an existing folder holding an in_house tool's code" in check(lambda t: t["mcp-call"].update(code="nope/"))
     assert any("mcp-call code mcp-call/ must be an existing folder" in e for e in check(lambda t: t["mcp-call"].update(origin="third_party")))
     # The call profile with its file gone is refused as call_token would be.
@@ -1623,7 +1623,7 @@ def test_credential_delivery_stdin_is_allowed_on_exactly_the_named_profiles_and_
         assert f"catalog: {rel} {words}" in _key_errors(check), rel
 
 
-# M5 PR2 2.2: canary-plant is current and in house, built from its code folder canary/, exploit class in both of its
+# M5 PR2 2.2: canary-plant is current and in house, built from its code folder containers/canary/, exploit class in both of its
 # profiles with data_change under profile_never_auto for each, endpoint_bound in the ai lane, and each profile has its
 # file, which agrees with the catalog on its class, its build folder and its one port. Failed before: no entry, no
 # folder and no profile file.
@@ -1631,7 +1631,7 @@ def test_canary_plant_is_in_house_with_a_code_folder_and_its_profile_files_match
     t = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["canary-plant"]
     assert t["status"] == "current" and t["origin"] == "in_house" and t["code"] == "canary/" and t["class"] == "exploit"
     assert t["lanes"] == ["ai"] and t["endpoint_bound"] is True
-    assert (REPO / "canary" / "Dockerfile").is_file() and (REPO / "canary" / "canary_plant.py").is_file()
+    assert (REPO / "containers/canary" / "Dockerfile").is_file() and (REPO / "containers/canary" / "canary_plant.py").is_file()
     assert not {"wrapper", "grandfathered", "planned_profiles", "never_auto"} & set(t)
     assert t["profiles"] == {"plant": "exploit", "remove": "exploit"}
     assert t["profile_never_auto"] == {"plant": ["data_change"], "remove": ["data_change"]}
@@ -1656,7 +1656,7 @@ def test_canary_plant_is_in_house_with_a_code_folder_and_its_profile_files_match
                for e in check(lambda t: t["canary-plant"].update(single_port=["plant"])))
     # Another code folder, one that does not exist, a third-party origin, or endpoint_bound off the ai lane.
     (check.root / "other").mkdir()
-    assert any("builds canary/, which is not canary-plant's code folder" in e for e in check(lambda t: t["canary-plant"].update(code="other/")))
+    assert any("builds containers/canary/, which is not canary-plant's code folder" in e for e in check(lambda t: t["canary-plant"].update(code="other/")))
     assert "catalog: canary-plant code nope/ must be an existing folder holding an in_house tool's code" in check(lambda t: t["canary-plant"].update(code="nope/"))
     assert any("canary-plant code canary/ must be an existing folder" in e for e in check(lambda t: t["canary-plant"].update(origin="third_party")))
     assert "catalog: canary-plant endpoint_bound must be true on a tool with the ai lane, or left out" in check(lambda t: t["canary-plant"].update(lanes=["web"]))
@@ -1703,7 +1703,7 @@ def test_the_smugglex_entry_is_current_exploit_class_with_a_wrapper_a_profile_an
     assert entry["staging_only"] == {"reason": "request smuggling can poison the requests of other users of a shared front end"}
     assert "grandfathered" not in entry and "never_auto" not in entry
     assert (REPO / "profiles" / "web" / "smugglex.scan.yaml").is_file()
-    assert (REPO / "smugglex" / "smuggle.py").is_file() and (REPO / "smugglex" / "tool.lock").is_file()
+    assert (REPO / "containers/smugglex" / "smuggle.py").is_file() and (REPO / "containers/smugglex" / "tool.lock").is_file()
     assert check() == []
 
 
@@ -1721,7 +1721,7 @@ def test_the_cache_scanner_entry_is_current_exploit_class_with_a_wrapper_a_profi
     assert entry["staging_only"] == {"reason": "a poisoned cache serves the poisoned response to real users"}
     assert "grandfathered" not in entry and "never_auto" not in entry
     assert (REPO / "profiles" / "web" / "web-cache-vulnerability-scanner.scan.yaml").is_file()
-    assert (REPO / "wcvs" / "cache.py").is_file() and (REPO / "wcvs" / "tool.lock").is_file()
+    assert (REPO / "containers/wcvs" / "cache.py").is_file() and (REPO / "containers/wcvs" / "tool.lock").is_file()
     assert check() == []
 
 

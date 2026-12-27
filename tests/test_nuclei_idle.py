@@ -15,7 +15,7 @@ import yaml
 from knight import supply, tools
 
 ROOT = Path(__file__).resolve().parents[1]
-FOLDER = ROOT / "nuclei"
+FOLDER = ROOT / "containers/nuclei"
 # The only instructions the folder's Dockerfile may hold (plan Decision 11): a base by digest, the files Knight adds,
 # a user that is not root and the entrypoint. No `RUN` and no `ADD`, so the build runs and fetches nothing.
 ALLOWED = ("FROM", "COPY", "USER", "ENTRYPOINT")
@@ -81,18 +81,18 @@ def test_a_tool_lock_in_the_nuclei_folder_is_a_lock_problem(tmp_path):
     # The check that keeps the folder lockless: a lock in it, with no trust row behind it, is refused by name.
     for name in ("catalog", "config"):
         shutil.copytree(ROOT / name, tmp_path / name, ignore=shutil.ignore_patterns("__pycache__"))
-    (tmp_path / "nuclei").mkdir()
-    (tmp_path / "nuclei" / "Dockerfile").write_bytes((FOLDER / "Dockerfile").read_bytes())
-    (tmp_path / "nuclei" / supply.LOCK).write_text("{}\n")
+    (tmp_path / "containers/nuclei").mkdir(parents=True)
+    (tmp_path / "containers/nuclei" / "Dockerfile").write_bytes((FOLDER / "Dockerfile").read_bytes())
+    (tmp_path / "containers/nuclei" / supply.LOCK).write_text("{}\n")
     found = supply.lock_problems(tmp_path)
-    assert any(problem.startswith("nuclei/tool.lock: nuclei has no trust row") for problem in found), found
+    assert any(problem.startswith("containers/nuclei/tool.lock: nuclei has no trust row") for problem in found), found
 
 
 def test_the_consent_screen_lists_no_nuclei_folder():
     # The daily tool freshness job builds every Dockerfile folder pins.build_files finds, and the pin check holds
     # each one to a Dependabot line; the nuclei folder is one of them.
     pins = _pins()
-    assert ("nuclei", "nuclei/Dockerfile") in pins.build_files(ROOT)
+    assert ("containers/nuclei", "containers/nuclei/Dockerfile") in pins.build_files(ROOT)
     assert pins.dependabot_gaps(ROOT) == []
     # knight tools install builds only what the consent screen lists, and the screen names no nuclei tool.
     shown = supply.screen()

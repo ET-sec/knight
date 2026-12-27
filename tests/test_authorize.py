@@ -3226,14 +3226,14 @@ def test_the_technique_pairs_follow_the_catalog():
     root = gate.repo_root()
     tools = yaml.safe_load((root / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]
     pairs = {f"{lane}/{cls}" for tool in tools.values() for lane in tool["lanes"] for cls in {tool["class"], *(tool.get("profiles") or {}).values()}}
-    pattern = json.loads((root / "schemas" / "scope.schema.json").read_text(encoding="utf-8"))["$defs"]["scope"]["properties"]["techniques"]["items"]["pattern"]
+    pattern = json.loads((root / "config/schemas" / "scope.schema.json").read_text(encoding="utf-8"))["$defs"]["scope"]["properties"]["techniques"]["items"]["pattern"]
     assert [p for p in sorted(pairs) if not re.search(pattern, p)] == []
     # The template's section 6 lists every pair the client may allow; passive OSINT lookups go by the osint block.
     template = (root / "templates" / "rules-of-engagement.md").read_text(encoding="utf-8")
     section = template.split("\n## 6. ")[1].split("\n## 7. ")[0]
     rows = [line.split("|") for line in section.splitlines() if line.startswith("|") and not line.startswith("|---")]
     column = rows[0].index(" Scope entry ")
-    assert set(re.findall(r"`([^`]+)`", "".join(row[column] for row in rows[1:]))) == {p for p in pairs if not p.startswith("osint/")}
+    assert set(re.findall(r"`([^`]+)`", "".join(row[column] for row in rows[1:]))) == {p for p in pairs if not p.startswith("containers/osint/")}
     assert set(TECHNIQUES) == pairs and len(TECHNIQUES) == len(pairs)
     rego = (root / "policy" / "gate_test.rego").read_text(encoding="utf-8")
     assert sorted(re.findall(r'"([^"]+)"', re.search(r"^techniques := \[(.*?)\]", rego, re.S | re.M).group(1))) == sorted(pairs)

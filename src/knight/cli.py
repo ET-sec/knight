@@ -5013,7 +5013,7 @@ def build_parser() -> argparse.ArgumentParser:
     rrender.add_argument("engagement")
     rrender.add_argument("--scope", required=True)
     rrender.add_argument("--pub", required=True, help="the operator's public key")
-    rrender.add_argument("--notes", required=True, help="the tester's notes file (schemas/report-notes.schema.json)")
+    rrender.add_argument("--notes", required=True, help="the tester's notes file (config/schemas/report-notes.schema.json)")
     rrender.add_argument("--at", type=int, metavar="SEQ", help="the audit chain entry the report is pinned at (default: the current head)")
     rrender.add_argument("--tier", choices=("full", "sanitized", "both"), default="both", help="which tier to write (default both, from one model)")
     rrender.add_argument("-o", "--out", metavar="DIR", help="also write a copy into this folder")
@@ -5035,7 +5035,7 @@ def build_parser() -> argparse.ArgumentParser:
     rsarif.add_argument("engagement")
     rsarif.add_argument("--scope", required=True)
     rsarif.add_argument("--pub", required=True, help="the operator's public key")
-    rsarif.add_argument("--notes", required=True, help="the tester's notes file (schemas/report-notes.schema.json); the SARIF file holds none of it")
+    rsarif.add_argument("--notes", required=True, help="the tester's notes file (config/schemas/report-notes.schema.json); the SARIF file holds none of it")
     rsarif.add_argument("--at", type=int, metavar="SEQ", help="the audit chain entry the document is pinned at (default: the current head)")
     rsarif.add_argument("--out", required=True, metavar="FILE", help="the SARIF file to write, in a folder only you can write")
     _passphrase_option(rsarif)
@@ -5380,8 +5380,8 @@ def build_parser() -> argparse.ArgumentParser:
     net_sub = net_cmd.add_subparsers(dest="action", required=True)
     net_images = net_sub.add_parser("images", help="the images knight-net loads in its build phase")
     net_images_sub = net_images.add_subparsers(dest="images_action", required=True)
-    net_export = net_images_sub.add_parser("export", help="save every image a knight-net call runs from the lanes daemon, with a manifest vm/knight-net.sh build loads")
-    net_export.add_argument("--to", help="the folder to write, instead of knight-net-images beside LIMA_HOME, in its parent; vm/knight-net.sh build loads only that folder, so --to is for inspection or a different LIMA_HOME, and a folder inside LIMA_HOME is refused")
+    net_export = net_images_sub.add_parser("export", help="save every image a knight-net call runs from the lanes daemon, with a manifest sandbox/vm/knight-net.sh build loads")
+    net_export.add_argument("--to", help="the folder to write, instead of knight-net-images beside LIMA_HOME, in its parent; sandbox/vm/knight-net.sh build loads only that folder, so --to is for inspection or a different LIMA_HOME, and a folder inside LIMA_HOME is refused")
     net_export.set_defaults(func=_net_images_export)
     evidence_cmd = sub.add_parser("evidence", help="seal an engagement's evidence under its own key")
     evidence_sub = evidence_cmd.add_subparsers(dest="action", required=True)
@@ -5422,7 +5422,7 @@ def build_parser() -> argparse.ArgumentParser:
                                       "queue.db-wal beside it; exit 0 unless the engagement named cannot be one")
     data_status.add_argument("--engagement", help="count this engagement only (default every engagement in the Knight home)")
     data_status.add_argument("--json", action="store_true", help="print the same facts as one JSON object on one line, schema "
-                             "knight.data-status/1 (schemas/data-status.schema.json)")
+                             "knight.data-status/1 (config/schemas/data-status.schema.json)")
     data_status.set_defaults(func=_data_status)
     return parser
 

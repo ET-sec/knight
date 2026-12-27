@@ -19,7 +19,7 @@ from test_mcp_fuzz import WELL_KNOWN, Protected, argv, definitions_argv, http, m
 from test_mcp_fuzz import HEADER_CHECKS, PROTOCOL_CHECKS
 
 ROOT = Path(__file__).resolve().parents[1]
-FOLDER = ROOT / "mcpfuzz"
+FOLDER = ROOT / "containers/mcpfuzz"
 # The methods a list-only client never sends (the plan's decision 3), as bytes: no file of the folder, comments and
 # the Dockerfile included, may hold one.
 NEVER_NAMED = (b"tools/call", b"resources/read", b"prompts/get", b"sampling/createMessage", b"elicitation/create",
@@ -29,7 +29,7 @@ NEVER_CALLED = {"open", "bind", "listen", "create_server", "socketpair", "fromfd
 
 
 def test_the_mcpfuzz_folder_holds_no_tools_call_code_and_imports_nothing_outside_the_standard_library():
-    assert FOLDER.is_dir(), "mcpfuzz/ is the client's build folder"
+    assert FOLDER.is_dir(), "containers/mcpfuzz/ is the client's build folder"
     files = sorted(p for p in FOLDER.rglob("*") if p.is_file())
     assert {p.name for p in files} >= {"Dockerfile", "client.py", "fuzz.py"}
     assert not [p for p in FOLDER.rglob("__pycache__")]

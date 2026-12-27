@@ -2,7 +2,7 @@
 
 The relay's container beside a browser map call's tool: its spec held at its make, its command line, the ready event it
 must give in read-only mode with the call's markers, the refusals and the capture it says on its standard output, and
-its stop. A fake docker command line stands in for the daemon and the relay (proxy/relay.py's frames are W1b's, which
+its stop. A fake docker command line stands in for the daemon and the relay (sandbox/proxy/relay.py's frames are W1b's, which
 waits for the owner's yes on h11); files in its folder change what it says. Each test failed first: no module."""
 
 from __future__ import annotations
@@ -137,13 +137,13 @@ def assigned(tree: ast.Module, name: str) -> ast.expr:
     for node in tree.body:
         if isinstance(node, ast.Assign) and [t.id for t in node.targets if isinstance(t, ast.Name)] == [name]:
             return node.value
-    raise AssertionError(f"proxy/relay.py assigns no {name}")
+    raise AssertionError(f"sandbox/proxy/relay.py assigns no {name}")
 
 
 def test_the_relays_port_counts_and_patterns_are_the_relays_own_and_its_user_is_no_other_images():
     """The port's copies are held equal by a test, as the markers' are; the relay's user is one no other
     image takes, since the guard opens the call's address to that user alone."""
-    tree = ast.parse((ROOT / "proxy" / "relay.py").read_text(encoding="utf-8"))
+    tree = ast.parse((ROOT / "sandbox/proxy" / "relay.py").read_text(encoding="utf-8"))
     assert ast.literal_eval(assigned(tree, "DEFAULT_LISTEN_PORT")) == relaycall.PORT
     assert ast.literal_eval(assigned(tree, "COUNTS")) == relaycall.COUNTS
     for name, ours in (("NAME_RE", relaycall.NAME), ("MARKER_RE", relaycall.MARKER)):
@@ -265,7 +265,7 @@ def test_a_relay_that_is_not_ready_as_it_was_launched_is_killed_and_refused_befo
 
 
 # A done that says capture_bytes 0 after no C frame matched the
-# empty capture it counted, so the call read as complete with no capture, and could end done. proxy/relay.py hands on an
+# empty capture it counted, so the call read as complete with no capture, and could end done. sandbox/proxy/relay.py hands on an
 # HTTP Archive (HAR) document, never empty, before its done, so a done with no capture is a frame it never writes. Failed before: complete.
 @pytest.mark.parametrize("case", ["past its cap", "a count that is not its own", "an error", "no capture"])
 def test_a_capture_past_its_cap_or_count_and_an_error_in_place_of_done_leave_the_call_not_complete(cli, monkeypatch, case):
@@ -299,9 +299,9 @@ def test_a_launch_that_is_no_relay_launch_starts_nothing(cli):
 
 
 def test_the_refusal_words_and_read_only_shapes_are_the_relays_own():
-    """The words proxy/relay.py refuses a request with (each Refused it builds, and
+    """The words sandbox/proxy/relay.py refuses a request with (each Refused it builds, and
     not_http's two), and the shapes of its read_only check, read from its source, as the port and counts are."""
-    tree = ast.parse((ROOT / "proxy" / "relay.py").read_text(encoding="utf-8"))
+    tree = ast.parse((ROOT / "sandbox/proxy" / "relay.py").read_text(encoding="utf-8"))
     words, shapes = set(), set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Refused" and node.args:
@@ -406,8 +406,8 @@ def test_the_spec_carries_the_request_cap_onto_the_relays_command_line():
     for bad in (0, relaycall.MAX_REQUESTS + 1, True, "576"):
         with pytest.raises(relaycall.RelayError, match="request cap"):
             relaycall.Spec(**{**FIELDS, "max_requests": bad})
-    # The mapper's own cap, browser/browse.py's MAX_REQUESTS, is the one the harness counts on.
-    browse = (Path(__file__).resolve().parents[1] / "browser" / "browse.py").read_text()
+    # The mapper's own cap, containers/browser/browse.py's MAX_REQUESTS, is the one the harness counts on.
+    browse = (Path(__file__).resolve().parents[1] / "containers/browser" / "browse.py").read_text()
     assert f"MAX_REQUESTS = {relaycall.MAP_REQUESTS}  #" in browse
     assert relaycall.MAP_MAX_REQUESTS == relaycall.MAP_REQUESTS + relaycall.MAP_REFUSAL_ROOM < relaycall.MAX_REQUESTS
 

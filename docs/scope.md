@@ -7,7 +7,7 @@ The scope file says what an engagement may touch, when, and on whose authority. 
 | Item | Where |
 |------|-------|
 | Example | [examples/scope/lab.yaml](../examples/scope/lab.yaml) |
-| JSON Schema | [schemas/scope.schema.json](../schemas/scope.schema.json) |
+| JSON Schema | [config/schemas/scope.schema.json](../config/schemas/scope.schema.json) |
 | Schema check | `python scripts/check_repo.py` validates every file in `examples/scope/` against the schema on each pull request, warns when an example window ends within 60<!--fact:window_warn_days--> days, and refuses a file that sets `signature_verified` |
 | Gate tests against the example | `opa test policy catalog examples/scope`. Without the directory, `opa test policy catalog` still passes but skips the example; CI loads it and checks separately that a verified lab call is allowed |
 

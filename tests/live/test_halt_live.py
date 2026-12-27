@@ -1,7 +1,7 @@
 """Slice 3.2 exit: a halt from a shell whose Docker context is Docker Desktop still kills on knight-re.
 
 Runs on a Mac with the CyberLab volume open and knight-re started by
-`vm/knight-re.sh start`, with Docker Desktop's VM stopped, as it always is
+`sandbox/vm/knight-re.sh start`, with Docker Desktop's VM stopped, as it always is
 while knight-re runs (docs/runtime.md). Opt in with KNIGHT_RE_TESTS=1.
 
 The halt runs as its own process, from an environment whose docker config
@@ -33,7 +33,7 @@ pytestmark = pytest.mark.skipif(
     reason="set KNIGHT_RE_TESTS=1 on a Mac with knight-re running",
 )
 
-# Pinned by index digest; vm/provision.sh pulls exactly this while the build profile allows it.
+# Pinned by index digest; sandbox/vm/provision.sh pulls exactly this while the build profile allows it.
 ALPINE = "alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a"
 
 
@@ -41,7 +41,7 @@ ALPINE = "alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368
 def vm():
     inst = confine.instance()
     if inst is None or inst.get("status") != "Running":
-        pytest.fail("knight-re is not running; vm/knight-re.sh start")
+        pytest.fail("knight-re is not running; sandbox/vm/knight-re.sh start")
     return inst
 
 

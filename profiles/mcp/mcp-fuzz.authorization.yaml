@@ -6,7 +6,7 @@
 # parsed text and is never fetched, so an internal or link-local URL is
 # recorded by its hash and never dialled. Field reference: docs/tools/mcp.md.
 #
-# Built by Knight from mcpfuzz/ (fuzz.py, client.py and checks.py, standard
+# Built by Knight from containers/mcpfuzz/ (fuzz.py, client.py and checks.py, standard
 # library only, base image by digest, pip, ensurepip and every shell removed).
 # The client holds no token in this profile, so the query-string token check
 # is recorded as skipped. It never sends tools/call, follows no redirect and

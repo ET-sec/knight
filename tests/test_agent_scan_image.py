@@ -1,4 +1,4 @@
-"""The Snyk Agent Scan image (agent-scan/): it can run the tool's inspect mode only, against one network MCP server.
+"""The Snyk Agent Scan image (containers/agent-scan/): it can run the tool's inspect mode only, against one network MCP server.
 
 Model Context Protocol (MCP) servers come in two kinds, one Knight reaches over the network and one the scanner
 starts itself as a child process (stdio). The image takes four typed arguments and builds one direct server entry
@@ -29,7 +29,7 @@ from knight import run as knight_run
 from knight import supply
 
 REPO = Path(__file__).resolve().parents[1]
-FOLDER = REPO / "agent-scan"
+FOLDER = REPO / "containers/agent-scan"
 # Where the stub and the patched client land: under the site-packages folder sysconfig names (purelib) in the image.
 STUB_TARGET = "mcp/client/stdio/__init__.py"
 CLIENT_TARGET = "agent_scan/mcp_client.py"
@@ -343,7 +343,7 @@ def dockerfile_lines() -> list[str]:
 def test_the_image_installs_every_requirement_by_hash_from_a_base_pinned_by_digest_and_fetches_nothing():
     lines = dockerfile_lines()
     assert [line for line in lines if line.startswith("FROM ")] == [f"FROM {BASE}"]
-    assert BASE in (REPO / "garak" / "Dockerfile").read_text(encoding="utf-8")
+    assert BASE in (REPO / "containers/garak" / "Dockerfile").read_text(encoding="utf-8")
     [row] = [row for row in supply.trust_rows(REPO) if row.tool == "mcp-scan"]
     assert supply._fetches(FOLDER) == [] and supply._digest_bases(FOLDER) == []
     assert supply._hashed_tree(FOLDER, row.hosts) == []

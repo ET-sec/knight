@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from knight import binding, container, daemons, images, profile, supply, tools
+from knight import binding, container, daemons, images, layout, profile, supply, tools
 from knight.gate import repo_root
 
 ROOT = repo_root()
@@ -24,7 +24,7 @@ def root(tmp_path):
     """A copy of the parts of the repository the hash reads: the catalog, the profiles, the build folders every call's
     exec_sha256 covers (the guard's and the holder's, among the tools') and the wrapper tree the nmap folder hash
     covers (images.WRAPPED)."""
-    for name in ("catalog", "profiles", "guard", "holder", "nmap", "zap", "osint", "wrapper"):
+    for name in ("catalog", "profiles", "sandbox/guard", "sandbox/holder", "containers/nmap", "containers/zap", "containers/osint", "sandbox/wrapper"):
         shutil.copytree(ROOT / name, tmp_path / name, ignore=shutil.ignore_patterns("__pycache__"))
     return tmp_path
 
@@ -87,7 +87,7 @@ def test_the_members_name_what_runs_and_never_the_address(root):
     assert members["network_mode"] == {"kind": "guarded", "port": 8080}
     assert members["image"].startswith("build:zap@") and HEX.fullmatch(members["image"].split("@", 1)[1])
     assert members["guard_image"].startswith("build:guard@")
-    # The holder image joins the binding as the guard's does: a holder/ folder that changed
+    # The holder image joins the binding as the guard's does: a sandbox/holder/ folder that changed
     # after the call's exec_sha256 was taken no longer runs under the old approval.
     assert members["holder_image"].startswith("build:holder@") and HEX.fullmatch(members["holder_image"].split("@", 1)[1])
     assert members["limits"]["max_output_mb"] == 64
@@ -121,12 +121,12 @@ EDITS = {
     "pids": lambda root, mp: profile_key(root, "pids", "64"),
     "tmp_mb": lambda root, mp: profile_key(root, "tmp_mb", "32"),
     "capability": lambda root, mp: profile_key(root, "capabilities", "[NET_BIND_SERVICE]"),
-    "image_build_file": lambda root, mp: append(root / "zap" / "Dockerfile", "# rebuilt\n"),
-    "guard_image": lambda root, mp: append(root / "guard" / "guard.sh", "# rebuilt\n"),
+    "image_build_file": lambda root, mp: append(root / "containers/zap" / "Dockerfile", "# rebuilt\n"),
+    "guard_image": lambda root, mp: append(root / "sandbox/guard" / "guard.sh", "# rebuilt\n"),
     # zap has no resolve step of its own: a lab name it targets is looked up with the scout lane's nmap list scan,
     # in nmap's image, so both are part of what the call runs.
     "resolver_profile_byte": lambda root, mp: append(root / "profiles" / "scout" / "nmap.yaml", "# a comment\n"),
-    "resolver_image_build_file": lambda root, mp: append(root / "nmap" / "Dockerfile", "# rebuilt\n"),
+    "resolver_image_build_file": lambda root, mp: append(root / "containers/nmap" / "Dockerfile", "# rebuilt\n"),
     "max_output_mb": lambda root, mp: mp.setattr(container, "MAX_OUTPUT", 32 * 1024 * 1024),
     # The catalog's own cap, read into limits once and never into the projection, so it carries no catalog_ prefix.
     "max_output_mb_key": lambda root, mp: set_entry(root, "zap", "max_output_mb", 32),
@@ -325,7 +325,7 @@ def test_each_input_gives_one_hash_of_its_own(root, tmp_path):
     hashes = {"start": zap(root)}
     for name, edit in MATRIX.items():
         copy = tmp_path / "edits" / name
-        for folder in ("catalog", "profiles", "guard", "holder", "nmap", "zap", "wrapper"):
+        for folder in ("catalog", "profiles", "sandbox/guard", "sandbox/holder", "containers/nmap", "containers/zap", "sandbox/wrapper"):
             shutil.copytree(root / folder, copy / folder)
         with pytest.MonkeyPatch.context() as mp:
             edit(copy, mp)
@@ -454,7 +454,7 @@ def test_a_profile_whose_class_differs_from_the_catalogs_is_refused_before_it_is
     # the exploit seccomp rule (profile.validate), the anchor and the rootless rule read the profile file's own class.
     # ZAP active's file edited to class scan with no seccomp key loaded and hashed, so it would have run under Docker's
     # default seccomp profile though the catalog classes it exploit.
-    for name in ("zap-active", "seccomp"):
+    for name in ("containers/zap-active", "sandbox/seccomp"):
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     assert binding.members("web", "zap", "active", {}, root=root)["catalog"]["class"] == "exploit"
     active = root / "profiles" / "web" / "zap.active.yaml"
@@ -532,7 +532,7 @@ def test_every_runnable_profile_hashes_without_docker(monkeypatch, lane, tool, p
 
 
 # The exec_sha256 of every runnable profile with the inputs `inputs_for` gives it. An edit to a profile, a key of its
-# catalog entry the hash holds, guard/, a build folder or a default in binding.py moves a value here, so the change
+# catalog entry the hash holds, sandbox/guard/, a build folder or a default in binding.py moves a value here, so the change
 # shows in review; the commit that makes the edit re-records the file and names the keys that moved.
 GOLDEN = ROOT / "tests" / "fixtures" / "binding" / "exec_sha256.json"
 
@@ -625,8 +625,8 @@ LOCKED_FOLDERS = ("nmap", "naabu", "zap", "crawler")
 
 @pytest.fixture
 def whole_root(tmp_path):
-    """A copy of the catalog, the profiles, every build folder, the wrapper tree (images.WRAPPED) and seccomp/."""
-    for name in ["catalog", "profiles", "wrapper", "seccomp"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile")):
+    """A copy of the catalog, the profiles, every build folder, the wrapper tree (images.WRAPPED) and sandbox/seccomp/."""
+    for name in ["catalog", "profiles", "sandbox/wrapper", "sandbox/seccomp"] + [layout.place(n) for n in layout.holding(ROOT)]:
         shutil.copytree(ROOT / name, tmp_path / name, ignore=shutil.ignore_patterns("__pycache__"))
     return tmp_path
 
@@ -637,7 +637,7 @@ def every_hash(root: Path) -> dict[str, str]:
 
 def edit_tool_lock(root: Path, folder: str) -> None:
     """Move the folder's tool lock to another upstream release date, written canonically as a lock is."""
-    path = root / folder / "tool.lock"
+    path = layout.folder(folder, root) / "tool.lock"
     assert path.is_file(), f"build folder {folder} has no tool lock"
     entry = json.loads(path.read_bytes())
     entry["released"] = "2099-01-01"
@@ -681,7 +681,7 @@ def test_a_wrapper_edit_moves_the_exec_sha256_of_every_profile_that_builds_nmap_
     before = every_hash(whole_root)
     kept = {folder: binding._build_ref(folder, whole_root) for folder in ("guard", "osint", "replay", "zap", "crawler")}
     built = {folder: binding._build_ref(folder, whole_root) for folder in ("nmap", "naabu")}
-    append(whole_root / "wrapper" / "main.go", "// edited\n")
+    append(whole_root / "sandbox/wrapper" / "main.go", "// edited\n")
     after = every_hash(whole_root)
     moved = {key for key in before if before[key] != after[key]}
     assert moved == builds_from("nmap") | builds_from("naabu") | resolves_with_nmap()
@@ -713,7 +713,7 @@ def test_a_machine_lock_row_moves_the_exec_sha256_of_its_tool(whole_root, folder
 
     before = every_hash(whole_root)
     guard = binding._build_ref(binding.GUARD_FOLDER, whole_root)
-    committed = json.loads((whole_root / folder / "tool.lock").read_bytes())
+    committed = json.loads((layout.folder(folder, whole_root) / "tool.lock").read_bytes())
     tool = committed["tool"]
     row = dict(committed, tier="latest", released="2099-01-01")
     supply.write_machine_lock({tool: row})
@@ -723,7 +723,7 @@ def test_a_machine_lock_row_moves_the_exec_sha256_of_its_tool(whole_root, folder
     want = images.build_ref(folder, images.source_sha256(folder, whole_root, lock=supply.canonical_lock_bytes(row)))
     assert binding._build_ref(folder, whole_root) == want
     # The committed file is untouched, and the guard and every other folder keep their hashes.
-    assert json.loads((whole_root / folder / "tool.lock").read_bytes()) == committed
+    assert json.loads((layout.folder(folder, whole_root) / "tool.lock").read_bytes()) == committed
     assert binding._build_ref(binding.GUARD_FOLDER, whole_root) == guard
     # A row equal to the committed lock names the same image the committed lock does.
     supply.write_machine_lock({tool: committed})
@@ -748,8 +748,8 @@ BROKER_MAP = {
 
 def brokered_rdap(root: Path, broker: dict) -> None:
     """Give the rdap profile under `root` a broker map, written at the end of its file, and copy in the broker folder."""
-    if not (root / "broker").exists():
-        shutil.copytree(ROOT / "broker", root / "broker", ignore=shutil.ignore_patterns("__pycache__"))
+    if not (root / "sandbox/broker").exists():
+        shutil.copytree(ROOT / "sandbox/broker", root / "sandbox/broker", ignore=shutil.ignore_patterns("__pycache__"))
     path = root / "profiles" / "osint" / "rdap.yaml"
     text = path.read_text(encoding="utf-8").split("\nbroker: ", 1)[0].rstrip("\n")
     path.write_text(text + "\nbroker: " + json.dumps(broker) + "\n", encoding="utf-8")
@@ -769,7 +769,7 @@ def test_a_broker_map_and_the_broker_image_move_exec_sha256(root):
     # Beside the profile's bytes, the broker member is all the map added.
     assert {m for m in bound if bound.get(m) != plain.get(m)} == {"profile", "broker"}
     # An edit to the broker's build folder moves the hash, and moves nothing but the broker member.
-    append(root / "broker" / "serve.py", "# rebuilt\n")
+    append(root / "sandbox/broker" / "serve.py", "# rebuilt\n")
     rebuilt = rdap(root)
     assert binding.digest(rebuilt) != binding.digest(bound)
     assert {m for m in rebuilt if rebuilt[m] != bound[m]} == {"broker"}
@@ -799,7 +799,7 @@ def test_profiles_with_no_broker_keep_their_hashes(whole_root):
     assert brokered == {"osint/censys", "osint/shodan"}
     before = every_hash(whole_root)
     assert before == recorded
-    append(whole_root / "broker" / "serve.py", "# rebuilt\n")
+    append(whole_root / "sandbox/broker" / "serve.py", "# rebuilt\n")
     after = every_hash(whole_root)
     assert {key for key in before if before[key] != after[key]} == brokered
 
@@ -813,7 +813,7 @@ def test_the_seccomp_file_is_in_exec_sha256_when_a_profile_names_one(whole_root)
     # ZAP's active profile, the replay profile, mcp-call's call and
     # call_token, canary-plant's plant and remove, PyRIT's red_teaming,
     # garak's harmful-content, ZAP's API scan, confirm's bearer,
-    # Playwright's browse (seccomp/browser.json), and smugglex's and
+    # Playwright's browse (sandbox/seccomp/browser.json), and smugglex's and
     # the cache scanner's scans are the shipped profiles that name one. The API scan runs the active
     # scan's image under its file, so an edit to ZAP's seccomp file moves those two golden rows and no other. The sign-in
     # tool's seed profile names its own, and api-map's browser
@@ -826,23 +826,23 @@ def test_the_seccomp_file_is_in_exec_sha256_when_a_profile_names_one(whole_root)
                      "web/playwright/browse", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/signin/seed",
                      "web/api-map/browser"}
     assert every_hash(root) == recorded
-    append(root / "seccomp" / "zap-active.json", "\n")
+    append(root / "sandbox/seccomp" / "zap-active.json", "\n")
     edited = every_hash(root)
     assert {key for key in recorded if recorded[key] != edited[key]} == {"web/zap/active", "web/zap/api"}
     plain = binding.members("web", "zap", "baseline", {}, root=root)
     assert "seccomp_sha256" not in plain
     profile_key(root, "seccomp", "zap-active")
     bound = binding.members("web", "zap", "baseline", {}, root=root)
-    assert bound["seccomp_sha256"] == hashlib.sha256((root / "seccomp" / "zap-active.json").read_bytes()).hexdigest()
+    assert bound["seccomp_sha256"] == hashlib.sha256((root / "sandbox/seccomp" / "zap-active.json").read_bytes()).hexdigest()
     # Beside the profile's bytes, the seccomp member is all the key added.
     assert {m for m in bound if bound.get(m) != plain.get(m)} == {"profile", "seccomp_sha256"}
     # An edit to the seccomp file moves the hash, and moves nothing but the seccomp member.
-    append(root / "seccomp" / "zap-active.json", "\n")
+    append(root / "sandbox/seccomp" / "zap-active.json", "\n")
     moved = binding.members("web", "zap", "baseline", {}, root=root)
     assert {m for m in moved if moved[m] != bound[m]} == {"seccomp_sha256"} and binding.digest(moved) != binding.digest(bound)
     # A named file that is missing is refused before the gate, never hashed as nothing.
-    (root / "seccomp" / "zap-active.json").unlink()
-    with pytest.raises(binding.BindingError, match=r"^profile 'zap\.baseline' names seccomp 'zap-active', and seccomp/zap-active\.json is not a file$"):
+    (root / "sandbox/seccomp" / "zap-active.json").unlink()
+    with pytest.raises(binding.BindingError, match=r"^profile 'zap\.baseline' names seccomp 'zap-active', and sandbox/seccomp/zap-active\.json is not a file$"):
         binding.members("web", "zap", "baseline", {}, root=root)
 
 
@@ -854,7 +854,7 @@ def test_the_seccomp_file_is_in_exec_sha256_when_a_profile_names_one(whole_root)
 def test_a_seccomp_file_that_cannot_be_read_refuses_the_binding(whole_root, monkeypatch):
     root = whole_root
     profile_key(root, "seccomp", "zap-active")
-    target = root / "seccomp" / "zap-active.json"
+    target = root / "sandbox/seccomp" / "zap-active.json"
     real = Path.read_bytes
 
     def unreadable(self):
@@ -863,7 +863,7 @@ def test_a_seccomp_file_that_cannot_be_read_refuses_the_binding(whole_root, monk
         return real(self)
 
     monkeypatch.setattr(Path, "read_bytes", unreadable)
-    why = "names seccomp 'zap-active', and seccomp/zap-active.json cannot be read: denied for the test"
+    why = "names seccomp 'zap-active', and sandbox/seccomp/zap-active.json cannot be read: denied for the test"
     with pytest.raises(binding.BindingError, match=re.escape(why)):
         binding.members("web", "zap", "baseline", {}, root=root)
 # Spelled `yes` or `on`, garak's endpoint_bound read true to
@@ -935,7 +935,7 @@ def test_the_proxy_changes_exec_sha256(whole_root):
     assert binding.digest(bound) != binding.digest(plain)
     assert {m for m in bound if bound.get(m) != plain.get(m)} == {"profile", "egress_proxy"}
     # An edit to the proxy's build folder moves the hash, and nothing but the proxy member.
-    append(whole_root / "egress" / "serve.py", "# rebuilt\n")
+    append(whole_root / "sandbox/egress" / "serve.py", "# rebuilt\n")
     rebuilt = replay(whole_root)
     assert binding.digest(rebuilt) != binding.digest(bound)
     assert {m for m in rebuilt if rebuilt[m] != bound[m]} == {"egress_proxy"}
@@ -970,7 +970,7 @@ def test_the_exec_sha256_golden_moves_for_replay_request_only(whole_root):
     assert before == json.loads(GOLDEN.read_text(encoding="utf-8"))
     # The row the replay profile hashed before it opted in, in 1b.4's golden file.
     assert before["web/replay/request"] != "8703480dae87cf2bd59a6f5a464c77c90ba120bdc7e5282cda312cfe270fc6fe"
-    append(whole_root / "egress" / "serve.py", "# rebuilt\n")
+    append(whole_root / "sandbox/egress" / "serve.py", "# rebuilt\n")
     after = every_hash(whole_root)
     assert {key for key in before if before[key] != after[key]} == proxied
 
@@ -1133,7 +1133,7 @@ def test_the_members_of_a_browse_call_hold_no_step_text():
 
 
 # 17B's relay binding: a profile that maps pages hashes a `relay_image` member, the recording relay's
-# image named from proxy/ as its install builds it, so an approval of a browser map covers the relay it runs behind and
+# image named from sandbox/proxy/ as its install builds it, so an approval of a browser map covers the relay it runs behind and
 # an edit to the relay moves that call's hash alone.
 # The hash bound the relay's image alone, so its mode, the request cap the harness
 # hands it, its capture and event caps and its markers could change under a standing approval. They are bound beside
@@ -1171,7 +1171,7 @@ def test_a_browser_map_binds_its_relays_image_and_no_other_profile_does(whole_ro
         assert "relay_image" not in members
     assert mapping == {"web/api-map/browser"}
     before = every_hash(whole_root)
-    with (whole_root / "proxy" / "relay.py").open("a", encoding="utf-8") as relay:
+    with (whole_root / "sandbox/proxy" / "relay.py").open("a", encoding="utf-8") as relay:
         relay.write("# an edit to the relay\n")
     after = every_hash(whole_root)
     assert {k for k in before if before[k] != after[k]} == {"web/api-map/browser"}

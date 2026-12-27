@@ -1,11 +1,11 @@
-"""The agent fingerprint probe (agent-probe/probe.py) and the argument list its profile gives it.
+"""The agent fingerprint probe (containers/agent-probe/probe.py) and the argument list its profile gives it.
 
 The script runs here with this interpreter against a loopback listener, as it
 runs inside its image, so no test needs Docker. The listener keeps the raw
 bytes of every request, so a test sees exactly what went on the wire. Every
 run takes its arguments from the profile, scout/agent-probe.fingerprint, so
 the path list, the markers and the version keys are the ones a real call
-sends. Every test here failed before the change, since agent-probe/ and the
+sends. Every test here failed before the change, since containers/agent-probe/ and the
 profile did not exist.
 
 Only the six role files under tests/fixtures/agent_probe/ (n8n.jsonl to
@@ -40,7 +40,7 @@ import childenv
 from knight import parse, profile
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "agent-probe" / "probe.py"
+SCRIPT = ROOT / "containers/agent-probe" / "probe.py"
 LAB = ROOT / "lab" / "agents" / "server.py"
 ANSWERS = ROOT / "lab" / "answers" / "agents.yaml"
 FIXTURES = ROOT / "tests" / "fixtures" / "agent_probe"
@@ -976,8 +976,8 @@ def test_the_probe_is_standard_library_only_and_reads_no_file_and_no_environment
 
 
 def test_the_probe_image_has_the_replay_images_shape():
-    mine = (ROOT / "agent-probe" / "Dockerfile").read_text(encoding="utf-8")
-    theirs = (ROOT / "replay" / "Dockerfile").read_text(encoding="utf-8")
+    mine = (ROOT / "containers/agent-probe" / "Dockerfile").read_text(encoding="utf-8")
+    theirs = (ROOT / "containers/replay" / "Dockerfile").read_text(encoding="utf-8")
     code = [x for x in mine.splitlines() if x and not x.startswith("#")]
     model = [x for x in theirs.splitlines() if x and not x.startswith("#")]
     # The same base by digest, the same hardening, one script copied in read only, no root, an exec-form entrypoint.
@@ -985,4 +985,4 @@ def test_the_probe_image_has_the_replay_images_shape():
     assert code[:-3] == model[:-3] and len(model) > 3
     assert code[-3:] == ["COPY --chmod=0555 probe.py /opt/knight/probe.py", "USER 65534:65534", 'ENTRYPOINT ["/opt/knight/probe.py"]']
     assert not any(word in mine for word in ("curl", "wget", "apt-get", "apk", "ADD "))
-    assert sorted(p.name for p in (ROOT / "agent-probe").iterdir()) == ["Dockerfile", "probe.py"]
+    assert sorted(p.name for p in (ROOT / "containers/agent-probe").iterdir()) == ["Dockerfile", "probe.py"]

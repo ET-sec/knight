@@ -24,7 +24,7 @@ from typing import Any
 
 import yaml
 
-from knight import daemons, images, profile, supply
+from knight import daemons, images, layout, profile, supply
 from knight.gate import repo_root
 
 
@@ -230,7 +230,7 @@ def third_party(root: Path | None = None) -> list[str]:
     """The folders `folders` lists that carry a tool.lock, a link in its place included: a third-party tool's, whose
     image only knight tools install builds, from the artifacts its verified fetch keeps (supply.install)."""
     base = root or repo_root()
-    return [f for f in folders(root) if (base / f / supply.LOCK).is_symlink() or (base / f / supply.LOCK).exists()]
+    return [f for f in folders(root) if (layout.folder(f, base) / supply.LOCK).is_symlink() or (layout.folder(f, base) / supply.LOCK).exists()]
 
 
 def build(root: Path | None = None, *, daemon: daemons.Daemon | None = None) -> list[tuple[str, str]]:

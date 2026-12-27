@@ -1,4 +1,4 @@
-"""Knight's side of the recording relay (proxy/relay.py): the relay's container beside a browser map call's tool, and
+"""Knight's side of the recording relay (sandbox/proxy/relay.py): the relay's container beside a browser map call's tool, and
 what the relay says.
 
 The relay is the one door out of a browser map call. It runs in its own container in the network of the call's guard,
@@ -15,7 +15,7 @@ names any other; then a refusal event for each request it refused, naming its wo
 and, once its standard input closes, its capture in C frames and a done event with its counts. The run loop seals the
 capture as the call's evidence, named by its hash (run.relay_facts), and nothing parses it: it holds strings the
 pages chose. Standard error is read and
-dropped, and the container keeps no Docker log. The relay's own side of these frames is W1b's (proxy/relay.py), which
+dropped, and the container keeps no Docker log. The relay's own side of these frames is sandbox/proxy/relay.py, which
 tests/test_proxy.py holds to this module's reader by running the relay under it.
 
 The container carries the call's labels and `knight.role=relay`, so a halt or a sweep by engagement or by call finds it
@@ -39,10 +39,10 @@ from typing import Any
 
 from knight import daemons, guard
 
-UID = "65531:65531"  # the user proxy/Dockerfile names: not egress's 65532, the broker's 65533 or a tool image's 65534
+UID = "65531:65531"  # the user sandbox/proxy/Dockerfile names: not egress's 65532, the broker's 65533 or a tool image's 65534
 # The relay's build folder, which knight tools install builds from its consented lock (supply.IN_HOUSE).
 FOLDER = "proxy"
-PORT = 3128  # proxy/relay.py DEFAULT_LISTEN_PORT: the one port the relay listens on, on 127.0.0.1
+PORT = 3128  # sandbox/proxy/relay.py DEFAULT_LISTEN_PORT: the one port the relay listens on, on 127.0.0.1
 MEMORY = "128m"  # also its --memory-swap, so none of its memory reaches swap
 PIDS = "64"  # the relay runs a thread for each of the browser's connections to it, and a thread it cannot start fails it
 TMP = "/tmp:rw,noexec,nosuid,size=1m"
@@ -52,10 +52,10 @@ KILL_SECONDS = 10  # container.KILL_SECONDS: how long one docker kill may take
 CHUNK = 64 * 1024  # the most bytes of capture in one C frame
 EVENT_MAX = 256  # the most bytes of one event
 READ_CHUNK = 64 * 1024
-MAX_MARKERS = 4  # browser/apimap.py's fixed markers
-MAX_REQUESTS = 4096  # the bound on the refusal events the harness reads, refused connections counted too: proxy/relay.py's cap
+MAX_MARKERS = 4  # containers/browser/apimap.py's fixed markers
+MAX_REQUESTS = 4096  # the bound on the refusal events the harness reads, refused connections counted too: sandbox/proxy/relay.py's cap
 # The request cap the harness hands a browser map's relay (--max-requests): the
-# mapper's own cap, browser/browse.py MAX_REQUESTS, which tests hold equal, and room for the refusals the relay counts
+# mapper's own cap, containers/browser/browse.py MAX_REQUESTS, which tests hold equal, and room for the refusals the relay counts
 # beside them (a request the mapper never saw, a connection that was not HTTP), so a page cannot make its relay take
 # eight times what the mapper lets through.
 MAP_REQUESTS = 512
@@ -64,14 +64,14 @@ MAP_MAX_REQUESTS = MAP_REQUESTS + MAP_REFUSAL_ROOM
 
 
 def _token_part(value: dict[str, Any] | str) -> str:
-    """One part of browser/apimap.py's fake token, built as it builds one, so no file holds a token literal."""
+    """One part of containers/browser/apimap.py's fake token, built as it builds one, so no file holds a token literal."""
     raw = value.encode("utf-8") if isinstance(value, str) else json.dumps(value, separators=(",", ":")).encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
 _TOKEN_PARTS = (_token_part({"alg": "none", "typ": "JWT"}), _token_part({"sub": "knight-api-map", "role": "user", "exp": 4102444800}),
                 _token_part("knight-api-map-unsigned"))
-# What the browser map plants in every page and its relay refuses on sight (browser/apimap.py's markers): the whole fake
+# What the browser map plants in every page and its relay refuses on sight (containers/browser/apimap.py's markers): the whole fake
 # token and each of its three parts. run.API_MAP_MARKERS is this.
 API_MAP_MARKERS = (".".join(_TOKEN_PARTS), *_TOKEN_PARTS)
 
@@ -84,22 +84,22 @@ def map_bound() -> dict[str, Any]:
     return {"mode": MODE, "max_requests": MAP_MAX_REQUESTS, "capture_max": CAPTURE_MAX, "event_max": EVENT_MAX,
             "markers_sha256": hashlib.sha256("\n".join(API_MAP_MARKERS).encode("ascii")).hexdigest()}
 CAPTURE_MAX = 4 * 1024 * 1024  # the most bytes of capture the harness keeps
-# proxy/relay.py NAME_RE and MARKER_RE; tests/test_relaycall.py holds them equal to the relay's own.
+# sandbox/proxy/relay.py NAME_RE and MARKER_RE; tests/test_relaycall.py holds them equal to the relay's own.
 NAME = re.compile(r"(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*")
 MARKER = re.compile(r"[A-Za-z0-9._~-]{8,512}")
 MODE = "read_only"
-# Each word the relay refuses a request with: proxy/relay.py's Refused words, held equal by tests/test_relaycall.py.
+# Each word the relay refuses a request with: sandbox/proxy/relay.py's Refused words, held equal by tests/test_relaycall.py.
 REFUSALS = ("authority_refused", "browser_framing_ambiguous", "connect_in_tunnel", "not_http", "read_only_refused",
             "request_refused", "target_framing_ambiguous", "tunnel_refused", "upgrade_refused", "upstream_failed")
 # Each refusal names its shape too, the first rule the request or the reply broke. A read-only refusal is counted by its
-# shape, one of proxy/relay.py's read_only rules (held equal the same way); any other refusal's shape is one of the
+# shape, one of sandbox/proxy/relay.py's read_only rules (held equal the same way); any other refusal's shape is one of the
 # relay's own words, or one it takes from h11's errors, read as a word and dropped.
 READ_ONLY_SHAPES = ("method", "upgrade", "body", "cookie", "authorization", "marker")
 SHAPE = re.compile(r"[a-z0-9_]{1,64}")
 # What the relay may end with in place of done: one said before its ready event ends the start, and one
 # said after it leaves the report not complete, which fails the call (run.RELAY_INCOMPLETE).
 ERRORS = ("call_failed", "request_cap", "capture_cap", "thread_refused")
-# proxy/relay.py COUNTS: what its done event counts.
+# sandbox/proxy/relay.py COUNTS: what its done event counts.
 COUNTS = ("upstream_connections", "bytes_to_target", "bytes_from_target", "requests_forwarded", "requests_refused",
           "tunnels", "tunnels_refused", "socket_channels")
 
@@ -119,7 +119,7 @@ def _whole(value: object, low: int, high: int) -> bool:
 
 def _address(text: object) -> bool:
     """An address the relay may dial: written as Python writes it, and no loopback, unspecified, multicast or
-    IPv4-mapped one, as egress.Spec holds the egress proxy's. proxy/relay.py itself takes any address literal."""
+    IPv4-mapped one, as egress.Spec holds the egress proxy's. sandbox/proxy/relay.py itself takes any address literal."""
     if not isinstance(text, str):
         return False
     try:
@@ -194,7 +194,7 @@ class Report:
 
 
 def relay_args(spec: Spec) -> list[str]:
-    """The words after the image, as proxy/relay.py takes them since W1b: each option once, each value its own word,
+    """The words after the image, as sandbox/proxy/relay.py takes them since W1b: each option once, each value its own word,
     each marker after its own --marker. No word names a mode, so the relay runs read-only, its default."""
     words = ["--listen-port", str(PORT), "--address", spec.address, "--port", str(spec.port), "--name", spec.name,
              "--scheme", spec.scheme, "--max-requests", str(spec.max_requests)]

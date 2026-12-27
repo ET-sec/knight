@@ -18,7 +18,7 @@
 # writes it, and the signing summary says the password then crosses the
 # network unencrypted.
 #
-# Built by Knight from signin/ (signin.py --signin, standard library only,
+# Built by Knight from containers/signin/ (signin.py --signin, standard library only,
 # base image by digest, the pinned bundle checked at build, pip, ensurepip and
 # every shell removed; its own image, as the client that
 # carries a password may trust the pinned bundle alone). The tool

@@ -26,7 +26,7 @@ reach swap; docs/engineering/known-gaps.md says so. The window is the instant of
 The leaf's key goes to the proxy, which needs it for the whole call; `Leaf.zero` clears the harness's copy once it is
 handed over.
 
-The proxy itself is `egress/serve.py`, run in a container of its own in the call's egress
+The proxy itself is `sandbox/egress/serve.py`, run in a container of its own in the call's egress
 guard network namespace, as a brokered call runs its broker (broker.py). `argv` builds its docker command line from a
 `Spec`, the bounds the gate approved, and `start` starts it with `docker run -i` and writes three frames to its standard
 input, each a 4-byte big-endian length and its bytes: the leaf's certificate, the leaf's key and the upstream trust,
@@ -48,7 +48,7 @@ and marks the report unstopped when the daemon does not confirm the kill. The re
 as they came, for the call's sealed exchange log; none of them counts toward the tool's output cap, since none passes
 through the tool's own output.
 
-The proxy cannot import Knight, so the bounds and codes below are written again from `egress/serve.py`, and
+The proxy cannot import Knight, so the bounds and codes below are written again from `sandbox/egress/serve.py`, and
 tests/test_container_egress.py holds the two to one table.
 """
 
@@ -90,8 +90,8 @@ NAME = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61
 _ANY_V4 = ipaddress.ip_network("0.0.0.0/0")
 _ANY_V6 = ipaddress.ip_network("::/0")
 
-PORT = 9488  # egress/serve.py PORT, the only port the proxy listens on, on 127.0.0.1
-UID = "65532:65532"  # the user line of egress/Dockerfile, neither the broker's nor any tool image's
+PORT = 9488  # sandbox/egress/serve.py PORT, the only port the proxy listens on, on 127.0.0.1
+UID = "65532:65532"  # the user line of sandbox/egress/Dockerfile, neither the broker's nor any tool image's
 MEMORY = "128m"  # also the proxy's --memory-swap, so none of its memory reaches swap
 MEMORY_BYTES = 128 * 1024 * 1024  # MEMORY as a number, for the reply cap tied to it below
 PIDS = "16"
@@ -99,25 +99,25 @@ TMP = "/tmp:rw,noexec,nosuid,size=1m"
 READY_SECONDS = 15.0
 CLOSE_SECONDS = 10.0
 KILL_SECONDS = 10  # container.KILL_SECONDS: how long one docker kill may take
-CHUNK = 64 * 1024  # egress/serve.py CHUNK: the most bytes of body in one frame
-MAX_EXCHANGES = 64  # egress/serve.py MAX_EXCHANGES
-MAX_LOG_BYTES = 64 * 1024 * 1024  # egress/serve.py MAX_LOG_BYTES
-MAX_BODY = 1024 * 1024  # egress/serve.py MAX_BODY
+CHUNK = 64 * 1024  # sandbox/egress/serve.py CHUNK: the most bytes of body in one frame
+MAX_EXCHANGES = 64  # sandbox/egress/serve.py MAX_EXCHANGES
+MAX_LOG_BYTES = 64 * 1024 * 1024  # sandbox/egress/serve.py MAX_LOG_BYTES
+MAX_BODY = 1024 * 1024  # sandbox/egress/serve.py MAX_BODY
 # The reply cap is tied to the proxy's own 128 MiB cgroup: with the allocation-free trailer walk
-# (egress/serve.py _chunked_whole) the proxy holds a reply about two to three times at its peak (the recv buffer and the
+# (sandbox/egress/serve.py _chunked_whole) the proxy holds a reply about two to three times at its peak (the recv buffer and the
 # body copy) plus its TLS baseline, so one eighth of the 128 MiB stays well under the limit even in the worst case
 # (measured ~70 MiB at 16 MiB). The eighth is a conservative bound, not a hard edge: a somewhat larger cap would still
 # fit, so the bound carries margin. A profile naming a cap past it is refused in Spec._refusal below and in
 # profile.PROXY_CAPS, before any call. The value is unchanged (16 MiB); only its justification is.
-MAX_REPLY = MEMORY_BYTES // 8  # egress/serve.py MAX_REPLY; 16 MiB, derived from the proxy's memory, not a bare literal
-REFUSAL_CAP = 32  # egress/serve.py REFUSAL_CAP: past it the proxy ends with refusal_cap
-BACKLOG = 8  # egress/serve.py BACKLOG: at its stop it answers at most this many queued connections call_ended
-CERT_MAX = 8192  # egress/serve.py CERT_MAX
-KEY_MAX = 4096  # egress/serve.py KEY_MAX
-TRUST_MAX = 64 * 1024  # egress/serve.py TRUST_MAX
-# egress/serve.py TAKEN_MAX: the most bytes it reads from one connection and counts canary markers in.
+MAX_REPLY = MEMORY_BYTES // 8  # sandbox/egress/serve.py MAX_REPLY; 16 MiB, derived from the proxy's memory, not a bare literal
+REFUSAL_CAP = 32  # sandbox/egress/serve.py REFUSAL_CAP: past it the proxy ends with refusal_cap
+BACKLOG = 8  # sandbox/egress/serve.py BACKLOG: at its stop it answers at most this many queued connections call_ended
+CERT_MAX = 8192  # sandbox/egress/serve.py CERT_MAX
+KEY_MAX = 4096  # sandbox/egress/serve.py KEY_MAX
+TRUST_MAX = 64 * 1024  # sandbox/egress/serve.py TRUST_MAX
+# sandbox/egress/serve.py TAKEN_MAX: the most bytes it reads from one connection and counts canary markers in.
 TAKEN_MAX = 2 * (16 * 1024 + CHUNK) + MAX_BODY + 2 * CHUNK + 64 * 1024
-MARKER_LENGTH = len(canary.PREFIX) + canary.HEX  # egress/serve.py MARKER_LENGTH: the bytes of one canary marker
+MARKER_LENGTH = len(canary.PREFIX) + canary.HEX  # sandbox/egress/serve.py MARKER_LENGTH: the bytes of one canary marker
 EVENT_MAX = 256  # the most bytes of one event: the longest the proxy writes is well under it
 READ_CHUNK = 64 * 1024
 REFUSAL_CODES = (
@@ -155,9 +155,9 @@ ERROR_CODES = (
 )
 SCHEMES = ("http", "https")
 
-# The proxy's reply grammar, after the bare-CR fix (egress/serve.py BAD_HEAD, STATUS_LINE, HEADER_NAME), kept here so
+# The proxy's reply grammar, after the bare-CR fix (sandbox/egress/serve.py BAD_HEAD, STATUS_LINE, HEADER_NAME), kept here so
 # the harness reads the bytes the proxy framed, not the tool's account of them. The proxy image's own
-# copies stay in egress/serve.py; these must say the same thing, which the differential test in tests/test_run_egress.py
+# copies stay in sandbox/egress/serve.py; these must say the same thing, which the differential test in tests/test_run_egress.py
 # proves against http.client, the library the replay tool parses with.
 # One narrow, canonical reply grammar the proxy, this harness and the replay tool's http.client all read the same way,
 # so the proxy forwards only what all three agree on and refuses the rest upstream before framing, instead of chasing
@@ -169,7 +169,7 @@ _REPLY_NAME = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}")  # an RFC 9110 h
 _REPLY_TE = re.compile(rb" ?chunked", re.IGNORECASE)  # the only Transfer-Encoding the grammar frames
 _REPLY_CL = re.compile(rb" ?[0-9]{1,18}")  # the only Content-Length shape the grammar frames
 _REPLY_CHUNK = re.compile(rb"([0-9A-Fa-f]{1,15})(?:;[^\r\n]*)?\r\n")
-REPLY_BODY_CAP = 1024 * 1024  # bytes of a reply body the record keeps (replay/replay.py MAX_BODY, parse.REPLAY_BODY)
+REPLY_BODY_CAP = 1024 * 1024  # bytes of a reply body the record keeps (containers/replay/replay.py MAX_BODY, parse.REPLAY_BODY)
 REPLY_HEAD_CAP = 64 * 1024  # bytes of a reply head the harness and the proxy read, matching http.client's line ceiling
 REPLY_LINE_MAX = 8 * 1024  # bytes of any one reply line (status, header, chunk size, trailer); http.client raises past 64 KiB
 REPLY_HEADERS_MAX = 99  # head lines in a reply, the most http.client takes before it raises
@@ -183,9 +183,9 @@ def _trailers_whole(raw: bytes, at: int) -> bool:
     _MAXLINE, so the canonical cap is the stricter bound). The lines are walked one at a time from
     `at` with no slice copy: the old `raw[at:].split(b"\r\n")` built the whole tail and one bytes object
     per trailer line, about 12 to 14 times the trailer's bytes measured here (19
-    on the proxy's image Python), enough for a target's trailer of tiny lines near the 16 MiB reply cap to drive
-    knightd's own resident memory past 128 MiB, the cost the proxy's cgroup caps on its side (egress/serve.py
-    _chunked_whole). The accept and refuse behaviour is unchanged; the trailer values are not read."""
+    on the proxy's image Python), enough for a target's trailer of tiny lines near the 16 MiB reply cap to drive knightd's own
+    resident memory past 128 MiB, the cost the proxy's cgroup caps on its side (sandbox/egress/serve.py _chunked_whole). The
+    accept and refuse behaviour is unchanged; the trailer values are not read."""
     while True:
         nl = raw.find(b"\r\n", at)
         if nl < 0:
@@ -622,7 +622,7 @@ def _whole(value: object, low: int, high: int) -> bool:
 
 
 def _proxy_address(text: object) -> bool:
-    """An address as egress/serve.py takes --address: written as Python writes it, and no loopback, unspecified,
+    """An address as sandbox/egress/serve.py takes --address: written as Python writes it, and no loopback, unspecified,
     multicast or IPv4-mapped one."""
     if not isinstance(text, str):
         return False
@@ -639,7 +639,7 @@ class Spec:
     """What one call's proxy serves and dials, as the gate approved it: the one name its leaf is for (`host`), the one
     address and port it forwards to, its caps, and the epoch second (`until`) past which it refuses every request.
 
-    Held at its make to the rules egress/serve.py holds its arguments to, so a spec the proxy would refuse never starts.
+    Held at its make to the rules sandbox/egress/serve.py holds its arguments to, so a spec the proxy would refuse never starts.
     """
 
     host: str
@@ -741,7 +741,7 @@ class Report:
 
 
 def proxy_args(spec: Spec) -> list[str]:
-    """The words after the image: each of egress/serve.py's options once, in its order, each value its own word."""
+    """The words after the image: each of sandbox/egress/serve.py's options once, in its order, each value its own word."""
     return [
         "--listen-port", str(PORT),
         "--host", spec.host,
@@ -1130,7 +1130,7 @@ def _shows(key: bytearray, cmd: list[str], env: Mapping[str, str]) -> bool:
 
 
 def _write_frames(stdin: IO[bytes], launch: Launch) -> None:
-    """The three frames, in egress/serve.py's order: the leaf's certificate, the leaf's key, the upstream trust."""
+    """The three frames, in sandbox/egress/serve.py's order: the leaf's certificate, the leaf's key, the upstream trust."""
     for data in (bytearray(launch.issued.leaf.certificate), launch.issued.leaf.key, bytearray(launch.trust)):
         brokers.write_frame(stdin, data)
 

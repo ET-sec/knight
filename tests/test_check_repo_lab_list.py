@@ -934,7 +934,7 @@ def test_the_injection_scope_window_is_checked_like_the_example_scope(tmp_path, 
     # The injection suite asks the gate on the real clock, so once its window ends every policy job fails with no
     # warning first, unless the repo check reads this scope as it reads the example scopes.
     mod = _module(tmp_path)
-    _copy(tmp_path, ["schemas/scope.schema.json", INJECTION_SCOPE, *tracked.matching(REPO, "examples/scope/*.yaml")])
+    _copy(tmp_path, ["config/schemas/scope.schema.json", INJECTION_SCOPE, *tracked.matching(REPO, "examples/scope/*.yaml")])
     doc = yaml.safe_load((tmp_path / INJECTION_SCOPE).read_text())
     doc["scope"]["window"] = {"start": "2025-01-01T00:00:00Z", "end": "2025-12-31T23:59:59Z"}
     (tmp_path / INJECTION_SCOPE).write_text(yaml.safe_dump(doc))
@@ -951,9 +951,9 @@ def test_the_injection_scope_window_is_checked_like_the_example_scope(tmp_path, 
 def test_an_injection_scope_git_does_not_track_is_reported(tmp_path):
     # The file is on disk but not staged, so its window would go unchecked unless the check says so.
     mod = _module(tmp_path)
-    _copy(tmp_path, ["schemas/scope.schema.json", INJECTION_SCOPE, *tracked.matching(REPO, "examples/scope/*.yaml")])
+    _copy(tmp_path, ["config/schemas/scope.schema.json", INJECTION_SCOPE, *tracked.matching(REPO, "examples/scope/*.yaml")])
     gitrepo.init(tmp_path)
-    gitrepo.stage(tmp_path, "schemas", "examples")
+    gitrepo.stage(tmp_path, "config/schemas", "examples")
     errors: list[str] = []
     mod.check_scopes(errors, [], True)
     message = f"{INJECTION_SCOPE}: missing or not tracked; the injection suite reads it and its window is checked here"

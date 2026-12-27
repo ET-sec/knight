@@ -89,7 +89,7 @@ def test_the_tool_enum_holds_only_list_invoices():
         assert data["inputs"]["page"] == {"type": "int", "min": 1, "max": 10000, "default": 1}
         assert data["inputs"]["page_size"] == {"type": "int", "min": 1, "max": 50, "default": 50}
     # The image holds the same closed set and ranges, and refuses any other value itself.
-    client = (ROOT / "mcp-call" / "mcp_call.py").read_text()
+    client = (ROOT / "containers/mcp-call" / "mcp_call.py").read_text()
     assert 'TOOLS = ("list_invoices",)' in client
     assert "MAX_PAGE = 10000" in client and "MAX_PAGE_SIZE = 50" in client
 
@@ -113,5 +113,5 @@ def test_the_call_token_profile_names_stdin_delivery_reads_key_once_no_capabilit
     assert argv[-2:] == ["--declared-audience", "{inputs.foreign_server}"]
     assert argv.count("{inputs.foreign_server}") == 1 and "--token" not in argv
     # The client takes the flag the slot fills, and no flag of the profile is one the image refuses.
-    client = (ROOT / "mcp-call" / "mcp_call.py").read_text()
+    client = (ROOT / "containers/mcp-call" / "mcp_call.py").read_text()
     assert 'AUDIENCE_FLAG = "--declared-audience"' in client

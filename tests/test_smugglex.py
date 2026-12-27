@@ -1,9 +1,9 @@
-"""Knight's smugglex wrapper (smugglex/smuggle.py), run in this process with this interpreter.
+"""Knight's smugglex wrapper (containers/smugglex/smuggle.py), run in this process with this interpreter.
 
 The wrapper is the image's entrypoint: it checks each flag Knight's profile hands it, builds
 the one smugglex command line Knight allows, runs it with nothing on standard input and prints smugglex's JSON
 unchanged, or nothing. No test here needs Docker or smugglex itself: the run tests point the wrapper at a small
-stand-in script that records what it was given. Each test below failed before the fix: smugglex/ had no smuggle.py.
+stand-in script that records what it was given. Each test below failed before the fix: containers/smugglex/ had no smuggle.py.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ import yaml
 from knight import run
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "smugglex" / "smuggle.py"
+SCRIPT = ROOT / "containers/smugglex" / "smuggle.py"
 PROFILE = ROOT / "profiles" / "web" / "smugglex.scan.yaml"
 # Every smugglex flag the brief keeps out of any call: a proxy, a raw request, every exploit mode, a header, a cookie,
 # a file written or read, the trust store and TLS checks, verbose output, the fuzzer and the fingerprinter.

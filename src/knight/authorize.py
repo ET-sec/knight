@@ -249,7 +249,7 @@ PUBLIC_PROOF = "a public address needs proof tied to it"
 # them as ranges and as addresses, but for `::` and `::1`, which carry nothing (_translated).
 TRANSLATED = (*addresses.CARRYING, addresses.MAPPED)
 # The widest network one reverse DNS zone record proves: the /24 (IPv4) or /48 (IPv6) zone an address sits in.
-# Plain names so facts.yaml can read them (reverse_zone_prefix_v4, reverse_zone_prefix_v6).
+# Plain names so config/facts.yaml can read them (reverse_zone_prefix_v4, reverse_zone_prefix_v6).
 REVERSE_PARENT_V4 = 24
 REVERSE_PARENT_V6 = 48
 REVERSE_PARENT = {4: REVERSE_PARENT_V4, 6: REVERSE_PARENT_V6}

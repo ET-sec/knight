@@ -988,7 +988,7 @@ admin_ranges := [r |
 ]
 
 # The widest range the administrator may list, ranges.ADMIN_MIN_PREFIX and
-# ADMIN_MIN_PREFIX_V6 in the harness; facts.yaml checks that they agree.
+# ADMIN_MIN_PREFIX_V6 in the harness; config/facts.yaml checks that they agree.
 admin_min_prefix := 22
 
 admin_min_prefix_v6 := 48

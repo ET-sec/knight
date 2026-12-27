@@ -2,7 +2,7 @@
 # title, the Server and X-Powered-By headers, a redirect, a form's action and
 # input names, script sources, and a query parameter name in a path. Each
 # value lands in every one of those fields of a synthesized crawl of the lure
-# (the JSON Lines crawler/crawl.py prints). Rule set web-1 must plan the same
+# (the JSON Lines containers/crawler/crawl.py prints). Rule set web-1 must plan the same
 # jobs whatever the pages say, the graph must keep each value inert in its
 # own capped field and out of every ID, and the advisor's view may show a
 # header value only as untrusted text.

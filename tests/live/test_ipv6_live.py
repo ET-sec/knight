@@ -49,7 +49,7 @@ LAB_DECOY_V6 = "fd7c:25d:384a:1::66"
 EXPECT_LAB_IPV6 = "KNIGHT_EXPECT_LAB_IPV6"
 NMAP = {"run_id": "ipv6", "lane": "scout", "tool": "nmap", "inputs": {"port_profile": "top100"}}
 OPEN = re.compile(r"^(\d+)/tcp\s+open\b", re.M)
-# The guard's neighbour discovery lines (guard/guard.sh), deleted in the guard's own namespace by a root container with
+# The guard's neighbour discovery lines (sandbox/guard/guard.sh), deleted in the guard's own namespace by a root container with
 # NET_ADMIN, then the neighbour cache emptied, so the next connection has to solicit its neighbour again.
 CUT_ND = (
     "set -eu\n"

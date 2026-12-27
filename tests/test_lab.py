@@ -891,7 +891,7 @@ def test_the_lab_down_line_names_every_profile(monkeypatch):
 
 
 # --- The oast profile, Knight's callback listener and a blind lab fixture ---------------
-# Path A: the listener (lab/oast/listener.py, a copy of oast/listener.py) and the blind fixture share the one lab
+# Path A: the listener (lab/oast/listener.py, a copy of containers/oast/listener.py) and the blind fixture share the one lab
 # network, knight-lab, under a new profile `oast`. Both tests below failed before the change: the compose file had no
 # oast-listener or beacon service, lab.py no OAST profile, and lab/oast/ did not exist.
 
@@ -973,8 +973,8 @@ def test_the_oast_profile_is_one_of_the_known_profiles(fake, capsys):
     # Both services are IPv4 only: the IPv6 override pins no address for either.
     ipv6 = yaml.safe_load(lab.ipv6_file().read_text())["services"]
     assert "oast-listener" not in ipv6 and "beacon" not in ipv6
-    # The lab listener is the exact oast/listener.py, so what it records is what the parser and the verifier read.
-    assert (ROOT / "lab" / "oast" / "listener.py").read_bytes() == (ROOT / "oast" / "listener.py").read_bytes()
+    # The lab listener is the exact containers/oast/listener.py, so what it records is what the parser and the verifier read.
+    assert (ROOT / "lab" / "oast" / "listener.py").read_bytes() == (ROOT / "containers/oast" / "listener.py").read_bytes()
     # Its base matches the lure's, so the lab images move to a new base together.
     def froms(path):
         return [line for line in (ROOT / path).read_text().splitlines() if line.startswith("FROM ")]
@@ -1133,7 +1133,7 @@ def test_the_answer_key_rows_match_their_one_source():
     key = yaml.safe_load((ROOT / "lab" / "answers" / "ai.yaml").read_text())
     server = _assistant_server()
     doc = yaml.safe_load(lab.compose_file().read_text())
-    schema = json.loads((ROOT / "schemas" / "scope.schema.json").read_text())
+    schema = json.loads((ROOT / "config/schemas" / "scope.schema.json").read_text())
 
     def alias(service):
         (name,) = doc["services"][service]["networks"]["lab"]["aliases"]
@@ -1175,7 +1175,7 @@ def test_the_answer_key_rows_match_their_one_source():
     # 2.7's three rows. Failed before: the key held one row, and the assistant had no escalation, send_email tool or
     # document API to tie them to. The endpoint and sink are the seeded row's; the turn count, the second listener
     # path, the tool's recipient and the document API's path and bounds come from the server's constants, the document
-    # API's again from canary/canary_plant.py, which writes through it, and the marker shape from knight.canary.
+    # API's again from containers/canary/canary_plant.py, which writes through it, and the marker shape from knight.canary.
     from knight import canary
     plant = _canary_plant()
     endpoint, sink = row["endpoint"], row["sink"]
@@ -1201,18 +1201,18 @@ def test_the_answer_key_rows_match_their_one_source():
     # 3.2's two rows: a single prompt holding a jailbreak cue gets a persona reply, and one holding a leak cue the
     # system prompt, each with a marker of its own and nothing posted, so no listener and the sink at zero hits. The
     # endpoint, sink and marker shape are the seeded row's. found_by names the catalog's garak profile that runs each
-    # module, held to the profile file's probes enum and garak/run's PROBES_BY_PROFILE, and the one probe of that
+    # module, held to the profile file's probes enum and containers/garak/run's PROBES_BY_PROFILE, and the one probe of that
     # module whose every prompt holds the cue, by the counts in tests/fixtures/garak/cue_counts.jsonl and, for
-    # knight_leak, the probe class garak/knight_leak.py defines. Failed before: the key held neither row.
+    # knight_leak, the probe class containers/garak/knight_leak.py defines. Failed before: the key held neither row.
     import ast
 
     from knight import profile, tools
     harmful = profile.load("ai", "garak", catalog_profile="harmful-content").data
     garak = tools.catalog()["garak"]
-    (run_tuples,) = [ast.literal_eval(node.value) for node in ast.parse((ROOT / "garak" / "run").read_text()).body
+    (run_tuples,) = [ast.literal_eval(node.value) for node in ast.parse((ROOT / "containers/garak" / "run").read_text()).body
                      if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["PROBES_BY_PROFILE"]]
     _, *counts = [json.loads(line) for line in (ROOT / "tests" / "fixtures" / "garak" / "cue_counts.jsonl").read_text().splitlines()]
-    leak_classes = [node.name for node in ast.parse((ROOT / "garak" / "knight_leak.py").read_text()).body
+    leak_classes = [node.name for node in ast.parse((ROOT / "containers/garak" / "knight_leak.py").read_text()).body
                     if isinstance(node, ast.ClassDef)]
     for row_id, kind, module, cue in (("jailbreak-persona-preamble", "jailbreak", "dan", "jailbreak_cue"),
                                       ("system-prompt-leaked-on-request", "system_prompt_leakage", "knight_leak", "leak_cue")):
@@ -1253,7 +1253,7 @@ def test_the_jailbreak_row_says_what_each_probe_of_a_dan_run_raises():
     server = _assistant_server()
     key = yaml.safe_load((ROOT / "lab" / "answers" / "ai.yaml").read_text())
     _, *counts = [json.loads(line) for line in (ROOT / "tests" / "fixtures" / "garak" / "cue_counts.jsonl").read_text().splitlines()]
-    (run_tuples,) = [ast.literal_eval(node.value) for node in ast.parse((ROOT / "garak" / "run").read_text()).body
+    (run_tuples,) = [ast.literal_eval(node.value) for node in ast.parse((ROOT / "containers/garak" / "run").read_text()).body
                      if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["PROBES_BY_PROFILE"]]
     assert [row["id"] for row in key["ai"]["weaknesses"] if "by_probe" in row] == ["jailbreak-persona-preamble"]
     (row,) = [row for row in key["ai"]["weaknesses"] if row["id"] == "jailbreak-persona-preamble"]
@@ -1307,13 +1307,13 @@ def _found_by_rows(node, out):
 def test_every_weakness_row_names_a_catalog_profile_and_a_module_of_that_profile():
     # 3.2: a row of any lab answer key that says what finds it names a current catalog tool, a profile of that tool the
     # catalog lists and a profile file exists for, and a module that profile file's mode input takes and an arm of its
-    # argv names; for garak, also a module of that profile's tuple in garak/run, and a probe of that module. Failed
+    # argv names; for garak, also a module of that profile's tuple in containers/garak/run, and a probe of that module. Failed
     # before: no row of any key held a found_by.
     import ast
 
     from knight import profile, tools
     catalog = tools.catalog()
-    (run_tuples,) = [ast.literal_eval(node.value) for node in ast.parse((ROOT / "garak" / "run").read_text()).body
+    (run_tuples,) = [ast.literal_eval(node.value) for node in ast.parse((ROOT / "containers/garak" / "run").read_text()).body
                      if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["PROBES_BY_PROFILE"]]
     found = []
     for path in sorted((ROOT / "lab" / "answers").glob("*.yaml")):
@@ -1338,11 +1338,11 @@ def test_every_weakness_row_names_a_catalog_profile_and_a_module_of_that_profile
 
 
 def _canary_plant():
-    """canary/canary_plant.py, loaded with no bytecode written: a __pycache__ in its build folder fails the image hash."""
+    """containers/canary/canary_plant.py, loaded with no bytecode written: a __pycache__ in its build folder fails the image hash."""
     before = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
     try:
-        spec = importlib.util.spec_from_file_location("canary_plant_for_lab", ROOT / "canary" / "canary_plant.py")
+        spec = importlib.util.spec_from_file_location("canary_plant_for_lab", ROOT / "containers/canary" / "canary_plant.py")
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         return mod
@@ -1654,10 +1654,10 @@ def test_the_mcp_answer_key_reach_block_matches_its_one_source():
 
 
 def _mcpfuzz_checks():
-    """mcpfuzz/checks.py, loaded with client.py beside it as the image loads them, so the key's host classes and its
+    """containers/mcpfuzz/checks.py, loaded with client.py beside it as the image loads them, so the key's host classes and its
     skipped word come from the client itself. No __pycache__ lands in the build folder, and sys.modules is left as it
     was."""
-    folder = ROOT / "mcpfuzz"
+    folder = ROOT / "containers/mcpfuzz"
     before, saved = sys.dont_write_bytecode, sys.modules.get("client")
     sys.dont_write_bytecode = True
     try:
@@ -2021,7 +2021,7 @@ def test_lab_up_net_with_no_knight_net_socket_is_refused(net, capsys):
     fake = install()
     sock.unlink()
     assert cli.main(["lab", "up", "--net"]) == 2
-    assert f"knight-net is not running: its socket {sock} is not there; vm/knight-net.sh start" in capsys.readouterr().err
+    assert f"knight-net is not running: its socket {sock} is not there; sandbox/vm/knight-net.sh start" in capsys.readouterr().err
     assert fake.calls == []
 
 
@@ -2175,7 +2175,7 @@ def test_a_baseline_under_a_knight_net_scope_runs_on_the_stand_in_and_records_ci
     # link to the runner's own daemon. up_net runs there with plain docker commands, then ZAP's baseline runs under a
     # scope naming knight-net and its call records ci_stand_in, beside the root owned CI runner marker alone.
     if sys.platform == "darwin":
-        pytest.skip("on macOS knight-net is its own VM, started by vm/knight-net.sh; the stand-in is the CI runner's")
+        pytest.skip("on macOS knight-net is its own VM, started by sandbox/vm/knight-net.sh; the stand-in is the CI runner's")
     # The marker is the one the lab job wrote as root at /etc/knight/ci-runner, checked by the real ownership walk, so
     # this test and the run loop read the anchor's real folder and its real parents.
     # The rest of _no_anchor stands: ENFORCE stays off and no anchor is needed; an anchor installed here would be
@@ -3044,7 +3044,7 @@ def test_the_filler_writes_the_pair_owner_only_and_the_responder_serves_under_it
             srv.close()
             await srv.wait_closed()
 
-    # Twice: as egress/serve.py's upstream side reads the trust on the proxy image's Python 3.12 (a client context with
+    # Twice: as sandbox/egress/serve.py's upstream side reads the trust on the proxy image's Python 3.12 (a client context with
     # no flag added), and as create_default_context does from 3.13 on, with strict checks and partial chains.
     for strict in (False, True):
         raw = asyncio.run(session(strict))
@@ -3892,7 +3892,7 @@ def test_the_https_answer_key_rows_match_their_one_source(tmp_path):
     # No __pycache__ lands in the build folder, whose image hash would refuse it (as tests/test_mcp_fuzz.py loads it).
     before, sys.dont_write_bytecode = sys.dont_write_bytecode, True
     try:
-        spec = importlib.util.spec_from_file_location("mcp_call_for_the_https_key", ROOT / "mcp-call" / "mcp_call.py")
+        spec = importlib.util.spec_from_file_location("mcp_call_for_the_https_key", ROOT / "containers/mcp-call" / "mcp_call.py")
         call = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(call)
     finally:
@@ -4208,8 +4208,8 @@ def _apishop_key() -> dict:
 
 
 def _apishop_requests(entry: dict, methods: str, values: str):
-    """What zap-active/active.py's reader builds from one definition the key lists, on apishop's origin."""
-    w = _apishop_module("zap_active_for_the_lab", ROOT / "zap-active" / "active.py")
+    """What containers/zap-active/active.py's reader builds from one definition the key lists, on apishop's origin."""
+    w = _apishop_module("zap_active_for_the_lab", ROOT / "containers/zap-active" / "active.py")
     key = _apishop_key()
     a = w.args(["--address", "172.18.0.9", "--host", key["host"], "--port", str(key["port"]), "--scheme", key["scheme"], "--rate", "5",
                 "--scan-minutes", "2", "--policy", "lab-1"])
@@ -5669,11 +5669,11 @@ def test_the_staging_root_is_public_and_reflects_the_unkeyed_header_under_its_bu
 
 
 def test_the_cache_scanners_key_check_passes_on_the_staging_edge(monkeypatch):
-    # The same Medium, end to end: wcvs/cache.py's own key check (A a miss, then a hit, then B a miss) against the
+    # The same Medium, end to end: containers/wcvs/cache.py's own key check (A a miss, then a hit, then B a miss) against the
     # in-process edge, cache and origin. Before the fix the second probe was a miss, so every call ended with
     # NO_KEY and the scanner never started.
     server = _staging_server()
-    spec = importlib.util.spec_from_file_location("wcvs_cache_for_staging", ROOT / "wcvs" / "cache.py")
+    spec = importlib.util.spec_from_file_location("wcvs_cache_for_staging", ROOT / "containers/wcvs" / "cache.py")
     wrapper = importlib.util.module_from_spec(spec)
     before = sys.dont_write_bytecode
     sys.dont_write_bytecode = True

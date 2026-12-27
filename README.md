@@ -112,14 +112,14 @@ The [quickstart](docs/quickstart.md) explains each step. To test your own system
 | Each tool's container | `containers/` |
 | What locks a tool in | `sandbox/` |
 | Practice lab | `lab/` |
-| Sending a change | [CONTRIBUTING.md](CONTRIBUTING.md) |
+| Sending a change | [CONTRIBUTING.md](.github/CONTRIBUTING.md) |
 | What Knight does not cover | [LIMITATIONS.md](LIMITATIONS.md) |
 
 ## Responsible use
 
-Test only systems you own or have written permission to test. Testing without permission is illegal in most countries. Read [the disclaimer](DISCLAIMER.md) before a real test.
+Test only systems you own or have written permission to test. Testing without permission is illegal in most countries. Read [the disclaimer](docs/DISCLAIMER.md) before a real test.
 
-Report a security problem in Knight privately, as [the security policy](SECURITY.md) describes.
+Report a security problem in Knight privately, as [the security policy](.github/SECURITY.md) describes.
 
 ## License
 

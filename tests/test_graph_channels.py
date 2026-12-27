@@ -435,7 +435,7 @@ def _profile_call(catalog_profile: str, asked: str, probes: tuple[str, ...], run
     return write("probes", call, data, found)
 
 
-# parse.GARAK_MODULES is the union of the modules garak/run runs for each profile, so the graph holds
+# parse.GARAK_MODULES is the union of the modules containers/garak/run runs for each profile, so the graph holds
 # the module a call asked for to the modules of the call's own profile (the probes enum of its profile file),
 # as candidate_ai does with findings.GARAK_PROFILE_MODULES. Before the fix a fixed-probes call naming
 # dan, or a harmful-content call naming promptinject, built a node.

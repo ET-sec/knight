@@ -20,7 +20,7 @@
 #   alert_refs  the ZAP alert references the row judges; any other variant of
 #               the rule stays a candidate.
 #   criteria    one to eight checks, all of which a reply must meet. Each uses
-#               one of the five kinds in schemas/finding.schema.json:
+#               one of the five kinds in config/schemas/finding.schema.json:
 #                 status_is       name `status`; value three characters, a
 #                                 digit or x each, such as 2xx or 200
 #                 header_absent   no header of that name
@@ -66,7 +66,7 @@
 # (knight verify --emit-calls, then knight approve --call for each file).
 #
 # A new row needs a check against the ZAP rule it names, at the pscanrules or
-# ascanrules release zap/harden.py pins, and a positive and a negative fixture in
+# ascanrules release containers/zap/harden.py pins, and a positive and a negative fixture in
 # tests/fixtures/replay (<plugin id>-positive.jsonl and -negative.jsonl);
 # scripts/check_repo.py fails the file without them, and fails a kind outside
 # the schema, a plugin id that is not an integer, a pattern that does not
@@ -89,7 +89,7 @@
 # zaproxy/zap-extensions, the source of the six rules, their help page
 # sections and their messages are the same. Release 77 adds rule 20020, which
 # this file does not list. On 2026-12-06 every row was checked again against
-# release 79, the add-on whose SHA-256 zap/harden.py pins now (ZAP 2.17.1):
+# release 79, the add-on whose SHA-256 containers/zap/harden.py pins now (ZAP 2.17.1):
 # between the pscanrules-v77 and pscanrules-v79 tags, the six rules' source
 # files are byte for byte the same, their help page sections are the same
 # (only rule 20020's section changed), and none of their messages changed
@@ -158,8 +158,8 @@ verification:
         markers: []
     zap_active:
       # SQL Injection, from the SqlInjectionScanRule of ascanrules release 84,
-      # the add-on zap/harden.py pins for the active image and the one rule the
-      # lab-1 policy of zap-active/active.py enables. ZAP raises 40018 for a
+      # the add-on containers/zap/harden.py pins for the active image and the one rule the
+      # lab-1 policy of containers/zap-active/active.py enables. ZAP raises 40018 for a
       # reply to a crafted value that failed with a server error, giving the
       # reply's status line as its evidence, and for boolean, union and order
       # by tests whose replies show no error; a replay of one of those would
@@ -193,7 +193,7 @@ verification:
     # Blind active-scan rules an out-of-band application security testing
     # (OAST) callback confirms (verify/web.py, judge_callback). A blind alert
     # carries no reply a replay could read; ZAP plants a URL that points at
-    # Knight's own callback listener (oast/listener.py), and the finding is
+    # Knight's own callback listener (containers/oast/listener.py), and the finding is
     # confirmed only when the lab application reaches that listener carrying
     # the call's own token, which the listener records as an interaction
     # (parse.callback_v1). The verifier matches token for token: only an
@@ -421,7 +421,7 @@ verification:
   #             by a GET of `path` (origin form) whose JSON reply holds the
   #             count as the top-level `member`; the race tool reads it one
   #             second before the burst and one second after its last reply
-  #             (web.race_uses, replay/replay.py USES_FLAG)
+  #             (web.race_uses, containers/replay/replay.py USES_FLAG)
   # A burst is `reproduced` (a race) when every copy's reply arrived and more
   # than `limit` succeeded, `not_reproduced` when every reply arrived, at least
   # one and at most `limit` succeeded and every other was refused, and

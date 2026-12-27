@@ -2,14 +2,14 @@
 # then ZAP's active scanner on each, against one origin on one port. Field
 # reference: docs/tools/web.md.
 #
-# Built by Knight from zap-active/, the image zap.active runs, and run under
+# Built by Knight from containers/zap-active/, the image zap.active runs, and run under
 # the in-image wrapper as its first process. The definition is an input
 # member: the call names it by its SHA-256 (definition), the signed scope
 # lists that hash under api_definitions for this target, port and scheme with
 # its base path, kind (openapi or graphql) and format (json or yaml), and the
 # harness checks the file at inputs/<hash> under the Knight home against the
 # pin. The wrapper receives it as an input frame, checks it again, and hands
-# it to zap-active/active.py on stdin, which checks the pin a third time and
+# it to containers/zap-active/active.py on stdin, which checks the pin a third time and
 # reads it before ZAP starts, with the caps docs/tools/web.md names. Every
 # request is built on this origin and the entry's base path; the definition's
 # own server list is never read for a URL. No spider runs and no seed opens.
@@ -25,7 +25,7 @@
 #
 # The catalog classes this profile exploit, with data_change as a never-auto
 # effect, so a call needs an approval, and the gate refuses it on any daemon
-# but knight-net's. It runs under seccomp/zap-active.json, as zap.active does.
+# but knight-net's. It runs under sandbox/seccomp/zap-active.json, as zap.active does.
 id: zap.api
 tool: zap
 lane: web

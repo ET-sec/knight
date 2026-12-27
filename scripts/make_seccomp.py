@@ -1,7 +1,7 @@
-"""Write Knight's seccomp profiles from Docker's default (seccomp/README.md).
+"""Write Knight's seccomp profiles from Docker's default (sandbox/seccomp/README.md).
 
-Each `seccomp/<name>.remove` lists one system call name a line. This script
-writes `seccomp/<name>.json`: the vendored `seccomp/docker-default.json` with
+Each `sandbox/seccomp/<name>.remove` lists one system call name a line. This script
+writes `sandbox/seccomp/<name>.json`: the vendored `sandbox/seccomp/docker-default.json` with
 those names taken out of every rule whose action is SCMP_ACT_ALLOW, and a
 rule left with no name dropped. Every other rule, and every key beside the
 rules, is the default's own, in the default's order. The default's action
@@ -13,10 +13,10 @@ alone (native): each architecture keeps no sub-architecture, so a
 one call through which 32-bit code reaches the socket family filter's calls
 with its arguments in memory where no filter can read them.
 
-Each `seccomp/<name>.add` lists, the same way, names from ADD_RULES: the
+Each `sandbox/seccomp/<name>.add` lists, the same way, names from ADD_RULES: the
 system calls Chromium's own sandbox makes to build its namespaces, which the
 default allows only to a container that holds CAP_SYS_ADMIN or
-CAP_SYS_CHROOT. `seccomp/<name>.json` is then the default, every rule and
+CAP_SYS_CHROOT. `sandbox/seccomp/<name>.json` is then the default, every rule and
 key kept as it is, with the rules ADD_RULES holds for those names appended
 after the default's, each held to the arguments Chromium passes where a
 filter can read them. No added rule names a capability, so each applies with
@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-FOLDER = "seccomp"
+FOLDER = "sandbox/seccomp"  # knight.layout.place("seccomp"), which tests/test_layout.py holds it to
 DEFAULT = "docker-default.json"
 ALLOW = "SCMP_ACT_ALLOW"
 # Namespace flags of clone(2) and unshare(2), from <linux/sched.h>.
@@ -46,7 +46,8 @@ CLONE_NEWUSER, CLONE_NEWPID, CLONE_NEWNET = 0x10000000, 0x20000000, 0x40000000
 # any namespace beyond the ones it names is refused.
 NAMESPACES = 0x7E020000
 S390 = ["s390", "s390x"]
-# Chromium's source at commit 8644f2d9196582149391741005eb4c2653c3c803; seccomp/README.md names each line.
+# Chromium's source at commit 8644f2d9196582149391741005eb4c2653c3c803; sandbox/seccomp/README.md names each line.
+# The words stand in browser.json, whose bytes every approval of a browser call is bound to, so they keep the old path.
 CHROMIUM = "Chromium's sandbox (seccomp/README.md)"
 # The call every profile refuses whatever its list says (native): its arguments lie in memory, so the
 # socket family filter cannot read them.

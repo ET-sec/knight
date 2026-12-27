@@ -3,7 +3,7 @@
 # so the agent_platform_v1 parser can name an agent platform (n8n, Flowise,
 # Langflow, Ollama, the MCP Inspector or an MCP endpoint) and its version.
 #
-# Built by Knight from agent-probe/ (probe.py, standard library only, base
+# Built by Knight from containers/agent-probe/ (probe.py, standard library only, base
 # image by digest, pip and every shell removed). The tool connects only to
 # {resolved_ip}, the address the gate approved, and the egress guard opens
 # that address on the one port the call names. It sends GET only, with a fixed

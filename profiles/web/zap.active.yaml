@@ -2,9 +2,9 @@
 # then its active scanner with one named scan policy, against one origin on
 # one port. Field reference: docs/tools/web.md.
 #
-# Built by Knight from zap-active/ (ZAP's image at the digest zap/ pins, cut
-# down as zap/'s is, keeping the released active scan rules and one beta rule,
-# 40046, on top). The wrapper, zap-active/active.py, is the entrypoint: no
+# Built by Knight from containers/zap-active/ (ZAP's image at the digest containers/zap/ pins, cut
+# down as containers/zap/'s is, keeping the released active scan rules and one beta rule,
+# 40046, on top). The wrapper, containers/zap-active/active.py, is the entrypoint: no
 # shell runs. As the
 # baseline does, it hands Java a hosts file that maps the in-scope name to
 # {resolved_ip}, the address the gate approved, and the egress guard drops
@@ -25,7 +25,7 @@
 #
 # The catalog classes this profile exploit, with data_change as a never-auto
 # effect, so a call needs an approval, and the gate refuses it on any daemon
-# but knight-net's. It runs under seccomp/zap-active.json, Docker's
+# but knight-net's. It runs under sandbox/seccomp/zap-active.json, Docker's
 # default seccomp profile less the calls one process uses to trace or read
 # another.
 id: zap.active
@@ -51,7 +51,7 @@ inputs:
   max_depth: {type: int, min: 1, max: 10, default: 5}
   scan_minutes: {type: int, min: 1, max: 10, default: 5}
   # lab-1 (default) is the plain active scan's SQL injection policy; lab-oast-1 is the callback call's server-side
-  # request forgery policy, which zap-active/active.py runs only for an OAST call (oast 1). The two must agree: a
+  # request forgery policy, which containers/zap-active/active.py runs only for an OAST call (oast 1). The two must agree: a
   # callback call with lab-1, or a plain call with lab-oast-1, is refused before any scan starts.
   policy: {type: enum, values: [lab-1, lab-oast-1], default: lab-1}
   seeds: {type: seed_list, max_items: 5, default: []}

@@ -1,6 +1,6 @@
-"""17B's W1a: the recording relay's own image, built from proxy/ through the supply path.
+"""17B's W1a: the recording relay's own image, built from sandbox/proxy/ through the supply path.
 
-proxy/ holds Knight's own relay, proxy/relay.py, and its one package, h11 0.16.0, pinned by the wheel's SHA-256 and
+sandbox/proxy/ holds Knight's own relay, sandbox/proxy/relay.py, and its one package, h11 0.16.0, pinned by the wheel's SHA-256 and
 installed with --require-hashes --only-binary=:all:. The relay is no catalog tool, so supply names it on a closed list
 of its own (D8 A, `supply.IN_HOUSE`) carrying what a catalog entry would carry for the consent screen: the build
 folder, the official source and the licence of what is fetched, and its place after the catalog's tools. h11 has no
@@ -21,7 +21,7 @@ from test_supply_consent import no_install  # noqa: F401  (a fixture)
 from test_supply_lock import copy_repo, replace
 
 REPO = Path(__file__).resolve().parents[1]
-PROXY = REPO / "proxy"
+PROXY = REPO / "sandbox/proxy"
 # As the owner said yes to it: the exact name, the version and the wheel's hash.
 H11_WHEEL = "h11-0.16.0-py3-none-any.whl"
 H11_SHA256 = "63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86"
@@ -64,7 +64,7 @@ def test_the_relays_image_installs_h11_by_hash_from_wheels_alone_and_runs_as_the
     assert ("pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt"
             in installs[0])
     # The base is the one every Python 3.15 image of Knight's names, egress's among them, by digest.
-    egress = [line for line in supply._logical_lines((REPO / "egress" / "Dockerfile").read_text(encoding="utf-8"))
+    egress = [line for line in supply._logical_lines((REPO / "sandbox/egress" / "Dockerfile").read_text(encoding="utf-8"))
               if line.startswith("FROM ")]
     assert [line for line in lines if line.startswith("FROM ")] == egress
     # One user constant, given as the relay container's --user and as its guard's owner.
@@ -93,16 +93,16 @@ def test_the_relays_trust_row_is_pypi_hash_with_no_identity_and_proxy_is_exempt_
 def test_the_relays_folder_breaks_no_lock_rule_and_breaks_one_when_h11s_hash_is_missing(repo):
     assert supply.lock_problems(repo) == []
     assert supply.locked_folders(repo)["proxy"] == "proxy"
-    replace(repo / "proxy" / "requirements.txt", f" \\\n    --hash=sha256:{H11_SHA256}", "")
+    replace(repo / "sandbox/proxy" / "requirements.txt", f" \\\n    --hash=sha256:{H11_SHA256}", "")
     found = supply.lock_problems(repo)
-    assert any("proxy/tool.lock: artifact h11-0.16.0-py3-none-any.whl is not a hash proxy/requirements.txt pins" in f
+    assert any("sandbox/proxy/tool.lock: artifact h11-0.16.0-py3-none-any.whl is not a hash sandbox/proxy/requirements.txt pins" in f
                for f in found), found
-    assert any("proxy/requirements.txt: h11==0.16.0 is not pinned by version and hash" in f for f in found), found
+    assert any("sandbox/proxy/requirements.txt: h11==0.16.0 is not pinned by version and hash" in f for f in found), found
 
 
 def test_a_lookalike_name_in_the_relays_requirements_breaks_its_lock(repo):
-    replace(repo / "proxy" / "requirements.txt", "h11==0.16.0", "h11pro==0.16.0")
-    assert any("proxy/tool.lock: artifact h11-0.16.0-py3-none-any.whl is not a hash" in f
+    replace(repo / "sandbox/proxy" / "requirements.txt", "h11==0.16.0", "h11pro==0.16.0")
+    assert any("sandbox/proxy/tool.lock: artifact h11-0.16.0-py3-none-any.whl is not a hash" in f
                for f in supply.lock_problems(repo))
 
 
@@ -159,9 +159,9 @@ def test_the_screen_shows_the_relay_last_with_its_package_source_licence_and_exe
 
 def test_the_consent_hash_moves_when_the_relays_lock_does(repo, no_install, monkeypatch):  # noqa: F811
     before = supply.screen(repo)
-    entry = json.loads((repo / "proxy" / supply.LOCK).read_bytes())
+    entry = json.loads((repo / "sandbox/proxy" / supply.LOCK).read_bytes())
     entry["released"] = "2025-04-25"
-    (repo / "proxy" / supply.LOCK).write_bytes(supply.canonical_lock_bytes(entry))
+    (repo / "sandbox/proxy" / supply.LOCK).write_bytes(supply.canonical_lock_bytes(entry))
     after = supply.screen(repo)
     assert after.lock_sha256 != before.lock_sha256
     assert [t for t in after.tools if t["tool"] != "proxy"] == [t for t in before.tools if t["tool"] != "proxy"]
@@ -243,7 +243,7 @@ def test_a_backend_with_no_daemon_of_its_own_gets_no_relay_image(monkeypatch):
 
 def test_the_relays_image_is_held_to_the_build_ref_the_calls_exec_sha256_bound(monkeypatch):
     """The relay's image is bound in exec_sha256 (binding's relay_image), so its lookup is held to it,
-    and a proxy/ folder that changed after the hash was taken refuses with SourceMoved before any container."""
+    and a sandbox/proxy/ folder that changed after the hash was taken refuses with SourceMoved before any container."""
     asked = []
     monkeypatch.setattr(run, "_relay_row", lambda: object())
     monkeypatch.setattr(images, "ensure", lambda name, **kw: asked.append(kw["bound"]) or "knight-proxy:1234")

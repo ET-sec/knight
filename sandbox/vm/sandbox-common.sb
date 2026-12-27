@@ -1,0 +1,91 @@
+; Rules both knight-re profiles share, imported by sandbox-run.sb and sandbox-build.sb.
+; sandbox/vm/knight-re.sh passes every path fully resolved (/var -> /private/var):
+;   INSTANCE_DIR  the instance folder, LIMA_HOME  Lima's home on an encrypted volume,
+;   HOME  the operator's home, LIMACTL  limactl's real path. The tree's TMPDIR is
+;   INSTANCE_DIR/tmp, so nothing it writes lands beside other programs' files.
+; The limactl tree parses every byte the guest sends (user-mode network, guest agent
+; events, ssh replies), so these rules assume a bug there and limit what it could reach.
+; Found on 2026-10-23 by trying to get out; docs/runtime.md section 5.
+
+; No listener on the Mac except Lima's SSH forwarder. Without this the host agent opened
+; a Mac 127.0.0.1 listener for every port VM root listened on, so VM root could stand in
+; for any local service (another local gateway on 17890, Ollama on 11434). "localhost" in a
+; sandbox filter means any address the Mac owns; doctor checks the one listener is 127.0.0.1.
+(deny network-bind (local ip "*:*"))
+(allow network-bind (local tcp "localhost:60022"))
+; listen() on a socket that was never bound picks an ephemeral port without a bind check,
+; so inbound connections are refused on every port but the forwarder's.
+(deny network-inbound (local ip "*:*"))
+(allow network-inbound (local tcp "localhost:60022"))
+
+; Only limactl, ssh and the two Apple tools limactl asks at start run in this tree:
+; sw_vers for the macOS version, system_profiler for the proxy settings it writes into
+; the guest's cloud-init.
+(deny process-exec)
+(allow process-exec
+  (literal (param "LIMACTL"))
+  (literal "/usr/bin/ssh")
+  (literal "/usr/bin/sw_vers")
+  (literal "/usr/sbin/system_profiler"))
+
+; The operator's files stay out of reach: SSH keys, the token of a secrets manager, Knight's state,
+; shell history, cloud credentials. Lima's own key lives under LIMA_HOME, not HOME.
+(deny file-read* (subpath (param "HOME")) (subpath "/Users/Shared"))
+(allow file-read-metadata (literal (param "HOME")))
+; CoreFoundation reads the default text encoding here in every process; it holds no secret.
+(allow file-read-data (literal (string-append (param "HOME") "/.CFUserTextEncoding")))
+; Other volumes (the rest of the external drive, any other VM) are out of reach too: only
+; Lima's shared settings and key, and this instance's own folder, are read.
+(deny file-read* (subpath "/Volumes"))
+; Lima resolves LIMA_HOME's path, so it may look up (never list or read) each volume's root.
+(allow file-read-metadata (literal "/Volumes") (regex #"^/Volumes/[^/]+$"))
+; limactl lists LIMA_HOME to find its instances: names only, never the other VMs' files.
+(allow file-read* (literal (param "LIMA_HOME")))
+(allow file-read* (subpath (string-append (param "LIMA_HOME") "/_config")) (subpath (param "INSTANCE_DIR")))
+; The Mac's resolver files: Lima's DHCP hands the Mac's DNS search domain to the guest from them.
+; Found 2026-11-14 on knight-net's first bring-up; measured passing in both phases (a full
+; build and start). Lima then logs one "open /etc/resolv.conf: operation not permitted" per start.
+; (FINDINGS.md D4, explore/x10-D4-deny-line-both-phases.txt)
+(deny file-read* (literal "/private/var/run/resolv.conf") (literal "/etc/resolv.conf") (literal "/private/etc/resolv.conf"))
+
+; Writes only into this instance's folder: no LaunchAgents, no shell rc files, no other
+; program's sockets in the shared temp folder, and not Lima's shared settings, which Lima
+; merges into every instance (Kali included) on its next start.
+(deny file-write*)
+(allow file-write*
+  (subpath (param "INSTANCE_DIR"))
+  (literal "/dev/null")
+  (literal "/dev/tty")
+  (literal "/dev/dtracehelper"))
+; The instance's own config: a tree that rewrote it would choose the next boot's networks
+; and mounts. sandbox/vm/knight-re.sh update writes it from outside the profile.
+(deny file-write* (literal (string-append (param "INSTANCE_DIR") "/lima.yaml")))
+
+; Unix sockets only inside the instance folder (ha.sock, ssh.sock, the Docker socket
+; forward). This closes the ssh-agent, Docker Desktop, cupsd and every other socket.
+(deny network-outbound (remote unix-socket))
+(allow network-outbound (remote unix-socket (subpath (param "INSTANCE_DIR"))))
+
+; Nothing outside the profile acts for the tree: no preference writes (another app's
+; preferences, such as Terminal's shell, run outside it), no Apple Events, and no daemon
+; that fetches, launches, or reads the clipboard on a caller's behalf.
+(deny user-preference-write)
+(deny appleevent-send)
+(deny mach-lookup
+  (global-name "com.apple.nsurlsessiond")
+  (global-name "com.apple.nsurlsessiond-launchondemand")
+  (global-name "com.apple.nsurlsessiond.NSURLSessionProxyService")
+  (global-name "com.apple.trustd")
+  (global-name "com.apple.trustd.agent")
+  (global-name "com.apple.ocspd")
+  (global-name "com.apple.TrustEvaluationAgent")
+  (global-name "com.apple.networkserviceproxy")
+  (global-name "com.apple.networkserviceproxy.fetch-token")
+  (global-name "com.apple.pasteboard.1")
+  (global-name "com.apple.coreservices.appleevents")
+  (global-name "com.apple.coreservices.launchservicesd")
+  (global-name "com.apple.coreservices.quarantine-resolver")
+  (global-name "com.apple.CoreServices.coreservicesd")
+  (global-name "com.apple.runningboard")
+  (global-name "com.apple.windowserver.active")
+  (global-name-prefix "com.apple.lsd."))

@@ -1,7 +1,7 @@
 # crt.sh certificate transparency lookup for the osint lane. Field reference:
 # docs/tools/osint.md. Design: docs/osint.md and decision 0018.
 #
-# Built by Knight from osint/ (fetch.py, standard library only, base image by
+# Built by Knight from containers/osint/ (fetch.py, standard library only, base image by
 # digest). One question per call: crt.sh's JSON output for %.<domain>. The
 # fetcher connects to {resolved_ip}, the address the gate approved for crt.sh,
 # and checks crt.sh's certificate; the egress guard drops anything else. The

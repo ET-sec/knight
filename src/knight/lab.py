@@ -976,7 +976,7 @@ OAST_LISTENER_PORT = 8888
 # read, so a container made again (a new id) and one restarted in place (a new start time) both read as another listener.
 OAST_CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 OAST_STARTED_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?Z")
-# The listener's interaction log (oast/listener.py LOG_NAME, under its evidence folder): a file it appends to, never
+# The listener's interaction log (containers/oast/listener.py LOG_NAME, under its evidence folder): a file it appends to, never
 # the container's log stream, which Knight does not read (Semgrep rule knight.no-container-logs).
 OAST_LOG_FILE = "/tmp/oast/interactions.jsonl"
 # The limit on the one docker cp that reads that file. docker cp writes it to standard output as a tar archive of one
@@ -1117,7 +1117,7 @@ def net_daemon() -> daemons.Daemon:
     """knight-net's daemon, refused when its socket is not there: the lab never falls back to the lanes daemon."""
     found = daemons.knight_net()
     if found is None:
-        raise LabError(f"knight-net is not running: its socket {daemons.knight_net_socket()} is not there; vm/knight-net.sh start")
+        raise LabError(f"knight-net is not running: its socket {daemons.knight_net_socket()} is not there; sandbox/vm/knight-net.sh start")
     return found
 
 

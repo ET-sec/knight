@@ -38,6 +38,8 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from knight import layout
+
 if TYPE_CHECKING:
     from knight.daemons import Daemon
 
@@ -50,7 +52,7 @@ RELAY_PORT = 60023
 DOCKER_INFO_SECONDS = 20
 DOCKER_SOCKET = "/var/run/docker.sock"
 # The one Docker socket forward each instance may hold, matched in full: knight-re's rootful daemon, and knight-net's
-# rootless one, under one numeric user's runtime folder (vm/knight-net.yaml).
+# rootless one, under one numeric user's runtime folder (sandbox/vm/knight-net.yaml).
 _GUEST_SOCKET = {NAME: re.compile(re.escape(DOCKER_SOCKET)), NET: re.compile(r"/run/user/[0-9]+/docker\.sock")}
 MDNS_SOCKET = "/private/var/run/mDNSResponder"
 # By absolute path: a check whose tool cannot run must fail, never read as "nothing found".
@@ -59,7 +61,7 @@ LSOF, PGREP = "/usr/sbin/lsof", "/usr/bin/pgrep"
 # daemon.json: a runsc entry pointing at runc, or carrying --network=host,
 # --host-uds=all, --allow-flag-override or --ignore-cgroups, would pass a denylist.
 RUNSC = {"path": "/usr/bin/runsc", "runtimeArgs": ["--platform=systrap"]}
-# vm/knight-re.sh starts the limactl tree with exactly these variables (env -i).
+# sandbox/vm/knight-re.sh starts the limactl tree with exactly these variables (env -i).
 HOST_AGENT_ENV = frozenset({"HOME", "PATH", "LIMA_HOME", "TMPDIR"})
 # Daemons the profiles deny, asked of the live tree: each would fetch, launch or read the
 # clipboard for the tree outside its sandbox.
@@ -216,7 +218,7 @@ def _procargs(pid: int) -> tuple[list[str], dict[str, str]]:
 
 
 def host_agent_problems(inst: dict, name: str = NAME) -> list[str]:
-    """Is hostAgentPID this instance's limactl host agent, started by its wrapper (vm/<name>.sh) with a clean environment?"""
+    """Is hostAgentPID this instance's limactl host agent, started by its wrapper (sandbox/vm/<name>.sh) with a clean environment?"""
     pid = int(inst.get("hostAgentPID") or 0)
     if pid <= 0:
         return ["the host agent is not running"]
@@ -228,7 +230,7 @@ def host_agent_problems(inst: dict, name: str = NAME) -> list[str]:
         problems.append(f"process {pid} is not this instance's limactl host agent")
     extra = sorted(set(env) - HOST_AGENT_ENV)
     if extra:
-        problems.append(f"the host agent carries the caller's environment ({', '.join(extra)}); start it with vm/{name}.sh")
+        problems.append(f"the host agent carries the caller's environment ({', '.join(extra)}); start it with sandbox/vm/{name}.sh")
     return problems
 
 
@@ -319,7 +321,7 @@ def _relay_port_rows() -> tuple[list[tuple[str, int, str, str]], list[str]]:
 
 
 # How doctor tells Knight's net relay from another holder of its port: the kernel's argv of the pid runs this module, and
-# the process is sandboxed (its own profile, vm/sandbox-netrelay.sb).
+# the process is sandboxed (its own profile, sandbox/vm/sandbox-netrelay.sb).
 RELAY_MODULE = ["-m", "knight.netrelay"]
 TURN_PROBE_SECONDS = 90
 
@@ -457,16 +459,16 @@ def relay_holder_problems(inst: dict | None = None) -> list[str]:
 
 
 def turn_problems() -> list[str]:
-    """Whether a turn is left in knight-net's guest, asked through vm/knight-net.sh probe no-turn (vm/probes/no-turn.sh),
+    """Whether a turn is left in knight-net's guest, asked through sandbox/vm/knight-net.sh probe no-turn (sandbox/vm/probes/no-turn.sh),
     the fixed root probe path; empty when the probe passes. Asked only while no call's relay is open."""
     from knight.gate import repo_root
 
-    proc = _run([str(repo_root() / "vm" / "knight-net.sh"), "probe", "no-turn"], timeout=TURN_PROBE_SECONDS)
+    proc = _run([str(layout.folder("vm", repo_root()) / "knight-net.sh"), "probe", "no-turn"], timeout=TURN_PROBE_SECONDS)
     if proc is None:
-        return ["the no-turn probe could not run: vm/knight-net.sh probe no-turn did not start or finish"]
+        return ["the no-turn probe could not run: sandbox/vm/knight-net.sh probe no-turn did not start or finish"]
     if proc.returncode != 0:
-        return ["a turn may be left in knight-net's guest: vm/knight-net.sh probe no-turn failed, so a connection to the "
-                "turned address reaches a closed port; vm/knight-net.sh unturn removes it"]
+        return ["a turn may be left in knight-net's guest: sandbox/vm/knight-net.sh probe no-turn failed, so a connection to the "
+                "turned address reaches a closed port; sandbox/vm/knight-net.sh unturn removes it"]
     return []
 
 
@@ -537,7 +539,7 @@ def log_problems(inst: dict) -> list[str]:
 def host_agent_profile(inst: dict) -> str:
     """Which sandbox profile the running host agent was started under: run, build, none or unknown.
 
-    vm/knight-re.sh creates run.marker and build.marker in the instance folder and each
+    sandbox/vm/knight-re.sh creates run.marker and build.marker in the instance folder and each
     profile denies reading its own marker, so sandbox_check names the profile.
     """
     folder = Path(inst["dir"]).resolve()
@@ -554,11 +556,11 @@ def host_agent_profile(inst: dict) -> str:
 
 
 def net_run_profile_problems(inst: dict) -> list[str]:
-    """Whether knight-net's host agent runs knight-net's own run profile, vm/sandbox-net-run.sb.
+    """Whether knight-net's host agent runs knight-net's own run profile, sandbox/vm/sandbox-net-run.sb.
 
     That profile imports sandbox-run.sb, so it denies run.marker as knight-re's does, and host_agent_profile reads it
     as "run": a host agent booted under knight-re's plain run profile read the same. Only knight-net's own profile
-    denies the twin, net-run.marker, which vm/knight-net.sh creates beside the other two, so sandbox_check on it names
+    denies the twin, net-run.marker, which sandbox/vm/knight-net.sh creates beside the other two, so sandbox_check on it names
     the profile the net relay's route needs. A twin that is not there cannot name it, and is a problem too.
     """
     folder = Path(inst["dir"]).resolve()
@@ -567,7 +569,7 @@ def net_run_profile_problems(inst: dict) -> list[str]:
     if not marker.is_file():
         return [f"knight-net's net-run.marker is not in its instance folder, so its run profile cannot be named; restart it with {NET_START}"]
     if not _sandbox_denies(pid, "file-read-data", str(marker)):
-        return [f"its host agent runs knight-re's run profile, not knight-net's own (vm/sandbox-net-run.sb), so the net relay's port is shut to it; restart it with {NET_START}"]
+        return [f"its host agent runs knight-re's run profile, not knight-net's own (sandbox/vm/sandbox-net-run.sb), so the net relay's port is shut to it; restart it with {NET_START}"]
     return []
 
 
@@ -698,7 +700,7 @@ def filevault_on() -> bool | None:
 
 def host_agent_running(name: str) -> bool:
     """Whether a Lima host agent whose pidfile is `<name>/ha.pid` runs, under any Lima home: the fields the wrappers'
-    neighbour refusal matches (vm/knight-net.sh `boot`). A pgrep that cannot look raises, never reads as not running."""
+    neighbour refusal matches (sandbox/vm/knight-net.sh `boot`). A pgrep that cannot look raises, never reads as not running."""
     if name not in _GUEST_SOCKET:
         raise ConfineError(f"no confinement rule for instance {name!r}")
     # The name goes into pgrep's pattern as written: both instance names are letters and a hyphen.
@@ -709,7 +711,7 @@ def host_agent_running(name: str) -> bool:
 
 
 def net_runtime_problems(info: object) -> list[str]:
-    """What knight-net's daemon says about itself, against what vm/provision-net.sh provisions: rootless (decision
+    """What knight-net's daemon says about itself, against what sandbox/vm/provision-net.sh provisions: rootless (decision
     0007's default), cgroup version 2, container logs off, no runsc registered, and not Docker Desktop's daemon.
 
     knight-re's twin, `runtime_problems`, wants the opposite on two points (runsc registered, rootful), so neither
@@ -739,7 +741,7 @@ def net_runtime_problems(info: object) -> list[str]:
     return problems
 
 
-NET_START = "vm/knight-net.sh start"
+NET_START = "sandbox/vm/knight-net.sh start"
 
 
 def _net_vm_problems() -> list[str]:
@@ -751,7 +753,7 @@ def _net_vm_problems() -> list[str]:
     except ConfineError as exc:
         return [str(exc)]
     if inst is None:
-        return ["knight-net is not created; vm/knight-net.sh create, build, then start"]
+        return ["knight-net is not created; sandbox/vm/knight-net.sh create, build, then start"]
     problems = config_problems(inst, NET)
     if inst.get("status") != "Running":
         return [*problems, f"knight-net is {str(inst.get('status', 'unknown')).lower()}, not running; {NET_START} runs it confined"]
@@ -776,7 +778,7 @@ def _net_vm_problems() -> list[str]:
         except ConfineError as exc:
             problems.append(str(exc))
     if not guest_alive(inst):
-        problems.append("limactl says knight-net runs but the guest does not answer; vm/knight-net.sh stop, then start")
+        problems.append("limactl says knight-net runs but the guest does not answer; sandbox/vm/knight-net.sh stop, then start")
     try:
         if docker_desktop_vm_running():
             problems.append("Docker Desktop's VM runs beside knight-net; quit it (both do not fit in memory)")
@@ -784,7 +786,7 @@ def _net_vm_problems() -> list[str]:
         problems.append(str(exc))
     try:
         if host_agent_running(NAME):
-            problems.append("knight-re's host agent runs beside knight-net; vm/knight-re.sh stop (both do not fit in memory)")
+            problems.append("knight-re's host agent runs beside knight-net; sandbox/vm/knight-re.sh stop (both do not fit in memory)")
     except ConfineError as exc:
         problems.append(str(exc))
     if filevault_on() is not True:

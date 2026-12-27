@@ -1,6 +1,6 @@
 # What a hostile cache or origin, or a Web Cache Vulnerability Scanner (WCVS)
 # image it compromised, can steer in the one JSON report WCVS writes for the
-# URL Knight's wrapper (wcvs/cache.py) gave it: the requests, responses and
+# URL Knight's wrapper (containers/wcvs/cache.py) gave it: the requests, responses and
 # curl commands, the reflections, the error messages, the text after a
 # reason's fixed start, the cache header it names, and anything else in the
 # report. The parser is wcvs_json_v1, which keeps none of that text: the

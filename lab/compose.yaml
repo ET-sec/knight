@@ -751,7 +751,7 @@ services:
   # security testing (OAST) callback listener and a blind fixture that calls back to it. They start only with the
   # `oast` profile: `knight lab up --oast`. Both share the one internal lab network, knight-lab. One image,
   # built here from lab/oast (base pinned by digest, the lure's), by the listener, which starts first. The listener is
-  # the exact oast/listener.py, copied into the folder, on knight-oast.lab.test:8888; it writes its callback evidence
+  # the exact containers/oast/listener.py, copied into the folder, on knight-oast.lab.test:8888; it writes its callback evidence
   # to its own writable layer, so it alone of the lab services runs without a read-only root, dropping every
   # capability and keeping no-new-privileges like the rest. The blind fixture, beacon.lab.test:8080, has a read-only
   # root; it calls back to the listener only when its weakness path is reached (lab/oast/server.py). Both listen above

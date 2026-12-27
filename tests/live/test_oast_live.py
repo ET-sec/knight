@@ -173,7 +173,7 @@ def scanned() -> Scan:
         ran = livelab.docker(
             "run", "--rm", "--name", tool, "--network", f"container:{name}", "--read-only",
             "--tmpfs", "/tmp:rw,noexec,nosuid,size=512m", "--user", "65534:65534", "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges:true", "--security-opt", f"seccomp={ROOT / 'seccomp' / 'zap-active.json'}",
+            "--security-opt", "no-new-privileges:true", "--security-opt", f"seccomp={ROOT / 'sandbox/seccomp' / 'zap-active.json'}",
             "--memory", "2g", "--pids-limit", "512", "--cpus", "1", tag,
             # The wrapper's own arguments, as the active profile writes them for an OAST call (profiles/web/zap.active.yaml).
             "--address", target, "--host", TARGET, "--port", str(PORT), "--scheme", "http", "--spider-minutes", str(INPUTS["spider_minutes"]),

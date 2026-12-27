@@ -52,7 +52,7 @@ for one call, failing closed at every step:
    query after the start names it and every query of the lookup names its
    call id. This lane takes no claim, no spend and no address slot; its
    slot is the source's lock. Then start an egress guard open to that one
-   address on TCP port 443 only and run Knight's fetcher (osint/fetch.py)
+   address on TCP port 443 only and run Knight's fetcher (containers/osint/fetch.py)
    inside it, the same hardened container every tool gets, both named and
    labelled with the call (guard.call_labels); the guard drops all traffic
    and exits commit.GUARD_GRACE_SECONDS after the hard deadline. A halt, a
@@ -153,7 +153,7 @@ dns.rdata.load_all_types(disable_dynamic_load=True)  # type: ignore[no-untyped-c
 LANE = "osint"
 # Every lookup is one attempt at its call: a redirect hop is a call of its own, with its own id.
 ATTEMPT = 1
-# The one TCP port the fetcher connects to (osint/fetch.py, Pinned) and so the only one the egress guard opens. Every
+# The one TCP port the fetcher connects to (containers/osint/fetch.py, Pinned) and so the only one the egress guard opens. Every
 # source is HTTPS today; a source on another port would need the fetcher to dial it and a note on decision 0018.
 EGRESS_PORT = 443
 KINDS = ("domain", "hostname", "organization", "asn", "ip_range", "code_org", "cloud_account")

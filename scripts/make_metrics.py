@@ -1,7 +1,7 @@
 """Write METRICS.md from the golden run's metrics document, or check that the committed one is what it would write.
 
 The one input is tests/fixtures/demo/golden-metrics.json, the `knight.metrics/3` document `knight demo` writes for the
-recorded lab engagement (src/knight/metrics.py), and the one output is METRICS.md at the repository root. A
+recorded lab engagement (src/knight/metrics.py), and the one output is docs/METRICS.md. A
 `knight.metrics/2` golden, which holds no model relay block, is still read. Every number
 in the file is read from the golden; the prose is the fixed template below. The script imports the standard library
 alone, since the repo-checks job that runs scripts/check_repo.py installs no runtime, and it reads no clock, no
@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # The golden this file is written from, the answer key it names, and the file written: paths under the repository root.
 GOLDEN = ("tests", "fixtures", "demo", "golden-metrics.json")
 ANSWER_KEY = ("lab", "answer-key.yaml")
-OUTPUT = "METRICS.md"
+OUTPUT = "docs/METRICS.md"
 # Copies of names the script cannot import (src/knight/metrics.py SCHEMA, src/knight/demo.py ANSWER_KEY and ALERTS);
 # tests/test_make_metrics.py holds each equal to its source.
 SCHEMA = "knight.metrics/3"
@@ -264,7 +264,7 @@ def build(root: Path) -> str:
         "This file holds no cost, no token count and no advisor evaluation result: "
         + ("Knight ships no model price." if called else "the golden run calls no model, and Knight ships no model price.")
         + " The advisor evaluation results, from a separate benchmark run, are in "
-        "[docs/models.md](docs/models.md) and [config/models.toml](config/models.toml).",
+        "[docs/models.md](models.md) and [config/models.toml](../config/models.toml).",
     ]
     return "\n".join(lines) + "\n"
 

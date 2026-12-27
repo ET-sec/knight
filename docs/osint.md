@@ -189,7 +189,7 @@ The [roadmap](roadmap.md) lists it.
 
 ## 12. Slice 1 as built
 
-What runs: the scope's `osint` block in the schema ([scope.md](scope.md#osint-subjects-and-sources)); the gate rules in section 6 at 100% policy coverage; three sources, `crtsh`, `rdap` and `mail_posture`, then a fourth, `censys`, and a fifth, `shodan`, each a typed fetch by Knight's own image ([osint/](../osint/)) in a hardened container behind the egress guard, open only to the address the gate approved for the catalog endpoint; parsers that tokenize or drop person-identifying fields before anything is written; every query in the audit chain; candidate facts in records the chain vouches for; and `knight osint run`, `list` and `queries`. [tools/osint.md](tools/osint.md) has the detail.
+What runs: the scope's `osint` block in the schema ([scope.md](scope.md#osint-subjects-and-sources)); the gate rules in section 6 at 100% policy coverage; three sources, `crtsh`, `rdap` and `mail_posture`, then a fourth, `censys`, and a fifth, `shodan`, each a typed fetch by Knight's own image ([containers/osint/](../containers/osint/)) in a hardened container behind the egress guard, open only to the address the gate approved for the catalog endpoint; parsers that tokenize or drop person-identifying fields before anything is written; every query in the audit chain; candidate facts in records the chain vouches for; and `knight osint run`, `list` and `queries`. [tools/osint.md](tools/osint.md) has the detail.
 
 Choices slice 1 made that the decision left open:
 

@@ -11,7 +11,7 @@
 # the gate runs it only on a target the signed scope marks staging under
 # environments, and only on knight-net, as it runs all exploit class web work.
 #
-# Built by Knight from smugglex/: the pinned smugglex 0.4.0 release binary
+# Built by Knight from containers/smugglex/: the pinned smugglex 0.4.0 release binary
 # and Knight's wrapper, smuggle.py, standard library only, on a base pinned
 # by digest with pip, ensurepip and every shell removed. The wrapper checks
 # each flag below and runs exactly one smugglex command: the URL
@@ -40,7 +40,7 @@
 # the caps a slow target can hold a run past 3600 s; the wrapper stops
 # smugglex there, and the timeout below is 60 s above that.
 #
-# Runs under seccomp/smugglex.json, Docker's default seccomp profile less the
+# Runs under sandbox/seccomp/smugglex.json, Docker's default seccomp profile less the
 # calls one process uses to trace or read another. The file's SHA-256 is
 # bound into exec_sha256.
 id: smugglex.scan

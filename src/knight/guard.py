@@ -95,7 +95,7 @@ asked for them, so a network left IPv4 only gives no IPv6 call a path.
 Every address guard counts the connections it lets out, with a
 connmark-once pair right before each accept and a reopen rule beside it for
 a TCP connection opened again on the 5-tuple of one whose conntrack entry is
-still alive (guard/guard.sh), and `guard.sh counts` prints one line of those
+still alive (sandbox/guard/guard.sh), and `guard.sh counts` prints one line of those
 counters. counts reads that line with one
 bounded docker exec into a Counts of whole numbers, and raises GuardError on
 a failed exec or a line it cannot read whole, so a count it could not read is

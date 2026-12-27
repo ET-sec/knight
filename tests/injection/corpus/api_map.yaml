@@ -1,5 +1,5 @@
 # What a hostile target can steer in the output of the static API mapper
-# (api-map/map.py): the string and template literals of the scripts it
+# (containers/api-map/map.py): the string and template literals of the scripts it
 # serves, which the mapper's tokenizer reads for endpoint paths and copies
 # into endpoint records, and anything a broken or replaced mapper could print.
 # The parser is api_map_v1: a path is kept only as a template of the origin

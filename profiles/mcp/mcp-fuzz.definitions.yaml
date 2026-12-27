@@ -4,7 +4,7 @@
 # that changes its tools after first contact (a rug pull) is seen. Field
 # reference: docs/tools/mcp.md.
 #
-# Built by Knight from mcpfuzz/ (fuzz.py, client.py and checks.py, standard
+# Built by Knight from containers/mcpfuzz/ (fuzz.py, client.py and checks.py, standard
 # library only, base image by digest, pip, ensurepip and every shell removed).
 # The client sends only initialize, the initialized notification, the four
 # list methods and a fixed refusal to a request the server makes of it. It

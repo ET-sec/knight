@@ -1,9 +1,8 @@
-# The seeded two-account read: Knight's own
-# sign-in tool, in its seed mode (signin/signin.py --seed), signs in as the owner (the call's owner_account) and then
-# the actor (its account) of one sign-in step, as the swap profile does, makes a canary of 128 random bits inside the
-# container, writes it into the object through the owner's session with one PATCH of one JSON member, and then reads
-# the object three rounds in turn as the owner, as the actor and with no session, printing statuses, body hashes,
-# lengths, whether each body holds the canary, and the canary's SHA-256. The canary is the read's one witness: the
+# The seeded two-account read: Knight's own sign-in tool, in its seed mode (containers/signin/signin.py --seed), signs in as the
+# owner (the call's owner_account) and then the actor (its account) of one sign-in step, as the swap profile does, makes a
+# canary of 128 random bits inside the container, writes it into the object through the owner's session with one PATCH of one
+# JSON member, and then reads the object three rounds in turn as the owner, as the actor and with no session, printing statuses,
+# body hashes, lengths, whether each body holds the canary, and the canary's SHA-256. The canary is the read's one witness: the
 # target does not choose it, and the actor's request never carries it. Both sessions must be shown signed in on
 # the account's check path before the write, or the call ends with nothing written, and they are asked again after the
 # last read.
@@ -17,8 +16,8 @@
 #
 # The harness fills the account slots and feeds both sealed passwords as the swap profile has it (run.account_slots,
 # container.key_feed). Like the sign-in and swap profiles it does not use the egress proxy, and it trusts the pinned
-# bundle alone over https. It runs under seccomp/signin.json, Docker's default seccomp profile less the five calls
-# seccomp/README.md names, as every exploit class profile runs under one; the file's SHA-256 is bound into exec_sha256.
+# bundle alone over https. It runs under sandbox/seccomp/signin.json, Docker's default seccomp profile less the five calls
+# sandbox/seccomp/README.md names, as every exploit class profile runs under one; the file's SHA-256 is bound into exec_sha256.
 # Every argument is a fixed word, a typed input or a slot only the harness fills.
 id: signin.seed
 tool: signin

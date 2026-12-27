@@ -18,7 +18,7 @@ FULL_LINE = ("domain=example.com,organization=Example Org,sector=finance,region=
 
 
 def _schema_scope():
-    return json.loads((ROOT / "schemas" / "scope.schema.json").read_text())["$defs"]["scope"]["properties"]
+    return json.loads((ROOT / "config/schemas" / "scope.schema.json").read_text())["$defs"]["scope"]["properties"]
 
 
 def test_the_sets_are_knights_own():

@@ -3,19 +3,19 @@ profiles/** text eol=lf
 catalog/** text eol=lf
 config/** text eol=lf
 # Plans will hash the knowledge base's files, so every checkout must hold the same bytes.
-kb/** text eol=lf
+config/kb/** text eol=lf
 # The copies of an old gate and catalog are checked against their git blobs, so their bytes never change on checkout.
 tests/property/data/** text eol=lf
 # The demo bundle holds a hash-linked audit chain and sealed binary records, so no checkout may rewrite a byte of it.
 demo/** -text
 # The vendored seccomp default is held to its recorded SHA-256, and the profiles cut from it are hashed into exec_sha256.
-seccomp/** -text
+sandbox/seccomp/** -text
 # The frozen copy of that bundle and its report goldens, recorded before call entries carried source_address and
 # attack_ids; it holds no Joust entry.
 tests/fixtures/demo-v1/** -text
-# The Atomic Red Team technique file is held to the SHA-256 invoke-atomic/tool.lock pins, so no checkout may change it.
+# The Atomic Red Team technique file is held to the SHA-256 containers/invoke-atomic/tool.lock pins, so no checkout may change it.
 tests/fixtures/invoke-atomic/** -text
 # METRICS.md is compared byte for byte with what scripts/make_metrics.py writes, so no checkout may change its line endings.
-METRICS.md text eol=lf
+docs/METRICS.md text eol=lf
 # scripts/make_metrics.py holds the golden's answer key digest to these bytes, so no checkout may change their line endings.
 lab/answer-key.yaml text eol=lf

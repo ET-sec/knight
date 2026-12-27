@@ -553,7 +553,7 @@ def test_turn_problems_runs_the_no_turn_probe_through_the_wrapper(monkeypatch):
     seen = []
     monkeypatch.setattr(confine, "_run", lambda argv, timeout=20: seen.append((argv, timeout)) or subprocess.CompletedProcess(argv, 0, "probe no-turn: pass\n", ""))
     assert confine.turn_problems() == []
-    assert seen == [([str(repo_root() / "vm" / "knight-net.sh"), "probe", "no-turn"], confine.TURN_PROBE_SECONDS)]
+    assert seen == [([str(repo_root() / "sandbox/vm" / "knight-net.sh"), "probe", "no-turn"], confine.TURN_PROBE_SECONDS)]
     monkeypatch.setattr(confine, "_run", lambda argv, timeout=20: subprocess.CompletedProcess(argv, 1, "probe no-turn: fail\n", ""))
     assert len(confine.turn_problems()) == 1 and "no-turn" in confine.turn_problems()[0]
     monkeypatch.setattr(confine, "_run", lambda argv, timeout=20: None)
@@ -573,7 +573,7 @@ def test_lsof_finding_nothing_is_not_an_error(monkeypatch):
     assert confine.ssh_masters({"hostAgentPID": os.getpid(), "dir": "/x"}) == []
 
 
-# knight-net: the same template with the rootless daemon's socket forward (vm/knight-net.yaml), read by the same
+# knight-net: the same template with the rootless daemon's socket forward (sandbox/vm/knight-net.yaml), read by the same
 # readers under its own name. Every test above reads knight-re by the default name and must pass unchanged.
 NET_GOOD = copy.deepcopy(GOOD)
 NET_GOOD["dir"] = "/Volumes/CyberLab/vms/knight-net"
@@ -725,7 +725,7 @@ def test_net_problems_names_each_failed_reader_and_is_empty_only_when_every_one_
 def test_a_knight_net_host_agent_must_deny_its_own_profiles_marker_not_only_run_marker(net_confined, tmp_path, denied, phrase):
     # knight-net's run profile imports sandbox-run.sb, so it denies run.marker too, and a host agent
     # booted under knight-re's plain run profile read as "run" and passed. knight-net's row now also needs the twin,
-    # net-run.marker, denied to the host agent (sandbox_check), which only vm/sandbox-net-run.sb denies.
+    # net-run.marker, denied to the host agent (sandbox_check), which only sandbox/vm/sandbox-net-run.sb denies.
     monkeypatch, _ = net_confined
     folder = tmp_path / "knight-net"
     folder.mkdir()
@@ -893,7 +893,7 @@ def test_a_host_agent_carrying_an_extra_variable_names_it_and_this_instances_wra
     assert confine.host_agent_problems(inst, confine.NET) == []
     monkeypatch.setattr(confine, "_procargs", lambda pid: (argv, {**clean, "DOCKER_HOST": "tcp://203.0.113.5:2375"}))
     assert confine.host_agent_problems(inst, confine.NET) == [
-        "the host agent carries the caller's environment (DOCKER_HOST); start it with vm/knight-net.sh"]
+        "the host agent carries the caller's environment (DOCKER_HOST); start it with sandbox/vm/knight-net.sh"]
 
 
 def test_docker_info_asks_the_named_instances_daemon_unless_the_caller_names_one(monkeypatch, tmp_path):

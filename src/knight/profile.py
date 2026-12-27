@@ -26,7 +26,7 @@ input: its profile names `credential_delivery: stdin` and promises
 tool is handed a key either way adds no capability.
 
 A runc profile may name `seccomp: <name>`: its tool runs under
-seccomp/<name>.json in place of Docker's default seccomp profile, and the
+sandbox/seccomp/<name>.json in place of Docker's default seccomp profile, and the
 file is bound into exec_sha256 (binding.py). Every exploit class profile
 names one (scripts/check_repo.py check_seccomp), and a profile with its own
 `resolve_argv` names none: run.resolve runs its name lookup under no bound
@@ -50,7 +50,7 @@ from typing import Any
 
 import yaml
 
-from knight import frames, onekey, parsers, wire
+from knight import frames, layout, onekey, parsers, wire
 from knight.gate import repo_root
 
 SLOT = re.compile(r"^\{([a-z_.]+)\}$")
@@ -78,22 +78,22 @@ REPLAY_SLOTS = ("{replay.host_header}", "{replay.method}", "{replay.path}", "{re
 # change state on the target (verify/web.py STATE_METHODS). Only an exploit class profile may name state, and it sends
 # once.
 REPLAY_METHODS = ("read", "state")
-# A state profile's body cap and content types: the replay tool's own (replay/replay.py BODY_MAX and CONTENT_TYPES,
+# A state profile's body cap and content types: the replay tool's own (containers/replay/replay.py BODY_MAX and CONTENT_TYPES,
 # findings.py REPLAY_BODY_MAX and REPLAY_CONTENT_TYPES), held equal by tests/test_replay.py.
 STATE_BODY_MAX = 8192
 STATE_CONTENT_TYPES = ("application/json", "application/x-www-form-urlencoded", "text/plain")
-# The flag a state profile alone passes (replay/replay.py STATE_FLAG), without which the tool refuses a state method.
+# The flag a state profile alone passes (containers/replay/replay.py STATE_FLAG), without which the tool refuses a state method.
 STATE_FLAG = "--state"
-# The flag a state profile passes to send a burst (replay/replay.py BURST_FLAG, the race profile): its sends
+# The flag a state profile passes to send a burst (containers/replay/replay.py BURST_FLAG, the race profile): its sends
 # input then counts copies of the one request, from BURST_MIN to BURST_MAX, and its limit input the uses the action allows.
 BURST_FLAG = "--burst"
 BURST_MIN, BURST_MAX = 2, 10
-# The flag that passes a burst's limit input to the tool (replay/replay.py LIMIT_FLAG), so the argument hash an approval
+# The flag that passes a burst's limit input to the tool (containers/replay/replay.py LIMIT_FLAG), so the argument hash an approval
 # signs binds the uses a race verdict is judged by.
 LIMIT_FLAG, LIMIT_SLOT = "--limit", "{inputs.limit}"
 LIMIT_RULE = (f"a profile that passes {BURST_FLAG} passes {LIMIT_FLAG} {LIMIT_SLOT} once in every argument template, and no other profile "
               f"passes {LIMIT_FLAG}, so args_sha256 binds the limit an approval covers")
-# The flag that passes the race row's read of the action's uses (replay/replay.py USES_FLAG): a bursting profile passes
+# The flag that passes the race row's read of the action's uses (containers/replay/replay.py USES_FLAG): a bursting profile passes
 # it with USES_SLOT once in every template, so args_sha256 binds the two GETs a race verdict's count rests on.
 USES_FLAG = "--uses"
 USES_RULE = (f"a profile that passes {BURST_FLAG} passes {USES_FLAG} {USES_SLOT} once in every argument template, and no other profile "
@@ -187,14 +187,14 @@ INPUT_TYPES |= {"sha256"}
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")  # matched in full, so upper case or a trailing newline never passes
 # An mcp_server_ref input names another MCP server of the signed scope's mcp_servers by its id, and nothing else: the
 # harness takes the id from that entry (run.foreign_servers) and refuses one no entry, or more than one, has. The scope
-# schema sets no pattern for an id, so this is Knight's own, and mcpfuzz/fuzz.py holds the same one (SERVER_ID).
+# schema sets no pattern for an id, so this is Knight's own, and containers/mcpfuzz/fuzz.py holds the same one (SERVER_ID).
 INPUT_TYPES |= {"mcp_server_ref"}
 MCP_SERVER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")  # matched in full, so a trailing newline never passes
 # A seed_list input names paths with their query on the call's own origin, where a scanner starts as well as at the
 # origin's root (web/zap active's seeds): a single page application links no URL with a query string, so
 # its spider finds none for the active scanner to test. A seed spells no scheme, host or port and holds no // and no . or ..
 # segment, so the tool, which puts it after the origin the gate approved, reaches no other origin through it; a query is the
-# point, so each holds at least one name=value pair. zap-active/active.py holds the same rule (SEED) and checks again.
+# point, so each holds at least one name=value pair. containers/zap-active/active.py holds the same rule (SEED) and checks again.
 INPUT_TYPES |= {"seed_list"}
 SEED = re.compile(r"(?![^?]*//)(?![^?]*/\.\.?[/?])/[A-Za-z0-9._~/-]{0,150}\?[A-Za-z0-9._~-]{1,40}=[A-Za-z0-9._~-]{1,40}(&[A-Za-z0-9._~-]{1,40}=[A-Za-z0-9._~-]{1,40}){0,7}")
 MAX_SEEDS = 5
@@ -243,7 +243,7 @@ OBJECT_PATH = re.compile(r"(?![^?]*//)(?![^?]*/\.\.?(?:[/?]|$))/[A-Za-z0-9._~/-]
 OBJECT_PATH_MAX = 1024
 MARKER = re.compile(r"[A-Za-z0-9_-]{8,64}")
 # A steps input is a browser job: a typed step list of open, click and capture steps, which a person
-# writes, never the advisor. It is checked here by the grammar browser/browse.py read_steps checks again in the image,
+# writes, never the advisor. It is checked here by the grammar containers/browser/browse.py read_steps checks again in the image,
 # with the same caps, and passed as one argv word, its `steps_word`, so args_sha256 binds it, and binding.members binds
 # the word's SHA-256 into exec_sha256 too. browse.py runs in the image and is not imported here, so its caps and words are
 # written again, and tests/test_browser.py runs both checks over one table, tests/fixtures/browser/steps.json.
@@ -338,13 +338,13 @@ BROKER_SUBJECT_SLOT = "{subject}"
 # control stream. A profile whose tool is handed a key either way adds no capability: `SETUID` or `SETGID` would let the
 # tool become the broker's user, whose sockets alone its guard lets out.
 CREDENTIAL_DELIVERIES = ("stdin",)
-# A profile may name a seccomp profile (C3): `seccomp: <name>` runs its tool under seccomp/<name>.json, Docker's default
+# A profile may name a seccomp profile (C3): `seccomp: <name>` runs its tool under sandbox/seccomp/<name>.json, Docker's default
 # less a removal list (scripts/make_seccomp.py), in place of Docker's own. The file is handed to runc, so only a runc
 # profile names one. validate reads no repository, so whether the file exists is checked by scripts/check_repo.py
 # check_seccomp and again when the call is bound (binding.members) and, before its commit, copied (container._seccomp_copy).
-SECCOMP_FOLDER = "seccomp"
+SECCOMP_FOLDER = "seccomp"  # the folder's short name: layout.place says where it stands
 # A profile of one of PROXY_LANES may opt in to the egress proxy (egress.py) with a `proxy` map, its one
-# mode and the four caps its call's proxy runs under, each a whole number in egress/serve.py's own bounds. Its
+# mode and the four caps its call's proxy runs under, each a whole number in sandbox/egress/serve.py's own bounds. Its
 # templates may then use the two PROXY_SLOTS, which the harness alone fills (run._execute): the proxy's loopback
 # address and the path, inside the tool's container, of the call's trust file, which holds the call's authority alone
 # (container.trust_file). egress.py is never imported here, so its port and bounds are written again from it, and
@@ -548,7 +548,7 @@ class Profile:
 
     @property
     def seccomp(self) -> str | None:
-        """The seccomp profile the tool runs under, by its name in seccomp/ (validate checks it), or None for Docker's default."""
+        """The seccomp profile the tool runs under, by its name in sandbox/seccomp/ (validate checks it), or None for Docker's default."""
         found = self.data.get("seccomp")
         return found if isinstance(found, str) else None
 
@@ -920,10 +920,13 @@ def args_sha256(template_argv: list[str], family: int = 4) -> str:
 
 
 def seccomp_path(name: str, root: Path | None = None) -> Path:
-    """Where the seccomp profile a profile names lives: seccomp/<name>.json under the repository root (the checkout by default)."""
+    """Where the seccomp profile a profile names lives: sandbox/seccomp/<name>.json under the repository root (the checkout by default)."""
     if not NAME.fullmatch(name):
-        raise ProfileError(f"seccomp {name!r} must name a file of seccomp/ by its plain name, such as zap-active")
-    return (root or repo_root()) / SECCOMP_FOLDER / f"{name}.json"
+        raise ProfileError(f"seccomp {name!r} must name a file of sandbox/seccomp/ by its plain name, such as zap-active")
+    base = root or repo_root()
+    if (link := layout.linked(SECCOMP_FOLDER, base)) is not None:
+        raise ProfileError(f"{link} is a symbolic link; the seccomp profiles are read from a real folder of the repository")
+    return layout.folder(SECCOMP_FOLDER, base) / f"{name}.json"
 
 
 def maps_pages(prof: Profile) -> bool:
@@ -987,7 +990,7 @@ def validate(data: Any, lane: str, tool: str) -> None:
     if "image" in data and not DIGEST.match(data["image"]):
         raise ProfileError(f"image {data['image']!r} is not pinned by sha256 digest")
     if "build" in data and not (isinstance(data["build"], str) and NAME.fullmatch(data["build"])):
-        raise ProfileError(f"build {data['build']!r} must name one folder at the top of the repository")
+        raise ProfileError(f"build {data['build']!r} must name one folder by its short name, such as nmap for containers/nmap")
     specs = data["inputs"]
     if not isinstance(specs, dict) or not all(isinstance(v, dict) and v.get("type") in INPUT_TYPES and NAME.fullmatch(str(k)) for k, v in specs.items()):
         raise ProfileError(f"every input needs a type from {sorted(INPUT_TYPES)}")
@@ -1154,7 +1157,7 @@ def validate(data: Any, lane: str, tool: str) -> None:
     if "seccomp" in data:
         named = data["seccomp"]
         if not (isinstance(named, str) and NAME.fullmatch(named)):
-            raise ProfileError(f"seccomp {named!r} must name a file of seccomp/ by its plain name, such as zap-active")
+            raise ProfileError(f"seccomp {named!r} must name a file of sandbox/seccomp/ by its plain name, such as zap-active")
         if isolation != DEFAULT_ISOLATION:
             raise ProfileError(f"seccomp is for a runc profile, and this one names isolation {isolation!r}")
         if "resolve_argv" in data:
@@ -1164,12 +1167,12 @@ def validate(data: Any, lane: str, tool: str) -> None:
     elif data["class"] == "exploit" and isolation == DEFAULT_ISOLATION:
         # check_repo's check_seccomp holds this in CI; here it holds when the profile is read, so a profile file edited
         # on the operator's machine without its key never runs exploit class work under Docker's default.
-        raise ProfileError("an exploit class profile under runc names a seccomp profile of seccomp/, such as zap-active; this one names none")
+        raise ProfileError("an exploit class profile under runc names a seccomp profile of sandbox/seccomp/, such as zap-active; this one names none")
     elif finding_inputs and isolation == DEFAULT_ISOLATION:
         # The same rule as check_repo's seccomp_holder, held when the profile is read: a replay takes the class of the
         # work it replays (the gate's call_class reads replay_of), so a profile that takes a finding runs exploit class
         # work whatever class its own file says, and never under Docker's default.
-        raise ProfileError("a runc profile that takes a finding, whose replay of exploit work is exploit class, names a seccomp profile of seccomp/, such as replay; this one names none")
+        raise ProfileError("a runc profile that takes a finding, whose replay of exploit work is exploit class, names a seccomp profile of sandbox/seccomp/, such as replay; this one names none")
     timeout =data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
     if type(timeout) is not int or timeout < 1:
         raise ProfileError(f"timeout_seconds {timeout!r} must be a whole number of seconds, at least 1")
@@ -1514,7 +1517,7 @@ def _validate_broker(broker: Any, lane: str) -> None:
     Authorization header with the Bearer scheme, or the `key` query parameter the broker appends to the path, so no
     path may carry a `key` parameter of its own), `accept` one media type, `max_requests` the most
     requests it forwards in one call, and `subject` the canonical subject shape the paths take, an address or a name.
-    The broker refuses anything else (broker/serve.py), so a map it would refuse never loads. `budget` is the key's
+    The broker refuses anything else (sandbox/broker/serve.py), so a map it would refuse never loads. `budget` is the key's
     across calls, `{requests, per_days}`: the most requests the brokers of one key id may forward in any `per_days`
     days, which osint.py reads from the chain before each lookup; it is at least `max_requests`, so one call fits.
     """
@@ -1560,7 +1563,7 @@ def _validate_broker(broker: Any, lane: str) -> None:
 
 def _validate_proxy(data: dict[str, Any], lane: str) -> None:
     """The proxy map (PROXY_LANES): in a lane the proxy serves, exactly PROXY_KEYS, its one mode and each cap a whole
-    number in egress/serve.py's bounds, with no broker beside it and the profile's one port named under egress_port."""
+    number in sandbox/egress/serve.py's bounds, with no broker beside it and the profile's one port named under egress_port."""
     if lane not in PROXY_LANES:
         raise ProfileError(f"proxy is a map for the web, identity, ai and mcp lanes only, and this profile is in the {lane} lane")
     proxy = data["proxy"]

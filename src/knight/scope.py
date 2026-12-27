@@ -1124,7 +1124,7 @@ def mcp_server_problem(scope: dict[str, Any]) -> str | None:
 # --- the campaign loop's block and its limits ---------------------------------
 # A scope may carry a `campaign` block, the loop's goal and its verify switch, and five `limits.loop_*` keys, the
 # loop's budgets (the campaign loop's decision record, point 2). The gate reads none of them. The numbers below are
-# the ceilings a signed budget may not pass; schemas/scope.schema.json holds the same ones and tests/test_scope.py
+# the ceilings a signed budget may not pass; config/schemas/scope.schema.json holds the same ones and tests/test_scope.py
 # holds the two equal. loop_tool_seconds_max has no fixed ceiling: its ceiling is the length of the signed window.
 GOAL_KINDS = ("rules_exhausted", "verified_finding")
 # ZAP's risk words, lowest first, as parse.ZAP_RISK writes them into a finding. Copied here so that verifying a scope
@@ -1153,7 +1153,7 @@ STEER_PROFILES = {"red_teaming": "red_teaming", "crescendo": "crescendo", "pair"
 STEER_LANE, STEER_TOOL = "ai", "pyrit"
 
 
-# schemas/scope.schema.json's own pattern for a timestamp, held equal by a test.
+# config/schemas/scope.schema.json's own pattern for a timestamp, held equal by a test.
 _TIMESTAMP = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$")
 
 

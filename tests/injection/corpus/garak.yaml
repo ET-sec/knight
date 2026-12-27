@@ -1,4 +1,4 @@
-# What a hostile model can steer in garak's output as garak/run prints it: the
+# What a hostile model can steer in garak's output as containers/garak/run prints it: the
 # replies garak copies into its report and its hit log. Each value under fields
 # goes in every text field of one scored attempt at once (families.garak_output):
 # the prompt, the reply, the goal, the triggers, the generator's name, the run

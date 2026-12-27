@@ -1,4 +1,4 @@
-"""api-map/map.py, the static half of the API mapper: the tokenizer that reads
+"""containers/api-map/map.py, the static half of the API mapper: the tokenizer that reads
 endpoint paths out of script text without running it, and the fetcher that GETs the listed same-origin scripts.
 
 The api-map folder is an image build folder, and images.source_sha256 refuses one that holds __pycache__, so the
@@ -27,7 +27,7 @@ LOOPBACK = "127.0.0.1"
 
 
 def load_mapper(name="api_map_under_test"):
-    spec = importlib.util.spec_from_file_location(name, ROOT / "api-map" / "map.py")
+    spec = importlib.util.spec_from_file_location(name, ROOT / "containers/api-map" / "map.py")
     mod = importlib.util.module_from_spec(spec)
     before = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
@@ -153,7 +153,7 @@ def test_the_scan_never_runs_or_imports_the_script(mapper, tmp_path):
     text = f'__import__("os").mknod("{marker}"); fetch("/api/x")'
     assert ("/api/x", "GET") in found(mapper, text)
     assert not marker.exists()
-    source = (ROOT / "api-map" / "map.py").read_text()
+    source = (ROOT / "containers/api-map" / "map.py").read_text()
     assert not re.search(r"\beval\(|\bexec\(|(?<!re\.)compile\(|__import__|importlib|subprocess|os\.system", source)
 
 
@@ -471,4 +471,4 @@ def test_a_target_that_never_answers_exits_not_reached(mapper, capsys):
 
 
 def test_no_pycache_is_left_in_the_build_folder():
-    assert not (ROOT / "api-map" / "__pycache__").exists()
+    assert not (ROOT / "containers/api-map" / "__pycache__").exists()

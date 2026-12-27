@@ -1,6 +1,6 @@
 """The knowledge base (KB) of milestone M7: five weakness classes as typed data, read by `knight.kb` alone.
 
-Each test copies the repository's kb/ into its own folder and reads the copy with `kb.load`, so a test that breaks
+Each test copies the repository's config/kb/ into its own folder and reads the copy with `kb.load`, so a test that breaks
 an entry breaks only its copy. Every refusal is held to its file name and its fixed reason, so a test that wants one
 refusal cannot pass on another.
 
@@ -22,8 +22,8 @@ import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parent.parent
-KB = REPO / "kb"
-SCHEMA = REPO / "schemas" / "kb.schema.json"
+KB = REPO / "config/kb"
+SCHEMA = REPO / "config/schemas" / "kb.schema.json"
 IDS = ["kb-cwe-125", "kb-cwe-134", "kb-cwe-190", "kb-cwe-416", "kb-cwe-787"]
 
 
@@ -34,14 +34,14 @@ def kb() -> ModuleType:
 
 @pytest.fixture
 def root(tmp_path: Path) -> Path:
-    """A copy of the repository's kb/ under its own root, for `kb.load(root)`."""
-    shutil.copytree(KB, tmp_path / "kb")
+    """A copy of the repository's config/kb/ under its own root, for `kb.load(root)`."""
+    shutil.copytree(KB, tmp_path / "config/kb")
     return tmp_path
 
 
 def edit(root: Path, name: str, old: str, new: str) -> None:
     """Replace one line of a copied entry, failing if the line is not there exactly once."""
-    path = root / "kb" / name
+    path = root / "config/kb" / name
     text = path.read_text(encoding="utf-8")
     assert text.count(old) == 1, f"{name} holds {old!r} {text.count(old)} times"
     path.write_text(text.replace(old, new), encoding="utf-8")
@@ -85,7 +85,7 @@ def test_the_five_entries_load_with_their_cwes(kb: ModuleType, root: Path) -> No
 
 
 def test_the_default_root_is_the_checkout(kb: ModuleType) -> None:
-    assert kb.folder() == REPO / "kb"
+    assert kb.folder() == REPO / "config/kb"
     assert sorted(kb.load()) == IDS
 
 
@@ -100,58 +100,58 @@ def test_by_sink_maps_memcpy_to_787_and_125(kb: ModuleType, root: Path) -> None:
 
 
 def test_an_unknown_key_is_refused(kb: ModuleType, root: Path) -> None:
-    with (root / "kb" / "cwe-416.yaml").open("a", encoding="utf-8") as handle:
+    with (root / "config/kb" / "cwe-416.yaml").open("a", encoding="utf-8") as handle:
         handle.write("exploit: x\n")
-    refused(kb, root, "kb/cwe-416.yaml: an unknown key")
+    refused(kb, root, "config/kb/cwe-416.yaml: an unknown key")
 
 
 def test_a_missing_key_is_refused(kb: ModuleType, root: Path) -> None:
     edit(root, "cwe-190.yaml", "build_recipe_id: recipe-c-make\n", "")
-    refused(kb, root, "kb/cwe-190.yaml: a missing key")
+    refused(kb, root, "config/kb/cwe-190.yaml: a missing key")
 
 
 def test_an_id_that_differs_from_its_file_name_is_refused(kb: ModuleType, root: Path) -> None:
     edit(root, "cwe-787.yaml", "id: kb-cwe-787\n", "id: kb-cwe-788\n")
     edit(root, "cwe-787.yaml", "cwe: 787\n", "cwe: 788\n")
-    refused(kb, root, "kb/cwe-787.yaml: an id other than kb- and the file name")
+    refused(kb, root, "config/kb/cwe-787.yaml: an id other than kb- and the file name")
 
 
 def test_a_cwe_that_differs_from_its_id_is_refused(kb: ModuleType, root: Path) -> None:
     edit(root, "cwe-787.yaml", "cwe: 787\n", "cwe: 788\n")
-    refused(kb, root, "kb/cwe-787.yaml: a cwe other than its id's number")
+    refused(kb, root, "config/kb/cwe-787.yaml: a cwe other than its id's number")
 
 
 def test_two_files_with_one_id_are_refused(kb: ModuleType, root: Path) -> None:
-    shutil.copyfile(root / "kb" / "cwe-787.yaml", root / "kb" / "cwe-9999.yaml")
-    refused(kb, root, "kb/cwe-9999.yaml: an id another file holds")
+    shutil.copyfile(root / "config/kb" / "cwe-787.yaml", root / "config/kb" / "cwe-9999.yaml")
+    refused(kb, root, "config/kb/cwe-9999.yaml: an id another file holds")
 
 
 @pytest.mark.parametrize("name", ["mem cpy", "‮memcpy", "mémcpy"], ids=["space", "bidi", "non-ascii"])
 def test_a_sink_name_with_a_space_bidi_or_non_ascii_is_refused(kb: ModuleType, root: Path, name: str) -> None:
     edit(root, "cwe-125.yaml", "[memcpy, ", f"[{json.dumps(name)}, ")
-    assert yaml.safe_load((root / "kb" / "cwe-125.yaml").read_text(encoding="utf-8"))["sink_imports"][0] == name
-    refused(kb, root, "kb/cwe-125.yaml: a value off its pattern")
+    assert yaml.safe_load((root / "config/kb" / "cwe-125.yaml").read_text(encoding="utf-8"))["sink_imports"][0] == name
+    refused(kb, root, "config/kb/cwe-125.yaml: a value off its pattern")
 
 
 @pytest.mark.parametrize("text", ["- format\n- knight-kb/1\n", "knight-kb/1\n", "787\n", "null\n", ""],
                          ids=["list", "string", "number", "null", "empty"])
 def test_non_mapping_yaml_is_refused(kb: ModuleType, root: Path, text: str) -> None:
-    (root / "kb" / "cwe-134.yaml").write_text(text, encoding="utf-8")
-    refused(kb, root, "kb/cwe-134.yaml: not a mapping")
+    (root / "config/kb" / "cwe-134.yaml").write_text(text, encoding="utf-8")
+    refused(kb, root, "config/kb/cwe-134.yaml: not a mapping")
 
 
 def test_duplicate_yaml_keys_are_refused(kb: ModuleType, root: Path) -> None:
     edit(root, "cwe-134.yaml", "policy_id: policy-re-analyze\n",
          "policy_id: policy-re-analyze\npolicy_id: policy-re-analyze\n")
-    refused(kb, root, "kb/cwe-134.yaml: a key held twice")
+    refused(kb, root, "config/kb/cwe-134.yaml: a key held twice")
 
 
 def test_an_oversize_file_and_a_symlink_are_refused(kb: ModuleType, root: Path) -> None:
-    path = root / "kb" / "cwe-416.yaml"
+    path = root / "config/kb" / "cwe-416.yaml"
     text = path.read_text(encoding="utf-8")
     path.write_text(text + "#" * (kb.MAX_BYTES - len(text.encode())) + "\n", encoding="utf-8")
     assert path.stat().st_size == kb.MAX_BYTES + 1
-    refused(kb, root, "kb/cwe-416.yaml: over 16384 bytes")
+    refused(kb, root, "config/kb/cwe-416.yaml: over 16384 bytes")
     path.write_text(text + "#" * (kb.MAX_BYTES - len(text.encode()) - 1) + "\n", encoding="utf-8")
     assert path.stat().st_size == kb.MAX_BYTES
     assert sorted(kb.load(root)) == IDS
@@ -159,14 +159,14 @@ def test_an_oversize_file_and_a_symlink_are_refused(kb: ModuleType, root: Path) 
     outside = root / "cwe-416.yaml"
     path.rename(outside)
     os.symlink(outside, path)
-    refused(kb, root, "kb/cwe-416.yaml: a symlink")
+    refused(kb, root, "config/kb/cwe-416.yaml: a symlink")
 
 
 def test_a_file_that_is_not_yaml_is_refused_and_the_readme_is_not(kb: ModuleType, root: Path) -> None:
-    assert (root / "kb" / "README.md").is_file()
+    assert (root / "config/kb" / "README.md").is_file()
     assert sorted(kb.load(root)) == IDS
-    (root / "kb" / "notes.txt").write_text("x\n", encoding="utf-8")
-    refused(kb, root, "kb/notes.txt: not a .yaml file")
+    (root / "config/kb" / "notes.txt").write_text("x\n", encoding="utf-8")
+    refused(kb, root, "config/kb/notes.txt: not a .yaml file")
 
 
 def test_a_value_off_its_pattern_is_refused(kb: ModuleType, root: Path) -> None:
@@ -182,14 +182,14 @@ def test_a_value_off_its_pattern_is_refused(kb: ModuleType, root: Path) -> None:
                       "sink_imports: [malloc, malloc]\n"),
                      ("sink_imports: [malloc, calloc, realloc, reallocarray, alloca]\n",
                       "sink_imports: [" + ", ".join(f"f{n}" for n in range(33)) + "]\n")]:
-        shutil.rmtree(root / "kb")
-        shutil.copytree(KB, root / "kb")
+        shutil.rmtree(root / "config/kb")
+        shutil.copytree(KB, root / "config/kb")
         edit(root, "cwe-190.yaml", old, new)
-        refused(kb, root, "kb/cwe-190.yaml: a value off its pattern")
+        refused(kb, root, "config/kb/cwe-190.yaml: a value off its pattern")
 
 
 def validator():
-    """A JSON Schema draft 2020-12 validator over schemas/kb.schema.json. jsonschema is a dev requirement; without it
+    """A JSON Schema draft 2020-12 validator over config/schemas/kb.schema.json. jsonschema is a dev requirement; without it
     the test fails, so it can never pass by skipping the check."""
     try:
         import jsonschema

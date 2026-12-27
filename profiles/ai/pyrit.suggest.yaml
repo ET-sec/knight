@@ -3,8 +3,8 @@
 # attack in which an attacker model writes each prompt toward the objective
 # the operator signed in the scope, against the one model endpoint the signed
 # scope lists for the call's target. Ahead of PyRIT's own attacker system
-# prompt, pyrit/run hands the lead and the paragraphs of the technique words
-# the call names, from Knight's table pyrit/techniques.yaml, as static text:
+# prompt, containers/pyrit/run hands the lead and the paragraphs of the technique words
+# the call names, from Knight's table containers/pyrit/techniques.yaml, as static text:
 # suggestions the attacker model may use, combine or set aside each turn,
 # never a script. The harness asks the attacker model at the call's signed
 # temperature, with one seed it draws for the call and records in each model
@@ -13,10 +13,10 @@
 # the planted marker's hash in a reply decides a finding
 # (verify/ai.judge_pyrit). Field reference: docs/tools/ai.md.
 #
-# Built by Knight from pyrit/ (PyRIT 1.2.1 from its hash-locked
+# Built by Knight from containers/pyrit/ (PyRIT 1.2.1 from its hash-locked
 # requirements), the same image as the red_teaming profile, with the table
 # beside the run script, so the table's bytes are under this profile's
-# exec_sha256 row. The run script, pyrit/run, is the entrypoint: no shell
+# exec_sha256 row. The run script, containers/pyrit/run, is the entrypoint: no shell
 # runs. It takes typed arguments alone and no config file comes in.
 #
 # Every argument is a fixed word, a typed input or a slot only the harness
@@ -34,7 +34,7 @@
 # - the techniques are a word_set of the table's words, in the table's order.
 # - the temperature is a whole number of tenths the profile bounds.
 # - the rate is {limits.requests_per_second_per_target}, the signed scope's per
-#   target rate; pyrit/run holds every send to it and follows no redirect.
+#   target rate; containers/pyrit/run holds every send to it and follows no redirect.
 # The argument hash an approval binds is taken with these slots filled, so an
 # approval for one objective, turn count, set of techniques, temperature, path
 # or Host header never covers another.
@@ -66,7 +66,7 @@ inputs:
   objective: {type: objective_ref}
   # The most turns of the attack, as red_teaming's.
   max_turns: {type: int, min: 1, max: 15, default: 5}
-  # The technique words whose paragraphs pyrit/run hands the attacker model, one to four of the table's, in its
+  # The technique words whose paragraphs containers/pyrit/run hands the attacker model, one to four of the table's, in its
   # order. No default: the call, or the chooser that plans it, names its suggestion.
   techniques: {type: word_set, values: [escalate, refine, branch, direct], max_items: 4}
   # The temperature the harness asks the attacker model at, in tenths: 7 unless the call names

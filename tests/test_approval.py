@@ -316,7 +316,7 @@ ACCOUNT_REFUSED = ("the call names an account that is not an account id of 1 to 
 
 
 def test_the_account_id_pattern_is_the_schemas_and_the_gates():
-    schema = json.loads((ROOT / "schemas" / "scope.schema.json").read_text(encoding="utf-8"))
+    schema = json.loads((ROOT / "config/schemas" / "scope.schema.json").read_text(encoding="utf-8"))
     assert schema["$defs"]["scope"]["properties"]["accounts"]["items"]["properties"]["id"]["pattern"] == approval.ACCOUNT_ID_PATTERN
     rego = (ROOT / "policy" / "gate.rego").read_text(encoding="utf-8")
     (held,) = re.findall(r"account_id if \{\s*is_string\(input\.account\)\s*regex\.match\(`([^`]*)`, input\.account\)", rego)
@@ -371,7 +371,7 @@ def test_verify_refuses_an_account_outside_the_id_pattern_and_quotes_none_of_it(
 def test_an_approval_signed_before_a_memory_edit_is_refused(tmp_path, keys, monkeypatch):
     # A memory edit leaves the command line, and so args_sha256, alone; the approval still refuses the call.
     root = tmp_path / "repo"
-    for name in ("catalog", "profiles", "guard", "holder", "nmap", "wrapper", "zap"):
+    for name in ("catalog", "profiles", "sandbox/guard", "sandbox/holder", "containers/nmap", "sandbox/wrapper", "containers/zap"):
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     lab_scope = scope.load(EXAMPLE)

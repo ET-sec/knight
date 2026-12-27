@@ -29,7 +29,7 @@ Gaps that can affect a real test. The full technical list is in the [engineering
 
 ## Reading the results
 
-- A crawl that was cut short can count as tested, and section 7 does not list it. Section 10 of the full report counts the pages each crawl kept, and `knight pages` says when one stopped early.
+- A crawl that was cut short, or a ZAP or port scan that a firewall blocked, can count as tested, and section 7 does not list it. Section 10 of the full report counts the pages each crawl kept, and `knight pages` says when one stopped early.
 - "Verified" means Knight saw the problem again. Check it by hand before you report it.
 - A login page or a filter can make Knight drop a real problem. `knight findings --status dropped` lists them.
 - A repeated request can reach a different server behind the same name. Section 10 shows the addresses.

@@ -1,5 +1,5 @@
 # What a hostile target can steer in the output of the sign-in tool
-# (signin/signin.py --signin), if a reply ever got past the tool's
+# (containers/signin/signin.py --signin), if a reply ever got past the tool's
 # reduction: the headers, cookies, bodies and redirects of its sign-in reply
 # and of its check reply. The tool prints none of them; its one line holds two
 # statuses, two hashes, a byte count, one word of a fixed list and last the

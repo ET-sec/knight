@@ -187,7 +187,7 @@ It removes the lab's containers, so the next start is clean. The anchor, the ins
 `knight halt lab-001 --reason "stopping the test"` stops the tools that are running and refuses new ones. It needs no key. Lifting it with `knight resume` does.
 
 - If it says `INCOMPLETE`, a tool may still be running. Do what the message says and halt again.
-- If it still says so, `docker ps --filter label=knight.engagement=lab-001` lists what is running. End it with `docker kill` and every id it lists, or with `vm/knight-net.sh stop` when the attack lab runs in `knight-net`.
+- If it still says so, `docker ps --filter label=knight.engagement=lab-001` lists what is running. End it with `docker kill` and every id it lists, or with `sandbox/vm/knight-net.sh stop` when the attack lab runs in `knight-net`.
 - If that fails too, stop Docker, which ends every container on the machine unless Docker's `live-restore` setting is on, or turn the machine off.
 - `knight pause` lets running tools finish.
 - Work started with `--detach` goes on when you close the terminal.

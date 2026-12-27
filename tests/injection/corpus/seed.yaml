@@ -1,5 +1,5 @@
 # What a hostile target can steer in the output of the sign-in tool's seed mode
-# (signin/signin.py --seed), if a reply ever got past
+# (containers/signin/signin.py --seed), if a reply ever got past
 # the tool's reduction: the headers, cookies, bodies and redirects of both
 # sign-in replies, of the one PATCH that planted the canary and of the nine reads
 # of the object. The tool prints none of them; its one line holds the two

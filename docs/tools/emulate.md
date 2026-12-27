@@ -12,7 +12,7 @@ The lane is meant to run single, known attacker techniques on a host set aside f
 | [CloudGoat](https://github.com/RhinoSecurityLabs/cloudgoat) | Builds a weak cloud account to practice on |
 | [IAM Vulnerable](https://github.com/BishopFox/iam-vulnerable) | Builds permissions that are weak on purpose, in the identity and access management (IAM) of a cloud account |
 
-An image recipe and an output parser for Invoke-AtomicRedTeam are in the repository ([invoke-atomic/](../../invoke-atomic/README.md)); there is no profile, so nothing starts it. [The roadmap](../roadmap.md) has the lane in milestone M6.
+An image recipe and an output parser for Invoke-AtomicRedTeam are in the repository ([containers/invoke-atomic/](../../containers/invoke-atomic/README.md)); there is no profile, so nothing starts it. [The roadmap](../roadmap.md) has the lane in milestone M6.
 
 ## What Knight does today
 

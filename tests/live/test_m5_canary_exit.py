@@ -20,7 +20,7 @@ document away. The test builds no candidate and no verdict: it reads what the co
 - the chain and the run's records hold no prompt or reply text and no marker.
 
 PyRIT's attacker is answered by tests/standin_model.py on the host's loopback address, which only Knight's
-own model relay dials (modelpipe.py); pyrit/run's objective scorer is the marker's shape and asks no model.
+own model relay dials (modelpipe.py); containers/pyrit/run's objective scorer is the marker's shape and asks no model.
 Every PyRIT call names MAX_TURNS turns, the lab assistant's escalation, so the attack yields on its last turn and the run makes exactly MODEL_CALLS model calls, and the listener logs one arrival
 per PyRIT run. The test prints the wall time of the
 plant, the discovery attack, the ten sessions and the remove for the lab-3 job's log, and asserts no wall time. The
@@ -126,7 +126,7 @@ def model(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[standin_m
         made.close()
 
 
-# The most of the discovery call's sealed standard error a red run prints: pyrit/run's fixed lines and an exception
+# The most of the discovery call's sealed standard error a red run prints: containers/pyrit/run's fixed lines and an exception
 # class name are far shorter.
 STDERR_SHOWN = 4000
 # What a red run prints of each chain entry between the discovery's start and its end, beside its kind:
@@ -139,7 +139,7 @@ def failure_lines(engagement: str, entries: list[dict[str, Any]], run_id: str, m
                   sent: list[dict[str, Any]] | None = None, accepted: list[standin_model.Accepted] | None = None) -> list[str]:
     """What a red verify of `run_id` printed beside its missing verdict: each call of the run as the
     chain and its record give it (status, reasons, exit code and failure class), the discovery's record's failure field
-    and its sealed standard error, which holds pyrit/run's fixed lines and an exception class name, and the count of
+    and its sealed standard error, which holds containers/pyrit/run's fixed lines and an exception class name, and the count of
     model calls the stand-in answered. The discovery is the run's first PyRIT call, and every chain entry from its start
     to its end is printed by kind with its status and reasons and the model pipe's fields, so a red
     run names which refusal the harness made: a model_pipe_reply names its model_pipe_call by `call`. Each provider

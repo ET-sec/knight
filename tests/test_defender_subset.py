@@ -32,7 +32,7 @@ from knight import audit, cli, failure, joust, output, parse, run
 
 ENGAGEMENT = "lab-001"
 NAABU = dict(SCAN, tool="naabu")
-SCHEMA = ROOT / "schemas" / "navigator-layer.schema.json"
+SCHEMA = ROOT / "config/schemas" / "navigator-layer.schema.json"
 # A refused call whose target opens with a formula character and holds a terminal escape: the log guards and cleans it.
 PLANTED = '=HYPERLINK("http://example.com/KNIGHT-SUBSET-91c2")\x1b[31m'
 # The one apostrophe the log puts before a cell that opens with one of these (Decision 9 of the plan).

@@ -7,7 +7,7 @@ A plain `knight lab up` starts neither.
 ## The two services
 
 `oast-listener` is Knight's own callback listener at `knight-oast.lab.test:8888`.
-It is the exact `oast/listener.py` from the repository root, which this folder
+It is the exact `containers/oast/listener.py` from the repository root, which this folder
 copies in as `listener.py`, so what the lab records is byte for byte what the
 parser (`src/knight/parse.py` callback_v1) and the verifier read. It answers
 every request it records with a fixed empty 200 and writes one closed record

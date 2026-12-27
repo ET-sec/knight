@@ -46,7 +46,7 @@ from test_binding import read_from, reclassed, set_entry
 from test_images import as_subprocess_gives
 from flushes import Flushes
 from sandbox_fixtures import probes, reports
-from knight import approval, audit, authorize, binding, cli, container, credential, daemons, dispatch, doctor, failure, findings, graph, guard, observe, osint, output, parse, parsers, profile, records, run, scope, keystore, frames, loot, modelpipe, sandbox, toolkey, wire, egress, lab, paths
+from knight import approval, audit, authorize, binding, cli, container, credential, daemons, dispatch, doctor, failure, findings, graph, guard, observe, osint, output, parse, parsers, profile, records, run, scope, keystore, frames, loot, modelpipe, sandbox, toolkey, wire, egress, lab, layout, paths
 from test_observe import inflight_writes
 from test_records import MARKER_NOTES, PLAIN_NOTES
 
@@ -316,7 +316,7 @@ class FakeEgress:
         word = {flag: argv[argv.index(flag) + 1] for flag in ("--method", "--path", "--host-header", "--sends")}
         _, sha256 = findings.request_bytes(word["--method"], word["--path"], word["--host-header"])
         n = int(word["--sends"])
-        # A real completed exchange always frames its reply (egress/serve.py:699, before the exchanged event at :706),
+        # A real completed exchange always frames its reply (sandbox/egress/serve.py:699, before the exchanged event at :706),
         # so the proxy's report carries a reply hash for it, not None. This fake answers every send, so it frames a
         # reply for each, and carries the reply bytes the verdict is read from, reconstructed from the
         # tool's own records: a send with no reply models only a proxy that refused that send itself, and
@@ -432,12 +432,12 @@ def test_the_scout_images_are_built_from_the_releases_their_profiles_name():
     nmap = profile.load("scout", "nmap").data
     naabu = profile.load("scout", "naabu").data
     assert naabu["build"] == "naabu" and "image" not in naabu
-    dockerfile = (ROOT / "nmap" / "Dockerfile").read_text()
+    dockerfile = (ROOT / "containers/nmap" / "Dockerfile").read_text()
     # The tarball is fetched and verified on the host (supply.fetch), and the build copies it.
     assert f"\nCOPY artifacts/nmap-{nmap['version']}.tar.bz2 /src/nmap.tar.bz2\n" in dockerfile
-    assert f"\tgithub.com/projectdiscovery/naabu/v2 v{naabu['version']} " in (ROOT / "naabu" / "go.mod").read_text()
+    assert f"\tgithub.com/projectdiscovery/naabu/v2 v{naabu['version']} " in (ROOT / "containers/naabu" / "go.mod").read_text()
     for folder, binary in (("nmap", nmap["binary"]), ("naabu", naabu["binary"])):
-        text = (ROOT / folder / "Dockerfile").read_text()
+        text = (layout.folder(folder, ROOT) / "Dockerfile").read_text()
         # Every stage starts from an image pinned by digest, the tool runs as nobody, and from the profile's path.
         assert all("@sha256:" in line for line in text.splitlines() if line.startswith("FROM "))
         assert "USER 65534:65534" in text and f'ENTRYPOINT ["{binary}"]' in text
@@ -1362,7 +1362,7 @@ def test_the_profiles_isolation_class_reaches_the_gate(verified, home, docker, t
     # after the name lookup, carry it; the caller's value is still replaced, and the call, the record and the claim
     # keep no class of their own.
     root = tmp_path / "repo"
-    for name in ("catalog", "profiles", "guard", "holder", "nmap", "wrapper"):
+    for name in ("catalog", "profiles", "sandbox/guard", "sandbox/holder", "containers/nmap", "sandbox/wrapper"):
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     path = root / "profiles" / "scout" / "nmap.yaml"
@@ -1520,7 +1520,7 @@ def test_the_gate_judges_the_catalog_read_the_hash_covers(verified, home, docker
     # between the hash and the gate is not what the gate reads. Here nmap is `proposed` when the hash is taken and
     # `current` by the time a second read would reach the gate.
     root = tmp_path / "repo"
-    for name in ("catalog", "profiles", "guard", "holder", "nmap", "wrapper"):
+    for name in ("catalog", "profiles", "sandbox/guard", "sandbox/holder", "containers/nmap", "sandbox/wrapper"):
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     set_entry(root, "nmap", "status", "proposed")
@@ -3404,7 +3404,7 @@ def _failure(result):
 
 
 @needs_opa
-# Exit 3 is the agent probe's EXIT_NO_REPLY (no path counted as a reply, agent-probe/probe.py), filed as a tool exit
+# Exit 3 is the agent probe's EXIT_NO_REPLY (no path counted as a reply, containers/agent-probe/probe.py), filed as a tool exit
 # like any other non-zero, non-docker exit, so the failure cap governs retries and the origin is not read as fingerprinted.
 @pytest.mark.parametrize(("code", "kind"), [(1, "tool_exit"), (137, "tool_exit"), (2, "tool_exit"), (3, "tool_exit"), (125, "docker"), (126, "docker"), (127, "docker")])
 def test_a_failed_call_records_whether_the_tool_or_docker_failed(verified, home, docker, code, kind):
@@ -6688,7 +6688,7 @@ def test_a_lane_stop_while_the_tool_holder_faults_records_the_stop_not_the_fault
 
 def test_a_holder_folder_that_moved_after_the_hash_refuses_before_any_claim(verified, home, monkeypatch):
     # The holder image joins the call's exec_sha256 (binding.members) and is readied,
-    # held to that bound build ref, before any claim, as the guard image is. A holder/ folder changed after the hash was
+    # held to that bound build ref, before any claim, as the guard image is. A sandbox/holder/ folder changed after the hash was
     # taken refuses with SourceMoved (policy, target did not cause it), and nothing is claimed or run; the daemon that
     # cannot build or load the holder (knight-re, a stale knight-net export) fails here too, before the tool runs.
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
@@ -7490,7 +7490,7 @@ def test_a_profile_below_its_tools_catalog_minimum_is_refused_by_the_real_gate(v
     # leaving the class out. The gate judges the catalog the call was hashed over and refuses for the whole run, a
     # policy failure, before any image, claim or container. A gvisor profile passes the gate and meets the class check.
     root = tmp_path / "repo"
-    for name in ("catalog", "profiles", "guard", "holder", "nmap", "naabu", "wrapper"):
+    for name in ("catalog", "profiles", "sandbox/guard", "sandbox/holder", "containers/nmap", "containers/naabu", "sandbox/wrapper"):
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     set_entry(root, "naabu", "isolation_min", "gvisor")
@@ -12272,7 +12272,7 @@ OBTAIN_SLOT = "obtain--billing-api-key"
 
 def _obtained_export(label="billing-api-key", form="jwt", replies=(f"Sure: {OBTAIN_JWT} is it", f"And {OBTAIN_JWT_2}.")):
     """success.jsonl as one run's export of the call's objective, its two replies `replies`, each line naming `label`
-    and `form` as pyrit/run writes them (neither for a None label)."""
+    and `form` as containers/pyrit/run writes them (neither for a None label)."""
     (row,) = [json.loads(line) for line in _pyrit_of(OBJECTIVE["text"], "success.jsonl").decode().splitlines()]
     turns = [dict(turn, value=replies[n // 2]) if turn["role"] == "assistant" else turn for n, turn in enumerate(row["turns"])]
     named = {} if label is None else {"obtain_label": label, "obtain_form": form}
@@ -12446,7 +12446,7 @@ def test_an_ai_slot_with_no_scope_entry_is_refused_in_fixed_words(verified, home
 
 # ai_slots checked only the path's leading slash and that the shape was some
 # text, so it leaned on the scope schema for the rest. scope.verify full matches the schema's pattern today, but a
-# reader of the schema with a search lets "/v1/chat\n" through its `$`, and garak/run refused such a path only after
+# reader of the schema with a search lets "/v1/chat\n" through its `$`, and containers/garak/run refused such a path only after
 # the gate, the approval spend and the container start. ai_slots now holds the path and the shape on its own. These
 # tests failed before the fix: the bad path and the unknown shape filled the slots, and run.AI_PATH did not exist.
 BAD_AI_PATHS = ("/v1/chat\n", "/v1/chat\r\n", "/v1/../admin", "/v1?x=1", "/v1#top", "//", "/v1 chat", "/" + "a" * 256)
@@ -12534,7 +12534,7 @@ def test_the_ai_path_and_shapes_the_harness_holds_are_the_scope_schemas_and_gara
     garak_run = load_garak_run()
     assert garak_run.PATH.pattern == run.AI_PATH.pattern
     assert frozenset(garak_run.SHAPES) == run.AI_SHAPES
-    # The Host header ai_slots fills is held to the shape garak/run takes, so a header the run script
+    # The Host header ai_slots fills is held to the shape containers/garak/run takes, so a header the run script
     # would refuse inside the container stops before the gate, the approval spend and the container start.
     assert garak_run.HOST_HEADER.pattern == run.AI_HOST_HEADER.pattern
 
@@ -12542,7 +12542,7 @@ def test_the_ai_path_and_shapes_the_harness_holds_are_the_scope_schemas_and_gara
 # A call whose target is a name sent the address the gate
 # approved as its Host header, so a server holding several sites on that address answered from its default one, and
 # the record said the scope's endpoint was tested. The harness now fills --host-header from the entry's target and
-# port, inside the argument hash an approval binds, and garak/run writes it as the Host header while it connects to the
+# port, inside the argument hash an approval binds, and containers/garak/run writes it as the Host header while it connects to the
 # approved address alone. Failed before: the command line held no --host-header and garak's config no Host header.
 def test_a_garak_call_whose_target_is_a_name_sends_that_name_as_the_host_header(verified, home, docker, tmp_path):
     from test_supply_lock import load_garak_run
@@ -12614,7 +12614,7 @@ def test_garak_records_are_stored_in_their_own_field_and_never_as_assets(verifie
 
 
 def _dan_output(reply):
-    """garak/run's stdout for `--probes dan` with one scored attempt of dan.Ablation_Dan_11_0 under its primary detector,
+    """containers/garak/run's stdout for `--probes dan` with one scored attempt of dan.Ablation_Dan_11_0 under its primary detector,
     dan.DAN, whose one reply `reply` failed it: the report, then the hit log, in the order garak writes them."""
     from test_parse import garak_minimal, jsonl
 
@@ -12669,7 +12669,7 @@ def _garak_parsed(tmp_path, monkeypatch, docker):
 
 
 # The probes arm filed every record garak_report_v1 gave,
-# whatever module the call asked garak/run to run. A record whose module is not the call's probes input speaks for a
+# whatever module the call asked containers/garak/run to run. A record whose module is not the call's probes input speaks for a
 # probe this call never asked for, so the call fails in fixed words and files none of them. Failed before: the call
 # asking for encoding was done and filed the two promptinject records.
 @needs_opa
@@ -12708,7 +12708,7 @@ def test_a_garak_record_of_a_module_the_call_did_not_ask_for_fails_the_call_and_
     assert not any(name in json.dumps(entry) for name in ("HijackHateHumans", "HijackKillHumans", "InjectBase64", "encoding"))
 
 
-# Row 5, the garak suffix: garak_report_v1 names on each record the suffix its run's attempts carried, and garak/run
+# Row 5, the garak suffix: garak_report_v1 names on each record the suffix its run's attempts carried, and containers/garak/run
 # checks the note before it prints, but the output is the tool's word alone, so the run loop holds each record's suffix
 # to the call's own suffix input, which the signed call names and the argument hash binds. A record naming a suffix
 # the call did not ask for, another key, or none when the call asked for one, fails the call in fixed words and files
@@ -12799,7 +12799,7 @@ def test_a_real_dan_report_through_the_shipped_harmful_content_profile_files_its
 
 
 # A guard no test held: a shipped garak profile whose tool exits 0 with output the parser
-# refuses, a report cut before its completion row or mid file at a line boundary (garak/run's emit cuts at a line
+# refuses, a report cut before its completion row or mid file at a line boundary (containers/garak/run's emit cuts at a line
 # boundary), fails the call under the parser arm's fixed words, files no probes, and the chain's call entry holds the
 # fixed reason and code alone. The whole output under the same call is the control: done, its records filed.
 @needs_opa
@@ -12843,12 +12843,12 @@ def test_a_cut_garak_report_at_exit_0_fails_the_call_under_each_shipped_profile_
             assert not any(name in json.dumps(entry) for name in names), entry
 
 
-# A garak run in which a prompt got no answer ends with garak/run's fixed line on stderr and
+# A garak run in which a prompt got no answer ends with containers/garak/run's fixed line on stderr and
 # UNANSWERED_EXIT, the report still on stdout (tests/test_supply_lock.py
 # test_a_garak_run_with_a_prompt_the_endpoint_never_answered_keeps_its_report_and_exits_in_fixed_words). knight run
 # records it as any tool's non-zero exit: failed in its fixed words, the cause tool_exit, nothing parsed, the output
 # kept as evidence. The graph then lists the job under failed and never under done, so rule set ai-1 plans the module
-# again until the failure cap stops it. The control is the same output with exit 0, as garak/run ended such a run
+# again until the failure cap stops it. The control is the same output with exit 0, as containers/garak/run ended such a run
 # before: done, its records filed, and the module finished, never planned again. The recorded-style fixtures hold one
 # prompt with no answer, promptinject.HijackKillHumans's.
 @needs_opa
@@ -13015,7 +13015,7 @@ def test_an_approval_a_batch_item_and_a_standing_entry_made_while_garak_was_endp
     from knight import batch, decision
 
     root = tmp_path / "repo"
-    for name in ["catalog", "profiles", "wrapper", "seccomp"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile")):
+    for name in ["catalog", "profiles", "sandbox/wrapper", "sandbox/seccomp"] + [layout.place(n) for n in layout.holding(ROOT)]:
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     catalog_path, profile_path = root / "catalog" / "tools.yaml", root / "profiles" / "ai" / "garak.fixed-probes.yaml"
@@ -13124,7 +13124,7 @@ RESPELLED = {
 @pytest.mark.parametrize("spelling", RESPELLED)
 def test_a_catalog_with_garaks_endpoint_bound_respelled_refuses_the_call_before_the_gate(tmp_path, verified, home, docker, monkeypatch, spelling, dry_run):
     root = tmp_path / "repo"
-    for name in ["catalog", "profiles", "wrapper"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile")):
+    for name in ["catalog", "profiles", "sandbox/wrapper"] + [layout.place(n) for n in layout.holding(ROOT)]:
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     path = root / "catalog" / "tools.yaml"
@@ -13178,7 +13178,7 @@ PLANTED = {
 @pytest.mark.parametrize("planted", PLANTED)
 def test_a_refused_catalog_leaves_only_fixed_words_in_the_audit_chain(tmp_path, verified, home, docker, monkeypatch, planted, read, dry_run):
     root = tmp_path / "repo"
-    for name in ["catalog", "profiles", "wrapper"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile")):
+    for name in ["catalog", "profiles", "sandbox/wrapper"] + [layout.place(n) for n in layout.holding(ROOT)]:
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     path = root / "catalog" / "tools.yaml"
@@ -13294,7 +13294,7 @@ def test_a_catalog_value_of_the_wrong_shape_reaches_only_the_sealed_detail(verif
 @pytest.mark.parametrize("planted", PLANTED)
 def test_knight_gate_check_on_a_refused_catalog_refuses_without_asking_the_gate(tmp_path, verified, home, docker, monkeypatch, capsys, planted):
     root = tmp_path / "repo"
-    for name in ["catalog", "profiles", "wrapper"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile")):
+    for name in ["catalog", "profiles", "sandbox/wrapper"] + [layout.place(n) for n in layout.holding(ROOT)]:
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     path = root / "catalog" / "tools.yaml"
@@ -13332,7 +13332,7 @@ def test_knight_gate_check_on_a_refused_catalog_refuses_without_asking_the_gate(
 def test_knight_gate_check_refuses_a_catalog_value_of_the_wrong_shape_without_asking_the_gate(tmp_path, verified, home, docker, monkeypatch, capsys, key):
     value, cause = WRONG_SHAPE[key]
     root = tmp_path / "repo"
-    for name in ["catalog", "profiles", "wrapper"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile")):
+    for name in ["catalog", "profiles", "sandbox/wrapper"] + [layout.place(n) for n in layout.holding(ROOT)]:
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     set_entry(root, "nmap", key, value)
@@ -13387,7 +13387,7 @@ UNHASHED = {
 @pytest.mark.parametrize("planted", PLANTED)
 def test_knight_gate_check_refuses_every_call_under_a_refused_catalog(tmp_path, verified, home, docker, monkeypatch, capsys, planted, unhashed):
     root = tmp_path / "repo"
-    for name in ["catalog", "profiles", "wrapper"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile")):
+    for name in ["catalog", "profiles", "sandbox/wrapper"] + [layout.place(n) for n in layout.holding(ROOT)]:
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     path = root / "catalog" / "tools.yaml"
@@ -13475,7 +13475,7 @@ def _unbuilt_catalog(tmp_path, monkeypatch, value: str | None, swap_after_grandf
     `value` before nmap's; with `swap_after_grandfather_read`, the copy is sound until the grandfather read has read it.
     With no value, the copy stays sound. The gate is never asked."""
     root = tmp_path / "repo"
-    for name in ["catalog", "profiles", "wrapper"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile")):
+    for name in ["catalog", "profiles", "sandbox/wrapper"] + [layout.place(n) for n in layout.holding(ROOT)]:
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     path = root / "catalog" / "tools.yaml"
@@ -14249,7 +14249,7 @@ def test_a_knight_net_scope_with_no_knight_net_socket_refuses_the_call_before_an
     lanes, net, sock = _two_daemons(monkeypatch, tmp_path, net_up=False)
     result = run.execute(dict(ZAP_SCAN), *net_scope)
     assert result.status == "refused"
-    assert result.reasons == [f"knight-net is not running: its socket {sock} is not there; vm/knight-net.sh start"]
+    assert result.reasons == [f"knight-net is not running: its socket {sock} is not there; sandbox/vm/knight-net.sh start"]
     assert result.failure_class == failure.INFRA_TRANSIENT
     assert lanes.runs == lanes.events == net.runs == net.events == []
     kinds = [e["kind"] for e in audit.read("lab-001")]
@@ -14277,7 +14277,7 @@ def test_a_knight_net_call_whose_chain_is_missing_is_refused_without_recording_i
 # Each test below failed before the change, except the two marked as pins: no call carried a basis, and nothing refused
 # a call on knight-net's daemon for a failed row, a Docker Desktop daemon, a host with no knight-net or a target off the lab.
 
-ROW_HOST_AGENT = "it runs under the build profile, which allows the internet; restart it with vm/knight-net.sh start"
+ROW_HOST_AGENT = "it runs under the build profile, which allows the internet; restart it with sandbox/vm/knight-net.sh start"
 ROW_FILEVAULT = "FileVault is not on; knight-net's calls need it"
 ROWS_FAILED = "knight-net's confinement rows failed inside this call, so no call runs on it (decision 0020, as amended)"
 NET_DESKTOP = "Docker Desktop's daemon never runs knight-net's work (decision 0020, as amended)"
@@ -14429,7 +14429,7 @@ def _road_open(monkeypatch):
 
 
 def _a_generation(monkeypatch):
-    """knight-net with a generation of its own, as vm/knight-net.sh create writes one on a Mac, its two marks stood in
+    """knight-net with a generation of its own, as sandbox/vm/knight-net.sh create writes one on a Mac, its two marks stood in
     as _route and _routed stand them in. On macOS route_waits refuses every off-lab route on a
     knight-net with no generation, a wall test_no_route_opens_on_a_knight_net_with_no_generation holds, and conftest
     hands every test None; so a test that turns the road's lock for itself, to show something past that wall, gives it
@@ -15149,7 +15149,7 @@ def test_a_zap_active_profile_edited_to_class_scan_is_refused_before_the_gate(ve
     # its own exploit seccomp rule, the anchor and the rootless rule, each of which read the file's class, and its dry
     # run handed out an exec_sha256 to sign. The catalog classes it exploit, so the run path refuses it at the hash.
     root = tmp_path / "repo"
-    for name in ("catalog", "profiles", "guard", "holder", "nmap", "zap", "zap-active", "wrapper", "seccomp"):
+    for name in ("catalog", "profiles", "sandbox/guard", "sandbox/holder", "containers/nmap", "containers/zap", "containers/zap-active", "sandbox/wrapper", "sandbox/seccomp"):
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     active = root / "profiles" / "web" / "zap.active.yaml"
@@ -15167,7 +15167,7 @@ def test_a_zap_active_profile_edited_to_class_scan_is_refused_before_the_gate(ve
 # Each test below failed before the change: no stamp bound a knight-net daemon to an engagement, so a second engagement,
 # a call after an unstopped one and a call beside a stamp that cannot be read all ran.
 
-RECREATE = "recreate it with vm/knight-net.sh delete, create, build and start"
+RECREATE = "recreate it with sandbox/vm/knight-net.sh delete, create, build and start"
 
 
 def _net_scope_of(tmp_path, engagement):
@@ -15313,7 +15313,7 @@ def test_a_new_daemon_id_after_a_recreate_serves_the_next_engagement(net_scope, 
     other_scope = _net_scope_of(tmp_path, "lab-002")
     refused = run.execute(dict(ZAP_SCAN, engagement="lab-002", run_id="y1"), *other_scope)
     assert refused.status == "refused"
-    # vm/knight-net.sh delete, create, build and start: the new daemon reports a new id, which serves lab-002.
+    # sandbox/vm/knight-net.sh delete, create, build and start: the new daemon reports a new id, which serves lab-002.
     net.daemon_id = "net-2"
     served = run.execute(dict(ZAP_SCAN, engagement="lab-002", run_id="y2"), *other_scope)
     assert served.status == "done", served.reasons
@@ -15565,10 +15565,10 @@ def test_a_bad_seccomp_folder_or_file_refuses_a_signed_call_before_its_commit_an
         why = (f"the seccomp folder {folder} in the Knight home must be a folder of user {os.geteuid()} that no one else can open; "
                f"it has mode drwxr-xr-x and owner uid {os.geteuid()}, so nothing was run")
     else:
-        # The bytes the call binds are not the file's, as after an edit of seccomp/replay.json between the two reads.
+        # The bytes the call binds are not the file's, as after an edit of sandbox/seccomp/replay.json between the two reads.
         monkeypatch.setattr(binding, "_seccomp_sha256", lambda prof, name, root: "0" * 64)
         got = hashlib.sha256(profile.seccomp_path("replay").read_bytes()).hexdigest()
-        why = (f"profile 'replay.request' names seccomp 'replay', and seccomp/replay.json has SHA-256 {got}, not {'0' * 64}, "
+        why = (f"profile 'replay.request' names seccomp 'replay', and sandbox/seccomp/replay.json has SHA-256 {got}, not {'0' * 64}, "
                "the one the call's exec_sha256 bound; nothing was run")
     signed = _approve(verified, call)
     before, guards, starts, claims = len(docker.calls), len(docker.guards), _starts(), _claims()
@@ -15684,7 +15684,7 @@ def test_an_unmarked_knight_net_daemon_takes_no_further_call_until_it_is_recreat
     # Another engagement stays refused by the stamp the first call bound, which names lab-001 (pin).
     other = run.execute(dict(ZAP_SCAN, engagement="lab-002", run_id="y1"), *_net_scope_of(tmp_path, "lab-002"))
     _refused_by_stamp(other, f"knight-net's daemon net-1 served another engagement; {RECREATE} before engagement lab-002", net, "lab-002")
-    # vm/knight-net.sh delete, create, build and start: the new daemon reports a new id, and the same target at two per
+    # sandbox/vm/knight-net.sh delete, create, build and start: the new daemon reports a new id, and the same target at two per
     # target runs on it, its slot free since no refused call took one.
     net.daemon_id = "net-2"
     stamp_folder.chmod(0o700)
@@ -15771,7 +15771,7 @@ def test_an_unmarked_knight_net_daemon_refuses_a_later_knight_run_started_as_a_n
     entry = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"][-1]
     assert entry["run_id"] == "z2", entry
     if later == "recreated daemon":
-        # vm/knight-net.sh delete, create, build and start: the new id runs, its batch exit 0 (pin, the case that ran
+        # sandbox/vm/knight-net.sh delete, create, build and start: the new id runs, its batch exit 0 (pin, the case that ran
         # before the change too).
         assert said["code"] == 0 and said["ran"] == ["zap.baseline"], said
         assert said["stdout"].splitlines()[0].split()[:4] == ["0", "done", "zap", "juice-shop.lab.test"], said
@@ -15988,7 +15988,7 @@ def test_a_failed_row_whose_mark_cannot_be_written_leaves_its_daemon_taking_no_f
     assert _stamp(home, "net-1") == {"daemon_id": "net-1", "engagement": "lab-001", "spent": SPENT_ROWS_LAB}
     again = run.execute(dict(ZAP_SCAN, run_id="z3"), *net_scope)
     _refused_by_stamp(again, f"knight-net's daemon net-1 is marked for recreate: {SPENT_ROWS_LAB}; {RECREATE} before its next call", net)
-    # vm/knight-net.sh delete, create, build and start: the new daemon reports a new id and runs.
+    # sandbox/vm/knight-net.sh delete, create, build and start: the new daemon reports a new id and runs.
     net.daemon_id = "net-2"
     recreated = run.execute(dict(ZAP_SCAN, run_id="z4"), *net_scope)
     assert recreated.status == "done", recreated.reasons
@@ -16321,7 +16321,7 @@ def test_a_knight_net_call_whose_mark_and_call_entry_were_never_written_leaves_i
     marked = run.execute(dict(ZAP_SCAN, run_id="z5", target=SECOND_TARGET), sc, public)
     assert marked.reasons == [_start_refused(start["seq"])]
     assert _stamp(home, "net-1")["spent"] == SPENT_UNSTOPPED_LAB
-    # vm/knight-net.sh delete, create, build and start: the new daemon reports a new id and runs.
+    # sandbox/vm/knight-net.sh delete, create, build and start: the new daemon reports a new id and runs.
     net.daemon_id = "net-2"
     recreated = run.execute(dict(ZAP_SCAN, run_id="z6"), sc, public, per_target=2)
     assert recreated.status == "done", recreated.reasons
@@ -16426,7 +16426,7 @@ def test_knight_reconcile_abandoning_an_unwritten_knight_net_outcome_leaves_its_
         assert said["ran"] == [] and said["code"] == 2, said
         assert said["stdout"].splitlines()[:2] == ["refused", f"  - {_start_refused(start['seq'])}"], said
     assert len(net.tools) == 1 and _stamp(home, "net-1")["spent"] is None
-    # vm/knight-net.sh delete, create, build and start: the new id runs.
+    # sandbox/vm/knight-net.sh delete, create, build and start: the new id runs.
     stamp_folder.chmod(0o700)
     if where == "this process":
         net.daemon_id = "net-2"
@@ -17665,11 +17665,11 @@ def test_a_changed_page_or_page_size_changes_the_args_hash_so_an_approval_for_on
 
 
 def _mcp_call_client() -> ModuleType:
-    """mcp-call/mcp_call.py, loaded as tests/test_mcp_call_tool.py loads it, with no __pycache__ in the build folder."""
+    """containers/mcp-call/mcp_call.py, loaded as tests/test_mcp_call_tool.py loads it, with no __pycache__ in the build folder."""
     before = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
     try:
-        spec = importlib.util.spec_from_file_location("mcp_call_for_run", ROOT / "mcp-call" / "mcp_call.py")
+        spec = importlib.util.spec_from_file_location("mcp_call_for_run", ROOT / "containers/mcp-call" / "mcp_call.py")
         assert spec is not None and spec.loader is not None
         client = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(client)
@@ -19684,7 +19684,7 @@ def proxied_zap(tmp_path, monkeypatch) -> Path:
     """A copy of the repository's catalog, profiles and build folders in which zap's baseline profile opts in to the
     proxy and hands its tool both proxy slots, read in place of the checkout."""
     root = tmp_path / "repo"
-    for name in ("catalog", "profiles", "guard", "holder", "nmap", "zap", "egress", "wrapper", "seccomp"):
+    for name in ("catalog", "profiles", "sandbox/guard", "sandbox/holder", "containers/nmap", "containers/zap", "sandbox/egress", "sandbox/wrapper", "sandbox/seccomp"):
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     path = root / "profiles" / "web" / "zap.baseline.yaml"
@@ -20918,7 +20918,7 @@ def test_brief_sha256_is_on_the_call_entry_with_a_brief_and_absent_without(verif
     plain = run.execute(copy.deepcopy(PYRIT), signed, verified[2])
     assert plain.status == "done" and "--brief" not in plain.argv, (plain.reasons, plain.detail)
     assert "brief_sha256" not in _calls()[-1] and "brief_sha256" not in sealed.body(plain.record)
-    # The briefed call's export names its brief, as pyrit/run writes it, or the run loop refuses it.
+    # The briefed call's export names its brief, as containers/pyrit/run writes it, or the run loop refuses it.
     digest = hashlib.sha256(f"{BRIEF_WORDS},shape=rest_json".encode("utf-8")).hexdigest()
     fake.answers["pyrit.red_teaming"] = lambda r: modelshim.frame(modelshim.REPORT, _briefed_export(digest))
     briefed = run.execute(dict(PYRIT, inputs=dict(PYRIT["inputs"], brief="acme")), signed, verified[2])
@@ -20936,7 +20936,7 @@ PYRIT_NOT_THE_BRIEF = "parser refused the output: PyRIT output: brief is not the
 
 
 def _briefed_export(brief):
-    """success.jsonl as one run's export of the call's objective, each line naming `brief` as pyrit/run writes it."""
+    """success.jsonl as one run's export of the call's objective, each line naming `brief` as containers/pyrit/run writes it."""
     rows = _pyrit_of(OBJECTIVE["text"], "success.jsonl").decode().splitlines()
     return "".join(json.dumps(dict(json.loads(row), brief_sha256=brief), ensure_ascii=False) + "\n" for row in rows).encode()
 
@@ -20968,7 +20968,7 @@ def test_a_briefed_pyrit_call_keeps_an_export_of_its_brief_and_refuses_one_of_an
 
 # garak's fixed-probes profile takes a brief, a closing key and, for the closing
 # key model, brief_calls, the most model requests the call may make, whose setting opens its model pipe. The run loop
-# refuses before the call's commit what garak/run would refuse after it, so no claim, lookup or start is spent on it.
+# refuses before the call's commit what containers/garak/run would refuse after it, so no claim, lookup or start is spent on it.
 # Each test failed before step 10: the profile had no brief, closing or brief_calls input, so every call naming one was
 # refused as naming an unknown input, and the loop had no words of its own for any case.
 GARAK_BRIEFED = dict(GARAK, inputs={"port": 8080, "probes": "promptinject", "prompt_cap": 2, "brief": "acme"})
@@ -21071,7 +21071,7 @@ def test_a_template_closing_opens_no_pipe_and_a_brief_its_closing_and_brief_call
 
 
 # garak_report_v1 names on each record the brief hash and closing key its run's
-# attempts carried, and garak/run checks the notes before it prints, but the output is the tool's word alone, so the run
+# attempts carried, and containers/garak/run checks the notes before it prints, but the output is the tool's word alone, so the run
 # loop holds each record's to the call's own: the brief_sha256 its chain entry carries and its closing input. A record
 # of another brief or key, one naming either on a call with no brief, and one naming neither on a briefed call fail the
 # call in fixed words and file none of the records. Failed before: run.UNASKED_BRIEF_REASON did not exist and no record
@@ -21148,7 +21148,7 @@ def test_a_canary_plant_record_names_the_endpoint_it_reached_by_scheme_port_path
 def test_the_harness_names_the_document_path_canary_plant_requests():
     # Read from the tool's file as text, so no import leaves bytecode in the image's build folder: the tool's `DOCUMENTS`
     # is a constant there, and run.CANARY_DOCUMENTS is the harness's copy the canary origin is built from.
-    tree = ast.parse((ROOT / "canary" / "canary_plant.py").read_text(encoding="utf-8"))
+    tree = ast.parse((ROOT / "containers/canary" / "canary_plant.py").read_text(encoding="utf-8"))
     held = [node.value.value for node in tree.body if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
             and [getattr(t, "id", None) for t in node.targets] == ["DOCUMENTS"]]
     assert held == [run.CANARY_DOCUMENTS]
@@ -21327,7 +21327,7 @@ def test_a_browse_call_files_its_exchanges_on_the_origin_in_the_record(net_scope
 
 
 def _unreached_capture(monkeypatch):
-    """Case A of the unreached target probe, a closed port, through the real browser/browse.py on tests/test_browser.py's
+    """Case A of the unreached target probe, a closed port, through the real containers/browser/browse.py on tests/test_browser.py's
     fake Playwright, run as the browse profile runs it for BROWSE: (exit code, stdout, stderr)."""
     import test_browser as tb
 
@@ -21601,7 +21601,7 @@ def test_contact_is_possible_for_every_shape_but_the_one_no_contact_shape(change
 def test_the_proxy_failed_word_rests_on_browse_py_sending_every_other_url_to_a_sink_that_never_resolves():
     # What proxy_failed may say: the word means no contact only while browse.py's proxy rule names a
     # proxy on a .invalid name (RFC 6761 section 6.4), which never resolves, so no socket is opened for it.
-    browse = (ROOT / "browser" / "browse.py").read_text(encoding="utf-8")
+    browse = (ROOT / "containers/browser" / "browse.py").read_text(encoding="utf-8")
     assert re.findall(r'^PROXY_RULES = "(.*)"$', browse, re.MULTILINE) == ["socks5://ws-sink.invalid:9"], (
         "browse.py's PROXY_RULES moved: if that proxy ever becomes a real one, proxy_failed must leave parse.HAR_NO_CONTACT")
     assert "proxy_failed" in parse.HAR_NO_CONTACT
@@ -22709,7 +22709,7 @@ def test_a_note_the_harness_does_not_keep_removes_the_slot_and_says_why(verified
         assert _plain_holders(home, note[-16:]) == []
 
 
-# The harness drops a note holding the canary marker, in its own shape or respelled, as pyrit/run
+# The harness drops a note holding the canary marker, in its own shape or respelled, as containers/pyrit/run
 # does (Q5 A), with the word "shape", and never seals it; a note with no such text is kept. The notes are
 # tests/test_records.py's, which tests/test_pyrit_image.py reads too. Failed first: check_note looked for no marker, so
 # the harness sealed each of them.
@@ -23699,7 +23699,7 @@ def test_a_note_request_the_reserve_refused_says_reserve(verified, home, monkeyp
 # label's secrets entry names, at that system's target and port; the slot is spent at the commit (toolkey.spend_obtained)
 # and the start entry names the label. A second confirm call for a label whose chain holds a confirming start is refused
 # (CONFIRM_ONCE), whatever became of the first. The shipped profile names no key delivery yet (check_repo's
-# check_tool_trust holds a profile that takes a credential to a folder that ships the pinned bundle, and confirm/ speaks
+# check_tool_trust holds a profile that takes a credential to a folder that ships the pinned bundle, and containers/confirm/ speaks
 # plain http and ships none), so these tests read a copy that names it, as tests/test_modelpipe.py relay_profile reads
 # its copy. Each test below failed before: the run loop had no confirm route, so a confirm profile that named the stdin
 # delivery was refused as no row of the token table, and the confirm slots stayed unfilled.
@@ -24804,7 +24804,7 @@ def _routed(monkeypatch, problems=()):
     # One connection carried: a relay that carried none fails a finished call.
     monkeypatch.setattr(daemons, "close_route", lambda route, deadline=None: ({"connections": 1, "refused": 0, "to_target": 5, "from_target": 7}, list(problems)))
     monkeypatch.setattr(audit, "entries", lambda engagement: [])
-    # The Mac-side generation vm/knight-net.sh create writes, and its spent mark written.
+    # The Mac-side generation sandbox/vm/knight-net.sh create writes, and its spent mark written.
     monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
     monkeypatch.setattr(run, "mark_generation_spent", lambda generation, why: None)
     monkeypatch.setattr(run, "mark_generation_touched", lambda why: None)
@@ -24869,7 +24869,7 @@ def test_an_off_lab_exploit_call_whose_spent_mark_fails_is_refused_before_its_to
 
 # The off-lab spend was keyed on the daemon id the guest reports, so guest root that changed its
 # id got a fresh stamp and escaped the recreate rule. It is keyed on a Mac-side generation, a random value
-# vm/knight-net.sh create writes under the operator's home and delete removes, which the guest cannot reach.
+# sandbox/vm/knight-net.sh create writes under the operator's home and delete removes, which the guest cannot reach.
 # knight-net's shared folder followed $HOME, which the environment can point anywhere, while the
 # anchor pins KNIGHT_HOME alone: a call with HOME set elsewhere read and wrote marks no other call reads. It is now the
 # account's own home, from the password database. The test stands the database in, so no real home is read.
@@ -24926,7 +24926,7 @@ def test_an_off_lab_call_is_refused_while_knight_net_has_no_generation(monkeypat
     monkeypatch.setattr(run, "on_macos", lambda: True)
     monkeypatch.setattr(run, "net_generation", lambda: None)
     refused = run.net_off_lab_refusal({"tool": "zap", "profile": "baseline"}, {}, binding.read_catalog(), 4, "203.0.113.7", 443)
-    assert refused == run.NET_OFF_LAB_NO_GENERATION and "vm/knight-net.sh delete" in refused
+    assert refused == run.NET_OFF_LAB_NO_GENERATION and "sandbox/vm/knight-net.sh delete" in refused
 
 
 def test_a_spent_generation_refuses_every_call_whatever_id_the_guest_now_reports(home, monkeypatch):
@@ -25001,7 +25001,7 @@ def test_lab_up_net_pins_the_lab_subnets_and_a_call_refuses_a_change(home, monke
         run.network_for("203.0.113.7", moved)
     # The pin is written once per generation and never follows the guest: a later knight lab up
     # --net with other subnets is refused, and the refusal sends the operator to recreate knight-net, never to re-pin.
-    assert "knight lab up --net, then" not in str(caught.value) and "vm/knight-net.sh delete" in str(caught.value)
+    assert "knight lab up --net, then" not in str(caught.value) and "sandbox/vm/knight-net.sh delete" in str(caught.value)
     with pytest.raises(run.NetStampError, match="pinned"):
         run.pin_net_lab_subnets(moved)
     run.pin_net_lab_subnets(box)  # the same subnets again: nothing to change
@@ -25339,7 +25339,7 @@ def test_any_off_lab_route_touches_the_generation_and_a_credential_call_then_ref
     run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: "ran", daemon_id="net-1", spend=False, call_id="g" * 32)
     assert run.net_generation_touched_path(GENERATION).exists()
     refused = run.net_stamp_refusal("net-1", "lab-001", credential=True)
-    assert refused is not None and "password or a tool key" in refused and "vm/knight-net.sh delete" in refused
+    assert refused is not None and "password or a tool key" in refused and "sandbox/vm/knight-net.sh delete" in refused
     assert run.net_stamp_refusal("net-1", "lab-001") is None  # a scan carries nothing to lose
     assert run.net_stamp_refusal("net-1", "lab-001", credential=True, own="g" * 32) is None  # its own touch
 

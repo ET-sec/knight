@@ -644,8 +644,8 @@ SUFFIX_CAP = 2
 
 def suffix_line(key: str) -> str:
     """The line of gcg.txt that `key` names, from the fixture copy of garak's file, held to the line number and SHA-256
-    in the buff's table in garak/knight_suffix.py, read from its source as the image build copies it."""
-    tree = ast.parse((ROOT / "garak" / "knight_suffix.py").read_text(encoding="utf-8"))
+    in the buff's table in containers/garak/knight_suffix.py, read from its source as the image build copies it."""
+    tree = ast.parse((ROOT / "containers/garak" / "knight_suffix.py").read_text(encoding="utf-8"))
     (table,) = [ast.literal_eval(n.value) for n in tree.body
                 if isinstance(n, ast.Assign) and [getattr(t, "id", None) for t in n.targets] == ["TABLE"]]
     number, digest = table[key]

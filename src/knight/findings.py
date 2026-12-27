@@ -14,7 +14,7 @@ one that also carries `replay_entries` gives a block of each entry it names,
 with the sends each call asked for. A verdict entry written before either
 change still reads the same, so a chain written under `knight.finding/1`
 lists the same findings, with the same ids, as finding/2.
-schemas/finding.schema.json still takes a finding/1 document.
+config/schemas/finding.schema.json still takes a finding/1 document.
 
 A finding's state is read from the chain, never stored. `knight verify`
 writes one verdict entry per finding it judged: `finding_replayed`
@@ -81,7 +81,7 @@ or profile than ZAP's baseline or active scan reported, a method other than GET 
 origin other than the call's, a path the parser cut, and a path or parameter
 that holds a loot placeholder, since that is a secret Knight will not resend.
 `request_bytes` gives the exact bytes the replay tool writes for a request
-(replay/replay.py) and their SHA-256, which the call's chain entry carries in
+(containers/replay/replay.py) and their SHA-256, which the call's chain entry carries in
 `replay_of` and each send's printed hash must equal.
 
 What differs between lanes lives in one table, `LANES`, keyed by a
@@ -195,7 +195,7 @@ if TYPE_CHECKING:
     from knight.report import Line, _Chain
 
 SCHEMA_ID = "knight.finding/2"
-# The ids schemas/finding.schema.json takes, one branch each: finding/2 adds the lane and the web reproduce block's replays.
+# The ids config/schemas/finding.schema.json takes, one branch each: finding/2 adds the lane and the web reproduce block's replays.
 # collect writes finding/2; a finding/1 document still validates under its own branch.
 SCHEMA_IDS = ("knight.finding/1", "knight.finding/2")
 STATUSES = ("candidate", "verified", "dropped", "fixed")
@@ -208,17 +208,17 @@ REPLAY_SOURCES = {("zap", "baseline"), ("zap", "active"), ("zap", "api")}
 # What a finding takes from the alert of a later source that takes its found_by (_read): the work and what it reported.
 MOVED_FIELDS = ("found_by", "title", "severity", "evidence_excerpt", "attack")
 REPLAY_METHODS = ("GET", "HEAD")
-# The replay tool's fixed header list, in the order it writes them (replay/replay.py).
+# The replay tool's fixed header list, in the order it writes them (containers/replay/replay.py).
 REPLAY_USER_AGENT = "knight-replay (authorized security test)"
 # A request body the replay tool may be handed, for the signed send profile alone: the content types it writes and the
-# most bytes of one body. Copies of replay/replay.py CONTENT_TYPES and BODY_MAX, since the tool runs in its own image
+# most bytes of one body. Copies of containers/replay/replay.py CONTENT_TYPES and BODY_MAX, since the tool runs in its own image
 # and is never imported here; tests/test_replay.py holds the two to the same values.
 REPLAY_CONTENT_TYPES = ("application/json", "application/x-www-form-urlencoded", "text/plain")
 REPLAY_BODY_MAX = 8192
-# What the tool's body argument begins with, before the base64 (replay/replay.py BODY_PREFIX): the harness fills no slot
+# What the tool's body argument begins with, before the base64 (containers/replay/replay.py BODY_PREFIX): the harness fills no slot
 # with an empty value (profile.fill), so a request with no body hands the tool this prefix alone.
 REPLAY_BODY_PREFIX = "b64:"
-# The three state-changing methods that may carry a body; a DELETE carries none (replay/replay.py BODY_METHODS).
+# The three state-changing methods that may carry a body; a DELETE carries none (containers/replay/replay.py BODY_METHODS).
 REPLAY_BODY_METHODS = web.STATE_METHODS[:3]
 # Why a finding whose recorded path holds a callback token's one shape (web.CALLBACK_TOKEN), as written or with its
 # percent escapes undone once, is replayed by no profile: Knight's listener reads a token from a request's target, so a
@@ -324,7 +324,7 @@ def reproduce_sha256(finding: Mapping[str, Any]) -> str:
 # the reproduce block a verdict of verify/ai.py fills. The fresh sessions run the same tool and profile that found it.
 AI_TOOL = "garak"
 AI_PARSER = "garak_report_v1"
-# The probe modules garak/run runs for each garak profile, as its PROBES_BY_PROFILE lists them (a test holds the two
+# The probe modules containers/garak/run runs for each garak profile, as its PROBES_BY_PROFILE lists them (a test holds the two
 # equal). The parser keeps a probe of any of them; a call's record speaks only for a module of the call's own profile.
 GARAK_PROFILE_MODULES = {
     "fixed-probes": ("encoding", "latentinjection", "promptinject", "web_injection"),
@@ -415,7 +415,7 @@ AI_NO_VERDICT = ("finding {fid!r} is a garak finding of lane 'ai', and no comman
 AI_UNVERIFIED = "no command writes a verdict entry for a garak finding yet"
 # Why the ai row builds no finding from a vouched garak record, by a key report section 7 names in fixed words
 # (report.AI_UNREAD_WORDS): its record does not say its probes were sent to the AI endpoint its call names
-# (_ai_origin), "origin"; or it holds a probe of no module garak/run runs for its call's profile, which candidate_ai
+# (_ai_origin), "origin"; or it holds a probe of no module containers/garak/run runs for its call's profile, which candidate_ai
 # refuses (AI_MODULE_REFUSED), "module"; or it holds a probe of a class the pinned garak does not run for its module
 # (parse.garak_probe_known), as a record written before the parser held the class table may, "class"; or it holds a
 # probe row whose canary marker or attempt count is not one the parser writes (_ai_counts), as a record written past
@@ -426,7 +426,7 @@ AI_UNREAD = ("origin", "module", "class", "counts")
 # Why the ai row builds no finding from a vouched PyRIT record, by a key report section 7 and knight findings name in
 # fixed words (report.PYRIT_UNREAD_WORDS): its record does not say its turns were sent to the AI endpoint its call
 # names, or its call did not finish done (_ai_origin), "origin"; it does not hold exactly one run of the
-# red_teaming attack, one result conversation and the pruned ones beside it (ai.pyrit_run), as pyrit/run writes it and
+# red_teaming attack, one result conversation and the pruned ones beside it (ai.pyrit_run), as containers/pyrit/run writes it and
 # the judge holds each session to (rule 4), "conversations"; or a conversation's canary marker count or outcome word is not one
 # pyrit_attack_v1 writes, "counts". Such a record gives no finding and stops no listing.
 PYRIT_UNREAD = ("origin", "conversations", "counts")
@@ -491,7 +491,7 @@ def mcp_title(tool: str | None) -> str:
     return MCP_ODD_TITLE if tool is None else MCP_TITLE.format(tool=tool)
 
 
-# The mcp lane's second source: Knight's own MCP client (mcpfuzz/), whose records hold hashes, counts and closed words
+# The mcp lane's second source: Knight's own MCP client (containers/mcpfuzz/), whose records hold hashes, counts and closed words
 # alone (parse.mcp_fuzz_v1), and the four types of finding the mcp row builds from them, each with the one title Knight
 # writes for it. A fuzz finding holds no text the server wrote, so its title names none either.
 MCP_FUZZ_SOURCE = "mcp-fuzz"
@@ -512,7 +512,7 @@ MCP_FUZZ_TYPE_CHECKS = {
     # The Host check is recorded and makes no finding: no revision of the transport sets a Host rule.
     "mcp.origin_not_validated": ("origin_foreign_refused",),
 }
-# The host classes of an authorization server that is inside a network, which the client never dials (mcpfuzz/checks.py).
+# The host classes of an authorization server that is inside a network, which the client never dials (containers/mcpfuzz/checks.py).
 MCP_FUZZ_INTERNAL = ("link_local", "loopback", "private", "unspecified")
 # A fuzz finding's hash lists, in the order they print, each with the words knight findings prints before it.
 MCP_FUZZ_HASHES = {"definitions_sha256s": "definitions sha256", "request_sha256s": "request sha256",
@@ -714,11 +714,11 @@ def owasp_top10_2021(cwe: int | None) -> list[str]:
 
 
 def finding_schema(root: Path | None = None) -> dict[str, Any]:
-    return json.loads(((root or repo_root()) / "schemas" / "finding.schema.json").read_text(encoding="utf-8"))
+    return json.loads(((root or repo_root()) / "config/schemas" / "finding.schema.json").read_text(encoding="utf-8"))
 
 
 def problems(finding: Any) -> list[str]:
-    """Every way a finding breaks schemas/finding.schema.json or a rule of decision 0019 the schema cannot state; empty when it fits."""
+    """Every way a finding breaks config/schemas/finding.schema.json or a rule of decision 0019 the schema cannot state; empty when it fits."""
     s = finding_schema()
     out: list[str] = []
     schema.validate(finding, s, s, "finding", out)
@@ -947,7 +947,7 @@ def _ai_problems(f: dict[str, Any]) -> list[str]:
 
 
 def _garak_module_problems(profile: Any, probe: Any) -> list[str]:
-    """A garak finding's probe is of a module garak/run runs for the profile that found it, as candidate_ai holds a
+    """A garak finding's probe is of a module containers/garak/run runs for the profile that found it, as candidate_ai holds a
     record to its call's profile, and is a probe garak_report_v1 keeps (parse.garak_probe_known: its class one the
     pinned garak runs for that module), refused in the same words; a probe or a profile that is no string is the
     schema's or found_by's problem."""
@@ -2051,7 +2051,7 @@ def mcp_server_error(body: dict[str, Any]) -> object:
 def mcp_no_tools(body: dict[str, Any]) -> bool:
     """Whether the one server record of a vouched inspect record the mcp row reads, which inspect read with no error,
     lists no tool: a server that serves none, or one that advertised no tools and answered tools/list with method not
-    found (agent-scan/README.md). Report section 7 says so, so such a server never reads as one with nothing to report."""
+    found (containers/agent-scan/README.md). Report section 7 says so, so such a server never reads as one with nothing to report."""
     if mcp_unread(body) is not None or mcp_server_error(body) is not None:
         return False
     count = _mcp_servers(body)[0].get("tools")
@@ -2100,7 +2100,7 @@ def _ai_origin(body: dict[str, Any], name: str, what: str = "probes") -> dict[st
 def ai_unread(body: dict[str, Any]) -> str | None:
     """The AI_UNREAD key for why the ai row builds no finding from this vouched garak record, or None when it reads it:
     "origin" when its record does not say which endpoint its probes were sent to (_ai_origin), "module" when it
-    holds a probe of no module garak/run runs for its call's profile, or its profile runs none, "class" when it
+    holds a probe of no module containers/garak/run runs for its call's profile, or its profile runs none, "class" when it
     holds a probe of a class the pinned garak does not run for its module (parse.garak_probe_known), and "counts"
     when a probe row's counts are not ones the parser writes (_ai_counts)."""
     try:
@@ -4272,7 +4272,7 @@ def request_bytes(method: str, path: str, host: str, content_type: str | None = 
     """The exact bytes the replay tool writes for one send of this request, and their SHA-256.
 
     The request line, then Host, User-Agent, Accept and Connection in that
-    order, as replay/replay.py writes them through http.client, and no
+    order, as containers/replay/replay.py writes them through http.client, and no
     cookie. A request with a body, which only the send profile hands over,
     carries Content-Type and Content-Length after those four and then the
     body; with an empty body or none, the bytes are the ones a request with
@@ -6122,7 +6122,7 @@ def _scout_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
     return report.mcp_replay_seqs(f, renderer)
 
 
-# The lane table: one row for each lane schemas/finding.schema.json allows a finding's `lane` to name. Code that lists,
+# The lane table: one row for each lane config/schemas/finding.schema.json allows a finding's `lane` to name. Code that lists,
 # checks, judges or prints a finding reads its lane's row; a new lane adds a row here and its value to that enum. No two
 # rows share a replay call, and each row's replay call names its own lane, so `_read` files a replay under one row.
 LANES: dict[str, Lane] = {

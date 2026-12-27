@@ -1,6 +1,6 @@
 """Keep every repeated fact in the docs equal to the one place it lives.
 
-facts.yaml names each fact and where its value really lives: a constant in
+config/facts.yaml names each fact and where its value really lives: a constant in
 code, a key in a YAML or TOML file, a pattern in a file, or a count taken from
 the repository. A copy of the value in the docs carries an invisible marker
 right after it:
@@ -46,7 +46,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 import tracked  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-REGISTRY = ROOT / "facts.yaml"
+REGISTRY = ROOT / "config/facts.yaml"
 INDEX_FILE = ROOT / "docs/maintenance.md"
 INDEX_START = "<!-- facts:index:start -->"
 INDEX_END = "<!-- facts:index:end -->"
@@ -339,11 +339,11 @@ def load(errors: list[str]) -> dict[str, dict]:
     facts = {}
     for name, f in yaml.safe_load(REGISTRY.read_text(encoding="utf-8"))["facts"].items():
         if not re.fullmatch(r"[a-z0-9_]+", name):
-            errors.append(f"facts.yaml: bad fact name {name!r}")
+            errors.append(f"config/facts.yaml: bad fact name {name!r}")
             continue
         f.setdefault("format", "number")
         if f["format"] not in VALUE_BEFORE:
-            errors.append(f"facts.yaml: {name}: unknown format {f['format']}")
+            errors.append(f"config/facts.yaml: {name}: unknown format {f['format']}")
             continue
         try:
             f["value"] = read_source(f["source"])
@@ -351,7 +351,7 @@ def load(errors: list[str]) -> dict[str, dict]:
             errors.append(str(e))
             continue
         except TypeError as e:  # a source of a shape the registry did not expect is a finding, never a crash
-            errors.append(f"facts.yaml: {name}: {e}")
+            errors.append(f"config/facts.yaml: {name}: {e}")
             continue
         facts[name] = f
     return facts

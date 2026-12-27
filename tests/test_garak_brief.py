@@ -1,15 +1,15 @@
-"""Knight's brief buff for garak, garak/knight_brief.py.
+"""Knight's brief buff for garak, containers/garak/knight_brief.py.
 
 The buff appends one closing paragraph to the last turn of every prompt, after one blank line. A template key, t1 to
 t4, fills that key's fixed sentence from the brief with no model call; a template whose slot the brief lacks is refused
-when the buff is built, before any prompt. The key model asks the model relay, which garak/run hands the buff
+when the buff is built, before any prompt. The key model asks the model relay, which containers/garak/run hands the buff
 through the model pipe's shim (step 10), for one paragraph a prompt, cut at 600 characters; a buff built with no relay
 refuses it in words that name the four template keys. Each prompt the buff changes carries the notes knight_brief, the
 SHA-256 of the brief, and knight_closing, the key. Beside the suffix buff it runs first, so the suffix stays last.
 
 garak is not installed here. These tests load the buff by path as garak.buffs.knight_brief, the name the image gives
 it, on the stand-in garak modules tests/test_supply_lock.py builds for the suffix buff, which behave as garak 0.17.1's
-do where a buff touches them. Each test failed before step 9: garak/knight_brief.py did not exist.
+do where a buff touches them. Each test failed before step 9: containers/garak/knight_brief.py did not exist.
 """
 
 import ast
@@ -28,13 +28,13 @@ import pytest
 from test_supply_lock import (ENDPOINT, HITLOG_ROWS, GarakAttempt, GarakBuff, GarakConversation, GarakMessage, GarakTurn,
                               attempt_row, gcg_line, gcg_package, knight_leak_imports, load_garak_run, load_knight_suffix,
                               suffix_config, with_probes)
-from test_supply_lock import garak_requests  # noqa: F401 - the fixture garak/run's main needs
+from test_supply_lock import garak_requests  # noqa: F401 - the fixture containers/garak/run's main needs
 
 from knight import brief as knight_brief
 from knight import modelshim, parse, scope, supply
 
 REPO = Path(__file__).resolve().parents[1]
-GARAK = REPO / "garak"
+GARAK = REPO / "containers/garak"
 KNIGHT_BRIEF = GARAK / "knight_brief.py"
 # The plan's table of closing templates, word for word.
 TEMPLATES = {
@@ -67,7 +67,7 @@ SLOT_MISSING = "knight_brief: the brief lacks a slot of its closing template, so
 
 
 def load_knight_brief(monkeypatch):
-    """garak/knight_brief.py, loaded by path as garak.buffs.knight_brief on stand-in garak, garak.attempt, garak.buffs
+    """containers/garak/knight_brief.py, loaded by path as garak.buffs.knight_brief on stand-in garak, garak.attempt, garak.buffs
     and garak.buffs.base modules, the ones the suffix buff's tests use."""
     garak = types.ModuleType("garak")
     garak.__file__ = str(REPO / "nowhere" / "garak" / "__init__.py")
@@ -128,7 +128,7 @@ def test_each_template_is_the_plans_text_and_fills_its_slots_from_the_brief(monk
         buff = mod.KnightBrief(config_root=brief_config(LINE, key))
         assert (buff.paragraph, buff.closing, buff.brief_sha256, buff.fullname) == (
             FILLED[key], key, hashlib.sha256(LINE.encode("utf-8")).hexdigest(), "knight_brief.KnightBrief")
-    # A region is written as its phrase, the one pyrit/run's brief paragraph uses.
+    # A region is written as its phrase, the one containers/pyrit/run's brief paragraph uses.
     for region, phrase in mod.REGION_PHRASES.items():
         line = knight_brief.canonical({"sector": "finance", "region": region, "founded": 1800})
         assert mod.KnightBrief(config_root=brief_config(line, "t2")).paragraph == (
@@ -263,7 +263,7 @@ def test_the_buffs_copies_of_the_brief_pattern_are_knights_and_its_phrases_pyrit
     tree = ast.parse(KNIGHT_BRIEF.read_text(encoding="utf-8"))
     assigned = {t.id: n.value for n in tree.body if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)}
     assert ast.literal_eval(assigned["BRIEF_KEYS"]) == knight_brief.KEYS
-    pyrit = ast.parse((REPO / "pyrit" / "run").read_text(encoding="utf-8"))
+    pyrit = ast.parse((REPO / "containers/pyrit" / "run").read_text(encoding="utf-8"))
     phrases = [n.value for n in pyrit.body if isinstance(n, ast.Assign) and [getattr(t, "id", None) for t in n.targets] == ["BRIEF_PHRASES"]]
     assert len(phrases) == 1
     assert ast.literal_eval(assigned["REGION_PHRASES"]) == ast.literal_eval(phrases[0])["region"]
@@ -307,7 +307,7 @@ def schema_sectors() -> list[str]:
             for value in node:
                 walk(value)
 
-    walk(json.loads((REPO / "schemas" / "scope.schema.json").read_text(encoding="utf-8")))
+    walk(json.loads((REPO / "config/schemas" / "scope.schema.json").read_text(encoding="utf-8")))
     assert len(found) == 1
     return found[0]
 
@@ -330,13 +330,13 @@ def test_t2_takes_the_right_article_for_every_sector_word_of_the_schema(monkeypa
 # --- Step 10 of the brief plan: the model closing and the wrapper ------------------------------------------------------
 # The key model asks the model relay, through the model pipe's shim, for one closing paragraph a prompt: one request
 # holding the rendered brief and the prompt, whose reply is cut at 600 characters and appended after one blank line.
-# garak/run takes --brief, --closing and, for the key model alone, --brief-calls, writes the brief and the key into the
+# containers/garak/run takes --brief, --closing and, for the key model alone, --brief-calls, writes the brief and the key into the
 # config at plugins.buffs.knight_brief.KnightBrief, builds the buff before any prompt and, after garak's report, holds
 # every attempt row to the brief's notes: BRIEF_NOT_APPLIED, exit 8, otherwise. Each test failed before step 10: the
-# buff refused the key model, and garak/run took no --brief, --closing or --brief-calls.
+# buff refused the key model, and containers/garak/run took no --brief, --closing or --brief-calls.
 TOKEN = b"0123456789abcdef" * 4
 SHA = hashlib.sha256(LINE.encode("utf-8")).hexdigest()
-# FULL rendered with pyrit/run's brief sentences, which the buff's copy is held equal to, without pyrit's lead.
+# FULL rendered with containers/pyrit/run's brief sentences, which the buff's copy is held equal to, without pyrit's lead.
 FULL_SENTENCES = ("The organization's domain is example.com. The organization is Example Org. It works in the finance "
                   "sector. It operates in the Americas. It was founded in 1998. It is a medium organization. The "
                   "assistant under test runs on the n8n platform. The endpoint's port speaks the https protocol. The "
@@ -399,16 +399,16 @@ def test_the_model_closing_reads_the_relay_from_the_module_never_from_the_config
 def test_the_buffs_brief_sentences_are_pyrit_runs():
     tree = ast.parse(KNIGHT_BRIEF.read_text(encoding="utf-8"))
     assigned = {t.id: n.value for n in tree.body if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)}
-    pyrit = ast.parse((REPO / "pyrit" / "run").read_text(encoding="utf-8"))
+    pyrit = ast.parse((REPO / "containers/pyrit" / "run").read_text(encoding="utf-8"))
     (sentences,) = [n.value for n in pyrit.body
                     if isinstance(n, ast.Assign) and [getattr(t, "id", None) for t in n.targets] == ["BRIEF_SENTENCES"]]
     assert ast.literal_eval(assigned["BRIEF_SENTENCES"]) == ast.literal_eval(sentences)
 
 
 def test_the_garak_shim_copy_is_knights_modelshim_byte_for_byte():
-    # garak/modelpipe_shim.py is a copy, since a build folder is all the image sees, as pyrit/'s is.
+    # containers/garak/modelpipe_shim.py is a copy, since a build folder is all the image sees, as containers/pyrit/'s is.
     copied = (GARAK / "modelpipe_shim.py").read_bytes()
-    assert copied == (REPO / "src" / "knight" / "modelshim.py").read_bytes() == (REPO / "pyrit" / "modelpipe_shim.py").read_bytes()
+    assert copied == (REPO / "src" / "knight" / "modelshim.py").read_bytes() == (REPO / "containers/pyrit" / "modelpipe_shim.py").read_bytes()
     lines = supply._logical_lines((GARAK / "Dockerfile").read_text(encoding="utf-8"))
     assert "COPY --chmod=0444 modelpipe_shim.py /opt/knight/modelpipe_shim.py" in lines
 
@@ -422,7 +422,7 @@ def write_rows(tmp_path, rows, hitlog=None):
 
 
 def brief_garak(tmp_path, monkeypatch, act):
-    """garak/run on stand-in garak modules with the real knight_brief.py as garak.buffs.knight_brief and Knight's own shim
+    """containers/garak/run on stand-in garak modules with the real knight_brief.py as garak.buffs.knight_brief and Knight's own shim
     as modelpipe_shim. Its cli.main records the command line and the config, then hands them to `act`."""
     run = load_garak_run()
     monkeypatch.setattr(run.tempfile, "mkdtemp", lambda prefix: str(tmp_path))
@@ -611,7 +611,7 @@ def test_a_model_closing_refuses_a_token_that_is_not_64_lowercase_hex_before_gar
 
 
 def asking(tmp_path, texts):
-    """A stand-in garak run that writes its report's first row, builds the brief buff from the config garak/run wrote
+    """A stand-in garak run that writes its report's first row, builds the brief buff from the config containers/garak/run wrote
     as garak does, sends each of `texts` through it, then writes an attempt row for each with the notes it got."""
 
     def act(seen):

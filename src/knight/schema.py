@@ -1,7 +1,7 @@
-"""Checking a scope against schemas/scope.schema.json without extra packages.
+"""Checking a scope against config/schemas/scope.schema.json without extra packages.
 
 This covers the subset of JSON Schema the scope schema and the advisor's
-proposal schema (schemas/advisor-proposals.schema.json) use. The repository
+proposal schema (config/schemas/advisor-proposals.schema.json) use. The repository
 checker and the harness share it, so an example scope and an operator's
 scope are held to the same rules.
 """
@@ -19,7 +19,7 @@ def scope_schema(root: Path | None = None) -> dict[str, Any]:
     # Imported lazily: the repository checker loads this module without the package's dependencies.
     from knight.gate import repo_root
 
-    return json.loads(((root or repo_root()) / "schemas" / "scope.schema.json").read_text(encoding="utf-8"))
+    return json.loads(((root or repo_root()) / "config/schemas" / "scope.schema.json").read_text(encoding="utf-8"))
 
 
 def check_scope(doc: Any) -> list[str]:
@@ -59,7 +59,7 @@ def entry_problems(doc: Any) -> list[str]:
 
 
 def validate(value, schema: dict, root: dict, where: str, errors: list[str]) -> None:
-    """Checks the subset of JSON Schema used by schemas/scope.schema.json and schemas/advisor-proposals.schema.json.
+    """Checks the subset of JSON Schema used by config/schemas/scope.schema.json and config/schemas/advisor-proposals.schema.json.
 
     `minProperties` counts a mapping's keys, so a brief of an id alone is refused. A `pattern` must match the whole value. Every pattern in both schemas is
     written `^...$`, and Python's `$` also matches before a final newline, so a

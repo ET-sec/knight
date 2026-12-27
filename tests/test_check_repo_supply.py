@@ -75,7 +75,7 @@ def test_a_key_file_no_row_names_fails(check):
 
 def test_a_third_party_tool_with_a_build_folder_and_no_row_fails(check):
     rows(check.root, lambda r: r.remove(next(row for row in r if row["tool"] == "naabu")))
-    assert check() == [f"{TABLE}: naabu is a third-party tool Knight builds from naabu/ and has no trust row"]
+    assert check() == [f"{TABLE}: naabu is a third-party tool Knight builds from containers/naabu/ and has no trust row"]
 
 
 def test_a_row_for_a_tool_the_catalog_does_not_list_as_third_party_fails(check):
@@ -171,10 +171,10 @@ def copyleft(check, monkeypatch):
     monkeypatch.setattr(mod, "ROOT", check.root)
 
     def run(folder: str = "jwt_tool", dockerfile: str = JWT_SHAPE, readme: str | None = f"# A tool\n\n{LINE}\n") -> list[str]:
-        (check.root / folder).mkdir(exist_ok=True)
-        (check.root / folder / "Dockerfile").write_text(dockerfile, encoding="utf-8")
+        mod.layout.folder(folder, check.root).mkdir(parents=True, exist_ok=True)
+        (mod.layout.folder(folder, check.root) / "Dockerfile").write_text(dockerfile, encoding="utf-8")
         if readme is not None:
-            (check.root / folder / "README.md").write_text(readme, encoding="utf-8")
+            (mod.layout.folder(folder, check.root) / "README.md").write_text(readme, encoding="utf-8")
         errors: list[str] = []
         mod.check_copyleft_source(errors)
         return errors
@@ -191,7 +191,7 @@ def test_a_copyleft_folder_that_carries_the_line_and_leaves_upstreams_source_alo
 @pytest.mark.parametrize(("readme", "times"), [(None, 0), ("# A tool\n", 0), (f"# A tool\n\nWe say: {LINE}\n", 0), (f"{LINE}\n{LINE}\n", 2)],
                          ids=["no readme", "no line", "not a line of its own", "twice"])
 def test_a_copyleft_folder_without_the_one_line_is_refused(copyleft, folder, shape, why, readme, times):
-    assert copyleft(folder, shape, readme) == [f"{folder}/README.md: holds the line `{LINE}` {times} times and must hold it once, for {why}"]
+    assert copyleft(folder, shape, readme) == [f"containers/{folder}/README.md: holds the line `{LINE}` {times} times and must hold it once, for {why}"]
 
 
 @pytest.mark.parametrize(("step", "words"), [
@@ -216,7 +216,7 @@ def test_a_copyleft_folder_without_the_one_line_is_refused(copyleft, folder, sha
 ])
 def test_a_copyleft_folder_whose_build_changes_upstreams_source_is_refused(copyleft, step, words):
     found = copyleft(dockerfile=JWT_SHAPE.replace("ENTRYPOINT", f"{step}\nENTRYPOINT"))
-    assert len(found) == 1 and words in found[0] and found[0].startswith("jwt_tool/Dockerfile:"), found
+    assert len(found) == 1 and words in found[0] and found[0].startswith("containers/jwt_tool/Dockerfile:"), found
 
 
 FIRST = "FROM python:3.12-slim@sha256:" + "a" * 64
@@ -367,9 +367,9 @@ TSHARK_LOCK = {"artifacts": [{"name": "wireshark-5.0.1.tar.xz", "sha256": "c" * 
 
 def test_an_archive_the_tool_lock_names_is_upstreams_own_and_any_other_file_under_artifacts_is_the_folders(copyleft, check):
     # Knight checks the archive's signature and hash on the host and places it there, as nmap's build takes its own.
-    (check.root / "tshark").mkdir()
-    lock = check.root / "tshark" / "tool.lock"
-    refused = "tshark/Dockerfile:2: COPY puts artifacts/wireshark-5.0.1.tar.xz of the folder at /src/wireshark.tar.xz"
+    (check.root / "containers/tshark").mkdir(parents=True)
+    lock = check.root / "containers/tshark" / "tool.lock"
+    refused = "containers/tshark/Dockerfile:2: COPY puts artifacts/wireshark-5.0.1.tar.xz of the folder at /src/wireshark.tar.xz"
     for text in (None, "no lock", json.dumps({"artifacts": [dict(TSHARK_LOCK["artifacts"][0], name="other.tar.xz")]}), json.dumps({"artifacts": [{"name": "wireshark-5.0.1.tar.xz"}]})):
         if text is not None:
             lock.write_text(text, encoding="utf-8")
@@ -401,8 +401,8 @@ def test_a_license_that_names_a_gnu_license_is_held_or_is_an_error_and_never_lef
     doc = yaml.safe_load(path.read_text(encoding="utf-8"))
     doc["catalog"]["tools"]["jwt_tool"].update(wrapper="jwt_tool/", license=spelling)
     path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
-    (check.root / "jwt_tool").mkdir(exist_ok=True)
-    (check.root / "jwt_tool" / "Dockerfile").write_text(JWT_SHAPE, encoding="utf-8")
+    (check.root / "containers/jwt_tool").mkdir(parents=True, exist_ok=True)
+    (check.root / "containers/jwt_tool" / "Dockerfile").write_text(JWT_SHAPE, encoding="utf-8")
     spec = importlib.util.spec_from_file_location("check_repo_license", REPO / "scripts" / "check_repo.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -411,13 +411,13 @@ def test_a_license_that_names_a_gnu_license_is_held_or_is_an_error_and_never_lef
     mod.check_copyleft_source(errors)
     odd = f"catalog/tools.yaml: jwt_tool's license, {spelling}, names a GNU license in a spelling the copyleft rule does not read"
     assert [e.startswith(odd) for e in errors] == ([True] if held is None else [False] if held else [])
-    assert not held or errors[0].startswith("jwt_tool/README.md: holds the line")
+    assert not held or errors[0].startswith("containers/jwt_tool/README.md: holds the line")
 
 
 def test_a_folder_that_says_the_line_is_held_to_it_whatever_its_license_and_one_that_does_not_is_left_alone(copyleft):
     changed = JWT_SHAPE.replace("ENTRYPOINT", "RUN --network=none sed -i s/a/b/ /opt/x\nENTRYPOINT")
     [found] = copyleft("smugglex", changed)
-    assert "smugglex/Dockerfile:5: RUN edits files with sed in place" in found
+    assert "containers/smugglex/Dockerfile:5: RUN edits files with sed in place" in found
     assert copyleft("smugglex", changed, "# A tool under another license\n") == []
 
 

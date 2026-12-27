@@ -25,7 +25,7 @@ live = pytest.mark.skipif(
 
 
 def nmap_image() -> str:
-    """The nmap image Knight builds from nmap/, built on first use."""
+    """The nmap image Knight builds from containers/nmap/, built on first use."""
     return images.ensure("nmap", daemon=daemons.lanes())
 
 
@@ -597,7 +597,7 @@ def test_the_dns_drop_comes_before_the_loopback_accept():
     # let a tool's DNS through, and Docker would forward it out past the firewall.
     from pathlib import Path
 
-    text = (Path(__file__).resolve().parents[1] / "guard" / "guard.sh").read_text()
+    text = (Path(__file__).resolve().parents[1] / "sandbox/guard" / "guard.sh").read_text()
     drop = text.index("iptables -A OUTPUT -d 127.0.0.11 -j DROP")
     assert drop < text.index("$t -A OUTPUT -o lo -j ACCEPT")
     assert drop > text.index("$t -F\n")  # after the flush, or the flush would remove it
@@ -638,7 +638,7 @@ def test_a_guard_given_its_image_and_a_ready_network_checks_neither(fake, monkey
 # --- The lab's name lookup runs behind a guard open only to Docker's resolver ----------
 # Each test below failed before its fix.
 
-GUARD_SH = Path(__file__).resolve().parents[1] / "guard" / "guard.sh"
+GUARD_SH = Path(__file__).resolve().parents[1] / "sandbox/guard" / "guard.sh"
 
 
 def test_a_resolve_guard_opens_only_dockers_resolver_and_says_so_to_its_script(fake):
@@ -748,7 +748,7 @@ ROUTE = "{addr} from :: via 2001:db8:19::1 dev eth0  src 2001:db8:19::2  metric 
 
 
 def _guard_sh(tmp_path: Path, *args: str, clock: list[int] | None = None, route: tuple[int, str] = (0, ROUTE)) -> tuple[subprocess.CompletedProcess[str], list[str]]:
-    """Run guard/guard.sh with iptables, ip6tables, ip and sleep standing in as scripts that log what they were told.
+    """Run sandbox/guard/guard.sh with iptables, ip6tables, ip and sleep standing in as scripts that log what they were told.
 
     No container, daemon or firewall is touched: the script's own choices of rules are what is read. Its ready file
     is _ready_file(tmp_path), and the iptables and ip6tables stand-ins exit 9 once that file exists, so a rule set
@@ -1972,7 +1972,7 @@ def test_only_a_brokered_call_starts_its_guard_with_the_brokers_user(monkeypatch
     assert "owner" not in plain
     assert brokered.pop("owner") == 65533 == int(kbroker.UID.split(":")[0])
     assert brokered == plain
-    assert re.search(r"(?m)^USER 65533:65533$", (Path(__file__).resolve().parents[1] / "broker" / "Dockerfile").read_text())
+    assert re.search(r"(?m)^USER 65533:65533$", (Path(__file__).resolve().parents[1] / "sandbox/broker" / "Dockerfile").read_text())
 
 
 def container_isolation():

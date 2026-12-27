@@ -32,7 +32,7 @@ import pytest
 import sealed
 from opabin import needs_opa
 
-from knight import audit, cli, daemons, findings, gate, parse, parsers, profile, records, run
+from knight import audit, cli, daemons, findings, gate, layout, parse, parsers, profile, records, run
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
 
 import childenv
@@ -258,7 +258,7 @@ def test_the_active_profile_fills_typed_inputs_and_is_built_from_zap_active():
     assert prof.egress_port_input == "port" and prof.egress_port(ACTIVE_INPUTS) == 3000 and prof.egress_port({}) == 80
     assert prof.data["parser"] == "zap_json_v1" and prof.data["capabilities"] == []
     assert prof.tmp_mb == 512 and prof.data["memory"] == "2048m" and prof.data["pids"] == 512
-    # The defaults fill a call that names none, and the policy is the one zap-active/active.py knows.
+    # The defaults fill a call that names none, and the policy is the one containers/zap-active/active.py knows.
     assert prof.argv({}, SLOTS)[-4:] == ["--scan-minutes", "5", "--policy", "lab-1"]
     # The timeout covers the wrapper's own waits at their caps: ZAP's start, the spider and the active scan each with
     # their 30 second grace, the passive backlog and the report.
@@ -462,7 +462,7 @@ def test_tmp_size_is_bounded_and_reaches_the_container(monkeypatch):
 
 
 def test_the_image_is_pinned_multi_platform_and_stripped_at_build_time():
-    text = (ROOT / "zap" / "Dockerfile").read_text()
+    text = (ROOT / "containers/zap" / "Dockerfile").read_text()
     assert "FROM ghcr.io/zaproxy/zaproxy:2.17.1@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c" in text
     # Both steps run in exec form: no shell is needed, and the check fails the build. Each names the baseline mode.
     # The check runs harden.py as a child of a fixed script and needs its positive line beside exit 0.
@@ -474,7 +474,7 @@ def test_the_image_is_pinned_multi_platform_and_stripped_at_build_time():
 
 
 def load_harden():
-    spec = importlib.util.spec_from_file_location("zap_harden_under_test", ROOT / "zap" / "harden.py")
+    spec = importlib.util.spec_from_file_location("zap_harden_under_test", ROOT / "containers/zap" / "harden.py")
     mod = importlib.util.module_from_spec(spec)
     before = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
@@ -543,7 +543,7 @@ def test_every_pinned_add_on_is_one_allowed_file_with_a_sha256():
         assert all(len(v) == 64 and all(c in "0123456789abcdef" for c in v) for v in h.pinned(mode).values()), mode
 
 
-# --- the active image's add-on lists (zap-active/) ---------------------------------------
+# --- the active image's add-on lists (containers/zap-active/) ---------------------------------------
 
 KEEP_OUT = {"ascanrulesAlpha", "openapi", "soap", "graphql", "postman", "websocket", "authhelper", "sequence", "paramdigger",
             "fuzz", "bruteforce", "mcp", "llm", "scripts", "automation", "requester", "retest", "client", "selenium", "spiderAjax",
@@ -817,7 +817,7 @@ def test_the_command_folders_keep_only_what_zap_the_jre_and_python3_need(tmp_pat
 
 
 def load_wrapper():
-    spec = importlib.util.spec_from_file_location("zap_baseline_under_test", ROOT / "zap" / "baseline.py")
+    spec = importlib.util.spec_from_file_location("zap_baseline_under_test", ROOT / "containers/zap" / "baseline.py")
     mod = importlib.util.module_from_spec(spec)
     before = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
@@ -861,16 +861,16 @@ def test_the_wrapper_refuses_arguments_out_of_range(changes):
 
 
 def test_the_wrapper_never_calls_the_active_scanner_and_caps_the_rate():
-    text = (ROOT / "zap" / "baseline.py").read_text()
+    text = (ROOT / "containers/zap" / "baseline.py").read_text()
     assert "ascan" not in text and '"-silent"' in text and 'setOptionPostForm", Boolean="false"' in text
     assert load_wrapper().MAX_RATE == 10
 
 
-# --- the active wrapper (zap-active/active.py), without ZAP ------------------------------
+# --- the active wrapper (containers/zap-active/active.py), without ZAP ------------------------------
 
 
 def load_active():
-    spec = importlib.util.spec_from_file_location("zap_active_under_test", ROOT / "zap-active" / "active.py")
+    spec = importlib.util.spec_from_file_location("zap_active_under_test", ROOT / "containers/zap-active" / "active.py")
     mod = importlib.util.module_from_spec(spec)
     before = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
@@ -1017,7 +1017,7 @@ def test_the_active_wrapper_never_submits_a_post_form_and_injects_only_the_query
     [started] = zap.named("ascan", "scan")
     assert started["method"] == "GET" and "postData" not in started
     # The wrapper writes no payload of its own: what is sent is the pinned rule's, and the script names no attack text.
-    text = (ROOT / "zap-active" / "active.py").read_text()
+    text = (ROOT / "containers/zap-active" / "active.py").read_text()
     assert "' OR " not in text.upper() and "UNION" not in text.upper() and "<script" not in text.lower()
     # POST data is sent by the api plan alone, as the body of a request the definition names, never by scan.
     assert text.count("postData") == 1 and "postData" not in inspect.getsource(w.scan)
@@ -1244,7 +1244,7 @@ def test_the_active_wrapper_starts_oast_inert_and_reads_it_back_before_and_after
 @pytest.mark.parametrize("shape, error", [(["100"], "AttributeError"), ({"status": None}, "TypeError")])
 def test_an_answer_from_zap_of_a_shape_the_active_wrapper_does_not_expect_exits_3(tmp_path, monkeypatch, capsys, shape, error):
     # A ZAP answer of a shape the wrapper does not read (here spider/status) once left
-    # active.py a traceback at exit 1, with no "zap active:" reason and no tail of ZAP's log; zap/baseline.py names such
+    # active.py a traceback at exit 1, with no "zap active:" reason and no tail of ZAP's log; containers/zap/baseline.py names such
     # an answer and exits 3. active.py now does the same. Fails first: before the catch-all this escaped as exit 1.
     w = load_active()
     zap = InertZap()
@@ -2013,7 +2013,7 @@ def test_the_build_load_check_starts_zap_as_a_scan_does_and_leaves_no_file(tmp_p
 
 
 def test_the_active_image_builds_only_once_the_load_check_passes_offline():
-    text = (ROOT / "zap-active" / "Dockerfile").read_text()
+    text = (ROOT / "containers/zap-active" / "Dockerfile").read_text()
     step = 'RUN --network=none ["/usr/bin/python3", "-B", "-c", '
     assert text.count(step) == 1 and build_step("zap-active", "active.py", "--self-check")[:3] == ["/usr/bin/python3", "-B", "-c"]
     assert "'/opt/knight/active.py'" in build_step("zap-active", "active.py", "--self-check")[3]
@@ -2033,7 +2033,7 @@ KEPT = {"baseline": ("zap", 11), "active": ("zap-active", 14)}
 
 def build_step(folder, *needles):
     """The argv of the one RUN line of `folder`/Dockerfile that holds every one of `needles`, as Docker reads its exec form."""
-    lines = [line for line in (ROOT / folder / "Dockerfile").read_text(encoding="utf-8").splitlines() if line.startswith("RUN ") and all(n in line for n in needles)]
+    lines = [line for line in (layout.folder(folder, ROOT) / "Dockerfile").read_text(encoding="utf-8").splitlines() if line.startswith("RUN ") and all(n in line for n in needles)]
     assert len(lines) == 1, lines
     return json.loads(lines[0][lines[0].index("["):])
 
@@ -2108,7 +2108,7 @@ def test_the_active_load_check_step_fails_without_its_positive_line_exit_0_or_wi
         stub(folder, "active.py", self_check_stub(*empty[case]))
     elif case == "entrypoint-does-nothing":
         # Survivor 17 of the mutation (active.py line 600 deleted): the script runs, does nothing and exits 0.
-        stub(folder, "active.py", without_main(ROOT / "zap-active" / "active.py", "    sys.exit(entry(sys.argv[1:]))"))
+        stub(folder, "active.py", without_main(ROOT / "containers/zap-active" / "active.py", "    sys.exit(entry(sys.argv[1:]))"))
     elif case == "lower-rule-count":
         stub(folder, "active.py", self_check_stub({"lab-1": ("40018",), "lab-2": ("40012",)}, LOADED + "40018"))
     elif case == "no-rule-named":
@@ -2188,7 +2188,7 @@ def test_the_harden_check_step_fails_without_exit_0_or_its_line_for_the_count_it
     folder, n = KEPT[mode]
     knight = tmp_path / "knight"
     if case == "main-does-nothing":
-        stub(knight, "harden.py", without_main(ROOT / "zap" / "harden.py", "    sys.exit(main(sys.argv))"))
+        stub(knight, "harden.py", without_main(ROOT / "containers/zap" / "harden.py", "    sys.exit(main(sys.argv))"))
     elif case == "one-add-on-short":
         stub(knight, "harden.py", harden_stub(kept_line(mode, n - 1)))
     else:
@@ -2603,9 +2603,9 @@ def test_a_scan_whose_report_step_raises_fails_by_name_after_the_bounded_teardow
 
 
 # active.py `sys.exit(entry(sys.argv[1:]))` under __main__ deleted: run as a script, as the image's entrypoint and
-# its build's load check run it, the file does its work. On the mutant it did nothing and exited 0. zap/baseline.py's
+# its build's load check run it, the file does its work. On the mutant it did nothing and exited 0. containers/zap/baseline.py's
 # __main__ is the same shape, `sys.exit(main())`, with no load check, and is held to the first half.
-@pytest.mark.parametrize("script", ["zap-active/active.py", "zap/baseline.py"])
+@pytest.mark.parametrize("script", ["containers/zap-active/active.py", "containers/zap/baseline.py"])
 def test_the_wrapper_run_as_a_script_with_no_arguments_exits_2(tmp_path, script):
     ran = subprocess.run([sys.executable, "-B", str(ROOT / script)], cwd=tmp_path, env=childenv.child_env(tmp_path / "home"), capture_output=True,
                          text=True, timeout=60, check=False)
@@ -2625,7 +2625,7 @@ def test_the_active_wrapper_run_as_a_script_fails_its_load_check_where_zap_canno
     if sys.platform != "linux" or not os.access(w.JAVA, os.X_OK):
         pytest.skip(f"needs {w.JAVA} to be an executable Linux binary, as in the image")
     # In a session of its own, so a timeout kills the Java the check started along with it.
-    proc = subprocess.Popen([sys.executable, "-B", str(ROOT / "zap-active" / "active.py"), "--self-check"], cwd=tmp_path,
+    proc = subprocess.Popen([sys.executable, "-B", str(ROOT / "containers/zap-active" / "active.py"), "--self-check"], cwd=tmp_path,
                             env=childenv.child_env(tmp_path / "home"), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, start_new_session=True)
     try:
@@ -2639,7 +2639,7 @@ def test_the_active_wrapper_run_as_a_script_fails_its_load_check_where_zap_canno
     assert "Traceback" not in err and "ZAP has loaded every rule" not in err and out == "", err
 
 
-# zap/harden.py version, its `text = (text or "").strip()` deleted: the function's own contract, as its signature
+# containers/zap/harden.py version, its `text = (text or "").strip()` deleted: the function's own contract, as its signature
 # `str | None` says, held apart from its one caller, which strips the text itself.
 def test_harden_reads_a_version_from_none_padded_or_empty_text():
     h = load_harden()
@@ -3100,14 +3100,14 @@ def test_the_history_types_are_pinned_with_the_jar_and_class_they_come_from():
     w = load_wrapper()
     assert w.SENT_TYPES == {"TYPE_SPIDER": 2}
     assert (w.TYPE_TEMPORARY, w.TYPE_SPIDER_TEMPORARY) == (0, 19)
-    text = (ROOT / "zap" / "baseline.py").read_text()
+    text = (ROOT / "containers/zap" / "baseline.py").read_text()
     assert "zap-2.17.0.jar" in text and "org/parosproxy/paros/model/HistoryReference.class" in text
 
 
 def test_the_phrases_zap_makes_up_are_pinned_with_the_jar_and_class_each_comes_from():
     w = load_wrapper()
     assert w.MADE_UP == ("HTTP/1.1 400 ZAP IO Error", "ZAP Error", "ZAP SSL Error")
-    text = (ROOT / "zap" / "baseline.py").read_text()
+    text = (ROOT / "containers/zap" / "baseline.py").read_text()
     for where in ("spider-release-0.20.0.zap", "org/zaproxy/addon/spider/SpiderTask.class", "zap-2.17.0.jar", "org/zaproxy/zap/spider/SpiderTask.class",
                   "org/parosproxy/paros/core/proxy/ProxyThread.class", "network-beta-0.33.0.zap", "HttpSenderHandler.class"):
         assert where in text, where
@@ -3715,7 +3715,7 @@ def test_the_active_image_builds_and_its_check_passes():
 
 @live
 def test_a_removed_syscall_is_refused_in_the_active_image():
-    # Under seccomp/zap-active.json, ptrace(PTRACE_TRACEME) fails with EPERM; under Docker's own
+    # Under sandbox/seccomp/zap-active.json, ptrace(PTRACE_TRACEME) fails with EPERM; under Docker's own
     # default, with every other hardening word the same, it succeeds.
     from knight import images
 
@@ -3724,7 +3724,7 @@ def test_a_removed_syscall_is_refused_in_the_active_image():
             " print(rc, ctypes.get_errno() if rc else 0)")
     hardened = ("run", "--rm", "--network", "none", "--read-only", "--user", "65534:65534", "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges:true")
-    confined = livelab.docker(*hardened, "--security-opt", f"seccomp={ROOT / 'seccomp' / 'zap-active.json'}",
+    confined = livelab.docker(*hardened, "--security-opt", f"seccomp={ROOT / 'sandbox/seccomp' / 'zap-active.json'}",
                               "--entrypoint", "/usr/bin/python3", tag, "-c", call)
     assert confined.returncode == 0, confined.stderr
     assert confined.stdout.split() == ["-1", "1"]
@@ -3767,7 +3767,7 @@ def rate_target(host, address):
     tag = images.ensure("zap-active", daemon=daemons.lanes())
     return livelab.docker(
         "run", "--rm", "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=512m", "--user", "65534:65534",
-        "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--security-opt", f"seccomp={ROOT / 'seccomp' / 'zap-active.json'}",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--security-opt", f"seccomp={ROOT / 'sandbox/seccomp' / 'zap-active.json'}",
         "--memory", "2g", "--pids-limit", "512", "--cpus", "1",
         # Loopback carries ::1 whatever the daemon does for IPv6 on its networks.
         "--sysctl", "net.ipv6.conf.all.disable_ipv6=0", "--sysctl", "net.ipv6.conf.lo.disable_ipv6=0",
@@ -3940,7 +3940,7 @@ def test_the_active_images_python_reads_mapped_addresses_as_the_wrapper_means():
 
 @live
 def test_the_history_types_the_baseline_judges_by_are_the_constants_of_the_jar_the_image_ships():
-    # zap/baseline.py keeps its own copies of HistoryReference's numbers, so a ZAP release that numbered them anew
+    # containers/zap/baseline.py keeps its own copies of HistoryReference's numbers, so a ZAP release that numbered them anew
     # would turn every real reply unknown, or a made-up one positive, with every unit test still passing. This reads
     # them from the image's own jar, with no network, and holds the wrapper's copies to them.
     from knight import images
@@ -4074,7 +4074,7 @@ def test_the_guard_takes_only_a_port_in_range():
 
 
 def test_guard_script_pins_tcp_to_the_port_when_given():
-    text = (ROOT / "guard" / "guard.sh").read_text()
+    text = (ROOT / "sandbox/guard" / "guard.sh").read_text()
     assert '$t -A OUTPUT -d "$addr" -p tcp --dport "$port" -j ACCEPT' in text
     assert '$t -A INPUT -s "$addr" -p tcp --sport "$port" -m conntrack --ctstate ESTABLISHED -j ACCEPT' in text
     assert "*[!0-9]*)" in text
@@ -4365,14 +4365,14 @@ def test_sent_types_were_measured_under_exactly_the_add_ons_the_baseline_image_k
     added = sorted(kept - SENT_TYPES_MEASURED_UNDER)
     assert kept == SENT_TYPES_MEASURED_UNDER, (
         f"the baseline image now keeps {added or 'fewer'} beside the add-ons SENT_TYPES was measured under: look at "
-        f"zap/baseline.py SENT_TYPES again, since {', '.join(NEW_HISTORY_TYPES)} are known to store real replies under "
+        f"containers/zap/baseline.py SENT_TYPES again, since {', '.join(NEW_HISTORY_TYPES)} are known to store real replies under "
         "other history types, and a reached target would read as reached nothing")
     assert not set(NEW_HISTORY_TYPES) & kept
     assert wrapper.SENT_TYPES == {"TYPE_SPIDER": 2}
     assert "TYPE_PROXIED" not in wrapper.SENT_TYPES and "TYPE_PROXY_CONNECT" not in wrapper.SENT_TYPES
 
 
-# The API definition reader (zap-active/active.py definition_requests). A zap.api call hands the wrapper
+# The API definition reader (containers/zap-active/active.py definition_requests). A zap.api call hands the wrapper
 # one definition the owner listed by its SHA-256; it may have been written by an outsider, so every request is built on
 # the call's origin and the scope entry's base path alone, held to the seed characters and the scope pattern, and any
 # $ref, anchor, alias or tag that could reach elsewhere refuses the whole file before anything is sent.
@@ -5103,14 +5103,14 @@ PYYAML_FILES = ("__init__.py", "composer.py", "constructor.py", "dumper.py", "em
 
 
 def _active_dockerfile():
-    return (ROOT / "zap-active" / "Dockerfile").read_text(encoding="utf-8")
+    return (ROOT / "containers/zap-active" / "Dockerfile").read_text(encoding="utf-8")
 
 
 def _pyyaml_check_script():
     """The fixed script of the build step that checks the copied PyYAML files, as the Dockerfile runs it."""
     steps = [json.loads(line[len("RUN --network=none "):]) for line in _active_dockerfile().splitlines()
              if line.startswith("RUN --network=none [") and "/opt/knight/pyyaml" in line]
-    assert len(steps) == 1, "zap-active/Dockerfile holds no one build step that checks the PyYAML files"
+    assert len(steps) == 1, "containers/zap-active/Dockerfile holds no one build step that checks the PyYAML files"
     argv = steps[0]
     assert argv[:4] == ["/usr/bin/python3", "-B", "-I", "-c"] and len(argv) == 5
     return argv[4]
@@ -5142,7 +5142,7 @@ def test_the_images_pyyaml_pins_are_the_files_of_the_release_the_dev_lock_pins()
 def test_the_active_image_copies_the_pinned_pyyaml_files_after_the_harden_check_and_checks_them():
     text = _active_dockerfile()
     froms = [line.split()[1:] for line in text.splitlines() if line.startswith("FROM ")]
-    locked = json.loads((ROOT / "zap" / "tool.lock").read_text())["artifacts"][0]["ref"]
+    locked = json.loads((ROOT / "containers/zap" / "tool.lock").read_text())["artifacts"][0]["ref"]
     assert [locked, "AS", "pyyaml"] in froms and froms[-1] == [locked]
     copies = [line for line in text.splitlines() if line.startswith("COPY --from=pyyaml ")]
     assert len(copies) == 1
@@ -5218,7 +5218,7 @@ def test_the_reader_imports_pyyaml_from_the_images_pinned_folder_when_it_is_ther
 
 def test_the_active_image_builds_the_in_image_wrapper_as_nmaps_does_and_copies_it_before_the_strip():
     text = _active_dockerfile()
-    nmap = (ROOT / "nmap" / "Dockerfile").read_text(encoding="utf-8")
+    nmap = (ROOT / "containers/nmap" / "Dockerfile").read_text(encoding="utf-8")
     go = [line for line in nmap.splitlines() if line.startswith("FROM golang:")]
     assert len(go) == 1 and go[0] in text.splitlines()
     stage = text.split(go[0] + "\n", 1)[1].split("\nFROM ", 1)[0]
@@ -5234,7 +5234,7 @@ def test_the_active_image_builds_the_in_image_wrapper_as_nmaps_does_and_copies_i
     assert text.index(copy) < text.index('"strip", "active"') < text.index("'check', 'active'")
 
 
-# The api plan of zap-active/active.py: --plan api reads the definition on stdin, checks it against its pin
+# The api plan of containers/zap-active/active.py: --plan api reads the definition on stdin, checks it against its pin
 # a third time, builds the requests, puts each into ZAP through sendRequest alone, scans one node at a time, and reads
 # ZAP's whole history after the scan, failing closed on anything the call did not allow.
 API_DEF = openapi_doc({"/items": {"get": {"parameters": [{"name": "q", "in": "query"}]},

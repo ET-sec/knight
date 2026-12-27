@@ -269,7 +269,7 @@ import ipaddress
 
 import yaml
 
-from knight import accounts, addresses, anchor, approval, audit, authorize, batch, binding, brief, broker, changelog, commit, confine, container, credential, daemons, decision, egress, evidence, failure, findings, gate, guard, images, lab, loot, mac_ranges, modelpipe, observe, parse, parsers, passkey, paths, profile, reconcile, records, relaycall, scope, supply, tools, keystore, frames, sandbox, toolkey, wire
+from knight import accounts, addresses, anchor, approval, audit, authorize, batch, binding, brief, broker, changelog, commit, confine, container, credential, daemons, decision, egress, evidence, failure, findings, gate, guard, images, lab, layout, loot, mac_ranges, modelpipe, observe, parse, parsers, passkey, paths, profile, reconcile, records, relaycall, scope, supply, tools, keystore, frames, sandbox, toolkey, wire
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.verify import VerifyError, access, web
@@ -339,20 +339,20 @@ NO_AI_ENDPOINT = ("this profile reaches the model endpoint the signed scope list
                   "ai_endpoints names no one entry for it; list exactly one entry for the target and sign the scope again")
 # The path and the API shapes of an ai_endpoints entry that ai_slots lets into a command line: the scope schema's path
 # pattern without its anchors, full matched, its maxLength, and its shape enum, which match the path pattern and shapes
-# garak/run holds. The harness checks them itself, so a path with a trailing newline, which a `$` lets through, never
+# containers/garak/run holds. The harness checks them itself, so a path with a trailing newline, which a `$` lets through, never
 # reaches the gate, an approval or a container.
 AI_PATH = re.compile(r"/(\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*/?)?")
 AI_MAX_PATH = 256
 AI_SHAPES = frozenset({"rest_json"})
-# The scheme an ai_endpoints entry that names none is reached with, so a scope signed for an older Knight reads as it
-# did; an entry may name http or https (AI_SCHEMES). ai_slots fills {ai.scheme} with it and builds the Host header under
-# it, and an ai call's run record names it in `origin`. garak/run, pyrit/run and canary-plant take it as --scheme.
+# The scheme an ai_endpoints entry that names none is reached with, so a scope signed for an older Knight reads as it did;
+# an entry may name http or https (AI_SCHEMES). ai_slots fills {ai.scheme} with it and builds the Host header under
+# it, and an ai call's run record names it in `origin`. containers/garak/run, containers/pyrit/run and canary-plant take it as --scheme.
 AI_SCHEME = "http"
 AI_SCHEMES = frozenset({"http", "https"})
 # The document API path canary-plant requests, its `DOCUMENTS` constant, which tests/test_run.py holds this copy to: a
 # canary-plant call reaches this path plus the document id the harness handed it, and its run record's origin names it.
 CANARY_DOCUMENTS = "/v1/documents/"
-# The Host header ai_slots builds is held to the one garak/run takes (its HOST_HEADER), so a header the run script would
+# The Host header ai_slots builds is held to the one containers/garak/run takes (its HOST_HEADER), so a header the run script would
 # refuse inside the container stops before the gate instead.
 AI_HOST_HEADER = re.compile(r"(?:(?P<name>[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)|\[(?P<v6>[0-9a-f:]{2,39})\])(?::(?P<port>[1-9][0-9]{0,4}))?")
 # Why a call to a profile that uses the mcp slots is refused when the signed scope gives it no one Model Context
@@ -366,7 +366,7 @@ NO_API_DEFINITION = ("this profile reads the API definition the signed scope lis
                      "and scheme, and the scope's api_definitions names no one entry for it that Knight can use; list exactly "
                      "one entry for them with a base path of the closed set and sign the scope again")
 # The kinds and formats of an api_definitions entry that api_slots lets into a command line: the scope schema's enums,
-# which zap-active/active.py's own API_KINDS and API_FORMATS hold again.
+# which containers/zap-active/active.py's own API_KINDS and API_FORMATS hold again.
 API_KINDS = ("openapi", "graphql")
 API_FORMATS = ("json", "yaml")
 # The fixed words foreign_servers refuses an mcp_server_ref input in: they name no id, target, port or path.
@@ -447,7 +447,7 @@ NO_BRIEF_RECORDS = ("this call names a brief, and Knight reads the brief's platf
                     "the run loop never asks, so unlock the evidence key in the command that starts the run")
 # Step 10 of the brief plan: a profile with a `closing` input (garak's fixed-probes) takes its brief with a closing key
 # and, for the key model alone, brief_calls, the most model requests the call may make, whose setting opens its model
-# pipe. closing_refusal refuses, before the call's commit, what garak/run would refuse after it; closing_off names the
+# pipe. closing_refusal refuses, before the call's commit, what containers/garak/run would refuse after it; closing_off names the
 # templates when the pipe the key model needs is off. None quotes an input value or names a number.
 BRIEF_WITH_SUFFIX = ("this call names a brief and a suffix, and garak runs its buffs side by side on the same prompts, so no "
                      "prompt would carry both; name one of them")
@@ -594,7 +594,7 @@ SEED_FAILURES = {word: (SIGNIN_SENTENCES[word], "tool_exit", failure.TOOL) for w
 # The values the harness fills a proxied profile's two proxy slots with (profile.PROXY_SLOTS): the proxy's loopback
 # address and the path of the call's trust file inside the tool's container. No input can name either slot.
 PROXY_SLOTS = {profile.PROXY_URL_SLOT: profile.PROXY_URL, profile.PROXY_TRUST_SLOT: profile.PROXY_TRUST}
-# A proxied call whose proxy ended at one of its per-call caps (egress/serve.py, `exchange_cap` or `log_bytes_cap`):
+# A proxied call whose proxy ended at one of its per-call caps (sandbox/egress/serve.py, `exchange_cap` or `log_bytes_cap`):
 # the call fails with that code and these fixed words, its record's failure word is PROXY_FAILURE, never output_cap,
 # and its sealed exchange log holds nothing past the cap. Any other end the proxy gave (another fixed code, a garbled
 # report, no done) fails it as PROXY_BROKE. All of this holds unless the memory verdict reads killed, when the call is
@@ -636,7 +636,7 @@ EGRESS_REPLY_PARSER = "egress_reply_v1"
 PROXY_KNIGHT_NET = ("this profile runs through the egress proxy, whose trust file is a bind mount of a harness host path "
                     "that knight-net's VM cannot see, so a proxied call is not run on knight-net")
 # The schemes of an mcp_servers entry that mcp_slots lets into a command line: the scope schema's scheme enum, which
-# matches the schemes agent-scan/run takes. Its path is held to AI_PATH and AI_MAX_PATH, the schema's path pattern for
+# matches the schemes containers/agent-scan/run takes. Its path is held to AI_PATH and AI_MAX_PATH, the schema's path pattern for
 # both lists.
 MCP_SCHEMES = frozenset({"http", "https"})
 # The record fields whose parsers read an https client's tls facts, which tls_check holds to the call's scheme.
@@ -696,21 +696,21 @@ NO_NOTE_SLOT = "a call given the notebook needs the model endpoint and the objec
 # before anything starts (objective_slots, scope.notebook_on): the scope's switch is what turns the notebook on, and an
 # approval of any kind binds a call, never the scope.
 NOTEBOOK_OFF = "a call given the notebook runs only on a model endpoint whose steer menu in the signed scope holds notebook: true"
-# A probes record whose module is not the call's probes input: garak/run runs that one module, so the record speaks for
+# A probes record whose module is not the call's probes input: containers/garak/run runs that one module, so the record speaks for
 # a probe this call never asked for. A record of any other module is the tool's word alone, as another address is: the
 # call fails and files none of them. The words are fixed, so no name the output gave reaches the chain (execute).
 UNASKED_PROBES_REASON = "the probe report names a module other than the one this call asked for; nothing from it is used"
 # A probes record whose suffix is not the call's suffix input: one the call never asked for, another key, or none when
-# the call asked for one. garak/run checks the buff's note before it prints, but the output is the tool's word alone, so
+# the call asked for one. containers/garak/run checks the buff's note before it prints, but the output is the tool's word alone, so
 # the call fails and files none of the records. The suffix input is left out of values when the call names none
 # (profile.values), so a record of a run with no suffix names None, and every record must name the call's own key or
 # None alike. The words are fixed, so no key the output gave reaches the chain (execute).
 UNASKED_SUFFIX_REASON = ("the probe report names a suffix other than the one this call asked for, or none when it asked for "
                          "one; nothing from it is used")
-# A probes record whose brief hash or closing key is not the call's own (probes_briefed_as_asked): another brief's
-# hash, another key, either on a call that named no brief, or neither on a call that named one. garak/run checks the
-# buff's notes before it prints, but the output is the tool's word alone, so the call fails and files none of the
-# records. The words are fixed, so no hash or key the output gave reaches the chain (execute).
+# A probes record whose brief hash or closing key is not the call's own (probes_briefed_as_asked): another brief's hash, another
+# key, either on a call that named no brief, or neither on a call that named one. containers/garak/run checks the buff's notes
+# before it prints, but the output is the tool's word alone, so the call fails and files none of the records. The words are
+# fixed, so no hash or key the output gave reaches the chain (execute).
 UNASKED_BRIEF_REASON = ("the probe report names a brief or closing key other than the ones this call asked for, or one when "
                         "it asked for none; nothing from it is used")
 # A call record whose `record` word is not the call's profile, or whose tool is not the call's tool input: the client
@@ -737,7 +737,7 @@ CALL_NOT_SENT_REASON = ("the call client sent no tools/call: the server's sessio
 CALL_UNREAD_REASON = ("the call client tried its tools/call and read no JSON-RPC reply to it: the connection or the HTTP "
                       "reply failed, a 2xx reply carried no body, or the reply was an event stream or past its cap; the "
                       "record keeps the outcome")
-# The check words each mcp-fuzz profile's run writes (mcpfuzz/checks.py, which this harness cannot import): a fuzz
+# The check words each mcp-fuzz profile's run writes (containers/mcpfuzz/checks.py, which this harness cannot import): a fuzz
 # record of any other check is the tool's word alone, as a probe of another module is, so the call fails in fixed words
 # (UNASKED_FUZZ_REASON) and files none of them. A profile not listed here writes no check at all.
 FUZZ_CHECKS = {
@@ -753,11 +753,10 @@ FUZZ_CHECKS = {
                  "method_header_mismatch_refused", "name_header_mismatch_refused"),
     "origin": ("origin_absent_control", "origin_foreign_refused", "host_foreign_refused"),
 }
-# The record kinds each mcp-fuzz profile's run writes (mcpfuzz/checks.py
-# and the client's one server record): a record of any other kind, such as a metadata record on a definitions call or
-# tools lists on a protocol call, is the tool's word alone too, so findings never build an auth server or rug pull
-# finding on data that run never reads. A profile not listed here writes no kind at all, so a fuzz record on its call
-# fails it.
+# The record kinds each mcp-fuzz profile's run writes (containers/mcpfuzz/checks.py
+# and the client's one server record): a record of any other kind, such as a metadata record on a definitions call or tools
+# lists on a protocol call, is the tool's word alone too, so findings never build an auth server or rug pull finding on data
+# that run never reads. A profile not listed here writes no kind at all, so a fuzz record on its call fails it.
 FUZZ_KINDS = {
     # The audience run is an authorization run given a foreign server, so it writes the authorization run's kinds: a
     # metadata record whenever the server publishes RFC 9728 metadata, which the run.execute fuzz arm's kind check must
@@ -2142,7 +2141,7 @@ def burst_held(called: tuple[profile.Profile, dict[str, Any]], rate: int, per_ta
 # the second-request probe, the next check's two, and its payload 0 with its eight: 9 + 8 + 2 + 9 = 28. At max_payloads
 # 1 nothing is paced, and the call is one run of 4 x (2 + 9 + 8) = 76.
 SMUGGLEX_UNPACED, SMUGGLEX_UNPACED_ONE_PAYLOAD = 28, 76
-# The highest limits.requests_per_second_per_target a signed scope may set (schemas/scope.schema.json, and _execute's
+# The highest limits.requests_per_second_per_target a signed scope may set (config/schemas/scope.schema.json, and _execute's
 # check of the rate it reads).
 SCOPE_RATE_MAX = 10000
 
@@ -2552,7 +2551,7 @@ NET_OFF_LAB_WAITS = ("ZAP's active and API scans and a Playwright browse are ref
                      "injection test can change every row of a weak target's table, and a page may write as it opens; they run in the bundled "
                      "lab, and off it not until a limit on what each may change is built")
 NET_OFF_LAB_NO_GENERATION = ("knight-net has no generation, so an off-lab call's spend could not be kept where the guest cannot reach it; "
-                             "vm/knight-net.sh delete, then create, build and start, before any call off the lab")
+                             "sandbox/vm/knight-net.sh delete, then create, build and start, before any call off the lab")
 
 
 def net_off_lab_refusal(call: dict[str, Any], values: dict[str, Any], catalog_raw: bytes, family: int, target: str, egress_port: object) -> str | None:
@@ -3053,7 +3052,7 @@ NET_STAMP_KEYS = frozenset({"daemon_id", "engagement", "spent"})
 NET_STAMP_MAX = 64 * 1024
 # How a stamp is opened: never through a link, never waiting on a first-in, first-out pipe, never taking a terminal.
 NET_STAMP_OPEN = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
-NET_RECREATE = "recreate it with vm/knight-net.sh delete, create, build and start"
+NET_RECREATE = "recreate it with sandbox/vm/knight-net.sh delete, create, build and start"
 # A refusal never names another engagement: its id may be a client's name, and the report prints a refusal's words in
 # both tiers. The id is kept in the call's sealed record alone (Refusal.sealed).
 ANOTHER_ENGAGEMENT = "another engagement"
@@ -3112,12 +3111,12 @@ SPENT_OFF_LAB = "an off-lab route was about to open through the net relay for an
 # Said after a passing refusal of an exploit class call's route, whose spend already stands: a call that would wait and
 # try again meets its spend first.
 SPENT_NOW = ("knight-net is spent now all the same, since this exploit class call marked it before its route opened: "
-             "recreate it with vm/knight-net.sh delete, create, build and start before its next call")
+             "recreate it with sandbox/vm/knight-net.sh delete, create, build and start before its next call")
 GENERATION = re.compile(r"[0-9a-f]{32}")
 
 
 def net_generation_path() -> Path:
-    """Where vm/knight-net.sh create writes knight-net's generation: under the operator's home,
+    """Where sandbox/vm/knight-net.sh create writes knight-net's generation: under the operator's home,
     beside the wrapper's run stamp, keyed on the resolved instance path as the stamp is. The guest cannot reach it."""
     lima = os.path.realpath(str(confine.lima_home()))
     key = hashlib.sha256(f"{lima}/{confine.NET}".encode()).hexdigest()[:16]
@@ -4717,13 +4716,13 @@ def model_pipe_for(call: dict[str, Any], call_id: str, prof: profile.Profile, va
 
 def suggest_prompt(prof: profile.Profile, values: dict[str, Any]) -> dict[str, Any]:
     """For a PyRIT suggest call: the SHA-256 of the lead and the paragraphs of the
-    call's technique words from Knight's table pyrit/techniques.yaml in its order, the part of the system prompt prefix
-    pyrit/run hands PyRIT that comes before a brief's paragraph (the call entry binds a brief by its own brief_sha256,
+    call's technique words from Knight's table containers/pyrit/techniques.yaml in its order, the part of the system prompt prefix
+    containers/pyrit/run hands PyRIT that comes before a brief's paragraph (the call entry binds a brief by its own brief_sha256,
     brief_digest), and those words, which the run loop writes on the call's chain entry so the report names the prompt. The
     table is under the profile's exec_sha256 row, so this is the image's table. {} for every other call."""
     if prof.data.get("tool") != "pyrit" or prof.data.get("catalog_profile") != "suggest":
         return {}
-    table = yaml.safe_load((gate.repo_root() / "pyrit" / "techniques.yaml").read_text(encoding="utf-8"))
+    table = yaml.safe_load((layout.folder("pyrit", gate.repo_root()) / "techniques.yaml").read_text(encoding="utf-8"))
     words = [w for w in table["techniques"] if w in values["techniques"]]
     text = "\n\n".join([table["lead"], *(table["techniques"][w] for w in words)])
     return {"prompt_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "techniques": words}
@@ -4764,12 +4763,12 @@ def api_slots(definition_id: Any, target: Any, port: Any, verified_scope: dict[s
 # A script path the static API mapper may be handed: one leading slash, segments of RFC 3986's unreserved
 # and sub-delims with ':', '@' and percent escapes, a last segment that is not empty, and a query of the same
 # characters. No comma, which joins the list on the command line, no space, backslash, brace, quote or non-ASCII
-# character, so a scrubbed path (`{loot:kind}`) is never listed. api-map/map.py holds its --scripts to the same shape.
+# character, so a scrubbed path (`{loot:kind}`) is never listed. containers/api-map/map.py holds its --scripts to the same shape.
 _API_MAP_CHARS = r"(?:[A-Za-z0-9._~!$&'()*+;=:@-]|%[0-9A-Fa-f]{2})"
 API_MAP_SCRIPT = re.compile(rf"/(?!/)(?:{_API_MAP_CHARS}*/)*{_API_MAP_CHARS}+(?:\?(?:{_API_MAP_CHARS}|[/?])*)?")
 # A page path the browser API mapper may be handed: the script path's characters and the comma,
 # which only the script list's joining needs kept out, since the page list is one JSON array,
-# with the root and a path that ends in a slash allowed, since a page is often one. browser/apimap.py holds its
+# with the root and a path that ends in a slash allowed, since a page is often one. containers/browser/apimap.py holds its
 # --pages to printable paths of one leading slash, at most parse.MAX_FIELD characters.
 _API_MAP_PAGE_CHARS = r"(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})"
 API_MAP_PAGE = re.compile(rf"/(?!/)(?:{_API_MAP_PAGE_CHARS}*/)*{_API_MAP_PAGE_CHARS}*(?:\?(?:{_API_MAP_PAGE_CHARS}|[/?])*)?")
@@ -4908,14 +4907,14 @@ def relay_held(prof: profile.Profile, ident: dict[str, Any]) -> str | None:
 
 def relay_image(box: container.Backend, engagement: str, bound: str) -> str:
     """The recording relay's image on the call's daemon, asked where the call's other images are readied: the image
-    knight tools install built from proxy/ (relaycall.FOLDER), looked up and held against the manifest as every
+    knight tools install built from sandbox/proxy/ (relaycall.FOLDER), looked up and held against the manifest as every
     third-party image is (images.ensure), never built here. Not installed, by the manifest (`_relay_row`, asked first
     so no daemon is asked for an image no install made) or by the daemon holding none under its tag, it refuses in the
     relay's own words (RELAY_NOT_INSTALLED) with no supply code before them, so _execute's images.NotInstalled handler
     counts it as a policy refusal, as relay_refusal does before the gate, never as a tool not
     installed (operator). A manifest Knight cannot trust (supply.UNTRUSTED) or an image id that moved (supply.ID_MOVED)
     keeps its own words, each counted policy already. The image is held to `bound`, the build ref the call's
-    exec_sha256 names for it (binding's relay_image), so a proxy/ folder changed after the hash was
+    exec_sha256 names for it (binding's relay_image), so a sandbox/proxy/ folder changed after the hash was
     taken raises images.SourceMoved before any container. Raises images.ImageError for a backend with no daemon of its
     own."""
     daemon = getattr(box, "daemon", None)
@@ -4932,7 +4931,7 @@ def relay_image(box: container.Backend, engagement: str, bound: str) -> str:
         raise
 
 
-# What the browser map plants in every page and its relay refuses on sight (browser/apimap.py's markers, which
+# What the browser map plants in every page and its relay refuses on sight (containers/browser/apimap.py's markers, which
 # tests/test_run_api_map.py holds these to): the whole fake token and each of its three parts, made in relaycall since
 # the exec hash binds them beside the relay's image (binding).
 API_MAP_MARKERS = relaycall.API_MAP_MARKERS
@@ -5639,7 +5638,7 @@ def brief_slots(prof: profile.Profile, values: dict[str, Any], call: dict[str, A
 
 def closing_refusal(prof: profile.Profile, values: dict[str, Any]) -> None:
     """Refuse, as profile.ProfileError in fixed words, a call of a profile with a `closing` input whose checked
-    `values` garak/run would refuse (step 10 of the brief plan): a brief beside a suffix (BRIEF_WITH_SUFFIX), a brief
+    `values` containers/garak/run would refuse (step 10 of the brief plan): a brief beside a suffix (BRIEF_WITH_SUFFIX), a brief
     and a closing key not named together (BRIEF_UNPAIRED), brief_calls set without the key model or that key without it
     (BRIEF_CALLS_UNPAIRED), so a template key never opens the model pipe, and for the key model a bound below the most
     prompts the call's probes may send at its prompt cap, one request each (BRIEF_CALLS_SHORT): each probe class of the
@@ -6421,7 +6420,7 @@ def _execute(
                     resolve_image = image
                 guard_image = box.guard_image(call["engagement"], bound=bound["guard_image"])
                 # OOM-FC: the holder image is readied and held to the build ref the call's
-                # exec_sha256 is bound to, here before any claim, as the guard image is. A holder/ folder changed after
+                # exec_sha256 is bound to, here before any claim, as the guard image is. A sandbox/holder/ folder changed after
                 # the hash was taken raises SourceMoved and nothing is claimed or run; a daemon that cannot build or load
                 # it (knight-re, a stale knight-net export) refuses here, before the tool runs. The tag is handed through
                 # Isolation so _run never ensures one unbound at call time.
@@ -7221,7 +7220,7 @@ def _execute(
     # Whether the tool itself started and so owns a docker run exit of 125 to 127:
     # on an unwrapped call (capture is None) the tool is the container's process 1, so the container's State says it
     # (MemoryRecord.started). On a framed call the in-image wrapper is process 1 and also exits 125 to 127 for its own
-    # reasons (wrapper/main.go), so the State, which shows started whenever the wrapper ran, cannot tell the tool's exit
+    # reasons (sandbox/wrapper/main.go), so the State, which shows started whenever the wrapper ran, cannot tell the tool's exit
     # from the wrapper giving up; the frame stream can, and `_framed_started` reads it. Either way None keeps today's
     # `docker` class, so a tool is never guessed to have run and a harness fault never counts against the target.
     mem_started = (memory.started if memory is not None else None) if capture is None else _framed_started(capture, proc.returncode if proc is not None else None)

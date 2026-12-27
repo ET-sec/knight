@@ -130,7 +130,7 @@ def pieces(stream):
 def speak(stdin, stdout, stream, notebook=False):
     """A stand-in tool writing `stream`, which reads the token, then waits for the answer to each request frame before it
     writes on, as the shim does; every frame it read, the ones after its last write included. With `notebook`, it reads
-    the note frame right after the token, as pyrit/run does when run with --notebook."""
+    the note frame right after the token, as containers/pyrit/run does when run with --notebook."""
     got = [modelshim.read_frame(stdin, modelshim.HARNESS_CAPS)]
     if notebook:
         got.append((modelshim.NOTE_IN, modelshim.read_note(stdin)))
@@ -2493,14 +2493,14 @@ def test_a_call_whose_model_call_the_chain_could_not_reserve_fails_in_the_chain_
 
 # --- The reply entry says why a call failed, in a closed word, and the status number -------
 
-REPLY_SCHEMA = Path(__file__).resolve().parents[1] / "schemas" / "model-pipe-reply.schema.json"
+REPLY_SCHEMA = Path(__file__).resolve().parents[1] / "config/schemas" / "model-pipe-reply.schema.json"
 MARK = "PROVIDER-SAID-7f3a"
 # A token count of the provider's choosing, past every worst case: it never reaches the chain.
 MARKED_COUNT = 73_217_321_732_173
 
 
 def _held_to_schema(data):
-    """The errors schemas/model-pipe-reply.schema.json finds in one reply entry's data."""
+    """The errors config/schemas/model-pipe-reply.schema.json finds in one reply entry's data."""
     from knight import schema
 
     loaded = json.loads(REPLY_SCHEMA.read_text(encoding="utf-8"))

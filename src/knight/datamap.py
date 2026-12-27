@@ -857,7 +857,7 @@ ROWS: tuple[Row, ...] = (
     Row(
         id='knight-net-shared',
         cls='D',
-        where=('~/.knight/knight-net/ whatever KNIGHT_HOME names (paths.net_shared_dir), beside the generation vm/knight-net.sh create writes: '
+        where=('~/.knight/knight-net/ whatever KNIGHT_HOME names (paths.net_shared_dir), beside the generation sandbox/vm/knight-net.sh create writes: '
                'generation-<generation>.spent, written once, when an exploit class call is about to open a route off the lab, when a call '
                'may still run, and when confinement rows failed; generation-<generation>.touched, one line appended per off-lab route about '
                'to open on that generation; generation-<generation>.engagement, the engagement the generation first served; and route.lock, '
@@ -881,7 +881,7 @@ ROWS: tuple[Row, ...] = (
         id='knight-net-image-export',
         cls='D',
         where='operator path: the folder knight net images export names, by default knight-net-images beside LIMA_HOME',
-        holds='one docker save tar of each image knight-net runs, and the manifest vm/knight-net.sh load checks them against',
+        holds='one docker save tar of each image knight-net runs, and the manifest sandbox/vm/knight-net.sh load checks them against',
         cap='none',
         lifetime='kept: each export replaces the tars it saves and then the manifest',
         gap='method 1',
@@ -1111,7 +1111,7 @@ ROWS: tuple[Row, ...] = (
         id='seccomp-copy',
         cls='D',
         where='H/seccomp/<SHA-256>.json, in an owner-only seccomp folder of this user',
-        holds="the bytes of the seccomp profile a profile names (a repository file under seccomp/), copied so Docker reads them for an exploit class call; no client content",
+        holds="the bytes of the seccomp profile a profile names (a repository file under sandbox/seccomp/), copied so Docker reads them for an exploit class call; no client content",
         cap='one file per distinct seccomp profile; the repository holds a fixed, small set',
         lifetime='a checked copy made before each exploit class call and read by Docker; reused and overwritten, not destroyed at close',
         gap='',

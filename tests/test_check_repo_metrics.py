@@ -37,6 +37,7 @@ def tree(tmp_path: Path, mod, stage=True, metrics=None, change=None):  # noqa: A
     key = tmp_path.joinpath(*mm.ANSWER_KEY)
     key.parent.mkdir(parents=True)
     shutil.copyfile(REPO.joinpath(*mm.ANSWER_KEY), key)
+    (tmp_path / mm.OUTPUT).parent.mkdir()
     (tmp_path / mm.OUTPUT).write_bytes(metrics if metrics is not None else (REPO / mm.OUTPUT).read_bytes())
     names = ["/".join(mm.GOLDEN), "/".join(mm.ANSWER_KEY), mm.OUTPUT]
     staged = [n for n in names if stage is True or n not in stage]
@@ -57,9 +58,9 @@ def errors_of(mod) -> list[str]:  # noqa: ANN001 - the module
 
 def test_a_metrics_md_that_differs_from_the_script_output_by_one_number_is_an_error(tmp_path):
     mod = load()
-    edited = (REPO / "METRICS.md").read_text(encoding="utf-8").replace("| Verified | 10 |", "| Verified | 11 |")
+    edited = (REPO / "docs/METRICS.md").read_text(encoding="utf-8").replace("| Verified | 10 |", "| Verified | 11 |")
     tree(tmp_path, mod, metrics=edited.encode("utf-8"))
-    assert errors_of(mod) == ["METRICS.md: differs from what python scripts/make_metrics.py writes from"
+    assert errors_of(mod) == ["docs/METRICS.md: differs from what python scripts/make_metrics.py writes from"
                               " tests/fixtures/demo/golden-metrics.json; run python scripts/make_metrics.py"]
 
 
@@ -71,9 +72,9 @@ def test_a_matching_metrics_md_gives_no_error(tmp_path):
 
 def test_a_metrics_md_that_git_does_not_track_is_an_error(tmp_path):
     mod = load()
-    tree(tmp_path, mod, stage={"METRICS.md"})
+    tree(tmp_path, mod, stage={"docs/METRICS.md"})
     (error,) = errors_of(mod)
-    assert error.startswith("METRICS.md: git does not track it") and "run python scripts/make_metrics.py" in error
+    assert error.startswith("docs/METRICS.md: git does not track it") and "run python scripts/make_metrics.py" in error
 
 
 def test_a_golden_that_git_does_not_track_is_an_error(tmp_path):
@@ -104,7 +105,7 @@ def test_an_unreadable_golden_is_an_error_in_fixed_words_and_the_check_does_not_
 
 def test_each_error_names_the_command_that_rewrites_the_file(tmp_path):
     mod = load()
-    tree(tmp_path / "a", mod, stage={"METRICS.md", "tests/fixtures/demo/golden-metrics.json", "lab/answer-key.yaml"})
+    tree(tmp_path / "a", mod, stage={"docs/METRICS.md", "tests/fixtures/demo/golden-metrics.json", "lab/answer-key.yaml"})
     found = errors_of(mod)
     assert len(found) == 3
     assert all("run python scripts/make_metrics.py" in e or "run python scripts/make_demo.py" in e for e in found), found

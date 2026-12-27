@@ -1,4 +1,4 @@
-"""The replay tool (replay/replay.py) and its profile, web/replay.request.
+"""The replay tool (containers/replay/replay.py) and its profile, web/replay.request.
 
 The script runs here with this interpreter against a loopback server, as it
 runs inside its image, so no test needs Docker. The server records the raw
@@ -39,7 +39,7 @@ import test_run as run_lab
 from test_run import FakeDocker, docker, home, net_scope, only_docker, verified, zap_findings  # noqa: F401 - fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "replay" / "replay.py"
+SCRIPT = ROOT / "containers/replay" / "replay.py"
 AGENT = "knight-replay (authorized security test)"
 
 
@@ -374,7 +374,7 @@ def proxied_args(scheme: str, proxy_port: int, trust: Path) -> list[str]:
 @pytest.mark.usefixtures("threads_end_with_their_test")
 @pytest.mark.parametrize("scheme", ["https", "http"])
 def test_replay_through_the_proxy_verifies_the_bundle_and_refuses_cert_none(start, tmp_path, scheme):
-    # The tool dials Knight's egress proxy (egress/serve.py, run here as its own tests run it)
+    # The tool dials Knight's egress proxy (sandbox/egress/serve.py, run here as its own tests run it)
     # and nothing else, opens https with `CONNECT` and verifies the proxy's leaf against the call's trust file, and sends
     # plain http in absolute form. The hash it prints is of the request the proxy forwards, which is the one the
     # harness built. Failed before: replay.py took no --proxy or --trust and turned the certificate check off.
@@ -463,7 +463,7 @@ def test_through_the_proxy_the_tool_refuses_tls_1_2_and_direct_to_a_target_it_ke
 
 
 def test_the_replay_profile_opts_in_to_the_proxy_and_hands_the_tool_its_url_and_trust():
-    # 1b.6: three sends, no body, a reply up to 4 MiB and a log up to 16 MiB, each inside egress/serve.py's bounds.
+    # 1b.6: three sends, no body, a reply up to 4 MiB and a log up to 16 MiB, each inside sandbox/egress/serve.py's bounds.
     prof = profile.load("web", "replay", catalog_profile="request")
     assert prof.proxy == {"mode": "terminate", "max_exchanges": 3, "max_log_bytes": 16 << 20, "max_body": 0, "max_reply": 4 << 20}
     assert prof.proxy["max_exchanges"] == prof.data["inputs"]["sends"]["max"]

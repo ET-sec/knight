@@ -8,7 +8,7 @@
 # then presents that token in the Authorization header, and when the server
 # takes it there, in the query string too. Field reference: docs/tools/mcp.md.
 #
-# Built by Knight from mcpfuzz/, the same image as the other mcp-fuzz
+# Built by Knight from containers/mcpfuzz/, the same image as the other mcp-fuzz
 # profiles. The client never connects to the server the token was made for,
 # never sends tools/call, follows no redirect and prints hashes, counts,
 # status codes and closed words, never a token, a reply body or a header

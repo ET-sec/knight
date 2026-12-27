@@ -284,7 +284,7 @@ def test_tools_scan_names_a_tool_whose_checkout_lock_moved_under_its_machine_loc
     monkeypatch.setattr(imagescan, "scan", lambda names, root=None, *, daemon, skipped: [])
     assert cli.main(["tools", "scan"]) == 0
     assert "moved" not in capsys.readouterr().out
-    entry = json.loads((supply._repo(None) / "nmap" / supply.LOCK).read_bytes())
+    entry = json.loads((supply._repo(None) / "containers/nmap" / supply.LOCK).read_bytes())
     entry["artifacts"][0]["sha256"] = "e" * 64
     supply.write_machine_lock({"nmap": entry})
     assert cli.main(["tools", "scan"]) == 0
@@ -353,7 +353,7 @@ def test_lock_hash_exits_non_zero_and_prints_no_hash_when_a_lock_cannot_be_read(
 
     repo = copy_repo(tmp_path / "repo")
     monkeypatch.setattr(gate, "repo_root", lambda: repo)
-    lock = repo / "nmap" / supply.LOCK
+    lock = repo / "containers/nmap" / supply.LOCK
     if case == "not_json":
         lock.write_bytes(b"not a lock\n")
     elif case == "no_read_permission":
@@ -369,7 +369,7 @@ def test_lock_hash_exits_non_zero_and_prints_no_hash_when_a_lock_cannot_be_read(
     assert cli.main(["tools", "lock-hash"]) == 2
     out, err = capsys.readouterr()
     assert out == ""
-    assert err.startswith("refuse: ") and "nmap/tool.lock" in err, err
+    assert err.startswith("refuse: ") and "containers/nmap/tool.lock" in err, err
 
 
 @pytest.mark.parametrize("error", [supply.ConsentError("no screen"), supply.TrustRootError("no trust table"),

@@ -8,7 +8,7 @@
 # reserved name `invalid`, which never resolves. Field reference:
 # docs/tools/mcp.md.
 #
-# Built by Knight from mcpfuzz/, the same image as the other mcp-fuzz
+# Built by Knight from containers/mcpfuzz/, the same image as the other mcp-fuzz
 # profiles. The client never sends tools/call, follows no redirect, sends no
 # follow-up request in any session (a server that takes an initialize may open
 # one for each) and prints hashes, counts, status codes and closed words, never a

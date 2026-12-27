@@ -1,7 +1,7 @@
 """The harness half of Knight's credential broker: one broker container per call that sends an API key.
 
 A source whose profile names a broker map sends its application programming interface (API) key through a broker of
-its own call, `broker/serve.py`, which runs in a container of its own in the call's egress guard network namespace,
+its own call, `sandbox/broker/serve.py`, which runs in a container of its own in the call's egress guard network namespace,
 as the tool does, and adds the key to each request it forwards, as an Authorization header with the Bearer scheme or
 as the `key` query parameter (CREDENTIAL_FORMS). This module builds that container from the profile
 and the call's subject (`spec_for`, `argv`), starts it (`start`), and reads back only its counts (`Handle.close`).
@@ -27,7 +27,7 @@ A `Credential` never shows its key: its repr and str name the key id alone, and 
 `Spec`, `Report`, `Handle` or error holds the key, and this module reads no environment variable of its own: the
 environment the docker command line gets is its daemon's (daemons.Daemon.env).
 
-The broker cannot import Knight, so the bounds and codes below are written again from `broker/serve.py`, and
+The broker cannot import Knight, so the bounds and codes below are written again from `sandbox/broker/serve.py`, and
 tests/test_broker.py holds the two to one table.
 """
 
@@ -50,25 +50,25 @@ from typing import IO, Any, NoReturn
 
 from knight import daemons, guard, profile, records
 
-PORT = 9480  # broker/serve.py PORT, the only port the broker listens on
+PORT = 9480  # sandbox/broker/serve.py PORT, the only port the broker listens on
 URL = f"http://127.0.0.1:{PORT}"
-UID = "65533:65533"  # the user line of broker/Dockerfile, a user no tool image runs as
+UID = "65533:65533"  # the user line of sandbox/broker/Dockerfile, a user no tool image runs as
 MEMORY = "64m"  # also the broker's --memory-swap, so none of its memory reaches swap
 PIDS = "16"
 TMP = "/tmp:rw,noexec,nosuid,size=1m"
 READY_SECONDS = 15.0
 CLOSE_SECONDS = 10.0
 KILL_SECONDS = 10  # container.KILL_SECONDS: how long one docker kill may take
-MAX_PATHS = 16  # broker/serve.py MAX_PATHS
-MAX_REQUESTS = 32  # broker/serve.py MAX_REQUESTS
-MAX_INTERVAL = 3600  # broker/serve.py MAX_INTERVAL: seconds between two upstream connections, at most
+MAX_PATHS = 16  # sandbox/broker/serve.py MAX_PATHS
+MAX_REQUESTS = 32  # sandbox/broker/serve.py MAX_REQUESTS
+MAX_INTERVAL = 3600  # sandbox/broker/serve.py MAX_INTERVAL: seconds between two upstream connections, at most
 # The most of one reply the broker reads. serve.py takes up to 16 MiB, but it buffers the whole body and scrubbing
 # copies it, inside a container with MEMORY, so the harness asks for a quarter of that.
 MAX_REPLY = 4 * 1024 * 1024
 REFUSAL_CAP = (
-    32  # broker/serve.py REFUSAL_CAP: past it the broker ends with refusal_cap
+    32  # sandbox/broker/serve.py REFUSAL_CAP: past it the broker ends with refusal_cap
 )
-BACKLOG = 8  # broker/serve.py BACKLOG: at its stop it answers at most this many queued connections call_ended
+BACKLOG = 8  # sandbox/broker/serve.py BACKLOG: at its stop it answers at most this many queued connections call_ended
 LINE_MAX = 256
 READ_CHUNK = 4096
 REFUSAL_CODES = (
@@ -90,7 +90,7 @@ ERROR_CODES = (
     "refusal_cap",
     "internal",
 )
-# The rules broker/serve.py holds each argument to, written again here, so a spec the broker would refuse never starts.
+# The rules sandbox/broker/serve.py holds each argument to, written again here, so a spec the broker would refuse never starts.
 NAME = re.compile(
     r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+"
 )
@@ -123,7 +123,7 @@ class BrokerError(Exception):
 
 
 def _carries_key(path: str) -> bool:
-    """Whether the query of `path` holds a parameter named `key` in any case, read as broker/serve.py reads it: split on
+    """Whether the query of `path` holds a parameter named `key` in any case, read as sandbox/broker/serve.py reads it: split on
     `&` and `;`, `+` as a space, each `%XX` escape decoded once, and the space around it dropped."""
     _, mark, query = path.partition("?")
     if not mark:
@@ -137,7 +137,7 @@ def _carries_key(path: str) -> bool:
 
 
 def path_refused(path: str) -> bool:
-    """Whether broker/serve.py refuses `path` as a --path: origin form, printable ASCII, no `#`, `\\` or `%00`, and no
+    """Whether sandbox/broker/serve.py refuses `path` as a --path: origin form, printable ASCII, no `#`, `\\` or `%00`, and no
     query parameter named `key`, since the broker appends that one itself in the query form."""
     return (
         not PATH.fullmatch(path)
