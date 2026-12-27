@@ -1786,15 +1786,19 @@ def refusal_unwritten(exc: Exception) -> str:
 
 def record_refusal(result: Result, extra: dict[str, Any], may_run: list[str], at_decoy: Callable[[], None] | None) -> Result:
     """Write a refused call's record and return the call. At a flagged decoy `at_decoy` is called first, so the lane
-    stops before anything waits for the chain's lock, and a refusal that cannot be written is returned all the same,
-    saying so: an error raised here would take the lane stop with it."""
-    if not result.stop_lane or at_decoy is None:
-        result.record = write_record(result, extra, may_run)
-        return result
-    at_decoy()
+    stops before anything waits for the chain's lock. It returns once the kill is over, and until then this call keeps
+    its target's place: another lane's call to the same target waits, for minutes when a daemon stalls.
+
+    With a dispatcher behind the call (`at_decoy`), two refusals are returned even when they cannot be written, saying
+    so, since the run acts on them: one at a decoy, which stops its lane, and one a target caused, which counts toward
+    the pause (dispatch.pause_if_due). An error raised here would take that with it."""
+    if result.stop_lane and at_decoy is not None:
+        at_decoy()
     try:
         result.record = write_record(result, extra, may_run)
-    except Exception as exc:  # noqa: BLE001 - the lane is stopped and the call is refused whatever could not be written
+    except Exception as exc:  # noqa: BLE001 - raised again unless the run acts on the refusal, written or not
+        if at_decoy is None or not (result.stop_lane or result.failure_class == failure.TARGET_CAUSED):
+            raise
         result.reasons = [*result.reasons, refusal_unwritten(exc)]
     return result
 

@@ -563,8 +563,16 @@ def chain(engagement: str) -> list[dict[str, Any]]:
     return audit.verified_entries(text, engagement) if text else []
 
 
-def stopped_by(entries: list[dict[str, Any]], run_id: str, tool: str) -> int | None:
-    """The HTTP status that stopped this source in this run, or None."""
+# The sources a 403 or 429 stopped, by their chain's path, run and source. Set before the reply is written (_record), so
+# this process asks such a source nothing more in that run even when the chain took no entry of it.
+_STOPPED_HERE: dict[tuple[str, str, str], int] = {}
+
+
+def stopped_by(entries: list[dict[str, Any]], run_id: str, tool: str, engagement: str) -> int | None:
+    """The HTTP status that stopped this source in this run, as this process or the chain's `entries` know it, or None."""
+    here = _STOPPED_HERE.get((str(audit.chain_path(engagement)), run_id, tool))
+    if here is not None:
+        return here
     for e in entries:
         d = e.get("data") or {}
         if e.get("kind") == STOPPED and d.get("run_id") == run_id and d.get("source") == tool:
@@ -1378,8 +1386,8 @@ def _refusal(call: dict[str, Any], call_id: str, result: Result, reasons: list[s
     failure class is written on every refused, failed or halted query, `code`, when given, as its reason_code, and
     `max_age`, the key max age a key_too_old refusal was held to, as its key_max_age_days, as a start names it.
 
-    At a decoy `at_decoy`, when given, is called before the query is written, and a query that cannot be written leaves
-    the lane stop standing, as run.record_refusal does for a call.
+    At a decoy `at_decoy`, when given, is called before the query is written. With it given, a refusal at a decoy or one
+    a target caused is returned even when its query cannot be written, as run.record_refusal returns a call's.
     """
     stop_lane = marks.get("decoy", False)
     result.status, result.reasons = status, reasons
@@ -1396,8 +1404,8 @@ def _refusal(call: dict[str, Any], call_id: str, result: Result, reasons: list[s
     held_to = {"key_max_age_days": max_age} if max_age is not None else {}
     try:
         _query(call, call_id=call_id, status=status, reasons=reasons, **marks, **coded, **held_to, **absent, **reported, failure_class=cls)
-    except Exception as exc:  # noqa: BLE001 - raised again but at a decoy, where the lane is stopped and must stay so
-        if not stop_lane or at_decoy is None:
+    except Exception as exc:  # noqa: BLE001 - raised again unless the run acts on the refusal, written or not
+        if at_decoy is None or not (stop_lane or cls == failure.TARGET_CAUSED):
             raise
         result.reasons = [*reasons, run.refusal_unwritten(exc)]
         return result
@@ -1520,7 +1528,7 @@ def _execute(
         return refuse([WITHHELD_REASON], cls=failure.TARGET_CAUSED)
     verified_scope = audit.apply_halt(verified_scope)
     try:
-        halted_status = stopped_by(chain(call["engagement"]), call["run_id"], call["tool"])
+        halted_status = stopped_by(chain(call["engagement"]), call["run_id"], call["tool"], call["engagement"])
     except audit.LockTimeout as exc:
         # Knight's own lock, so never counted; the query entry is written if the lock is free by then.
         return refuse([str(exc)], "failed", cls=exc.failure_class)
@@ -1739,7 +1747,7 @@ def _execute(
             entries = chain(call["engagement"])
         except audit.LockTimeout as exc:
             return refuse([str(exc)], "failed", cls=exc.failure_class)
-        halted_status = stopped_by(entries, call["run_id"], call["tool"])
+        halted_status = stopped_by(entries, call["run_id"], call["tool"], call["engagement"])
         if halted_status is not None:
             return refuse([f"source {call['tool']} answered HTTP {halted_status} earlier in run {call['run_id']}, so it is stopped for the rest of the run"], cls=failure.TOOL, source_stopped=True)
         if prof.broker is not None:
@@ -1999,7 +2007,10 @@ def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Resu
         result.status, result.reasons, result.queries, result.failure_class = "failed", [why], 1, failure.TOOL
         return None
     hashes: dict[str, dict[str, Any]] = {}
-    stop = None
+    stop = next((env["status"] for env in envs if env["status"] in STOP_STATUSES), None)
+    if stop is not None:
+        # The stop first: each entry below can fail, and the one that says the source is stopped comes last.
+        _STOPPED_HERE.setdefault((str(audit.chain_path(engagement)), call["run_id"], call["tool"]), stop)
     for env in envs:
         body = env["body"]
         digest = hashlib.sha256(body).hexdigest() if body is not None else None
@@ -2031,8 +2042,6 @@ def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Resu
         entry = _query(call, question=env["question"], sent=not env["skipped"], status=status, http_status=env["status"], started=env["started"],
                        request_bytes=env["request_bytes"], response_bytes=env["response_bytes"], response_sha256=digest, reasons=reasons, **coded, **classed, **after)
         hashes[env["question"]] = {"response_sha256": digest, "audit_seq": entry["seq"]}
-        if env["status"] in STOP_STATUSES and stop is None:
-            stop = env["status"]
     result.queries = len(envs)
     if stop is not None:
         audit.append(engagement, STOPPED, {"run_id": call["run_id"], "source": call["tool"], "http_status": stop})

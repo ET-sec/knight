@@ -100,8 +100,10 @@ class Report:
     """What one reconcile did (`done`), what it left open or could not confirm (`left`), and the entries it wrote.
 
     `unreached` holds the entry number of each open start the pass could not look at, since its lease could not be
-    taken at all (`_settle`): each is in `left` too. knightd's restart reads it to keep its engagement paused as a
-    failed reconcile (knightd.py `recover_engagement`). A start whose call is live is in `left` alone.
+    taken at all or the chain could not be read again (`_settle`), and of each whose outcome or release a full disk or a
+    held lock kept out of the chain (`_append`), so it is open still: each is in `left` too. knightd's restart reads it
+    to keep its engagement paused as a failed reconcile (knightd.py `recover_engagement`). A start whose call is live is
+    in `left` alone, and so is one a halt had closed whose `abandoned` entry the chain did not take: the next pass writes it.
 
     `unswept` names each call and each daemon the orphan pass could not sweep: a call whose lease could not be taken
     at all or whose containers the daemon did not confirm removed, and a daemon that did not answer its listing or
@@ -230,6 +232,8 @@ def reconcile(engagement: str, clock: Callable[[], datetime] | None = None) -> d
     returns the Report as a dict.
 
     Raises ReconcileError, having acted on nothing, when the engagement cannot name a folder or its chain does not verify.
+    Once it has begun, a chain that cannot be read again or that takes no entry leaves that one start open, named in
+    `left`, and the pass goes on: what the other calls left running is removed all the same.
     """
     if not isinstance(engagement, str) or not paths.safe_id(engagement):
         raise ReconcileError(f"engagement {engagement!r} must be letters, digits, dot, dash or underscore")
@@ -263,6 +267,16 @@ def _chain(engagement: str) -> list[dict[str, Any]]:
         ) from exc
 
 
+def _again(engagement: str, what: str, report: Report) -> list[dict[str, Any]] | None:
+    """The chain read again while the pass is under way; None, said in `left`, when it cannot be: its lock is held, or it
+    no longer verifies."""
+    try:
+        return _chain(engagement)
+    except (ReconcileError, OSError) as exc:
+        report.left.append(f"{what}: left as it is: {exc}")
+        return None
+
+
 def _settle(engagement: str, start: dict[str, Any], now: datetime, report: Report) -> None:
     """Close one open start whose lease is free: `abandoned` when it has no outcome, a `slot_release` once its kill is confirmed."""
     seq = start["seq"]
@@ -283,7 +297,10 @@ def _settle(engagement: str, start: dict[str, Any], now: datetime, report: Repor
         if not free:
             report.left.append(f"{what}: call {call_id} is live, its process holds its lease; left alone")
             return
-        entries = _chain(engagement)
+        entries = _again(engagement, what, report)
+        if entries is None:
+            report.unreached.append(seq)
+            return
         if seq not in {w.get("seq") for w in audit.open_starts(entries)}:
             return
         recorded = data.get("daemon")
@@ -296,7 +313,7 @@ def _settle(engagement: str, start: dict[str, Any], now: datetime, report: Repor
             if data.get("lane") == OSINT_LANE:
                 if _abandon_osint(engagement, start, abandoned, what, report) is None:
                     return
-            elif _append(engagement, "call", abandoned, _no_outcome(seq), what, report) is None:
+            elif _append(engagement, "call", abandoned, _no_outcome(seq), what, report, seq) is None:
                 return
             report.done.append(f"{what}: call {call_id} abandoned" + ("; its claim and its address are free" if why is None else f", unstopped: {why}"))
             if why is None:
@@ -360,8 +377,8 @@ def _settle_closed(engagement: str, start: dict[str, Any], report: Report) -> No
         if not free:
             report.left.append(f"{what}: call {call_id} is live, its process holds its lease; left alone")
             return
-        entries = _chain(engagement)
-        if seq not in {w["seq"] for w in audit.no_outcome_starts(entries)} or _open(entries, seq):
+        entries = _again(engagement, what, report)
+        if entries is None or seq not in {w["seq"] for w in audit.no_outcome_starts(entries)} or _open(entries, seq):
             return
         said, reached = _closed_by(entries, start)
         # Only a halt that reached the call's daemon confirmed its containers stopped; any other closing leaves it unstopped.
@@ -495,8 +512,8 @@ def _abandon_osint(engagement: str, start: dict[str, Any], abandoned: dict[str, 
             engagement, start, reasons=abandoned["reasons"], removed=abandoned["containers_removed"], unstopped=abandoned.get("unstopped") is True,
             check=check or _no_outcome(start["seq"]),
         )
-    except audit.AuditError as exc:
-        report.left.append(f"{what}: the audit chain took no {OSINT_QUERY} entry: {exc}")
+    except (audit.AuditError, OSError) as exc:
+        _untaken(OSINT_QUERY, exc, what, report, start["seq"] if check is None else None)
         return None
     report.entries.append(entry["seq"])
     return entry
@@ -504,15 +521,24 @@ def _abandon_osint(engagement: str, start: dict[str, Any], abandoned: dict[str, 
 
 def _release(engagement: str, seq: int, call_id: str, recorded: Any, how: str, why: str, what: str, report: Report) -> None:
     data = {"start_entry": seq, "call_id": call_id, "daemon": recorded, "how": how, "reason": why}
-    if _append(engagement, audit.SLOT_RELEASE, data, _unstopped_outcome(seq), what, report) is not None:
+    if _append(engagement, audit.SLOT_RELEASE, data, _unstopped_outcome(seq), what, report, seq) is not None:
         report.done.append(f"{what}: call {call_id} released its claim and its address ({how})")
 
 
-def _append(engagement: str, kind: str, data: dict[str, Any], check: Callable[[list[dict[str, Any]]], str | None] | None, what: str, report: Report) -> dict[str, Any] | None:
+def _untaken(kind: str, exc: Exception, what: str, report: Report, seq: int | None) -> None:
+    """Say that the chain took no `kind` entry. `seq` is the open start it would have settled: one a full disk or a held
+    lock left open is `unreached` too, while one the entry's own check refused has been settled by another."""
+    report.left.append(f"{what}: the audit chain took no {kind} entry: {exc}")
+    if seq is not None and isinstance(exc, (OSError, audit.LockTimeout)):
+        report.unreached.append(seq)
+
+
+def _append(engagement: str, kind: str, data: dict[str, Any], check: Callable[[list[dict[str, Any]]], str | None] | None, what: str, report: Report,
+            seq: int | None = None) -> dict[str, Any] | None:
     try:
         entry = audit.append(engagement, kind, data, check=check)
-    except audit.AuditError as exc:
-        report.left.append(f"{what}: the audit chain took no {kind} entry: {exc}")
+    except (audit.AuditError, OSError) as exc:
+        _untaken(kind, exc, what, report, seq)
         return None
     report.entries.append(entry["seq"])
     return entry
@@ -586,7 +612,10 @@ def _passed(data: dict[str, Any], now: datetime) -> bool:
 
 def _orphans(engagement: str, report: Report) -> None:
     """Remove the containers of calls with no open start and a free lease, on every daemon Knight knows; one entry for all."""
-    entries = _chain(engagement)
+    entries = _again(engagement, "the orphans", report)
+    if entries is None:
+        report.unswept.append("any daemon")
+        return
     open_calls = {w["data"].get("call_id") for w in audit.open_starts(entries) if isinstance(w.get("data"), dict)}
     killed: list[dict[str, Any]] = []
     unconfirmed: list[dict[str, Any]] = []

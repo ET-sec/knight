@@ -405,6 +405,13 @@ def _open_chain(path: Path, flags: int) -> int:
     return fd
 
 
+def refuse_stand_in(engagement: str) -> None:
+    """Raise AuditError when what stands in the chain's place is a link, or no ordinary file of this user's own: every
+    writer refuses it (`_open_chain`), whatever a read of it says. A chain not there yet is no stand-in."""
+    with contextlib.suppress(FileNotFoundError):
+        os.close(_open_chain(chain_path(engagement), os.O_RDONLY))
+
+
 def ask_locked(engagement: str, ask: Callable[[list[dict[str, Any]]], Any]) -> Any:
     """Ask `ask` of the verified chain under its exclusive write lock, writing nothing, and return its answer:
     a call's commit checks and writes its start under the same lock, so nothing can pass between. A chain
@@ -1659,7 +1666,8 @@ def stop_containers(engagement: str, lane: str | None = None) -> Killed:
     """Kill every running container labelled with this engagement, or with this engagement and lane, on every daemon a sweep reaches. Returns their ids.
 
     Used by a lane stop and by a proof that stopped holding; it never raises, and it kills before it waits for the chain
-    or for anything else. A daemon it cannot reach kills nothing,
+    or for anything else. It writes no entry: the caller's own comes after it and can wait for the same lock again, or
+    fail, with the tools dead by then. A daemon it cannot reach kills nothing,
     and the result's `errors` say so, so the chain entry that records the stop never reads as one with nothing to kill.
     A daemon that listed and killed but did not say who it is answered (`answered`): its kills count and it is not
     named, since a lane stop matches no recorded work to a daemon's id. Once the kill is done the stopped leftovers
@@ -2450,6 +2458,12 @@ def resume(
         raise AuditError(f"engagement {engagement!r} is not halted")
     if verified_scope.get("engagement") != engagement:
         raise AuditError(f"the scope is for {verified_scope.get('engagement')!r}, not {engagement!r}")
+    try:
+        refuse_stand_in(engagement)
+    except AuditError as exc:
+        # Said first: such a chain takes no halt either, so the way out below, another knight halt, would only come back here.
+        raise AuditError(f"{exc}. No halt can be recorded there or lifted: put the chain Knight wrote back in its place, then run knight halt {engagement} and "
+                         "knight resume, or start a new engagement id") from exc
     try:
         chain = entries(engagement)
     except AuditError as exc:

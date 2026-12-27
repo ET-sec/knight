@@ -154,6 +154,7 @@ import contextlib
 import heapq
 import re
 import threading
+import time
 from collections import defaultdict
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -383,19 +384,86 @@ class Results(list):
     unwritten: tuple[str, ...] = ()
 
 
-def _drained(cred: credential.RunCredential | None, prover: authorize.Prover, drain: Callable[[], None]) -> tuple[str, ...]:
-    """Run `drain` under the run's credential, then wait for a stop still at work and for the entries it owes; the kinds
-    the chain still did not take."""
-    if cred is None:
-        drain()
-        return ()
+def _drained(cred: credential.RunCredential | None, prover: authorize.Prover, drain: Callable[[], None], lane_stops: Callable[[float], list[str]]) -> tuple[str, ...]:
+    """Run `drain` under the run's credential, then wait for a stop still at work and for the entries it owes, those of
+    the lane stops (`lane_stops`, _owed_stops) behind it, both up to one limit; the kinds the chain still did not take."""
     missing: list[str] = []
     try:
-        with credential.Renewer(cred):
+        if cred is None:
             drain()
+        else:
+            with credential.Renewer(cred):
+                drain()
     finally:
-        missing = prover.finish(cred)
+        until = time.monotonic() + credential.STOP_END_SECONDS
+        try:
+            missing = prover.finish(cred) if cred is not None else []
+        except BaseException:
+            until = 0.0  # Ctrl-C or a terminate signal: no second wait, since whoever sent it kills what stays
+            raise
+        finally:
+            missing = [*missing, *lane_stops(until)]
     return tuple(missing)
+
+
+# How often the end of a run looks whether a lane's kill is over.
+KILL_LOOK_SECONDS = 0.1
+# What a stopped lane's entry says while its kill is still under way: all it can say when the run ends before the kill.
+STILL_KILLING = {"containers_killed": [], "containers_swept": [], "containers_left": [], "stopped_error": None,
+                 "kill_error": "the run ended while the kill of this lane was still under way, so what it reached is not known"}
+
+
+def _lane_stopped(engagement: str, lane: Any, n: int, call: dict[str, Any], result: Any, swept: dict[str, Any]) -> None:
+    """Write a stopped lane's `lane_stopped` entry, which sets the legal hold."""
+    audit.append(engagement, "lane_stopped", {"lane": lane, "call": n, "run_id": call.get("run_id"), "target": loot.entry_text(call, "target"),
+                                              "reasons": loot.withhold(result.reasons, call) if result is not None else [], **swept})
+
+
+def _owed_stops(engagement: str, owed: dict[int, tuple[dict[str, Any], Exception | None]], calls: list[dict[str, Any]], results: list[Any], until: float) -> list[str]:
+    """At a run's end, write the entry of each lane that was stopped and has none: its worker was given up on while the
+    kill ran, or the chain did not take it the first time. The kind when one is still missing, said on the screen too.
+
+    A kill still under way is waited for until `until`, a monotonic time. The wait is for the kill
+    alone: the worker that began it stays given up on and calls no hook, and its call's
+    failed answer ends the run red. A kill past the limit is named with what may still run, and so says its entry."""
+    try:
+        _await_kills(engagement, owed, calls, until)
+    finally:
+        # Written whatever ended the wait, Ctrl-C too: the entry sets the legal hold.
+        missing = _write_stops(engagement, owed, calls, results)
+    return missing
+
+
+def _await_kills(engagement: str, owed: dict[int, tuple[dict[str, Any], Exception | None]], calls: list[dict[str, Any]], until: float) -> None:
+    """Wait for the kill of each lane in `owed` until `until`, and name on the screen each that is not over by then."""
+    def killing() -> list[str]:
+        return sorted({str(calls[n].get("lane")) for n, (swept, _) in list(owed.items()) if swept is STILL_KILLING})
+
+    if lanes := killing():
+        authorize._say(f"the run is over, and the kill of lane {', '.join(lanes)} is still under way: waiting for it, up to {credential.STOP_END_SECONDS:g} seconds")
+        try:
+            while killing() and time.monotonic() < until:
+                time.sleep(KILL_LOOK_SECONDS)
+        finally:
+            for lane in killing():
+                authorize._say(f"warning: the kill of lane {lane} is still under way and this run no longer waits for it, so what it reached is not known. {authorize.halt_ends(engagement)}")
+                authorize._say(authorize.may_still_run(engagement, lane))
+
+
+def _write_stops(engagement: str, owed: dict[int, tuple[dict[str, Any], Exception | None]], calls: list[dict[str, Any]], results: list[Any]) -> list[str]:
+    """Write each entry in `owed`; the kind when the chain did not take one."""
+    missing: list[str] = []
+    for n, (swept, _) in sorted(owed.items()):
+        if not swept:
+            continue
+        lane = calls[n].get("lane")
+        try:
+            _lane_stopped(engagement, lane, n, calls[n], results[n], swept)
+        except Exception as exc:  # noqa: BLE001 - the lane is stopped; the run says what is missing and ends red
+            missing = ["lane_stopped"]
+            authorize._say(f"warning: lane {parse.clean(str(lane))} was stopped at a decoy and the audit chain did not take its entry, lane_stopped "
+                           f"({exc}), so no legal hold stands for it: keep the evidence of {engagement} yourself, and close or shred nothing of it")
+    return missing
 
 
 # Why a call the caller's hold stopped, once it held its target's slot or as its lane prepared it, was not run.
@@ -625,7 +693,8 @@ def execute_many(
     heapq.heapify(queue)
     results: list[run.Result | osint.Result | None] = [None] * len(calls)
 
-    # What a stopped lane owes the chain, by its decoy call's place: what the kill did, and what on_lane_stop raised.
+    # What a stopped lane owes the chain until its entry is in, by its decoy call's place: what the kill did, and what
+    # on_lane_stop raised.
     owed: dict[int, tuple[dict[str, Any], Exception | None]] = {}
 
     def at_decoy(lane: str, n: int) -> None:
@@ -634,6 +703,7 @@ def execute_many(
             if lane in stopped or n in gave_up or GIVEN_UP in gave_up:
                 return
             why = stopped[lane] = f"lane {lane} stopped: call {n} reached a flagged decoy ({_named_at_decoy(calls[n])})"
+            owed[n] = (STILL_KILLING if engagement else {}, None)
         told: Exception | None = None
         if on_lane_stop is not None:
             # Told before the sweep and the entry, so every batch the caller runs reads the stop before it is written.
@@ -647,11 +717,11 @@ def execute_many(
 
     def stop_lane(lane: str, n: int, result: run.Result | osint.Result) -> None:
         at_decoy(lane, n)
-        with guard:
-            swept, told = owed.pop(n, ({}, None))
+        swept, told = owed.get(n, ({}, None))
         if swept:
-            # If this write fails the worker dies, and its remaining calls come back unanswered and refused.
-            audit.append(engagement, "lane_stopped", {"lane": lane, "call": n, "run_id": result.call.get("run_id"), "target": loot.entry_text(result.call, "target"), "reasons": loot.withhold(result.reasons, result.call), **swept})
+            # If this write fails the worker dies, and the run's end tries it again: owed until it is in, so written twice before lost.
+            _lane_stopped(engagement, lane, n, result.call, result, swept)
+        owed.pop(n, None)
         if told is not None:
             raise told
 
@@ -759,6 +829,8 @@ def execute_many(
             with guard:
                 running.add(n)
             result = one(calls[n], n, call_ids[n] if call_ids is not None else None)
+            # A call that met a decoy and then raised stopped its lane all the same.
+            result.stop_lane = result.stop_lane or n in owed
             if not _kept(guard, (running, gave_up, results), n, result):
                 return
             _answered(guard, gave_up, (stop_lane, pause_if_due, on_result), lane, n, result)
@@ -804,7 +876,7 @@ def execute_many(
                 raise
         settle(finished)
 
-    unwritten = _drained(cred, prover, drain)
+    unwritten = _drained(cred, prover, drain, lambda until: _owed_stops(engagement, owed, calls, results, until))
     # A call no worker answered is refused with the reason, never dropped.
     why = f"not run: the dispatcher stopped ({died[0]})" if died else "not run: the dispatcher stopped"
     done = Results(r if r is not None else run.Result("refused", dict(calls[n]), reasons=[why], failure_class=failure.INFRA_FATAL) for n, r in enumerate(results))

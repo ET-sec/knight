@@ -494,6 +494,67 @@ def test_an_orphan_whose_kill_is_not_confirmed_is_left_and_recorded_beside_the_o
     assert gone_box.state == "removed" and stuck_box.state == "running" and _leases() == []
 
 
+def _chain_fails_for(monkeypatch, lost, first):
+    """What the pass needs of the chain fails for the start at entry `first` alone: its entry on a full disk, its entry
+    for a held lock, or the read before its kill."""
+    real, entries, reads = audit.append, audit.entries, []
+
+    def append(engagement, kind, data, *args, **kwargs):
+        if data.get("start_entry") == first and lost != "its_read":
+            raise audit.LockTimeout("the lock is held") if lost == "a_held_lock" else OSError(28, "No space left on device")
+        return real(engagement, kind, data, *args, **kwargs)
+
+    def read(engagement):
+        reads.append(1)
+        if lost == "its_read" and len(reads) == 2:
+            raise audit.LockTimeout("the lock is held")
+        return entries(engagement)
+
+    monkeypatch.setattr(audit, "append", append)
+    monkeypatch.setattr(audit, "entries", read)
+
+
+@pytest.mark.parametrize("lost", ["a_full_disk", "a_held_lock", "its_read"])
+def test_a_start_the_chain_fails_for_never_ends_the_pass(fake, monkeypatch, capsys, lost):
+    # A full disk, or a lock held as the second read came, ended the pass where it stood, with an error that said
+    # nothing had been done. The calls behind it kept their containers running.
+    ids = [secrets.token_hex(16) for _ in range(2)]
+    starts = [_start(c) for c in ids]
+    boxes = [fake.place(ENGAGEMENT, "scout", call_id=c) for c in ids]
+    orphan = fake.place(ENGAGEMENT, "scout", call_id=secrets.token_hex(16))
+    with monkeypatch.context() as patch:
+        _chain_fails_for(patch, lost, starts[0]["seq"])
+        report = reconcile.reconcile(ENGAGEMENT)
+    assert boxes[1].state == "removed" and orphan.state == "removed"
+    assert boxes[0].state == ("running" if lost == "its_read" else "removed")
+    assert report["unreached"] == [starts[0]["seq"]] and any(ids[1] in done for done in report["done"])
+    said = "No space left" if lost == "a_full_disk" else "the lock is held"
+    assert [why for why in report["left"] if why.startswith(f"entry {starts[0]['seq']} ") and said in why]
+    assert [e["data"]["start_entry"] for e in _entries() if e["kind"] == "call"] == [starts[1]["seq"]]
+    # The next pass finishes the one that was left.
+    code, out, _ = _reconcile(capsys)
+    assert code == 0, out
+    assert boxes[0].state == "removed" and {w["seq"] for w in audit.open_starts(audit.entries(ENGAGEMENT))} == set()
+
+
+def test_an_orphan_pass_that_cannot_read_the_chain_says_it_swept_nothing(fake, monkeypatch):
+    # knightd reads `unswept`: a call it put back in its queue would meet the containers of its last attempt by name.
+    orphan = fake.place(ENGAGEMENT, "scout", call_id=secrets.token_hex(16))
+    _outcome(_start(secrets.token_hex(16)), status="done")
+    real, reads = audit.entries, []
+
+    def read(engagement):
+        reads.append(1)
+        if len(reads) == 2:
+            raise audit.LockTimeout("the lock is held")
+        return real(engagement)
+
+    monkeypatch.setattr(audit, "entries", read)
+    report = reconcile.reconcile(ENGAGEMENT)
+    assert orphan.state == "running" and report["unswept"] == ["any daemon"]
+    assert len(report["left"]) == 1 and report["left"][0].startswith("the orphans: left as it is: ")
+
+
 def test_reconcile_twice_changes_nothing(fake, capsys):
     call_id = secrets.token_hex(16)
     _start(call_id, plan=REF, claim=CLAIM)

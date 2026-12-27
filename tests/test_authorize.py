@@ -1226,9 +1226,10 @@ def test_a_check_that_stopped_the_run_and_could_not_be_written_is_written_after_
     assert [e["kind"] for e in audit.read("eng-1")][2:] == ["credential_revoke", "authorization_revoked", "authorization_check"]
 
 
-def _batch_whose_tool_dies_of_the_kill(monkeypatch, sc, prover, killed, hold):
+def _batch_whose_tool_dies_of_the_kill(monkeypatch, sc, prover, killed, hold, ended=lambda: None):
     """One call through the dispatcher that ends as the kill reaches its tool, while the kill itself goes on for `hold`
-    seconds, as on a second daemon that stalls. Its renewals come every twentieth of a second."""
+    seconds, as on a second daemon that stalls. Its renewals come every twentieth of a second. `ended` looks at what the run
+    left as it ends, before this waits for the renewal's thread, in which the kill goes on."""
     import time
 
     from knight import dispatch
@@ -1257,8 +1258,10 @@ def _batch_whose_tool_dies_of_the_kill(monkeypatch, sc, prover, killed, hold):
     monkeypatch.setattr(run, "execute", tool)
     monkeypatch.setattr(audit, "stop_containers", kill)
     try:
-        return dispatch.execute_many([{"engagement": "eng-1", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "app.example.test"}], sc,
-                                     Path("unused.pub"), workers=1, prover=prover, recheck=lambda: prover.recheck(sc))
+        results = dispatch.execute_many([{"engagement": "eng-1", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "app.example.test"}], sc,
+                                        Path("unused.pub"), workers=1, prover=prover, recheck=lambda: prover.recheck(sc))
+        ended()
+        return results
     finally:
         # A run waits for its stop and not for the renewal's thread, which ends right after it: over before the test's home is.
         for renewer in made:
@@ -1315,6 +1318,108 @@ def test_a_run_whose_last_tool_the_kill_ended_waits_for_the_entries_of_its_stop(
     assert "the run is stopped: " in said
 
 
+def test_a_proofs_stop_past_the_limit_is_named_and_its_hold_is_set_all_the_same(monkeypatch, capsys):
+    # One limit for a lane's kill and a proof's stop. The run ends without the stop's own entry and says
+    # so; the revocation's entry, which sets the legal hold too, is written by the end of the run and waits for no kill.
+    import threading
+    import time
+
+    world, prover, _, sc, _ = _proven_run(monkeypatch)
+    world.records = {}
+    world.publish()
+    world.clock[0] += prover.recheck_after + timedelta(seconds=1)
+    monkeypatch.setattr(credential, "STOP_END_SECONDS", 0.2, raising=False)
+    kinds: list[str] = []
+    try:
+        results = _batch_whose_tool_dies_of_the_kill(monkeypatch, sc, prover, threading.Event(), 3.0,
+                                                     ended=lambda: kinds.extend(e["kind"] for e in audit.read("eng-1")))
+        said = capsys.readouterr().err
+    finally:
+        # The stop goes on in its own thread, which must be over before the test's chain is.
+        until = time.monotonic() + 20
+        while not _kinds("authorization_revoked") and time.monotonic() < until:
+            time.sleep(0.1)
+    assert "authorization_revoked" not in kinds and "credential_revoke" in kinds and results.unwritten == ("authorization_revoked",)
+    assert "warning: the stop of this run is still at work and this run no longer waits for it" in said and "knight halt eng-1" in said
+    assert "no legal hold stands" not in said
+
+
+@pytest.mark.parametrize("chain", ["takes_it_at_once", "takes_it_only_after_the_signal"])
+def test_an_interrupt_in_the_wait_for_a_proofs_stop_leaves_the_hold(monkeypatch, capsys, chain):
+    # The wait went straight out on Ctrl-C or a terminate signal, nothing was written,
+    # and the stop's own thread died with the program, the legal hold with it.
+    _, prover, cred, _, _ = _proven_run(monkeypatch)
+    real, state, waits = audit.append, {"open": chain == "takes_it_at_once"}, []
+
+    def append(engagement, kind, *args, **kwargs):
+        if not state["open"]:
+            raise OSError(28, "No space left on device")
+        return real(engagement, kind, *args, **kwargs)
+
+    def wait_for(over, seconds=None):
+        waits.append(seconds)
+        if len(waits) == 1:
+            return False
+        # The long wait: the entry that sets the hold is in the chain already where the chain takes it.
+        assert bool(_kinds("credential_revoke")) is state["open"]
+        state["open"] = True
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(audit, "append", append)
+    # A stop at work that has revoked in memory and still kills.
+    with cred._state:
+        cred.revoked_reason, cred._revocation, cred.owes = "the proof is gone", {"reason": "the proof is gone"}, True
+    prover._stops = 1
+    monkeypatch.setattr(prover._stopping, "wait_for", wait_for)
+    with pytest.raises(KeyboardInterrupt):
+        prover.finish(cred)
+    assert len(_kinds("credential_revoke")) == 1 and audit.legal_hold(audit.entries("eng-1"), None) is not None
+    said = capsys.readouterr().err
+    assert "this run no longer waits for it" in said and "authorization_revoked" in said and "no legal hold stands" not in said
+
+
+def test_an_interrupt_while_an_owed_entry_is_written_keeps_it_and_names_it(monkeypatch, capsys):
+    # The entry was off the list while it was written, and only an error put it back,
+    # which a Ctrl-C is not, so a line was lost without its name.
+    _, prover, cred, _, _ = _proven_run(monkeypatch)
+
+    def write():
+        raise KeyboardInterrupt
+
+    prover._late.append(("authorization_revoked", write))
+    capsys.readouterr()
+    with pytest.raises(KeyboardInterrupt):
+        prover.finish(cred)
+    assert [kind for kind, _ in prover._late] == ["authorization_revoked"]
+    assert "this run ends with entries the audit chain did not take: authorization_revoked (this end was interrupted by KeyboardInterrupt)" in capsys.readouterr().err
+
+
+def test_the_end_of_a_run_waits_for_no_write_that_hangs(monkeypatch, capsys):
+    # The lock around the revocation's entry had no limit, in the very case the limit is for.
+    _, prover, cred, _, _ = _proven_run(monkeypatch)
+    monkeypatch.setattr(audit, "LOCK_SECONDS", 0.1)
+    monkeypatch.setattr(credential, "RENEWER_END_SECONDS", 0.1)
+    monkeypatch.setattr(credential, "STOP_END_SECONDS", 0.1, raising=False)
+    prover._stops, cred.owes, cred.revoked_reason, cred._revocation = 1, True, "the proof is gone", {"reason": "the proof is gone"}
+    done = []
+    with cred._writing:
+        import threading
+
+        end = threading.Thread(target=lambda: done.append(prover.finish(cred)), daemon=True)
+        end.start()
+        end.join(15)
+        ended = not end.is_alive()
+    end.join(15)
+    said = capsys.readouterr().err
+    assert ended and set(done[0]) == {"credential_revoke", "authorization_revoked"} and "no legal hold stands" in said
+
+
+def test_the_limit_at_a_runs_end_covers_the_longest_stop_whose_parts_all_hold_to_their_own():
+    # One read of the chain, four sweeps and the relays' exits, then the check's entry twice, the revocation's and the stop's.
+    kill = audit.LOCK_SECONDS + 4 * audit.SWEEP_SECONDS + audit.RELAY_EXIT_SECONDS
+    assert kill + 4 * audit.LOCK_SECONDS < credential.STOP_END_SECONDS == 600
+
+
 def test_a_revocation_that_lands_as_a_renewal_is_written_names_the_new_token_too(monkeypatch):
     # It named the token before, so the chain showed the new one alive until it ran out, and an update of
     # the tools was refused for as long.
@@ -1336,6 +1441,129 @@ def test_a_revocation_that_lands_as_a_renewal_is_written_names_the_new_token_too
     assert cred.renew() is False
     assert [e["token_id"] for e in _kinds("credential_revoke")] == [before, cred.token[:8]] and before != cred.token[:8]
     assert supply._live_credentials(audit.read("eng-1"), world.clock[0]) == []
+
+
+def test_a_revocation_two_threads_find_owed_is_written_once(monkeypatch):
+    # A renewal that gave up on a held lock and the end of the run both found it owed, and both wrote it.
+    import threading
+
+    _, _, cred, _, _ = _proven_run(monkeypatch)
+    real, inside, both = audit.append, threading.Event(), threading.Event()
+
+    def slow(engagement, kind, *args, **kwargs):
+        if kind == "credential_revoke":
+            inside.set()
+            both.wait(1)
+        return real(engagement, kind, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "append", slow)
+    first = threading.Thread(target=cred.revoke, args=("the scope is gone",))
+    first.start()
+    assert inside.wait(10)
+    second = threading.Thread(target=cred.write_owed)
+    second.start()
+    second.join(0.3)
+    both.set()
+    first.join(10)
+    second.join(10)
+    assert len(_kinds("credential_revoke")) == 1 and cred.owes is False
+
+
+@pytest.mark.parametrize("answer", ["holds", "gone", "unknown", "not_written"])
+def test_a_recheck_asks_the_owner_before_it_reads_the_callback_and_reads_it_whatever_came_back(monkeypatch, answer):
+    # The callback is read from the chain, whose lock can be held for a minute, and the owner was asked only after
+    # it. A withdrawal must not wait for the pauses of an unknown proof, nor be missed for an entry a full disk refused.
+    world, prover, cred, sc, kills = _proven_run(monkeypatch)
+    order, proof = [], prover.proof
+    world.clock[0] += prover.recheck_after + timedelta(seconds=1)
+
+    def asked(scope_doc, entry, fresh=False):
+        order.append("owner")
+        if answer == "unknown":
+            return {"verified": False, "unknown": True, "reason": "no resolver answered"}
+        return proof(scope_doc, entry, fresh=fresh)
+
+    if answer == "gone":
+        world.records = {}
+        world.publish()
+    if answer == "not_written":
+        _refuse_the_next_check(monkeypatch)
+    monkeypatch.setattr(prover, "proof", asked)
+    monkeypatch.setattr(prover, "_recheck_authority", lambda scope_doc, sha: order.append("callback"))
+    monkeypatch.setattr(prover, "_retry", lambda *a: order.append("asked again"))
+    if answer == "gone":
+        with pytest.raises(authorize.AuthorizationError, match="no longer holds"):
+            prover.recheck(sc)
+    elif answer == "not_written":
+        with pytest.raises(OSError, match="No space left"):
+            prover.recheck(sc)
+    else:
+        prover.recheck(sc)
+    assert order == {"holds": ["owner", "callback"], "gone": ["owner"], "unknown": ["owner", "callback", "asked again"], "not_written": ["owner", "callback"]}[answer]
+    assert len(kills) == (answer == "gone")
+
+
+def _two_owners(monkeypatch, outage=None):
+    """A run on two owners' proofs that both held, due again, whose next check the chain does not take. With `outage`, the
+    resolvers in it do not answer."""
+    targets = ("app.example.test", "shop.example.test")
+    sc = letter(targets)
+    world = World({rec(name): [value(sc)] for name in targets})
+    on_the_clock(monkeypatch, lambda: world.clock[0])
+    prover, killed = world.prover() if outage is None else _outage_prover(world, outage), []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or audit.Killed([], [], [], []))
+    for name in targets:
+        assert prover.attach(sc, name)["authorization"]["domain_proofs"][name]["verified"]
+    world.clock[0] += prover.recheck_after + timedelta(seconds=1)
+    _refuse_the_next_check(monkeypatch)
+    return world, prover, sc, killed
+
+
+def test_a_no_is_heard_though_the_yes_before_it_could_not_be_written(monkeypatch):
+    # The first proof held and the chain did not take that answer, so the renewal ended there. The second owner, who
+    # had taken the record away, was never asked, and what ran against that target ran on.
+    world, prover, sc, killed = _two_owners(monkeypatch)
+    world.records = {rec("app.example.test"): [value(sc)]}
+    world.publish()
+    with pytest.raises(authorize.AuthorizationError, match="shop.example.test no longer holds"):
+        prover.recheck(sc)
+    assert killed == ["eng-1"]
+
+
+def test_an_owner_nobody_reaches_goes_stale_though_the_yes_before_it_could_not_be_written(monkeypatch):
+    # Decision 0014's bound stands for each proof, whatever became of another one's entry.
+    outage: set[str] = set()
+    waited: list[float] = []
+    world, prover, sc, killed = _two_owners(monkeypatch, outage)
+    _fake_waits(world, prover, waited)
+    proof, checked = prover.proof, world.clock[0] - prover.recheck_after - timedelta(seconds=1)
+
+    def asked(scope_doc, entry, fresh=False):
+        # The resolvers answer for the first owner and for nobody else.
+        outage.clear()
+        if entry != "app.example.test":
+            outage.update({R1, R2})
+        return proof(scope_doc, entry, fresh=fresh)
+
+    monkeypatch.setattr(prover, "proof", asked)
+    with pytest.raises(authorize.AuthorizationError, match="shop.example.test"):
+        prover.recheck(sc)
+    assert killed == ["eng-1"] and waited and world.clock[0] <= checked + prover.recheck_after + credential.RENEW_EVERY
+    (stop,) = _kinds("authorization_revoked")
+    assert (stop["entry"], stop["cause"]) == ("shop.example.test", "proof_stale")
+
+
+def test_one_call_by_hand_hears_that_no_legal_hold_stands(monkeypatch, capsys):
+    # A run says it at its end, and one call has none: no credential's revocation can set the hold either.
+    world, prover, _, sc, kills = _proven_run(monkeypatch)
+    prover.on_revoke = None
+    world.records = {}
+    world.publish()
+    world.clock[0] += prover.recheck_after + timedelta(seconds=1)
+    with _chain_takes_nothing(monkeypatch, "a_full_disk"), contextlib.suppress(OSError):
+        prover.attach(sc, "app.example.test")
+    assert len(kills) == 1
+    assert "So no legal hold stands: keep the evidence of eng-1 yourself" in capsys.readouterr().err
 
 
 def test_the_warning_names_the_check_when_its_entry_alone_is_missing(monkeypatch, capsys):
@@ -5714,6 +5942,35 @@ def test_a_strong_proof_that_falls_to_a_weak_one_stops_the_run(monkeypatch):
     assert stop["entry"] == HOST and stop["reason"] == said
 
 
+@pytest.mark.parametrize("road", ["the first answer", "the answer after a retry"])
+def test_a_recheck_whose_proof_fell_to_a_weak_one_refuses_on_either_road(monkeypatch, road):
+    # The same fall, asked of the recheck itself: with every resolver up the first answer is the weak one, and with both down
+    # it is unknown and the weak one comes after the pause. Fails when either road reads a weak answer as one that holds.
+    killed = []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or [])
+    monkeypatch.setattr(authorize, "host_networks", lambda: [])
+    sc = letter(targets=(HOST, WK_ADDR), well_known=[HOST])
+    world, prover, outage = _down_with_file(sc, (200, {}, (value(sc) + "\n").encode()))
+    assert prover.attach(sc, HOST)["authorization"]["domain_proofs"][HOST]["strength"] == "validated"
+
+    def record_gone():
+        outage.clear()
+        world.records = {}
+        world.publish()
+
+    waited: list[float] = []
+    _fake_waits(world, prover, waited, after=record_gone)
+    if road == "the first answer":
+        record_gone()
+    else:
+        outage.update({R1, R2})
+    world.clock[0] += prover.recheck_after
+    with pytest.raises(authorize.AuthorizationError, match=f"^the owner's proof for {re.escape(HOST)} fell from strength validated to well_known"):
+        prover.recheck(sc)
+    assert waited == ([] if road == "the first answer" else [authorize.RETRY_SECONDS[0]]) and killed == ["eng-1"]
+    assert prover.attach(sc, HOST)["authorization"]["domain_proofs"][HOST]["strength"] == "well_known"
+
+
 def test_a_reverse_zone_outage_beside_a_refused_served_file_is_unknown():
     # The reverse zone record may still hold, so a served file that is missing leaves the address proof unknown, and
     # the refusal uncounted (only_unknown).
@@ -7041,6 +7298,9 @@ _KNIGHTS_OWN: dict[str, set[tuple[str, str]]] = {
         ("doh._digested", "Counter((tag for _, tag in tagged if tag in named))"),
         ("authorize.screen", "found.family"),
     },
+    "Knight's own sentence, whole, with no value in it": {
+        ("credential.RunCredential.write_owed", "audit.LockTimeout(\"another thread is still writing the run credential's revocation\")"),
+    },
     # ipaddress keeps one text whole: an IPv6 zone id, whatever follows a %, which a registry's cidr0 block could carry
     # into the chain. _blocks drops a block that holds one.
     "a network ipaddress parsed from a registry's cidr0 entry, which _blocks keeps only when it holds no zone id": {
@@ -7226,6 +7486,9 @@ _KNIGHTS_OWN_EXCEPTIONS: dict[str, set[tuple[str, str, str]]] = {
     },
     "Knight's own audit chain, on this machine": {
         ("authorize.Prover._read_authority", "exc", "(audit.AuditError, OSError, UnicodeDecodeError, ValueError)"),
+        # The entry of a check, kept until every owner was asked and raised then. An AuditError's words go on into the
+        # revocation; an OSError is named there by its type and hash (credential._transient), never by its text.
+        ("authorize.Prover.recheck", "exc", "(audit.AuditError, OSError)"),
         ("credential.RunCredential._renew_once", "exc", "audit.AuditError"),
     },
     "one of this machine's interface commands, which _local runs from HOST_PATH": {

@@ -2727,6 +2727,8 @@ def _audit_repair(args: argparse.Namespace) -> int:
 
 def _audit_verify(args: argparse.Namespace) -> int:
     path = audit.chain_path(args.engagement)
+    # As every writer looks: a chain they all refuse is never called intact, and a pipe in its place is never waited on.
+    audit.refuse_stand_in(args.engagement)
     if not path.exists():
         raise audit.AuditError(f"no audit chain for {args.engagement!r}")
     # Read once, so the count and what follows the close describe the same chain.

@@ -2574,6 +2574,37 @@ def test_no_writer_takes_another_users_chain(chain, monkeypatch, check):
 
 
 @pytest.mark.parametrize("shape", CHAIN_STANDS)
+def test_verify_never_calls_a_chain_intact_that_every_writer_refuses(chain, capsys, shape):
+    # It read through a link and said intact, and it waited for ever on a pipe.
+    _stand_in(chain, shape)
+    pipe = chain if shape == "pipe" else chain.parent.parent / "pipe"
+    with _pipe_freed(pipe) as freed:
+        assert cli.main(["audit", "verify", "lab-001"]) == 2
+    out, err = capsys.readouterr()
+    assert freed == [] and "intact" not in out
+    assert f"the audit chain {chain} is " + ("not an ordinary file" if shape == "pipe" else "a symbolic link") in err
+
+
+@pytest.mark.parametrize("shape", CHAIN_STANDS)
+def test_resume_names_what_stands_in_the_chains_place_and_never_sends_back_to_halt_alone(home, keys, tmp_path, idle_daemons, shape):
+    # The halt could not be recorded there, resume said to run knight halt again, and that could not be either.
+    lab = tmp_path / "lab.yaml"
+    shutil.copy(ROOT / "examples" / "scope" / "lab.yaml", lab)
+    scope.sign(lab, keys[0])
+    audit.halt("lab-001", "drill", "tester")
+    # Checked while the chain stands: the scope's check reads the chain too, and refuses a pipe there before resume is asked.
+    verified = scope.verify(lab, keys[1])
+    _stand_in(audit.chain_path("lab-001"), shape)
+    pipe = audit.chain_path("lab-001") if shape == "pipe" else audit.chain_path("lab-001").parent.parent / "pipe"
+    with _pipe_freed(pipe) as freed, pytest.raises(audit.AuditError) as refused:
+        audit.resume("lab-001", "tester", *keys, verified_scope=verified)
+    said = str(refused.value)
+    assert freed == [] and said.startswith(f"the audit chain {audit.chain_path('lab-001')} is ")
+    assert "No halt can be recorded there or lifted: put the chain Knight wrote back in its place" in said
+    assert audit.halted("lab-001")
+
+
+@pytest.mark.parametrize("shape", CHAIN_STANDS)
 def test_a_halt_never_stops_for_what_stands_in_the_chains_place(home, real_stop_containers, monkeypatch, capsys, shape):
     # Every writer refuses such a chain, and knight halt alone goes on. It
     # kills, writes its file and says `INCOMPLETE` for the entry it could not write. A pipe there had the halt wait for a

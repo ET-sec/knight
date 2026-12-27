@@ -3332,6 +3332,28 @@ def test_a_decoy_met_while_the_chains_lock_is_held_stops_its_lane(tmp_path, home
 
 
 @needs_opa
+def test_refusals_a_target_caused_count_toward_the_pause_though_the_chain_took_none_of_them(verified, home, docker, monkeypatch):
+    # Each came back as a call that had raised, class `infra_transient`, which nothing counts, so a run whose chain
+    # took no entry was never paused. For one call by hand the error comes out as before.
+    real = audit.append
+
+    def held(engagement, kind, *args, **kwargs):
+        if kind == "call":
+            raise audit.LockTimeout("the lock KNIGHTCANARY751")
+        return real(engagement, kind, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "append", held)
+    outside = dict(SCAN, target="evil.example")
+    results = dispatch.execute_many([dict(outside, rank=n) for n in range(1, 5)], verified[0], verified[2], workers=1)
+    assert [r.failure_class for r in results[:3]] == [run.failure.TARGET_CAUSED] * 3 and all(r.gate_refused for r in results[:3])
+    assert "the audit chain took no entry for this call: the lock KNIGHTCANARY751" in results[0].reasons[-1]
+    assert results.paused is not None and results[3].reasons[0].startswith(dispatch.PAUSED)
+    assert [e["kind"] for e in audit.read("lab-001")].count("injection_suspected") == 1
+    with pytest.raises(audit.AuditError, match="took no entry for this call"):
+        run.execute(outside, verified[0], verified[2])
+
+
+@needs_opa
 def test_an_ordinary_gate_refusal_does_not_set_stop_lane(verified, home, docker):
     result = run.execute(dict(SCAN, target="evil.example"), verified[0], verified[2])
     assert result.status == "refused" and result.stop_lane is False and result.gate_refused is True

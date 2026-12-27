@@ -782,10 +782,11 @@ def recover_engagement(commit: commitsvc.CommitService, engagement: str, holds: 
         for why in report.get("left", []):
             _warn(f"reconcile of {engagement}: {why}")
         if report.get("unreached"):
-            # An open start reconcile could not look at, since its lease could not be taken: its containers may still
-            # run. Reconcile raised there before its passes learned to go on, and that stop is kept:
-            # both passes have run and every entry is written, and the rows stay as they were.
-            _warn(f"knight reconcile {engagement} could not look at {len(report['unreached'])} of its open starts, so knightd cannot "
+            # An open start reconcile could not look at, since its lease could not be taken, or could not close, since the
+            # chain took no entry: its containers may still run, or its row would read as settled. Reconcile raised there
+            # before its passes learned to go on, and that stop is kept: both passes have run and every
+            # entry the chain takes is written, and the rows stay as they were.
+            _warn(f"knight reconcile {engagement} could not settle {len(report['unreached'])} of its open starts, so knightd cannot "
                   "settle the calls the last knightd left; they stay as they were and the engagement stays paused")
             return failed(RECONCILE_FAILED)
         if report.get("unswept"):

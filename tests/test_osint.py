@@ -5396,6 +5396,30 @@ def test_an_rdap_redirect_asks_the_run_stop_again(signed, box):
 
 
 @needs_opa
+@pytest.mark.parametrize("lost", ["the_replys_query", "the_stops_entry"])
+def test_a_source_that_answered_429_is_asked_nothing_more_though_the_chain_took_no_entry_of_it(signed, box, monkeypatch, lost):
+    # The entry was the stop. When the chain took none, the run's next lookup asked that source again.
+    real, full = audit.append, [1]
+
+    def append(engagement, kind, data, *args, **kwargs):
+        if full and (kind == osint.STOPPED if lost == "the_stops_entry" else kind == osint.QUERY and data.get("http_status") == 429):
+            raise OSError(28, "No space left on device")
+        return real(engagement, kind, data, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "append", append)
+    box.outputs = [envelope("certificates for %.example.com", b"", status=429), envelope("certificates for %.example.com", b"[]")]
+    with pytest.raises(OSError, match="No space left"):
+        go(box, call(), verified(signed))
+    full.clear()
+    assert entries(osint.STOPPED) == [] and len(box.cmds) == 1
+    again = go(box, call(), verified(signed))
+    assert again.status == "refused" and "answered HTTP 429 earlier in run r1" in again.reasons[0] and len(box.cmds) == 1
+    assert entries(osint.QUERY)[-1]["source_stopped"] is True
+    # Another run asks it, as before.
+    assert go(box, call(run_id="r2"), verified(signed)).status == "done"
+
+
+@needs_opa
 @pytest.mark.parametrize("meanwhile", [False, True])
 def test_a_refusal_that_follows_a_source_stop_is_marked_as_one(signed, box, meanwhile):
     # A run credential counts refusals at renewal, and one that only follows the source's own 403 or 429 is no
@@ -5556,6 +5580,22 @@ def test_a_decoy_lookup_tells_its_caller_before_its_query_is_written_and_keeps_t
     assert run.refusal_unwritten(ValueError("KNIGHTCANARY749")) == "the refusal could not be recorded: ValueError"
     with pytest.raises(audit.LockTimeout):
         go(box, call(run_id="r3"), verified(signed))
+
+
+def test_a_lookup_a_target_caused_the_refusal_of_is_returned_though_its_query_cannot_be_written(signed, box, monkeypatch):
+    # As run.execute: the dispatcher counts it toward the pause, and an error raised in its place is not counted.
+    monkeypatch.setattr(osint.gate, "ask", lambda c, s: gate.Decision(False, ["not in scope"]))
+
+    def held(*args, **kwargs):
+        raise audit.LockTimeout("the lock KNIGHTCANARY751")
+
+    monkeypatch.setattr(osint, "_query", held)
+    told = []
+    result = go(box, call(), verified(signed), at_decoy=lambda: told.append(1))
+    assert (result.status, result.failure_class, result.stop_lane, result.queries) == ("refused", "target_caused", False, 0) and told == []
+    assert result.reasons == ["not in scope", "the lock KNIGHTCANARY751"]
+    with pytest.raises(audit.LockTimeout):
+        go(box, call(run_id="r2"), verified(signed))
 
 
 @pytest.mark.parametrize("failure_class", [None, "infra_transient"])

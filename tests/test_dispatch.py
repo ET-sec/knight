@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import json
 import os
@@ -6,6 +7,7 @@ import signal
 import subprocess
 import threading
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -14,7 +16,7 @@ import dockercli
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import sealed
-from knight import audit, cli, container, dispatch, failure, findings, keystore, osint, parse, records, run, scope
+from knight import audit, campaign, cli, container, credential, dispatch, failure, findings, keystore, osint, parse, records, run, scope
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
 
@@ -304,6 +306,187 @@ def test_a_lane_is_stopped_from_inside_the_refusal_and_its_line_comes_after(monk
     assert results[1].reasons == ["lane scout stopped: call 0 reached a flagged decoy (lure.lab.test)"]
     (stop,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]
     assert stop["containers_killed"] == ["c1"] and stop["call"] == 0 and stop["reasons"] == ["decoy"]
+
+
+def test_a_call_that_met_a_decoy_and_then_raised_leaves_its_lanes_entry(monkeypatch, home):
+    # The lane was killed and nothing said so, since the entry was written only for a call that came back whole.
+    def raising(c, *args, at_decoy=None, **kwargs):
+        if c["target"] != "lure.lab.test":
+            return run.Result("done", dict(c))
+        at_decoy()
+        raise ValueError("KNIGHTCANARY751")
+
+    monkeypatch.setattr(run, "execute", raising)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: audit.Killed(["c1"], [], [], []))
+    results = dispatch.execute_many([ranked("lure.lab.test", 0, rank=1), ranked("a.lab.test", 1, rank=2)], {"engagement": "lab-001"}, Path("x"), workers=1)
+    (stop,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]
+    assert (stop["lane"], stop["call"], stop["target"], stop["containers_killed"]) == ("scout", 0, "lure.lab.test", ["c1"])
+    assert stop["reasons"] == ["the call raised ValueError out of its lane"] and results.unwritten == ()
+    assert results[1].reasons == ["lane scout stopped: call 0 reached a flagged decoy (lure.lab.test)"]
+
+
+def _a_kill_that_outlives_its_worker(monkeypatch, release: threading.Event) -> threading.Event:
+    """A call at a decoy whose lane's kill is not over until `release` is set. The run gives its worker up at once. The
+    event given back is set once the kill has returned."""
+    over = threading.Event()
+
+    def refusing(c, *args, at_decoy=None, **kwargs):
+        at_decoy()
+        over.set()
+        return run.Result("refused", dict(c), reasons=["decoy"], stop_lane=True)
+
+    def stalled(engagement, lane=None):
+        release.wait(30)
+        return audit.Killed(["c1"], [], [], [])
+
+    monkeypatch.setattr(run, "execute", refusing)
+    monkeypatch.setattr(audit, "stop_containers", stalled)
+    monkeypatch.setattr(dispatch, "SETTLE_GRACE_SECONDS", 0)
+    return over
+
+
+def test_the_end_of_a_run_waits_for_a_lanes_kill_that_is_under_way(monkeypatch, home, capsys):
+    # The run ended at the limit of its worker and never learned what the kill of its lane had reached.
+    release, told = threading.Event(), []
+    _a_kill_that_outlives_its_worker(monkeypatch, release)
+    threading.Timer(2.5, release.set).start()
+    results = dispatch.execute_many([ranked("lure.lab.test", 0)], {"engagement": "lab-001"}, Path("x"), workers=1, settle_by=_soon(1),
+                                    on_result=lambda n, r: told.append(n))
+    (stop,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]
+    assert stop["containers_killed"] == ["c1"] and stop["kill_error"] is None
+    # The worker stays given up on: its answer is dropped and it calls no hook.
+    assert results[0].status == "failed" and told == [] and results.unwritten == ()
+    said = capsys.readouterr().err
+    assert "the kill of lane scout is still under way: waiting for it, up to 600 seconds" in said and "warning" not in said
+
+
+def test_a_lanes_kill_past_the_limit_is_named_with_what_may_still_run_and_the_run_ends_red(monkeypatch, signed, tmp_path, capsys):
+    # Through knight run: a limit without a word would lose the kill, and no limit would hang the run.
+    release = threading.Event()
+    over = _a_kill_that_outlives_its_worker(monkeypatch, release)
+    monkeypatch.setattr(credential, "STOP_END_SECONDS", 0.3, raising=False)
+    monkeypatch.setattr(dispatch, "settle_deadline", lambda verified: _soon(1))
+    audit.append("lab-001", audit.CALL_STARTED, {"call_id": "ab" * 16, "run_id": "r9", "lane": "scout", "tool": "naabu", "target": "h9.lab.test"})
+    audit.append("lab-001", audit.CALL_STARTED, {"call_id": "cd" * 16, "run_id": "r9", "lane": "web", "tool": "ffuf", "target": "h8.lab.test"})
+    path = tmp_path / "calls.json"
+    path.write_text(json.dumps([ranked("lure.lab.test", 0)]))
+    started = time.monotonic()
+    try:
+        code = cli.main(["run", "--scope", str(signed[0]), "--pub", str(signed[1]), "--calls", str(path), "--workers", "1"])
+        took = time.monotonic() - started
+    finally:
+        release.set()
+        assert over.wait(10)
+    said = capsys.readouterr().err
+    assert code == campaign.RUN_ERROR and took < 15
+    assert "warning: the kill of lane scout is still under way and this run no longer waits for it" in said
+    assert "naabu on h9.lab.test (run r9, audit chain entry" in said and "h8.lab.test" not in said and "knight halt lab-001" in said
+    (stop,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]
+    assert stop["kill_error"] == dispatch.STILL_KILLING["kill_error"]
+
+
+def test_a_terminate_signal_at_the_end_of_a_run_loses_no_lanes_entry(monkeypatch, signed, tmp_path, capsys):
+    # The campaign's supervisor sends it to a run past its time, and `knight` turns it
+    # into the interrupt of Ctrl-C. It comes here in the wait for the kill, once the run has given its worker up.
+    release = threading.Event()
+    over = _a_kill_that_outlives_its_worker(monkeypatch, release)
+    monkeypatch.setattr(dispatch, "settle_deadline", lambda verified: _soon(1))
+    path = tmp_path / "calls.json"
+    path.write_text(json.dumps([ranked("lure.lab.test", 0)]))
+    timer = threading.Timer(3, os.kill, (os.getpid(), signal.SIGTERM))
+    # Were knight's own handler gone by then, the signal would end the test run itself.
+    before, started = signal.signal(signal.SIGTERM, lambda *a: None), time.monotonic()
+    try:
+        timer.start()
+        with contextlib.suppress(KeyboardInterrupt):
+            cli.main(["run", "--scope", str(signed[0]), "--pub", str(signed[1]), "--calls", str(path), "--workers", "1"])
+        took = time.monotonic() - started
+    finally:
+        timer.cancel()
+        signal.signal(signal.SIGTERM, before)
+        release.set()
+        assert over.wait(10)
+    assert took < 20
+    (stop,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]
+    assert stop["kill_error"] == dispatch.STILL_KILLING["kill_error"]
+    assert "the kill of lane scout is still under way and this run no longer waits for it" in capsys.readouterr().err
+
+
+def test_an_interrupted_wait_for_a_proofs_stop_still_asks_the_lanes(monkeypatch, home):
+    # The same find: both waits stood on one line, so an interrupt in the first never came to the second.
+    def interrupted(cred):
+        raise KeyboardInterrupt
+
+    asked = []
+    prover = types.SimpleNamespace(finish=interrupted)
+    cred = types.SimpleNamespace(end=lambda: None, renew=lambda: True, revoke=lambda why: None)
+    with pytest.raises(KeyboardInterrupt):
+        dispatch._drained(cred, prover, lambda: None, lambda until: asked.append(until) or [])
+    # Asked to write at once: a supervisor that sent the signal kills the run some minutes after it.
+    assert len(asked) == 1 and asked[0] <= time.monotonic()
+
+
+def test_ctrl_c_in_the_wait_for_a_lanes_kill_still_leaves_its_entry(monkeypatch, home, capsys):
+    # A person who will not wait ends the run, and the entry sets the legal hold first.
+    def interrupt(seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(dispatch, "time", types.SimpleNamespace(monotonic=time.monotonic, sleep=interrupt), raising=False)
+    audit.append("lab-001", audit.CALL_STARTED, {"call_id": "ab" * 16, "run_id": "r9", "lane": "scout", "tool": "naabu", "target": "h9.lab.test"})
+    lure = ranked("lure.lab.test", 0)
+    with pytest.raises(KeyboardInterrupt):
+        dispatch._owed_stops("lab-001", {0: (dispatch.STILL_KILLING, None)}, [lure], [None], time.monotonic() + 30)
+    (stop,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]
+    assert (stop["lane"], stop["kill_error"]) == ("scout", dispatch.STILL_KILLING["kill_error"])
+    assert "naabu on h9.lab.test (run r9, audit chain entry" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("chain", ["takes_it", "takes_nothing"])
+def test_a_run_given_up_on_while_a_lanes_kill_is_under_way_says_so_at_its_end(monkeypatch, home, capsys, chain):
+    # The worker the run gave up on writes nothing more, and nobody else wrote its lane's stop.
+    release = threading.Event()
+    over = _a_kill_that_outlives_its_worker(monkeypatch, release)
+    monkeypatch.setattr(credential, "STOP_END_SECONDS", 0.3, raising=False)
+    real = audit.append
+
+    def append(engagement, kind, *args, **kwargs):
+        if kind == "lane_stopped" and chain == "takes_nothing":
+            raise OSError(28, "No space left on device")
+        return real(engagement, kind, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "append", append)
+    try:
+        results = dispatch.execute_many([ranked("lure.lab.test", 0)], {"engagement": "lab-001"}, Path("x"), workers=1, settle_by=_soon(1))
+    finally:
+        release.set()
+        assert over.wait(10)
+    stops, said = [e["data"] for e in audit.read("lab-001") if e["kind"] == "lane_stopped"], capsys.readouterr().err
+    assert results[0].status == "failed"
+    if chain == "takes_it":
+        assert [(s["call"], s["kill_error"]) for s in stops] == [(0, dispatch.STILL_KILLING["kill_error"])] and results.unwritten == ()
+        assert audit.legal_hold(audit.entries("lab-001"), None) is not None and "no legal hold stands" not in said
+    else:
+        assert stops == [] and results.unwritten == ("lane_stopped",)
+        assert "the audit chain did not take its entry, lane_stopped (" in said and "so no legal hold stands for it" in said
+
+
+def test_a_lanes_entry_the_chain_did_not_take_is_tried_again_as_the_run_ends(monkeypatch, home):
+    # The worker died of the failed write, and the entry, which sets the legal hold, was lost with it.
+    monkeypatch.setattr(run, "execute", Recorder(decoys={"lure.lab.test"}))
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: audit.Killed(["c1"], [], [], []))
+    real, full = audit.append, [1]
+
+    def append(engagement, kind, *args, **kwargs):
+        if kind == "lane_stopped" and full:
+            full.pop()
+            raise OSError(28, "No space left on device")
+        return real(engagement, kind, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "append", append)
+    results = dispatch.execute_many([ranked("lure.lab.test", 0, rank=1), ranked("a.lab.test", 1, rank=2)], {"engagement": "lab-001"}, Path("x"), workers=1)
+    (stop,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]
+    assert stop["containers_killed"] == ["c1"] and results.unwritten == ()
+    assert results[1].status == "refused"
 
 
 def test_two_decoys_in_one_lane_stop_it_once(monkeypatch, home):

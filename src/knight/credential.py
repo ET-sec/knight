@@ -76,6 +76,10 @@ UNCOUNTED = tuple(failure.MARKS)
 RENEW_RETRY_SECONDS = (1, 5, 15)
 # How long the end of a run waits for a renewal under way.
 RENEWER_END_SECONDS = 5
+# How long the end of a run waits for a kill still under way, a lane's or a proof's stop with its entries.
+# Each part of those has a limit of its own, and the longest stop they allow comes to about 545 seconds, so only one
+# that broke its own limits is cut off here.
+STOP_END_SECONDS = 600
 # What a renewal retries: OSError from a chain write or a scope read, and a chain lock that stayed held. The owner's
 # proof needs no entry here: Prover.check turns authorize.ProofUnknown into an unknown answer, which Prover.recheck
 # asks again itself within decision 0014's bound, so it never reaches renew.
@@ -150,6 +154,8 @@ class RunCredential:
         self._lock = threading.Lock()
         # Held only to read or set the two below, never while anything is written, so a revocation waits for nothing.
         self._state = threading.Lock()
+        # Held through the write of the revocation's entry, so the renewal and the run's end never both write it.
+        self._writing = threading.Lock()
         self.revoked_reason: str | None = None
         # (cause, reason) when a revocation also killed the run's running containers (revoke kills=True); see killed.
         self._killed: tuple[str, str] | None = None
@@ -213,13 +219,19 @@ class RunCredential:
     def write_owed(self) -> None:
         """Write the revocation's entry when the chain has not taken it yet: as the credential is revoked, and once more
         as the run ends (authorize.Prover.finish). Raises what the chain raises; the entry is then still owed."""
-        with self._state:
-            if not self.owes:
-                return
-            token = self.token[:8]
-        audit.append(self.engagement, "credential_revoke", {"run_id": self.run_id, "token_id": token, **self._revocation})
-        with self._state:
-            self.owes, self._revoked_token = False, token
+        # A write that keeps to its own limit is over by then. One that hangs must not hold the end of the run.
+        if not self._writing.acquire(timeout=audit.LOCK_SECONDS + RENEWER_END_SECONDS):
+            raise audit.LockTimeout("another thread is still writing the run credential's revocation")
+        try:
+            with self._state:
+                if not self.owes:
+                    return
+                token = self.token[:8]
+            audit.append(self.engagement, "credential_revoke", {"run_id": self.run_id, "token_id": token, **self._revocation})
+            with self._state:
+                self.owes, self._revoked_token = False, token
+        finally:
+            self._writing.release()
 
     def killed(self) -> tuple[str, str] | None:
         """The cause and the reason when a revocation killed the run's running work, else None: the dispatcher's run_killed."""
