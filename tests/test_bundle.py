@@ -28,7 +28,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 import anchorfix
 import bundlefix
-from knight import allowances, anchor, audit, bundle, cli, passkey, paths, scope, signer
+from knight import allowances, anchor, audit, authorize, bundle, cli, passkey, paths, scope, signer
 from softauth import SoftAuthenticator
 from test_findings import ENGAGEMENT, csp_at_root, scan, three, three_verdict
 from test_report import EXAMPLE, keys  # noqa: F401 - a fixture
@@ -1311,12 +1311,32 @@ def test_ssh_keygen_missing_failing_to_start_or_silent_is_said(monkeypatch):
     # false is /bin/false on Linux and /usr/bin/false on macOS (the macOS triage of main 04694f2e, row 10).
     false = shutil.which("false")
     assert false is not None
-    monkeypatch.setattr(shutil, "which", lambda name: None)
-    assert bundle._ssh_verify("ssh-ed25519 AAAA", b"", b"") == "ssh-keygen is not on PATH"
-    monkeypatch.setattr(shutil, "which", lambda name: "/nonexistent/ssh-keygen")
+    monkeypatch.setattr(authorize, "SSH_KEYGEN_PATHS", ("/nonexistent/ssh-keygen",), raising=False)
+    assert bundle._ssh_verify("ssh-ed25519 AAAA", b"", b"") == "ssh-keygen is not at any of /nonexistent/ssh-keygen"
+    monkeypatch.setattr(authorize, "ssh_keygen_path", lambda: "/nonexistent/ssh-keygen")
     assert bundle._ssh_verify("ssh-ed25519 AAAA", b"", b"").startswith("ssh-keygen could not be run: ")
-    monkeypatch.setattr(shutil, "which", lambda name: false)
+    monkeypatch.setattr(authorize, "ssh_keygen_path", lambda: false)
     assert bundle._ssh_verify("ssh-ed25519 AAAA", b"", b"") == "ssh-keygen exited 1"
+
+
+@needs_ssh_keygen
+def test_a_witness_is_never_taken_on_the_word_of_an_ssh_keygen_path_names(client_key, tmp_path, monkeypatch):
+    planted = tmp_path / "planted"
+    planted.mkdir()
+    (planted / "ssh-keygen").write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+    (planted / "ssh-keygen").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{planted}{os.pathsep}{os.environ['PATH']}")
+    assert bundle._ssh_verify(client_key[1], b"no signature at all", b"manifest") is not None
+
+
+@needs_ssh_keygen
+def test_the_witness_check_gives_ssh_keygen_an_environment_of_its_own(client_key, monkeypatch):
+    seen = []
+    real = subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: seen.append((argv[0], kw.get("env"))) or real(argv, **kw))
+    monkeypatch.setenv("KNIGHT_TEST_SECRET", "not for ssh-keygen")
+    assert bundle._ssh_verify(client_key[1], b"no signature at all", b"manifest") is not None
+    assert seen == [(authorize.ssh_keygen_path(), {"LC_ALL": "C", "PATH": os.defpath})]
 
 
 @needs_ssh_keygen
@@ -1781,7 +1801,7 @@ def test_the_last_ways_to_a_traceback_are_refusals(exported, made, tmp_path, mon
     def no_temp(*args, **kwargs):
         raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr(shutil, "which", lambda name: "/bin/true")
+    monkeypatch.setattr(authorize, "ssh_keygen_path", lambda: "/bin/true", raising=False)
     monkeypatch.setattr(tempfile, "TemporaryDirectory", no_temp)
     assert bundle._ssh_verify("ssh-ed25519 AAAA", b"", b"").startswith("a temporary folder for ssh-keygen cannot be made: ")
 
@@ -1821,7 +1841,7 @@ def test_witness_refuses_a_chain_it_cannot_read_and_a_head_that_matches_in_one_k
 
 def test_a_temporary_file_for_ssh_keygen_that_cannot_be_written_is_said_and_ssh_keygen_is_not_run(monkeypatch):
     ran: list[object] = []
-    monkeypatch.setattr(shutil, "which", lambda name: "/bin/true")
+    monkeypatch.setattr(authorize, "ssh_keygen_path", lambda: "/bin/true", raising=False)
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: ran.append(a))
 
     def full(self, *args, **kwargs):

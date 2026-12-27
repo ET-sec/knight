@@ -19,7 +19,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -833,9 +832,12 @@ def _ssh_verify(line: str, signature: bytes, manifest: bytes) -> str | None:
 
     It runs ssh-keygen itself: authorize.ssh_verify fixes its namespace to the co-signature's, and a scope co-signature
     must never count as a witness. The signature is verified from a copy of the bytes that will be kept."""
-    ssh_keygen = shutil.which("ssh-keygen")
+    # Imported here, as in _client_key_line.
+    from knight import authorize
+
+    ssh_keygen = authorize.ssh_keygen_path()
     if ssh_keygen is None:
-        return "ssh-keygen is not on PATH"
+        return authorize.ssh_keygen_missing()
     try:
         holder = tempfile.TemporaryDirectory()
     except OSError as exc:
@@ -850,7 +852,7 @@ def _ssh_verify(line: str, signature: bytes, manifest: bytes) -> str | None:
             return f"a temporary folder for ssh-keygen cannot be made: {exc}"
         try:
             proc = subprocess.run([ssh_keygen, "-Y", "verify", "-f", str(allowed), "-I", "client", "-n", NAMESPACE, "-s", str(copy)],
-                                  input=manifest, capture_output=True, timeout=SSH_SECONDS, check=False)
+                                  input=manifest, capture_output=True, timeout=SSH_SECONDS, check=False, env=authorize.SSH_KEYGEN_ENV)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return f"ssh-keygen could not be run: {exc}"
     return None if proc.returncode == 0 else (proc.stderr.decode("utf-8", "replace").strip() or f"ssh-keygen exited {proc.returncode}")

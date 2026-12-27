@@ -3648,9 +3648,48 @@ def test_co_signature_failures(tmp_path, client_key, monkeypatch):
     split = World({rec("app.example.test"): [value(sc)], authorize.key_name(LABEL, "app.example.test"): [pub]}, second={rec("app.example.test"): [value(sc)]})
     assert "resolvers disagree" in proofs_for(split, sc, path=path)["app.example.test"]["cosignature"]["reason"]
     good = World({rec("app.example.test"): [value(sc)], authorize.key_name(LABEL, "app.example.test"): [pub]})
-    real_which = shutil.which
-    monkeypatch.setattr(authorize.shutil, "which", lambda name: None if name == "ssh-keygen" else real_which(name))
-    assert proofs_for(good, sc, path=path)["app.example.test"]["cosignature"]["reason"] == "ssh-keygen is not on PATH"
+    monkeypatch.setattr(authorize, "SSH_KEYGEN_PATHS", (str(tmp_path / "missing" / "ssh-keygen"),), raising=False)
+    assert (proofs_for(good, sc, path=path)["app.example.test"]["cosignature"]["reason"]
+            == f"ssh-keygen is not at any of {tmp_path / 'missing' / 'ssh-keygen'}")
+
+
+@needs_ssh_keygen
+def test_an_ssh_keygen_put_first_on_path_never_answers_for_a_client(client_key, tmp_path, monkeypatch):
+    # Its exit code alone says whether the client signed, so a program PATH names first could say yes to anything.
+    planted = tmp_path / "planted"
+    planted.mkdir()
+    (planted / "ssh-keygen").write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+    (planted / "ssh-keygen").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{planted}{os.pathsep}{os.environ['PATH']}")
+    sig = tmp_path / "junk.sig"
+    sig.write_bytes(b"no signature at all")
+    assert authorize.ssh_verify([client_key[1]], sig, b"summary") is not None
+
+
+@needs_ssh_keygen
+def test_ssh_keygen_gets_an_environment_of_its_own(client_key, tmp_path, monkeypatch):
+    # The operator's own environment holds keys and settings that a program which reads a client's file has no use for.
+    seen = []
+    real = subprocess.run
+    monkeypatch.setattr(authorize.subprocess, "run", lambda argv, **kw: seen.append((argv[0], kw.get("env"))) or real(argv, **kw))
+    monkeypatch.setenv("KNIGHT_TEST_SECRET", "not for ssh-keygen")
+    sig = tmp_path / "junk.sig"
+    sig.write_bytes(b"no signature at all")
+    assert authorize.ssh_verify([client_key[1]], sig, b"summary") is not None
+    assert seen == [(authorize.ssh_keygen_path(), {"LC_ALL": "C", "PATH": os.defpath})]
+
+
+def test_ssh_keygen_is_the_first_executable_file_of_the_fixed_places(tmp_path, monkeypatch):
+    folder, plain, good = tmp_path / "folder", tmp_path / "plain", tmp_path / "good"
+    folder.mkdir()
+    plain.write_text("no program", encoding="ascii")
+    good.write_text("#!/bin/sh\n", encoding="ascii")
+    good.chmod(0o755)
+    assert all(path.startswith("/") for path in authorize.SSH_KEYGEN_PATHS)
+    monkeypatch.setattr(authorize, "SSH_KEYGEN_PATHS", (str(folder), str(plain), str(good)))
+    assert authorize.ssh_keygen_path() == str(good)
+    monkeypatch.setattr(authorize, "SSH_KEYGEN_PATHS", (str(folder), str(plain)))
+    assert authorize.ssh_keygen_path() is None
 
 
 def rsa_client_key(tmp_path: Path, bits: int) -> tuple[Path, str]:
@@ -6547,7 +6586,7 @@ def test_two_contacts_that_differ_in_a_byte_that_is_not_utf8_have_their_own_hash
     (b"PLANTED-TXT the client wrote this\r\n", "its exit status is 255, and Knight does not know its words"),
 ], ids=["known words", "bad signature", "no header", "rsa algorithm", "chosen words", "chosen line", "planted first line", "unknown words"])
 def test_ssh_keygens_words_about_the_clients_file_are_read_and_never_quoted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stderr: bytes, said: str) -> None:
-    monkeypatch.setattr(authorize.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(authorize, "ssh_keygen_path", lambda: "/usr/bin/ssh-keygen", raising=False)
     monkeypatch.setattr(authorize.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 255, b"", stderr))
     monkeypatch.setattr(authorize, "cosign_keys", lambda keys: (list(keys), []))
     assert authorize.ssh_verify(["ssh-ed25519 AAAA"], tmp_path / "sig", b"summary") == f"ssh-keygen refused the signature: {said}"

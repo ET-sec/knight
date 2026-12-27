@@ -152,6 +152,7 @@ import hashlib
 import ipaddress
 import itertools
 import json
+import os
 import platform
 import re
 import secrets
@@ -2101,11 +2102,28 @@ COSIGN_SAID = (
 )
 
 
+# Where Knight looks for ssh-keygen, in this order: the system's own, then Homebrew's on Apple silicon and on Intel Macs.
+# Its exit code alone says whether a client signed, so PATH is never searched: a program put earlier on PATH cannot answer.
+SSH_KEYGEN_PATHS = ("/usr/bin/ssh-keygen", "/opt/homebrew/bin/ssh-keygen", "/usr/local/bin/ssh-keygen")
+# All it gets of an environment: it reads a file the client wrote, and has no use for the operator's own.
+SSH_KEYGEN_ENV = {"LC_ALL": "C", "PATH": os.defpath}
+
+
+def ssh_keygen_path() -> str | None:
+    """The first of SSH_KEYGEN_PATHS that is an executable regular file, or None."""
+    return next((path for path in SSH_KEYGEN_PATHS if os.path.isfile(path) and os.access(path, os.X_OK)), None)
+
+
+def ssh_keygen_missing() -> str:
+    """Why no signature of a client can be checked when `ssh_keygen_path` finds nothing."""
+    return f"ssh-keygen is not at any of {', '.join(SSH_KEYGEN_PATHS)}"
+
+
 def ssh_verify(keys: list[str], sig: Path, message: bytes) -> str | None:
     """None if `ssh-keygen -Y verify` accepts the signature under one of the acceptable `keys`, or why it does not."""
-    ssh_keygen = shutil.which("ssh-keygen")
+    ssh_keygen = ssh_keygen_path()
     if ssh_keygen is None:
-        return "ssh-keygen is not on PATH"
+        return ssh_keygen_missing()
     usable, refused = cosign_keys(keys)
     if not usable:
         return "the client key record holds no acceptable OpenSSH public key" + (f": {'; '.join(refused)}" if refused else "")
@@ -2114,7 +2132,7 @@ def ssh_verify(keys: list[str], sig: Path, message: bytes) -> str | None:
         allowed.write_text("".join(f'client namespaces="{COSIGN_NAMESPACE}" {k}\n' for k in usable), encoding="ascii")
         proc = subprocess.run(
             [ssh_keygen, "-Y", "verify", "-f", str(allowed), "-I", "client", "-n", COSIGN_NAMESPACE, "-s", str(sig)],
-            input=message, capture_output=True, timeout=30, check=False,
+            input=message, capture_output=True, timeout=30, check=False, env=SSH_KEYGEN_ENV,
         )
     if proc.returncode == 0:
         return None
