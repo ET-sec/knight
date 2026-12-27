@@ -68,7 +68,7 @@ def stdin_of(account: bytes = USER + b":" + PASSWORD, key: bytes = KEY, extra: b
 
 
 @pytest.fixture
-def workflow():
+def workflow(tmp_path):
     spec = importlib.util.spec_from_file_location("workflow_under_test", WORKFLOW)
     mod = importlib.util.module_from_spec(spec)
     before = sys.dont_write_bytecode
@@ -77,6 +77,7 @@ def workflow():
         spec.loader.exec_module(mod)
     finally:
         sys.dont_write_bytecode = before
+    mod.browse.ADDRESSES = tmp_path / "no list of addresses"  # never this machine's own, whose addresses come and go
     return mod
 
 

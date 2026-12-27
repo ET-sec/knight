@@ -176,8 +176,9 @@ def launch_args(origin: Any) -> list[str]:
 
 
 def launch(chromium: Any, origin: Any) -> Any:
-    """The one way the mapper starts Chromium: headless with no channel, which is Playwright's chrome-headless-shell,
-    under Chromium's own sandbox, with launch_args."""
+    """The one way the mapper starts Chromium: after the wait for the container's addresses (browse.settled), headless with no
+    channel, which is Playwright's chrome-headless-shell, under Chromium's own sandbox, with launch_args."""
+    browse.settled()
     return chromium.launch(headless=True, chromium_sandbox=True, args=launch_args(origin))
 
 

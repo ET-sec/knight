@@ -6362,8 +6362,7 @@ def stealth_live_tokens(call: dict[str, Any], reader: records.Reader | None) -> 
     read through `reader` as _vouched_crawl_pages reads crawls. An engagement whose chain holds no entry and whose store
     holds nothing (keystore.missing_chain_refusal) has made no call, so it has sent none and its first call may be a crawl.
     A chain that is gone or empty beside a store that holds something, a chain, a store or a record that cannot be read as
-    it was written, or a reader of another engagement refuses the call (ProfileError), so what is lost or damaged never lets
-    a token through."""
+    it was written, or a reader of another engagement refuses the call (ProfileError)."""
     engagement = call.get("engagement")
     if reader is not None and reader.engagement != engagement:
         raise profile.ProfileError("the reader given for the engagement's callback tokens is for another engagement than the call's")

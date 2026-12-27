@@ -36,8 +36,10 @@ def load():
 
 
 @pytest.fixture
-def st():
-    return load()
+def st(tmp_path):
+    module = load()
+    module.browse.ADDRESSES = tmp_path / "no list of addresses"  # never this machine's own, whose addresses come and go
+    return module
 
 
 ARGS = ["--address", "10.20.0.5", "--host", "shop.lab.test", "--port", "3000", "--scheme", "http", "--timeout", "600",

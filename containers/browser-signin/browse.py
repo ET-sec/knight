@@ -22,6 +22,7 @@ import os
 import re
 import time
 from collections import Counter
+from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
@@ -71,6 +72,18 @@ FILL_ROLES = frozenset({"combobox", "searchbox", "spinbutton", "textbox"})
 HOST = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*")
 DEFAULT_PORT = {"http": 80, "https": 443}
 clock = time.monotonic
+# The kernel's list of this container's IPv6 addresses, one a line; the fifth field holds the flags in hexadecimal. For a
+# second or two after the container starts, the kernel tests that no other machine has the address, and the address carries
+# the flag TENTATIVE meanwhile (IFA_F_TENTATIVE in linux/if_addr.h). When it becomes valid, Chromium takes the network as
+# changed: it closes its connections and drops each request it is just starting, as net::ERR_NETWORK_CHANGED, so a page can
+# stay without its style sheet or its data. On a network with no IPv6 no line carries the flag. An address that failed the
+# test and stays in the list keeps the flag, with FAILED beside it (IFA_F_DADFAILED): it never becomes valid, so it is not
+# waited for.
+ADDRESSES = Path("/proc/net/if_inet6")
+TENTATIVE, FAILED = 0x40, 0x08
+# At most how many times the browser's start looks whether the test is over, and the seconds between two looks: about ten
+# seconds in all, after which Chromium starts all the same.
+SETTLE_LOOKS, SETTLE_PAUSE = 100, 0.1
 
 
 class Refused(Exception):
@@ -208,6 +221,22 @@ def launch_args(origin: Origin) -> list[str]:
             f"--proxy-server={PROXY_RULES}", f"--proxy-bypass-list=<-loopback>;{origin.scheme}://{origin.host}:{origin.port}",
             "--disable-shared-workers", "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             FETCH_LATER]
+
+
+def settled() -> bool:
+    """Waits until the kernel tests no address of this container, so that none becomes valid while a page loads. False when
+    one was still tested at the last look, and Chromium starts all the same. A list that cannot be read, or whose
+    first line is out of shape, is not waited for."""
+    for look in range(SETTLE_LOOKS):
+        try:
+            fields = [line.split() for line in ADDRESSES.read_text(encoding="ascii").splitlines()]
+            if not any(int(f[4], 16) & (TENTATIVE | FAILED) == TENTATIVE for f in fields):
+                return True
+        except (OSError, ValueError, IndexError):
+            return True
+        if look < SETTLE_LOOKS - 1:
+            time.sleep(SETTLE_PAUSE)
+    return False
 
 
 class Job:

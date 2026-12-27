@@ -44,8 +44,10 @@ def load():
 
 
 @pytest.fixture
-def apimap():
-    return load()
+def apimap(tmp_path):
+    mod = load()
+    mod.browse.ADDRESSES = tmp_path / "no list of addresses"  # never this machine's own, whose addresses come and go
+    return mod
 
 
 # --- a fake Playwright ----------------------------------------------------------------------------------------------
@@ -934,3 +936,12 @@ def test_in_the_image_the_browser_shows_the_mappers_own_answer_as_the_mapper_kno
     assert pages("blind") == {"/": 200, stubbed: 200} and found["blind"]["lines"][-1]["opened"] == 2, found["blind"]
     assert [(line["page"], line["method"]) for line in found["blind"]["lines"] if line["kind"] == "request" and line["path"] == stubbed] == [
         (stubbed, "GET")], found["blind"]
+
+
+def test_the_mapper_waits_for_the_addresses_before_it_starts_chromium(apimap, monkeypatch):
+    # As the browser does (tests/test_browser.py): an address that becomes valid while a page loads costs it requests.
+    order = []
+    monkeypatch.setattr(apimap.browse, "settled", lambda: order.append("settled"))
+    chromium = type("Chromium", (), {"launch": lambda self, **kw: order.append("launch")})()
+    apimap.launch(chromium, apimap.browse.Origin("http", "shop.lab.test", "10.20.30.40", 3000))
+    assert order == ["settled", "launch"]

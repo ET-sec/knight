@@ -43,7 +43,11 @@ permissions are denied, dialogs are dismissed and a page the site opens itself
 is closed. A job opens at most 16 pages and takes at most 8 screenshots, and
 its handler lets at most 512 requests through. Each step gets at most 30
 seconds, and no step starts once fewer than 30 seconds of the timeout are
-left.
+left. On a network with Internet Protocol version 6 (IPv6) the browser first
+waits for the kernel to finish testing the container's addresses. That takes a
+second or two; after about ten seconds the browser starts all the same. An
+address that becomes valid while a page loads makes Chromium drop the requests
+it is just starting, and the summary's `network_changed` counts them.
 
 ## Output
 
@@ -75,7 +79,8 @@ left.
   capture, closes this and is a gate of M3b's close.
 - stderr: one JSON line per screenshot and one for the trace, each holding
   only its SHA-256 and byte length, then one summary line with the steps run,
-  why the job stopped early if it did, and a count of each kind of refusal.
+  why the job stopped early if it did, a count of each kind of refusal and, when
+  the HAR could be read, `network_changed`.
 
 The screenshots, the trace and the HAR are written to a temporary folder that
 is removed before the script exits. The image needs no mount.

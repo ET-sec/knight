@@ -10,6 +10,7 @@ the calls the profile does not add stay refused. They skip unless KNIGHT_LAB_TES
 where Docker is. The live egress tests on the lab network are in tests/live/test_browser_egress_live.py.
 """
 
+import ast
 import base64
 import contextlib
 import errno
@@ -59,8 +60,10 @@ def load(name="browse_under_test"):
 
 
 @pytest.fixture
-def browse():
-    return load()
+def browse(tmp_path):
+    mod = load()
+    mod.ADDRESSES = tmp_path / "no list of addresses"  # never this machine's own, whose addresses come and go
+    return mod
 
 
 # --- a fake Playwright: what the browser would do, recorded -------------------------------------------------------
@@ -1009,7 +1012,7 @@ def test_the_context_is_fresh_and_never_persistent(browse, chromium, monkeypatch
     shot, trace = (b"\x89PNG screenshot bytes", b"PK trace bytes")
     assert err[:2] == [{"sha256": hashlib.sha256(shot).hexdigest(), "bytes": len(shot)},
                        {"sha256": hashlib.sha256(trace).hexdigest(), "bytes": len(trace)}]
-    assert summary(err) == {"steps": 2, "steps_run": 2, "stopped": None, "failed_step": None,
+    assert summary(err) == {"steps": 2, "steps_run": 2, "stopped": None, "failed_step": None, "network_changed": 0,
                             "refused": {"request": 0, "download": 0, "file_chooser": 0, "page": 0, "socket": 0},
                             "targets": {"page": 1}, "ledger": {"requests": 1, "unrecorded": 0, "first": []}}
     # A page the site opens itself is closed and counted: the job has one page.
@@ -1060,6 +1063,89 @@ def test_steps_pages_bytes_and_time_are_capped(browse, chromium, monkeypatch):
     code, _, err = run(browse, chromium, monkeypatch, [OPEN])
     assert [done for _, done in chromium.browser.routed] == ["continue", "continue", ("abort", "blockedbyclient")]
     assert summary(err)["refused"]["request"] == 1
+
+
+# --- a network that settles before the browser starts --------------------------------
+
+# Lines of /proc/net/if_inet6 from a container on the lab's IPv6 network. TESTED and VALID are one address, during and after
+# the kernel's test.
+LOOPBACK = "00000000000000000000000000000001 01 80 10 80       lo"
+ROUTED = "fd5a9c1e77b200010000000000000002 02 40 00 82     eth0"
+TESTED = "fe8000000000000030fa15fffe992643 02 40 20 c0     eth0"
+VALID = "fe8000000000000030fa15fffe992643 02 40 20 80     eth0"
+DOUBLE = "fe8000000000000030fa15fffe992643 02 40 20 c8     eth0"  # it failed: another machine has it
+
+
+def _addresses(browse, monkeypatch, tmp_path, *looks):
+    """The kernel's list as each look in turn finds it, the last one from then on; returns the pauses made between them."""
+    path, pauses, left = tmp_path / "if_inet6", [], list(looks)
+
+    def show():
+        text = left.pop(0) if len(left) > 1 else left[0]
+        path.write_text("".join(f"{line}\n" for line in text), encoding="ascii")
+
+    def pause(seconds):
+        pauses.append(seconds)
+        show()
+
+    show()
+    monkeypatch.setattr(browse, "ADDRESSES", path)
+    monkeypatch.setattr(browse.time, "sleep", pause)
+    return pauses
+
+
+def test_the_browser_starts_only_once_the_kernel_has_tested_the_containers_addresses(browse, chromium, monkeypatch, tmp_path):
+    # An address that becomes valid while a page loads makes Chromium drop requests. A page without its style sheet is broken,
+    # and a click on it waits out its 30 seconds.
+    pauses = _addresses(browse, monkeypatch, tmp_path, [LOOPBACK, ROUTED, TESTED], [LOOPBACK, ROUTED, TESTED], [LOOPBACK, ROUTED, VALID])
+    started, real = [], Chromium.launch
+    monkeypatch.setattr(Chromium, "launch", lambda self, **kw: started.append(browse.ADDRESSES.read_text()) or real(self, **kw))
+    code, _, err = run(browse, chromium, monkeypatch, [OPEN, CAPTURE])
+    assert code == 0, summary(err)
+    [seen] = started
+    assert VALID in seen and TESTED not in seen and len(pauses) == 2
+
+
+@pytest.mark.parametrize("lines", [[], [LOOPBACK, ROUTED, VALID], [LOOPBACK, ROUTED, DOUBLE], ["not a line of the kernel's"]],
+                         ids=["no IPv6", "all valid", "one failed for good", "out of shape"])
+def test_a_network_with_nothing_left_to_test_is_not_waited_for(browse, monkeypatch, tmp_path, lines):
+    pauses = _addresses(browse, monkeypatch, tmp_path, lines)
+    assert browse.settled() is True
+    monkeypatch.setattr(browse, "ADDRESSES", tmp_path / "no such list")
+    assert browse.settled() is True and pauses == []
+
+
+def test_every_start_of_chromium_waits_for_the_addresses():
+    # The browser, its page mapper, the signed-in browser and the disguised crawl each start Chromium in a file of their own,
+    # so each has to call the wait itself.
+    starts = {}
+    for path in sorted((ROOT / "containers").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for fn in (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)):
+            calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr.startswith("launch")
+                     and isinstance(n.func.value, (ast.Name, ast.Attribute)) and "chromium" in ast.unparse(n.func.value)]
+            for call in calls:
+                before = [ast.unparse(n.func) for n in ast.walk(fn) if isinstance(n, ast.Call) and n.lineno < call.lineno]
+                starts[f"{path.relative_to(ROOT / 'containers').as_posix()} {fn.name}"] = bool({"settled", "browse.settled"} & set(before))
+    assert starts == dict.fromkeys(("browser/apimap.py launch", "browser/browse.py launch", "browser-signin/apimap.py launch", "stealth/stealth.py launch"), True)
+
+
+def test_the_wait_for_the_addresses_is_bounded(browse, monkeypatch, tmp_path):
+    pauses = _addresses(browse, monkeypatch, tmp_path, [LOOPBACK, TESTED])
+    assert browse.settled() is False
+    assert len(pauses) == browse.SETTLE_LOOKS - 1 and sum(pauses) < 10
+
+
+def test_the_summary_counts_the_requests_the_browser_dropped_as_the_network_changed(browse, chromium, monkeypatch):
+    def lost(init):
+        def wrapped(self, chromium):
+            init(self, chromium)
+            self.recorded = [_entry("GET", f"{ORIGIN}/styles.css", failure="net::ERR_NETWORK_CHANGED"), _entry("GET", f"{ORIGIN}/a", failure="net::ERR_ABORTED")]
+        return wrapped
+
+    monkeypatch.setattr(Browser, "__init__", lost(Browser.__init__))
+    code, _, err = run(browse, chromium, monkeypatch, [OPEN, CAPTURE])
+    assert code == 0 and summary(err)["network_changed"] == 1
 
 
 # --- a browse that never reached its target -----------------------------------------
