@@ -57,7 +57,7 @@ def _names(argv: list[str]) -> set[str]:
 
 def test_the_wrapper_builds_exactly_the_smugglex_argv_and_refuses_a_bad_address_or_host_header(smuggle):
     assert smuggle.command(flags()) == [
-        "/opt/knight/bin/smugglex", "http://10.89.0.23:8080/", "--vhost", "edge.lab.test", "--json",
+        "/opt/knight/bin/smugglex", "http://10.89.0.23:8080/", "--vhost", "edge.lab.test:8080", "--json",
         "-c", "cl-te,te-cl,te-te,cl-edge", "-t", "5", "-d", "5600", "--max-payloads", "20", "--baseline-count", "1",
         "--no-color"]
     # An IPv6 address goes in brackets, in its compressed form.
@@ -75,10 +75,26 @@ def test_the_wrapper_builds_exactly_the_smugglex_argv_and_refuses_a_bad_address_
             smuggle.command(flags(address=address))
         assert str(caught.value) == "the address is not an IP address", address
     for host in ("edge lab.test", "edge.lab.test\r\nX-Injected: 1", "edge\t.lab.test", "edge.lab.test\x00", "edge\x7f",
-                 "édge.lab.test", "", "-x", "--proxy=http://lab-canary", "a" * 256):
+                 "édge.lab.test", "", "-x", "--proxy=http://lab-canary", "a" * 256, "edge.lab.test:8080", "http://edge.lab.test", "edge_lab.test",
+                 "edge.lab.test..", "[fd00::17]", "fe80::1%eth0", "10.089.0.23", "10.89.0"):
         with pytest.raises(smuggle.Refused) as caught:
             smuggle.command(flags(host_header=host))
-        assert str(caught.value) == "the host header is not printable ASCII without a space", host
+        assert str(caught.value) == "the target is not a host name or an IP address", host
+
+
+# smugglex 0.4.0 writes --vhost into the Host line of every request as it stands and never adds the port (main.rs, scan_one_target),
+# so the wrapper writes it. Seven of the ten cases failed before the fix, and the three with a name or an IPv4 address on port
+# 80 passed: on any other port a front end that picks its site by name and port was probed as another site.
+@pytest.mark.parametrize("target, port, header", [
+    ("edge.lab.test", "80", "edge.lab.test"), ("edge.lab.test", "8080", "edge.lab.test:8080"), ("edge.lab.test", "443", "edge.lab.test:443"),
+    ("10.89.0.23", "80", "10.89.0.23"), ("10.89.0.23", "8080", "10.89.0.23:8080"),
+    ("fd00:0:0::17", "80", "[fd00::17]"), ("fd00::17", "8080", "[fd00::17]:8080"),
+    # As the gate spells a target: lower case, no trailing dot, an IPv4-mapped address as its IPv4 one.
+    ("Edge.Lab.Test.", "8080", "edge.lab.test:8080"), ("::ffff:10.89.0.23", "8080", "10.89.0.23:8080"), ("edge", "80", "edge"),
+])
+def test_the_host_header_names_the_target_and_its_port_when_it_is_not_80(smuggle, target, port, header):
+    argv = smuggle.command(flags(host_header=target, port=port))
+    assert argv[argv.index("--vhost") + 1] == header and argv[1] == f"http://10.89.0.23:{port}/"
 
 
 def test_no_second_carries_more_requests_than_the_rate_at_any_rate_the_harness_lets_run(smuggle):
@@ -95,7 +111,7 @@ def test_no_second_carries_more_requests_than_the_rate_at_any_rate_the_harness_l
 def test_no_built_argv_ever_holds_a_forbidden_flag_and_the_profile_forbids_every_one(smuggle):
     built = [smuggle.command(flags(**over)) for over in (
         {}, {"address": "fd00::17"}, {"rate": "1"}, {"max_payloads": "78", "timeout": "10"},
-        {"host_header": "edge.lab.test:8080"}, {"port": "1", "rate": "10000"})]
+        {"host_header": "fd00::17"}, {"port": "1", "rate": "10000"})]
     for argv in built:
         assert not _names(argv) & NEVER, argv
         assert _names(argv) == {"vhost", "json", "c", "t", "d", "max-payloads", "baseline-count", "no-color"}

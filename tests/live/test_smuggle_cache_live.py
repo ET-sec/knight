@@ -278,6 +278,10 @@ def test_smugglex_reports_the_answer_keys_finding_on_each_edge_port(staging, rep
     run = smugglex(staging, port, reports)
     assert run.rc == 0, run.stderr[-2000:]
     assert {r["host"] for r in parse.smugglex_json_v1(run.stdout)} == {staging.edge}
+    # What went on the wire names the edge with its port. A report holds a payload for a vulnerable check alone, so the weak
+    # port shows it. The recorded report below is older than the wrapper's port and holds the bare name.
+    sent = [c["payload"] for c in json.loads(run.stdout)["results"][0]["checks"] if isinstance(c.get("payload"), str)]
+    assert all(f"\r\nHost: {EDGE}:{port}\r\n" in payload for payload in sent) and (sent or port != 8080), sent
     record_verdicts(port, smuggling_verdicts(port, run.stdout), reports, record)
 
 

@@ -29,12 +29,14 @@ A second place to compare each hash: the `.sha256` file the release publishes be
 `smuggle.py` takes seven flags from the profile, each once: `--address`, `--host-header`, `--port`, `--scheme`, `--rate`, `--max-payloads` and `--timeout`. It refuses anything else, and any value off its form, in one fixed line that quotes no value, before anything runs:
 
 - the address must be an IP address; an IPv6 one goes in brackets in the URL;
-- the host header must be printable ASCII with no space, and must not start with a dash;
+- `--host-header` is the call's target and must be a host name or an IP address. The wrapper writes the Host header from it: lower case, no trailing dot, an IPv6 address in brackets, and the port whenever it is not 80;
 - the port is 1 to 65535, the scheme is `http`, the rate is 1 to 10000, the payload count is 1 to 78 and the timeout is 1 to 10 seconds.
 
 It then runs one command, with no shell and nothing on standard input:
 
     /opt/knight/bin/smugglex http://<address>:<port>/ --vhost <host header> --json -c cl-te,te-cl,te-te,cl-edge -t <timeout> -d <delay> --max-payloads <n> --baseline-count 1 --no-color
+
+smugglex 0.4.0 writes `--vhost` into the Host line of every request as it stands and never adds the port (`main.rs`, `scan_one_target`), so the wrapper adds it. Without it, a front end that picks its site by name and port would be probed as another site.
 
 The delay is sized for two of the longest runs smugglex sends with no pause, 28 requests each, so the runs one second can touch carry no more than the scope's rate: 2 x 28 x 1000 / rate milliseconds, rounded up (see the next section for what it paces). No flag that sets a proxy, sends a raw request, runs an exploit mode, adds a header or a cookie, writes or reads a file, changes TLS checks, turns on verbose output, fuzzes or fingerprints is ever passed, and the profile lists each of them in `forbidden_flags`.
 
@@ -60,7 +62,7 @@ Detection is timing based: smugglex sends each request and waits for the reply o
 
 `parse.smugglex_json_v1` keeps one record per check. The target is the URL as smugglex was given it, and the wrapper always writes the port. A status is kept only when it is an `HTTP/1.0` or `HTTP/1.1` status line with exactly three digits; a timeout, an error or anything else is None. Each record says how the check ended in the closed word `run`, read from smugglex's fixed prefixes alone: `CHECK_FAILED` as the normal status or a diagnostic starting `check_failed:` is `failed`, a diagnostic starting `early_termination:` is `abandoned`, and anything else is `ran`. The text after a prefix is never kept.
 
-The parser's fixtures are `tests/fixtures/smugglex/made-up.json`, made up in smugglex 0.4.0's shape from its source, and `tests/fixtures/smugglex/lab.json`, smugglex 0.4.0's report of the staging lab's weak port, recorded byte for byte from a live run (2026-12-14, `tests/live/test_smuggle_cache_live.py`).
+The parser's fixtures are `tests/fixtures/smugglex/made-up.json`, made up in smugglex 0.4.0's shape from its source, and `tests/fixtures/smugglex/lab.json`, smugglex 0.4.0's report of the staging lab's weak port, recorded byte for byte from a live run (2026-12-14, `tests/live/test_smuggle_cache_live.py`). That run is older than the port in the Host header, so its payload holds the bare name.
 
 smugglex 0.4.0 names the CL.TE timing probe, a Content-Length shorter than its chunked body, `te-cl`, and its `cl-te` check sends the TE.CL probe; Knight keeps the tool's words, so a CL.TE finding is a `te-cl` record.
 

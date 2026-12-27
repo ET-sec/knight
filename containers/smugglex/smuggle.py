@@ -5,7 +5,8 @@ Knight's profile (profiles/web/smugglex.scan.yaml) hands this script seven
 flags, each exactly once and each as two arguments, in any order:
 
     --address       the IP address the gate approved, IPv4 or IPv6
-    --host-header   the call's target, sent as the Host header
+    --host-header   the call's target, a host name or an IP address, which
+                    this script writes as the Host header
     --port          the one port the call names, 1 to 65535
     --scheme        http, the only scheme Knight runs smugglex on
     --rate          the scope's requests a second per target, 1 to 10000
@@ -20,6 +21,11 @@ exactly one command, with no shell:
     /opt/knight/bin/smugglex http://<address>:<port>/ --vhost <host header>
         --json -c cl-te,te-cl,te-te,cl-edge -t <timeout> -d <delay>
         --max-payloads <n> --baseline-count 1 --no-color
+
+smugglex writes --vhost into the Host line of every request as it stands
+and never adds the port, so this script does, whenever the port is not 80:
+a front end that picks its site by name and port would be probed as
+another site without it. An IPv6 address goes in brackets.
 
 The delay is sized for two of the longest runs of 28 unpaced requests, so the
 runs one second can touch carry no more than the scope's rate: 2 x 28 x 1000 /
@@ -53,6 +59,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
 import selectors
 import subprocess
 import sys
@@ -82,7 +89,9 @@ MAX_OUTPUT = 4 * 1024 * 1024
 # report. The profile's timeout_seconds, 3660, is above this, so this clock ends a run before Docker's stop does.
 WALL_SECONDS = 3600
 FLAGS = ("address", "host-header", "port", "scheme", "rate", "max-payloads", "timeout")
-HOST_HEADER_MAX = 255
+# A host name as the gate holds one (gate.rego, hostname): labels of letters, digits and inner dashes, 253 characters at most.
+LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+HOST_MAX = 253
 FAILED = 2
 
 
@@ -111,12 +120,25 @@ def _address(value: str) -> str:
     return f"[{ip.compressed}]" if ip.version == 6 else ip.compressed
 
 
-def _host_header(value: str) -> str:
-    # Printable ASCII, no space: no control character, line break or tab can reach the Host header, and a leading dash
-    # never reads as a flag.
-    if not 1 <= len(value) <= HOST_HEADER_MAX or value.startswith("-") or any(not 0x21 <= ord(c) <= 0x7E for c in value):
-        raise Refused("the host header is not printable ASCII without a space")
-    return value
+def _host_header(value: str, port: int) -> str:
+    """The Host header of the call's target: its name in lower case with no trailing dot, or its address in its one
+    spelling, an IPv6 one in brackets, and the port when it is not 80, the port of the one scheme this script takes."""
+    # Held to a host name or an address, so no control character, line break, space or port of the caller's reaches the
+    # header, and a leading dash never reads as a flag.
+    words = "the target is not a host name or an IP address"
+    name = value.lower().removesuffix(".")
+    if not value.isascii() or len(name) > HOST_MAX or "%" in name:
+        raise Refused(words)
+    try:
+        ip = ipaddress.ip_address(name)
+    except ValueError:
+        labels = name.split(".")
+        if labels[-1].isdigit() or not all(LABEL.fullmatch(label) for label in labels):
+            raise Refused(words) from None
+    else:
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        name = f"[{ip.compressed}]" if ip.version == 6 else ip.compressed
+    return name if port == 80 else f"{name}:{port}"
 
 
 def _given(argv: list[str]) -> dict[str, str]:
@@ -135,8 +157,8 @@ def command(argv: list[str]) -> list[str]:
     """The one smugglex command line Knight runs for these flags, or Refused."""
     given = _given(argv)
     address = _address(given["address"])
-    host = _host_header(given["host-header"])
     port = _whole(given["port"], 1, 65535, "the port is not a whole number from 1 to 65535")
+    host = _host_header(given["host-header"], port)
     if given["scheme"] != "http":
         raise Refused("the scheme is not http")
     rate = _whole(given["rate"], 1, MAX_RATE, f"the rate is not a whole number from 1 to {MAX_RATE}")

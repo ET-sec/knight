@@ -16,7 +16,7 @@
 # by digest with pip, ensurepip and every shell removed. The wrapper checks
 # each flag below and runs exactly one smugglex command: the URL
 # http://<the approved address>:<port>/, the call's target as the Host
-# header (--vhost), --json, the four HTTP/1.1 checks cl-te, te-cl, te-te and
+# header with its port when that is not 80 (--vhost), --json, the four HTTP/1.1 checks cl-te, te-cl, te-te and
 # cl-edge, the timeout and payload count below, one baseline request and a
 # delay sized for two of the longest unpaced runs, 2 x 28 x 1000 / rate
 # milliseconds, rounded up. It passes
