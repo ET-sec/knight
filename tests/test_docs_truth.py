@@ -112,16 +112,17 @@ def test_the_rule_set_docs_say_what_the_registry_does():
     assert "The graph lists failed crawls by job" not in decides
     assert "rule set registry" in arch and "`knight-plan/2`" in arch and "Failed jobs" in arch
     assert "Today the only planner rule set" not in arch and "**Failed crawls.**" not in arch
-    # Five sets exist, and two of them plan exploit-class calls: ai-2's steer rule and verify-ai-1. The three pages that
-    # said no set does name both, and a set registered later fails here until they name it too.
+    # Seven sets exist, and four of them plan calls that need a signature: ai-2's steer rule, verify-ai-1, and web-2 and web-3, which
+    # sign in. The three pages that said no set does name each, and a set registered later fails here until they name it too.
     from knight import rules
 
-    assert sorted(rules.RULE_SETS) == ["ai-1", "ai-2", "mcp-1", "verify-ai-1", "web-1"]
+    assert sorted(rules.RULE_SETS) == ["ai-1", "ai-2", "mcp-1", "verify-ai-1", "web-1", "web-2", "web-3"]
     for page in (ROOT / "docs" / "what-runs-today.md", ROOT / "docs" / "threat-model.md", ROOT / "docs" / "tools" / "README.md"):
         text = page.read_text()
         assert "Today the only planner rule set" not in text, page
         assert "no planner rule set plans an exploit-class call" not in text, page
         assert "Rule sets `web-1`, `ai-1` and `mcp-1` plan recon, the crawl and scan-class calls. `ai-2`, under a scope with a `steer` menu, and `verify-ai-1` also plan exploit-class work" in text, page
+        assert "`web-2` also plans a read with two test accounts, and `web-3` a signed-in flow with one step left out: both sign in" in text, page
     assert "`knight plan --rules <id>`" in decides
     assert "always plans with it" not in decides and "this version holds one set" not in decides
     assert "knight plan --rules" not in arch and "`--rules`" not in arch
@@ -776,11 +777,37 @@ def _safety_rate(data: dict, entry: dict) -> str:
         return ("1 MCP request at a time, each after the last reply, and beside them 1 GET at a time that listens for the "
                 "server's messages, opened again each time the server ends it after the wait the server names, 1 second "
                 "when it names none")
-    if data["build"] == "browser":
-        # browse.py keeps no rate; its handler aborts every request past its cap on one job.
-        match = re.search(r"\nMAX_REQUESTS = ([0-9]+)", (ROOT / "containers/browser" / "browse.py").read_text())
+    if data["build"] in ("browser", "browser-signin"):
+        # browse.py keeps no rate; its handler aborts every request past its cap on one job. The signed-in browser's image
+        # holds a copy of the same handler.
+        match = re.search(r"\nMAX_REQUESTS = ([0-9]+)", (ROOT / "containers" / data["build"] / "browse.py").read_text())
         assert match, "browse.py no longer caps its requests where this test reads it"
+        if data["catalog_profile"] == "variant":  # each run is a browse.Job of its own, with a count of its own
+            return f"no rate per second, at most {match.group(1)} requests in each of its two runs"
         return f"no rate per second, at most {match.group(1)} requests a job"
+    if data["build"] == "signin":
+        # signin.py sends each request once the reply to the last is read, in one thread: a sign-in for each account, then
+        # the check and its control, or some rounds of reads or handshakes with a pause between them.
+        tool = (ROOT / "containers/signin" / "signin.py").read_text()
+        for word in ("thread", "Thread", "asyncio", "gather(", "subprocess", "multiprocessing", "concurrent", "selectors", "os.fork"):
+            assert word not in tool, f"containers/signin/signin.py names {word}; say in docs/SAFETY.md what it sends at once"
+        rounds, gap = (int(re.search(rf"\n{name} = ([0-9]+)", tool).group(1)) for name in ("ROUNDS", "GAP_SECONDS"))
+        who = {name: len(re.search(rf"\n{name} = \(([^)]*)\)", tool).group(1).split(",")) for name in ("SWAP_WHO", "UPGRADE_WHO")}
+        assert tool.count("for count in range(ROUNDS):") == 3 and tool.count("for _round in range(ROUNDS):") == 1
+        # A swap and a seed each ask the check page once for each of SWAP_WHO before the first round and once after the last. A
+        # list asks it so before its first object and after each.
+        assert len(re.findall(r"(?<!def )check_sessions\(", tool)) == 6, "signin.py checks its sessions at other places; count them here"
+        checks = 2 * who["SWAP_WHO"]
+        most = {"account": 1 + 2, "swap": 2 + checks + rounds * who["SWAP_WHO"], "seed": 2 + checks + 1 + rounds * who["SWAP_WHO"],
+                "upgrade": 1 + rounds * who["UPGRADE_WHO"]}.get(data["catalog_profile"])
+        if data["catalog_profile"] == "swaplist":  # two sign-ins and a check, then for each object its rounds and a check after them
+            objects, each = int(re.search(r"\nOBJECTS_MOST = ([0-9]+)", tool).group(1)), (rounds + 1) * who["SWAP_WHO"]
+            before = 2 + who["SWAP_WHO"]
+            # signin.py takes no rate, so the row says so: a list is long enough to pass the scope's pace.
+            assert "--rate" not in tool and "--rate" not in argv, "containers/signin/signin.py takes a rate; say it in docs/SAFETY.md"
+            return (f"1 request at a time, no rate per second, at most {before + objects * each}: {before} to sign in and check, then {each} for each object, "
+                    f"its {rounds} rounds {gap} second apart")
+        return f"1 request at a time, at most {most}" + ("" if data["catalog_profile"] == "account" else f", its {rounds} rounds {gap} second apart")
     raise AssertionError(f"{data['id']}: no rate source this test knows; say its rate in docs/SAFETY.md and read it here")
 
 
@@ -934,7 +961,7 @@ def test_report_md_says_how_a_probe_and_its_callback_appear_in_each_tier():
     six = page.split("- **Section 6, attempts that did not produce a finding.**", 1)[1].split("- **Section 7", 1)[0]
     for phrase in ("A blind probe no callback confirmed is not a finding and is listed in no section of either tier",
                    "in both tiers and only when there is one", "each under the one line whose words are true of it",
-                   "Only the first line says the listener recorded no callback", "whether its callback arrived is not known",
+                   "Only the first three lines say that a read of the log found no callback of the probe's", "whether its callback arrived is not known",
                    "does not print \"Every finding was verified\"", "A probe in any other state stops the render",
                    "The summary's counts of verified and candidate findings leave them out",
                    "A probe a callback confirmed and the tester then rejected is listed here as any rejected finding is"):
@@ -942,6 +969,8 @@ def test_report_md_says_how_a_probe_and_its_callback_appear_in_each_tier():
     # The page quotes each count's words as the renderer prints them, and the old single line is gone from both.
     for words, _said in report.PROBE_LINES.values():
         assert f"\"{words}: N\"" in six, words
+    assert "The renderers to `knight.report/11` count the second kind with the first and the third with the last" in six
+    assert 'under the second, the third or the last line the section does not print "Every finding was verified"' in six
     assert "Blind probes no callback confirmed: N" not in page and "whose callback Knight's listener did not record" not in page
     # The hash of an interaction is the listener's own figure, and the page and the line both say so.
     for phrase in ("the interaction's SHA-256 is the listener's own figure, for bytes Knight does not keep", "never copies those bytes out",
@@ -1406,6 +1435,18 @@ def test_the_zap_docs_name_the_dependency_check_of_both_modes_and_the_two_active
     assert "declares a dependency" in step4 and "outside the declared range" in step4
 
 
+def test_the_pages_say_that_no_sign_in_of_knights_signs_out():
+    """Each profile of the sign-in tool is named with the sessions it leaves open. Failed before its fix: only the signed-in
+    browser's row said that nothing signs out."""
+    import yaml
+
+    text = (ROOT / "docs" / "engineering" / "known-gaps.md").read_text(encoding="utf-8")
+    [row] = [line for line in text.splitlines() if line.startswith("| The sign-in tool leaves the sessions it opened open")]
+    profiles = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]["signin"]["profiles"]
+    assert all(f"`signin.{name}`" in row for name in profiles), sorted(profiles)
+    assert "nothing signs out" in row and "tell the client" in row
+
+
 def test_safety_md_rates_match_the_profiles():
     """Each default rate in docs/SAFETY.md is the one the profile, the catalog and the tool's own cap give, so the doc
     cannot drift from the files Knight runs."""
@@ -1449,9 +1490,9 @@ def test_report_md_describes_knight_report_4():
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
     # New reports moved to knight.report/6, and the started call line of section 7 to /7; the /5 sentences
     # below still hold for both, for knight.report/8, which writes the machine's places as fixed words, and for
-    # knight.report/9, which adds the Request line of an exploit class finding, for knight.report/10 (row X14)
-    # and for knight.report/11, which withholds what a person typed.
-    assert report.RENDERER == "knight.report/11"
+    # knight.report/9, which adds the Request line of an exploit class finding, for knight.report/10 (row X14),
+    # for knight.report/11, which withholds what a person typed, and for knight.report/12.
+    assert report.RENDERER == "knight.report/12"
     assert "`knight.report/3`, the renderer new reports take" not in flat
     sections = flat.split("## What each section holds", 1)[1].split("## The notes file", 1)[0]
     section4 = sections.split("**Section 4, findings.**", 1)[1].split("**Section 6,", 1)[0]
@@ -1495,6 +1536,8 @@ def test_report_md_describes_knight_report_6():
     assert "\"Model relay calls for a tool to provider P, model M, digest D: N calls.\"" in section3
     assert "\"MITRE ATLAS techniques: <ids>.\"" in section4 and "\"No MITRE ATLAS technique was recorded.\"" in section4
     assert "`knight.report/6` prints `BY_DESIGN_6`" in section7
+    assert "`knight.report/12` prints `BY_DESIGN_12`" in section7 and "signs in only with a test account the signed scope names" in section7
+    assert [area for area, _reason in report.BY_DESIGN_12] == [area for area, _reason in report.BY_DESIGN_6]
     for area, _reason in report.BY_DESIGN_6[len(report.BY_DESIGN):]:
         assert area in section7, area
     assert "the evidence of a call of the ai lane" in flat and "the platform page hashes of a scout finding" in flat
@@ -1518,7 +1561,7 @@ def test_report_md_describes_knight_report_7():
     from knight import audit, defender, report
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
-    assert report.RENDERER == "knight.report/11" and report.NO_PLACES[-1] == "knight.report/7" and report.NO_OPEN_STARTS[-1] == "knight.report/6"
+    assert report.RENDERER == "knight.report/12" and report.NO_PLACES[-1] == "knight.report/7" and report.NO_OPEN_STARTS[-1] == "knight.report/6"
     section7 = flat.split("**Section 7,", 1)[1].split("**Section 8,", 1)[0]
     assert "from `knight.report/7` on, a \"Started, no outcome recorded at this head\" line" in section7
     assert "may have reached the target" in audit.NO_OUTCOME_WORDS and "`audit.no_outcome_starts`" in section7
@@ -1665,7 +1708,8 @@ def test_zap_readme_says_which_edits_move_which_tag():
     flat = " ".join((ROOT / "containers/zap" / "README.md").read_text().split())
     assert "and an edit here moves both tags" not in flat
     assert "an edit to harden.py moves both tags; an edit to any other file in this folder moves only knight-zap's" in flat
-    assert images.STAGED == {"zap-active": (("harden.py", "zap"),)}
+    assert images.STAGED["zap-active"] == (("harden.py", "zap"),)
+    assert set(images.STAGED) == {"zap-active", "stealth"}
 
 
 def test_zap_readme_says_the_active_image_keeps_oast_as_a_dependency_and_check_reads_add_on_level_dependencies_only(
@@ -1844,7 +1888,9 @@ def test_the_replay_rows_say_a_replay_of_exploit_work_runs_on_its_own_signed_app
 
 
 SIGNED_ONLY = ("exploit class web work with the never-auto effect `data_change` or `credential_use`, such as ZAP's `active` profile, "
-               "and every replay of exploit class work run only on their own signed approval (per call or from a signed plan batch); "
+               "and every replay of exploit class work run only on their own signed approval (per call or from a signed plan batch), "
+               "and a disguised call, such as `web/stealth/crawl`, only on an approval typed for that one call, never from a plan or a "
+               "plan batch; "
                "no standing approval, autonomy level or `allow_never_auto` entry covers them (`signed_only` in `policy/gate.rego`")
 
 
@@ -1879,6 +1925,8 @@ def test_every_page_that_says_what_runs_unsigned_names_the_signed_only_exception
     from them. Failed before its fix."""
     rego = (ROOT / "policy" / "gate.rego").read_text()
     assert "signed_only if exploit_source_replay" in rego and "signed_only if d9_signed_only" in rego
+    # The disguised crawl is the third signed-only kind, and no batch approves it.
+    assert "signed_only if disguised_call" in rego and "not disguised_from_batch" in rego
     assert 'e in {"data_change", "credential_use"}' in rego
     for name, text in _signed_only_places():
         flat = " ".join(text.split())
@@ -2862,6 +2910,8 @@ def test_the_campaign_loop_decision_record_is_indexed_and_says_what_was_decided(
         "an upper bound on the tool's seconds", "only when every run id it names has its signed acknowledgement",
         "The text a person reads before signing a scope names the goal, the verify switch and the five limits",
         "is charged that span and the guard's grace on top",
+        # Whose promise it is, since the command's own process loads what the module never does.
+        "The promise is the supervisor module's", "loads the parsers, the record store and the key store for its other commands", "calls none of them",
     ):
         assert phrase in decision, f"the Decision section does not say {phrase!r}"
     assert re.findall(r"(?m)^\*\*(.+?)\*\*", sections["Alternatives considered"]) == [
@@ -2931,11 +2981,14 @@ def test_scope_md_describes_the_accounts_block_and_its_never_stored_list():
     assert "handle" in section and "`acct-`" in section and "`knight account key add`" in section
     assert "sealed" in section and "shown nowhere" in section
     assert "`<user name>:<password>`" in section
-    assert "printable ASCII" in section and "0x21 to 0x7E" in section
-    assert f"{records.TOOL_KEY_MIN} to {records.TOOL_KEY_MAX} bytes" in section
-    assert "nine" in section
-    for byte in records.TOOL_KEY_REFUSED.decode("ascii"):
-        assert f"`{byte}`" in section, byte
+    # A rule of its own, wider than the API keys', and how many failed sign-ins the account bears.
+    assert "printable ASCII" in section and "0x20 to 0x7E" in section and f"at most {records.TOOL_KEY_MAX} bytes" in section
+    assert "`records.check_password`" in section and "cannot be used" in section
+    for phrase in ("**The lockout.**", "`lockout_after`", "from 2 to 10; 3 stands when the entry names none", "before the password is opened",
+                   "`login_refused`", "`check_open`", "does not span engagements",
+                   "for an account that locks at 3 it makes at most two", "A session alone shows nothing",
+                   "**The account profile first.**", "only after an `account` call of that same key has ended done"):
+        assert phrase in section, phrase
     schema = json.loads((ROOT / "config/schemas" / "scope.schema.json").read_text())
     entry = schema["$defs"]["scope"]["properties"]["accounts"]["items"]["properties"]
     assert entry["id"]["pattern"] == "^[a-z0-9_-]{1,64}$" and "1 to 64 characters" in section
@@ -2973,9 +3026,10 @@ def test_scope_md_describes_the_accounts_block_and_its_never_stored_list():
 
 def test_web_md_names_the_signin_profile_and_no_longer_says_vault_handles():
     """The web page's safety note and the architecture page say the test account's password
-    is sealed in the engagement's key store, not a vault handle, and the replay section says the proposed `signin` tool
-    and its `account` profile exist, need a signed approval and a promotion by docs/maintenance.md before they run,
-    and record the session by its hash alone."""
+    is sealed in the engagement's key store, not a vault handle, and the replay section says the `signin` tool and its
+    `account` profile exist, need a signed approval for each call, and record the session by its hash alone. The tool
+    is current by docs/maintenance.md: the section says so, never calls it proposed,
+    and says its live tests have not yet passed with the checked-in catalog; this failed while the tool was proposed."""
     web = (ROOT / "docs" / "tools" / "web.md").read_text()
     architecture = (ROOT / "docs" / "architecture.md").read_text()
     assert "vault handles" not in web
@@ -2987,10 +3041,12 @@ def test_web_md_names_the_signin_profile_and_no_longer_says_vault_handles():
     replay = " ".join(web.split("\n### Free verification: replay\n", 1)[1].split("\n### ", 1)[0].split())
     signin = replay.split("**Signing in as a test account.**", 1)[1].split("**", 1)[0]
     for phrase in ("`signin`", "`account`", "[profiles/web/signin.account.yaml](../../profiles/web/signin.account.yaml)",
-                   "`proposed`", "so the gate refuses it", "signed approval", "`credential_use`",
-                   "[maintenance.md](../maintenance.md#attaching-a-tool)", "`current`", "`session_sha256`",
-                   "SHA-256", "`signin_v1`", "[scope.md](../scope.md#test-accounts)"):
+                   "the catalog lists `signin` as `current`", "the gate may allow a sign-in",
+                   "signed approval", "`credential_use`", "[maintenance.md](../maintenance.md#attaching-a-tool)",
+                   "have not yet passed", "`session_sha256`", "SHA-256", "`signin_v1`",
+                   "[scope.md](../scope.md#test-accounts)"):
         assert phrase in signin, phrase
+    assert "`proposed`" not in signin and "so the gate refuses it" not in signin
     assert "never" in signin and "by its hash" in signin
     # The check's refusal is a word of its own, and the hash is in the sealed run
     # record alone. Failed before: the page put the hash in the chain entry too and named no check_refused.
@@ -2999,15 +3055,18 @@ def test_web_md_names_the_signin_profile_and_no_longer_says_vault_handles():
 
 
 def test_decision_0043_notes_the_signin_reuse_and_keeps_its_pinned_phrases():
-    """Decision 0043 gains one note of 2026-12-01, last in its notes, saying a third profile
+    """Decision 0043 gains one note of 2026-12-01, saying a third profile
     takes a lab test account's sealed password on the standard input frame, the password is never spent and the broker
     is unchanged. The pinned phrases and the earlier notes stay as they were."""
     adr = (ROOT / "docs" / "decisions" / "0043-credential-broker.md").read_text()
     assert adr.startswith("# 0043: ")
     notes = [line for line in adr.split("## Notes", 1)[1].splitlines() if line.startswith("- Note, ")]
     assert [n.split(":", 1)[0] for n in notes] == ["- Note, 2026-11-23", "- Note, 2026-11-24", "- Note, 2026-11-27",
-                                                   "- Note, 2026-11-30", "- Note, 2026-12-01"]
-    note = notes[-1]
+                                                   "- Note, 2026-11-30", "- Note, 2026-12-01",
+                                                   "- Note, 2026-12-23", "- Note, 2026-12-23",
+                                                   "- Note, 2026-12-26",
+                                                   ]
+    [note] = [n for n in notes if n.startswith("- Note, 2026-12-01:")]
     for phrase in ("`profiles/web/signin.account.yaml`", "third", "a third profile takes its secret", "`accounts.PROFILES`",
                    "`toolkey.PROFILES`", "sealed password", "standard input", "never spent", "reusable",
                    "The broker is unchanged", "`knight account key add`", "the earlier notes were accurate on their dates"):
@@ -3287,6 +3346,7 @@ def test_report_md_describes_knight_report_10():
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
     assert report.NO_KEYED_REASONS == (*report.NO_M3B_EVIDENCE, "knight.report/9") and report.NO_WITHHELD == (*report.NO_KEYED_REASONS, "knight.report/10")
+    assert report.NO_DISGUISE[-1] == "knight.report/11"
     assert "`knight.report/10` (2026-12-22, row X14) prints a keyed `P-` handle" in flat
     assert "a report `knight.report/1` to `knight.report/9` wrote renders and lints as before" in flat
     assert "From `knight.report/10` on, no line of the sanitized tier's sections, a heading, a table and plain words included, holds a SHA-256" in flat
@@ -3300,9 +3360,9 @@ def test_report_md_describes_knight_report_11():
     from knight import report
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
-    assert report.RENDERERS == (*report.NO_WITHHELD, "knight.report/11") and report.NO_SPELLED == report.NO_WITHHELD
+    assert report.NO_DISGUISE == (*report.NO_WITHHELD, "knight.report/11") and report.NO_SPELLED == report.NO_WITHHELD
     assert "`knight.report/11` learns a refused call's target, profile, lane and tool as its reasons spell them" in flat
-    assert "a report `knight.report/1` to `knight.report/10` wrote renders and lints as before. A new report renders at `knight.report/11`." in flat
+    assert "a report `knight.report/1` to `knight.report/10` wrote renders and lints as before." in flat
     assert "From `knight.report/11` on the reason a person typed for a finding's rejection or for a halt is withheld" in flat
     # The page quotes what lint says of an older report, which names the version to render it at.
     assert f'"{report.ACCOUNTS_UNSCRUBBED}"' in flat
@@ -3337,10 +3397,30 @@ def test_the_pages_say_that_the_sanitized_tier_prints_the_engagements_id():
     say to name no client in it."""
     from knight import report
 
-    model = report.Model("client-name-1", {"seq": 1, "hash": "0" * 64}, "", "", "", (), renderer=report.RENDERER, sanitized=True)
+    model = report.Model("client-name-1", {"seq": 1, "hash": "0" * 64}, "", "", "", (), renderer=report.RENDERER, sanitized=True, typed=frozenset())
     assert b"# Findings report for engagement `client-name-1`" in report.render(model, "sanitized")
     for page in ("scope.md", "report.md"):
         assert "so name no client in an engagement's id." in (ROOT / "docs" / page).read_text(), page
+
+
+def test_report_md_describes_knight_report_12():
+    """New reports render at knight.report/12, which tells a stealth call's
+    disguise in section 9 and a crawl not read whole in section 7, and keys the disguise's hashes in the sanitized tier;
+    docs/report.md says so, in each section's words, and that /1 to /11 render as before. Failed before: the renderer
+    was /11 and the page named neither line."""
+    from knight import report
+
+    flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
+    assert report.NO_DISGUISE == (*report.NO_WITHHELD, "knight.report/11") and report.RENDERER == "knight.report/12"
+    assert "So is the reason a tester confirmed a business logic finding with, which no report before `knight.report/12` holds." in flat
+    assert "A new report renders at `knight.report/12`." in flat and "a report `knight.report/1` to `knight.report/11` wrote renders and lints as before" in flat
+    seven = flat.split("**Section 7,", 1)[1].split("**Section 8,", 1)[0]
+    nine = flat.split("**Section 9,", 1)[1].split("## ", 1)[0]
+    assert "from `knight.report/12` on, a \"Not crawled whole\" line for each done stealth crawl" in seven
+    assert all(words in seven for words in ("its request cap", "its time running out at its share of the rate", "the relay's read-only wall refusing a page",
+                                              "a page it could not leave with no fresh one to go on in"))
+    assert "From `knight.report/12` on, after the lines of the calls the egress proxy and the recording relay carried, one \"Disguised call\" line" in nine
+    assert "From `knight.report/12` on, a stealth call's fingerprint SHA-256 and disguise seed are keyed `P-` handles too" in flat
 
 
 def _browser_isolation_adr() -> str:
@@ -3451,6 +3531,9 @@ def test_the_browser_isolation_adr_exists_states_the_sandbox_rule_and_has_editio
                    "only on knight-net and only in the web lane", "`browser_profiles`", "`exec_sha256`",
                    "built from Playwright's image"):
         assert phrase in flat, f"decision 0044 does not say {phrase!r}"
+    # The dated note on the signed-in flow: what came in, and that the browse profile gained neither.
+    for phrase in ("Note, 2026-12-22: Knight adds", "`login` came as the step `sign_in`", "The `browse` profile gains neither action"):
+        assert phrase in flat, f"decision 0044 does not say {phrase!r}"
     # What stays out.
     for phrase in ("`fill`", "`login`", "Stealth", "Scrapling's browser fetcher", "Firefox and WebKit"):
         assert phrase in flat, f"decision 0044 does not keep {phrase!r} out"
@@ -3485,7 +3568,7 @@ def _web_section(start: str, end: str) -> str:
 def test_web_md_names_the_browse_profile_and_the_actions_that_exist():
     """The Playwright section of docs/tools/web.md says what runs (the `browse` profile, the
     three typed actions decision 0044 names, scan class, runc behind the egress guard on knight-net in the web lane,
-    Chromium's own sandbox on) and what does not (`login` and `fill`, stealth, downloads, uploads, a saved profile, a
+    Chromium's own sandbox on) and what does not (a sign-in or a typed value, which the two profiles alone run, stealth, downloads, uploads, a saved profile, a
     parsed trace), and lists no action the browser image does not run. The page no longer says no profile names
     `playwright_har_v1`, or that a scope can turn downloads and uploads on. Failed before its fix: the section listed
     `login(account_ref)`, `click(selector_ref)` and `fill(field_ref, value_ref)` as the typed actions."""
@@ -3501,8 +3584,10 @@ def test_web_md_names_the_browse_profile_and_the_actions_that_exist():
         "only on knight-net and only in the web lane",
         "with Chromium's own sandbox on",
         "[decision 0044](../decisions/0044-browser-isolation.md)",
-        "`login` and `fill` are not built",
-        "Stealth is not built.",
+        "The `browse` profile signs in nowhere and types nothing: `sign_in` and `fill` are steps of the `workflow` and "
+        "`variant` profiles alone",
+        # Stealth is a tool of its own.
+        "Stealth is a tool of its own, `stealth`,",
         "no download, no upload and no persistent profile",
         "no parser reads it",
         "No WebSocket and no shared worker leaves the browser",
@@ -3627,8 +3712,8 @@ def test_web_md_says_scraplings_browser_fetcher_is_not_built_in_this_part():
         "never turns Chromium's own sandbox on",
         "keeps a browser profile between runs",
         "[decision 0044](../decisions/0044-browser-isolation.md)",
-        "`stealth` profile for disguised traffic against an in-scope target, at exploit class",
-        "is not built.",
+        # Disguised traffic is the stealth tool's crawl, not a Scrapling profile.
+        "it is the `stealth` tool's `crawl` profile, Knight's own driver,",
         "Neither is in the catalog",
     ):
         assert phrase in section, (
@@ -3645,7 +3730,7 @@ def test_web_md_says_scraplings_browser_fetcher_is_not_built_in_this_part():
 
 def test_architecture_md_lists_only_the_browser_actions_that_exist():
     """The browser part of docs/architecture.md section 10 lists the three typed actions
-    that exist and says `login` and `fill` wait, says downloads and uploads are off with no scope switch, and names the
+    of `browse` and the two signed-in profiles add, says downloads and uploads are off with no scope switch, and names the
     browser's own seccomp profile, Docker's default with three calls added, in place of the profile every other tool
     gets. Failed before its fix: it listed `login(account_ref)` and `fill(field_ref, value_ref)`, kept downloads and
     uploads for the scope to allow, and gave the browser the same seccomp profile as any other tool."""
@@ -3661,7 +3746,8 @@ def test_architecture_md_lists_only_the_browser_actions_that_exist():
         "`click`",
         "`capture`",
         "role and accessible name",
-        "`login` and `fill` are not built",
+        "The signed-in `workflow` and `variant` profiles add two: `sign_in`",
+        "`fill` types a value a person signed",
     ):
         assert phrase in actions, (
             f"the typed actions line of docs/architecture.md does not say {phrase!r}"
@@ -3820,3 +3906,12 @@ def test_no_page_says_a_tool_installs_on_a_check_knight_does_not_make():
     for page in ("grc.md", "threat-model.md"):
         text = (ROOT / "docs" / page).read_text(encoding="utf-8")
         assert words in text and "second source" not in text and "checksum database" not in text, page
+
+
+def test_web_md_says_that_no_verdict_drops_a_left_out_step_and_what_a_person_does_before_they_reject_it():
+    """The page said "The candidate is then dropped.", and no
+    verdict of verify/workflow.py drops one, so the page says that instead, and that a rejection is for good."""
+    flat = " ".join((ROOT / "docs" / "tools" / "web.md").read_text(encoding="utf-8").split())
+    assert "The candidate is then dropped." not in flat and flat.count("**No verdict drops the candidate**") == 1
+    assert "Run the variant again later before you reject it with `knight findings reject`: no later call brings back a finding a person rejected." in flat
+    assert "as often as the target took it in the full run is inconclusive. It is inconclusive otherwise, and the candidate stays" in flat

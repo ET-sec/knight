@@ -165,7 +165,7 @@ import sys
 import threading
 import subprocess
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Container, Collection, Iterable
 from datetime import UTC, datetime
 from dataclasses import dataclass, field, fields
 from functools import partial
@@ -2461,6 +2461,184 @@ def statement_signed(kind: str, entry: dict[str, Any], key: Any, place: int) -> 
     except (signer.SignerError, UnicodeEncodeError):
         return False
     return True
+
+
+def signed_value(entry: dict[str, Any], place: int) -> tuple[str, Any]:
+    """The word and the value `passkey.check_document` digested for the signature of `entry`, one `statement_signed` passed:
+    before `place`, where the chain's history ends (a signer_pair entry that says history true), "ed25519" and the base64
+    text of the Ed25519 signature's bytes the hex holds, as it was recorded then; from it on, "pair" and the pair's format 2
+    document itself. The place decides, never the stored value's form."""
+    from knight import passkey, signer
+
+    stored = entry["data"]["signature"]
+    if entry["seq"] < place:
+        return passkey.ED25519, signer.classical_document(stored)[signer.ED25519]
+    return passkey.PAIR, stored
+
+
+def signer_holds(entry: dict[str, Any], place: int, verified_scope: dict[str, Any]) -> bool:
+    """Whether the signer `entry` records, one `statement_signed` passed, is one the scope's signer policy takes: the key
+    file alone only when approval_signers lists pair, with the word and the digest this entry's signature was recorded with
+    (`signed_value`), and a passkey only when it lists webauthn and names the passkey. For a passkey it is the record that is
+    read here and not its signature: a report's entry, and a rejection from before that, keep its digest alone
+    (docs/engineering/known-gaps.md). A finding's yes or no is held by `borne_out`."""
+    from knight import passkey
+
+    signer = entry["data"].get("signer")
+    if not isinstance(signer, dict):
+        return False
+    kind, allowed = signer.get("kind"), passkey.approval_signers(verified_scope)
+    if kind in (passkey.ED25519, passkey.PAIR):
+        word, value = signed_value(entry, place)
+        return kind == word and passkey.PAIR in allowed and signer.get("signature_sha256") == passkey.digest_json({word: value})
+    if kind == passkey.WEBAUTHN:
+        listed = {a.get("credential_id") for a in passkey.approvers(verified_scope) if isinstance(a, dict)}
+        return kind in allowed and signer.get("credential_id") in listed and isinstance(signer.get("signature_sha256"), str)
+    return False
+
+
+# What says that the signer of a finding's yes or no might sign it (borne_out): the scope in force, Knight's own note of a
+# passkey whose assertion the entry does not hold, or nothing but the chain the entry stands in.
+BY_SCOPE, BY_NOTE, BY_CHAIN = "scope", "note", "chain"
+
+
+def carries_policy(entry: dict[str, Any]) -> bool:
+    """Whether the statement of a finding's yes or no carries the signer policy it was held to, as each has.
+    One the strict reader refuses counts as one that does, so it is held to more and never to less."""
+    from knight import signer
+
+    data = entry.get("data")
+    statement = data.get("statement") if isinstance(data, dict) else None
+    if not isinstance(statement, str):
+        return True
+    try:
+        said = signer.loads(statement)
+    except signer.SignerError:
+        return True
+    return not isinstance(said, dict) or "signer_policy" in said
+
+
+# The entry kinds that move a finding (findings.TRANSITIONS, which this module may not import; a test holds the two equal).
+FINDING_MOVES = ("finding_replayed", "finding_dropped", "finding_rejected", "finding_confirmed", "finding_retest_fixed", "finding_retest_reproduced")
+
+
+def signed_head(entry: dict[str, Any]) -> tuple[int, str] | None:
+    """The chain entry the statement of a finding's yes or no names as the head it was signed at, by number and hash; None when it
+    names none."""
+    from knight import signer
+
+    data = entry.get("data")
+    try:
+        said = signer.loads(data["statement"]) if isinstance(data, dict) and isinstance(data.get("statement"), str) else None
+    except signer.SignerError:
+        said = None
+    head = said.get("head") if isinstance(said, dict) else None
+    if not isinstance(head, dict) or set(head) != {"seq", "hash"} or type(head["seq"]) is not int or not isinstance(head["hash"], str):
+        return None
+    return head["seq"], head["hash"]
+
+
+def signed_here(entry: dict[str, Any], chain: list[dict[str, Any]]) -> bool:
+    """Whether a finding's yes or no stands where it was signed: its statement's head is an entry of `chain` before it, and no
+    entry between the two moves the finding, borne out or not. The writer asks the same under the chain's lock (findings._say), so
+    no honest entry fails it, and a copy of a true one, from this chain or another of the same engagement id, does."""
+    head = signed_head(entry)
+    if head is None or not head[0] < entry["seq"] or not any(e["seq"] == head[0] and e.get("hash") == head[1] for e in chain):
+        return False
+    return not any(head[0] < e["seq"] < entry["seq"] and e.get("kind") in FINDING_MOVES and isinstance(e.get("data"), dict)
+                   and e["data"].get("finding") == entry["data"].get("finding") for e in chain)
+
+
+def answers(chain: Iterable[dict[str, Any]]) -> dict[str, tuple[int, int, int]]:
+    """How many findings' confirmations and rejections in `chain` each signer gave, as (yes, no, old), by what each entry records of its
+    signer: a passkey's credential ID, or passkey.PAIR for the operator's key file alone. `old` is the rejections that no change of
+    signers ends: of the form before statements carried a policy, with nothing against them in the chain (old_no). It asks nothing
+    else of an entry, so it only tells a person what a change of a scope's signers touches; borne_out says which of them counts."""
+    from knight import passkey
+
+    found: dict[str, tuple[int, int, int]] = {}
+    chain = list(chain)
+    for e in chain:
+        signer = e["data"].get("signer") if isinstance(e.get("data"), dict) else None
+        if e.get("kind") not in ("finding_confirmed", "finding_rejected") or not isinstance(signer, dict):
+            continue
+        who = str(signer.get("credential_id")) if signer.get("kind") == passkey.WEBAUTHN else passkey.PAIR
+        yes, no, old = found.get(who, (0, 0, 0))
+        if e["kind"] == "finding_confirmed":
+            found[who] = (yes + 1, no, old)
+        elif carries_policy(e):
+            found[who] = (yes, no + 1, old)
+        elif old_no(e, chain) is None:
+            found[who] = (yes, no, old + 1)
+    return found
+
+
+# Why a rejection of the form before statements carried a signer policy counts for nothing (old_no). findings.STANDS_WORDS says each.
+LATE, MARKED, EARLY = "late", "marked", "early"
+
+
+def old_no(entry: dict[str, Any], chain: list[dict[str, Any]]) -> str | None:
+    """Why a rejection whose statement carries no signer policy (carries_policy) counts for nothing, or None while it may count.
+    Whoever holds the operator's key file alone can write one today, so it counts only while nothing before it in the chain says
+    that it can be no honest one:
+
+    - LATE: a confirmation or a rejection that carries a policy, since the Knight that wrote that one writes no other form.
+    - MARKED: Knight's own note of the passkey settings with passkey.ANSWERS_CARRY, which the first command of a new engagement
+      with approvers writes. A note an older Knight wrote has none, so its engagement keeps its answers.
+    - EARLY: no finished call at all. A finding is one a finished call reported, and its id is known ahead from an earlier run on
+      the same target, while a chain can be written to before its first note."""
+    from knight import passkey
+
+    before = [e for e in chain if e["seq"] < entry["seq"]]
+    if any(e.get("kind") in ("finding_rejected", "finding_confirmed") and carries_policy(e) for e in before):
+        return LATE
+    held = [(e.get("kind"), e["data"]) for e in before if isinstance(e.get("data"), dict)]
+    if any(kind in ("passkey_policy", "passkey_policy_changed") and data.get(passkey.ANSWERS_CARRY) is True for kind, data in held):
+        return MARKED
+    return None if any(kind == "call" and data.get("status") == "done" for kind, data in held) else EARLY
+
+
+def borne_out(entry: dict[str, Any], place: int, verified_scope: dict[str, Any], chain: list[dict[str, Any]], newer: Container[str]) -> str | None:
+    """What says that the signer of a `finding_confirmed` or `finding_rejected` entry, one `statement_signed` passed, might sign
+    it, or None when the entry moves nothing. `chain` is the chain it stands in, from the first entry to it at least.
+
+    BY_SCOPE is today's scope: a passkey by its assertion, kept in the entry and verified over the statement with the key that
+    scope lists, or the key file alone where that scope takes it, each with the digest its signature was recorded with. A
+    confirmation, and a rejection whose statement carries a signer policy, count by that alone, so each lapses when its signer
+    leaves the list and is given again: whoever holds the operator's key file alone must neither confirm a finding nor hide one.
+    What the statement says of the scope and the policy proves nothing, since that key signs it too.
+    Each counts only where it was signed (signed_here), or a copy of a true one would count again at its new place, with no key.
+
+    A rejection from before statements carried a policy still hides its finding where today's scope does not bear it out,
+    BY_NOTE when it records a passkey that scope lists and BY_CHAIN otherwise, and every reader that shows it says how it
+    stands. It counts only while `old_no` finds nothing against it in the chain. It never counts on a finding among `newer`, the ids of a kind of finding no Knight that
+    wrote the older form knew (findings.newer_kind): such a one can only be forged."""
+    from knight import passkey
+
+    data, today = entry["data"], passkey.signer_policy(verified_scope)
+    signer = data.get("signer") if isinstance(data.get("signer"), dict) else {}
+    kind, digest = signer.get("kind"), signer.get("signature_sha256")
+    old = entry["kind"] == "finding_rejected" and not carries_policy(entry)
+    if old and (data.get("finding") in newer or old_no(entry, chain) is not None):
+        return None
+    if not old and not signed_here(entry, chain):
+        return None
+    other = BY_CHAIN if old else None
+    if kind in (passkey.ED25519, passkey.PAIR):
+        word, value = signed_value(entry, place)
+        held = kind == word and passkey.PAIR in today["approval_signers"] and "passkey" not in data and digest == passkey.digest_json({word: value})
+        return BY_SCOPE if held else other
+    if kind != passkey.WEBAUTHN or kind not in today["approval_signers"]:
+        return other
+    if "passkey" not in data:
+        listed = any(a["credential_id"] == signer.get("credential_id") for a in today["approvers"])
+        return BY_NOTE if old and listed and isinstance(digest, str) else other
+    try:
+        checked = passkey.verify_assertion(data["passkey"], data["statement"].encode(), passkey.approvers(verified_scope))
+    except passkey.PasskeyError:
+        return other
+    held = signer.get("credential_id") == checked.credential_id and digest == passkey.digest_json({"pair": data["signature"], "passkey": data["passkey"]})
+    return BY_SCOPE if held else other
 
 
 def resume(

@@ -213,12 +213,14 @@ COSIGN_SUFFIX = ".cosig"
 COSIGN_KEY_TYPES = ("ssh-ed25519", "sk-ssh-ed25519@openssh.com", "ecdsa-sha2-nistp256", "ssh-rsa")
 COSIGN_RSA_MIN_BITS = 2048
 # The fields every owner's record covers. The client's choices in the rules of engagement (autonomy,
-# standing_approvals, capture, techniques and authorization.recheck_minutes) join only when present (summary), since
-# the gate reads each absence as the narrow choice: autonomy ask, no standing approval, no capture, no technique in
-# letter mode, and the default recheck. A scope that sets none keeps the record its owner already published.
+# standing_approvals, capture, techniques, disguise_accepted and authorization.recheck_minutes) join only when present
+# (summary), since the gate reads each absence as the narrow choice: autonomy ask, no standing approval, no capture, no
+# technique in letter mode, no target that accepts a disguised crawl, and the default recheck. A scope that sets none
+# keeps the record its owner already published.
 SUMMARY_FIELDS = ("engagement", "targets", "excluded", "flagged_decoys", "resolved", "window")
 # The client's choices that join the owner's record when the scope has them, and the one inside authorization.
-ROE_FIELDS = ("autonomy", "standing_approvals", "capture", "techniques")
+# disguise_accepted joined: the gate runs a disguised call only on a target it names.
+ROE_FIELDS = ("autonomy", "standing_approvals", "capture", "techniques", "disguise_accepted")
 ROE_AUTH_FIELDS = ("recheck_minutes",)
 # The widest range an attestation may cover in letter mode, as a prefix length.
 ATTEST_MIN_PREFIX_V4 = 16

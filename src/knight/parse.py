@@ -3904,9 +3904,11 @@ SIGNIN_KEYS = ("signin_status", "check_status", "session_sha256", "check_body_sh
 SIGNIN_NONCE = re.compile(r"[0-9a-f]{64}")  # signin.py NONCE_BYTES, 32, in lower-case hexadecimal
 # signin.py SIGNIN_ERRORS, in its order; that file's comment says what each word means.
 SIGNIN_ERRORS = ("bad_argument", "proxy_refused", "bad_frame", "refused", "tls_failed", "timeout", "bad_reply",
-                 "reply_too_large", "redirect", "check_refused", "no_session", "second_cookie", "bad_session", "fault")
+                 "reply_too_large", "redirect", "check_refused", "check_open", "login_refused", "no_session",
+                 "second_cookie", "bad_session", "fault")
 SIGNIN_BEFORE = ("bad_argument", "proxy_refused", "bad_frame")  # ended before any connection
-SIGNIN_SESSION_ERRORS = ("no_session", "second_cookie", "bad_session")  # a sign-in reply read whole that gave no session
+# A sign-in reply read whole that gave no session.
+SIGNIN_SESSION_ERRORS = ("login_refused", "no_session", "second_cookie", "bad_session")
 SIGNIN_BODY_MAX = 1024 * 1024  # signin.py MAX_REPLY: no body the tool reads is longer
 
 
@@ -3920,7 +3922,8 @@ def signin_v1(data: bytes) -> list[dict[str, Any]]:
     full match of 64 lowercase hexadecimal characters, kept in the record. The values must agree: a
     body hash comes with its byte count and a check status, a check with a session, a session with a 2xx sign-in, no
     error only with a 2xx check read whole, a refusal before any connection with nothing else, a session word with a
-    sign-in status and no session, a redirect with a 3xx, and check_refused with a check outside 2xx and 3xx. Anything else refuses the whole output, and a refusal
+    sign-in status and no session, login_refused with a 401 or 403, a redirect with a 3xx, check_refused with a check
+    outside 2xx and 3xx, and check_open with a 2xx check read whole. Anything else refuses the whole output, and a refusal
     names a key, never a value.
     """
     if len(data) > MAX_INPUT:
@@ -3962,6 +3965,10 @@ def signin_v1(data: bytes) -> list[dict[str, Any]]:
         raise ParseError(f"{at} error does not agree with check_status")
     if error == "check_refused" and (check is None or 200 <= check <= 399):
         raise ParseError(f"{at} error does not agree with check_status")
+    if error == "check_open" and (body is None or check is None or not 200 <= check <= 299):
+        raise ParseError(f"{at} error does not agree with check_status")
+    if error == "login_refused" and signin not in (401, 403):
+        raise ParseError(f"{at} error does not agree with signin_status")
     if error in SIGNIN_BEFORE and any(v is not None for v in (signin, check, session, body, size)):
         raise ParseError(f"{at} error does not agree with the other keys")
     if error in SIGNIN_SESSION_ERRORS and (signin is None or session is not None):
@@ -3984,7 +3991,8 @@ SWAP_WHO = ("owner", "actor", "none")
 SWAP_READ_KEYS = ("status", "body_sha256", "body_bytes", "marker_seen")
 SWAP_ROUNDS = 3  # signin.py ROUNDS
 SWAP_CHECKS = 2  # the checks of both sessions, before the reads and after them
-SWAP_ERRORS = SIGNIN_ERRORS  # signin.py's words the swap can end with: the sign-in's list
+# signin.py's words the swap can end with: the sign-in's list but check_open, which its own check of the sessions records and never ends on.
+SWAP_ERRORS = tuple(word for word in SIGNIN_ERRORS if word != "check_open")
 SWAP_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
 
@@ -4107,11 +4115,135 @@ def swap_v1(data: bytes) -> list[dict[str, Any]]:
     ended = actor if actor is not None else owner
     if error in SIGNIN_SESSION_ERRORS and (rounds is not None or checks is not None or ended is None):
         raise ParseError(f"{at} error does not agree with the sign-in statuses")
+    if error == "login_refused" and ended not in (401, 403):
+        raise ParseError(f"{at} error does not agree with the sign-in statuses")
     if error == "redirect" and (rounds is not None or checks is not None or ended is None or not 300 <= ended <= 399):
         raise ParseError(f"{at} error does not agree with the sign-in statuses")
     _checks_agree(actor, checks, rounds, error, False, at)
     return [{"owner_signin_status": owner, "actor_signin_status": actor, "checks": checks, "rounds": rounds, "error": error,
              "nonce": nonce}]
+
+
+# The list mode (signin.py --swaplist): the swap mode's read of up to SWAPLIST_MOST objects with one pair of
+# sign-ins, one line for them all. The parser gives one record for each object, in the order the call lists them and in the
+# swap mode's own form, so access.judge reads each as it reads a swap's: `checks` holds the check before the object's
+# reads and the one after them. Beside the swap's keys a record holds `object`, its place in the call's list from 1,
+# `ended`, the word its reads ended in, and `stopped`, why the list ended early.
+SWAPLIST = "swap list output"
+SWAPLIST_KEYS = ("owner_signin_status", "actor_signin_status", "check", "objects", "stopped", "error", "nonce")
+SWAPLIST_ROW_KEYS = ("rounds", "check", "ended")
+SWAPLIST_MOST = 25  # signin.py OBJECTS_MOST
+NOT_READ = "not_read"  # the word of an object the list never started
+SWAPLIST_ENDED = ("refused", "tls_failed", "timeout", "bad_reply", "reply_too_large", NOT_READ)  # signin.py OBJECT_WORDS and NOT_READ
+SWAPLIST_STOPPED = ("time", "session", "replies")  # signin.py LIST_STOPPED
+
+
+def _signed_in(check: dict[str, Any]) -> bool:
+    return all(type(check[who]) is int and 200 <= check[who] <= 299 for who in ("owner", "actor"))
+
+
+def _swaplist_rows(value: Any, stopped: str | None, at: str) -> list[dict[str, Any]]:
+    """The entries of a list line, held to signin.py read_objects: the ones not started come last, `stopped` is there
+    exactly when there is one and is what the entries before it show, and an entry with no word finished its rounds."""
+    if type(value) is not list or not 1 <= len(value) <= SWAPLIST_MOST:
+        raise ParseError(f"{at} objects is not a list of 1 to {SWAPLIST_MOST} objects")
+    rows = []
+    for n, one in enumerate(value):
+        here = f"{at} objects item {n}"
+        if type(one) is not dict or tuple(one) != SWAPLIST_ROW_KEYS:
+            raise ParseError(f"{here} does not hold exactly the keys of an object, in the tool's order")
+        ended = _fuzz_word(one["ended"], SWAPLIST_ENDED, True, f"{here} ended")
+        rounds = _swap_rounds(one["rounds"], here)
+        if ended == NOT_READ:
+            if rounds is not None or one["check"] is not None:
+                raise ParseError(f"{here} ended does not agree with its reads")
+            rows.append({"rounds": None, "check": None, "ended": ended})
+            continue
+        if rounds is None or (ended is None) != (len(rounds) == SWAP_ROUNDS):
+            raise ParseError(f"{here} ended does not agree with its reads")
+        if any(read["marker_seen"] is None for each in rounds for read in each.values()):
+            raise ParseError(f"{here} marker_seen is null, and a list names a marker for each object")
+        # The check after the reads may hold a null, for a request that got no whole reply.
+        after = _session_checks([dict.fromkeys(SWAP_WHO, 200), one["check"]], here)
+        rows.append({"rounds": rounds, "check": after[1] if after else None, "ended": ended})
+    read = [row for row in rows if row["ended"] != NOT_READ]
+    if any(row["ended"] == NOT_READ for row in rows[:len(read)]) or not read:
+        raise ParseError(f"{at} objects holds an object read after one that was not")
+    if (stopped is None) != (len(read) == len(rows)):
+        raise ParseError(f"{at} stopped does not agree with objects")
+    # Every entry but the last one read let the list go on.
+    odd = [row["ended"] is not None for row in read]
+    if not all(_signed_in(row["check"]) for row in read[:-1]) or any(a and b for a, b in zip(odd[:-1], odd[1:-1], strict=False)):
+        raise ParseError(f"{at} objects goes on past what ends a list")
+    lost, tired = not _signed_in(read[-1]["check"]), len(odd) > 1 and odd[-2] and odd[-1]
+    if stopped is not None and stopped != ("session" if lost else "replies" if tired else "time"):
+        raise ParseError(f"{at} stopped does not agree with objects")
+    return rows
+
+
+def swaplist_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record for each object of the one line the list mode prints, as said above, or one record with `object` null for
+    a line that ended before any object.
+
+    The output must be exactly one object and one final line feed, holding exactly SWAPLIST_KEYS in order. The sign-in
+    statuses, the reads and the checks are held as swap_v1 holds its own, the entries as _swaplist_rows says, and the nonce
+    is 64 lowercase hexadecimal characters. The values must agree: objects come only after a first check both sessions
+    passed, and then the line ends in an error exactly when no object was finished, in the first one's word; with no
+    objects there is an error, and it is one the sign-ins and the first check allow. Anything else refuses the whole
+    output, and a refusal names a key, never a value.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"{SWAPLIST} is larger than {MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{SWAPLIST} starts with a byte order mark")
+    text = utf8(data, SWAPLIST)
+    if not text.endswith("\n"):
+        raise ParseError(f"{SWAPLIST} does not end with a line feed")
+    raw = text[:-1]
+    if not raw or raw != raw.strip() or "\n" in raw or "\r" in raw:
+        raise ParseError(f"{SWAPLIST} is not one line, or starts or ends with white space")
+    line = loads(raw, SWAPLIST, unique_keys=True)
+    if type(line) is not dict:
+        raise ParseError(f"{SWAPLIST} is not an object")
+    if tuple(line) != SWAPLIST_KEYS:
+        raise ParseError(f"{SWAPLIST} does not hold exactly the keys the tool writes, in its order")
+    at = f"{SWAPLIST}:"
+    owner = _fuzz_int(line["owner_signin_status"], 100, 599, True, f"{at} owner_signin_status")
+    actor = _fuzz_int(line["actor_signin_status"], 100, 599, True, f"{at} actor_signin_status")
+    first = None if line["check"] is None else _session_checks([line["check"]], at)
+    stopped = _fuzz_word(line["stopped"], SWAPLIST_STOPPED, True, f"{at} stopped")
+    error = _fuzz_word(line["error"], SWAP_ERRORS, True, f"{at} error")
+    nonce = line["nonce"]
+    if type(nonce) is not str or not SIGNIN_NONCE.fullmatch(nonce):
+        raise ParseError(f"{at} nonce is not 64 lowercase hexadecimal characters")
+    if actor is not None and (owner is None or not 200 <= owner <= 299):
+        raise ParseError(f"{at} actor_signin_status does not agree with owner_signin_status")
+    if first is not None and (actor is None or not 200 <= actor <= 299):
+        raise ParseError(f"{at} check does not agree with actor_signin_status")
+    same = {"owner_signin_status": owner, "actor_signin_status": actor}
+    if line["objects"] is not None:
+        rows = _swaplist_rows(line["objects"], stopped, at)
+        if first is None or not _signed_in(first[0]):
+            raise ParseError(f"{at} objects does not agree with check")
+        if error != (rows[0]["ended"] if all(row["ended"] is not None for row in rows) else None):
+            raise ParseError(f"{at} error does not agree with objects")
+        before, records = first[0], []
+        for n, row in enumerate(rows, 1):
+            checks = None if row["check"] is None else [before, row["check"]]
+            records.append({**same, "checks": checks, "rounds": row["rounds"], "error": error, "nonce": nonce, "object": n,
+                            "ended": row["ended"], "stopped": stopped})
+            before = row["check"] or before
+        return records
+    # No object was reached: the run ended in a word of its own, at a sign-in or at the first check.
+    if error is None or stopped is not None or (first is not None) != (error == "check_refused") or (first is not None and _signed_in(first[0])):
+        raise ParseError(f"{at} error does not agree with check")
+    if error in (*SIGNIN_BEFORE, "fault") and (owner, actor) != (None, None):
+        raise ParseError(f"{at} error does not agree with the other keys")
+    ended = actor if actor is not None else owner
+    if (error in (*SIGNIN_SESSION_ERRORS, "redirect") and ended is None) or (error == "login_refused" and ended not in (401, 403)) \
+            or (error == "redirect" and not 300 <= ended <= 399):
+        raise ParseError(f"{at} error does not agree with the sign-in statuses")
+    return [{**same, "checks": first, "rounds": None, "error": error, "nonce": nonce, "object": None, "ended": None, "stopped": None}]
 
 
 # The sign-in tool's seed mode prints one line: the two sign-in statuses, the
@@ -4222,6 +4354,8 @@ def seed_v1(data: bytes) -> list[dict[str, Any]]:
     ended = actor if actor is not None else owner
     if error in (*SIGNIN_SESSION_ERRORS, "redirect") and (canary is not None or checks is not None or ended is None):
         raise ParseError(f"{at} error does not agree with the sign-in statuses")
+    if error == "login_refused" and ended not in (401, 403):
+        raise ParseError(f"{at} error does not agree with the sign-in statuses")
     if error == "redirect" and not 300 <= ended <= 399:
         raise ParseError(f"{at} error does not agree with the sign-in statuses")
     _checks_agree(actor, checks, rounds, error, True, at)
@@ -4248,10 +4382,10 @@ UPGRADE_ROUNDS = 3  # signin.py ROUNDS
 UPGRADE_HEAD_MAX = 16 * 1024  # signin.py UPGRADE_HEAD_MAX
 UPGRADE_SAMESITE = ("none", "lax", "strict", "absent", "other")
 UPGRADE_PATH = ("covers", "outside")
-# signin.py's words the upgrade can end with: the sign-in's but check_refused, since it sends no check, a session that is not a cookie sent as itself, which the
+# signin.py's words the upgrade can end with: the sign-in's but check_refused and check_open, since it sends no check, a session that is not a cookie sent as itself, which the
 # tool refuses before any connection, and a handshake reply head past UPGRADE_HEAD_MAX. A handshake ends in refused,
 # tls_failed, timeout, bad_reply or head_too_large, never reply_too_large, which only the sign-in's exchange gives.
-UPGRADE_ERRORS = (*(word for word in SIGNIN_ERRORS if word != "check_refused"), "not_cookie_session", "head_too_large")
+UPGRADE_ERRORS = (*(word for word in SIGNIN_ERRORS if word not in ("check_refused", "check_open")), "not_cookie_session", "head_too_large")
 UPGRADE_BEFORE = (*SIGNIN_BEFORE, "not_cookie_session")
 
 
@@ -4344,11 +4478,239 @@ def upgrade_v1(data: bytes) -> list[dict[str, Any]]:
         raise ParseError(f"{at} error does not agree with the other keys")
     if error in SIGNIN_SESSION_ERRORS and (rounds is not None or status is None):
         raise ParseError(f"{at} error does not agree with signin_status")
+    if error == "login_refused" and status not in (401, 403):
+        raise ParseError(f"{at} error does not agree with signin_status")
     if error == "redirect" and (rounds is not None or status is None or not 300 <= status <= 399):
         raise ParseError(f"{at} error does not agree with signin_status")
     if (error == "head_too_large" and rounds is None) or (error == "reply_too_large" and rounds is not None):
         raise ParseError(f"{at} error does not agree with rounds")
     return [{"signin_status": status, **words, "rounds": rounds, "error": error, "nonce": nonce}]
+
+
+# --- The signed-in workflow browser (containers/browser-signin/workflow.py) and its parser ------------------------------
+# The browser's record is one JSON object of three keys in order: workflow, the record's version 1;
+# steps, one object per step of the signed step list in order; requests, one object per request the browser's HTTP
+# Archive (HAR) held, written from an allow-list (containers/browser-signin/workflow.py Flow.record). A target steers every request and
+# reply, so the parser holds the shape again and keeps less: no header name, no digest, no raw path.
+WORKFLOW = "workflow output"
+WORKFLOW_STEP_TYPES = ("sign_in", "open", "click", "fill", "capture")  # containers/browser/browse.py WORKFLOW_TYPES
+WORKFLOW_KEYS = ("workflow", "steps", "requests")
+WORKFLOW_STEP_KEYS = ("step", "type", "ran", "reached")
+WORKFLOW_REQUEST_KEYS = ("step", "method", "path", "status", "relay_answer", "blocked", "request_headers",
+                         "response_headers", "request_body", "response_body")
+WORKFLOW_BODY_KEYS = ("hmac_sha256", "bytes")
+# A request body as one closed word: none (no body), sent (a body, by its keyed digest and length, never its bytes) and
+# unread (a body the HAR did not hold as text, so the browser could not key it).
+WORKFLOW_BODY_WORDS = ("none", "sent", "unread")
+MAX_WORKFLOW_STEPS = 32  # containers/browser/browse.py MAX_STEPS
+MAX_WORKFLOW_REQUESTS = 4096
+# The methods that change no state on a server that keeps to RFC 9110's safe methods; every other one does.
+SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
+
+
+# A variant call's record (containers/browser-signin/workflow.py --skip): the two runs of one signed step list, the second with
+# one step left out, or null when the first did not see its marker or left nothing to show, and the second was not run.
+WORKFLOW_VARIANT_KEYS = ("workflow_variant", "skip", "full", "skipped")
+WORKFLOW_RUN_KEYS = ("final_status", "final_page", "marker_before", "check_status", *WORKFLOW_KEYS)
+WORKFLOW_RUNS = ("full", "skipped")
+FIRST_SKIP = 3  # containers/browser-signin/workflow.py FIRST_SKIP
+WORKFLOW_READS = ("open", "capture")  # verify/workflow.READS
+
+
+def workflow_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record per step, then one per request, of the record the signed-in workflow browser prints.
+
+    The output must be one JSON object with exactly WORKFLOW_KEYS in order, a key written twice refused, and version 1.
+    Steps: 2 to MAX_WORKFLOW_STEPS objects, each exactly WORKFLOW_STEP_KEYS in order, the last one with marker_seen
+    after them and no other with it; step the index from 1; a type of WORKFLOW_STEP_TYPES, the first sign_in; ran and
+    reached true or false, sign_in ran, and no step ran after one that did not; marker_seen true, false or null. Requests:
+    at most MAX_WORKFLOW_REQUESTS objects, each exactly WORKFLOW_REQUEST_KEYS in order; step null or the index of a step
+    that ran or of the first that did not, the step that failed, whose requests left before it did; a request naming any
+    later step, which never began, refuses the output; method text; path text, or null for a
+    request off the origin (the browser keeps no other site's path); status a whole number from -1 to 599 or null;
+    relay_answer and blocked true or false; each header list a list of text; each body exactly
+    WORKFLOW_BODY_KEYS, a keyed digest of 64 lower-case hexadecimal characters with a whole length, or both null.
+    Anything else refuses the whole output, and a refusal names a key, never a value.
+
+    A step record keeps its index, type, whether it ran and whether the target answered while it ran, and marker_seen,
+    null on every step but the final one. A request record keeps its step, its method when it is one of API_METHODS
+    (else null), its path as a template (api_folded, then api_template: the query and fragment cut and each segment a
+    shape shows is a value written {}; null when the path is null or no template of the origin), its status when it is
+    an HTTP status (else null), whether the relay answered it, whether the browser blocked it before it left (so it
+    never reached the origin), its body as one closed word of WORKFLOW_BODY_WORDS and
+    whether it changed state: a method outside SAFE_METHODS on a request that was neither blocked nor answered by the
+    relay, so it left for the origin. One with no status got no answer there, and may never have arrived. No record holds a header name or value, a digest, a body,
+    a query, a fill value or a raw path. A path part no shape shows to be a value is kept as written, a user name in one
+    among them.
+    """
+    doc = _workflow_doc(data)
+    if type(doc) is not dict or tuple(doc) != WORKFLOW_KEYS:
+        raise ParseError(f"{WORKFLOW} is not one object of the browser's keys in its order, version 1")
+    return _workflow_run(doc)
+
+
+def workflow_variant_v1(data: bytes) -> list[dict[str, Any]]:
+    """The records of a variant call: one flow run in full and then with one step left out.
+
+    The output must be one JSON object with exactly WORKFLOW_VARIANT_KEYS in order, version 1. skip is a whole number
+    from FIRST_SKIP to one below the full run's last step. full is an object of exactly WORKFLOW_RUN_KEYS in order: a
+    final_status, a whole number from 100 to 599 or null, final_page and marker_before, each true or false, a
+    check_status, null or a whole number from 100 to 599 and never a number but on a second run whose last step ran and
+    whose marker_seen is false, since the browser asks for it there alone, and a run held to every
+    rule of workflow_v1's, by its own reader. skipped is null when the full run's marker_seen is not
+    true or its marker_before is, since the browser then sends no second run, and may be null too when the full run left
+    nothing for a second to show (_workflow_shows); else it is a run of the same shape whose steps are the full run's types less step skip. Both runs name a
+    marker, so marker_seen is true or false on each. Anything else refuses the whole output, and a refusal names a key,
+    never a value.
+
+    The first record says which step was left out. Then, for each run there is, one record of its name, its final status,
+    whether its last step loaded that page, whether the page held the marker before that step and what the check path answered after the run, and workflow_v1's records of it, each with the run's name. A skipped run's steps are numbered from 1 as it ran them.
+    """
+    doc = _workflow_doc(data)
+    if (type(doc) is not dict or tuple(doc) != WORKFLOW_VARIANT_KEYS or doc["workflow_variant"] != 1
+            or type(doc["workflow_variant"]) is not int):
+        raise ParseError(f"{WORKFLOW} is not one object of the variant's keys in its order, version 1")
+    skip = doc["skip"]
+    records: list[dict[str, Any]] = []
+    types: dict[str, list[str]] = {}
+    seen: dict[str, Any] = {}
+    for name in WORKFLOW_RUNS:
+        run = doc[name]
+        if name == "skipped":
+            unseen = seen["full"] is not True or doc["full"]["marker_before"]
+            if unseen != (run is None) and (run is not None or type(skip) is not int or _workflow_shows(records, skip)):
+                raise ParseError(f"{WORKFLOW}: skipped is not there exactly when the full run saw its marker after its last step alone and left something to show")
+        if run is None and name == "skipped":
+            break
+        if type(run) is not dict or tuple(run) != WORKFLOW_RUN_KEYS:
+            raise ParseError(f"{WORKFLOW}: {name} does not hold exactly a run's keys in their order")
+        status = run["final_status"]
+        if status is not None and (type(status) is not int or not 100 <= status <= 599):
+            raise ParseError(f"{WORKFLOW}: {name}: final_status is not an HTTP status or null")
+        if type(run["final_page"]) is not bool or type(run["marker_before"]) is not bool:
+            raise ParseError(f"{WORKFLOW}: {name}: final_page or marker_before is not true or false")
+        check = run["check_status"]
+        if check is not None and (name == "full" or type(check) is not int or not 100 <= check <= 599):
+            raise ParseError(f"{WORKFLOW}: {name}: check_status is not an HTTP status of the second run's or null")
+        found = _workflow_run(run)
+        steps = [record for record in found if record["kind"] == "step"]
+        types[name], seen[name] = [step["type"] for step in steps], steps[-1]["marker_seen"]
+        if type(seen[name]) is not bool:
+            raise ParseError(f"{WORKFLOW}: {name}: marker_seen is null, and a variant call names a marker")
+        if check is not None and (seen[name] or not steps[-1]["ran"]):
+            raise ParseError(f"{WORKFLOW}: {name}: check_status is there after a run that saw its marker or did not end")
+        records += [{"kind": "run", "run": name, "final_status": status, "final_page": run["final_page"],
+                     "marker_before": run["marker_before"], "check_status": check}, *({**record, "run": name} for record in found)]
+    if type(skip) is not int or not FIRST_SKIP <= skip < len(types["full"]):
+        raise ParseError(f"{WORKFLOW}: skip is not a step from {FIRST_SKIP} to one before the last")
+    if "skipped" in types and types["skipped"] != [*types["full"][:skip - 1], *types["full"][skip:]]:
+        raise ParseError(f"{WORKFLOW}: skipped's steps are not the full run's less the one left out")
+    return [{"kind": "variant", "skip": skip}, *records]
+
+
+def _workflow_shows(records: list[dict[str, Any]], skip: Any) -> bool:
+    """Whether a full run's `records` leave a run without step `skip` anything to show: its last page was 2xx, and its last
+    step and step `skip` each changed something at the target, as the judge reads it (verify/workflow._baseline, whose
+    answer a test holds this one to)."""
+    types = [r["type"] for r in records if r["kind"] == "step"]
+    took = {(r["step"], r["method"], r["path_template"]) for r in records if r["kind"] == "request" and r["state_changing"]
+            and None not in (r["step"], r["method"], r["path_template"], r["status"]) and r["status"] <= 399 and r["status"] >= 200}
+    pages = {tuple(name) for n, *name in took if types[n - 1] in WORKFLOW_READS}
+    changed = {n for n, *name in took if types[n - 1] not in WORKFLOW_READS and tuple(name) not in pages}
+    status = records[0]["final_status"]
+    return status is not None and 200 <= status <= 299 and {skip, len(types)} <= changed
+
+
+def _workflow_doc(data: bytes) -> Any:
+    """The one JSON value of the workflow browser's one line."""
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"{WORKFLOW} is larger than {MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{WORKFLOW} starts with a byte order mark")
+    text = utf8(data, WORKFLOW).rstrip("\n")
+    if not text or text != text.strip() or "\n" in text or "\r" in text:
+        raise ParseError(f"{WORKFLOW} is not one line, or starts or ends with white space")
+    return loads(text, WORKFLOW, unique_keys=True)
+
+
+def _workflow_run(doc: dict[str, Any]) -> list[dict[str, Any]]:
+    """workflow_v1's records of one run, whose keys its caller has held."""
+    if doc["workflow"] != 1 or type(doc["workflow"]) is not int:
+        raise ParseError(f"{WORKFLOW} is not one object of the browser's keys in its order, version 1")
+    steps = _workflow_steps(doc["steps"])
+    # A step that failed may have sent requests first, a page that timed out as it loaded for one: it is the first that
+    # did not run whole. No step after it began.
+    began = min(sum(record["ran"] for record in steps) + 1, len(steps))
+    requests = doc["requests"]
+    if type(requests) is not list or len(requests) > MAX_WORKFLOW_REQUESTS:
+        raise ParseError(f"{WORKFLOW}: requests is not a list of at most {MAX_WORKFLOW_REQUESTS}")
+    return steps + [_workflow_request(request, n, began) for n, request in enumerate(requests, 1)]
+
+
+def _workflow_steps(steps: Any) -> list[dict[str, Any]]:
+    if type(steps) is not list or not 2 <= len(steps) <= MAX_WORKFLOW_STEPS:
+        raise ParseError(f"{WORKFLOW}: steps is not a list of 2 to {MAX_WORKFLOW_STEPS}")
+    records: list[dict[str, Any]] = []
+    stopped = False
+    for n, step in enumerate(steps, 1):
+        at = f"{WORKFLOW}: step {n}"
+        last = n == len(steps)
+        keys = (*WORKFLOW_STEP_KEYS, "marker_seen") if last else WORKFLOW_STEP_KEYS
+        if type(step) is not dict or tuple(step) != keys:
+            raise ParseError(f"{at} does not hold exactly the browser's keys in its order, marker_seen on the final step alone")
+        if type(step["step"]) is not int or step["step"] != n:
+            raise ParseError(f"{at}: step is not its index")
+        if step["type"] not in WORKFLOW_STEP_TYPES or (n == 1) != (step["type"] == "sign_in"):
+            raise ParseError(f"{at}: type is not a workflow step's, or sign_in is not first and once")
+        if type(step["ran"]) is not bool or type(step["reached"]) is not bool:
+            raise ParseError(f"{at}: ran or reached is not true or false")
+        if (n == 1 and not step["ran"]) or (stopped and step["ran"]):
+            raise ParseError(f"{at}: ran does not agree with the steps before it")
+        stopped = stopped or not step["ran"]
+        marker = step.get("marker_seen")
+        if marker is not None and type(marker) is not bool:
+            raise ParseError(f"{at}: marker_seen is not true, false or null")
+        records.append({"kind": "step", "step": n, "type": step["type"], "ran": step["ran"],
+                        "reached": step["reached"], "marker_seen": marker if last else None})
+    return records
+
+
+def _workflow_request(request: Any, n: int, began: int) -> dict[str, Any]:
+    at = f"{WORKFLOW}: request {n}"
+    if type(request) is not dict or tuple(request) != WORKFLOW_REQUEST_KEYS:
+        raise ParseError(f"{at} does not hold exactly the browser's keys in its order")
+    step = request["step"]
+    if step is not None and (type(step) is not int or not 1 <= step <= began):
+        raise ParseError(f"{at}: step names no step that began")
+    method, path, status = request["method"], request["path"], request["status"]
+    if not isinstance(method, str) or not (path is None or isinstance(path, str)):
+        raise ParseError(f"{at}: method or path is not text")
+    if status is not None and (type(status) is not int or not -1 <= status <= 599):
+        raise ParseError(f"{at}: status is not a whole number from -1 to 599")
+    if type(request["relay_answer"]) is not bool or type(request["blocked"]) is not bool:
+        raise ParseError(f"{at}: relay_answer or blocked is not true or false")
+    for key in ("request_headers", "response_headers"):
+        names = request[key]
+        if type(names) is not list or not all(isinstance(name, str) for name in names):
+            raise ParseError(f"{at}: {key} is not a list of names")
+    words = [_workflow_body(request[key], f"{at}: {key}") for key in ("request_body", "response_body")]
+    return {"kind": "request", "step": step, "method": method if method in API_METHODS else None,
+            "path_template": None if path is None else api_template(api_folded(path)),
+            "status": status if status is not None and 100 <= status <= 599 else None,
+            "relay_answer": request["relay_answer"], "blocked": request["blocked"], "body": words[0],
+            "state_changing": method.upper() not in SAFE_METHODS and not request["blocked"] and not request["relay_answer"]}
+
+
+def _workflow_body(body: Any, at: str) -> str:
+    """A body's closed word, once its keyed digest and length are held to their shape."""
+    if type(body) is not dict or tuple(body) != WORKFLOW_BODY_KEYS:
+        raise ParseError(f"{at} is not a keyed digest and a length")
+    digest, size = body["hmac_sha256"], body["bytes"]
+    if digest is None and size is None:
+        return "unread"
+    if not isinstance(digest, str) or not SHA256_HEX.fullmatch(digest) or type(size) is not int or size < 0:
+        raise ParseError(f"{at} is not a keyed digest and a length")
+    return "none" if size == 0 else "sent"
 
 
 # --- The agent platform probe (containers/agent-probe/) and its parser -----------------------------------------------------------
@@ -5891,6 +6253,168 @@ def wcvs_json_v1(data: bytes) -> list[dict[str, Any]]:
     return records
 
 
+# --- the disguised browser crawl -------------------------------------------------
+# Knight's stealth driver opens the paths the operator typed on one origin, in order, and prints one JSON line per path
+# and a summary last. A line holds no text the target wrote: a status, the SHA-256 of the page's title, and counts. The
+# summary holds the driver's own user agent and the SHA-256 of the fingerprint it set. The user agent is held to a user
+# agent's own shape (STEALTH_UA) so no sentence rides in it to a report: product tokens of the form name/version and
+# parenthesized comments of short items, each word from a fixed character set, the bare word Mobile, single spaces, at
+# most STEALTH_UA_MAX characters. `disguised` is the parser's own: no line may write it, and scripts/check_repo.py lets only a profile the
+# catalog marks disguised name this parser (parsers.DISGUISED_PARSERS).
+
+STEALTH = "stealth crawl output"
+STEALTH_MAX_PAGES = 64
+# The most requests one job sends, the browse profile's cap (containers/browser/browse.py MAX_REQUESTS).
+STEALTH_MAX_REQUESTS = 512
+# An hour, past any job's timeout.
+STEALTH_MAX_MS = 3_600_000
+# rate_deadline: the rate left no slot before the deadline; relay_refused: the read-only relay answered a navigation
+# itself; request_cap: the job reached its request cap; page_held: the driver could not
+# leave a page, gave up its tab and could make no fresh page in its place. Each marks the crawl not
+# whole.
+STEALTH_STOPPED = ("rate_deadline", "relay_refused", "request_cap", "page_held")
+STEALTH_UA_MAX = 256
+_UA_WORD = r"[A-Za-z0-9._:+-]{1,32}"
+_UA_PRODUCT = r"[A-Za-z][A-Za-z0-9._-]{0,31}/[0-9][A-Za-z0-9._-]{0,31}"
+_UA_ITEM = rf"{_UA_WORD}(?: {_UA_WORD}){{0,4}}"
+_UA_COMMENT = rf"\({_UA_ITEM}(?:[;,] {_UA_ITEM}){{0,7}}\)"
+# The one bare token a browser's own user agent carries: Chrome on a phone writes "Mobile Safari/537.36".
+_UA_BARE = r"Mobile"
+STEALTH_UA = re.compile(rf"{_UA_PRODUCT}(?: (?:{_UA_PRODUCT}|{_UA_COMMENT}|{_UA_BARE})){{1,15}}", re.ASCII)
+# The statuses of the recording relay's own fixed answers (sandbox/proxy/relay.py ANSWERS), which stealth.py _relay_answered reads.
+STEALTH_RELAY_SHAPES = (400, 403, 431, 502)
+_STEALTH_KEYS = {"page": ("kind", "path", "status", "loaded", "held", "relay_shape", "title_sha256", "requests",
+                          "refused_requests", "untyped_refused"),
+                 "summary": ("kind", "pages", "user_agent", "fingerprint_sha256", "requests", "milliseconds", "stopped")}
+
+
+def _stealth_count(value: Any, name: str, n: int, most: int) -> int:
+    if type(value) is not int or not 0 <= value <= most:
+        raise ParseError(f"{STEALTH} line {n}: {name} is not a whole number from 0 to {most}")
+    return value
+
+
+def _stealth_page(doc: dict[str, Any], n: int) -> dict[str, Any]:
+    path, status, loaded, title = doc["path"], doc["status"], doc["loaded"], doc["title_sha256"]
+    if not isinstance(path, str) or len(path) > MAX_FIELD or not PATH.fullmatch(path):
+        raise ParseError(f"{STEALTH} line {n}: path is not an absolute printable path of the origin")
+    if status is not None and (type(status) is not int or not 100 <= status <= 599):
+        raise ParseError(f"{STEALTH} line {n}: status is not an HTTP status or null")
+    if title is not None and (not isinstance(title, str) or not SHA256_HEX.fullmatch(title)):
+        raise ParseError(f"{STEALTH} line {n}: title_sha256 is not 64 lower-case hexadecimal digits or null")
+    # A page that answered may still not load in time: it keeps its status and says it did not
+    # load. A page with no reply never loaded, and one that did not load has no title read.
+    if type(loaded) is not bool or (loaded and status is None) or (not loaded and title is not None):
+        raise ParseError(f"{STEALTH} line {n}: loaded is not true or false, true for a page with no status, or false "
+                         "beside a title")
+    # Whether the driver could not leave the page and gave up its tab (its script held its
+    # thread, or the tab crashed, closed itself or never stood still). A held page keeps its status, its title as the
+    # browser read it and loaded as it was.
+    held = doc["held"]
+    if type(held) is not bool:
+        raise ParseError(f"{STEALTH} line {n}: held is not true or false")
+    # The relay's own fixed answer a navigation got, by its status, or null: such a page was
+    # answered in the relay's shape, by the relay or by a target that answers in it, never left unanswered, and did not
+    # load. A status may stand beside it: the target answered first, such as a 302 that set a
+    # cookie, and the relay answered the next hop. run.stealth_relay_check holds each shape to the relay's refusals.
+    shape = doc["relay_shape"]
+    if shape is not None and (type(shape) is not int or shape not in STEALTH_RELAY_SHAPES or loaded):
+        raise ParseError(f"{STEALTH} line {n}: relay_shape is not null or one of the relay's own answers on a page that "
+                         "did not load")
+    requests = _stealth_count(doc["requests"], "requests", n, STEALTH_MAX_REQUESTS)
+    # How many of the page's own requests the relay answered itself, such as a beacon the read-only
+    # wall refused. The page keeps its title and still counts as loaded; the count says what it lacks. Each is one of
+    # the page's own requests, so never more than they.
+    refused = _stealth_count(doc["refused_requests"], "refused_requests", n, requests)
+    # How many requests to a path other than this page's own the driver failed before they were sent
+    # while this page was open (a page load at another path, by a redirect, a meta refresh, a script, a frame or a popup,
+    # or a redirect hop to another path). None of them left, so none is in `requests`, and a typed path that only redirected
+    # reads as its first reply, not loaded, with this count. Every request the job paused counts toward its cap.
+    untyped = _stealth_count(doc["untyped_refused"], "untyped_refused", n, STEALTH_MAX_REQUESTS)
+    return {"path": path, "status": status, "loaded": loaded, "held": held, "relay_shape": shape, "title_sha256": title,
+            "requests": requests, "refused_requests": refused, "untyped_refused": untyped}
+
+
+def stealth_crawl_summarized_v1(data: bytes) -> dict[str, Any]:
+    """stealth_crawl_v1's records and the crawl's summary (a Low, as api_map_summarized_v1 hands on
+    the map's): `stopped`, whether the crawl stopped before its last page; `reason`, its word of STEALTH_STOPPED, or
+    None; `done`, the typed pages the target answered with a page, a status from 200 to 399, that loaded in time (a
+    403 from a bot wall, a page that stalled after its headers, a page that moved and the
+    page open when the crawl stopped are no page read); `listed`, the pages typed. The
+    parser sandbox hands it on beside the records (parsers.SUMMARIES), and run.note_summary keeps it in the record's
+    `stealth` note."""
+    records = stealth_crawl_v1(data)
+    stopped = records[0]["stopped"] if records else None
+    return {"records": records, "summary": {"stopped": stopped is not None, "reason": stopped,
+                                            "done": sum(1 for r in records if r["loaded"] and r["status"] is not None and 200 <= r["status"] < 400),
+                                            "listed": len(records)}}
+
+
+def stealth_crawl_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record per page line of Knight's stealth driver (containers/stealth/stealth.py), JSON Lines, each with the job's summary.
+
+    Each line is taken by its kind and its exact keys in their order, a line that writes one key twice refused, and the
+    summary comes last: it counts the page lines and the requests of every page. A page line names a path of the origin
+    (PATH), its status or null when the page got no response, whether it loaded in time (false for a page that answered
+    but did not, and for one with no response), whether the driver could not leave the page and gave up its tab,
+    the title's SHA-256 or null, the requests it made, how many of
+    those the relay answered itself, and how many requests to a path other than the page's own the
+    driver failed before they were sent. The
+    summary names the user agent the driver sent, held to STEALTH_UA, the SHA-256 of its fingerprint, the requests and
+    milliseconds of the whole job, and null or a word of STEALTH_STOPPED. No refusal quotes a value. Every record is
+    written `disguised: true` by this parser, never from a line.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"{STEALTH} is larger than {MAX_INPUT} bytes")
+    pages: list[dict[str, Any]] = []
+    summary: dict[str, Any] | None = None
+    for n, raw in enumerate(utf8(data, STEALTH).splitlines(), 1):
+        if not raw.strip():
+            continue
+        doc = loads(raw, f"{STEALTH} line {n}", unique_keys=True)
+        kind = doc.get("kind") if isinstance(doc, dict) else None
+        if summary is not None:
+            raise ParseError(f"{STEALTH} line {n} comes after the summary")
+        if not isinstance(kind, str) or kind not in _STEALTH_KEYS or tuple(doc) != _STEALTH_KEYS[kind]:
+            raise ParseError(f"{STEALTH} line {n} is not a page or summary line in its own keys")
+        if kind == "summary":
+            summary = doc
+            continue
+        pages.append(_stealth_page(doc, n))
+        if len(pages) > STEALTH_MAX_PAGES:
+            raise ParseError(f"{STEALTH} holds more than {STEALTH_MAX_PAGES} pages")
+    if summary is None:
+        raise ParseError(f"{STEALTH} has no summary")
+    if type(summary["pages"]) is not int or summary["pages"] != len(pages):
+        raise ParseError(f"{STEALTH}: the summary's page count does not match its page lines")
+    requests = _stealth_count(summary["requests"], "requests", len(pages) + 1, STEALTH_MAX_REQUESTS)
+    if requests != sum(p["requests"] for p in pages):
+        raise ParseError(f"{STEALTH}: the summary's request count does not match its page lines")
+    agent = summary["user_agent"]
+    if not isinstance(agent, str) or len(agent) > STEALTH_UA_MAX or not STEALTH_UA.fullmatch(agent):
+        raise ParseError(f"{STEALTH}: the summary's user agent is not in a user agent's shape of at most "
+                         f"{STEALTH_UA_MAX} characters")
+    fingerprint = summary["fingerprint_sha256"]
+    if not isinstance(fingerprint, str) or not SHA256_HEX.fullmatch(fingerprint):
+        raise ParseError(f"{STEALTH}: the summary's fingerprint_sha256 is not 64 lower-case hexadecimal digits")
+    milliseconds = _stealth_count(summary["milliseconds"], "milliseconds", len(pages) + 1, STEALTH_MAX_MS)
+    stopped = summary["stopped"]
+    if stopped is not None and stopped not in STEALTH_STOPPED:
+        # The words are not listed here, so a value that holds one is never read back as quoted.
+        raise ParseError(f"{STEALTH}: the summary's stopped is not null or a word of STEALTH_STOPPED")
+    job = {"disguised": True, "user_agent": agent, "fingerprint_sha256": fingerprint, "job_requests": requests,
+           "job_milliseconds": milliseconds, "stopped": stopped}
+    return [{**p, **job} for p in pages]
+
+
+def stealth_check(records: list[dict[str, Any]], typed: Any) -> None:
+    """Refuse (ParseError) a disguised crawl's records unless they are one per page the operator typed for the call, in
+    the order typed: the driver opens those paths and no other, so a page of its own choosing is
+    the tool's word alone. No refusal quotes a path."""
+    if not isinstance(typed, list) or [r.get("path") for r in records] != typed:
+        raise ParseError(f"{STEALTH}: the page lines are not the pages the operator typed for the call, in the order typed")
+
+
 PARSERS = {
     "nmap_xml_v1": nmap_xml_v1,
     "scrapling_crawl_v1": scrapling_crawl_v1,
@@ -5916,10 +6440,14 @@ PARSERS = {
     "confirm_v1": confirm_v1,
     "api_map_v1": api_map_v1,
     "swap_v1": swap_v1,
+    "swaplist_v1": swaplist_v1,
     "smugglex_json_v1": smugglex_json_v1,
     "wcvs_json_v1": wcvs_json_v1,
     "seed_v1": seed_v1,
     "upgrade_v1": upgrade_v1,
+    "stealth_crawl_v1": stealth_crawl_v1,
+    "workflow_v1": workflow_v1,
+    "workflow_variant_v1": workflow_variant_v1,
 }
 # Which run record field holds each parser's records: port records feed `knight assets` and the graph, pages feed
 # `knight pages`, alerts feed `knight findings` (findings.py), responses hold what a replay got back, probes hold
@@ -5944,7 +6472,8 @@ PARSERS = {
 # four request smuggling checks smugglex ran on one origin: the origin, the check, the verdict, statuses, durations
 # and the payload's hash and length, never the payload or anything the target sent, and the technique results of a
 # Web Cache Vulnerability Scanner (WCVS) run on one origin: the origin, the technique, two flags, the cache header
-# and counts, never a request, a response or a reflection.
+# and counts, never a request, a response or a reflection. disguised_pages hold the disguised crawl's pages: a path, a
+# status, a title's hash and counts, with the job's user agent, fingerprint hash and counts; no planner reads them.
 RECORD_FIELD = {
     "nmap_xml_v1": "assets",
     "scrapling_crawl_v1": "pages",
@@ -5970,10 +6499,14 @@ RECORD_FIELD = {
     "confirm_v1": "confirm_results",
     "api_map_v1": "api_endpoints",
     "swap_v1": "swaps",
+    "swaplist_v1": "swaps",
     "smugglex_json_v1": "web_checks",
     "wcvs_json_v1": "web_checks",
     "seed_v1": "swaps",
     "upgrade_v1": "upgrades",
+    "stealth_crawl_v1": "disguised_pages",
+    "workflow_v1": "workflows",
+    "workflow_variant_v1": "workflow_variants",
 }
 
 

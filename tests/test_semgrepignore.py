@@ -30,7 +30,7 @@ GUARD_SAYS = "no scan runs while a .semgrepignore file is in the tree"
 SHELL_CALL = 'import subprocess\n\nsubprocess.run("id", shell=True, timeout=5, check=False)\n'
 # The top folders and files the policy scan reads, and in containers/ and sandbox/ each folder by itself. test_the_docs_name_the_folders_the_scan_reads holds the Semgrep
 # bullet in docs/maintenance.md to the same list.
-SCANNED_TOP = {"checker", "containers/agent-probe", "containers/agent-scan", "containers/api-map", "containers/browser", "containers/canary", "containers/confirm", "containers/crawler", "containers/garak", "containers/mcp-call", "containers/mcpfuzz", "containers/oast", "containers/osint", "containers/pyrit", "containers/replay", "containers/signin", "containers/smugglex", "containers/wcvs", "containers/zap", "containers/zap-active", "evals", "lab", "sandbox/broker", "sandbox/egress", "sandbox/proxy", "scripts", "setup.py", "src"}
+SCANNED_TOP = {"checker", "containers/agent-probe", "containers/agent-scan", "containers/api-map", "containers/browser", "containers/browser-signin", "containers/canary", "containers/confirm", "containers/crawler", "containers/garak", "containers/mcp-call", "containers/mcpfuzz", "containers/oast", "containers/osint", "containers/pyrit", "containers/replay", "containers/signin", "containers/smugglex", "containers/stealth", "containers/wcvs", "containers/zap", "containers/zap-active", "evals", "lab", "sandbox/broker", "sandbox/egress", "sandbox/proxy", "scripts", "setup.py", "src"}
 
 
 def _module(root: Path):

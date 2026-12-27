@@ -893,14 +893,17 @@ def test_a_rejection_with_the_key_file_alone_is_refused_when_approvers_are_pinne
     with pytest.raises(findings.FindingError, match="needs a passkey signature from a listed approver to reject a finding"):
         findings.reject(ENGAGEMENT, f["id"], REASON, "operator-1", keys[0], keys[1], verified_scope=scope.verify(path, keys[1]))
     assert rejections() == [] and by_id(f["id"])["status"] == "candidate"
-    # The listed passkey signs it: the chain names the signer and keeps only the assertion's digest.
+    # The listed passkey signs it: the chain names the signer and keeps its assertion, which every reader verifies.
     monkeypatch.setattr(authenticator, "signer", lambda method: owner.signer())
     assert cli.main(reject_args(path, keys, f["id"])) == 0
     assert "signed with passkey laptop" in capsys.readouterr().out
     (entry,) = rejections()
+    from knight import passkey
+
     signer = entry["data"]["signer"]
     assert signer["kind"] == "webauthn" and signer["name"] == "laptop" and len(signer["signature_sha256"]) == 64
-    assert "passkey" not in entry["data"] and "authenticator_data" not in json.dumps(entry["data"])
+    assert signer["signature_sha256"] == passkey.digest_json({"pair": entry["data"]["signature"], "passkey": entry["data"]["passkey"]})
+    assert passkey.verify_assertion(entry["data"]["passkey"], entry["data"]["statement"].encode(), [owner.approver("laptop")]).name == "laptop"
     assert by_id_at(f["id"], public_key=keys[1])["status"] == "dropped"
 
 
@@ -1309,13 +1312,14 @@ def test_knight_findings_names_a_rejection_it_did_not_count_and_counts_it_with_t
     assert cli.main(["findings", ENGAGEMENT, "--json", "--pub", str(keys[1])]) == 0
     out, err = capsys.readouterr()
     assert {g["id"]: g["status"] for g in json.loads(out)}[f["id"]] == "dropped"
-    assert err.splitlines() == [f"audit chain entry {forged['seq']} is a finding rejection this listing did not count, whose signature does not "
-                                "hold with the operator's key"]
+    # With no scope the one that counts is held to the key alone, and the listing says so.
+    keyed = [f"audit chain entry {forged['seq']} is a finding rejection this listing did not count, whose signature does not hold with the operator's key",
+             f"audit chain entry {entry['seq']} is a finding rejection held to the operator's key alone: give --scope to check who signed it"]
+    assert err.splitlines() == keyed
     # The listing without --json names it after the finding lines, on stderr, so stdout stays the listing alone.
     assert cli.main(["findings", ENGAGEMENT, "--pub", str(keys[1])]) == 0
     out, err = capsys.readouterr()
-    assert "audit chain entry" not in out and err.splitlines() == [f"audit chain entry {forged['seq']} is a finding rejection this listing did not "
-                                                                   "count, whose signature does not hold with the operator's key"]
+    assert "audit chain entry" not in out and err.splitlines() == keyed
 
 
 # --- finding/1 documents kept as fixtures ----------------------------------------------
@@ -8913,6 +8917,31 @@ def test_a_retest_entry_after_a_rejection_landed_between_its_read_and_its_append
     assert {g["id"] for g in findings.collect(ENGAGEMENT, upto=e["seq"], public_key=keys[1])} == {f["id"]}
 
 
+@pytest.mark.parametrize("data, since", [
+    ({"replay_entries": [8, 9]}, True), ({"replay_entries": [7, 9]}, False), ({"replay_entries": []}, False), ({"replay_entries": [8, None]}, False),
+    ({"replay_entry": 8}, True), ({"replay_entry": 7}, False), ({"replay_entry": True}, False), ({}, False)])
+def test_a_retest_is_newer_than_an_entry_only_when_every_replay_it_cites_came_after_it(data, since):
+    assert findings._replayed_since({"data": data}, 7) is since
+
+
+@pytest.mark.parametrize("kind, fixture, stands", [("finding_retest_reproduced", "40018-positive.jsonl", "verified"),
+                                                   ("finding_retest_fixed", "40018-negative.jsonl", "fixed")])
+def test_a_retest_that_replayed_after_a_rejection_ends_it_whatever_it_shows(tmp_path, home, keys, kind, fixture, stands):
+    """Failed before: one that showed the finding fixed held, and one that showed it still there did not."""
+    path = signed(tmp_path, keys)
+    f = sql_verified()
+    assert cli.main(reject_args(path, keys, f["id"])) == 0
+    retest(kind, by_id_at(f["id"], public_key=keys[1]), [retested(fixture, "r2")])
+    got = by_id_at(f["id"], public_key=keys[1])
+    assert got["status"] == stands and got["reproduce"] == f["reproduce"]
+    # A copy of the verdict that stood before the rejection ends nothing: it says no more than it did.
+    if stands == "verified":
+        assert cli.main(reject_args(path, keys, f["id"])) == 0
+        old = next(e for e in audit.entries(ENGAGEMENT) if e["kind"] == "finding_replayed")
+        audit.append(ENGAGEMENT, "finding_replayed", dict(old["data"]))
+        assert by_id_at(f["id"], public_key=keys[1])["status"] == "dropped"
+
+
 def test_a_retest_entry_citing_a_replay_of_another_findings_request_is_refused_naming_both(home):
     f = sql_verified()
     other = "F-" + "a" * 24
@@ -9064,8 +9093,6 @@ def test_the_tester_rejecting_a_fixed_finding_drops_it_for_every_reader_and_no_r
     loc = f["location"]
     with pytest.raises(findings.FindingError, match=f"is dropped, and {findings.REPLAYED_ONLY}"):
         findings.request(ENGAGEMENT, f["id"], SCAN["target"], None, loc["scheme"], loc["port"], public_key=keys[1], statuses=findings.REPLAYED)
-    # A reproduced retest entry written after the rejection moves it nothing: no row leaves dropped by a retest.
-    retest("finding_retest_reproduced", got, [retested("40018-positive.jsonl", "r2")])
     rows = findings.collect_complete(ENGAGEMENT, public_key=keys[1])
     # knight findings, and SARIF, which reads collect_complete: dropped.
     assert [g["status"] for g in rows if g["id"] == f["id"]] == ["dropped"]
@@ -9074,10 +9101,14 @@ def test_the_tester_rejecting_a_fixed_finding_drops_it_for_every_reader_and_no_r
     # The report's signed lists: dropped, and in no other list.
     from knight import report as reports
 
-    verified, dropped, candidates, fixed = reports._signed_lists(rows, audit.entries(ENGAGEMENT))
+    verified, dropped, candidates, fixed = reports._signed_lists(rows, audit.entries(ENGAGEMENT), {})
     assert f["id"] in dropped and f["id"] not in [*(g["id"] for g in verified), *candidates, *fixed]
     # The row that makes it so, the tester's, as for a verified finding.
     assert ("fixed", "finding_rejected", "dropped", "tester") in findings.TRANSITIONS
+    # knight verify --retest replays no dropped finding, so a retest that replayed it after the rejection shows that it had lapsed: the
+    # retest is read on the finding as it stood before, and holds. Failed before: it moved nothing.
+    retest("finding_retest_reproduced", got, [retested("40018-positive.jsonl", "r2")])
+    assert by_id_at(f["id"], public_key=keys[1])["status"] == "verified"
 
 
 # --- a mutant no test caught --------------------------------------------------

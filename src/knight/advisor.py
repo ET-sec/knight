@@ -66,9 +66,12 @@ UNTRUSTED_FIELDS = ("service", "product", "version")
 # Classes the menu never offers: the gate's gated_classes in policy/gate.rego, whose work always needs an approval.
 # tests/test_advisor.py holds the two sets equal.
 MENU_NEVER = frozenset({"exploit", "capture"})
-# Input types a person writes and the model never proposes: a browser's step list. The menu
-# leaves them out, a proposal naming one is refused, and a done job shows one as a count and a SHA-256.
-PERSON_WRITTEN = frozenset({"steps"})
+# Input types a person writes and the model never proposes: a browser's step list, a browse
+# job's or a workflow's (profile.STEPS_TYPES). The menu leaves them out, a proposal naming one is
+# refused, and a done job shows one as a count and a SHA-256.
+# The disguised crawl's typed paths are one too, though its profile is never on the menu (disguised).
+# So is a two-account read's list of objects.
+PERSON_WRITTEN = frozenset({*profile.STEPS_TYPES, "paths", "object_list"})
 SCHEMES = graph.SCHEMES
 STATES = ("open", "closed", "filtered", "unfiltered", "open|filtered", "closed|filtered")
 BASES = ("observed", "derived", "inferred")
@@ -176,11 +179,21 @@ NOT_ON_MENU = frozenset({"mcp-call", "canary-plant", "pyrit"})
 PROFILES_NOT_ON_MENU = frozenset({("garak", "harmful-content"), ("garak", "adaptive")})
 
 
+def disguised(entry: dict[str, Any], prof: Any) -> bool:
+    """Whether the catalog marks `prof` of the tool `entry` disguised, read as the gate reads the mark: a
+    mark that is not null and not a list of names marks every profile, so a mark this cannot read keeps more off."""
+    marks = entry.get("disguised_profiles")
+    if marks is None:
+        return False
+    return not (isinstance(marks, list) and all(isinstance(m, str) for m in marks)) or prof in marks
+
+
 def menu(root: Path | None = None) -> list[dict[str, Any]]:
     """The jobs the advisor may propose: every current catalog tool with a profile file the harness can run.
 
     The osint lane is left out: its calls name a subject, never a target, and reach the planner in a later slice. A
-    tool in NOT_ON_MENU is left out too, and a profile in PROFILES_NOT_ON_MENU. So is a profile that takes its key on standard input (mcp-fuzz's audience):
+    tool in NOT_ON_MENU is left out too, and a profile in PROFILES_NOT_ON_MENU, and one the catalog marks disguised
+    (disguised), which the gate also refuses whenever it names a plan. So is a profile that takes its key on standard input (mcp-fuzz's audience):
     each call spends a token the operator adds for it, so menu() skips every profile that names credential_delivery
     and no planner surface offers one. Profiles of a class in MENU_NEVER, exploit and capture, are left out too,
     whatever their files, so the model is never offered work of a class that always needs an approval, such as ZAP's
@@ -196,7 +209,7 @@ def menu(root: Path | None = None) -> list[dict[str, Any]]:
             if "credential_delivery" in p.data:
                 continue
             prof = p.data.get("catalog_profile")
-            if (name, prof) in PROFILES_NOT_ON_MENU:
+            if (name, prof) in PROFILES_NOT_ON_MENU or disguised(entry, prof):
                 continue
             klass = (entry.get("profiles") or {}).get(prof) or entry.get("class")
             if klass in MENU_NEVER:

@@ -31,7 +31,8 @@ refused when:
   disagree;
 - the plan has no candidate at that rank;
 - the call differs from the plan's candidate at that rank in lane, tool,
-  profile, target, inputs or exec_sha256 (`COMPARED`, compared as JSON). The
+  profile, target, inputs, account, owner_account or exec_sha256
+  (`COMPARED`, compared as JSON; a field neither holds is equal). The
   call's exec_sha256 is the one the harness computed for it just now
   (binding.py), so this is the recompute: an edit to the profile, the
   catalog entry, the images or the limits since planning refuses the call,
@@ -108,12 +109,16 @@ MAX_RANK = 1_000_000
 # changes no fact a plan read, and a pair-signed command or `knight scope keygen --upgrade` writes it at any time.
 NO_FACT =('plan', 'advisor_call', 'advisor_reply', 'credential_issue', 'credential_renew', 'approver_added', 'passkey_policy', 'passkey_policy_changed', 'passkey_fresh_engagement', 'passkey_pin_moved', 'passkey_pin_dropped', 'authorization_check', 'contact_check', 'image_waiver', 'image_scan_stale', 'pause_acknowledged', 'proof_unknown', 'credential_renew_failed', 'slot_release', 'orphan_killed', 'report_rendered', 'report_signed', 'evidence_key', 'evidence_key_intent', 'evidence_migrated', 'legal_hold_released', 'sched', 'knightd_start', 'tool_consent', 'tool_declined', 'tool_installed', 'tool_install_failed', 'tool_set', 'joust_verdict', 'joust_pull', 'egress_authority', 'egress_authority_end', 'model_pipe_call', 'model_pipe_reply', 'loop_started', 'loop_turn', 'loop_reserve', 'loop_turn_end', 'loop_paused', 'loop_resumed', 'loop_stopped', 'signer_pair')
 CANDIDATE_FIELDS = ("rank", "key", "lane", "tool", "target", "inputs", "priority", "cost", "origin", "rule", "exec_sha256")
+# The test accounts a candidate's call reads as (account) and whose object it reads (owner_account), held only by a
+# candidate whose rule named them (web-2's swap). The record keeps them, and the claim compares them, so a calls file
+# cannot name another account under a recorded rank.
+ACCOUNT_FIELDS = ("account", "owner_account")
 # What a planned call must share with its candidate, compared as JSON, by the claim. exec_sha256 is what the call runs
 # (binding.py), as the harness computes it. Before the gate, exec_drift asks the hash alone and awaiting_signature the
 # rest, so the two checks never overlap and neither disagrees with the claim.
-COMPARED = ("lane", "tool", "profile", "target", "inputs", "exec_sha256")
+COMPARED = ("lane", "tool", "profile", "target", "inputs", *ACCOUNT_FIELDS, "exec_sha256")
 # COMPARED less the harness's hash: what the call's author chose, so what a made-up or altered plan reference cannot match.
-CHOSEN = ("lane", "tool", "profile", "target", "inputs")
+CHOSEN = ("lane", "tool", "profile", "target", "inputs", *ACCOUNT_FIELDS)
 
 
 class DecisionError(Exception):
@@ -290,6 +295,13 @@ def claimed_work(entries: list[dict[str, Any]]) -> str | None:
     return f"claimed work is still running (entry {running[0]['seq']}); wait for it to finish, or halt once the Docker daemon it runs on{at} answers, then plan again"
 
 
+def recorded_candidate(c: dict[str, Any]) -> dict[str, Any]:
+    """A plan candidate as its decision record keeps it: CANDIDATE_FIELDS and its factors, and its profile and each
+    account field only when the candidate holds them, so a plan whose rules name neither records what it did before."""
+    return ({k: c[k] for k in CANDIDATE_FIELDS} | {"factors": c["factors"]} | ({"profile": c["profile"]} if "profile" in c else {})
+            | {f: c[f] for f in ACCOUNT_FIELDS if f in c})
+
+
 # The port states in which a target answered: an open port, and a port it refused, which says the target is up.
 ANSWERED = ("open", "closed", "unfiltered")
 SILENT_WORDS = "a finished port sweep found no open port, so it may be down, filtered or have nothing open there; check that it is up and reachable from here"
@@ -395,7 +407,7 @@ def record_plan(doc: dict[str, Any], file_name: str, notes: dict[str, Any] | Non
         "needs_signature": (recorded.get("gate_preflight") or {}).get("needs_signature", []),
         "selected": doc["selected"],
         # The profile is part of what was planned whenever a rule names one.
-        "candidates": [{k: c[k] for k in CANDIDATE_FIELDS} | {"factors": c["factors"]} | ({"profile": c["profile"]} if "profile" in c else {}) for c in doc["candidates"]],
+        "candidates": [recorded_candidate(c) for c in doc["candidates"]],
         "skipped": doc["skipped"],
         "notes": notes or {},
     }
@@ -490,8 +502,8 @@ def _recorded_candidate(call: dict[str, Any], ref: dict[str, Any], verified_scop
 
     The record must come from this scope, agree with every other record of
     the same plan in a verified chain, and hold a candidate at the rank, and
-    the call must match that candidate in lane, tool, profile, target and
-    inputs. Freshness is not asked. A made-up plan reference, or a real one
+    the call must match that candidate in lane, tool, profile, target,
+    inputs and accounts (CHOSEN). Freshness is not asked. A made-up plan reference, or a real one
     with any of those fields changed, matches nothing, so it goes on to the
     gate like any call.
     """
@@ -535,7 +547,7 @@ def awaiting_signature(call: dict[str, Any], ref: dict[str, Any], verified_scope
 
     Read only. The newest record of the plan in this chain must agree with
     every other record of it and come from this scope, the call must match
-    its candidate in lane, tool, profile, target and inputs
+    its candidate in lane, tool, profile, target, inputs and accounts
     (`_recorded_candidate`; a moved exec_sha256 is `exec_drift`'s, asked
     first), and that record must list the rank under `needs_signature`.
     Freshness is not asked: the record match is what a made-up reference

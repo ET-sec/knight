@@ -35,7 +35,9 @@ ENGAGEMENT = "lab-001"
 OTHER_ENGAGEMENT = "lab-002"
 CUSTOMER_SOURCE = "acct-" + CUSTOMER["credential_ref"]
 ADMIN_SOURCE = "acct-" + ADMIN["credential_ref"]
-REFUSED_BYTES = (b'"', b"\\", b"<", b">", b"&", b"'", b"+", b"[", b"]")
+# What an API key may not hold and a test account's secret may, a space among them.
+KEPT_BYTES = (b'"', b"\\", b"<", b">", b"&", b"'", b"+", b"[", b"]", b" ")
+REFUSED_BYTES = (b"\x00", b"\n", b"\t", b"\x7f", b"\xe9")
 
 
 def canary() -> bytes:
@@ -172,13 +174,12 @@ def test_an_account_the_scope_does_not_list_is_refused_with_nothing_written(sign
     assert leaked(secret) == []
 
 
-@pytest.mark.parametrize("char", REFUSED_BYTES, ids=["quote", "backslash", "less-than", "greater-than", "ampersand",
-                                                     "apostrophe", "plus", "left-bracket", "right-bracket"])
+@pytest.mark.parametrize("char", REFUSED_BYTES, ids=["zero-byte", "line-feed", "tab", "delete", "past-ascii"])
 def test_a_secret_the_store_refuses_is_refused_and_never_repeated(signed, no_terminal, capsys, char):
     _, _, verified, _ = signed
     base = canary()
     secret = base[:12] + char + base[12:]
-    why = "a quote, apostrophe, plus sign, backslash, angle bracket, square bracket or ampersand"
+    why = "a byte outside printable ASCII 0x20 to 0x7E"
     assert cli.main(add_argv(signed, "customer", "--key-fd", str(descriptor(secret)))) == 2
     err = capsys.readouterr().err
     assert why in err
@@ -195,7 +196,7 @@ def test_account_key_add_zeroes_the_password_it_read_when_the_store_refuses_it(s
     """The command's `finally` zeroes the bytearray it read from --key-fd once accounts.add refuses it: for a password
     with one of the refused bytes, and for any refusal accounts.add raises after the read."""
     base = canary()
-    secret = base[:12] + b"&" + base[12:] if refusal == "refused byte" else base
+    secret = base[:12] + b"\x01" + base[12:] if refusal == "refused byte" else base
     read, real_input = [], cli._tool_key_input
 
     def tool_key_input(*args, **kwargs):
@@ -739,3 +740,25 @@ def test_an_entry_whose_target_spelling_refuses_binds_no_password(signed):
     with pytest.raises(accounts.AccountError) as refused:
         accounts.resolve(ENGAGEMENT, "customer", changed)
     assert str(refused.value) == words and leaked(secret, words) == []
+
+
+# Real passwords hold the characters an API key may not, and many are short. Failed before: the store
+# held a test account's secret to the API key's rule, 16 bytes and none of these.
+@pytest.mark.parametrize("char", KEPT_BYTES)
+def test_a_password_with_the_characters_real_ones_hold_is_kept_and_opens_whole(signed, char):
+    _, _, verified, _ = signed
+    secret = b"a" + char + b"b:pw" + char + b"45678"
+    key_id = accounts.add(ENGAGEMENT, "customer", bytearray(secret), verified)
+    assert len(secret) < records.TOOL_KEY_MIN
+    opened = accounts.resolve(ENGAGEMENT, "customer", verified)
+    assert (opened.key_id, bytes(opened.key)) == (key_id, secret)
+
+
+def test_an_api_key_keeps_its_own_rule_in_the_same_store(signed):
+    # The control: the wider rule is the account source's alone, by its prefix.
+    for bad in (b"short", b"k" * 16 + b"&", b"k" * 16 + b" "):
+        with pytest.raises(records.RecordError):
+            records.write_tool_key(ENGAGEMENT, "shodan", bad)
+    for bad in (b"", b"u:" + b"p" * 4096, b"u:p\x1f2345678"):
+        with pytest.raises(records.RecordError):
+            records.check_password(bad)

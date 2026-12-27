@@ -1007,8 +1007,10 @@ class Backend(Protocol):
         egress proxy, and for a wrapped tool. A call handed no pipe runs exactly as it did before.
 
         `relay`, a relaycall.Launch, starts the call's recording relay (sandbox/proxy/relay.py) where a broker starts, in the
-        broker's order. A profile that maps pages (profile.maps_pages) needs one and every other profile takes none,
-        and check_relay refuses one beside a broker, an egress proxy, a key or a pipe, or on any spec but a guarded one
+        broker's order. A profile behind its relay (profile.behind_relay: a browser map, a disguised crawl,
+        or the signed-in workflow map, whose relay runs in the workflow mode beside its tool's two frames)
+        needs one and every other profile takes none, and check_relay refuses one beside a broker, an egress proxy, a key
+        (but a workflow map's two frames) or a pipe, or on any spec but a guarded one
         whose address and one port are the relay's. Its guard is started with the relay's user as its owner, so only
         the relay reaches the call's address. A relaycall.RelayError it raises ends the call as a BrokerError does, and
         its report lands on the outcome's `relay`. A relay its close did not confirm gone marks the call unstopped, and
@@ -1714,19 +1716,30 @@ def check_relay(prof: profile.Profile, isolation: Isolation, relay: object, cred
     beside no broker and no egress proxy, takes no key on the tool's standard input and no model pipe, and runs on a
     guarded spec alone, whose address and one port are the ones it dials; and its launch holds a relaycall.Spec and the
     name of its image, as check_proxy holds the egress proxy's.
+
+    A signed-in workflow map (profile.workflow_mode) takes a relay too, in the workflow mode alone
+    (its spec names the sign-in path and its launch the call's key), and its tool takes exactly two frames on standard
+    input, the account's and the call's key; a workflow spec beside any other profile is refused.
     """
     tool = prof.data.get("id")
     if relay is None:
-        if profile.maps_pages(prof):
-            raise RunError(f"{tool} maps pages, and the call was handed no relay: its browser never runs without one")
+        if profile.workflow_mode(prof):
+            raise RunError(f"{tool} carries a test account's session, and the call was handed no relay: its browser never runs without one")
+        if profile.behind_relay(prof):
+            raise RunError(f"{tool} runs behind its recording relay, and the call was handed no relay: its browser never runs without one")
         return
     if not isinstance(relay, relaycall.Launch) or not isinstance(relay.spec, relaycall.Spec) or not isinstance(relay.image, str) or not relay.image:
         raise RunError("a call's relay is a relaycall.Launch, holding a relaycall.Spec and the name of its image")
-    if not profile.maps_pages(prof):
-        raise RunError(f"{tool} maps no pages, so the call takes no relay")
+    if not profile.behind_relay(prof):
+        raise RunError(f"{tool} runs behind no relay, so the call takes no relay")
     if broker is not None or egress is not None:
         raise RunError("a call runs one of a broker, an egress proxy and a relay beside its tool: its guard opens the destination to one user")
-    if credential is not None:
+    if relay.spec.workflow != profile.workflow_mode(prof):
+        raise RunError(f"{tool}'s relay runs in the workflow mode exactly when its tool is a signed-in workflow map")
+    if profile.workflow_mode(prof):
+        if not (isinstance(credential, tuple) and len(credential) == 2):
+            raise RunError("a signed-in workflow map takes two frames on its tool's standard input, the account's and the call's key")
+    elif credential is not None:
         raise RunError("a call with a relay takes no key on its tool's standard input")
     if pipe is not None:
         raise RunError("a call with a relay takes no model pipe")
@@ -1740,9 +1753,9 @@ def check_relay(prof: profile.Profile, isolation: Isolation, relay: object, cred
         raise RunError(f"the relay would connect to port {relay.spec.port}, and the call's guard opens only port {isolation.port}")
     # The launch's request cap and markers are the ones the call's exec hash binds (relaycall.map_bound),
     # so the hash can never name one cap while another runs.
-    bound, markers = relaycall.map_bound(), "\n".join(relay.spec.markers).encode("ascii", "replace")
-    if relay.spec.max_requests != bound["max_requests"] or hashlib.sha256(markers).hexdigest() != bound["markers_sha256"]:
-        raise RunError("the relay's request cap or markers are not the ones the call's exec hash binds (relaycall.map_bound)")
+    unbound = relaycall.launch_refusal(prof, relay.spec)
+    if unbound is not None:
+        raise RunError(unbound)
 
 
 def both_left(container_left: Exception | None, left: Exception | None) -> Exception | None:

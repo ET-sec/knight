@@ -1360,6 +1360,11 @@ CALLBACK_SILENT = ("no request carrying any token of this scan reached Knight's 
                    "reach it, and a missing callback is not a true negative")
 
 
+# Why a drop does not stand when the one callback it would rest on could be Knight's own (verifier._judge_callbacks).
+CALLBACK_KNIGHTS_OWN = ("a call of this engagement that started after the scan began could have sent the one callback that shows the target can reach "
+                        "Knight's listener, so a missing callback is not a true negative")
+
+
 # How the reason of a drop ends today. A drop whose words lack it was given on silence, by the rule before
 # (findings._unsettled_before).
 CALLBACK_SIBLING = ("while one carried a token the same scan sent at another place, so the target could reach the listener and no callback confirms "

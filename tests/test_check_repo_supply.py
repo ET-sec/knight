@@ -129,6 +129,80 @@ def test_a_row_for_one_of_knights_own_builds_passes_and_the_catalog_may_not_name
     assert check() == [f"{TABLE}: relay names no third-party tool in catalog/tools.yaml"]
 
 
+SECOND = "config/supply/second-images.yaml"
+
+
+@pytest.fixture
+def second(check):
+    for name in ("browser", "browser-signin"):
+        shutil.copytree(REPO / "containers" / name, check.root / "containers" / name, ignore=shutil.ignore_patterns("__pycache__"))
+    gitrepo.stage(check.root, ".")
+
+    def run() -> list[str]:
+        errors: list[str] = []
+        check.mod.check_second_images(errors)
+        return errors
+
+    run.root, run.mod = check.root, check.mod
+    return run
+
+
+@pytest.mark.parametrize("edit", [
+    # Four edits that left this checker green, then its other three.
+    lambda b: b"# syntax=docker.io/other/reader:1\n" + b, lambda b: b"// syntax=docker.io/other/reader:1\n" + b,
+    lambda b: b"#\x0csyntax=docker.io/other/reader:1\n" + b, lambda b: b + b"RUN true \\\\\nFR\\\nOM other\n",
+    lambda b: b.replace(b"\nFROM ", b"\nFROM other/"), lambda b: b + b"RUN true \\\\\nFROM other\n",
+    lambda b: b + b"RUN <<EOF\\\ntrue\nEOF\\\nFROM other\n"])
+def test_any_edit_of_the_second_images_folder_fails_until_a_person_writes_its_hash(second, edit):
+    """check_second_images holds containers/browser-signin/ by its hash and reads no Dockerfile."""
+    assert second() == []
+    path = second.root / "containers/browser-signin" / "Dockerfile"
+    before = path.read_bytes()
+    path.write_bytes(edit(before))
+    assert path.read_bytes() != before
+    [error] = second()
+    now = second.mod.supply.folder_sha256(second.root / "containers/browser-signin")
+    assert error.startswith(f"{SECOND}: containers/browser-signin/ hashes to {now}, and {SECOND} holds ")
+    assert error.endswith("a person reads the change beside containers/browser/ and writes the new hash")
+    pins = second.root / SECOND
+    pins.write_text(pins.read_text().replace(second.mod.supply.second_image_pins(second.root)["browser-signin"]["source_sha256"], now))
+    assert second() == []
+
+
+@pytest.mark.parametrize("file", ["Dockerfile", "requirements.txt", "tool.lock"])
+def test_a_moved_pin_of_the_tools_own_folder_fails_the_second_images_row(second, file):
+    path = second.root / "containers/browser" / file
+    path.write_bytes(path.read_bytes() + b"\n")
+    [error] = second()
+    assert error.startswith(f"{SECOND}: containers/browser/{file} has SHA-256 {hashlib.sha256(path.read_bytes()).hexdigest()}, and {SECOND} holds ")
+    # A file of the tool's folder that pins nothing moves no row.
+    path.write_bytes(path.read_bytes()[:-1])
+    script = second.root / "containers/browser" / "browse.py"
+    script.write_bytes(script.read_bytes() + b"\n")
+    assert second() == []
+    # A link to the same bytes is refused too: the hash is of a file of the folder.
+    path.rename(second.root / "elsewhere")
+    path.symlink_to(second.root / "elsewhere")
+    [error] = second()
+    assert error.startswith(f"{SECOND}: containers/browser/{file} is missing, a link or cannot be read, and {SECOND} holds ")
+
+
+def test_a_second_images_file_that_is_missing_untracked_or_broken_fails(second):
+    path = second.root / SECOND
+    held = path.read_bytes()
+    path.write_bytes(held + b"more: 1\n")
+    [error] = second()
+    assert error.startswith(f"{SECOND}: ") and "nothing else" in error
+    path.unlink()
+    gitrepo.stage(second.root, SECOND)
+    assert second() == [f"{SECOND}: missing or not tracked; it holds each second image's folder to the hash a person reviewed"]
+
+
+def test_the_checker_runs_the_second_images_check():
+    source = (REPO / "scripts" / "check_repo.py").read_text(encoding="utf-8")
+    assert source.count("    check_second_images(errors)\n") == 1
+
+
 # A copyleft tool's build folder says its source is upstream's own, and is held to it. Each
 # folder here is planted; the shapes are those of the first two the rule meets, jwt_tool, under version 3 of the General
 # Public License (GPL), and ghidra, with parts under it.

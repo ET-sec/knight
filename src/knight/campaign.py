@@ -122,13 +122,18 @@ GAPS = "exhausted_with_gaps"
 # findings.TRANSITIONS, the verifier's and the tester's; a retest that shows a fix moves a finding, so a finding a loop
 # verified and a later retest showed fixed no longer meets the goal) and the one of them that makes a candidate verified.
 # A retest that reproduces a fixed finding moves it back to verified, and is not a finding the loop found.
-FINDING_MOVES = ("finding_replayed", "finding_dropped", "finding_rejected", "finding_retest_fixed", "finding_retest_reproduced")
+FINDING_MOVES = audit.FINDING_MOVES
 VERIFIED = "finding_replayed"
 # The one of them that ends no goal by itself: of a verified finding it says what already stands, and a finding it moved
 # back had been shown fixed first, by an entry that ended the goal.
 BACK = "finding_retest_reproduced"
 # The one of them a person signs (findings.REJECTED): it moves its finding only when its statement verifies (_rejection_signed).
+# The two of them a person signs, each with the kind of document its statement is signed as (findings.SIGNED_AS): one moves
+# its finding only when its statement verifies (_rejection_signed).
 REJECTED = "finding_rejected"
+# knight verify's verdict kinds, and the block one on a business logic finding holds (findings.VERDICTS, findings.WORKFLOW_KIND).
+VERDICTS, VARIANT = ("finding_replayed", "finding_dropped", "finding_replay_inconclusive"), "variant"
+SIGNED_AS = {REJECTED: "reject", "finding_confirmed": "confirm"}
 # A copy of scope.GOAL_SEVERITIES, ZAP's risk words, lowest first: the severity a `verified_finding` goal signs and
 # the one the verifier writes into a `finding_replayed` entry are compared by their places here.
 GOAL_SEVERITIES = ("informational", "low", "medium", "high")
@@ -724,7 +729,7 @@ def _left_a_fact(entry: dict[str, Any], starts: dict[int, dict[str, Any]]) -> bo
     return entry.get("kind") in CALL_KINDS and type(start) is int and start in starts and data.get("record") is not None
 
 
-def rules_exhausted(entries: list[dict[str, Any]], *, public_key: Path | None = None) -> Goal | None:
+def rules_exhausted(entries: list[dict[str, Any]], *, public_key: Path | None = None, verified_scope: dict[str, Any] | None = None) -> Goal | None:
     """Whether one full pass over the newest loop's rule sets planned nothing, or None when the chain does not show it.
 
     The pass is the loop's newest turns since it started or was last resumed, one for each rule set its `loop_started`
@@ -773,7 +778,7 @@ def rules_exhausted(entries: list[dict[str, Any]], *, public_key: Path | None = 
             return None
         gaps += len(skipped)
     gaps += len(silent) + len(over)
-    if _reopened(entries, plans[0]["seq"], _rejection_signed(entries, public_key)):
+    if _reopened(entries, plans[0]["seq"], _rejection_signed(entries, public_key, verified_scope)):
         return None
     return Goal(GAPS if gaps else EXHAUSTED, tuple(p["seq"] for p in plans), gaps)
 
@@ -826,10 +831,10 @@ def _reopened(entries: list[dict[str, Any]], first: int, signed: Callable[[dict[
     return any(e["seq"] > first and (_moves(e, signed) or _left_a_fact(e, starts)) for e in entries)
 
 
-def _rejection_signed(entries: list[dict[str, Any]], public_key: Path | None) -> Callable[[dict[str, Any]], bool]:
-    """A copy of findings._operator_signed, which this module may not import: whether a `finding_rejected` entry's
-    statement is signed by the operator as a reject document, judged with the pair in `public_key` at the place
-    `audit.place_for` gives for `entries`, the whole verified chain. With no key, a key file that does not load, or no
+def _rejection_signed(entries: list[dict[str, Any]], public_key: Path | None, verified_scope: dict[str, Any] | None = None) -> Callable[[dict[str, Any]], bool]:
+    """A copy of findings._operator_signed, which this module may not import: whether a `finding_rejected` or a
+    `finding_confirmed` entry's statement is signed by the operator as the document its kind is (SIGNED_AS), judged with the pair in `public_key` at the place
+    `audit.place_for` gives for `entries`, the whole verified chain, by one who might (audit.borne_out). With no key, a key file that does not load, or no
     place, nothing is signed, so the supervisor counts a rejection exactly when the goal child does.
     tests/test_campaign_goal.py holds the two equal."""
     if public_key is None:
@@ -841,16 +846,28 @@ def _rejection_signed(entries: list[dict[str, Any]], public_key: Path | None) ->
     place = audit.place_for(entries, public_key)
     if place is None:
         return lambda entry: False
-    return lambda entry: audit.statement_signed("reject", entry, pair, place)
+
+    # The findings of the one newer kind, as the chain alone names them: by a verdict on a variant call (findings.newer_kind).
+    newer = {str(_data(e).get("finding")) for e in entries if e.get("kind") in VERDICTS and VARIANT in _data(e)}
+
+    def signed(entry: dict[str, Any]) -> bool:
+        if not audit.statement_signed(SIGNED_AS[entry["kind"]], entry, pair, place):
+            return False
+        if verified_scope is None:
+            return entry["kind"] != "finding_confirmed" and (audit.carries_policy(entry) or entry["data"].get("finding") not in newer)
+        return audit.borne_out(entry, place, verified_scope, entries, newer) is not None
+
+    return signed
 
 
 def _moves(entry: dict[str, Any], signed: Callable[[dict[str, Any]], bool]) -> bool:
-    """Whether `entry` moves the finding it names: a kind of FINDING_MOVES, and for a rejection a statement `signed` holds for."""
+    """Whether `entry` moves the finding it names: a kind of FINDING_MOVES, and for one a person signs a statement `signed` holds for."""
     kind = entry.get("kind")
-    return kind in FINDING_MOVES and (kind != REJECTED or signed(entry))
+    return kind in FINDING_MOVES and (kind not in SIGNED_AS or signed(entry))
 
 
-def waiting_only(entries: list[dict[str, Any]], *, public_key: Path | None = None) -> list[dict[str, Any]] | None:
+def waiting_only(entries: list[dict[str, Any]], *, public_key: Path | None = None,
+                 verified_scope: dict[str, Any] | None = None) -> list[dict[str, Any]] | None:
     """The plan entries of the newest full pass (_pass) when only ranks that wait for a signature are left in it:
     every candidate of each plan is a rank its `needs_signature` lists, one plan at least lists one, and no fact
     reopened the pass since its first plan, a rejection read with `public_key` as rules_exhausted reads it. None
@@ -863,12 +880,13 @@ def waiting_only(entries: list[dict[str, Any]], *, public_key: Path | None = Non
         candidates, waiting = _data(made).get("candidates"), _data(made).get("needs_signature")
         if not isinstance(candidates, list) or not isinstance(waiting, list) or any(not isinstance(c, dict) or c.get("rank") not in waiting for c in candidates):
             return None
-    if not any(_data(made)["needs_signature"] for made in plans) or _reopened(entries, plans[0]["seq"], _rejection_signed(entries, public_key)):
+    if not any(_data(made)["needs_signature"] for made in plans) or _reopened(entries, plans[0]["seq"], _rejection_signed(entries, public_key, verified_scope)):
         return None
     return plans
 
 
-def verified_finding(entries: list[dict[str, Any]], said: Any, severity: Any, *, public_key: Path | None = None) -> Goal | None:
+def verified_finding(entries: list[dict[str, Any]], said: Any, severity: Any, *, public_key: Path | None = None,
+                     verified_scope: dict[str, Any] | None = None) -> Goal | None:
     """Whether the chain itself holds what the goal child said, at or above the signed `severity`, or None: a child's
     word alone reaches no goal.
 
@@ -912,7 +930,7 @@ def verified_finding(entries: list[dict[str, Any]], said: Any, severity: Any, *,
     # moves it, so a long word costs no more than its length.
     by_seq: dict[Any, dict[str, Any]] = {}
     moved: dict[str, int] = {}
-    signed = _rejection_signed(entries, public_key)
+    signed = _rejection_signed(entries, public_key, verified_scope)
     for e in entries:
         by_seq[e["seq"]] = e
         named = _data(e).get("finding")
@@ -1710,13 +1728,13 @@ class Supervisor:
     def goal_proof(self, entries: list[dict[str, Any]], word: str) -> Goal | None:
         """What proves a goal word in this chain, or None: for FOUND the signed goal reached (goal), for EXHAUSTED and
         GAPS the pass rules_exhausted finds, when it gives that same word."""
-        found = self.goal(entries) if word == FOUND else rules_exhausted(entries, public_key=self.pub)
+        found = self.goal(entries) if word == FOUND else rules_exhausted(entries, public_key=self.pub, verified_scope=self.verified)
         return found if found is not None and found.reason == word else None
 
     def approve_lines(self) -> None:
         """For a stop with only waiting ranks left: today's `knight approve --plan` line for each plan of the pass that
         holds them, the ranks named, for the operator to sign, run with today's commands and then resume."""
-        for made in waiting_only(self.entries(), public_key=self.pub) or []:
+        for made in waiting_only(self.entries(), public_key=self.pub, verified_scope=self.verified) or []:
             if not _data(made)["needs_signature"]:
                 continue
             ranks = ",".join(str(r) for r in sorted(_data(made)["needs_signature"]))
@@ -1797,10 +1815,10 @@ class Supervisor:
         tried = {_data(t.entry).get("rules") for t in mine.turns if t.entry["seq"] > mine.since and t.end is not None} if mine is not None else set()
         if mine is not None and tried >= set(self.rule_sets) and idle_turns(entries) >= self.limits.get(scope.LOOP_NO_PROGRESS, scope.LOOP_NO_PROGRESS_DEFAULT):
             found.append(STOP_IDLE)
-        exhausted = rules_exhausted(entries, public_key=self.pub)
+        exhausted = rules_exhausted(entries, public_key=self.pub, verified_scope=self.verified)
         if exhausted is not None and (goal is None or exhausted.reason != goal.reason):
             found.append(exhausted.reason)
-        if waiting_only(entries, public_key=self.pub) is not None:
+        if waiting_only(entries, public_key=self.pub, verified_scope=self.verified) is not None:
             found.append(STOP_WAITING)
         return found
 
@@ -1913,9 +1931,9 @@ class Supervisor:
         `verified_finding` what the goal child said, looked up in the chain at the severity the verified scope signs."""
         block = self.verified["campaign"]["goal"]
         if block.get("kind") == EXHAUSTED:
-            found = rules_exhausted(entries, public_key=self.pub)
+            found = rules_exhausted(entries, public_key=self.pub, verified_scope=self.verified)
             return found if found is not None and found.reason == EXHAUSTED else None
-        return verified_finding(entries, self.said, block.get("severity_at_least"), public_key=self.pub)
+        return verified_finding(entries, self.said, block.get("severity_at_least"), public_key=self.pub, verified_scope=self.verified)
 
     def scope_problem(self) -> str | None:
         """Outside the chain lock, before a step: the scope on disk verified again under the hash the loop started
@@ -1951,7 +1969,7 @@ class Supervisor:
         current = loop(entries)
         assert current is not None and current.id == self.loop_id
         said = self.run_child(["findings", self.engagement, "--goal-check", block["severity_at_least"], "--since", str(current.started["seq"]),
-                               "--pub", str(self.pub)], True, GOAL_SECONDS)
+                               "--scope", str(self.scope_path), "--pub", str(self.pub)], True, GOAL_SECONDS)
         try:
             self.said = None if said.timed_out or said.halted or said.code != GOAL_MET else json.loads(said.out or b"")
         except (ValueError, RecursionError):

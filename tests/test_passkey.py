@@ -1228,6 +1228,9 @@ def test_policy_is_recorded_and_every_change_is_recorded_again():
     assert kinds == [("passkey_policy", "solo"), ("passkey_policy_changed", "enterprise"), ("passkey_policy_changed", "solo")]
     entries = audit.read("e9")
     assert entries[1]["data"]["previous"] == entries[0]["data"]["sha256"]
+    # Each says that answers carry their signer policy from here on, beside the settings, whose hash is the settings' alone.
+    assert all(set(e["data"]) == {"settings", "sha256", "previous", "answers_carry_policy"} and e["data"]["answers_carry_policy"] is True for e in entries)
+    assert all(e["data"]["sha256"] == passkey.digest_json(e["data"]["settings"]) for e in entries)
 
 
 def test_approver_diff_names_what_changes():
@@ -1405,7 +1408,10 @@ def test_the_chain_counts_the_other_pinned_engagements_and_the_terminal_alone_na
         passkey.write_pin(other, [SoftAuthenticator().approver("a")], "1")
     capsys.readouterr()
     passkey.write_pin("e9", [SoftAuthenticator().approver("b")], "1")
-    assert [(e["kind"], e["data"]) for e in audit.read("e9")] == [("passkey_fresh_engagement", {"pinned_elsewhere_count": 2})]
+    # The note comes first, then the first pin itself, which the chain holds from its start.
+    noted, pinned = audit.read("e9")
+    assert (noted["kind"], noted["data"]) == ("passkey_fresh_engagement", {"pinned_elsewhere_count": 2})
+    assert (pinned["kind"], pinned["data"]["first"]) == ("passkey_pin_moved", True)
     assert b"pin-" not in Path(audit.chain_path("e9")).read_bytes()
     assert "without the passkey pin that pin-blue, pin-red on this machine have" in capsys.readouterr().err
 
@@ -1416,5 +1422,7 @@ def test_a_new_pin_beside_others_is_noted_once(capsys):
     passkey.write_pin("e1", [SoftAuthenticator().approver("a")], "1")
     passkey.write_pin("e2", [SoftAuthenticator().approver("b")], "1")
     passkey.note_fresh("e2", ["e1"])
-    assert [e["kind"] for e in audit.read("e2")] == ["passkey_fresh_engagement"]
+    # The note is written once, then the first pin itself, which the chain now holds from its start.
+    noted, moved = audit.read("e2")
+    assert (noted["kind"], moved["kind"], moved["data"]["first"]) == ("passkey_fresh_engagement", "passkey_pin_moved", True)
     assert capsys.readouterr().err.count("engagement e2 starts without the passkey pin that e1") == 1

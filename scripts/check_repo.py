@@ -320,11 +320,14 @@ KEY_PLACES = frozenset({"env", "environment", "key_file"})
 # M5-key-route K3 and the call_token file is the key route's call_token half. A third is the sign-in profile, which
 # takes a lab test account's sealed password on its standard input; the swap profile
 # and the seed profile take two, the owner's and the actor's, and the upgrade profile takes one.
+# Knight adds its signed-in workflow map and that map's variant, which take
+# the account's frame and then the call's key.
 # src/knight/toolkey.py PROFILES and src/knight/accounts.py PROFILES together are the same list, held equal by
 # tests/test_profile.py.
 STDIN_KEY_PROFILES = ("profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml",
                       "profiles/web/signin.account.yaml", "profiles/web/signin.swap.yaml", "profiles/web/signin.seed.yaml",
-                      "profiles/web/signin.upgrade.yaml")
+                      "profiles/web/signin.swaplist.yaml", "profiles/web/signin.upgrade.yaml", "profiles/web/playwright.workflow.yaml",
+                      "profiles/web/playwright.variant.yaml")
 HTTP_LANES = ("ai", "mcp", "osint", "web")
 STDIN_KEY_RULE = ("names credential_delivery, which among the profiles of a tool that speaks HTTP only "
                   f"{' and '.join(STDIN_KEY_PROFILES)} may name (decision 0043, note of 2026-11-23)")
@@ -672,6 +675,24 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
                                             and set(browser_marks) <= set(t.get("profiles") or {})):
             errors.append(f"catalog: {name} browser_profiles must be a non-empty list of profiles the tool's profiles map names")
         browser_set = {p for p in browser_marks if isinstance(p, str)} if isinstance(browser_marks, list) else set()
+        # A profile listed under disguised_profiles drives a browser made to look like a person's. The gate
+        # holds a call to one to its own signed approval and the parser writes `disguised` from the mark, so the mark
+        # lists browser profiles of the tool alone (the gate's knight-net rule reads the browser mark), each exploit
+        # class, and an emptied mark has its own reason.
+        disguised = t.get("disguised_profiles")
+        if "disguised_profiles" in t and disguised is None:
+            errors.append(f"catalog: {name} disguised_profiles is present and null, which reads as no mark at all; "
+                          "list the tool's disguised profiles under it or remove the key")
+        elif "disguised_profiles" in t and not (isinstance(disguised, list) and disguised
+                                               and all(isinstance(p, str) for p in disguised)
+                                               and set(disguised) <= browser_set):
+            errors.append(f"catalog: {name} disguised_profiles must be a non-empty list of profiles the tool's browser_profiles lists")
+        elif "disguised_profiles" in t:
+            for p in disguised:
+                cls = (t.get("profiles") or {}).get(p)
+                if cls != "exploit":
+                    errors.append(f"catalog: {name} disguised_profiles names {p}, which the tool's profiles map classes {cls}; "
+                                  "a disguised profile is exploit class, so it never runs without an approval")
         # A profile file's class and build folder must agree with the catalog: the gate classes from the catalog,
         # the harness reads the file (the rootless rule, the image), and the two must never drift.
         for lane in t["lanes"]:
@@ -732,6 +753,12 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
                 if "profiles" in marker and not (isinstance(marked, list) and marked and all(isinstance(p, str) for p in marked)
                                                  and set(marked) <= set(t.get("profiles") or {})):
                     errors.append(f"catalog: {name} staging_only profiles must be a non-empty list of profiles the tool's profiles map names")
+        # A profile listed under proposed_profiles waits for its live test: the gate refuses it. An emptied or null mark
+        # would read as no mark, so it is an error, and so is a name the tool does not have.
+        waiting = t.get("proposed_profiles")
+        if "proposed_profiles" in t and not (isinstance(waiting, list) and waiting and all(isinstance(p, str) for p in waiting)
+                                             and set(waiting) <= set(t.get("profiles") or {})):
+            errors.append(f"catalog: {name} proposed_profiles must be a non-empty list of profiles the tool's profiles map names; remove the key when none waits")
         # A profile listed under planned_profiles is classed for the gate but has no file yet, and must not have one.
         planned = t.get("planned_profiles", [])
         if not isinstance(planned, list) or not set(planned) <= set(t.get("profiles") or {}):
@@ -1124,6 +1151,36 @@ def check_parsers(errors: list[str]) -> None:
                 f"{where}: parser {p!r} has the record field {field}, which no branch of src/knight/run.py routes "
                 "(ROUTED_FIELDS)"
             )
+    check_disguised_parsers(errors, parsers.DISGUISED_PARSERS, sources)
+
+
+def check_disguised_parsers(errors: list[str], disguised_parsers: tuple[str, ...], tools: object) -> None:
+    """A parser of parsers.DISGUISED_PARSERS writes `disguised: true` on every record itself, so a profile
+    may name one only when the catalog lists the profile under its tool's disguised_profiles, and a profile so listed
+    must name one. The record's word then comes from the catalog's mark, never from the tool's output."""
+    tools = tools if isinstance(tools, dict) else {}
+    # The wrapper folders of tools with a disguised mark: a profile that builds one is a disguised browser whatever
+    # tool it names, so the catalog must list it (a Low).
+    wrappers = {str(t.get("wrapper", "")).rstrip("/") for t in tools.values()
+                if isinstance(t, dict) and t.get("disguised_profiles") not in (None, []) and t.get("wrapper")}
+    for f in under(ROOT / "profiles", "*/*.yaml"):
+        data = yaml.safe_load(f.read_text(encoding="utf-8")) or {}
+        if not isinstance(data, dict):
+            continue
+        t = tools.get(data.get("tool"))
+        marks = t.get("disguised_profiles") if isinstance(t, dict) else None
+        marked = isinstance(marks, list) and data.get("catalog_profile") in marks
+        named = data.get("parser") in disguised_parsers
+        where = f.relative_to(ROOT).as_posix()
+        if str(data.get("build", "")).rstrip("/") in wrappers and not marked:
+            errors.append(f"{where}: builds {layout.place(str(data.get('build')).rstrip('/'))}/, the wrapper of a tool the catalog marks disguised, so the "
+                          "catalog must list this profile under its tool's disguised_profiles")
+        if named and not marked:
+            errors.append(f"{where}: parser {data.get('parser')!r} writes every record disguised, so it reads only a profile "
+                          "the catalog lists under its tool's disguised_profiles")
+        elif marked and not named:
+            errors.append(f"{where}: the catalog lists this profile under its tool's disguised_profiles, so its parser is one "
+                          f"that writes every record disguised ({', '.join(disguised_parsers)})")
 
 
 def check_verification(errors: list[str]) -> None:
@@ -1414,14 +1471,14 @@ def check_authority_tls(errors: list[str]) -> None:
 # the folder a COPY makes the COPY's mode, so a first COPY --chmod=0444 into /opt/knight leaves it unenterable by the
 # image's user (the in-image pyrit proof of 2026-12-03). A profile that takes a credential
 # (credential_delivery) builds from one of them, so a secret never goes out on a client that cannot check a certificate.
-TOOL_TRUST_FOLDERS = ("agent-scan", "canary", "garak", "mcp-call", "mcpfuzz", "pyrit", "signin")
+TOOL_TRUST_FOLDERS = ("agent-scan", "browser-signin", "canary", "garak", "mcp-call", "mcpfuzz", "pyrit", "signin")
 TOOL_BUNDLE = "/opt/knight/cacert.pem"
 TOOL_BUNDLE_COPY = f"COPY cacert.pem {TOOL_BUNDLE}"
 # What turns a certificate check off, by name: a verify mode that checks nothing or not always (the ssl module's two
 # and pyOpenSSL's VERIFY_NONE), and a browser switch that ignores certificate errors. An assignment to check_hostname or
 # verify_mode, and verify=False, are refused too.
 TOOL_TLS_OFF = ("CERT_NONE", "CERT_OPTIONAL", "VERIFY_NONE")
-TOOL_BROWSER_OFF = ("--ignore-certificate-errors", "ignoreHTTPSErrors")
+TOOL_BROWSER_OFF = ("--ignore-certificate-errors", "ignoreHTTPSErrors", "ignore_https_errors")
 # Names a tool folder never refers to, called or not: the unverified context and the module default it
 # replaces, the standard library's own context maker, which takes a verify mode, certifi's store, a folder of
 # certificates in place of the pinned bundle, and __setattr__, which writes an attribute setattr's rules would not see.
@@ -2091,7 +2148,7 @@ def check_trust_roots(errors: list[str]) -> None:
 
     Every key file under config/supply/keys matches its pin and is named by a row; OPA has no row;
     every third-party catalog tool Knight builds from a folder of its own has a row, and every row names a
-    third-party catalog tool or one of Knight's own builds that is no catalog tool (supply.IN_HOUSE, 17B's D8 A, the
+    third-party catalog tool or one of Knight's own builds that is no catalog tool (supply.IN_HOUSE, the
     recording relay alone), which the catalog may not name.
     """
     table = f"{SUPPLY_DATA}/{supply.TABLE}"
@@ -2117,6 +2174,25 @@ def check_trust_roots(errors: list[str]) -> None:
             continue
         if name not in third_party:
             errors.append(f"{table}: {name} names no third-party tool in catalog/tools.yaml")
+
+
+def check_second_images(errors: list[str]) -> None:
+    """Each third-party tool's second image is the folder a person reviewed beside the tool's own:
+    config/supply/second-images.yaml holds its source hash and the SHA-256 of the files that pin the tool's base and
+    packages, and supply.second_image_difference compares them as images.ready does right before a build. No Dockerfile is
+    read here, so no spelling of one is missed; check_extra_builds, which reads them, is a help to that person."""
+    table = supply.SECOND_SHOWN
+    if table not in tracked.files(ROOT):
+        errors.append(f"{table}: missing or not tracked; it holds each second image's folder to the hash a person reviewed")
+        return
+    try:
+        supply.second_image_pins(ROOT)
+        for name in sorted(supply.SECOND_IMAGES):
+            why = supply.second_image_difference(name, supply.folder_sha256(layout.folder(name, ROOT)), ROOT)
+            if why is not None:
+                errors.append(f"{table}: {why}; a person reads the change beside {layout.place(supply.SECOND_IMAGES[name])}/ and writes the new hash")
+    except (supply.SecondImageError, supply.LockError, OSError) as exc:
+        errors.append(f"{table}: {exc}")
 
 
 def utc_today() -> dt.date:
@@ -2400,7 +2476,12 @@ def check_extra_builds(errors: list[str]) -> None:
 
     The last FROM, the image itself, names no stage and is that base. Each FROM before it names a stage and builds from
     that same base or from the Go builder containers/nmap/Dockerfile pins for the in-image wrapper (zap-active's pyyaml and wrapper
-    stages), so the image takes nothing from a third image.
+    stages), so no FROM line names a third image. FROM lines alone are read for it: a COPY --from of another
+    image, or a package an earlier RUN installs, is not seen here.
+
+    A lock that names wheels names no base (containers/browser/tool.lock): the base is then the one the wrapper
+    folder's own Dockerfile builds from, and since the wheels are what that lock holds, the folder's requirements.txt is
+    the wrapper's byte for byte and its Dockerfile installs from it by hash alone (_same_wheels).
 
     The folder holds no tool.lock of its own, so the tool is locked once and both images move to a new base together,
     and no file of a name images.STAGED stages into it, so the build copies the one file every image of the tool shares.
@@ -2427,8 +2508,12 @@ def check_extra_builds(errors: list[str]) -> None:
                 errors.append(f"{at}/{supply.LOCK}: {folder} holds its own tool lock; {name}'s image is locked once, in {lock}, so delete it")
             locks = f"the base {lock} locks"
             try:
-                base = supply.read_lock(wrapper, ROOT)["artifacts"][0]["ref"]
-            except (supply.LockError, LookupError, TypeError) as exc:
+                first = supply.read_lock(wrapper, ROOT)["artifacts"][0]
+                if "ref" not in first:
+                    locks = f"the base {layout.place(wrapper)}/Dockerfile builds from"
+                    errors.extend(_same_wheels(folder, wrapper))
+                base = first["ref"] if "ref" in first else _last_base(wrapper)
+            except (supply.LockError, LookupError, TypeError, OSError, UnicodeDecodeError) as exc:
                 errors.append(f"{at}/Dockerfile: cannot read {lock} to compare its base: {exc}")
                 continue
             try:
@@ -2447,6 +2532,28 @@ def check_extra_builds(errors: list[str]) -> None:
             for m in staged_froms[:-1]:
                 if m is not None and m["ref"] not in (base, go):
                     errors.append(f"{at}/Dockerfile: its stage {m['stage']} builds from {m['ref']}, which is neither {locks} nor the Go builder containers/nmap/Dockerfile pins")
+
+
+def _last_base(folder: str) -> str:
+    """The image a build folder's Dockerfile builds from in its last FROM line. A file with none is a LookupError."""
+    text = (layout.folder(folder, ROOT) / "Dockerfile").read_text(encoding="utf-8")
+    found = [m["ref"] for m in map(supply.FROM_LINE.fullmatch, map(str.strip, text.splitlines())) if m is not None]
+    if not found:
+        raise LookupError(f"{layout.place(folder)}/Dockerfile has no FROM line")
+    return str(found[-1])
+
+
+def _same_wheels(folder: str, wrapper: str) -> list[str]:
+    """Where an extra build's Python packages could differ from its wrapper folder's, whose tool lock names wheels: a
+    requirements.txt that is not the wrapper's byte for byte, or a pip install that does not hold them to it by hash."""
+    name = "requirements.txt"
+    files = [layout.folder(each, ROOT) / name for each in (folder, wrapper)]
+    for path in files:
+        if path.is_symlink() or not path.is_file():
+            return [f"{rel(path)}: missing, or a link; {folder} installs the packages {layout.place(wrapper)}/{name} pins"]
+    if files[0].read_bytes() != files[1].read_bytes():
+        return [f"{layout.place(folder)}/{name}: differs from {layout.place(wrapper)}/{name}, whose wheels {layout.place(wrapper)}/{supply.LOCK} locks; copy it"]
+    return supply._hashed_tree(layout.folder(folder, ROOT))
 
 
 def _go_builder() -> str | None:
@@ -2714,6 +2821,53 @@ def check_browser_sandbox(errors: list[str]) -> None:
             for m in SANDBOX_OFF.finditer(line):
                 errors.append(f"{name}:{number}: {m.group(0)} turns Chromium's own sandbox off; the browser launches with "
                               "chromium_sandbox=True and no switch that disables it")
+
+
+# --- the disguise packages ----------------------------------------------------------
+
+# The Python packages whose purpose is disguise: patchright, a Playwright driver built to go undetected, and
+# browserforge with the fingerprint data it reads. A build folder that pins one is the wrapper of a catalog tool with a
+# disguised_profiles mark, so the gate holds every call to it to its own signature (policy/gate.rego, disguised_call).
+DISGUISE_PACKAGES = frozenset({"patchright", "browserforge", "apify-fingerprint-datapoints"})
+# The folders that pin one with no mark, each with why. The owner's call replaces Scrapling's fetcher and spider.
+DISGUISE_EXCEPTIONS = {
+    "crawler": ("Scrapling's fetchers extra brings patchright and browserforge, imported at every crawl and called by "
+                "none (docs/engineering/known-gaps.md, the crawler's disguise packages row)"),
+}
+
+
+def _package_name(line: str) -> str:
+    """A requirement line's package name as pip compares it: lower case, runs of -, _ and . as one -."""
+    name = re.split(r"[=<>!~;\[ ]", line.strip(), maxsplit=1)[0]
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def check_disguise_packages(errors: list[str]) -> None:
+    """No build folder pins a disguise package unless it is the wrapper of a catalog tool with a disguised_profiles
+    mark, or one of DISGUISE_EXCEPTIONS."""
+    try:
+        tools = (yaml.safe_load((ROOT / "catalog/tools.yaml").read_text(encoding="utf-8")) or {})["catalog"]["tools"]
+    except (OSError, KeyError, TypeError, yaml.YAMLError):
+        return
+    # Any mark that is not null and not an empty list, as the gate reads one (a Low).
+    marked = {str(t.get("wrapper", "")).rstrip("/") for t in tools.values()
+              if isinstance(t, dict) and t.get("disguised_profiles") not in (None, [])}
+    for name in sorted(tracked.files(ROOT)):
+        held, _, file = name.rpartition("/")
+        folder = layout.short(held)
+        # A folder one deep at the top is read too: nothing builds from one, and none may bring such a package back there.
+        if not file.endswith(("requirements.txt", "requirements.in")) or not held or (folder is None and "/" in held):
+            continue
+        if folder is not None and (folder in marked or folder in DISGUISE_EXCEPTIONS):
+            continue
+        text = (ROOT / name).read_text(encoding="utf-8")
+        found = sorted({_package_name(line) for line in text.splitlines()
+                        if line.strip() and not line.lstrip().startswith(("#", "--"))} & DISGUISE_PACKAGES)
+        for package in found:
+            message = (f"{held}/{file.removesuffix('.in').removesuffix('.txt')}.txt: {package} is a disguise package, so {held}/ must be the wrapper of "
+                       "a catalog tool whose disguised_profiles mark holds its calls to their own signature")
+            if message not in errors:
+                errors.append(message)
 
 
 # --- recommended local models (decision 0017, point 5) ----------------------
@@ -2998,8 +3152,10 @@ LIVE_RUN_DUMP = re.compile(re.escape("timeout --signal=ABRT --kill-after=60 2520
                            + "(?:" + re.escape(" -o tmp_path_retention_policy=all") + ")?")
 # Live modules whose step must print short tracebacks: pytest's long form prints each frame's
 # arguments, and the frames of the lab account test, of the swap test beside it and of the WebSocket test, hold the
-# lab's seeded accounts. The WebSocket test runs in lab-3, whose step prints short tracebacks for it.
-SHORT_TRACEBACK_MODULES = ("tests/live/test_accounts_live.py", "tests/live/test_swap_live.py", "tests/live/test_websocket_live.py")
+# lab's seeded accounts. The WebSocket test runs in lab-3, whose step prints short tracebacks for it, and
+# the signed-in workflow browser's in lab-5, whose step does the same.
+SHORT_TRACEBACK_MODULES = ("tests/live/test_accounts_live.py", "tests/live/test_swap_live.py", "tests/live/test_websocket_live.py",
+                           "tests/live/test_workflow_live.py", "tests/live/test_seed_live.py")
 # The live module that runs knight tools install for itself (tests/test_livelab.py INSTALLS_ITSELF). An install builds
 # every debut image again (images.ready with installing set), which may move a tag to another image id, while every
 # other live module in the pytest process carries the ids the session's first install recorded (tests/livelab.py
@@ -8193,9 +8349,11 @@ def run(args: argparse.Namespace) -> int:
     check_tool_locks(errors)
     check_copyleft_source(errors)
     check_extra_builds(errors)
+    check_second_images(errors)
     check_seccomp(errors)
     check_techniques(errors)
     check_browser_sandbox(errors)
+    check_disguise_packages(errors)
     check_authority_tls(errors)
     check_tool_trust(errors)
     check_models(errors)

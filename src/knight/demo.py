@@ -476,7 +476,7 @@ def _replay(bundle: Bundle, home: Path, out: Path, show: Callable[[str], None]) 
         show(f"the {tier} report lints as signed: every claim resolves to an audit chain entry and its evidence")
     try:
         key_doc = metrics.load_key(gate.repo_root().joinpath(*ANSWER_KEY))
-        doc = metrics.compute(ENGAGEMENT, key_doc, head["seq"], public_key=pub)
+        doc = metrics.compute(ENGAGEMENT, key_doc, head["seq"], public_key=pub, verified_scope=verified)
         raw_metrics = metrics.render(doc)
     except metrics.MetricsError as exc:
         raise DemoError("the demo's metrics cannot be read against the lab answer key") from exc

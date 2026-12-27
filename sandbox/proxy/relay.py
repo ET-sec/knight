@@ -49,6 +49,24 @@ whose head went upstream before the browser closed its connection keeps its entr
 whose reply the browser left before its end. The
 `_proxy` block holds the counts, every refusal and whether the call failed.
 
+The workflow mode: --workflow, with
+--pass-credentials and --signin-path, the mode of a signed-in workflow map, where the browser carries the test account's
+session on every request. Before it listens the relay reads one frame from its standard input, the call's key: a four
+byte big-endian length of exactly KEY_BYTES, then the key's KEY_BYTES bytes, which the harness makes and also feeds the
+browser (containers/browser-signin/workflow.py), and never puts in an argument, the environment, a file, a record or a chain entry. A
+short or longer frame ends the relay with call_failed before it listens. With the key, every digest the capture keeps
+is a keyed one, HMAC-SHA256 under the key, in place of a plain SHA-256: each body's, each head's header lines, a
+refused reply's raw header block, and a websocket's two streams, so a holder of the capture cannot test a guess at a
+short session against the digest of its Cookie line. The capture names it (`_proxy.keyed`). Each entry's `url` keeps
+the path alone, with its query and fragment cut and each segment cut at its semicolon, so a token in a query or a
+;jsessionid= path parameter is not kept. The POST of the scope's sign-in path, which carries the account's user name
+and password, keeps a null length (`bodySize` and the body's `_size`), since with the scope's field names its length
+would give the password's, and its body's bytes are left out of the counts' bytes_to_target, which would give it too;
+only its head, whose Content-Length still says how many digits the length has, is counted. After the key frame,
+closing standard input is the stop, as in every mode, and any byte after the key frame fails the call (call_failed).
+The key is zeroed when the relay stops, though the HMAC objects made from it hold their own copies until they are
+freed.
+
 A timeout reading the target is a refusal of its own, upstream_failed
 with shape timeout, on the cut path, never an end of the reply, and so is a reset in the middle of a reply, with
 shape reset. A browser that hangs up in the middle of a reply leaves its entry marked browser_gone,
@@ -82,6 +100,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -123,6 +142,19 @@ DRAIN_SECONDS = 1.0
 DRAIN_BYTES = 1024 * 1024
 MARKER_RE = re.compile(r"[A-Za-z0-9._~-]{8,512}")
 MARKER_SHOWN = "[marker]"
+# The workflow mode's key (containers/browser-signin/workflow.py KEY_BYTES; the harness makes it, 32 random bytes a call) and the four byte
+# big-endian length its one frame on standard input starts with.
+KEY_BYTES = 32
+KEY_HEADER = 4
+# The sign-in path the workflow mode keeps no body length for: the scope schema's sign-in path and signin.py's
+# SIGNIN_PATH, at most 256 characters.
+SIGNIN_PATH = re.compile(r"/(\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*/?)?")
+SIGNIN_PATH_MAX = 256
+# What the workflow mode keeps of a Content-Type (type_alone), and the methods it keeps as sent; any other is kept as
+# METHOD_OTHER, since a page can write any token there.
+TYPE_RE = re.compile(r"[A-Za-z0-9!#$&^_.+-]{1,64}/[A-Za-z0-9!#$&^_.+-]{1,64}")
+METHODS_KEPT = frozenset({b"GET", b"HEAD", b"POST", b"PUT", b"PATCH", b"DELETE", b"OPTIONS", b"TRACE", b"CONNECT"})
+METHOD_OTHER = "OTHER"
 # The mode the relay runs in: read-only unless the command line names the other; relaycall.MODE is the first.
 MODES = ("read_only", "pass_credentials")
 # The words a relay may end with in place of done: relaycall.ERRORS, held equal by tests/test_proxy.py.
@@ -226,7 +258,7 @@ def reset_shape(event: h11.InformationalResponse | h11.Response) -> str | None:
 def entry_max() -> int:
     """The most bytes one entry and its refusal can take in the capture: every text at its cut, each character one
     that JSON writes as six, and every number at its widest."""
-    exchange = Exchange(tunnel=True)
+    exchange = Exchange(tunnel=True, key=None)
     exchange.method = "\ufffd" * METHOD_MAX
     exchange.url = "\xff" * URL_MAX
     exchange.url_sha256, exchange.url_size = "0" * 64, 2**62
@@ -277,6 +309,24 @@ def raw_head(raw: bytes) -> bytes:
     """The header block of bytes h11 refused: what it consumed when it read the head, or up to the first empty line."""
     match = HEAD_END.search(raw)
     return raw[:match.end()] if match else raw[:HEAD_MAX]
+
+
+def hasher(key: bytes | bytearray | None) -> Any:
+    """A digest to feed: a plain SHA-256 with no key, and HMAC-SHA256 under `key` in the workflow mode."""
+    return hashlib.sha256() if key is None else hmac.new(key, digestmod=hashlib.sha256)
+
+
+def hexdigest(key: bytes | bytearray | None, data: bytes) -> str:
+    h = hasher(key)
+    h.update(data)
+    return str(h.hexdigest())
+
+
+def path_alone(url: str) -> str:
+    """`url` with its query and fragment cut and each segment cut at its first semicolon, as the workflow mode keeps
+    every entry's, so a session in a ;jsessionid= path parameter is not kept."""
+    head = url.split("?", 1)[0].split("#", 1)[0]
+    return "/".join(segment.split(";", 1)[0] for segment in head.split("/"))
 
 
 class Origin(NamedTuple):
@@ -344,8 +394,11 @@ class Side:
 class Exchange:
     """One request and its reply as the capture keeps them: digests and lengths, no text of any body."""
 
-    def __init__(self, tunnel: bool) -> None:
+    def __init__(self, tunnel: bool, key: bytes | bytearray | None) -> None:
         self.tunnel = tunnel
+        self.key = key
+        # The POST of the workflow mode's sign-in path, whose length the capture does not keep.
+        self.signin = False
         self.started = now()
         self.t0 = time.monotonic()
         self.method = ""
@@ -356,14 +409,14 @@ class Exchange:
         self.url_size: int | None = None
         self.request_mime = ""
         self.has_body = False
-        self.request_body = hashlib.sha256()
+        self.request_body = hasher(key)
         self.request_size = 0
         self.sent: float | None = None
         self.head_at: float | None = None
         self.status = 0
         self.response_headers: str | None = None
         self.response_mime = ""
-        self.response_body = hashlib.sha256()
+        self.response_body = hasher(key)
         self.response_size = 0
         self.raw_header: bytes | None = None
         self.refused: str | None = None
@@ -371,32 +424,35 @@ class Exchange:
 
     def set_url(self, url: str) -> None:
         """The URL as the capture keeps it: cut at URL_MAX, and when cut with the SHA-256 and the length of the whole
-        one (its characters as Latin-1 bytes), so a URL past the cut is never kept as if whole."""
+        one (its characters as Latin-1 bytes), so a URL past the cut is never kept as if whole. In the
+        workflow mode the digest is keyed, as every other one is, since the address can hold the session, and a plain one
+        would let whoever holds the capture test a guess at it."""
         self.url = url[:URL_MAX]
         cut = len(url) > URL_MAX
-        self.url_sha256 = hashlib.sha256(url.encode("latin-1", "replace")).hexdigest() if cut else None
+        self.url_sha256 = hexdigest(self.key, url.encode("latin-1", "replace")) if cut else None
         self.url_size = len(url) if cut else None
 
     def har(self) -> dict[str, Any]:
         end = time.monotonic()
         sent = self.sent if self.sent is not None else end
         head_at = self.head_at if self.head_at is not None else end
+        size = None if self.signin else self.request_size
         request: dict[str, Any] = {
-            "method": self.method, "url": self.url, "httpVersion": "HTTP/1.1", "cookies": [], "headers": [],
-            "queryString": [], "headersSize": -1, "bodySize": self.request_size,
-            "_headers_sha256": self.request_headers}
+            "method": self.method, "url": self.url if self.key is None else path_alone(self.url),
+            "httpVersion": "HTTP/1.1", "cookies": [], "headers": [], "queryString": [], "headersSize": -1,
+            "bodySize": size, "_headers_sha256": self.request_headers}
         if self.url_sha256 is not None:
             request["_url_sha256"], request["_url_size"] = self.url_sha256, self.url_size
         if self.has_body:
             request["postData"] = {"mimeType": self.request_mime, "_sha256": self.request_body.hexdigest(),
-                                   "_size": self.request_size}
+                                   "_size": size}
         response: dict[str, Any] = {
             "status": self.status, "statusText": "", "httpVersion": "HTTP/1.1", "cookies": [], "headers": [],
             "content": {"size": self.response_size, "mimeType": self.response_mime,
                         "_sha256": self.response_body.hexdigest(), "_size": self.response_size},
             "redirectURL": "", "headersSize": -1, "bodySize": self.response_size,
             "_headers_sha256": self.response_headers,
-            "_raw_header_sha256": None if self.raw_header is None else hashlib.sha256(self.raw_header).hexdigest(),
+            "_raw_header_sha256": None if self.raw_header is None else hexdigest(self.key, self.raw_header),
             "_raw_header_size": None if self.raw_header is None else len(self.raw_header)}
         entry: dict[str, Any] = {
             "startedDateTime": self.started, "time": round((end - self.t0) * 1000, 3), "request": request,
@@ -411,8 +467,17 @@ class Exchange:
         return entry
 
 
-def header_lines(head: bytes) -> str:
-    return hashlib.sha256(head[head.index(b"\r\n") + 2:]).hexdigest()
+def type_alone(kind: str) -> str:
+    """A Content-Type's type and subtype, lower case, as the workflow mode keeps it: its parameters are text the page or
+    the target chose, which can hold the session. Empty for one out of form."""
+    head = kind.split(";", 1)[0].strip()
+    return head.lower() if TYPE_RE.fullmatch(head) else ""
+
+
+def header_lines(head: bytes, key: bytes | bytearray | None) -> str:
+    """The digest of a head's header lines, keyed with `key`, or plain in read only mode, whose key is None. It has no
+    default: a caller that forgot it would write a plain digest of a head that may hold a session."""
+    return hexdigest(key, head[head.index(b"\r\n") + 2:])
 
 
 def end_to_end(headers: Iterable[tuple[bytes, bytes]], keep_upgrade: bool = False) -> list[tuple[bytes, bytes]]:
@@ -608,12 +673,15 @@ class Session:
         the type is written as [marker] here, where the entry is first filled, so a request refused before the mode's
         own check (another authority, a Host that does not match, HTTP 1.0, a `CONNECT` elsewhere) keeps no marker's
         bytes in the capture either."""
-        exchange = Exchange(tunnel=self.tunnel)
+        exchange = Exchange(tunnel=self.tunnel, key=self.relay.key)
         markers = self.relay.markers if self.relay.read_only else ()
         kind = next((value for name, value in request.headers if name == b"content-type"), b"")
         exchange.method = shown(request.method.decode("ascii", "replace"), markers)[:METHOD_MAX]
         exchange.set_url(shown(request.target.decode("latin-1"), markers))
         exchange.request_mime = shown(kind.decode("latin-1"), markers)[:MIME_MAX]
+        if self.relay.key is not None:
+            exchange.method = exchange.method if request.method in METHODS_KEPT else METHOD_OTHER
+            exchange.request_mime = type_alone(exchange.request_mime)
         exchange.has_body = any(name in (b"content-length", b"transfer-encoding") for name, _ in request.headers)
         return exchange
 
@@ -647,6 +715,7 @@ class Session:
         exchange = self.exchange
         assert exchange is not None
         exchange.set_url(self.relay.origin.url + path.decode("latin-1"))
+        exchange.signin = self.relay.signin_post(request.method, path)
         if not self.relay.take():
             raise Refused("request_refused", "knight", self.relay.failed or "request_cap", "browser", 502)
         self.took = True
@@ -662,7 +731,8 @@ class Session:
                 if isinstance(event, h11.Data):
                     exchange.request_body.update(event.data)
                     exchange.request_size += len(event.data)
-                    self.send_up(up, h11.Data(data=event.data))
+                    # The sign-in body's bytes are left out of bytes_to_target, which would give its length (B6).
+                    self.send_up(up, h11.Data(data=event.data), counted=not exchange.signin)
                 elif isinstance(event, h11.EndOfMessage):
                     self.send_up(up, h11.EndOfMessage())
             if isinstance(batch[-1][0], h11.EndOfMessage):
@@ -750,17 +820,19 @@ class Session:
                 if event.status_code == 101:
                     exchange.status = 101
                     exchange.head_at = time.monotonic()
-                    exchange.response_headers = header_lines(head)
+                    exchange.response_headers = header_lines(head, self.relay.key)
             elif isinstance(event, h11.Response):
                 head = written(self.browser.conn, h11.Response(
                     status_code=event.status_code, headers=end_to_end(event.headers.raw_items()), reason=event.reason))
                 out += head
                 exchange.status = event.status_code
                 exchange.head_at = time.monotonic()
-                exchange.response_headers = header_lines(head)
-                # The target's text, so in read-only mode a marker in it is written as [marker].
-                kind = next((value for name, value in event.headers if name == b"content-type"), b"")
-                exchange.response_mime = shown(kind.decode("latin-1"), self.relay.markers if self.relay.read_only else ())[:MIME_MAX]
+                exchange.response_headers = header_lines(head, self.relay.key)
+                # The target's text, so in read-only mode a marker in it is written as [marker], and in
+                # the workflow mode its type and subtype alone are kept (type_alone).
+                kind = next((value for name, value in event.headers if name == b"content-type"), b"").decode("latin-1")
+                exchange.response_mime = (shown(kind, self.relay.markers if self.relay.read_only else ())[:MIME_MAX]
+                                          if self.relay.key is None else type_alone(kind))
             elif isinstance(event, h11.Data):
                 exchange.response_body.update(event.data)
                 exchange.response_size += len(event.data)
@@ -772,7 +844,7 @@ class Session:
     def splice(self, up: Side, exchange: Exchange) -> None:
         """A websocket after its 101: the bytes pass both ways unchanged and are kept by digest and length."""
         self.relay.count("socket_channels", 1)
-        to_target, to_browser = hashlib.sha256(), hashlib.sha256()
+        to_target, to_browser = hasher(self.relay.key), hasher(self.relay.key)
         sizes = {"sent": 0, "received": 0}
         pairs = {self.browser.sock: (up.sock, to_target, "sent"), up.sock: (self.browser.sock, to_browser, "received")}
         try:
@@ -900,7 +972,7 @@ class Session:
         self.up = Side(h11.CLIENT, sock)
         return self.up
 
-    def send_up(self, up: Side, event: h11.Event) -> None:
+    def send_up(self, up: Side, event: h11.Event, counted: bool = True) -> None:
         try:
             data = up.conn.send(event)
         except h11.LocalProtocolError:
@@ -908,12 +980,13 @@ class Session:
         if data is None:
             return
         if isinstance(event, h11.Request) and self.exchange is not None:
-            self.exchange.request_headers = header_lines(data)
+            self.exchange.request_headers = header_lines(data, self.relay.key)
         try:
             up.sock.sendall(data)
         except OSError:
             raise Refused("upstream_failed", "knight", "send", "target", 502) from None
-        self.relay.count("bytes_to_target", len(data))
+        if counted:
+            self.relay.count("bytes_to_target", len(data))
 
     def close_up(self) -> None:
         if self.up is not None:
@@ -968,8 +1041,17 @@ class Relay:
     """The listener, its sessions and the capture they share."""
 
     def __init__(self, origin: Origin, address: str, listen_port: int = DEFAULT_LISTEN_PORT, read_only: bool = True,
-                 markers: Iterable[str] = (), out: BinaryIO | None = None, max_requests: int | None = None) -> None:
+                 markers: Iterable[str] = (), out: BinaryIO | None = None, max_requests: int | None = None,
+                 key: bytearray | None = None, signin_path: str | None = None) -> None:
         self.origin = origin
+        # The workflow mode: a key of KEY_BYTES and the sign-in path, together and only with --pass-credentials.
+        if (key is None) != (signin_path is None) or (key is not None and (read_only or len(key) != KEY_BYTES)):
+            raise ValueError(f"the workflow mode takes a key of {KEY_BYTES} bytes and a sign-in path, and runs only "
+                             "with --pass-credentials")
+        if signin_path is not None and not (len(signin_path) <= SIGNIN_PATH_MAX and SIGNIN_PATH.fullmatch(signin_path)):
+            raise ValueError("the sign-in path is the scope's: one / and then letters, digits and . _ ~ -")
+        self.key = key
+        self.signin_path = None if signin_path is None else signin_path.encode("ascii")
         self.read_only = read_only
         self.mode = MODES[0] if read_only else MODES[1]
         texts = tuple(markers)
@@ -1010,6 +1092,10 @@ class Relay:
         self.port = 0
         self.started = ""
         self.stopped = False
+
+    def signin_post(self, method: bytes, path: bytes) -> bool:
+        """Whether a request is the workflow mode's POST of the scope's sign-in path, its query cut."""
+        return self.signin_path is not None and method == b"POST" and path.split(b"?", 1)[0] == self.signin_path
 
     def start(self) -> None:
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1149,7 +1235,7 @@ class Relay:
         self.event({"refused": refused.refusal, "shape": refused.shape})
         item = {"refusal": refused.refusal, "who": refused.who, "shape": refused.shape,
                 "direction": refused.direction, "tunnel": tunnel, "time": now(), "entry": index,
-                "_raw_header_sha256": None if raw is None else hashlib.sha256(raw).hexdigest(),
+                "_raw_header_sha256": None if raw is None else hexdigest(self.key, raw),
                 "_raw_header_size": None if raw is None else len(raw)}
         size = sized(item)
         with self.lock:
@@ -1179,6 +1265,8 @@ class Relay:
         for thread in threads:
             thread.join()
         self.hand_on()
+        if self.key is not None:
+            self.key[:] = bytes(len(self.key))
 
     def har(self) -> dict[str, Any]:
         with self.lock:
@@ -1186,6 +1274,7 @@ class Relay:
                 "version": "1.2", "creator": dict(CREATOR), "pages": [], "entries": list(self.entries),
                 "_proxy": {"origin": self.origin.url, "address": self.address, "started": self.started,
                            "ended": now(), "failed": self.failed, "read_only": self.read_only,
+                           "keyed": self.key is not None,
                            "markers": len(self.markers), "counts": dict(self.counts),
                            "refusals": list(self.refusals)}}}
 
@@ -1258,6 +1347,36 @@ def name_arg(value: str) -> str:
     return value
 
 
+def signin_path_arg(value: str) -> str:
+    if len(value) > SIGNIN_PATH_MAX or not SIGNIN_PATH.fullmatch(value):
+        raise argparse.ArgumentTypeError("the scope's sign-in path: one / and then letters, digits and . _ ~ -")
+    return value
+
+
+def read_key(fd: int) -> bytearray | None:
+    """The workflow mode's one frame on standard input: KEY_HEADER bytes of big-endian length, which must be KEY_BYTES,
+    then the key. None for a short frame or another length; the bytes read are zeroed then. Read with os.read alone,
+    as the stop's watch reads the rest, so no buffer holds bytes past the frame."""
+    header = _read_exact(fd, KEY_HEADER)
+    if header is None or int.from_bytes(header, "big") != KEY_BYTES:
+        return None
+    return _read_exact(fd, KEY_BYTES)
+
+
+def _read_exact(fd: int, n: int) -> bytearray | None:
+    got = bytearray()
+    while len(got) < n:
+        try:
+            part = os.read(fd, n - len(got))
+        except OSError:
+            part = b""
+        if not part:
+            got[:] = bytes(len(got))
+            return None
+        got += part
+    return got
+
+
 def marker_arg(value: str) -> str:
     if not MARKER_RE.fullmatch(value):
         raise argparse.ArgumentTypeError("8 to 512 of letters, digits and . _ ~ -")
@@ -1283,6 +1402,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--pass-credentials", action="store_true")
     parser.add_argument("--marker", action="append", type=marker_arg)
     parser.add_argument("--max-requests", type=cap_arg, default=None)
+    parser.add_argument("--workflow", action="store_true")
+    parser.add_argument("--signin-path", type=signin_path_arg)
     args = parser.parse_args(argv)
     # No list as the default: argparse would append to that one list on every parse.
     args.marker = args.marker or []
@@ -1290,6 +1411,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--marker is refused with --pass-credentials")
     if len(args.marker) > MAX_MARKERS:
         parser.error(f"at most {MAX_MARKERS} markers")
+    if args.workflow and not (args.pass_credentials and args.signin_path):
+        parser.error("--workflow takes --pass-credentials and --signin-path")
+    if args.signin_path and not args.workflow:
+        parser.error("--signin-path is taken only with --workflow")
     return args
 
 
@@ -1297,8 +1422,13 @@ def main(argv: list[str] | None = None) -> int:
     """Run until standard input closes, or SIGTERM or SIGINT; the frames go to standard output (see the docstring)."""
     args = parse_args(argv)
     out = sys.stdout.buffer
-    relay = Relay(Origin(args.scheme, args.name, args.port), args.address, args.listen_port,
-                  read_only=not args.pass_credentials, markers=args.marker, out=out, max_requests=args.max_requests)
+    origin = Origin(args.scheme, args.name, args.port)
+    key = read_key(0) if args.workflow else None
+    if args.workflow and key is None:
+        Relay(origin, args.address, args.listen_port, read_only=False, out=out).end("call_failed")
+        return 1
+    relay = Relay(origin, args.address, args.listen_port, read_only=not args.pass_credentials, markers=args.marker,
+                  out=out, max_requests=args.max_requests, key=key, signin_path=args.signin_path)
     done = threading.Event()
     signalled = False
 
@@ -1309,10 +1439,13 @@ def main(argv: list[str] | None = None) -> int:
         signalled = True
 
     def watch() -> None:
-        # The harness stops the relay by closing its standard input, as sandbox/egress/serve.py is stopped.
+        # The harness stops the relay by closing its standard input, as sandbox/egress/serve.py is stopped. In the workflow
+        # mode standard input holds the key frame and nothing after it, so any byte after it fails the call (B5).
         try:
             while os.read(0, 4096):
-                pass
+                if key is not None:
+                    relay.fail("call_failed")
+                    break
         except OSError:
             pass
         done.set()

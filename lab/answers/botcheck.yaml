@@ -1,0 +1,26 @@
+# The answer key for the bot check page: lab/botcheck/server.py at botcheck.lab.test, started
+# by its compose profile `botcheck`, which only tests/live/test_stealth_live.py names. Version 1, every value tied by
+# tests/test_botcheck.py to the one place it comes from: the host and port from the compose service and the server's
+# PORT, the pages from its PAGES, each title from its constants, and each sign from SERVER_SIGNS and CLIENT_SIGNS.
+#
+# The server refuses a page, 403 with the refused title, when its request shows a server sign. A page it serves carries
+# the check's script, which sets the human or the bot title by the client signs and reports them with one GET of
+# /verdict. So a client that runs no script reads the unchecked title, a headless browser that names itself is refused,
+# and only a browser that shows no sign reads human. The verdict per tool is what the live test holds each call to.
+#
+# It is a regression key for this lab, with fixed rules; it makes no claim about any real site's bot check.
+version: 1
+host: botcheck.lab.test
+port: 8080
+scheme: http
+pages: ["/", "/login"]
+# The live cases' pages, from the server's CASES: past the crawl's request cap, a page that sets a
+# cookie, and one that hangs past a step.
+cases: {cap: "/many", cookie: "/cookie", hung: "/hung"}
+titles: {unchecked: "botcheck: unchecked", refused: "botcheck: refused", human: "botcheck: human", bot: "botcheck: bot"}
+server_signs: [not_a_browser, headless_agent, headless_hint, no_language]
+client_signs: [webdriver, headless_agent]
+verdicts:
+  - {tool: scrapling, profile: fetch, human: false}
+  - {tool: playwright, profile: browse, human: false}
+  - {tool: stealth, profile: crawl, human: true}

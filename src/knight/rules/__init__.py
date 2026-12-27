@@ -1,5 +1,5 @@
-"""The rule sets a plan can name, by id. This version holds web-1, ai-1, ai-2, mcp-1 and verify-ai-1, and plans with
-web-1 unless told otherwise. verify-ai-1 plans no choice: it holds the calls of one knight verify --ai run
+"""The rule sets a plan can name, by id. This version holds web-1, ai-1, ai-2, mcp-1, verify-ai-1, web-2 and web-3, and
+plans with web-1 unless told otherwise. verify-ai-1 plans no choice: it holds the calls of one knight verify --ai run
 (rules/verify_ai_1.py).
 
 A rule set is the job rule that proposes jobs for one target, the score that ranks them, the planner weights the
@@ -17,7 +17,11 @@ first it declares (web-1's is rules/web_1_set.py), and so does the code that app
 job rule applies its cap itself, and its advisor filter holds the advisor's proposals to it. plan.compute runs the job
 rule, the score and the advisor filter as the entry names them; this package runs none of a set's code and applies no
 cap. `register` refuses an id already held, so no set can be replaced under a name a recorded plan names, and refuses
-a set that could run code no plan hashes or that differs from its own module's entry. This package itself is in no
+a set that could run code no plan hashes or that differs from its own module's entry. A set may name a ranking of its
+own (`rank`), from a module it declares, which plan.compute calls in place of knight.rules.common._rank; a set that
+names none ranks with common, as every set before the field did. An entry that leaves a field out holds that field to
+its default, so the frozen sets' entries, written before such a field existed, stay what they were, and a set that
+gives a left-out field anything else is refused. This package itself is in no
 plan's hash, so an edit to it is reviewed as code. A set is never edited once it is frozen: a change to any module it
 declares fails tests/test_rules_hashing.py naming the module, and belongs in a new set with a new id.
 """
@@ -25,10 +29,10 @@ declares fails tests/test_rules_hashing.py naming the module, and belongs in a n
 from __future__ import annotations
 
 import sys
-from dataclasses import dataclass, fields
+from dataclasses import MISSING, dataclass, fields
 from typing import Any, Callable
 
-from knight.rules import ai_1_set, ai_2_set, mcp_1_set, verify_ai_1_set, web_1_set
+from knight.rules import ai_1_set, ai_2_set, mcp_1_set, verify_ai_1_set, web_1_set, web_2_set, web_3_set
 from knight.rules.caps import CapKey
 from knight.rules.common import JobRule, Score
 
@@ -38,6 +42,9 @@ Weights = Callable[[Any], dict[str, Any]]
 # A rule set's advisor filter: called with the ranking and the failed jobs, after the ranking, it gives the ranking
 # with the advisor's proposals held to the set's own checks. web-1's passes the ranking through.
 AdvisorFilter = Callable[[dict[str, Any], list[dict[str, Any]]], dict[str, Any]]
+# A rule set's own ranking: called as common._rank is, with the recorded scope, done jobs, weights, nodes, advisor
+# proposals, failed jobs and hashes, and the set's job rule and score by keyword, it gives the ranked candidates.
+Rank = Callable[..., dict[str, Any]]
 
 
 class RuleSetError(Exception):
@@ -63,6 +70,9 @@ class RuleSet:
     # are data register checks; nothing reads them to plan. web-1 sets neither, its crawl cap is its own code.
     failure_cap: int | None = None
     cap_key: CapKey | None = None
+    # The set's own ranking, in place of common._rank, when it needs rows common does not build (web-2's accounts).
+    # None ranks with common._rank. No frozen set's entry names it, so each of those holds it at None.
+    rank: Rank | None = None
 
 
 RULE_SETS: dict[str, RuleSet] = {}
@@ -80,6 +90,7 @@ def register(rule_set: RuleSet) -> None:
     key from a module the set does not declare, or that is not the very object its module holds under its
     name, such as a closure, a lambda or a function that claims another module or name; a cap number that FAILURE_CAP
     in the set's own module, the first it declares, does not hold; and a set that differs from the entry SET there.
+    A ranking is code like the job rule, held to the same checks. The entry is held by `_entry_holds`.
     """
     if rule_set.id in RULE_SETS:
         raise RuleSetError(f"rule set {rule_set.id!r} is already registered")
@@ -90,7 +101,7 @@ def register(rule_set: RuleSet) -> None:
         raise RuleSetError(f"rule set {rule_set.id!r} caps failures and does not declare knight.rules.caps, the code that applies the cap")
     if cap is None and "knight.rules.caps" in rule_set.modules:
         raise RuleSetError(f"rule set {rule_set.id!r} declares knight.rules.caps and sets no failure cap; a set that caps names its cap and key in its entry")
-    for field in ("jobs", "score", "advisor_filter", "weights", "cap_key"):
+    for field in ("jobs", "score", "advisor_filter", "weights", "cap_key", "rank"):
         code = getattr(rule_set, field)
         if code is None:
             continue
@@ -105,10 +116,29 @@ def register(rule_set: RuleSet) -> None:
         held = getattr(sys.modules.get(own), "FAILURE_CAP", None)
         if held != cap or type(held) is not int:
             raise RuleSetError(f"rule set {rule_set.id!r} caps failures at {cap} and FAILURE_CAP in its own module {own} is {held!r}")
-    entry = {f.name: getattr(rule_set, f.name) for f in fields(rule_set) if f.name != "frozen"}
-    if getattr(sys.modules.get(own), "SET", None) != entry:
+    if not _entry_holds(rule_set, getattr(sys.modules.get(own), "SET", None)):
         raise RuleSetError(f"rule set {rule_set.id!r} differs from the entry SET in its own module {own}, so the plan's rules_sha256 would not cover it")
     RULE_SETS[rule_set.id] = rule_set
+
+
+def _entry_holds(rule_set: RuleSet, entry: Any) -> bool:
+    """Whether an entry SET holds this set: a dict naming only the set's fields but the frozen table, equal to the set
+    in each field it names, and each field it leaves out one with a default that the set holds as that very object.
+
+    Every field added since the five frozen entries were written defaults to None, so an entry that leaves one out still
+    says it, and its module's hash covers that; a set that gives such a field anything else differs from its entry."""
+    if not isinstance(entry, dict):
+        return False
+    named = [f for f in fields(rule_set) if f.name != "frozen"]
+    if not set(entry) <= {f.name for f in named}:
+        return False
+    for f in named:
+        if f.name in entry:
+            if entry[f.name] != getattr(rule_set, f.name):
+                return False
+        elif f.default is MISSING or getattr(rule_set, f.name) is not f.default:
+            return False
+    return True
 
 
 def get(id: str) -> RuleSet:
@@ -205,6 +235,41 @@ register(
             "knight.rules.common": "67b72cd8aec695796d10af444d38f72920745b62fab689af2e273541c8644994",
             "knight.rules.verify_ai_1": "0632cd4c4df72252dd81a051b22ccc703d99bd2637ded4a4a74cbe7a07079d29",
             "knight.rules.verify_ai_1_set": "eb3f8a96e466ebb58d98162bea808486736332df48f2f08d14f27545a3227fcf",
+        },
+    )
+)
+# web-2 plans web-1's jobs and a two-account read for each object of the signed scope's access_control list
+# (rules/web_2.py); it ranks with its own ranking, web_2._rank, through common_v2, so its table holds web-1's hashes
+# for web-1's modules.
+register(
+    RuleSet(
+        **web_2_set.SET,
+        frozen={
+            "knight.addresses": "a2f7992fae1dfef6e6d36bbcb00a26588e5d05fe963ee99bb2254f4be0011759",
+            "knight.naming": "b1d63e4129fd0ef7c36c86e857dfcc711c8d598b2a46371bf39b94de656205c9",
+            "knight.rules.common": "67b72cd8aec695796d10af444d38f72920745b62fab689af2e273541c8644994",
+            "knight.rules.common_v2": "d73b201ece673ae00143ef9ca37280b3817e8f5b5bf63538f08f76d88680bda8",
+            "knight.rules.web_1": "17f557c208e541a7a9a9b68f3cb474d71f810dede5adc37443e1ac79ad4f26ce",
+            "knight.rules.web_1_set": "d38962c061aaafd5b4e9c2057579f1d5d93d8f7f396153672cbd738bad8bf61f",
+            "knight.rules.web_2": "adafca647620d29085b3fc06483893c911f89c98029085371644484aad1b6db2",
+            "knight.rules.web_2_set": "433ca46e1107affaa2a5337a75f9c357bf89ee96385e465ea0543f7d83a83d42",
+        },
+    )
+)
+# web-3 plans the variant run of a signed-in flow a map walked to its end (rules/web_3.py); it ranks with
+# common_v2 and scores with web-1, so its table holds web-1's hashes for web-1's modules.
+register(
+    RuleSet(
+        **web_3_set.SET,
+        frozen={
+            "knight.addresses": "a2f7992fae1dfef6e6d36bbcb00a26588e5d05fe963ee99bb2254f4be0011759",
+            "knight.naming": "b1d63e4129fd0ef7c36c86e857dfcc711c8d598b2a46371bf39b94de656205c9",
+            "knight.rules.common": "67b72cd8aec695796d10af444d38f72920745b62fab689af2e273541c8644994",
+            "knight.rules.common_v2": "d73b201ece673ae00143ef9ca37280b3817e8f5b5bf63538f08f76d88680bda8",
+            "knight.rules.web_1": "17f557c208e541a7a9a9b68f3cb474d71f810dede5adc37443e1ac79ad4f26ce",
+            "knight.rules.web_1_set": "d38962c061aaafd5b4e9c2057579f1d5d93d8f7f396153672cbd738bad8bf61f",
+            "knight.rules.web_3": "90f89dce8b40270ab4679bad14d0d47f59a65927ccee75383a70e893be51e112",
+            "knight.rules.web_3_set": "f8bec112f0cd01b510934891403ed071ebcdaf2487fce95fac3ed219f3130073",
         },
     )
 )

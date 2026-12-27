@@ -194,6 +194,6 @@ def test_a_plan_from_an_unknown_set_with_its_own_weights_says_make_a_new_plan():
     doc = plan_2()
     doc["recorded"] = copy.deepcopy(doc["recorded"])
     doc["recorded"]["weights"]["novelty"] = "0.5"
-    doc["rules"] = "web-2"
+    doc["rules"] = "web-9"
     problems = plan.check(doc, PUB, history=True)
-    assert problems == ["the plan's sha256 does not match its contents", "rules differs when recomputed", "the plan was made with rule set 'web-2' and this version runs 'web-1'; make a new plan"]
+    assert problems == ["the plan's sha256 does not match its contents", "rules differs when recomputed", "the plan was made with rule set 'web-9' and this version runs 'web-1'; make a new plan"]

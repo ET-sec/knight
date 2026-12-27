@@ -40,7 +40,7 @@ REPO = Path(__file__).resolve().parents[1]
 LOCKED = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "crawler": "scrapling", "garak": "garak",
           "agent-scan": "mcp-scan", "pyrit": "pyrit", "invoke-atomic": "invoke-atomic", "browser": "playwright",
           "smugglex": "smugglex", "wcvs": "web-cache-vulnerability-scanner",
-          "proxy": "proxy"}
+          "proxy": "proxy", "stealth": "stealth"}
 
 
 def copy_repo(root: Path) -> Path:
@@ -2105,7 +2105,7 @@ def test_the_consent_screen_lists_garak_so_the_lab_job_installs_it():
     # tests/livelab.py installs every tool the screen lists, once, before the live tests, smugglex included since it
     # installs exempt by name, and the Web Cache Vulnerability Scanner too, which builds from source as
     # naabu does.
-    assert [t["tool"] for t in supply.screen(REPO).tools] == ["nmap", "naabu", "zap", "playwright", "scrapling", "garak", "pyrit",
+    assert [t["tool"] for t in supply.screen(REPO).tools] == ["nmap", "naabu", "zap", "playwright", "stealth", "scrapling", "garak", "pyrit",
                                                                   "mcp-scan", "smugglex", "web-cache-vulnerability-scanner",
                                                                   "invoke-atomic", "proxy"]
 
@@ -2707,9 +2707,9 @@ def _check_released(repo: Path, monkeypatch, released: datetime.date, today: dat
 def test_check_tool_locks_reports_an_exempt_lock_released_inside_its_cooldown(repo, monkeypatch):
     today = datetime.date(2026, 12, 7)
     rows = {row.tool: row for row in supply.trust_rows(repo)}
-    # Eight: seven with smugglex, and playwright is the eighth. Nine since 17B's
-    # W1a: proxy, the recording relay's build.
-    assert len(EXEMPT_FOLDERS) == len(supply.NO_IDENTITY_EXEMPT) == 9
+    # Eight: seven with smugglex, and playwright is the eighth. Nine with
+    # proxy, the recording relay's build. Ten: stealth, the disguised crawl's image.
+    assert len(EXEMPT_FOLDERS) == len(supply.NO_IDENTITY_EXEMPT) == 10
     want = []
     for name in EXEMPT_FOLDERS:
         tool, days = LOCKED[name], rows[LOCKED[name]].cooldown_days

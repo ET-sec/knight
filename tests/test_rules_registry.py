@@ -19,10 +19,10 @@ SRC = Path(__file__).resolve().parents[1] / "src" / "knight"
 FORBIDDEN = {"knight.plan", "knight.graph", "knight.records", "knight.run"}
 
 
-def test_web_1_ai_1_ai_2_mcp_1_and_verify_ai_1_are_the_registered_rule_sets():
+def test_web_1_ai_1_ai_2_mcp_1_verify_ai_1_web_2_and_web_3_are_the_registered_rule_sets():
     from knight import rules
 
-    assert set(rules.RULE_SETS) == {"ai-1", "ai-2", "mcp-1", "verify-ai-1", "web-1"}
+    assert set(rules.RULE_SETS) == {"ai-1", "ai-2", "mcp-1", "verify-ai-1", "web-1", "web-2", "web-3"}
     assert rules.DEFAULT == "web-1"
     web_1 = rules.get("web-1")
     assert web_1.id == "web-1"
@@ -33,7 +33,7 @@ def test_web_1_ai_1_ai_2_mcp_1_and_verify_ai_1_are_the_registered_rule_sets():
 def test_an_unknown_rule_set_id_is_a_plain_error():
     from knight import rules
 
-    with pytest.raises(rules.RuleSetError, match=r"^no rule set 'scout-1' is registered; this version holds ai-1, ai-2, mcp-1, verify-ai-1, web-1$"):
+    with pytest.raises(rules.RuleSetError, match=r"^no rule set 'scout-1' is registered; this version holds ai-1, ai-2, mcp-1, verify-ai-1, web-1, web-2, web-3$"):
         rules.get("scout-1")
 
 
@@ -52,7 +52,7 @@ def test_registering_a_second_rule_set_under_one_id_is_refused(monkeypatch):
         with pytest.raises(rules.RuleSetError, match="rule set 'web-1' is already registered"):
             rules.register(dataclasses.replace(stand_in, id="web-1"))
         assert rules.get("stand-in-1") is stand_in
-    assert set(rules.RULE_SETS) == {"ai-1", "ai-2", "mcp-1", "verify-ai-1", "web-1"}
+    assert set(rules.RULE_SETS) == {"ai-1", "ai-2", "mcp-1", "verify-ai-1", "web-1", "web-2", "web-3"}
 
 
 def _imports(path: Path) -> set[str]:
@@ -107,7 +107,7 @@ def test_records_graph_and_naming_refuse_a_target_with_one_sentence(target, text
 def test_a_plan_from_a_rule_set_this_version_does_not_hold_is_a_plan_error():
     from knight import plan
 
-    with pytest.raises(plan.PlanError, match=r"^no rule set 'scout-1' is registered; this version holds ai-1, ai-2, mcp-1, verify-ai-1, web-1$"):
+    with pytest.raises(plan.PlanError, match=r"^no rule set 'scout-1' is registered; this version holds ai-1, ai-2, mcp-1, verify-ai-1, web-1, web-2, web-3$"):
         plan.compute({}, rules="scout-1")
 
 
@@ -162,3 +162,24 @@ def test_the_failure_cap_guard_names_a_set_that_declares_caps(monkeypatch):
     web = rules.get("web-1")
     monkeypatch.setitem(rules.RULE_SETS, "stand-in-2", dataclasses.replace(web, id="stand-in-2", modules=(*web.modules, "knight.rules.caps")))
     assert capped_rule_sets() == ["ai-1", "ai-2", "mcp-1", "stand-in-2"]
+
+
+# No registered rule set names a tool whose profile the catalog marks disguised, so no
+# plan proposes a disguised call; the gate refuses one that names a plan anyway (policy/gate_stealth_test.rego). The walk
+# reads every text constant of every module each set hashes, whatever set registers later. It passed when written, as a
+# pin: the first commit gave the stealth row its mark and no set names it.
+def _text_constants(module: str) -> set[str]:
+    path = SRC.parent / Path(*module.split(".")).with_suffix(".py")
+    return {n.value for n in ast.walk(ast.parse(path.read_text(encoding="utf-8"))) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+
+
+def test_no_registered_rule_set_names_a_tool_the_catalog_marks_disguised():
+    from knight import rules, tools
+
+    disguised = {name for name, t in tools.catalog().items() if t.get("disguised_profiles")}
+    assert disguised == {"stealth"}
+    for rule_set in rules.RULE_SETS.values():
+        for module in rule_set.modules:
+            assert not disguised & _text_constants(module), (rule_set.id, module)
+    # The control: the walk reads the tools a set does name, Scrapling's crawl in web-1.
+    assert "scrapling" in _text_constants("knight.rules.web_1")

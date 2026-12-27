@@ -242,7 +242,7 @@ def behind_relay(where: Lab, address: str, target: str, argv: list[str], prof: p
     try:
         outcome = where.box.run(prof or where.prof, argv, where.image, isolation, name=name,
                                 timeout=(prof or where.prof).timeout_seconds,
-                                relay=run.relay_for(where.relay_image, address, ORIGIN_PORT, target))
+                                relay=run.relay_for(prof or where.prof, where.relay_image, address, ORIGIN_PORT, target))
     finally:
         livelab.docker("rm", "-f", name, f"{name}-relay", f"{name}-guard", f"{name}-holder")
     assert outcome.proc is not None, f"the tool never ran: {outcome.stopped}"

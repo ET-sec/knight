@@ -85,7 +85,7 @@ def test_the_relays_trust_row_is_pypi_hash_with_no_identity_and_proxy_is_exempt_
     assert supply.exempt(row) and supply.unfetchable(row) is None
     # proxy is the one new name, beside the eight that were there.
     assert supply.NO_IDENTITY_EXEMPT - {"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic",
-                                        "playwright", "smugglex"} == {"proxy"}
+                                        "playwright", "smugglex", "stealth"} == {"proxy"}
     assert supply.EXEMPT_WORDS["proxy"] == ("installs h11 0.16.0 by pinned hash only: PyPI publishes no attestation for "
                                             "that release, so there is no signer to check")
 

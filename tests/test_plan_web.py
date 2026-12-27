@@ -185,7 +185,7 @@ def test_the_gate_is_asked_about_every_crawl_with_its_profile(home, tmp_path, ke
 
     asked = []
     real = gate.ask
-    monkeypatch.setattr(gate, "ask", lambda call, sc, root=None: asked.append(call) or real(call, sc, root))
+    monkeypatch.setattr(gate, "ask", lambda call, sc, root=None, **k: asked.append(call) or real(call, sc, root, **k))
     scan("top1000", output=nmap(service(80), service(443, "https")))
     doc = made(tmp_path, keys)
     assert [(c["tool"], c.get("profile"), c["inputs"].get("port")) for c in asked] == [("scrapling", "fetch", 80), ("scrapling", "fetch", 443)]
@@ -377,3 +377,90 @@ def test_a_recorded_job_that_names_another_profile_of_its_tool_reads_as_differin
     problems = plan.against_chain(plan._assemble("lab-001", changed))["problems"]
     assert problems == ["the recorded jobs done differ from those the audit chain gives at the plan's head",
                         "the recorded failed jobs differ from those the audit chain gives at the plan's head"]
+
+
+# --- that change on its term: a plan is checked in the shape it was recorded in -----------------
+SWAP_INPUTS = {"scheme": "http", "port": 3000, "method": "GET", "object": "/api/notes/1", "marker": "knight-lab-note-of-owner"}
+
+
+def swapped(account: str, run_id: str, status: str = "done") -> None:
+    """A swap call by `account` of the owner's note, finished or failed (the sign-in tool's exit)."""
+    call = {"engagement": "lab-001", "run_id": run_id, "lane": "web", "tool": "signin", "profile": "swap", "target": TARGET,
+            "resolved_address": "172.18.0.2", "inputs": dict(SWAP_INPUTS), "account": account, "owner_account": "owner"}
+    if status == "done":
+        run.write_record(run.Result(status="done", call=call), {})
+    else:
+        run.write_record(run.Result(status="failed", call=call, reasons=["tool exited with 1"]), {"failure": "tool_exit"})
+
+
+def accountless(jobs: list) -> list:
+    """`jobs` as a Knight before row A recorded them: a swap's job named no account, so two readers' were one job, and
+    their failures were one count."""
+    out: dict = {}
+    for job in jobs:
+        bare = {k: v for k, v in job.items() if k not in ("account", "owner_account")}
+        key = json.dumps({k: v for k, v in bare.items() if k not in ("failures", "causes")}, sort_keys=True)
+        if key in out and "failures" in bare:
+            out[key] = {**out[key], "failures": out[key]["failures"] + bare["failures"],
+                        "causes": sorted({*out[key]["causes"], *bare["causes"]})}
+        else:
+            out.setdefault(key, bare)
+    return list(out.values())
+
+
+@needs_opa
+def test_a_plan_recorded_before_swaps_named_their_accounts_still_checks_against_the_chain(home, tmp_path, keys):
+    scan("top1000")
+    swapped("low", "rs1")
+    swapped("other", "rs2")
+    swapped("low", "rs3", status="failed")
+    swapped("other", "rs4", status="failed")
+    doc = made(tmp_path, keys)
+    swaps = [j for j in doc["recorded"]["done"] if j["tool"] == "signin"]
+    assert [(j["account"], j["owner_account"]) for j in swaps] == [("low", "owner"), ("other", "owner")]
+    assert plan.against_chain(doc)["problems"] == []
+    # The same plan as a Knight before row A recorded it: one swap job done, one failed twice, no account named.
+    old = json.loads(json.dumps(doc["recorded"]))
+    old["done"], old["failed"] = accountless(old["done"]), accountless(old["failed"])
+    assert [j for j in old["failed"] if j["tool"] == "signin"][0]["failures"] == 2
+    assert plan.against_chain(plan._assemble("lab-001", old))["problems"] == []
+
+
+@needs_opa
+def test_a_new_plan_whose_swap_accounts_were_changed_fails_against_the_chain(home, tmp_path, keys):
+    scan("top1000")
+    swapped("low", "rs1")
+    swapped("other", "rs2", status="failed")
+    doc = made(tmp_path, keys)
+    for key, why in (("done", "the recorded jobs done differ"), ("failed", "the recorded failed jobs differ")):
+        forged = json.loads(json.dumps(doc["recorded"]))
+        (job,) = [j for j in forged[key] if j["tool"] == "signin"]
+        job["account"] = "owner2"
+        problems = plan.against_chain(plan._assemble("lab-001", forged))["problems"]
+        assert problems and problems[0].startswith(why), problems
+
+
+# Failed before the fix: a web-2 plan with every swap account taken out read as one an earlier
+# Knight recorded, and passed, though web-2 never planned without the names.
+@needs_opa
+def test_a_web_2_plan_whose_swap_accounts_were_all_taken_out_fails_against_the_chain(home, tmp_path, keys):
+    scan("top1000")
+    swapped("low", "rs1")
+    swapped("other", "rs2", status="failed")
+    doc = made(tmp_path, keys)
+    assert plan.against_chain({**doc, "rules": "web-2"})["problems"] == []
+    stripped = json.loads(json.dumps(doc["recorded"]))
+    stripped["done"], stripped["failed"] = accountless(stripped["done"]), accountless(stripped["failed"])
+    # against_chain reads the plan's rules, its recorded inputs and its head; check, which runs first, recomputes the rest.
+    problems = plan.against_chain({**doc, "rules": "web-2", "recorded": stripped})["problems"]
+    assert problems == ["the recorded jobs done differ from those the audit chain gives at the plan's head",
+                        "the recorded failed jobs differ from those the audit chain gives at the plan's head"]
+    # A web-1 plan in that shape still reads as an earlier Knight's.
+    assert plan.against_chain({**doc, "recorded": stripped})["problems"] == []
+
+
+def test_every_rule_set_but_the_ones_before_the_names_is_held_to_the_chains_accounts():
+    from knight import rules
+
+    assert set(rules.RULE_SETS) - plan.UNNAMED_ACCOUNT_RULES == {"web-2", "web-3"}
+    assert plan.UNNAMED_ACCOUNT_RULES <= set(rules.RULE_SETS)

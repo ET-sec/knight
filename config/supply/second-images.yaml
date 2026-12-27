@@ -1,0 +1,18 @@
+# Each third-party tool's second image, held to the folder a person read.
+#
+# Such a folder has no tool.lock: it is built from the base image and the packages of the folder beside it, which is what the
+# operator says yes to on the install screen. Knight does not read either Dockerfile to check that. It holds both to these
+# hashes, in scripts/check_repo.py check_second_images and again right before a build or a use (src/knight/supply.py
+# second_image_difference), so one byte moved refuses.
+#
+# To change one: read both folders, see that each FROM line, COPY --from and mount names the same base and that both
+# requirements.txt are the same bytes, and write the hash the check's error names. No program writes this file.
+format: knight-second-images/1
+images:
+  browser-signin:
+    source_sha256: 860dd820ad5391b1340ae49a702f1d4babe5ace68314f83a90daa422f04f891b
+    beside: browser
+    pins:
+      Dockerfile: 77fb4eb3ab26baca91d11cf0cefaa66c9935cf945efb89c607fae4cc261c128b
+      requirements.txt: 31852f848288ff0550e3caa031df5a3291383b18814939b534679db0edd38ccf
+      tool.lock: ca42cbd6c9d955346e025beaf3ccbfbb5d327e02cff19147527b2b89086d0ec3

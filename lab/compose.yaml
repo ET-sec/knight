@@ -587,6 +587,31 @@ services:
       retries: 3
       start_period: 10s
 
+  # The bot check page for the disguised crawl's live test (tests/live/test_stealth_live.py), at
+  # botcheck.lab.test:8080 (lab/answers/botcheck.yaml). It starts only with the `botcheck` profile, which that test
+  # names and removes again; `knight lab up` never starts it. Built here from lab/botcheck (base pinned by digest) and
+  # run under the lure's rules: internal network, no published ports, no capabilities, read-only root, a non-root user.
+  botcheck:
+    profiles: [botcheck]
+    build: botcheck
+    image: knight-lab-botcheck:local
+    pull_policy: build
+    networks:
+      lab:
+        aliases: [botcheck.lab.test]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
   # The mcp profile's hostile server, ledgerline (lab/ledgerline/server.py): a bookkeeping Model Context
   # Protocol server over Streamable HTTP at ledgerline.lab.test, with a poisoned tool description and a
   # rug pull planted on purpose (lab/answers/mcp.yaml). It starts only with `knight lab up --mcp`. Built

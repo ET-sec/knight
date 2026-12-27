@@ -1,4 +1,4 @@
-"""Build hook: bundle the gate, catalog, profiles, guard, browser, crawler, both zap folders, the seccomp
+"""Build hook: bundle the gate, catalog, profiles, guard, both browser folders, crawler, both zap folders, the seccomp
 profiles, garak, osint fetcher, replay tool, lab, schemas, example scopes, config, the recorded
 demo bundle and the stand-alone bundle checker into the package.
 
@@ -13,7 +13,7 @@ from pathlib import Path
 from setuptools import setup
 from setuptools.command.build_py import build_py
 
-RESOURCES = ["policy", "catalog", "profiles", "sandbox/guard", "sandbox/broker", "sandbox/egress", "containers/browser", "containers/crawler", "containers/zap",
+RESOURCES = ["policy", "catalog", "profiles", "sandbox/guard", "sandbox/broker", "sandbox/egress", "containers/browser", "containers/browser-signin", "containers/crawler", "containers/zap",
              "containers/zap-active", "sandbox/seccomp", "containers/garak", "containers/osint", "containers/replay", "lab", "examples/scope", "config",
              "demo", "checker"]
 # In config/ and in no installed package: the knowledge base, which no released lane reads, and the registry of the

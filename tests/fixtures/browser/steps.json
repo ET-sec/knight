@@ -1,5 +1,5 @@
 {
- "about": "Step lists for browser/browse.py read_steps and knight.profile.steps_refusal alike, each with the refusal both give, or null where both take it (tests/test_browser.py).",
+ "about": "Step lists for browser/browse.py read_steps and knight.profile.steps_refusal alike, each with the refusal both give, or null where both take it (tests/test_browser.py): rows as a browse job's list, workflow_rows as a workflow's, read by both with workflow set.",
  "rows": [
   {
    "why": "one open",
@@ -1246,6 +1246,578 @@
     }
    ],
    "refused": "step 2: a capture step holds type and nothing else"
+  },
+  {
+   "why": "a fill in a browse list",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "fill",
+     "role": "textbox",
+     "name": "Email",
+     "value": "knight@lab.test"
+    }
+   ],
+   "refused": "step 2: type 'fill' is not one of open, click, capture"
+  },
+  {
+   "why": "a sign_in in a browse list",
+   "steps": [
+    {
+     "type": "sign_in"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    }
+   ],
+   "refused": "step 1: type 'sign_in' is not one of open, click, capture"
+  }
+ ],
+ "workflow_rows": [
+  {
+   "why": "the lab's weak checkout",
+   "steps": [
+    {
+     "type": "sign_in"
+    },
+    {
+     "type": "open",
+     "path": "/shop/weak/cart"
+    },
+    {
+     "type": "click",
+     "role": "button",
+     "name": "Add to cart"
+    },
+    {
+     "type": "open",
+     "path": "/shop/weak/pay"
+    },
+    {
+     "type": "click",
+     "role": "button",
+     "name": "Pay"
+    },
+    {
+     "type": "open",
+     "path": "/shop/weak/confirm"
+    },
+    {
+     "type": "click",
+     "role": "button",
+     "name": "Confirm order"
+    }
+   ],
+   "refused": null
+  },
+  {
+   "why": "every role a fill takes, and a capture",
+   "steps": [
+    {
+     "type": "sign_in"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "fill",
+     "role": "combobox",
+     "name": "Email",
+     "value": "knight@lab.test"
+    },
+    {
+     "type": "fill",
+     "role": "searchbox",
+     "name": "Email",
+     "value": "knight@lab.test"
+    },
+    {
+     "type": "fill",
+     "role": "spinbutton",
+     "name": "Email",
+     "value": "knight@lab.test"
+    },
+    {
+     "type": "fill",
+     "role": "textbox",
+     "name": "Email",
+     "value": "knight@lab.test"
+    },
+    {
+     "type": "capture"
+    }
+   ],
+   "refused": null
+  },
+  {
+   "why": "a fill value of 256 characters",
+   "steps": [
+    {
+     "type": "sign_in"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "fill",
+     "role": "textbox",
+     "name": "Email",
+     "value": "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"
+    }
+   ],
+   "refused": null
+  },
+  {
+   "why": "a fill value of other scripts",
+   "steps": [
+    {
+     "type": "sign_in"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "fill",
+     "role": "textbox",
+     "name": "Email",
+     "value": "Caf\u00e9 \u4e2d \ud83d\ude00"
+    }
+   ],
+   "refused": null
+  },
+  {
+   "why": "a workflow that opens first",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "sign_in"
+    }
+   ],
+   "refused": "the first step must be sign_in"
+  },
+  {
+   "why": "a workflow that signs in twice",
+   "steps": [
+    {
+     "type": "sign_in"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "sign_in"
+    }
+   ],
+   "refused": "the step list signs in more than once"
+  },
+  {
+   "why": "a workflow whose second step clicks",
+   "steps": [
+    {
+     "type": "sign_in"
+    },
+    {
+     "type": "click",
+     "role": "button",
+     "name": "Pay"
+    }
+   ],
+   "refused": "the second step must be open"
+  },
+  {
+   "why": "a workflow that only signs in",
+   "steps": [
+    {
+     "type": "sign_in"
+    }
+   ],
+   "refused": "the second step must be open"
+  },
+  {
+   "why": "a sign_in step with a field",
+   "steps": [
+    {
+     "type": "sign_in",
+     "account": "owner"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    }
+   ],
+   "refused": "step 1: a sign_in step holds type and nothing else"
+  },
+  {
+   "why": "a fill with a field more",
+   "steps": [
+    {
+     "type": "sign_in"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "fill",
+     "role": "textbox",
+     "name": "Email",
+     "value": "knight@lab.test",
+     "selector": "#email"
+    }
+   ],
+   "refused": "step 3: a fill step holds type, role, name and value and nothing else"
+  },
+  {
+   "why": "a fill with no value",
+   "steps": [
+    {
+     "type": "sign_in"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "fill",
+     "role": "textbox",
+     "name": "Email"
+    }
+   ],
+   "refused": "step 3: a fill step holds type, role, name and value and nothing else"
+  },
+  {
+   "why": "a fill on a button",
+   "steps": [
+    {
+     "type": "sign_in"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "fill",
+     "role": "button",
+     "name": "Email",
+     "value": "knight@lab.test"
+    }
+   ],
+   "refused": "step 3: role 'button' is not one a fill takes"
+  },
+  {
+   "why": "a fill with an empty name",
+   "steps": [
+    {
+     "type": "sign_in"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "fill",
+     "role": "textbox",
+     "name": "",
+     "value": "knight@lab.test"
+    }
+   ],
+   "refused": "step 3: name must be 1 to 256 characters with no control character"
+  },
+  {
+   "why": "a fill name with a newline",
+   "steps": [
+    {
+     "type": "sign_in"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "fill",
+     "role": "textbox",
+     "name": "Em\nail",
+     "value": "knight@lab.test"
+    }
+   ],
+   "refused": "step 3: name must be 1 to 256 characters with no control character"
+  },
+  {
+   "why": "a fill name with a C1 control",
+   "steps": [
+    {
+     "type": "sign_in"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "fill",
+     "role": "textbox",
+     "name": "Em\u009bail",
+     "value": "knight@lab.test"
+    }
+   ],
+   "refused": "step 3: name must be 1 to 256 characters with no control character"
+  },
+  {
+   "why": "a fill name of 257 characters",
+   "steps": [
+    {
+     "type": "sign_in"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "fill",
+     "role": "textbox",
+     "name": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "value": "knight@lab.test"
+    }
+   ],
+   "refused": "step 3: name must be 1 to 256 characters with no control character"
+  },
+  {
+   "why": "a fill with an empty value",
+   "steps": [
+    {
+     "type": "sign_in"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "fill",
+     "role": "textbox",
+     "name": "Email",
+     "value": ""
+    }
+   ],
+   "refused": "step 3: value must be 1 to 256 characters with no control character"
+  },
+  {
+   "why": "a fill value of 257 characters",
+   "steps": [
+    {
+     "type": "sign_in"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "fill",
+     "role": "textbox",
+     "name": "Email",
+     "value": "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"
+    }
+   ],
+   "refused": "step 3: value must be 1 to 256 characters with no control character"
+  },
+  {
+   "why": "a fill value with a newline",
+   "steps": [
+    {
+     "type": "sign_in"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "fill",
+     "role": "textbox",
+     "name": "Email",
+     "value": "a\nb"
+    }
+   ],
+   "refused": "step 3: value must be 1 to 256 characters with no control character"
+  },
+  {
+   "why": "a fill value with a C1 control",
+   "steps": [
+    {
+     "type": "sign_in"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "fill",
+     "role": "textbox",
+     "name": "Email",
+     "value": "a\u0085b"
+    }
+   ],
+   "refused": "step 3: value must be 1 to 256 characters with no control character"
+  },
+  {
+   "why": "a fill value that is a number",
+   "steps": [
+    {
+     "type": "sign_in"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "fill",
+     "role": "textbox",
+     "name": "Email",
+     "value": 7
+    }
+   ],
+   "refused": "step 3: value must be 1 to 256 characters with no control character"
+  },
+  {
+   "why": "a step type no workflow takes",
+   "steps": [
+    {
+     "type": "sign_in"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "submit"
+    }
+   ],
+   "refused": "step 3: type 'submit' is not one of sign_in, open, click, fill, capture"
+  },
+  {
+   "why": "a workflow that opens 17 pages",
+   "steps": [
+    {
+     "type": "sign_in"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    }
+   ],
+   "refused": "the step list opens more than 16 pages"
+  },
+  {
+   "why": "a workflow that captures 9 times",
+   "steps": [
+    {
+     "type": "sign_in"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "capture"
+    },
+    {
+     "type": "capture"
+    },
+    {
+     "type": "capture"
+    },
+    {
+     "type": "capture"
+    },
+    {
+     "type": "capture"
+    },
+    {
+     "type": "capture"
+    },
+    {
+     "type": "capture"
+    },
+    {
+     "type": "capture"
+    },
+    {
+     "type": "capture"
+    }
+   ],
+   "refused": "the step list captures more than 8 screenshots"
   }
  ]
 }

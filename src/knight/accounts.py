@@ -1,7 +1,7 @@
 """The test accounts a signed scope lists, read the way the gate reads them, and each account's password sealed in the
 engagement's key store.
 
-A scope's `accounts` block names test accounts of the practice lab: each has an id, the target it belongs to, a role, a
+A scope's `accounts` block names test accounts: each has an id, the target it belongs to, a role, a
 handle (`credential_ref`) and an optional typed sign-in step. The scope holds no password. The password is sealed in
 the engagement's tool key store, the one `knight osint key` and `knight mcp key` keep keys in (records.write_tool_key
 and the three functions beside it), under the source name `source_for` gives the handle. `listed` says whether a
@@ -25,9 +25,11 @@ import contextlib
 import hashlib
 import hmac
 import json
+import re
 from typing import Any
 
 from knight import audit, broker, keystore, naming, records, toolkey
+from knight.accountsource import LOCKOUT_DEFAULT, lockout_after
 from knight.accountsource import PREFIX as PREFIX
 from knight.rules import common
 
@@ -44,10 +46,20 @@ SWAP_ROW = toolkey.Row("web", "signin", "swap")
 # The seed profile takes the same two frames, and writes one canary into the
 # owner's object before it reads.
 SEED_ROW = toolkey.Row("web", "signin", "seed")
+# The list profile takes the same two frames and reads each object as the swap does.
+LIST_ROW = toolkey.Row("web", "signin", "swaplist")
 UPGRADE_ROW = toolkey.Row("web", "signin", "upgrade")
-PROFILES: tuple[toolkey.Row, ...] = (toolkey.Row("web", "signin", "account"), SWAP_ROW, SEED_ROW, UPGRADE_ROW)
+# The signed-in workflow map signs in as one account in the browser: no owner, so no TWO_ACCOUNTS row,
+# and no SWAP_ROW, so run.access_check does not hold it, as it reads no other account's object.
+WORKFLOW_ROW = toolkey.Row("web", "playwright", "workflow")
+# The same map run twice, the second time with one step left out: the same one account, signed in twice.
+VARIANT_ROW = toolkey.Row("web", "playwright", "variant")
+WORKFLOW_ROWS: tuple[toolkey.Row, ...] = (WORKFLOW_ROW, VARIANT_ROW)
+PROFILES: tuple[toolkey.Row, ...] = (toolkey.Row("web", "signin", "account"), SWAP_ROW, SEED_ROW, LIST_ROW, UPGRADE_ROW, *WORKFLOW_ROWS)
 # The rows whose call names an owner beside its account and signs both in by one step (run.account_slots).
-TWO_ACCOUNTS: tuple[toolkey.Row, ...] = (SWAP_ROW, SEED_ROW)
+TWO_ACCOUNTS: tuple[toolkey.Row, ...] = (SWAP_ROW, SEED_ROW, LIST_ROW)
+# The rows whose reads look for a marker the call names: once, or once for each object of a list.
+MARKED: tuple[toolkey.Row, ...] = (SWAP_ROW, LIST_ROW)
 
 
 # The fewest bytes the password half of `<user name>:<password>` may hold. The tool splits
@@ -58,6 +70,17 @@ PASSWORD_MIN = 8
 NO_COLON = "the secret holds no colon, and it must be <user name>:<password>"
 NO_USER = "the secret's user name, before its first colon, is empty"
 SHORT_PASSWORD = f"the secret's password, after its first colon, is shorter than {PASSWORD_MIN} bytes"
+
+
+# How each password a call handed the tool fared, as the call's closing entry says it by key id (`sign_ins`). A session alone
+# proves nothing, since a page may answer a wrong password 200 with a fresh cookie, so only an account
+# profile's line with no error says a login worked: IN. SESSION is a session on a line with no error from any other
+# profile, UNPROVEN one on a line with any error, REFUSED a 401 or 403 to the sign-in, NO_SESSION any other reply with none, UNKNOWN nothing Knight read says.
+# The one profile whose check shows that a login worked (shown); every other one waits for it.
+PROVING = "account"
+IN, UNPROVEN, SESSION, REFUSED, NO_SESSION, UNKNOWN = "in", "unproven", "session", "refused", "no_session", "unknown"
+# The tool's error words that end a run before the sign-in in hand was sent: Knight's own, no connection, no certificate.
+UNSENT = ("bad_argument", "proxy_refused", "bad_frame", "not_cookie_session", "refused", "tls_failed")
 
 
 class AccountError(Exception):
@@ -174,7 +197,7 @@ def add(engagement: str, account_id: str, secret: bytes | bytearray, verified_sc
     earlier one; returns the new key id.
 
     Refused, with nothing written, in this order: an engagement the verified scope does not name; an account id the
-    scope's `accounts` does not list; a closed engagement; a password records.check_key refuses, in its fixed words;
+    scope's `accounts` does not list; a closed engagement; a secret records.check_password refuses, in its fixed words;
     a secret with no colon, an empty user name before its first colon or fewer than PASSWORD_MIN bytes after it; an
     engagement that cannot have a writer card (keystore.ensure); and the account's live password given again
     (_live_secret_again) while its added entry binds it to the account_sha256 bound now, since a second added entry
@@ -189,7 +212,7 @@ def add(engagement: str, account_id: str, secret: bytes | bytearray, verified_sc
     if audit.marker_there(engagement):
         raise _closed(engagement, account_id)
     try:
-        records.check_key(secret)
+        records.check_password(secret)
         colon = secret.find(b":")
         form = NO_COLON if colon < 0 else NO_USER if colon == 0 else SHORT_PASSWORD if len(secret) - colon - 1 < PASSWORD_MIN else None
         if form is not None:
@@ -281,23 +304,188 @@ def _added(entries: list[dict[str, Any]], source: str, key_id: str) -> dict[str,
     return found
 
 
+def tries(call: dict[str, Any]) -> int:
+    """How many times the call signs in with one password: twice for a variant (VARIANT_ROW), whose browser signs in again
+    for its second run, and once for every other."""
+    named = (call.get("lane"), call.get("tool"), call.get("profile"))
+    return 2 if named == (VARIANT_ROW.lane, VARIANT_ROW.tool, VARIANT_ROW.profile) else 1
+
+
+def key_ids(extra: dict[str, Any], call: dict[str, Any]) -> list[str] | None:
+    """The key ids of the passwords a sign-in call opened, the account's and then its owner's, as the run loop keeps them in
+    `extra`, each once for every sign-in the call makes with it (tries), or None for any other call. The call's start entry
+    names them, so a call that never ends is counted too, and a variant's as the two sign-ins it may have made."""
+    return [extra[key] for key in ("credential_key_id", "owner_credential_key_id") if key in extra for _ in range(tries(call))] or None
+
+
+def flow_outcomes(key_id: str) -> dict[str, str]:
+    """How the password of a signed-in workflow map or its variant fared, once Knight read the browser's record: SESSION. The
+    browser prints a record only after each of its sign-ins gave a session that passed the check path (containers/browser-signin/
+    workflow.py), and it never asks that path without one, so the record does not say IN: it changes no count. A call with
+    no record that Knight read says nothing, and counts as every sign-in it may have made."""
+    return {key_id: SESSION}
+
+
+def outcomes(record: dict[str, Any], key_id: str, owner_key_id: str | None = None) -> dict[str, str]:
+    """How each password fared by the tool's one line (parse.signin_v1, swap_v1, seed_v1, upgrade_v1), by key id, in the
+    words above. A password the run ended before sending is left out. The owner signs in first. Only the account profile's
+    line says it of one login (`check_status`), so no other says IN. Where the line cannot tell which of two sign-ins a failure cut
+    short, both are UNKNOWN, which counts as a try."""
+    error = record.get("error")
+    got = UNPROVEN if error is not None else IN if "check_status" in record else SESSION
+    if owner_key_id is None:
+        steps = [(key_id, record.get("signin_status"))]
+        past = record.get("session_sha256") is not None or record.get("rounds") is not None
+    else:
+        steps = [(owner_key_id, record.get("owner_signin_status")), (key_id, record.get("actor_signin_status"))]
+        past = record.get("rounds") is not None or record.get("canary_sha256") is not None
+    found: dict[str, str] = {}
+    for n, (key, status) in enumerate(steps):
+        after = steps[n + 1:]
+        if past or any(later is not None for _, later in after):
+            found[key] = got
+        elif status is None:
+            if error not in UNSENT:
+                found[key] = UNKNOWN
+                if error == "fault":
+                    found |= {later: UNKNOWN for later, _ in after}
+            break
+        elif status in (401, 403):
+            found[key] = REFUSED
+            break
+        elif error in ("redirect", "no_session", "second_cookie", "bad_session"):
+            found[key] = NO_SESSION
+            break
+        elif error in UNSENT and after:
+            # This one gave a session, so the connection that could not be made was the next one's.
+            found[key] = got
+        else:
+            found |= {later: UNKNOWN for later, _ in steps[n:]}
+            break
+    return found
+
+
+def _fared(entries: list[dict[str, Any]], key_id: str) -> list[tuple[int, int | None, str]]:
+    """Each started sign-in of the verified chain that opened `key_id`: its start's number, its closing entry's or None, and
+    how it fared by that entry. IN stands for a call that ended done alone; a closing entry that says nothing of its sign-ins,
+    or none yet, is UNKNOWN once for each sign-in its start names, since the password may have been sent; one whose
+    `sign_ins` does not name this password, as one that names none (run.passwords_unsent), says it was not sent, and is left out."""
+    closed: dict[Any, tuple[int, dict[str, Any]]] = {}
+    for e in entries:
+        d = e.get("data")
+        if e.get("kind") == "call" and isinstance(d, dict) and type(d.get("start_entry")) is int:
+            closed[d["start_entry"]] = (e["seq"], d)
+    found: list[tuple[int, int | None, str]] = []
+    for e in entries:
+        d = e.get("data")
+        if e.get("kind") != audit.CALL_STARTED or not isinstance(d, dict) or not isinstance(d.get("credential_key_ids"), list) \
+                or key_id not in d["credential_key_ids"]:
+            continue
+        ended, data = closed.get(e["seq"], (None, {}))
+        said = data.get("sign_ins")
+        if not isinstance(said, dict):
+            found += [(e["seq"], ended, UNKNOWN)] * d["credential_key_ids"].count(key_id)
+        elif key_id in said:
+            word = said[key_id]
+            found.append((e["seq"], ended, UNPROVEN if word == IN and data.get("status") != "done" else word))
+    return found
+
+
+def shown(entries: list[dict[str, Any]], key_id: str) -> bool:
+    """Whether an account call of `key_id` ended done in the verified chain, so its password is shown to work."""
+    return any(word == IN for _, _, word in _fared(entries, key_id))
+
+
+def failed_in_a_row(entries: list[dict[str, Any]], key_id: str) -> int:
+    """How many sign-ins with `key_id` have not shown a login since the last that did (IN), in the order the calls ended. One
+    with no closing entry counts until a call that started after it is IN. A SESSION says nothing either way, so it changes
+    nothing: a password that makes one has been shown to work before (unshown)."""
+    fared = _fared(entries, key_id)
+    last_end = max((ended for _, ended, word in fared if word == IN and ended is not None), default=-1)
+    last_start = max((started for started, _, word in fared if word == IN), default=-1)
+    return sum(started > last_start if ended is None else ended > last_end for started, ended, word in fared if word not in (IN, SESSION))
+
+
+def unshown(call: dict[str, Any], verified_scope: dict[str, Any], entries: list[dict[str, Any]] | None = None) -> str | None:
+    """Why a swap, a list, a seed, an upgrade or a signed-in workflow map opens no password yet, in words that name no account, or None.
+    Those profiles do not show that their check refuses a visitor, so a site that answers a wrong password with a cookie would look like a login each time:
+    each password the call names must first be shown to work by a done `account` call of that same key in this engagement.
+    An account that keeps no live key is left to resolve, which says so. `entries` is the verified chain when the caller
+    holds it, under the commit's lock; a chain lock that stays held passes as audit.LockTimeout, as resolve passes it."""
+    if call.get("profile") == PROVING:
+        return None
+    engagement = call["engagement"]
+    if entries is None:
+        try:
+            entries = audit.entries(engagement)
+        except audit.LockTimeout:
+            raise
+        except audit.AuditError as exc:
+            return f"engagement {engagement}: no password is opened, since its audit chain is not read: {exc}"
+    keys = toolkey.live_keys(entries)
+    for name, words in (("account", "the call's test account"), ("owner_account", "the call's owner account")):
+        if name not in call:
+            continue
+        try:
+            live = keys.get(sealed_source(engagement, call[name], verified_scope))
+        except AccountError as exc:
+            return unnamed(str(exc), call)
+        if live is not None and not shown(entries, live):
+            return (f"engagement {engagement}: no {PROVING} call has shown that the password now kept for {words} works, and this "
+                    f"profile cannot tell a login from a page that hands any visitor a session: run signin/{PROVING} for it first")
+    return None
+
+
+# What a refusal at the lock says before it speaks of the password: a try is any sign-in that showed no login.
+NOT_ALWAYS_THE_PASSWORD = ("A call may have ended so for another reason than its password, as a page, a time limit or a container "
+                           "can end one, so read how each ended before you change it")
+
+
+def _locked(where: str, entry: dict[str, Any], key_id: str, entries: list[dict[str, Any]], more: int = 1) -> str | None:
+    """Why no further sign-in is made with `key_id`: one fewer of its sign-ins than the signed
+    entry's lockout_after have not shown a login, so one more could lock the client's account; or None. `more` is how many
+    the call may make (tries): one that signs in twice needs room for both."""
+    locks, failed = lockout_after(entry) or LOCKOUT_DEFAULT, failed_in_a_row(entries, key_id)
+    if failed + more < locks:
+        return None
+    if failed + 1 < locks:
+        return (f"{where}: this call signs in {more} times, {failed} sign-ins in this engagement have shown no login, or have not ended yet, "
+                f"since the last that did, and the signed scope says the account locks at {locks} (lockout_after), so both could lock it: nothing "
+                f"signs in. {NOT_ALWAYS_THE_PASSWORD}. A done signin/{PROVING} call starts the count again; an account that locks at {more} takes no such call")
+    return (f"{where}: {failed} sign-ins in this engagement have shown no login, or have not ended yet, since the last that did, and "
+            f"the signed scope says the account locks at {locks} (lockout_after), so Knight stops one before it: nothing signs in. {NOT_ALWAYS_THE_PASSWORD}. "
+            "Sign in by hand first, and see that check_path is a page this account may read and a visitor may not; then take the "
+            "password out with knight account key remove and give the right one, the same again if it was right, with knight "
+            "account key add, which starts the count again")
+
+
+def unnamed(text: str, call: dict[str, Any]) -> str:
+    """`text` with the call's own account ids taken out, so a refusal's words carry none into the attempt log or the
+    sanitized report: the call's entry and its sealed record name the account."""
+    for key, words in (("owner_account", "the call's owner account"), ("account", "the call's test account")):
+        if isinstance(call.get(key), str) and call[key]:
+            text = re.sub(rf"account {re.escape(call[key])}(?![a-z0-9_-])", words, text)
+    return text
+
+
 def gone_at_commit(engagement: str, account_id: str, verified_scope: dict[str, Any], key_id: str,
-                   entries: list[dict[str, Any]]) -> str | None:
+                   entries: list[dict[str, Any]], more: int = 1) -> str | None:
     """Why a sign-in call's commit is refused when the verified chain `entries`, read under the commit's lock, no
     longer names the opened `key_id` live for the account's source, or None. A password
     removed or replaced after resolve opened it is then never written to the tool. The password is never spent, so
-    nothing is written for it: the key id alone is checked, as toolkey.spend_at_commit checks a token's."""
+    nothing is written for it: the key id is checked, as toolkey.spend_at_commit checks a token's, and the count of failed
+    sign-ins once more (_locked, with `more` its own), so two calls that opened one password together cannot both pass its last try."""
     try:
         source = sealed_source(engagement, account_id, verified_scope)
     except AccountError as exc:
         return str(exc)
     if toolkey.live_keys(entries).get(source) == key_id:
-        return None
+        return _locked(f"engagement {engagement} account {account_id}", _entry(verified_scope, account_id) or {}, key_id, entries, more)
     return (f"the audit chain no longer names key {key_id} live for engagement {engagement} account {account_id}: it "
             "was removed or replaced after the call opened it, so nothing signs in")
 
 
-def resolve(engagement: str, account_id: str, verified_scope: dict[str, Any]) -> broker.Credential:
+def resolve(engagement: str, account_id: str, verified_scope: dict[str, Any], more: int = 1) -> broker.Credential:
     """The password of the account the verified scope lists by `account_id`, opened for one call.
 
     The run loop opens it once the gate has allowed the call and its arguments are built, and writes it as the tool's
@@ -307,7 +495,8 @@ def resolve(engagement: str, account_id: str, verified_scope: dict[str, Any]) ->
     added entry must hold the account_sha256 the verified scope's entry gives now. Refused for an engagement the
     verified scope does not name, an account id it does not list, an account that keeps no password, a file whose key
     id the chain does not name or that no file holds, a key bound to another account id or target, which a later scope
-    that moved the handle gives, and a file that does not open, which is one
+    that moved the handle gives, a key whose failed sign-ins are one short of the entry's lockout_after
+    (_locked, with `more` the sign-ins the call makes), before its file is opened, and a file that does not open, which is one
     moved from another account or engagement or changed. The password is returned in a broker.Credential, which names
     the key id alone and which the caller zeroes, and zeroed here on every other path. A chain lock that stays held past
     its wait passes as audit.LockTimeout, as toolkey.open_for_call passes it.
@@ -337,6 +526,9 @@ def resolve(engagement: str, account_id: str, verified_scope: dict[str, Any]) ->
         raise AccountError(f"{where}: the audit chain's added entry for its key binds the password to another account "
                            "id or target than the verified scope now gives it, so it is not used; add the password "
                            "again with knight account key add")
+    stopped = _locked(where, _entry(verified_scope, account_id) or {}, live, entries, more)
+    if stopped is not None:
+        raise AccountError(stopped)
     try:
         key_id, secret = records.open_tool_key(engagement, source)
     except records.ChainUnread as exc:

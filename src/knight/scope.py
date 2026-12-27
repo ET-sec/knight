@@ -37,7 +37,7 @@ import ipaddress
 import json
 import os
 import re
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Hashable, Iterable
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -443,10 +443,27 @@ API_METHOD_WORDS = ("read", "write", "destructive")
 API_VALUE_WORDS = ("fixed", "examples")
 # The fields of an api_definitions entry the summary prints, in its order; the first 12 hex of the hash stand for it.
 API_PRINTED = ("id", "target", "scheme", "port", "base_path", "sha256", "methods", "values")
+# What the summary prints of an access_control item (_access_control), and so what _printed reads: every key the
+# schema gives the item, and the item must hold each (tests/test_scope_access_control.py holds them equal to the schema's).
+ACCESS_PRINTED = ("target", "scheme", "port", "path", "account", "owner_account", "marker")
+# An item's path, with its query, as the schema holds it: printable ASCII, no space. Its marker is held to the swap
+# profile's own marker shape, accountsource.MARKER, read there and not copied here, so a scope never
+# signs an item whose swap the profile refuses before it runs; the schema's pattern is that shape's, as a test holds.
+ACCESS_PATH = re.compile(r"/[!-~]{0,2047}")
+# A sign-in goes over http only on the lab: an item whose scheme is http names a target under this
+# suffix, as scope matching folds it, or the scope is refused. rules/web_2.py LAB_SUFFIX, which
+# its planner holds to the same, is frozen with that set; tests/test_scope_access_control.py holds the two equal.
+LAB_SUFFIX = ".lab.test"
+# The refusals of access_control_problem that name no entry. Neither quotes a value.
+ACCESS_NOT_GRAY_BOX = ("access_control lists objects a two-account read may read with the scope's test accounts, and only "
+                       "a gray_box scope lists them; set knowledge level gray_box and sign the scope again")
+ACCESS_MARKER_SENT = ("an access_control entry's marker is in the text its own read sends (its object's path and query, its "
+                      "Host header with its port, the session's name or cookie name, or the tool's fixed headers), so a page "
+                      "that echoes the request would hold it; choose a word only the owner's object holds")
 # What the summary prints of a test account (_accounts), and of its sign-in step, for _printed.
 # Every key the schema gives the row, its sign-in step and the step's session, so a change to any of them shows before
 # a touch; tests/test_scope.py holds the three equal to the schema's.
-ACCOUNT_PRINTED = ("id", "role", "target", "credential_ref")
+ACCOUNT_PRINTED = ("id", "role", "target", "credential_ref", "lockout_after")
 ACCOUNT_SIGNIN_PRINTED = ("kind", "path", "port", "scheme", "username_field", "password_field", "check_path")
 ACCOUNT_SESSION_PRINTED = ("kind", "name", "send", "cookie_name")
 # The words of the sign-in step and its session the summary prints bare; any other value shows as _shown writes it.
@@ -484,6 +501,9 @@ LIMIT_NOTES = {"steps_per_job_max": "not enforced yet", "no_progress_steps": "no
                "wall_clock_max": "model calls only"}
 # What the summary says of a sign-in step that writes http: the password is not encrypted on the way.
 PLAIN_SIGNIN = "over http, so the account's password crosses the network unencrypted"
+# What the summary adds for an http step whose target the gate will refuse (gate.rego's http rule):
+# the signer reads it before signing, not after a refused call.
+PLAIN_OFF_LAB = ", and Knight refuses this sign-in, since one over http runs only against the practice lab, a target under .lab.test"
 
 
 def _api_definition(entry: Any) -> str:
@@ -497,6 +517,16 @@ def _api_definition(entry: Any) -> str:
             f"port {_shown(entry.get('port'))} base path {_shown(entry.get('base_path'))} "
             f"sha256 {_shown(sha256[:12] if isinstance(sha256, str) else sha256)}, methods {_items(entry.get('methods'), API_METHOD_WORDS)}, "
             f"values {_items(entry.get('values'), API_VALUE_WORDS)}")
+
+
+def _access_control(entry: Any) -> str:
+    """One access_control item as the signer should read it: who reads, whose object, where, and the marker, since the
+    item is what lets a plan read one account's object as another. An item that is not a mapping shows as written."""
+    if not isinstance(entry, dict):
+        return f"access control {_shown(entry)}"
+    return (f"access control: {_shown(entry.get('account'))} reads what {_shown(entry.get('owner_account'))} owns at "
+            f"{_word(entry.get('scheme'), API_SCHEMES)} {_shown(entry.get('target'))} port {_shown(entry.get('port'))} "
+            f"path {_shown(entry.get('path'))}, marker {_shown(entry.get('marker'))}")
 
 
 def _word(value: Any, known: tuple[str, ...] = ()) -> str:
@@ -576,9 +606,16 @@ def _campaign(scope: dict[str, Any]) -> str:
     return f"campaign {words}; loop limits {', '.join(shown)}"
 
 
+def _on_lab(target: Any) -> bool:
+    """Whether the gate reads `target` as the practice lab's: a name under .lab.test in its own spelling, lower case with
+    one trailing dot removed. It decides words alone; the gate decides the call."""
+    return isinstance(target, str) and target.lower().removesuffix(".").endswith(".lab.test")
+
+
 def _accounts(value: Any) -> str:
     """The test accounts as the signer should read them: each id, role, target and handle, and the sign-in step it takes,
-    with its port and its scheme: https when the step names none, and http in plain words (PLAIN_SIGNIN); then the
+    with its port and its scheme: https when the step names none, and http in plain words (PLAIN_SIGNIN), with the gate's
+    refusal beside it when the target is not the practice lab's (PLAIN_OFF_LAB); then the
     fields the user name and the password are posted under, the session the reply gives by its kind and name, and the
     path the check sends it to. Every value the scope wrote shows as _shown writes it, in quotes, and the
     step's and the session's own words bare (SIGNIN_KINDS, SIGNIN_SCHEMES, SESSION_KINDS, SESSION_SENDS).
@@ -587,6 +624,8 @@ def _accounts(value: Any) -> str:
     a session that is not one shows whole, so a malformed field shows instead of raising; the schema refuses each
     before a scope is signed.
     """
+    from knight.accountsource import LOCKOUT_DEFAULT
+
     if not isinstance(value, list):
         return _shown(value)
     shown = []
@@ -601,6 +640,8 @@ def _accounts(value: Any) -> str:
                 # the signer reads that the password crosses the network unencrypted.
                 scheme = signin.get("scheme", "https")
                 line += f" {PLAIN_SIGNIN}" if scheme == "http" else f" over {_word(scheme, SIGNIN_SCHEMES)}"
+                if scheme == "http" and not _on_lab(entry.get("target")):
+                    line += PLAIN_OFF_LAB
                 line += (f", user name field {_shown(signin.get('username_field'))}, password field {_shown(signin.get('password_field'))}")
                 session = signin.get("session")
                 if isinstance(session, dict):
@@ -613,11 +654,39 @@ def _accounts(value: Any) -> str:
                     line += f", the session sent as {_word(session.get('send'), SESSION_SENDS)} {_shown(session.get('cookie_name'))}"
             elif "signin" in entry:
                 line += f", signs in by {_shown(signin)}"
+            # An entry that signs in and names no lockout says so. These words are shown and never signed: the signature is
+            # over canonical_bytes and the client's record over authorize.summary_bytes, and neither holds them.
+            if "lockout_after" in entry:
+                line += f", locked by the client at {_shown(entry['lockout_after'])} failed sign-ins, and Knight stops one before that"
+            elif isinstance(signin, dict):
+                line += f", no lockout given, so Knight takes {LOCKOUT_DEFAULT} and stops one before that"
             shown.append(line)
     return ", ".join(shown) or "none"
 
 
-def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
+def _lapses(scope: dict[str, Any], pin: dict[str, Any] | None, chain: Iterable[dict[str, Any]] | None) -> list[str]:
+    """One part for each signer this scope takes off, with how many answers on findings the audit chain records of it: each counts by the
+    scope in force alone (audit.borne_out), so they lapse with the signature the person is about to give, and somebody has to say them
+    again. The signers are the passkeys the pin holds and the scope does not list, and the key file alone when the first passkey takes
+    its place. `chain` is None when the audit chain does not read."""
+    from knight import audit
+
+    listed = {a.get("credential_id") for a in passkey.approvers(scope)}
+    gone = {str(a.get("credential_id")): passkey.shown(a) for a in (pin or {}).get("approvers", []) if a.get("credential_id") not in listed}
+    if pin is None and listed and passkey.PAIR not in passkey.approval_signers(scope):
+        gone[passkey.PAIR] = "the operator's key file alone"
+    if not gone:
+        return []
+    if chain is None:
+        return ["LAPSES: the audit chain does not read, so nothing here says how many answers on findings lapse with this change"]
+    given = audit.answers(chain)
+    lost = [f"LAPSES: {given[who][0]} yes and {given[who][1]} no on findings by {name}, which count no more under this scope until said again"
+            for who, name in gone.items() if who in given and any(given[who][:2])]
+    return lost + [f"STAYS: {given[who][2]} older no on findings by {name}, whose statement carries no signer policy: it hides its finding under this scope too"
+                   for who, name in gone.items() if who in given and given[who][2]]
+
+
+def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None, chain: Iterable[dict[str, Any]] | None = ()) -> str:
     """What a person sees before touching an authenticator for a scope: what it covers and every field that grants authority.
 
     A scope with a `campaign` block shows the loop's goal, its verify switch, its steer menus when it has them and the
@@ -631,7 +700,9 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
 
     With the engagement's pin, the approvers the scope adds and removes are
     named with a credential ID prefix, so a passkey slipped in under a
-    familiar name shows.
+    familiar name shows. With the engagement's audit `chain` too, or None for one
+    that does not read, the answers on findings that lapse with a removed signer
+    are counted (_lapses).
     """
     window = scope.get("window") if isinstance(scope.get("window"), dict) else {}
     autonomy = scope.get("autonomy") if isinstance(scope.get("autonomy"), dict) else {}
@@ -673,6 +744,15 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
     # Which targets are marked staging and which production, only when the scope marks any. A target with no row is production.
     if "environments" in scope:
         parts.append(f"environments {_environments(scope['environments'])}")
+    # The targets whose client accepted a disguised crawl, only when the scope lists the field:
+    # the gate runs a disguised call only on a target it names.
+    if "disguise_accepted" in scope:
+        accepted = scope["disguise_accepted"]
+        # A value that is not a list of names accepts nothing at the gate, so the summary never shows it as
+        # accepted.
+        listed = isinstance(accepted, list) and all(isinstance(x, str) for x in accepted)
+        parts.append(f"disguise accepted {_items(accepted) or 'none'}" if listed
+                     else "disguise accepted none (the value is not a list of targets, so the gate accepts no target)")
     # The campaign loop's goal and budgets, only when the scope holds the block: without it nothing spends the limits.
     if "campaign" in scope:
         parts.append(_campaign(scope))
@@ -683,6 +763,10 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
     # The test accounts and how each signs in, only when the scope lists the field. No field of an entry is a secret.
     if "accounts" in scope:
         parts.append(f"test accounts {_accounts(scope['accounts'])}")
+    # Each object a two-account read may read, one part an item, only when the scope lists the field.
+    if "access_control" in scope:
+        listed = scope["access_control"]
+        parts.extend([_access_control(e) for e in listed] if isinstance(listed, list) else [f"access control {_shown(listed)}"])
     # What the scope keeps out of reach; the AI endpoints and MCP servers it opens, with every key of each row; the
     # objectives an attacker model is given; the canary documents a tool plants; and the limits. Each only when the
     # scope holds the field (a dropped exclusion or decoy, a provider's risk accepted or a raised limit
@@ -736,6 +820,7 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
     if added or removed:
         parts.append(f"APPROVER CHANGE: adds {', '.join(added) or 'none'}; removes {', '.join(removed) or 'none'}")
     parts.extend(passkey.key_changes(passkey.approvers(scope), pin))
+    parts.extend(_lapses(scope, pin, chain))
     return SEPARATOR.join(parts)
 
 
@@ -815,7 +900,7 @@ def _printed(scope: dict[str, Any]) -> list[tuple[str, Any]]:
 
     window, autonomy, auth = mapping("window"), mapping("autonomy"), mapping("authorization")
     found: list[tuple[str, Any]] = [("engagement", scope.get("engagement")), ("operator", scope.get("operator"))]
-    for name in ("targets", "capture", "techniques", "approval_signers"):
+    for name in ("targets", "capture", "disguise_accepted", "techniques", "approval_signers"):
         found.extend((name, value) for value in items(scope, name))
     found.extend([("window.start", window.get("start")), ("window.end", window.get("end")), ("autonomy.level", autonomy.get("level"))])
     found.extend([("authorization.recheck_minutes", auth.get("recheck_minutes")), ("address_families", scope.get("address_families")),
@@ -876,6 +961,11 @@ def _printed(scope: dict[str, Any]) -> list[tuple[str, Any]]:
                 found.append(("accounts.signin", signin))
     if "accounts" in scope and not isinstance(scope["accounts"], list):
         found.append(("accounts", scope["accounts"]))
+    # Each access_control item's printed fields; an item that is no mapping, or a field that is no list, whole.
+    for row in listed(scope, "access_control"):
+        found.extend([(f"access_control.{key}", row.get(key)) for key in ACCESS_PRINTED] if isinstance(row, dict) else [("access_control", row)])
+    if "access_control" in scope and not isinstance(scope["access_control"], list):
+        found.append(("access_control", scope["access_control"]))
     # Five more, each whole, keys and all, as the summary prints them.
     found.extend((field, scope[field]) for field in ("resolved", "osint", "model_policy", "model_providers", "web_daemon", "halted") if field in scope)
     found.extend([("authorization.mode", auth.get("mode")), ("authorization.token", auth.get("token"))])
@@ -995,11 +1085,13 @@ def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner
     doc = load(scope_path)
     document = canonical_bytes(doc)
     # After canonical_bytes, which refuses a value that is not plain JSON, so the reason's ids are plain JSON too.
-    duplicate = (time_problem(doc) or ai_endpoint_problem(doc) or mcp_server_problem(doc) or api_definition_problem(doc) or account_problem(doc)
-                 or campaign_problem(doc) or brief_problem(doc) or obtain_problem(doc) or separator_problem(doc) or tripwire_problem(doc))
+    duplicate = (time_problem(doc) or ai_endpoint_problem(doc) or mcp_server_problem(doc) or api_definition_problem(doc)
+                 or account_problem(doc) or access_control_problem(doc) or campaign_problem(doc) or brief_problem(doc)
+                 or obtain_problem(doc) or separator_problem(doc) or tripwire_problem(doc))
     if duplicate is not None:
         raise ScopeError(f"{scope_path}: {duplicate}")
-    from knight import signer
+    # Imported here: audit imports approval, which imports this module.
+    from knight import audit, signer
 
     signature = signer.sign("scope", document, private_pair(private_key_path))
     listed = passkey.approvers(doc)
@@ -1023,7 +1115,11 @@ def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner
             if not signers:
                 raise ScopeError(f"{scope_path}: no pinned passkey stays on the new approver list, so none can sign the change; keep one, sign, then remove it in a second change")
             # On a change, only a passkey that is pinned and stays on the list may sign it.
-            assertion = passkey_signer(document, signers, summary(doc, pin))
+            try:
+                chain: list[dict[str, Any]] | None = audit.entries(engagement)
+            except (audit.AuditError, OSError, UnicodeDecodeError):
+                chain = None  # The summary says so.
+            assertion = passkey_signer(document, signers, summary(doc, pin, chain))
             passkey.check_scope(unverified(doc), document, assertion, moving=True)
     except passkey.PasskeyError as exc:
         raise ScopeError(str(exc)) from exc
@@ -1502,8 +1598,8 @@ def session_send(session: Any) -> str | None:
 def account_problem(scope: dict[str, Any]) -> str | None:
     """Why a scope's accounts entries are refused, or None when they are not: an id that begins with accountsource.PREFIX,
     two entries with one id, two entries with one credential_ref, an entry whose target is not one of the scope's
-    targets once both are folded (_target_spelling), or an entry whose sign-in session sends itself in a form
-    session_send does not take.
+    targets once both are folded (_target_spelling), an entry whose lockout_after is no whole number from 2 to
+    accountsource.LOCKOUT_MAX, or an entry whose sign-in session sends itself in a form session_send does not take.
 
     verify refuses such a scope, and sign and knight scope sign (cli._sign_checked) refuse to sign it. An entry that is
     not a mapping, or whose id is not text, is passed over, and so is a credential_ref or a target that is not text:
@@ -1517,7 +1613,7 @@ def account_problem(scope: dict[str, Any]) -> str | None:
     # remove (accounts.remove), so it is refused, in words that do not quote it.
     # Imported here, from the leaf that imports nothing of Knight's, so a scope check never loads the account store or
     # the evidence store behind it.
-    from knight.accountsource import PREFIX
+    from knight.accountsource import LOCKOUT_MAX, LOCKOUT_MIN, PREFIX, lockout_after
 
     ids: set[str] = set()
     handles: dict[str, str] = {}
@@ -1550,6 +1646,10 @@ def account_problem(scope: dict[str, Any]) -> str | None:
                     "matching reads a target: a name in lower case with one trailing dot removed, and an IP address or "
                     "range in canonical form; an account belongs to a target the scope lists, so write its target as one "
                     "of them and sign the scope again")
+        if lockout_after(entry) is None:
+            return (f"accounts entry {json.dumps(ident)} has a lockout_after that is not a whole number from {LOCKOUT_MIN} to {LOCKOUT_MAX}: "
+                    "write how many failed sign-ins lock the account at the client, or leave it out for 3, and "
+                    "sign the scope again")
         signin = entry.get("signin")
         session = signin.get("session") if isinstance(signin, dict) else None
         if isinstance(session, dict) and session_send(session) is None:
@@ -1557,6 +1657,97 @@ def account_problem(scope: dict[str, Any]) -> str | None:
                     "tool does not take: session send is header or cookie, header when it is left out, and cookie_name, "
                     "1 to 64 characters from letters, digits, _, . and -, is given with send cookie alone; write the "
                     "session so and sign the scope again")
+    return None
+
+
+def _access_host(spelled: str, port: int) -> str:
+    """The Host header a read of an access_control item sends, with its port always: findings.host_header leaves the
+    scheme's own port out, so this text holds the run loop's, and a marker it holds is refused at least as often."""
+    try:
+        ip = ipaddress.ip_address(spelled)
+    except ValueError:
+        return f"{spelled}:{port}"
+    return f"[{ip.compressed}]:{port}" if ip.version == 6 else f"{ip.compressed}:{port}"
+
+
+def access_control_problem(scope: dict[str, Any]) -> str | None:
+    """Why a scope's access_control items are refused, or None when they are not.
+
+    A scope that lists any item must be gray_box (ACCESS_NOT_GRAY_BOX). Each item, named by its place, must be a mapping
+    of exactly ACCESS_PRINTED; its target one of the scope's targets as scope matching folds it, and one host, not a
+    range; its account and owner_account two ids the scope's accounts list for that target, both with one sign-in step,
+    whose scheme (https when the step names none) and port the item names, as the run loop holds a swap call to them
+    (run.py's ACCOUNT_SCHEME, ACCOUNT_PORT, OWNER_STEP); its path ACCESS_PATH; its marker in the swap profile's own
+    marker shape (accountsource.MARKER, read there each call); and the marker not in the text the read sends
+    (ACCESS_MARKER_SENT), by verify/access.echoed, the test the run loop applies
+    (MARKER_IN_REQUEST), given GET, the path, the Host header with its port (_access_host), and the session's name and
+    cookie name. Two items that name one object (target as folded, scheme, port and path) for one pair of accounts are
+    refused, whatever their markers: web-2 would plan one swap twice under one job key. An item over http
+    names a target under LAB_SUFFIX, as the planner and the run loop hold. sign runs no schema
+    check, so each of these is checked here, and verify, scope.sign and knight scope sign (cli._sign_checked) refuse
+    what this names. The reasons quote no value.
+    """
+    if "access_control" not in scope:
+        return None
+    items = scope["access_control"]
+    if not isinstance(items, list):
+        return "access_control must be a list of objects"
+    if not items:
+        return None
+    # Two leaves that import nothing of Knight's, never profile.py: it loads the parsers, which the campaign supervisor
+    # never does (tests/test_campaign_supervisor.py).
+    from knight import accountsource
+    from knight.verify import access
+
+    knowledge = scope.get("knowledge")
+    if not isinstance(knowledge, dict) or knowledge.get("level") != "gray_box":
+        return ACCESS_NOT_GRAY_BOX
+    listed = scope.get("targets")
+    targets = {_target_spelling(t) for t in listed if isinstance(t, str)} if isinstance(listed, list) else set()
+    targets.discard(None)
+    entries = scope.get("accounts")
+    accounts = [a for a in entries if isinstance(a, dict)] if isinstance(entries, list) else []
+    seen: dict[tuple[Any, ...], int] = {}
+    for n, item in enumerate(items, start=1):
+        where = f"access_control entry {n}"
+        if not isinstance(item, dict) or set(item) != set(ACCESS_PRINTED):
+            return f"{where} is not a mapping of target, scheme, port, path, account, owner_account and marker"
+        spelled = _target_spelling(item["target"]) if isinstance(item["target"], str) else None
+        if spelled is None or spelled not in targets:
+            return f"{where} names a target that is not one of the scope's targets; write its target as one of them and sign the scope again"
+        if "/" in spelled:
+            return f"{where} names an address range, and a two-account read reads one host"
+        if item["account"] == item["owner_account"]:
+            return f"{where} names one test account as both its account and its owner_account; a two-account read compares two"
+        steps = []
+        for field in ("account", "owner_account"):
+            found = [a for a in accounts if isinstance(item[field], str) and a.get("id") == item[field]
+                     and isinstance(a.get("target"), str) and _target_spelling(a["target"]) == spelled]
+            if not found:
+                return f"{where} names a {field} the scope's accounts do not list for its target"
+            steps.append(found[0].get("signin"))
+        step = steps[0]
+        if not isinstance(step, dict) or steps[1] != step:
+            return f"{where} names accounts that do not both sign in by one step of the scope; a two-account read signs both in by one"
+        port = item["port"]
+        if item["scheme"] != step.get("scheme", "https") or type(port) is not int or port != step.get("port"):
+            return f"{where} names a scheme or port that is not its accounts' sign-in step's, which the read goes by"
+        if item["scheme"] == "http" and not spelled.rstrip(".").endswith(LAB_SUFFIX):
+            return f"{where} names http on a target off the lab, and a sign-in sends two passwords over http only on the lab; list it over https"
+        path, marker = item["path"], item["marker"]
+        if not isinstance(path, str) or not ACCESS_PATH.fullmatch(path):
+            return f"{where} has a path that is not absolute printable text: a / and then up to 2047 characters from ! to ~"
+        if not isinstance(marker, str) or not re.fullmatch(accountsource.MARKER, marker):
+            return f"{where} has a marker that is not the swap profile's marker: 8 to 64 letters, digits, _ and -"
+        session = step.get("session") if isinstance(step.get("session"), dict) else {}
+        name = session.get("name")
+        cookie = (session_send(session) or "").partition(":")[2]
+        if access.echoed(marker, "GET", path, _access_host(spelled, port), name if isinstance(name, str) else "", cookie):
+            return ACCESS_MARKER_SENT
+        key = (spelled, item["scheme"], port, path, item["account"], item["owner_account"])
+        if key in seen:
+            return f"access_control entries {seen[key]} and {n} name one object on one scheme and port for one pair of accounts; list it once"
+        seen[key] = n
     return None
 
 
@@ -1853,8 +2044,9 @@ def verify(scope_path: Path, public_key_path: Path, read_only: bool = False, exp
     if problems:
         shown = "; ".join(problems[:5]) + (f"; and {len(problems) - 5} more" if len(problems) > 5 else "")
         raise ScopeError(f"{scope_path} does not match the scope schema: {shown}")
-    duplicate = (time_problem(scope) or ai_endpoint_problem(scope) or mcp_server_problem(scope) or api_definition_problem(scope) or account_problem(scope)
-                 or campaign_problem(scope) or brief_problem(scope) or obtain_problem(scope) or tripwire_problem(scope))
+    duplicate = (time_problem(scope) or ai_endpoint_problem(scope) or mcp_server_problem(scope) or api_definition_problem(scope)
+                 or account_problem(scope) or access_control_problem(scope) or campaign_problem(scope) or brief_problem(scope)
+                 or obtain_problem(scope) or tripwire_problem(scope))
     if duplicate is not None:
         raise ScopeError(f"{scope_path}: {duplicate}")
     verified = unverified(scope)

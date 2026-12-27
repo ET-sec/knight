@@ -1005,9 +1005,10 @@ def test_a_browse_of_a_closed_port_is_refused_as_unreached_and_keeps_its_capture
     assert wire.found["seconds"] < STEP_SECONDS_BOUND, wire.found["seconds"]
 
 
-def test_the_built_browser_image_has_no_shell_no_pip_no_ensurepip_and_no_pip_wheel():
-    # The browser image's case of tests/test_tools.py's clean-image probe, here in lab-5's
+@pytest.mark.parametrize("folder", test_tools.LAB_5_IMAGES)
+def test_the_built_browser_images_have_no_shell_no_pip_no_ensurepip_and_no_pip_wheel(folder):
+    # The browser images' case of tests/test_tools.py's clean-image probe, here in lab-5's
     # own module, behind Docker and KNIGHT_LAB_TESTS=1 alone: no shell, no pip, no ensurepip, no pip command, wheel or
     # dist-info, read by the image's own python3 as root. The build found pip wheels in virtualenv's cache once.
-    found = test_tools.probed(images.ensure("browser", daemon=daemons.lanes()))
+    found = test_tools.probed(images.ensure(folder, daemon=daemons.lanes()))
     assert {k: found[k] for k in test_tools.CLEAN} == test_tools.CLEAN, found

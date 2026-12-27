@@ -213,6 +213,25 @@ rows:
     second_source:
       - the Chromium revision the playwright-core package on the npm registry names for the same release
     cooldown_days: 7
+  # 2026-12-22: no publisher identity is checked for patchright either. The stealth image
+  # (containers/stealth/Dockerfile) builds from the Playwright image containers/browser/ names, by the same digest, and
+  # takes chromium-1248, the build patchright 1.64.4 drives, from a stage of the older Playwright image and node
+  # 24.24.0 from Node's own image, each pinned by digest, and installs patchright, browserforge and the fingerprint data
+  # from containers/stealth/requirements.txt with every wheel pinned by hash. Both manylinux wheels of patchright 1.64.4 carry a
+  # PyPI attestation from Trusted Publishing, github.com/Kaliiiiiiiiii-Vinyzu/patchright-python, workflow
+  # patchright_release.yml, environment pypi; Knight has no Sigstore verifier to check it, so the row is pypi_hash with
+  # its second source and 7-day cooldown, and the tool is on NO_IDENTITY_EXEMPT beside playwright.
+  - tool: stealth
+    kind: pypi_hash
+    identity: ""
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://pypi.org
+      - https://files.pythonhosted.org
+    second_source:
+      - the Chromium revision patchright's driver package names in browsers.json for the same release
+    cooldown_days: 7
   # Checked 2026-12-14 (a second check): PyPI publishes no attestation for h11 0.16.0 and
   # the project has no trusted publishing, so this row pins no identity. proxy is no catalog tool: it is Knight's own
   # recording relay (sandbox/proxy/relay.py), and h11 is its one package, a pure Python wheel with no requirements of its own.

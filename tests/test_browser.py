@@ -1836,9 +1836,10 @@ def test_the_browse_profile_names_seccomp_browser_and_class_scan_and_no_gvisor()
     assert "isolation" not in prof.data and prof.isolation == "runc"
     assert prof.tool_class == "scan" and prof.data["capabilities"] == []
     entry = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["playwright"]
-    assert entry["lanes"] == ["web"] and entry["profiles"] == {"browse": "scan"}
-    assert entry["browser_profiles"] == ["browse"] and "browse" in entry["single_port"]
-    assert "grandfathered" not in entry and "never_auto" not in entry and "profile_never_auto" not in entry
+    # Knight adds the signed-in workflow map beside it, whose never-auto effects are its own and not browse's.
+    assert entry["lanes"] == ["web"] and entry["profiles"] == {"browse": "scan", "workflow": "exploit", "variant": "exploit"}
+    assert entry["browser_profiles"] == ["browse", "workflow", "variant"] and "browse" in entry["single_port"]
+    assert "grandfathered" not in entry and "never_auto" not in entry and list(entry["profile_never_auto"]) == ["workflow", "variant"]
 
 
 
@@ -1847,6 +1848,8 @@ def test_the_browse_profile_names_seccomp_browser_and_class_scan_and_no_gvisor()
 # profile.steps_refusal and browse.job_of did not exist, the profile took no steps input, and browse.py read stdin.
 
 TABLE = json.loads((ROOT / "tests" / "fixtures" / "browser" / "steps.json").read_text(encoding="ascii"))["rows"]
+# A workflow's step lists, read by both checks with workflow set.
+WORKFLOW_TABLE = json.loads((ROOT / "tests" / "fixtures" / "browser" / "steps.json").read_text(encoding="ascii"))["workflow_rows"]
 SLOTS = {"resolved_ip": "10.20.30.40", "target": "shop.lab.test"}
 # Spaces, both quote marks, a backslash, a command substitution, a semicolon, an escaped newline and a sandbox switch.
 HOSTILE = ' a "b" \'c\' \\ $(id); \\n --no-sandbox '
@@ -1882,20 +1885,58 @@ def test_one_table_of_step_lists_runs_through_both_checks_with_the_same_answer(b
             profile.steps_word(row["steps"])
 
 
+@pytest.mark.parametrize("row", WORKFLOW_TABLE, ids=[r["why"] for r in WORKFLOW_TABLE])
+def test_one_table_of_workflow_step_lists_runs_through_both_checks_with_the_same_answer(browse, row):
+    # The workflow grammar, sign_in first and once, an open next, and fill steps, read alike by
+    # both checks. Failed first: neither check had a workflow grammar, so each refused a sign_in step as an unknown type.
+    from knight import profile
+
+    assert profile.steps_refusal(row["steps"], workflow=True) == row["refused"]
+    raw = word(row["steps"]).encode("ascii")
+    if row["refused"] is None:
+        assert browse.read_steps(raw, workflow=True) == row["steps"]
+        assert profile.steps_word(row["steps"], workflow=True) == raw.decode("ascii")
+        # A browse job never takes a workflow's list: its first step is sign_in.
+        assert profile.steps_refusal(row["steps"]) == "step 1: type 'sign_in' is not one of open, click, capture"
+        with pytest.raises(browse.Refused):
+            browse.read_steps(raw)
+    else:
+        with pytest.raises(browse.Refused) as refused:
+            browse.read_steps(raw, workflow=True)
+        assert str(refused.value) == row["refused"]
+        with pytest.raises(profile.ProfileError, match=re.escape(f"steps: {row['refused']}")):
+            profile.steps_word(row["steps"], workflow=True)
+
+
+def test_a_fill_values_token_and_card_rules_are_the_harnesss_alone(browse):
+    # The harness signs a fill value into the call, so it holds the value to no callback token's shape and no payment
+    # card's (knight.profile.steps_refusal); browse.py reads the value the harness has passed, by its length and controls.
+    from knight import profile
+
+    # A test card number built from pieces, so the repository's leak guard (payment-card) finds no card in this file.
+    for value in ("0a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5d", " ".join(("4111", "1111", "1111", "1111"))):
+        steps = [{"type": "sign_in"}, OPEN, {"type": "fill", "role": "textbox", "name": "Note", "value": value}]
+        assert profile.steps_refusal(steps, workflow=True) is not None
+        assert browse.read_steps(word(steps).encode("ascii"), workflow=True) == steps
+
+
 def test_the_two_checks_share_their_caps_and_the_table_reaches_every_refusal(browse):
     from knight import profile
 
     assert (profile.STEPS_MAX_BYTES, profile.STEPS_MAX, profile.STEPS_MAX_OPENS, profile.STEPS_MAX_CAPTURES, profile.STEPS_MAX_PATH,
-            profile.STEPS_MAX_NAME) == (browse.MAX_INPUT, browse.MAX_STEPS, browse.MAX_PAGES, browse.MAX_CAPTURES, browse.MAX_PATH,
-                                        browse.MAX_NAME) == (64 * 1024, 32, 16, 8, 2048, 256)
+            profile.STEPS_MAX_NAME, profile.STEPS_MAX_VALUE) == (browse.MAX_INPUT, browse.MAX_STEPS, browse.MAX_PAGES, browse.MAX_CAPTURES,
+                                                                 browse.MAX_PATH, browse.MAX_NAME, browse.MAX_VALUE) == (
+        64 * 1024, 32, 16, 8, 2048, 256, 256)
     assert profile.STEP_TYPES == browse.TYPES and profile.STEP_ROLES == browse.ROLES and len(browse.ROLES) == 8
-    # Every refusal read_steps raises, each as a pattern of its words, is given by some row of the table, but two: the
-    # size, which the cap test below reaches, and text that is not JSON, which no value the profile renders can be.
+    assert profile.STEP_WORKFLOW_TYPES == browse.WORKFLOW_TYPES and profile.STEP_FILL_ROLES == browse.FILL_ROLES
+    assert not browse.FILL_ROLES & browse.ROLES and set(browse.TYPES) < set(browse.WORKFLOW_TYPES)
+    # Every refusal read_steps raises, each as a pattern of its words, is given by some row of the two tables, but two:
+    # the size, which the cap test below reaches, and text that is not JSON, which no value the profile renders can be.
     source = BROWSE.read_text(encoding="utf-8")
     body = source[source.index("def read_steps"):source.index("def launch_args")]
     templates = re.findall(r'raise Refused\(f?"([^"]*)"\)', body)
-    assert len(templates) == 14
-    given = [r["refused"] for r in TABLE if r["refused"]]
+    assert len(templates) == 21
+    given = [r["refused"] for r in TABLE + WORKFLOW_TABLE if r["refused"]]
     unreached = [w for w in templates if not any(re.fullmatch(".+".join(map(re.escape, re.split(r"\{[^}]*\}", w))), g) for g in given)]
     assert unreached == ["the step list is over {MAX_INPUT} bytes", "the step list is not JSON"]
     # The profile gives the second for a value json.dumps cannot render, which no call document can hold.

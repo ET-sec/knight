@@ -881,8 +881,10 @@ def test_the_lab_down_line_names_every_profile(monkeypatch):
     assert lab.ACCOUNTS not in lab.PROFILES and lab.RETEST_SWITCH not in lab.PROFILES and lab.STAGING not in lab.PROFILES
     doc = yaml.safe_load(lab.compose_file().read_text())
     profiles = {name for service in doc["services"].values() for name in service.get("profiles", [])}
-    assert {"crash", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS} <= profiles
-    assert (profiles - {"crash", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS, lab.HTTPS,
+    # botcheck removes itself as crash does: tests/live/test_stealth_live.py starts it and
+    # removes it in its fixture's finally.
+    assert {"crash", "botcheck", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS} <= profiles
+    assert (profiles - {"crash", "botcheck", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS, lab.HTTPS,
                         lab.HTTPS_PAIR, lab.RETEST_SWITCH}
             == set(lab.PROFILES))
     # No CI step names the tls profile: the lab jobs never start the responder, so their pinned down line need not name it.
@@ -1794,8 +1796,9 @@ def test_the_agents_services_have_the_hardening_of_the_hostile_services():
         line for line in (lab.compose_file().parent / "lure" / "Dockerfile").read_text().splitlines() if line.startswith("FROM ")]
     # Dependabot watches the folder, as it does every build folder.
     dependabot = yaml.safe_load((ROOT / ".github" / "dependabot.yml").read_text())
-    (docker,) = [entry for entry in dependabot["updates"] if entry["package-ecosystem"] == "docker"]
-    assert "/lab/agents" in docker["directories"]
+    # Any docker entry: the stealth image has one of its own.
+    docker = [d for entry in dependabot["updates"] if entry["package-ecosystem"] == "docker" for d in entry.get("directories", [])]
+    assert "/lab/agents" in docker
     # The services are IPv4 only: the IPv6 override pins no address for them.
     assert not set(AGENT_SERVICES) & set(yaml.safe_load(lab.ipv6_file().read_text())["services"])
 
@@ -6166,3 +6169,241 @@ def test_the_websocket_answer_key_rows_match_their_one_source():
         text = (ROOT / entry["file"]).read_text()
         for path in new:
             assert path.removeprefix(entry["base_path"]) not in text, (entry["file"], path)
+
+
+# --- Apishop's checkout, for the signed-in workflow map ----------
+# Each test below failed before the change: apishop had no checkout sign-in, no checkout session path and no checkout
+# page, so each answered 404, and lab/answers/workflow.yaml did not exist. The tests drive the server's real Handler on
+# a loopback port. `_checkout_run` walks a typed step list as the browser would: an open is a GET, a click by a
+# button's name posts that button's form and follows its 303, and a sign_in signs in afresh, so a new cart.
+
+CHECKOUT_LOGIN = "/shop/login"
+CHECKOUT_SESSION = "/shop/session"
+CHECKOUT_COOKIE = "shop_checkout"
+CHECKOUT_MARKER = "knight-lab-order-confirmed"
+CHECKOUT_SCRIPT = re.compile(r'<button type="button" data-post="(/shop/[a-z]+/[a-z]+)">([A-Za-z ]+)</button>')
+CHECKOUT_FORM = re.compile(r'<form method="post" action="(/shop/[a-z]+/[a-z]+)"><button type="submit">([A-Za-z ]+)</button></form>')
+
+
+def _workflow_key() -> dict:
+    return yaml.safe_load((ROOT / "lab" / "answers" / "workflow.yaml").read_text())
+
+
+def _checkout_cookie(port: int, account: tuple[str, str]) -> tuple[str, str]:
+    """Sign in through the checkout sign-in: (the whole Set-Cookie value, the session's value)."""
+    code, headers, body = _shop_json(port, "POST", CHECKOUT_LOGIN, {"name": account[0], "password": account[1]})
+    assert code == 200, (code, body)
+    (cookie,) = [value for name, value in headers if name == "set-cookie"]
+    return cookie, cookie.partition("=")[2].partition(";")[0]
+
+
+def _checkout(port: int, method: str, path: str, session: str | None) -> tuple[int, list[tuple[str, str]], bytes]:
+    """One page request as a browser sends it: a POST is a form with no field, so an empty url-encoded body."""
+    lines = [f"Cookie: {CHECKOUT_COOKIE}={session}"] if session is not None else []
+    if method == "POST":
+        lines += ["Content-Type: application/x-www-form-urlencoded", "Content-Length: 0"]
+    status, headers, body = _shop_http(port, _shop_request(method, path, tuple(lines)))
+    return int(status.split(b" ")[1]), headers, body
+
+
+def _checkout_run(port: int, steps: list[dict], account: tuple[str, str] = WS_OWNER) -> list[tuple[int, bytes, bool]]:
+    """Walk `steps` as the browser would: for each step, (the status of the page it ended on, that page, whether the
+    step sent a POST other than the sign-in). A click finds its button on the page the last step ended on."""
+    session, page, out = None, b"", []
+    for step in steps:
+        posted = False
+        if step["type"] == "sign_in":
+            session = _checkout_cookie(port, account)[1]
+            status, page = 200, b""
+        elif step["type"] == "open":
+            status, _, page = _checkout(port, "GET", step["path"], session)
+        else:
+            assert (step["type"], step["role"]) == ("click", "button"), step
+            scripts = dict((name, action) for action, name in CHECKOUT_SCRIPT.findall(page.decode()))
+            if step["name"] in scripts:
+                # The page's script sends it and writes a taken order's words into the page, which stays the one loaded.
+                answered, _, body = _checkout(port, "POST", scripts[step["name"]], session)
+                page += json.loads(body)["said"].encode() if answered == 200 else b""
+                out.append((status, page, True))
+                continue
+            forms = dict((name, action) for action, name in CHECKOUT_FORM.findall(page.decode()))
+            assert step["name"] in forms, (step, page[:300])
+            status, headers, page = _checkout(port, "POST", forms[step["name"]], session)
+            posted = True
+            if status == 303:
+                (where,) = [value for name, value in headers if name == "location"]
+                status, _, page = _checkout(port, "GET", where, session)
+        out.append((status, page, posted))
+    return out
+
+
+def _checkout_steps(flow: str) -> list[dict]:
+    return [{"type": "sign_in"}, {"type": "open", "path": f"/shop/{flow}/cart"}, {"type": "click", "role": "button", "name": "Add to cart"},
+            {"type": "open", "path": f"/shop/{flow}/pay"}, {"type": "click", "role": "button", "name": "Pay"},
+            {"type": "open", "path": f"/shop/{flow}/confirm"}, {"type": "click", "role": "button", "name": "Confirm order"}]
+
+
+def _skipped(steps: list[dict], k: int) -> list[dict]:
+    """The step list with step k (counted from 1) left out."""
+    return steps[:k - 1] + steps[k:]
+
+
+def test_the_checkout_sign_in_sets_a_lax_cookie_on_the_shop_path_and_its_session_is_its_own():
+    with _apishop_served() as (server, port):
+        _shop_signed_up(port, "owner", WS_OWNER)
+        whole, session = _checkout_cookie(port, WS_OWNER)
+        # Lax and not None: Chromium neither sets nor sends a SameSite=None cookie over http, and the lab is http.
+        assert re.fullmatch(f"{CHECKOUT_COOKIE}=[0-9a-f]{{64}}; Path=/shop; SameSite=Lax; HttpOnly", whole), whole
+        assert _shop_json(port, "GET", CHECKOUT_SESSION, lines=(f"Cookie: {CHECKOUT_COOKIE}={session}",))[::2] == (200, {"role": "owner"})
+        assert _shop_json(port, "GET", CHECKOUT_SESSION)[0] == 401
+        # Neither cookie stands for the other.
+        upgrade = _shop_cookie(port, WS_OWNER)
+        assert _shop_json(port, "GET", CHECKOUT_SESSION, lines=(f"Cookie: {CHECKOUT_COOKIE}={upgrade}",))[0] == 401
+        assert _shop_json(port, "GET", SHOP_COOKIE_SESSION, lines=(f"Cookie: {SHOP_COOKIE}={session}",))[0] == 401
+        assert _shop_json(port, "POST", CHECKOUT_LOGIN, {"name": WS_OWNER[0], "password": WS_OTHER[1]})[0] == 401
+        # A role signed up again ends its checkout sessions too.
+        _shop_signed_up(port, "owner", WS_OWNER)
+        assert _shop_json(port, "GET", CHECKOUT_SESSION, lines=(f"Cookie: {CHECKOUT_COOKIE}={session}",))[0] == 401
+
+
+@pytest.mark.parametrize("flow", ["weak", "held", "kept"])
+def test_each_checkout_page_needs_the_checkout_session_and_is_fixed_html(flow):
+    with _apishop_served() as (server, port):
+        _shop_signed_up(port, "owner", WS_OWNER)
+        session = _checkout_cookie(port, WS_OWNER)[1]
+        for page in ("cart", "pay", "confirm"):
+            for method in ("GET", "POST"):
+                status, headers, body = _checkout(port, method, f"/shop/{flow}/{page}?echo=knightecho", None)
+                assert status == 401 and dict(headers)["content-type"] == "text/html; charset=utf-8", (page, method)
+                assert b"knightecho" not in body and b"<script" not in body.lower()
+            status, headers, body = _checkout(port, "GET", f"/shop/{flow}/{page}?echo=knightecho", session)
+            assert status == 200 and dict(headers)["content-type"] == "text/html; charset=utf-8"
+            assert b"knightecho" not in body and b"<script" not in body.lower() and CHECKOUT_MARKER.encode() not in body
+        # A page the checkout does not have is the server's own 404.
+        assert _checkout(port, "GET", f"/shop/{flow}/refund", session)[0] == 404
+
+
+@pytest.mark.parametrize("flow", ["weak", "held", "kept"])
+def test_the_whole_flow_ends_on_the_confirmation_marker(flow):
+    with _apishop_served() as (server, port):
+        _shop_signed_up(port, "owner", WS_OWNER)
+        ran = _checkout_run(port, _checkout_steps(flow))
+        assert [status for status, _, _ in ran] == [200] * 7
+        assert CHECKOUT_MARKER.encode() in ran[-1][1]
+        assert [n for n, (_, _, posted) in enumerate(ran, 1) if posted] == [3, 5, 7]
+        # The order is placed and the cart is empty again: in the same session, a second confirm finds nothing to confirm.
+        again = _checkout_run(port, [*_checkout_steps(flow), *_checkout_steps(flow)[5:]])
+        assert again[6][0] == 200 and again[-1][0] == 409 and CHECKOUT_MARKER.encode() not in again[-1][1]
+
+
+def test_the_weak_confirm_skips_the_pay_check_and_the_held_one_answers_a_200_page_without_the_marker():
+    with _apishop_served() as (server, port):
+        _shop_signed_up(port, "owner", WS_OWNER)
+        weak = _checkout_run(port, _skipped(_checkout_steps("weak"), 5))[-1]
+        held = _checkout_run(port, _skipped(_checkout_steps("held"), 5))[-1]
+        assert weak[0] == 200 and CHECKOUT_MARKER.encode() in weak[1]
+        # The trap the workflow judge must not fall into: a 200 that holds no marker.
+        assert held[0] == 200 and CHECKOUT_MARKER.encode() not in held[1] and b"Payment required" in held[1]
+
+
+@pytest.mark.parametrize("flow", ["weak", "held", "kept"])
+def test_an_empty_cart_is_neither_paid_nor_confirmed(flow):
+    with _apishop_served() as (server, port):
+        _shop_signed_up(port, "owner", WS_OWNER)
+        ran = _checkout_run(port, _skipped(_checkout_steps(flow), 3))
+        assert ran[3][0] == 409 and ran[-1][0] == 409 and CHECKOUT_MARKER.encode() not in ran[-1][1]
+
+
+def test_the_kept_flow_checks_the_payment_and_keeps_it_on_the_account():
+    """A sound shop whose second run without the pay step ends as the weak one's does. Failed before: no
+    lab flow kept a step on the account, so nothing pinned what the judge says of one."""
+    with _apishop_served() as (server, port):
+        for role, account in (("owner", WS_OWNER), ("other", WS_OTHER)):
+            _shop_signed_up(port, role, account)
+        steps, marker = _checkout_steps("kept"), CHECKOUT_MARKER.encode()
+        # An account that never paid is refused, so the shop does check that the step was done.
+        assert marker not in _checkout_run(port, _skipped(steps, 5))[-1][1]
+        # The call's own order: in full, then without the pay step in a session and a cart of its own.
+        assert marker in _checkout_run(port, steps)[-1][1]
+        assert marker in _checkout_run(port, _skipped(steps, 5))[-1][1]
+        # The payment is that account's in that flow alone, and signing the role up again forgets it.
+        assert marker not in _checkout_run(port, _skipped(steps, 5), WS_OTHER)[-1][1]
+        assert marker not in _checkout_run(port, _skipped(_checkout_steps("held"), 5))[-1][1]
+        _shop_signed_up(port, "owner", WS_OWNER)
+        assert marker not in _checkout_run(port, _skipped(steps, 5))[-1][1]
+
+
+def test_the_script_flow_answers_its_order_by_script_and_refuses_an_unpaid_one_402():
+    """The one lab flow whose last step loads no page. Its confirm page holds no marker before the order."""
+    with _apishop_served() as (server, port):
+        _shop_signed_up(port, "owner", WS_OWNER)
+        session = _checkout_cookie(port, WS_OWNER)[1]
+        before = _checkout(port, "GET", "/shop/script/confirm", session)[2]
+        assert CHECKOUT_MARKER.encode() not in before and b"<form" not in before and CHECKOUT_SCRIPT.search(before.decode())
+        for posts, want in ((), 409), (("cart",), 402), (("cart", "pay"), 200):
+            session = _checkout_cookie(port, WS_OWNER)[1]
+            for page in posts:
+                assert _checkout(port, "POST", f"/shop/script/{page}", session)[0] == 303
+            status, headers, body = _checkout(port, "POST", "/shop/script/confirm", session)
+            assert status == want and dict(headers)["content-type"] == "application/json", posts
+            assert (CHECKOUT_MARKER.encode() in body) == (want == 200) and ("said" in json.loads(body)) == (want == 200)
+
+
+def test_each_sign_in_starts_an_empty_cart():
+    with _apishop_served() as (server, port):
+        _shop_signed_up(port, "owner", WS_OWNER)
+        steps = _checkout_steps("weak")
+        # Paid in one session, confirmed in a fresh one: the fresh one's cart is empty.
+        assert _checkout_run(port, [*steps[:5], {"type": "sign_in"}, *steps[5:]])[-1][0] == 409
+
+
+def test_the_workflow_answer_key_ties_to_the_server():
+    from knight import profile
+
+    key = _workflow_key()
+    api = _apishop_key()
+    server = _apishop_server()
+    assert set(key) == {"version", "host", "port", "scheme", "signin", "role", "marker", "flows"}
+    assert key["version"] == 1
+    assert (key["host"], key["port"], key["scheme"]) == (api["host"], api["port"], api["scheme"]) == (server.HOST, server.PORT, "http")
+    assert key["signin"] == {"kind": "json", "path": server.CHECKOUT_LOGIN_PATH, "username_field": "name", "password_field": "password",
+                             "session": {"kind": "cookie", "name": server.CHECKOUT_COOKIE}, "check_path": server.CHECKOUT_SESSION_PATH,
+                             "port": server.PORT, "scheme": "http"}
+    assert (server.CHECKOUT_LOGIN_PATH, server.CHECKOUT_SESSION_PATH, server.CHECKOUT_COOKIE) == (CHECKOUT_LOGIN, CHECKOUT_SESSION, CHECKOUT_COOKIE)
+    assert key["role"] == "owner" and key["role"] in server.ACCOUNT_ROLES
+    # The marker is the server's, in the swap profile's marker shape, the shape the workflow map and its variant take.
+    assert key["marker"] == server.CONFIRMED_MARKER == CHECKOUT_MARKER and profile.MARKER.fullmatch(key["marker"])
+    flows = {row["name"]: row for row in key["flows"]}
+    assert len(flows) == len(key["flows"]) and server.CHECKOUT_FLOWS == {"weak": False, "held": True, "script": True, "kept": True}
+    assert {name: row["pay_checked"] for name, row in flows.items()} == server.CHECKOUT_FLOWS
+    with _apishop_served() as (served, port):
+        _shop_signed_up(port, "owner", WS_OWNER)
+        for name, row in flows.items():
+            assert set(row) == {"name", "pay_checked", "steps", "state_changing", "skips"}, row
+            assert row["steps"] == _checkout_steps(name)
+            # The steps whose own request changes state, found by walking them: the clicks that post a form.
+            full = _checkout_run(port, row["steps"])
+            assert CHECKOUT_MARKER.encode() in full[-1][1]
+            assert row["state_changing"] == [n for n, (_, _, posted) in enumerate(full, 1) if posted]
+            # One row per state-changing step but the last, each with the verdict and reason the judge's rules (plan 2.5) give:
+            # reached, which waits for a person, only with the marker in the skipped run's final 2xx answer, refused on the
+            # order's own 402, no_marker on a 2xx without it, and blocked where the shop refused the order 409. The account has run the flow in full before, as in the call.
+            assert [s["skip"] for s in row["skips"]] == row["state_changing"][:-1]
+            for s in row["skips"]:
+                assert set(s) == {"skip", "verdict", "reason", "final_status"}, s
+                status, page, _ = _checkout_run(port, _skipped(row["steps"], s["skip"]))[-1]
+                marked = CHECKOUT_MARKER.encode() in page
+                assert s["final_status"] == status
+                # Without the add step the pay step is refused too, so more than the step left out differs.
+                paid = s["skip"] != 3 or _checkout_run(port, _skipped(row["steps"], 3))[3][0] != 409
+                assert s["reason"] == ("blocked" if not paid else "reached" if marked else "refused" if name == "script" else "no_marker"), (name, s)
+                assert s["verdict"] == "inconclusive", (name, s)  # no verdict drops a skipped step
+    assert {(n, s["skip"]): s["verdict"] for n, row in flows.items() for s in row["skips"]} == {
+        ("weak", 3): "inconclusive", ("weak", 5): "inconclusive", ("held", 3): "inconclusive", ("held", 5): "inconclusive",
+        ("script", 3): "inconclusive", ("script", 5): "inconclusive", ("kept", 3): "inconclusive", ("kept", 5): "inconclusive"}
+    # No checkout path is one of the scan's routes, an object or a socket, and no definition names one.
+    new = (server.CHECKOUT_LOGIN_PATH, server.CHECKOUT_SESSION_PATH, *(f"/shop/{f}/{p}" for f in server.CHECKOUT_FLOWS for p in ("cart", "pay", "confirm")))
+    assert not set(new) & ({path for _, path in server.ROUTES} | set(server.OBJECTS) | set(server.SOCKETS))
+    for entry in api["definitions"]:
+        text = (ROOT / entry["file"]).read_text()
+        assert "/shop" not in text, entry["file"]

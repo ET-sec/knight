@@ -787,6 +787,11 @@ def edition() -> str:
     return admin_mode or user_mode
 
 
+# What each of record_policy's entries holds beside the settings: from it on, every yes and no on a finding
+# carries the signer policy it was held to, so a rejection after it that carries none counts for nothing (audit.old_no).
+ANSWERS_CARRY = "answers_carry_policy"
+
+
 def record_policy(engagement: str, current: Settings, force: bool = False) -> None:
     """Write the settings in force into the engagement's audit chain when they differ from the last ones recorded.
 
@@ -807,7 +812,8 @@ def record_policy(engagement: str, current: Settings, force: bool = False) -> No
 
 def policy_record(engagement: str, current: Settings, force: bool = False) -> tuple[str, dict[str, Any]] | None:
     """The entry `record_policy` would append, as its kind and data, or None when it would append nothing. It reads
-    the chain as record_policy does and writes nothing, so a read only scope verify (knightd) runs the same checks."""
+    the chain as record_policy does and writes nothing, so a read only scope verify (knightd) runs the same checks. The mark
+    ANSWERS_CARRY stands beside the settings and never in their hash, or an older engagement would get a new entry at its next command."""
     from knight import audit
 
     text = audit.read_text(engagement)
@@ -821,10 +827,14 @@ def policy_record(engagement: str, current: Settings, force: bool = False) -> tu
     # must reach `knight audit repair`. A record this needs still meets append's refusal of the torn tail.
     entries = audit.verified_entries(audit.whole_lines(text)[0], engagement) if text else []
     last = next((e for e in reversed(entries) if e["kind"] in ("passkey_policy", "passkey_policy_changed")), None)
-    if last is not None and last["data"].get("sha256") == digest:
+    # An engagement that noted these settings with no mark keeps its answers, and has some only once a call has finished: before that the
+    # mark is written after all, or one line of the older form, put into the chain before the first command, would keep it out for good.
+    old = any(e["kind"] == "call" and isinstance(e["data"], dict) and e["data"].get("status") == "done" for e in entries)
+    marked = any(e["kind"] in ("passkey_policy", "passkey_policy_changed") and e["data"].get(ANSWERS_CARRY) is True for e in entries)
+    if last is not None and last["data"].get("sha256") == digest and (old or marked):
         return None
     kind = "passkey_policy" if last is None else "passkey_policy_changed"
-    return kind, {"settings": summary, "sha256": digest, "previous": last["data"].get("sha256") if last else None}
+    return kind, {"settings": summary, "sha256": digest, "previous": last["data"].get("sha256") if last else None, ANSWERS_CARRY: True}
 
 
 # --- scope policy --------------------------------------------------------------
@@ -842,6 +852,12 @@ def approval_signers(scope: dict[str, Any]) -> set[str]:
     if named is None:
         return {WEBAUTHN} if approvers(scope) else {PAIR}
     return set(named)
+
+
+def signer_policy(scope: dict[str, Any]) -> dict[str, Any]:
+    """Who a scope lets sign, as the statement of a finding's yes or no carries it: its signer kinds and what
+    its pin keeps of each approver, which is enough to verify an assertion and holds nothing about the person."""
+    return {"approval_signers": sorted(approval_signers(scope)), "approvers": pinned_form(approvers(scope))}
 
 
 def gated_scope(scope: dict[str, Any]) -> list[str]:
@@ -991,7 +1007,8 @@ def write_pin(engagement: str, listed: list[dict[str, Any]], scope_sha256: str =
     """Pin an engagement's approvers and latest scope, or drop the pin when the list is empty. Readable by its owner only.
 
     A pin created beside other engagements' pins is noted once in the audit
-    chain; a pin that moves to other approvers, or is dropped, is recorded.
+    chain; a pin that is set where the engagement has a chain, moves to other
+    approvers or is dropped is recorded.
     """
     from knight import audit
 
@@ -1000,11 +1017,19 @@ def write_pin(engagement: str, listed: list[dict[str, Any]], scope_sha256: str =
     others = sorted(p["engagement"] for k, p in pins.items() if k != pin_key(engagement))
     if before is None and listed and others:
         note_fresh(engagement, others)
+    if before is None and listed and audit.read_text(engagement) is not None:
+        # The first pin, or the first since one was dropped, so the chain tells the person who
+        # reads it from when passkeys were in play. An engagement with no chain yet holds nothing it could come after.
+        audit.append(engagement, "passkey_pin_moved", {"first": True, "added": [pin_word(a) for a in pinned_form(listed)], "removed": [],
+                                                       "removed_keys": [], "scope_sha256": scope_sha256})
     if before is not None and not listed:
-        audit.append(engagement, "passkey_pin_dropped", {"removed": [a.get("credential_id") for a in before["approvers"]]})
+        audit.append(engagement, "passkey_pin_dropped", {"removed": [a.get("credential_id") for a in before["approvers"]],
+                                                         "removed_keys": [key_record(a) for a in before["approvers"]]})
     elif before is not None and pinned_form(listed) != before["approvers"]:
         added, removed = approver_diff(listed, before)
-        audit.append(engagement, "passkey_pin_moved", {"added": added, "removed": removed, "scope_sha256": scope_sha256})
+        kept = {a.get("credential_id") for a in listed}
+        audit.append(engagement, "passkey_pin_moved", {"added": added, "removed": removed, "scope_sha256": scope_sha256,
+                                                       "removed_keys": [key_record(a) for a in before["approvers"] if a.get("credential_id") not in kept]})
     if listed:
         pins[pin_key(engagement)] = {"engagement": engagement, "approvers": pinned_form(listed), "scope_sha256": scope_sha256}
     else:
@@ -1047,12 +1072,18 @@ def shown(approver: dict[str, Any]) -> str:
     return f"{quoted(approver.get('name'))} ({quoted(str(approver.get('credential_id'))[:12])})"
 
 
-def _named(approver: dict[str, Any]) -> str:
+def key_record(approver: dict[str, Any]) -> dict[str, Any]:
+    """An approver as an entry that takes it off a pin records it: its whole credential ID and the SHA-256 of
+    its public key as the scope writes it, since a name and an ID's first characters can be another passkey's too."""
+    return {"credential_id": approver.get("credential_id"), "key_sha256": hashlib.sha256(str(approver.get("public_key")).encode()).hexdigest()}
+
+
+def pin_word(approver: dict[str, Any]) -> str:
     """An approver as the `passkey_pin_moved` entry has always recorded it: its name and credential ID prefix as written."""
     return f"{approver.get('name')} ({str(approver.get('credential_id'))[:12]})"
 
 
-def approver_diff(listed: list[dict[str, Any]], pin: dict[str, Any] | None, show: Callable[[dict[str, Any]], str] = _named) -> tuple[list[str], list[str]]:
+def approver_diff(listed: list[dict[str, Any]], pin: dict[str, Any] | None, show: Callable[[dict[str, Any]], str] = pin_word) -> tuple[list[str], list[str]]:
     """Approvers a scope adds to and removes from its pin, each as `show` gives it: as written for the chain's
     `passkey_pin_moved` entry, and in quotes (`shown`) for the text a person reads before signing."""
     if pin is None:

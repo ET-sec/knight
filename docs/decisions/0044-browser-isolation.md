@@ -29,9 +29,11 @@ Network work on knight-net runs under runc behind a per call egress guard, and g
    - A repo check makes the mark mandatory for any profile built from Playwright's image. `scripts/check_repo.py` fails a profile whose build folder builds from an image of Playwright's repository and that its tool's `browser_profiles` does not list, and a `browser_profiles` key that is present and null.
 5. **What stays out.**
    - `fill` and `login`, which need a reference to a credential and the scope's accounts. They come with M3b pull requests 5 and 8.
-   - Stealth, which waits for M3b pull request 9.
+   - Stealth from Scrapling. Knight built it as a tool of its own, `stealth`: the row Editions names below, a driver of Knight's own on Playwright's image through patchright, with Chromium's sandbox on, an empty profile on every call and the walls of part 7's `browse.py`, behind the call's read-only recording relay and signed only.
    - Scrapling's browser fetcher, dropped from part 7: it loads disguise libraries, never sets Chromium's sandbox, and keeps a profile between runs.
    - Firefox and WebKit, removed from the image, since nothing runs them.
+
+Note, 2026-12-22: Knight adds two profiles, `playwright.workflow` and `playwright.variant`, in an image of their own (`containers/browser-signin/`: the same base, Chromium and walls, with the pinned trust bundle, since it carries a password), and with them the two actions item 5 kept out. `login` came as the step `sign_in`, which names no credential: the call names a test account of the signed scope, and the password reaches the browser's container in one frame on standard input, never in a page. `fill` types a value a person signed. Both profiles are exploit class with the never-auto effects `credential_use` and `data_change`, so the scan class above is the `browse` profile's alone. The sandbox, the fresh context, runc behind the egress guard and knight-net alone hold for them as they stand here. The `browse` profile gains neither action.
 
 ## Editions
 

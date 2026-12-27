@@ -7,9 +7,9 @@ and runs one call of the sign-in tool (signin, profile account) per account thro
 each under an approval signed with the throwaway operator key livelab.signed made in the test's own temporary
 directory. The lab lock is the session's (tests/conftest.py _lab_lock), taken once for every live test.
 
-The catalog keeps signin at status proposed, which the gate refuses, so each test reads a copy of the catalog with
-signin set to current, as tests/test_binding.py reads a reclassed one (tools.catalog_path); the repository's catalog
-is not changed. Each sign-in still needs a signed approval for the call alone (profile_never_auto: credential_use).
+The test reads the repository's own catalog, which lists signin as current;
+until then it read a copy with signin set to current. Each sign-in still needs a signed approval for the call alone
+(profile_never_auto: credential_use), and the lab's sign-in step writes http, which the gate allows on a lab name alone.
 
 The search covers the test's whole Knight home and temporary folder, every run record and every evidence file of the
 engagement opened with its key, every plan, the chain's bytes, every docker command Knight built and the environment
@@ -25,6 +25,10 @@ _bearer): both accounts signed in. The shop's /rest/user/whoami read the session
 answered the check the tool sent with an `Authorization: Bearer` header with `{"user":{}}`, the page of no user, for
 both roles, so test_each_lab_account_signs_in_and_reaches_its_roles_page failed in its own words. The scope's session
 now says `send: cookie` with `cookie_name: token`, and the tool sends the token as that cookie at the check.
+
+The check path must refuse a request with no session, and whoami answers one 200. The step now
+names the shop's /profile, which by the shop's source reads the same cookie, shows the signed-in user's own page and
+answers a request without it with an error. No live run has shown that yet.
 
 Opt in with KNIGHT_LAB_TESTS=1, in CI's lab-2 job. Only the maintainer runs it, with the lab, and with --tb=short, as
 CI's step does (scripts/check_repo.py SHORT_TRACEBACK_MODULES holds the step to it): pytest's long form prints each
@@ -44,12 +48,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
 
 import livelab
 import sealed
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
-from knight import accounts, approval, audit, daemons, lab, records, run, tools
+from knight import accounts, approval, audit, daemons, lab, records, run
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
@@ -61,12 +64,9 @@ TARGET = "juice-shop.lab.test"
 # answer, sent back at the check as the cookie token, and the page that says who the session belongs to.
 # The lab shop serves http alone, so the step writes http, as a signed scope must for a password to go over it;
 # a step that names no scheme signs in over https.
-# This check path answers 200 to a request with no session too. The sign-in alone, which this file runs, never asks that.
-# A two-account call with these accounts would: its seed mode ends check_open, and no refusal of its swap counts,
-# so such a test needs another check path.
 SIGNIN = {"kind": "json", "path": "/rest/user/login", "username_field": "email", "password_field": "password",
           "session": {"kind": "bearer", "name": "authentication.token", "send": "cookie", "cookie_name": "token"},
-          "check_path": "/rest/user/whoami", "port": 3000, "scheme": "http"}
+          "check_path": "/profile", "port": 3000, "scheme": "http"}
 # One scope entry per role the seeder makes, named by its role.
 ACCOUNTS = [{"id": role, "target": TARGET, "role": role, "credential_ref": f"lab-{role}", "signin": SIGNIN}
             for role in lab.ACCOUNT_ROLES]
@@ -116,19 +116,7 @@ def password(secret: bytearray) -> bytes:
 
 
 @pytest.fixture
-def current_signin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every catalog read with no root of its own reads a copy of the checkout's catalog with signin set to current."""
-    real = tools.catalog_path
-    doc = yaml.safe_load(real().read_text(encoding="utf-8"))
-    doc["catalog"]["tools"]["signin"]["status"] = "current"
-    path = tmp_path / "catalog" / "tools.yaml"
-    path.parent.mkdir()
-    path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
-    monkeypatch.setattr(tools, "catalog_path", lambda root=None: path if root is None else real(root))
-
-
-@pytest.fixture
-def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current_signin: None) -> Iterator[World]:
+def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
     """The lab up with its two fresh test accounts, both sealed under this test's engagement, and the spies on."""
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
     eng = livelab.engagement("acct")
@@ -152,9 +140,9 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current_signin: None)
         w.env.append(dict(given))
         return given
 
-    def resolve(engagement: str, account_id: str, verified_scope: dict[str, Any]) -> Any:
+    def resolve(engagement: str, account_id: str, verified_scope: dict[str, Any], more: int = 1) -> Any:
         w.opened.append(account_id)
-        return real_resolve(engagement, account_id, verified_scope)
+        return real_resolve(engagement, account_id, verified_scope, more)
 
     monkeypatch.setattr(daemons.Daemon, "argv", argv)
     monkeypatch.setattr(daemons.Daemon, "env", env)
@@ -274,7 +262,7 @@ def test_a_signin_call_without_its_approval_is_refused_and_sends_nothing(world: 
     sent = len(world.argv)
     result = run.execute(signin_call(world, "customer", "signin-unapproved"), world.verified, world.public)
     assert result.status == "refused" and result.gate_refused, (result.status, result.reasons)
-    assert any('signs in as test account "customer"' in r and "needs a signed approval" in r for r in result.reasons), result.reasons
+    assert any('signs in as a test account' in r and "needs a signed approval" in r for r in result.reasons), result.reasons
     assert world.opened == []
     started = [args for args in world.argv[sent:] if args and args[0] in ("run", "create", "start", "exec")]
     assert started == []

@@ -874,7 +874,7 @@ def test_an_allowed_line_counts_only_under_a_signature_that_holds(home: Path, ke
         m.setattr(audit, "statement_signed", lambda *a: False)
         assert [p for p in lint(clean, signed) if "could be an address" in p] == [could_be(n) for n in asked]
     with monkeypatch.context() as m:
-        m.setattr(report(), "_signer_holds", lambda *a: False)
+        m.setattr(audit, "signer_holds", lambda *a: False)
         assert [p for p in lint(clean, signed) if "could be an address" in p] == [could_be(n) for n in asked]
 
 
@@ -902,7 +902,7 @@ def test_an_older_report_lints_as_it_was_signed_and_the_terminal_names_the_addre
     shown = sorted([*prose_lines(clean, RAW_V4), *prose_lines(clean, RAW_V6)])
     assert prose_lines(clean, RAW_V4) and prose_lines(clean, RAW_V6) and lint(full, signed, notes) == [] and lint(clean, signed, notes) == []
     said = [f"line {n}: this sanitized tier shows an address that {renderer} did not look for, one beside a full stop, a colon or a port: do not "
-            "share it. Take the address out of the notes if it is there, and render the report again at /11" for n in shown]
+            f"share it. Take the address out of the notes if it is there, and render the report again at /{report().RENDERER.rpartition('/')[2]}" for n in shown]
     common = ["--engagement", ENGAGEMENT, "--scope", str(signed[0]), "--pub", str(signed[1]), "--notes", str(notes)]
     capsys.readouterr()
     assert cli.main(["report", "lint", str(clean), *common]) == 0
@@ -979,14 +979,14 @@ def test_one_longer_name_has_one_handle_however_it_is_written_and_what_is_no_par
         "_example.com_": f"_{own}_", "--example.com--": f"--{own}--",
         "192.0.2.5-192.0.2.9": f"{held['192.0.2.5']}-{held['192.0.2.9']}", "192.0.2.1-192.0.2.5": f"192.0.2.1-{held['192.0.2.5']}", "//192.0.2.5.nip.example/": f"//{handles.host('192.0.2.5.nip.example')}/",
     }
-    model = r.Model(ENGAGEMENT, {}, "", "", "", ())
+    model = r.Model(ENGAGEMENT, {}, "", "", "", (), typed=frozenset())
     scrub = r._scrubber(model, handles, (held, r._Tokens(held)))
     assert {text: scrub(text) for text in said} == said
     # A name in Chinese text with no space around it: from knight.report/11 on a label may be of any script, so the words beside it
     # read as part of the name and go into its handle; before, they stood beside the host's own.
     beside = "\u8bbf\u95eeexample.com\u7684\u9875\u9762"
     assert scrub(beside) == handles.host(beside)
-    older = r.Model(ENGAGEMENT, {}, "", "", "", (), renderer=LAST_BEFORE)
+    older = r.Model(ENGAGEMENT, {}, "", "", "", (), renderer=LAST_BEFORE, typed=frozenset())
     assert r._scrubber(older, handles, (held, r._Tokens(held)))(beside) == f"\u8bbf\u95ee{own}\u7684\u9875\u9762"
 
 
@@ -1294,7 +1294,7 @@ def test_a_host_in_another_script_is_found_in_both_its_forms_and_a_learned_one_h
                 assert shaped(f"at //{form}/", handles, LAST_BEFORE) == f"at //{form}/"
         assert r._names(f"it is {name}, then", LAST_BEFORE) == []
         for held, said in ((name, wire), (wire, name)):
-            model = r.Model(ENGAGEMENT, {}, "", "", "", (), hidden=(r.Value(held, "host"),))
+            model = r.Model(ENGAGEMENT, {}, "", "", "", (), hidden=(r.Value(held, "host"),), typed=frozenset())
             assert r._scrubber(model, handles)(f"it is {said}, then") == f"it is {handles.host(held)}, then", (held, said)
             older = dataclasses.replace(model, renderer=LAST_BEFORE)
             assert r._scrubber(older, handles)(f"it is {said}, then") == f"it is {said}, then"
@@ -1735,7 +1735,7 @@ def test_a_rejection_signed_by_another_key_or_signer_fails_lint_and_sign(home, t
     assert cli.main(["report", "render", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES), "-o", str(tmp_path / "now")]) == 2
     assert f"did not verify with the operator's public key, at audit chain entry {forged['seq']}" in capsys.readouterr().err
     with pytest.MonkeyPatch.context() as m:
-        m.setattr(findings, "_operator_signed", lambda whole, public_key: lambda entry: True)
+        m.setattr(findings, "_operator_signed", lambda whole, public_key, verified_scope=None, newer=(): lambda entry: True)
         full, clean = render_both(path, pub, tmp_path / "out")
     want = f"the finding_rejected entry at audit chain entry {forged['seq']}: its signature does not verify with the operator's public key"
     for kept in (full, clean):
@@ -1751,11 +1751,13 @@ def test_a_rejection_signed_by_another_key_or_signer_fails_lint_and_sign(home, t
                                                             "signature": pairfix.pair_signed("reject", statement.encode(), keys[0]),
                                                             "signer": {"kind": "webauthn", "credential_id": "not-enrolled", "signature_sha256": "0" * 64}})
     with pytest.MonkeyPatch.context() as m:
-        m.setattr(findings, "_operator_signed", lambda whole, public_key: lambda entry: True)
+        m.setattr(findings, "_operator_signed", lambda whole, public_key, verified_scope=None, newer=(): lambda entry: True)
         full, clean = render_both(path, pub, tmp_path / "later")
-    problems = lint(full, signed)
-    assert f"the finding_rejected entry at audit chain entry {unlisted['seq']} names a signer the scope's signer policy does not take" in problems
-    assert not any(f"entry {unlisted['seq']}: its signature" in p for p in problems)
+    # Who signed it is no problem of the report's: it is of the form before statements carried a policy, so it hides its finding, and lint says how it stands.
+    unborne: dict = {}
+    problems = report().lint(full, ENGAGEMENT, pub=pub, scope=path, notes=NOTES, unborne=unborne)
+    assert not any(p.startswith(f"the finding_rejected entry at audit chain entry {unlisted['seq']}:") for p in problems)
+    assert unborne == {unlisted["seq"]: f"the finding_rejected entry at audit chain entry {unlisted['seq']}: {findings.STANDS_WORDS['chain']}"}
 
 
 def test_a_candidate_id_in_tester_prose_in_section_4_is_not_a_finding_there(home, tmp_path, keys, signed):
@@ -2024,8 +2026,8 @@ def test_a_report_rendered_with_another_by_design_table_fails(home, signed, monk
     r = report()
     raw = r.render(full, "full")
     with monkeypatch.context() as m:
-        # The table of the renderer new reports take, BY_DESIGN_6 (from knight.report/6 on).
-        m.setattr(r, "BY_DESIGN_6_SHA256", "0" * 64)
+        # The table of the renderer new reports take, BY_DESIGN_12 since knight.report/12.
+        m.setattr(r, "BY_DESIGN_12_SHA256", "0" * 64)
         kept = recorded(full, "full", raw)
     assert "the report was rendered with another table of what Knight does not test by design than this version holds" in lint(kept, signed)
 
@@ -2077,10 +2079,10 @@ def test_a_renderer_or_tier_this_version_does_not_render_fails_rule_1(home, tmp_
     # Rule 1: lint renders again only with a renderer and a tier this version holds, and stops when the entry names
     # another, or names no head.
     lab()
-    path, _entry = forged(signed, tmp_path, None, ("Tier", "knight.report/11", "knight.report/99"), renderer="knight.report/99")
+    path, _entry = forged(signed, tmp_path, None, ("Tier", "knight.report/12", "knight.report/99"), renderer="knight.report/99")
     assert lint(path, signed) == ["the report was rendered by 'knight.report/99', which this version of Knight does not render "
                                   "(knight.report/1, knight.report/2, knight.report/3, knight.report/4, knight.report/5, knight.report/6, "
-                                  "knight.report/7, knight.report/8, knight.report/9, knight.report/10, knight.report/11)"]
+                                  "knight.report/7, knight.report/8, knight.report/9, knight.report/10, knight.report/11, knight.report/12)"]
     path, _entry = forged(signed, tmp_path, None, ("Tier", "full", "summary"), tier="summary")
     assert lint(path, signed) == ["the report names no tier this version renders (full, sanitized)"]
     path, entry = forged(signed, tmp_path, None, at=None)

@@ -1466,8 +1466,8 @@ def test_the_tools_row_names_a_missing_gpgv_an_uninstalled_tool_and_a_moved_id(t
     # so no listed tool is not installable.
     assert "not installed: nmap, naabu, zap, playwright, scrapling, garak, pyrit, mcp-scan, smugglex, " \
            "web-cache-vulnerability-scanner, proxy; run knight tools install" in row.detail
-    # The catalog calls invoke-atomic proposed and nobody agreed to its install, so it is a note and not asked for.
-    assert "not installable yet: invoke-atomic, whose install Knight's maintainer has not agreed to yet" in row.detail
+    # The catalog calls stealth and invoke-atomic proposed and nobody agreed to their install, so they are a note and not asked for.
+    assert "not installable yet: stealth, invoke-atomic, whose install Knight's maintainer has not agreed to yet" in row.detail
     # gpgv found, and each tool installed with the id the daemon still holds.
     gpgv = tmp_path / "bin" / "gpgv"
     gpgv.parent.mkdir()
@@ -1488,14 +1488,14 @@ def test_the_tools_row_names_a_missing_gpgv_an_uninstalled_tool_and_a_moved_id(t
     assert row.status == doctor.OK, row
     assert "nmap, naabu, zap, playwright, scrapling, garak, pyrit, mcp-scan, smugglex, web-cache-vulnerability-scanner, " \
            "proxy installed" in row.detail
-    assert "not installable yet: invoke-atomic, whose install Knight's maintainer has not agreed to yet" in row.detail and "invoke-atomic installed" not in row.detail
+    assert "not installable yet: stealth, invoke-atomic, whose install Knight's maintainer has not agreed to yet" in row.detail and "invoke-atomic installed" not in row.detail
     # A tool with no identity that is off the exempt list is named as not installable yet, and asked nothing of; naabu
     # and the Web Cache Vulnerability Scanner pin the checksum database's key, so they install.
     with monkeypatch.context() as off:
         off.setattr(supply, "NO_IDENTITY_EXEMPT", frozenset({"zap"}))
         row = doctor.tools_installed(repo, daemon)
     assert "nmap, naabu, zap, web-cache-vulnerability-scanner installed" in row.detail \
-        and "not installable yet: playwright, scrapling" in row.detail, row
+        and "not installable yet: playwright, stealth, scrapling" in row.detail, row
     # The daemon now gives nmap's tag another id: the image under it is not the one installed.
     held[rows["nmap"]["tag"]] = "sha256:" + "f" * 64
     row = doctor.tools_installed(repo, daemon)
@@ -1536,7 +1536,7 @@ def test_the_tools_row_warns_for_an_image_the_daemon_lacks_and_fails_for_one_wit
     assert row.status == doctor.WARN, row
     assert (f"the daemon holds no image under nmap's tag {rows['nmap']['tag']}, as after a prune or a Docker reset, "
             "so its calls refuse tool_not_installed; run knight tools install to build it again") in row.detail, row
-    assert "has id" not in row.detail and "naabu, zap, playwright, scrapling, garak, pyrit, mcp-scan, smugglex, web-cache-vulnerability-scanner, proxy installed" in row.detail, row
+    assert "has id" not in row.detail and "naabu, zap, playwright, stealth, scrapling, garak, pyrit, mcp-scan, smugglex, web-cache-vulnerability-scanner, proxy installed" in row.detail, row
     held[rows["nmap"]["tag"]] = "sha256:" + "f" * 64
     row = doctor.tools_installed(repo, daemon)
     assert row.status == doctor.FAIL, row
@@ -1576,7 +1576,7 @@ def test_the_tools_row_counts_an_install_only_at_the_build_context_in_force(tmp_
     row = doctor.tools_installed(repo, daemon)
     assert row.status == doctor.WARN, row
     assert "not installed: nmap; run knight tools install" in row.detail, row
-    assert "naabu, zap, playwright, scrapling, garak, pyrit, mcp-scan, smugglex, web-cache-vulnerability-scanner, proxy installed" in row.detail, row
+    assert "naabu, zap, playwright, stealth, scrapling, garak, pyrit, mcp-scan, smugglex, web-cache-vulnerability-scanner, proxy installed" in row.detail, row
 
 
 def test_the_tools_row_warns_when_the_checkouts_lock_moved_under_an_installed_machine_lock_row(tmp_path, monkeypatch):
@@ -1611,7 +1611,7 @@ def test_the_tools_row_warns_when_the_checkouts_lock_moved_under_an_installed_ma
     row = doctor.tools_installed(repo, daemon)
     assert row.status == doctor.WARN, row
     assert "the checkout's lock for nmap moved; run knight tools install" in row.detail, row
-    assert "nmap, naabu, zap, playwright, scrapling, garak, pyrit, mcp-scan, smugglex, web-cache-vulnerability-scanner, proxy installed" in row.detail, row
+    assert "nmap, naabu, zap, playwright, stealth, scrapling, garak, pyrit, mcp-scan, smugglex, web-cache-vulnerability-scanner, proxy installed" in row.detail, row
 
 
 # --- The event log folder, knightd's heartbeat and the dead man's switch receiver ----------
@@ -2063,3 +2063,21 @@ def test_the_net_relay_row_warns_on_a_relay_whose_run_loop_is_gone(relay_row, pa
     relay_row.setattr(doctor.confine, "parent_pid", lambda pid: parent)
     check = doctor.net_relay()
     assert check.status == doctor.WARN and "orphan" in check.detail and "4242" in check.detail, check
+
+
+@pytest.mark.parametrize(("made_with", "read_with"), [("1", None), (None, "1")])
+def test_the_net_images_row_reads_the_same_whatever_the_lab_tests_switch(net_confined, home, tmp_path, made_with, read_with):
+    # An export made under the lab tests' switch carries the lab page's image, and one
+    # made without it does not; doctor's row reads either the same, whatever the switch says when it runs.
+    switch = doctor.images.NET_LAB_SWITCH
+    if made_with is None:
+        net_confined.delenv(switch, raising=False)
+    else:
+        net_confined.setenv(switch, made_with)
+    refs = _net_loaded(net_confined, tmp_path)
+    if read_with is None:
+        net_confined.delenv(switch, raising=False)
+    else:
+        net_confined.setenv(switch, read_with)
+    check = doctor.net_images_loaded()
+    assert check.status == doctor.OK and check.detail.startswith(f"{len(refs)} images"), check

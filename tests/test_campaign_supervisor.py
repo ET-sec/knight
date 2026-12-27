@@ -116,6 +116,26 @@ def test_no_evidence_key_is_unwrapped_and_no_evidence_reader_loaded_after_a_whol
                             "knight.opa", "knight.output", "knight.passkey", "knight.paths", "knight.schema", "knight.scope", "knight.signer"]
 
 
+def test_a_scope_that_lists_two_account_reads_is_checked_with_no_parser_loaded(tmp_path):
+    # The supervisor checks its scope before each step, so what that check loads, the supervisor holds. Both checks are read
+    # to their end: the accounts pass, and a marker out of shape is the last but one of the item's refusals. The list is held
+    # whole, so any module a later change loads is seen here, one FORBIDDEN does not name too.
+    code = ("import sys\nfrom knight import scope\n"
+            "step = {'kind': 'json', 'path': '/login', 'username_field': 'user', 'password_field': 'pass', 'session': {'kind': 'bearer', 'name': 'token'},\n"
+            "        'check_path': '/me', 'port': 3000}\n"
+            "accounts = [{'id': i, 'target': 'shop.lab.test', 'role': 'customer', 'credential_ref': 'shop-' + i, 'signin': step} for i in ('actor', 'owner')]\n"
+            "item = {'target': 'shop.lab.test', 'scheme': 'https', 'port': 3000, 'path': '/notes/1', 'account': 'actor', 'owner_account': 'owner'}\n"
+            "for marker in ('knight-note-1', 'short'):\n"
+            "    doc = {'targets': ['shop.lab.test'], 'knowledge': {'level': 'gray_box'}, 'accounts': accounts, 'access_control': [{**item, 'marker': marker}]}\n"
+            "    print(scope.account_problem(doc), scope.access_control_problem(doc))\n"
+            "print(sorted(m for m in sys.modules if m.startswith('knight.')))\n")
+    out = subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True, cwd=ROOT, env=childenv.child_env(tmp_path / "home"))
+    passed, refused, loaded = out.stdout.splitlines()
+    assert passed == "None None" and refused.startswith("None access_control entry 1 has a marker that is not the swap profile's marker")
+    assert ast.literal_eval(loaded) == ["knight.accountsource", "knight.addresses", "knight.anchor", "knight.mode", "knight.naming", "knight.passkey",
+                                        "knight.paths", "knight.scope", "knight.verify", "knight.verify.access"]
+
+
 WHOLE_LOOP = """
 import json, sys
 from pathlib import Path

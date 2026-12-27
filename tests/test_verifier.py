@@ -282,6 +282,64 @@ def test_a_finding_the_tester_rejects_after_its_drop_reopened_is_never_replayed_
 
 
 @needs_opa
+def test_an_older_drop_written_over_a_rejection_that_counts_wakes_nothing(verified, home, docker, monkeypatch):
+    """The rejection's signer was off the list when an older knight verify dropped the finding on
+    blocked replies, and is listed again. knight verify sets such a drop aside, and the finding then stands as the person left it.
+    Failed before: the walk left it in the state it has without the person's word, a candidate, and replayed it."""
+    scanned(verified, docker, monkeypatch)
+    fid = min(f["id"] for f in findings.collect(ENGAGEMENT) if f["standards"]["zap_plugin_id"] == 10038)
+    assert cli.main(["findings", "reject", ENGAGEMENT, fid, "--reason", "a false positive", "--scope", str(verified[3]),
+                     "--key", str(verified[1]), "--pub", str(verified[2]), "--no-passkey"]) == 0
+    real = findings._operator_signed
+    answer(docker, monkeypatch, CLOSED, status=403)
+    with monkeypatch.context() as before:
+        before.setattr(web, "_inconclusive_if_unsettled", lambda verdict, payload: verdict, raising=False)
+        before.setattr(findings, "_operator_signed", lambda chain, key, held_to=None, newer=(): (
+            real(chain, key) if held_to is None else lambda entry: False))
+        assert verify(verified) == 0
+    assert fid in {e["data"]["finding"] for e in verdicts() if e["kind"] == "finding_dropped"}
+    resume: dict[str, int] = {}
+    (f,) = [f for f in findings.collect(ENGAGEMENT, public_key=verified[2], verified_scope=verified[0], resume=resume) if f["id"] == fid]
+    assert fid in resume and (f["status"], f["verification"]["result"]) == ("dropped", "rejected")
+    groups, _skipped = verifier.plan(ENGAGEMENT, public_key=verified[2], verified_scope=verified[0])
+    assert fid not in {f["id"] for group in groups for f in group.findings}
+
+
+def test_the_listing_takes_what_it_sets_aside_and_the_scope_by_name_alone():
+    """The firewall fix and part 8 each gave _listed a third argument, so one handed by its
+    place would have been taken for the other, the scope written over with finding ids and no signer asked."""
+    with pytest.raises(TypeError):
+        verifier._listed(ENGAGEMENT, None, {})
+    assert list(inspect.signature(verifier._listed).parameters)[2:] == ["resumed", "verified_scope"]
+
+
+@needs_opa
+def test_a_report_names_an_older_drop_that_a_no_of_a_signer_no_longer_listed_would_hide(verified, home, docker, monkeypatch, tmp_path, capsys):
+    """Failed before: the report's own search for such drops had no scope, so it counted a no that the scope does not bear
+    out, read the finding as dropped by a person and named nothing."""
+    scanned(verified, docker, monkeypatch)
+    fid = min(f["id"] for f in findings.collect(ENGAGEMENT) if f["standards"]["zap_plugin_id"] == 10038)
+    assert cli.main(["findings", "reject", ENGAGEMENT, fid, "--reason", "a false positive", "--scope", str(verified[3]),
+                     "--key", str(verified[1]), "--pub", str(verified[2]), "--no-passkey"]) == 0
+    real = findings._operator_signed
+    monkeypatch.setattr(findings, "_operator_signed", lambda chain, key, held_to=None, newer=(): (
+        real(chain, key) if held_to is None else lambda entry: False))
+    answer(docker, monkeypatch, CLOSED, status=403)
+    with monkeypatch.context() as before:
+        before.setattr(web, "_inconclusive_if_unsettled", lambda verdict, payload: verdict, raising=False)
+        assert verify(verified) == 0
+    dropped = {e["data"]["finding"] for e in verdicts() if e["kind"] == "finding_dropped"}
+    assert fid in dropped
+    (tmp_path / "out").mkdir()
+    notes = Path(__file__).parent / "fixtures" / "report" / "notes-lab.yaml"
+    capsys.readouterr()
+    assert cli.main(["report", "render", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--notes", str(notes),
+                     "--tier", "full", "-o", str(tmp_path / "out")]) == 0
+    err = capsys.readouterr().err
+    assert {line.split()[1] for line in err.splitlines() if " on replies that do not settle it today" in line} == dropped
+
+
+@needs_opa
 def test_a_report_of_an_older_drop_names_it_on_standard_error_alone(verified, home, docker, monkeypatch, tmp_path, capsys):
     dropped = dropped_on_blocks(verified, docker, monkeypatch)
     (tmp_path / "out").mkdir()
@@ -495,8 +553,8 @@ def test_a_drop_a_newer_scan_reopens_is_replayed_and_dropped_again(verified, hom
     # A second shell judging the same replays is refused on the re-drop, the move that stands, and not the first drop.
     real, seen = verifier._judge_group, []
 
-    def twice(engagement, group, results, by_record, bodies, public_key=None):
-        first = real(engagement, group, results, by_record, bodies, public_key)
+    def twice(engagement, group, results, by_record, bodies, public_key=None, **scope):
+        first = real(engagement, group, results, by_record, bodies, public_key, **scope)
         entries = in_chain_order(results, by_record)
         replies = [bodies[e["data"]["record"]]["responses"] for e in entries]
         seen.extend(verifier._append(engagement, f, entries[-1], web.judge_replays(f, replies), {}, entries) for f in group.findings)
@@ -649,8 +707,8 @@ def test_a_second_verdict_on_three_replays_for_a_moved_finding_is_never_written(
     real = verifier._judge_group
     seen = []
 
-    def twice(engagement, group, results, by_record, bodies, public_key=None):
-        first = real(engagement, group, results, by_record, bodies, public_key)
+    def twice(engagement, group, results, by_record, bodies, public_key=None, **scope):
+        first = real(engagement, group, results, by_record, bodies, public_key, **scope)
         entries = in_chain_order(results, by_record)
         replies = [bodies[e["data"]["record"]]["responses"] for e in entries]
         seen.extend(verifier._append(engagement, f, entries[-1], web.judge_replays(f, replies), {}, entries) for f in group.findings)
@@ -674,8 +732,8 @@ def test_a_second_verdict_on_a_drop_no_newer_scan_reopened_is_never_written(veri
     real = verifier._judge_group
     seen = []
 
-    def twice(engagement, group, results, by_record, bodies, public_key=None):
-        first = real(engagement, group, results, by_record, bodies, public_key)
+    def twice(engagement, group, results, by_record, bodies, public_key=None, **scope):
+        first = real(engagement, group, results, by_record, bodies, public_key, **scope)
         entries = in_chain_order(results, by_record)
         replies = [bodies[e["data"]["record"]]["responses"] for e in entries]
         seen.extend(verifier._append(engagement, f, entries[-1], web.judge_replays(f, replies), {}, entries) for f in group.findings)
@@ -699,8 +757,8 @@ def test_a_second_verdict_on_a_verified_finding_a_newer_scan_reported_again_is_n
     # so the second shell's verdict, judged with the finding as the chain now reads it, is refused on the verdict.
     real, seen = verifier._judge_group, []
 
-    def twice(engagement, group, results, by_record, bodies, public_key=None):
-        first = real(engagement, group, results, by_record, bodies, public_key)
+    def twice(engagement, group, results, by_record, bodies, public_key=None, **scope):
+        first = real(engagement, group, results, by_record, bodies, public_key, **scope)
         assert run.execute(dict(ZAP_SCAN, run_id="z2"), verified[0], verified[2]).status == "done"
         now = {f["id"]: f for f in findings.collect(ENGAGEMENT)}
         entries = in_chain_order(results, by_record)
@@ -735,8 +793,8 @@ def test_a_verdict_raced_past_a_drop_by_a_scan_that_does_not_report_the_finding_
     answer(docker, monkeypatch, CLOSED)
     real, raced = verifier.plan, []
 
-    def another_shell_first(engagement, only=None, *, public_key=None):
-        groups = real(engagement, only, public_key=public_key)
+    def another_shell_first(engagement, only=None, *, public_key=None, **scope):
+        groups = real(engagement, only, public_key=public_key, **scope)
         if not raced:
             raced.append(True)
             raced.append(verify(verified, "--finding", dropped["id"], "--run-id", "v2"))
@@ -872,7 +930,7 @@ def held_back(verified, monkeypatch, *extra):
     """Run knight verify with its verdict step held back: what each group's call left for the judge, one tuple per group."""
     held = []
     # The judge's sixth argument, the operator's public key (B-L1), is left out: each tuple is what the calls left.
-    monkeypatch.setattr(verifier, "_judge_group", lambda *args: held.append(args[:5]) or [])
+    monkeypatch.setattr(verifier, "_judge_group", lambda *args, **scope: held.append(args[:5]) or [])
     assert verify(verified, *extra) == 0
     return held
 
@@ -1081,7 +1139,7 @@ def test_the_verdict_names_the_three_entries_in_ascending_chain_order_with_four_
     # The dispatcher does not promise that a request's calls finish in ordinal order, so the judge is handed them the
     # other way round: the verdict still names them in chain order.
     real = verifier._judge_group
-    monkeypatch.setattr(verifier, "_judge_group", lambda engagement, group, results, *rest: real(engagement, group, list(reversed(results)), *rest))
+    monkeypatch.setattr(verifier, "_judge_group", lambda engagement, group, results, *rest, **scope: real(engagement, group, list(reversed(results)), *rest, **scope))
     assert verify(verified, "--workers", "4") == 0
     calls = replay_calls()
     after = {f["id"]: f for f in findings.collect(ENGAGEMENT)}
@@ -1611,6 +1669,31 @@ def test_emit_calls_records_an_https_active_finding_inconclusive_and_still_emits
     assert "no trust source for an https certificate" in recorded[https_f["id"]]["reason"]
     assert https_f["id"] in capsys.readouterr().out
     assert {g["id"]: g["status"] for g in findings.collect(ENGAGEMENT)}[https_f["id"]] == "candidate"
+
+
+@needs_opa
+def test_emit_calls_says_what_became_of_a_verdict_it_could_not_write(verified, home, docker, monkeypatch, tmp_path, capsys):
+    """Failed before: the line said inconclusive whatever _append answered, and the drops the listing sets aside were not
+    handed on, so none was written over."""
+    scanned(verified, docker, monkeypatch)
+    _http, https_f = active_scanned_http_and_https()
+    handed, listing, real = [], [], verifier._listed
+
+    def listed(*a, **k):
+        listing.append(k.get("resumed"))
+        return real(*a, **k)
+
+    def refused(engagement, f, *a, **k):
+        handed.append(k.get("resumed"))
+        return verifier.Outcome(f["id"], "unrecorded", "a verdict already moved it")
+
+    monkeypatch.setattr(verifier, "_listed", listed)
+    monkeypatch.setattr(verifier, "_append", refused)
+    capsys.readouterr()
+    assert verify(verified, "--emit-calls", str(tmp_path / "calls")) == 0
+    out = capsys.readouterr().out
+    assert f"record {https_f['id']} unrecorded, not emitted: a verdict already moved it" in out and f"{https_f['id']} inconclusive" not in out
+    assert len(handed) == 1 and handed[0] is not None and handed[0] is listing[-1]
 
 
 @needs_opa
@@ -2888,6 +2971,32 @@ def test_a_drop_another_process_wrote_since_the_old_one_was_read_is_never_writte
     assert len(landed) == 1 and landed[0] > old
     assert (o.result, o.reason) == ("unrecorded", f"finding {fid} was already moved by audit entry {landed[0]}, so no second verdict is written"), o
     assert _last_seq() == landed[0]
+
+
+def test_the_operator_is_told_to_bring_the_listener_up_for_a_drop_on_silence(verified, home, monkeypatch, capsys):
+    # The line spoke of replies and of a replay, and a blind finding has neither.
+    fid, _old, _drop = dropped_on_silence(verified, monkeypatch)
+    capsys.readouterr()
+    assert cli.main(["findings", ENGAGEMENT]) == 0
+    (line,) = [x for x in capsys.readouterr().err.splitlines() if fid in x]
+    assert line == f"finding {fid} is dropped on silence, by a rule Knight no longer uses: run knight verify with the callback listener up, which judges it again"
+
+
+def test_a_signed_no_that_lands_before_a_callback_verdicts_append_is_never_written_over(verified, home, monkeypatch):
+    # Green before too: the append asked for it already, and no test held it.
+    oast_scan()
+    listening(monkeypatch, listener_log(None))
+    (fid,) = [f["id"] for f in findings.collect(ENGAGEMENT)]
+    write, said = verifier._append_callback, []
+
+    def raced(*args, **kw):
+        said.append(findings.reject(ENGAGEMENT, fid, "checked by hand", "operator-1", verified[1], verified[2], verified_scope=verified[0]))
+        return write(*args, **kw)
+
+    monkeypatch.setattr(verifier, "_append_callback", raced)
+    (o,) = cb_verify(verified).outcomes
+    assert (o.result, o.reason) == ("unrecorded", f"finding {fid} was already moved by audit entry {said[0]['seq']}, so no second verdict is written"), o
+    assert _last_seq() == said[0]["seq"]
 
 
 def test_a_drop_beside_another_callback_of_the_scan_is_settled_and_verify_leaves_it(verified, home, monkeypatch):
@@ -8514,3 +8623,116 @@ def test_an_https_finding_takes_no_place_and_the_skip_names_its_finding(verified
     assert f"skip {second['id']}: {words}" in out and f"knight verify --finding {second['id']}" in words
     assert "this run's one place is finding" in words
     assert not [f for f in https if f"skip {f['id']}: " in out and "one place" in out.split(f"skip {f['id']}: ")[1].splitlines()[0]]
+
+
+# The run's one place goes to the request whose finding has waited
+# longest for a verdict, a never judged one first, then by id. By id alone, a lower id the target keeps inconclusive
+# stays a candidate and took the place in every plain knight verify; by "judged since its newest source", it took the
+# place back after one round, and for good when a new scan came before each verify.
+def _one_run(verified, monkeypatch, tmp_path, fs, run_id, n):
+    """--emit-calls, the approvals, and the run, which the road halts after one send: an inconclusive verdict. Then
+    knight-net is made new for the next run. Gives the call files the run wrote."""
+    calls, approvals = tmp_path / f"calls{n}", tmp_path / f"approvals{n}"
+    assert verify(verified, "--run-id", run_id, "--emit-calls", str(calls)) == 0
+    names = sorted(p.name for p in calls.iterdir())
+    approve_each(verified, calls, approvals, tmp_path)
+    _road(verified, monkeypatch, fs, halted_at=1)
+    verify(verified, "--run-id", run_id, "--workers", "1", "--approvals", str(approvals))
+    run.net_stamp_path("net-1").unlink()
+    return names
+
+
+@needs_opa
+def test_the_one_place_goes_round_the_findings_by_their_oldest_verdict(verified, home, docker, monkeypatch, tmp_path, capsys):
+    scanned(verified, docker, monkeypatch)
+    first, second = active_scanned_off_lab(TWO_REQUESTS)
+    one, two = f"{first['id']}-1.json", f"{second['id']}-1.json"
+    # Neither has a verdict: the lower id takes the place.
+    assert _one_run(verified, monkeypatch, tmp_path, [first, second], "v1", 1) == [one]
+    assert [e["data"]["result"] for e in verdicts() if e["data"]["finding"] == first["id"]] == ["inconclusive"]
+    # The other was never judged: it takes the place, and the skip's words name the --finding of the one left out.
+    capsys.readouterr()
+    assert _one_run(verified, monkeypatch, tmp_path, [first, second], "v2", 2) == [two]
+    words = verifier.ONE_ROAD.format(fid=first["id"], ran=second["id"])
+    assert f"skip {first['id']}: {words}" in capsys.readouterr().out and f"knight verify --finding {first['id']}" in words
+    # Then round and round: the one whose verdict is older each time.
+    assert _one_run(verified, monkeypatch, tmp_path, [first, second], "v3", 3) == [one]
+    assert _one_run(verified, monkeypatch, tmp_path, [first, second], "v4", 4) == [two]
+
+
+@needs_opa
+def test_a_new_scan_before_each_verify_moves_no_finding_back_in_the_line(verified, home, docker, monkeypatch, tmp_path):
+    scanned(verified, docker, monkeypatch)
+    first, second = active_scanned_off_lab(TWO_REQUESTS)
+    picked = []
+    for n in range(1, 5):
+        if n > 1:
+            # The same scan again before each verify: both findings gain a newer source.
+            _active_record(TWO_REQUESTS, f"za{n}", True)
+        picked += _one_run(verified, monkeypatch, tmp_path, [first, second], f"v{n}", n)
+    assert picked == [f"{f['id']}-1.json" for f in (first, second, first, second)], picked
+
+
+# A request waits since its finding's newest verdict, or, never judged, since its
+# first source. With "never judged first, then by id", a target that showed a new request with a lower id at each scan
+# took the place every run, and the second finding never got its turn.
+@needs_opa
+def test_a_new_request_at_each_scan_joins_the_line_at_its_end(verified, home, docker, monkeypatch, tmp_path):
+    scanned(verified, docker, monkeypatch)
+    first, second = active_scanned_off_lab(TWO_REQUESTS)
+    instance = ACTIVE_REPORT["site"][0]["alerts"][0]["instances"][0]
+
+    def lower(n):
+        """A new request of the same scan whose finding's id sorts before the second's."""
+        for k in range(200):
+            path = f"/rest/products/search?q=%27%28&w{n}={k}"
+            report = {**ACTIVE_REPORT, "site": [{**ACTIVE_REPORT["site"][0], "alerts": [{**ACTIVE_REPORT["site"][0]["alerts"][0],
+                      "instances": [{**instance, "uri": f"http://juice-shop.lab.test:3000{path}"}]}]}]}
+            (alert,) = parse.zap_json_v1(json.dumps(report).encode())
+            if findings.finding_id(ENGAGEMENT, ZAP_SCAN["target"], alert) < second["id"]:
+                return report
+        pytest.fail("no lower id found")
+
+    picked = []
+    for n in range(1, 4):
+        if n > 1:
+            _active_record(lower(n), f"zn{n}", True)
+        found = [f for f in findings.collect(ENGAGEMENT) if f["found_by"]["profile"] == "active" and f["status"] == "candidate"]
+        picked += _one_run(verified, monkeypatch, tmp_path, found, f"v{n}", n)
+    # Run 2 still gives the place to the second, which has waited since the first scan; run 3 to the first, whose
+    # verdict is older than any later scan.
+    assert picked[:3] == [f"{first['id']}-1.json", f"{second['id']}-1.json", f"{first['id']}-1.json"], picked
+
+
+# A request with several findings waits since the smallest of theirs, so one never judged keeps it early.
+def test_a_request_waits_since_the_smallest_of_its_findings():
+    def f(fid, *seqs):
+        return {"id": fid, "sources": [{"chain_seq": s} for s in seqs]}
+
+    by_seq = {10: {"kind": "finding_replay_inconclusive", "data": {"finding": "F-a"}}, 12: {"kind": "finding_replay_inconclusive", "data": {"finding": "F-c"}}}
+    judged_and_not = verifier.Group(("http", 3000, "GET", "/x", "h"), [f("F-a", 1), f("F-b", 3, 7)])
+    assert verifier._waiting_since(by_seq, judged_and_not) == 3
+    assert verifier._waiting_since(by_seq, verifier.Group(("http", 3000, "GET", "/y", "h"), [f("F-c", 2)])) == 12
+    assert verifier._waiting_since({}, verifier.Group(("http", 3000, "GET", "/z", "h"), [f("F-d")])) == -1
+
+
+# A call that does not build names --finding as the way round, but not under --retest, which
+# names its one finding already and is refused beside --finding.
+@needs_opa
+def test_a_replay_call_that_does_not_build_names_finding_except_under_a_retest(verified, home, docker, monkeypatch, tmp_path):
+    scanned(verified, docker, monkeypatch)
+    f = active_scanned_off_lab()
+    calls, approvals = tmp_path / "calls", tmp_path / "approvals"
+    assert verify(verified, "--emit-calls", str(calls)) == 0
+    approve_each(verified, calls, approvals, tmp_path)
+    _road(verified, monkeypatch, f)
+    verify(verified, "--workers", "1", "--approvals", str(approvals))
+    run.net_stamp_path("net-1").unlink()
+    _active_record(TWO_REQUESTS, "zb", True)
+    monkeypatch.setattr(verifier.run, "execute", lambda call, *a, **k: run.Result("refused", dict(call), reasons=["the gate said no"]))
+    with pytest.raises(verifier.VerifierError) as plain:
+        verifier.emit_calls(ENGAGEMENT, "v2", verified[0], verified[2], tmp_path / "c2")
+    assert str(plain.value).endswith("; name the findings to replay with knight verify --finding <id> to leave it out"), plain.value
+    with pytest.raises(verifier.VerifierError) as again:
+        verifier.emit_calls(ENGAGEMENT, "v3", verified[0], verified[2], tmp_path / "c3", retest=[f["id"]])
+    assert "the gate said no" in str(again.value) and "--finding" not in str(again.value), again.value

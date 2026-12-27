@@ -2308,7 +2308,7 @@ def test_a_gate_that_refuses_a_candidate_stops_planning(home, tmp_path, keys, mo
 
 
 def test_a_gate_that_cannot_be_asked_stops_planning(home, tmp_path, keys, monkeypatch):
-    def no_opa(call, verified):
+    def no_opa(call, verified, **k):
         raise scope.ScopeError("Open Policy Agent (`opa`) is not on PATH")
 
     monkeypatch.setattr(plan.gate, "ask", no_opa)

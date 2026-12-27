@@ -160,7 +160,7 @@ test_a_standing_approval_never_covers_a_sign_in if {
 
 # --- the reason names the account and offers only a signature -------------
 
-sign_in_reason := "a call that signs in as test account \"deploy\" uses a credential and needs a signed approval for that call: knight approve --call; no standing approval, autonomy level or allow_never_auto entry covers it"
+sign_in_reason := "a call that signs in as a test account uses a credential and needs a signed approval: knight approve --call for that call, or knight approve --plan for its plan; no standing approval, autonomy level or allow_never_auto entry covers it"
 
 reasons_with(i, s) := r if r := gate.deny with input as i with data.scope as s with time.now_ns as noon
 
@@ -220,7 +220,7 @@ test_a_planned_capture_call_is_refused_once_it_names_an_account if {
 # --- one reason, the right one --
 
 test_an_unlisted_id_gets_only_the_not_listed_reason if {
-	reasons_with(object.union(call, {"account": "ghost"}), level("ask")) == {"test account \"ghost\" is not listed in the signed scope for target \"juice-shop\""}
+	reasons_with(object.union(call, {"account": "ghost"}), level("ask")) == {"the test account this call names is not listed in the signed scope for target \"juice-shop\""}
 }
 
 # --- an unlisted or malformed account on gated work: one reason ------------
@@ -231,7 +231,7 @@ test_an_unlisted_id_gets_only_the_not_listed_reason if {
 
 not_an_id(t) := sprintf("the account this call names for target %q is not an id of 1 to 64 lower-case letters, digits, hyphens or underscores, so it names no test account of the signed scope", [t])
 
-not_listed(id, t) := sprintf("test account %q is not listed in the signed scope for target %q", [id, t])
+not_listed(_, t) := sprintf("the test account this call names is not listed in the signed scope for target %q", [t])
 
 test_an_unlisted_or_malformed_account_on_a_standing_approved_exploit_call_gets_one_reason if {
 	s := listing(garak_standing, "juice-shop")

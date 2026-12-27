@@ -149,12 +149,12 @@ def sign(
     if entry is None:
         raise BatchError(f"{problem}; nothing was signed")
     never: list[str] = []
-    items = []
+    items, calls = [], {}
     lines: dict[int, list[str]] = {}
     for c in _ranks(doc, ranks):
         # The ranks whose call a dry run refuses are all named at once, with the ones left, after the loop.
-        # A planned call names no account: the call built here holds none, so an item binds one only if the dry run adds it.
-        call = {"engagement": engagement, "run_id": run_id, "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"]} | plan._profile(c)
+        # A planned call names the accounts its candidate holds (plan._accounts), so the item binds them as the dry run keeps them.
+        call = {"engagement": engagement, "run_id": run_id, "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"]} | plan._profile(c) | plan._accounts(c)
         try:
             dry = run.execute(call, verified_scope, pub, dry_run=True)
         except run.RunError as exc:
@@ -172,6 +172,7 @@ def sign(
             raise BatchError(f"rank {c['rank']}: what the call runs changed since the plan was made (exec_sha256 {str(now)[:12]} now, {held}); plan again")
         item = {"rank": c["rank"], **{f: dry.call[f] for f in BOUND if f in dry.call}}
         items.append(item)
+        calls[c["rank"]] = call
         family = run.call_family(dry.call)[0]
         try:
             approval.held_to(dry.argv, item["args_sha256"], family)
@@ -200,7 +201,7 @@ def sign(
     batch["signature"] = signer.sign("batch", document, private_pair(private_key_path))
     listed = passkey.approvers(verified_scope)
     if listed and passkey_signer is not None:
-        batch["passkey"] = passkey_signer(document, listed, page(batch, lines))
+        batch["passkey"] = passkey_signer(document, listed, page(batch, lines, calls))
     elif listed and passkey.approvals_need_passkey(current):
         raise BatchError("on a host with an anchor every plan batch needs a passkey signature, so this batch needs one")
     elif listed and passkey.PAIR not in passkey.approval_signers(verified_scope):
@@ -208,20 +209,32 @@ def sign(
     return batch
 
 
-def summary(batch: dict[str, Any]) -> str:
-    """What a person sees before touching an authenticator for a batch: every job it covers, with its test account."""
+def _writes(item: dict[str, Any], calls: dict[int, dict[str, Any]] | None) -> str:
+    """What a seeded read among a batch's items writes, and where, for the person who signs (profile.seed_words); empty for
+    any other item. The item holds hashes alone, so the member and the object are read from its call."""
+    from knight.profile import seed_words
+
+    words = seed_words({**(calls or {}).get(item["rank"], {}), "tool": item["tool"], "profile": item.get("profile")})
+    return "" if words is None else f", and THIS CALL {words}"
+
+
+def summary(batch: dict[str, Any], calls: dict[int, dict[str, Any]] | None = None) -> str:
+    """What a person sees before touching an authenticator for a batch: every job it covers, with its test account, and for a
+    seeded read that it writes, and where, from `calls`, the calls by rank."""
     jobs = "; ".join(
         f"rank {i['rank']} {i['lane']}/{i['tool']}{'/' + i['profile'] if i.get('profile') else ''} on {i['target']}"
         f"{' as account ' + str(i['account']) if 'account' in i else ''}"
         f"{', reading what account ' + str(i['owner_account']) + ' owns' if 'owner_account' in i else ''}"
+        f"{_writes(i, calls)}"
         for i in batch["items"]
     )
     return f"approve plan {batch['plan_sha256'][:12]} (record {batch['plan_entry']}) for run {batch['run_id']} of {batch['engagement']} until {batch['expires']}: {jobs}"
 
 
-def page(batch: dict[str, Any], lines: dict[int, list[str]]) -> list[str]:
-    """The passkey page of a batch: its summary, then a block for each rank with the lines of what it runs (approval.command)."""
-    out = [summary(batch)]
+def page(batch: dict[str, Any], lines: dict[int, list[str]], calls: dict[int, dict[str, Any]] | None = None) -> list[str]:
+    """The passkey page of a batch: its summary, with what a seeded read of `calls` writes, then a block for each rank with the
+    lines of what it runs (approval.command)."""
+    out = [summary(batch, calls)]
     for i in batch["items"]:
         out += ["", f"rank {i['rank']} {i['lane']}/{i['tool']}{'/' + i['profile'] if i.get('profile') else ''} on {i['target']}:", *lines[i["rank"]]]
     return out
@@ -284,7 +297,7 @@ def expand(batch: dict[str, Any], call: dict[str, Any], ref: dict[str, Any] | No
     item = matching[0]
     for field in BOUND:
         if item.get(field) != call.get(field):
-            raise BatchError(f"batch rank {ref['rank']} {field} {item.get(field)!r} does not match the call's {call.get(field)!r}")
+            raise BatchError(approval.mismatch(f"batch rank {ref['rank']}", field, item.get(field), call.get(field)))
     one = {f: call[f] for f in approval.BOUND if f in call}
     one.update(
         signed_by=batch["signed_by"],

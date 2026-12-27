@@ -44,13 +44,15 @@ import hashlib
 import json
 import math
 import re
+import unicodedata
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from knight import frames, layout, onekey, parsers, wire
+from knight import accountsource, frames, layout, onekey, parsers, wire
 from knight.gate import repo_root
 
 SLOT = re.compile(r"^\{([a-z_.]+)\}$")
@@ -130,6 +132,17 @@ API_MAP_PAGES_SLOT = "api_map.pages"
 # so it runs behind the recording relay: one that does not would ask for no relay.
 APIMAP_BINARY = "/opt/knight/apimap.py"
 KNOWN_SLOTS |= {API_MAP_PAGES_SLOT}
+# The disguised crawl: its fingerprint's seed, the SHA-256 of the engagement, the run id
+# and the target, filled before args_sha256 so an approval binds it, and its rate, the call's share of the signed
+# scope's rate (the rate divided by per_target), filled beside the address after the hash, so every call's argument hash
+# stays that of per_target 1, as a paced tool's does. run.stealth_slots fills both.
+STEALTH_SEED_SLOT = "stealth.seed"
+STEALTH_RATE_SLOT = "stealth.rate"
+KNOWN_SLOTS |= {STEALTH_SEED_SLOT, STEALTH_RATE_SLOT}
+# The parsers whose records say the traffic was disguised (parsers.DISGUISED_PARSERS, which tests/test_stealth_route.py
+# holds this equal to; profile imports no parser module): a profile that names one runs behind the call's recording
+# relay, as a browser map does (behind_relay).
+DISGUISED_PARSERS = ("stealth_crawl_v1",)
 # The out-of-band application security testing (OAST) slots (run.py): Knight's own callback listener's recorded address
 # and port, read from the started listener container on the lab network. Only the harness fills them, never the call,
 # and only for an OAST call (argv_when_set on the active profile's oast input); held outside args_sha256 like
@@ -241,7 +254,7 @@ OBTAIN_LABEL_MAX = 56
 INPUT_TYPES |= {"object_path", "marker"}
 OBJECT_PATH = re.compile(r"(?![^?]*//)(?![^?]*/\.\.?(?:[/?]|$))/[A-Za-z0-9._~/-]{0,512}(?:\?[A-Za-z0-9._~=&-]{1,256})?")
 OBJECT_PATH_MAX = 1024
-MARKER = re.compile(r"[A-Za-z0-9_-]{8,64}")
+MARKER = re.compile(accountsource.MARKER)  # kept in the leaf, where scope.py reads it too
 # A steps input is a browser job: a typed step list of open, click and capture steps, which a person
 # writes, never the advisor. It is checked here by the grammar containers/browser/browse.py read_steps checks again in the image,
 # with the same caps, and passed as one argv word, its `steps_word`, so args_sha256 binds it, and binding.members binds
@@ -262,12 +275,93 @@ STEP_ROLES = frozenset({"button", "checkbox", "link", "menuitem", "option", "rad
 # holds it to parse.CALLBACK_TOKEN.
 STEP_TOKEN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
 STEP_TOKEN_REFUSED = "holds a callback token's shape, which a step may not carry"
+# A workflow's step list: a workflow_steps input takes the workflow
+# grammar browse.py read_steps checks with workflow=True: sign_in first and once, an open next, and fill steps that type
+# a value into a field by its role and accessible name. A steps input, the browse profile's, never takes either. Both
+# types are a step list a person writes (STEPS_TYPES): each reader of one reads the other alike (no default, passed in
+# every template, the word bound into exec_sha256 by binding.py, printed by knight approve, never written by the
+# advisor), and tests/test_profile.py holds every such reader to STEPS_TYPES. A fill value is the operator's own text, signed into the argument hash and so printed and kept in
+# the chain as text, and the page receives it: beside browse.py's own rules (a length and no control character) the
+# harness refuses a value with a callback token's shape, as it does a path or a name, and one with a payment card
+# number's shape: any 13 to 19 digits in a row, in the value's Normalization Form Compatibility Composition (NFKC) with everything between two digits read as
+# nothing, that pass the Luhn check. A longer run of digits is read window by window, so a card
+# hidden in a longer number is refused too, and so is many a value of 13 or more digits that holds none: a refusal the
+# operator can see, never a card in the chain.
+# tests/test_browser.py runs both checks over one table.
+INPUT_TYPES |= {"workflow_steps"}
+STEPS_TYPES = ("steps", "workflow_steps")
+STEP_WORKFLOW_TYPES = ("sign_in", "open", "click", "fill", "capture")  # browse.WORKFLOW_TYPES
+STEP_FILL_ROLES = frozenset({"combobox", "searchbox", "spinbutton", "textbox"})  # browse.FILL_ROLES
+STEPS_MAX_VALUE = 256  # browse.MAX_VALUE
+STEP_CARD_REFUSED = "has a payment card number's shape, which a step may not carry"
 # The seeded two-account read names the one JSON member its write sets by a
 # seed_field input, the tool's own pattern (signin.py SEED_FIELD): a letter or _ first, then letters, digits and _, so
 # the member needs no escaping in the body and reads as no number, path or address. tests/test_signin.py holds the two
 # equal.
 INPUT_TYPES |= {"seed_field"}
+# A paths input is the disguised crawl's job: a JSON array of 1 to PATHS_MAX distinct paths of the
+# origin, each by browse.py's path rule (a / first, no //, printable ASCII, at most STEPS_MAX_PATH; stealth.py holds each
+# to MAX_PAGE_PATH again), which a person types for each call and the advisor never proposes. It is passed as one argv
+# word, compact JSON in ASCII in the order typed, so args_sha256 binds it; no default, and every template passes it.
+INPUT_TYPES |= {"paths"}
+PATHS_MAX = 64  # stealth.py MAX_PAGES, parse.STEALTH_MAX_PAGES
+# An object_list input is the two-account read's list: a JSON array of 1 to OBJECTS_MAX objects, each an object_path
+# and a marker, no object twice. A person types it for each call and the advisor never proposes it. It is passed as one argv
+# word, sorted-key compact JSON in ASCII in the order typed, so args_sha256 binds it; no default, and every template passes it.
+INPUT_TYPES |= {"object_list"}
+OBJECTS_MAX = 25  # signin.py OBJECTS_MOST, parse.SWAPLIST_MOST
+PATH_EMBEDS_ADDRESS = ("holds another address than the call's own origin, a URL or a host, as written or percent-encoded, "
+                       "which a typed path may not carry")
+# The port a scheme takes when an address names none, for the call's own origin in a typed path.
+DEFAULT_PORTS = {"http": 80, "https": 443}
+# A // names another host only after ?, &, =, # or ; and where what follows reads as a host: a dotted name, an IPv4
+# address, a bracketed IPv6 address or localhost. A path that starts with // is refused
+# already, and a // in the middle of a path passes whatever follows, so /a//b and /a//b.html are pages. A user part may
+# hold a space, as written or encoded, so //a%20%40evil.example/ names evil.example.
+_EMBEDDED_URL = re.compile(r"(?i)([?&=#;]\s*/{2,}([^/?#]*@)?(localhost\b|0x[0-9a-f]+\b|[0-9]+(?=[/?#:]|$)|\[[0-9a-f:.]+\]"
+                           r"|[0-9]{1,3}(\.[0-9]{1,3}){3}|[\w-]+(\.[\w-]+)+)"
+                           r"|(^|[/=?&;,])(https?|wss?|ftp|file|data|javascript|gopher):)")
+PATHS_MAX_PATH = 256  # stealth.py MAX_PAGE_PATH, parse.MAX_FIELD
 SEED_FIELD = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+# The members a seeded read never writes: one that holds a credential, a login, an address mail goes to
+# or what the user may do, since the canary cannot be taken back and would lock the test account out or change its rights.
+# A name is read in its words, split at _, digits and capitals, and whole with those taken out.
+SEED_REFUSED_WORDS = frozenset({"pass", "pwd", "pw", "pin", "otp", "mfa", "totp", "secret", "token", "key", "login", "user", "username", "uid", "email",
+                                "mail", "phone", "mobile", "msisdn", "role", "roles", "admin", "staff", "acl", "group", "groups", "scope", "scopes",
+                                "permission", "permissions", "privilege", "privileges", "owner"})
+# Looked for anywhere in the name too, since a name in lower case with no _ is one word.
+SEED_REFUSED_PARTS = ("password", "passwd", "passphrase", "passcode", "userpass", "username", "userid", "userrole", "roleid", "login", "email", "admin",
+                      "superuser", "permission", "privilege", "accesslevel", "token", "apikey", "credential", "securityanswer", "securityquestion",
+                      "recoverycode", "backupcode")
+
+
+def seed_member_refused(name: str) -> bool:
+    """Whether a seeded read may not write the member `name`: a password, a login, an email address, a role or the like."""
+    words = {word.lower() for word in re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", name)}
+    whole = re.sub(r"[^a-z]", "", name.lower())
+    return bool(words & SEED_REFUSED_WORDS) or any(part in whole for part in SEED_REFUSED_PARTS)
+
+
+def seed_is_login(member: Any, step: Any) -> bool:
+    """Whether `member` is a name the sign-in step `step` sends its user name or its password in, whatever the case, at any
+    level of a dotted one: a site often keeps a user under the names its login form uses."""
+    fields = [step.get(name) for name in ("username_field", "password_field")] if isinstance(step, dict) else []
+    return isinstance(member, str) and member.lower() in {part for field in fields if isinstance(field, str) for part in field.lower().split(".")}
+
+
+def seed_words(call: dict[str, Any]) -> str | None:
+    """What a seeded read's signer must see before they sign, which its hashes alone do not say: that the call writes, into
+    which member of which object, and that nothing puts the old value back. None for any other call. An object or a member
+    out of its form is not repeated."""
+    if (call.get("tool"), call.get("profile")) != ("signin", "seed"):
+        return None
+    inputs = call.get("inputs")
+    held = inputs if isinstance(inputs, dict) else {}
+    member, thing = held.get("seed_field"), held.get("object")
+    where = f"member {member}" if isinstance(member, str) and SEED_FIELD.fullmatch(member) else "a member out of its form"
+    what = thing if isinstance(thing, str) and len(thing) <= OBJECT_PATH_MAX and OBJECT_PATH.fullmatch(thing) else "an object out of its form"
+    return f"WRITES a random canary into {where} of {what} with one PATCH, and does not put the old value back"
+
 DIGEST = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 DEFAULT_RATE = 50
 DEFAULT_TIMEOUT_SECONDS = 1800
@@ -611,13 +705,20 @@ class Profile:
                                    "with no // and no . or .. segment, and an optional ? query of letters, digits and . _ ~ = & -")
             if kind == "marker" and not (isinstance(value, str) and MARKER.fullmatch(value)):
                 raise ProfileError(f"the {name} input must be a marker of 8 to 64 letters, digits, _ and -")
-            if kind == "steps":
+            if kind == "paths":
+                value = paths_word(value, name)
+            if kind == "object_list":
+                value = objects_word(value, name)
+            if kind in STEPS_TYPES:
                 if value is None:
                     raise ProfileError(f"{name} is required: the step list a person writes for the job")
                 # The word, never the list: argv and args_sha256 take it whole, and exec_sha256 binds its SHA-256 (binding.members).
-                value = steps_word(value, name)
+                value = steps_word(value, name, kind == "workflow_steps")
             if kind == "seed_field" and not (isinstance(value, str) and SEED_FIELD.fullmatch(value)):
                 raise ProfileError(f"the {name} input must be one JSON member name: a letter or _, then at most 63 letters, digits or _")
+            if kind == "seed_field" and seed_member_refused(value):
+                raise ProfileError(f"the {name} input names a member that may hold a password, a login, an email address or a role, which a seeded "
+                                   "read never writes: name one every reader of the object is shown and nothing signs in or decides by")
             if kind == "port_list":
                 value = [] if value is None else value
                 if not isinstance(value, list) or not all(type(p) is int and 1 <= p <= 65535 for p in value):
@@ -725,10 +826,30 @@ def _is_set(data: dict[str, Any], name: str, values: dict[str, Any]) -> bool:
     return len(value) > 0 if isinstance(value, list) else value > 0
 
 
-def steps_refusal(value: Any) -> str | None:
+def _luhn(digits: str) -> bool:
+    total = 0
+    for n, d in enumerate(reversed(digits)):
+        k = int(d) * (2 if n % 2 else 1)
+        total += k - 9 if k > 9 else k
+    return total % 10 == 0
+
+
+def _card_shaped(value: str) -> bool:
+    """Whether the digits of `value` hold 13 to 19 in a row that pass the Luhn check, a payment card number's shape, in
+    any window of a longer run. The value is read in its NFKC form, so a full-width digit is a digit, a decimal digit of
+    any script counts as the number it names, and whatever stands between two digits is dropped:
+    no mark, letter or width a person can type hides a card."""
+    found = (unicodedata.decimal(c, None) for c in unicodedata.normalize("NFKC", value))
+    digits = "".join(str(d) for d in found if d is not None)
+    return any(_luhn(digits[at:at + size]) for size in range(13, 20) for at in range(len(digits) - size + 1))
+
+
+def steps_refusal(value: Any, workflow: bool = False) -> str | None:
     """Why browse.py read_steps would refuse the step list `value` once rendered as `steps_word` renders it, in its own
-    words, or None when it would take it. The checks run in its order: the rendered bytes, the list, each step, then
-    the first step and the counts of opens and captures."""
+    words, or None when it would take it, with the harness's own refusals beside them (a callback token's shape, and in
+    a fill value a payment card's). The checks run in its order: the rendered bytes, the list, each step, then the first
+    step (a workflow list's sign_in, once, and an open next) and the counts of opens and captures."""
+    types = STEP_WORKFLOW_TYPES if workflow else STEP_TYPES
     word = _steps_render(value)
     if word is None:
         return "the step list is not JSON"
@@ -740,8 +861,8 @@ def steps_refusal(value: Any) -> str | None:
         if not isinstance(step, dict):
             return f"step {n}: each step must be a JSON object"
         kind = step.get("type")
-        if kind not in STEP_TYPES:
-            return f"step {n}: type {kind!r} is not one of {', '.join(STEP_TYPES)}"
+        if kind not in types:
+            return f"step {n}: type {kind!r} is not one of {', '.join(types)}"
         if kind == "open":
             if set(step) != {"type", "path"}:
                 return f"step {n}: an open step holds type and path and nothing else"
@@ -761,9 +882,31 @@ def steps_refusal(value: Any) -> str | None:
                 return f"step {n}: name must be 1 to {STEPS_MAX_NAME} characters with no control character"
             if STEP_TOKEN.search(name):
                 return f"step {n}: name {STEP_TOKEN_REFUSED}"
+        elif kind == "fill":
+            if set(step) != {"type", "role", "name", "value"}:
+                return f"step {n}: a fill step holds type, role, name and value and nothing else"
+            if not isinstance(step["role"], str) or step["role"] not in STEP_FILL_ROLES:
+                return f"step {n}: role {step['role']!r} is not one a fill takes"
+            name, text = step["name"], step["value"]
+            if not (isinstance(name, str) and 1 <= len(name) <= STEPS_MAX_NAME and not any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in name)):
+                return f"step {n}: name must be 1 to {STEPS_MAX_NAME} characters with no control character"
+            if not (isinstance(text, str) and 1 <= len(text) <= STEPS_MAX_VALUE and not any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in text)):
+                return f"step {n}: value must be 1 to {STEPS_MAX_VALUE} characters with no control character"
+            for field, held in (("name", name), ("value", text)):
+                if STEP_TOKEN.search(held):
+                    return f"step {n}: {field} {STEP_TOKEN_REFUSED}"
+            if _card_shaped(text):
+                return f"step {n}: value {STEP_CARD_REFUSED}"
         elif set(step) != {"type"}:
-            return f"step {n}: a capture step holds type and nothing else"
-    if value[0]["type"] != "open":
+            return f"step {n}: a {kind} step holds type and nothing else"
+    if workflow:
+        if value[0]["type"] != "sign_in":
+            return "the first step must be sign_in"
+        if sum(s["type"] == "sign_in" for s in value) > 1:
+            return "the step list signs in more than once"
+        if len(value) < 2 or value[1]["type"] != "open":
+            return "the second step must be open"
+    elif value[0]["type"] != "open":
         return "the first step must be open"
     if sum(s["type"] == "open" for s in value) > STEPS_MAX_OPENS:
         return f"the step list opens more than {STEPS_MAX_OPENS} pages"
@@ -772,10 +915,119 @@ def steps_refusal(value: Any) -> str | None:
     return None
 
 
-def steps_word(value: Any, name: str = "steps") -> str:
+def _browser_reads(text: str) -> str:
+    """A path as a browser's URL parser reads it for this rule: a backslash as a slash, and a tab, a carriage return or a line feed
+    dropped."""
+    # The dots a browser reads as a dot in a host (Internationalized Domain Names in Applications (IDNA): the ideographic, fullwidth and halfwidth full stops), so a host
+    # past ASCII, percent-encoded, reads as a dotted name.
+    for dot in ("\u3002", "\uff0e", "\uff61"):
+        text = text.replace(dot, ".")
+    return text.replace("\\", "/").replace("\t", "").replace("\r", "").replace("\n", "")
+
+
+PATH_DOT_PART = ("holds a . or .. part, as written or percent-encoded, which a browser or a server may take out, so the "
+                 "page opened might not be the one signed")
+
+
+def dot_part(path: str) -> bool:
+    """Whether a typed path's path part (before the first ? or # as written) holds a `.` or `..` segment, as written or
+    under up to three rounds of percent-decoding of that part alone. containers/stealth/stealth.py dot_part holds the same rule, and
+    tests/test_stealth_route.py runs both over one table. /a..b, /.well-known/x and /v1.2/ pass."""
+    # The path part is cut at the first ? or # once, as written, and only that part is decoded: a %3F or %23 the
+    # decoding makes is part of the path a browser asks for, never a query.
+    seen = re.split(r"[?#]", path, maxsplit=1)[0]
+    for _ in range(4):
+        if any(part in (".", "..") for part in seen.split("/")):
+            return True
+        decoded = urllib.parse.unquote(seen)
+        if decoded == seen:
+            return False
+        seen = decoded
+    return True
+
+
+def _own_origin_out(text: str, origin: tuple[str, str, Any] | None) -> str:
+    """`text` with each address of the call's own origin taken out: its scheme or none, //, its host in any case and its
+    port, written or, for the scheme's own port, left out, and then a /, ? or # or the end, and nothing else, so a longer
+    host, another port, a user@ and a host that only begins with the origin's are never taken out (reach
+    4). In a URL only /, ? and # end the host part, and a host may hold a ; or an &: http://shop.example;.evil.example/
+    names a host under evil.example, and http://shop.example:3000;@evil.example/ names evil.example.
+    So ?next=http://shop.example:3000/&x=1 passes, and the same without its slash is refused. With no origin, or
+    one that is not a plain scheme, a host and a whole port, nothing is taken out."""
+    if origin is None:
+        return text
+    scheme, host, port = origin
+    if not (isinstance(scheme, str) and re.fullmatch(r"[a-z]+", scheme) and isinstance(host, str) and host
+            and type(port) is int):
+        return text
+    port_part = f"(?::{port})?" if DEFAULT_PORTS.get(scheme) == port else f":{port}"
+    return re.sub(rf"(?i)(?:{scheme}:)?//{re.escape(host)}{port_part}(?=[/?#]|$)", "", text)
+
+
+def embeds_address(path: str, origin: tuple[str, str, Any] | None = None) -> bool:
+    """Whether a typed path carries another address: a // after ?, &, =, # or ; followed by a host, or a URL scheme (http:,
+    https:, ws:, wss:, ftp:, file:, data:, javascript:, gopher:) at the start of a segment or a query value, as written
+    or under up to three rounds of percent-decoding. A UUID, a word, a colon of another kind (/wiki/Help:Contents) and
+    a query of plain values pass. Given the call's `origin`, (scheme, host, port), an address of that origin itself is
+    no other address and passes (reach 4: /login?next=http://shop.example:3000/cart). The origin ends at
+    /, ? or # or the end alone, so one followed by an @ or a : user part is never taken out and the rule above refuses
+    it."""
+    # A backslash reads as a slash, as a browser reads it, so ?next=%5C%5Chost is another host too.
+    seen = _browser_reads(path)
+    for _ in range(4):
+        if _EMBEDDED_URL.search(_own_origin_out(seen[1:], origin)):
+            return True
+        decoded = _browser_reads(urllib.parse.unquote(seen))
+        if decoded == seen:
+            return False
+        seen = decoded
+    return True
+
+
+def paths_word(value: Any, name: str = "pages") -> str:
+    """The one argv word a paths input passes: the checked list as compact JSON in ASCII, in the order typed. Raises
+    ProfileError, naming the input and the place, never the value, for a list stealth.py would refuse. An address
+    inside a path is held by run.stealth_paths_refusal, which knows the call's own origin (reach 4)."""
+    if value is None:
+        raise ProfileError(f"{name} is required: the paths a person types for the job")
+    if not isinstance(value, list) or not 1 <= len(value) <= PATHS_MAX:
+        raise ProfileError(f"{name} must be a JSON array of 1 to {PATHS_MAX} paths of the origin")
+    for n, path in enumerate(value, 1):
+        if isinstance(path, str) and dot_part(path):
+            raise ProfileError(f"{name} path {n} {PATH_DOT_PART}")
+        if not (isinstance(path, str) and 1 <= len(path) <= PATHS_MAX_PATH and path.startswith("/") and not path.startswith("//")
+                and "\\" not in path and all(0x21 <= ord(c) <= 0x7E for c in path)):
+            raise ProfileError(f"{name} path {n}: a path starts with one / and holds printable ASCII only, at most "
+                               f"{PATHS_MAX_PATH} characters")
+    if len(set(value)) != len(value):
+        raise ProfileError(f"{name} names a path twice")
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=True)
+
+
+def objects_word(value: Any, name: str = "objects") -> str:
+    """The one argv word an object_list input passes: the checked list as sorted-key compact JSON in ASCII, in the order typed.
+    Raises ProfileError, naming the input and the place, never a value, for a list signin.py would refuse or an object the
+    swap profile's own inputs refuse."""
+    if not isinstance(value, list) or not 1 <= len(value) <= OBJECTS_MAX:
+        raise ProfileError(f"{name} must be a list of 1 to {OBJECTS_MAX} objects, each an object and a marker")
+    for n, one in enumerate(value, 1):
+        if not isinstance(one, dict) or set(one) != {"object", "marker"}:
+            raise ProfileError(f"{name} item {n} must hold an object and a marker and nothing else")
+        if not (isinstance(one["object"], str) and len(one["object"]) <= OBJECT_PATH_MAX and OBJECT_PATH.fullmatch(one["object"])):
+            raise ProfileError(f"{name} item {n}: the object must be a path on the call's own origin: a /, then letters, digits and . _ ~ / - "
+                               "with no // and no . or .. segment, and an optional ? query of letters, digits and . _ ~ = & -")
+        if not (isinstance(one["marker"], str) and MARKER.fullmatch(one["marker"])):
+            raise ProfileError(f"{name} item {n}: the marker must be 8 to 64 letters, digits, _ and -")
+    if len({one["object"] for one in value}) != len(value):
+        raise ProfileError(f"{name} names an object twice")
+    return json.dumps(value, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
+
+
+def steps_word(value: Any, name: str = "steps", workflow: bool = False) -> str:
     """The one argv word a steps input passes: the checked list as sorted-key compact JSON in ASCII, at most
-    STEPS_MAX_BYTES bytes. Raises ProfileError, naming the input, for a list browse.py would refuse."""
-    why, word = steps_refusal(value), _steps_render(value)
+    STEPS_MAX_BYTES bytes. Raises ProfileError, naming the input, for a list browse.py would refuse, read by the workflow
+    grammar when `workflow`."""
+    why, word = steps_refusal(value, workflow), _steps_render(value)
     if why is not None or word is None:
         raise ProfileError(f"{name}: {why}")
     return word
@@ -929,11 +1181,37 @@ def seccomp_path(name: str, root: Path | None = None) -> Path:
     return layout.folder(SECCOMP_FOLDER, base) / f"{name}.json"
 
 
+# The signed-in workflow map, whose browser carries a test account's session, reaches its target
+# only through the call's recording relay too, in the relay's workflow mode, which keys its capture's digests with the
+# call's key (relaycall.Spec's signin_path), and so does its variant, which runs the flow twice. Their command
+# lines name no {api_map.pages}, so they are named here by id.
+VARIANT_PROFILE = "playwright.variant"
+WORKFLOW_PROFILES = ("playwright.workflow", VARIANT_PROFILE)
+
+
+def workflow_mode(prof: Profile) -> bool:
+    """Whether the profile is a signed-in workflow map or its variant (WORKFLOW_PROFILES): its relay runs in the workflow mode and its
+    tool takes two frames on standard input, the account's and the call's key."""
+    return prof.data.get("id") in WORKFLOW_PROFILES
+
+
 def maps_pages(prof: Profile) -> bool:
     """Whether the profile's command line names {api_map.pages} (API_MAP_PAGES_SLOT): a browser map, whose browser
     reaches its target only through the call's recording relay, so every backend runs it with one and every other
     profile with none (container.check_relay), and the run loop asks the same (run.maps_pages)."""
     return _names_pages(prof.data)
+
+
+def behind_relay(prof: Profile) -> bool:
+    """Whether a call to the profile runs behind its recording relay (sandbox/proxy/relay.py), the one door out of its browser:
+    a browser map (maps_pages), a disguised crawl, whose parser is one of DISGUISED_PARSERS, or a
+    signed-in workflow map or its variant (workflow_mode). Every other profile runs with none.
+
+    The one predicate, by this one name: every relay site asks it, the backend's relay check (container.check_relay), the
+    exec hash's relay image (binding.members), the knight-net export (images.net_images) and the run loop's relay
+    refusals, hold and launch. A further kind of profile is added here and in tests/test_profile.py's table, so no site
+    can miss one. The browser map's page list alone still asks maps_pages."""
+    return maps_pages(prof) or prof.data.get("parser") in DISGUISED_PARSERS or workflow_mode(prof)
 
 
 def _names_pages(data: dict[str, Any]) -> bool:
@@ -1180,15 +1458,16 @@ def validate(data: Any, lane: str, tool: str) -> None:
 
 def _refuse_capabilities(data: dict[str, Any]) -> None:
     """A profile adds no capability when its tool is handed a key, by a broker or on its standard input, or reaches its
-    target through the egress proxy or, for a browser map, the recording relay: `SETUID` or `SETGID` would let the tool
-    become the one user its guard lets out, the proxy's or the relay's."""
+    target through the egress proxy or the recording relay (a browser map or a disguised crawl, behind_relay's two):
+    `SETUID` or `SETGID` would let the tool become the one user its guard lets out, the proxy's or the relay's (the
+    relay wiring, for the crawl)."""
     if not data.get("capabilities"):
         return
     if "broker" in data or "credential_delivery" in data:
         raise ProfileError("a profile whose tool is handed a key, by a broker or on its standard input, adds no capability")
     if "proxy" in data:
         raise ProfileError("a profile whose tool reaches its target through the egress proxy adds no capability")
-    if _names_pages(data):
+    if _names_pages(data) or data.get("parser") in DISGUISED_PARSERS:
         raise ProfileError("a profile whose browser reaches its target through the recording relay adds no capability")
 
 
@@ -1390,18 +1669,33 @@ def _validate_operator_refs(data: dict[str, Any], lane: str) -> None:
     _validate_obtain_ref(data, lane)
     _validate_confirm(data, lane)
     _validate_steps(data)
+    _validate_paths(data)
+
+
+def _validate_paths(data: dict[str, Any]) -> None:
+    """A paths input's rules, and an object_list input's: a person types the list for each call, so the
+    call names it (no default), and every argument template passes it, so args_sha256 binds the word."""
+    for name, spec in data["inputs"].items():
+        kind = spec["type"]
+        if kind not in ("paths", "object_list"):
+            continue
+        if "default" in spec:
+            raise ProfileError(f"{kind} input {name} takes no default; a person types the {'paths' if kind == 'paths' else 'objects'} for each call")
+        if not all("{inputs." + name + "}" in argv for argv in data["argv_by_profile"].values()):
+            raise ProfileError(f"{kind} input {name} must be passed in every argument template, so args_sha256 binds it")
 
 
 def _validate_steps(data: dict[str, Any]) -> None:
-    """A steps input's rules: a person writes the step list for each call, so the call names it
-    (no default), and every argument template passes it, so args_sha256 binds the word."""
+    """A steps or workflow_steps input's rules: a person writes the step
+    list for each call, so the call names it (no default), and every argument template passes it, so args_sha256 binds
+    the word."""
     for name, spec in data["inputs"].items():
-        if spec["type"] != "steps":
+        if spec["type"] not in STEPS_TYPES:
             continue
         if "default" in spec:
-            raise ProfileError(f"steps input {name} takes no default; a person writes the step list for each call")
+            raise ProfileError(f"{spec['type']} input {name} takes no default; a person writes the step list for each call")
         if not all("{inputs." + name + "}" in argv for argv in data["argv_by_profile"].values()):
-            raise ProfileError(f"steps input {name} must be passed in every argument template, so args_sha256 binds it")
+            raise ProfileError(f"{spec['type']} input {name} must be passed in every argument template, so args_sha256 binds it")
 
 
 def _validate_obtain_ref(data: dict[str, Any], lane: str) -> None:

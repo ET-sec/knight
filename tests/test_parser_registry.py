@@ -39,10 +39,14 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
         "confirm_v1": "confirm_results",
         "api_map_v1": "api_endpoints",
         "swap_v1": "swaps",
+        "swaplist_v1": "swaps",
         "smugglex_json_v1": "web_checks",
         "wcvs_json_v1": "web_checks",
         "seed_v1": "swaps",
         "upgrade_v1": "upgrades",
+        "stealth_crawl_v1": "disguised_pages",
+        "workflow_v1": "workflows",
+        "workflow_variant_v1": "workflow_variants",
     }
     entries = parsers.REGISTRY.items()
     assert all(e.kind in ("tool", "osint", "sensor") and e.name == n for n, e in entries)
@@ -404,6 +408,17 @@ OUTPUTS = {
         json.dumps({"owner_signin_status": None, "actor_signin_status": None, "checks": None, "rounds": None, "error": "bad_frame",
                     "nonce": "d" * 64}).encode() + b"\n",
     ],
+    # Built by hand as signin.py --swaplist prints them: a list with one object read whole, one that ended in a word and
+    # one not read, whose last check got no whole reply; and a list refused before any connection.
+    "swaplist_v1": [
+        json.dumps({"owner_signin_status": 200, "actor_signin_status": 200, "check": {"owner": 200, "actor": 200, "none": 401}, "objects": [
+            {"rounds": [{who: {"status": 200, "body_sha256": "a" * 64, "body_bytes": 9, "marker_seen": True} for who in ("owner", "actor", "none")}] * 3,
+             "check": {"owner": 200, "actor": 200, "none": 401}, "ended": None},
+            {"rounds": [], "check": {"owner": None, "actor": None, "none": None}, "ended": "timeout"},
+            {"rounds": None, "check": None, "ended": "not_read"}], "stopped": "session", "error": None, "nonce": "c" * 64}).encode() + b"\n",
+        json.dumps({"owner_signin_status": None, "actor_signin_status": None, "check": None, "objects": None, "stopped": None, "error": "bad_frame",
+                    "nonce": "d" * 64}).encode() + b"\n",
+    ],
     # The made-up smugglex fixture, built from the shape smugglex's source writes, not recorded from a run,
     # the case built by hand from it whose attack got a status line, and the report of the staging
     # lab's weak port recorded from live run A.
@@ -438,7 +453,47 @@ OUTPUTS = {
         json.dumps({"signin_status": None, "samesite": None, "secure": None, "partitioned": None, "path": None,
                     "kept": None, "rounds": None, "error": "bad_frame", "nonce": "d" * 64}).encode() + b"\n",
     ],
+    # Built by hand as the stealth driver will print them: two pages, one answered and one that got
+    # no response, and a job stopped at its rate deadline with a page the relay answered in its own 403 shape, so the
+    # nullable relay_shape is seen both empty and set. The 503 page's tab was held and replaced, so
+    # held is seen true as well as false.
+    "stealth_crawl_v1": [
+        b"".join(json.dumps(line).encode() + b"\n" for line in (
+            {"kind": "page", "path": "/", "status": 200, "loaded": True, "held": False, "relay_shape": None, "title_sha256": "b" * 64, "requests": 9, "refused_requests": 0, "untyped_refused": 0},
+            {"kind": "page", "path": "/login", "status": None, "loaded": False, "held": False, "relay_shape": None, "title_sha256": None, "requests": 0, "refused_requests": 0, "untyped_refused": 0},
+            {"kind": "summary", "pages": 2, "user_agent": "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0.7339.80", "fingerprint_sha256":
+             "a" * 64, "requests": 9, "milliseconds": 1800, "stopped": None})),
+        b"".join(json.dumps(line).encode() + b"\n" for line in (
+            {"kind": "page", "path": "/", "status": 503, "loaded": True, "held": True, "relay_shape": None, "title_sha256": "c" * 64, "requests": 3, "refused_requests": 0, "untyped_refused": 0},
+            {"kind": "page", "path": "/admin", "status": None, "loaded": False, "held": False, "relay_shape": 403, "title_sha256": None, "requests": 0, "refused_requests": 0, "untyped_refused": 0},
+            {"kind": "summary", "pages": 2, "user_agent": "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0.7339.80", "fingerprint_sha256":
+             "a" * 64, "requests": 3, "milliseconds": 600000, "stopped": "rate_deadline"})),
+    ],
+    # The signed-in workflow browser's real output (tests/fixtures/workflow/, which
+    # test_parse_workflow holds equal to what containers/browser-signin/workflow.py writes), and one built by hand from it whose request
+    # names no method of API_METHODS, a path that is no template and an aborted request's status -1, so the method,
+    # template and status are seen null, and one whose request off the origin has a null path and was blocked.
+    "workflow_v1": [
+        *((FIXTURES / "workflow" / f"{name}.json").read_bytes() for name in ("weak_confirmed", "click_failed", "no_marker")),
+        json.dumps(_with(json.loads((FIXTURES / "workflow" / "weak_confirmed.json").read_bytes()), ("requests", 0),
+                         {**json.loads((FIXTURES / "workflow" / "weak_confirmed.json").read_bytes())["requests"][0],
+                          "method": "PROPFIND", "path": "//elsewhere.test/x", "status": -1})).encode(),
+        # A request off the origin, which the browser writes with a null path, and one it blocked before it left.
+        json.dumps(_with(json.loads((FIXTURES / "workflow" / "weak_confirmed.json").read_bytes()), ("requests", 3),
+                         {**json.loads((FIXTURES / "workflow" / "weak_confirmed.json").read_bytes())["requests"][3],
+                          "path": None, "blocked": True})).encode(),
+    ],
 }
+
+
+# The variant's two runs, each with the by-hand requests above, so every key is seen both ways.
+_VARIANT = json.loads((FIXTURES / "workflow_variant" / "skip_confirmed.json").read_bytes())
+_NULLED = {"method": "PROPFIND", "path": None, "status": -1, "step": None, "blocked": True}
+OUTPUTS["workflow_variant_v1"] = [
+    json.dumps(_VARIANT).encode(), json.dumps({**_VARIANT, "skipped": {**_VARIANT["skipped"], "check_status": 200, "steps": [
+        *_VARIANT["skipped"]["steps"][:-1], {**_VARIANT["skipped"]["steps"][-1], "marker_seen": False}]}}).encode(), (FIXTURES / "workflow_variant" / "full_not_seen.json").read_bytes(),
+    json.dumps({**_VARIANT, "full": {**_VARIANT["full"], "final_status": None,
+                                     "requests": [{**_VARIANT["full"]["requests"][0], **_NULLED}]}}).encode()]
 
 
 # Keys every record holds today, declared optional since the graph checks each record of a chain and an older one lacks them.
@@ -454,6 +509,9 @@ def test_the_declared_fields_match_what_each_parser_emits_on_its_fixture():
     for name, outputs in OUTPUTS.items():
         records = [r for data in outputs for r in parsers.parse(name, data)]
         assert records, name
+        if name == "stealth_crawl_v1":
+            # Held is on every page record, seen true and false.
+            assert {r["held"] for r in records} == {True, False}
         for key, field in parsers.REGISTRY[name].fields.items():
             # An optional key (replay_v1's control) is on some records only, and is seen both left out and set.
             if field.optional:
@@ -482,10 +540,14 @@ def test_parse_record_field_still_reads_the_same_table():
         "confirm_v1": "confirm_results",
         "api_map_v1": "api_endpoints",
         "swap_v1": "swaps",
+        "swaplist_v1": "swaps",
         "smugglex_json_v1": "web_checks",
         "wcvs_json_v1": "web_checks",
         "seed_v1": "swaps",
         "upgrade_v1": "upgrades",
+        "stealth_crawl_v1": "disguised_pages",
+        "workflow_v1": "workflows",
+        "workflow_variant_v1": "workflow_variants",
     }
 
 
@@ -603,10 +665,14 @@ FAMILIES = {
     "confirm_v1": "confirm",
     "api_map_v1": "api_map",
     "swap_v1": "swap",
+    "swaplist_v1": "swap",
     "smugglex_json_v1": "smugglex",
     "wcvs_json_v1": "wcvs",
     "seed_v1": "seed",
     "upgrade_v1": "upgrade",
+    "stealth_crawl_v1": "stealth",
+    "workflow_v1": "workflow",
+    "workflow_variant_v1": "workflow",
 }
 
 
@@ -622,6 +688,9 @@ def test_each_registered_parser_names_the_family_the_table_gives():
 # The first and the third test below failed before their fix; the second passed before it and pins what it says.
 
 # The HTTP Archive (HAR) parser left this list when profiles/web/playwright.browse.yaml named it.
+# The disguised crawl's parser was on it from its first commit until its run arm came, whose profile names it with the run
+# loop's arm for its field.
+# The workflow parser joined it with its first commit and left it with its profile and run arm.
 FIXTURE_ONLY = ("zap_websocket_v1",)
 
 
@@ -692,6 +761,8 @@ def test_every_record_field_is_routed_or_refused():
     assert sensed == {"alerts_seen", "callbacks"} and not sensed & (set(routed) | set(refused))
     # exchanges are routed; the field no profile feeds yet stays refused until something routes it.
     # Swaps, the swap mode's field, is routed; upgrades came with its parser and its arm together.
+    # The disguised crawl's pages were refused from its parser until the crawl's run arm came.
+    # The workflow map's workflows were refused from its parser until its profile and arm came.
     assert set(refused) == {"frames"}
 
 

@@ -78,10 +78,15 @@ def signin_line(session: bytes, error: str | None = None) -> bytes:
                        "error": error, "nonce": LINE_NONCE}).encode() + b"\n"
 
 
-def signed_scope(tmp_path, *entries, name="signin"):
-    """The example scope with these accounts, signed with a throwaway key: the verified scope and its public key."""
+def signed_scope(tmp_path, *entries, name="signin", access=()):
+    """The example scope with these accounts, signed with a throwaway key: the verified scope and its public key. With
+    `access`, the scope is gray_box and lists those access_control items, the objects a swap may read."""
     path = tmp_path / f"{name}.yaml"
-    path.write_text(yaml.safe_dump(accounts_doc(*entries)))
+    doc = accounts_doc(*entries)
+    if access:
+        doc["scope"]["knowledge"] = {"level": "gray_box"}
+        doc["scope"]["access_control"] = [dict(i) for i in access]
+    path.write_text(yaml.safe_dump(doc))
     private, public = tmp_path / f"{name}.key", tmp_path / f"{name}.pub"
     scope.generate_key(private, public)
     scope.sign(path, private)
@@ -309,7 +314,8 @@ def test_the_call_entry_carries_the_account_and_the_key_id_and_the_record_alone_
     entry = _entry(result)
     assert (entry["account"], entry["credential_key_id"]) == ("customer", world.key_id)
     # A two-account read's entry names its owner and the owner's key id too; a sign-in call names neither.
-    assert run.ACCOUNT_ENTRY == ("account", "credential_key_id", "owner_account", "owner_credential_key_id")
+    assert run.ACCOUNT_ENTRY == ("account", "credential_key_id", "owner_account", "owner_credential_key_id", "sign_ins")
+    assert entry["sign_ins"] == {world.key_id: accounts.IN}
     assert "owner_account" not in entry and "owner_credential_key_id" not in entry
     digest = hashlib.sha256(world.session).hexdigest()
     assert "session_sha256" not in entry and "check_body_sha256" not in entry
@@ -476,7 +482,7 @@ def test_a_signin_call_with_no_signed_approval_is_refused_by_the_gate_and_never_
     monkeypatch.setattr(run.gate, "ask", REAL_ASK)
     result = world.run()
     assert result.status == "refused" and result.gate_refused, (result.status, result.reasons)
-    assert any("signs in as test account \"customer\"" in r and "needs a signed approval" in r for r in result.reasons), result.reasons
+    assert any("signs in as a test account" in r and "needs a signed approval" in r for r in result.reasons), result.reasons
     assert world.opened == [] and world.fed == [] and [t for t in _tools(world.fake) if t.tool_box is not None] == []
 
 
@@ -590,9 +596,14 @@ SIGNIN_WORDS = {
     "timeout": ("a send of the sign-in tool ran past its deadline", "tool_exit", failure.TOOL),
     "bad_reply": ("the target sent a reply the sign-in tool does not read as one HTTP/1.x reply", "tool_exit", failure.TOOL),
     "reply_too_large": ("the target sent a reply longer than the sign-in tool reads", "tool_exit", failure.TOOL),
-    "redirect": ("the target answered the sign-in or its check with a redirect, which the sign-in tool never follows", "tool_exit", failure.TOOL),
+    "redirect": ("the target answered the sign-in or its check with a redirect, which the sign-in tool never follows; a site may "
+                 "answer a good password so, and Knight counts it as a failed try", "tool_exit", failure.TOOL),
     "check_refused": ("the target answered the sign-in's check with a status outside 2xx, so the session is not shown to work", "tool_exit", failure.TOOL),
-    "no_session": ("the target's sign-in reply carries no session by the account's rule", "tool_exit", failure.TOOL),
+    "check_open": ("the target answered the sign-in's check path 2xx with no session too, so the check does not show that the "
+                   "login worked: name a check_path that refuses a request with no session", "tool_exit", failure.TOOL),
+    "login_refused": ("the target answered the sign-in 401 or 403, so it refused the account's user name or password; another "
+                         "try with the same password may lock the account", "tool_exit", failure.TOOL),
+    "no_session": ("the target's sign-in reply carries no session by the account's rule, and is no 401 or 403", "tool_exit", failure.TOOL),
     "second_cookie": ("the target's sign-in reply sets the session cookie more than once", "tool_exit", failure.TOOL),
     "bad_session": ("the target's sign-in reply gives a session out of form, or names its field twice", "tool_exit", failure.TOOL),
     "fault": ("the sign-in tool failed in its own code", "harness", failure.INFRA_FATAL),
@@ -601,12 +612,12 @@ SIGNIN_WORDS = {
 
 def error_line(word):
     """A line signin_v1 takes that carries `word`: a sign-in status where the word needs one, every other value null."""
-    if word == "check_refused":
-        # A session the check refused: the one word whose line carries a session, a check status and its body.
-        return json.dumps({"signin_status": 200, "check_status": 401, "session_sha256": hashlib.sha256(b"s").hexdigest(),
+    if word in ("check_refused", "check_open"):
+        # A session the check refused, or that a stranger got too: the words whose line carries a session and a check.
+        return json.dumps({"signin_status": 200, "check_status": 401 if word == "check_refused" else 200, "session_sha256": hashlib.sha256(b"s").hexdigest(),
                            "check_body_sha256": hashlib.sha256(b"").hexdigest(), "check_body_bytes": 0,
                            "error": word, "nonce": LINE_NONCE}).encode() + b"\n"
-    status = 302 if word == "redirect" else 200 if word in parse.SIGNIN_SESSION_ERRORS else None
+    status = 302 if word == "redirect" else 401 if word == "login_refused" else 200 if word in parse.SIGNIN_SESSION_ERRORS else None
     return json.dumps({"signin_status": status, "check_status": None, "session_sha256": None, "check_body_sha256": None,
                        "check_body_bytes": None, "error": word, "nonce": LINE_NONCE}).encode() + b"\n"
 
@@ -729,7 +740,7 @@ def test_a_password_removed_or_replaced_after_it_was_opened_is_refused_at_the_co
 
     world.fake.on_guard_start = move
     result = world.run()
-    want = (f"the audit chain no longer names key {world.key_id} live for engagement {ENGAGEMENT} account customer: it "
+    want = (f"the audit chain no longer names key {world.key_id} live for engagement {ENGAGEMENT} the call's test account: it "
             "was removed or replaced after the call opened it, so nothing signs in")
     assert (result.status, result.failure_class, result.reasons) == ("refused", failure.POLICY, [want])
     assert not [e for e in audit.read(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED]
@@ -803,22 +814,11 @@ def test_the_second_proxy_stop_refuses_a_signin_call_before_its_password_is_open
     assert world.opened == [] and world.fed == [] and [t for t in _tools(world.fake) if t.tool_box is not None] == []
 
 
-@pytest.fixture
-def current_signin(tmp_path, monkeypatch):
-    """tests/live/test_accounts_live.py's fixture: every catalog read with no root of its own reads a copy of the
-    checkout's catalog with signin set to current."""
-    real = tools.catalog_path
-    doc = yaml.safe_load(real().read_text(encoding="utf-8"))
-    doc["catalog"]["tools"]["signin"]["status"] = "current"
-    path = tmp_path / "catalog" / "tools.yaml"
-    path.parent.mkdir()
-    path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
-    monkeypatch.setattr(tools, "catalog_path", lambda root=None: path if root is None else real(root))
-
-
+# The three real-gate tests below read the checked-in catalog, which lists signin as
+# current.
 @needs_opa
 def test_the_real_gate_allows_a_signed_signin_and_refuses_one_whose_approval_names_another_account(
-        world, monkeypatch, tmp_path, current_signin):
+        world, monkeypatch, tmp_path):
     # A black_box scope lists no test accounts (gate.rego), so the scope the gate reads here is gray_box.
     path = tmp_path / "gate.yaml"
     doc = accounts_doc(CUSTOMER, dict(ADMIN, signin=ACCOUNT_SIGNIN))
@@ -865,7 +865,7 @@ def _accounts_live(monkeypatch):
 @needs_opa
 @pytest.mark.parametrize("level", ["the fixture's own", "black_box"])
 def test_the_real_gate_allows_the_live_modules_own_scope_and_refuses_it_at_black_box(home, tmp_path, monkeypatch,  # noqa: F811
-                                                                                      current_signin, level):
+                                                                                      level):
     import livelab
 
     live = _accounts_live(monkeypatch)
@@ -1048,12 +1048,19 @@ SWAP_ARGV = ["signin", "--swap", "--address", "172.18.0.2", "--host-header", "ju
              "--request-path", OBJECT_PATH, "--marker", MARKER]
 
 
+def item_of(call: dict) -> dict:
+    """The access_control item that names this swap call: its target, scheme, port, object, marker and two accounts."""
+    i = call["inputs"]
+    return {"target": call["target"], "scheme": i["scheme"], "port": i["port"], "path": i["object"], "account": call["account"],
+            "owner_account": call["owner_account"], "marker": i["marker"]}
+
+
 def swap_profile() -> profile.Profile:
     return profile.load("web", "signin", catalog_profile="swap")
 
 
 def test_a_swap_call_fills_one_steps_slots_and_its_object_into_the_command_line(world, tmp_path):
-    signed, public = signed_scope(tmp_path, CUSTOMER, OWNER, name="swap")
+    signed, public = signed_scope(tmp_path, CUSTOMER, OWNER, name="swap", access=[item_of(SWAP)])
     result = run.execute(copy.deepcopy(SWAP), signed, public, dry_run=True)
     assert result.status == "dry_run", result.reasons
     # A dry run resolves no address, so the address slot stays unfilled; every other word is the profile's with the slots.
@@ -1062,8 +1069,12 @@ def test_a_swap_call_fills_one_steps_slots_and_its_object_into_the_command_line(
     head = run.execute(dict(copy.deepcopy(SWAP), inputs=dict(SWAP["inputs"], method="HEAD")), signed, public, dry_run=True)
     assert head.argv[head.argv.index("--request-method") + 1] == "HEAD"
     hashes = {result.call["args_sha256"], head.call["args_sha256"]}
-    for change in ({"object": "/api/orders/1"}, {"marker": "knight-lab-order-of-owner"}):
-        other = run.execute(dict(copy.deepcopy(SWAP), inputs=dict(SWAP["inputs"], **change)), signed, public, dry_run=True)
+    for n, change in enumerate(({"object": "/api/orders/1"}, {"marker": "knight-lab-order-of-owner"})):
+        # Each under a scope that lists it; one object listed twice for one pair is refused, so apart.
+        call = dict(copy.deepcopy(SWAP), inputs=dict(SWAP["inputs"], **change))
+        listed, its_public = signed_scope(tmp_path, CUSTOMER, OWNER, name=f"swap-{n}", access=[item_of(call)])
+        other = run.execute(call, listed, its_public, dry_run=True)
+        assert other.status == "dry_run", other.reasons
         hashes.add(other.call["args_sha256"])
     assert len(hashes) == 4
 
@@ -1081,7 +1092,7 @@ def test_a_swap_whose_owner_is_missing_unlisted_the_account_or_on_another_step_f
     with pytest.raises(profile.ProfileError) as refused:
         run.account_slots(swap_profile(), call, 3000, {"accounts": [CUSTOMER, OWNER, stepped]})
     assert str(refused.value) == getattr(run, reason)
-    assert run.account_slots(swap_profile(), copy.deepcopy(SWAP), 3000, {"accounts": [CUSTOMER, OWNER]})["account.path"] == "/rest/user/login"
+    assert run.account_slots(swap_profile(), copy.deepcopy(SWAP), 3000, listed_swap_scope(ITEM))["account.path"] == "/rest/user/login"
 
 
 def test_an_owner_account_on_any_other_profile_is_refused():
@@ -1153,7 +1164,9 @@ def make_swap_world(world, tmp_path, monkeypatch):
     """The world with the owner listed beside the customer on one step, the owner's password sealed, the stand-in
     answering the swap's line, and a feed spy that reads a pair: the swap_world fixture's body. The swap's error
     word shares the sign-in's exit, so tests/test_run.py REFUSAL_ARMS reaches that exit through the sign-in alone."""
-    world.signed, world.public = signed_scope(tmp_path, CUSTOMER, OWNER, name="swapworld")
+    world.signed, world.public = signed_scope(tmp_path, CUSTOMER, OWNER, name="swapworld", access=[item_of(SWAP)])
+    # As if an account call had shown each password; REAL_SHOWN is the rule itself, which its own tests take.
+    monkeypatch.setattr(accounts, "shown", lambda entries, key_id: True, raising=False)
     # The customer's password is sealed already under the same id and target, so its key id stands.
     world.owner_secret = OWNER_USER + b":" + canary()
     world.owner_key_id = accounts.add(ENGAGEMENT, "owner", bytearray(world.owner_secret), world.signed)
@@ -1216,7 +1229,7 @@ def test_a_swap_line_with_an_error_word_fails_the_call_in_the_sign_ins_words(swa
 def test_a_swap_whose_owner_has_no_sealed_password_is_refused_before_the_tool(swap_world, tmp_path):
     w = swap_world
     other = dict(OWNER, id="unsealed", credential_ref="juice-unsealed")
-    w.signed, w.public = signed_scope(tmp_path, CUSTOMER, OWNER, other, name="unsealed")
+    w.signed, w.public = signed_scope(tmp_path, CUSTOMER, OWNER, other, name="unsealed", access=[item_of(dict(SWAP, owner_account="unsealed"))])
     result = w.run(w.swap(owner_account="unsealed"))
     assert result.status == "refused", (result.reasons, result.detail)
     assert not [t for t in _tools(w.fake) if t.tool_box is not None]
@@ -1231,7 +1244,7 @@ def test_a_swap_whose_account_has_no_sealed_password_is_refused_and_never_opens_
     # return the owner's password was opened next and its open, which succeeds, overwrote the refusal: the call ran.
     w = swap_world
     other = dict(CUSTOMER, id="unsealed", credential_ref="juice-unsealed")
-    w.signed, w.public = signed_scope(tmp_path, CUSTOMER, OWNER, other, name="unsealed-account")
+    w.signed, w.public = signed_scope(tmp_path, CUSTOMER, OWNER, other, name="unsealed-account", access=[item_of(dict(SWAP, account="unsealed"))])
     result = w.run(w.swap(account="unsealed"))
     assert result.status == "refused", (result.reasons, result.detail)
     assert result.failure_class == failure.POLICY and w.opened == []
@@ -1247,7 +1260,7 @@ def test_a_swap_whose_account_has_no_sealed_password_is_refused_and_never_opens_
 def test_two_handles_sealing_one_user_name_are_refused_before_any_container_and_the_refusal_holds_no_user_name(swap_world, tmp_path):
     w = swap_world
     twin = dict(OWNER, id="twin", credential_ref="juice-twin")
-    w.signed, w.public = signed_scope(tmp_path, CUSTOMER, OWNER, twin, name="twin")
+    w.signed, w.public = signed_scope(tmp_path, CUSTOMER, OWNER, twin, name="twin", access=[item_of(dict(SWAP, owner_account="twin"))])
     # The customer's user name under another handle, with a password of its own.
     accounts.add(ENGAGEMENT, "twin", bytearray(USER + b":" + canary()), w.signed)
     result = w.run(w.swap(owner_account="twin"))
@@ -1300,7 +1313,7 @@ def test_a_swap_whose_owners_password_is_removed_after_it_was_opened_is_refused_
 
     w.fake.on_guard_start = move
     result = w.run(w.swap())
-    want = (f"the audit chain no longer names key {w.owner_key_id} live for engagement {ENGAGEMENT} account owner: it "
+    want = (f"the audit chain no longer names key {w.owner_key_id} live for engagement {ENGAGEMENT} the call's owner account: it "
             "was removed or replaced after the call opened it, so nothing signs in")
     assert (result.status, result.failure_class, result.reasons) == ("refused", failure.POLICY, [want]), result.detail
     assert not [e for e in audit.read(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED]
@@ -1331,12 +1344,18 @@ SEED_ARGV = [*SWAP_ARGV[:SWAP_ARGV.index("--request-method")], "--request-path",
 SEED_ARGV[1] = "--seed"
 
 
+def seed_item(**change) -> dict:
+    """The access_control item that lists the seeded read's object; its marker is the swap's, which a seed names none of."""
+    return {"target": SEED["target"], "scheme": "http", "port": 3000, "path": OBJECT_PATH, "account": "customer",
+            "owner_account": "owner", "marker": MARKER, **change}
+
+
 def seed_profile() -> profile.Profile:
     return profile.load("web", "signin", catalog_profile="seed")
 
 
 def test_a_seed_call_fills_one_steps_slots_its_object_and_its_member_into_the_command_line(world, tmp_path):
-    signed, public = signed_scope(tmp_path, CUSTOMER, OWNER, name="seed")
+    signed, public = signed_scope(tmp_path, CUSTOMER, OWNER, name="seed", access=[seed_item(), seed_item(path="/api/orders/1")])
     result = run.execute(copy.deepcopy(SEED), signed, public, dry_run=True)
     assert result.status == "dry_run", result.reasons
     assert result.argv[:3] == SEED_ARGV[:3] and result.argv[4:] == SEED_ARGV[4:]
@@ -1361,7 +1380,37 @@ def test_a_seed_whose_owner_is_missing_unlisted_the_account_or_on_another_step_f
     with pytest.raises(profile.ProfileError) as refused:
         run.account_slots(seed_profile(), call, 3000, {"accounts": [CUSTOMER, OWNER, stepped]})
     assert str(refused.value) == getattr(run, reason)
-    assert run.account_slots(seed_profile(), copy.deepcopy(SEED), 3000, {"accounts": [CUSTOMER, OWNER]})["account.path"] == "/rest/user/login"
+    listed = {"accounts": [CUSTOMER, OWNER], "access_control": [seed_item()]}
+    assert run.account_slots(seed_profile(), copy.deepcopy(SEED), 3000, listed)["account.path"] == "/rest/user/login"
+
+
+# Failed before the fix: the list bound a swap alone, so an approved seeded read, which writes into
+# the object, could name any object with any listed pair of accounts, and went over http off the lab.
+@pytest.mark.parametrize("access", [None, [], [seed_item(path="/api/notes/2")], [seed_item(account="owner", owner_account="customer")],
+                                    [seed_item(port=3001)], [seed_item(scheme="https")], [seed_item(target="other.lab.test")]],
+                         ids=["no-list", "empty-list", "another-object", "accounts-swapped", "another-port", "another-scheme",
+                              "another-target"])
+def test_a_seed_the_signed_list_does_not_name_is_refused(access):
+    signed = {"accounts": [CUSTOMER, OWNER], **({} if access is None else {"access_control": access})}
+    with pytest.raises(profile.ProfileError) as refused:
+        run.account_slots(seed_profile(), copy.deepcopy(SEED), 3000, signed)
+    assert str(refused.value) == run.ACCESS_UNLISTED
+
+
+def test_a_seed_is_matched_with_no_marker_and_a_swap_never_is():
+    # The seed names no marker, so its item's own is not compared; a swap that names none is still refused.
+    run.access_check(copy.deepcopy(SEED), {"access_control": [seed_item(marker="another-marker-1")]}, marked=False)
+    bare = dict(copy.deepcopy(SWAP), inputs={k: v for k, v in SWAP["inputs"].items() if k != "marker"})
+    with pytest.raises(profile.ProfileError) as refused:
+        run.access_check(bare, {"access_control": [seed_item()]})
+    assert str(refused.value) == run.ACCESS_UNLISTED
+
+
+def test_a_listed_seed_over_http_off_the_lab_is_refused():
+    off = "shop.example.test"
+    with pytest.raises(profile.ProfileError) as refused:
+        run.access_check(dict(copy.deepcopy(SEED), target=off), {"access_control": [seed_item(target=off)]}, marked=False)
+    assert str(refused.value) == run.ACCESS_HTTP_OFF_LAB
 
 
 def seed_line(error: str | None = None, written: int = 204) -> bytes:
@@ -1417,10 +1466,45 @@ def test_a_seed_whose_read_failed_after_its_write_was_answered_logs_the_writes_s
 # The profile holds the member to the tool's pattern before any slot is filled.
 @pytest.mark.parametrize("member", ["1note", "a" * 65, "a-b", "", 7])
 def test_a_seed_naming_a_member_out_of_the_tools_pattern_is_refused_by_the_profile(world, tmp_path, member):
-    signed, public = signed_scope(tmp_path, CUSTOMER, OWNER, name="seed")
+    signed, public = signed_scope(tmp_path, CUSTOMER, OWNER, name="seed", access=[seed_item()])
     result = run.execute(dict(copy.deepcopy(SEED), inputs=dict(SEED["inputs"], seed_field=member)), signed, public, dry_run=True)
     assert result.status == "refused", result.reasons
     assert any("the seed_field input must be one JSON member name" in r for r in result.reasons), result.reasons
+
+
+def seed_let_go(tmp_path, monkeypatch):
+    """The catalog as it is but for the seed's hold (proposed_profiles), for a test of what the seed does once its live test has
+    passed. The test after this one holds the hold itself."""
+    real = tools.catalog_path
+    doc = yaml.safe_load(real().read_text(encoding="utf-8"))
+    assert doc["catalog"]["tools"]["signin"].pop("proposed_profiles") == ["seed"]
+    copied = tmp_path / "let-go" / "tools.yaml"
+    copied.parent.mkdir()
+    copied.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    monkeypatch.setattr(tools, "catalog_path", lambda root=None: copied if root is None else real(root))
+
+
+@needs_opa
+def test_the_real_gate_refuses_a_seed_the_catalog_holds_back_signed_or_not(swap_world, monkeypatch, tmp_path):
+    """The seed writes to its target and its live test has not passed, so no signature lets it run."""
+    w = swap_world
+    path = tmp_path / "held.yaml"
+    doc = accounts_doc(CUSTOMER, OWNER)
+    doc["scope"].update(knowledge={"level": "gray_box"}, access_control=[seed_item()])
+    path.write_text(yaml.safe_dump(doc))
+    key, public = tmp_path / "held.key", tmp_path / "held.pub"
+    scope.generate_key(key, public)
+    scope.sign(path, key)
+    verified = scope.verify(path, public)
+    dry = run.execute(copy.deepcopy(SEED), verified, public, dry_run=True)
+    assert dry.status == "dry_run", dry.reasons
+    signed = approval.sign(dry.call, verified["operator"], key)
+    monkeypatch.setattr(run.gate, "ask", REAL_ASK)
+    held = 'tool "signin" holds its profile "seed" back as proposed: its live test has not passed yet, so the gate refuses it'
+    for document in (None, signed):
+        refused = run.execute(copy.deepcopy(SEED), verified, public, approval_doc=document, allow_rootful=True)
+        assert refused.status == "refused" and refused.gate_refused and held in refused.reasons, (refused.status, refused.reasons)
+    assert w.opened == [] and w.pairs == [] and [t for t in _tools(w.fake) if t.tool_box is not None] == []
 
 
 # The real gate on a seed call, which no test asked before. With no
@@ -1428,16 +1512,17 @@ def test_a_seed_naming_a_member_out_of_the_tools_pattern_is_refused_by_the_profi
 # no password is opened; signed, under a gray_box scope that names knight-net as its web_daemon, it runs there, and
 # both passwords are fed to its tool.
 @needs_opa
-def test_the_real_gate_refuses_an_unsigned_seed_in_three_reasons_and_runs_a_signed_one_on_knight_net(swap_world, monkeypatch, tmp_path,
-                                                                                                    current_signin):
+def test_the_real_gate_refuses_an_unsigned_seed_in_three_reasons_and_runs_a_signed_one_on_knight_net(swap_world, monkeypatch, tmp_path):
     from test_run import _net_rows, _two_daemons
 
     w = swap_world
+    seed_let_go(tmp_path, monkeypatch)
 
     def gray(name, **more):
         path = tmp_path / f"{name}.yaml"
         doc = accounts_doc(CUSTOMER, OWNER)
         doc["scope"]["knowledge"] = {"level": "gray_box"}
+        doc["scope"]["access_control"] = [seed_item()]
         doc["scope"].update(more)
         path.write_text(yaml.safe_dump(doc))
         key, public = tmp_path / f"{name}.key", tmp_path / f"{name}.pub"
@@ -1451,8 +1536,8 @@ def test_the_real_gate_refuses_an_unsigned_seed_in_three_reasons_and_runs_a_sign
     assert refused.status == "refused" and refused.gate_refused, (refused.status, refused.reasons)
     assert sorted(refused.reasons) == sorted([
         '"signin" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan',
-        'a call that signs in as test account "customer" uses a credential and needs a signed approval for that call: knight approve '
-        '--call; no standing approval, autonomy level or allow_never_auto entry covers it',
+        'a call that signs in as a test account uses a credential and needs a signed approval: knight approve '
+        '--call for that call, or knight approve --plan for its plan; no standing approval, autonomy level or allow_never_auto entry covers it',
         "signin/seed is exploit class web work, which runs only on knight-net (decision 0020, as amended); the harness reports daemon lanes"])
     assert w.opened == [] and w.pairs == [] and [t for t in _tools(w.fake) if t.tool_box is not None] == []
     lanes, net, _ = _two_daemons(monkeypatch, tmp_path)
@@ -1503,10 +1588,11 @@ def upgrade_line(error: str | None = None) -> bytes:
 
 
 @pytest.fixture
-def upgrade_world(world, tmp_path):
+def upgrade_world(world, tmp_path, monkeypatch):
     """The world with the customer's step giving a session cookie sent as itself, and the stand-in answering the
     upgrade's line. The customer's password is sealed already under the same id and target, so its key id stands."""
     world.signed, world.public = signed_scope(tmp_path, COOKIE_CUSTOMER, ADMIN, name="upgradeworld")
+    monkeypatch.setattr(accounts, "shown", lambda entries, key_id: True, raising=False)
     world.fake.answers["signin.upgrade"] = lambda r: upgrade_line()
     world.upgrade = lambda **change: {k: v for k, v in dict(copy.deepcopy(UPGRADE), **change).items() if v is not None}
     return world
@@ -1602,3 +1688,539 @@ def test_an_upgrade_call_is_estimated_at_thirteen_requests():
         inputs = dict(UPGRADE["inputs"], scheme=scheme)
         job = estimate._job({"rank": 1, "key": "k", "target": "juice-shop.lab.test", "inputs": inputs}, prof, prof.values(inputs), 1)
         assert (job["requests"], job["requests_bound"], job["seconds"]) == (13, "at_least", 12)
+
+
+# --- Failed sign-ins are counted and stopped before the client's lock --------------------------
+# a wrong or rotated password cost one failed login for each signed call, nothing
+# counted them, and a refused password read as a missing session, so a tester signed again and a client's account locked.
+# Each test below failed before c4.
+
+LOCKED = "have shown no login, or have not ended yet, since the last that did, and the signed scope says the account locks at"
+REAL_SHOWN = getattr(accounts, "shown", None)
+
+
+def _tries(w, *words, start=1):
+    """One call for each word, None for a sign-in that works; the results."""
+    out = []
+    for n, word in enumerate(words, start):
+        w.fake.answers["signin.account"] = lambda r, word=word: signin_line(w.session) if word is None else error_line(word)
+        out.append(w.run(w.call(run_id=f"t{n}")))
+    return out
+
+
+def test_two_refused_passwords_stop_the_third_before_it_is_opened(world):
+    first, second = _tries(world, "login_refused", "login_refused")
+    assert [r.reasons for r in (first, second)] == [[SIGNIN_WORDS["login_refused"][0]]] * 2
+    assert len(world.opened) == 2
+    (third,) = _tries(world, None, start=3)
+    assert (third.status, third.failure_class) == ("refused", failure.POLICY) and LOCKED in third.reasons[0], third.reasons
+    # Never opened, never started, and the reason names no account.
+    assert len(world.opened) == 2 and len([e for e in audit.read(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED]) == 2
+    assert "customer" not in third.reasons[0] and "3 (lockout_after), so Knight stops one before it" in third.reasons[0]
+
+
+@pytest.mark.parametrize("word", ["login_refused", "no_session", "redirect", "second_cookie", "bad_session", "timeout", "bad_reply", "fault", "check_refused", "check_open"])
+def test_every_end_that_may_have_cost_the_account_a_try_counts(world, word):
+    _tries(world, word, word)
+    (third,) = _tries(world, None, start=3)
+    assert third.status == "refused" and LOCKED in third.reasons[0], (word, third.reasons)
+
+
+@pytest.mark.parametrize("word", ["refused", "tls_failed", "bad_frame", "bad_argument", "proxy_refused"])
+def test_an_end_that_sent_nothing_does_not_count(world, word):
+    _tries(world, word, word, word)
+    (last,) = _tries(world, None, start=4)
+    assert last.status == "done", (word, last.reasons)
+
+
+# A site may answer a wrong password 200 with its login page and a fresh cookie, so a session shows nothing.
+# Failed before the round: each of these read as a login that worked, and set the count back.
+@pytest.mark.parametrize("check, word", [(401, "check_refused"), (302, "redirect"), (200, "check_open"), (200, "timeout")])
+def test_a_wrong_password_that_gets_a_cookie_is_counted(world, check, word):
+    line = {**json.loads(signin_line(world.session)), "check_status": check, "error": word}
+    if word == "timeout":
+        line |= {"check_status": None, "check_body_sha256": None, "check_body_bytes": None}
+    assert parse.signin_v1(json.dumps(line).encode() + b"\n") and accounts.outcomes(line, "k") == {"k": accounts.UNPROVEN}
+    world.fake.answers["signin.account"] = lambda r: json.dumps(line).encode() + b"\n"
+    results = [world.run(world.call(run_id=f"c{n}")) for n in range(3)]
+    assert [r.status for r in results] == ["failed", "failed", "refused"] and LOCKED in results[2].reasons[0]
+    assert "check_path is a page this account may read" in results[2].reasons[0] and len(world.opened) == 2
+
+
+# An upgrade has no check, and a swap goes on past a check page that anyone gets, so each of them and a seed opens a password
+# only after a done account call of that same key. Failed before: the swap ran, and six wrong passwords that each got a cookie counted as none.
+def test_a_swap_opens_no_password_until_an_account_call_has_shown_each(swap_world, monkeypatch):
+    monkeypatch.setattr(accounts, "shown", REAL_SHOWN)
+    w = swap_world
+    w.fake.answers["signin.account"] = lambda r: signin_line(w.session)
+    seen = []
+    for n, who in enumerate(("customer", "owner", None)):
+        result = w.run(w.swap(run_id=f"w{n}"))
+        seen.append((result.status, len(w.opened), result.reasons))
+        if who is not None:
+            assert w.run(w.call(run_id=f"a{n}", account=who)).status == "done"
+    assert [s[:2] for s in seen] == [("refused", 0), ("refused", 1), ("done", 4)], seen
+    assert "for the call's test account works" in seen[0][2][0] and "for the call's owner account works" in seen[1][2][0]
+    assert all("run signin/account for it first" in s[2][0] for s in seen[:2])
+    # Once shown, a swap that ends well changes no count, however many run, and says that it shows nothing itself.
+    more = [w.run(w.swap(run_id=f"m{n}")) for n in range(4)]
+    assert [r.status for r in more] == ["done"] * 4
+    assert _entry(more[-1])["sign_ins"] == {w.owner_key_id: accounts.SESSION, w.key_id: accounts.SESSION}
+    # One that ends in an error is a failed try for each password it sent.
+    w.fake.answers["signin.swap"] = lambda r: json.dumps({**json.loads(swap_line()), "checks": None, "rounds": None, "actor_signin_status": 403, "error": "login_refused"}).encode() + b"\n"
+    assert w.run(w.swap(run_id="e1")).status == "failed"
+    entries = audit.read(ENGAGEMENT)
+    assert (accounts.failed_in_a_row(entries, w.owner_key_id), accounts.failed_in_a_row(entries, w.key_id)) == (1, 1)
+
+
+def test_an_upgrade_and_a_seed_wait_for_the_account_call_too(upgrade_world, monkeypatch):
+    monkeypatch.setattr(accounts, "shown", REAL_SHOWN)
+    w = upgrade_world
+    w.fake.answers["signin.account"] = lambda r: signin_line(w.session)
+    early = w.run(w.upgrade(run_id="u0"))
+    assert early.status == "refused" and "run signin/account for it first" in early.reasons[0] and w.opened == []
+    assert w.run(w.call(run_id="a0")).status == "done"
+    assert w.run(w.upgrade(run_id="u1")).status == "done"
+    # The seed's own words, asked of the function: no profile but the account's is let past.
+    for name in ("swap", "seed", "upgrade", None, "other"):
+        assert accounts.unshown({"engagement": ENGAGEMENT, "profile": name, "account": "customer"}, w.signed, []) is None
+        added = [e for e in audit.read(ENGAGEMENT) if e["kind"] == "tool_key"]
+        assert "first" in accounts.unshown({"engagement": ENGAGEMENT, "profile": name, "account": "customer"}, w.signed, added)
+    assert accounts.unshown({"engagement": ENGAGEMENT, "profile": "account", "account": "customer"}, w.signed, added) is None
+
+
+def test_a_replaced_password_is_not_shown_by_the_old_ones_account_call():
+    def pair(start, key, word, status="done"):
+        return [{"seq": start, "kind": audit.CALL_STARTED, "data": {"credential_key_ids": [key]}},
+                {"seq": start + 1, "kind": "call", "data": {"start_entry": start, "status": status, "sign_ins": {key: word}}}]
+
+    assert accounts.shown(pair(1, "old", "in"), "old") and not accounts.shown(pair(1, "old", "in"), "new")
+    # A call that was not done shows nothing, whatever its line said, and counts.
+    assert not accounts.shown(pair(1, "k", "in", "failed"), "k") and accounts.failed_in_a_row(pair(1, "k", "in", "failed"), "k") == 1
+    assert not accounts.shown(pair(1, "k", "session"), "k")
+
+
+# A password with a quote or a backslash is searched for as an encoder would write it. Failed before: only its own
+# bytes were.
+# A ~ below stands for a backslash, so what is searched for reads as it is written.
+@pytest.mark.parametrize("written", ['pa~"s~~w&<~/ 1', 'pa~"s~~w&</ 1', 'pa~"s~~w~u0026~u003c/ 1', "pa&quot;s~w&amp;&lt;/ 1", "pa&#34;s~w&amp;&lt;/ 1",
+                                     "pa%22s%5Cw%26%3C%2F%201", "pa%22s%5Cw%26%3C%2F+1"])
+def test_a_password_an_encoder_rewrote_is_found_in_the_output(written):
+    back = bytes((92,))
+    password, written = b'pa"s~w&</ 1'.replace(b"~", back), written.encode().replace(b"~", back)
+    assert password not in written
+    watch = bytearray(password)
+    held = subprocess.CompletedProcess([], 0, b'{"x": "' + written + b'"}', b"")
+    assert run.passwords_in_output((None, watch), held, (False, False)) == run.TOKEN_WHOLE
+    assert bytes(watch) == password
+    clean = subprocess.CompletedProcess([], 0, b'{"x": "pa s w 1"}', b"")
+    assert run.passwords_in_output((watch,), clean, (False, False)) is None
+
+
+# A seed never writes the member its own account signs in by.
+@pytest.mark.parametrize("member, step, refused", [
+    ("handle", {"username_field": "handle", "password_field": "word"}, True), ("Handle", {"username_field": "form.handle", "password_field": "word"}, True),
+    ("word", {"username_field": "handle", "password_field": "word"}, True), ("note", {"username_field": "handle", "password_field": "word"}, False), ("note", None, False),
+])
+def test_a_seed_never_writes_the_field_its_own_step_signs_in_by(member, step, refused):
+    assert profile.seed_is_login(member, step) is refused
+
+
+def test_the_run_loop_refuses_a_seed_of_its_steps_own_user_name_field(world, tmp_path):
+    step = dict(CUSTOMER["signin"], username_field="handle")
+    signed, public = signed_scope(tmp_path, dict(CUSTOMER, signin=step), dict(OWNER, signin=copy.deepcopy(step)), name="handle")
+    result = run.execute(dict(copy.deepcopy(SEED), inputs=dict(SEED["inputs"], seed_field="handle")), signed, public, dry_run=True)
+    assert result.status == "refused" and any(run.SEED_IS_LOGIN in r for r in result.reasons), result.reasons
+
+
+def test_the_count_goes_by_the_order_calls_ended_in(world):
+    # A good login that started second does not wipe out a refusal that ended last, nor one still running after it.
+    def started(seq):
+        return {"seq": seq, "kind": audit.CALL_STARTED, "data": {"credential_key_ids": ["k"]}}
+
+    def ended(seq, start, word):
+        return {"seq": seq, "kind": "call", "data": {"start_entry": start, "status": "done", "sign_ins": {"k": word}}}
+
+    assert accounts.failed_in_a_row([started(1), started(2), ended(3, 2, "in"), ended(4, 1, "refused")], "k") == 1
+    assert accounts.failed_in_a_row([started(1), started(2), ended(3, 1, "refused"), ended(4, 2, "in")], "k") == 0
+    # A call that never ended counts, until one that started after it shows a login.
+    assert accounts.failed_in_a_row([started(1), ended(2, 1, "in"), started(3)], "k") == 1
+    assert accounts.failed_in_a_row([started(1), started(2), ended(3, 2, "in")], "k") == 0
+    # A closing entry that says nothing of its sign-ins, a withheld output's, counts where it ended.
+    assert accounts.failed_in_a_row([started(1), {"seq": 2, "kind": "call", "data": {"start_entry": 1}}], "k") == 1
+
+
+def test_a_sign_in_that_works_starts_the_count_again(world):
+    results = _tries(world, "login_refused", None, "login_refused", None, "no_session")
+    assert [r.status for r in results] == ["failed", "done", "failed", "done", "failed"]
+    assert [_entry(r)["sign_ins"] for r in results[:2]] == [{world.key_id: accounts.REFUSED}, {world.key_id: accounts.IN}]
+    assert accounts.failed_in_a_row(audit.read(ENGAGEMENT), world.key_id) == 1
+
+
+@pytest.mark.parametrize("limit", [2, 4])
+def test_the_signed_scope_says_how_many(world, tmp_path, limit):
+    world.signed, world.public = signed_scope(tmp_path, dict(CUSTOMER, lockout_after=limit), ADMIN, name="limit")
+    results = _tries(world, *["login_refused"] * (limit - 1), None)
+    assert [r.status for r in results] == ["failed"] * (limit - 1) + ["refused"]
+    assert f"locks at {limit} (lockout_after)" in results[-1].reasons[0]
+
+
+def test_a_new_password_starts_the_count_again_and_the_old_one_never_does(world):
+    _tries(world, "login_refused", "login_refused")
+    accounts.remove(ENGAGEMENT, "customer", world.signed)
+    accounts.add(ENGAGEMENT, "customer", bytearray(world.secret), world.signed)
+    (again,) = _tries(world, None, start=3)
+    assert again.status == "done", again.reasons
+    assert accounts.failed_in_a_row(audit.read(ENGAGEMENT), world.key_id) == 2
+
+
+def test_a_start_with_no_end_counts_and_a_count_reached_while_a_call_waits_is_refused_at_its_commit(world):
+    # Two calls opened the password before either started: the second meets the count under the commit's lock.
+    entries = [{"seq": 5, "kind": audit.CALL_STARTED, "data": {"credential_key_ids": [world.key_id]}},
+               {"seq": 6, "kind": audit.CALL_STARTED, "data": {"credential_key_ids": ["f" * 16]}},
+               {"seq": 7, "kind": audit.CALL_STARTED, "data": {"credential_key_ids": [world.key_id]}}]
+    assert accounts.failed_in_a_row(entries, world.key_id) == 2
+    live = [e for e in audit.read(ENGAGEMENT)]
+    assert accounts.gone_at_commit(ENGAGEMENT, "customer", world.signed, world.key_id, live) is None
+    assert LOCKED in accounts.gone_at_commit(ENGAGEMENT, "customer", world.signed, world.key_id, [*live, *entries])
+    # An outcome that names another password alone says this one was not sent.
+    told = {"seq": 9, "kind": "call", "data": {"start_entry": 7, "sign_ins": {"f" * 16: accounts.REFUSED}}}
+    assert accounts.failed_in_a_row([*entries, told], world.key_id) == 1
+
+
+@pytest.mark.parametrize("record, want", [
+    ({"owner_signin_status": 401, "error": "login_refused"}, {"o": "refused"}),
+    ({"owner_signin_status": 200, "actor_signin_status": 403, "error": "login_refused"}, {"o": "unproven", "a": "refused"}),
+    ({"owner_signin_status": 200, "error": "no_session"}, {"o": "no_session"}),
+    # The count does not read which session the check refused, so both passwords count a try.
+    ({"owner_signin_status": 200, "actor_signin_status": 200, "error": "check_refused"}, {"o": "unproven", "a": "unknown"}),
+    ({"owner_signin_status": 200, "error": "refused"}, {"o": "unproven"}),
+    ({"owner_signin_status": 200, "error": "timeout"}, {"o": "unknown", "a": "unknown"}),
+    ({"owner_signin_status": 200, "actor_signin_status": 200, "rounds": []}, {"o": "session", "a": "session"}),
+    ({"error": "refused"}, {}), ({"error": "timeout"}, {"o": "unknown"}), ({"error": "fault"}, {"o": "unknown", "a": "unknown"}),
+    ({"owner_signin_status": 200, "actor_signin_status": 200, "rounds": [], "error": "timeout"}, {"o": "unproven", "a": "unproven"}),
+    ({"owner_signin_status": 200, "actor_signin_status": 200, "canary_sha256": "c" * 64, "error": "timeout"}, {"o": "unproven", "a": "unproven"}),
+])
+def test_a_two_account_line_says_how_each_password_fared(record, want):
+    keys = ("owner_signin_status", "actor_signin_status", "rounds", "error")
+    assert accounts.outcomes({**dict.fromkeys(keys), **record}, "a", "o") == want
+
+
+def test_a_refused_owner_stops_the_next_swap_and_leaves_the_accounts_own_count_alone(swap_world):
+    w = swap_world
+    w.fake.answers["signin.swap"] = lambda r: swap_line("login_refused")
+    results = [w.run(w.swap(run_id=f"w{n}")) for n in range(3)]
+    assert [r.status for r in results] == ["failed", "failed", "refused"] and LOCKED in results[2].reasons[0]
+    assert "the call's owner account" in results[2].reasons[0]
+    entries = audit.read(ENGAGEMENT)
+    assert (accounts.failed_in_a_row(entries, w.owner_key_id), accounts.failed_in_a_row(entries, w.key_id)) == (2, 0)
+
+
+# (3): seed writes, so the members that sign in, get mail or grant a right are never written, and its signer reads that it
+# writes, where. Failed before: any member name was taken and the line a person signs said the call reads.
+@pytest.mark.parametrize("member", ["password", "passwordHash", "user_password", "PASSWORD", "login", "lastLogin", "email", "userEmail", "role", "roleId",
+                                    "isAdmin", "admin", "pwd", "api_token", "permissions", "passcode", "userpass", "apikey", "accesstoken",
+                                    "credentials", "userid", "securityAnswer", "recovery_code", "mobile", "is_superuser", "is_staff", "access_level", "acl"])
+def test_a_seed_never_writes_a_member_that_signs_in_or_grants(member):
+    prof = profile.load("web", "signin", catalog_profile="seed")
+    assert prof.values(dict(SEED["inputs"]))["seed_field"] == SEED_FIELD
+    with pytest.raises(profile.ProfileError, match="a password, a login, an email address or a role"):
+        prof.values(dict(SEED["inputs"], seed_field=member))
+
+
+@pytest.mark.parametrize("member", ["knight_seed", "note", "title", "parole_date", "description", "nickname", "shipping_line2"])
+def test_a_seed_may_write_a_plain_member(member):
+    assert profile.load("web", "signin", catalog_profile="seed").values(dict(SEED["inputs"], seed_field=member))["seed_field"] == member
+
+
+def test_the_line_a_person_signs_says_that_a_seed_writes_and_where():
+    fields = {"lane": "web", "tool": "signin", "target": "juice-shop.lab.test", "account": "customer", "owner_account": "owner", "run_id": "s1",
+              "engagement": ENGAGEMENT, "args_sha256": "a" * 64, "exec_sha256": "e" * 64, "expires": "2026-12-23T00:00:00Z"}
+    said = approval.summary({**fields, "profile": "seed"}, copy.deepcopy(SEED))
+    assert f"THIS CALL WRITES a random canary into member {SEED_FIELD} of {OBJECT_PATH} with one PATCH" in said
+    assert "does not put the old value back" in said and "as account customer, reading what account owner owns" in said
+    # A path or a member out of its form is never repeated, and no other profile's line changes.
+    odd = approval.summary({**fields, "profile": "seed"}, dict(SEED, inputs={"object": "x y\n", "seed_field": "a b"}))
+    assert "a member out of its form of an object out of its form" in odd and "x y" not in odd
+    assert "WRITES" not in approval.summary({**fields, "profile": "swap"}, copy.deepcopy(SWAP))
+
+
+def test_a_batch_line_says_that_a_seed_writes_and_where():
+    from knight import batch
+
+    item = {"rank": 1, "lane": "web", "tool": "signin", "profile": "seed", "target": "juice-shop.lab.test", "account": "customer", "owner_account": "owner"}
+    doc = {"plan_sha256": "a" * 64, "plan_entry": 1, "run_id": "s1", "engagement": ENGAGEMENT, "expires": "2026-12-23T00:00:00Z"}
+    said = batch.summary({**doc, "items": [item]}, {1: copy.deepcopy(SEED)})
+    assert f"owner owns, and THIS CALL WRITES a random canary into member {SEED_FIELD} of {OBJECT_PATH} with one PATCH" in said
+    assert "WRITES" not in batch.summary({**doc, "items": [dict(item, profile="swap")]}, {1: copy.deepcopy(SEED)})
+
+
+# --- The signed access_control list binds the run loop ------------------------------------------
+# A swap reads only an object the signed scope lists for it: its folded target, scheme, port, object, marker, account
+# and owner_account must match one access_control item exactly, and a scope with no list allows no swap. Each test
+# below failed before: an approved swap could read any object with any listed pair of accounts.
+
+ITEM = {"target": "juice-shop.lab.test", "scheme": "http", "port": 3000, "path": OBJECT_PATH, "account": "customer",
+        "owner_account": "owner", "marker": MARKER}
+assert ITEM == item_of(SWAP)
+
+
+def listed_swap_scope(*items) -> dict:
+    return {"accounts": [CUSTOMER, OWNER], "access_control": [dict(i) for i in items]}
+
+
+def test_a_swap_the_signed_list_names_fills_its_slots():
+    assert run.account_slots(swap_profile(), copy.deepcopy(SWAP), 3000, listed_swap_scope(ITEM))["account.path"] == "/rest/user/login"
+    # Spelled as scope matching folds a target, the item still names the call's.
+    assert run.account_slots(swap_profile(), copy.deepcopy(SWAP), 3000, listed_swap_scope(dict(ITEM, target="Juice-Shop.lab.test.")))
+
+
+@pytest.mark.parametrize("call_change", [
+    {"inputs": dict(SWAP["inputs"], object="/api/notes/2")},
+    {"account": "owner", "owner_account": "customer"},
+    {"inputs": dict(SWAP["inputs"], marker="knight-lab-order-of-owner")},
+], ids=["another-object", "accounts-swapped", "another-marker"])
+def test_a_swap_the_signed_list_does_not_name_is_refused(call_change):
+    with pytest.raises(profile.ProfileError) as refused:
+        run.account_slots(swap_profile(), dict(copy.deepcopy(SWAP), **call_change), 3000, listed_swap_scope(ITEM))
+    assert str(refused.value) == run.ACCESS_UNLISTED
+
+
+@pytest.mark.parametrize("scope_doc", [{"accounts": [CUSTOMER, OWNER]}, listed_swap_scope()], ids=["no-list", "empty-list"])
+def test_a_scope_with_no_access_control_allows_no_swap(scope_doc):
+    with pytest.raises(profile.ProfileError) as refused:
+        run.account_slots(swap_profile(), copy.deepcopy(SWAP), 3000, scope_doc)
+    assert str(refused.value) == run.ACCESS_UNLISTED
+
+
+def test_an_item_removed_by_signing_again_leaves_the_old_approval_nothing_to_read(world, tmp_path):
+    # Signed with the item, approved; signed again without it under the same key; the old approval is refused before
+    # the gate and before any password is opened.
+    path = tmp_path / "listed.yaml"
+    doc = accounts_doc(CUSTOMER, OWNER)
+    doc["scope"]["knowledge"] = {"level": "gray_box"}
+    doc["scope"]["access_control"] = [dict(ITEM)]
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / "listed.key", tmp_path / "listed.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    with_item = scope.verify(path, public)
+    dry = run.execute(copy.deepcopy(SWAP), with_item, public, dry_run=True)
+    assert dry.status == "dry_run", dry.reasons
+    old = approval.sign(dry.call, with_item["operator"], private)
+    doc["scope"]["access_control"] = []
+    path.write_text(yaml.safe_dump(doc))
+    scope.sign(path, private)
+    without = scope.verify(path, public)
+    world.events.clear()
+    refused = run.execute(copy.deepcopy(SWAP), without, public, approval_doc=old)
+    assert (refused.status, refused.reasons) == ("refused", [run.ACCESS_UNLISTED])
+    assert world.opened == [] and "gate" not in world.events
+
+
+@pytest.mark.parametrize("junk", [["x"], [{"target": 5}], [{"target": "j\u00fcice-shop.lab.test"}], [{"target": "fe80::1%eth0"}],
+                                  [None, {"target": "j\u00fcice-shop.lab.test"}]],
+                         ids=["not-a-mapping", "target-not-text", "target-non-ascii", "target-ipv6-zone", "both"])
+def test_access_check_passes_over_items_it_cannot_read_and_still_finds_the_one(junk):
+    # Found by mutation testing: an item that is not a mapping, whose target is not text, or whose target does not
+    # fold matches nothing and stops nothing; the listed item after it still matches.
+    run.access_check(copy.deepcopy(SWAP), {"access_control": [*junk, dict(ITEM)]})
+    with pytest.raises(profile.ProfileError) as refused:
+        run.access_check(copy.deepcopy(SWAP), {"access_control": list(junk)})
+    assert str(refused.value) == run.ACCESS_UNLISTED
+
+
+def test_access_check_refuses_a_call_whose_target_does_not_fold():
+    with pytest.raises(profile.ProfileError) as refused:
+        run.access_check(dict(copy.deepcopy(SWAP), target="j\u00fcice-shop.lab.test"), {"access_control": [dict(ITEM)]})
+    assert str(refused.value) == run.ACCESS_UNLISTED
+
+
+# --- The run loop holds http to the lab itself ----------------------------------------------------
+# Failed before the fix: access_check compared the call with the list alone, so a listed http item off the lab (one a
+# scope signed before access_control_problem refused it) let a hand-written approved swap send two passwords in clear.
+
+
+@pytest.mark.parametrize("target", ["shop.example.test", "Shop.Example.Test.", "juice-shop.lab.test.example.test"])
+def test_a_listed_swap_over_http_off_the_lab_is_refused_by_the_run_loop(target):
+    call = dict(copy.deepcopy(SWAP), target=target)
+    with pytest.raises(profile.ProfileError) as refused:
+        run.access_check(call, {"access_control": [dict(ITEM, target=target)]})
+    assert str(refused.value) == run.ACCESS_HTTP_OFF_LAB
+    # The same call over https is judged by the list alone.
+    https = dict(call, inputs=dict(call["inputs"], scheme="https"))
+    run.access_check(https, {"access_control": [dict(ITEM, target=target, scheme="https")]})
+
+
+def test_a_listed_swap_over_http_on_the_lab_still_passes():
+    run.access_check(copy.deepcopy(SWAP), {"access_control": [dict(ITEM)]})
+    run.access_check(dict(copy.deepcopy(SWAP), target="Juice-Shop.lab.test."), {"access_control": [dict(ITEM)]})
+
+
+# --- A sign-in whose road off the lab fails after its password went out ------------------------------------------
+# The net relay carries a call off the lab. When it ends early, passes the call's deadline, or by its own counts carried
+# nothing, the run loop fails the call without reading the tool's line, so nobody knows how the password fared. It counts
+# as a failed sign-in: that count is all that stops Knight one try before the client's account locks.
+CARRIED = {"connections": 1, "refused": 0, "failed": 0, "local": 0}
+ROADS = {
+    "the relay ended early": ({"ended": "exit 1"}, {}),
+    "the deadline passed": ({"expired": True}, {}),
+    "nothing reached the relay": ({}, {"connections": 0, "refused": 0, "failed": 0, "local": 0}),
+    "every connection was over the relay's cap": ({}, {"connections": 0, "refused": 2, "failed": 0, "local": 0}),
+    "every dial failed on this machine": ({}, {"connections": 0, "refused": 0, "failed": 1, "local": 1}),
+    "the relay's counts were never read": ({}, {}),
+}
+
+
+def _road(monkeypatch, ends=None, counts=None, opens=True):
+    """Every call goes over a road off the lab: the real through_route and its real call site, with the relay stood in. The
+    road ends as `ends` and `counts` say once the tool has returned, or never opens. knight-net has a generation of its own,
+    its two marks stood in, as test_run's _a_generation gives it: on macOS route_waits refuses every road
+    without one, a wall that test_run holds, and conftest hands every test None. On a real Mac a second password call on one
+    generation is refused before its road (run.TOUCHED_REFUSAL, which test_run holds too), so the tests here that sign in more
+    than once count tries along a path that a Mac never walks past the first."""
+    real = getattr(run.through_route, "real", run.through_route)
+
+    class Proc:
+        pid = 4242
+
+    def open_route(*a, **k):
+        if not opens:
+            raise daemons.RouteError("the net relay did not start", failure.INFRA_TRANSIENT)
+        return daemons.NetRoute(Proc(), 1.0, turned=True)
+
+    def close_route(route, deadline=None):
+        for name, value in (ends or {}).items():
+            setattr(route, name, value)
+        return dict(CARRIED if counts is None else counts), []
+
+    def through(routed, engagement, address, port, *a, **k):
+        return real(True, engagement, address, port if type(port) is int else 443, *a, **k)
+
+    through.real = real
+    monkeypatch.setattr(run, "net_generation", lambda: "0123456789abcdef0123456789abcdef")
+    monkeypatch.setattr(run, "mark_generation_spent", lambda generation, why: None)
+    monkeypatch.setattr(run, "mark_generation_touched", lambda why: None)
+    monkeypatch.setattr(daemons, "open_route", open_route)
+    monkeypatch.setattr(daemons, "close_route", close_route)
+    monkeypatch.setattr(run, "through_route", through)
+
+
+def _sent(w):
+    """How many times the tool was handed its password."""
+    return len([t for t in _tools(w.fake) if t.tool_box is not None and t.key_stdin])
+
+
+def test_a_sign_in_over_a_road_that_holds_is_done_and_counts_nothing(world, monkeypatch):
+    # The control: the same stand-in road, and it carried the call.
+    _road(monkeypatch)
+    (result,) = _tries(world, None)
+    assert result.status == "done" and _sent(world) == 1, (result.reasons, result.detail)
+    entries = audit.read(ENGAGEMENT)
+    assert accounts.failed_in_a_row(entries, world.key_id) == 0 and accounts.shown(entries, world.key_id)
+
+
+@pytest.mark.parametrize("road", list(ROADS))
+def test_a_sign_in_whose_road_failed_after_the_password_went_out_counts_as_a_failed_try(world, monkeypatch, road):
+    _road(monkeypatch, *ROADS[road])
+    # The tool's own line says that it signed in. It came over a road that failed, so nothing of it is believed or kept.
+    (result,) = _tries(world, None)
+    assert result.status == "failed" and _sent(world) == 1, (result.status, result.reasons)
+    entry = _entry(result)
+    entries = audit.read(ENGAGEMENT)
+    [start] = [e for e in entries if e["kind"] == audit.CALL_STARTED]
+    assert entry["start_entry"] == start["seq"] and start["data"]["credential_key_ids"] == [world.key_id]
+    assert (entry["account"], entry["credential_key_id"]) == ("customer", world.key_id) and "sign_ins" not in entry
+    assert accounts.failed_in_a_row(entries, world.key_id) == 1 and not accounts.shown(entries, world.key_id)
+    kept = json.dumps(entries) + json.dumps(sealed.body(result.record))
+    assert world.password.decode() not in kept and world.session.decode() not in kept
+    assert hashlib.sha256(world.session).hexdigest() not in kept
+
+
+# The two ways filed as a stop and not as a failure. A stop is where Knight says in other cases that a password
+# was not sent, so a word of that kind written here would go unseen: the reader planted it and the tests above stayed green.
+def _stopped_and_counted(w, result):
+    assert result.status == "halted" and result.failure_class == failure.POLICY and _sent(w) == 1, (result.status, result.reasons)
+    entries = audit.read(ENGAGEMENT)
+    [start] = [e for e in entries if e["kind"] == audit.CALL_STARTED]
+    entry = _entry(result)
+    assert entry["start_entry"] == start["seq"] and "sign_ins" not in entry
+    assert accounts.failed_in_a_row(entries, w.key_id) == 1 and not accounts.shown(entries, w.key_id)
+
+
+def test_a_sign_in_cut_by_the_end_of_the_window_counts_as_a_failed_try(world, monkeypatch):
+    _road(monkeypatch, *ROADS["the deadline passed"])
+    monkeypatch.setattr(run.commit, "window_bound", lambda *a, **k: True)
+    (result,) = _tries(world, None)
+    assert "the engagement window ended" in result.reasons[0], result.reasons
+    _stopped_and_counted(world, result)
+
+
+def test_a_sign_in_whose_relay_this_engagements_halt_ended_counts_as_a_failed_try(world, monkeypatch):
+    from knight import netrelay
+
+    _road(monkeypatch, {"ended": netrelay.SIGNALLED}, {})
+    real, inner, closed = audit.halted, daemons.close_route, []
+    monkeypatch.setattr(daemons, "close_route", lambda *a, **k: (closed.append(1), inner(*a, **k))[1])
+    # The halt lands while the tool runs: nobody asks before it, and it stands from the moment the road closes.
+    monkeypatch.setattr(audit, "halted", lambda engagement, *a, **k: True if closed else real(engagement, *a, **k))
+    (result,) = _tries(world, None)
+    monkeypatch.setattr(audit, "halted", real)
+    assert "was halted while the tool ran" in result.reasons[0], result.reasons
+    _stopped_and_counted(world, result)
+
+
+def test_two_failed_roads_stop_the_third_sign_in_before_its_password_is_opened(world, monkeypatch):
+    _road(monkeypatch, *ROADS["the deadline passed"])
+    first, second = _tries(world, None, None)
+    assert [r.status for r in (first, second)] == ["failed", "failed"] and len(world.opened) == 2
+    _road(monkeypatch)  # the road is whole again, and the account is still two tries down
+    (third,) = _tries(world, None, start=3)
+    assert (third.status, third.failure_class) == ("refused", failure.POLICY) and LOCKED in third.reasons[0], third.reasons
+    assert len(world.opened) == 2 and _sent(world) == 2
+
+
+def test_a_login_after_a_failed_road_starts_the_count_again(world, monkeypatch):
+    _road(monkeypatch, *ROADS["the relay ended early"])
+    _tries(world, None)
+    _road(monkeypatch)
+    (again,) = _tries(world, None, start=2)
+    assert again.status == "done" and accounts.failed_in_a_row(audit.read(ENGAGEMENT), world.key_id) == 0, again.reasons
+
+
+def test_a_road_that_never_opened_sent_no_password_and_counts_nothing(world, monkeypatch):
+    # Knight's own fault, before the tool had anything: three of them must not shut the client's account out.
+    _road(monkeypatch, opens=False)
+    results = _tries(world, None, None, None)
+    assert all(r.status != "done" and LOCKED not in " ".join(r.reasons) for r in results) and _sent(world) == 0, [r.reasons for r in results]
+    assert accounts.failed_in_a_row(audit.read(ENGAGEMENT), world.key_id) == 0
+    _road(monkeypatch)
+    (after,) = _tries(world, None, start=4)
+    assert after.status == "done", after.reasons
+
+
+def test_a_failed_road_counts_against_both_accounts_of_a_two_account_read(swap_world, monkeypatch):
+    w = swap_world
+    _road(monkeypatch, *ROADS["the deadline passed"])
+    result = w.run(w.swap(run_id="w1"))
+    assert result.status == "failed", result.reasons
+    entries = audit.read(ENGAGEMENT)
+    assert "sign_ins" not in _entry(result)
+    assert (accounts.failed_in_a_row(entries, w.owner_key_id), accounts.failed_in_a_row(entries, w.key_id)) == (1, 1)
+
+
+def test_a_failed_road_leaves_the_count_of_an_account_the_call_does_not_name_alone(swap_world, monkeypatch):
+    w = swap_world
+    _road(monkeypatch, *ROADS["the relay ended early"])
+    (result,) = _tries(w, None)
+    assert result.status == "failed", result.reasons
+    entries = audit.read(ENGAGEMENT)
+    assert (accounts.failed_in_a_row(entries, w.key_id), accounts.failed_in_a_row(entries, w.owner_key_id)) == (1, 0)
+
+
+def test_limitations_says_that_a_failed_road_uses_up_a_count():
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / "docs/engineering/known-gaps.md").read_text(encoding="utf-8")
+    [row] = [line for line in text.splitlines() if line.startswith("| Knight counts failed sign-ins inside one engagement alone |")]
+    assert "a road off the lab that failed" in row and "can use up a count with no password sent, on both accounts of a two-account read" in row

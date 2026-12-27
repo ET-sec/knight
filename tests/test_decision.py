@@ -499,6 +499,62 @@ def test_a_call_that_does_not_match_its_recorded_plan_is_refused(home, tmp_path,
     assert audit.read("lab-001")[-1]["data"]["status"] == "refused"
 
 
+ACCOUNTS = {"account": "other", "owner_account": "owner"}
+
+
+@pytest.mark.parametrize("added", [{"account": "other"}, {"owner_account": "owner"}, ACCOUNTS], ids=["account", "owner-account", "both"])
+def test_a_planned_call_that_names_an_account_its_candidate_does_not_is_refused_at_claim(home, tmp_path, keys, capsys, added):
+    # A calls file is the operator's to edit: an account added under a recorded rank is not the planned job, so the
+    # claim refuses it as it refuses a changed target or inputs.
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    verified, ref = scope.verify(path, keys[1]), {"sha256": doc["sha256"], "rank": 1}
+    assert decision.claim_check(audit.read("lab-001"), calls[0], ref, verified)[0] is None
+    reason, claim = decision.claim_check(audit.read("lab-001"), {**calls[0], **added}, ref, verified)
+    assert reason == f"the call differs from plan {doc['sha256'][:12]} rank 1 in {', '.join(added)}"
+    assert claim["plan_entry"] is None
+
+
+def with_accounts(entries: list[dict], sha: str, accounts: dict) -> list[dict]:
+    """The chain as read, its record of plan `sha` holding these accounts on the rank 1 candidate, as a plan whose rule
+    named them records it."""
+    (record,) = [e for e in entries if e["kind"] == decision.PLAN and e["data"]["sha256"] == sha]
+    record["data"]["candidates"][0].update(accounts)
+    return entries
+
+
+@pytest.mark.parametrize(
+    "call_accounts",
+    [{"account": "owner", "owner_account": "other"}, {"account": "other"}, {"owner_account": "owner"}, {}],
+    ids=["swapped", "no-owner", "no-actor", "none"],
+)
+def test_a_planned_call_that_changes_or_drops_its_candidates_accounts_is_refused_at_claim(home, tmp_path, keys, capsys, call_accounts):
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    verified, ref = scope.verify(path, keys[1]), {"sha256": doc["sha256"], "rank": 1}
+    entries = with_accounts(audit.read("lab-001"), doc["sha256"], ACCOUNTS)
+    assert decision.claim_check(entries, {**calls[0], **ACCOUNTS}, ref, verified)[0] is None
+    reason, _ = decision.claim_check(entries, {**calls[0], **call_accounts}, ref, verified)
+    differs = [f for f in ("account", "owner_account") if call_accounts.get(f) != ACCOUNTS[f]]
+    assert reason == f"the call differs from plan {doc['sha256'][:12]} rank 1 in {', '.join(differs)}"
+
+
+def test_a_call_with_another_account_does_not_match_its_recorded_candidate(home, tmp_path, keys, capsys):
+    # The match exec_drift and awaiting_signature ask (CHOSEN) holds the accounts too: a call with another account is
+    # not the planned job, so it goes on to the gate like any call.
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    verified, ref = scope.verify(path, keys[1]), {"sha256": doc["sha256"], "rank": 1}
+    assert decision._recorded_candidate(calls[0], ref, verified) is not None
+    assert decision._recorded_candidate({**calls[0], "account": "other"}, ref, verified) is None
+    assert {"account", "owner_account"} <= set(decision.CHOSEN) and set(decision.CHOSEN) | {"exec_sha256"} == set(decision.COMPARED)
+
+
+@pytest.mark.parametrize("accounts", [ACCOUNTS, {"account": "other"}, {}], ids=["both", "actor", "none"])
+def test_the_plan_record_keeps_a_candidates_accounts_and_adds_none(accounts):
+    candidate = {f: f for f in decision.CANDIDATE_FIELDS} | {"factors": {}, "why": "not recorded"} | accounts
+    kept = decision.recorded_candidate(candidate)
+    assert kept == {f: f for f in decision.CANDIDATE_FIELDS} | {"factors": {}} | accounts
+    assert "profile" not in kept and decision.recorded_candidate(candidate | {"profile": "swap"})["profile"] == "swap"
+
+
 def test_a_plan_made_under_another_scope_is_refused(home, tmp_path, keys, capsys, docker):
     _, _, calls = planned(tmp_path, keys, capsys)
     other = signed(tmp_path, keys, targets=["juice-shop.lab.test", "extra.lab.test"])
@@ -1424,8 +1480,9 @@ def test_the_graph_exposes_the_five_kinds_of_node_silent_targets_was_written_for
             held = {k.value: v for k, v in zip(node.keys, node.values, strict=True) if isinstance(k, ast.Constant)}
             if "id" in held and isinstance(held.get("kind"), ast.Constant):
                 made.add(held["kind"].value)
-    # No edge exposes the vantage point, a host, a page (its application is), a fact about an endpoint or a candidate.
-    exposed = made - {"vantage", "host", "page", *graph.FACT_KINDS, *graph.CANDIDATE_KINDS}
+    # No edge exposes the vantage point, a host, a page (its application is), a fact about an endpoint, a candidate, or a
+    # signed-in workflow's map and steps.
+    exposed = made - {"vantage", "host", "page", *graph.FACT_KINDS, *graph.CANDIDATE_KINDS, *graph.WORKFLOW_KINDS}
     assert exposed == {"service", "web_app", "ai_endpoint", "mcp_server", "agent_platform"}
 
 

@@ -370,6 +370,27 @@ def test_an_obtain_block_and_an_accepted_risk_move_the_summary_hash():
     assert len({authorize.summary_sha256(x) for x in (sc, with_obtain, with_risk, {**with_obtain, **with_risk})}) == 4
 
 
+# The gate runs a disguised crawl only on a target the scope's disguise_accepted names, so the list
+# is the client's consent and joins the owner's record as written, as capture does. A scope without the key keeps the
+# record its owner already published. Failed before: the summary left the key out, so naming a target
+# under it left the hash where it was.
+def test_disguise_accepted_joins_the_owners_summary_only_when_the_scope_has_it():
+    sc = {k: v for k, v in letter(targets=("app.example.test", "www.example.test")).items() if k != "techniques"}
+    plain = {k: v for k, v in letter().items() if k != "techniques"}
+    # The scope without the key keeps the summary, and the hash, its owner already published.
+    assert "disguise_accepted" not in authorize.summary(plain)
+    assert authorize.summary_sha256(plain) == "507ef3f5b6509bed500ec3dca65f390622a73e1c7a64206034efca534be94df5"
+    accepted = {**sc, "disguise_accepted": ["app.example.test"]}
+    assert authorize.summary(accepted) == {**authorize.summary(sc), "disguise_accepted": ["app.example.test"]}
+    # Each value is a new record: adding the key, naming another target, naming a second, and emptying the list.
+    seen = {authorize.summary_sha256(sc), authorize.summary_sha256(accepted)}
+    for listed in (["www.example.test"], ["app.example.test", "www.example.test"], []):
+        seen.add(authorize.summary_sha256({**sc, "disguise_accepted": listed}))
+    assert len(seen) == 5
+    # Taking the key away again gives back the record the scope had without it.
+    assert authorize.summary_sha256({k: v for k, v in accepted.items() if k != "disguise_accepted"}) == authorize.summary_sha256(sc)
+
+
 @pytest.mark.parametrize("endpoints", [None, "assistant", 7, {"id": "assistant"}, [None, "assistant", 7, ["x"]]])
 def test_the_summary_of_an_unverified_scope_whose_ai_endpoints_are_unsound_holds_no_accepted_risk(endpoints):
     _unsound(endpoints)
@@ -3885,6 +3906,23 @@ def test_cli_record_names_the_obtain_block_and_each_accepted_provider_risk_it_bi
     assert cli.main(["authorize", "record", str(plain)]) == 0
     out = capsys.readouterr().out
     assert "obtain" not in out and "provider's risk" not in out
+
+
+def test_cli_record_names_the_targets_that_accept_a_disguised_crawl(tmp_path, capsys):
+    # The record command names the list the owner's record binds. Failed before: the
+    # summary held no disguise_accepted, so nothing printed it.
+    sc = letter(targets=("app.example.test", "www.example.test")) | {"disguise_accepted": ["app.example.test"]}
+    path = tmp_path / "scope.yaml"
+    path.write_text(yaml.safe_dump({"scope": sc}))
+    assert cli.main(["authorize", "record", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert '  disguise_accepted, targets that accept a disguised crawl: ["app.example.test"]\n' in out
+    assert f"authorization summary SHA-256: {authorize.summary_sha256(sc)}" in out
+    # A scope without the key prints no such line, so the output its operators know is unchanged.
+    plain = tmp_path / "plain.yaml"
+    plain.write_text(yaml.safe_dump({"scope": letter()}))
+    assert cli.main(["authorize", "record", str(plain)]) == 0
+    assert "disguise" not in capsys.readouterr().out
 
 
 def test_cli_record_names_the_client_choices_it_binds(tmp_path, capsys):

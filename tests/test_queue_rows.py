@@ -61,6 +61,9 @@ NOT_ROWS = {
         "test_register_refuses_a_set_that_differs_from_its_own_modules_entry":
             "it copies the web-1 rule set from rules.get",
     },
+    "test_rules_rank_hook.py": {
+        "stand_in": "it copies the web-1 rule set from rules.get",
+    },
     "test_findings.py": {
         "test_collect_problems_and_the_verdict_reader_each_go_through_the_findings_lane_row":
             "it copies the web row of the findings lane table, a findings.Lane, with counting parts",

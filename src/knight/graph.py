@@ -117,6 +117,20 @@ MAX_ORIGIN_API_ENDPOINTS, the first kept in chain order. A candidate was read ou
 a browser and answered by the mapper itself, and never sent to the server by Knight, so no edge names either kind, no
 rule set reads either and the advisor is shown neither: a candidate is a record, never an action.
 
+A finished signed-in workflow map's `workflows` (the playwright tool's workflow profile, parse.workflow_v1) add a map the same way, after the API candidates. One `workflow_map` node stands for one map: its origin, read from
+the call's inputs as a crawl's is, the account the call signed in as (the call's own top-level `account`, a scope
+account id, never a word of the record), the hash of the call's done job, which holds the operator's signed step
+list, the steps in order with their type and whether each ran and reached the origin, and marker_seen of the final
+step. One `workflow_step` node stands for one step, method and path template the map's requests made: the step's
+index and type, the method word or null, the template (held to the parser's pattern and cap again, as the scrub
+leaves it: loot.VALID), whether any of them changed state, the statuses and body words seen, whether the relay
+answered any of them, and the `api_endpoint` node of the same origin, method and template when an API map holds one
+(decision N6's join, by template). A request with no step, a null template or one the browser blocked before it left
+makes no node and is counted on its map. The role a step was made as is the signed scope's word for the map's
+account, which the graph does not read: account_role gives it from the scope a rule set is handed. The same map
+mapped again as the same account replaces its steps, as a later scan replaces a service's facts. No edge names either
+kind: a map says what the operator's own steps sent, signed in, and a rule set reads it to plan.
+
 Jobs that failed are listed too, by job, with how many times each failed and
 why, under `failed` with its own hash `failed_sha256`, so the selector can stop
 proposing a job that keeps failing. `build` lists the web lane's failed jobs
@@ -140,7 +154,7 @@ import re
 from typing import Any
 from urllib.parse import parse_qsl
 
-from knight import loot, parse, parsers, profile, records
+from knight import accountsource, loot, parse, parsers, profile, records
 # The spelling of a target, an address and an origin, and the error a refusal raises, live in naming.py so the planner's
 # rules can read them without this module; every name stays importable from here.
 from knight.naming import SCHEMES, GraphError, _ip, canonical_target, origin
@@ -173,6 +187,7 @@ CHANNELS = {
     "pyrit_turns": ("ai", "pyrit", "pyrit_attack_v1"),
     "canary_documents": ("ai", "canary-plant", "canary_plant_v1"),
     "api_endpoints": ("web", "api-map", "api_map_v1"),
+    "workflows": ("web", "playwright", "workflow_v1"),
 }
 # Probes one ai endpoint keeps across all its calls, the first seen in chain order; the rest are counted.
 MAX_ENDPOINT_PROBES = 64
@@ -186,6 +201,16 @@ FACT_KINDS = ("pyrit_runs", "canary_plants")
 CANDIDATE_KINDS = ("api_map", "api_endpoint")
 # Candidates one origin keeps across all its maps, the first in chain order; the rest are counted on its api_map node.
 MAX_ORIGIN_API_ENDPOINTS = 1024
+# The node kinds of a signed-in workflow map: one map and its steps. A map's requests are what the
+# operator's own signed steps sent, so no edge names either kind; a rule set reads them to plan.
+WORKFLOW_KINDS = ("workflow_map", "workflow_step")
+# The catalog profiles of the playwright tool whose `workflows` the graph reads: the map alone. Any other
+# profile that writes them is refused until it is named here.
+WORKFLOW_PROFILES = ("workflow",)
+# The step nodes one map keeps, the first in record order; the rest are counted on its map node.
+MAX_WORKFLOW_STEP_NODES = 512
+# A scope account's role word (config/schemas/scope.schema.json, accounts[].role).
+ROLE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 # The places one candidate keeps (script path, script digest, offset, or the page a browser had open), the first in
 # chain order; the rest are counted.
 MAX_ENDPOINT_SOURCES = 8
@@ -247,9 +272,47 @@ def _entry_profile(data: dict[str, Any], call: dict[str, Any], name: str) -> str
     return prof or None
 
 
+# The job kinds whose call's accounts are part of the job. The sign-in tool's swap, whose inputs name one object and its
+# marker but not who reads it, so two readers of one listed object would otherwise be one job and the second never
+# planned. And playwright's signed-in workflow map and its variant,
+# whose inputs name a flow and not who walks it: one account's finished variant must not stop another's, and rule set
+# web-3 reads the map's account from its job. And the swap's list. No plan recorded before each came holds one. Every other job keeps the shape plans recorded, since
+# `knight plan --check` compares the jobs done it rebuilds with a plan's (plan.py).
+ACCOUNT_JOBS = (("web", "signin", "swap"), ("web", "signin", "swaplist"), ("web", "playwright", "workflow"), ("web", "playwright", "variant"))
+ACCOUNT_FIELDS = ("account", "owner_account")  # decision.ACCOUNT_FIELDS, the call's own words
+
+
+def _account_job(job: Any) -> bool:
+    return isinstance(job, dict) and (job.get("lane"), job.get("tool"), job.get("profile")) in ACCOUNT_JOBS
+
+
+def names_accounts(jobs: Any) -> bool:
+    """Whether a list of jobs done or failed, as a plan recorded it, names an account on any job of ACCOUNT_JOBS: a plan
+    recorded since those jobs named their accounts (that change). One that names none was recorded before, or holds
+    no such job, and reads the same either way."""
+    return isinstance(jobs, list) and any(_account_job(j) and any(f in j for f in ACCOUNT_FIELDS) for j in jobs)
+
+
+def without_accounts(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """`jobs` in the shape a Knight before that change built them: each job of ACCOUNT_JOBS without its accounts, so two
+    readers' jobs are one, in the place of the first, and a failed job's failures and causes are added up as one job's
+    were. Every other job is as it is (a plan is checked in the shape it was recorded in)."""
+    out: dict[str, dict[str, Any]] = {}
+    for job in jobs:
+        bare = {k: v for k, v in job.items() if not (_account_job(job) and k in ACCOUNT_FIELDS)}
+        key = _hash({k: v for k, v in bare.items() if k not in ("failures", "causes")})
+        if key not in out:
+            out[key] = bare
+        elif "failures" in bare:
+            old = out[key]
+            out[key] = {**old, "failures": old["failures"] + bare["failures"], "causes": sorted({*old["causes"], *bare["causes"]})}
+    return list(out.values())
+
+
 def _done_job(call: dict[str, Any], name: str, prof: str | None) -> dict[str, Any]:
     """The job a finished call did: lane, tool, the catalog profile its chain entry names (`prof`, only when it names
-    one), canonical target and inputs, nothing a target wrote. Two calls of different profiles are two jobs."""
+    one), canonical target and inputs, nothing a target wrote. Two calls of different profiles are two jobs. A job of
+    ACCOUNT_JOBS adds the account ids its call names, so two readers of one object are two jobs."""
     lane, tool, inputs = call.get("lane"), call.get("tool"), call.get("inputs") or {}
     if not isinstance(lane, str) or not NAME.fullmatch(lane) or not isinstance(tool, str) or not NAME.fullmatch(tool):
         raise GraphError(f"record {name} names a lane or tool that is not a plain name")
@@ -261,11 +324,77 @@ def _done_job(call: dict[str, Any], name: str, prof: str | None) -> dict[str, An
             raise _NullUnread(f"record {name} holds a null input its profile does not read: {exc}", str(exc)) from exc
         inputs = {k: values[k] if v is None else v for k, v in inputs.items()}
     # Profiles type their inputs: a crawl's port and page budget are whole numbers, a port profile is text.
-    # A port list is a list of whole numbers.
-    if not isinstance(inputs, dict) or not all(isinstance(k, str) and (isinstance(v, str) or type(v) is int or (isinstance(v, list) and all(type(p) is int for p in v))) for k, v in inputs.items()):
+    # A port list is a list of whole numbers, and a step list (profile.STEPS_TYPES: a browse job's or a signed-in
+    # workflow's) a list of objects of text alone, the operator's signed steps.
+    if not isinstance(inputs, dict) or not all(isinstance(k, str) and _plain_input(v) for k, v in inputs.items()):
         raise GraphError(f"record {name} holds inputs that are not plain text, whole numbers or lists of them")
     # Only a job whose call named a catalog profile carries one, so every other job keeps the shape plans recorded.
-    return {"lane": lane, "tool": tool, **({"profile": prof} if prof else {}), "target": canonical_target(call["target"]), "inputs": dict(sorted(inputs.items()))}
+    job = {"lane": lane, "tool": tool, **({"profile": prof} if prof else {}), "target": canonical_target(call["target"]), "inputs": dict(sorted(inputs.items()))}
+    if (lane, tool, prof) in ACCOUNT_JOBS:
+        for field in ACCOUNT_FIELDS:
+            value = call.get(field)
+            if value is None:
+                continue
+            if not isinstance(value, str) or not NAME.fullmatch(value):
+                raise GraphError(f"record {name} names an account that is not a plain id")
+            job[field] = value
+    return job
+
+
+# The two-account read's list, whose finished objects are each the job a swap of that object would do.
+LIST_JOB = ("web", "signin", "swaplist")
+
+
+def _refused_unshown(row: dict[str, Any], name: str) -> bool:
+    """Whether one object's answer in a list call's record leaves the object to be read again: in every round the owner got the
+    object, a request with no session did not and the other account was refused, by a status or by a page without the marker,
+    and the record's checks do not show both accounts signed in (accountsource.signed_in). It reads what the record holds and
+    gives no verdict. Every object of a list names a marker, so a read that says nothing of one is out of form."""
+    rounds, who = row.get("rounds"), accountsource.WHO
+    if "rounds" not in row or "error" not in row or "seed_status" in row or not (rounds is None or isinstance(rounds, list) and all(
+            isinstance(r, dict) and sorted(r) == sorted(who) and all(isinstance(r[w], dict) for w in who) for r in rounds)):
+        raise GraphError(f"record {name} holds a list of objects with an answer out of form")
+    if rounds is None or len(rounds) != parse.SWAP_ROUNDS:
+        return False
+    if any(r[w].get("marker_seen") is None for r in rounds for w in who):
+        raise GraphError(f"record {name} holds a list of objects with an answer out of form")
+    if any(300 <= r[w].get("status", 0) <= 399 for r in rounds for w in who):
+        return False
+    got = {w: [accountsource.served(r[w].get("status")) and r[w]["marker_seen"] is True for r in rounds] for w in who}
+    refused = [r["actor"].get("status") in accountsource.REFUSED or accountsource.served(r["actor"].get("status")) and r["actor"]["marker_seen"] is False
+               for r in rounds]
+    return all(got["owner"]) and not any(got["none"]) and all(refused) and not accountsource.signed_in(row)
+
+
+def _reads_done(body: dict[str, Any], name: str, prof: str | None) -> list[dict[str, Any]]:
+    """The swap job of each object a done list call finished reading, so rule set web-2 does not plan it again. An object the
+    list did not reach, or whose reads ended in a word, is none: it stays to be read. So does one the other account was refused
+    while its two checks did not show both accounts signed in (_refused_unshown), since that refusal shows nothing. Empty for
+    any other call."""
+    call = body["call"]
+    if (call.get("lane"), call.get("tool"), prof) != LIST_JOB:
+        return []
+    reads, rows = accountsource.single_reads(call.get("inputs")), body.get("swaps")
+    if not isinstance(rows, list) or len(rows) != len(reads):
+        raise GraphError(f"record {name} holds a list of objects and not one answer for each")
+    out = []
+    for inputs, row in zip(reads, rows, strict=True):
+        if not isinstance(row, dict) or row.get("ended") is not None or row.get("error") is not None:
+            continue
+        if not _refused_unshown(row, name):
+            out.append(_done_job({**call, "inputs": inputs}, name, "swap"))
+    return out
+
+
+def _plain_input(value: Any) -> bool:
+    """Whether one input value is of a shape a job keeps: text, a whole number, a list of whole numbers, or a step list
+    of objects whose keys and values are all text."""
+    if isinstance(value, str) or type(value) is int:
+        return True
+    if not isinstance(value, list):
+        return False
+    return all(type(p) is int for p in value) or all(
+        isinstance(step, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in step.items()) for step in value)
 
 
 def _hash(value: Any) -> str:
@@ -413,8 +542,11 @@ def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("
             continue
         body = reader.read_record(data)
         name = data["record"]
-        job = _done_job(body["call"], name, _entry_profile(data, body["call"], name))
+        prof = _entry_profile(data, body["call"], name)
+        job = _done_job(body["call"], name, prof)
         done[_hash(job)] = job
+        for read in _reads_done(body, name, prof):
+            done[_hash(read)] = read
         if body.get("pages") is not None:
             _web(reader, body, job, name, hosts, apps, pages)
             if body["pages"]:
@@ -481,8 +613,10 @@ def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("
     # were read. The runs and plants are facts about an endpoint, which nothing exposes or reaches, so no edge names them.
     for n in channels["canary_documents"].values():
         _plant_bound(n)
-    found = [n for field in CHANNELS for n in sorted(channels[field].values(), key=_channel_order)]
-    reached = [n for n in found if n["kind"] not in FACT_KINDS and n["kind"] not in CANDIDATE_KINDS]
+    _join_workflows(channels["workflows"], channels["api_endpoints"])
+    found = [n for field in CHANNELS
+             for n in sorted(channels[field].values(), key=_workflow_order if field == "workflows" else _channel_order)]
+    reached = [n for n in found if n["kind"] not in (*FACT_KINDS, *CANDIDATE_KINDS, *WORKFLOW_KINDS)]
     for n in reached:
         if n["kind"] == "ai_endpoint":
             n["probes"] = [{"probe": probe, **counts} for probe, counts in sorted(n["probes"].items())]
@@ -559,6 +693,12 @@ def _channel_order(n: dict[str, Any]) -> tuple[str, str, int, str, str, str, str
     return n["host"], n["address"], n["port"], n.get("scheme", ""), n.get("platform", ""), n.get("path_template", ""), n.get("method") or ""
 
 
+def _workflow_order(n: dict[str, Any]) -> tuple[str, str, int, str, str, int, str, str]:
+    """By origin, then map; a map's node, then its steps by index, template and method."""
+    return (n["host"], n["address"], n["port"], n["scheme"], n.get("workflow", n["id"]), n.get("step", 0),
+            n.get("path_template", ""), n.get("method") or "")
+
+
 def _channel(reader: records.Reader, body: dict[str, Any], job: dict[str, Any], name: str, field: str, hosts: dict[str, Any],
              nodes: dict[str, Any], entry: dict[str, Any], ledger: dict[tuple[str, int, str], dict[str, dict[str, Any]]]) -> bool:
     """A finished ai, mcp or scout call's records as its node, or an api-map call's as its candidates, or False when the
@@ -575,6 +715,8 @@ def _channel(reader: records.Reader, body: dict[str, Any], job: dict[str, Any], 
         raise GraphError(f"record {name} holds {field} from a call of another lane or tool; only lane {lane} with {tool} writes them")
     if field == "api_endpoints" and len(found) > parse.MAX_API_ENDPOINTS:
         raise GraphError(f"record {name} holds more than {parse.MAX_API_ENDPOINTS} {field}, which one run never writes")
+    if field == "workflows" and len(found) > parse.MAX_WORKFLOW_STEPS + parse.MAX_WORKFLOW_REQUESTS:
+        raise GraphError(f"record {name} holds more {field} than one run of workflow_v1 writes")
     call = body["call"]
     # knight run names every record for the call's target (run.py), so a record naming any other is not this call's.
     if any(not isinstance(r, dict) or r.get("target") != call["target"] for r in found):
@@ -590,8 +732,8 @@ def _channel(reader: records.Reader, body: dict[str, Any], job: dict[str, Any], 
         # The parser's reason can quote a key the record holds, so the refusal names the parser alone.
         raise GraphError(f"record {name} holds {field} that {parser} does not write") from None
     # A map reads one origin, named as a crawl's is, the profile's defaults included (naming.origin).
-    read = origin(job["inputs"]) if field == "api_endpoints" else None
-    if field == "api_endpoints" and read is None:
+    read = origin(job["inputs"]) if field in ("api_endpoints", "workflows") else None
+    if field in ("api_endpoints", "workflows") and read is None:
         raise GraphError(f"record {name} holds {field} from a call that names no scheme from {list(SCHEMES)} and port")
     port = read[1] if read is not None else job["inputs"].get("port")
     if type(port) is not int or not 1 <= port <= 65535:
@@ -613,6 +755,8 @@ def _channel(reader: records.Reader, body: dict[str, Any], job: dict[str, Any], 
         _server(kept, job, name, where, evidence, nodes)
     elif field == "platforms":
         _platforms(kept, body, job, name, where, evidence, nodes)
+    elif field == "workflows" and read is not None:
+        _workflows(kept, call, job, name, where, read[0], evidence, nodes)
     elif read is not None:
         _api_endpoints(kept, job, name, where, read[0], evidence, nodes)
     else:
@@ -974,3 +1118,97 @@ def _api_seen(r: dict[str, Any], name: str) -> dict[str, Any]:
     if not page or not isinstance(source["sha256"], str) or not parse.SHA256_HEX.fullmatch(source["sha256"]) or type(offset) is not int or offset < 0:
         raise GraphError(f"record {name} holds a candidate with a source that is not a script path of the origin, a SHA-256 digest and an offset")
     return {"path": source["path"], "sha256": source["sha256"], "offset": offset}
+
+
+def _workflows(kept: list[dict[str, Any]], call: dict[str, Any], job: dict[str, Any], name: str, where: dict[str, Any], scheme: str,
+               evidence: str, nodes: dict[str, Any]) -> None:
+    """A finished workflow map's records as its workflow_map node and its workflow_step nodes (the module says what each
+    keeps). The records were held to workflow_v1's declaration already; here they are held to the order and the ties
+    the parser gives them again, since a record is read after the scrub: the step records first, indexed from 1, the
+    first a sign_in that ran; then the requests, each naming no step, a step that ran or the first that did not, the one
+    that failed after it sent them; and each template to its
+    scrubbed pattern. The account is the call's own, held to the plain id shape, never the record's."""
+    if job.get("profile") not in WORKFLOW_PROFILES:
+        raise GraphError(f"record {name} holds workflows from a profile of the playwright tool that writes none the graph reads")
+    account = call.get("account")
+    if not isinstance(account, str) or not NAME.fullmatch(account):
+        raise GraphError(f"record {name} holds workflows from a call that names no account of the plain id shape")
+    steps = [r for r in kept if r["kind"] == "step"]
+    requests = kept[len(steps):]
+    if (kept[:len(steps)] != steps or any(r["kind"] != "request" for r in requests)
+            or not 2 <= len(steps) <= parse.MAX_WORKFLOW_STEPS or len(requests) > parse.MAX_WORKFLOW_REQUESTS):
+        raise GraphError(f"record {name} holds workflows that are not its steps first, then its requests")
+    for n, r in enumerate(steps, 1):
+        if (r["step"] != n or (n == 1) != (r["type"] == "sign_in") or (r["marker_seen"] is not None and n != len(steps))
+                or (n == 1 and not r["ran"])):
+            raise GraphError(f"record {name} holds workflow steps out of the order workflow_v1 writes them in")
+    # The steps that ran whole, and the first that did not: it began, and may have sent requests before it failed.
+    began = {r["step"]: r["type"] for r in steps[:sum(r["ran"] for r in steps) + 1]}
+    at = f"{job['target']}@{where['address']}:{where['port']}/{scheme}"
+    map_id = f"workflow:{at}#{hashlib.sha256(json.dumps([account, job['inputs']], sort_keys=True).encode()).hexdigest()[:32]}"
+    old = nodes.get(map_id, {})
+    for node_id in [k for k, n in nodes.items() if n.get("workflow") == map_id]:
+        del nodes[node_id]  # the same map mapped again as the same account: its later steps replace the earlier
+    held = nodes[map_id] = {
+        "id": map_id, "kind": "workflow_map", **where, "scheme": scheme, "account": account, "job_sha256": _hash(job),
+        "steps": [{"step": r["step"], "type": r["type"], "ran": r["ran"], "reached": r["reached"]} for r in steps],
+        "marker_seen": steps[-1]["marker_seen"], "requests_unmapped": 0, "requests_not_kept": 0,
+        "evidence": sorted({*old.get("evidence", []), evidence}),
+    }
+    count = 0
+    for r in requests:
+        step, template = r["step"], r["path_template"]
+        if step is not None and step not in began:
+            raise GraphError(f"record {name} holds a workflow request that names no step that began")
+        if template is not None and (template == "/" or not loot.VALID["path_template"](template)):
+            raise GraphError(f"record {name} holds a workflow request whose path is not a path template of the origin")
+        if step is None or template is None or r["blocked"]:
+            held["requests_unmapped"] += 1
+            continue
+        word = r["method"] or "-"
+        node_id = f"workflow-step:{at}#{hashlib.sha256(f'{map_id} {step} {word} {template}'.encode()).hexdigest()[:32]}"
+        node = nodes.get(node_id)
+        if node is None:
+            if count >= MAX_WORKFLOW_STEP_NODES:
+                held["requests_not_kept"] += 1
+                continue
+            count += 1
+            node = nodes[node_id] = {
+                "id": node_id, "kind": "workflow_step", "workflow": map_id, **where, "scheme": scheme, "account": account,
+                "step": step, "step_type": began[step], "method": r["method"], "path_template": template,
+                "state_changing": r["state_changing"], "statuses": [], "bodies": [], "relay_answered": False,
+                "api_endpoint": None, "evidence": [evidence],
+            }
+        node["statuses"] = sorted({*node["statuses"], *([r["status"]] if r["status"] is not None else [])})
+        node["bodies"] = sorted({*node["bodies"], r["body"]})
+        node["relay_answered"] = node["relay_answered"] or r["relay_answer"]
+        # One of a node's requests may have been answered by the relay, which changes nothing, and another by the origin.
+        node["state_changing"] = node["state_changing"] or r["state_changing"]
+
+
+def _join_workflows(steps: dict[str, Any], endpoints: dict[str, Any]) -> None:
+    """Each workflow step's api_endpoint: the candidate node an API map holds for the same origin (the target, the
+    approved address, the port and the scheme), method word and template, by the id _api_endpoints gives it; None when
+    no map holds one. Joined once every record is read, so a map read before the API map that names its candidate still
+    meets it."""
+    for node in steps.values():
+        if node["kind"] != "workflow_step":
+            continue
+        at = f"{node['host'][len('host:'):]}@{node['address']}:{node['port']}/{node['scheme']}"
+        word, template = node["method"] or "-", node["path_template"]
+        api_id = f"api:{at}#{hashlib.sha256(f'{word} {template}'.encode()).hexdigest()[:32]}"
+        node["api_endpoint"] = api_id if api_id in endpoints else None
+
+
+def account_role(sc: Any, account: Any) -> str | None:
+    """The role the signed scope `sc` gives the test account `account` (accounts[].role), or None when the scope lists
+    no such account or its role is not a role word. A workflow map's steps were made as this role; the graph keeps the
+    account alone, since it never reads the signed scope, and a rule set, which is handed the scope, reads the role
+    here, never from a record."""
+    rows = sc.get("accounts") if isinstance(sc, dict) else None
+    if not isinstance(account, str) or not isinstance(rows, list):
+        return None
+    roles = [row.get("role") for row in rows if isinstance(row, dict) and row.get("id") == account]
+    if len(roles) != 1 or not isinstance(roles[0], str) or not ROLE.fullmatch(roles[0]):
+        return None
+    return roles[0]

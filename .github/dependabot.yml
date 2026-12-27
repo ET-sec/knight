@@ -2,8 +2,8 @@ version: 2
 # Every update waits out a 7-day cooldown and arrives as a pull request that the
 # lab tests in CI and a human reviews. Nothing merges itself (docs/tool-freshness.md).
 # Each entry puts all its updates in one group, `all`, so it opens at most one
-# pull request a week: one for the docker folders together, and one for each
-# other entry. The grouping saves GitHub Actions minutes, since each pull request
+# pull request a week: one for the docker folders together, one for the stealth
+# image's own docker entry, and one for each other entry. The grouping saves GitHub Actions minutes, since each pull request
 # runs CI.
 # The image pins inside profiles/*.yaml are not a format Dependabot reads; the
 # tool-freshness workflow covers them when it runs, and its daily timer is out
@@ -49,6 +49,12 @@ updates:
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+  # The disguised crawl's lock file, compiled from requirements.in with hashes (containers/stealth/requirements.txt).
+  - package-ecosystem: pip
+    directory: /containers/stealth
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups: { all: { patterns: ["*"] } }
   # The recording relay's lock file, h11 alone by the wheel's hash (sandbox/proxy/requirements.txt).
   - package-ecosystem: pip
     directory: /sandbox/proxy
@@ -78,9 +84,9 @@ updates:
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
-  # One line per folder with a Dockerfile. scripts/check_repo.py fails when a
-  # folder with a Dockerfile or Containerfile is missing here, so a new build
-  # folder cannot be forgotten.
+  # One line per folder with a Dockerfile, here or in the stealth entry below.
+  # scripts/check_repo.py fails when a folder with a Dockerfile or Containerfile
+  # is in no docker entry, so a new build folder cannot be forgotten.
   - package-ecosystem: docker
     directories:
       - /containers/agent-probe
@@ -88,6 +94,7 @@ updates:
       - /containers/api-map
       - /sandbox/broker
       - /containers/browser
+      - /containers/browser-signin
       - /containers/canary
       - /containers/confirm
       - /containers/crawler
@@ -100,6 +107,7 @@ updates:
       - /lab/agents
       - /lab/apishop
       - /lab/assistant
+      - /lab/botcheck
       - /lab/counter
       - /lab/falco
       - /lab/ledgerapi
@@ -122,6 +130,20 @@ updates:
       - /containers/wcvs
       - /containers/zap
       - /containers/zap-active
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups: { all: { patterns: ["*"] } }
+  # The disguised crawl's image in an entry of its own: its
+  # Chromium stage stays on Playwright's v1.64.0 image on purpose, for the
+  # build patchright 1.64.4 drives, so Playwright's image is not bumped here,
+  # and a bump of it cannot turn the shared docker group's pull request red.
+  # Its last FROM moves with containers/browser/'s by hand, which
+  # tests/test_supply_stealth.py ties; its node stage is bumped as any base.
+  - package-ecosystem: docker
+    directories:
+      - /containers/stealth
+    ignore:
+      - dependency-name: "playwright/python"
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }

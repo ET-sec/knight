@@ -61,6 +61,7 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("naabu", "naabu", "MIT", "https://github.com/projectdiscovery/naabu"),
          ("zap", "zap", "Apache-2.0", "https://github.com/zaproxy/zaproxy"),
          ("playwright", "browser", "Apache-2.0", "https://playwright.dev"),
+         ("stealth", "stealth", "Apache-2.0", "https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-python"),
          ("scrapling", "crawler", "BSD-3-Clause", "https://github.com/D4Vinci/Scrapling"),
          ("garak", "garak", "Apache-2.0", "https://github.com/NVIDIA/garak"),
          ("pyrit", "pyrit", "MIT", "https://github.com/microsoft/PyRIT"),
@@ -73,9 +74,9 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
 # The tools this install verifies against a pinned signer, and the ones it takes exempt by name with no identity.
 VERIFIED, EXEMPT = ("nmap", "naabu", "web-cache-vulnerability-scanner"), ("zap", "playwright", "scrapling", "garak", "mcp-scan",
                                                                          "pyrit", "smugglex", "proxy")
-# The screen's tools the install refuses in words, fetching and building nothing: the catalog calls invoke-atomic proposed and
-# supply.PROPOSED_AGREED holds no yes to it.
-REFUSED = ("invoke-atomic",)
+# The screen's tools the install refuses in words, fetching and building nothing: the catalog calls each of them proposed and
+# supply.PROPOSED_AGREED holds no yes to one.
+REFUSED = ("invoke-atomic", "stealth")
 LOCK_HASH = re.compile(r"^Lock hash: ([0-9a-f]{64})$", re.MULTILINE)
 
 

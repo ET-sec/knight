@@ -34,6 +34,7 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("naabu", "naabu", "MIT", "https://github.com/projectdiscovery/naabu"),
          ("zap", "zap", "Apache-2.0", "https://github.com/zaproxy/zaproxy"),
          ("playwright", "browser", "Apache-2.0", "https://playwright.dev"),
+         ("stealth", "stealth", "Apache-2.0", "https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-python"),
          ("scrapling", "crawler", "BSD-3-Clause", "https://github.com/D4Vinci/Scrapling"),
          ("garak", "garak", "Apache-2.0", "https://github.com/NVIDIA/garak"),
          ("pyrit", "pyrit", "MIT", "https://github.com/microsoft/PyRIT"),
@@ -194,6 +195,10 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
         assert f"Artifact playwright-1.66.1-py3-none-{arch}.whl: https://files.pythonhosted.org/packages/" in playwright
     assert "Upstream signs: nothing Knight checks; Knight checks the hash in the lock (each wheel's SHA-256)" in playwright
     assert "Also not installed by this command" not in text and "no build folder yet" not in text
+    # A yes to Playwright lets its second image build too, so the screen names that image, and no other tool's.
+    assert ("\n  Second image: containers/browser-signin/, built by knight tools build and knight net images export from the same base and "
+            "the same pinned packages, only while a yes to playwright is the newest answer here\n") in playwright
+    assert text.count("Second image: ") == 1
     # The lock hash is the SHA-256 of the canonical map of every lock entry shown, and the screen hash covers every
     # line above its own.
     entries = {tool: supply.read_lock(folder) for tool, folder, *_ in SHOWN}
@@ -226,7 +231,8 @@ def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_i
     relay = ("installs h11 0.16.0 by pinned hash only: PyPI publishes no attestation for that release, so there is no "
              "signer to check")
     assert set(supply.EXEMPT_WORDS) == supply.NO_IDENTITY_EXEMPT == {"zap", "scrapling", "garak", "mcp-scan", "pyrit",
-                                                                       "invoke-atomic", "playwright", "smugglex", "proxy"}
+                                                                       "invoke-atomic", "playwright", "smugglex", "proxy",
+                                                                       "stealth"}
     assert supply.EXEMPT_WORDS["smugglex"] == supply._NO_SIGNATURE == unsigned
     for tool in sorted(supply.NO_IDENTITY_EXEMPT):
         # The comment above the tool's row in config/supply/trust.yaml, the table's own account of its row.
@@ -238,7 +244,8 @@ def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_i
         unattested = "PyPI publishes no attestation for" in comment
         no_verifier = "no publisher identity is checked for" in comment and "Knight has no Sigstore verifier" in comment
         assert unattested == (tool in ("garak", "mcp-scan", "pyrit", "proxy")), tool
-        assert no_verifier == (tool == "playwright"), tool
+        # The stealth image's patchright wheels are attested as Playwright's are.
+        assert no_verifier == (tool in ("playwright", "stealth")), tool
         assert not rows[tool].identity and (rows[tool].kind == "pypi_hash" or not (unattested or no_verifier))
         no_signature = (f"no upstream of {tool} publishes a signature Knight can check" in comment
                         or f"{tool} publishes no signature Knight can check" in comment)

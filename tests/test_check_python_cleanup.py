@@ -212,10 +212,10 @@ def at(check_repo, folder):
     return folder if folder.startswith("lab/") else check_repo.layout.place(folder)
 
 
-PYTHON_IMAGES = ("agent-probe", "agent-scan", "api-map", "broker", "browser", "canary", "confirm", "crawler", "egress", "garak", "lab/accounts", "lab/agents",
-                 "lab/apishop", "lab/assistant", "lab/counter", "lab/ledgerapi", "lab/ledgerline", "lab/lure", "lab/oast", "lab/staging",
+PYTHON_IMAGES = ("agent-probe", "agent-scan", "api-map", "broker", "browser", "browser-signin", "canary", "confirm", "crawler", "egress", "garak", "lab/accounts", "lab/agents",
+                 "lab/apishop", "lab/assistant", "lab/botcheck", "lab/counter", "lab/ledgerapi", "lab/ledgerline", "lab/lure", "lab/oast", "lab/staging",
                  "mcp-call",
-                 "mcpfuzz", "oast", "osint", "proxy", "pyrit", "replay", "signin", "smugglex", "wcvs")
+                 "mcpfuzz", "oast", "osint", "proxy", "pyrit", "replay", "signin", "smugglex", "stealth", "wcvs")
 
 
 def test_the_python_images_the_tests_cover_are_the_ones_the_check_finds(check_repo, monkeypatch):
@@ -250,6 +250,7 @@ BUNDLE_CHECK = ('chmod 0444 /opt/knight/cacert.pem && echo "796f1389bfea13c0ed78
 # And the check of the group order a Python 3.12 image's openssl.cnf holds.
 GROUP_CONF_CHECK = ('chmod 0444 /opt/knight/openssl.cnf && echo "ab31570bd27c2d59f0f423545c74cb8958feac57e8be47a1f544867781185d84 '
                     ' /opt/knight/openssl.cnf" | /usr/bin/sha256sum -c - && ')
+BROWSER_INSTALL = "python3 -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt && "
 BEFORE = {
     # agent-scan installs in an earlier RUN and lays its patch in the next, so its cleanup names the bundle's check
     # again, as the five whose cleanup shares the install's RUN do.
@@ -259,10 +260,14 @@ BEFORE = {
     "mcpfuzz": BUNDLE_CHECK,
     "signin": BUNDLE_CHECK,
     # The browser image is built on Playwright's Ubuntu image, whose own pip installs.
-    "browser": "python3 -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt && ",
+    "browser": BROWSER_INSTALL,
+    # The signed-in browser's image checks the bundle first, then runs the browser image's steps.
+    "browser-signin": BUNDLE_CHECK + BROWSER_INSTALL,
     "crawler": "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt && ",
     # The recording relay installs its one pinned wheel, h11, in its cleanup's RUN, as the crawler does.
     "proxy": "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt && ",
+    # The stealth image is built on the same Playwright image, so it installs as containers/browser/ does.
+    "stealth": "python3 -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt && ",
     "garak": BUNDLE_CHECK + GROUP_CONF_CHECK + "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt && "
              "pip install --no-cache-dir --require-hashes --only-binary=:all: --no-binary=langdetect,ecoji "
              "--no-build-isolation -r /opt/knight/requirements.txt && ",
@@ -290,6 +295,10 @@ GARAK_PLUGIN_CACHE = (
 )
 GCG_CHECK = ('echo "20a668125e6fc7fe351e5d0f5b388d2767c9a9b6f3f1f7ef97467937e079702a  $pure/garak/data/gcg/gcg.txt" '
              "| /usr/bin/sha256sum -c -")
+# The browser images compile their installed packages, remove the virtualenv package and the wheel cache the base leaves
+# (both carry pip wheels), and Playwright's Firefox and WebKit builds, and make the browsers folder root's alone.
+BROWSER_CLEANUP = ('python -m compileall -q "$pure" && rm -rf /usr/local/bin/virtualenv "$pure/virtualenv" "$pure"/virtualenv-*.dist-info '
+                   '/root/.cache/virtualenv && rm -rf /ms-playwright/firefox-* /ms-playwright/webkit-* && chmod -R go-w /ms-playwright && ')
 # garak asks for a transformers below 5.20, and 5.25.0 is the first without the flaw of GitHub Security Advisory (GHSA)
 # GHSA-p9cj-vqc4-6qf6. No probe Knight runs loads it, so the build removes it before the plugin cache is rebuilt: that step
 # imports every garak plugin, and one that needs it stops the build.
@@ -298,10 +307,17 @@ BETWEEN = {
     # The crawler starts no browser (tests/test_crawler.py), so the Node.js drivers its two browser packages bring are removed,
     # and what crawl.py imports is imported once without them.
     "crawler": 'rm -rf "$pure/playwright/driver" "$pure/patchright/driver" && python -c "from scrapling.fetchers import FetcherSession; from scrapling.parser import Selector; from scrapling.spiders import Request, Response, Spider" && ',
-    # The browser compiles its installed packages, removes the virtualenv package and the wheel cache the base leaves
-    # (both carry pip wheels), and Playwright's Firefox and WebKit builds, and makes the browsers folder root's alone.
-    "browser": 'python -m compileall -q "$pure" && rm -rf /usr/local/bin/virtualenv "$pure/virtualenv" "$pure"/virtualenv-*.dist-info '
-               '/root/.cache/virtualenv && rm -rf /ms-playwright/firefox-* /ms-playwright/webkit-* && chmod -R go-w /ms-playwright && ',
+    "browser": BROWSER_CLEANUP,
+    "browser-signin": BROWSER_CLEANUP,
+    # The stealth image's cleanup is the browser's, with the stealth image's steps in it: node 24.24.0
+    # moved over patchright's own and asked its version, the base's Chromium 1260 removed beside Firefox and WebKit, and
+    # the browsers folder checked to hold build 1248 alone. Failed before: the cleanup was the browser's alone.
+    "stealth": 'mv -f /opt/knight/node "$pure/patchright/driver/node" && test "$("$pure/patchright/driver/node" --version)" = v24.24.0 '
+               '&& python -m compileall -q "$pure" && rm -rf /usr/local/bin/virtualenv "$pure/virtualenv" "$pure"/virtualenv-*.dist-info '
+               '/root/.cache/virtualenv && rm -rf /ms-playwright/firefox-* /ms-playwright/webkit-* /ms-playwright/chromium-1260 '
+               '/ms-playwright/chromium_headless_shell-1260 && python -c "import os, sys; held = sorted(n for n in os.listdir(\'/ms-playwright\') '
+               'if n.startswith(\'chromium\')); sys.exit(0 if held == [\'chromium-1248\', \'chromium_headless_shell-1248\'] else '
+               '\'the browsers folder holds \' + \', \'.join(held))" && chmod -R go-w /ms-playwright && ',
     "garak": 'cp /opt/knight/knight_leak.py "$pure/garak/probes/knight_leak.py" && chmod 0444 "$pure/garak/probes/knight_leak.py" '
              '&& cp /opt/knight/knight_suffix.py "$pure/garak/buffs/knight_suffix.py" && chmod 0444 "$pure/garak/buffs/knight_suffix.py" '
              '&& cp /opt/knight/knight_brief.py "$pure/garak/buffs/knight_brief.py" && chmod 0444 "$pure/garak/buffs/knight_brief.py" '

@@ -12,8 +12,10 @@ own base image by digest and its packages by hash. `knight tools build` builds
 Knight's own folders ahead of time; a third-party folder is built only by
 `knight tools install` (supply.install), and a call or a scan only asks the
 daemon for its tag's id and holds it against the manifest (`ready`,
-supply.installed_refusal). The egress guard is built the same way as Knight's
-own folders. Each image is looked up and
+supply.installed_refusal). A tool's second image (supply.SECOND_IMAGES,
+containers/browser-signin/ beside containers/browser/) holds no lock, and is built and used only
+while it is the folder a person reviewed beside that tool's own and the
+operator's yes to the tool stands (`second_refusal`). The egress guard is built the same way as Knight's own folders. Each image is looked up and
 built on the daemon the caller names (daemons.py), the one its containers
 will run on. A plain build never runs on knight-re, and no image is made
 there yet: `bake`, which has no caller until a later change wires one in,
@@ -78,8 +80,10 @@ WRAPPER_TREE = "wrapper"
 # context, the short name of the build folder that holds it under that name). The file hashes into the folder's hash as that name, as a copy holding it
 # would, and `stage_wrapper` copies it into each build context, so an edit to it moves the folder's tag; a folder
 # holding a file of that name of its own refuses. zap-active builds with zap's harden.py, so one script and one set of
-# pins strip and check both ZAP images.
-STAGED: dict[str, tuple[tuple[str, str], ...]] = {"zap-active": (("harden.py", "zap"),)}
+# pins strip and check both ZAP images. stealth builds with the browser image's browse.py beside its own driver, so
+# the disguised crawl keeps browse.py's walls and an edit to them moves both browser images' tags.
+STAGED: dict[str, tuple[tuple[str, str], ...]] = {"zap-active": (("harden.py", "zap"),),
+                                                  "stealth": (("browse.py", "browser"),)}
 BUILD_SECONDS = 1800
 # How often a running build reads the wall clock against its window's end, as the guard reads it:
 # a host that sleeps moves the wall clock and not the monotonic one a single wait would count.
@@ -145,8 +149,9 @@ class SourceMoved(ImageError):
 class NotInstalled(ImageError):
     """A third-party folder's image is not the one knight tools install recorded, or its supply state cannot be
     trusted: the message is supply.installed_refusal's reason, which starts with supply.NOT_INSTALLED, supply.ID_MOVED
-    or supply.UNTRUSTED, or names a machine lock Knight refuses after supply.UNTRUSTED. Or the recording relay's image
-    is not installed: the message is then run.relay_image's own words, with no reason code, so it counts as a policy
+    or supply.UNTRUSTED, or names a machine lock Knight refuses after supply.UNTRUSTED. Or the folder is a tool's second
+    image, and the operator's yes to that tool does not stand or either folder is not the one reviewed (`second_refusal`). Or the
+    recording relay's image is not installed: the message is then run.relay_image's own words, with no reason code, so it counts as a policy
     refusal. Nothing was built."""
 
 
@@ -155,6 +160,21 @@ def third_party(name: str, root: Path | None = None) -> bool:
     whose image only knight tools install builds (supply.install)."""
     committed = layout.folder(name, root or repo_root()) / LOCK
     return committed.is_symlink() or committed.exists()
+
+
+def second_refusal(name: str, root: Path | None = None, full: str | None = None) -> str | None:
+    """Why build folder `name`, a third-party tool's second image, may not be built or run now, or None when it may
+    (supply.second_image_refusal); None for every other folder, for which nothing is read. `full` is the folder's
+    source hash when the caller holds it: `ready` gives the one it builds from, so no edit fits between this answer and the
+    build. Raises ImageError when either folder cannot be hashed."""
+    first = supply.SECOND_IMAGES.get(name)
+    if first is None:
+        return None
+    try:
+        own = build_ref(first, source_sha256(first, root, lock=supply.effective_lock(first, root)))
+        return supply.second_image_refusal(name, full or source_sha256(name, root), own, root)
+    except supply.LockError as exc:
+        return supply.untrusted(exc)
 
 
 def _folder(name: str, root: Path | None = None) -> Path:
@@ -342,6 +362,10 @@ def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound:
     its image id moved since. With
     `installing` set the folder is always built, even when an image with its label already holds the tag.
 
+    A third-party tool's second image (supply.SECOND_IMAGES) raises NotInstalled before Docker is asked anything unless
+    it is the folder a person reviewed beside that tool's own and the operator's yes to the tool stands
+    (`second_refusal`), whether its image is there or not.
+
     `bound` is the image as a call's exec_sha256 names it (`build_ref`). When the folder hashes to anything else now,
     it changed after the hash was taken, and SourceMoved is raised before Docker is asked anything, so an approval or
     a standing entry over one folder never builds or runs another. A build reads a private copy of the folder whose
@@ -371,6 +395,9 @@ def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound:
     if bound is not None and build_ref(name, full) != bound:
         raise SourceMoved(f"build folder {name} changed after the call's exec_sha256 was taken: it hashes to {full[:12]} now, and the call is bound to {bound}; nothing was built or run, so run the call again, and sign it again if it needs a signature")
     wanted = f"knight-{name}:{full[:16]}"
+    unasked = second_refusal(name, root, full)
+    if unasked is not None:
+        raise NotInstalled(unasked)
     if not installing and third_party(name, root):
         # Only knight tools install builds this image, from the artifacts its verified fetch keeps; a call, a scan or a
         # build here would make it from the checkout with no consent, so the daemon is only asked for the tag's id.
@@ -716,13 +743,17 @@ def bake(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound: 
     build context, so an edit saved after the check, a RUN or an ADD line among them, is never built under the
     checked hash: one that reached the copy refuses with SourceMoved, and one after it is not read.
 
-    On knight-net a bake is refused before anything is read, as every build there is (`ready`).
+    A second image of a third-party tool is held to its reviewed hash and the operator's yes first, as `ready` holds it
+    (`second_refusal`). On knight-net a bake is refused before anything is read, as every build there is.
     """
     if daemon.on_knight_net:
         raise ImageError(_net_refusal(name))
     full = source_sha256(name, root)
     if bound is not None and build_ref(name, full) != bound:
         raise SourceMoved(f"build folder {name} changed after the call's exec_sha256 was taken: it hashes to {full[:12]} now, and the call is bound to {bound}; nothing was baked or run, so run the call again, and sign it again if it needs a signature")
+    unasked = second_refusal(name, root, full)
+    if unasked is not None:
+        raise NotInstalled(unasked)
     wanted = f"knight-{name}:{full[:16]}"
     with tempfile.TemporaryDirectory(prefix="knight-bake-") as tmp:
         copy = Path(tmp) / name
@@ -1172,11 +1203,29 @@ class NetRow:
         return f"{self.sha256}  {self.file}  {self.image_id}\n"
 
 
-def net_images(root: Path | None = None) -> list[tuple[str, str]]:
+# The lab page a disguised crawl's live proof reads on knight-net (lab/botcheck, lab.BOTCHECK_IMAGE).
+NET_LAB_PAGE = "botcheck"
+# The switch the live lab tests run under: only with it set does the export carry the lab page, so a host that runs no
+# lab test never builds or ships the lab's bot check image.
+NET_LAB_SWITCH = "KNIGHT_LAB_TESTS"
+# The longest a lab image's build on the lanes daemon may take before it is refused.
+LAB_BUILD_SECONDS = 1800
+
+
+def lab_ref(name: str) -> str:
+    """The tag a lab image of `name` has, as lab/compose.yaml's build gives it."""
+    return f"knight-lab-{name}:local"
+
+
+def net_images(root: Path | None = None, lab: bool | None = None) -> list[tuple[str, str]]:
     """Every image a call on knight-net can run, read from the profiles: ("build", folder) for one Knight builds,
     ("image", reference) for one pinned by digest. Each web profile's, the resolver's (binding.RESOLVER) for a web
     profile with no resolve_argv of its own, the recording relay's (relaycall.FOLDER) once a web profile maps pages,
-    the egress guard's, and the out-of-memory (OOM) holder's (OOM-FC), each once, in that order."""
+    the egress guard's, and the out-of-memory (OOM) holder's (OOM-FC), each once, in that order. ("lab", name) is a lab
+    page a profile's live proof reads there, built on the lanes daemon (the bot check page once a profile names a
+    disguised parser), and only while NET_LAB_SWITCH is set to 1; `lab`, when
+    given, says it in place of the switch, so a reader such as doctor answers the same whatever the switch."""
+    with_lab = os.environ.get(NET_LAB_SWITCH) == "1" if lab is None else lab
     # Imported here: binding imports this module, and profile is read only for the export.
     from knight import binding, profile, relaycall
 
@@ -1196,8 +1245,13 @@ def net_images(root: Path | None = None) -> list[tuple[str, str]]:
             add(profile.load(*binding.RESOLVER, root))
         # A browser map runs on knight-net alone, behind its relay, so
         # the export needs the relay's image installed, as it needs every web tool's.
-        if profile.maps_pages(prof) and ("build", relaycall.FOLDER) not in found:
+        if profile.behind_relay(prof) and ("build", relaycall.FOLDER) not in found:
             found.append(("build", relaycall.FOLDER))
+        # The disguised crawl's live proof runs on knight-net against the lab's bot check page, and knight-net builds
+        # no image, so the export carries the page's lab image too: kind "lab", built on the lanes
+        # daemon from lab/<name> and tagged knight-lab-<name>:local, as compose tags it.
+        if prof.data.get("parser") in profile.DISGUISED_PARSERS and with_lab and ("lab", NET_LAB_PAGE) not in found:
+            found.append(("lab", NET_LAB_PAGE))
     if ("build", "guard") not in found:
         found.append(("build", "guard"))
     # OOM-FC: every call that carries an id runs its tool under a holder of its own, so the holder image is built and
@@ -1205,6 +1259,21 @@ def net_images(root: Path | None = None) -> list[tuple[str, str]]:
     if ("build", "holder") not in found:
         found.append(("build", "holder"))
     return found
+
+
+def build_lab_image(name: str, root: Path | None = None, *, daemon: daemons.Daemon) -> str:
+    """Build the lab image of lab/<name> on the lanes `daemon` with plain docker build, tagged as compose tags it, and
+    return its tag; ImageError when the build fails or the image is not there after it."""
+    ref = lab_ref(name)
+    folder = (root or repo_root()) / "lab" / name
+    try:
+        proc = subprocess.run(daemon.argv("build", "--tag", ref, str(folder)), env=daemon.env(), capture_output=True,
+                              text=True, timeout=LAB_BUILD_SECONDS, check=False)
+    except subprocess.TimeoutExpired as exc:  # A build that hangs is refused in fixed words
+        raise ImageError(f"the lab image {ref} did not build on {daemon.name} in {LAB_BUILD_SECONDS} seconds") from exc
+    if proc.returncode != 0 or image_id(ref, daemon=daemon) is None:
+        raise ImageError(f"the lab image {ref} did not build on {daemon.name} from {folder}")
+    return ref
 
 
 def net_images_folder() -> Path:
@@ -1311,18 +1380,20 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def net_refs(root: Path | None = None) -> dict[str, str]:
+def net_refs(root: Path | None = None, lab: bool | None = None) -> dict[str, str]:
     """The tar file name `export_net` gives each image of `net_images`, and the image it holds as a call names it: a
     build folder's tag at the hash its folder and the machine lock give now, as `ensure` names it, and a pinned image's
     reference. No daemon is asked, so doctor maps knight-net's manifest back to the images a call runs."""
     refs: dict[str, str] = {}
-    for kind, name in net_images(root):
+    for kind, name in net_images(root, lab):
         if kind == "build":
             try:
                 lock = supply.effective_lock(name, root)
             except supply.LockError as exc:
                 raise NotInstalled(supply.untrusted(exc)) from exc
             ref = f"knight-{name}:{source_sha256(name, root, lock=lock)[:16]}"
+        elif kind == "lab":
+            ref = lab_ref(name)
         else:
             ref = name
         refs[_net_file(ref)] = ref
@@ -1391,6 +1462,9 @@ def export_net(folder: Path | None = None, *, daemon: daemons.Daemon, root: Path
     for kind, name in net_images(root):
         if kind == "build":
             wanted.append(ensure(name, root, daemon=daemon))
+        elif kind == "lab":
+            # Built here, on the lanes daemon, from its lab folder; knight-net itself builds nothing.
+            wanted.append(build_lab_image(name, root, daemon=daemon))
         elif image_id(name, daemon=daemon) is None:
             raise ImageError(f"{name} is not on the lanes daemon {daemon.name}, and knight net images export pulls nothing; pull it at its digest first")
         else:

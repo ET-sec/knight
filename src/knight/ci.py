@@ -796,7 +796,7 @@ def result_line(n: int, result: runner.Result, targets: tuple[str, ...]) -> str:
             f"{result.failure_class or '-'} {result.reason_code or '-'}")
 
 
-def highest(model: report.Model) -> str | None:
+def highest(model: report.Model, verified_scope: dict[str, Any] | None = None) -> str | None:
     """The highest ZAP risk among the findings section 4 of the full model `model` lists (sarif.listed), read from the
     findings at its head: every finding verified there that no tester rejected, whether or not the SARIF document
     names a rule for it. A finding other work reported, ZAP's active scan among them, is left out of the document and
@@ -812,7 +812,7 @@ def highest(model: report.Model) -> str | None:
     unverified: list[int] = []
     # The findings as the model's renderer read them: up to knight.report/5 with no ai finding (report.NO_AI).
     verified = [f for f in findings.collect(model.engagement, seq, capped=capped, ai=model.renderer not in report.NO_AI,
-                                            public_key=model.public_key, unverified=unverified)
+                                            public_key=model.public_key, unverified=unverified, verified_scope=verified_scope)
                 if f["status"] == "verified"]
     if capped:
         # A web record whose secrets pass the cap when scrubbed at read is not judged (findings): its findings are
@@ -1052,7 +1052,7 @@ def _job(scope_path: Path, public_key: Path, sarif_path: Path, verified: dict[st
         model = report.build(engagement, verified, None, note, public_key=public_key)
         doc = sarif.document(model, verified)
         # highest refuses before the file is written, so a refused run leaves no SARIF file that looks like a result.
-        top = highest(model)
+        top = highest(model, verified)
         sha256 = write(sarif_path, doc)
         if trouble:
             code = ERROR

@@ -55,6 +55,27 @@ handler for (`OPTIONS`, `TRACE`, `CONNECT` or any other) gets http.server's own 
 handshake it takes is answered 101 with the key's accept value and the connection is closed at once: no frame is read
 or written and nothing is kept. Every refusal is a fixed body that names nothing from the request.
 
+A checkout of three pages serves the signed-in workflow map (lab/answers/workflow.yaml), apart from the
+scan's routes and in no definition. `POST /shop/login` takes the same name and password as the other sign-ins and
+answers `{"signed_in": true}` with one Set-Cookie of CHECKOUT_COOKIE, a fresh 64 hexadecimal value,
+CHECKOUT_ATTRIBUTES: `Path=/shop; SameSite=Lax; HttpOnly`, since a browser neither sets nor sends a SameSite=None
+cookie over http and the lab is http; `GET /shop/session` names its role. Checkout sessions are kept apart from the
+bearer tokens and the upgrade cookie, and a role signed up again ends them too. Each flow of CHECKOUT_FLOWS has three
+HTML pages, `/shop/<flow>/cart`, `/pay` and `/confirm`, each a GET that shows one form and a POST of that form, which
+holds no field: the cart's adds one item and answers 303 to the pay page; the pay's marks the cart paid, or 409 for an
+empty cart, and answers 303 to the confirm page; the confirm's places the order and empties the cart. Each session has
+its own cart, so a fresh sign-in starts an empty one. The weak flow's confirm places any cart that holds an item, paid
+or not, and answers 200 with CONFIRMED_MARKER: the pay step can be skipped. The held flow's confirm places a paid cart
+alone, and answers an unpaid one 200 with a page that says payment is required and holds no marker, the page a workflow
+judge must not take for a placed order. An empty cart's confirm is 409 in both. The script flow is
+the held one but for its confirm page, whose one script sends the POST and writes the answer into the page: JSON, 200
+with the marker for a paid cart, 402 for an unpaid one and 409 for an empty one. That page's own status stays 200 and it
+holds no marker before the order, so the refusal is in the order's own answer and nowhere in the page's status. The kept
+flow is the held one but for its payment, which it keeps on the account: a role that paid once has paid in every later
+session, until it is signed up again. It checks the payment and is sound, and a flow run in full and then without its pay
+step reads in it as in the weak one, which is what it is here to show. Every page is
+fixed HTML, with no script but that one, that names nothing from the request, 401 with no checkout session.
+
 Every request opens a new SQLite database in memory, seeded with the same rows, so a write or a delete changes nothing
 the next request sees. Three things are kept between requests, in memory: which codes are used, each single-use
 action's count of the uses it took, and each member an owner wrote into its object. A code stays used, a count stays
@@ -105,6 +126,22 @@ COOKIE_ATTRIBUTES = "Path=/; SameSite=None; HttpOnly"
 # next ";"; a session is the one such pair whose value is exactly 64 lowercase hexadecimal characters.
 COOKIE_PAIR = re.compile(r"(?:^|;) *" + COOKIE_NAME + r"=([^;]*)")
 SESSION_VALUE = re.compile(r"[0-9a-f]{64}")
+# The checkout of the signed-in workflow map (lab/answers/workflow.yaml): its sign-in, session path and
+# cookie, each flow with whether its confirm checks the payment, and the marker an order's confirmation holds.
+CHECKOUT_LOGIN_PATH = "/shop/login"
+CHECKOUT_SESSION_PATH = "/shop/session"
+CHECKOUT_COOKIE = "shop_checkout"
+CHECKOUT_ATTRIBUTES = "Path=/shop; SameSite=Lax; HttpOnly"
+CHECKOUT_PAIR = re.compile(r"(?:^|;) *" + CHECKOUT_COOKIE + r"=([^;]*)")
+CHECKOUT_FLOWS = {"weak": False, "held": True, "script": True, "kept": True}
+# The flows whose payment is kept on the account and not on the session's cart: a role that paid once has paid.
+CHECKOUT_KEPT = frozenset({"kept"})
+# The flows whose confirm page sends its order by script and loads no page for the answer.
+CHECKOUT_SCRIPTED = frozenset({"script"})
+CHECKOUT_PAGE = re.compile(r"/shop/([a-z]+)/(cart|pay|confirm)")
+CONFIRMED_MARKER = "knight-lab-order-confirmed"
+# Each page: its heading, its button, and the page its POST answers 303 to (None: the confirm answers itself).
+CHECKOUT_STEPS = {"cart": ("Your cart", "Add to cart", "pay"), "pay": ("Payment", "Pay", "confirm"), "confirm": ("Confirm", "Confirm order", None)}
 SOCKET_OPEN = "/ws/open"
 SOCKET_CHECKED = "/ws/checked"
 # Each socket path: whether it takes ORIGIN alone.
@@ -139,6 +176,11 @@ class Accounts:
         self.users: dict[str, tuple[bytes, bytes]] = {}
         self.tokens: dict[str, str] = {}
         self.cookies: dict[str, str] = {}
+        self.checkouts: dict[str, str] = {}
+        # Each checkout session's cart: [the items it holds, whether it is paid].
+        self.carts: dict[str, list[int | bool]] = {}
+        # Each flow of CHECKOUT_KEPT a role has paid in, as (role, flow).
+        self.paid: set[tuple[str, str]] = set()
 
 
 ACCOUNTS = Accounts()
@@ -169,6 +211,30 @@ def database() -> sqlite3.Connection:
     db.executemany("INSERT INTO carts (id) VALUES (?)", [(c,) for c in CARTS])
     db.executemany("INSERT INTO codes (code, kind) VALUES (?, ?)", [(c, "coupon") for c in COUPONS] + [(c, "gift_card") for c in GIFT_CARDS])
     return db
+
+
+class Page(str):
+    """An HTML page body, sent as text/html; any other Answer body is sent as JSON."""
+
+
+def page(heading: str, text: str, form: tuple[str, str] | None = None) -> Page:
+    """A fixed page: a heading, a line of text, and at most one form of no field with one submit button."""
+    body = f"<!doctype html><html><head><title>{heading}</title></head><body><h1>{heading}</h1><p>{text}</p>"
+    if form is not None:
+        body += f'<form method="post" action="{form[0]}"><button type="submit">{form[1]}</button></form>'
+    return Page(body + "</body></html>")
+
+
+def scripted(heading: str, text: str, action: str, button: str) -> Page:
+    """A fixed page as `page` writes one, whose one button sends its POST by script: a taken order's words go into the
+    page, a refused one's do not."""
+    return Page(page(heading, text).removesuffix("</body></html>") + (
+        f'<button type="button" data-post="{action}">{button}</button><p id="said"></p><script>'
+        'document.querySelector("button").addEventListener("click", async (event) => {'
+        ' const reply = await fetch(event.target.dataset.post, {method: "POST"});'
+        ' const answer = await reply.json();'
+        ' document.getElementById("said").textContent = reply.ok ? answer.said : "The order was not placed.";'
+        ' });</script></body></html>'))
 
 
 class Answer(Exception):
@@ -340,9 +406,11 @@ def signup(body: object) -> Answer:
     # A role signed up again takes the new name and password, and every session of the old one ends: the seeder runs
     # once per lab.up(api=True, accounts=True), and the lab stays up between tests and runs.
     with ACCOUNTS.lock:
-        for given in (ACCOUNTS.tokens, ACCOUNTS.cookies):
+        for given in (ACCOUNTS.tokens, ACCOUNTS.cookies, ACCOUNTS.checkouts):
             for token in [t for t, held in given.items() if held == role]:
                 del given[token]
+                ACCOUNTS.carts.pop(token, None)
+        ACCOUNTS.paid -= {(role, flow) for flow in CHECKOUT_KEPT}
         ACCOUNTS.users[role] = (name, password)
     return Answer(201, {"data": {"role": role}})
 
@@ -376,6 +444,57 @@ def cookie_role(cookie: str | None) -> str | None:
         return ACCOUNTS.cookies.get(values[0])
 
 
+def checkout_session(cookie: str | None) -> str | None:
+    """The checkout session one Cookie header carries, or None, read as cookie_role reads the upgrade cookie."""
+    values = CHECKOUT_PAIR.findall(cookie or "")
+    if len(values) != 1 or SESSION_VALUE.fullmatch(values[0]) is None:
+        return None
+    with ACCOUNTS.lock:
+        return values[0] if values[0] in ACCOUNTS.checkouts else None
+
+
+def checkout_answer(method: str, path: str, cookie: str | None) -> Answer | None:
+    """The answer to a checkout page request, or None when the path is no checkout page. The body is never read: each
+    form holds no field."""
+    found = CHECKOUT_PAGE.fullmatch(path)
+    if found is None or found.group(1) not in CHECKOUT_FLOWS:
+        return None
+    flow, step = found.groups()
+    if method not in ("GET", "POST"):
+        return Answer(405, page("Not allowed", "This page takes GET and POST."), {"Allow": "GET, POST"})
+    session = checkout_session(cookie)
+    if session is None:
+        return Answer(401, page("Sign in", "Sign in to the shop first."))
+    heading, button, then = CHECKOUT_STEPS[step]
+    here = f"/shop/{flow}/{step}"
+    by_script = flow in CHECKOUT_SCRIPTED and step == "confirm"
+    with ACCOUNTS.lock:
+        cart = ACCOUNTS.carts.setdefault(session, [0, False])
+        account = (ACCOUNTS.checkouts.get(session, ""), flow)
+        if method == "GET" and by_script:
+            return Answer(200, scripted(heading, f"Your cart holds {int(cart[0])} items.", here, button))
+        if method == "GET":
+            return Answer(200, page(heading, f"Your cart holds {int(cart[0])} items.", (here, button)))
+        if step == "cart":
+            cart[0] = int(cart[0]) + 1
+        elif by_script and not (cart[0] and cart[1]):
+            return Answer(402, {"error": "payment required"}) if cart[0] else Answer(409, {"error": "your cart is empty"})
+        elif not cart[0]:
+            return Answer(409, page("Your cart is empty", "There is nothing to pay for or to confirm."))
+        elif step == "pay":
+            cart[1] = True
+            if flow in CHECKOUT_KEPT:
+                ACCOUNTS.paid.add(account)
+        elif CHECKOUT_FLOWS[flow] and not cart[1] and account not in ACCOUNTS.paid:
+            return Answer(200, page("Payment required", "Pay for your cart before you confirm the order."))
+        else:
+            cart[0], cart[1] = 0, False
+            if by_script:
+                return Answer(200, {"said": f"Thank you. Your order is confirmed: {CONFIRMED_MARKER}."})
+            return Answer(200, page("Order placed", f"Thank you. Your order is confirmed: {CONFIRMED_MARKER}."))
+    return Answer(303, page(heading, "See the next page."), {"Location": f"/shop/{flow}/{then}"})
+
+
 def account_answer(method: str, path: str, body: object, authorization: str | None,
                    cookie: str | None = None) -> Answer | None:
     """The answer to an account or object request, or None when the request is none of them."""
@@ -388,6 +507,14 @@ def account_answer(method: str, path: str, body: object, authorization: str | No
         return Answer(200, {"signed_in": True}, {"Set-Cookie": f"{COOKIE_NAME}={token}; {COOKIE_ATTRIBUTES}"})
     if method in ("GET", "HEAD") and path == COOKIE_SESSION_PATH:
         held = cookie_role(cookie)
+        return Answer(200, {"role": held}) if held else Answer(401, {"error": "sign in first"})
+    if (method, path) == ("POST", CHECKOUT_LOGIN_PATH):
+        token = login(body, ACCOUNTS.checkouts)
+        return Answer(200, {"signed_in": True}, {"Set-Cookie": f"{CHECKOUT_COOKIE}={token}; {CHECKOUT_ATTRIBUTES}"})
+    if method in ("GET", "HEAD") and path == CHECKOUT_SESSION_PATH:
+        session = checkout_session(cookie)
+        with ACCOUNTS.lock:
+            held = ACCOUNTS.checkouts.get(session) if session else None
         return Answer(200, {"role": held}) if held else Answer(401, {"error": "sign in first"})
     role = role_of(authorization)
     if method in ("GET", "HEAD") and path == SESSION_PATH:
@@ -458,6 +585,10 @@ def answer(method: str, target: str, body: bytes | None, authorization: str | No
     """The answer to one request, as an Answer, never raised past here."""
     try:
         url = urllib.parse.urlsplit(target)
+        # A checkout page reads no body, so its form's url-encoded post is never parsed as JSON.
+        shop = checkout_answer(method, url.path, cookie)
+        if shop is not None:
+            return shop
         parsed: object = None
         if body:
             try:
@@ -523,9 +654,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.close_connection = True
 
     def _send(self, done: Answer) -> None:
-        data = json.dumps(done.body).encode()
+        html = isinstance(done.body, Page)
+        data = done.body.encode() if isinstance(done.body, Page) else json.dumps(done.body).encode()
         self.send_response(done.status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", "text/html; charset=utf-8" if html else "application/json")
         self.send_header("Content-Length", str(len(data)))
         for name, value in done.headers.items():
             self.send_header(name, value)

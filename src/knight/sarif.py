@@ -439,7 +439,7 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
         # with the operator's public key the model was built with, so a rejection moves a finding here as it did there.
         ai = model.renderer not in report.NO_AI
         found = {f["id"]: f for f in findings.collect_complete(model.engagement, seq, ai=ai, public_key=model.public_key,
-                                                                   resettle=model.renderer not in report.DROP_STANDS)}
+                                                                    verified_scope=verified_scope, resettle=model.renderer not in report.DROP_STANDS)}
         life = findings.lifecycle(model.engagement, seq, ai=ai)
         chain = {e["seq"]: e.get("data") for e in audit.entries(model.engagement) if e["seq"] <= seq}
     except (findings.FindingError, records.RecordError, audit.AuditError) as exc:
@@ -460,7 +460,9 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
             continue
         verdict = next((e for e in life.get(fid, []) if e.get("seq") == ver.get("chain_seq")), None)
         # A finding a retest showed fixed and a later one found back stands on that retest's entry, never on a verify's.
-        if verdict is None or verdict.get("kind") not in (*findings.VERDICTS, findings.RETEST_REPRODUCED):
+        # A business logic finding is a person's yes, not a verdict's; like the other work SARIF names no
+        # rule for, it is counted in the coverage note alone.
+        if verdict is None or verdict.get("kind") not in (*findings.VERDICTS, findings.RETEST_REPRODUCED, findings.CONFIRMED):
             raise SarifError(f"finding {fid} has no verdict entry at audit chain entry {ver.get('chain_seq')}")
         if not exported(f):
             left += 1

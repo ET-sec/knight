@@ -441,7 +441,9 @@ def _zap_repo(root):
 
 
 def test_zap_active_hashes_with_zaps_harden_py_staged(tmp_path, monkeypatch):
-    assert images.STAGED == {"zap-active": (("harden.py", "zap"),)}
+    # containers/stealth/ takes browse.py the same way.
+    assert images.STAGED == {"zap-active": (("harden.py", "zap"),),
+                             "stealth": (("browse.py", "browser"),)}
     _zap_repo(tmp_path)
     full = images.source_sha256("zap-active", tmp_path)
     # zap's harden.py hashes as the file harden.py in the folder's own encoding: the bytes of a folder that held it.
@@ -1603,6 +1605,17 @@ def _re_daemon(monkeypatch, base_present=True, built_id=IMAGE_ID, onbuild="null"
     return seen, daemons.Daemon("knight-re", RE_DAEMON)
 
 
+def test_a_bake_of_a_second_image_asks_what_its_build_asks(tmp_path, monkeypatch):
+    """Failed before: a bake asked nothing, so a caller wired in later would have made a second image
+    from a folder nobody reviewed or said yes to."""
+    folder, asked = _bake_box(tmp_path), []
+    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **k: pytest.fail(f"a docker command ran: {cmd!r}"))
+    monkeypatch.setattr(images, "second_refusal", lambda name, root=None, full=None: asked.append((name, root, full)) or "no yes stands")
+    with pytest.raises(images.NotInstalled, match="^no yes stands$"):
+        images.bake("box", tmp_path, daemon=daemons.Daemon("knight-re", RE_DAEMON))
+    assert asked == [("box", tmp_path, images.source_sha256("box", tmp_path))] and folder.is_dir()
+
+
 def test_a_bake_with_a_run_line_is_refused(tmp_path, monkeypatch):
     _bake_box(tmp_path, f"FROM {BASE}\nRUN apk add curl\nCOPY tool.sh /tool\n")
     monkeypatch.setattr(images.subprocess, "run", lambda cmd, **k: pytest.fail(f"a docker command ran: {cmd!r}"))
@@ -2581,11 +2594,13 @@ def _net_profile_images():
     return named
 
 
-def test_the_net_image_list_is_every_web_profiles_image_the_guard_and_the_resolver():
+def test_the_net_image_list_is_every_web_profiles_image_the_guard_and_the_resolver(monkeypatch):
+    monkeypatch.setenv(images.NET_LAB_SWITCH, "1")  # the lab page joins under the lab tests' switch
     listed = images.net_images()
     assert len(listed) == len(set(listed))
     # The recording relay's image too, since api-map's browser profile maps pages and runs behind it (17B's W1a).
-    assert set(listed) == {*_net_profile_images(), ("build", "proxy"), ("build", "guard"), ("build", "holder")}
+    # The bot check page too, once a profile names a disguised parser, for the crawl's live proof.
+    assert set(listed) == {*_net_profile_images(), ("build", "proxy"), ("build", "guard"), ("build", "holder"), ("lab", "botcheck")}
     # The debut web tools, the replay that confirms a finding, nmap that resolves a lab name, the egress guard, and the
     # out-of-memory (OOM) holder (OOM-FC) every call that carries an id runs its tool under.
     assert {name for kind, name in listed if kind == "build"} >= {"zap", "crawler", "replay", "nmap", "guard"}
@@ -2598,12 +2613,17 @@ def _lanes_holds(monkeypatch, names, saved):
     `docker save` writes a tar naming the image to the path it is given. Returns tag -> image id."""
     full = {images.tag(n): images.source_sha256(n) for n in names}
     ids = {tag: fakebackend.fake_image_id(f"{tag.split(':')[0]}:fake") for tag in full}
+    # The lab page the export builds on the lanes daemon with plain docker build.
+    labs = {images.lab_ref(n): fakebackend.fake_image_id(f"knight-lab-{n}:fake") for kind, n in images.net_images() if kind == "lab"}
+    ids |= labs
 
     def fake(cmd, **kw):
         args = dockerargv.args(cmd)
         host = dockerargv.split(cmd)[0][1:]
         assert host == ["--host", "unix:///knight-test/docker.sock"], f"docker {args} ran off the lanes daemon"
         assert kw.get("timeout"), f"docker {args} has no time limit"
+        if args[:2] == ["build", "--tag"] and args[2] in labs:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
         if args[:2] == ["image", "ls"]:
             return subprocess.CompletedProcess(cmd, 0, "", "")  # the tag is not there (images._labelled asks)
         if args[:2] == ["image", "inspect"] and args[3] == "{{.Id}}":
@@ -2633,6 +2653,7 @@ def test_export_writes_one_manifest_line_per_tar_with_its_sha256_and_image_id(tm
     saved = []
     ids = _lanes_holds(monkeypatch, names, saved)
     fakebackend.installed()
+    fakebackend.answered()
     assert cli.main(["net", "images", "export"]) == 0
     # Beside LIMA_HOME, never in it.
     folder = tmp_path / "knight-net-images"
@@ -2640,7 +2661,7 @@ def test_export_writes_one_manifest_line_per_tar_with_its_sha256_and_image_id(tm
     assert f"{folder / 'manifest'}" in capsys.readouterr().out
     assert sorted(saved) == sorted(ids)
     lines = (folder / "manifest").read_text().splitlines()
-    assert len(lines) == len(names)
+    assert len(lines) == len(names) + len([1 for kind, _ in images.net_images() if kind == "lab"])
     by_tag = {}
     for line in lines:
         m = NET_MANIFEST_LINE.fullmatch(line)
@@ -2673,10 +2694,30 @@ def test_export_refuses_an_uninstalled_tool_and_writes_no_manifest(tmp_path, mon
     saved = []
     _lanes_holds(monkeypatch, names, saved)
     fakebackend.installed()
+    fakebackend.answered()
     fakebackend.uninstalled("zap")
     with pytest.raises(images.NotInstalled):
         images.export_net(tmp_path / "out", daemon=daemons.lanes())
     assert not (tmp_path / "out" / "manifest").exists()
+    assert cli.main(["net", "images", "export", "--to", str(tmp_path / "out")]) == 2
+    assert "knight tools install" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("answer", [None, False], ids=["never-asked", "said-no"])
+def test_export_refuses_playwrights_second_image_with_no_yes_and_writes_no_manifest(tmp_path, monkeypatch, capsys, answer):
+    # Every tool's row is there, and the export still builds and saves nothing of containers/browser-signin/. Failed
+    # before: it was built and saved as a folder of Knight's own.
+    from knight import cli
+
+    _lima_home(monkeypatch, tmp_path)
+    saved = []
+    _lanes_holds(monkeypatch, [name for kind, name in images.net_images() if kind == "build"], saved)
+    fakebackend.installed()
+    if answer is not None:
+        fakebackend.answered(answer)
+    with pytest.raises(images.NotInstalled, match=r"^tool_not_installed: build folder browser-signin, playwright's second image, "):
+        images.export_net(tmp_path / "out", daemon=daemons.lanes())
+    assert saved == [] and not (tmp_path / "out" / "manifest").exists()
     assert cli.main(["net", "images", "export", "--to", str(tmp_path / "out")]) == 2
     assert "knight tools install" in capsys.readouterr().err
 
@@ -2719,7 +2760,7 @@ def test_net_file_refuses_an_image_with_no_usable_name(image):
 
 def test_net_refs_refuses_an_untrusted_lock(monkeypatch):
     # 776: a build folder whose machine lock cannot be trusted refuses with NotInstalled.
-    monkeypatch.setattr(images, "net_images", lambda root=None: [("build", "nmap")])
+    monkeypatch.setattr(images, "net_images", lambda root=None, lab=None: [("build", "nmap")])
 
     def untrusted(name, root=None):
         raise supply.LockError("the machine lock is not owner-only")
@@ -2731,7 +2772,7 @@ def test_net_refs_refuses_an_untrusted_lock(monkeypatch):
 
 def test_net_refs_keeps_a_pinned_image_as_itself(monkeypatch):
     # 779: a pinned image is recorded by its own reference.
-    monkeypatch.setattr(images, "net_images", lambda root=None: [("image", PINNED)])
+    monkeypatch.setattr(images, "net_images", lambda root=None, lab=None: [("image", PINNED)])
     assert images.net_refs() == {images._net_file(PINNED): PINNED}
 
 

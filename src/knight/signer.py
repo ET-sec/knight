@@ -56,6 +56,8 @@ KINDS = frozenset(
         "callback",
         "close",
         "reject",
+        # A person's yes to a business logic finding whose two runs they were shown.
+        "confirm",
         "report",
         "continue",
         # The chain entry that marks where an engagement's history signed by Ed25519 alone ends and the pair

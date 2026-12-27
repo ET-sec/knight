@@ -10,7 +10,7 @@ Every other call writes neither key, and its entries keep their bytes.
 
 `change` holds a fixed set of keys (KEYS), each always present, taken from the
 call's hashed members and the request the harness built, never from a reply:
-the effect, the kind of call (KINDS: replay, scan, call, canary or seed), lane, tool,
+the effect, the kind of call (KINDS: replay, scan, call, canary, seed or workflow), lane, tool,
 profile, target, scheme and port, and for a replay the finding, its source, the method, the path, the
 content type when a body was sent, the body's SHA-256 and length, and the
 request's SHA-256. `undo` is a word from a fixed table (UNDO); Knight undoes
@@ -33,7 +33,14 @@ its line may have sent, and Knight cannot count which of a scan's requests
 landed. A null means: treat the target as changed. A race call's outcome adds
 `copies_sent`, the copies whose reply carries the request hash, and
 `statuses`, each copy's status in order, since `status` alone names one copy;
-every other outcome holds exactly OUTCOME_KEYS.
+a signed-in workflow call's adds WORKFLOW_OUTCOME_KEYS, below; every other outcome holds exactly OUTCOME_KEYS.
+
+A workflow call sends what a page's buttons send, so no request hash can name its changes. Its outcome is counted from
+the browser's own record instead: `second_run`, whether a variant's run without the step was made;
+`changes_taken`, how many requests that may change state the target answered 2xx or 3xx, a page's own among them; and
+`sessions_left`, how many times it signed in, since it never signs out. `sent` and `replied` are true once one such
+request was answered. A page can keep a request out of that record, so a count of none never says nothing changed:
+`sent` is then null, as for a call that failed and kept no record.
 
 A seeded read (the sign-in tool's seed profile) writes
 the method PATCH, its object's path, the one member it sets (`member`, its one
@@ -49,6 +56,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import json
 from typing import Any
 
 from knight import findings, profile
@@ -79,6 +87,12 @@ KINDS = {
     # The sign-in tool's seeded read writes one JSON member of the owner's object
     # with one PATCH before it reads: one change, its canary made inside the container after this entry is written.
     ("signin", "seed"): "seed",
+    # The signed-in workflow map runs the operator's typed steps through one flow, whose clicks
+    # and fills can place an order or change an account: one change, the steps' count and the fill steps' indexes named,
+    # never a fill's value; what each request was, the evidence says.
+    ("playwright", "workflow"): "workflow",
+    # Its variant runs the same steps twice, the second time less one: one change that names two runs.
+    ("playwright", "variant"): "workflow",
 }
 # How to undo a replayed request, by method. Knight reads no prior value before a send and undoes nothing itself.
 UNDO = {"POST": "delete_created", "PUT": "restore_prior", "PATCH": "restore_prior", "DELETE": "restore_from_backup"}
@@ -89,6 +103,7 @@ KEYS = ("effect", "kind", "lane", "tool", "profile", "target", "scheme", "port",
 OUTCOME_KEYS = ("sent", "status", "replied")
 # What a burst's outcome adds (a race change, which carries `burst`): how many copies went out, and each copy's status.
 BURST_OUTCOME_KEYS = ("copies_sent", "statuses")
+WORKFLOW_OUTCOME_KEYS = ("second_run", "changes_taken", "sessions_left")
 NO_KIND = ("this call can change data on its target and Knight has no change log kind for its profile, so it would run "
            "unlogged; the call is refused")
 PATH_REFUSED = ("the path this replay would resend is not in origin form within 1024 characters, so its change log "
@@ -114,6 +129,8 @@ SEED_CONTENT_TYPE = "application/json"
 SEED_BODY_FIXED = len('{"":""}') + 32
 SEED_REFUSED = ("this seeded read's change log entry cannot name the object it writes and the one member it sets, from "
                 "the call's typed inputs, so the call is refused")
+WORKFLOW_REFUSED = ("this workflow call's change log entry cannot name its steps from the call's typed steps input, so the "
+                    "call is refused")
 
 
 def effects(bound: dict[str, Any]) -> list[str]:
@@ -143,6 +160,8 @@ def change(call: dict[str, Any], bound: dict[str, Any], slots: dict[str, str], v
                  scheme=scheme if scheme in ("http", "https") else None, port=port, undo=SEE_EVIDENCE)
     if kind == "seed":
         return _seed(entry, values)
+    if kind == "workflow":
+        return _workflow(entry, values)
     if kind != "replay":
         # A seeded scan's seeds, sorted as profile.values sorts them; written only when the call names one, so an
         # unseeded call's entry keeps its bytes.
@@ -207,6 +226,24 @@ def _seed(entry: dict[str, Any], values: dict[str, Any]) -> tuple[dict[str, Any]
     return entry, None
 
 
+def _workflow(entry: dict[str, Any], values: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    """A signed-in workflow map's change: `workflow`, its one key beyond KEYS, holds the count of the call's typed steps, the index from 1 of each fill step, from the steps input the
+    argument hash binds, and the most runs of them the call makes: 1, or 2 for a variant, whose second may not be sent. A fill's value is the operator's own text, signed into that hash, and is never written
+    here; the requests the steps made are the evidence's. Written only for this kind, so every other entry keeps its
+    bytes. The steps are read from the one word the call's checked values hold (profile.steps_word), the very text the
+    argument hash binds, and never from the call's own list."""
+    word = values.get("steps")
+    try:
+        steps = json.loads(word) if isinstance(word, str) else None
+    except ValueError:
+        steps = None
+    if not isinstance(steps, list) or profile.steps_refusal(steps, True) is not None:
+        return None, WORKFLOW_REFUSED
+    entry["workflow"] = {"steps": len(steps), "fills": [n for n, step in enumerate(steps, 1) if step.get("type") == "fill"],
+                         "runs": 2 if entry["profile"] == "variant" else 1}
+    return entry, None
+
+
 def pending(entry: dict[str, Any]) -> dict[str, Any]:
     """What the run loop keeps once a call's commit with this change is written, until its record settles the outcome."""
     # The change's own request hash, null for a scan or a call, which outcome compares each reply's with. A race
@@ -221,17 +258,31 @@ def _status(reply: dict[str, Any]) -> int | None:
     return status if type(status) is int and 100 <= status <= 599 else None
 
 
-def outcome(state: dict[str, Any], responses: list[dict[str, Any]] | None, seeds: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+def _workflow_outcome(never: bool, rows: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """A signed-in workflow call's outcome from its record's rows (parse.workflow_v1 or workflow_variant_v1), None when it kept
+    none."""
+    if rows is None:
+        return {"sent": False if never else None, "status": None, "replied": None, "second_run": False if never else None,
+                "changes_taken": 0 if never else None, "sessions_left": 0 if never else None}
+    answered = [status for r in rows if r.get("kind") == "request" and r.get("state_changing") is True for status in [_status(r)] if status is not None]
+    second = any(r.get("run") == "skipped" for r in rows)
+    return {"sent": True if answered else None, "status": None, "replied": True if answered else None, "second_run": second,
+            "changes_taken": sum(200 <= status <= 399 for status in answered), "sessions_left": 1 + second}
+
+
+def outcome(state: dict[str, Any], responses: list[dict[str, Any]] | None, seeds: list[dict[str, Any]] | None = None,
+            workflow: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """The `change_outcome` of a committed call: `state` is pending's, its `started` False once the tool is known never
     to have started; `responses` are the reply records the run kept, or None, and `seeds` a seeded read's record (the
-    run's swaps, or the parsed line of a seed call that failed: run.signin_failed), or None. Settled once: a settled
+    run's swaps, or the parsed line of a seed call that failed: run.signin_failed), or None, and `workflow` a signed-in
+    workflow call's rows, or None. Settled once: a settled
     outcome is kept.
 
     A burst's outcome (a state that carries `burst`) adds BURST_OUTCOME_KEYS, since `status` is one copy's and each copy
     that landed is one change to undo: `copies_sent`, the replies that carry the change's own request hash, and
     `statuses`, each copy's status in order, None for a copy with none. With no record both are null unless the tool
     never started (0 and an empty list): Knight cannot say how many went out. Every other outcome keeps its keys."""
-    if set(state) in (set(OUTCOME_KEYS), {*OUTCOME_KEYS, *BURST_OUTCOME_KEYS}):
+    if set(state) in (set(OUTCOME_KEYS), {*OUTCOME_KEYS, *BURST_OUTCOME_KEYS}, {*OUTCOME_KEYS, *WORKFLOW_OUTCOME_KEYS}):
         return state
     never = state.get("started") is False
     if state.get("kind") == "seed":
@@ -242,6 +293,8 @@ def outcome(state: dict[str, Any], responses: list[dict[str, Any]] | None, seeds
         status = written if type(written) is int and 100 <= written <= 599 else None
         answered = True if status is not None else (False if never else None)
         return {"sent": answered, "status": status, "replied": answered}
+    if state.get("kind") == "workflow":
+        return _workflow_outcome(never, workflow)
     if state.get("kind") != "replay":
         return {"sent": False if never else None, "status": None, "replied": None}
     replies = [r for r in responses or [] if isinstance(r, dict) and not r.get("control")]

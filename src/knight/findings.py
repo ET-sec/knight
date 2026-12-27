@@ -29,7 +29,10 @@ policy, as a pause is acknowledged; the finding becomes `dropped` with result
 `rejected` by the tester, and nothing reopens it. `TRANSITIONS` is the one
 table of which entry kind moves a finding from which state to which, and who
 may write it; an inconclusive verdict has no row, so it moves nothing, and a
-rejection is checked for its statement before it moves anything. `collect`
+rejection is checked for its statement before it moves anything. A business
+logic finding is never verified by a verdict: `confirm` (`knight findings
+confirm`) writes a `finding_confirmed` entry, signed as a rejection is, by a
+person who was shown the two runs of the call it rests on. `collect`
 fills `reproduce` and `verification` from the verdict that last moved a
 finding, and before it accepts any verdict it checks it: each replay entry is a finished replay call the chain
 vouches for, of this finding's request, the first of them later than every
@@ -179,16 +182,16 @@ import ipaddress
 import json
 import re
 import urllib.parse
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from knight import loot, parse, records, schema
+from knight import accountsource, loot, parse, profile, records, schema
 from knight.output import terminal
 from knight.gate import repo_root
 from knight.profile import OBJECT_PATH as _OBJECT_PATH
-from knight.verify import VerifyError, access, ai, mcp, mcp_fuzz, scout, upgrade, web
+from knight.verify import VerifyError, access, ai, mcp, mcp_fuzz, scout, upgrade, web, workflow
 
 if TYPE_CHECKING:
     # Only for the types of a row's report printers: report.py imports this module.
@@ -234,6 +237,8 @@ TRANSITIONS: tuple[tuple[str, str, str, str], ...] = (
     ("candidate", "finding_dropped", "dropped", "verifier"),
     ("candidate", "finding_rejected", "dropped", "tester"),
     ("verified", "finding_rejected", "dropped", "tester"),
+    # A business logic finding alone, and only a person writes it (_confirmation).
+    ("candidate", "finding_confirmed", "verified", "tester"),
     # The retest flow: a retest that shows the fix moves a verified finding to fixed, and a later one that
     # reproduces it moves it back; both entries stay in the chain. A retest that cannot confirm moves nothing.
     ("verified", "finding_retest_fixed", "fixed", "verifier"),
@@ -246,6 +251,10 @@ TRANSITIONS: tuple[tuple[str, str, str, str], ...] = (
 REJECTED = "finding_rejected"
 REASON_MAX = 512
 NAME_MAX = 128
+# The tester of record's signed yes to a business logic finding (`confirm`), and the kind of document (signer.KINDS) the
+# statement of each entry a person signs is signed as.
+CONFIRMED = "finding_confirmed"
+SIGNED_AS = {REJECTED: "reject", CONFIRMED: "confirm"}
 # The verifier's three verdict kinds and the result each states. The inconclusive kind has no row above: it moves nothing.
 VERDICTS = {"finding_replayed": "reproduced", "finding_dropped": "not_reproduced", "finding_replay_inconclusive": "inconclusive"}
 # The three entry kinds knight verify --retest writes and the result each states (web.RETEST_RESULTS). None
@@ -1242,6 +1251,9 @@ def _web_problems(f: dict[str, Any]) -> list[str]:
     if kind is UPGRADE_KIND:
         # The WebSocket Origin finding has no replay either: its own rules are _upgrade_problems'.
         return _upgrade_problems(f)
+    if kind is WORKFLOW_KIND:
+        # Nor has the business logic finding: its own rules are _workflow_problems'.
+        return _workflow_problems(f)
     return _replay_problems(f) + _web_finding_2_problems(f)
 
 
@@ -2397,8 +2409,11 @@ ACCESS_PARSER = "swap_v1"
 # swap, judged on a marker the target serves, and the seed, judged on a canary the tool wrote through the owner's
 # session. One finding, named by its place and its two accounts, may take sources of both.
 SEED_SOURCE = ("signin", "seed")
-ACCESS_SOURCES = {ACCESS_SOURCE: ACCESS_PARSER, SEED_SOURCE: "seed_v1"}
-# The two pairs as a tuple, for a membership test that hashes nothing a record holds (a list there compares unequal).
+# The list reads many objects in one call; each object it finished files a finding of its own, by a view of the call
+# that names that one object (access_views), so the finding is the one a swap call of that object would file.
+LIST_SOURCE = ("signin", "swaplist")
+ACCESS_SOURCES = {ACCESS_SOURCE: ACCESS_PARSER, SEED_SOURCE: "seed_v1", LIST_SOURCE: "swaplist_v1"}
+# The pairs as a tuple, for a membership test that hashes nothing a record holds (a list there compares unequal).
 ACCESS_PAIRS = tuple(ACCESS_SOURCES)
 ACCESS_TYPE = "web.access_control"
 ACCESS_TITLE = "One account may read an object another account owns"
@@ -2409,7 +2424,7 @@ ACCESS_SEVERITY = {"scale": "access", "read_by": "another_account"}
 # An account id as the scope's schema holds it.
 ACCESS_ID = re.compile(r"(?!acct-)[a-z0-9_-]{1,64}")
 ACCESS_SAME_ACCOUNT = "finding.standards.account: it is the owner_account too, and an access finding names two accounts"
-ACCESS_NOT_SWAP = "finding.found_by: an access finding comes from the sign-in tool's swap or seed profile and its parser alone"
+ACCESS_NOT_SWAP = "finding.found_by: an access finding comes from the sign-in tool's swap, swaplist or seed profile and its parser alone"
 ACCESS_URL = "finding.location.url: it is not the url the finding's own fields give"
 ACCESS_UNJUDGED = "finding.reproduce: no verdict fills an access finding's reproduce block yet"
 
@@ -2433,6 +2448,29 @@ def access_place(call: Any) -> dict[str, Any] | None:
     place = {"scheme": scheme, "host": records.canonical_target(call["target"]), "port": port, "path": path, "path_truncated": False,
              "method": method, "param": None}
     return {"url": _url(place), **place}
+
+
+def access_views(body: dict[str, Any]) -> list[dict[str, Any]]:
+    """A vouched access record as records of one read each: a list call's (LIST_SOURCE) as one for every object the call names,
+    whose call names that object alone and whose one `swaps` row is that object's, the word its reads ended in standing as the
+    row's error; any other record as it is. Empty for a list record whose rows are not the call's objects one for one. A list
+    record itself holds no single place or row, so every check that is handed one in place of a view refuses it."""
+    call = body.get("call") if isinstance(body.get("call"), dict) else {}
+    if (call.get("tool"), call.get("profile")) != LIST_SOURCE:
+        return [body]
+    reads, rows = accountsource.single_reads(call.get("inputs")), body.get("swaps")
+    if not isinstance(rows, list) or not reads or [r.get("object") if isinstance(r, dict) else None for r in rows] != list(range(1, len(reads) + 1)):
+        return []
+    return [{**body, "call": {**call, "inputs": inputs}, "swaps": [{**row, "error": row.get("error") or row.get("ended")}]}
+            for inputs, row in zip(reads, rows, strict=True)]
+
+
+def access_view(body: Any, f: dict[str, Any]) -> Any:
+    """The view of an access source's `body` that reached finding `f`'s own place (access_views), or `body` as it is when none
+    did, which source_problem then refuses. Every finding of another kind's record is as it is."""
+    if not isinstance(body, dict) or not is_access(f):
+        return body
+    return next((view for view in access_views(body) if access_place(view["call"]) == f.get("location")), body)
 
 
 def swap_marker(call: Any) -> tuple[bool, bool]:
@@ -2712,10 +2750,149 @@ def _upgrade_listing(f: dict[str, Any]) -> list[str]:
     return lines
 
 
+# --- the business logic finding -------------------------------------------
+# A finished variant call (playwright's variant profile, its record read by parse.workflow_variant_v1 and filed by the run
+# loop in the record field `workflow_variants`) files one candidate of the web lane through the web row's further reading,
+# as an upgrade call does. knight verify alone moves it, judging it on the variant call's own record with
+# verify/workflow.judge and the call's own signed skip, and sending nothing: a second run would
+# place two more orders. A call whose full run did not see its marker ran nothing without the step, so it files none.
+# The finding names where the flow starts, the account id the call named, the number of the step left out, the hash of
+# the signed step list and fixed standards; it holds no step, fill value, marker or session, and no word a target wrote.
+
+WORKFLOW_SOURCE = ("playwright", "variant")
+WORKFLOW_PARSER = "workflow_variant_v1"
+WORKFLOW_TYPE = "web.business_logic"
+WORKFLOW_TITLE = "A signed-in flow may reach its end with one of its steps left out of its second run"
+WORKFLOW_CWE = 841  # Improper Enforcement of Behavioral Workflow
+WORKFLOW_OWASP_2021 = ("A04:2021",)
+WORKFLOW_SEVERITY = {"scale": "business_logic", "reached_by": "step_left_out"}
+WORKFLOW_BY_PERSON = "finding.verification.result: a business logic finding is confirmed or rejected by a person, never reproduced or dropped by a verdict"
+WORKFLOW_NOT_VARIANT = "finding.found_by: a business logic finding comes from playwright's variant profile and its parser alone"
+
+
+def workflow_place(call: Any) -> dict[str, Any] | None:
+    """The location a variant call's flow starts at: its target as the host, its scheme and port, `GET`, and the path of
+    its first open step, the second of the list, with no parameter; None when any of them is out of the profile's form."""
+    inputs = call.get("inputs") if isinstance(call, dict) else None
+    if not isinstance(inputs, dict) or not isinstance(call.get("target"), str):
+        return None
+    scheme, port, steps = inputs.get("scheme"), inputs.get("port"), inputs.get("steps")
+    first = steps[1] if isinstance(steps, list) and len(steps) > 1 and isinstance(steps[1], dict) else {}
+    path = first.get("path")
+    if scheme not in ORIGIN_SCHEMES or type(port) is not int or not 1 <= port <= 65535 or first.get("type") != "open" \
+            or not isinstance(path, str) or not _OBJECT_PATH.fullmatch(path):
+        return None
+    place = {"scheme": scheme, "host": records.canonical_target(call["target"]), "port": port, "path": path, "path_truncated": False,
+             "method": "GET", "param": None}
+    return {"url": _url(place), **place}
+
+
+def flow_sha256(steps: Any) -> str:
+    """The hash of a signed step list, in the one form knight signs it in (profile.steps_word)."""
+    return hashlib.sha256(profile.steps_word(steps, workflow=True).encode("utf-8")).hexdigest()
+
+
+def workflow_finding_id(engagement: str, target: str, place: dict[str, Any], account: str, flow: str, skip: int) -> str:
+    """The same account running the same step list on the same origin with the same step left out gives the same id,
+    whatever variant call ran it; the type in the key keeps it apart from every other finding's id."""
+    key = {"engagement": engagement, "target": target, "type": WORKFLOW_TYPE, "scheme": place["scheme"], "port": place["port"],
+           "account": account, "flow_sha256": flow, "skip": skip}
+    return "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+
+
+def workflow_unread(body: dict[str, Any]) -> str | None:
+    """Why a vouched variant record files no candidate, or None: a call that did not finish, one that is not the variant
+    profile's or names no account id, a place, a step list or a skip out of form, or records that are not the two runs of
+    the call's own list on its own target, a call that ran the flow in full alone among them."""
+    call = body.get("call") if isinstance(body.get("call"), dict) else {}
+    account = call.get("account")
+    if body.get("status") != "done" or (call.get("tool"), call.get("profile")) != WORKFLOW_SOURCE:
+        return "call"
+    if not (isinstance(account, str) and ACCESS_ID.fullmatch(account)):
+        return "account"
+    if workflow_place(call) is None:
+        return "place"
+    steps, skip = call["inputs"]["steps"], call["inputs"].get("skip")
+    if profile.steps_refusal(steps, True) is not None or type(skip) is not int or not workflow.FIRST_SKIP <= skip < len(steps):
+        return "steps"
+    rows = body.get("workflow_variants")
+    if not isinstance(rows, list) or not rows or not all(isinstance(r, dict) and r.get("target") == call.get("target") for r in rows):
+        return "runs"
+    types = {name: [r.get("type") for r in rows if r.get("run") == name and r.get("kind") == "step"] for name in workflow.RUNS}
+    signed = [step["type"] for step in steps]
+    if rows[0].get("kind") != "variant" or rows[0].get("skip") != skip or types != {"full": signed, "skipped": [*signed[:skip - 1], *signed[skip:]]}:
+        return "runs"
+    return None
+
+
+def candidate_workflow(engagement: str, call: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
+    """The business logic candidate of one finished variant call (workflow_unread None), naming its chain entry as its one
+    source."""
+    place = workflow_place(call)
+    if place is None:
+        raise FindingError("a variant call out of the profile's form files no business logic finding")
+    target = records.canonical_target(call["target"])
+    flow, skip = flow_sha256(call["inputs"]["steps"]), call["inputs"]["skip"]
+    return {
+        "schema": SCHEMA_ID,
+        "lane": call["lane"],
+        "id": workflow_finding_id(engagement, target, place, call["account"], flow, skip),
+        "engagement": engagement,
+        "status": "candidate",
+        "title": WORKFLOW_TITLE,
+        "target": target,
+        "location": place,
+        "standards": {"type": WORKFLOW_TYPE, "cwe": WORKFLOW_CWE, "owasp_top10_2021": list(WORKFLOW_OWASP_2021),
+                      "account": call["account"], "flow_sha256": flow, "skip": skip},
+        "severity": dict(WORKFLOW_SEVERITY),
+        "evidence_excerpt": None,
+        "attack": None,
+        "basis": "observed",
+        "found_by": {"lane": call["lane"], "tool": call["tool"], "profile": call["profile"], "parser": WORKFLOW_PARSER},
+        "sources": [source],
+        "reproduce": {},
+        "verification": None,
+    }
+
+
+def _workflow_problems(f: dict[str, Any]) -> list[str]:
+    """The rules a business logic finding keeps that the schema cannot state, read from the document alone: it comes from
+    the variant profile, and its url is the one its own fields give."""
+    out: list[str] = []
+    by, loc = f.get("found_by"), f.get("location")
+    by = by if isinstance(by, dict) else {}
+    if (by.get("tool"), by.get("profile"), by.get("parser")) != (*WORKFLOW_SOURCE, WORKFLOW_PARSER):
+        out.append(WORKFLOW_NOT_VARIANT)
+    loc = loc if isinstance(loc, dict) else {}
+    whole = isinstance(loc.get("host"), str) and loc.get("scheme") in ORIGIN_SCHEMES and type(loc.get("port")) is int and isinstance(loc.get("path"), str)
+    if whole and loc.get("url") != _url(loc):
+        out.append(ACCESS_URL)
+    ver = f.get("verification")
+    if isinstance(ver, dict) and ver.get("result") in ("reproduced", "not_reproduced"):
+        out.append(WORKFLOW_BY_PERSON)
+    return out + _judged_reproduce_problems(WORKFLOW_KIND, f)
+
+
+def _workflow_listing(f: dict[str, Any]) -> list[str]:
+    """The lines `knight findings` prints for one business logic finding: its id, status and title, where the flow starts,
+    the account, the step left out, its weakness and its sources. Each field is escaped for the terminal."""
+    t = terminal
+    loc, std = f["location"], f["standards"]
+    seen = len(f["sources"])
+    lines = [f"{f['id']}  {f['status']:<9} {'workflow':<13} {'':<14} {t(f['title'])}",
+             f"{'':<28}{loc['method']} {t(loc['url'])}  account {t(std['account'])} signed in, step {std['skip']} left out of the second run  "
+             f"CWE-{std['cwe']}  {' '.join(std['owasp_top10_2021'])}  seen in {seen} record{'' if seen == 1 else 's'}"]
+    ver, rep = f["verification"], f["reproduce"]
+    if ver is not None and "chain_seq" in rep:
+        lines.append(f"{'':<28}{ver['result']} by {t(ver['by']['name'])} in entry {ver['chain_seq']}, judged on variant call entry {rep['chain_seq']}: "
+                     f"{t(ver['reason'] or '')}")
+    return lines
+
+
 # --- the kinds knight verify judges on their call's own record -------------------------------------------
-# One row per kind: the swap first, with its chain shape, its block and its words as they were, then the upgrade. The
-# candidates, the source check, the blocks a verdict fills and the fold's second judgment are each one function that
-# takes the row. A row also names the standards type a finding is matched to it by, the
+# One row per kind: the swap first, with its chain shape, its block and its words as they were, then the upgrade, then
+# the workflow variant. The candidates, the source check, the blocks a verdict fills and the second judgment are
+# each one function that takes the row. A row also names the standards type a finding is matched to it by, the
 # two builders of its candidate and the place a call of the kind reached.
 
 
@@ -2744,6 +2921,7 @@ class JudgedParts(NamedTuple):
     judge: str  # the judge, as a refusal names it
     retest: str  # the finding, as a refused retest names it
     finding_id: Callable[[str, str, dict[str, Any], dict[str, Any]], str]  # the id from engagement, target, place and call
+    tool: str = "the sign-in tool"  # the tool whose profile calls the kind, as a refusal names it
 
 
 def _judge_swap(body: dict[str, Any]) -> tuple[str, str]:
@@ -2758,6 +2936,11 @@ def _judge_upgrade(body: dict[str, Any]) -> tuple[str, str]:
     return upgrade.judge(body["upgrades"][0], body["call"]["inputs"]["scheme"])
 
 
+def _judge_workflow(body: dict[str, Any]) -> tuple[str, str]:
+    """verify/workflow.judge on a variant call's records, with the call's own signed skip."""
+    return workflow.judge(body["workflow_variants"], body["call"]["inputs"]["skip"])
+
+
 def _access_id(engagement: str, target: str, place: dict[str, Any], call: dict[str, Any]) -> str:
     return access_finding_id(engagement, target, place, call["account"], call["owner_account"])
 
@@ -2766,23 +2949,31 @@ def _upgrade_id(engagement: str, target: str, place: dict[str, Any], call: dict[
     return upgrade_finding_id(engagement, target, place, call["account"])
 
 
+def _workflow_id(engagement: str, target: str, place: dict[str, Any], call: dict[str, Any]) -> str:
+    return workflow_finding_id(engagement, target, place, call["account"], flow_sha256(call["inputs"]["steps"]), call["inputs"]["skip"])
+
+
 SWAP_KIND = RecordJudged(ACCESS_TYPE, "swaps", ACCESS_SOURCE, ACCESS_PARSER, _judge_swap, "swap", access_unread, candidate_access, access_place)
 UPGRADE_KIND = RecordJudged(UPGRADE_TYPE, "upgrades", UPGRADE_SOURCE, UPGRADE_PARSER, _judge_upgrade, "upgrade", upgrade_unread, candidate_upgrade,
                             upgrade_place)
-RECORD_JUDGED = (SWAP_KIND, UPGRADE_KIND)
+WORKFLOW_KIND = RecordJudged(WORKFLOW_TYPE, "workflow_variants", WORKFLOW_SOURCE, WORKFLOW_PARSER, _judge_workflow, "variant", workflow_unread,
+                             candidate_workflow, workflow_place)
+RECORD_JUDGED = (SWAP_KIND, UPGRADE_KIND, WORKFLOW_KIND)
 JUDGED_PARTS = {
     "swap": JudgedParts("access", "no finished read of one object", "read another object or as another pair of accounts", "verify/access.judge",
                         "two-account read's finding", _access_id),
     "upgrade": JudgedParts("WebSocket Origin", "no finished upgrade of one socket", "asked for another socket or as another account",
                            "verify/upgrade.judge", "WebSocket Origin finding", _upgrade_id),
+    "variant": JudgedParts("business logic", "no finished pair of runs of one flow", "ran another flow, left out another step or signed in as another account",
+                           "verify/workflow.judge", "business logic finding", _workflow_id, "playwright"),
 }
 # What a judge raises for a record out of its form.
-JUDGE_ERRORS = (access.JudgeError, upgrade.JudgeError)
+JUDGE_ERRORS = (access.JudgeError, upgrade.JudgeError, workflow.JudgeError)
 
 
 def judged_pairs(row: RecordJudged) -> tuple[tuple[str, str], ...]:
     """The tool and profile of the calls a finding of kind `row` takes its sources from: an access finding's are the
-    sign-in tool's swap and seed profiles (ACCESS_PAIRS), and every other kind's is its
+    sign-in tool's swap, swaplist and seed profiles (ACCESS_PAIRS), and every other kind's is its
     row's one profile."""
     return ACCESS_PAIRS if row is SWAP_KIND else (row.source,)
 # The block a verdict on a kind of RECORD_JUDGED holds in place of a replay's fields: the entry of the call whose own
@@ -2816,20 +3007,20 @@ def _verdict_kind(f: Any, data: dict[str, Any]) -> RecordJudged | None:
 
 def _record_candidates(row: RecordJudged, engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any],
                        body: dict[str, Any]) -> list[dict[str, Any]]:
-    """The web row's candidate of kind `row` from one vouched record, naming the record's chain entry as its one source;
-    a record row.unread names gives none and stops no listing."""
-    if row.unread(body) is not None:
+    """The web row's candidate of kind `row` from one vouched record, naming the record's chain entry as its one source,
+    and one for each object a list call finished (access_views); a record row.unread names gives none and stops no listing."""
+    views = [view for view in (access_views(body) if row is SWAP_KIND else [body]) if row.unread(view) is None]
+    if not views:
         return []
-    call = body["call"]
     source = {
         "run_id": data["run_id"],
         "chain_seq": entry["seq"],
         "record": data["record"],
         "record_sha256": data["record_sha256"],
         "evidence_sha256": reader.evidence_digest(body, data["record"]),
-        "resolved_address": call.get("resolved_address"),
+        "resolved_address": body["call"].get("resolved_address"),
     }
-    return [row.candidate(engagement, call, source)]
+    return [row.candidate(engagement, view["call"], dict(source)) for view in views]
 
 
 def _web_swap_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
@@ -2842,6 +3033,12 @@ def _web_upgrade_candidates(engagement: str, reader: records.Reader, entry: dict
                             upgrades: Any) -> list[dict[str, Any]]:
     """The web row's WebSocket Origin candidate from one vouched upgrade record's `upgrades` (candidate_upgrade)."""
     return _record_candidates(UPGRADE_KIND, engagement, reader, entry, data, body)
+
+
+def _web_workflow_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
+                             runs: Any) -> list[dict[str, Any]]:
+    """The web row's business logic candidate from one vouched variant record's `workflow_variants` (candidate_workflow)."""
+    return _record_candidates(WORKFLOW_KIND, engagement, reader, entry, data, body)
 
 
 def _web_swap_stands(f: dict[str, Any]) -> bool:
@@ -2878,7 +3075,7 @@ def _judged_reproduce_problems(row: RecordJudged, f: dict[str, Any]) -> list[str
     sources = f.get("sources")
     seqs = [s["chain_seq"] for s in sources if isinstance(s, dict) and type(s.get("chain_seq")) is int] if isinstance(sources, list) else []
     seq = ver.get("chain_seq") if isinstance(ver, dict) else None
-    verdict = result in ("reproduced", "not_reproduced")
+    verdict = result in ("reproduced", "not_reproduced", "confirmed")
     if source not in seqs:
         out.append(f"finding.reproduce.{name}.source_entry: {source} is not {_an(name)} call that reported the finding")
     elif verdict and row is not SWAP_KIND and type(seq) is int and source != max(n for n in seqs if n < seq or n == source):
@@ -2906,13 +3103,14 @@ def source_problem(row: RecordJudged, f: dict[str, Any], entry: Any, body: Any) 
     data = entry.get("data") if isinstance(entry, dict) else None
     if not isinstance(data, dict) or entry.get("kind") != "call" or data.get("status") != "done":
         return "it is not a done call the audit chain vouches for"
-    # An access finding's sources are swap and seed calls (ACCESS_PAIRS); every other kind's
+    # An access finding's sources are swap, list and seed calls (ACCESS_PAIRS); every other kind's
     # are its row's one profile.
     if data.get("lane") != "web" or (data.get("tool"), data.get("profile")) not in judged_pairs(row):
-        return ("it is not a call of the sign-in tool's swap or seed profile" if row is SWAP_KIND
-                else f"it is not a call of the sign-in tool's {row.source[1]} profile")
+        return ("it is not a call of the sign-in tool's swap, swaplist or seed profile" if row is SWAP_KIND
+                else f"it is not a call of {parts.tool}'s {row.source[1]} profile")
     if entry.get("seq") not in [s["chain_seq"] for s in f["sources"]]:
         return f"it is not {_an(row.block)} call that reported the finding"
+    body = access_view(body, f)
     call = body.get("call") if isinstance(body, dict) else None
     if not isinstance(call, dict) or call.get("engagement") != f["engagement"] or not isinstance(call.get("target"), str) \
             or records.canonical_target(call["target"]) != f["target"]:
@@ -2981,6 +3179,7 @@ def _record_judged_again(row: RecordJudged, reader: records.Reader, f: dict[str,
     if data.get("evidence_sha256") != evidence:
         raise FindingError(f"{where} names evidence that is not its {name} call's")
     try:
+        body = access_view(body, f)  # the finding's own object, of a list call's many
         result, reason = row.judge(body)  # the swap's row judges by access_verdict (_judge_swap)
         if row is SWAP_KIND and [result, reason] != [data.get("result"), data.get("reason")]:
             # A drop on a refused actor nobody showed signed in, written by an older Knight: it is not forged, so it
@@ -3032,7 +3231,10 @@ EXTRA_READINGS: dict[str, tuple[Reading, ...]] = {
     # The two-account read's records, whose access control candidates are the web lane's.
     "web": (Reading(field="swaps", parsers={ACCESS_SOURCE[0]: ACCESS_PARSER}, build=_web_swap_candidates, stands=_web_swap_stands),
             # The upgrade call's records, whose WebSocket Origin candidates are the web lane's too.
-            Reading(field="upgrades", parsers={UPGRADE_SOURCE[0]: UPGRADE_PARSER}, build=_web_upgrade_candidates, stands=_web_swap_stands)),
+            Reading(field="upgrades", parsers={UPGRADE_SOURCE[0]: UPGRADE_PARSER}, build=_web_upgrade_candidates, stands=_web_swap_stands),
+            # The variant call's, whose business logic candidates are the web lane's as well.
+            Reading(field="workflow_variants", parsers={WORKFLOW_SOURCE[0]: WORKFLOW_PARSER}, build=_web_workflow_candidates,
+                    stands=_web_swap_stands)),
     "mcp": (Reading(field="fuzz", parsers={MCP_FUZZ_SOURCE: MCP_FUZZ_PARSER}, build=_mcp_fuzz_candidates, stands=_mcp_fuzz_stands),),
     # PyRIT's red_teaming records, read with the ai row's parts.
     "ai": (Reading(field="pyrit_turns", parsers={PYRIT_SOURCE[0]: PYRIT_PARSER}, build=_ai_pyrit_candidates, stands=_ai_pyrit_stands),),
@@ -3156,7 +3358,7 @@ def _web_candidates(engagement: str, reader: records.Reader, entry: dict[str, An
 def collect(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True,
             capped: list[str] | None = None, ai: bool = True, *, public_key: Path | None = None,
             unverified: list[int] | None = None, older: list[str] | None = None, resume: dict[str, int] | None = None,
-            resettle: bool = True) -> list[dict[str, Any]]:
+            verified_scope: dict[str, Any] | None = None, resettle: bool = True) -> list[dict[str, Any]]:
     """Every finding from the run records the engagement's audit chain vouches for, in the state its verdicts give, ordered by id.
 
     With `upto`, only chain entries up to and including that sequence number
@@ -3191,7 +3393,8 @@ def collect(engagement: str, upto: int | None = None, reader: records.Reader | N
     again, and a verdict written over it moves nothing: the report renderers up to
     knight.report/9 (report.DROP_STANDS) read the chain so, and print the bytes they printed.
     """
-    found, _life, cap = _read(engagement, upto, reader, reopen, ai, public_key=public_key, unverified=unverified, older=older, resume=resume, resettle=resettle)
+    found, _life, cap = _read(engagement, upto, reader, reopen, ai, public_key=public_key, unverified=unverified, older=older, resume=resume,
+                               verified_scope=verified_scope, resettle=resettle)
     if capped is not None:
         capped.extend(cap)
     return [found[k] for k in sorted(found)]
@@ -3199,7 +3402,7 @@ def collect(engagement: str, upto: int | None = None, reader: records.Reader | N
 
 def collect_complete(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True,
                      ai: bool = True, *, public_key: Path | None = None, resume: dict[str, int] | None = None,
-                     resettle: bool = True, older: list[str] | None = None) -> list[dict[str, Any]]:
+                     verified_scope: dict[str, Any] | None = None, resettle: bool = True, older: list[str] | None = None) -> list[dict[str, Any]]:
     """`collect`, but refuses an incomplete scan: a FindingError when any record was left not judged (a reading's build
     returned None at read, as a web record's does when its secrets pass the cap on the scrub). The signed and scored
     readers (report, the results file, ci, metrics, verify) use this, so a
@@ -3212,7 +3415,7 @@ def collect_complete(engagement: str, upto: int | None = None, reader: records.R
     capped: list[str] = []
     unverified: list[int] = []
     found = collect(engagement, upto=upto, reader=reader, reopen=reopen, capped=capped, ai=ai, public_key=public_key, unverified=unverified, resume=resume,
-                    resettle=resettle, older=older)
+                    verified_scope=verified_scope, resettle=resettle, older=older)
     if capped:
         raise FindingError(
             f"the scan is incomplete: {len(capped)} record(s) not judged at read; "
@@ -3227,6 +3430,73 @@ def collect_complete(engagement: str, upto: int | None = None, reader: records.R
         raise FindingError(f"the findings are not listed: {len(unverified)} finding rejection{'' if one else 's'} {how}, at audit chain "
                            f"entr{'y' if one else 'ies'} {shown}, so {'it moves' if one else 'they move'} nothing; knight findings --pub names each{past}")
     return found
+
+
+def newer_kind(found: Iterable[dict[str, Any]]) -> frozenset[str]:
+    """The ids of the findings in `found` of a kind born after rejections began to carry their signer policy, so that an honest
+    rejection of one always does: the business logic findings."""
+    return frozenset(f["id"] for f in found if judged_kind(f) is WORKFLOW_KIND)
+
+
+def stands_by(entry: dict[str, Any], place: int, verified_scope: dict[str, Any], chain: list[dict[str, Any]], newer: Container[str]) -> str:
+    """How a rejection the operator's pair signed stands: what bears it out (audit.borne_out), or, when it hides nothing,
+    NEWER for one of the older form on a kind of finding that form never knew (`newer`, newer_kind), LATE, MARKED or EARLY for one of it
+    the chain speaks against (audit.old_no), COPIED for one that does not stand where it was signed
+    (audit.signed_here), and UNLISTED for any other."""
+    from knight import audit
+
+    if audit.carries_policy(entry):
+        aside = UNLISTED if audit.signed_here(entry, chain) else COPIED
+    else:
+        aside = NEWER if entry["data"].get("finding") in newer else audit.old_no(entry, chain) or LATE
+    return audit.borne_out(entry, place, verified_scope, chain, newer) or aside
+
+
+def not_by_scope(whole: list[dict[str, Any]], public_key: Path | None, verified_scope: dict[str, Any] | None, newer: Container[str]) -> dict[int, str]:
+    """The rejections in `whole` the operator's pair signed that today's scope does not bear out, each with how it stands
+    (stands_by, with its `newer`), which every reader says in STANDS_WORDS."""
+    from knight import audit
+
+    place = audit.place_for(whole, public_key) if public_key is not None and verified_scope is not None else None
+    if place is None:
+        return {}
+    assert verified_scope is not None
+    paired = _operator_signed(whole, public_key)
+    stands = {e["seq"]: stands_by(e, place, verified_scope, whole, newer) for e in whole if e.get("kind") == REJECTED and paired(e)}
+    return {seq: by for seq, by in stands.items() if by != audit.BY_SCOPE}
+
+
+def set_aside(whole: list[dict[str, Any]], public_key: Path | None, verified_scope: dict[str, Any] | None, newer: Container[str]) -> dict[int, str]:
+    """The rejections among not_by_scope's that hide nothing. A reader that asks whether a rejection names a finding leaves
+    these out, or one by the operator's key file alone would take a verified finding out of the report's section 4."""
+    return {seq: by for seq, by in not_by_scope(whole, public_key, verified_scope, newer).items() if by in (UNLISTED, LATE, MARKED, EARLY, COPIED, NEWER)}
+
+
+def standing_no(f: dict[str, Any], entries: list[dict[str, Any]], aside: Container[int]) -> dict[str, Any] | None:
+    """The last rejection in `entries` that names finding `f` and stands, for the readers that ask more than its status: none of
+    `aside`, which hide nothing (set_aside), and one a scope can take back only while `f` rests on it, since the walk ends it at a
+    newer verdict, retest or confirmation (_Before)."""
+    from knight import audit
+
+    rests = (f.get("verification") or {}).get("chain_seq")
+    named = [e for e in entries if e.get("kind") == REJECTED and isinstance(e.get("data"), dict) and e["data"].get("finding") == f["id"]
+             and e["seq"] not in aside and (e["seq"] == rests or not audit.carries_policy(e))]
+    return named[-1] if named else None
+
+
+# How a rejection stands that hides nothing (stands_by), and what a reader says of each that today's scope does not bear out.
+# A signed report is rendered again when it is checked, so the words one may hold are never changed: a new reason gets new ones.
+UNLISTED, LATE, COPIED, NEWER, MARKED, EARLY = "unlisted", "late", "copied", "newer", "marked", "early"
+STANDS_WORDS = {
+    "note": "it stands by Knight's own note of the passkey that signed it, since the entry holds no assertion to verify",
+    "chain": "it stands by the audit chain alone: the operator's key signed it, and the scope in force does not bear out that its signer might",
+    UNLISTED: "a no by a signer today's scope does not list: say it again",
+    COPIED: "a no signed for another place in the chain: say it again",
+    NEWER: "a no whose statement carries no signer policy, on a kind of finding only later ones could name: say it again",
+    LATE: "a no whose statement carries no signer policy, after one that does: say it again",
+    MARKED: "a no whose statement carries no signer policy, in an engagement whose answers carry one: say it again",
+    EARLY: "a no signed before any scan ran: say it again",
+}
 
 
 # What the refusal over a finding rejection that did not verify adds, in fixed words.
@@ -3374,7 +3644,7 @@ def goal_check(rows: list[dict[str, Any]], severity: str, since: int) -> dict[st
 def _read(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True,
           ai: bool = True, *, public_key: Path | None = None,
           unverified: list[int] | None = None, older: list[str] | None = None, resume: dict[str, int] | None = None,
-          resettle: bool = True) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]], list[str]]:
+          verified_scope: dict[str, Any] | None = None, resettle: bool = True) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]], list[str]]:
     """The findings by id, each moved by the verdicts that hold, the entries that named each, and the records left not
     judged (any reading whose build returns None at read, as a web record does when its secrets pass the cap on the
     scrub), from one read of the chain. With `ai` False the ai row's reading builds nothing, and every check before it
@@ -3454,8 +3724,8 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
         entries = _entries(engagement, head, whole)
         retested: dict[str, tuple[dict[str, Any], dict[str, Any], int]] = {}
         life = _verdicts(reader, found, replays, entries, reopen, bool(capped), moved, ai,
-                         signed=_operator_signed(whole, public_key), unverified=unverified, retested=retested, older=older, resume=resume,
-                         resettle=resettle)
+                         signed=_operator_signed(whole, public_key, verified_scope, newer_kind(found.values())), paired=_operator_signed(whole, public_key),
+                         unverified=unverified, retested=retested, older=older, resume=resume, resettle=resettle)
     except (records.RecordError, loot.LootError) as exc:
         raise FindingError(str(exc)) from exc
     # Checked once every source is merged in, so a finding that grew past what the schema allows is caught too.
@@ -3496,11 +3766,16 @@ def _entries(engagement: str, head: dict[str, Any] | None, whole: list[dict[str,
     return entries
 
 
-def _operator_signed(whole: list[dict[str, Any]], public_key: Path | None) -> Callable[[dict[str, Any]], bool]:
-    """Whether a `finding_rejected` entry's statement is signed by the operator as a reject document, judged with the pair
-    in `public_key` at the place `audit.place_for` gives for `whole`, the whole verified chain. With no key, a key file
-    that does not load, or no place (a signer_pair entry that does not hold), nothing is signed, as `audit.paused`
-    reads an acknowledgement."""
+def _operator_signed(whole: list[dict[str, Any]], public_key: Path | None, verified_scope: dict[str, Any] | None = None,
+                     newer: Container[str] = ()) -> Callable[[dict[str, Any]], bool]:
+    """Whether a `finding_rejected` or a `finding_confirmed` entry's statement is signed by the operator as the document its
+    kind is (SIGNED_AS), judged with the pair
+    in `public_key` at the place `audit.place_for` gives for `whole`, the whole verified chain, and by one who might, under the
+    `verified_scope`, today's (`audit.borne_out`): a confirmation, and a rejection whose statement carries a signer policy, count
+    by that scope and their own signature alone. With no key, a key file that does not load, or no place (a
+    signer_pair entry that does not hold), nothing is signed, as `audit.paused` reads an acknowledgement. With no scope a
+    confirmation is not signed either, nor a rejection of the older form on a finding among `newer` (newer_kind), since nothing bears out who might give it; a rejection is held to the pair alone, as every
+    listing with no scope has read it, and knight findings says so."""
     from knight import audit, scope
 
     if public_key is None:
@@ -3512,13 +3787,156 @@ def _operator_signed(whole: list[dict[str, Any]], public_key: Path | None) -> Ca
     place = audit.place_for(whole, public_key)
     if place is None:
         return lambda entry: False
-    return lambda entry: audit.statement_signed("reject", entry, pair, place)
+
+    def signed(entry: dict[str, Any]) -> bool:
+        if not audit.statement_signed(SIGNED_AS[entry["kind"]], entry, pair, place):
+            return False
+        if verified_scope is None:
+            return entry["kind"] != CONFIRMED and (audit.carries_policy(entry) or entry["data"].get("finding") not in newer)
+        return audit.borne_out(entry, place, verified_scope, whole, newer) is not None
+
+    return signed
+
+
+def _sourced(found: dict[str, dict[str, Any]]) -> dict[int, list[str]]:
+    """The findings each scan call reported, by the call's sequence number."""
+    out: dict[int, list[str]] = {}
+    for f in found.values():
+        for s in f["sources"]:
+            out.setdefault(s["chain_seq"], []).append(f["id"])
+    return out
+
+
+# The state each entry kind that moves a finding leaves it in (TRANSITIONS).
+MOVES_TO = {row[1]: row[2] for row in TRANSITIONS}
+
+
+class _Before:
+    """The second state the walk keeps of a finding a person's entry holds: how it stands without the person's entries a scope can
+    take back (audit.borne_out). The calls and the verifier's entries move it too.
+
+    knight verify writes no entry that would move a finding while such an entry counts, and nobody can confirm one that a no
+    holds, so a newer verdict, retest or confirmation was written when the older entry had lapsed: it is read on this state, and
+    where it moves the finding there, or is a retest that says again what stood, it ends the older entry, whoever is listed today.
+    A retest is newer only when it replayed the finding after that entry (_replayed_since), and a confirmation only
+    when the head it was signed at stands at or after it."""
+
+    def __init__(self) -> None:
+        self.held: dict[str, dict[str, Any]] = {}
+
+    @staticmethod
+    def state(f: dict[str, Any]) -> dict[str, Any]:
+        return {key: f[key] for key in ("status", "reproduce", "verification")}
+
+    def keep(self, f: dict[str, Any]) -> None:
+        """Hold how `f` stands now, before the first such entry moves it."""
+        self.held.setdefault(f["id"], self.state(f))
+
+    def read(self, f: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
+        """Put `f` in its second state for the newer `entry`, and return how it stood, for an entry that ends nothing."""
+        now = self.state(f)
+        if f["id"] not in self.held:
+            return now
+        since, newer = f["verification"]["chain_seq"], True
+        if entry["kind"] in RETESTS:
+            newer = _replayed_since(entry, since)
+        elif entry["kind"] == CONFIRMED:
+            head = signed_at(entry)
+            newer = head is not None and head >= since
+        if newer:
+            f.update(self.held[f["id"]])
+        return now
+
+    def reopened(self, f: dict[str, Any], now: dict[str, Any]) -> dict[str, Any]:
+        """How `f` stands for an entry that ends nothing, once its drop on replies that settle nothing was made a candidate for
+        that entry (_verdicts): the candidate, never the drop again, or a true finding would be hidden by a
+        verdict that moved nothing. While a person's entry holds `f` its second state is the candidate, and `now` stands: nothing
+        reaches that today, since no person's row of TRANSITIONS starts at dropped, so no state that is held is a drop, and a
+        verdict is always read on the held state (a test holds the premise)."""
+        if f["id"] not in self.held:
+            return self.state(f)
+        self.held[f["id"]] = self.state(f)
+        return now
+
+    def ends(self, f: dict[str, Any], kind: str | None) -> bool:
+        """Whether a retest's entry of `kind`, one that holds and moves nothing, says again how `f` stands in its second state,
+        which it was read on (read): then that state is the finding's, and the person's older entry is over. A retest alone, since
+        its replays show that it is newer; a verdict that only says again what stood may be a copy of the old one."""
+        if kind not in RETESTS or self.held.get(f["id"]) != self.state(f) or MOVES_TO[kind] != f["status"]:
+            return False
+        del self.held[f["id"]]
+        return True
+
+    def seeded(self, reader: records.Reader, f: dict[str, Any], entry: dict[str, Any], by_seq: Mapping[int, dict[str, Any]]) -> bool:
+        """_seed_reopens for `f`, asked of its second state too, which it makes a candidate there."""
+        second = self.held.get(f["id"])
+        if second is not None and _seed_reopens(reader, {**f, **second}, entry, by_seq):
+            self.held[f["id"]] = {"status": "candidate", "reproduce": {}, "verification": None}
+        return _seed_reopens(reader, f, entry, by_seq)
+
+
+def signed_at(entry: dict[str, Any]) -> int | None:
+    """The number of the chain entry a person's yes or no was signed at (audit.signed_head)."""
+    from knight import audit
+
+    head = audit.signed_head(entry)
+    return None if head is None else head[0]
+
+
+def _said_yes(reader: records.Reader, found: dict[str, dict[str, Any]], entry: dict[str, Any], by_seq: dict[int, dict[str, Any]],
+              life: dict[str, list[dict[str, Any]]], before: _Before, rows: dict[tuple[str, str], tuple[str, str, str, str]],
+              signed: Callable[[dict[str, Any]], bool], incomplete: bool) -> None:
+    """Read one `finding_confirmed` entry of the walk (_verdicts).
+
+    One that does not count moves nothing, so its finding stays the candidate it was and no listing stops: knight report lint and
+    the bundle's checker each name it."""
+    kind, data = entry["kind"], entry["data"]
+    f = found.get(data.get("finding")) if isinstance(data.get("finding"), str) else None
+    if f is None:
+        if incomplete or not signed(entry):
+            return
+        raise FindingError(f"audit entry {entry['seq']} is a {kind} entry for {data.get('finding')!r}, which no record the audit chain vouches for reported")
+    if signed(entry):
+        now = before.read(f, entry)
+        blocks = _confirmation(reader, f, entry, by_seq, life[f["id"]])
+        row = rows.get((f["status"], kind))
+        if row is not None and blocks is not None and blocks[1]["by"]["kind"] == row[3]:
+            before.keep(f)
+            f["status"] = row[2]
+            f["reproduce"], f["verification"] = blocks
+        else:
+            f.update(now)
+    life[f["id"]].append(entry)
+
+
+def _scan_reopens(reader: records.Reader, found: dict[str, dict[str, Any]], entry: dict[str, Any], data: dict[str, Any], sourced: dict[int, list[str]],
+                  reopenable: set[str], before: _Before, by_seq: dict[int, dict[str, Any]], reopen: bool,
+                  quiet: Callable[[dict[str, Any]], set[int]], unquiet: Callable[[dict[str, Any]], set[int]]) -> None:
+    """Return to a candidate each finding the scan call at `entry` reopens (_verdicts, which hands its own walk's state)."""
+    # A scan that reports a dropped finding again after its drop verdict returns it to a
+    # candidate, as a stale replay (below) leaves a verdict moving nothing, so the next knight verify replays it
+    # and a target cannot make a drop permanent. It reopens here, at the scan's own entry, so an entry between
+    # the drop and the scan is read against the drop, as knight verify's append check read it.
+    # A definitions run that showed no rug pull of its own is a source of a rug pull and reopens nothing.
+    # A definitions run of a rug pull's server that is no source of it, its every tools list paged, cut or
+    # failed, reopens it as an unquiet source does (_mcp_fuzz_unquiet).
+    fuzzed = (data.get("lane"), data.get("tool"), data.get("profile")) == ("mcp", MCP_FUZZ_SOURCE, "definitions")
+    others = [fid for fid in sorted(reopenable) if fuzzed and entry["seq"] in unquiet(found[fid])]
+    for fid in [*sourced.get(entry["seq"], []), *others]:
+        if fid in reopenable and (fid in others or entry["seq"] not in quiet(found[fid])):
+            reopenable.discard(fid)
+            found[fid]["status"], found[fid]["reproduce"], found[fid]["verification"] = "candidate", {}, None
+        elif reopen and fid in found and before.seeded(reader, found[fid], entry, by_seq):
+            # A finding verified on a swap call returns to a candidate at a seeded read that planted its canary
+            # after the verdict, since the next verdict rests on that read (access_source).
+            found[fid]["status"], found[fid]["reproduce"], found[fid]["verification"] = "candidate", {}, None
 
 
 def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays: dict[str, dict[int, tuple[dict[str, Any], dict[str, Any]]]],
               entries: list[dict[str, Any]], reopen: bool, incomplete: bool = False,
               moved: dict[str, tuple[tuple[Any, Any], int]] | None = None, ai: bool = True, *,
               signed: Callable[[dict[str, Any]], bool] = lambda entry: False,
+              paired: Callable[[dict[str, Any]], bool] = lambda entry: False,
               unverified: list[int] | None = None, older: list[str] | None = None, resume: dict[str, int] | None = None,
               retested: dict[str, tuple[dict[str, Any], dict[str, Any], int]] | None = None, resettle: bool = True) -> dict[str, list[dict[str, Any]]]:
     """Walk the chain once: list the entries that name each finding, check every verdict, and move each finding by TRANSITIONS.
@@ -3527,21 +3945,22 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
     before and that source's chain entry (_read). With `ai` True an AI_VERDICT entry is read too, its result moving
     the finding by the TRANSITIONS row of the verdict kind that states it (AI_VERDICT_KINDS); with `ai` False it is
     not read, as the ai row builds no finding then. A rejection moves its finding only when `signed` holds for it
-    (_operator_signed); one that does not moves nothing and its sequence number goes to `unverified`, before its shape
-    or its finding is read. `older` and `resume` are collect's. `retested` takes a retested finding's verification
+    (_operator_signed); one that does not moves nothing, before its shape or its finding is read, and its sequence number
+    goes to `unverified` unless `paired` holds: one the operator's pair signed and the scope does not bear out stops no
+    reader, and not_by_scope names it. `older` and `resume` are collect's. `retested` takes a retested finding's verification
     block, its retest's own reproduce block and the entry of the move it reversed (retest_problems). A drop on replies
     that settle nothing stands until knight verify's next verdict on its finding, which is read as one on a candidate,
     so a report read up to an entry before that verdict still reads the drop. `resettle` is collect's."""
+    from knight import audit
+
     moved = moved or {}
     life: dict[str, list[dict[str, Any]]] = {fid: [] for fid in found}
     rows = {(row[0], row[1]): row for row in TRANSITIONS}
     by_seq = {e["seq"]: e for e in entries}
     # The findings each scan call reported, by the call's sequence number, and the findings a verifier drop holds.
-    sourced: dict[int, list[str]] = {}
-    for f in found.values():
-        for s in f["sources"]:
-            sourced.setdefault(s["chain_seq"], []).append(f["id"])
+    sourced = _sourced(found)
     reopenable: set[str] = set()
+    before = _Before()
     quieted: dict[str, set[int]] = {}
     # The verdict entries that moved a finding on replies that settle nothing, by the older rule.
     unsettled: set[int] = set()
@@ -3566,23 +3985,7 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
             named = data.get("replay_of")
             if isinstance(named, dict) and isinstance(named.get("finding"), str) and named["finding"] in life:
                 life[named["finding"]].append(entry)
-            # A scan that reports a dropped finding again after its drop verdict returns it to a
-            # candidate, as a stale replay (below) leaves a verdict moving nothing, so the next knight verify replays it
-            # and a target cannot make a drop permanent. It reopens here, at the scan's own entry, so an entry between
-            # the drop and the scan is read against the drop, as knight verify's append check read it.
-            # A definitions run that showed no rug pull of its own is a source of a rug pull and reopens nothing.
-            # A definitions run of a rug pull's server that is no source of it, its every tools list paged, cut or
-            # failed, reopens it as an unquiet source does (_mcp_fuzz_unquiet).
-            fuzzed = (data.get("lane"), data.get("tool"), data.get("profile")) == ("mcp", MCP_FUZZ_SOURCE, "definitions")
-            others = [fid for fid in sorted(reopenable) if fuzzed and entry["seq"] in unquiet(found[fid])]
-            for fid in [*sourced.get(entry["seq"], []), *others]:
-                if fid in reopenable and (fid in others or entry["seq"] not in quiet(found[fid])):
-                    reopenable.discard(fid)
-                    found[fid]["status"], found[fid]["reproduce"], found[fid]["verification"] = "candidate", {}, None
-                elif reopen and fid in found and _seed_reopens(reader, found[fid], entry, by_seq):
-                    # A finding verified on a swap call returns to a candidate at a seeded read that planted its canary
-                    # after the verdict, since the next verdict rests on that read (access_source).
-                    found[fid]["status"], found[fid]["reproduce"], found[fid]["verification"] = "candidate", {}, None
+            _scan_reopens(reader, found, entry, data, sourced, reopenable, before, by_seq, reopen, quiet, unquiet)
             continue
         if kind == REJECTED:
             f = found.get(data.get("finding")) if isinstance(data.get("finding"), str) else None
@@ -3591,7 +3994,7 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
             if not signed(entry):
                 if f is not None:
                     life[f["id"]].append(entry)
-                if unverified is not None:
+                if unverified is not None and not paired(entry):
                     unverified.append(entry["seq"])
                 continue
             if f is None:
@@ -3607,8 +4010,13 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
             row = rows.get((f["status"], kind))
             # A finding already dropped has no row: the first move it took is the one it keeps.
             if row is not None and ver["by"]["kind"] == row[3]:
+                if audit.carries_policy(entry):
+                    before.keep(f)
                 f["status"] = row[2]
                 f["verification"] = ver
+            continue
+        if kind == CONFIRMED:
+            _said_yes(reader, found, entry, by_seq, life, before, rows, signed, incomplete)
             continue
         if kind == AI_VERDICT and ai:
             result = data.get("result")
@@ -3633,15 +4041,18 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
             raise FindingError(f"audit entry {entry['seq']} is a {kind} verdict for {fid!r}, which no record the audit chain vouches for reported")
         if kind == AI_VERDICT and f.get("lane") != "ai":
             raise FindingError(f"audit entry {entry['seq']} is a {kind} verdict for finding {f['id']}, which is not of lane 'ai'")
+        now = before.read(f, entry)
         if kind in RETESTS and not _retest_readable(f, entry):
             # A retest of a finding no retest row starts from moves nothing, as every verdict with no row does.
             life[f["id"]].append(entry)
+            f.update(now)
             continue
         life[f["id"]].append(entry)
         own = lane_row(f.get("lane"), f"finding {f['id']}")
         if reopen and resettle and kind in VERDICTS and f["status"] == "dropped" and (f["verification"] or {}).get("chain_seq") in unsettled:
             f["status"], f["reproduce"], f["verification"] = "candidate", {}, None
             reopenable.discard(f["id"])
+            now = before.reopened(f, now)
         held = own.judged_again(reader, f, entry, replays[own.name], by_seq, moved.get(f["id"]))
         replayed = held[0] if kind in RETESTS and held is not None else None
         if replayed is not None and held is not None:
@@ -3653,15 +4064,19 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
             if own.name == REPLAY_CALL[0] and _unsettled_before(f, entry, replays[own.name]):
                 if resume is not None and row[2] == "dropped":
                     resume[f["id"]] = entry["seq"]
+                    f.update(now)
                     continue
                 unsettled.add(entry["seq"])
             f["status"] = row[2]
             if replayed is not None and retested is not None:
                 retested[f["id"]] = (held[1], replayed, f["verification"]["chain_seq"])
             f["reproduce"], f["verification"] = held
+            before.held.pop(f["id"], None)
             # Only a verifier drop reopens on a later scan; a verified finding keeps its verdict.
             if f["status"] == "dropped" and reopen:
                 reopenable.add(f["id"])
+        elif held is None or data["by"]["kind"] != VERIFIER["kind"] or not before.ends(f, moves):
+            f.update(now)
     if older is not None:
         older.extend(fid for fid in sorted(found) if (found[fid]["verification"] or {}).get("chain_seq") in unsettled)
     return life
@@ -3698,6 +4113,272 @@ def _rejection(f: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
     return {"result": "rejected", "by": {"kind": "tester", "name": operator}, "time": entry["time"], "chain_seq": seq, "evidence_sha256": None, "reason": reason}
 
 
+def runs_sha256(body: dict[str, Any]) -> str:
+    """The SHA-256 of the two runs a variant call's record holds, in the one form a person's yes binds them (runs_shown)."""
+    return hashlib.sha256(json.dumps(body["workflow_variants"], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _waits(f: dict[str, Any], named: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The verdict entry a person may confirm business logic finding `f` on: the last verdict among the entries that named
+    it, when its reason is one a person answers (verify/workflow.WAITS); None for any other finding."""
+    last = next((e for e in reversed(named) if e.get("kind") in VERDICTS), None)
+    held = judged_kind(f) is WORKFLOW_KIND and last is not None and last["data"].get("reason") in workflow.WAITS
+    return last if held else None
+
+
+def _confirmation(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any], by_seq: dict[int, dict[str, Any]],
+                  named: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """The reproduce and verification blocks a signed `finding_confirmed` entry gives once it holds; FindingError says why
+    it does not. `named` holds the entries that named the finding before it.
+
+    The statement names this engagement, this finding, the reason the entry gives, the verdict it answers and the SHA-256 of
+    the two runs the person was shown. The head the statement names is an entry of this chain, at or after that verdict and before this entry. That
+    verdict must give one of WAITS and rest on the call whose record gives that hash. None
+    when another verdict or a later variant call named the finding before the yes: the person was shown an earlier pair of
+    runs, so it is stale and moves nothing."""
+    seq, data = entry["seq"], entry["data"]
+    where = f"audit entry {seq}, a {CONFIRMED} entry for finding {f['id']},"
+    reason, statement, signer, verdict = data.get("reason"), data.get("statement"), data.get("signer"), data.get("verdict_entry")
+    try:
+        said = json.loads(statement) if isinstance(statement, str) else None
+    except ValueError:
+        said = None
+    if not isinstance(said, dict):
+        raise FindingError(f"{where} carries no signed statement")
+    if (said.get("confirm"), said.get("engagement"), said.get("finding"), said.get("reason"), said.get("verdict_entry"), said.get("runs_sha256"),
+        said.get("went_otherwise")) != ("finding", entry.get("engagement"), f["id"], reason, verdict, data.get("runs_sha256"), data.get("went_otherwise")):
+        raise FindingError(f"{where} carries a statement that names another engagement, finding, reason, verdict, pair of runs or step than the entry does")
+    head = said.get("head")
+    at = head.get("seq") if isinstance(head, dict) else None
+    if type(at) is not int or type(verdict) is not int or not verdict <= at < seq or at not in by_seq or head != {"seq": at, "hash": by_seq[at].get("hash")}:
+        raise FindingError(f"{where} carries a statement that names no head of this chain between its verdict and itself")
+    operator = said.get("operator")
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > REASON_MAX or not isinstance(operator, str) or not 1 <= len(operator) <= NAME_MAX:
+        raise FindingError(f"{where} states no reason or no operator a finding record can hold")
+    if not isinstance(data.get("signature"), (str, dict)) or not isinstance(signer, dict) or not isinstance(signer.get("kind"), str):
+        raise FindingError(f"{where} carries no signature and signer")
+    if f["status"] != "candidate":
+        return None
+    before = [e for e in named if type(verdict) is int and e["seq"] <= verdict]
+    last = _waits(f, before)
+    if last is None or last["seq"] != verdict:
+        raise FindingError(f"{where} answers entry {verdict!r}, which is no verdict that leaves this finding for a person to confirm")
+    if _waits(f, named) is not last:
+        return None
+    # The verdict was judged again as it was read (_record_judged_again), so its call and its evidence hold.
+    source = last["data"][WORKFLOW_KIND.block]["source_entry"]
+    scan = by_seq[source]
+    try:
+        body = reader.read_record(scan["data"])
+    except records.RecordError as exc:
+        raise FindingError(f"{where} rests on entry {source}, whose record cannot be read: {exc}") from exc
+    if runs_sha256(body) != data.get("runs_sha256"):
+        raise FindingError(f"{where} names another pair of runs than its variant call's record holds")
+    if data.get("went_otherwise") != workflow.went_otherwise(body["workflow_variants"], f["standards"]["skip"]):
+        raise FindingError(f"{where} names other steps that went otherwise than its two runs show")
+    if source != max(s["chain_seq"] for s in f["sources"] if s["chain_seq"] < seq):
+        return None
+    evidence = last["data"].get("evidence_sha256")
+    reproduce = {WORKFLOW_KIND.block: {"source_entry": source}, "run_id": scan["data"]["run_id"], "chain_seq": source, "evidence_sha256": evidence}
+    return reproduce, {"result": "confirmed", "by": {"kind": "tester", "name": operator}, "time": entry["time"], "chain_seq": seq,
+                       "evidence_sha256": evidence, "reason": reason}
+
+
+SHOWN_CHANGES = 20  # the changing requests of one step the confirm screen lists, each a line; the rest are a count
+
+
+def _run_lines(rows: list[dict[str, Any]], name: str, places: list[int]) -> list[str]:
+    """One run of a variant call's record as lines a person reads: its steps under the numbers of the signed list (`places`),
+    each with the requests it sent, and how the run ended. Requests that change nothing are counted, not listed, but for the
+    page each changing one led to, one sent again with the same answer is one line, and a step lists SHOWN_CHANGES at most and
+    counts the rest, so a page that sends hundreds cannot bury the rest. An answer that is not the target's says whose it is."""
+    mine = [r for r in rows if r.get("run") == name]
+    (head,) = [r for r in mine if r["kind"] == "run"]
+    steps = {r["step"]: r for r in mine if r["kind"] == "step"}
+    requests = [r for r in mine if r["kind"] == "request"]
+    # By place, since a dict's equal is not the same request.
+    ends = {id(workflow.led_to(requests, at)) for at, r in enumerate(requests) if r["state_changing"]}
+    lines: list[str] = []
+    for n in range(1, max(places) + 1):
+        if n not in places:
+            lines += ["", f"step {n} LEFT OUT"]
+            continue
+        at = places.index(n) + 1
+        lines += ["", f"step {n} {steps[at]['type']}{'' if steps[at]['ran'] else ', did not run whole'}"]
+        sent: dict[str, int] = {}
+        reads = 0
+        for r in requests:
+            if r["step"] != at:
+                continue
+            if r["method"] in parse.SAFE_METHODS and id(r) not in ends:
+                reads += 1
+                continue
+            line = f"  {r['method'] or '(method not kept)'} {r['path_template'] or '(path not kept)'} -> {_answered(r)}{', may change data' if r['state_changing'] else ''}"
+            sent[line] = sent.get(line, 0) + 1
+        lines += [line if n == 1 else f"{line}, {n} times" for line, n in list(sent.items())[:SHOWN_CHANGES]]
+        lines += [f"  and {len(sent) - SHOWN_CHANGES} more that may change data, not shown"] if len(sent) > SHOWN_CHANGES else []
+        lines += [f"  and {reads} that only read{'s' if reads == 1 else ''}"] if reads else []
+    last = steps[max(steps)]
+    return [*lines[1:], "", f"last page: {'none' if head['final_status'] is None else head['final_status']}",
+            f"marker before the last step: {'yes' if head['marker_before'] else 'no'}", f"marker at the end: {'yes' if last['marker_seen'] else 'no'}"]
+
+
+def _answered(r: dict[str, Any]) -> str:
+    """What answered request `r` of a run, in words: the target's status, or that it was not the target."""
+    if r["blocked"]:
+        return "stopped by the browser, never sent"
+    if r["relay_answer"]:
+        return f"{'no answer' if r['status'] is None else r['status']} from Knight's relay, not the target"
+    return "no answer" if r["status"] is None else str(r["status"])
+
+
+def runs_shown(body: dict[str, Any], width: int = 64) -> list[str]:
+    """The two runs of a variant call's record side by side, for the person who confirms or rejects the finding: the full
+    run in the left column, the run without the step in the right, step by step under the signed list's own numbers, and
+    beneath them where each run's last changing requests led and which other steps went otherwise. Each
+    line is a path template, a status or Knight's own word: no typed value, marker, header or body. A line longer than its
+    column goes on under itself behind a mark no path holds, so nothing is cut and no path starts a line of its own."""
+    rows = body["workflow_variants"]
+    skip, steps = rows[0]["skip"], len([r for r in rows if r.get("run") == "full" and r["kind"] == "step"])
+    left, right = (_blocks(_run_lines(rows, name, places)) for name, places in
+                   (("full", list(range(1, steps + 1))), ("skipped", [n for n in range(1, steps + 1) if n != skip])))
+    out = [f"{'FIRST RUN: every step':<{width}} | SECOND RUN: step {skip} left out"]
+    for a, b in zip([*left, _led(rows, "full", steps)], [*right, _led(rows, "skipped", steps - 1)], strict=True):
+        a, b = ([line for text in part for line in _wrapped(terminal(text), width)] for part in (a, b))
+        out += [f"{'-' * width} | {'-' * width}",
+                *(f"{a[i] if i < len(a) else '':<{width}} | {b[i] if i < len(b) else ''}".rstrip() for i in range(max(len(a), len(b))))]
+    ends = [set(_led(rows, name, last)[1:]) for name, last in (("full", steps), ("skipped", steps - 1))]
+    if any("(path not kept)" in line for each in ends for line in each):
+        out += ["", "The two runs led to pages that Knight could not both name, so it cannot say whether they are one page."]
+    elif ends[0] != ends[1]:
+        out += ["", "The two runs did not end alike: see where each one's last requests led, above."]
+    other = otherwise_words(skip, workflow.went_otherwise(rows, skip))
+    return [*out, "", other] if other else out
+
+
+def otherwise_words(skip: int, other: list[int]) -> str | None:
+    """Which steps beside `skip` went otherwise in the run without it (workflow.went_otherwise), for the screen and the
+    report, or None."""
+    return (f"Beside step {skip}, {'step' if len(other) == 1 else 'steps'} {', '.join(map(str, other))} went otherwise in the second run: "
+            "the target did not take there all it took in the first.") if other else None
+
+
+def _led(rows: list[dict[str, Any]], name: str, last: int) -> list[str]:
+    """Where the changing requests of run `name`'s last step led, once each."""
+    requests = [r for r in rows if r.get("run") == name and r["kind"] == "request"]
+    ends = [workflow.led_to(requests, at) for at, r in enumerate(requests) if r["step"] == last and r["state_changing"]]
+    found = list(dict.fromkeys(f"  {e['path_template'] or '(path not kept)'} -> {_answered(e)}" for e in ends))
+    more = [f"  and {len(found) - SHOWN_CHANGES} more, not shown"] if len(found) > SHOWN_CHANGES else []
+    return ["the last step's changing requests led to:", *(found[:SHOWN_CHANGES] or ["  none sent"]), *more]
+
+
+def _wrapped(line: str, width: int) -> list[str]:
+    """`line` cut to `width`, each part after the first behind four spaces and a sign."""
+    rest = range(width, len(line), width - 6)
+    return [line[:width], *(f"    > {line[i:i + width - 6]}" for i in rest)]
+
+
+def _blocks(lines: list[str]) -> list[list[str]]:
+    """`lines` cut at each empty one."""
+    out: list[list[str]] = [[]]
+    for line in lines:
+        out += [[]] if not line else []
+        out[-1] += [line] if line else []
+    return out
+
+
+# What the person who confirms is told beside the two runs, in Knight's words.
+CONFIRM_ASKS = ("Only the second run left the step out. The first run had done it as the same account, and so had the map before it. Confirm only "
+                "if you checked that the target does not keep the step on the account and that the last page of the second run is that run's own.")
+CONFIRM_WAITS = ("finding {fid} does not wait for a person: only a business logic finding whose last knight verify verdict says the target took "
+                 "the final request without the step is confirmed")
+CONFIRM_NEWER = "finding {fid} was reported by a later variant call, at audit chain entry {seq}; run knight verify first, so you are shown that call's two runs"
+CONFIRM_UNSEEN = "--seen {seen} is not the SHA-256 of the two runs finding {fid} rests on; read them again, and give the one printed beneath them"
+
+
+def to_show(engagement: str, finding_id: str, public_key: Path, verified_scope: dict[str, Any]
+            ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], list[dict[str, Any]], str | None]:
+    """A business logic finding knight verify has judged, its last verdict entry, the record of the variant call that verdict
+    rests on and the chain they were read from, at its head, for a person to read whatever the verdict says; and why
+    they may not confirm it, or None when they may. FindingError when there are no two runs to show."""
+    from knight import audit
+
+    chain = audit.entries(engagement)
+    head = chain[-1]["seq"] if chain else -1
+    reader = records.open(engagement) if chain else None
+    found, life, _capped = _read(engagement, head, reader, public_key=public_key, verified_scope=verified_scope) if chain else ({}, {}, [])
+    f = found.get(finding_id)
+    if f is None:
+        raise FindingError(f"no finding {finding_id} is recorded for {engagement!r}")
+    last = next((e for e in reversed(life[finding_id]) if e.get("kind") in VERDICTS), None)
+    if judged_kind(f) is not WORKFLOW_KIND or last is None:
+        raise FindingError(CONFIRM_WAITS.format(fid=finding_id))
+    source, newest = last["data"][WORKFLOW_KIND.block]["source_entry"], max(s["chain_seq"] for s in f["sources"])
+    why = None
+    if f["status"] != "candidate":
+        why = f"finding {finding_id} is already {f['status']}, at audit chain entry {f['verification']['chain_seq']}"
+    elif _waits(f, life[finding_id]) is None:
+        why = CONFIRM_WAITS.format(fid=finding_id)
+    elif source != newest:
+        why = CONFIRM_NEWER.format(fid=finding_id, seq=newest)
+    try:
+        return f, last, reader.read_record(next(e for e in chain if e["seq"] == source)["data"]), chain, why
+    except records.RecordError as exc:
+        raise FindingError(str(exc)) from exc
+
+
+def to_confirm(engagement: str, finding_id: str, public_key: Path, verified_scope: dict[str, Any]
+               ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+    """The finding a person may confirm, the verdict entry it waits on, the record of the variant call that verdict rests on
+    and the chain they were read from, at its head; FindingError when nothing waits for them there."""
+    f, waits, body, chain, why = to_show(engagement, finding_id, public_key, verified_scope)
+    if why is not None:
+        raise FindingError(why)
+    return f, waits, body, chain
+
+
+def waiting(f: dict[str, Any], named: list[dict[str, Any]]) -> str | None:
+    """Why business logic candidate `f` is still one, for the listing: its last verdict's own fixed words, or that a confirmation
+    after it did not count; None for any other finding."""
+    if judged_kind(f) is not WORKFLOW_KIND or f["status"] != "candidate":
+        return None
+    last = next((e for e in reversed(named) if e.get("kind") in VERDICTS), None)
+    if last is None:
+        return "not judged yet: run knight verify"
+    yes = next((e["seq"] for e in reversed(named) if e.get("kind") == CONFIRMED and e["seq"] > last["seq"]), None)
+    if yes is not None:
+        return f"a confirmation at audit chain entry {yes} is not counted: it counts with --pub and --scope, when that scope takes its signer and no later call is newer"
+    held = "waits for a person: knight findings confirm shows its two runs" if _waits(f, named) is not None else "no person can confirm it yet; knight findings confirm shows its two runs"
+    return f"{held}. Its last verdict: {last['data'].get('reason')}"
+
+
+def confirm(
+    engagement: str,
+    finding_id: str,
+    seen: str,
+    reason: str,
+    operator: str,
+    private_key: Path,
+    public_key: Path,
+    *,
+    verified_scope: dict[str, Any],
+    passkey_signer: Callable[[bytes, list[dict[str, Any]], str], Any] | None = None,
+) -> dict[str, Any]:
+    """The tester of record says yes to a business logic finding: append a signed `finding_confirmed` entry and return it.
+
+    `seen` is the SHA-256 printed beneath the two runs (runs_shown, runs_sha256), so the yes names the runs the person was
+    shown and no others. The finding must wait for a person at the chain's head (to_confirm). The statement, its signature,
+    the passkey and the check under the chain's write lock are a rejection's (_say).
+    """
+    _may_say(engagement, CONFIRMED, reason, operator, verified_scope)
+    f, waits, body, chain = to_confirm(engagement, finding_id, public_key, verified_scope)
+    if seen != runs_sha256(body):
+        raise FindingError(CONFIRM_UNSEEN.format(seen=seen, fid=finding_id))
+    return _say(engagement, f, CONFIRMED, {"verdict_entry": waits["seq"], "runs_sha256": seen,
+                 "went_otherwise": workflow.went_otherwise(body["workflow_variants"], f["standards"]["skip"])}, reason, operator, private_key, public_key,
+                chain=chain, verified_scope=verified_scope, passkey_signer=passkey_signer)
+
+
 def reject(
     engagement: str,
     finding_id: str,
@@ -3717,41 +4398,69 @@ def reject(
     `audit.acknowledge` signs: the key file's signer pair, as a reject document, and when the scope lists passkey
     approvers a passkey over the same statement, held to the scope's
     `approval_signers` by `passkey.check_document`. The settings in force and
-    the passkey's counter are recorded, then the entry with its signer (never
-    the assertion, only its digest), behind the chain's signer_pair entry when
+    the passkey's counter are recorded, then the entry with its signer and
+    the assertion, behind the chain's signer_pair entry when
     the chain holds none yet. Under the chain's write lock the head
     must still be in the chain and no later entry may have moved or named
     the finding in a way TRANSITIONS reads, so a verdict or another rejection
     that landed while this one was signed refuses it.
     """
-    from knight import audit, passkey
+    from knight import audit
 
+    _may_say(engagement, REJECTED, reason, operator, verified_scope)
+    chain = audit.entries(engagement)
+    f = next((g for g in collect(engagement, chain[-1]["seq"], public_key=public_key, verified_scope=verified_scope) if g["id"] == finding_id), None) if chain else None
+    if f is None:
+        raise FindingError(f"no finding {finding_id} is recorded for {engagement!r}")
+    if f["status"] == "dropped":
+        raise FindingError(f"finding {finding_id} is already dropped, at audit chain entry {f['verification']['chain_seq']}")
+    return _say(engagement, f, REJECTED, {}, reason, operator, private_key, public_key, chain=chain, verified_scope=verified_scope,
+                passkey_signer=passkey_signer)
+
+
+# What each of the two things a person says of a finding is called in a refusal and in the passkey's prompt.
+SAYS = {REJECTED: ("rejection", "reject"), CONFIRMED: ("confirmation", "confirm")}
+
+
+def _may_say(engagement: str, kind: str, reason: str, operator: str, verified_scope: dict[str, Any]) -> None:
+    """Raises FindingError when the scope is another engagement's, or the operator or the reason is one no finding record
+    can hold."""
     if verified_scope.get("engagement") != engagement:
         raise FindingError(f"the scope is for {verified_scope.get('engagement')!r}, not {engagement!r}")
     if not isinstance(operator, str) or not 1 <= len(operator) <= NAME_MAX:
         raise FindingError(f"the scope's operator must be 1 to {NAME_MAX} characters for a finding record to name it")
     if not reason.strip() or len(reason) > REASON_MAX:
-        raise FindingError(f"a rejection needs a reason of 1 to {REASON_MAX} characters")
-    chain = audit.entries(engagement)
-    f = next((g for g in collect(engagement, chain[-1]["seq"], public_key=public_key) if g["id"] == finding_id), None) if chain else None
-    if f is None:
-        raise FindingError(f"no finding {finding_id} is recorded for {engagement!r}")
-    if f["status"] == "dropped":
-        raise FindingError(f"finding {finding_id} is already dropped, at audit chain entry {f['verification']['chain_seq']}")
+        raise FindingError(f"a {SAYS[kind][0]} needs a reason of 1 to {REASON_MAX} characters")
+
+
+def _say(engagement: str, f: dict[str, Any], kind: str, more: dict[str, Any], reason: str, operator: str, private_key: Path, public_key: Path, *,
+         chain: list[dict[str, Any]],
+         verified_scope: dict[str, Any], passkey_signer: Callable[[bytes, list[dict[str, Any]], str], Any] | None) -> dict[str, Any]:
+    """Sign and append the entry of `kind` (SIGNED_AS) by which the tester of record moves finding `f`, as reject says;
+    the statement carries the hash of the scope and the signer policy it is held to, and the entry a passkey's whole assertion,
+    so every reader verifies the assertion (audit.borne_out) and a person can read the policy. `more` is what the statement and the entry both hold beside the finding and the reason, and `chain` the entries `f` was
+    read from, whose last is the head the statement names. A confirmation is refused too when a verdict or a later variant
+    call named the finding meanwhile, since the person was shown an earlier pair of runs."""
+    from knight import audit, passkey, scope
+
+    word, act = SAYS[kind]
+    finding_id = f["id"]
     head = {"seq": chain[-1]["seq"], "hash": chain[-1]["hash"]}
-    statement = json.dumps({"engagement": engagement, "reject": "finding", "finding": finding_id, "status": f["status"], "head": head,
-                            "reason": reason, "operator": operator, "time": audit._now()}, sort_keys=True).encode()
+    statement = json.dumps({"engagement": engagement, SIGNED_AS[kind]: "finding", "finding": finding_id, "status": f["status"], "head": head,
+                            "reason": reason, "operator": operator, "time": audit._now(),
+                            "scope_sha256": hashlib.sha256(scope.canonical_bytes(verified_scope)).hexdigest(),
+                            "signer_policy": passkey.signer_policy(verified_scope), **more}, sort_keys=True).encode()
     try:
         # The pair's format 2 document, both halves checked against the public pair before a passkey is asked.
-        document, _ = audit.sign_statement("reject", statement, private_key, public_key, chain=chain)
+        document, _ = audit.sign_statement(SIGNED_AS[kind], statement, private_key, public_key, chain=chain)
     except audit.AuditError as exc:
         raise FindingError(str(exc)) from exc
     listed = passkey.approvers(verified_scope)
     doc: dict[str, Any] = {"signature": document}
     try:
         if listed and passkey_signer is not None:
-            doc["passkey"] = passkey_signer(statement, listed, f"reject finding {finding_id} at audit chain entry {head['seq']} on engagement {engagement}, as {operator}")
-        signer = passkey.check_document(doc, statement, verified_scope, what="to reject a finding")
+            doc["passkey"] = passkey_signer(statement, listed, f"{act} finding {finding_id} at audit chain entry {head['seq']} on engagement {engagement}, as {operator}")
+        signer = passkey.check_document(doc, statement, verified_scope, what=f"to {act} a finding")
         passkey.record_policy(engagement, passkey.settings(), force=signer.get("kind") == passkey.WEBAUTHN)
     except passkey.PasskeyError as exc:
         raise FindingError(str(exc)) from exc
@@ -3762,15 +4471,17 @@ def reject(
 
     def unmoved(now: list[dict[str, Any]]) -> str | None:
         if len(now) <= head["seq"] or {"seq": now[head["seq"]]["seq"], "hash": now[head["seq"]]["hash"]} != head:
-            return f"the audit chain of {engagement!r} no longer holds entry {head['seq']}, which this rejection was signed at"
+            return f"the audit chain of {engagement!r} no longer holds entry {head['seq']}, which this {word} was signed at"
         for e in now[head["seq"] + 1 :]:
             d = e.get("data")
-            if e.get("kind") in moves and isinstance(d, dict) and d.get("finding") == finding_id:
-                return f"finding {finding_id} was named by a {e['kind']} entry at audit chain entry {e['seq']} while this rejection was signed; check it with knight findings and reject it again"
-        return None
+            if e.get("kind") in (moves if kind == REJECTED else {*moves, *VERDICTS}) and isinstance(d, dict) and d.get("finding") == finding_id:
+                return f"finding {finding_id} was named by a {e['kind']} entry at audit chain entry {e['seq']} while this {word} was signed; check it with knight findings and {act} it again"
+        newer = reported_after(f, head["seq"], now) if kind == CONFIRMED else None
+        return CONFIRM_NEWER.format(fid=finding_id, seq=newer) if newer is not None else None
 
     try:
-        return audit.append_signed(engagement, REJECTED, {"finding": finding_id, "reason": reason, "statement": statement.decode(), "signature": document, "signer": signer},
+        return audit.append_signed(engagement, kind, {"finding": finding_id, "reason": reason, **more, "statement": statement.decode(), "signature": document, "signer": signer,
+                                                         **({"passkey": doc["passkey"]} if "passkey" in doc else {})},
                                    operator, private_key, public_key, unmoved)
     except audit.AuditError as exc:
         raise FindingError(str(exc)) from exc
@@ -4010,6 +4721,13 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
 
 
 
+def _replayed_since(entry: dict[str, Any], seq: int) -> bool:
+    """Whether a verifier's `entry` cites replay calls and each came after chain entry `seq`."""
+    many = entry["data"].get("replay_entries")
+    cites = many if isinstance(many, list) else [entry["data"].get("replay_entry")]
+    return bool(cites) and all(type(n) is int and n > seq for n in cites)
+
+
 def _retest_readable(f: dict[str, Any], entry: dict[str, Any]) -> bool:
     """Whether a retest entry is read for finding `f` as it stands at the entry: False when the finding is in a state no
     retest row starts from (a candidate, or one dropped since the retest read it, as by a tester's rejection that landed
@@ -4024,7 +4742,7 @@ def _retest_readable(f: dict[str, Any], entry: dict[str, Any]) -> bool:
     judged = judged_kind(f)
     if judged is not None:
         # A finding of a kind of RECORD_JUDGED is judged on its call's record and never retested (verifier.RETEST_ACCESS
-        # and RETEST_UPGRADE), so a retest entry on one cannot stand, whatever state the finding is in.
+        # RETEST_UPGRADE and RETEST_WORKFLOW), so a retest entry on one cannot stand, whatever state the finding is in.
         raise FindingError(f"{where} is a retest of {_an(JUDGED_PARTS[judged.block].retest)}, which is judged on its {judged.block} call's record "
                            "and never retested")
     if f["status"] not in RETESTED:
@@ -4186,8 +4904,8 @@ def reported_after(f: dict[str, Any], ref: int, entries: list[dict[str, Any]],
     A call of a tool whose alerts become findings (ALERT_PARSERS), on the
     finding's target, may add a source the replay is older than, and a
     verdict judged on that replay then moves nothing when it is read. An
-    access finding takes its sources from the sign-in tool's swap and seed
-    profiles alone (ACCESS_PAIRS), so for it a swap or seed call is counted and
+    access finding takes its sources from the sign-in tool's swap, swaplist and
+    seed profiles alone (ACCESS_PAIRS), so for it such a call is counted and
     a ZAP call is not; a finding of another kind of RECORD_JUDGED counts a
     call of its own row's source alone in the same way (judged_pairs). It is read from chain entries alone, so `knight verify`
     can check it under the append lock and write no such verdict; `read` is
@@ -4322,7 +5040,7 @@ def request_bytes(method: str, path: str, host: str, content_type: str | None = 
 
 def request(engagement: str, finding_id: str, target: str, approved: str | None, scheme: str, port: int,
             reader: records.Reader | None = None, lane: str = REPLAY_CALL[0], methods: tuple[str, ...] = REPLAY_METHODS,
-            *, public_key: Path | None = None, statuses: tuple[str, ...] = CANDIDATE) -> dict[str, Any]:
+            *, public_key: Path | None = None, verified_scope: dict[str, Any] | None = None, statuses: tuple[str, ...] = CANDIDATE) -> dict[str, Any]:
     """The request a replay call resends for a finding the audit chain vouches for whose status is one of `statuses`: a
     candidate alone (CANDIDATE) unless the caller passes REPLAYED, a verified or fixed finding too: knight verify --retest
     for its own calls, and knight approve --call, whose dry run signs a retest's call file; any other set is refused
@@ -4337,7 +5055,7 @@ def request(engagement: str, finding_id: str, target: str, approved: str | None,
     found_by is read. `methods` are the methods the caller resends: GET and
     HEAD unless named, and the four that change state (web.STATE_METHODS) for
     the send profile alone (run.replay_request); a finding seen with any
-    other is refused. The chain is read with `public_key`, as for `collect`:
+    other is refused. The chain is read with `public_key` and `verified_scope`, as for `collect`:
     a rejection the operator's pair signed drops its finding, which is then
     not replayed. One that does not verify, and every one when no key is
     given, is not counted (fail closed), so none drops a finding on its word
@@ -4348,7 +5066,7 @@ def request(engagement: str, finding_id: str, target: str, approved: str | None,
     if only is None:
         raise FindingError("a replay request is built for a candidate alone, or for knight verify --retest's REPLAYED, and for no other statuses")
     unverified: list[int] = []
-    found, life, _cap = _read(engagement, reader=reader, public_key=public_key, unverified=unverified, resume={})
+    found, life, _cap = _read(engagement, reader=reader, public_key=public_key, unverified=unverified, resume={}, verified_scope=verified_scope)
     f = found.get(finding_id)
     if f is None:
         raise FindingError(f"finding {finding_id} is not one the audit chain vouches for in engagement {engagement}, so it is not replayed")
@@ -4414,6 +5132,8 @@ def _web_listing(f: dict[str, Any]) -> list[str]:
         return _access_listing(f)
     if kind is UPGRADE_KIND:
         return _upgrade_listing(f)
+    if kind is WORKFLOW_KIND:
+        return _workflow_listing(f)
     t = terminal
     loc, std, sev = f["location"], f["standards"], f["severity"]
     cwe = f"CWE-{std['cwe']}" if std["cwe"] else "no CWE"

@@ -83,7 +83,7 @@ def _live_run(modules, durations):
     built from constants."""
     # A step that runs the lab account test, or the WebSocket test, which runs in lab-3 apart from it,
     # carries --tb=short (check_repo.py SHORT_TRACEBACK_MODULES).
-    short = "--tb=short " if {"tests/live/test_accounts_live.py", "tests/live/test_websocket_live.py"} & set(modules) else ""
+    short = "--tb=short " if {"tests/live/test_accounts_live.py", "tests/live/test_websocket_live.py", "tests/live/test_workflow_live.py"} & set(modules) else ""
     return DUMP_OPEN + short + " ".join(modules) + f" --durations={durations}" + DUMP_CLOSE
 
 
@@ -423,6 +423,23 @@ def test_the_shipped_lab_account_test_runs_with_short_tracebacks_and_a_step_with
     assert lab_list.edit(drop_websocket) == [
         f"{CI}: the lab-3 job's live step runs tests/live/test_websocket_live.py without --tb=short; pytest's long"
         " traceback prints each frame's arguments, which hold the lab's seeded accounts there"]
+
+
+def test_the_seed_profiles_live_test_runs_in_lab_5_with_short_tracebacks_and_a_step_without_them_is_refused(lab_list):
+    # Its frames hold the lab's seeded accounts, as the account test's do.
+    module = "tests/live/test_seed_live.py"
+    doc = yaml.safe_load((REPO / CI).read_text())
+    running = [(n, str(_live_step(j["steps"])["run"])) for n, j in _lab_jobs(doc).items()
+               if module in str(_live_step(j["steps"])["run"]).split()]
+    assert [n for n, _ in running] == ["lab-5"] and " --tb=short tests/" in running[0][1], running
+
+    def drop(d):
+        step = _live_step(d["jobs"]["lab-5"]["steps"])
+        step["run"] = str(step["run"]).replace(" --tb=short", "")
+
+    said = lab_list.edit(drop)
+    assert (f"{CI}: the lab-5 job's live step runs {module} without --tb=short; pytest's long traceback prints each frame's"
+            " arguments, which hold the lab's seeded accounts there") in said, said
 
 
 def test_the_run_loops_live_tests_have_a_module_of_their_own():

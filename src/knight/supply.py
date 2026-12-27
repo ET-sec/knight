@@ -127,9 +127,13 @@ NO_IDENTITY = frozenset({"registry_digest", "pypi_hash", "none"})
 # control is the hash-locked sandbox/proxy/requirements.txt, which names h11 alone by the wheel's SHA-256, installed with
 # pip --require-hashes --only-binary=:all:, so no source build ever runs. Adding it widens this exemption.
 # proxy leaves this set in the commit that pins an h11 release PyPI attests, once Knight has a verifier for that attestation, as for garak
-# and playwright.
+# and playwright. stealth joined with the disguised crawl, for Playwright's reason: patchright's two Linux wheels of 1.64.4 carry a
+# PyPI attestation from Trusted Publishing (Kaliiiiiiiiii-Vinyzu/patchright-python, workflow patchright_release.yml,
+# environment pypi), checked on 2026-12-22, which Knight has no Sigstore verifier to check. Its control is the
+# hash-locked containers/stealth/requirements.txt, installed with --require-hashes --only-binary=:all:, and the base image's
+# digest. It leaves this set with playwright, once Knight checks a PyPI attestation.
 NO_IDENTITY_EXEMPT = frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic", "playwright", "smugglex",
-                                "proxy"})
+                                "proxy", "stealth"})
 # The statuses the gate lets run (policy/gate.rego `runnable`, held equal by a test); a tool of either installs.
 RUNNABLE = frozenset({"current", "deprecated"})
 # The proposed tools the install takes all the same, each with the day of the maintainer's yes, the maintainer's own words, and where
@@ -157,7 +161,7 @@ _RELAY_NO_ATTESTATION = ("installs h11 0.16.0 by pinned hash only: PyPI publishe
                          "there is no signer to check")
 EXEMPT_WORDS = {"zap": _UNTIL_P3, "scrapling": _UNTIL_P3, "garak": _NO_ATTESTATION, "mcp-scan": _NO_ATTESTATION,
                 "pyrit": _NO_ATTESTATION, "invoke-atomic": _NO_SIGNATURE, "playwright": _NO_VERIFIER,
-                "smugglex": _NO_SIGNATURE, "proxy": _RELAY_NO_ATTESTATION}
+                "smugglex": _NO_SIGNATURE, "proxy": _RELAY_NO_ATTESTATION, "stealth": _NO_VERIFIER}
 # The build folders that take a tool lock and a trust row and are no
 # catalog tool, each with what a catalog entry would carry for the consent screen: its build folder, what it is, its
 # one package, and that package's official source and licence. The screen shows each after the catalog's tools. One
@@ -2130,6 +2134,17 @@ ANSWERS = (CONSENT, DECLINED)
 QUESTION = "Install these tools from their official sources and build their images on this machine?"
 # Tools whose catalog notes line is about their license, so the screen shows it (plan, Stop and ask 13).
 LICENSE_NOTED = frozenset({"nmap"})
+# A third-party tool's second image, by its build folder, with the folder that holds the tool's lock. It
+# holds no lock of its own and installs the same packages, so it builds and runs only while the operator's newest answer is a
+# yes that covers that lock, and the tool itself is installed (`second_image_refusal`), and only while both folders are the
+# ones a person reviewed together (`second_image_difference`). containers/zap-active/, the catalog's other extra
+# build, is older and is not held to this (docs/engineering/known-gaps.md).
+SECOND_IMAGES = {"browser-signin": "browser"}
+SECOND_FORMAT = "knight-second-images/1"
+SECOND_TABLE = "second-images.yaml"
+SECOND_SHOWN = "config/supply/" + SECOND_TABLE
+# The files of a tool's own folder that name its base image and its packages.
+PIN_FILES = ("Dockerfile", "requirements.txt", LOCK)
 # What the hash in the lock pins, for a row whose upstream signs nothing Knight checks.
 PINNED_BY_HASH = {"registry_digest": "the image digest", "pypi_hash": "each wheel's SHA-256", "none": "each file's SHA-256",
                   "sigstore": "each file's SHA-256"}
@@ -2232,6 +2247,9 @@ def _block(tool: str, entry: dict[str, Any], row: TrustRow, listed: dict[str, An
                      "tool")
     lines.append(f"  Build folder: {layout.place(entry['folder'])}/ (Knight builds the image on this machine and never ships the "
                  "tool)")
+    for second in sorted(name for name, first in SECOND_IMAGES.items() if first == entry["folder"]):
+        lines.append(f"  Second image: {layout.place(second)}/, built by knight tools build and knight net images export from the same "
+                     f"base and the same pinned packages, only while a yes to {tool} is the newest answer here")
     for artifact in entry["artifacts"]:
         lines.append(f"  Artifact {artifact['name']}: {_artifact_line(artifact)}")
     lines.append(f"  Lock entry SHA-256: {lock_sha256(entry)}")
@@ -3091,8 +3109,10 @@ def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[s
 
 # The reason codes, each the start of a refusal's reason. run._execute writes NOT_INSTALLED as failure class operator,
 # which no run credential counts, and ID_MOVED and UNTRUSTED as policy, which it counts (decision 0039, notes of
-# 2026-11-03 and 2026-11-05). NOT_INSTALLED has three causes only: no manifest file, no manifest row for the build
-# context, and a row whose tag the Docker daemon holds no image for (a prune or a Docker reset, findings-C row 15).
+# 2026-11-03, 2026-11-05 and 2026-12-22). NOT_INSTALLED has three causes for a tool's own image: no manifest file, no
+# manifest row for the build context, and a row whose tag the Docker daemon holds no image for (a prune or a Docker reset). A tool's second image adds its own (`second_image_refusal`): the operator's yes to the tool does not
+# stand or covers another lock, the tool is not installed from its folder as it stands, or either folder is not the one
+# reviewed.
 NOT_INSTALLED = "tool_not_installed"
 # Supply state that exists and that Knight cannot trust: a manifest, machine lock or install record that is a link,
 # has a mode or owner other users could use, holds a row an install never writes or is torn, or a lock Knight refuses.
@@ -3165,6 +3185,136 @@ def installed_refusal(bound: str, image_id: str | None, root: Path | None = None
         return (f"{ID_MOVED}: the Docker daemon gives {shown} the id {image_id}, and the manifest {manifest_path()} recorded "
                 f"{row.image_id} when {row.tool} {row.version} was installed; nothing was run, so run knight tools "
                 "install to build it again")
+    return None
+
+
+class SecondImageError(Exception):
+    """config/supply/second-images.yaml cannot be read or breaks a rule, or a folder it names cannot be hashed."""
+
+
+def folder_sha256(path: Path) -> str:
+    """The source hash of the build folder at `path`, as images.source_sha256 gives it for a folder that takes no file from
+    elsewhere: each file's path and bytes, each after its length. For the repository checker, which cannot import
+    knight.images; tests/test_supply_install.py holds the two equal. Raises SecondImageError on a symbolic link, cached
+    bytecode or a .dockerignore, which images refuses too."""
+    digest = hashlib.sha256(b"knight-tree/2\n")
+    for parts, file in sorted((f.relative_to(path).parts, f) for f in path.rglob("*")):
+        shown = "/".join(parts)
+        if "__pycache__" in parts or file.name == ".dockerignore" or file.is_symlink():
+            raise SecondImageError(f"{path.name}/ holds {shown}, which no build folder may hold, so delete it")
+        if file.is_file():
+            name, content = shown.encode(), file.read_bytes()
+            digest.update(len(name).to_bytes(8, "big") + name + len(content).to_bytes(8, "big") + content)
+    return digest.hexdigest()
+
+
+def second_image_pins(root: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Each row of config/supply/second-images.yaml by its folder: `source_sha256`, the folder's source hash a person
+    reviewed; `beside`, the folder that holds the tool's lock; and `pins`, the SHA-256 of that folder's PIN_FILES as they
+    stood then. The rows are SECOND_IMAGES exactly. Raises SecondImageError on anything else."""
+    path = folder(root) / SECOND_TABLE
+    try:
+        if path.is_symlink():
+            raise SecondImageError(f"{SECOND_SHOWN} is a symbolic link; make it a real file")
+        loader = _Loader(path.read_bytes().decode("utf-8"))
+        try:
+            doc = loader.get_single_data()
+        finally:
+            loader.dispose()
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise SecondImageError(f"cannot read {SECOND_SHOWN}: {' '.join(str(exc).split())}") from exc
+    if not isinstance(doc, dict) or set(doc) != {"format", "images"} or doc["format"] != SECOND_FORMAT:
+        raise SecondImageError(f"{SECOND_SHOWN} must be a mapping of format, {SECOND_FORMAT}, and images, and nothing else")
+    rows = doc["images"]
+    if not isinstance(rows, dict) or set(rows) != set(SECOND_IMAGES):
+        raise SecondImageError(f"{SECOND_SHOWN}: images must name {', '.join(sorted(SECOND_IMAGES))}, and nothing else")
+    for name, row in rows.items():
+        if not isinstance(row, dict) or set(row) != {"source_sha256", "beside", "pins"} or row["beside"] != SECOND_IMAGES[name]:
+            raise SecondImageError(f"{SECOND_SHOWN}: {name} must hold source_sha256, beside, which is {SECOND_IMAGES[name]}, and pins")
+        pins = row["pins"]
+        if not isinstance(pins, dict) or set(pins) != set(PIN_FILES):
+            raise SecondImageError(f"{SECOND_SHOWN}: {name}'s pins must name {', '.join(PIN_FILES)}, and nothing else")
+        if not all(isinstance(v, str) and SHA256.fullmatch(v) for v in (row["source_sha256"], *pins.values())):
+            raise SecondImageError(f"{SECOND_SHOWN}: each hash of {name} must be a SHA-256, 64 lower-case hexadecimal characters")
+    return rows
+
+
+def second_image_difference(name: str, source: str, root: Path | None = None) -> str | None:
+    """Where build folder `name`, a third-party tool's second image (SECOND_IMAGES) whose source hash is `source`, is not
+    the folder a person reviewed beside the tool's own, or None (config/supply/second-images.yaml).
+
+    No file is read for what it means, since three readings of the Dockerfile each missed a form Docker takes. Any byte
+    moved in the folder is a difference, and so is one in a file of the tool's folder that pins its base image or its
+    packages (PIN_FILES). Only the checkout is read, so the repository checker gives the same answer. That the two name the same base and
+    packages is what the person who writes the hash vouches for; check_repo's check_extra_builds helps them see it."""
+    try:
+        row = second_image_pins(root)[name]
+    except SecondImageError as exc:
+        return str(exc)
+    if source != row["source_sha256"]:
+        return f"{layout.place(name)}/ hashes to {source}, and {SECOND_SHOWN} holds {row['source_sha256']}"
+    first = row["beside"]
+    for file in PIN_FILES:
+        path = layout.folder(first, _repo(root)) / file
+        try:
+            found = None if path.is_symlink() else hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            found = None
+        if found is None:
+            return f"{layout.place(first)}/{file} is missing, a link or cannot be read, and {SECOND_SHOWN} holds {row['pins'][file]}"
+        if found != row["pins"][file]:
+            return f"{layout.place(first)}/{file} has SHA-256 {found}, and {SECOND_SHOWN} holds {row['pins'][file]}"
+    return None
+
+
+def second_image_refusal(name: str, source: str, bound: str, root: Path | None = None) -> str | None:
+    """Why build folder `name`, a third-party tool's second image (SECOND_IMAGES), may be neither built nor run, given
+    `source`, the source hash of that folder its image is tagged and built by, and `bound`, the build ref of the tool's own folder as it stands (`build:<folder>@<context>`); None when it may.
+
+    First it must be the folder a person reviewed beside the tool's own (`second_image_difference`): what the operator said
+    yes to is the tool's folder, and nothing else holds the two together on this machine. Then it may while the newest answer in the tools
+    chain is a consent whose list holds the tool's manifest row, at its version and lock entry, and that row is for
+    `bound`'s context: the operator said yes to these packages, no later no stands, and `install` held the lock to its
+    pins and its cooldown, which nothing does for the second folder. A decline takes the consent back for it at once,
+    though the tool's own image goes on by its manifest row (`installed_refusal`). The reason starts with NOT_INSTALLED, or with UNTRUSTED when the manifest, the install
+    record or the tools chain is there and cannot be trusted. Raises LockError when the tool's lock cannot be read."""
+    from knight import audit
+
+    found = BUILD_REF.fullmatch(bound)
+    if found is None:
+        raise LockError(f"{bound} is not a build ref")
+    first = found.group("folder")
+    tool = read_lock(first, root)["tool"]
+    shown = f"build folder {name}, {tool}'s second image,"
+    end, mend = "nothing was built or run, so run knight tools install", "restore the files from the repository"
+    apart, machine = second_image_difference(name, source, root), effective_lock(first, root)
+    if apart is None and machine is not None and machine != (layout.folder(first, _repo(root)) / LOCK).read_bytes():
+        # The yes covers the lock the tool is built from, and a machine lock's row takes the committed one's place there.
+        apart = f"{layout.place(first)}/{LOCK} is not the one the machine lock {machine_lock_path()} builds {tool} from"
+        mend = f"remove its {tool} row and run knight tools install"
+    if apart is not None:
+        return (f"{NOT_INSTALLED}: {shown} is not the folder reviewed beside {layout.place(first)}/: {apart}; nothing was built or run, so "
+                f"{mend}")
+    try:
+        row, loose, chain = manifest().get(tool), unheld(), tools_entries()
+    except (ManifestError, audit.AuditError, OSError, UnicodeDecodeError, ValueError) as exc:
+        return (f"{UNTRUSTED}: {shown} cannot be checked against the tools chain {tools_chain()} and the manifest "
+                f"{manifest_path()}: {exc}; nothing was built or run")
+    answer = next((e for e in reversed(chain) if e.get("kind") in ANSWERS), None)
+    if answer is None:
+        return f"{NOT_INSTALLED}: {shown} needs your yes to {tool}, and the tools chain {tools_chain()} holds no answer; {end}"
+    if answer["kind"] != CONSENT:
+        return (f"{NOT_INSTALLED}: {shown} needs your yes to {tool}, and the newest answer in the tools chain "
+                f"{tools_chain()} is a no ({answer['kind']}); {end}")
+    if tool in loose:
+        return (f"{UNTRUSTED}: {shown} waits for {tool}'s install record {install_record_path()} to be settled: the tools "
+                f"chain {tools_chain()} has no {INSTALLED} entry for its row; {end}")
+    if row is None or row.context_sha256 != found.group("context"):
+        return f"{NOT_INSTALLED}: {shown} needs {tool} installed, and it is not installed from {layout.place(first)}/ as it stands; {end}"
+    listed = answer["data"].get("tools") if isinstance(answer.get("data"), dict) else None
+    if not isinstance(listed, list) or {"tool": tool, "version": row.version, "lock_entry_sha256": row.lock_entry_sha256} not in listed:
+        return (f"{NOT_INSTALLED}: {shown} needs your yes to {tool} {row.version} as it is installed, and the newest consent "
+                f"in the tools chain {tools_chain()} covers another lock of {tool}; {end}")
     return None
 
 

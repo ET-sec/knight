@@ -493,15 +493,6 @@ class HeldBack(run.Result):
     Nothing Knight checks refused it and nothing records it, so the caller may run it later."""
 
 
-def _named_at_decoy(call: dict[str, Any]) -> Any:
-    """The target a lane stop names: loot.TYPED when its text holds a secret. Every later call of the lane is refused in
-    these words, and the entry of each withholds only what that call typed itself. Never raises, since the kill comes after."""
-    try:
-        return loot.entry_text(call, "target")
-    except Exception:  # noqa: BLE001 - the stop and its kill come first, whatever the call holds
-        return loot.TYPED
-
-
 def _raised(call: dict[str, Any], exc: Exception, scope: dict[str, Any]) -> run.Result | osint.Result:
     """A call that raised out of its lane: refused, and recorded under `scope` as infra_fatal (infra_transient for a chain lock wait) when it names an engagement and a run id.
 
@@ -531,6 +522,15 @@ def _raised(call: dict[str, Any], exc: Exception, scope: dict[str, Any]) -> run.
         except Exception:  # noqa: BLE001 - the record is best effort; the call is refused either way
             pass
     return result
+
+
+def _named_at_decoy(call: dict[str, Any]) -> Any:
+    """The target a lane stop names: loot.TYPED when its text holds a secret. Every later call of the lane is refused in
+    these words, and the entry of each withholds only what that call typed itself. Never raises, since the kill comes after."""
+    try:
+        return loot.entry_text(call, "target")
+    except Exception:  # noqa: BLE001 - the stop and its kill come first, whatever the call holds
+        return loot.TYPED
 
 
 def execute_many(

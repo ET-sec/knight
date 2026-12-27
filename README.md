@@ -19,6 +19,7 @@ git clone https://github.com/ET-sec/knight.git
 cd knight
 python3 -m venv .venv && . .venv/bin/activate
 pip install -e .
+
 knight demo --out knight-demo
 ```
 

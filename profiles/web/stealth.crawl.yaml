@@ -1,0 +1,53 @@
+# Disguised crawl profile for the web lane: one headless Chromium,
+# driven through patchright and made to look like a person's browser, opens
+# the paths the operator typed on one origin, in order. Field reference:
+# docs/tools/web.md.
+#
+# Built by Knight from containers/stealth/ (the Playwright Python image containers/browser/ names,
+# by the same digest, and patchright, browserforge and the fingerprint data
+# pinned by hash), with the browse profile's browse.py staged beside the driver, whose
+# walls it shares: Chromium's own sandbox on by name, the one-origin resolver
+# rule, the target tripwire, the request cap and a fresh context. The catalog
+# marks this profile a browser and disguised, so the gate runs it only on
+# knight-net, in the web lane, and only on a signature typed for that one
+# call, never from a plan or a plan batch. It runs under sandbox/seccomp/browser.json
+# and under runc.
+#
+# The job is the `pages` input, a JSON array of 1 to 64 paths the operator
+# types for each call; the advisor never proposes one. Its browser reaches the
+# target only through the call's recording relay (profile.behind_relay), which
+# runs read-only and records what left. {stealth.seed} is filled before the
+# argument hash from the engagement, run id and target, so the fingerprint is
+# the call's own and the approval binds it; {stealth.rate} is the call's share
+# of the signed scope's rate, the rate divided by per_target, filled after the
+# hash as the address is.
+id: stealth.crawl
+tool: stealth
+lane: web
+catalog_profile: crawl
+class: exploit
+build: stealth
+binary: /opt/knight/stealth.py
+upstream: https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-python
+license: Apache-2.0
+attack: [T1594, T1592]
+mode_input: scheme
+egress_port: port
+seccomp: browser
+inputs:
+  scheme: {type: enum, values: [http], default: http}
+  port: {type: port, default: 80}
+  pages: {type: paths}
+argv_by_profile:
+  http: [stealth, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, http, --timeout, "{timeout_seconds}", --rate, "{stealth.rate}", --seed, "{stealth.seed}", --pages, "{inputs.pages}"]
+forbidden_flags: [no-sandbox, disable-setuid-sandbox]
+capabilities: []
+timeout_seconds: 600
+estimate:
+  requests_at_least: {http: 1}
+  more_when: each typed page loads and asks for the files it names from the one origin, at most 512 requests in one job, each at the call's share of the signed rate
+memory: 2g
+pids: 512
+tmp_mb: 256
+parser: stealth_crawl_v1
+evidence: [stdout_jsonl, stderr_summary]

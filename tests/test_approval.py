@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import shutil
+import types
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ from opabin import needs_opa
 
 from knight import approval, audit, binding, cli, passkey, profile, run, scope
 from knight.gate import repo_root
-from test_binding import read_from
+from test_binding import read_from, runnable
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "scope" / "lab.yaml"
 ROOT = repo_root()
@@ -258,12 +259,12 @@ def test_the_summary_names_the_exec_hash(signed):
 
 def test_an_approval_for_account_deploy_does_not_cover_the_same_call_as_admin(keys):
     signed = approval.sign(dict(CALL, account="deploy"), "operator-1", keys[0])
-    with pytest.raises(approval.ApprovalError, match="approval account 'deploy' does not match the call's 'admin'"):
+    with pytest.raises(approval.ApprovalError, match="approval account is not the one the call names"):
         approval.verify(signed, dict(CALL, account="admin"), "operator-1", keys[1])
 
 
 def test_an_approval_with_no_account_does_not_cover_the_same_call_as_deploy(signed, keys):
-    with pytest.raises(approval.ApprovalError, match="approval account None does not match the call's 'deploy'"):
+    with pytest.raises(approval.ApprovalError, match="approval account is not the one the call names"):
         approval.verify(signed, dict(CALL, account="deploy"), "operator-1", keys[1])
 
 
@@ -278,7 +279,7 @@ def test_an_approval_for_account_deploy_covers_that_call_and_carries_the_account
 
 def test_an_approval_for_account_deploy_does_not_cover_the_call_with_no_account(keys):
     signed = approval.sign(dict(CALL, account="deploy"), "operator-1", keys[0])
-    with pytest.raises(approval.ApprovalError, match="approval account 'deploy' does not match the call's None"):
+    with pytest.raises(approval.ApprovalError, match="approval account is not the one the call names"):
         approval.verify(signed, dict(CALL), "operator-1", keys[1])
 
 
@@ -588,6 +589,16 @@ def test_the_passkey_page_names_every_argument_and_hides_no_character(keys):
     assert page[-1] == "a word in braces is filled in as the call starts, such as the address Knight looks up"
 
 
+def test_the_passkey_page_says_what_a_seeded_read_writes_above_its_command_line(keys):
+    # Two rules joined: with either alone the page held the one and not the other.
+    argv, pages = ["signin", "--seed"], []
+    call = dict(CALL, tool="signin", profile="seed", args_sha256=profile.args_sha256(argv), inputs={"object": "/api/notes/1", "seed_field": "title"})
+    approval.sign(call, "operator-1", keys[0], 10, [{"name": "a"}], lambda document, approvers, page: pages.append(page) or {}, argv=argv)
+    [page] = pages
+    assert "THIS CALL WRITES a random canary into member title of /api/notes/1 with one PATCH" in page[0]
+    assert quoted(page) == argv and sum("WRITES" in line for line in page) == 1
+
+
 def test_a_request_body_is_shown_as_text_and_a_larger_member_by_its_size(home_inputs, monkeypatch):
     # Failed before: a body that changes data at the client's stood on the page as its hash.
     def lines_of(data, cap=8192):
@@ -619,6 +630,62 @@ def test_a_plan_candidate_or_call_shows_its_steps_in_the_word_form_and_nothing_f
     assert cli._steps_shown(BROWSE_CALL) == f"  steps {BROWSE_WORD}" and BROWSE_WORD == profile.steps_word(BROWSE_STEPS)
     assert BROWSE_WORD.isascii() and cli._steps_shown({**BROWSE_CALL, "inputs": {**BROWSE_CALL["inputs"], "steps": [{"type": "open", "path": "/\u00e9"}]}}) == ""
     assert cli._steps_shown(ZAP_CALL) == "" and cli._steps_shown(None) == "" and cli._steps_shown({"inputs": []}) == ""
+
+
+# A disguised crawl's typed pages are shown, in the one word its argv
+# passes and its hashes bind (profile.paths_word), before a person signs, on the call's road and the plan's, as a step
+# list is. Failed before its change: only a steps input was shown, so the pages a crawl opens were never seen.
+CRAWL_PAGES = ["/", "/login?next=/basket"]
+CRAWL_CALL = {"engagement": "lab-001", "run_id": "s1", "lane": "web", "tool": "stealth", "profile": "crawl", "target": "juice-shop.lab.test",
+              "inputs": {"scheme": "http", "port": 3000, "pages": CRAWL_PAGES}}
+
+
+def test_a_crawls_typed_pages_are_shown_in_their_word_before_signing():
+    word = profile.paths_word(CRAWL_PAGES, "pages")
+    assert cli._steps_shown(CRAWL_CALL) == f"  pages {word}" and word.isascii() and "/login?next=/basket" in word
+    # A page list its profile refuses is never shown, since such a call never runs, as a step list is not.
+    assert cli._steps_shown({**CRAWL_CALL, "inputs": {**CRAWL_CALL["inputs"], "pages": ["/a/../b"]}}) == ""
+
+
+# three kinds of typed list reach a person who signs, a browse job's steps, a signed-in workflow's
+# steps and a disguised crawl's pages, and each approval binds its list by hash alone. Each is printed whole, in the word its argv
+# passes, before the signature is made. Failed with either side of the join alone: the other side's kind was not printed.
+WORKFLOW_STEPS = [{"type": "sign_in"}, {"type": "open", "path": "/shop/weak/cart"},
+                  {"type": "fill", "role": "textbox", "name": "Note", "value": "leave at the door"}, {"type": "click", "role": "button", "name": "Pay"}]
+WORKFLOW_CALL = {"engagement": "lab-001", "run_id": "w1", "lane": "web", "tool": "playwright", "profile": "workflow", "target": "juice-shop.lab.test",
+                 "account": "customer", "inputs": {"scheme": "http", "port": 3000, "steps": WORKFLOW_STEPS, "marker": "knight-lab-order-confirmed"}}
+KINDS = {"steps": (BROWSE_CALL, f"steps {BROWSE_WORD}"),
+         "paths": (CRAWL_CALL, 'pages ["/","/login?next=/basket"]'),
+         "workflow_steps": (WORKFLOW_CALL, 'steps [{"type":"sign_in"},{"path":"/shop/weak/cart","type":"open"},'
+                                           '{"name":"Note","role":"textbox","type":"fill","value":"leave at the door"},'
+                                           '{"name":"Pay","role":"button","type":"click"}]')}
+
+
+@pytest.mark.parametrize("kind", sorted(KINDS))
+def test_the_signer_sees_each_kind_of_typed_list_before_signing(lab, keys, tmp_path, capsys, monkeypatch, kind):
+    body, shown = KINDS[kind]
+    prof = profile.load(body["lane"], body["tool"], catalog_profile=body["profile"])
+    assert kind in {spec["type"] for spec in prof.data["inputs"].values()}
+    call = tmp_path / "call.json"
+    call.write_text(json.dumps(body))
+    # What the dry run needs of this machine, a relay's image and an account, is other tests': here it says yes.
+    monkeypatch.setattr(run, "execute", lambda c, *a, **k: types.SimpleNamespace(status="dry_run", reasons=[], argv=["a", "command"], call={**c, "exec_sha256": "0" * 64}))
+    seen = []
+
+    def stop(*args, **kwargs):
+        seen.append(capsys.readouterr().out)
+        raise approval.ApprovalError("stopped by the test before the signature")
+
+    monkeypatch.setattr(approval, "sign", stop)
+    assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(tmp_path / "approval.json")]) == 2
+    assert [text.splitlines()[0] for text in seen] == [f"{body['tool']} on juice-shop.lab.test:  {shown}"]
+    # So is the marker a signed-in flow's last page is read for. Failed before: it came after the signature.
+    assert seen[0].splitlines().count("  marker knight-lab-order-confirmed") == (kind == "workflow_steps")
+
+
+def test_every_kind_of_typed_list_a_runnable_profile_takes_is_one_of_those():
+    takes = {spec["type"] for lane, tool, name in runnable() for spec in (profile.load(lane, tool, catalog_profile=name).data.get("inputs") or {}).values()}
+    assert takes & {*profile.STEPS_TYPES, "paths"} == set(KINDS) == {*profile.STEPS_TYPES, "paths"}
 
 
 def test_approve_call_refuses_a_call_that_does_not_run(lab, keys, tmp_path, capsys):
@@ -902,12 +969,12 @@ def test_an_approval_for_one_owner_covers_that_swap_and_no_other(keys):
     signed = approval.sign(dict(SWAP_CALL), "operator-1", keys[0])
     assert signed["owner_account"] == "owner"
     assert approval.verify(signed, dict(SWAP_CALL), "operator-1", keys[1])["owner_account"] == "owner"
-    with pytest.raises(approval.ApprovalError, match="approval owner_account 'owner' does not match the call's 'stepped'"):
+    with pytest.raises(approval.ApprovalError, match="approval owner_account is not the one the call names"):
         approval.verify(signed, dict(SWAP_CALL, owner_account="stepped"), "operator-1", keys[1])
-    with pytest.raises(approval.ApprovalError, match="approval owner_account 'owner' does not match the call's None"):
+    with pytest.raises(approval.ApprovalError, match="approval owner_account is not the one the call names"):
         approval.verify(signed, dict(CALL, account="other"), "operator-1", keys[1])
     unowned = approval.sign(dict(CALL, account="other"), "operator-1", keys[0])
-    with pytest.raises(approval.ApprovalError, match="approval owner_account None does not match the call's 'owner'"):
+    with pytest.raises(approval.ApprovalError, match="approval owner_account is not the one the call names"):
         approval.verify(unowned, dict(SWAP_CALL), "operator-1", keys[1])
 
 
@@ -939,6 +1006,9 @@ def swap_lab(tmp_path, keys):
         {"id": "deploy", "target": "juice-shop.lab.test", "role": "user", "credential_ref": "deploy", "signin": copy.deepcopy(ACCOUNT_SIGNIN)},
         {"id": "owner", "target": "juice-shop.lab.test", "role": "owner", "credential_ref": "owner", "signin": copy.deepcopy(ACCOUNT_SIGNIN)},
     ]
+    # The one object a swap may read (the run loop holds a swap to the signed list).
+    doc["scope"]["access_control"] = [{"target": "juice-shop.lab.test", "scheme": ACCOUNT_SIGNIN.get("scheme", "https"), "port": ACCOUNT_SIGNIN["port"],
+                                       "path": "/api/notes/1", "account": "deploy", "owner_account": "owner", "marker": "knight-lab-note-of-owner"}]
     # One sign-in step for both, as two deep copies: one object written twice is dumped as a YAML anchor and an alias,
     # which a scope may not hold (scope.load).
     path.write_text(yaml.safe_dump(doc))
@@ -956,5 +1026,17 @@ def test_approve_call_names_the_owner_account_it_signs(swap_lab, keys, tmp_path,
     assert (signed["account"], signed["owner_account"]) == ("deploy", "owner")
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == "signin on juice-shop.lab.test as account deploy, reading what account owner owns:"
-    assert lines[-3:] == [f"approved signin on juice-shop.lab.test for run r1 until {signed['expires']}; wrote {out}", "  account deploy",
+    # What it reads stands before the signature, once, and the command line above it holds both.
+    assert lines[-5:] == ["  object /api/notes/1", "  marker knight-lab-note-of-owner",
+                          f"approved signin on juice-shop.lab.test for run r1 until {signed['expires']}; wrote {out}", "  account deploy",
                           "  owner account owner"]
+    assert {'    "/api/notes/1"', '    "knight-lab-note-of-owner"'} <= set(lines[1:-5])
+
+
+def test_approve_shows_a_swaps_object_and_marker_on_their_own_lines_and_nothing_for_another_call():
+    # knight approve --call and --plan print what a signature lets a two-account read read.
+    inputs = {"scheme": "http", "port": 3000, "method": "GET", "object": "/api/notes/1", "marker": "knight-lab-note-of-owner"}
+    assert cli._swap_lines(inputs, True, "    ") == ["    object /api/notes/1", "    marker knight-lab-note-of-owner"]
+    assert cli._swap_lines(inputs, False, "  ") == [] and cli._swap_lines(None, True, "  ") == []
+    # Shown as the terminal shows any text the call carries: a control character cannot redraw the line.
+    assert cli._swap_lines(dict(inputs, object="/a\x1b[2Kb"), True, "") == [f"object {cli.t('/a' + chr(27) + '[2Kb')}", "marker knight-lab-note-of-owner"]

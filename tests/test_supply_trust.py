@@ -65,7 +65,7 @@ def test_the_trust_table_in_the_checkout_has_no_problem():
     assert supply.problems() == []
     assert [row.tool for row in supply.trust_rows()] == ["nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan",
                                                                "pyrit", "invoke-atomic", "smugglex", "web-cache-vulnerability-scanner",
-                                                               "playwright", "proxy"]
+                                                               "playwright", "stealth", "proxy"]
 
 
 def test_every_third_party_build_folder_has_a_trust_row():
@@ -82,9 +82,12 @@ def test_every_third_party_build_folder_has_a_trust_row():
         "mcp-scan": "pypi_hash", "pyrit": "pypi_hash", "invoke-atomic": "none", "smugglex": "none",
         "web-cache-vulnerability-scanner": "gosumdb",
         "playwright": "pypi_hash",
+        # The disguised crawl's image, proposed, with its lock and row ahead of its profile.
+        "stealth": "pypi_hash",
         # Knight's own recording relay, no catalog tool (supply.IN_HOUSE, 17B's W1a), for h11, its one package.
         "proxy": "pypi_hash"}
-    assert set(rows) - built - {"invoke-atomic"} == set(supply.IN_HOUSE)
+    # invoke-atomic and stealth are proposed tools whose images are locked ahead of their profiles.
+    assert set(rows) - built - {"invoke-atomic", "stealth"} == set(supply.IN_HOUSE)
     assert rows["nmap"].hosts == ("nmap.org",)
     assert rows["naabu"].hosts == ("proxy.golang.org", "sum.golang.org")
     assert rows["zap"].hosts == ("ghcr.io",)
@@ -134,7 +137,7 @@ def test_the_exempt_set_holds_exactly_the_tools_the_plan_names():
     # publishes a .sha256 file and no signature.
     # The Web Cache Vulnerability Scanner was on it until Knight built it from source, as it builds naabu.
     assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic",
-                                                   "playwright", "smugglex", "proxy"})
+                                                   "playwright", "smugglex", "proxy", "stealth"})
 
 
 def test_a_smugglex_trust_row_is_kind_none_with_its_ruled_exemption_and_cooldown():

@@ -44,11 +44,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
+from knight.accountsource import REFUSED, WHO, served, signed_in
+
 RESULTS = ("reproduced", "not_reproduced", "inconclusive")
-WHO = ("owner", "actor", "none")
 ROUNDS = 3  # signin.py ROUNDS, parse.SWAP_ROUNDS
-CHECKS = 2  # parse.SWAP_CHECKS: before the reads and after them
-REFUSED = (401, 403, 404)
 
 ACTOR_READS = "the actor read the owner's object in every round, and a read with no session did not"
 ACTOR_REFUSED = "the actor was refused the owner's object, or got a page that is not it, in every round"
@@ -109,7 +108,7 @@ def _rounds(record: Any) -> list[dict[str, dict[str, Any]]] | None:
 
 
 def _ok(read: dict[str, Any]) -> bool:
-    return isinstance(read.get("status"), int) and 200 <= read["status"] <= 299
+    return served(read.get("status"))
 
 
 def _holds(read: dict[str, Any], owner: dict[str, Any], marked: bool) -> bool:
@@ -141,22 +140,10 @@ def _verdict(rounds: Sequence[dict[str, dict[str, Any]]], marked: bool) -> tuple
     return "inconclusive", BODIES_DIFFER if not marked else ROUNDS_DISAGREE
 
 
-def _signed_in(record: dict[str, Any]) -> bool | None:
-    """Whether the record's checks show both sessions signed in before the reads and after them: a 2xx for each and none for
-    a request with no session, a null status among them showing nothing. None for a record of an image from before the
-    checks, which holds no such key."""
-    if "checks" not in record:
-        return None
-    checks = record["checks"]
-    return (isinstance(checks, list) and len(checks) == CHECKS
-            and all(isinstance(c, dict) and sorted(c) == sorted(WHO) and all(type(c[w]) is int for w in WHO)
-                    and _ok({"status": c["owner"]}) and _ok({"status": c["actor"]}) and not _ok({"status": c["none"]}) for c in checks))
-
-
 def _held(record: dict[str, Any], verdict: tuple[str, str], older: bool) -> tuple[str, str]:
     """The verdict, or UNCHECKED where it rests on a refused actor nobody showed signed in. `older` keeps the older rule
     for a record with no checks, for the reader alone (findings.access_verdict)."""
-    shown = _signed_in(record)
+    shown = signed_in(record)
     if verdict[1] not in (ACTOR_REFUSED, CANARY_REFUSED) or shown or (shown is None and older):
         return verdict
     return "inconclusive", UNCHECKED
