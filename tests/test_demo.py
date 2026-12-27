@@ -2099,7 +2099,7 @@ def test_the_demo_renders_at_knight_report_11_to_the_words_it_had_before_version
     path = tmp_path / "scope.yaml"
     shutil.copyfile(DEMO / "scope.yaml", path)
     scope.sign(path, private)
-    made = render_sign_lint(demo_build.ENGAGEMENT, path, private, pub, tmp_path / "out", renderer="knight.report/11")
+    made = render_sign_lint(demo_build.ENGAGEMENT, path, private, pub, tmp_path / "out", notes=DEMO / "notes.yaml", renderer="knight.report/11")
     for tier, raw in zip(("full", "sanitized"), made, strict=True):
         kept = (GOLDENS / f"golden-demo-11-{tier}.md").read_bytes()
         assert b"Renderer\\: `knight.report/11`" in kept, tier

@@ -2483,14 +2483,15 @@ def test_the_goldens_cover_six_renderers_and_the_checker_reads_each_as_knight_do
     # re-pin both when one is added (22 on main 3da1cc93, where the goldens at /6 joined; the goldens new reports take
     # moved to /7 with the started call line, and the plant pair stays at /6;
     # 24 since the golden M3b lab pair, at /9, and 26 with the /8 demo pair; new reports moved to /10, and 28 with the /9 demo pair; new
-    # reports moved to /11, and 30 with the /10 demo pair).
-    assert len(GOLDENS) == 30
+    # reports moved to /11, and 30 with the /10 demo pair;
+    # reports moved to /12, and 32 with the /11 demo pair).
+    assert len(GOLDENS) == 32
     seen = {}
     for path in GOLDENS:
         seen.setdefault(_agrees_with_knight(path.read_bytes()), []).append(path.name)
-    # The repository holds a golden for these nine renderers and none for knight.report/2 or /7; the next test renders
-    # all eleven.
-    assert sorted(seen) == ["knight.report/1", "knight.report/10", "knight.report/11", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6", "knight.report/8", "knight.report/9"], seen
+    # The repository holds a golden for these ten renderers and none for knight.report/2 or /7; the next test renders
+    # every one.
+    assert sorted(seen) == ["knight.report/1", "knight.report/10", "knight.report/11", "knight.report/12", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6", "knight.report/8", "knight.report/9"], seen
 
 
 @pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6",
