@@ -947,13 +947,24 @@ def apply_halt(verified_scope: dict[str, Any]) -> dict[str, Any]:
 def reached_by(halt: dict[str, Any], daemon: Any) -> bool:
     """Whether a `halt` entry's sweep reached the daemon some work was recorded on: a daemon that answered with the work's id.
 
+    The id alone does not say which daemon answered: two virtual machines copied from one report the same id. So the
+    work is reached only by a halt that asked the socket it was recorded on: with no whole answer there it is not
+    reached, whatever another socket said, and neither is it with no row for that socket, as when the halt could not
+    read the chain that names it. A socket that answered as another daemon says nothing of this work, and the id
+    decides, as for a daemon whose socket moved.
+
     A halt or a piece of work an older Knight wrote names no daemons, and such a halt kills by label alone, so it
     counts as reaching everything, as every halt did then.
     """
     rows = halt.get("daemons")
     if not isinstance(rows, list) or not isinstance(daemon, dict):
         return True
-    return any(isinstance(r, dict) and r.get("reached") is True and isinstance(r.get("id"), str) and r["id"] == daemon.get("id") for r in rows)
+    host, known, found = daemon.get("host"), daemon.get("id"), [r for r in rows if isinstance(r, dict)]
+    if isinstance(host, str):
+        own = [r for r in found if r.get("host") == host]
+        if not own or any(r.get("reached") is not True and r.get("id") in (None, known) for r in own):
+            return False
+    return any(r.get("reached") is True and isinstance(r.get("id"), str) and r["id"] == known for r in found)
 
 
 def replaced(incomplete: dict[str, Any]) -> set[Any]:
@@ -969,7 +980,7 @@ def open_starts(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     A `call` or an `osint_query` naming the start closes it, unless it says a container of the call may still run
     (`unstopped`: its daemon did not confirm the kill at the timeout or the guard's removal). A `slot_release` naming
     the start closes it too: knight reconcile writes one only after such an outcome, once the kill is confirmed
-    (reconcile.py). A halt that reached the daemon id the start recorded closes it, and so does a `halt_incomplete`
+    (reconcile.py). A halt that reached the daemon the start recorded (`reached_by`) closes it, and so does a `halt_incomplete`
     that reported that daemon replaced.
     """
     open_: dict[Any, dict[str, Any]] = {}
@@ -1592,12 +1603,12 @@ def _merge(first: list[dict[str, Any]], second: list[dict[str, Any]]) -> list[di
 
 def _gaps(entries: list[dict[str, Any]], rows: list[dict[str, Any]], broken: str | None) -> dict[str, Any] | None:
     """What a halt could not confirm stopped, as a `halt_incomplete` body without its halt entry; None when it confirmed everything."""
-    reached = {r["id"] for r in rows if r["reached"] and r["id"]}
-    at = {r["host"]: r for r in rows if r["host"]}
+    # Of two rows for one socket, the one that was not reached says why.
+    at = {r["host"]: r for r in sorted(rows, key=lambda r: not r["reached"]) if r["host"]}
     groups: dict[tuple[Any, Any], dict[str, Any]] = {}
     work, unread = _recorded(entries)
     for seq, recorded in work:
-        if recorded.get("id") in reached:
+        if reached_by({"daemons": rows}, recorded):
             continue
         group = groups.setdefault((recorded.get("id"), recorded.get("host")), {
             "name": recorded.get("name"), "host": recorded.get("host"), "recorded_id": recorded.get("id"), "reported_id": None, "why": "", "entries": [],
@@ -1607,12 +1618,16 @@ def _gaps(entries: list[dict[str, Any]], rows: list[dict[str, Any]], broken: str
     for g in groups.values():
         row = at.get(g["host"])
         if row is None:
-            g["why"] = f"the Docker daemon {g['name']} at {g['host']} was not swept: Knight dials only absolute unix:// sockets"
+            dialled = str(g["host"]).startswith("unix:///")
+            g["why"] = f"the Docker daemon {g['name']} at {g['host']} was not swept: {'its sweep ended in an error' if dialled else 'Knight dials only absolute unix:// sockets'}"
         elif row["id"] is not None and row["id"] != g["recorded_id"]:
             g["reported_id"] = row["id"]
             g["why"] = f"the Docker daemon {g['name']} at {g['host']} now reports id {row['id']}, not {g['recorded_id']}, the daemon this work ran on; that daemon cannot be reached"
         else:
             g["why"] = row["error"] or row.get("stopped_error") or row.get("left_why") or f"the Docker daemon {g['name']} at {g['host']} did not answer"
+            twin = next((r for r in rows if r["reached"] and r["id"] is not None and r["id"] == g["recorded_id"]), None)
+            if twin is not None:
+                g["why"] += f"; the Docker daemon {twin['name']} at {twin['host']} answered with the same id, which does not show that this one stopped (docs/engineering/known-gaps.md says what to do)"
         lines.append(g["why"])
     for r in rows:
         if r.get("second_sweep_skipped"):

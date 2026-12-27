@@ -3212,7 +3212,8 @@ def _open_tools_chain(flags: int) -> int | None:
 
 def in_use(now: datetime.datetime | None = None) -> list[str]:
     """Each engagement under the Knight home that may be using a tool, and why: open work (audit.open_work) or a run
-    credential not yet expired at `now` (by default the current time). A chain that does not verify counts too, since
+    credential not yet expired at `now` (by default the current time). Work from before an engagement's close does not
+    count. A chain that does not verify counts too, since
     Knight cannot tell from it that the engagement is idle. Empty when nothing is in use."""
     from knight import audit, paths
 
@@ -3231,7 +3232,10 @@ def in_use(now: datetime.datetime | None = None) -> list[str]:
             found.append(f"engagement {engagement}: its audit chain does not verify ({exc}), so Knight cannot tell "
                          "whether a tool is in use there")
             continue
-        work = [seq for seq, _ in audit.open_work(entries)]
+        # A close is refused while any work is open, so work from before it was over by the rule of that day. Read by
+        # today's rule it can be open again (audit.reached_by), and nothing can settle it in a closed engagement but a halt.
+        shut = audit.closed_entry(entries)
+        work = [seq for seq, _ in audit.open_work(entries) if shut is None or seq > shut["seq"]]
         if work:
             found.append(f"engagement {engagement} has open work: {'entry' if len(work) == 1 else 'entries'} "
                          f"{', '.join(map(str, work))}")

@@ -2554,6 +2554,52 @@ def test_an_unreachable_daemon_with_recorded_work_makes_the_halt_incomplete(home
     assert [e["seq"] for e in audit.open_starts(audit.read("lab-001"))] == [start["seq"]]
 
 
+def test_a_silent_daemon_is_not_reached_by_another_one_with_the_same_id(home, real_stop_containers, monkeypatch, capsys):
+    # Failed before: a halt matched work to the daemons it reached by their id alone. Two virtual machines copied from
+    # one report the same id, so when the one that ran the work was silent and the other answered, the halt said it was
+    # done, exited 0 and closed the work, while a tool could still run on the silent one.
+    desktop, _ = two_daemons(monkeypatch, re_down=True, re_id="desktop-1")
+    box = desktop.place("lab-001", "re")
+    start = started("knight-re", RE, "desktop-1")
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 1
+    entries = audit.read("lab-001")
+    assert [e["kind"] for e in entries[-2:]] == ["halt", "halt_incomplete"]
+    # The daemon that answered was swept all the same.
+    assert box.state == "killed" and {r["host"]: r["reached"] for r in entries[-2]["data"]["daemons"]} == {DESKTOP: True, RE: False}
+    why = (f"the Docker daemon knight-re at {RE} did not answer: {down(RE)}; the Docker daemon desktop-linux at {DESKTOP} answered with the "
+           "same id, which does not show that this one stopped (docs/engineering/known-gaps.md says what to do)")
+    assert entries[-1]["data"]["daemons"] == [{"name": "knight-re", "host": RE, "recorded_id": "desktop-1", "reported_id": None, "why": why, "entries": [start["seq"]]}]
+    assert f"INCOMPLETE: {why}" in capsys.readouterr().err
+    assert [e["seq"] for e in audit.open_starts(entries)] == [start["seq"]]
+
+
+def test_a_halt_that_could_not_read_the_chain_closes_no_work_on_a_socket_it_never_asked(home, real_stop_containers, monkeypatch):
+    # Failed before: a halt that could not read the chain swept the daemons Knight knows and ended INCOMPLETE, but its
+    # entry closed the work of any socket whose daemon has the id of one that answered. The next halt then found no
+    # open work, never asked that socket, said it was done and exited 0, while the tool ran on.
+    _, re = two_daemons(monkeypatch, re_configured=False, re_id="desktop-1")
+    box = re.place("lab-001", "re")
+    start = started("knight-re", RE, "desktop-1")
+    with monkeypatch.context() as held:
+        held.setattr(audit, "_sweep_entries", lambda engagement: ([], "another process holds the chain's lock"))
+        assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 1
+    [halt] = [e for e in audit.read("lab-001") if e["kind"] == "halt"]
+    assert [(r["host"], r["reached"], r["id"]) for r in halt["data"]["daemons"]] == [(DESKTOP, True, "desktop-1")] and box.state == "running"
+    assert [e["seq"] for e in audit.open_starts(audit.read("lab-001"))] == [start["seq"]]
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 0
+    assert box.state == "killed" and audit.open_starts(audit.read("lab-001")) == []
+
+
+def test_two_daemons_with_one_id_that_both_answer_are_both_swept_and_the_halt_is_complete(home, real_stop_containers, monkeypatch):
+    # A control, green before the change too: a halt always killed on every socket it knew.
+    desktop, re = two_daemons(monkeypatch, re_id="desktop-1")
+    here, there = desktop.place("lab-001", "re"), re.place("lab-001", "re")
+    started("knight-re", RE, "desktop-1")
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 0
+    assert here.state == there.state == "killed" and kinds()[-1] == "halt"
+    assert audit.open_starts(audit.read("lab-001")) == []
+
+
 def test_an_unreachable_daemon_holding_no_recorded_work_leaves_the_halt_complete(home, real_stop_containers, monkeypatch):
     # Docker Desktop and knight-re never run together, so one of them is down at every halt on a Mac: listed as not
     # reached, it makes a halt incomplete only when the chain holds work on it (docs/architecture.md, on halt).
@@ -2959,7 +3005,9 @@ def test_audit_verify_and_show_read_the_new_kinds(home, real_stop_containers, mo
 
 def test_open_work_closes_at_its_call_its_query_or_a_halt_that_reached_its_daemon():
     # What a halt must still reach: a start stays open until a call or an osint query names it, or a halt reached
-    # the daemon id it was recorded on; a halt or a start from an older Knight says nothing of daemons and closes.
+    # the daemon id it was recorded on; a halt or a start from an older Knight says nothing of daemons and closes. A
+    # daemon elsewhere with that id closes it only beside a recorded socket that answered as another daemon. Failed
+    # before: it closed it whatever the recorded socket said, and with no row for that socket at all.
     re = {"name": "knight-re", "host": RE, "id": "re-1"}
 
     def e(seq, kind, **data):
@@ -2972,7 +3020,17 @@ def test_open_work_closes_at_its_call_its_query_or_a_halt_that_reached_its_daemo
     ]
     assert [w["seq"] for w in audit.open_starts(entries)] == [2, 3]
     reached = e(7, "halt", daemons=[{"name": "elsewhere", "host": DESKTOP, "reached": True, "id": "re-1"}])
-    assert audit.open_starts([*entries, reached]) == []
+    assert [w["seq"] for w in audit.open_starts([*entries, reached])] == [2, 3]
+    elsewhere = reached["data"]["daemons"][0]
+    for own, still in [
+        ({"reached": False, "id": None}, [2, 3]),       # silent
+        ({"reached": False, "id": "re-1"}, [2, 3]),     # said who it is, and its kill failed
+        ({"reached": True, "id": "re-1"}, []),
+        ({"reached": True, "id": "re-2"}, []),          # another daemon stands at the socket now, and this one moved
+        ({"reached": False, "id": "re-2"}, []),
+    ]:
+        for rows in ([{"name": "knight-re", "host": RE, **own}, elsewhere], [elsewhere, {"name": "knight-re", "host": RE, **own}]):
+            assert [w["seq"] for w in audit.open_starts([*entries, e(7, "halt", daemons=rows)])] == still, own
     assert audit.open_starts([*entries, e(7, "halt")]) == []
 
 

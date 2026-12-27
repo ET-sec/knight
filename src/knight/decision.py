@@ -233,7 +233,7 @@ def open_claims(entries: list[dict[str, Any]], sha256: str | None = None) -> lis
     (audit.open_starts), so planning stays refused until a halt reaches
     that daemon or knight reconcile confirms the kill and writes a
     `slot_release` naming the start that holds the claim. A halt kills every container of the engagement on each
-    daemon it reaches, so it closes the claims whose recorded daemon id it reached,
+    daemon it reaches, so it closes the claims whose recorded daemon it reached (audit.reached_by),
     and every claim when it or the claim predates daemon records (audit.py).
     A claim on a daemon the halt did not reach stays open, so planning stays
     refused until a later halt reaches it or knight reconcile, once it

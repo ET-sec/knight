@@ -414,11 +414,11 @@ def test_an_open_start_on_knight_re_holds_the_vm_until_its_outcome_reconcile_or_
     # A start no outcome names holds the VM, whether its process lives or not: a live one runs, and a dead one's
     # container may still stand until knight reconcile settles it.
     assert vmstamp.holders(rows_of(started()), GENERATION) == [1]
-    reached = ("halt", {"daemons": [{"id": DAEMON, "reached": True}]})
+    reached = ("halt", {"daemons": [{"host": RE["host"], "id": DAEMON, "reached": True}]})
     for after in (ended(), ended(status=reconcile.ABANDONED), reached):
         assert vmstamp.holders(rows_of(started(), after), GENERATION) == [], after
     # An outcome that says a container may still run frees nothing, and nor does a halt that did not reach the VM.
-    missed = ("halt", {"daemons": [{"id": DAEMON, "reached": False}]})
+    missed = ("halt", {"daemons": [{"host": RE["host"], "id": DAEMON, "reached": False}]})
     for after in (ended(status=reconcile.ABANDONED, unstopped=True), missed):
         assert vmstamp.holders(rows_of(started(), after), GENERATION) == [1], after
 
