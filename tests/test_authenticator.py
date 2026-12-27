@@ -554,16 +554,25 @@ def test_a_refusal_must_come_from_the_page():
 
 
 def test_a_validator_that_crashes_is_a_refusal():
+    reached = []
+
     def boom(answer):
+        reached.append(answer["credential_id"])
         raise TypeError("a certificate library bug")
 
     r = relay.Relay("get", {"challenge": "x"}, "s", timeout=5, validate=boom)
     r.start()
     try:
-        assert request(r, "POST", f"/{r.token}/result", {"credential_id": "a"})[0] == 400
+        assert request(r, "POST", f"/{r.token}/result", from_the_page(r, "a"))[0] == 400
+        assert reached == ["a"], "the check itself was never asked"
         assert not r.claimed
     finally:
         r.stop()
+
+
+def from_the_page(r, credential_id):
+    """An answer the open page itself asked for: it names the page, and nothing else of it is good."""
+    return {"credential_id": credential_id, "client_data_json": passkey.b64url(json.dumps({"origin": r.origin}).encode())}
 
 
 def test_an_answer_still_being_checked_at_the_timeout_never_lands():
@@ -579,7 +588,7 @@ def test_an_answer_still_being_checked_at_the_timeout_never_lands():
 
     def open_browser(url):
         def go():
-            result["status"] = request(r, "POST", f"/{r.token}/result", {"credential_id": "late"})[0]
+            result["status"] = request(r, "POST", f"/{r.token}/result", from_the_page(r, "late"))[0]
         threading.Thread(target=go, daemon=True).start()
 
     worker = threading.Thread(target=lambda: result.setdefault("error", pytest.raises(passkey.PasskeyError, r.wait, open_browser)), daemon=True)
@@ -632,3 +641,49 @@ def test_wsl_is_warned(monkeypatch, tmp_path, capsys):
     assert "WSL" not in capsys.readouterr().err
     monkeypatch.setattr(authenticator, "PROC_VERSION", str(tmp_path / "missing"))
     authenticator.sign("browser", DOC, [auth.approver()], "s")
+
+
+def test_an_answer_made_on_another_local_page_is_not_taken():
+    """Another program's page on this machine can ask the same passkey over the same challenge; the passkey names the page
+    it was asked on, port and all, and while Knight's own page is open that must be Knight's own."""
+    auth = SoftAuthenticator()
+    approver = auth.approver()
+    r = relay.Relay("get", {"challenge": "x"}, "s", timeout=5, validate=lambda a: passkey.verify_assertion(a, DOC, [approver]))
+    r.start()
+    try:
+        at = f"/{r.token}/result"
+        for other in (f"http://localhost:{r.port + 1 if r.port < 65535 else 1024}", "http://localhost"):
+            assert request(r, "POST", at, auth.assertion(DOC, origin=other))[0] == 400
+        for broken in (None, 5, "%%%", passkey.b64url(b"not json"), passkey.b64url(b"[]"), passkey.b64url(b"\xff")):
+            assert request(r, "POST", at, {**auth.assertion(DOC, origin=r.origin), "client_data_json": broken})[0] == 400
+        assert not r.claimed
+        assert request(r, "POST", at, auth.assertion(DOC, origin=r.origin))[0] == 200
+    finally:
+        r.stop()
+
+
+def test_a_caller_that_says_nothing_is_let_go(monkeypatch):
+    monkeypatch.setattr(relay, "READ_SECONDS", 0.3, raising=False)
+    r = relay.Relay("get", {"challenge": "x"}, "s", timeout=5)
+    r.start()
+    try:
+        for said in (b"", f"POST /{r.token}/result HTTP/1.1\r\nHost: localhost:{r.port}\r\nOrigin: {r.origin}\r\nContent-Length: 9\r\n\r\n{{".encode()):
+            with relay.socket.create_connection(("127.0.0.1", r.port), timeout=5) as quiet:
+                quiet.sendall(said)
+                # The end of the connection, not an answer: read before the caller's own five seconds are over.
+                assert quiet.recv(64) == b""
+        assert not r.claimed
+    finally:
+        r.stop()
+
+
+def test_a_path_with_letters_beyond_ascii_is_not_found():
+    r = relay.Relay("get", {"challenge": "x"}, "s", timeout=5)
+    r.start()
+    try:
+        for start in ("GET /\xe9/", f"GET /{r.token}/\xe9", "POST /\xe9/result"):
+            with relay.socket.create_connection(("127.0.0.1", r.port), timeout=5) as sock:
+                sock.sendall(f"{start} HTTP/1.1\r\nHost: localhost:{r.port}\r\nContent-Length: 0\r\n\r\n".encode("latin-1"))
+                assert b" 404 " in sock.recv(200)
+    finally:
+        r.stop()

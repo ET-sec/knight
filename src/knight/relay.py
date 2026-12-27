@@ -18,8 +18,9 @@ that verifies, and stops.
 
 On Linux the browser is opened with `xdg-open` and the page address, so the
 one-time path shows in the process list, which other local users can read.
-Knowing it lets them load the page, never sign for it: only an answer that
-verifies against the command's challenge is taken. For `knight approver add`
+Knowing it lets them load the page, and end the wait with nothing signed,
+never sign for it: only an answer that verifies against the command's
+challenge, and that the passkey made on this very page, is taken. For `knight approver add`
 it would let them race a passkey of their own, which is why the command
 shows the new passkey's model, sync state and credential ID prefix and asks
 before using it.
@@ -41,9 +42,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from knight.output import terminal
-from knight.passkey import PasskeyError
+from knight.passkey import PasskeyError, page_origin
 
 TIMEOUT_SECONDS = 180
+# How long the page waits for a caller's next bytes, so a program that connects and says nothing holds no thread for long.
+READ_SECONDS = 10.0
 MAX_BODY = 64 * 1024
 
 PAGE = """<!doctype html>
@@ -201,6 +204,8 @@ class Relay:
         relay = self
 
         class Handler(BaseHTTPRequestHandler):
+            timeout = READ_SECONDS
+
             def log_message(self, *args: Any) -> None:
                 return
 
@@ -218,13 +223,17 @@ class Relay:
             def _ours(self) -> bool:
                 return self.headers.get("Host") == f"localhost:{relay.port}"
 
+            def _at(self, path: str) -> bool:
+                """Whether the request names `path`, which holds the one-time token, compared in constant time."""
+                return secrets.compare_digest(self.path.encode("latin-1", "replace"), path.encode("ascii"))
+
             def do_GET(self) -> None:
-                if not self._ours() or self.path != f"/{relay.token}/" or relay.claimed:
+                if not self._ours() or not self._at(f"/{relay.token}/") or relay.claimed:
                     return self._send(404)
                 self._send(200, relay.page, "text/html; charset=utf-8")
 
             def do_POST(self) -> None:
-                if not self._ours() or self.path != f"/{relay.token}/result":
+                if not self._ours() or not self._at(f"/{relay.token}/result"):
                     return self._send(404)
                 if relay.claimed:
                     return self._send(409)
@@ -248,6 +257,10 @@ class Relay:
                     if not secrets.compare_digest(str(body.get("page", "")), relay.page_token):
                         return self._send(400)
                 elif relay.validate is not None:
+                    # The verifier takes any port of localhost, since a stored signature is read long after its page is
+                    # gone. Here the page is open, so an answer asked for on another program's page is refused.
+                    if page_origin(body) != relay.origin:
+                        return self._send(400)
                     try:
                         relay.validate(body)
                     except Exception:

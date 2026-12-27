@@ -318,6 +318,16 @@ def auth_data(raw: bytes) -> AuthData:
     return AuthData(raw[:32], flags, counter, aaguid, cred_id, pub)
 
 
+def page_origin(answer: dict[str, Any]) -> str | None:
+    """The page an answer's client data says it was made on, before anything of the answer is verified, or None."""
+    try:
+        client = json.loads(unb64url(answer.get("client_data_json"), "clientDataJSON").decode("utf-8"))
+    except (PasskeyError, UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    origin = client.get("origin") if isinstance(client, dict) else None
+    return origin if isinstance(origin, str) else None
+
+
 def _client_data(raw: bytes, kind: str, challenge: bytes) -> dict[str, Any]:
     try:
         client = json.loads(raw.decode("utf-8"))
