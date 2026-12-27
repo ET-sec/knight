@@ -90,7 +90,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePath
 from typing import Any
 
-from knight import admission, anchor, audit, commitsvc, intake, osint, passkey, paths, queuestore, scope, signer, tokens
+from knight import admission, anchor, audit, commitsvc, intake, loot, osint, passkey, paths, queuestore, scope, signer, tokens
 from knight.output import terminal as t
 
 PAUSE_FOLDER = "pause"
@@ -397,7 +397,10 @@ def chain_lanes(entries: list[dict[str, Any]]) -> dict[str, str]:
                 for name in data["lanes"].split(","):
                     held.pop(name, None)
         elif reached and isinstance(lane, str) and LANE.fullmatch(lane):
-            target = data.get("target", data.get("subject"))
+            # An older chain names the target whole, and every later call of the lane is refused in this sentence.
+            target = loot.entry_text({"target": data.get("target", data.get("subject"))}, "target")
+            if any(word in held.get(lane, "") for word in (loot.TYPED, loot.UNSEARCHED)):
+                continue  # A second decoy's plain address beside a withheld one: the lane's flag may still say the first (LaneHolds.ensure).
             held[lane] = (f"lane {lane} stopped: a decoy was reached ({target}); it stays held ({DECOY_STOP}) until "
                           "knight continue")
     return held
@@ -438,7 +441,10 @@ class LaneHolds:
         with self._lock:
             if engagement in self._loaded:
                 return
-        found = {**chain_lanes(audit.entries(engagement)), **read_lanes(engagement)}
+        found, flagged = chain_lanes(audit.entries(engagement)), read_lanes(engagement)
+        # The flag's own sentence stands, but where the chain withholds the target: an older flag says it whole, so it is
+        # written anew below.
+        found.update({lane: why for lane, why in flagged.items() if not any(word in found.get(lane, "") for word in (loot.TYPED, loot.UNSEARCHED))})
         with self._lock:
             mine = self._held.setdefault(engagement, {})
             for lane, why in found.items():

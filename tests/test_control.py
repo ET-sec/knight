@@ -30,7 +30,7 @@ import pytest
 import fakebackend
 import knightd_fixtures as kf
 import pairfix
-from knight import audit, commitsvc, control, intake, knightd, passkey, paths, run, scope
+from knight import audit, commitsvc, control, intake, knightd, loot, passkey, paths, run, scope
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test", "short_home")
@@ -1077,6 +1077,59 @@ def test_the_chain_reopens_only_the_lanes_an_operator_continue_names():
     # A lane stopped again after a continue that reopened it is held again.
     again = entry(3, "lane_stopped", {"lane": "web", "target": "decoy.lab.test"})
     assert control.chain_lanes([decoy, entry(2, commitsvc.SCHED, {**after, "lanes": "web"}), again]).keys() == {"web"}
+
+
+# A chain written before a typed secret was withheld names a stop's target whole, and so does the lane flag of that time.
+# Every later call of the lane is refused in these words, so each wrote the secret into the chain anew until knight continue.
+OLD_STOP = "https://decoy.lab.test/?token=" + "KNIGHTCANARYOLD" + "0001"
+
+
+@pytest.mark.parametrize("seen", [("lane_stopped", {"lane": "web", "target": OLD_STOP}),
+                                  ("call", {"lane": "web", "target": OLD_STOP, "decoy": True, "status": "halted"}),
+                                  ("osint_query", {"subject": OLD_STOP, "decoy": True, "status": "refused"})], ids=["stop", "call", "lookup"])
+def test_a_held_lane_rebuilt_from_an_older_chain_never_says_a_secret_its_target_held(seen):
+    kind, data = seen
+    ((lane, why),) = control.chain_lanes([{"seq": 1, "kind": kind, "data": data}]).items()
+    assert "KNIGHTCANARY" not in why and why.startswith(f"lane {lane} stopped: a decoy was reached ({loot.TYPED})")
+    plain = {**data, ("subject" if "subject" in data else "target"): "decoy.lab.test"}
+    assert "(decoy.lab.test)" in control.chain_lanes([{"seq": 1, "kind": kind, "data": plain}])[lane]
+
+
+def test_an_older_lane_flag_that_says_a_secret_is_written_anew_from_the_chain():
+    old = f"lane web stopped: call 0 reached a flagged decoy ({OLD_STOP})"
+    kept = "lane scout stopped: call 3 reached a flagged decoy (decoy.lab.test)"
+    audit.append(ENG, "lane_stopped", {"lane": "web", "target": OLD_STOP})
+    audit.append(ENG, "lane_stopped", {"lane": "scout", "target": "decoy.lab.test"})
+    control.write_lanes(ENG, {"web": old, "scout": kept})
+    holds = control.LaneHolds()
+    holds.ensure(ENG)
+    for lanes in (holds.lanes(ENG), control.read_lanes(ENG)):
+        assert lanes.keys() == {"web", "scout"} and "KNIGHTCANARY" not in lanes["web"] and loot.TYPED in lanes["web"]
+        # A sentence with nothing to hide stays the flag's own, which names the call.
+        assert lanes["scout"] == kept
+
+
+def test_a_second_decoy_with_a_plain_address_does_not_bring_the_old_sentence_back():
+    # Two calls of one lane reach a decoy side by side, and the first typed a secret. The chain
+    # gave the last stop's plain sentence, nothing in it was withheld, and the flag's old one stood again.
+    audit.append(ENG, "call", {"lane": "web", "target": OLD_STOP, "decoy": True, "status": "refused"})
+    audit.append(ENG, "lane_stopped", {"lane": "web", "target": OLD_STOP})
+    audit.append(ENG, "call", {"lane": "web", "target": "decoy.lab.test", "decoy": True, "status": "refused"})
+    control.write_lanes(ENG, {"web": f"lane web stopped: call 0 reached a flagged decoy ({OLD_STOP})"})
+    holds = control.LaneHolds()
+    holds.ensure(ENG)
+    for lanes in (holds.lanes(ENG), control.read_lanes(ENG)):
+        assert lanes.keys() == {"web"} and "KNIGHTCANARY" not in lanes["web"], lanes
+
+
+def test_no_lane_is_lost_or_opened_whatever_the_flag_and_the_chain_hold():
+    audit.append(ENG, "lane_stopped", {"lane": "web", "target": OLD_STOP})
+    audit.append(ENG, "lane_stopped", {"lane": "ai", "target": loot.TYPED})
+    audit.append(ENG, "lane_stopped", {"lane": "osint", "target": None})
+    control.write_lanes(ENG, {"web": f"lane web stopped: call 0 reached a flagged decoy ({OLD_STOP})", "scout": loot.TYPED, "cloud": "why"})
+    holds = control.LaneHolds()
+    holds.ensure(ENG)
+    assert holds.lanes(ENG).keys() == control.read_lanes(ENG).keys() == {"web", "ai", "osint", "scout", "cloud"}
 
 
 # --- Every operator continue names the lanes it reopens, none when it reopens none ---------

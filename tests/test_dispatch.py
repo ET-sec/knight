@@ -3058,6 +3058,20 @@ def test_calls_nested_too_deep_end_the_run_at_its_next_renewal_and_set_off_no_pa
     assert not [e for e in audit.read("lab-001") if e["kind"] == "injection_suspected"]
 
 
+def test_the_rows_behind_a_call_nested_too_deep_are_printed(home, signed, tmp_path, capsys):
+    # The terminal's own search for a typed secret met the deep value once the batch had run, and the rows behind it
+    # were lost. The call is told apart before that now, and a search that raises says so in a line of its own.
+    path, public = signed
+    note: object = "deep-canary"
+    for _ in range(1500):
+        note = {"n": note}
+    batch = tmp_path / "calls.json"
+    batch.write_text(json.dumps([{**call("juice-shop.lab.test", n), "note": note} for n in range(2)]))
+    cli.main(["run", "--scope", str(path), "--pub", str(public), "--calls", str(batch)])
+    rows = [line for line in capsys.readouterr().out.splitlines() if "refused" in line[:14]]
+    assert [row.split()[0] for row in rows] == ["0", "1"] and all(run.TOO_DEEP in row for row in rows), rows
+
+
 @pytest.mark.parametrize("part", ["note", "target"])
 def test_a_deep_call_that_also_raises_out_of_its_lane_has_its_entry_too(monkeypatch, home, part):
     # The deep value may be the very word the entry names: it is left out first, and the fixed word goes in its place.

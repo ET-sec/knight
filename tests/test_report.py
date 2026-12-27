@@ -13435,6 +13435,24 @@ def test_the_starts_before_the_change_log_follow_their_own_lead(home, signed):
     assert all("started before the change log" not in line for line in lines[:before]), lines
 
 
+def test_an_older_stops_sentence_teaches_the_report_the_secret_its_later_call_typed(home, signed, docker, monkeypatch):
+    # The sentence of a lane stopped by an older Knight quotes the address whole. A later call that typed the
+    # same token bare has the fixed words put into that sentence, and they stand for its own text, so the report learns it.
+    from knight import loot
+
+    report = importlib.import_module("knight.report")
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    verified = scope.verify(*signed)
+    run.execute({**SCAN, "run_id": "good"}, verified, signed[1])
+    token = "KNIGHTCANARYOLD" + "0001"
+    why = f"lane {SCAN['lane']} stopped: call 0 reached a flagged decoy (https://lure.lab.test/own?token={token})"
+    run.write_record(run.Result("refused", {**SCAN, "run_id": "later", "inputs": {"path": token}}, reasons=[why]), {"lane_stopped": True})
+    said = last_call()["data"]["reasons"][0]
+    assert token not in said and loot.TYPED in said and f"({loot.TYPED})" not in said, said
+    model = report.build(ENGAGEMENT, verified, None, report.load_notes(NOTES))
+    assert token in {v.text for v in model.hidden if v.kind == report.UNCATALOGUED_KIND}
+
+
 @needs_opa
 @pytest.mark.parametrize("shown", ["lure.lab.test", "TYPED"], ids=["a plain target", "the fixed words"])
 def test_a_stopped_lanes_later_call_teaches_the_report_none_of_its_plain_inputs(shown, home, signed, docker, monkeypatch):

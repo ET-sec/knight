@@ -1176,8 +1176,10 @@ def _refused_inputs(reader: records.Reader, entries: list[dict[str, Any]], rende
         if call is not None and any(loot.TYPED in r for r in [*said, d.get("target"), d.get("profile")] if isinstance(r, str)):
             # The sentence alone may have shown a value to be a secret (loot.withhold), and it is gone from the sentence:
             # with none to be told by the call, every input is learned. The target and the profile are learned with them. The words in a
-            # stopped lane's sentence stand for another call's target (dispatch._named_at_decoy), so they teach nothing of this one.
-            withheld = loot.typed_secrets(call) or ([] if d.get("lane_stopped") else texts)
+            # stopped lane's sentence stand for another call's target (dispatch._named_at_decoy), so they teach nothing of this one, but
+            # where they stand for less than that whole target: an older sentence quotes it, and the words are this call's own there.
+            others = d.get("lane_stopped") and not any(loot.TYPED in r.replace(f"({loot.TYPED})", "") for r in said)
+            withheld = loot.typed_secrets(call) or ([] if others else texts)
             texts += [text for field in ("target", "profile") if d.get(field) == loot.TYPED for text in _keys_and_strings(call.get(field))]
         for text in texts:
             quoted = [q for q in dict.fromkeys((repr(text), paths.unplaced(repr(text)))) if any(q in r for r in said) or text in withheld]
