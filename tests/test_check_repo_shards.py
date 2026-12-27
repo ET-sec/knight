@@ -295,6 +295,43 @@ def test_a_shard_if_other_than_the_one_that_skips_it_on_a_pull_request_is_report
                              " change (scripts/check_repo.py shard_job)"]
 
 
+def _runs_everywhere(doc, shards=SHARDS, policy=True):
+    """ci.yml as it is once the shards run on a pull request too: no `if` on `shards`, and policy's first step without a skip."""
+    for shard in shards:
+        doc["jobs"][shard].pop("if")
+    if policy:
+        doc["jobs"]["policy"]["steps"][0] = check_repo_facts().gate_step(list(SHARDS), skips=False)
+
+
+def test_the_shards_may_run_on_a_pull_request_when_policy_wants_each_of_them_passed(shards):
+    """The workflow guard judges with main's copy of this check, so main has to take the new form before ci.yml has it.
+    Failed before: each shard differed from the template at `if`."""
+    assert shards(_runs_everywhere) == []
+
+
+@pytest.mark.parametrize("change, count", [
+    (lambda doc: _runs_everywhere(doc, policy=False), 1),
+    (lambda doc: _runs_everywhere(doc, shards=()), 1),
+    (lambda doc: _runs_everywhere(doc, shards=SHARDS[1:]), 5),
+    (lambda doc: _runs_everywhere(doc, shards=SHARDS[:1], policy=False), 1),
+], ids=["policy-still-lets-a-skip-through", "the-shards-still-skip", "one-shard-still-skips", "one-shard-runs-alone"])
+def test_the_two_forms_never_mix(shards, change, count):
+    errors = shards(change)
+    assert len(errors) == count, errors
+    assert all("first step of the policy job must be exactly this" in e or "differs from the shard template at if" in e for e in errors), errors
+
+
+@pytest.mark.parametrize("value", [SKIP_ON_PULL_REQUEST, "always()", "false", True, None])
+def test_with_the_shards_running_everywhere_an_if_on_one_is_refused_whatever_it_says(shards, value):
+    def one(doc):
+        _runs_everywhere(doc)
+        doc["jobs"]["unit-2"]["if"] = value
+
+    errors = shards(one)
+    assert any("first step of the policy job must be exactly this" in e for e in errors), errors
+    assert sum("differs from the shard template at if" in e for e in errors) == len(SHARDS) - (value == SKIP_ON_PULL_REQUEST), errors
+
+
 @pytest.mark.parametrize("change", [
     {"continue-on-error": True},
     {"continue-on-error": "${{ true }}"},

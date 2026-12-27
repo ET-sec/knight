@@ -3640,7 +3640,8 @@ SHARD_MODULE = re.compile(r"tests/[A-Za-z0-9_/]+\.py")
 SHARD_STEP_ID = "pytest"
 # Until the debut each shard skips on a pull request through this one `if`, fixed in value (owner, 2026-11-05, the
 # Actions minutes trim); the policy job's gate step passes a pull request only when every shard was skipped
-# (scripts/facts.py gate_step), so a shard that ran and failed there still fails it.
+# (scripts/facts.py gate_step), so a shard that ran and failed there still fails it. The other form accepted has no `if` on
+# any shard, which then runs on every event (scripts/facts.py shards_skip).
 SHARD_IF = "github.event_name != 'pull_request'"
 SHARD_JOB = {"runs-on": "ubuntu-latest",
              "outputs": {"collected": f"${{{{ steps.{SHARD_STEP_ID}.outputs.collected }}}}"}, "if": SHARD_IF}
@@ -3724,10 +3725,11 @@ def is_test_module(name: str) -> bool:
 
 
 def shard_job(policy: dict, number: int, count: int, modules: list[str],
-              setup: tuple[dict, ...] | None = None) -> dict | str:
+              setup: tuple[dict, ...] | None = None, skips: bool = True) -> dict | str:
     """The one job unit test shard `number` of `count` may be: the `setup` steps, by default this repository's
     shard_setup, each action at the ref the policy job pins, then one pytest step over `modules`, with the
-    timeout-minutes SHARD_SHAPES gives `count` (None for a count it does not hold). Only the module list differs from
+    timeout-minutes SHARD_SHAPES gives `count` (None for a count it does not hold), and SHARD_IF only where the shards
+    skip on a pull request (`skips`, scripts/facts.py shards_skip). Only the module list differs from
     shard to shard. The policy job's own setup steps must equal `setup` too; a string names one it lacks, has twice, or
     has changed."""
     steps = []
@@ -3747,8 +3749,10 @@ def shard_job(policy: dict, number: int, count: int, modules: list[str],
     run = " ".join([*SHARD_RUN, *modules])
     steps.append({"name": f"Python unit tests, shard {number} of {count}", "id": SHARD_STEP_ID, "env": dict(SHARD_ENV),
                   "run": run})
-    return {**SHARD_JOB, "timeout-minutes": SHARD_SHAPES.get(count), "outputs": dict(SHARD_JOB["outputs"]),
-            "steps": steps}
+    job = {**SHARD_JOB, "timeout-minutes": SHARD_SHAPES.get(count), "outputs": dict(SHARD_JOB["outputs"]), "steps": steps}
+    if not skips:
+        del job["if"]
+    return job
 
 
 def shard_shape(shards: list[str], jobs: dict) -> tuple[int | None, str | None]:
@@ -3827,7 +3831,7 @@ def check_shards(errors: list[str], tree: facts.Tree | None = None) -> None:
                 or not all(SHARD_MODULE.fullmatch(w) and is_test_module(w) for w in files)):
             errors.append(f"{CI}: shard {shard} runs pytest some other way; a shard runs `{' '.join(SHARD_RUN)}` followed only by test modules")
             continue
-        want = shard_job(ci["jobs"][facts.GATE], int(shard.split("-")[1]), len(shards), files, setup)
+        want = shard_job(ci["jobs"][facts.GATE], int(shard.split("-")[1]), len(shards), files, setup, facts.shards_skip(ci))
         if isinstance(want, str):
             errors.append(want)
             return

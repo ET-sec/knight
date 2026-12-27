@@ -322,6 +322,27 @@ def test_the_gate_script_on_a_pull_request_passes_only_when_every_shard_was_skip
         assert _gate_script(facts, ["10", "10", "5", "3", "2"], None, event) == 0, event
 
 
+def test_the_gate_script_of_shards_that_run_everywhere_passes_no_skip_on_any_event() -> None:
+    """The form where the shards run on a pull request too: the script reads no event, so nothing about one lets a shard through."""
+    facts = facts_module()
+    step = facts.gate_step(list(SHARDS), floor=30, skips=False)
+    assert "EVENT_NAME" not in step["env"] and "skipped" not in step["run"] and "EVENT_NAME" not in step["run"]
+    assert "skipped" not in step["name"] and step["run"].count("exit 1") == 2 * len(SHARDS) + 1 and "exit 0" not in step["run"]
+
+    def ended(results: list[str], counts: list[str]) -> int:
+        env = {"PATH": os.environ.get("PATH", ""), "EVENT_NAME": "pull_request"}
+        for shard, count, result in zip(SHARDS, counts, results, strict=True):
+            env[facts.result_variable(shard)], env[facts.collected_variable(shard)] = result, count
+        return subprocess.run(["bash", "-e", "-c", step["run"]], env=env, capture_output=True, text=True, timeout=30, check=False).returncode
+
+    passed, counts = ["success"] * len(SHARDS), ["10", "10", "5", "3", "2"]
+    assert ended(passed, counts) == 0
+    assert ended(SKIPPED, [""] * len(SHARDS)) == 1 and ended(passed, ["10", "10", "5", "3", "1"]) == 1
+    for result in ("skipped", "failure", "cancelled", ""):
+        for i in range(len(SHARDS)):
+            assert ended([*passed[:i], result, *passed[i + 1:]], counts) == 1, (result, i)
+
+
 def test_the_gate_script_passes_only_a_whole_count_at_or_over_the_floor(tmp_path: Path) -> None:
     facts = facts_module()
     assert _gate_script(facts, ["10", "10", "5", "3", "2"]) == 0

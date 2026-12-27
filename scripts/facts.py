@@ -550,8 +550,11 @@ def run(fix: bool = False, tag: bool = False) -> list[str]:
 # GitHub merge protection doesn't change"). Until the debut the shards skip on a pull request (owner, 2026-11-05, the
 # Actions minutes trim), and there the first step passes only when every shard was skipped.
 GATE = "policy"
-GATE_STEP_NAME = ("Every unit test shard this job needs passed, and between them they ran at least the floor of tests,"
-                  " or on a pull request every shard was skipped")
+GATE_STEP_NAME = "Every unit test shard this job needs passed, and between them they ran at least the floor of tests"
+GATE_STEP_NAME_SKIPS = GATE_STEP_NAME + ", or on a pull request every shard was skipped"
+# Two forms of the shards and this step are accepted while the shards come to run on every pull request: the one above, and the
+# one where no shard has an `if` and the step wants each of them passed on every event (`shards_skip`). The workflow guard
+# judges with main's copy, so this widening merges first, and the change to ci.yml narrows it to the second form.
 # The one place the gate step reads the event that started the run, through its own env, since a job or workflow env
 # is refused. Each shard skips on that event through scripts/check_repo.py SHARD_JOB's one `if`.
 GATE_EVENT_VARIABLE = "EVENT_NAME"
@@ -618,11 +621,20 @@ def collected_floor(tree: Tree | None = None) -> int:
     return value
 
 
-def gate_step(needs: list[str], floor: int | None = None) -> dict:
-    """The one first step the policy job may have when it needs other jobs, with the floor from FLOOR_FILE unless
-    one is given.
+def shards_skip(ci: dict) -> bool:
+    """Whether the shards the policy job needs are of the form that skips on a pull request: one of them has an `if`. Then every
+    one must have that `if`, and the gate step its pull request branch; with no `if` on any, the step has no such branch.
+    So the two forms never mix, and one shard that skips alone is refused in either."""
+    jobs = ci.get("jobs") or {}
+    return any(isinstance(jobs.get(j), dict) and "if" in jobs[j] for j in gate_needs(ci))
 
-    On a pull request, where each shard skips, the step reads only the results: each line fails it unless that job's
+
+def gate_step(needs: list[str], floor: int | None = None, skips: bool = True) -> dict:
+    """The one first step the policy job may have when it needs other jobs, with the floor from FLOOR_FILE unless
+    one is given. Without `skips`, for shards that run on every event (`shards_skip`), it reads no event and has only the
+    lines that want each shard passed and the floor met.
+
+    With it, on a pull request, where each shard skips, the step reads only the results: each line fails it unless that job's
     result is exactly skipped, so a shard that ran and failed, was cancelled or even passed fails it, and only when
     every one was skipped does it print GATE_PULL_REQUEST_NOTE and pass. On every other event each result line fails
     the step unless that job's result is exactly success, so failure, cancelled and skipped all fail it. Each count line
@@ -632,10 +644,12 @@ def gate_step(needs: list[str], floor: int | None = None) -> dict:
     pytest's options or a conftest.py that deselects tests cannot pass unseen."""
     if floor is None:
         floor = collected_floor()
-    run = f'if [ "${GATE_EVENT_VARIABLE}" = {GATE_PULL_REQUEST} ]; then\n'
-    run += "".join(f'  test "${result_variable(j)}" = skipped || {{ echo "{j} ended ${result_variable(j)} on a pull'
-                   ' request, where every unit test shard is skipped"; exit 1; }\n' for j in needs)
-    run += f'  echo "{GATE_PULL_REQUEST_NOTE}"\n  exit 0\nfi\n'
+    run = ""
+    if skips:
+        run += f'if [ "${GATE_EVENT_VARIABLE}" = {GATE_PULL_REQUEST} ]; then\n'
+        run += "".join(f'  test "${result_variable(j)}" = skipped || {{ echo "{j} ended ${result_variable(j)} on a pull'
+                       ' request, where every unit test shard is skipped"; exit 1; }\n' for j in needs)
+        run += f'  echo "{GATE_PULL_REQUEST_NOTE}"\n  exit 0\nfi\n'
     run += "".join(f'test "${result_variable(j)}" = success || {{ echo "{j} ended ${result_variable(j)}, not success"; exit 1; }}\n'
                    for j in needs)
     run += "".join(f'[[ "${collected_variable(j)}" =~ ^(0|[1-9][0-9]{{0,8}})$ ]] || {{ echo "{j} published no count of'
@@ -643,10 +657,10 @@ def gate_step(needs: list[str], floor: int | None = None) -> dict:
     run += f"total=$(({' + '.join(collected_variable(j) for j in needs)}))\n"
     run += (f'test "$total" -ge {floor} || {{ echo "the shards ran $total tests between them, fewer than the floor of'
             f' {floor} in {FLOOR_FILE}"; exit 1; }}\n')
-    env = {GATE_EVENT_VARIABLE: "${{ github.event_name }}"}
+    env = {GATE_EVENT_VARIABLE: "${{ github.event_name }}"} if skips else {}
     env.update({result_variable(j): f"${{{{ needs.{j}.result }}}}" for j in needs})
     env.update({collected_variable(j): f"${{{{ needs.{j}.outputs.collected }}}}" for j in needs})
-    return {"name": GATE_STEP_NAME, "env": env, "run": run}
+    return {"name": GATE_STEP_NAME_SKIPS if skips else GATE_STEP_NAME, "env": env, "run": run}
 
 
 def gate_errors(ci: dict, tree: Tree | None = None) -> list[str]:
@@ -654,8 +668,8 @@ def gate_errors(ci: dict, tree: Tree | None = None) -> list[str]:
 
     A job skipped because a job it needs failed reports a skipped check, and GitHub counts a skipped required check
     as passed, so without `if: always()` a failed shard would let a pull request through. The first step is held to
-    `gate_step` exactly, with the floor FLOOR_FILE holds, so no line can be dropped, softened or skipped and the floor
-    in ci.yml cannot drift from the file; its pull request branch, which passes only when every shard was skipped, is
+    `gate_step` exactly, in the form the shards have (`shards_skip`), with the floor FLOOR_FILE holds, so no line can be
+    dropped, softened or skipped and the floor in ci.yml cannot drift from the file; its pull request branch, which passes only when every shard was skipped, is
     held with the rest, so a shard that ran and failed on a pull request still fails it. The policy job sets only
     GATE_KEYS and runs on
     ubuntu-latest, so no container, service or matrix runs the gate step another way, and the workflow's token stays
@@ -703,13 +717,14 @@ def gate_errors(ci: dict, tree: Tree | None = None) -> list[str]:
         errors.append(f"ci.yml: the {GATE} job runs on {job.get('runs-on')}; it runs on {GATE_RUNNER}, as the shards do")
     steps = job.get("steps") or []
     try:
-        want = gate_step(needs, collected_floor(tree))
+        skips = shards_skip(ci)
+        want = gate_step(needs, collected_floor(tree), skips)
     except FactError as exc:
         return [*errors, str(exc)]
     if not steps or steps[0] != want:
         errors.append(f"ci.yml: the first step of the {GATE} job must be exactly this, so it fails unless every job it"
                       f" needs ended in success and between them they ran at least the floor of tests in {FLOOR_FILE},"
-                      " or on a pull request every one was skipped:"
+                      f"{' or on a pull request every one was skipped' if skips else ' on every event'}:"
                       f"\n{yaml.safe_dump([want], sort_keys=False, width=200)}")
     return errors
 

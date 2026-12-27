@@ -351,8 +351,8 @@ def test_the_ruleset_may_require_the_workflow_guard_check(repo, monkeypatch):
 GATED = """\
 permissions: {contents: read}
 jobs:
-  unit-1: {}
-  unit-2: {}
+  unit-1: {if: "github.event_name != 'pull_request'"}
+  unit-2: {if: "github.event_name != 'pull_request'"}
   policy:
     needs: [unit-1, unit-2]
     if: always()
