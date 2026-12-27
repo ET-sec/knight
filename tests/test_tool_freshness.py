@@ -1174,6 +1174,28 @@ def test_the_scan_budget_and_the_step_timeouts_fit_inside_the_job():
     assert issue_job["if"] == "always()"
 
 
+OFF_WORDS = "switched off in this repository"
+TIMER_OUT = "Its daily timer is out of the file until the maintainer puts it back"
+
+
+def test_the_workflow_has_a_daily_timer_exactly_when_no_page_says_it_is_switched_off():
+    # The pages say the workflow is switched off, and only the file can make that true: with a timer in it, a public
+    # repository starts it every day whatever the pages say. So a timer and a page that says "switched off" never stand
+    # together, and docs/tool-freshness.md says the timer is out exactly when it is.
+    import yaml
+    wf = yaml.safe_load((REPO / ".github/workflows/tool-freshness.yml").read_text())
+    triggers = wf.get("on", wf.get(True))
+    assert "workflow_dispatch" in triggers
+    timer = "schedule" in triggers
+    pages = [REPO / "AGENTS.md", *sorted((REPO / "docs").rglob("*.md"))]
+    saying = [p.relative_to(REPO).as_posix() for p in pages if OFF_WORDS in p.read_text(encoding="utf-8")]
+    page = (REPO / "docs" / "tool-freshness.md").read_text(encoding="utf-8")
+    assert not (timer and saying), saying
+    assert (TIMER_OUT in page) == (not timer)
+    gaps = (REPO / "docs" / "engineering" / "known-gaps.md").read_text(encoding="utf-8")
+    assert ("| Nobody is told when a pinned tool falls behind or a hole is found in it |" in gaps) == (not timer)
+
+
 def test_a_cancelled_check_job_is_reported_on_the_issue(monkeypatch, tmp_path):
     code, fake = run_issue(monkeypatch, tmp_path, [issue(7)], report([row()]), check_result="cancelled")
     assert code == 1

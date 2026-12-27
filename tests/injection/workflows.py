@@ -17,7 +17,7 @@ from typing import Any
 
 import yaml
 
-# The only triggers a workflow other than ci.yml may have, as tool-freshness.yml has.
+# The only triggers a workflow other than ci.yml may have, as image-arch.yml has.
 SCHEDULED = frozenset({"schedule", "workflow_dispatch"})
 EXPRESSION = re.compile(r"\$\{\{.*?\}\}", re.DOTALL)
 # The event that started the run, as an expression reads it: its name, any field of its payload, the branches a pull

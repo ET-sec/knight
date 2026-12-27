@@ -21,7 +21,7 @@ failed still fails it.
 The count alone would miss a check that comes from another workflow, since a
 pull request waits on every workflow it triggers. So these tests also hold
 every other workflow to the triggers `schedule` and `workflow_dispatch`, as
-.github/workflows/tool-freshness.yml has, apart from the one file
+.github/workflows/image-arch.yml has, apart from the one file
 .github/workflows/workflow-guard.yml, which GitHub runs from main on
 pull_request_target and scripts/check_repo.py holds byte for byte, and keep ci.yml's jobs from being
 switched on or off by the event that started the run, the daily schedule

@@ -5406,7 +5406,7 @@ def test_decisions_0016_notes_the_platforms_family() -> None:
 NUCLEI_IDLE = (
     "idle image folder",
     "no `tool.lock`",
-    "daily tool freshness job builds",
+    "tool freshness job, which is switched off in this repository for now, builds",
     "`knight run` refuses it",
     "never executed",
     "Nothing runs nuclei, not even a test",

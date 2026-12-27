@@ -261,7 +261,7 @@ Regulatory note: retailers that take cards fall under Payment Card Industry Data
 | AML.T0051.001 in CI and SaaS | ai, cicd | P5 | See [agent-attacks.md](agent-attacks.md) |
 | AML.T0115.002 | mcp | P5 | `mcp-fuzz` sees a change within a run and between two runs of the same engagement; see [mcp-compromise.md](mcp-compromise.md) |
 
-Knight's own exposure: Grype scans every image Knight builds, and each pinned image that runs as it is, once a day ([../tool-freshness.md](../tool-freshness.md)).
+Knight's own exposure: Grype scans every image Knight builds, and each pinned image that runs as it is, in the tool freshness workflow, which is switched off in this repository for now ([../tool-freshness.md](../tool-freshness.md)); `knight tools scan` scans Knight's own images and the installed tools on your machine.
 
 ## Summary map
 

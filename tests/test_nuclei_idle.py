@@ -1,5 +1,5 @@
 """The idle nuclei image folder: a pinned image folder with no tool lock, no trust row and no
-profile, which only the daily tool freshness job builds. Nothing here builds, pulls or runs the image."""
+profile, which only the tool freshness job builds. Nothing here builds, pulls or runs the image."""
 
 import datetime
 import importlib.util
@@ -89,7 +89,7 @@ def test_a_tool_lock_in_the_nuclei_folder_is_a_lock_problem(tmp_path):
 
 
 def test_the_consent_screen_lists_no_nuclei_folder():
-    # The daily tool freshness job builds every Dockerfile folder pins.build_files finds, and the pin check holds
+    # The tool freshness job builds every Dockerfile folder pins.build_files finds, and the pin check holds
     # each one to a Dependabot line; the nuclei folder is one of them.
     pins = _pins()
     assert ("containers/nuclei", "containers/nuclei/Dockerfile") in pins.build_files(ROOT)

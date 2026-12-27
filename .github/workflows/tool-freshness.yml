@@ -1,6 +1,6 @@
 name: tool-freshness
 
-# Daily: find every pinned image and tool version (scripts/pins.py), compare
+# When a person starts it: find every pinned image and tool version (scripts/pins.py), compare
 # each with upstream, build each folder with a Dockerfile and scan the image it
 # builds (a folder with a tool.lock is first staged through Knight's verified
 # fetch), scan each pinned image that runs as it is, with Grype, for Critical
@@ -8,8 +8,10 @@ name: tool-freshness
 # freshness" current. It never changes a pin and never merges anything: a bump
 # is a pull request that the lab tests and a human review (docs/tool-freshness.md).
 on:
-  schedule:
-    - cron: "41 6 * * *"
+  # The daily timer is out until the maintainer puts it back, so this runs only when a person starts it
+  # (Actions, tool-freshness, Run workflow). To put it back, add `schedule:` with `- cron: "41 6 * * *"` above
+  # workflow_dispatch, in the same commit that takes out the pages' sentences that say the workflow is switched
+  # off; tests/test_tool_freshness.py fails while the file and the pages disagree.
   workflow_dispatch:
 
 permissions: {}

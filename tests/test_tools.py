@@ -377,7 +377,7 @@ def test_knight_tools_list_names_a_grandfathered_tools_milestone(capsys, monkeyp
     assert rows["playwright"]["grandfathered"] == "M4" and rows["nmap"]["grandfathered"] is None
 
 
-# nuclei stays idle. Its image folder is pinned and only the daily tool freshness job builds
+# nuclei stays idle. Its image folder is pinned and only the tool freshness job builds
 # it; the catalog keeps it grandfathered until M6, so knight run refuses a call to it before the gate is asked, no
 # profile runs it, the advisor's menu leaves it out and knight tools build builds nothing for it. Passes before and
 # after the folder arrives, and for the grandfather list: a loadable profile is handed in, so the profile is not what

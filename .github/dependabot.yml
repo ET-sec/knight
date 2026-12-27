@@ -6,7 +6,8 @@ version: 2
 # other entry. The grouping saves GitHub Actions minutes, since each pull request
 # runs CI.
 # The image pins inside profiles/*.yaml are not a format Dependabot reads; the
-# daily tool-freshness workflow covers them.
+# tool-freshness workflow covers them when it runs, and its daily timer is out
+# for now (docs/engineering/known-gaps.md).
 updates:
   - package-ecosystem: github-actions
     directory: /
