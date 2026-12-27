@@ -132,11 +132,11 @@
       }
     },
     "standards": {
-      "description": "A web finding's shape is $defs/standards_web, or $defs/standards_access or $defs/standards_upgrade for the finding a swap or an upgrade call of the sign-in tool files (its type names it), an ai finding's $defs/standards_ai, an mcp finding's $defs/standards_mcp or $defs/standards_mcp_fuzz for a type Knight's own MCP client's records gave, a scout finding's $defs/standards_scout; the lane branches below apply them.",
+      "description": "A web finding's shape is $defs/standards_web, or $defs/standards_access, $defs/standards_upgrade or $defs/standards_race for the finding a swap or an upgrade call of the sign-in tool or a race call files (its type names it), an ai finding's $defs/standards_ai, an mcp finding's $defs/standards_mcp or $defs/standards_mcp_fuzz for a type Knight's own MCP client's records gave, a scout finding's $defs/standards_scout; the lane branches below apply them.",
       "type": "object"
     },
     "severity": {
-      "description": "A web finding's shape is $defs/severity_web, or $defs/severity_access or $defs/severity_upgrade for the finding a swap or an upgrade call of the sign-in tool files, an ai finding's $defs/severity_ai, an mcp finding's $defs/severity_mcp or $defs/severity_mcp_fuzz for a type Knight's own MCP client's records gave, a scout finding's $defs/severity_scout; the lane branches below apply them.",
+      "description": "A web finding's shape is $defs/severity_web, or $defs/severity_access, $defs/severity_upgrade or $defs/severity_race for the finding a swap or an upgrade call of the sign-in tool or a race call files, an ai finding's $defs/severity_ai, an mcp finding's $defs/severity_mcp or $defs/severity_mcp_fuzz for a type Knight's own MCP client's records gave, a scout finding's $defs/severity_scout; the lane branches below apply them.",
       "type": "object"
     },
     "evidence_excerpt": {
@@ -291,6 +291,9 @@
                 "type": "null"
               },
               "variant": {
+                "type": "null"
+              },
+              "race": {
                 "type": "null"
               }
             }
@@ -604,6 +607,9 @@
               },
               "variant": {
                 "type": "null"
+              },
+              "race": {
+                "type": "null"
               }
             }
           }
@@ -680,7 +686,8 @@
                   "enum": [
                     "web.access_control",
                     "web.websocket_origin",
-                    "web.business_logic"
+                    "web.business_logic",
+                    "web.race_condition"
                   ]
                 }
               }
@@ -867,6 +874,71 @@
               },
               "param": {
                 "type": "null"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "standards"
+        ],
+        "properties": {
+          "lane": {
+            "const": "web"
+          },
+          "standards": {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "web.race_condition"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "standards": {
+            "$ref": "#/$defs/standards_race"
+          },
+          "severity": {
+            "$ref": "#/$defs/severity_race"
+          },
+          "evidence_excerpt": {
+            "type": "null"
+          },
+          "attack": {
+            "type": "null"
+          },
+          "basis": {
+            "const": "observed"
+          },
+          "location": {
+            "properties": {
+              "path_truncated": {
+                "type": "boolean",
+                "const": false
+              },
+              "method": {
+                "enum": [
+                  "POST",
+                  "PUT",
+                  "PATCH",
+                  "DELETE"
+                ]
+              },
+              "param": {
+                "type": "null"
+              },
+              "scheme": {
+                "const": "http"
               }
             }
           }
@@ -1198,7 +1270,8 @@
                   "enum": [
                     "web.access_control",
                     "web.websocket_origin",
-                    "web.business_logic"
+                    "web.business_logic",
+                    "web.race_condition"
                   ]
                 }
               }
@@ -1873,6 +1946,51 @@
         },
         "reached_by": {
           "const": "step_left_out"
+        }
+      }
+    },
+    "standards_race": {
+      "description": "The race condition finding, a web finding a race call of the replay tool files: its type, CWE 362, the uses the signed call says the action allows, and the scan's finding whose request it raced. That finding is another weakness, and neither one's verdict moves the other's.",
+      "type": "object",
+      "required": [
+        "type",
+        "cwe",
+        "limit",
+        "scan_finding"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "web.race_condition"
+        },
+        "cwe": {
+          "const": 362
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9
+        },
+        "scan_finding": {
+          "type": "string",
+          "pattern": "^F-[0-9a-f]{24}$"
+        }
+      }
+    },
+    "severity_race": {
+      "description": "The race condition finding has no scanner risk. Its measure is what a won burst took: more uses than the action allows.",
+      "type": "object",
+      "required": [
+        "scale",
+        "taken"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scale": {
+          "const": "race_condition"
+        },
+        "taken": {
+          "const": "above_the_limit"
         }
       }
     },
@@ -2876,6 +2994,40 @@
             "source_entry": {
               "type": "integer",
               "minimum": 0
+            }
+          }
+        },
+        "race": {
+          "description": "Set only in a block a verdict on the race condition finding filled: the entry of the race call it rests on, the entry of every finished burst it counted, in chain order, the number of clean bursts that dropped a race that day, and the SHA-256 of the table's race part it was judged by, with no replay. run_id, chain_seq and evidence_sha256 are the first one's, which findings.problems() holds.",
+          "type": "object",
+          "required": [
+            "source_entry",
+            "bursts",
+            "clean_needed",
+            "criteria_sha256"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "source_entry": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "bursts": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 1000,
+              "items": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "clean_needed": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "criteria_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
             }
           }
         },

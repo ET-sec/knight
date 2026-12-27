@@ -1,7 +1,9 @@
 """The live test: a replay that changes data runs only with its own signature and leaves one change log entry per send.
 
 The finding it resends is hand built, not found by a scan. ZAP's active scan under the lab-1 policy sends only GET requests (docs/SAFETY.md),
-so no real scan of the lab leaves a finding the send profile takes. `seed_finding` writes a finished zap/active call into
+and the API scan, whose findings the send profile takes too, is not run here, so this test shows the
+send and not the way to it (tests/test_replay.py test_a_person_walks_from_an_api_scan_to_a_send_and_a_race_by_the_commands
+walks that on stand-ins). `seed_finding` writes a finished zap/active call into
 the engagement's chain with a report built here by hand in the shape ZAP writes, holding one alert seen with POST at
 /api/BasketItems, and the run loop's own record writer seals it as it seals a real scan. Nothing in this file claims a
 scan found it.
@@ -184,11 +186,10 @@ def test_the_signed_send_on_knight_net_runs_once_and_leaves_one_change_and_its_a
 # 8. The race on the guarded action (the gift card redeem, the same steps under one lock), signed, is judged
 #    `not_reproduced`: exactly one copy took the use and every other was refused.
 #
-# As for the send above, each finding is hand built: ZAP's active scan sends only GET requests, and the state profiles
-# take a finding from that scan alone, so no scan leaves one they take. apishop's API scan does report both actions,
-# from the SQL its lookup joins, but as zap/api findings, which the race profile refuses as the send profile does.
-# Nothing records a race verdict yet (that path through findings.py is not built), so the test calls the judge itself
-# on the replies the chain vouches for, and each finding stays a candidate.
+# As for the send above, each of these findings is hand built, as one of ZAP's active scan. Test 10 at the end of the file
+# starts from a real API scan of apishop, whose findings the state profiles take.
+# A finished race files a finding of its own, so 7 and 8 then run knight verify, which judges it on the
+# replies the chain vouches for and sends nothing, and the finding the request came from stays the candidate it was.
 #
 # apishop is a service of the lab's `api` profile on the lanes daemon, which on the CI stand-in is knight-net's daemon
 # too. On macOS knight-net is its own machine, where apishop is not started, so these three skip there. A code is good
@@ -251,6 +252,18 @@ def replies_of(eng: str, run_id: str) -> list[dict[str, Any]]:
     _head, vouched = records.open(eng).vouched_records(statuses=("done",), run_id=run_id)
     (body,) = [body for _entry, data, body in vouched if data.get("tool") == "replay"]
     return body["responses"]
+
+
+def judged_race(eng: str, keys: list[str], found: dict[str, Any], *, exits: int) -> dict[str, Any]:
+    """The race's own finding once `knight verify` judged it, which made no call and left finding `found` as it was."""
+    before = len([e for e in audit.entries(eng) if e["kind"] in ("call", "call_started")])
+    (raced,) = [f for f in findings.collect(eng) if findings.judged_kind(f) is findings.RACE_KIND]
+    assert raced["standards"]["scan_finding"] == found["id"]
+    assert cli.main(["verify", eng, *keys, "--run-id", "m3b15-judge", "--finding", raced["id"]]) == exits
+    assert len([e for e in audit.entries(eng) if e["kind"] in ("call", "call_started")]) == before
+    now = {f["id"]: f for f in findings.collect(eng)}
+    assert now[found["id"]] == found
+    return now[raced["id"]]
 
 
 @pytest.fixture(scope="module")
@@ -326,8 +339,8 @@ def test_the_race_on_the_weak_redeem_is_refused_unsigned_and_signed_is_judged_a_
     # It rests on the shop's own count too, which the row names and the harness passed.
     assert "and the action's uses went from" in verdict.reason, verdict.reason
     assert verdict.criteria_sha256 == web.race_table().sha256
-    # Nothing records a race verdict yet, so the finding is still the candidate it was.
-    assert {f["id"]: f["status"] for f in findings.collect(eng)}[found["id"]] == "candidate"
+    raced = judged_race(eng, keys, found, exits=0)
+    assert raced["status"] == "verified" and verdict.reason in raced["verification"]["reason"], raced["verification"]
 
 
 def test_the_race_on_the_guarded_redeem_takes_one_use_and_is_judged_not_a_race(race_net, tmp_path):
@@ -352,6 +365,10 @@ def test_the_race_on_the_guarded_redeem_takes_one_use_and_is_judged_not_a_race(r
     verdict = web.judge_race(found, replies, copies=COPIES, limit=1, request_sha256=logged["change"]["request_sha256"])
     assert (verdict.result, verdict.successes) == ("not_reproduced", 1), verdict.reason
     assert "and the action's uses went from" in verdict.reason, verdict.reason
+    # One clean burst drops nothing: the race was not shown, and its finding stays a candidate.
+    assert judged_race(eng, keys, found, exits=1)["status"] == "candidate"
+    (written,) = [e for e in audit.entries(eng) if e["kind"] in findings.VERDICTS]
+    assert written["kind"] == "finding_replay_inconclusive" and written["data"]["reason"].startswith("not shown in 1 burst; ")
 
 
 # 9. The same two bursts with each real piece joined by the test, wherever Docker and the lab run, as
@@ -418,3 +435,51 @@ def test_the_replay_images_burst_behind_the_guard_races_the_weak_redeem_and_not_
     spent = web.judge_race(finding, again, copies=COPIES, limit=1, request_sha256=sha256)
     assert (spent.result, spent.successes, [r["status"] for r in again]) == ("inconclusive", 0, [409] * COPIES), spent.reason
     assert {(r["uses_before"], r["uses_after"]) for r in again} == {(after, after)}
+
+
+# 10. The road whole, from a real scan (owed): ZAP's API scan of apishop's own definition, signed,
+#     on knight-net, reports the coupon redeem, whose lookup joins the code into its SQL. That finding, no hand built one,
+#     is raced on a signature of its own, and knight verify gives the race its verdict. The definition names no code, so
+#     the scan spends none, and the injection the scan saw stays the candidate it was.
+
+DEFINITION = next(d for d in API["definitions"] if d["kind"] == "openapi" and d["format"] == "json")
+DEFINITION_FILE = Path(__file__).resolve().parents[1] / DEFINITION["file"]
+
+
+def api_entry() -> dict[str, Any]:
+    """The scope's entry for apishop's OpenAPI file, pinned by the file's own hash and length."""
+    held = DEFINITION_FILE.read_bytes()
+    return {"id": "apishop", "target": API_HOST, "scheme": "http", "port": API_PORT, "base_path": DEFINITION["base_path"], "kind": DEFINITION["kind"],
+            "format": DEFINITION["format"], "sha256": hashlib.sha256(held).hexdigest(), "bytes": len(held), "methods": ["read", "write"], "values": ["fixed"]}
+
+
+def scan_call(tmp: Path, eng: str, run_id: str) -> Path:
+    """One API scan of that definition with the word `write`, which sends the redeem actions' POST and no DELETE."""
+    call = tmp / f"{run_id}.json"
+    call.write_text(json.dumps({"engagement": eng, "run_id": run_id, "lane": "web", "tool": "zap", "profile": "api", "target": API_HOST,
+                                "inputs": {"scheme": "http", "port": API_PORT, "definition": api_entry()["sha256"], "methods": "write", "scan_minutes": 3}}))
+    return call
+
+
+def test_the_race_that_starts_from_a_real_api_scan_gets_its_verdict_from_knight_verify(race_net, tmp_path):
+    _net, flags, _lanes = race_net
+    eng = livelab.engagement("m3b15-scan")
+    row = REDEEMS["coupon_redeem"]
+    path, public, _verified = livelab.signed(tmp_path, eng, web_daemon="knight-net", limits={"requests_per_second_per_target": 10}, targets=[TARGET, API_HOST],
+                                             api_definitions=[api_entry()])
+    keys = ["--scope", str(path), "--pub", str(public)]
+    body = tmp_path / "body.json"
+    body.write_text(json.dumps({row["input"]: row["codes"][2]}))
+    for held in (DEFINITION_FILE, body):
+        assert cli.main(["input", "add", str(held)]) == 0
+    scan = scan_call(tmp_path, eng, "m3b15-scan")
+    signed = approve(path, public, scan, tmp_path / "scan-approval.json")
+    assert cli.main(["run", *keys, "--call", str(scan), "--approval", str(signed), *flags]) == 0
+    seen = [f for f in findings.collect(eng) if (f["location"]["method"], f["location"]["path"]) == (row["method"], row["path"])]
+    found = next(f for f in seen if f["standards"]["zap_plugin_id"] == 40018)
+    assert found["found_by"]["profile"] == "api" and found["status"] == "candidate"
+    call = race_call(tmp_path, eng, "m3b15-raced", found, hashlib.sha256(body.read_bytes()).hexdigest())
+    signed = approve(path, public, call, tmp_path / "race-approval.json")
+    assert cli.main(["run", *keys, "--call", str(call), "--approval", str(signed), *flags]) == 0
+    raced = judged_race(eng, keys, found, exits=0)
+    assert raced["status"] == "verified" and raced["verification"]["reason"].startswith("1 of 1 burst won the race; "), raced["verification"]

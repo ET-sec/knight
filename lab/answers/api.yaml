@@ -39,8 +39,8 @@ redirect: {path: /api/go, location: http://offscope.lab.test/}
 # of catalog/verification.yaml's race part that judges a burst on the action, and `codes` the codes the shop makes for
 # it when it starts, each good for one use until the container starts again. A burst of copies of one redeem request
 # takes more than one use on the action that is not guarded, and exactly one on the guarded one. Each is also a weak
-# write operation above, so the API scan reports it; the race profile takes a finding from ZAP's active scan alone, so
-# that report is not what a race call resends today. No definition names a code, so a scan spends none. `uses` is the
+# write operation above, so the API scan reports it, and a race call resends the request of that finding. No definition
+# names a code, so a scan spends none. `uses` is the
 # action's own count of the uses it took: a GET of its path answers it as the JSON member named, and the race part's
 # row names the same read. No definition names a uses path either.
 # tests/test_lab.py ties each row to the server's SINGLE_USE and USES_PATHS and to that race part.

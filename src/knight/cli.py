@@ -39,6 +39,7 @@ that still needs that state (`scope_unrecorded`) until `knight scope verify` rec
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import errno
 import functools
@@ -655,6 +656,22 @@ def _ranks(text: str) -> list[int]:
     return ranks
 
 
+def _resent(dry: run.Result) -> str | None:
+    """What a signed send or race puts on the wire, in words, from the command line its dry run built: the method, the URL's
+    path, how many copies, the body's length, type and hash, and whether the staging mark is asked for. None for any other call. The call names its finding by id and its
+    body by hash alone, which tell the signer neither that a record is deleted nor how often."""
+    if (dry.call.get("tool"), dry.call.get("profile")) not in (("replay", "send"), ("replay", "race")):
+        return None
+    given = {flag: value for flag, value in zip(dry.argv, dry.argv[1:], strict=False) if flag.startswith("--")}
+    body = base64.b64decode(given["--body-b64"].removeprefix(findings.REPLAY_BODY_PREFIX))
+    copies = int(given["--sends"])
+    held = f"a body of {len(body)} bytes as {given['--content-type']}, SHA-256 {given['--body-sha256'][:12]}" if body else "no body"
+    staging = (dry.call.get("replay_of") or {}).get("api_methods") == "destructive"
+    return (f"sends {given['--method']} {given['--scheme']}://{given['--host-header']}{given['--path']} "
+            f"{'once' if copies == 1 else f'{copies} times at once'}, with {held}"
+            + ("; a destructive API scan found it, so it runs only on a target the scope marks staging" if staging else ""))
+
+
 def _approve(args: argparse.Namespace) -> int:
     if bool(args.call) == bool(args.plan):
         raise approval.ApprovalError("give --call for one call or --plan for a batch over a recorded plan")
@@ -758,6 +775,9 @@ def _approve(args: argparse.Namespace) -> int:
     seeds = (call.get("inputs") or {}).get("seeds") if isinstance(call.get("inputs"), dict) else None
     for seed in sorted(seeds) if isinstance(seeds, list) else []:
         print(f"  seed {t(str(seed))}")
+    # And so is the request a send or a race puts on the wire, which the call names by its finding's id and a hash.
+    if resent := _resent(dry):
+        print(f"{t(call['tool'])}/{t(call['profile'])} on {t(call['target'])}: this call {t(resent)}")
     listed = None if args.no_passkey else passkey.approvers(doc)
     signed = approval.sign(call, operator, Path(args.key), args.ttl, listed, _signer(args) if listed else None, argv=dry.argv, family=family, members=members)
     out = Path(args.out)
@@ -4195,6 +4215,8 @@ def _verify_findings(args: argparse.Namespace) -> int:
     if args.dry_run:
         for n, g in enumerate(report.groups, 1):
             print(f"call {n} {g.key[2]} {t(g.url)}  covers {len(g.findings)}: {' '.join(f['id'] for f in g.findings)}")
+        for line in _judged_lines(report):
+            print(line)
     for f, why in report.skipped:
         print(f"skip {f['id']}: {t(why)}")
     if args.dry_run:
@@ -4242,6 +4264,12 @@ def _retest_lines(args: argparse.Namespace, report: verifier.Report) -> int:
     if any(r.status == "halted" for r in report.results) or audit.halted(args.engagement):
         return campaign.VERIFY_HALTED
     return campaign.VERIFY_UNSETTLED if counts["cannot_confirm"] or counts["unrecorded"] or report.unwritten or not report.outcomes else campaign.VERIFY_DONE
+
+
+def _judged_lines(report: verifier.Report) -> list[str]:
+    """What knight verify --dry-run says of each finding it would judge on its own call's record, since no call stands for it."""
+    return [f"judge {f['id']}: on the record of its own {kind.source[1]} call, with nothing sent"
+            for f in (*report.swaps, *report.upgrades, *report.workflows, *report.races) if (kind := findings.judged_kind(f)) is not None]
 
 
 def _verify_ai(args: argparse.Namespace, verified: dict[str, Any], prover: authorize.Prover) -> int:

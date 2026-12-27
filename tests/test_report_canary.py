@@ -740,7 +740,14 @@ def test_collect_lists_the_pyrit_candidate_and_the_hand_built_ai_finding_is_a_ve
         ("pyrit", "candidate", False), ("pyrit", "candidate", True)]
     hand = [f for f in made.found if f.get("lane") == "ai" and f not in made.collected]
     assert [(f["found_by"]["tool"], f["status"], "obtain" in f["reproduce"]) for f in hand] == [("garak", "verified", False), ("pyrit", "verified", True)]
-    assert made.found[:-3] == made.collected
+    assert made.found[:-4] == made.collected
+
+
+def test_the_canarys_race_is_the_one_built_by_hand(made):
+    # Built by hand as the callback's probe is (canary.race_found): the canary's chain holds no race call. Once it does, the
+    # hand-built one goes, so the schema test below judges the finding collect really makes.
+    assert [f["id"] for f in made.collected if findings.judged_kind(f) is findings.RACE_KIND] == []
+    assert findings.judged_kind(made.found[-4]) is findings.RACE_KIND and "race" in made.found[-4]["reproduce"]
 
 
 def test_collect_lists_no_callback_confirmed_probe_in_the_canary_yet(made):

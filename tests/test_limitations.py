@@ -8330,8 +8330,8 @@ def test_the_pages_say_which_web_calls_wait_in_the_lab_and_what_each_could_chang
     from knight import credential, failure, run
 
     rows = _gap_rows()
-    gap, effect, closed = _row_with(rows, "ZAP's attacking scans and a Playwright browse do not leave the lab")
-    for phrase in ("`zap.active`, `zap.api` and `playwright.browse`", "`run.NET_OFF_LAB_WAITS`", "after the gate allowed it", "before its approval is claimed",
+    gap, effect, closed = _row_with(rows, "ZAP's attacking scans, a replay that writes and a Playwright browse do not leave the lab")
+    for phrase in ("`zap.active`, `zap.api`, `replay.send`, `replay.race` and `playwright.browse`", "`run.NET_OFF_LAB_WAITS`", "after the gate allowed it", "before its approval is claimed",
                    "a page may write as it opens", "run in the bundled lab as before", "when the road of the row above opens"):
         assert phrase in effect, phrase
     # The road itself ships shut, and the row says why, what opens it and what it costs a longer run.
@@ -8344,7 +8344,7 @@ def test_the_pages_say_which_web_calls_wait_in_the_lab_and_what_each_could_chang
     assert "shown on a Mac" in opens and run.NET_OFF_LAB_SHOWN is False
     assert "In this version that road ships shut" in _row_with(rows, "knight-net runs only on a Mac")[1]
     assert failure.POLICY in failure.COUNTED and "off_lab_refused" in credential.UNCOUNTED
-    assert {f"{tool}.{name}" for tool, name in run.NET_OFF_LAB_WAITING} == {"zap.active", "zap.api", "playwright.browse", "stealth.crawl"}
+    assert {f"{tool}.{name}" for tool, name in run.NET_OFF_LAB_WAITING} == {"zap.active", "zap.api", "playwright.browse", "stealth.crawl", "replay.send", "replay.race"}
     assert "until" not in closed and "the staging mark" in closed
     gap, effect, closed = _row_with(rows, "ZAP's SQL injection rule can change rows its request never named")
     for phrase in ("Rule 40018", "`lab-1`", "`OR 1=1`, which fits every row", "`-- `, which has SQL ignore", "a `WHERE` that names one row",
@@ -8373,11 +8373,11 @@ def test_the_pages_say_which_web_calls_wait_in_the_lab_and_what_each_could_chang
     [bullet] = [line for line in page.splitlines() if line.startswith("- **Active scans change data.**")]
     assert "every row of its table" in bullet and "known-gaps.md" in bullet
     assert "after a `write` or `destructive` scan, either of which can change a whole table, treat the target as needing `restore_from_backup`" in page
-    for start in ("**What runs on knight-net: the `active` profile.**", "**What runs today: the `browse` profile.**"):
+    for start in ("**What runs on knight-net: the `active` profile.**", "**What runs today: the `browse` profile.**", "**The send profile.**", "**The race profile.**"):
         [line] = [x for x in page.splitlines() if x.startswith(start)]
         assert "Off the lab" in line and "is refused in this version" in line, start
     runtime = (ROOT / "docs" / "runtime.md").read_text(encoding="utf-8")
-    assert "ZAP's `active` and `api` scans and a Playwright `browse`, until the limits on what each may change are built (`run.NET_OFF_LAB_WAITS`);" in runtime
+    assert "ZAP's `active` and `api` scans, the replays that write what they found (`replay.send` and `replay.race`) and a Playwright `browse`, until the limits on what each may change are built (`run.NET_OFF_LAB_WAITS`);" in runtime
     assert "**In this version the road off the lab ships shut:** `run.NET_OFF_LAB_SHOWN` is false" in runtime
     safety = (ROOT / "docs" / "SAFETY.md").read_text(encoding="utf-8")
     assert "Off the bundled lab every call on knight-net is refused in this version, whatever its profile" in safety
@@ -8933,8 +8933,8 @@ def test_limitations_says_what_the_websocket_origin_check_leaves_open() -> None:
     assert "twelve handshake replies" in rows["The upgrade mode reads the session cookie from what it saw alone"]
     assert "Chrome, Firefox and Safari" in rows["The foreign handshake takes two browsers' shapes, and its control one"]
     assert "`sandbox/egress/serve.py`" in rows["A WebSocket endpoint is tested only at a path the operator names"]
-    retest = rows["A two-account read's finding or a WebSocket Origin finding is never retested"]
-    for phrase in ("`verifier.RETEST_ACCESS`", "`verifier.RETEST_UPGRADE`", "stays verified"):
+    retest = rows["A two-account read's, a WebSocket Origin or a race condition finding is never retested"]
+    for phrase in ("`verifier.RETEST_ACCESS`", "`verifier.RETEST_UPGRADE`", "`verifier.RETEST_RACE`", "stays verified"):
         assert phrase in retest, phrase
     # The business logic finding is refused by name in the same way.
     assert "`verifier.RETEST_WORKFLOW`" in rows["A business logic finding is never retested"]
@@ -9731,3 +9731,26 @@ def test_limitations_says_what_a_report_says_of_a_verdict_an_older_rule_gave() -
     assert "from `knight.report/14` on the report itself says so beside each, whether it was called fixed, verified or dropped" in effect
     assert "One it verified stays verified, and keeps that mark, until a retest reproduces it by today's rule or shows it fixed, or the tester rejects it" in effect
     assert "and no other, since a client" not in effect
+
+
+def test_the_pages_say_what_a_races_verdict_rests_on_and_what_it_leaves_open() -> None:
+    """A race is a finding of its own, judged on its bursts and sent nothing. Each claim of the
+    row is held to the code and the table. Failed before: the row said no command gives a race its verdict."""
+    from knight import findings, report, verifier
+    from knight.verify import web
+
+    effect = _row_with(_gap_rows(), "A race's verdict needs a row for its action, and a burst shows only a race it wins")[1]
+    for phrase in ("(CWE-362)", "sends nothing (`findings.race_tally`, `verifier._judge_races`)", "It never moves the scan's finding", "One won burst verifies the race, whatever came after it",
+                   "Three clean bursts with none won drop it", "the words are \"not shown\"", "A burst on a use already spent shows nothing", "lists the lab's two redeem actions alone",
+                   "skips the finding by name and writes no verdict", "section 9 of the report", "the word of whoever signs the call (`limit`)",
+                   "whatever body each one sent", "three clean bursts of one would drop the other"):
+        assert phrase in effect, phrase
+    assert (findings.RACE_CLEANS[-1], findings.RACE_CWE, len(web.race_table().rows)) == (3, 362, 2)
+    assert callable(findings.race_tally) and callable(verifier._judge_races)
+    page = (ROOT / "docs" / "tools" / "web.md").read_text(encoding="utf-8")
+    [race] = [line for line in page.splitlines() if line.startswith("**The race profile.**")]
+    for phrase in ("**The race's finding.**", "`web.race_condition`", "a won race verifies none and clean bursts drop none", "`verifier.RETEST_RACE`", "not shown in 3 bursts"):
+        assert phrase in race, phrase
+    assert "No command records it" not in race and "both refuse a finding of the API scan" not in race
+    told = (ROOT / "docs" / "report.md").read_text(encoding="utf-8")
+    assert "`report.NO_RACES`" in told and "a race not shown is not a race ruled out" in told and report.NO_RACES[-1] == "knight.report/13"

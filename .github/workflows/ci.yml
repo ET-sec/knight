@@ -261,6 +261,7 @@ jobs:
           tests/test_pump.py
           tests/test_queue_rows.py
           tests/test_queuestore.py
+          tests/test_race_verdict.py
           tests/test_ranges.py
           tests/test_report_canary.py
           tests/test_rules_ai_mcp.py

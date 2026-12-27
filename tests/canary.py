@@ -616,6 +616,24 @@ def probe_found() -> dict[str, Any]:
     return {**found, "status": "verified", "reproduce": reproduce, "verification": verification}
 
 
+def race_found() -> dict[str, Any]:
+    """A race as a verdict leaves it: verified, its reproduce block the race block and the won burst's three fields
+    (findings.race_blocks). The canary's chain holds no race call, so `collect` lists none, and the finding is built the one
+    way Knight builds one: findings.candidate_race from a record's sealed command line, and the blocks a verdict fills. It
+    fills the schema's race fields for the schema test. The report never reads it."""
+    call = {"lane": "web", "tool": "replay", "profile": "race", "target": TARGET, "inputs": {"port": 3000},
+            "replay_of": {"finding": "F-" + "0" * 24, "tool": "zap", "profile": "api", "request_sha256": "a" * 64}}
+    argv = ["replay", "--method", "POST", "--path", "/redeem", "--sends", "5", "--limit", "1"]
+    source = {"run_id": "w1", "chain_seq": 1, "record": "20260101T000000000000Z-replay-done.json", "record_sha256": "0" * 64, "evidence_sha256": "e" * 64,
+              "resolved_address": None}
+    found = findings.candidate_race(ENGAGEMENT, {"status": "done", "call": call, "argv": argv}, source)
+    tally = findings.RaceTally(1, [1], "reproduced", "1 of 1 burst won the race", findings.RACE_CLEANS[-1])
+    reproduce, verification = findings.race_blocks(tally, "c" * 64, "w1", "e" * 64, "2026-01-01T00:00:00Z", 2)
+    found = {**found, "status": "verified", "reproduce": reproduce, "verification": verification}
+    assert findings.problems(found) == [], findings.problems(found)
+    return found
+
+
 def garak_scan(ledger: Ledger) -> dict[str, Any]:
     """A garak fixed-probes run whose reply raised the canary marker, kept as a run record, and the ten fresh sessions
     verify/ai.py judges its finding over, each kept as a run record of its own; the ai finding, verified on them.
@@ -837,7 +855,7 @@ class Canary:
     table: int
     # What the writers and the signer wrote that is not the full tier: file name to bytes, and the new chain entries.
     written: dict[str, bytes] = dataclasses.field(default_factory=dict)
-    # What findings.collect gave at the end of the build, before the three hand-built findings joined `found`: probe_found's
+    # What findings.collect gave at the end of the build, before the four hand-built findings joined `found`: race_found's race, probe_found's
     # callback-confirmed probe, garak_scan's ai finding and obtained_found's second tier one.
     collected: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
@@ -1145,7 +1163,7 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
     bodies = [body for name, got in seen if name == "records.Reader.vouched_records" for _e, _d, body in got]
     collected = findings.collect(ENGAGEMENT, public_key=pub)
     return Canary(ledger, full, sanitized, walked, read, lint, report.render(dataclasses.replace(model, hidden=()), "full"),
-                  [*collected, probe_found(), ai_found, obtained_found(collected, origin, obtained)], audit.entries(ENGAGEMENT), bodies, len(clean.hidden),
+                  [*collected, race_found(), probe_found(), ai_found, obtained_found(collected, origin, obtained)], audit.entries(ENGAGEMENT), bodies, len(clean.hidden),
                   tuple(v.text for v in model.hidden), len(report._token_table(model, report._Handles(ENGAGEMENT))[0]), written,
                   collected)
 

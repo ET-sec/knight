@@ -5770,6 +5770,15 @@ def test_a_dead_calls_entry_counts_by_its_lane_and_tool(tool, counted):
     assert {len(report._unused_scans(report._Chain(entries), r)) for r in report.BEFORE_13} == {0}
 
 
+@pytest.mark.parametrize(("tool", "profile", "first"), [("zap", "baseline", 13), ("replay", "race", 14)])
+def test_a_lost_call_is_counted_from_the_version_that_first_reads_its_findings(tool, profile, first):
+    # An older version reads no finding of such a call, so it names none as lost and renders again as it was.
+    report = importlib.import_module("knight.report")
+    chain = report._Chain([{"seq": 0, "hash": "0" * 64, "kind": "call", "data": {"lane": "web", "tool": tool, "profile": profile, "status": "failed"}}])
+    counts = {int(r.rpartition("/")[2]): report._results_missing(chain, report.Section(7, "", ()), r) for r in report.RENDERERS}
+    assert max(counts) >= first and counts == {n: int(n >= first) for n in counts}
+
+
 def test_a_failed_call_no_finding_is_taken_from_leaves_the_sentence(home, signed):
     sealed.key(ENGAGEMENT)
     run.write_record(run.Result("failed", {**SCAN, "run_id": "u1", "tool": "scrapling", "profile": "crawl", "resolved_address": APPROVED}, reasons=["no answer"]),

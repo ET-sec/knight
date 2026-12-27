@@ -21,8 +21,7 @@ lab/answers/api.yaml names which is which.
   neither. Both actions read the code's state, wait WINDOW seconds, then mark it used. The coupon action does that with
   no lock, so every copy of a burst that arrives inside the window takes the use: a race. The gift card action does it
   under one lock, so one copy takes it. Both join the code into their lookup's SQL, as the weak operations do, so the
-  API scan reports each. The race profile does not take that scan's finding today: it takes one from ZAP's active
-  scan alone, so the live test builds its finding by hand (tests/test_m3b_state_change.py). A use is taken only for a
+  API scan reports each, and the race profile takes that finding (tests/test_m3b_state_change.py). A use is taken only for a
   code sent as its own text, so no injected condition takes one. The rows that judge a burst are the race part of
   catalog/verification.yaml. Each action also keeps its own count of the uses it took, which `GET /api/coupons/uses`
   and `GET /api/gift-cards/uses` answer as `{"uses": n}` (USES_PATHS): the read each race row names, which the race

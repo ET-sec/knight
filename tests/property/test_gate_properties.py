@@ -492,7 +492,7 @@ AUTHORITY_STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
         ("allow_in_internal_mode_means_free_or_proven", "allow_means_proof_fits_class"),
     ),
     "a never-connect address allowed": (
-        drop_between(["\treplay_ok"], ["\tnot target_never_connect", "\tnot address_never_connect"], ["\tenvironments_sound"]),
+        drop_between(["\treplay_ok", "\treplay_staging_ok"], ["\tnot target_never_connect", "\tnot address_never_connect"], ["\tenvironments_sound"]),
         ("allow_means_not_never_connect", "allow_means_no_reason"),
     ),
     "an unsigned proof opening exploit work": (

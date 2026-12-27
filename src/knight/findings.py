@@ -313,6 +313,11 @@ REPLAY_ACTIVE_CALL = ("web", "replay", "active")
 # The work replay.active replays: ZAP's active scan, and its API scan, whose GET findings carry an attack in the query
 # as the active scan's do.
 REPLAY_ACTIVE_SOURCES = frozenset({("zap", "active"), ("zap", "api")})
+# ZAP's API scan, and its methods words from the mildest to the strictest (profiles/web/zap.api.yaml, held equal by a test).
+# A send or a race of its finding carries the word the scan ran under, which the gate's staging rule reads (gate.rego
+# replay_needs_staging).
+API_SOURCE = ("zap", "api")
+API_METHODS = ("read", "write", "destructive")
 
 
 def web_replay_call(tool: str | None, profile: str | None) -> tuple[str, str, str]:
@@ -1257,6 +1262,9 @@ def _web_problems(f: dict[str, Any]) -> list[str]:
     if kind is WORKFLOW_KIND:
         # Nor has the business logic finding: its own rules are _workflow_problems'.
         return _workflow_problems(f)
+    if kind is RACE_KIND:
+        # Nor has the race condition finding: its own rules are _race_problems'.
+        return _race_problems(f)
     return _replay_problems(f) + _web_finding_2_problems(f)
 
 
@@ -2892,6 +2900,277 @@ def _workflow_listing(f: dict[str, Any]) -> list[str]:
     return lines
 
 
+# --- the race condition ---------------------------------------
+# A finished race call (the replay tool's race profile, its copies read by parse.replay_burst_v1) files one candidate of
+# its own. The scan's finding it resent the request of is another weakness, an SQL injection say, so neither one's
+# verdict moves the other's: a won race verifies no injection, and clean bursts drop none. knight verify judges it on its
+# bursts' own sealed records (web.judge_race) and sends nothing, since a burst spends the use it tests.
+#
+# The rule over several bursts (race_tally): one won burst verifies, whatever came after it; RACE_CLEANS' last number of clean ones and no
+# won one drop it, in the words "not shown", since a burst that is not won shows no more than that; anything else leaves
+# it a candidate. The verdict cites every finished burst the finding had before it.
+RACE_SOURCE = ("replay", "race")
+RACE_PARSER = "replay_burst_v1"
+RACE_TYPE = "web.race_condition"
+# The title says what is asked, since a candidate's burst may not have been won.
+RACE_TITLE = "More uses of one action at once than it allows (race condition)"
+RACE_CWE = 362
+RACE_SEVERITY = {"scale": "race_condition", "taken": "above_the_limit"}
+# How many clean bursts, with none won, drop the finding: Knight's own number. Every
+# number ever in force stands here, today's last, since a verdict keeps the one it was judged by and is judged again by it: a
+# new number is added and none is taken out, or an engagement that holds an older verdict stops listing.
+RACE_CLEANS = (3,)
+# A burst whose signed call names another read of the action's uses than the table does today: its counts are not judged by a rule nobody signed.
+RACE_USES_MOVED = f"the signed call reads the action's uses in another way than {web.TABLE_PATH} does today, so its burst is not judged"
+RACE_NOT_RACE = "finding.found_by: a race condition finding comes from the replay tool's race profile and its parser alone"
+# What a race verdict's block holds: the burst it rests on, every finished burst it read, in chain order, the number of clean
+# bursts that dropped a race that day (RACE_CLEANS), and the hash of the table's race part it was judged by (web.race_table).
+# Each burst is judged again by today's table, and its words must agree; that hash says whether the burst's own read of the uses is
+# held to today's row too (race_tally).
+RACE_FIELDS = ("source_entry", "bursts", "clean_needed", "criteria_sha256")
+
+
+class Raced(NamedTuple):
+    """What one race call asked for, read from its sealed record (race_called)."""
+
+    place: dict[str, Any]
+    copies: int
+    limit: int
+    request_sha256: str
+    scan_finding: str
+
+
+class RaceTally(NamedTuple):
+    """What a race condition finding's finished bursts say together (race_tally)."""
+
+    source: int
+    bursts: list[int]
+    result: str
+    reason: str
+    needed: int  # the clean bursts that drop it, by the number it was counted with
+
+
+def _flag(argv: Any, name: str) -> str | None:
+    """The word after the flag `name` in a recorded command line that holds it once, else None."""
+    if not isinstance(argv, list) or argv.count(name) != 1 or argv.index(name) + 1 >= len(argv):
+        return None
+    word = argv[argv.index(name) + 1]
+    return word if isinstance(word, str) else None
+
+
+def race_called(body: Any) -> Raced | None:
+    """What the race call of record `body` asked for, or None when the record is out of the profile's form.
+
+    The method, path, copies and limit are read from the command line the run loop sealed: the harness builds the request
+    from the scan's finding, and a call that leaves sends or limit to the profile's default names neither."""
+    call = body.get("call") if isinstance(body, dict) else None
+    inputs, named = (call.get("inputs"), call.get("replay_of")) if isinstance(call, dict) else (None, None)
+    if not isinstance(call, dict) or not isinstance(inputs, dict) or not isinstance(named, dict) or not isinstance(call.get("target"), str):
+        return None
+    argv = body.get("argv")
+    method, path, copies, limit = (_flag(argv, name) for name in ("--method", "--path", "--sends", "--limit"))
+    scheme, port, fid, sha256 = inputs.get("scheme", "http"), inputs.get("port"), named.get("finding"), named.get("request_sha256")
+    if (method not in web.STATE_METHODS or path is None or len(path) > web.MAX_PATH or web.ORIGIN_FORM.fullmatch(path) is None
+            or scheme != "http" or type(port) is not int or not 1 <= port <= 65535
+            or not isinstance(fid, str) or GOAL_ID.fullmatch(fid) is None
+            or not isinstance(sha256, str) or records.SHA256.fullmatch(sha256) is None
+            or copies is None or limit is None or not all(re.fullmatch(r"[1-9][0-9]?", n) for n in (copies, limit))
+            or not web.BURST_MIN <= int(copies) <= web.BURST_MAX or not int(limit) < int(copies)):
+        return None
+    place = {"scheme": scheme, "host": records.canonical_target(call["target"]), "port": port, "path": path, "path_truncated": False,
+             "method": method, "param": None}
+    return Raced({"url": _url(place), **place}, int(copies), int(limit), sha256, fid)
+
+
+def race_finding_id(engagement: str, target: str, place: dict[str, Any], limit: int) -> str:
+    """The same action raced for the same number of uses in the same engagement gives the same id, whatever race call sent
+    the burst, code it spent or scan finding it named. The limit is in the key, so a clean burst that allowed nine uses
+    never speaks against a finding that asks for one."""
+    key = {"engagement": engagement, "target": target, "type": RACE_TYPE, "scheme": place["scheme"], "port": place["port"],
+           "method": place["method"], "path": place["path"], "limit": limit}
+    return "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+
+
+def race_unread(body: dict[str, Any]) -> str | None:
+    """Why a vouched replay record files no race candidate, or None: a call that did not finish or is not the race
+    profile's, one out of its form (race_called), or replies that are not its copies' records."""
+    call = body.get("call") if isinstance(body.get("call"), dict) else {}
+    if body.get("status") != "done" or (call.get("tool"), call.get("profile")) != RACE_SOURCE:
+        return "call"
+    if race_called(body) is None:
+        return "place"
+    replies = body.get("responses")
+    if not isinstance(replies, list) or not replies or not all(isinstance(r, dict) for r in replies):
+        return "responses"
+    return None
+
+
+def race_place(call: Any) -> dict[str, Any] | None:
+    """A race call names no method or path of its own, so its record says where it went (race_called), never the call."""
+    return None
+
+
+def candidate_race(engagement: str, body: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
+    """The race condition candidate of one finished race call (race_unread None), naming its chain entry as its one source,
+    the request it raced and the scan's finding that request came from: the first burst's, when later ones named another."""
+    raced = race_called(body)
+    if raced is None:
+        raise FindingError("a race call out of the profile's form files no race condition finding")
+    call = body["call"]
+    target = records.canonical_target(call["target"])
+    return {
+        "schema": SCHEMA_ID,
+        "lane": call["lane"],
+        "id": race_finding_id(engagement, target, raced.place, raced.limit),
+        "engagement": engagement,
+        "status": "candidate",
+        "title": RACE_TITLE,
+        "target": target,
+        "location": raced.place,
+        "standards": {"type": RACE_TYPE, "cwe": RACE_CWE, "limit": raced.limit, "scan_finding": raced.scan_finding},
+        "severity": dict(RACE_SEVERITY),
+        "evidence_excerpt": None,
+        "attack": None,
+        "basis": "observed",
+        "found_by": {"lane": call["lane"], "tool": call["tool"], "profile": call["profile"], "parser": RACE_PARSER},
+        "sources": [source],
+        "reproduce": {},
+        "verification": None,
+    }
+
+
+def race_unjudged(f: dict[str, Any]) -> str | None:
+    """Why no burst of this race condition finding can be judged, or None: the table's race part has no row for its
+    action, so knight verify writes no verdict on it and a person reads its bursts."""
+    if web.race_row(f) is not None:
+        return None
+    return (f"no row of {web.TABLE_PATH} race says what a use of this action looks like, so knight verify cannot count its uses; "
+            "read each copy's status in section 9 of the report")
+
+
+def _judge_burst(body: dict[str, Any], as_today: bool = True) -> tuple[str, str]:
+    """web.judge_race on one race call's record, held to the copies, the limit and the request hash the record names, and
+    with `as_today` to the read of the uses the table holds today."""
+    raced = race_called(body)
+    if raced is None:
+        return "inconclusive", "the race call's record is out of the profile's form"
+    if as_today and _flag(body["argv"], "--uses") != web.race_uses({"location": raced.place}):
+        return "inconclusive", RACE_USES_MOVED
+    got = web.judge_race({"location": raced.place}, body["responses"], copies=raced.copies, limit=raced.limit, request_sha256=raced.request_sha256)
+    return got.result, got.reason
+
+
+def race_tally(reader: records.Reader, f: dict[str, Any], by_seq: Mapping[int, dict[str, Any]], bursts: list[int],
+               needed: int | None = None, criteria: str | None = None) -> RaceTally:
+    """What the finished bursts at entries `bursts` say of race condition finding `f` together, so knight verify and the
+    reader count them the same: the newest won one verifies, whatever came after it; `needed` clean ones with none won
+    (today's number when none is given, else a verdict's own) drop it as not shown; fewer leave it as it is, and so do bursts that show nothing. `criteria` is the hash of the race part an older verdict was
+    judged by: under another one than today's, a burst's own read of the uses is not held to today's row, or a row that
+    names another read would stop every listing of an engagement with a verdict from before. Raises FindingError for a burst
+    source_problem refuses, and records.RecordError for a record that cannot be read."""
+    needed = RACE_CLEANS[-1] if needed is None else needed
+    as_today = criteria is None or criteria == web.race_table().sha256
+    said: dict[int, tuple[str, str]] = {}
+    for n in bursts:
+        entry = by_seq.get(n)
+        body = reader.read_record(entry["data"]) if entry is not None and isinstance(entry.get("data"), dict) else None
+        wrong = source_problem(RACE_KIND, f, entry, body)
+        if wrong is not None or body is None:
+            raise FindingError(f"burst entry {n} of finding {f['id']} is no race record it may be judged on ({wrong})")
+        said[n] = _judge_burst(body, as_today)
+    won, clean = ([n for n in bursts if said[n][0] == result] for result in ("reproduced", "not_reproduced"))
+    if won:
+        return RaceTally(won[-1], bursts, "reproduced", f"{len(won)} of {_bursts(len(bursts))} won the race; in the last won one {said[won[-1]][1]}", needed)
+    if clean:
+        dropped = len(clean) >= needed
+        owed = "" if dropped else f"; {needed} clean bursts, each on a use not yet spent, are needed before it is dropped"
+        return RaceTally(clean[-1], bursts, "not_reproduced" if dropped else "inconclusive",
+                         f"not shown in {_bursts(len(clean))}{owed}; in the last {said[clean[-1]][1]}", needed)
+    return RaceTally(bursts[-1], bursts, "inconclusive", f"nothing shown in {_bursts(len(bursts))}: in the last {said[bursts[-1]][1]}", needed)
+
+
+def _bursts(n: int) -> str:
+    return f"{n} burst{'' if n == 1 else 's'}"
+
+
+def race_blocks(tally: RaceTally, criteria: str, run_id: Any, evidence: Any, time: str, seq: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The reproduce and verification blocks a verdict on a race condition finding at entry `seq` fills: judged_blocks',
+    its block naming every burst it read, the number it was counted with and the race part's hash beside the burst it rests on."""
+    reproduce, verification = judged_blocks(RACE_KIND, tally.source, run_id, evidence, tally.result, tally.reason, time, seq)
+    reproduce[RACE_KIND.block] = {"source_entry": tally.source, "bursts": list(tally.bursts), "clean_needed": tally.needed, "criteria_sha256": criteria}
+    return reproduce, verification
+
+
+def race_block_problem(block: Any) -> str | None:
+    """Why `block` is not a race verdict's, or None: exactly RACE_FIELDS, the bursts one or more chain entries in rising
+    order with the source among them, a number of clean bursts that was once in force, and the hash a SHA-256."""
+    if not isinstance(block, dict) or sorted(block) != sorted(RACE_FIELDS):
+        return f"does not hold exactly {', '.join(RACE_FIELDS)}"
+    bursts = block["bursts"]
+    if not isinstance(bursts, list) or not bursts or not all(type(n) is int and n >= 0 for n in bursts) or bursts != sorted(set(bursts)):
+        return "names bursts that are not one or more chain entries in chain order"
+    if type(block["source_entry"]) is not int or block["source_entry"] not in bursts:
+        return "names a source entry that is not one of its bursts"
+    if type(block["clean_needed"]) is not int or block["clean_needed"] not in RACE_CLEANS:
+        # A lower number of an entry's own would drop a race nobody asked often enough.
+        return "counts with a number of clean bursts Knight never asked for"
+    if not isinstance(block["criteria_sha256"], str) or not records.SHA256.fullmatch(block["criteria_sha256"]):
+        return "names no SHA-256 of the table's race part"
+    return None
+
+
+def _race_problems(f: dict[str, Any]) -> list[str]:
+    """The rules a race condition finding keeps that the schema cannot state, read from the document alone: it comes from
+    the race profile, its url is the one its own fields give, and a verdict's block names every burst the finding had
+    before that verdict, rests on one of them and holds its run, entry and evidence."""
+    out: list[str] = []
+    by, loc = f.get("found_by"), f.get("location")
+    by, loc = by if isinstance(by, dict) else {}, loc if isinstance(loc, dict) else {}
+    if (by.get("tool"), by.get("profile"), by.get("parser")) != (*RACE_SOURCE, RACE_PARSER):
+        out.append(RACE_NOT_RACE)
+    whole = isinstance(loc.get("host"), str) and loc.get("scheme") == "http" and type(loc.get("port")) is int and isinstance(loc.get("path"), str)
+    if whole and loc.get("url") != _url(loc):
+        out.append(ACCESS_URL)
+    rep, ver = f.get("reproduce"), f.get("verification")
+    if not isinstance(rep, dict) or not rep:
+        return out + _judged_reproduce_problems(RACE_KIND, f)
+    if sorted(rep) != sorted(_reproduce_fields(RACE_KIND)):
+        return [*out, f"finding.reproduce: a block a race verdict filled holds exactly {', '.join(_reproduce_fields(RACE_KIND))}"]
+    wrong = race_block_problem(rep["race"])
+    if wrong is not None:
+        return [*out, f"finding.reproduce.race: it {wrong}"]
+    source, bursts = rep["race"]["source_entry"], rep["race"]["bursts"]
+    seq = ver.get("chain_seq") if isinstance(ver, dict) else None
+    result = ver.get("result") if isinstance(ver, dict) else None
+    held = {s["chain_seq"]: s for s in f.get("sources") or [] if isinstance(s, dict) and type(s.get("chain_seq")) is int}
+    if rep.get("chain_seq") != source:
+        out.append(f"finding.reproduce.chain_seq: {rep.get('chain_seq')} is not the race call's entry {source}")
+    if type(seq) is not int or seq <= bursts[-1]:
+        return [*out, f"finding.verification.chain_seq: {seq} is not after the last burst's entry {bursts[-1]}"]
+    if not set(bursts) <= set(held) or (result in ("reproduced", "not_reproduced") and bursts != sorted(n for n in held if n < seq)):
+        out.append(f"finding.reproduce.race.bursts: {bursts} are not the race calls that reported the finding before its verdict")
+    elif any(rep.get(key) != held[source].get(key) for key in ("run_id", "evidence_sha256")):
+        out.append(f"finding.reproduce: its run or evidence is not the race call's at entry {source}")
+    if result in ("reproduced", "not_reproduced") and ver.get("evidence_sha256") != rep.get("evidence_sha256"):
+        out.append(f"finding.verification.evidence_sha256: {ver.get('evidence_sha256')} is not the race call's evidence {rep.get('evidence_sha256')}")
+    return out
+
+
+def _race_listing(f: dict[str, Any]) -> list[str]:
+    """The lines `knight findings` prints for one race condition finding: its id, status and title, the request it raced,
+    the uses its calls allowed, the scan's finding the request came from, and its bursts. Escaped for the terminal."""
+    t = terminal
+    loc, std = f["location"], f["standards"]
+    lines = [f"{f['id']}  {f['status']:<9} {'race':<13} {'':<14} {t(f['title'])}",
+             f"{'':<28}{loc['method']} {t(loc['url'])}  allows {web._uses(std['limit'])}, raced from finding {t(std['scan_finding'])}  "
+             f"CWE-{std['cwe']}  {_bursts(len(f['sources']))}"]
+    ver, rep = f["verification"], f["reproduce"]
+    if ver is not None and "race" in rep:
+        lines.append(f"{'':<28}{ver['result']} by {t(ver['by']['name'])} in entry {ver['chain_seq']}, judged on race call entry {rep['chain_seq']}: "
+                     f"{t(ver['reason'] or '')}")
+    return lines
+
+
 # --- the kinds knight verify judges on their call's own record -------------------------------------------
 # One row per kind: the swap first, with its chain shape, its block and its words as they were, then the upgrade, then
 # the workflow variant. The candidates, the source check, the blocks a verdict fills and the second judgment are
@@ -2970,7 +3249,11 @@ UPGRADE_KIND = RecordJudged(UPGRADE_TYPE, "upgrades", UPGRADE_SOURCE, UPGRADE_PA
                             upgrade_place)
 WORKFLOW_KIND = RecordJudged(WORKFLOW_TYPE, "workflow_variants", WORKFLOW_SOURCE, WORKFLOW_PARSER, _judge_workflow, "variant", workflow_unread,
                              candidate_workflow, workflow_place)
-RECORD_JUDGED = (SWAP_KIND, UPGRADE_KIND, WORKFLOW_KIND)
+# The race condition finding: its judge and its place read the record, since the call names no method or
+# path, and its verdict counts every finished burst (race_tally), so its candidates, its verdict and its second judgment
+# are the race's own functions above and below; its row gives the rest what a row gives.
+RACE_KIND = RecordJudged(RACE_TYPE, "responses", RACE_SOURCE, RACE_PARSER, _judge_burst, "race", race_unread, candidate_race, race_place)
+RECORD_JUDGED = (SWAP_KIND, UPGRADE_KIND, WORKFLOW_KIND, RACE_KIND)
 JUDGED_PARTS = {
     "swap": JudgedParts("access", "no finished read of one object", "read another object or as another pair of accounts", "verify/access.judge",
                         "two-account read's finding", _access_id),
@@ -2978,6 +3261,9 @@ JUDGED_PARTS = {
                            "verify/upgrade.judge", "WebSocket Origin finding", _upgrade_id),
     "variant": JudgedParts("business logic", "no finished pair of runs of one flow", "ran another flow, left out another step or signed in as another account",
                            "verify/workflow.judge", "business logic finding", _workflow_id, "playwright"),
+    "race": JudgedParts("race condition", "no copies of one burst", "raced another request or allowed another number of uses",
+                        "verify/web.judge_race", "race condition finding", lambda engagement, target, place, call: race_finding_id(engagement, target, place, call["limit"]),
+                        "the replay tool"),
 }
 # What a judge raises for a record out of its form.
 JUDGE_ERRORS = (access.JudgeError, upgrade.JudgeError, workflow.JudgeError)
@@ -3051,6 +3337,17 @@ def _web_workflow_candidates(engagement: str, reader: records.Reader, entry: dic
                              runs: Any) -> list[dict[str, Any]]:
     """The web row's business logic candidate from one vouched variant record's `workflow_variants` (candidate_workflow)."""
     return _record_candidates(WORKFLOW_KIND, engagement, reader, entry, data, body)
+
+
+def _web_race_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
+                         responses: Any) -> list[dict[str, Any]]:
+    """The web row's race condition candidate from one vouched race record (candidate_race); every other replay's record,
+    whose replies are the same field, gives none."""
+    if race_unread(body) is not None:
+        return []
+    source = {"run_id": data["run_id"], "chain_seq": entry["seq"], "record": data["record"], "record_sha256": data["record_sha256"],
+              "evidence_sha256": reader.evidence_digest(body, data["record"]), "resolved_address": body["call"].get("resolved_address")}
+    return [candidate_race(engagement, body, source)]
 
 
 def _web_swap_stands(f: dict[str, Any]) -> bool:
@@ -3130,6 +3427,10 @@ def source_problem(row: RecordJudged, f: dict[str, Any], entry: Any, body: Any) 
     if row.unread(body) is not None:
         return f"its record holds {parts.read}"
     place = row.place(call)
+    if row is RACE_KIND:
+        # A race call names neither its method, its path nor a limit it left to the default, so its record is asked.
+        raced = race_called(body)
+        place, call = (None, call) if raced is None else (raced.place, {"limit": raced.limit})
     if place is None or parts.finding_id(f["engagement"], f["target"], place, call) != f["id"]:
         return f"its record {parts.other}"
     return None
@@ -3214,6 +3515,45 @@ def _record_judged_again(row: RecordJudged, reader: records.Reader, f: dict[str,
     return judged_blocks(row, source, scan["data"]["run_id"], evidence, result, reason, entry["time"], seq)
 
 
+def _race_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any],
+                       by_seq: dict[int, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """The blocks a race verdict fills once it holds; FindingError says why it does not.
+
+    The verdict names every finished burst it read and nothing else, and each is opened, checked against its hash and
+    judged again here, so the tally must come out as the entry states it (race_tally). None for an inconclusive verdict,
+    which moves nothing, and for one that did not read a burst the finding had before it: it is stale, not forged."""
+    seq, kind, data = entry["seq"], entry["kind"], entry["data"]
+    where = f"audit entry {seq}, a {kind} verdict for finding {f['id']},"
+    held = [other.block for other in RECORD_JUDGED if other.block in data]
+    if len(held) > 1:
+        raise FindingError(f"{where} holds both {' and '.join(_an(b) for b in held)} block; a verdict rests on one kind's records")
+    if judged_kind(f) is not RACE_KIND:
+        raise FindingError(f"{where} holds a race block, and the finding is no race condition finding")
+    wrong = race_block_problem(data.get("race"))
+    if wrong is not None:
+        raise FindingError(f"{where} holds a race block that {wrong}")
+    if data.get("replay_entry") is not None or "replay_entries" in data or "callback" in data:
+        raise FindingError(f"{where} holds a race block and names a replay or a callback; a verdict rests on one of them")
+    block = data["race"]
+    if block["bursts"][-1] >= seq:
+        raise FindingError(f"{where} names burst entry {block['bursts'][-1]}, which is not an entry before it")
+    try:
+        tally = race_tally(reader, f, by_seq, block["bursts"], block["clean_needed"], block["criteria_sha256"])
+        source = by_seq[tally.source]["data"]
+        evidence = reader.evidence_digest(reader.read_record(source), source["record"])
+    except records.RecordError as exc:
+        raise FindingError(f"{where} names a burst whose record cannot be read: {exc}") from exc
+    except FindingError as exc:
+        raise FindingError(f"{where} does not stand: {exc}") from exc
+    if [tally.source, tally.result, tally.reason] != [block["source_entry"], data.get("result"), data.get("reason")]:
+        raise FindingError(f"{where} does not hold when its bursts are judged again: {JUDGED_PARTS['race'].judge} gives {tally.result}")
+    if data.get("evidence_sha256") != evidence:
+        raise FindingError(f"{where} names evidence that is not its race call's")
+    if kind == "finding_replay_inconclusive" or block["bursts"] != sorted(s["chain_seq"] for s in f["sources"] if s["chain_seq"] < seq):
+        return None
+    return race_blocks(tally, block["criteria_sha256"], source["run_id"], evidence, entry["time"], seq)
+
+
 def _swap_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any],
                        by_seq: dict[int, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """_record_judged_again with the swap's row: the blocks a verdict on an access finding fills once it holds."""
@@ -3246,7 +3586,9 @@ EXTRA_READINGS: dict[str, tuple[Reading, ...]] = {
             Reading(field="upgrades", parsers={UPGRADE_SOURCE[0]: UPGRADE_PARSER}, build=_web_upgrade_candidates, stands=_web_swap_stands),
             # The variant call's, whose business logic candidates are the web lane's as well.
             Reading(field="workflow_variants", parsers={WORKFLOW_SOURCE[0]: WORKFLOW_PARSER}, build=_web_workflow_candidates,
-                    stands=_web_swap_stands)),
+                    stands=_web_swap_stands),
+            # The replay tool's records, of which a race call's alone file a candidate.
+            Reading(field="responses", parsers={RACE_SOURCE[0]: RACE_PARSER}, build=_web_race_candidates, stands=_web_swap_stands)),
     "mcp": (Reading(field="fuzz", parsers={MCP_FUZZ_SOURCE: MCP_FUZZ_PARSER}, build=_mcp_fuzz_candidates, stands=_mcp_fuzz_stands),),
     # PyRIT's red_teaming records, read with the ai row's parts.
     "ai": (Reading(field="pyrit_turns", parsers={PYRIT_SOURCE[0]: PYRIT_PARSER}, build=_ai_pyrit_candidates, stands=_ai_pyrit_stands),),
@@ -3370,7 +3712,7 @@ def _web_candidates(engagement: str, reader: records.Reader, entry: dict[str, An
 def collect(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True,
             capped: list[str] | None = None, ai: bool = True, *, public_key: Path | None = None,
             unverified: list[int] | None = None, older: list[str] | None = None, resume: dict[str, int] | None = None,
-            verified_scope: dict[str, Any] | None = None, resettle: bool = True) -> list[dict[str, Any]]:
+            verified_scope: dict[str, Any] | None = None, resettle: bool = True, races: bool = True) -> list[dict[str, Any]]:
     """Every finding from the run records the engagement's audit chain vouches for, in the state its verdicts give, ordered by id.
 
     With `upto`, only chain entries up to and including that sequence number
@@ -3405,10 +3747,11 @@ def collect(engagement: str, upto: int | None = None, reader: records.Reader | N
     replay calls it makes read the chain so, and no report does.
     With `resettle` False such a drop stands until a later scan reports the finding
     again, and a verdict written over it moves nothing: the report renderers up to
-    knight.report/9 (report.DROP_STANDS) read the chain so, and print the bytes they printed.
+    knight.report/9 (report.DROP_STANDS) read the chain so, and print the bytes they printed. With `races` False no race
+    condition finding is built, as the renderers up to knight.report/10 (report.NO_RACES) read the chain.
     """
     found, _life, cap = _read(engagement, upto, reader, reopen, ai, public_key=public_key, unverified=unverified, older=older, resume=resume,
-                               verified_scope=verified_scope, resettle=resettle)
+                               verified_scope=verified_scope, resettle=resettle, races=races)
     if capped is not None:
         capped.extend(cap)
     return [found[k] for k in sorted(found)]
@@ -3416,20 +3759,20 @@ def collect(engagement: str, upto: int | None = None, reader: records.Reader | N
 
 def collect_complete(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True,
                      ai: bool = True, *, public_key: Path | None = None, resume: dict[str, int] | None = None,
-                     verified_scope: dict[str, Any] | None = None, resettle: bool = True, older: list[str] | None = None) -> list[dict[str, Any]]:
+                     verified_scope: dict[str, Any] | None = None, resettle: bool = True, older: list[str] | None = None, races: bool = True) -> list[dict[str, Any]]:
     """`collect`, but refuses an incomplete scan: a FindingError when any record was left not judged (a reading's build
     returned None at read, as a web record's does when its secrets pass the cap on the scrub). The signed and scored
     readers (report, the results file, ci, metrics, verify) use this, so a
     capped record never silently drops from an attested artifact; `knight findings` uses `collect` with a `capped` list
     and lists the record instead, so the one interactive listing still shows the findings it can and names what it cannot.
-    `ai`, `public_key`, `resume`, `resettle` and `older` are collect's. It refuses too, naming the entries, when any finding rejection did not verify
+    `ai`, `public_key`, `resume`, `resettle`, `older` and `races` are collect's. It refuses too, naming the entries, when any finding rejection did not verify
     with the operator's pair or was read with no key, so no signed or scored reader shows a finding a rejection names
     as a candidate or verified; read with a key, it adds what gets past such an entry (unverified_past).
     """
     capped: list[str] = []
     unverified: list[int] = []
     found = collect(engagement, upto=upto, reader=reader, reopen=reopen, capped=capped, ai=ai, public_key=public_key, unverified=unverified, resume=resume,
-                    verified_scope=verified_scope, resettle=resettle, older=older)
+                    verified_scope=verified_scope, resettle=resettle, older=older, races=races)
     if capped:
         raise FindingError(
             f"the scan is incomplete: {len(capped)} record(s) not judged at read; "
@@ -3600,16 +3943,16 @@ def unjudged(engagement: str, upto: int | None = None, reader: records.Reader | 
     return out
 
 
-def lifecycle(engagement: str, upto: int | None = None, ai: bool = True) -> dict[str, list[dict[str, Any]]]:
+def lifecycle(engagement: str, upto: int | None = None, ai: bool = True, races: bool = True) -> dict[str, list[dict[str, Any]]]:
     """For each finding `collect` lists, the chain entries that named it, in chain order, from the same read and checks.
 
     Those are its verdict entries and the replay calls whose `replay_of`
     names it. A replay call covers every finding at its request but names
     one, so a verdict's `replay_entry` is how to reach the call it was judged
     on. A finding nothing named has an empty list. `upto` stops the read at
-    that entry, as `collect` does, and `ai` is collect's.
+    that entry, as `collect` does, and `ai` and `races` are collect's.
     """
-    _found, life, _capped = _read(engagement, upto, ai=ai)
+    _found, life, _capped = _read(engagement, upto, ai=ai, races=races)
     return {k: life[k] for k in sorted(life)}
 
 
@@ -3658,11 +4001,11 @@ def goal_check(rows: list[dict[str, Any]], severity: str, since: int) -> dict[st
 def _read(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True,
           ai: bool = True, *, public_key: Path | None = None,
           unverified: list[int] | None = None, older: list[str] | None = None, resume: dict[str, int] | None = None,
-          verified_scope: dict[str, Any] | None = None, resettle: bool = True) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]], list[str]]:
+          verified_scope: dict[str, Any] | None = None, resettle: bool = True, races: bool = True) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]], list[str]]:
     """The findings by id, each moved by the verdicts that hold, the entries that named each, and the records left not
     judged (any reading whose build returns None at read, as a web record does when its secrets pass the cap on the
     scrub), from one read of the chain. With `ai` False the ai row's reading builds nothing, and every check before it
-    holds as it did. `public_key` and `unverified` are collect's: the operator's pair and the place are worked out
+    holds as it did; with `races` False no race condition finding is built and no verdict on one is read. `public_key` and `unverified` are collect's: the operator's pair and the place are worked out
     once, over the whole chain this read verified, never the slice up to `upto`."""
     found: dict[str, dict[str, Any]] = {}
     capped: list[str] = []
@@ -3672,6 +4015,7 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
     # For a finding whose found_by a later source took (its row's `fold`), the work it named before and the chain entry
     # of that source.
     moved: dict[str, tuple[tuple[Any, Any], int]] = {}
+    unread: set[str] = set()  # the race findings a read without `races` leaves out
     try:
         if reader is not None and reader.engagement != engagement:
             raise FindingError(f"the reader given is for engagement {reader.engagement}, not {engagement}")
@@ -3687,6 +4031,13 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
             for row, field, parsers, build in _readings():
                 results = body.get(field)
                 if results is None:
+                    continue
+                # The replay tool's records all hold this field, and a race call's alone file a finding;
+                # no renderer up to knight.report/10 knew one.
+                if field == RACE_KIND.field and called[1:] != RACE_SOURCE:
+                    continue
+                if field == RACE_KIND.field and not races:
+                    unread |= {f["id"] for f in _web_race_candidates(engagement, reader, entry, data, body, results)}
                     continue
                 # A record's results are built by the row of its call's lane, and only that row.
                 lane = (body.get("call") or {}).get("lane")
@@ -3736,6 +4087,10 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
         # Every source is merged in before a verdict is read, so a drop a later scan reports again can reopen on that source.
         whole: list[dict[str, Any]] = []
         entries = _entries(engagement, head, whole)
+        if not races:
+            # A verdict on a finding this read builds none of is not read either, nor a person's signed word on one.
+            entries = [e for e in entries if not (isinstance(e.get("data"), dict) and (e.get("kind") in VERDICTS and RACE_KIND.block in e["data"]
+                                                                                       or isinstance(e["data"].get("finding"), str) and e["data"]["finding"] in unread))]
         retested: dict[str, tuple[dict[str, Any], dict[str, Any], int]] = {}
         life = _verdicts(reader, found, replays, entries, reopen, bool(capped), moved, ai,
                          signed=_operator_signed(whole, public_key, verified_scope, newer_kind(found.values())), paired=_operator_signed(whole, public_key),
@@ -4613,6 +4968,31 @@ def _unsettled_before(f: dict[str, Any], entry: dict[str, Any], replays: dict[in
     return bool(today.result != data["result"])
 
 
+def _cited_replies(f: dict[str, Any], where: str, done: list[tuple[int, dict[str, Any], dict[str, Any]]], evidence: list[str], several: bool,
+                   sha256: str, header: str) -> tuple[list[list[Any]], list[dict[str, Any]]]:
+    """The replies of each finished replay call a verdict cites, in chain order, and what the finding's blocks name of each
+    call. FindingError when a record holds a reply to another request, or, for a verdict that names several calls, not as
+    many replies as its call asked for. `where` opens each refusal, and `sha256` and `header` are the finding's request's."""
+    # A control send, which a row that reads the body adds, wrote the finding's request with the attacked parameter empty.
+    control_path = web.control_for(f)
+    control_sha256 = None if control_path is None else request_bytes(f["location"]["method"], control_path, header)[1]
+    replies: list[list[Any]] = []
+    held: list[dict[str, Any]] = []
+    for (n, cdata, body), digest in zip(done, evidence, strict=True):
+        responses = body.get("responses")
+        if not isinstance(responses, list) or any(
+                isinstance(r, dict) and r.get("request_sha256") not in (None, control_sha256 if r.get("control") is True else sha256) for r in responses):
+            raise FindingError(f"{where} cites replay entry {n}, whose record holds no replies to this finding's request")
+        inputs = body["call"].get("inputs") or {}
+        sends, controls = inputs.get("sends", web.SENDS), inputs.get("controls", 0)
+        if several and (type(sends) is not int or type(controls) is not int or sends + controls != len(responses)):
+            raise FindingError(f"{where} cites replay entry {n}, whose call asked for {sends!r} sends and whose record holds {len(responses)} "
+                               f"repl{'y' if len(responses) == 1 else 'ies'}")
+        replies.append(responses)
+        held.append({"chain_seq": n, "run_id": cdata["run_id"], "evidence_sha256": digest, "sends": sends})
+    return replies, held
+
+
 def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]], by_seq: dict[int, dict[str, Any]],
                   moved: tuple[tuple[Any, Any], int] | None = None) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """The reproduce and verification blocks a verdict entry gives once it holds; FindingError says why it does not.
@@ -4657,8 +5037,9 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
         return _callback_judged_again(reader, f, entry, by_seq)
     judged = _verdict_kind(f, data)
     if judged is not None:
-        # A kind of RECORD_JUDGED cites no replay: it is judged again on its call's own record.
-        return _record_judged_again(judged, reader, f, entry, by_seq)
+        # A kind of RECORD_JUDGED cites no replay: it is judged again on its call's own record, and
+        # a race condition finding on every finished burst's.
+        return _race_judged_again(reader, f, entry, by_seq) if judged is RACE_KIND else _record_judged_again(judged, reader, f, entry, by_seq)
     loc, by = f["location"], f["found_by"]
     # The web lane has two replay profiles pooled in its row.replay_calls (the proxied request and the non-proxied
     # active), so a cited entry must be the one the verifier chooses for this finding's source, not merely one of the
@@ -4737,23 +5118,7 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
     if stood_before:
         # Judged for the work the finding named before a later source with a row took its place: stale as well.
         return None
-    # A control send, which a row that reads the body adds, wrote the finding's request with the attacked parameter empty.
-    control_path = web.control_for(f)
-    control_sha256 = None if control_path is None else request_bytes(loc["method"], control_path, header)[1]
-    replies: list[list[Any]] = []
-    held: list[dict[str, Any]] = []
-    for (n, cdata, body), digest in zip(done, evidence, strict=True):
-        responses = body.get("responses")
-        if not isinstance(responses, list) or any(
-                isinstance(r, dict) and r.get("request_sha256") not in (None, control_sha256 if r.get("control") is True else sha256) for r in responses):
-            raise FindingError(f"{where} cites replay entry {n}, whose record holds no replies to this finding's request")
-        inputs = body["call"].get("inputs") or {}
-        sends, controls = inputs.get("sends", web.SENDS), inputs.get("controls", 0)
-        if several and (type(sends) is not int or type(controls) is not int or sends + controls != len(responses)):
-            raise FindingError(f"{where} cites replay entry {n}, whose call asked for {sends!r} sends and whose record holds {len(responses)} "
-                               f"repl{'y' if len(responses) == 1 else 'ies'}")
-        replies.append(responses)
-        held.append({"chain_seq": n, "run_id": cdata["run_id"], "evidence_sha256": digest, "sends": sends})
+    replies, held = _cited_replies(f, where, done, evidence, several, sha256, header)
     if retest and kind == RETEST_FIXED and not any(isinstance(r, dict) and r.get("control") is True for got_replies in replies for r in got_replies):
         raise FindingError(f"{where} is a fixed retest, and its replay holds no control send, so nothing shows the target answered normally")
     stated = [data.get(k) for k in ("result", "criteria", "met", "reason")]
@@ -5083,6 +5448,25 @@ def request_bytes(method: str, path: str, host: str, content_type: str | None = 
     return data, hashlib.sha256(data).hexdigest()
 
 
+def _scan_word(finding: Mapping[str, Any], entries: list[dict[str, Any]], reader: records.Reader) -> str | None:
+    """The methods word a send or a race of `finding` is held to: the strictest of the API scans that saw it, each read from
+    the scan's own sealed record, which its chain entry vouches for by hash, and never below write, since the call writes and
+    its body is the operator's own: a read scan sends GraphQL queries as POST, and a mutation may go back in their place. A
+    scan whose record holds no word of API_METHODS, and a finding seen with DELETE, which a destructive scan alone sends,
+    count as destructive, so a word that cannot be known asks for the staging mark. None when no API scan is among the
+    finding's sources, whichever of them `found_by` names: a later scan of another profile can take it over (_web_fold)."""
+    by_seq = {e["seq"]: e["data"] for e in entries}
+    scans = [data for source in finding["sources"] if ((data := by_seq.get(source["chain_seq"]) or {}).get("tool"), data.get("profile")) == API_SOURCE]
+    if not scans and (finding["found_by"]["tool"], finding["found_by"]["profile"]) != API_SOURCE:
+        return None
+    strictest = len(API_METHODS) - 1
+    worst = API_METHODS.index("write") if scans and finding["location"]["method"] != "DELETE" else strictest
+    for data in scans:
+        word = reader.read_record(data)["call"].get("api_methods")
+        worst = max(worst, API_METHODS.index(word) if word in API_METHODS else strictest)
+    return API_METHODS[worst]
+
+
 def request(engagement: str, finding_id: str, target: str, approved: str | None, scheme: str, port: int,
             reader: records.Reader | None = None, lane: str = REPLAY_CALL[0], methods: tuple[str, ...] = REPLAY_METHODS,
             *, public_key: Path | None = None, verified_scope: dict[str, Any] | None = None, statuses: tuple[str, ...] = CANDIDATE) -> dict[str, Any]:
@@ -5105,7 +5489,9 @@ def request(engagement: str, finding_id: str, target: str, approved: str | None,
     not replayed. One that does not verify, and every one when no key is
     given, is not counted (fail closed), so none drops a finding on its word
     alone; but a finding such a rejection names is not replayed either.
-    A finding dropped on replies that settle nothing is a candidate here (collect's `resume`).
+    A finding dropped on replies that settle nothing is a candidate here (collect's `resume`). A finding an API
+    scan of ZAP's saw, asked for with the methods that change state, gives that scan's word too, as `source`'s api_methods
+    (_scan_word).
     """
     only = REPLAY_ONLY.get(statuses)
     if only is None:
@@ -5158,12 +5544,13 @@ def request(engagement: str, finding_id: str, target: str, approved: str | None,
         # A table that does not load names no control; a call that asks for one is then refused (run.replay_request),
         # and any other call fails at its parser, as it did before.
         control = None
+    word = _scan_word(f, records.chain(engagement), reader or records.open(engagement)) if methods == REPLAY_STATE_METHODS else None
     return {
         "method": loc["method"],
         "path": loc["path"],
         "host_header": header,
         "url": f"{scheme}://{header}{loc['path']}",
-        "source": {"tool": by["tool"], "profile": by["profile"]},
+        "source": {"tool": by["tool"], "profile": by["profile"], **({"api_methods": word} if word is not None else {})},
         # The path of the control send a row that reads the body needs (web.control_path), or None.
         "control_path": control,
     }
@@ -5179,6 +5566,8 @@ def _web_listing(f: dict[str, Any]) -> list[str]:
         return _upgrade_listing(f)
     if kind is WORKFLOW_KIND:
         return _workflow_listing(f)
+    if kind is RACE_KIND:
+        return _race_listing(f)
     t = terminal
     loc, std, sev = f["location"], f["standards"], f["severity"]
     cwe = f"CWE-{std['cwe']}" if std["cwe"] else "no CWE"
@@ -7024,7 +7413,7 @@ LANES: dict[str, Lane] = {
 
 # Every call whose finished record one of the lanes takes findings from, by lane, tool and profile. One that failed or was cut
 # short left no finding, whatever it saw, so the report says that its results were not judged.
-SCAN_CALLS = frozenset({*(("web", *source) for source in (*REPLAY_SOURCES, *ACCESS_PAIRS, UPGRADE_SOURCE, WORKFLOW_SOURCE)),
+SCAN_CALLS = frozenset({*(("web", *source) for source in (*REPLAY_SOURCES, *ACCESS_PAIRS, UPGRADE_SOURCE, WORKFLOW_SOURCE, RACE_SOURCE)),
                         *(("ai", *source) for source in (*AI_SOURCES, *((PYRIT_SOURCE[0], attack) for attack in parse.PYRIT_ATTACKS))), ("mcp", *MCP_SOURCE), *MCP_FUZZ_CALLS, ("scout", *SCOUT_SOURCE)})
 
 

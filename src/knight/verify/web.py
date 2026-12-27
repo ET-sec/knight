@@ -84,7 +84,8 @@ and `inconclusive` otherwise. A row that names a read of the action's own
 count of its uses (`uses`) also needs that count to back the replies, read
 before and after the burst, or the burst is `inconclusive`; a row without one
 is judged on the replies alone. Its verdict carries the race part's own hash
-(`race_table().sha256`), which `table().sha256` does not cover.
+(`race_table().sha256`), which `table().sha256` does not cover. `knight verify`
+hands it each finished burst of a race condition finding (findings.race_tally).
 """
 
 from __future__ import annotations

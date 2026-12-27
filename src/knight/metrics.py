@@ -310,7 +310,8 @@ def score(found: Iterable[dict[str, Any]], services: Iterable[dict[str, Any]], k
         except (report.ReportError, KeyError, TypeError, AttributeError) as exc:
             raise MetricsError("a finding cannot be read as a blind probe or as none, so it is not counted") from exc
         status, fid = f.get("status"), str(f["id"])
-        rule = f["standards"]["zap_plugin_id"]
+        # Only a ZAP finding names a ZAP rule; one judged on its own call's record is counted and scored against none.
+        rule = f["standards"].get("zap_plugin_id")
         by = f.get("found_by") or {}
         scored = (by.get("tool"), by.get("profile")) == SCORED
         if scored:
@@ -366,7 +367,7 @@ def compute(engagement: str, key: Key, at: int, renderer: str = report.RENDERER,
     try:
         head, entries = records.counted(engagement, at)
         _now, whole = records.counted(engagement)
-        found = findings.collect_complete(engagement, at, reopen=renderer not in report.DROPS_FINAL, ai=renderer not in report.NO_AI,
+        found = findings.collect_complete(engagement, at, reopen=renderer not in report.DROPS_FINAL, ai=renderer not in report.NO_AI, races=renderer not in report.NO_RACES,
                                           public_key=public_key, verified_scope=verified_scope, resettle=renderer not in report.DROP_STANDS)
         built = graph.build(engagement, upto=at, lanes=None)
     except (records.RecordError, findings.FindingError, GraphError) as exc:

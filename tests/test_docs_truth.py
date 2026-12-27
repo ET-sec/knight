@@ -1126,7 +1126,7 @@ def test_decision_0023_notes_how_a_knight_net_call_leaves_the_lab_and_how_it_was
     # the note of 2026-12-22, the last, follows it.
     # The note of 2026-12-24 is the last: the road ships shut, and three web calls wait behind it.
     assert notes[-1].startswith("- Note, 2026-12-24:") and notes[-2].startswith("- Note, 2026-12-22:")
-    for phrase in ("one request of ZAP's SQL injection rule", "`zap.active`, `zap.api` and `playwright.browse`", "`run.NET_OFF_LAB_WAITS`", "as `policy`", "until the road was shown on a Mac", "`run.NET_OFF_LAB_SHOWN` is false", "`run.NET_OFF_LAB_UNSHOWN`", "the road as built"):
+    for phrase in ("`replay.send` and `replay.race`", "`zap.active`, `zap.api` and `playwright.browse`", "`run.NET_OFF_LAB_WAITS`", "as `policy`", "until the road was shown on a Mac", "`run.NET_OFF_LAB_SHOWN` is false", "`run.NET_OFF_LAB_UNSHOWN`", "the road as built"):
         assert phrase in notes[-1], f"the note of 2026-12-24 does not say {phrase!r}"
     built = notes[-3]
     assert built.startswith("- Note, 2026-12-21: M3b pull request 13 commit 5 builds the note of 2026-12-20 in the run loop, and this note holds where they differ.")

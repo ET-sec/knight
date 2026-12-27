@@ -1363,7 +1363,7 @@ def test_replay_send_resends_only_a_finding_from_zaps_active_scan(net_scope, hom
     loop.write_record(loop.Result("done", scanned, evidence_sha256=loop.store_evidence("lab-001", raw), alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
     (baseline,) = [f for f in findings.collect("lab-001") if f["found_by"]["profile"] == "baseline"]
     assert baseline["location"]["method"] == "POST"
-    why = f"finding {baseline['id']} was found by zap/baseline; only a finding from ZAP's active scan is resent by this profile"
+    why = f"finding {baseline['id']} was found by zap/baseline; only a finding from ZAP's active scan or its API scan is resent by this profile"
     call = send_call(baseline, member(home, b'{"quantity": 1}'))
     dry = loop.execute(dict(call), *net_scope, dry_run=True)
     assert (dry.status, dry.reasons) == ("refused", [why])
@@ -1375,42 +1375,212 @@ def test_replay_send_resends_only_a_finding_from_zaps_active_scan(net_scope, hom
     assert loop.execute(absent, *net_scope, dry_run=True).reasons == [why]
 
 
-@needs_opa
-def test_a_send_and_a_race_of_an_api_scans_delete_finding_are_refused_in_the_source_rules_words(net_scope, home, tmp_path, monkeypatch):
-    # As it stands: the gate holds a destructive
-    # API scan to staging (api_staging_ok), and no rule holds a replay of what that scan found to staging. What keeps such a
-    # finding from being resent to production is the source rule alone (run.replay_request: only ZAP's active scan's
-    # findings are resent), whose one test was a baseline POST. This test ties the rule to the staging rule: a send and a
-    # race of a zap/api finding seen with DELETE are each refused in the source's words, their dry runs too, before the
-    # gate and before the body is read. It passes on the base; it fails with the source rule loosened to admit zap/api,
-    # its mutant. The DELETE goes with no body, as a DELETE carries none: with one, the
-    # body rule (a body goes with `POST`, `PUT` or `PATCH` alone, findings.request_bytes) refused the loosened rule's send
-    # too, and only the words told the two apart. With none, the loosened rule builds the send.
-    lanes, net = net_lab(monkeypatch, tmp_path)
+# Send and race were built and signed for, and no finding could start them, since they took ZAP's active
+# scan's findings alone and that scan sends GET alone. They take the API scan's too, and the staging rule goes with them.
+# What stood here before, that such a finding is refused in the source rule's words, is what this replaces: the DELETE of a
+# destructive scan still reaches no target but one the scope marks staging, by the gate's own rule now.
+API_DELETE, API_POST = ("DELETE", "/api/BasketItems/1"), ("POST", "/api/BasketItems")
+
+
+def api_scope(tmp_path: Path, name: str, marked: str | None = None, **changes) -> tuple[dict, Path]:
+    """The knight-net scope with one API definition on port 3000, its one target marked `marked` in environments, signed by
+    the net scope's own key: (verified scope, public key)."""
+    path = tmp_path / f"{name}.yaml"
+    doc = yaml.safe_load((tmp_path / "net.yaml").read_text(encoding="utf-8"))
+    doc["scope"]["api_definitions"] = [{**run_lab.API_ENTRY, "port": 3000, "methods": ["read", "write", "destructive"]}]
+    if marked is not None:
+        doc["scope"]["environments"] = [{"target": "juice-shop.lab.test", "environment": marked}]
+    doc["scope"].update(changes)
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    scope.sign(path, tmp_path / "net.key")
+    return scope.verify(path, tmp_path / "net.pub"), tmp_path / "net.pub"
+
+
+def api_findings(word: str | None, *seen: tuple[str, str], run_id: str = "za-api") -> dict[str, dict]:
+    """The candidates a finished API scan under the methods `word` left for the requests `seen`, by method, written as the run
+    loop writes a finished scan; no word when `word` is None."""
     sealed.key("lab-001")
-    raw = run_lab.zap_report(("DELETE", "/api/BasketItems/1"), ("POST", "/api/BasketItems"))
+    raw = run_lab.zap_report(*seen)
     alerts = [{"target": "juice-shop.lab.test", **a} for a in parse.zap_json_v1(raw)]
-    scanned = {**run_lab.API_SCAN, "inputs": {**run_lab.API_SCAN["inputs"], "port": 3000, "methods": "destructive"}, "run_id": "za-delete",
-               "resolved_address": "172.18.0.2"}
+    scanned = {**run_lab.API_SCAN, "inputs": {**run_lab.API_SCAN["inputs"], "port": 3000}, "run_id": run_id, "resolved_address": "172.18.0.2",
+               **({"api_methods": word} if word is not None else {})}
     loop.write_record(loop.Result("done", scanned, evidence_sha256=loop.store_evidence("lab-001", raw), alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
-    # The record is a destructive scan's, and its POST finding, a write
-    # an API scan may send on production too, is held beside the DELETE, so a rule loosened for one method fails here.
-    api = {f["location"]["method"]: f for f in findings.collect("lab-001") if f["found_by"]["profile"] == "api"}
+    return {f["location"]["method"]: f for f in findings.collect("lab-001") if f["found_by"]["profile"] == "api"}
+
+
+def signed_replay(call: dict, at: tuple[dict, Path], tmp_path: Path) -> loop.Result:
+    """The call run on its own approval, signed from its dry run as `knight approve --call` signs one."""
+    dry = loop.execute(dict(call), *at, dry_run=True)
+    assert dry.status == "dry_run", dry.reasons
+    return loop.execute(dict(call), *at, approval_doc=approval.sign(dry.call, "operator-1", tmp_path / "net.key"), allow_rootful=True,
+                        reader=loop.replay_reader([call], "lab-001"))
+
+
+def staging_words(target: str) -> str:
+    return ("a destructive API scan found this request, so it is resent only to a target the scope marks staging, and target "
+            f'"{target}" matches scope target "{target}", which is not marked staging in the scope\'s environments')
+
+
+@needs_opa
+@pytest.mark.parametrize("marked", [None, "production"])
+def test_a_send_and_a_race_of_what_a_destructive_api_scan_found_run_only_on_staging(net_scope, home, tmp_path, monkeypatch, marked):
+    lanes, net = net_lab(monkeypatch, tmp_path)
+    api = api_findings("destructive", API_DELETE, API_POST)
     assert sorted(api) == ["DELETE", "POST"]
-    assert all((f["found_by"]["tool"], f["status"]) == ("zap", "candidate") for f in api.values())
+    elsewhere, staging = api_scope(tmp_path, "elsewhere", marked), api_scope(tmp_path, "staging", "staging")
     pin = member(home, b"")
     for method, finding in sorted(api.items()):
-        why = f"finding {finding['id']} was found by zap/api; only a finding from ZAP's active scan is resent by this profile"
+        sha256 = built(finding)
+        net.answers["replay.send"], net.answers["replay.race"] = (lambda r, n=n, sha256=sha256: run_lab.replies(sha256, sends=n) for n in (1, 5))
         for call in (send_call(finding, pin), race_call(finding, pin)):
-            seen = (method, call["profile"])
-            dry = loop.execute(dict(call), *net_scope, dry_run=True)
-            assert (seen, dry.status, dry.reasons) == (seen, "refused", [why])
-            result = loop.execute(dict(call), *net_scope, allow_rootful=True, reader=loop.replay_reader([call], "lab-001"))
-            assert (seen, result.status, result.reasons, result.failure_class) == (seen, "refused", [why], "policy")
-            # Before the body is read: with a pin that names no member, the reason is still the source's.
-            absent = {**call, "inputs": {**call["inputs"], "body": hashlib.sha256(b"never written").hexdigest()}}
-            assert loop.execute(absent, *net_scope, dry_run=True).reasons == [why]
-    assert net.tools == [] and lanes.tools == []
+            seen, before = (method, call["profile"]), len(net.tools)
+            refused = signed_replay(call, elsewhere, tmp_path)
+            assert (seen, refused.status, refused.reasons) == (seen, "refused", [staging_words("juice-shop.lab.test")])
+            assert len(net.tools) == before
+            # The same call, signed the same way, under the scope that marks the target: the mark alone made the difference.
+            done = signed_replay(call, staging, tmp_path)
+            assert (seen, done.status) == (seen, "done"), done.reasons
+            assert done.call["replay_of"] == {"finding": finding["id"], "tool": "zap", "profile": "api", "request_sha256": sha256,
+                                              "api_methods": "destructive"}
+            assert [run.profile_id for run in net.tools[before:]] == [f"replay.{call['profile']}"]
+    assert lanes.tools == []
+
+
+@needs_opa
+def test_a_send_and_a_race_of_a_write_scans_finding_need_their_own_signature_and_no_mark(net_scope, home, tmp_path, monkeypatch):
+    # A write scan may run on production, so what it found may be resent there, each call on its own signature.
+    lanes, net = net_lab(monkeypatch, tmp_path)
+    finding, at = api_findings("write", API_POST)["POST"], api_scope(tmp_path, "plain")
+    sha256 = built(finding)
+    net.answers["replay.send"], net.answers["replay.race"] = (lambda r, n=n: run_lab.replies(sha256, sends=n) for n in (1, 5))
+    for call in (send_call(finding, member(home, b"")), race_call(finding, member(home, b""))):
+        unsigned = loop.execute(dict(call), *at, allow_rootful=True, reader=loop.replay_reader([call], "lab-001"))
+        assert unsigned.status == "refused" and any("needs its own signed approval" in r for r in unsigned.reasons), unsigned.reasons
+        assert not any(run.profile_id == f"replay.{call['profile']}" for run in net.tools)
+        done = signed_replay(call, at, tmp_path)
+        assert done.status == "done" and done.call["replay_of"]["api_methods"] == "write", done.reasons
+    assert lanes.tools == []
+
+
+@needs_opa
+@pytest.mark.parametrize("scans, method, word", [
+    (("read",), "POST", "write"), (("write",), "POST", "write"), (("destructive",), "POST", "destructive"),
+    (("write", "destructive"), "POST", "destructive"), (("destructive", "write"), "POST", "destructive"),
+    ((None,), "POST", "destructive"), (("any",), "POST", "destructive"), (("write",), "DELETE", "destructive"),
+], ids=["read-is-write", "write", "destructive", "write-then-destructive", "destructive-then-write", "no-word", "unknown-word", "a-delete"])
+def test_the_word_a_state_replay_carries_is_the_strictest_of_its_scans_and_never_the_callers(net_scope, home, tmp_path, monkeypatch, scans, method, word):
+    # Two scans of one request give one finding with two sources. A word that is not there or not known asks for the mark, and a
+    # call that writes is never held to less than write: a read scan sends GraphQL queries as POST, and the body is the operator's.
+    net_lab(monkeypatch, tmp_path)
+    for n, scanned in enumerate(scans):
+        found = api_findings(scanned, API_POST if method == "POST" else API_DELETE, run_id=f"za-{n}")
+    call = {**send_call(found[method], member(home, b"")), "api_methods": "read", "replay_of": {"api_methods": "read"}}
+    dry = loop.execute(call, *api_scope(tmp_path, "staging", "staging"), dry_run=True)
+    assert (dry.status, dry.call["replay_of"]["api_methods"]) == ("dry_run", word), dry.reasons
+    assert "api_methods" not in dry.call
+
+
+@needs_opa
+def test_only_a_state_replay_of_an_api_scans_finding_carries_a_word(net_scope, home, tmp_path, monkeypatch):
+    # Every other replay's replay_of, which its chain entry holds, is what it was.
+    net_lab(monkeypatch, tmp_path)
+    keys = {"finding", "tool", "profile", "request_sha256"}
+    get = api_findings("destructive", ("GET", "/api/BasketItems?id=1"))["GET"]
+    loc = get["location"]
+    active = loop.execute({**run_lab.REPLAY, "profile": "active", "inputs": {"finding": get["id"], "scheme": loc["scheme"], "port": loc["port"]}},
+                          *net_scope, dry_run=True)
+    assert (active.status, set(active.call["replay_of"])) == ("dry_run", keys), active.reasons
+    send = loop.execute(send_call(active_findings("POST")["POST"], member(home, b"")), *net_scope, dry_run=True)
+    assert (send.status, set(send.call["replay_of"])) == ("dry_run", keys), send.reasons
+
+
+@needs_opa
+@pytest.mark.parametrize(("order", "found_by"), [(("api", "active"), "api"), (("active", "api"), "active")], ids=["api-first", "active-first"])
+def test_a_finding_two_scans_saw_carries_the_api_scans_word_whichever_found_it_first(order, found_by, net_scope, home, tmp_path, monkeypatch):
+    # The word hung on found_by, and a finding the active scan saw first keeps that scan's name when a
+    # destructive API scan sees it too. Failed before, active first: the call carried no word, and the signed call went out on a
+    # scope that marks nothing staging. An active scan sends GET alone today, so its POST here is written by hand.
+    net_lab(monkeypatch, tmp_path)
+    for n, scan in enumerate(order):
+        if scan == "api":
+            api_findings("destructive", API_POST, run_id=f"scan-{n}")
+            continue
+        sealed.key("lab-001")
+        raw = run_lab.zap_report(API_POST)
+        alerts = [{"target": "juice-shop.lab.test", **a} for a in parse.zap_json_v1(raw)]
+        scanned = {**run_lab.ZAP_ACTIVE, "run_id": f"scan-{n}", "resolved_address": "172.18.0.2", "inputs": {**run_lab.ZAP_ACTIVE["inputs"], "scheme": "http", "port": 3000}}
+        loop.write_record(loop.Result("done", scanned, evidence_sha256=loop.store_evidence("lab-001", raw), alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
+    [finding] = findings.collect("lab-001")
+    assert (finding["found_by"]["profile"], len(finding["sources"])) == (found_by, 2)
+    call, scope = send_call(finding, member(home, b"")), api_scope(tmp_path, "plain")
+    dry = loop.execute(dict(call), *scope, dry_run=True)
+    assert (dry.call["replay_of"]["profile"], dry.call["replay_of"].get("api_methods")) == (found_by, "destructive"), dry.reasons
+    refused = signed_replay(call, scope, tmp_path)
+    assert (refused.status, refused.reasons) == ("refused", [staging_words("juice-shop.lab.test")])
+
+
+def test_the_methods_words_a_state_replay_knows_are_the_api_profiles_own_and_the_gates():
+    prof = profile.load("web", "zap", catalog_profile="api")
+    assert findings.API_METHODS == tuple(prof.data["inputs"]["methods"]["values"])
+    gate = (ROOT / "policy" / "gate.rego").read_text(encoding="utf-8")
+    assert "replay_word_sound if replay_scan_word in {" + ", ".join(f'"{word}"' for word in findings.API_METHODS[1:]) + "}" in gate
+    # The two profiles the gate's rule names are those that resend a request that changes state, and no other.
+    state = {path.name.split(".")[1] for path in (ROOT / "profiles" / "web").glob("replay.*.yaml")
+             if yaml.safe_load(path.read_text(encoding="utf-8")).get("replay_methods") == "state"}
+    assert "state_replay_profiles := {" + ", ".join(f'"{name}"' for name in sorted(state, reverse=True)) + "}" in gate
+
+
+@needs_opa
+def test_a_person_walks_from_an_api_scan_to_a_send_and_a_race_by_the_commands(net_scope, home, tmp_path, monkeypatch, capsys):
+    """The road as a person types it: keep the definition, dry run the scan, sign it, run it, list
+    the findings, and the same three commands for what each resends, on the real gate and run loop with knight-net's daemon stood in."""
+    from knight import cli
+
+    lanes, net = net_lab(monkeypatch, tmp_path)
+    api_scope(tmp_path, "staging", "staging")
+    at = ["--scope", str(tmp_path / "staging.yaml")]
+
+    def knight(*argv: str) -> str:
+        capsys.readouterr()
+        code = cli.main(list(argv))
+        said = capsys.readouterr()
+        assert code == 0, said.out + said.err
+        return said.out
+
+    def signed_run(name: str, call: dict) -> str:
+        file, approved = tmp_path / f"{name}.json", tmp_path / f"{name}.approval.json"
+        file.write_text(json.dumps(call), encoding="utf-8")
+        # The dry run prints the call with the hashes the approval binds; that is the file a person signs.
+        file.write_text(knight("run", *at, "--pub", str(tmp_path / "net.pub"), "--call", str(file), "--dry-run"), encoding="utf-8")
+        said = knight("approve", *at, "--key", str(tmp_path / "net.key"), "--pub", str(tmp_path / "net.pub"), "--call", str(file), "--out", str(approved))
+        ran = knight("run", *at, "--pub", str(tmp_path / "net.pub"), "--call", str(file), "--approval", str(approved), "--allow-rootful")
+        assert ran.splitlines()[0] == "done", ran
+        return said
+
+    definition, body = tmp_path / "shop.json", tmp_path / "body.json"
+    definition.write_bytes(run_lab.API_BODY)
+    body.write_bytes(RACE_BODY)
+    assert run_lab.API_PIN in knight("input", "add", str(definition))
+    pin = hashlib.sha256(RACE_BODY).hexdigest()
+    assert pin in knight("input", "add", str(body))
+    net.answers["zap.api"] = lambda r: run_lab.zap_report(API_DELETE, API_POST)
+    signed_run("scan", {**run_lab.API_SCAN, "run_id": "scan", "inputs": {**run_lab.API_SCAN["inputs"], "port": 3000, "methods": "destructive"}})
+    listed = {f["location"]["method"]: f for f in json.loads(knight("findings", "lab-001", "--json"))}
+    assert sorted(listed) == ["DELETE", "POST"] and {f["found_by"]["profile"] for f in listed.values()} == {"api"}
+
+    # What the person signs says what goes out. The call names a finding and a hash, which say neither.
+    empty = member(home, b"")
+    net.answers["replay.send"] = lambda r: run_lab.replies(built(listed["DELETE"]), sends=1)
+    said = signed_run("send", {**send_call(listed["DELETE"], empty), "run_id": "send"})
+    assert ("replay/send on juice-shop.lab.test: this call sends DELETE http://juice-shop.lab.test:3000/api/BasketItems/1 once, with no body; "
+            "a destructive API scan found it, so it runs only on a target the scope marks staging") in said
+    net.answers["replay.race"] = lambda r: run_lab.replies(built(listed["POST"], "application/json", RACE_BODY), sends=5)
+    said = signed_run("race", {**race_call(listed["POST"], pin), "run_id": "race"})
+    assert ("replay/race on juice-shop.lab.test: this call sends POST http://juice-shop.lab.test:3000/api/BasketItems 5 times at once, "
+            f"with a body of {len(RACE_BODY)} bytes as application/json, SHA-256 {pin[:12]}; a destructive API scan found it") in said
+    assert [run.profile_id for run in net.tools] == ["zap.api", "replay.send", "replay.race"] and lanes.tools == []
+    changes = [e["data"]["change"] for e in audit.read("lab-001") if e["kind"] == "call_started"]
+    assert [(c["profile"], c.get("method")) for c in changes[1:]] == [("send", "DELETE"), ("race", "POST")]
 
 
 @needs_opa

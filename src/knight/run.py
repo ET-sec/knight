@@ -2369,14 +2369,13 @@ def replay_request(call: dict[str, Any], prof: profile.Profile, values: dict[str
     req = findings.request(call["engagement"], values[names[0]], call["target"], None, values["scheme"], port, reader=reader, lane=call["lane"],
                            public_key=public_key, verified_scope=verified_scope, methods=findings.REPLAY_STATE_METHODS if state else findings.REPLAY_METHODS,
                            statuses=findings.CANDIDATE if state else statuses)
-    # Plan decision 4: the send profile resends only a finding from ZAP's active scan, refused before its body is read.
-    # The staging rule rests on this line too: the gate holds a destructive API scan
-    # to staging (gate.rego api_staging_ok) and no rule holds a replay of what that scan found to staging, so a send or a race of
-    # its finding, a DELETE or a write, is refused here alone. A change that widens the sources a state replay takes must carry
-    # the staging rule into the replay (tests/test_replay.py
-    # test_a_send_and_a_race_of_an_api_scans_delete_finding_are_refused_in_the_source_rules_words).
-    if state and (req["source"]["tool"], req["source"]["profile"]) != ("zap", "active"):
-        raise findings.FindingError(f"finding {values[names[0]]} was found by {req['source']['tool']}/{req['source']['profile']}; only a finding from ZAP's active scan is resent by this profile")
+    # Plan decision 4, widened: the send and race profiles resend a finding of the scans that attack, ZAP's
+    # active scan and its API scan, and any other is refused before its body is read. ZAP's active scan sends GET alone, so
+    # the API scan's findings are what these two profiles have to resend. The staging rule goes with them: the gate holds a
+    # destructive API scan to staging (gate.rego api_staging_ok), and a send or a race of what that scan found to the same
+    # mark (replay_needs_staging), by the scan's own methods word, which replay_of carries below.
+    if state and (req["source"]["tool"], req["source"]["profile"]) not in findings.REPLAY_ACTIVE_SOURCES:
+        raise findings.FindingError(f"finding {values[names[0]]} was found by {req['source']['tool']}/{req['source']['profile']}; only a finding from ZAP's active scan or its API scan is resent by this profile")
     # A state-changing replay's body: the pinned member's checked bytes, bound into the request hash and, through the
     # body slot, into the argument hash. Every other replay has none, and its request is the bytes it always was.
     body = send_body(prof, values) if state else b""
@@ -2391,7 +2390,8 @@ def replay_request(call: dict[str, Any], prof: profile.Profile, values: dict[str
             slots["replay.uses"] = web.race_uses({"location": {"method": req["method"], "path": req["path"]}})
         except VerifyError as exc:
             raise profile.ProfileError(f"a race call's read of the action's uses comes from {web.TABLE_PATH}, which cannot be read: {exc}") from exc
-    replay_of = {"finding": values[names[0]], "tool": req["source"]["tool"], "profile": req["source"]["profile"], "request_sha256": sha256}
+    replay_of = {"finding": values[names[0]], "tool": req["source"]["tool"], "profile": req["source"]["profile"], "request_sha256": sha256,
+                 **({"api_methods": req["source"]["api_methods"]} if "api_methods" in req["source"] else {})}
     # A call sends one control at most, and only ordinal 1 of a request sends it, whatever bound the profile names; the
     # run loop also holds it to a replay of exploit class work once it has read the catalog (control_refusal).
     controls = values.get("controls") or 0
@@ -2613,9 +2613,11 @@ NET_OFF_LAB_UNSHOWN = ("no call on knight-net leaves the lab in this version: th
 # are built, once the road is open too: one request of ZAP's SQL injection rule can change every row of a weak target's
 # table, and a page may write as it opens. With the road open nothing else would hold them there: a browse needs no signature,
 # and the hold on a Mac (relay_refusal, relay_held) is for the browser map alone. The refusal falls with those limits on main
-# and never before.
-NET_OFF_LAB_WAITING = frozenset({("zap", "active"), ("zap", "api"), ("playwright", "browse"), ("stealth", "crawl")})
-NET_OFF_LAB_WAITS = ("ZAP's active and API scans and a Playwright browse are refused off the lab in this version: one request of ZAP's SQL "
+# and never before. A replay that writes resends what those two scans found, so it waits with them and opens on the same
+# day.
+NET_OFF_LAB_WAITING = frozenset({("zap", "active"), ("zap", "api"), ("playwright", "browse"), ("stealth", "crawl"), ("replay", "send"), ("replay", "race")})
+NET_OFF_LAB_WAITS = ("ZAP's active and API scans, a replay that writes what they found (send, race) and a Playwright browse are refused off "
+                     "the lab in this version: one request of ZAP's SQL "
                      "injection test can change every row of a weak target's table, and a page may write as it opens; they run in the bundled "
                      "lab, and off it not until a limit on what each may change is built")
 # The disguised crawl waits in the lab by a wall of its own, so that opening the road does not open it.
@@ -2645,7 +2647,7 @@ def net_off_lab_refusal(call: dict[str, Any], values: dict[str, Any], catalog_ra
 
     Off macOS there is no relay; an IPv6 call, by its family or its literal, cannot be turned to Lima's IPv4 alias; an
     OAST scan (is_oast_call) would need a callback off the lab, which there is none of (D5); and a profile with no
-    `egress_port` is not one address and one port. On a Mac the road ships shut (NET_OFF_LAB_SHOWN), and behind it four
+    `egress_port` is not one address and one port. On a Mac the road ships shut (NET_OFF_LAB_SHOWN), and behind it six
     profiles wait in the lab (NET_OFF_LAB_WAITING), the disguised crawl in words of its own (NET_OFF_LAB_OLD_BROWSER).
     Both are said before the rest, so nobody makes knight-net new for a call that would still be refused. Each refuses
     the one call, as policy, and the run goes on (NET_OFF_LAB_OWN); a generation stamp nobody can read refuses it too, and

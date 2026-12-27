@@ -125,6 +125,14 @@ AI_VERDICT entry for the finding states k of n as verify/ai.judge_pyrit gives
 them, or verify/ai.judge_obtained on the second tier, where the discovery
 attack's record names an obtain label; a session that did
 not run or was not approved makes it inconclusive.
+
+A race condition finding gets no call either: a burst spends
+the use it tests, so each stays a call a person signs, and this command judges
+the finished ones on their own sealed records and sends nothing
+(`_judge_races`). One won burst verifies the finding; findings.RACE_CLEANS' last number of clean
+ones with none won drop it as not shown; the scan's finding the request came
+from is never moved by either. An action the table's race part has no row for
+is skipped with that reason (findings.race_unjudged).
 """
 
 from __future__ import annotations
@@ -428,6 +436,8 @@ class Report:
     upgrades: list[dict[str, Any]] = field(default_factory=list)
     # The business logic candidates (workflows): judged on each one's variant call's own record, never replayed.
     workflows: list[dict[str, Any]] = field(default_factory=list)
+    # The race condition candidates (races): judged on their finished bursts' own records, never replayed.
+    races: list[dict[str, Any]] = field(default_factory=list)
     # Whether the caller's hold handed back a call of a group, which then has no verdict (HELD_NO_VERDICT).
     held: bool = False
 
@@ -469,6 +479,9 @@ RETEST_UPGRADE = ("finding {fid} is a WebSocket Origin finding, judged on its up
 # change the target twice more.
 RETEST_WORKFLOW = ("finding {fid} is a business logic finding, judged on its variant call's record, and a retest replays a "
                    "request, so it is not retested")
+# Nor is a race condition finding: another burst is another call to sign.
+RETEST_RACE = ("finding {fid} is a race condition finding, judged on its bursts' records, and a retest replays one request, so it is "
+               "not retested; sign another race call to race the action again")
 RETEST_NO_CONTROL = ("finding {fid}'s row takes no control send, so nothing would show the target answered normally and a "
                      "retest could never show it fixed; it is not retested until its row in catalog/verification.yaml has a "
                      "retest control (decision R2)")
@@ -517,6 +530,8 @@ def plan_retest(engagement: str, finding_ids: list[str], verified_scope: dict[st
         raise VerifierError(RETEST_UPGRADE.format(fid=fid))
     if findings.judged_kind(f) is findings.WORKFLOW_KIND:
         raise VerifierError(RETEST_WORKFLOW.format(fid=fid))
+    if findings.judged_kind(f) is findings.RACE_KIND:
+        raise VerifierError(RETEST_RACE.format(fid=fid))
     why = web.replayable(f)
     if why is not None:
         raise VerifierError(RETEST_NOT_REPLAYABLE.format(fid=fid, why=why))
@@ -900,7 +915,13 @@ def verify(
     report = Report(groups, skipped, callbacks=callbacks(engagement, only, public_key=public_key, verified_scope=verified_scope) if retesting is None else [],
                     swaps=swaps(engagement, only, public_key=public_key, verified_scope=verified_scope) if retesting is None else [],
                     upgrades=judged(engagement, findings.UPGRADE_KIND, only, public_key=public_key, verified_scope=verified_scope) if retesting is None else [],
-                    workflows=judged(engagement, findings.WORKFLOW_KIND, only, public_key=public_key, verified_scope=verified_scope) if retesting is None else [])
+                    workflows=judged(engagement, findings.WORKFLOW_KIND, only, public_key=public_key, verified_scope=verified_scope) if retesting is None else [],
+                    races=judged(engagement, findings.RACE_KIND, only, public_key=public_key, verified_scope=verified_scope) if retesting is None else [])
+    # An action the race table has no row for is named here, before any call, and gets no verdict: a row added later would
+    # judge its bursts otherwise, and a verdict must read the same for good.
+    unjudged = {f["id"]: why for f in report.races if (why := findings.race_unjudged(f)) is not None}
+    report.skipped += [(f, Why(unjudged[f["id"]], SKIP_NOT_REPLAYABLE)) for f in report.races if f["id"] in unjudged]
+    report.races = [f for f in report.races if f["id"] not in unjudged]
     if dry_run:
         report.skipped += [(f, Why(CALLBACK_DRY, SKIP_CALLBACK_ONLY)) for f in report.callbacks]
         return report
@@ -910,6 +931,7 @@ def verify(
         report.outcomes += _judge_swaps(engagement, run_id, report.swaps, public_key, verified_scope)
         report.outcomes += _judge_judged(findings.UPGRADE_KIND, engagement, run_id, report.upgrades, public_key, verified_scope)
         report.outcomes += _judge_judged(findings.WORKFLOW_KIND, engagement, run_id, report.workflows, public_key, verified_scope)
+        report.outcomes += _judge_races(engagement, run_id, report.races, public_key, verified_scope)
         return report
     # Every call replays a finding: the root is unwrapped here, once, and the run loop reads through this reader.
     reader = records.open(engagement).unlock()
@@ -968,6 +990,7 @@ def verify(
     report.outcomes += _judge_swaps(engagement, run_id, report.swaps, public_key, verified_scope)
     report.outcomes += _judge_judged(findings.UPGRADE_KIND, engagement, run_id, report.upgrades, public_key, verified_scope)
     report.outcomes += _judge_judged(findings.WORKFLOW_KIND, engagement, run_id, report.workflows, public_key, verified_scope)
+    report.outcomes += _judge_races(engagement, run_id, report.races, public_key, verified_scope)
     return report
 
 
@@ -1379,18 +1402,57 @@ def _judge_swaps(engagement: str, run_id: str, found: list[dict[str, Any]], publ
     return _judge_judged(findings.SWAP_KIND, engagement, run_id, found, public_key, verified_scope)
 
 
+def _judge_races(engagement: str, run_id: str, found: list[dict[str, Any]], public_key: Path | None = None,
+                 verified_scope: dict[str, Any] | None = None) -> list[Outcome]:
+    """One verdict entry for each race condition candidate, judged on every finished burst the finding has at the head
+    (findings.race_tally). Nothing is sent and no call is made. The entry cites each burst, and the
+    append refuses it when another race call of the target finished meanwhile. A halted engagement writes no verdict."""
+    if not found:
+        return []
+    if audit.halted(engagement):
+        return [Outcome(f["id"], "unrecorded", f"engagement {engagement!r} is halted, so no verdict is written") for f in found]
+    head, entries = records.counted(engagement)
+    at = head["seq"] if head is not None else -1
+    try:
+        listed = {f["id"]: f for f in findings.collect_complete(engagement, upto=at, public_key=public_key, verified_scope=verified_scope)} if head is not None else {}
+    except findings.FindingError as exc:
+        return [Outcome(f["id"], "unrecorded", f"findings.collect lists no finding at the head, so no verdict is written: {exc}") for f in found]
+    reader, by_seq = records.open(engagement).unlock(), {e["seq"]: e for e in entries}
+    out = []
+    for f in found:
+        f = listed.get(f["id"], f)
+        try:
+            tally = findings.race_tally(reader, f, by_seq, sorted(s["chain_seq"] for s in f["sources"]))
+            call = by_seq[tally.source]
+            evidence = reader.evidence_digest(reader.read_record(call["data"]), call["data"]["record"])
+        except (records.RecordError, findings.FindingError) as exc:
+            out.append(Outcome(f["id"], "unrecorded", f"a burst of finding {f['id']} cannot be judged, so no verdict is written: {exc}"))
+            continue
+        out.append(_append_judged(findings.RACE_KIND, engagement, f, call, evidence, tally.result, tally.reason, run_id, listed, at, public_key,
+                                  verified_scope, tally=tally))
+    return out
+
+
 def _append_judged(row: findings.RecordJudged, engagement: str, f: dict[str, Any], call: dict[str, Any], evidence: str, result: str,
                    reason: str, run_id: str, listed: dict[str, dict[str, Any]], at: int, public_key: Path | None = None,
-                   verified_scope: dict[str, Any] | None = None) -> Outcome:
+                   verified_scope: dict[str, Any] | None = None, *, tally: findings.RaceTally | None = None) -> Outcome:
     """Append one verdict entry on a finding of kind `row`, under a check that no verdict moved the finding first, that
     the call it cites is in the chain, that no call that could report the finding again landed after entry `at`, and
     that the finding as the verdict would move it still fits its schema.
 
     The entry holds the kind's block (a `swap`, an `upgrade` or a `variant` block) in place of a replay's fields, naming the call's
-    entry, and that call's evidence. An inconclusive verdict moves nothing."""
+    entry, and that call's evidence. An inconclusive verdict moves nothing. A race verdict's block names every burst it
+    counted (`tally`) and the race part's hash too (findings.race_blocks)."""
     fid, source = f["id"], call["seq"]
     if fid not in listed:
         return Outcome(fid, "unrecorded", f"finding {fid} is not one findings.collect lists at audit entry {at}, so no verdict is written")
+    criteria = web.race_table().sha256 if tally is not None else ""
+
+    def filled(time: str, seq: int) -> tuple[dict[str, Any], dict[str, Any]]:
+        if tally is not None:
+            return findings.race_blocks(tally, criteria, call["data"]["run_id"], evidence, time, seq)
+        return findings.judged_blocks(row, source, call["data"]["run_id"], evidence, result, reason, time, seq)
+
     data = {
         "finding": fid,
         "replay_entry": None,
@@ -1398,7 +1460,7 @@ def _append_judged(row: findings.RecordJudged, engagement: str, f: dict[str, Any
         "record": None,
         "record_sha256": None,
         "evidence_sha256": evidence,
-        row.block: {"source_entry": source},
+        row.block: filled("", 0)[0][row.block],
         "result": result,
         "reason": reason,
         "by": dict(findings.VERIFIER),
@@ -1427,7 +1489,7 @@ def _append_judged(row: findings.RecordJudged, engagement: str, f: dict[str, Any
         if not to:
             return None
         seq = entries[-1]["seq"] + 1 if entries else 0
-        reproduce, verification = findings.judged_blocks(row, source, call["data"]["run_id"], evidence, result, reason, audit._now(), seq)
+        reproduce, verification = filled(audit._now(), seq)
         wrong = findings.problems({**f, "status": to[0], "reproduce": reproduce, "verification": verification})
         if wrong:
             return f"finding {fid} would break {web.FINDING_SCHEMA_PATH} with this verdict ({wrong[0]}), so no verdict is written"

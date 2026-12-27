@@ -459,11 +459,11 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
     try:
         # The findings as the model's renderer read them: up to knight.report/5 with no ai finding (report.NO_AI), and
         # with the operator's public key the model was built with, so a rejection moves a finding here as it did there.
-        ai = model.renderer not in report.NO_AI
+        ai, races = model.renderer not in report.NO_AI, model.renderer not in report.NO_RACES
         older: list[str] | None = None if model.renderer in report.NO_COUNTS else []
-        found = {f["id"]: f for f in findings.collect_complete(model.engagement, seq, ai=ai, public_key=model.public_key,
+        found = {f["id"]: f for f in findings.collect_complete(model.engagement, seq, ai=ai, races=races, public_key=model.public_key,
                                                                     verified_scope=verified_scope, resettle=model.renderer not in report.DROP_STANDS, older=older)}
-        life = findings.lifecycle(model.engagement, seq, ai=ai)
+        life = findings.lifecycle(model.engagement, seq, ai=ai, races=races)
         chain = {e["seq"]: e.get("data") for e in audit.entries(model.engagement) if e["seq"] <= seq}
     except (findings.FindingError, records.RecordError, audit.AuditError) as exc:
         raise SarifError(str(exc)) from exc

@@ -8,7 +8,7 @@
 # (gate.rego, d9_signed_only), and it runs only on knight-net (gate.rego, web_exploit). knight verify never calls it.
 #
 # The request is replay.send's, byte for byte: the same finding (one seen with one of the four methods, from ZAP's
-# active scan), the same pinned body read from inputs/<hash> under the Knight home and handed over through
+# active scan or its API scan), the same pinned body read from inputs/<hash> under the Knight home and handed over through
 # {replay.body_encoded}, the same fixed headers, so the argument hash an approval signs binds every byte of every copy.
 #
 # The burst. sends counts the copies, from 2 to 10 and 5 by default. The tool opens one connection per copy first,

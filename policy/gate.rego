@@ -66,6 +66,7 @@ checks_but_approval if {
 	family_ok
 	technique_ok
 	replay_ok
+	replay_staging_ok
 	not target_never_connect
 	not address_never_connect
 	environments_sound
@@ -678,6 +679,96 @@ replay_source_name := sprintf("%s/%s", [input.replay_of.tool, input.replay_of.pr
 deny contains msg if {
 	not replay_ok
 	msg := sprintf("a replay of %s (%s) is refused: only recon, scan and exploit work is replayed", [replay_source_name, replay_source_text])
+}
+
+# A send and a race resend a request that changes state (replay_methods state),
+# and what they resend may come from ZAP's API scan. That scan's methods word
+# says what it was allowed to send: a destructive one, which sends DELETE, runs
+# only on a target the scope marks staging (api_staging_ok), and its finding
+# must not be resent anywhere else. The harness puts the word in
+# `replay_of.api_methods`, from the scan's own sealed record that the audit
+# chain vouches for, and never from the call (run.replay_request). The call
+# writes whatever its scan did, so the word is never `read`: a call that names
+# the API scan, or that carries a word whichever scan it names, carries write
+# or destructive, and any other word, or none, is refused. The mark is the one
+# the scope signed now carries, whatever it said when the scan ran.
+state_replay_profiles := {"send", "race"}
+
+api_state_replay if {
+	input.tool == "replay"
+	input.profile in state_replay_profiles
+	replay_source_name == "zap/api"
+}
+
+api_state_replay if {
+	input.tool == "replay"
+	input.profile in state_replay_profiles
+	"api_methods" in object.keys(input.replay_of)
+}
+
+replay_scan_word := object.get(object.get(input, "replay_of", {}), "api_methods", null)
+
+replay_word_sound if replay_scan_word in {"write", "destructive"}
+
+replay_needs_staging if {
+	api_state_replay
+	replay_scan_word == "destructive"
+}
+
+replay_staging_ok if not api_state_replay
+
+replay_staging_ok if {
+	api_state_replay
+	replay_word_sound
+	not replay_needs_staging
+}
+
+replay_staging_ok if {
+	replay_needs_staging
+	target_in_scope
+	count(unstaged_targets) == 0
+	count(unstaged_address_targets) == 0
+	count(unrecorded_targets) == 0
+}
+
+deny contains "a send or a race of what ZAP's API scan found needs the word write or destructive in replay_of, as the harness sets it from that scan's record" if {
+	api_state_replay
+	not replay_word_sound
+}
+
+# The refusals name the scope target that is not marked, as the scan's own do,
+# and count toward the injection pause as those do.
+deny contains msg if {
+	replay_needs_staging
+	target_in_scope
+	some e in unstaged_targets
+	msg := sprintf("a destructive API scan found this request, so it is resent only to a target the scope marks staging, and target %q matches scope target %q, which is not marked staging in the scope's environments", [input.target, e])
+}
+
+deny contains msg if {
+	replay_needs_staging
+	target_in_scope
+	some e in unstaged_address_targets
+	not e in unstaged_targets
+	address_in(e, resolved_address)
+	msg := sprintf("a destructive API scan found this request, so it is resent only to a target the scope marks staging, and resolved address %q of %q is in scope target %q, which is not marked staging in the scope's environments", [resolved_address, input.target, e])
+}
+
+deny contains msg if {
+	replay_needs_staging
+	target_in_scope
+	some e in unstaged_address_targets
+	not e in unstaged_targets
+	not address_in(e, resolved_address)
+	msg := sprintf("a destructive API scan found this request, so it is resent only to a target the scope marks staging, and resolved address %q of %q is in the scope's resolved record for scope target %q, which is not marked staging in the scope's environments, so one front end may serve both", [resolved_address, input.target, e])
+}
+
+deny contains msg if {
+	replay_needs_staging
+	target_in_scope
+	some e in unrecorded_targets
+	not e in unstaged_targets
+	msg := sprintf("a destructive API scan found this request, so it is resent only to a target the scope marks staging, and scope target %q, which is not marked staging in the scope's environments, has no key in the scope's resolved record, so the gate cannot tell whether it shares the call's front end; list its addresses under resolved and sign the scope again", [e])
 }
 
 deny contains msg if {
@@ -3220,6 +3311,15 @@ run_wide if {
 run_wide if {
 	api_scan_call
 	input.api_methods == "destructive"
+	target_in_scope
+	count(unstaged_targets) == 0
+	count(unstaged_address_targets) == 0
+	count(unrecorded_targets) > 0
+}
+
+# A replay of what a destructive API scan found the same way.
+run_wide if {
+	replay_needs_staging
 	target_in_scope
 	count(unstaged_targets) == 0
 	count(unstaged_address_targets) == 0

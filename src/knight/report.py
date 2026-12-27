@@ -598,6 +598,9 @@ NO_COUNTS = (*BEFORE_13, "knight.report/13")
 # The renderers written before knight.report/15: none says how much of a scope target was called once one
 # address of it answered, so a report one of them wrote renders and lints as it did; knight.report/15 is the first.
 NO_RANGE_PART = (*NO_COUNTS, "knight.report/14")
+# The renderers written before a race call filed a finding of its own: each reads the chain without it (findings.collect's
+# `races`), so a report one of them wrote renders and lints as it did; knight.report/14 is the first.
+NO_RACES = NO_COUNTS
 # A MITRE ATLAS technique id, as a call entry's atlas_ids holds it: a second spelling of profile.ATLAS_ID, which the
 # profile loader holds a profile's atlas list to, so the report checks what the chain holds without trusting the writer.
 ATLAS_ID = re.compile(r"AML\.T[0-9]{4}(\.[0-9]{3})?")
@@ -940,10 +943,10 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
             raise ReportError(f"the audit chain for {engagement!r} holds no entry to report from")
         seq = head["seq"]
         older: list[str] = []
-        found = findings.collect_complete(engagement, seq, reopen=renderer not in DROPS_FINAL, ai=renderer not in NO_AI, public_key=public_key,
-                                          verified_scope=verified_scope, resettle=renderer not in DROP_STANDS,
+        found = findings.collect_complete(engagement, seq, reopen=renderer not in DROPS_FINAL, ai=renderer not in NO_AI, races=renderer not in NO_RACES,
+                                          public_key=public_key, verified_scope=verified_scope, resettle=renderer not in DROP_STANDS,
                                           older=None if renderer in NO_COUNTS else older)
-        life = findings.lifecycle(engagement, seq, ai=renderer not in NO_AI)
+        life = findings.lifecycle(engagement, seq, ai=renderer not in NO_AI, races=renderer not in NO_RACES)
         reader = records.open(engagement)
         read_at, vouched = reader.vouched_records(seq)
         calls = list(vouched)
@@ -1593,6 +1596,9 @@ def web_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
         # The one entry a verdict on an access, a WebSocket Origin or a business logic finding rests on: the swap, upgrade
         # or variant call whose own record it was judged on.
         return [f["reproduce"]["chain_seq"]]
+    if "race" in f["reproduce"]:
+        # Every finished burst a race verdict counted.
+        return list(f["reproduce"]["race"]["bursts"])
     if "callback" in f["reproduce"]:
         # The one entry a callback verdict's block rests on: the read of Knight's callback listener.
         return [f["reproduce"]["chain_seq"]]
@@ -1795,8 +1801,8 @@ CAME_BACK = "A retest had shown this finding fixed, and a later one reproduced i
 def web_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
     """Section 4's lines for one verified web finding, between its heading and the tester's notes: where ZAP saw it, its
     weakness, sources, the replay calls that reproduced it and the verdicts (the web row of findings.LANES). An access
-    finding prints through access_section4, a WebSocket Origin finding through upgrade_section4, and a business
-    logic finding through workflow_section4."""
+    finding prints through access_section4, a WebSocket Origin finding through upgrade_section4, a business
+    logic finding through workflow_section4 and a race condition finding through race_section4."""
     kind = findings.judged_kind(f)
     if kind is findings.SWAP_KIND:
         return access_section4(chain, f, life, renderer)
@@ -1804,6 +1810,8 @@ def web_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str
         return upgrade_section4(chain, f, life, renderer)
     if kind is findings.WORKFLOW_KIND:
         return workflow_section4(chain, f, life, renderer)
+    if kind is findings.RACE_KIND:
+        return race_section4(chain, f, life, renderer)
     lines: list[Line] = []
     loc, std, sev, by = f["location"], f["standards"], f["severity"], f["found_by"]
     rep, ver = f["reproduce"], f["verification"]
@@ -2386,6 +2394,66 @@ def workflow_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dic
     if other is not None:
         lines.append(_fact(chain.claim("finding", [ver["chain_seq"], source], [ver.get("evidence_sha256")]), other))
     lines.append(_text(WORKFLOW_LIMIT))
+    return lines
+
+
+# What every verified race condition finding says of its proof, in both tiers: what a won burst proves
+# and what it does not.
+RACE_LIMIT = ("A race call sends one recorded request several times at the same moment and counts the copies that took a use, "
+              "against the number of uses the signed call says the action allows. A won burst shows that this action on this "
+              "target gave more uses than that. It does not show what a person could gain by it, nor whether the same requests "
+              "sent one after another would also be let through. The number allowed is the operator's word, and each copy's reply and "
+              "any count of uses are the target's own. The scan's finding the request came from is another weakness, and this verdict "
+              "says nothing of it.")
+# What section 6 says beside a dropped one: a burst can only show a race it wins.
+RACE_NOT_SHOWN = ("A race that was not shown is not a race ruled out: a burst can only show one it wins, and another burst, with more "
+                  "copies or at another moment, may win it.")
+
+
+def _race_reads(chain: _Chain, source: int) -> list[str] | None:
+    """What the copies of the burst at `source` got, each status in order, and the action's own count of its uses before and
+    after when the burst read it. None for a record out of form."""
+    held = chain.bodies.get(source)
+    replies = held.get("responses") if isinstance(held, Mapping) else None
+    if not isinstance(replies, list) or not replies or not all(isinstance(r, Mapping) for r in replies):
+        return None
+    statuses = [_status_said(r) for r in replies]
+    if None in statuses:
+        return None
+    said = f"Differential: the {len(replies)} copies got {_said_in_order([str(s) for s in statuses])}"
+    counts = [replies[0].get(key) for key in ("uses_before", "uses_after")]
+    if all(type(n) is int for n in counts):
+        said += f"; the action's own count of its uses went from {counts[0]} to {counts[1]}"
+    return [said + "."]
+
+
+def race_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
+    """Section 4's lines for one verified race condition finding: the request it raced, the uses its
+    calls allowed, the scan's finding the request came from, the weakness, each burst, the won burst the verdict rests on
+    with every burst it counted, what its copies got, and what a won burst proves and does not. No line prints a body."""
+    loc, std, by = f["location"], f["standards"], f["found_by"]
+    rep, ver = f["reproduce"], f["verification"]
+    sources = [s["chain_seq"] for s in f["sources"]]
+    seen = chain.claim("finding", sources, [s.get("evidence_sha256") for s in f["sources"]])
+    source, bursts = rep["race"]["source_entry"], rep["race"]["bursts"]
+    lines: list[Line] = [
+        _fact(seen, "Affected: ", _v(f["target"], "host"), ", ", _v(loc["method"], "name"), " ", _v(loc["url"], "url"), "."),
+        _fact(seen, "Raced: the request of finding ", _v(std["scan_finding"], "id"), f", and the signed call allows the action {verify_web._uses(std['limit'])}."),
+        _fact(seen, f"Weakness: CWE-{std['cwe']}."),
+        _fact(seen, "Basis: ", _v(f["basis"], "name"), "; reported by lane ", _v(by["lane"], "name"), ", tool ", _v(by["tool"], "name"),
+              ", profile ", _v(by.get("profile"), "name"), "."),
+    ]
+    for s in f["sources"]:
+        lines.append(_fact(chain.claim("call", [s["chain_seq"]], [s.get("record_sha256"), s.get("evidence_sha256")]),
+                           "Source: run ", _v(s["run_id"], "id"), ", record ", _v(s["record"], "name"), ", evidence ", _v(s.get("evidence_sha256"), "hash"), "."))
+    lines += _isolation(chain, sources)
+    counted = f"entry {bursts[0]}" if len(bursts) == 1 else f"entries {_said_in_order([str(n) for n in bursts])}"
+    lines.append(_fact(chain.claim("finding", [ver["chain_seq"], *bursts], [ver.get("evidence_sha256")]),
+                       "Verified: result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}, written ",
+                       _v(ver["time"], "time"), f", judged on the race call's own record at audit chain entry {source}, with no request sent again; "
+                       f"finished bursts counted, at audit chain {counted}: ", _judged_reason(f, ver["result"], ver["reason"]), "."))
+    lines.append(_differential(chain, ver["chain_seq"], [source], _race_reads(chain, source)))
+    lines.append(_text(RACE_LIMIT))
     return lines
 
 
@@ -4066,7 +4134,8 @@ def _called_part(chain: _Chain, sc: dict[str, Any], entry: str, shown: list[Ran]
 
 def web_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]:
     """Section 10's line for one web candidate: where ZAP saw it, its ZAP risk and sources (the web row of findings.LANES).
-    The WebSocket Origin candidate names the one account its upgrade call signed in as.
+    The WebSocket Origin candidate names the one account its upgrade call signed in as, and a race condition
+    candidate the uses its calls allowed and the scan's finding its request came from.
     The two-account read's candidate names the two accounts in place of a ZAP risk, in the full tier alone."""
     if findings.judged_kind(f) is findings.UPGRADE_KIND:
         return [_fact(chain.claim("finding", _finding_seqs([f], renderer), _finding_hashes([f])), "Candidate ", _v(f["id"], "id"), ": ",
@@ -4076,6 +4145,10 @@ def web_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]
         return [_fact(chain.claim("finding", _finding_seqs([f], renderer), _finding_hashes([f])), "Candidate ", _v(f["id"], "id"), ": ",
                       _v(f["title"], TITLE), ", the flow that starts at ", _v(f["location"]["url"], "url"), f", step {f['standards']['skip']} left out of the second run, account ",
                       _v(f["standards"]["account"], "name"), f" signed in, {_plural(len(f['sources']), 'source', 'sources')}.", full_only=True)]
+    if findings.judged_kind(f) is findings.RACE_KIND:
+        return [_fact(chain.claim("finding", _finding_seqs([f], renderer), _finding_hashes([f])), "Candidate ", _v(f["id"], "id"), ": ",
+                      _v(f["title"], TITLE), " at ", _v(f["location"]["url"], "url"), f", allowed {verify_web._uses(f['standards']['limit'])}, raced from finding ",
+                      _v(f["standards"]["scan_finding"], "id"), f", {findings._bursts(len(f['sources']))}.", full_only=True)]
     if findings.is_access(f):
         std = f["standards"]
         return [_fact(chain.claim("finding", _finding_seqs([f], renderer), _finding_hashes([f])), "Candidate ", _v(f["id"], "id"), ": ",
@@ -4099,15 +4172,20 @@ RESULTS_MISSING = ("Not judged: ", "Open or closed not known: ", "Login not know
 UNUSED_ENDS = {"failed": "failed", "halted": "was cut short by a stop", ABANDONED: "was abandoned"}
 
 
+def _scan_calls(renderer: str) -> frozenset[tuple[str, str, str]]:
+    """The calls findings are taken from (findings.SCAN_CALLS) as `renderer` knows them: a race from knight.report/14 on."""
+    return findings.SCAN_CALLS - ({("web", *findings.RACE_SOURCE)} if renderer in NO_RACES else set())
+
+
 def _unused_scans(chain: _Chain, renderer: str) -> list[dict[str, Any]]:
     """The chain entry of each call findings are taken from (findings.SCAN_CALLS) that ran and left no result Knight uses
     (UNUSED_ENDS), from knight.report/13 on. An abandoned call's entry names no profile, since the start knight reconcile
     writes it from records none (reconcile._abandoned), so it goes by its lane and tool."""
     if renderer in BEFORE_13:
         return []
-    scans = {(lane, tool) for lane, tool, _profile in findings.SCAN_CALLS}
+    scans = {(lane, tool) for lane, tool, _profile in _scan_calls(renderer)}
     return [e for e in chain.entries if e.get("kind") == "call" and isinstance(d := e.get("data"), dict) and d.get("status") in UNUSED_ENDS
-            and ((d.get("lane"), d.get("tool"), d.get("profile")) in findings.SCAN_CALLS
+            and ((d.get("lane"), d.get("tool"), d.get("profile")) in _scan_calls(renderer)
                  or d["status"] == ABANDONED and d.get("profile") is None and (d.get("lane"), d.get("tool")) in scans)]
 
 
@@ -4131,7 +4209,7 @@ def _results_missing(chain: _Chain, not_tested: Section, renderer: str) -> int:
     if renderer in BEFORE_13:
         return 0
     seqs = {e["seq"] for e in _unused_scans(chain, renderer)}
-    scans = {(lane, tool) for lane, tool, _profile in findings.SCAN_CALLS}
+    scans = {(lane, tool) for lane, tool, _profile in _scan_calls(renderer)}
     for line in not_tested.lines:
         opening = line.parts[0] if line.parts else ""
         if line.claim is None or not isinstance(opening, str) or not opening.startswith(RESULTS_MISSING):
@@ -4278,6 +4356,8 @@ def web_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list
         lines.append(_fact(chain.claim("finding", seqs, _finding_hashes([f])), *said))
         if renderer not in BEFORE_THE_BASIS and f["status"] == "dropped" and ver and ver.get("result") == "not_reproduced" and findings.judged_kind(f) is None:
             lines.append(_text(REPLAY_APART))
+        if f["status"] == "dropped" and ver and ver.get("result") == "not_reproduced" and findings.judged_kind(f) is findings.RACE_KIND:
+            lines.append(_text(RACE_NOT_SHOWN))
         if renderer not in BEFORE_THE_BASIS:
             # As section 4 does, the basis the calls that reported it recorded, and that a stand-in's is test evidence only;
             # a drop by replays adds the replay entries it rests on, as a verdict does there.
@@ -5008,6 +5088,9 @@ def _why_candidate(chain: _Chain, f: dict[str, Any], named: list[dict[str, Any]]
     """Why a candidate is still one: its latest verdict that moved nothing, a replay with no verdict, or what the verifier would do."""
     verdicts = [e for e in named if e.get("kind") in findings.VERDICTS]
     replays = [e for e in named if e.get("kind") == "call"]
+    if renderer not in NO_RACES:
+        # A send or a race of a scan's finding is a call a person signed, never a replay the verifier judges it on.
+        replays = [e for e in replays if (e["data"].get("tool"), e["data"].get("profile")) not in (("replay", "send"), findings.RACE_SOURCE)]
     if verdicts:
         last = verdicts[-1]
         d = last.get("data") or {}
@@ -5061,6 +5144,8 @@ def _why_candidate(chain: _Chain, f: dict[str, Any], named: list[dict[str, Any]]
         # The two-account read's candidate is never replayed: knight verify judges it on its swap or seed call's own record.
         return [f"not yet judged by knight verify on its swap or seed call's own record as of audit chain entry {chain.head['seq']}."], []
     kind = findings.judged_kind(f)
+    if kind is findings.RACE_KIND and (unjudged := findings.race_unjudged(f)) is not None:
+        return [f"{unjudged}."], []
     if kind is not None:
         # The WebSocket Origin and the business logic candidates are never replayed either: knight
         # verify judges each on its upgrade or variant call's own record (an access candidate is answered just above, in its swap or seed call's words).
@@ -5099,6 +5184,9 @@ def _reopened_by(f: dict[str, Any], drop: dict[str, Any]) -> int | None:
     earlier: list[int] = [s["chain_seq"] for s in f["sources"] if s["chain_seq"] < drop["seq"]]
     later: list[int] = [s["chain_seq"] for s in f["sources"] if s["chain_seq"] > drop["seq"]]
     source = _judged_source(f, d)
+    if source is not None and findings.judged_kind(f) is findings.RACE_KIND:
+        # A race verdict counts every burst, so one that moved the finding named each source it had (findings._race_judged_again).
+        return min(later) if later and d["race"]["bursts"] == sorted(earlier) else None
     if source is not None:
         return min(later) if later and earlier and source == max(earlier) else None
     if not later or not refs or type(refs[0]) is not int or (earlier and refs[0] <= max(earlier)):
@@ -7993,7 +8081,7 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
     # Rule 5: section 4 holds only findings verified at the head that no rejection names.
     older: list[str] = []
     try:
-        found = findings.collect_complete(engagement, seq, ai=renderer not in NO_AI, public_key=Path(pub), verified_scope=verified, resettle=renderer not in DROP_STANDS, older=older)
+        found = findings.collect_complete(engagement, seq, ai=renderer not in NO_AI, races=renderer not in NO_RACES, public_key=Path(pub), verified_scope=verified, resettle=renderer not in DROP_STANDS, older=older)
     except (findings.FindingError, records.RecordError) as exc:
         return [*problems, f"the findings at audit chain entry {seq} cannot be read: {exc}"]
     # The entries end at the pinned head, which may stand before the chain's signer_pair entry, so the place is the whole
@@ -9541,8 +9629,8 @@ def _lists_at(engagement: str, seq: int, renderer: Any, pub: Path, verified_scop
     fixed ones a later scan reported again (_split_fixed), and the ones only an older rule called fixed. No id is in two."""
     try:
         older: list[str] = []
-        found = findings.collect_complete(engagement, seq, reopen=renderer not in DROPS_FINAL, ai=renderer not in NO_AI, public_key=pub,
-                                          verified_scope=verified_scope, resettle=renderer not in DROP_STANDS, older=None if renderer in NO_COUNTS else older)
+        found = findings.collect_complete(engagement, seq, reopen=renderer not in DROPS_FINAL, ai=renderer not in NO_AI, races=renderer not in NO_RACES,
+                                          public_key=pub, verified_scope=verified_scope, resettle=renderer not in DROP_STANDS, older=None if renderer in NO_COUNTS else older)
         # A blind probe no callback confirmed is no finding: section 6 counts it and lists none, so no signed list names one.
         found = found if renderer in NO_COUNTS else [f for f in found if not _unconfirmed_probe(f)]
         _head, entries = records.counted(engagement, seq)

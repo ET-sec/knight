@@ -337,3 +337,104 @@ test_the_api_rules_judge_no_other_zap_profile if {
 	A(d.on(d.signed_active, "knight-net"), g.scope)
 	A(object.union(d.on(d.signed_active, "knight-net"), {"api_definition": "other", "api_methods": "admin"}), g.scope)
 }
+
+# A send and a race resend what this scan found, so a finding of a destructive scan is held to the
+# scan's own staging rule, read from replay_of.api_methods, which the harness sets from the scan's sealed record. The ways
+# the mark is missing are the scan's above, each in the replay's own words. Failed before the rule: each call was allowed.
+found(word) := {"finding": "F-0123456789abcdef01234567", "tool": "zap", "profile": "api", "request_sha256": entry.sha256, "api_methods": word}
+
+resend(prof, word) := d.on(object.union(g.recon, {
+	"lane": "web", "tool": "replay", "profile": prof, "egress_port": 8080, "args_sha256": "aaa", "exec_sha256": "eee",
+	"approval": object.union(g.signoff, {"lane": "web", "tool": "replay", "profile": prof}), "replay_of": found(word),
+}), "knight-net")
+
+again := "a destructive API scan found this request, so it is resent only to a target the scope marks staging"
+
+again_target(t, e) := sprintf("%s, and target %q matches scope target %q, which is not marked staging in the scope's environments", [again, t, e])
+
+again_address(a, t, e) := sprintf("%s, and resolved address %q of %q is in scope target %q, which is not marked staging in the scope's environments", [again, a, t, e])
+
+again_shared(a, t, e) := sprintf("%s, and resolved address %q of %q is in the scope's resolved record for scope target %q, which is not marked staging in the scope's environments, so one front end may serve both", [again, a, t, e])
+
+again_unrecorded(e) := sprintf("%s, and scope target %q, which is not marked staging in the scope's environments, has no key in the scope's resolved record, so the gate cannot tell whether it shares the call's front end; list its addresses under resolved and sign the scope again", [again, e])
+
+no_word := "a send or a race of what ZAP's API scan found needs the word write or destructive in replay_of, as the harness sets it from that scan's record"
+
+test_a_send_and_a_race_of_a_destructive_scans_finding_run_on_a_staging_target_alone if {
+	every prof in ["send", "race"] {
+		sent := resend(prof, "destructive")
+		A(sent, staged)
+		every s in [api_scope, envs(api_scope, [row("juice-shop", "production")]), envs(api_scope, [row("keycloak", "staging")]), envs(api_scope, [row("10.20.0.0/24", "staging")])] {
+			not A(sent, s)
+			D(sent, s) == {again_target("juice-shop", "juice-shop")}
+			not W(sent, s)
+		}
+	}
+}
+
+test_a_resent_request_whose_address_an_unstaged_target_holds_is_denied if {
+	at := object.union(resend("send", "destructive"), {"resolved_address": "10.20.0.5"})
+	A(at, staged)
+	half := envs(api_scope, [row("juice-shop", "staging")])
+	not A(at, half)
+	D(at, half) == {again_address("10.20.0.5", "juice-shop", "10.20.0.0/24")}
+	shared := object.union(staged, {"targets": array.concat(api_scope.targets, ["dvwa"]), "resolved": {"dvwa": ["10.20.0.5"]}})
+	not A(at, shared)
+	D(at, shared) == {again_shared("10.20.0.5", "juice-shop", "dvwa")}
+}
+
+test_a_resent_request_fails_closed_while_a_production_name_has_no_record if {
+	sent := resend("race", "destructive")
+	bare := object.union(staged, {"targets": array.concat(api_scope.targets, ["dvwa"])})
+	A(sent, object.union(bare, {"resolved": {"dvwa": ["10.20.0.7"]}}))
+	not A(sent, bare)
+	D(sent, bare) == {again_unrecorded("dvwa")}
+	W(sent, bare)
+
+	# A call whose own target is unmarked and has no record gets the target's reason alone, and is no run-wide refusal.
+	own := envs(with_entries(object.union(g.scope, {"resolved": {"keycloak": ["10.20.0.9"]}}), [entry]), [row("10.20.0.0/24", "staging")])
+	D(sent, own) == {again_target("juice-shop", "juice-shop")}
+	not W(sent, own)
+}
+
+test_a_send_and_a_race_of_a_milder_scans_finding_need_no_mark if {
+	every prof in ["send", "race"] {
+		A(resend(prof, "write"), api_scope)
+		not W(resend(prof, "write"), api_scope)
+	}
+}
+
+# The harness sets the word, so a call without one, or with one no scan has, was not built by it. It is refused on staging too.
+test_a_state_replay_of_an_api_finding_with_no_word_the_gate_knows_is_denied if {
+	every prof in ["send", "race"] {
+		every bad in [object.remove(found("write"), ["api_methods"]), found("read"), found("any"), found(null), found(["write"]), found("")] {
+			sent := object.union(object.remove(resend(prof, "write"), ["replay_of"]), {"replay_of": bad})
+			not A(sent, staged)
+			no_word in D(sent, staged)
+		}
+	}
+}
+
+# A later scan of another profile can take the finding over, and the harness then names that one and keeps the word: the rule
+# goes by the word, whichever scan the call names.
+test_a_state_replay_that_carries_a_word_is_held_to_it_whichever_scan_it_names if {
+	taken := object.union(object.remove(resend("send", "write"), ["replay_of"]), {"replay_of": object.union(found("destructive"), {"profile": "active"})})
+	A(taken, staged)
+	D(taken, api_scope) == {again_target("juice-shop", "juice-shop")}
+}
+
+# Unsigned, each is refused on staging as well: the mark takes the place of no signature.
+test_a_resent_request_on_staging_still_needs_its_own_signature if {
+	every prof in ["send", "race"] {
+		sent := resend(prof, "destructive")
+		A(sent, staged)
+		not A(object.remove(sent, ["approval"]), staged)
+	}
+}
+
+# The replays that change nothing, and a send of ZAP's active scan's finding, carry no word and are judged as before.
+test_a_replay_that_is_no_send_or_race_of_an_api_finding_is_asked_for_no_word if {
+	bare := object.remove(found("write"), ["api_methods"])
+	A(object.union(object.remove(resend("active", "write"), ["replay_of"]), {"replay_of": bare}), api_scope)
+	A(object.union(object.remove(resend("send", "write"), ["replay_of"]), {"replay_of": object.union(bare, {"profile": "active"})}), api_scope)
+}

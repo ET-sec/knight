@@ -644,17 +644,18 @@ def upgrade_scan(row: dict | None = None, upgrades: Any = "parsed", status: str 
     return [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call"][-1]
 
 
-def test_the_table_holds_the_swap_then_the_upgrade_and_the_swaps_row_is_todays():
+def test_the_table_holds_the_swap_the_upgrade_the_workflow_then_the_race_and_the_swaps_row_is_todays():
     # Knight adds the workflow variant's row after them, held by tests/test_findings_workflow.py.
     assert findings.RecordJudged._fields == ("type", "field", "source", "parser", "judge", "block", "unread", "candidate", "place")
-    assert findings.RECORD_JUDGED == (findings.SWAP_KIND, findings.UPGRADE_KIND, findings.WORKFLOW_KIND)
+    assert findings.RECORD_JUDGED == (findings.SWAP_KIND, findings.UPGRADE_KIND, findings.WORKFLOW_KIND, findings.RACE_KIND)
     assert tuple(findings.SWAP_KIND) == (findings.ACCESS_TYPE, "swaps", findings.ACCESS_SOURCE, findings.ACCESS_PARSER, findings._judge_swap,
                                          "swap", findings.access_unread, findings.candidate_access, findings.access_place)
     assert (findings.ACCESS_TYPE, findings.ACCESS_SOURCE, findings.ACCESS_PARSER) == ("web.access_control", ("signin", "swap"), "swap_v1")
     assert tuple(findings.UPGRADE_KIND) == ("web.websocket_origin", "upgrades", ("signin", "upgrade"), "upgrade_v1", findings._judge_upgrade,
                                             "upgrade", findings.upgrade_unread, findings.candidate_upgrade, findings.upgrade_place)
     # One reading per row, the swap's first and as it was.
-    swap, sock, flow = findings.EXTRA_READINGS["web"]
+    swap, sock, flow, race = findings.EXTRA_READINGS["web"]
+    assert (race.field, dict(race.parsers)) == ("responses", {"replay": "replay_burst_v1"})
     assert (swap.field, dict(swap.parsers), swap.build) == ("swaps", {"signin": "swap_v1"}, findings._web_swap_candidates)
     assert (sock.field, dict(sock.parsers)) == ("upgrades", {"signin": "upgrade_v1"})
     assert (flow.field, dict(flow.parsers)) == ("workflow_variants", {"playwright": "workflow_variant_v1"})

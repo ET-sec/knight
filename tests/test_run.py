@@ -22403,7 +22403,7 @@ def _arg(argv, flag):
 # Until the limits on what each may change are built, ZAP's two attacking scans and a Playwright browse
 # do not leave the lab. Without this refusal nothing but an approval, or for the browse the scope alone, kept them in it
 # once knight-net had its road off the lab: the hold on a Mac (relay_refusal, relay_held) is for the browser map alone.
-WAITING = {("zap", "active"), ("zap", "api"), ("playwright", "browse"), ("stealth", "crawl")}
+WAITING = {("zap", "active"), ("zap", "api"), ("playwright", "browse"), ("stealth", "crawl"), ("replay", "send"), ("replay", "race")}
 
 
 def _shipped_call(name, net_scope, home, tmp_path):
@@ -22563,13 +22563,38 @@ def test_the_road_off_the_lab_ships_shut_and_nothing_but_a_commit_opens_it(monke
         assert words in run.NET_OFF_LAB_UNSHOWN, words
 
 
+def _writing_replay(profile_, target):
+    """One send or race of the POST a finished API scan under `write` found on `target`, its body pinned in the Knight home."""
+    sealed.key("lab-001")
+    raw = zap_report(("POST", "/api/BasketItems")).replace(b"juice-shop.lab.test", target.encode())
+    scanned = dict(API_SCAN, target=target, run_id="seen", resolved_address=target if target[0].isdigit() else "172.18.0.2", api_methods="write",
+                   inputs=dict(API_SCAN["inputs"], port=3000))
+    alerts = [{"target": target, **a} for a in parse.zap_json_v1(raw)]
+    run.write_record(run.Result("done", scanned, evidence_sha256=run.store_evidence("lab-001", raw), alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
+    (found,) = [f for f in findings.collect("lab-001") if f["target"] == target and f["location"]["method"] == "POST"]
+    pin, inputs = hashlib.sha256(b"").hexdigest(), run.paths.home() / "inputs"
+    inputs.mkdir(parents=True, exist_ok=True)
+    (inputs / pin).write_bytes(b"")
+    return {"engagement": "lab-001", "run_id": "w1", "lane": "web", "tool": "replay", "profile": profile_, "target": target,
+            "inputs": {"finding": found["id"], "scheme": "http", "port": 3000, "body": pin}}
+
+
+def _reads(call):
+    """The reader a command unlocks for a replay call, None for any other."""
+    return run.replay_reader([call], "lab-001") if call["tool"] == "replay" else None
+
+
 def _waiting_call(name, net_scope, home, tmp_path, target):
-    """(the call, its scope, its approval) for one waiting profile on `target`: ZAP's two are signed, a browse needs none."""
+    """(the call, its scope, its approval) for one waiting profile on `target`: ZAP's two and the two replays that write
+    are signed, a browse needs none. A replay resends what a finished API scan of the target found with POST."""
     held = dict(net_scope[0]) if target == "juice-shop.lab.test" else _net_off_lab_scope()
     if name == "zap.api":
         _api_member(home)
         held["api_definitions"] = [dict(API_ENTRY, target=target)]
-    call = dict({"zap.active": ZAP_ACTIVE, "zap.api": API_SCAN, "playwright.browse": BROWSE}[name], target=target)
+    if name.startswith("replay."):
+        call = _writing_replay(name.removeprefix("replay."), target)
+    else:
+        call = dict({"zap.active": ZAP_ACTIVE, "zap.api": API_SCAN, "playwright.browse": BROWSE}[name], target=target)
     if name == "playwright.browse":
         return call, held, None
     dry = run.execute(dict(call), held, net_scope[1], dry_run=True, prover=World().prover())
@@ -22577,8 +22602,8 @@ def _waiting_call(name, net_scope, home, tmp_path, target):
 
 
 @needs_opa
-@pytest.mark.parametrize("name", ["zap.active", "zap.api", "playwright.browse"])
-def test_zaps_attacks_and_a_browse_the_gate_allows_are_refused_off_the_lab_before_any_route(name, net_scope, home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
+@pytest.mark.parametrize("name", ["zap.active", "zap.api", "playwright.browse", "replay.send", "replay.race"])
+def test_zaps_attacks_a_replay_that_writes_and_a_browse_the_gate_allows_are_refused_off_the_lab_before_any_route(name, net_scope, home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
     # Through the run loop with the real gate: the gate allows the call, signed where it must be, and the run loop refuses
     # it for itself, as policy, before its approval is claimed, a route opens or a container starts. The road is opened by
     # hand (_route), as on the day it was shown: the next call, a baseline scan of the same target, goes out. Failed
@@ -22591,7 +22616,7 @@ def test_zaps_attacks_and_a_browse_the_gate_allows_are_refused_off_the_lab_befor
     monkeypatch.setattr(run.gate, "ask", lambda *a, **k: asked.append(real(*a, **k)) or asked[-1])
     call, held, signed = _waiting_call(name, net_scope, home, tmp_path, "203.0.113.7")
     asked.clear()
-    result = run.execute(dict(call), held, net_scope[1], prover=World().prover(), approval_doc=signed)
+    result = run.execute(dict(call), held, net_scope[1], prover=World().prover(), approval_doc=signed, reader=_reads(call))
     assert asked and all(a.allow for a in asked), [a.reasons for a in asked]
     assert result.status == "refused" and result.reasons == [run.NET_OFF_LAB_WAITS], result.reasons
     assert result.failure_class == failure.POLICY and result.run_wide is False
@@ -22602,8 +22627,8 @@ def test_zaps_attacks_and_a_browse_the_gate_allows_are_refused_off_the_lab_befor
 
 
 @needs_opa
-@pytest.mark.parametrize("name", ["zap.active", "zap.api", "playwright.browse"])
-def test_the_same_three_still_run_in_the_lab(name, net_scope, home, tmp_path, monkeypatch):
+@pytest.mark.parametrize("name", ["zap.active", "zap.api", "playwright.browse", "replay.send", "replay.race"])
+def test_the_same_five_still_run_in_the_lab(name, net_scope, home, tmp_path, monkeypatch):
     # As shipped, the road shut, the lab is as it was: each reaches its container on knight-net, with no route opened. The API scan's stand-in
     # answers with no frame, so its call fails past its start; that it started is what is asked here.
     lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
@@ -22612,13 +22637,15 @@ def test_the_same_three_still_run_in_the_lab(name, net_scope, home, tmp_path, mo
     net.answers["zap.active"] = net.answers["zap.api"] = lambda r: ZAP_JUICE_SHOP.read_bytes()
     net.answers["playwright.browse"] = lambda r: _har(("http://juice-shop.lab.test:3000/", 200))
     call, held, signed = _waiting_call(name, net_scope, home, tmp_path, "juice-shop.lab.test")
-    result = run.execute(dict(call), held, net_scope[1], approval_doc=signed)
+    sent = call.get("inputs", {}).get("finding") and findings.request_bytes("POST", "/api/BasketItems", "juice-shop.lab.test:3000")[1]
+    net.answers["replay.send"], net.answers["replay.race"] = (lambda r: replies(sent, sends=1)), (lambda r: replies(sent, sends=5))
+    result = run.execute(dict(call), held, net_scope[1], approval_doc=signed, reader=_reads(call))
     assert getattr(run, "NET_OFF_LAB_WAITS", "off the lab") not in " ".join(result.reasons) and (name == "zap.api" or result.status == "done"), result.reasons
     assert [r.profile_id for r in net.tools] == [name] and lanes.tools == [] and seen == []
 
 
 def test_every_other_web_profile_still_goes_off_the_lab_through_the_net_relay(monkeypatch):
-    # With the road opened by hand, the set behind it is exactly the three, each a profile the repository holds, and no
+    # With the road opened by hand, the set behind it is exactly the five, each a profile the repository holds, and no
     # other web profile is refused for it.
     _road_open(monkeypatch)
     monkeypatch.setattr(run, "on_macos", lambda: True)
@@ -22636,7 +22663,7 @@ def test_every_other_web_profile_still_goes_off_the_lab_through_the_net_relay(mo
     # Said before what else would refuse them, so nobody makes knight-net new, or drops the callback, for a call that waits.
     monkeypatch.setattr(run, "net_generation", lambda: None)
     assert run.net_off_lab_refusal({"tool": "zap", "profile": "active"}, {"oast": 1}, cat, 6, "2001:db8::7", None) == run.NET_OFF_LAB_WAITS
-    for words in ("off the lab", "ZAP's active and API scans", "Playwright browse", "every row", "as it opens", "until"):
+    for words in ("off the lab", "ZAP's active and API scans", "(send, race)", "Playwright browse", "every row", "as it opens", "until"):
         assert words in run.NET_OFF_LAB_WAITS, words
 
 
