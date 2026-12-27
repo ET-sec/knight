@@ -102,7 +102,7 @@ PATH = re.compile(r"/[\x21-\x7e]{0,2047}")
 # line feed, and a line feed with no carriage return before it.
 BAD_HEAD = re.compile(rb"[^\t\r\n\x20-\x7e]|\r[^\n]|(?<!\r)\n")
 REQUEST_LINE = re.compile(rb"([A-Z]+) ([\x21-\x7e]+) HTTP/1\.[01]")
-HEADER_LINE = re.compile(rb"([!#$%&'*+.^_`|~0-9A-Za-z-]+):[ \t]*(.*?)[ \t]*")
+HEADER_NAME = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 # The value of each hex digit a percent escape may hold, upper or lower case.
 HEX_VALUE = {c: int(chr(c), 16) for c in b"0123456789ABCDEFabcdef"}
 # The bytes the query form writes as they are; every other byte of the key goes as `%XX` with upper-case hex digits.
@@ -134,6 +134,15 @@ class Fatal(Exception):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+def header_of(raw: bytes) -> tuple[bytes, bytes] | None:
+    """The lower-case name and the value of one header line, or None for a line that is none. The value is cut at the
+    first colon and stripped in code, as the egress proxy does: a pattern read a long run of spaces again for each one."""
+    name, colon, value = raw.partition(b":")
+    if not colon or HEADER_NAME.fullmatch(name) is None:
+        return None
+    return name.lower(), value.strip(b" \t")
 
 
 class Refused(Exception):
@@ -666,10 +675,10 @@ class Broker:
         method, target = line.group(1), line.group(2)
         headers = []
         for raw in lines[1:]:
-            header = HEADER_LINE.fullmatch(raw)
+            header = header_of(raw)
             if header is None:
                 raise Refused("malformed")
-            headers.append((header.group(1).lower(), header.group(2)))
+            headers.append(header)
         if self.ended():
             raise Refused("call_ended")
         if not target.startswith(b"/"):

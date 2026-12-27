@@ -621,6 +621,21 @@ def test_crlf_or_a_zero_byte_in_the_target_or_a_header_is_refused(start, upstrea
     assert r.dialled == [] and upstream.seen() == [] and refused(r, "malformed") == 1
 
 
+def test_a_header_line_is_split_in_a_time_that_grows_with_its_length(serve):
+    # A run of spaces inside a value was read again for each space of it, so one line of 16 KiB held the broker for over a
+    # second. A line of a mebibyte would have taken hours that way.
+    raw = b"x-note:a" + b" " * (1 << 20) + b"b"
+    assert serve.header_of(raw) == (b"x-note", raw[7:])
+
+
+def test_a_header_line_is_split_as_the_pattern_before_split_it(serve):
+    old = re.compile(rb"([!#$%&'*+.^_`|~0-9A-Za-z-]+):[ \t]*(.*?)[ \t]*")
+    for raw in (b"Host: example.com", b"host:example.com", b"X-A: \t a  b \t ", b"x-a:", b"x-a: \t ", b"x-a:b:c", b":b", b" x-a: b", b"x-a : b", b"x a: b",
+                b"no colon", b"", b"x\t: b", b"x-(a): b"):
+        was = old.fullmatch(raw)
+        assert serve.header_of(raw) == (None if was is None else (was.group(1).lower(), was.group(2))), raw
+
+
 def test_a_request_line_with_another_method_is_refused_method(start, upstream):
     r = start()
     for method in ("POST", "HEAD", "PUT", "CONNECT", "get"):
