@@ -30,7 +30,7 @@ from typing import Any
 
 from cryptography.exceptions import UnsupportedAlgorithm
 
-from knight import anchor as anchor_file, approval, authorize, confine, daemons, doh, gate, images, lab, parse, passkey, ranges, scope, supply, tools, trust
+from knight import anchor as anchor_file, approval, authorize, confine, container, daemons, doh, gate, images, lab, parse, passkey, ranges, scope, supply, tools, trust
 from knight import opa as installed_opa
 from knight import audit, deadman, eventlog, intake, keystore, knightd, observe, osint, paths, records, sandbox
 from knight.gate import RULE_FILES, colon_refusal, repo_root
@@ -205,11 +205,13 @@ def resolvers(path: Path | None = None) -> Check:
 
 
 def docker(daemon: daemons.Daemon | None = None) -> Check:
-    """The lanes daemon, or `daemon`: it answers, runs Docker Engine 26 or later, and is pinned in knight.toml.
+    """The lanes daemon, or `daemon`: it answers, runs Docker Engine 26 or later with runc as its default runtime, and is
+    pinned in knight.toml.
 
     Without a `[docker]` table calls still run, on the docker command line's current context, so that is a warning.
-    An engine that is not Docker Engine (Podman reports its own version) is a warning too: lab names are refused
-    there and targets given by address run.
+    A default runtime that is not runc fails on any engine, since the run loop ends every call there before its tool starts
+    (container.second_source_unavailable, which is asked here too). An engine that is not Docker Engine (Podman reports
+    its own version) and says runc is a warning: lab names are refused there, and no tool has been run on one.
     """
     pinned = daemon is not None
     try:
@@ -222,17 +224,29 @@ def docker(daemon: daemons.Daemon | None = None) -> Check:
     proc = _run(argv, 20, env=daemon.env())
     if proc is None or proc.returncode != 0:
         return Check("docker", FAIL, f"the Docker daemon {daemon.name} at {daemon.host} is not answering; start it and run doctor again")
-    version = str(json.loads(proc.stdout).get("ServerVersion", "unknown"))
+    said = json.loads(proc.stdout)
+    version, runtime = str(said.get("ServerVersion", "unknown")), str(said.get("DefaultRuntime") or "")
     where = f"server {version} on {daemon.name} at {daemon.host}"
+    # The runtime's own name is the daemon's word, so it is judged and never printed. A reply that names none is
+    # judged as the run loop judges it: an empty word is not runc.
+    unwatched = container.second_source_unavailable(False, "runc", runtime) is not None
+    no_tool = ("its default runtime is not runc, so Knight runs no tool on it: its watch for a tool killed for memory has been "
+               "tried under runc alone, and every call ends before its tool starts")
     major = daemons.engine_major(version)
     pin = f"add [docker] context = \"{daemon.name}\" to {daemons.config_path()} so every shell reaches this daemon"
     if major is not None and not daemons.is_docker_engine(version):
         # Another engine, Podman reporting its own version: upgrading it cannot bring Docker's resolver, so this is no
-        # Docker version failure. Calls by address run there and lab names are refused (run.lookup_refusal).
-        detail = f"{where} is not Docker Engine (Podman reports its own version there); Knight refuses lab names on it, since it looks them up only through Docker Engine's embedded resolver at 127.0.0.11, and runs targets given by address"
+        # Docker version failure. Lab names are refused there (run.lookup_refusal), and with a default runtime such as
+        # crun, the first Podman looks for, so is every call.
+        other = f"{where} is not Docker Engine (Podman reports its own version there)"
+        if unwatched:
+            return Check("docker", FAIL, f"{other}, and {no_tool}; use Docker Engine {MOBY_FLOOR} or later")
+        detail = f"{other}; Knight refuses lab names on it, since it looks them up only through Docker Engine's embedded resolver at 127.0.0.11, and no tool has been run on such an engine yet, by address either"
         return Check("docker", WARN, detail if pinned else f"{detail}; {pin}")
     if major is None or major < MOBY_FLOOR:
         return Check("docker", FAIL, f"{where}; Knight needs Docker Engine {MOBY_FLOOR} or later, whose internal networks forward no DNS from the host (CVE-2024-29018)")
+    if unwatched:
+        return Check("docker", FAIL, f"{where}: {no_tool}; set default-runtime to runc in Docker's daemon.json and restart Docker")
     if not pinned:
         return Check("docker", WARN, f"{where}, the docker command line's current context; {pin}")
     return Check("docker", OK, where)
