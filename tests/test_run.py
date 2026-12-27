@@ -8557,9 +8557,13 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
         # Its spec carries the call's output cap, the harness cap for a catalog entry that names none.
         ("nmap", "img-nmap", container.Isolation(
             "knight-lab", "r1", "lab-001", "scout", allowed="172.18.0.2", guard_image="guard-img", call_id=call_id, attempt=1,
-            deadline=hard, until=hard + timedelta(seconds=120), max_output=container.MAX_OUTPUT, holder_image="holder-img", daemon_id="test-daemon",
+            deadline=hard, until=hard + timedelta(seconds=120), max_output=container.MAX_OUTPUT, holder_image="holder-img", daemon_id="recorder-1",
         ), profile.load("scout", "nmap").timeout_seconds),
     ]
+    # The tool's spec names the daemon the call's start records, the one the backend asks for again after its last removal.
+    # The name lookup's names none: it ran before that start was written, so there is no start its answer could hold open.
+    (start,) = _starts()
+    assert [spec.daemon_id for _, _, spec, _ in box.runs] == [None, start["data"]["daemon"]["id"]]
     assert json.loads(sealed.text(result.record))["egress"] == {"network": "knight-lab", "allowed": "172.18.0.2", "port": None}
 
 
@@ -11100,9 +11104,12 @@ def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quie
     hard = _hard()
     isolation = container.Isolation(
         "knight-egress", "r1", "lab-001", "scout", allowed="203.0.113.7", guard_image="guard-img", call_id=call_id, attempt=1, deadline=hard, until=hard + timedelta(seconds=120),
-        max_output=container.MAX_OUTPUT, holder_image="holder-img",
+        max_output=container.MAX_OUTPUT, holder_image="holder-img", daemon_id="recorder-1",
     )
     assert box.runs == [("nmap", "img-nmap", isolation, profile.load("scout", "nmap").timeout_seconds)]
+    # That one run is the tool's, after the call's start, so its spec names the daemon the start records.
+    (start,) = _starts()
+    assert box.runs[0][2].daemon_id == start["data"]["daemon"]["id"]
 
 
 @needs_opa
