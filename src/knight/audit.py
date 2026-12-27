@@ -1777,7 +1777,7 @@ def close_relays(entries: list[dict[str, Any]], skip: Collection[object] = (), l
             if _pid_there(pid):
                 row["reason"] = "the relay's start time could not be read, so it was not signalled"
             else:
-                row.update(closed=True, reason="the relay had already exited")
+                row.update(closed=True, reason="the relay had already exited", _started=started)
             continue
         if now != started:
             row["reason"] = f"pid {pid} started at another time, so it is not the relay; it was not signalled"
@@ -1785,7 +1785,7 @@ def close_relays(entries: list[dict[str, Any]], skip: Collection[object] = (), l
         try:
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
-            row.update(closed=True, reason="the relay had already exited")
+            row.update(closed=True, reason="the relay had already exited", _started=started)
             continue
         except OSError as exc:
             row["reason"] = f"the relay could not be signalled ({exc.strerror or exc})"
@@ -1968,27 +1968,61 @@ def _relay_gone(pid: int, started: float) -> bool:
     return state.startswith("Z")
 
 
+def _nothing_runs(pid: int) -> bool:
+    """Whether no process, or a zombie alone, holds `pid` now. Never raises; a read that fails says something may."""
+    from knight import knightd
+
+    try:
+        now = knightd.process_started(pid)
+    except Exception:  # noqa: BLE001 - asked inside a kill switch
+        return False
+    return not _pid_there(pid) if now is None else _relay_gone(pid, now)
+
+
 def confirm_relays(rows: list[dict[str, Any]], seconds: float | None = None) -> list[dict[str, Any]]:
     """Each row a halt signalled, closed only once its relay is confirmed gone within `seconds` (RELAY_EXIT_SECONDS):
     a relay that lives on is not closed and says so, and joins the halt's `incomplete` (relay_gaps). The rows keep the
-    shape close_relays gives them, without its private marks."""
+    shape close_relays gives them, without its private marks. A relay that both a start and the port's holders gave, one
+    process by its pid and start time, keeps the start's row alone."""
     until = time.monotonic() + (RELAY_EXIT_SECONDS if seconds is None else seconds)
+    # Each row's process, by its pid and the start time it was signalled under or, already gone, was named by; None for
+    # a row that proves no process.
+    who: list[tuple[int, float] | None] = []
+    signalled_by_port, gone_before = set(), set()
     for row in rows:
         started = row.pop("_started", None)
+        who.append((row["pid"], started) if started is not None else None)
         if not row.pop("signalled", False):
+            if row["start_entry"] is not None:
+                gone_before.add(who[-1])
             continue
+        if row["start_entry"] is None:
+            signalled_by_port.add((row["pid"], started))
         while not (gone := _relay_gone(row["pid"], started)) and time.monotonic() < until:
             time.sleep(0.1)
         if gone:
             row["closed"] = True
         else:
             row["reason"] = f"the relay was signalled and had not exited {RELAY_EXIT_SECONDS if seconds is None else seconds} s later"
-    # A pid a start named but could not prove, which the port's proof then signalled and saw go, is closed too.
+    # A pid a start named but could not prove, which the port's proof then signalled and saw go, is closed too: never one
+    # whose own process is another, or whose pid a process holds now, since a pid can be given again within one halt.
     closed = {row["pid"] for row in rows if row["closed"] and row["pid"] is not None}
-    for row in rows:
-        if not row["closed"] and row["pid"] in closed:
+    gone_ones = {key for row, key in zip(rows, who, strict=True) if row["closed"] and key is not None}
+    for row, key in zip(rows, who, strict=True):
+        if not row["closed"] and row["pid"] in closed and (key in gone_ones if key is not None else _nothing_runs(row["pid"])):
             row.update(closed=True, reason=f"{row['reason']}; the port's holders proved it Knight's relay, and it was signalled and exited")
-    return rows
+    named = {key for row, key in zip(rows, who, strict=True) if row["start_entry"] is not None and key is not None}
+    pids = {pid for pid, _started in named}
+    kept = []
+    for row, key in zip(rows, who, strict=True):
+        if row["start_entry"] is None and (key in named if key is not None else row["closed"] and row["pid"] in pids):
+            # The port's row says nothing more: it is the same process, or it signalled none and nothing of it runs.
+            continue
+        if key in signalled_by_port & gone_before:
+            # Gone when the chain named it, since the port's proof had signalled it: not of itself.
+            row["reason"] = None
+        kept.append(row)
+    return kept
 
 
 def _handled(rows: list[dict[str, Any]]) -> set[object]:
@@ -2116,7 +2150,8 @@ def halt(engagement: str, reason: str, by: str, tell: Callable[[str], None] | No
     swept_ids = [cid for row in rows for cid in row.get("swept", [])]
     also_ids = [cid for row in rows for cid in row.get("also_removed", [])]
     gaps = _gaps(entries, rows, broken or broken_again)
-    relay_lines = relay_gaps(confirm_relays(relays))
+    relays = confirm_relays(relays)
+    relay_lines = relay_gaps(relays)
     if failed:
         gaps = _widened(gaps, failed, "; ".join(failed), (broken or broken_again) is None)
     if relay_lines:

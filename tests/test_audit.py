@@ -896,7 +896,7 @@ def test_a_relay_that_is_gone_is_reported_closed_and_a_closed_start_is_not_read(
     proc.kill()
     proc.wait(timeout=10)
     start = _relay_start(proc.pid, started)
-    rows = audit.close_relays(audit.read("lab-001"))
+    rows = audit.confirm_relays(audit.close_relays(audit.read("lab-001")))
     assert rows == [{"start_entry": start["seq"], "pid": proc.pid, "closed": True, "reason": "the relay had already exited"}]
     audit.append("lab-001", "call", {"call_id": "c" * 32, "status": "done", "start_entry": start["seq"]})
     assert audit.close_relays(audit.read("lab-001")) == []
@@ -989,21 +989,166 @@ def test_a_start_whose_relay_pid_is_not_a_number_never_stops_the_halt(home, idle
     assert row["pid"] is None and row["closed"] is False and audit.halted("lab-001")
 
 
+def _written_after_the_first_read(monkeypatch, pid, started, wait=lambda: None):
+    """A relay's start, written in the halt's first sweep once the first chain read, which goes on beside it, is over: only the
+    second read names it. Written ahead of the first read, it showed nothing about the second. `wait` runs just before it."""
+    real_sweep, real_entries = audit.sweep, audit._sweep_entries
+    first_read, wrote = threading.Event(), []
+
+    def entries(engagement):
+        try:
+            return real_entries(engagement)
+        finally:
+            first_read.set()
+
+    def sweep(*args, **kwargs):
+        if not wrote:
+            wrote.append(first_read.wait(10))
+            wait()
+            _relay_start(pid, started)
+        return real_sweep(*args, **kwargs)
+
+    monkeypatch.setattr(audit, "_sweep_entries", entries)
+    monkeypatch.setattr(audit, "sweep", sweep)
+    return wrote
+
+
+# A relay that lives on for a moment after its first signal, as one that ends its connections does.
+SLOW_RELAY = """import signal, sys, time
+end = []
+def term(*_):
+    end.append(time.monotonic() + 1)
+signal.signal(signal.SIGTERM, term)
+with open(sys.argv[1], "w"):
+    pass
+while not end or time.monotonic() < end[0]:
+    time.sleep(0.02)
+"""
+
+
+@pytest.mark.parametrize("still", [True, False], ids=["still a relay", "gone by then"])
+def test_a_relay_the_second_chain_read_and_the_port_both_give_has_one_row(home, idle_daemons, monkeypatch, tmp_path, still):
+    # The port's first read runs beside the sweeps, so it can give a relay that the second read of the chain has just
+    # given. The halt's page and its entry then held the relay twice. It is signalled as often as before.
+    from knight import knightd
+
+    ready = tmp_path / "ready"
+    proc = subprocess.Popen([sys.executable, "-c", SLOW_RELAY, str(ready)], env=childenv.child_env(home))
+    late, real_close, real_kill = threading.Event(), audit.close_relays, os.kill
+    sent = []
+
+    def kill(pid, sig):
+        # Counted where it is sent: two signals close together are one to the process.
+        if pid == proc.pid and sig == signal.SIGTERM:
+            sent.append(sig)
+        return real_kill(pid, sig)
+
+    def close_relays(entries, *args, **kwargs):
+        rows = real_close(entries, *args, **kwargs)
+        if any(row["pid"] == proc.pid for row in rows):
+            late.set()
+        return rows
+
+    def port_relays():
+        return ([proc.pid] if late.wait(10) else []), None
+
+    try:
+        assert within(10, ready.exists)
+        wrote = _written_after_the_first_read(monkeypatch, proc.pid, knightd.process_started(proc.pid))
+        monkeypatch.setattr(audit, "close_relays", close_relays)
+        monkeypatch.setattr(audit, "port_relays", port_relays)
+        monkeypatch.setattr(audit, "_still_a_relay", lambda pid: still)
+        monkeypatch.setattr(audit.os, "kill", kill)
+        doc = audit.halt("lab-001", "drill", "tester")
+        start = next(e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED)
+        assert doc["relays"] == [{"start_entry": start["seq"], "pid": proc.pid, "closed": True, "reason": None}] and wrote == [True]
+        halt = next(e for e in audit.read("lab-001") if e["kind"] == "halt")
+        assert halt["data"]["relays"] == doc["relays"] and not any("net relay" in line for line in doc["incomplete"])
+        assert proc.wait(timeout=10) == 0 and len(sent) == (2 if still else 1)
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def test_a_relay_the_port_gives_first_and_the_second_chain_read_finds_gone_has_one_row(home, idle_daemons, monkeypatch):
+    # The port's road signalled the relay, it went, and only then the chain named it.
+    proc, started = _sleeper()
+    try:
+        wrote = _written_after_the_first_read(monkeypatch, proc.pid, started, wait=lambda: proc.wait(timeout=10))
+        monkeypatch.setattr(audit, "port_relays", lambda: ([proc.pid] if proc.poll() is None else [], None))
+        monkeypatch.setattr(audit, "_still_a_relay", lambda pid: True)
+        doc = audit.halt("lab-001", "drill", "tester")
+        start = next(e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED)
+        # The row reads as that of any relay this halt signalled and saw go: it had not exited of itself.
+        assert doc["relays"] == [{"start_entry": start["seq"], "pid": proc.pid, "closed": True, "reason": None}] and wrote == [True]
+        assert proc.returncode == -signal.SIGTERM
+    finally:
+        proc.kill()
+
+
+def _row(start, pid, **more):
+    held = {"start_entry": start, "pid": pid, "closed": False, "reason": None, **more}
+    return held if start is not None else {**held, "proven_by": "the relay port's holders"}
+
+
+def test_one_relay_is_one_line_when_it_lives_on_and_two_that_shared_a_pid_are_two(monkeypatch):
+    # Joined by pid and start time and by nothing less, so no relay goes unnamed.
+    monkeypatch.setattr(audit, "_relay_gone", lambda pid, started: False)
+    kept = audit.confirm_relays([_row(3, 77, signalled=True, _started=1.0), _row(None, 77, signalled=True, _started=1.0)], seconds=0)
+    assert [r["start_entry"] for r in kept] == [3] and not kept[0]["closed"]
+    (line,) = audit.relay_gaps(kept)
+    assert "(pid 77) named by audit chain entry 3 may still run" in line
+    # The pid given to a second relay: another process, with a line of its own.
+    two = [_row(3, 77, signalled=True, _started=1.0), _row(None, 77, signalled=True, _started=2.0)]
+    assert [r["start_entry"] for r in audit.confirm_relays(two, seconds=0)] == [3, None]
+    # The port's row says what no start's does: the start proved nothing, or the port's own proof failed on one that lives on.
+    unproven = [_row(3, 77, reason="the start does not name a relay"), _row(None, 77, signalled=True, _started=1.0)]
+    assert len(audit.confirm_relays(unproven, seconds=0)) == 2
+    unread = [_row(3, 77, signalled=True, _started=1.0), _row(None, 77, reason="whether the pid is still Knight's net relay could not be read")]
+    assert len(audit.confirm_relays(unread, seconds=0)) == 2
+    # And one the port alone proves keeps its row, as a problem of the port with no pid does.
+    alone = [_row(None, 78, signalled=True, _started=1.0), _row(None, None, reason="could not list the holders")]
+    assert len(audit.confirm_relays(alone, seconds=0)) == 2
+    gone = [_row(3, 77, signalled=True, _started=1.0), _row(None, 78, closed=True, reason="the relay had already exited")]
+    assert [r["pid"] for r in audit.confirm_relays(gone, seconds=0)] == [77, 78]
+    # A relay that went late, seen by the port's look alone, keeps the word that it did.
+    looks = iter([False, True])
+    monkeypatch.setattr(audit, "_relay_gone", lambda pid, started: next(looks))
+    (late,) = audit.confirm_relays([_row(3, 77, signalled=True, _started=1.0), _row(None, 77, signalled=True, _started=1.0)], seconds=0)
+    assert late["closed"] and "had not exited 0 s later" in late["reason"]
+    # Two relays that shared a pid and are both gone are two rows still.
+    monkeypatch.setattr(audit, "_relay_gone", lambda pid, started: True)
+    both = [_row(3, 77, signalled=True, _started=1.0), _row(None, 77, signalled=True, _started=2.0)]
+    assert [(r["start_entry"], r["closed"]) for r in audit.confirm_relays(both, seconds=0)] == [(3, True), (None, True)]
+
+
+@pytest.mark.parametrize("second", ["signalled", "never proved", "never proved, its time unread"])
+def test_a_relay_that_runs_on_under_the_pid_of_one_that_went_is_never_closed_with_it(monkeypatch, second):
+    # A row was closed by the pid alone, so a second relay given the pid of
+    # one that went, both within one halt, was read as gone while it ran.
+    from knight import knightd
+
+    def process_started(pid):
+        if "unread" in second:
+            raise OSError("no answer")
+        return 2.0
+
+    monkeypatch.setattr(audit, "_relay_gone", lambda pid, started: started == 1.0)
+    monkeypatch.setattr(knightd, "process_started", process_started)
+    port = _row(None, 77, signalled=True, _started=2.0) if second == "signalled" else _row(None, 77, reason="could not be read")
+    rows = audit.confirm_relays([_row(3, 77, signalled=True, _started=1.0), port], seconds=0)
+    assert [(r["start_entry"], r["closed"]) for r in rows] == [(3, True), (None, False)]
+    (line,) = audit.relay_gaps(rows)
+    assert "(pid 77) named by the port's holders may still run" in line
+
+
 def test_a_halt_signals_a_relay_whose_start_was_written_during_its_sweep(home, idle_daemons, monkeypatch):
     # The chain is read again after the second sweep.
     proc, started = _sleeper()
-    real = audit.sweep
-    calls = []
-
-    def sweep(*a, **k):
-        calls.append(1)
-        if len(calls) == 1:
-            _relay_start(proc.pid, started)
-        return real(*a, **k)
-
     try:
-        monkeypatch.setattr(audit, "sweep", sweep)
+        wrote = _written_after_the_first_read(monkeypatch, proc.pid, started)
         doc = audit.halt("lab-001", "drill", "tester")
+        assert wrote == [True], "the start was written with the first chain read still on its way"
         assert [r["pid"] for r in doc["relays"]] == [proc.pid] and doc["relays"][0]["closed"] is True
         assert proc.wait(timeout=10) == -signal.SIGTERM
     finally:
