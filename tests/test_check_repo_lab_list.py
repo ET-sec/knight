@@ -603,7 +603,7 @@ def test_a_lab_n_with_the_capture_upload_dropped_is_refused(lab_list):
     assert any("lab-2" in e and "steps" in e for e in errors), errors
 
 
-# The same edit made to BOTH lab and lab-2 kept them equal, so the older rules passed it.
+# The same edit made to both lab and lab-2 kept them equal, so the older rules passed it.
 # lab is now held to the pinned LAB_STEPS constant, not only to lab-N, so the edit is refused in both jobs.
 def _lab_names(doc):
     """Every lab job in the doc (lab, lab-2, lab-3, ...), so a helper that puts "all lab jobs" on a shape covers each;
@@ -1040,7 +1040,7 @@ def test_lab_live_env_is_the_single_source_for_the_live_step():
 
 
 def test_a_full_width_digit_release_in_both_lab_jobs_is_refused(lab_list):
-    #  \d matches any Unicode digit, so a RELEASE whose eight digits are full width would be
+    #  \d matches any Unicode digit, so a `RELEASE` whose eight digits are full width would be
     # nulled as if well formed. "well formed" is ASCII digits only, so a full-width-digit RELEASE keeps its value and
     # the step differs from the pinned LAB_STEPS.
     fullwidth = "release-" + "".join(chr(0xFF10 + d) for d in (2, 0, 2, 6, 1, 0, 2, 6)) + ".0"

@@ -3325,7 +3325,7 @@ def _lab_normalize(step: dict) -> dict:
     an action SHA bump, an OPA or Python version bump, a gVisor release and checksum bump, the live step's own name
     and module list, a per-job capture artifact name and the capture's CAPTURE_KEEP_DAYS, and across nothing else. The version, python-version, `RELEASE`
     and SHA256 values are nulled ONLY when well formed (a three- or two/three-number version, release- then eight digits
-    a dot and digits, 64 lower case hex), so a tampered value (a path-traversal RELEASE with a matching checksum) keeps
+    a dot and digits, 64 lower case hex), so a tampered value (a path-traversal `RELEASE` with a matching checksum) keeps
     its value and the compare refuses it. LAB_STEPS (and, until the narrow pull request,
     LAB_STEPS_BEFORE_DISK) is a lab job's steps with this normalization applied, so a deliberate lab step change
     updates LAB_STEPS in the same change."""

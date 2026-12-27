@@ -50,7 +50,12 @@ ALLOWED = frozenset({
     "ENOTDIR", "ENOTEMPTY", "EPERM", "EPIPE", "EROFS", "ESRCH", "ETIMEDOUT", "EXDEV", "ECONNREFUSED",
     "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "CONNECT", "SELECT", "INSERT", "UPDATE", "FROM",
     "ADD", "CMD", "COPY", "ENTRYPOINT", "ENV", "RUN", "WORKDIR",
-    "BRICKSTORM", "INCOMPLETE", "MIT", "NVIDIA", "SAP",  # names, and a word knight halt prints
+    "BRICKSTORM", "IDA", "INCOMPLETE", "JEB", "NVIDIA", "SAP",  # names, and a word knight halt prints
+    "BSD", "CNRI", "GPL", "ISC", "LGPL", "MIT", "MPL", "NPSL", "OFL", "PSF", "SIL",  # licenses, each written out in docs/credits.md
+    "EU", "GB", "SVG", "TOML", "US",  # a union, a country, a unit and two file formats every reader knows
+    "ESTABLISHED", "RELATED", "SERVFAIL", "DEL", "XDG", "EMSGSIZE",  # fixed words of iptables, DNS, ASCII and Linux
+    "INFORMATIONAL",  # a level of Knight's own event log (events.py)
+    "KN",  # opens the ids of the editions design, such as KN-DATA-05
 })
 WORD = re.compile(r"\w+")
 CAPS = re.compile(r"[A-Z][A-Z0-9]*s?")

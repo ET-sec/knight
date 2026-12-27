@@ -2423,7 +2423,7 @@ def test_the_owner_is_matched_as_whole_words_ignoring_case_and_spacing():
 
 
 def test_generic_words_and_handles_never_match_an_owner():
-    # Failed before: "NET" matched every ARIN handle and "Inc" most registrants.
+    # Failed before: `NET` matched every ARIN handle and "Inc" most registrants.
     names = ["EXAMPLE-NET", "Example Hosting Inc."]
     for owner in ("NET", "Inc", "LLC", "Hosting Inc", "Cloud Services Group", "NET-203-0-113-0-1"):
         assert not authorize.owner_matches(owner, names), owner

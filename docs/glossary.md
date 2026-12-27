@@ -144,4 +144,16 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | GHCR and ECR | GitHub Container Registry and Amazon Elastic Container Registry, where container images are kept |
 | CAI | Cybersecurity AI, a public framework for building security agents |
 | CDK | The name of a public toolkit for testing a container from the inside |
-| ASA and ROMMON | Cisco's Adaptive Security Appliance, a firewall, and the ROM monitor, the program that starts it |
+| ASA and ROMMON | Cisco's Adaptive Security Appliance, a firewall, and its read-only memory (ROM) monitor, the program that starts it |
+| ADR | Architecture decision record: a page in [decisions/](decisions/README.md) that says what was chosen, why, and what was not taken |
+| MTU | Maximum transmission unit: the largest packet a network path carries in one piece |
+| DNSSEC | DNS Security Extensions: signatures on DNS answers, so that a forged answer shows |
+| ARP | Address Resolution Protocol: how a machine finds the hardware address behind an IP address on its own network |
+| ARIN | American Registry for Internet Numbers, which hands out address blocks in the United States, Canada and parts of the Caribbean |
+| LDAP | Lightweight Directory Access Protocol: how programs look up people and accounts in a company's directory |
+| JWT | JSON Web Token: a signed token that says who its holder is |
+| HAR | HTTP Archive: a file of the requests a browser made and the replies it got |
+| FIFO | First in, first out: a named pipe, through which one program hands bytes to another; opening one can wait forever |
+| PKCS | Public-Key Cryptography Standards, among them the formats a key file is written in |
+| OSC | Operating system command: a sequence of characters a terminal acts on instead of showing. OSC 52 reads or sets the clipboard |
+| CTID | Center for Threat-Informed Defense, a research group of MITRE's that publishes plans for acting like a known attacker |
