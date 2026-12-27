@@ -341,6 +341,11 @@ def _steps_shown(job: Any) -> str:
     return "".join(f"  {name} {values[name]}" for name, spec in sorted(prof.data["inputs"].items()) if spec["type"] == "steps")
 
 
+def _accounts_shown(job: dict[str, Any]) -> str:
+    """The test accounts a call or a batch item binds, worded as approval.summary words them, or "" for none."""
+    return (f" as account {job['account']}" if "account" in job else "") + (f", reading what account {job['owner_account']} owns" if "owner_account" in job else "")
+
+
 def _signer(args: argparse.Namespace):
     # Imported here: only commands that sign reach an authenticator.
     from knight import authenticator
@@ -660,6 +665,8 @@ def _approve(args: argparse.Namespace) -> int:
             raise batch.BatchError("this scope does not accept the key file alone; drop --no-passkey")
         signer = None if args.no_passkey else _signer(args)
 
+        bound: dict[int, tuple[dict[str, Any], list[str]]] = {}
+
         def show(ranks: list[int]) -> None:
             # What the batch would cost, shown once the plan checks out and before anything is signed (decision 0017).
             try:
@@ -673,8 +680,14 @@ def _approve(args: argparse.Namespace) -> int:
             for c in doc.get("candidates") or []:
                 if isinstance(c, dict) and c.get("rank") in ranks and _steps_shown(c):
                     print(f"  rank {c['rank']}:{t(_steps_shown(c))}")
+            # So is each command line, with the accounts it uses: the batch binds it by its hash.
+            for rank, (item, lines) in bound.items():
+                print(f"rank {rank} {t(item['tool'])} on {t(item['target'])}{t(_accounts_shown(item))}:")
+                for line in lines:
+                    print(f"  {t(line)}")
 
-        signed = batch.sign(doc, verified, Path(args.pub), Path(args.key), args.run_id, _ranks(args.ranks) if args.ranks else None, args.ttl, signer, before_signing=show)
+        signed = batch.sign(doc, verified, Path(args.pub), Path(args.key), args.run_id, _ranks(args.ranks) if args.ranks else None, args.ttl, signer, before_signing=show,
+                            on_item=lambda item, lines: bound.__setitem__(item["rank"], (item, lines)))
         out = Path(args.out)
         out.write_text(json.dumps(signed, indent=2) + "\n", encoding="utf-8")
         ranks = ", ".join(str(i["rank"]) for i in signed["items"])
@@ -722,22 +735,26 @@ def _approve(args: argparse.Namespace) -> int:
     steps = _steps_shown(call)
     if steps:
         print(f"{t(call['tool'])} on {t(call['target'])}:{t(steps)}")
+    # The whole command line, before anything is signed, with the accounts and the seeds: the approval binds each by hash or by
+    # id, and a hash tells a person nothing.
+    family, members = run.call_family(dry.call)[0], approval.member_lines(call)
+    print(f"{t(call['tool'])} on {t(call['target'])}{t(_accounts_shown(call))}:")
+    for line in approval.command(dry.argv, family, members):
+        print(f"  {t(line)}")
+    seeds = (call.get("inputs") or {}).get("seeds") if isinstance(call.get("inputs"), dict) else None
+    for seed in sorted(seeds) if isinstance(seeds, list) else []:
+        print(f"  seed {t(str(seed))}")
     listed = None if args.no_passkey else passkey.approvers(doc)
-    signed = approval.sign(call, operator, Path(args.key), args.ttl, listed, _signer(args) if listed else None)
+    signed = approval.sign(call, operator, Path(args.key), args.ttl, listed, _signer(args) if listed else None, argv=dry.argv, family=family, members=members)
     out = Path(args.out)
     out.write_text(json.dumps(signed, indent=2) + "\n", encoding="utf-8")
     print(f"approved {t(call['tool'])} on {t(call['target'])} for run {t(call['run_id'])} until {signed['expires']}; wrote {out}")
-    # The test account the call signs in as is bound in the signature just made, so it is named too, before the seeds.
+    # The test account the call signs in as is bound in the signature just made, so it is named here too.
     if "account" in signed:
         print(f"  account {t(str(signed['account']))}")
     # A two-account read's owner is bound the same way, so it is named on its own line after the account.
     if "owner_account" in signed:
         print(f"  owner account {t(str(signed['owner_account']))}")
-    # The seeds a call names are in the argument hash just signed, so each is shown, in the order the command line
-    # holds them; the dry run above has already held them to the profile's rule.
-    seeds = (call.get("inputs") or {}).get("seeds") if isinstance(call.get("inputs"), dict) else None
-    for seed in sorted(seeds) if isinstance(seeds, list) else []:
-        print(f"  seed {t(str(seed))}")
     return 0
 
 

@@ -1,9 +1,11 @@
 import copy
+import hashlib
 import json
 import re
 import shutil
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pairfix
 import pytest
@@ -515,8 +517,89 @@ def test_approve_call_shows_the_step_list_as_its_word_before_signing(lab, keys, 
     real = approval.sign
     monkeypatch.setattr(approval, "sign", lambda *a, **k: seen.append(capsys.readouterr().out) or real(*a, **k))
     assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
-    assert seen == [f"playwright on juice-shop.lab.test:  steps {BROWSE_WORD}\n"]
+    assert len(seen) == 1 and seen[0].startswith(f"playwright on juice-shop.lab.test:  steps {BROWSE_WORD}\n")
     assert json.loads(out.read_text())["exec_sha256"] == binding.exec_sha256("web", "playwright", "browse", BROWSE_CALL["inputs"])
+
+
+# Failed before: a person signed twelve characters of a hash, and the seeds were shown
+# once the signature was made.
+def quoted(lines):
+    """The arguments a printed command line holds, read back from their quotes, one from each line."""
+    lines = [line.strip() for line in lines]
+    at = next(n for n, line in enumerate(lines) if line.startswith("it runs this command line over IPv"))
+    out = []
+    for line in lines[at + 1:]:
+        if not line.startswith('"'):
+            break
+        out.append(json.loads(line))
+    return out
+
+
+def test_approve_call_shows_the_whole_command_line_it_binds_before_signing(lab, keys, tmp_path, capsys, monkeypatch):
+    call, out = tmp_path / "zap.json", tmp_path / "approval.json"
+    body = file_call(lab, keys, ZAP_CALL)
+    call.write_text(json.dumps(body))
+    capsys.readouterr()
+    seen = []
+    real = approval.sign
+    monkeypatch.setattr(approval, "sign", lambda *a, **k: seen.append(capsys.readouterr().out) or real(*a, **k))
+    assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
+    [before] = seen
+    assert before.splitlines()[:2] == ["zap on juice-shop.lab.test:", "  it runs this command line over IPv4, one argument on each line:"]
+    # What was shown is what was signed: the arguments read back from the screen hash to the approval's own hash.
+    assert profile.args_sha256(quoted(before.splitlines())) == json.loads(out.read_text())["args_sha256"]
+
+
+def test_nothing_is_signed_when_the_command_line_shown_is_not_the_one_the_hash_binds(keys):
+    argv = ["nmap", "-p", "80", "juice-shop.lab.test"]
+    asked = []
+    for family in profile.FAMILIES:
+        call = dict(CALL, args_sha256=profile.args_sha256(argv, family=family))
+        assert approval.sign(call, "operator-1", keys[0], argv=argv, family=family)["args_sha256"] == call["args_sha256"]
+        # The other family's hash is another one, so a call shown as IPv4 is never signed for IPv6.
+        with pytest.raises(approval.ApprovalError, match="so nothing is signed"):
+            approval.sign(call, "operator-1", keys[0], argv=argv, family=10 - family)
+        with pytest.raises(approval.ApprovalError, match="is not the one the call's args_sha256 binds, so nothing is signed"):
+            approval.sign(call, "operator-1", keys[0], 10, [{"name": "a"}], lambda *a: asked.append(a), argv=["nmap", "-p", "1-65535", "juice-shop.lab.test"], family=family)
+    assert asked == []
+
+
+def test_the_passkey_page_names_every_argument_and_hides_no_character(keys):
+    # A space inside an argument, a quote, a letter that looks like another, and a mark that turns the line round.
+    argv = ["tool", "a b", 'say "x"', "\u0441url", "\u202egnp.exe", "", "line\nrank 2", "{resolved_ip}"]
+    call, pages = dict(CALL, args_sha256=profile.args_sha256(argv)), []
+    approval.sign(call, "operator-1", keys[0], 10, [{"name": "a"}], lambda document, approvers, page: pages.append(page) or {}, argv=argv)
+    [page] = pages
+    assert page[0] == approval.summary(approval.unverified({**call, "expires": page[0].rsplit("until ", 1)[1]}))
+    assert quoted(page) == argv and all(line.isascii() and "\n" not in line for line in page)
+    assert page[-1] == "a word in braces is filled in as the call starts, such as the address Knight looks up"
+
+
+def test_a_request_body_is_shown_as_text_and_a_larger_member_by_its_size(home_inputs, monkeypatch):
+    # Failed before: a body that changes data at the client's stood on the page as its hash.
+    def lines_of(data, cap=8192):
+        pin = hashlib.sha256(data).hexdigest()
+        (home_inputs / pin).write_bytes(data)
+        monkeypatch.setattr(profile, "load", lambda *a, **k: SimpleNamespace(data={"inputs": {"body": {"type": "sha256", "max_bytes": cap}}}, values=lambda given: given))
+        return approval.member_lines({"lane": "web", "tool": "replay", "inputs": {"body": pin}})
+
+    assert lines_of(b'{"amount": 10000,\n "to": "\xd1\x81ash"}') == ["input body holds 33 bytes:", r'''  "{\"amount\": 10000,\n"''', r'''  " \"to\": \"\u0441ash\"}"''']
+    assert lines_of(b"") == ["input body holds 0 bytes"]
+    assert lines_of(b"\xff") == ["input body holds 1 byte, which are not UTF-8 text, so each byte stands for itself:", r'''  "\u00ff"''']
+    large = b"a" * 8193
+    assert lines_of(large, 4194304) == [f"input body is a file of 8193 bytes, SHA-256 {hashlib.sha256(large).hexdigest()}: not shown here, so read it before you sign: it is inputs/{hashlib.sha256(large).hexdigest()} under the Knight home"]
+    # The file is held to its hash as the run holds it, and one that is gone or another is signed for by nobody.
+    (home_inputs / hashlib.sha256(b"gone").hexdigest()).write_bytes(b"other")
+    for pin, why in ((hashlib.sha256(b"gone").hexdigest(), "does not hash to its pinned value"), ("0" * 64, "no member file")):
+        with pytest.raises(approval.ApprovalError, match=f"{why}.*the call would not run, so nothing is signed"):
+            approval.member_lines({"lane": "web", "tool": "replay", "inputs": {"body": pin}})
+
+
+@pytest.fixture
+def home_inputs(tmp_path, monkeypatch):
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    (tmp_path / "home" / "inputs").mkdir(parents=True)
+    return tmp_path / "home" / "inputs"
 
 
 def test_a_plan_candidate_or_call_shows_its_steps_in_the_word_form_and_nothing_for_no_steps():
@@ -706,16 +789,18 @@ def test_approve_call_names_the_seeds_it_signs(lab, keys, tmp_path, capsys):
     body = file_call(lab, keys, ACTIVE_CALL)
     call.write_text(json.dumps(body))
     assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
+    # Before the signature, right behind the command line that binds them.
     lines = capsys.readouterr().out.splitlines()
-    assert lines[0].startswith("approved zap on juice-shop.lab.test for run r1 until ")
-    assert lines[1:] == ["  seed /b?x=1", "  seed /rest/products/search?q=apple"]
+    assert lines[-3:-1] == ["  seed /b?x=1", "  seed /rest/products/search?q=apple"]
+    assert lines[-1].startswith("approved zap on juice-shop.lab.test for run r1 until ")
     signed = json.loads(out.read_text())
     assert signed["args_sha256"] == body["args_sha256"]
-    # A call that names no seed prints the one line it always did.
+    # A call that names no seed prints none.
     call.write_text(json.dumps(file_call(lab, keys, dict(ACTIVE_CALL, inputs={k: v for k, v in ACTIVE_CALL["inputs"].items() if k != "seeds"}))))
     out.unlink()
     assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
-    assert len(capsys.readouterr().out.splitlines()) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[-1].startswith("approved zap on ") and not [line for line in lines if line.startswith("  seed ")]
 
 
 # A call names an account only on the sign-in profile: any other profile's call
@@ -764,7 +849,7 @@ def test_approve_call_writes_nothing_for_an_account_outside_the_id_pattern(accou
 
 
 # knight approve --call prints the account the approval signs, on its own line after what it signed. A call
-# with no account prints what it printed before (test_approve_call_names_the_seeds_it_signs). The signed document holds
+# with no account names none (test_approve_call_with_no_account_names_none). The signed document holds
 # the account.
 def test_approve_call_names_the_account_it_signs(account_lab, keys, tmp_path, capsys):
     call, out = tmp_path / "signin.json", tmp_path / "approval.json"
@@ -772,17 +857,20 @@ def test_approve_call_names_the_account_it_signs(account_lab, keys, tmp_path, ca
     assert cli.main(["approve", "--scope", str(account_lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
     signed = json.loads(out.read_text())
     assert signed["account"] == "deploy"
-    assert capsys.readouterr().out.splitlines() == [
-        f"approved signin on juice-shop.lab.test for run r1 until {signed['expires']}; wrote {out}", "  account deploy"]
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "signin on juice-shop.lab.test as account deploy:" and profile.args_sha256(quoted(lines)) == signed["args_sha256"]
+    assert lines[-2:] == [f"approved signin on juice-shop.lab.test for run r1 until {signed['expires']}; wrote {out}", "  account deploy"]
 
 
-def test_approve_call_with_no_account_prints_what_it_did(lab, keys, tmp_path, capsys):
+def test_approve_call_with_no_account_names_none(lab, keys, tmp_path, capsys):
     call, out = tmp_path / "zap.json", tmp_path / "approval.json"
     call.write_text(json.dumps(file_call(lab, keys, ZAP_CALL)))
     assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
     signed = json.loads(out.read_text())
     assert "account" not in signed
-    assert capsys.readouterr().out == f"approved zap on juice-shop.lab.test for run r1 until {signed['expires']}; wrote {out}\n"
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "zap on juice-shop.lab.test:" and not [line for line in lines if "account" in line]
+    assert lines[-1] == f"approved zap on juice-shop.lab.test for run r1 until {signed['expires']}; wrote {out}"
 
 
 # --- the owner of a two-account read ---------------------------------------------------------
@@ -853,6 +941,7 @@ def test_approve_call_names_the_owner_account_it_signs(swap_lab, keys, tmp_path,
     assert cli.main(["approve", "--scope", str(swap_lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
     signed = json.loads(out.read_text())
     assert (signed["account"], signed["owner_account"]) == ("deploy", "owner")
-    assert capsys.readouterr().out.splitlines() == [
-        f"approved signin on juice-shop.lab.test for run r1 until {signed['expires']}; wrote {out}", "  account deploy",
-        "  owner account owner"]
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "signin on juice-shop.lab.test as account deploy, reading what account owner owns:"
+    assert lines[-3:] == [f"approved signin on juice-shop.lab.test for run r1 until {signed['expires']}; wrote {out}", "  account deploy",
+                          "  owner account owner"]

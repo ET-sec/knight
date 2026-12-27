@@ -60,11 +60,12 @@ lets an approval run twice.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import re
 import secrets
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -141,6 +142,59 @@ def load_json(path: Path, what: str) -> dict[str, Any]:
     return doc
 
 
+# A slot Knight fills once the call has started, as it stands on the command line a person signs: {resolved_ip}.
+SLOT = re.compile(r"\{[a-z_.]+\}")
+# The largest input member shown whole before a signature: the most a request body may hold (profiles/web/replay.send.yaml).
+SHOWN_BYTES = 8192
+
+
+def held_to(argv: list[str], args_sha256: str, family: int = 4) -> None:
+    """Refuse (ApprovalError) a command line to show that is not the one `args_sha256` binds for that address family, so what a
+    person is shown and what they sign are one."""
+    # Imported here: profile reads the catalog and the anchor, which this module's readers do not all need.
+    from knight import profile
+
+    if profile.args_sha256(argv, family=family) != args_sha256:
+        raise ApprovalError("the command line to show is not the one the call's args_sha256 binds, so nothing is signed")
+
+
+def member_lines(call: dict[str, Any]) -> list[str]:
+    """What each input a call names by its SHA-256 holds, for the person who signs it: the command line shows the hash alone,
+    and a hash tells a person nothing. Each member is opened and held to its hash as the run does (run.check_input_members), and
+    one the run would refuse is refused here. One of SHOWN_BYTES at most is shown whole, a request body among them; a larger
+    one, such as an API definition, by its size, with a word to read it first."""
+    from knight import profile, run
+
+    prof = profile.load(str(call.get("lane")), str(call.get("tool")), catalog_profile=call.get("profile") or None)
+    held: dict[str, bytes] = {}
+    refused = run.check_input_members(prof, prof.values(call.get("inputs") or {}), held)
+    if refused is not None:
+        raise ApprovalError(f"{refused}; the call would not run, so nothing is signed")
+    out: list[str] = []
+    for name, data in held.items():
+        if len(data) > SHOWN_BYTES:
+            pin = hashlib.sha256(data).hexdigest()
+            out.append(f"input {name} is a file of {len(data)} bytes, SHA-256 {pin}: not shown here, so read it before you sign: it is inputs/{pin} under the Knight home")
+            continue
+        try:
+            text, how = data.decode("utf-8"), ""
+        except UnicodeDecodeError:
+            text, how = data.decode("latin-1"), ", which are not UTF-8 text, so each byte stands for itself"
+        out.append(f"input {name} holds {len(data)} byte{'' if len(data) == 1 else 's'}{how}{':' if data else ''}")
+        out += [f"  {json.dumps(piece)}" for piece in text.splitlines(keepends=True)]
+    return out
+
+
+def command(argv: list[str], family: int = 4, members: Sequence[str] = ()) -> list[str]:
+    """A command line as a person reads it before signing, a line for each argument: in double quotes of its own and in ASCII
+    alone, so that no space hides where one ends and a character that shows as nothing, turns the line round or looks like
+    another stands there by its number. Then `members` (member_lines)."""
+    out = [f"it runs this command line over IPv{family}, one argument on each line:", *(f"  {json.dumps(word)}" for word in argv)]
+    if any(SLOT.search(word) for word in argv):
+        out.append("a word in braces is filled in as the call starts, such as the address Knight looks up")
+    return [*out, *members]
+
+
 def account_refused(call: dict[str, Any]) -> bool:
     """Whether `call` holds an `account` or an `owner_account` key whose value is not text that fully matches
     ACCOUNT_ID. A call with neither key holds none to refuse."""
@@ -168,13 +222,23 @@ def sign(
     ttl_minutes: int = TTL_DEFAULT_MINUTES,
     approvers: list[dict[str, Any]] | None = None,
     passkey_signer: PasskeySigner | None = None,
+    *,
+    argv: list[str] | None = None,
+    family: int = 4,
+    members: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Return a signed approval for exactly this call, with a passkey assertion when `approvers` are given."""
+    """Return a signed approval for exactly this call, with a passkey assertion when `approvers` are given.
+
+    `argv` is the command line the person is shown (run.execute's dry run gives it), `family` the call's address family and
+    `members` what its inputs by hash hold (member_lines). The passkey page shows all three, and nothing is signed when `argv`
+    is not what the call's args_sha256 binds (held_to)."""
     missing = [f for f in REQUIRED if not isinstance(call.get(f), str) or not call[f]]
     if missing:
         raise ApprovalError(f"call is missing {', '.join(missing)}")
     if account_refused(call):
         raise ApprovalError(ACCOUNT_REFUSED)
+    if argv is not None:
+        held_to(argv, call["args_sha256"], family)
     if not 1 <= ttl_minutes <= TTL_MAX_MINUTES:
         raise ApprovalError(f"ttl must be 1 to {TTL_MAX_MINUTES} minutes")
     approval = {f: call[f] for f in BOUND if f in call}
@@ -186,7 +250,7 @@ def sign(
     if approvers:
         if passkey_signer is None:
             raise ApprovalError("the scope lists passkey approvers, so this approval needs a passkey signature")
-        approval["passkey"] = passkey_signer(document, approvers, summary(approval))
+        approval["passkey"] = passkey_signer(document, approvers, summary(approval) if argv is None else [summary(approval), *command(argv, family, members)])
     return approval
 
 

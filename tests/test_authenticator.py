@@ -221,6 +221,14 @@ def test_browser_method_goes_through_the_relay(monkeypatch):
     assert calls == [("create", "add the passkey 'mac' to Knight"), ("get", "approve it")]
 
 
+def test_a_page_of_lines_keeps_its_lines_and_no_field_writes_one_of_its_own():
+    # Failed before: the page got one paragraph, and a long word ran out of its box.
+    assert authenticator.shown(["one", "two\nrank 9 on other.lab.test", "\u202eab"]) == "one\ntwo\\x0arank 9 on other.lab.test\n\\u202eab"
+    assert authenticator.shown("one\ntwo") == "one\\x0atwo"
+    [box] = [line for line in relay.PAGE.splitlines() if line.startswith("pre ")]
+    assert "white-space: pre-wrap;" in box and "overflow-wrap: anywhere;" in box
+
+
 def test_pick_chooses_a_method(monkeypatch, fake_fido2):
     assert authenticator.pick("browser") == "browser"
     with pytest.raises(passkey.PasskeyError, match="not one of"):

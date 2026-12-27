@@ -103,11 +103,13 @@ def sign(
     ttl_minutes: int = approval.TTL_DEFAULT_MINUTES,
     passkey_signer: PasskeySigner | None = None,
     before_signing: Callable[[list[int]], None] | None = None,
+    on_item: Callable[[dict[str, Any], list[str]], None] | None = None,
 ) -> dict[str, Any]:
     """Return a signed batch approval for these ranks of a current, recorded plan.
 
     With passkey approvers in the scope, `passkey_signer` is asked once for the whole batch.
-    `before_signing` is given the ranks once every check has passed and before anything is signed.
+    `before_signing` is given the ranks once every check has passed and before anything is signed. `on_item` is given each item
+    before that, with the lines a person reads of what it runs (approval.command), and the passkey page shows the same.
     """
     # Imported here: run imports this module.
     from knight import run
@@ -147,6 +149,7 @@ def sign(
     if entry is None:
         raise BatchError(f"{problem}; nothing was signed")
     items = []
+    lines: dict[int, list[str]] = {}
     for c in _ranks(doc, ranks):
         # A planned call names no account: the call built here holds none, so an item binds one only if the dry run adds it.
         call = {"engagement": engagement, "run_id": run_id, "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"]} | plan._profile(c)
@@ -166,6 +169,14 @@ def sign(
             raise BatchError(f"rank {c['rank']}: what the call runs changed since the plan was made (exec_sha256 {str(now)[:12]} now, {held}); plan again")
         item = {"rank": c["rank"], **{f: dry.call[f] for f in BOUND if f in dry.call}}
         items.append(item)
+        family = run.call_family(dry.call)[0]
+        try:
+            approval.held_to(dry.argv, item["args_sha256"], family)
+            lines[c["rank"]] = approval.command(dry.argv, family, approval.member_lines(call))
+        except approval.ApprovalError as exc:
+            raise BatchError(f"rank {c['rank']}: {exc}") from exc
+        if on_item is not None:
+            on_item(item, lines[c["rank"]])
     if before_signing is not None:
         before_signing([i["rank"] for i in items])
     batch = {
@@ -183,7 +194,7 @@ def sign(
     batch["signature"] = signer.sign("batch", document, private_pair(private_key_path))
     listed = passkey.approvers(verified_scope)
     if listed and passkey_signer is not None:
-        batch["passkey"] = passkey_signer(document, listed, summary(batch))
+        batch["passkey"] = passkey_signer(document, listed, page(batch, lines))
     elif listed and passkey.approvals_need_passkey(current):
         raise BatchError("on a host with an anchor every plan batch needs a passkey signature, so this batch needs one")
     elif listed and passkey.PAIR not in passkey.approval_signers(verified_scope):
@@ -200,6 +211,14 @@ def summary(batch: dict[str, Any]) -> str:
         for i in batch["items"]
     )
     return f"approve plan {batch['plan_sha256'][:12]} (record {batch['plan_entry']}) for run {batch['run_id']} of {batch['engagement']} until {batch['expires']}: {jobs}"
+
+
+def page(batch: dict[str, Any], lines: dict[int, list[str]]) -> list[str]:
+    """The passkey page of a batch: its summary, then a block for each rank with the lines of what it runs (approval.command)."""
+    out = [summary(batch)]
+    for i in batch["items"]:
+        out += ["", f"rank {i['rank']} {i['lane']}/{i['tool']}{'/' + i['profile'] if i.get('profile') else ''} on {i['target']}:", *lines[i["rank"]]]
+    return out
 
 
 def expand(batch: dict[str, Any], call: dict[str, Any], ref: dict[str, Any] | None, operator: Any, pub: Path, verified_scope: dict[str, Any] | None = None,

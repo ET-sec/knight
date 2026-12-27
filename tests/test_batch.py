@@ -868,6 +868,16 @@ def test_the_batch_summary_with_no_account_is_what_it_was():
     )
 
 
+def test_the_batch_page_has_a_block_for_each_rank_and_a_line_for_each_argument():
+    # Failed before: the page named the job and none of what it runs, in one paragraph.
+    items = [SUMMARY_ITEM, dict(SUMMARY_ITEM, rank=2, account="deploy")]
+    one = dict(BATCH_SUMMARY, items=items)
+    said = batch.page(one, {1: approval.command(["check", "a b"]), 2: approval.command(["check", "c"], 6)})
+    job = "infra/metasploit/check on juice-shop.lab.test:"
+    assert said == [batch.summary(one), "", f"rank 1 {job}", "it runs this command line over IPv4, one argument on each line:", '  "check"', '  "a b"',
+                    "", f"rank 2 {job}", "it runs this command line over IPv6, one argument on each line:", '  "check"', '  "c"']
+
+
 def test_the_batch_summary_names_each_item_account():
     assert batch.summary(dict(BATCH_SUMMARY, items=[dict(SUMMARY_ITEM, account="deploy")])) == (
         "approve plan bbbbbbbbbbbb (record 1) for run r9 of lab-001 until 2026-12-01T00:10:00Z: "

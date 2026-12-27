@@ -52,7 +52,7 @@ PAGE = """<!doctype html>
 <title>Knight passkey</title>
 <style nonce="{nonce}">
 body {{ font: 16px/1.5 system-ui, sans-serif; background: #fff; color: #000; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; }}
-pre {{ white-space: pre-wrap; border: 1px solid #000; padding: 1rem; }}
+pre {{ white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid #000; padding: 1rem; }}
 button {{ font: inherit; padding: .5rem 1rem; }}
 </style></head><body>
 <h1>{title}</h1>

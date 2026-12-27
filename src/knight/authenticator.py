@@ -176,12 +176,18 @@ def register(method: str, name: str, challenge: bytes, device_bound: bool = Fals
     }
 
 
-def sign(method: str, document: bytes, approvers: list[dict[str, Any]], summary: str) -> dict[str, Any]:
+def shown(summary: str | list[str]) -> str:
+    """What the terminal and the page show: one text, or a line for each text of a list. Each is escaped by itself (terminal), a
+    line end inside it too, so only the list makes a line and no field of a call can write one of its own."""
+    return "\n".join(terminal(line) for line in summary) if isinstance(summary, list) else terminal(summary)
+
+
+def sign(method: str, document: bytes, approvers: list[dict[str, Any]], summary: str | list[str]) -> dict[str, Any]:
     """Ask for an assertion over `document` from one of `approvers`, after showing the summary in the terminal."""
     if not approvers:
         raise passkey.PasskeyError("no approver is listed to sign with")
     # Once, here: escape sequences or direction overrides in a call field must not change what the terminal or the page shows.
-    summary = terminal(summary)
+    summary = shown(summary)
     print(f"passkey signature for: {summary}", file=sys.stderr, flush=True)
     options = passkey.assertion_options(document, approvers)
     method = pick(method)

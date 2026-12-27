@@ -61,7 +61,8 @@ if TYPE_CHECKING:
 SIGNATURE_SUFFIX = ".sig"
 PASSKEY_SUFFIX = ".passkey.json"
 # Asks an authenticator to sign: the document's canonical bytes, the credentials allowed, a summary to show.
-PasskeySigner = Callable[[bytes, list[dict[str, Any]], str], dict[str, Any]]
+# Its last argument is what the person is shown: one text, or a list with a text for each line of the page.
+PasskeySigner = Callable[[bytes, list[dict[str, Any]], "str | list[str]"], dict[str, Any]]
 
 
 class ScopeError(Exception):

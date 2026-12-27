@@ -1556,7 +1556,7 @@ def test_batch_sign_refuses_a_key_file_only_batch_when_the_scope_lists_approvers
     # batch signed by the key file alone on an anchored host; admin mode waives that, and the key file signs.
     from types import SimpleNamespace
 
-    from knight import batch, decision, run
+    from knight import approval, batch, decision, profile, run
 
     owner, _ = owner_and_agent
     entry = laptop.approver("laptop")
@@ -1575,7 +1575,8 @@ def test_batch_sign_refuses_a_key_file_only_batch_when_the_scope_lists_approvers
     monkeypatch.setattr(batch.audit, "verified_entries", lambda text, engagement=None: [])
     monkeypatch.setattr(decision, "current_record", lambda entries, plan_sha, scope_sha: ({"seq": 1}, None))
     monkeypatch.setattr(run, "execute", lambda call, verified_scope, pub, dry_run=False: SimpleNamespace(
-        status="dry_run", reasons=[], call=dict(call, args_sha256="a" * 64)))
+        status="dry_run", reasons=[], argv=["nmap", target], call=dict(call, args_sha256=profile.args_sha256(["nmap", target]))))
+    monkeypatch.setattr(approval, "member_lines", lambda call: [])
     if admin:
         signed = batch.sign(doc, verified, owner[1], owner[0], "r1", passkey_signer=None)
         assert signed["signature"] and "passkey" not in signed
