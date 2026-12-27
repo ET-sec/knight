@@ -151,7 +151,7 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | ARP | Address Resolution Protocol: how a machine finds the hardware address behind an IP address on its own network |
 | ARIN | American Registry for Internet Numbers, which hands out address blocks in the United States, Canada and parts of the Caribbean |
 | LDAP | Lightweight Directory Access Protocol: how programs look up people and accounts in a company's directory |
-| JWT | JSON Web Token: a signed token that says who its holder is |
+| JWT | JSON Web Token: a signed token that carries facts, such as who its holder is and until when it counts |
 | HAR | HTTP Archive: a file of the requests a browser made and the replies it got |
 | FIFO | First in, first out: a named pipe, through which one program hands bytes to another; opening one can wait forever |
 | PKCS | Public-Key Cryptography Standards, among them the formats a key file is written in |
