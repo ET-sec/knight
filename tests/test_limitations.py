@@ -9242,6 +9242,17 @@ def test_limitations_says_which_typed_secrets_a_refusal_withholds_and_which_it_d
         assert phrase in effect, phrase
 
 
+def test_limitations_says_that_a_finding_that_came_back_may_have_been_seen_on_another_machine() -> None:
+    """A retest that shows a finding again counts from any address, and the report's sentence names no address."""
+    from knight import report
+
+    assert "a later one reproduced it: the finding came back" in report.CAME_BACK
+    text = (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8")
+    (row,) = [line for line in text.splitlines() if line.startswith("| A second look at a finding can still reach another machine")]
+    assert "The report then says that the finding came back, though the machine that was mended may still be mended" in row
+    assert "before you believe a dropped or a fixed finding, or one that came back |" in row
+
+
 def test_each_known_fault_says_what_happens_and_what_to_do_until_it_is_mended() -> None:
     """The public copy's first table: a stranger reads what this version does wrong, in rows of their own above the limits. A fault of a
     tool this version runs says what to do meanwhile; one of a tool that is off, or lab alone, says so. Failed before: no such table."""

@@ -1596,10 +1596,10 @@ def test_only_a_verdict_todays_rule_does_not_give_is_named_older():
     # request is reproduced by it and inconclusive by a verify's, and is no older verdict.
     from knight import findings
 
-    def named(kind, result, lines, f):
+    def named(kind, result, lines, f, at="172.18.0.2", seen=(("172.18.0.2", 0),)):
         # The proof's own calls, at entries 1 to 3, hold the page a retest's answer is held to.
-        replays = {n: ({}, {"responses": call}) for start, of in ((1, replies("40018-positive.jsonl")), (5, lines)) for n, call in enumerate(three_calls(of), start)}
-        f = {**f, "reproduce": {"replays": [{"chain_seq": n} for n in (1, 2, 3)]}}
+        replays = {n: ({}, {"responses": call, "call": {"resolved_address": at}}) for start, of in ((1, replies("40018-positive.jsonl")), (5, lines)) for n, call in enumerate(three_calls(of), start)}
+        f = {**f, "reproduce": {"replays": [{"chain_seq": n} for n in (1, 2, 3)]}, "sources": [{"chain_seq": n, "resolved_address": a} for a, n in seen]}
         return findings._unsettled_before(f, {"kind": kind, "data": {"result": result, "replay_entry": 7, "replay_entries": [5, 6, 7]}}, replays)
 
     f, static = active_finding(), replies("40018-static.jsonl")
@@ -1612,6 +1612,14 @@ def test_only_a_verdict_todays_rule_does_not_give_is_named_older():
     assert named("finding_retest_fixed", "fixed", signed_out, f) is True
     assert named("finding_dropped", "not_reproduced", payload_replies(403), f) is True
     assert named("finding_dropped", "not_reproduced", payload_replies(404), f) is False
+    # So is any verdict on replies from an address no scan before its first replay, entry 5, saw the finding at.
+    gone = replies("40018-negative.jsonl")
+    for kind, result, lines in (("finding_dropped", "not_reproduced", gone), ("finding_retest_fixed", "fixed", gone), ("finding_replayed", "reproduced", replies("40018-positive.jsonl"))):
+        assert named(kind, result, lines, f, at="172.18.0.9") is True, kind
+        assert named(kind, result, lines, f, at="172.18.0.9", seen=(("172.18.0.2", 0), ("172.18.0.9", 4))) is False, kind
+        assert named(kind, result, lines, f, at="172.18.0.9", seen=(("172.18.0.2", 0), ("172.18.0.9", 5))) is True, kind
+    # A retest that shows the finding again counts from any address, so it is no older verdict.
+    assert named("finding_retest_reproduced", "reproduced", static, f, at="172.18.0.9") is False
 
 
 def first_page():

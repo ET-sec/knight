@@ -3797,15 +3797,29 @@ def _proof_page_held(f: dict[str, Any], replays: dict[int, tuple[dict[str, Any],
     return web.proof_page([replays[n][1].get("responses") or [] for n in _proof_entries(f) if n in replays])
 
 
+def answered_elsewhere(f: dict[str, Any], bodies: Sequence[Mapping[str, Any]], before: int | None = None) -> bool:
+    """Whether a replay call of web finding `f`, by its record's body, went to an address none of the finding's scans was
+    answered from, so its replies may be another machine's. An address is compared as
+    run.same_address compares it, so a mapped spelling is no other machine; a call or a scan with no address recorded is
+    one nothing is known of, and matches none. `before` leaves out each scan at that chain entry or later: the reader
+    holds every scan up to its head, and a verdict is held to those that stood before its first replay."""
+    from knight import run
+
+    seen = [s.get("resolved_address") for s in f["sources"] if before is None or s["chain_seq"] < before]
+    return any(not any(run.same_address(at, (body.get("call") or {}).get("resolved_address")) for at in seen) for body in bodies)
+
+
 def _web_judged_again(f: dict[str, Any], replies: list[list[Any]], stated: list[Any], *, several: bool, retest: bool,
-                      first: Mapping[str, Any] | None = None) -> web.Verdict:
+                      elsewhere: bool, first: Mapping[str, Any] | None = None) -> web.Verdict:
     """The verdict the replies of a recorded web verdict give, judged again as the verifier judged them; `first` is the
-    page a retest's answer is held to (web.judge_retest).
+    page a retest's answer is held to (web.judge_retest), and `elsewhere` whether one of the replies came from an address
+    no scan saw the finding at (answered_elsewhere).
 
     A verdict written by an older Knight could drop or verify a finding, or call a retest fixed or still
     open, on replies that settle nothing (web._inconclusive_if_unsettled, web._inconclusive_if_a_filters). When today's rule does not give what the entry `stated` and the rule before it gives
     exactly that, the entry is not forged and stands as it was written, so an older chain and a report signed over it
-    still read the same, and collect names each such finding (`older`). Such a drop is open to the next knight verify at
+    still read the same, and collect names each such finding (`older`). So does one written before a reply from another
+    address settled nothing (web.held_to_place). Such a drop is open to the next knight verify at
     once (`resume`), and a later scan reopens it as it does any other."""
     judge: Callable[..., web.Verdict]
     if retest:
@@ -3813,16 +3827,21 @@ def _web_judged_again(f: dict[str, Any], replies: list[list[Any]], stated: list[
     else:
         judge = web.judge_replays if several else web.judge
     given = replies if several else replies[0]
-    got = judge(f, given)
+    replied = judge(f, given)
+    got = web.held_to_place(replied, retest=retest) if elsewhere else replied
     if list(got) == stated:
         return got
+    # Newest rule first: the one before the address was asked, then the one before the replies had to settle anything.
+    if list(replied) == stated:
+        return replied
     before = judge(f, given, settled_only=False)
     return before if list(before) == stated else got
 
 
 def _unsettled_before(f: dict[str, Any], entry: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]]) -> bool:
     """Whether a web verdict that held and moved its finding rests on replies that settle nothing, as one can only by the older
-    rule (_web_judged_again). A record's own verdict cites no replay. A callback's drop does
+    rule, or on a reply from an address no scan saw the finding at, as one can only by
+    the rule before that was asked (_web_judged_again). A record's own verdict cites no replay. A callback's drop does
     when its words are the ones the older rule gave, on silence: it held word for word, so its words say which."""
     data = entry["data"]
     if "callback" in data:
@@ -3833,6 +3852,8 @@ def _unsettled_before(f: dict[str, Any], entry: dict[str, Any], replays: dict[in
     replies = [replays[n][1]["responses"] for n in refs]
     today = (web.judge_retest_replays(f, replies, first=_proof_page_held(f, replays)) if entry["kind"] in RETESTS
              else web.judge_replays(f, replies))
+    if answered_elsewhere(f, [replays[n][1] for n in refs], refs[0]):
+        today = web.held_to_place(today, retest=entry["kind"] in RETESTS)
     return bool(today.result != data["result"])
 
 
@@ -3852,7 +3873,9 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
     `controls` input, and a control reply carries no hash or the hash of the
     finding's request with the attacked parameter empty (web.control_for); the
     replies of all of them, in chain order, are judged again as one replay
-    (web.judge_replays).
+    (web.judge_replays), and a reply from an address no scan before them saw
+    the finding at settles nothing but a retest that shows it again
+    (answered_elsewhere, web.held_to_place).
 
     None for an inconclusive verdict on a call that did not finish, which
     has no replies to judge again, and for a verdict whose first replay entry
@@ -3978,7 +4001,8 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
     if retest and kind == RETEST_FIXED and not any(isinstance(r, dict) and r.get("control") is True for got_replies in replies for r in got_replies):
         raise FindingError(f"{where} is a fixed retest, and its replay holds no control send, so nothing shows the target answered normally")
     stated = [data.get(k) for k in ("result", "criteria", "met", "reason")]
-    got = _web_judged_again(f, replies, stated, several=several, retest=retest, first=_proof_page_held(f, replays) if retest else None)
+    got = _web_judged_again(f, replies, stated, several=several, retest=retest, elsewhere=answered_elsewhere(f, [body for _n, _cdata, body in done], refs[0]),
+                            first=_proof_page_held(f, replays) if retest else None)
     if list(got) != stated:
         raise FindingError(f"{where} does not hold when its replay is judged again: by {web.TABLE_PATH} ({web.table().sha256[:12]}) the replies give {got.result}")
     last = held[-1]
@@ -4198,7 +4222,8 @@ def _web_inputs(key: tuple[Any, ...], f: dict[str, Any], n: int) -> dict[str, An
 
 
 def _web_judge(f: dict[str, Any], bodies: list[dict[str, Any]]) -> web.Verdict:
-    return web.judge_replays(f, [body.get("responses") or [] for body in bodies])
+    verdict = web.judge_replays(f, [body.get("responses") or [] for body in bodies])
+    return web.held_to_place(verdict) if answered_elsewhere(f, bodies) else verdict
 
 
 def _web_inconclusive(f: dict[str, Any], why: str) -> web.Verdict:

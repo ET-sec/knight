@@ -69,7 +69,9 @@ The steps, in order:
    second pass runs as the rest of one batch would.
 5. Read each call's record back through the records the chain vouches for,
    judge every finding of its group with its row's judge (the replies of a
-   web request's three calls together, verify.web.judge_replays; the second
+   web request's three calls together, verify.web.judge_replays, which
+   settle nothing when a call reached an address no scan saw the finding at,
+   findings.answered_elsewhere, but for a retest that shows it again; the second
    inventory against the finding as it stood before it, verify.mcp.judge;
    a fresh mcp-fuzz run against the finding and the record of its newest
    source, the judge of its type in verify.mcp_fuzz.JUDGES),
@@ -502,7 +504,8 @@ def plan_retest(engagement: str, finding_ids: list[str], verified_scope: dict[st
 def _retest_judge(engagement: str, f: dict[str, Any], bodies: list[dict[str, Any]]) -> web.Verdict:
     """A retest's verdict, its answer without the attack value held to the page the finding's proof got (findings.proof_page).
     A proof that cannot be read raises RecordError, and no entry is written: one judged without it would not hold when read."""
-    return web.judge_retest_replays(f, [body.get("responses") or [] for body in bodies], first=findings.proof_page(engagement, f))
+    verdict = web.judge_retest_replays(f, [body.get("responses") or [] for body in bodies], first=findings.proof_page(engagement, f))
+    return web.held_to_place(verdict, retest=True) if findings.answered_elsewhere(f, bodies) else verdict
 
 
 def _retest_inconclusive(f: dict[str, Any], why: str) -> web.Verdict:
@@ -1436,8 +1439,12 @@ def _judge_group(engagement: str, group: Group, results: list[Any], by_record: d
     if not unfinished:
         records_ = [bodies.get(e["data"].get("record", "")) or {} for e in reached]
         for f in group.findings:
+            # A web verdict is held to the addresses the finding was seen at, and a scan may have reported it between the
+            # plan and the first replay: judged with the scans listed now, as the reader will hold it. One that reported it
+            # after the first replay is refused by _append's own check.
+            judged = {**f, "sources": listed[f["id"]]["sources"]} if part.lane == JUDGED and f["id"] in listed else f
             try:
-                verdict = part.judge(f, records_)
+                verdict = part.judge(judged, records_)
                 cite = part.cites(f, records_, verdict) if part.cites is not None else len(reached) - 1
             except records.RecordError as exc:
                 # A judge that reads the run a finding came from through the chain (the fuzz part's) and cannot read

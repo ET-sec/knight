@@ -927,6 +927,24 @@ def judge_retest(finding: Mapping[str, Any], responses: Sequence[Any], *, settle
                                            f"(status {_control_status(row)} with a body that is not empty)" + (FIXED_LIMIT if settled_only else ""))
 
 
+# Why a verdict on replies from a machine no scan saw the finding on is none: the name led to another address.
+# In fixed words: the addresses stand in the chain's call entries, and never in a reason.
+ELSEWHERE = ("a replay call reached an address none of the scans that reported the finding reached, so another machine may have answered: "
+             "run the scan again, then knight verify")
+RETEST_ELSEWHERE = ("a replay call reached an address none of the scans that reported the finding reached, so another machine may have answered, "
+                    "which shows nothing of the one the finding was seen on: look at that machine and decide by hand")
+
+
+def held_to_place(verdict: Verdict, *, retest: bool = False) -> Verdict:
+    """What `verdict` is worth when a reply behind it came from an address no scan saw the finding at: inconclusive, and
+    for a retest cannot_confirm in place of fixed. A retest that shows the finding again keeps its result, since the name
+    leads to a machine that has it, and no finding stays fixed on that. One that settles nothing already keeps its reason."""
+    nothing = "cannot_confirm" if retest else "inconclusive"
+    if verdict.result == nothing or (retest and verdict.result == "reproduced"):
+        return verdict
+    return verdict._replace(result=nothing, reason=RETEST_ELSEWHERE if retest else ELSEWHERE)
+
+
 def judge_retest_replays(finding: Mapping[str, Any], calls: Sequence[Sequence[Any]], *, settled_only: bool = True,
                          first: Mapping[str, Any] | None = None) -> Verdict:
     """The retest result the replies of one replay call of three sends, or of three one-send calls, give on a finding,

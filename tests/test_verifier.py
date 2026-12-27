@@ -328,6 +328,109 @@ def test_a_drop_on_blocked_replies_that_is_not_word_for_word_the_older_rules_sto
         findings.collect(ENGAGEMENT)
 
 
+# A name can lead to another machine at the second look than at the scan. The scan saw its
+# findings at 172.18.0.2, and the fake Docker answers a lookup with `docker.address`.
+ANOTHER = b'<address addr="172.18.0.9" addrtype="ipv4"/>'
+
+
+@needs_opa
+@pytest.mark.parametrize("headers", [CLOSED, OPEN], ids=["would drop", "would verify"])
+def test_a_replay_another_machine_answered_moves_no_finding(verified, home, docker, monkeypatch, headers):
+    # Failed before the fix: three clean replies of a copy at another address dropped the finding, and three open ones verified it.
+    scanned(verified, docker, monkeypatch)
+    answer(docker, monkeypatch, headers)
+    docker.address = ANOTHER
+    assert verify(verified) == 1
+    got = verdicts()
+    assert len(got) == 10 and {(e["kind"], e["data"]["reason"]) for e in got} == {("finding_replay_inconclusive", web.ELSEWHERE)}
+    older = []
+    assert {f["status"] for f in findings.collect(ENGAGEMENT, older=older)} == {"candidate"} and older == []
+
+
+@needs_opa
+def test_one_replay_call_of_three_at_another_address_is_enough_to_settle_nothing(verified, home, docker, monkeypatch):
+    # A pool may answer one of the three. Only the last call of a request went elsewhere, so a rule that read the first alone fails here.
+    scanned(verified, docker, monkeypatch)
+    sent = []
+    # Runs after a call's lookup, so it sets where the next call goes: the last of the three calls of the last request alone.
+    answer(docker, monkeypatch, CLOSED, before=lambda: (sent.append(1), setattr(docker, "address", ANOTHER) if len(sent) == 3 * len(REQUESTS) - 1 else None))
+    assert verify(verified, "--workers", "1") == 1
+    last = replay_calls()[-1]
+    away = [e["data"] for e in verdicts() if e["data"]["reason"] == web.ELSEWHERE]
+    assert away and all(d["replay_entries"][-1] == last["seq"] and len(d["replay_entries"]) == 3 for d in away)
+    assert {e["kind"] for e in verdicts() if e["data"]["finding"] not in {d["finding"] for d in away}} == {"finding_dropped"}
+
+
+@needs_opa
+def test_a_verdict_written_on_another_machines_replies_before_the_rule_still_reads_and_a_drop_is_replayed(verified, home, docker, monkeypatch):
+    # An older chain must never stop its listing: such a verdict reads as it was written and is named, and a drop is open
+    # to the next knight verify with no new scan, as one on replies that settle nothing is.
+    scanned(verified, docker, monkeypatch)
+    docker.address, here = ANOTHER, docker.address
+    answer(docker, monkeypatch, CLOSED)
+    with monkeypatch.context() as before:
+        before.setattr(findings, "answered_elsewhere", lambda f, bodies, before=None: False)
+        assert verify(verified) == 0
+    dropped = {e["data"]["finding"] for e in verdicts()}
+    older = []
+    assert {f["id"]: f["status"] for f in findings.collect(ENGAGEMENT, older=older) if f["id"] in dropped} == dict.fromkeys(dropped, "dropped")
+    assert set(older) == dropped and len(dropped) == 10
+    docker.address = here
+    answer(docker, monkeypatch, OPEN)
+    assert verify_as(verified, "v2") == 0
+    older = []
+    assert states(dropped, older=older) == {"verified"} and older == []
+
+
+@needs_opa
+def test_a_scan_that_lands_before_the_first_replay_counts_for_the_writer_as_for_the_reader(verified, home, docker, monkeypatch):
+    # The writer plans on the scans it read, and the reader holds each one up to the first replay. Judged on the plan's scans
+    # alone, the verdict written here would not hold when read, and would stop the engagement's listing for good.
+    found = scanned(verified, docker, monkeypatch)
+    real, scans = dispatch.execute_many, []
+
+    def scan_first(calls, *args, **kwargs):
+        if not scans:
+            docker.address = ANOTHER
+            scans.append(run.execute(dict(ZAP_SCAN, run_id="z2"), verified[0], verified[2]).status)
+            answer(docker, monkeypatch, CLOSED)
+        return real(calls, *args, **kwargs)
+
+    monkeypatch.setattr(dispatch, "execute_many", scan_first)
+    assert verify(verified) == 0 and scans == ["done"]
+    held = {f["id"] for f in by_path(found, 10038).values()}
+    after = [f for f in findings.collect(ENGAGEMENT) if f["id"] in held]
+    assert {f["status"] for f in after} == {"dropped"}
+    assert {tuple(s["resolved_address"] for s in f["sources"]) for f in after} == {("172.18.0.2", "172.18.0.9")}
+
+
+def test_an_address_counts_as_seen_by_what_it_is_and_only_from_a_scan_before_the_replay():
+    f = {"sources": [{"chain_seq": 4, "resolved_address": "172.18.0.2"}, {"chain_seq": 9, "resolved_address": "172.18.0.9"}]}
+
+    def went(*addresses, before=None):
+        return findings.answered_elsewhere(f, [{"call": {"resolved_address": a}} for a in addresses], before)
+
+    assert not went("172.18.0.2", "172.18.0.9") and not went("::ffff:172.18.0.2")
+    assert went("172.18.0.3") and went("172.18.0.2", "172.18.0.3")
+    # The scan at entry 9 is no scan yet for a replay whose first call is entry 9 or older.
+    assert went("172.18.0.9", before=9) and not went("172.18.0.9", before=10)
+    # Nothing is known of a call or a scan that names no address, two of them together included.
+    assert went(None) and findings.answered_elsewhere(f, [{}])
+    assert findings.answered_elsewhere({"sources": [{"chain_seq": 4, "resolved_address": None}]}, [{"call": {"resolved_address": None}}])
+
+
+def test_a_verdict_that_settles_nothing_keeps_its_own_reason_when_the_replies_came_from_elsewhere():
+    for retest, nothing, words in ((False, "inconclusive", web.ELSEWHERE), (True, "cannot_confirm", web.RETEST_ELSEWHERE)):
+        kept = web.Verdict(nothing, [], [], "send 1 got status 403")
+        assert web.held_to_place(kept, retest=retest) == kept
+        for result in (("fixed",) if retest else ("reproduced", "not_reproduced")):
+            assert web.held_to_place(web.Verdict(result, [1], [True], "why"), retest=retest) == (nothing, [1], [True], words)
+        assert len(words) <= web.REASON_MAX
+    # A retest that shows the finding again keeps its result: a fix needs the finding's own address, and bad news does not.
+    seen = web.Verdict("reproduced", [1], [True], "why")
+    assert web.held_to_place(seen, retest=True) == seen
+
+
 @needs_opa
 def test_a_finding_verified_on_a_filters_403_before_the_rule_still_reads_and_is_named(verified, home, docker, monkeypatch):
     # A verdict written before it stands as it was recorded and is named; today's judge writes none so.
@@ -1392,7 +1495,7 @@ def active_scanned():
     raw = json.dumps(ACTIVE_REPORT).encode()
     alerts = [{"target": ZAP_SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
     call = {**ZAP_SCAN, "run_id": "za", "profile": "active", "inputs": {**ZAP_SCAN["inputs"], "scan_minutes": 1, "policy": "lab-1"}}
-    run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, raw), alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
+    run.write_record(run.Result("done", {**call, "resolved_address": "172.18.0.2"}, evidence_sha256=run.store_evidence(ENGAGEMENT, raw), alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
     (f,) = [f for f in findings.collect(ENGAGEMENT) if f["found_by"]["profile"] == "active"]
     assert f["location"]["path"] == "/rest/products/search?q=%27%28" and f["status"] == "candidate"
     return f
@@ -1414,7 +1517,7 @@ def active_scanned_http_and_https():
         alerts = [{"target": ZAP_SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
         call = {**ZAP_SCAN, "run_id": rid, "profile": "active",
                 "inputs": {**ZAP_SCAN["inputs"], "scheme": origin["scheme"], "port": origin["port"], "scan_minutes": 1, "policy": "lab-1"}}
-        run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, raw), alerts=alerts), {"origin": origin})
+        run.write_record(run.Result("done", {**call, "resolved_address": "172.18.0.2"}, evidence_sha256=run.store_evidence(ENGAGEMENT, raw), alerts=alerts), {"origin": origin})
     actives = [f for f in findings.collect(ENGAGEMENT) if f["found_by"]["profile"] == "active"]
     http = [f for f in actives if f["location"]["scheme"] == "http"]
     https = [f for f in actives if f["location"]["scheme"] == "https"]
@@ -1579,7 +1682,7 @@ def test_an_active_finding_is_verified_only_when_its_control_send_lacks_the_mark
             bound = dry.call["replay_of"]
             # The run loop's own check of each send's printed hash against the requests it built holds.
             assert run.replayed_otherwise(responses, bound["request_sha256"], bound.get("control_sha256")) == []
-            result = run.Result("done", dry.call, argv=dry.argv, evidence_sha256=run.store_evidence(ENGAGEMENT, out), exit_code=0, responses=responses)
+            result = run.Result("done", {**dry.call, "resolved_address": "172.18.0.2"}, argv=dry.argv, evidence_sha256=run.store_evidence(ENGAGEMENT, out), exit_code=0, responses=responses)
             result.record = run.write_record(result, {"origin": {"scheme": "http", "port": 3000}})
             results.append(result)
         return dispatch.Results(results)
@@ -7053,11 +7156,11 @@ def test_knight_verify_ai_takes_obtain_to_the_plan_and_every_attack_call_and_ref
 SIGN_IN_PAGE = b"<html><title>Sign in</title><form action=/login method=post><input name=user></form></html>"
 
 
-def sql_replays(verified, monkeypatch, page, tails=None, after=None, refuse=None):
+def sql_replays(verified, monkeypatch, page, tails=None, after=None, refuse=None, address="172.18.0.2"):
     """Answer each replay call as the replay tool would for the SQL search: while `page` is "attacked" the attack gets the
     database's 500 error page with its marker, while "fixed" a 200 page of its own, while "refused" a 400; the control send
     gets a normal page, but while `page` is "signin" every request gets one sign-in page with status 200. `refuse`, when set, makes each call refused with that reason, recorded as the run loop records a refusal;
-    `after` runs once every call of a pass is recorded."""
+    `after` runs once every call of a pass is recorded, and `address` is the one each call reached."""
 
     def execute_many(calls, *args, **kwargs):
         results = []
@@ -7091,7 +7194,7 @@ def sql_replays(verified, monkeypatch, page, tails=None, after=None, refuse=None
                               "started": started})
             out = b"".join(json.dumps(x).encode() + b"\n" for x in lines)
             responses = parse.replay_v1(out)
-            result = run.Result("done", dry.call, argv=dry.argv, evidence_sha256=run.store_evidence(ENGAGEMENT, out), exit_code=0, responses=responses)
+            result = run.Result("done", {**dry.call, "resolved_address": address}, argv=dry.argv, evidence_sha256=run.store_evidence(ENGAGEMENT, out), exit_code=0, responses=responses)
             result.record = run.write_record(result, {"origin": {"scheme": "http", "port": 3000}})
             results.append(result)
         if after is not None:
@@ -7256,9 +7359,9 @@ def test_the_writer_refuses_a_retest_on_replays_older_than_the_move_it_reverses_
 
 # The retest holds the answer to the request without the attack value to the page its proof got,
 # and the chain reader holds a recorded retest to the same page. Before, one sign-in page to all four requests was fixed.
-def retested_on(verified, monkeypatch, tmp_path, fid, page, name="r1"):
+def retested_on(verified, monkeypatch, tmp_path, fid, page, name="r1", **at):
     approvals = signed_calls(verified, tmp_path, name, "--retest", fid)
-    sql_replays(verified, monkeypatch, page)
+    sql_replays(verified, monkeypatch, page, **at)
     return retest_cli(verified, name, fid, "--workers", "1", "--approvals", str(approvals))
 
 
@@ -7296,6 +7399,43 @@ def test_a_fixed_retest_written_on_a_sign_in_page_before_the_rule_still_reads_an
         assert retested_on(verified, m, tmp_path, f["id"], "signin") == 0
     (e,) = retests()
     assert e["kind"] == "finding_retest_fixed"
+    older = []
+    assert {g["id"]: g for g in findings.collect(ENGAGEMENT, older=older)}[f["id"]]["status"] == "fixed" and older == [f["id"]]
+
+
+@needs_opa
+def test_a_retest_another_machine_answered_never_says_fixed(verified, home, docker, monkeypatch, tmp_path):
+    # Failed before the fix: a patched copy at another address read as fixed while the machine the
+    # finding was seen on still ran the old code.
+    f = sql_verified_by_knight(verified, docker, monkeypatch, tmp_path)
+    assert retested_on(verified, monkeypatch, tmp_path, f["id"], "fixed", address="172.18.0.9") == 1
+    (e,) = retests()
+    assert (e["kind"], e["data"]["reason"]) == ("finding_retest_cannot_confirm", web.RETEST_ELSEWHERE)
+    assert {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]] == f
+    # At the machine the finding was seen on, the same page says what it says.
+    assert retested_on(verified, monkeypatch, tmp_path, f["id"], "fixed", "r2") == 0
+    assert {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]["status"] == "fixed"
+
+
+@needs_opa
+def test_a_fixed_finding_a_retest_sees_open_at_another_address_is_verified_again(verified, home, docker, monkeypatch, tmp_path):
+    # The service moved after its fix, and three open replies at the new address left the finding
+    # fixed. A finding must not stand as fixed on a name that leads to a machine that has it, and it is no older verdict.
+    f = sql_verified_by_knight(verified, docker, monkeypatch, tmp_path)
+    assert retested_on(verified, monkeypatch, tmp_path, f["id"], "fixed") == 0
+    assert {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]["status"] == "fixed"
+    assert retested_on(verified, monkeypatch, tmp_path, f["id"], "attacked", "r2", address="172.18.0.9") == 0
+    assert [e["kind"] for e in retests()] == ["finding_retest_fixed", "finding_retest_reproduced"]
+    older = []
+    assert {g["id"]: g for g in findings.collect(ENGAGEMENT, older=older)}[f["id"]]["status"] == "verified" and older == []
+
+
+@needs_opa
+def test_a_fixed_retest_written_on_another_machines_replies_before_the_rule_still_reads_and_is_named(verified, home, docker, monkeypatch, tmp_path):
+    f = sql_verified_by_knight(verified, docker, monkeypatch, tmp_path)
+    with monkeypatch.context() as m:
+        m.setattr(findings, "answered_elsewhere", lambda f, bodies, before=None: False)
+        assert retested_on(verified, m, tmp_path, f["id"], "fixed", address="172.18.0.9") == 0
     older = []
     assert {g["id"]: g for g in findings.collect(ENGAGEMENT, older=older)}[f["id"]]["status"] == "fixed" and older == [f["id"]]
 
@@ -7524,7 +7664,7 @@ def test_a_retest_a_later_scan_overtook_writes_no_entry_and_says_the_finding_kee
         raw = json.dumps(ACTIVE_REPORT).encode()
         alerts = [{"target": ZAP_SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
         call = {**ZAP_SCAN, "run_id": "za2", "profile": "active", "inputs": {**ZAP_SCAN["inputs"], "scan_minutes": 1, "policy": "lab-1"}}
-        run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, raw), alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
+        run.write_record(run.Result("done", {**call, "resolved_address": "172.18.0.2"}, evidence_sha256=run.store_evidence(ENGAGEMENT, raw), alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
 
     sql_replays(verified, monkeypatch, "fixed", after=scan_again)
     capsys.readouterr()
@@ -7677,7 +7817,7 @@ class _Wire:
         import test_m3b_exit
         import witness
 
-        self.path, self.records, self.judged = path, [], []
+        self.path, self.records, self.judged, self.at = path, [], [], RETEST_ADDRESS
         self.write()
         # The shard's environment as GitHub sets it, whatever machine runs this: with GITHUB_ACTIONS true and no capture
         # the witness refuses to pass, so the rehearsal brings its own.
@@ -7693,7 +7833,7 @@ class _Wire:
         # The live module's own names alone, so the run loop's sys and images stay what they are.
         monkeypatch.setattr(test_m3b_exit, "sys", types.SimpleNamespace(platform="linux"))
         monkeypatch.setattr(test_m3b_exit, "images", types.SimpleNamespace(ensure=lambda name, daemon: f"knight-{name}:stand-in"))
-        monkeypatch.setattr(test_m3b_exit, "lab_hosts", lambda lanes: {RETEST_ADDRESS, self.OTHER})
+        monkeypatch.setattr(test_m3b_exit, "lab_hosts", lambda lanes: {self.at, self.OTHER})
         monkeypatch.setattr(test_m3b_exit, "gateways", lambda lanes: {self.GATEWAY})
         monkeypatch.setattr(test_m3b_exit, "_docker", self.docker)
 
@@ -7710,10 +7850,10 @@ class _Wire:
         self.records.append((at // 10**6, at % 10**6, test_witness.eth(test_witness.ipv4(src, dst, sport, dport))))
         self.write()
 
-    def call(self, port, address=RETEST_ADDRESS):
-        """What a tool run puts on the wire: Knight's side to `address` on `port`, and the reply."""
-        self.packet(self.KNIGHT, address, 40000, port)
-        self.packet(address, self.KNIGHT, port, 40000)
+    def call(self, port):
+        """What a tool run puts on the wire: Knight's side to the service, where it is `at`, on `port`, and the reply."""
+        self.packet(self.KNIGHT, self.at, 40000, port)
+        self.packet(self.at, self.KNIGHT, port, 40000)
 
     def docker(self, *args, daemon, **options):
         """The one command `flushed` runs: the sentinel, a connection attempt on a port no call uses."""
@@ -7722,9 +7862,9 @@ class _Wire:
         return ""
 
 
-def _rehearse_the_live_retest(tmp_path, monkeypatch, capsys, on_the_wire):
+def _rehearse_the_live_retest(tmp_path, monkeypatch, capsys, on_the_wire, back=RETEST_ADDRESS):
     """The live retest test's five steps on the fake daemons, `on_the_wire` called with the wire and the live module while
-    each tool runs. Returns the live module, knight-net's fake daemon, the wire and the steps to take."""
+    each tool runs; a started service comes `back` at that address. Returns the live module, knight-net's fake daemon, the wire and the steps to take."""
     import test_run as run_lab
 
     live = _live_retest()
@@ -7763,8 +7903,10 @@ def _rehearse_the_live_retest(tmp_path, monkeypatch, capsys, on_the_wire):
     net.answers["replay.active"] = replay
     # The moves: the switch is the service's own flag; a stopped service's name no longer resolves on the lab network,
     # as Docker's resolver answers only for a running container, and it resolves again once it is started.
-    moves = live.Moves(switch=lambda fixed: switch.update(fixed=fixed), stop=lambda: net.names.pop(live.TARGET),
-                       start=lambda: net.names.__setitem__(live.TARGET, RETEST_ADDRESS))
+    def start():
+        net.names[live.TARGET] = wire.at = back
+
+    moves = live.Moves(switch=lambda fixed: switch.update(fixed=fixed), stop=lambda: net.names.pop(live.TARGET), start=start)
     return live, net, wire, lambda: live.five_steps(tmp_path, capsys, ["--allow-rootful"], lanes.daemon, moves)
 
 
@@ -7785,6 +7927,16 @@ def test_the_live_retest_tests_five_steps_pass_on_the_fake_daemons_with_the_rete
     (entry,) = [e["data"] for e in audit.entries(eng) if e["kind"] == "finding_retest_cannot_confirm"]
     assert entry["reason"] == f"replay call 1 of 3 was refused, so it gave no replies to judge: cannot resolve '{live.TARGET}' on the knight-lab network", entry
     assert entry["replay_entries"] == [e["seq"] for e in audit.entries(eng) if e["kind"] == "call" and e["data"].get("run_id") == "retest-down"]
+
+
+@needs_opa
+def test_the_live_retest_tests_five_steps_pass_when_the_service_comes_back_at_another_address(home, tmp_path, monkeypatch, capsys):
+    # Docker may give a started container another address, and nothing in the lab pins the retest service's. Its open page
+    # there still opens the finding again, so step 5 holds wherever the service comes back.
+    live, net, wire, steps = _rehearse_the_live_retest(tmp_path, monkeypatch, capsys, lambda wire, live: wire.call(live.PORT), back="172.18.0.11")
+    eng = steps()
+    assert wire.judged == [[], [], [], []] and [r.profile_id for r in net.tools].count("replay.active") == 12
+    assert {e["data"]["resolved_address"] for e in audit.entries(eng) if e["kind"] == "call" and e["data"].get("run_id") == "retest-reopen"} == {"172.18.0.11"}
 
 
 @needs_opa
@@ -8052,7 +8204,7 @@ def _active_record(report, run_id, off_lab, origin=None):
             "call_id": call_id, "run_id": run_id, "lane": "web", "tool": "zap", "plan": None, "target": call["target"], "address": None,
             "daemon": {"name": "knight-net", "host": "unix:///knight-test/net.sock", "id": "net-1"}, "net_relay": OFF_LAB_RELAY})
         extra |= {"call_id": call_id, "start_entry": start["seq"]}
-    run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, raw), alerts=alerts), extra)
+    run.write_record(run.Result("done", {**call, "resolved_address": "172.18.0.2"}, evidence_sha256=run.store_evidence(ENGAGEMENT, raw), alerts=alerts), extra)
 
 
 def active_scanned_off_lab(report=None):
@@ -8137,7 +8289,7 @@ def _road(verified, monkeypatch, fs, *, halted_at=None, **answer):
             if halted_at is not None:
                 result = run.Result("halted", dry.call, argv=dry.argv, reasons=["engagement halted by kill switch while the tool ran"])
             else:
-                result = run.Result("done", dry.call, argv=dry.argv, evidence_sha256=run.store_evidence(ENGAGEMENT, out), exit_code=0,
+                result = run.Result("done", {**dry.call, "resolved_address": "172.18.0.2"}, argv=dry.argv, evidence_sha256=run.store_evidence(ENGAGEMENT, out), exit_code=0,
                                     responses=parse.replay_v1(out))
             result.record = run.write_record(result, {"origin": {"scheme": "http", "port": 3000}, **extra})
             results.append(result)
