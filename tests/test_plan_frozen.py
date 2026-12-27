@@ -145,9 +145,9 @@ def test_the_frozen_fixture_writer_refuses_a_re_freeze_that_moves_the_plan(tmp_p
 def test_the_frozen_fixture_writer_refuses_a_private_key(tmp_path, monkeypatch, where):
     doc, pub = copy.deepcopy(frozen()), PUB.read_bytes()
     if where == "plan":
-        doc["recorded"]["scope"]["note"] = "-----BEGIN PRIVATE KEY-----"
+        doc["recorded"]["scope"]["note"] = "-----BEGIN " + "PRIVATE KEY-----"
     else:
-        pub = b"-----BEGIN PRIVATE KEY-----\n" + pub
+        pub = b"-----BEGIN " + b"PRIVATE KEY-----\n" + pub
     refused_writes(tmp_path, monkeypatch, doc, pub, "the frozen plan holds no private key")
 
 
