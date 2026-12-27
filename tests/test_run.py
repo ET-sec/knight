@@ -2107,6 +2107,7 @@ def test_bad_rate_limits_are_refused(verified, home, docker, rate):
 def test_missing_fields_are_refused(verified, home):
     with pytest.raises(run.RunError, match="target"):
         run.execute({k: v for k, v in SCAN.items() if k != "target"}, verified[0], verified[2])
+    assert audit.read("lab-001") == []  # one call alone, with a word missing: docs/engineering/known-gaps.md says so
     with pytest.raises(run.RunError, match="inputs"):
         run.execute(dict(SCAN, inputs=["top100"]), verified[0], verified[2])
 
@@ -2115,12 +2116,38 @@ def test_missing_fields_are_refused(verified, home):
 def test_a_call_nested_deep_enough_to_make_its_record_unreadable_is_refused_before_anything_runs(verified, home, docker, depth):
     # A key the harness does not own passes into the sealed record, and the reader refuses a record nested past the
     # cap, so such a call would leave the engagement's graph and findings unreadable. It is refused before the gate.
-    note = 0
+    # It raised and left no entry, so the chain never said that it was asked for. Its entry holds fixed words, and
+    # its record what is left of the call: no list and no object, its inputs and the deep value among them.
+    note = "deep-canary"
     for _ in range(depth):
         note = [note]
-    with pytest.raises(run.RunError, match="call is refused"):
-        run.execute(dict(SCAN, note=note), verified[0], verified[2])
-    assert docker.calls == [] and audit.read("lab-001") == []
+    asked = dict(SCAN, note=note)
+    result = run.execute(asked, verified[0], verified[2])
+    assert (result.status, result.reasons, result.failure_class) == ("refused", [run.TOO_DEEP], failure.POLICY)
+    assert docker.calls == [] and asked == dict(SCAN, note=note)
+    (entry,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"]
+    assert entry["reasons"] == [run.TOO_DEEP] and entry["record"] == result.record.name
+    assert {k: entry[k] for k in ("run_id", "lane", "tool", "target")} == {k: SCAN[k] for k in ("run_id", "lane", "tool", "target")}
+    body = sealed.body(result.record)
+    assert body["call"] == {k: v for k, v in SCAN.items() if isinstance(v, str)} and "deep-canary" not in json.dumps([entry, body])
+    assert findings.collect("lab-001") == []
+
+
+def test_a_call_one_level_under_the_records_bound_is_kept_whole(verified, home, docker):
+    # The bound's other side: 50 levels in all, the call's own among them, are held, and the call goes on to its other checks.
+    note = 0
+    for _ in range(records.MAX_JSON_DEPTH // 2 - 1):
+        note = [note]
+    assert run.recordable(dict(SCAN, note=note)) == (dict(SCAN, note=note), None)
+    assert run.recordable(dict(SCAN, note=[note])) == ({k: v for k, v in SCAN.items() if isinstance(v, str)}, run.TOO_DEEP)
+
+
+def test_a_dry_run_of_a_call_nested_too_deep_says_so_and_writes_nothing(verified, home, docker):
+    note = 0
+    for _ in range(records.MAX_JSON_DEPTH):
+        note = [note]
+    result = run.execute(dict(SCAN, note=note), verified[0], verified[2], dry_run=True)
+    assert (result.status, result.reasons, result.record) == ("refused", [run.TOO_DEEP], None) and audit.read("lab-001") == []
 
 
 @needs_opa

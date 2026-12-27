@@ -74,6 +74,19 @@ def _row_with(rows, phrase: str) -> tuple[str, str, str]:
     return found[0]
 
 
+def test_limitations_says_which_refused_calls_leave_no_entry() -> None:
+    """The first public copy said that a call nested deeper than 50 levels leaves none. It has one now, and what still leaves none is named."""
+    from knight import records, run
+
+    _gap, effect, _closed = _row_with(_gap_rows(), "one call alone with a word missing, leave no entry in the audit chain")
+    assert f"nests deeper than {records.MAX_JSON_DEPTH} levels" in effect and f"nested deeper than {records.MAX_JSON_DEPTH // 2} levels has its entry" in effect
+    assert f"deeper than {records.MAX_JSON_DEPTH // 2} levels" in run.TOO_DEEP
+    assert "it has none when the deep value is its target, its lane or its tool and it runs alone" in effect
+    # test_dispatch.py test_a_malformed_lookup_the_dispatcher_refuses_is_still_refused_and_recorded_nowhere shows it.
+    assert "a malformed public lookup" in _gap and "is the exception to both" in effect and "alone and in a batch" in effect
+    assert "is refused with no entry in the audit chain |" not in (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8")
+
+
 def test_limitations_says_what_a_refusal_leaves_out_when_the_search_for_secrets_failed() -> None:
     """The row names the words, where the error's type stands, and the word the sanitized tier can miss."""
     from knight import loot

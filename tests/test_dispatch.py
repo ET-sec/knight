@@ -213,6 +213,20 @@ def test_a_file_of_calls_that_names_a_field_twice_runs_nothing(monkeypatch, sign
     assert ran == []
 
 
+@pytest.mark.parametrize(("text", "why"), [
+    ("[" * 100_000 + "]" * 100_000, "nests too deep to be read"),
+    ('{"note": ' * 100_000 + "1" + "}" * 100_000, "nests too deep to be read"),
+    ("no call-canary", "is not sound JSON: it holds neither one array of calls nor one call on each line"),
+], ids=["deep-lists", "deep-objects", "not-json"])
+def test_a_file_of_calls_that_cannot_be_read_is_refused_in_one_line(monkeypatch, signed, tmp_path, capsys, text, why):
+    # Failed before: the command ended in a Python traceback, though docs/engineering/known-gaps.md says that it says why.
+    monkeypatch.setattr(run, "execute", lambda c, *a, **k: pytest.fail("a call ran"))
+    path = tmp_path / "calls.json"
+    path.write_text(text)
+    assert cli.main(["run", "--scope", str(signed[0]), "--pub", str(signed[1]), "--calls", str(path)]) == 2
+    assert capsys.readouterr().err == f"refuse: {path} {why}\n"
+
+
 def test_cli_batch_rejects_mixed_flags_and_empty_files(signed, tmp_path, capsys):
     path = tmp_path / "calls.json"
     path.write_text("[]")
@@ -1860,6 +1874,24 @@ def test_a_malformed_lookup_the_dispatcher_refuses_is_still_refused_and_recorded
     assert osint_queries() == []
 
 
+@pytest.mark.parametrize("field", ["note", "subject"])
+def test_a_lookup_nested_too_deep_is_refused_with_no_entry_alone_and_in_a_batch(home, field):
+    # The exception docs/engineering/known-gaps.md names: a lookup takes plain text alone, so its lane refuses the shape before any record.
+    sealed.key("lab-001")
+    deep: object = "deep-canary"
+    for _ in range(60):
+        deep = {"n": deep}
+    asked = {**lookup(1), field: deep}
+    before = audit.read("lab-001")
+    with pytest.raises(osint.OsintError):
+        osint.execute(asked, OSINT_SCOPE)
+    assert audit.read("lab-001") == before
+    (result,) = dispatch.execute_many([asked], OSINT_SCOPE, Path("x"), workers=1)
+    assert result.status == "refused"
+    # The batch itself writes its run credential, and nothing more.
+    assert [e["kind"] for e in audit.read("lab-001")[len(before):]] == ["credential_issue"]
+
+
 @pytest.mark.parametrize("lane", ["scout", "osint"])
 def test_a_chain_lock_timeout_that_escapes_a_call_is_recorded_infra_transient(monkeypatch, home, lane):
     # The dispatcher's catch-all classed every escaped exception infra_fatal, a lock wait too.
@@ -2942,6 +2974,49 @@ def test_a_call_that_names_none_of_the_three_says_so_for_each(monkeypatch, home)
     entry = _raised_without(monkeypatch, {}, "target", "lane", "tool")
     assert (entry["target"], entry["lane"], entry["tool"]) == (dispatch.NO_TARGET, dispatch.UNNAMED_PART, dispatch.UNNAMED_PART)
     assert len(entry["reasons"]) == 4
+
+
+@pytest.mark.parametrize("depth", [50, 100, 1500])
+def test_a_call_nested_too_deep_for_a_record_has_one_chain_entry_in_a_batch(home, depth):
+    # Measured before the fix: from about 100 levels on the batch refused such a call and the chain held nothing, since
+    # the record would not have been read back. The call beside it is judged as ever.
+    sealed.key("lab-001")
+    note = "deep-canary"
+    for _ in range(depth):
+        note = {"n": note}
+    deep = {**call("juice-shop.lab.test", 1), "note": note}
+    (result,) = dispatch.execute_many([deep], OSINT_SCOPE, Path("x"), workers=1)
+    assert result.status == "refused"
+    (entry,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"]
+    assert entry["reasons"] == result.reasons == [run.TOO_DEEP] and entry["run_id"] == "r1" and "deep-canary" not in json.dumps(entry)
+    assert findings.collect("lab-001") == []
+
+
+def test_calls_nested_too_deep_end_the_run_at_its_next_renewal_and_set_off_no_pause(home):
+    # Class policy is counted by the run credential (failure.COUNTED), as a profile Knight does not have is, so nothing is
+    # renewed after such a call. The pause for a likely injection counts only what a target caused, so none is written.
+    from knight import credential
+
+    sealed.key("lab-001")
+    note = "deep-canary"
+    for _ in range(200):
+        note = [note]
+    scope = {**OSINT_SCOPE, "halted": False, "window": {"start": "2020-01-01T00:00:00Z", "end": "2100-01-01T00:00:00Z"}}
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: scope, scope)
+    dispatch.execute_many([{**call("juice-shop.lab.test", 1), "note": note} for _ in range(3)], scope, Path("x"), workers=1)
+    assert cred.renew() is False and cred.revoked_reason == "3 refused calls since the last renewal"
+    assert not [e for e in audit.read("lab-001") if e["kind"] == "injection_suspected"]
+
+
+@pytest.mark.parametrize("part", ["note", "target"])
+def test_a_deep_call_that_also_raises_out_of_its_lane_has_its_entry_too(monkeypatch, home, part):
+    # The deep value may be the very word the entry names: it is left out first, and the fixed word goes in its place.
+    deep = "deep-canary"
+    for _ in range(200):
+        deep = [deep]
+    entry = _raised_without(monkeypatch, {part: deep})
+    assert run.TOO_DEEP in entry["reasons"] and "deep-canary" not in json.dumps(entry)
+    assert entry["target"] == ("juice-shop.lab.test" if part == "note" else dispatch.NO_TARGET)
 
 
 def test_a_target_that_is_no_text_is_kept_as_the_call_gave_it(monkeypatch, home):

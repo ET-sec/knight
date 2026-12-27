@@ -219,11 +219,15 @@ def _name_missing(result: run.Result) -> None:
 def _recorded(result: run.Result, verified_scope: dict[str, Any]) -> run.Result:
     """Write a raised call's record and its chain entry, a fixed word in the place of each it leaves out, and return it. A call for
     an engagement the scope does not name is handed back unrecorded, as run.execute refuses a whole one: that engagement's
-    chain is not this scope's to write, and a call with a word missing raises before run.execute asks."""
+    chain is not this scope's to write, and a call with a word missing raises before run.execute asks.
+    A call nested too deep for a record goes in without its lists and objects, and says so (run.recordable)."""
     mismatch = keystore.scope_refusal(result.call["engagement"], verified_scope)
     if mismatch is not None:
         result.reasons, result.run_wide, result.failure_class = [*result.reasons, mismatch], True, failure.POLICY
         return result
+    result.call, too_deep = run.recordable(result.call)
+    if too_deep is not None:
+        result.reasons = [*result.reasons, too_deep]
     _name_missing(result)
     result.record = run.write_record(result, {"plan": None})
     return result

@@ -900,6 +900,10 @@ def _load_calls(path: Path) -> list[dict]:
         calls = onekey.calls(path.read_text(encoding="utf-8"))
     except onekey.FieldTwice as exc:
         raise run.RunError(f"{path} names one field twice in one object, so what a person reads need not be what runs: write it once") from exc
+    except RecursionError as exc:
+        raise run.RunError(f"{path} nests too deep to be read") from exc
+    except ValueError as exc:
+        raise run.RunError(f"{path} is not sound JSON: it holds neither one array of calls nor one call on each line") from exc
     if not calls or not all(isinstance(c, dict) for c in calls):
         raise run.RunError(f"{path} holds no calls")
     return calls

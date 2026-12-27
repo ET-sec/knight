@@ -4188,15 +4188,23 @@ def _hold_tls_to_signed_scheme(field: str, records: list[dict[str, Any]], lane: 
         parse.tls_check(records, _signed_scheme(lane, mcp, ai), field)
 
 
-def _refuse_a_call_too_deep_to_record(call: dict[str, Any]) -> None:
-    """The call is sealed inside its record, and the reader refuses a record nested past records.MAX_JSON_DEPTH, so a
-    call deep enough to make its own record unreadable is refused before the gate or any tool sees it. Half the cap
-    leaves room for the record around it; a real call is a few levels deep. (A helper, since _execute names its parsed
-    output `records`.)"""
+# Why a call nested too deep is refused, and what its record and its chain entry leave out: fixed words, no text of the call.
+TOO_DEEP = (f"the call nests deeper than {records.MAX_JSON_DEPTH // 2} levels, more than a record may hold, so its record leaves out "
+            "every value of it that is a list or an object, its inputs among them")
+
+
+def recordable(call: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    """(`call`, None), or, for a call nested too deep, the call without its lists and objects, and TOO_DEEP.
+
+    The call is sealed inside its record, and the reader refuses a record nested past records.MAX_JSON_DEPTH, so a
+    call deep enough to make its own record unreadable is refused before the gate or any tool sees it, and what is
+    left of it is recorded, so the chain says that it was asked for. Half the cap leaves room for the
+    record around it; a real call is a few levels deep. (A helper, since _execute names its parsed output `records`.)"""
     try:
         records.check_depth(json.dumps(call), records.MAX_JSON_DEPTH // 2)
-    except (ValueError, RecursionError) as exc:  # json.dumps itself gives up on a very deep call
-        raise RunError(f"call is refused: {exc}") from exc
+    except (ValueError, RecursionError):  # json.dumps itself gives up on a very deep call
+        return {k: v for k, v in call.items() if v is None or isinstance(v, (str, int, float))}, TOO_DEEP
+    return call, None
 
 
 def ai_slots(endpoint: str | None, target: Any, verified_scope: dict[str, Any]) -> dict[str, str]:
@@ -5973,7 +5981,7 @@ def _execute(
     attempt = 1
     # Fields only the harness may set; a caller's value is discarded.
     call = {k: v for k, v in call.items() if k not in ("approval", *HARNESS_ONLY, *gate.EMBEDDED_FIELDS, *EXEC_FIELDS)}
-    _refuse_a_call_too_deep_to_record(call)
+    call, too_deep = recordable(call)
     try:
         # The plan reference is the harness's business; the gate never sees it.
         ref = decision.plan_ref(call)
@@ -6038,9 +6046,9 @@ def _execute(
         result.record = write_record(result, {"plan": ref, "call_id": call_id, **noted})
         return result
 
-    if refused_family:
-        # Before the first gate ask: a family the harness does not know, or one an address target is not of.
-        return recorded(Result("refused", call, reasons=[refused_family], failure_class=failure.POLICY))
+    if too_deep or refused_family:
+        # Before the first gate ask: a call no record can hold, a family the harness does not know, or one an address target is not of.
+        return recorded(Result("refused", call, reasons=[str(too_deep or refused_family)], failure_class=failure.POLICY))
     # The gate allows a grandfathered tool, and knight run refuses it even once a profile file exists. The refusal
     # counts against the run like a refused profile: no advisor offers the tool, so a call naming it was written by hand.
     # This is the run's first read of the catalog, so a catalog the gate would read otherwise (tools.CatalogError) or one
