@@ -261,7 +261,7 @@ import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
@@ -486,6 +486,10 @@ NO_PLANT = ("this remove names a plant that has not started in this engagement, 
 # its remove. It quotes none of them.
 PLANT_ELSEWHERE = ("this remove would not reach the endpoint, target, port and address its plant reached, so it could not "
                    "delete the plant's document; it is refused before it starts")
+# Why a map is refused before anything starts when its target now has another address than the crawls its list was read from
+# had (crawled_elsewhere): the list names another machine's paths. It quotes neither address.
+MAP_CRAWLED_ELSEWHERE = ("the crawls this map's list was read from reached another address than the target has now, so their paths "
+                         "may be another machine's; it is refused before it starts: run the crawl again first")
 # Why a remove is refused before anything starts while its plant's start is still open (audit.open_starts): the plant
 # may still write its document after the remove has run.
 PLANT_OPEN = ("this remove names a plant whose call has not ended; remove it once the plant's call entry, a halt that "
@@ -5163,9 +5167,13 @@ def _api_map_page(path: Any) -> str | None:
     return path
 
 
-def _vouched_crawl_pages(call: dict[str, Any], scheme: Any, port: Any, reader: records.Reader | None) -> Iterator[dict[str, Any]]:
-    """The page entries of every finished scrapling fetch of `call`'s engagement that the audit chain vouches for, for
-    the call's target, egress `port` and `scheme`, read through `reader` as api_map_scripts says."""
+def _vouched_crawl_pages(call: dict[str, Any], scheme: Any, port: Any, reader: records.Reader | None) -> tuple[Any, list[dict[str, Any]]]:
+    """The page entries of the finished scrapling fetches of `call`'s engagement that the audit chain vouches for, for
+    the call's target, egress `port` and `scheme`, read through `reader` as api_map_scripts says, and the address they were
+    read at. One name can stand for one machine today and for another tomorrow, so only the crawls at the newest one's address
+    count, by the address its chain entry names; a crawl whose entry names none counts nowhere. The call is
+    held to that address once its own is known (crawled_elsewhere)."""
+    kept: list[tuple[Any, list[dict[str, Any]]]] = []
     engagement = call.get("engagement")
     if reader is not None and reader.engagement != engagement:
         raise profile.ProfileError("the reader given for the script or page list is for another engagement than the call's")
@@ -5186,12 +5194,20 @@ def _vouched_crawl_pages(call: dict[str, Any], scheme: Any, port: Any, reader: r
             if (inputs.get("scheme") or "http") != scheme:
                 continue
             reader.evidence_digest(body, data["record"])
-            yield from (page for page in body.get("pages") or [] if isinstance(page, dict))
+            kept.append((data.get("resolved_address"), [page for page in body.get("pages") or [] if isinstance(page, dict)]))
     except records.RecordError as exc:
         raise profile.ProfileError(f"the crawl records the list is read from cannot be vouched for: {exc}") from exc
+    newest = next((address for address, _found in reversed(kept) if address is not None), None)
+    return newest, [page for address, found in kept if same_address(address, newest) for page in found]
 
 
-def api_map_pages(call: dict[str, Any], scheme: Any, port: Any, reader: records.Reader | None = None) -> tuple[list[str], int, int, int, int]:
+def crawled_elsewhere(noted: dict[str, Any], address: Any) -> bool:
+    """Whether the call is a map whose list was read from crawls at another address than `address`, the one the call reaches."""
+    note = noted.get("api_map")
+    return isinstance(note, dict) and not same_address(note.get("address"), address)
+
+
+def api_map_pages(call: dict[str, Any], scheme: Any, port: Any, reader: records.Reader | None = None, crawled: list[dict[str, Any]] | None = None) -> tuple[list[str], int, int, int, int]:
     """The page paths the browser API mapper is handed for `call`, how many were found, how many it may not take, and
     how many lost their query: the path part of every page of every vouched crawl (_vouched_crawl_pages), cut at its
     query or fragment, that the mapper may take (_api_map_page), each once, sorted, at most parse.MAX_API_PAGES (the
@@ -5208,7 +5224,7 @@ def api_map_pages(call: dict[str, Any], scheme: Any, port: Any, reader: records.
     dropped: set[str] = set()
     cut: set[str] = set()
     params: set[str] = set()
-    for page in _vouched_crawl_pages(call, scheme, port, reader):
+    for page in crawled if crawled is not None else _vouched_crawl_pages(call, scheme, port, reader)[1]:
         path = page.get("path")
         if not isinstance(path, str):
             continue
@@ -5226,11 +5242,12 @@ def api_map_pages(call: dict[str, Any], scheme: Any, port: Any, reader: records.
     return sorted(found)[:parse.MAX_API_PAGES], len(found), len(dropped), len(cut), len(params)
 
 
-def api_map_scripts(call: dict[str, Any], scheme: Any, port: Any, reader: records.Reader | None = None) -> tuple[list[str], int]:
+def api_map_scripts(call: dict[str, Any], scheme: Any, port: Any, reader: records.Reader | None = None, crawled: list[dict[str, Any]] | None = None) -> tuple[list[str], int]:
     """The script paths the static API mapper is handed for `call`, and how many were found: every same-origin script
     path of every finished scrapling fetch of the call's engagement that the audit chain vouches for, for the call's
     target, egress `port` and `scheme`, each once, sorted, at most parse.MAX_API_SCRIPTS (the first of the sorted
     list). The count is of the paths before that cap, so a count above the list's length says the cap cut it.
+    `crawled` hands over pages already read (_vouched_crawl_pages), so the list and the address noted for it are of one read.
 
     The records are read through `reader`, the engagement's reader the run's command unlocked (replay_reader), as a
     replay's finding is: the run loop never unwraps the root. With none, as on a dry run, this opens the engagement's
@@ -5243,7 +5260,7 @@ def api_map_scripts(call: dict[str, Any], scheme: Any, port: Any, reader: record
     written raises ProfileError, which refuses the call.
     """
     found: set[str] = set()
-    for page in _vouched_crawl_pages(call, scheme, port, reader):
+    for page in crawled if crawled is not None else _vouched_crawl_pages(call, scheme, port, reader)[1]:
         if isinstance(page.get("scripts"), list):
             found.update(p for p in (_api_map_script(page.get("path"), s) for s in page["scripts"]) if p is not None)
     return sorted(found)[:parse.MAX_API_SCRIPTS], len(found)
@@ -5257,7 +5274,7 @@ def api_map_slots(prof: profile.Profile, call: dict[str, Any], values: dict[str,
     fixed words (NO_API_MAP_SCRIPTS), before anything is claimed or started.
 
     `noted` gains `api_map`, which every record of the call written after this holds beside the call: `found`, how many
-    script paths the crawl records named, and `cut`, whether the cap left some of them off the list. The two are no
+    script paths the crawl records named, and `cut`, whether the cap left some of them off the list, and the `address` its crawls were read at. They are no
     fields of the call, so the gate's input and the argument hash are as they were.
 
     A profile whose command line names {api_map.pages} (maps_pages), the browser API mapper, gets its page list the
@@ -5268,20 +5285,23 @@ def api_map_slots(prof: profile.Profile, call: dict[str, Any], values: dict[str,
     backend)."""
     if maps_pages(prof):
         # The browser mapper's page list, built and noted as the script list is.
-        pages, found, dropped, queries, params = api_map_pages(call, values.get("scheme"), port, reader)
+        address, crawled = _vouched_crawl_pages(call, values.get("scheme"), port, reader)
+        pages, found, dropped, queries, params = api_map_pages(call, values.get("scheme"), port, reader, crawled)
         if not pages:
             raise profile.ProfileError(NO_API_MAP_PAGES)
         call["api_map_pages"] = pages
         noted["api_map"] = {"found": found, "cut": found > len(pages), **({"dropped": dropped} if dropped else {}),
-                            **({"queries_cut": queries} if queries else {}), **({"params_cut": params} if params else {})}
+                            **({"queries_cut": queries} if queries else {}), **({"params_cut": params} if params else {}),
+                            "address": address}
         return {profile.API_MAP_PAGES_SLOT: json.dumps(pages, separators=(",", ":"))}
     if not maps_scripts(prof):
         return {}
-    scripts, found = api_map_scripts(call, values.get("scheme"), port, reader)
+    address, crawled = _vouched_crawl_pages(call, values.get("scheme"), port, reader)
+    scripts, found = api_map_scripts(call, values.get("scheme"), port, reader, crawled)
     if not scripts:
         raise profile.ProfileError(NO_API_MAP_SCRIPTS)
     call["api_map_scripts"] = scripts
-    noted["api_map"] = {"found": found, "cut": found > len(scripts)}
+    noted["api_map"] = {"found": found, "cut": found > len(scripts), "address": address}
     return {profile.API_MAP_SLOT: ",".join(scripts)}
 
 
@@ -6823,6 +6843,8 @@ def _execute(
             # A remove whose target now resolves to another address than its plant's would delete nothing of the
             # plant's: refused behind the gate, which alone knows a decoy, and before any claim and start, so it never reads as the plant's remove.
             return refuse([PLANT_ELSEWHERE], failure.POLICY)
+        if crawled_elsewhere(noted, address):  # another machine's paths, behind the gate, which alone knows a decoy
+            return refuse([MAP_CRAWLED_ELSEWHERE], failure.POLICY)
         if family == 6 and network != lab.NETWORK:
             # Judged by the gate in its own family, and with no IPv6 path or no family 6 arguments refused here, before
             # the claim: no plan rank, approval or slot is spent, and the run credential does not count it.

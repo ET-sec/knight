@@ -29,6 +29,8 @@ ENGAGEMENT = "lab-001"
 TARGET = "juice-shop.lab.test"
 MAP = {"engagement": ENGAGEMENT, "run_id": "m1", "lane": "web", "tool": "api-map", "profile": "static", "target": TARGET,
        "inputs": {"scheme": "http", "port": 3000}}
+# The address the lab name has in this module, where the crawls below were read unless one says another.
+AT = "172.18.0.2"
 
 
 def page(path="/", *scripts):
@@ -43,7 +45,7 @@ def crawl(pages, run_id="c1", output=b"crawl", status="done", **over):
     sealed.key(ENGAGEMENT)
     inputs = {"scheme": over.pop("scheme", "http"), "port": over.get("egress_port", 3000), "max_pages": 50}
     call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "scrapling", "profile": "fetch",
-            "target": TARGET, "egress_port": 3000, "inputs": inputs, **over}
+            "target": TARGET, "egress_port": 3000, "inputs": inputs, "resolved_address": AT, **over}
     result = run.Result(status, call, evidence_sha256=run.store_evidence(ENGAGEMENT, output + run_id.encode()), pages=pages)
     return run.write_record(result, {})
 
@@ -224,7 +226,7 @@ def test_a_call_given_the_commands_reader_reaches_the_gate_and_its_record_counts
     assert result.failure_class != run.failure.INFRA_FATAL and len(asked) == 1 and docker.calls == []
     (entry,) = [e for e in records.chain(ENGAGEMENT) if e.get("kind") == "call" and e["data"].get("tool") == "api-map"]
     body = reader.read_record(entry["data"])
-    assert body["api_map"] == {"found": 96, "cut": True} and len(body["call"]["api_map_scripts"]) == 64
+    assert body["api_map"] == {"found": 96, "cut": True, "address": AT} and len(body["call"]["api_map_scripts"]) == 64
     assert len(asked) == 1
 
 
@@ -234,11 +236,11 @@ def test_the_slot_notes_how_many_paths_were_found_and_whether_the_cap_cut_the_li
     crawl([page("/", "/a.js", "/b.js", "https://cdn.example.test/lib.js")])
     noted: dict = {}
     run.api_map_slots(prof, dict(MAP), {"scheme": "http"}, 3000, None, noted)
-    assert noted == {"api_map": {"found": 2, "cut": False}}
+    assert noted == {"api_map": {"found": 2, "cut": False, "address": AT}}
     crawl([page(f"/p{i}", *(f"/s{i}-{j}.js" for j in range(8))) for i in range(8)], run_id="c2")
     call, noted = dict(MAP), {}
     run.api_map_slots(prof, call, {"scheme": "http"}, 3000, None, noted)
-    assert noted == {"api_map": {"found": 66, "cut": True}} and len(call["api_map_scripts"]) == 64
+    assert noted == {"api_map": {"found": 66, "cut": True, "address": AT}} and len(call["api_map_scripts"]) == 64
     # The builder gives the count beside the list it cut.
     assert run.api_map_scripts(MAP, "http", 3000)[1] == 66
     # A profile with no script slot notes nothing and reads no record.
@@ -339,7 +341,7 @@ def test_a_call_the_binding_refuses_is_recorded_with_what_its_list_found(home, v
     monkeypatch.setattr(run.binding, "output_cap", refuse)
     result, body = _refused_record(verified, monkeypatch)
     assert result.status == "refused" and result.reasons == ["pinned: the binding refuses this call"] and docker.calls == []
-    assert body["api_map"] == {"found": 96, "cut": True}
+    assert body["api_map"] == {"found": 96, "cut": True, "address": AT}
 
 
 def test_a_call_a_control_refuses_is_recorded_with_what_its_list_found(home, verified, docker, monkeypatch):
@@ -348,7 +350,7 @@ def test_a_call_a_control_refuses_is_recorded_with_what_its_list_found(home, ver
     monkeypatch.setattr(run, "control_refusal", lambda *a, **k: "pinned: a control refuses this call")
     result, body = _refused_record(verified, monkeypatch)
     assert result.status == "refused" and result.reasons == ["pinned: a control refuses this call"] and docker.calls == []
-    assert body["api_map"] == {"found": 96, "cut": True}
+    assert body["api_map"] == {"found": 96, "cut": True, "address": AT}
 
 
 # run._hold_to_call once had no arm for the API map, so
@@ -478,7 +480,7 @@ def test_a_page_path_may_hold_a_comma_and_the_pages_dropped_for_their_shape_are_
     noted: dict = {}
     run.api_map_slots(profile.load("web", "api-map", catalog_profile="browser"), dict(BROWSER), {"scheme": "http", "port": 3000},
                       3000, None, noted)
-    assert noted == {"api_map": {"found": 2, "cut": False, "dropped": 2}}
+    assert noted == {"api_map": {"found": 2, "cut": False, "dropped": 2, "address": AT}}
     # A script path still refuses the comma, which joins the script list on the command line.
     assert run.API_MAP_PAGE.fullmatch("/a,b") and not run.API_MAP_SCRIPT.fullmatch("/a,b.js")
 
@@ -501,7 +503,7 @@ def test_a_crawled_reset_link_is_handed_on_without_its_query_and_the_cut_is_coun
     slots = run.api_map_slots(profile.load("web", "api-map", catalog_profile="browser"), call, {"scheme": "http", "port": 3000},
                               3000, None, noted)
     assert token not in json.dumps(slots) and token not in json.dumps(call) and all("?" not in p for p in call["api_map_pages"])
-    assert noted == {"api_map": {"found": 5, "cut": False, "queries_cut": 4}}
+    assert noted == {"api_map": {"found": 5, "cut": False, "queries_cut": 4, "address": AT}}
 
 
 # A page path is cut at a ';' too, whose parameters (a jsessionid) can hold a session as a query can,
@@ -515,7 +517,7 @@ def test_a_crawled_path_is_handed_on_without_its_semicolon_parameters_and_the_cu
     call, noted = dict(BROWSER), {}
     run.api_map_slots(profile.load("web", "api-map", catalog_profile="browser"), call, {"scheme": "http", "port": 3000},
                       3000, None, noted)
-    assert session not in json.dumps(call) and noted == {"api_map": {"found": 3, "cut": False, "queries_cut": 1, "params_cut": 2}}
+    assert session not in json.dumps(call) and noted == {"api_map": {"found": 3, "cut": False, "queries_cut": 1, "params_cut": 2, "address": AT}}
 
 
 # The query and the ';' parameters were cut, since they can hold
@@ -550,7 +552,7 @@ def test_a_crawled_page_whose_path_holds_a_one_time_value_in_a_segment_is_droppe
     shown = json.dumps(call)
     assert not [value for value in (uuid, hexed, mixed, address, "alice%40", dashed, hexed.upper(), shouting, grouped)
                 if value in shown]
-    assert noted == {"api_map": {"found": len(kept), "cut": False, "dropped": len(tokened)}}
+    assert noted == {"api_map": {"found": len(kept), "cut": False, "dropped": len(tokened), "address": AT}}
 
 
 # A crawl whose every page is left off for its shape lists no page, and the
@@ -985,7 +987,7 @@ def test_a_browser_map_that_stopped_early_keeps_its_endpoints_and_notes_the_stop
     assert result.status == "done", result.reasons
     record = reader.read_record(call_entry())
     assert record.get("api_endpoints")
-    assert record["api_map"] == {"found": 2, "cut": False, "stopped": True, "reason": "cap", "done": 1, "listed": 2, "passed": 1}
+    assert record["api_map"] == {"found": 2, "cut": False, "address": AT, "stopped": True, "reason": "cap", "done": 1, "listed": 2, "passed": 1}
 
 
 # A request a page sends as it closes (a keepalive fetch), or one the browser makes on its
@@ -1138,3 +1140,81 @@ def test_a_browser_candidate_is_held_to_the_calls_pages_and_a_static_one_to_its_
                         ([candidate("/account", "0" * 64)], {"api_map_pages": ["/account"]})):
         with pytest.raises(parse.ParseError, match="names a script the harness did not list for the call"):
             hold(static, found, call)
+
+
+# A crawl was matched on its target, port and scheme alone, so the pages and scripts of a machine that had the
+# target's name before were handed to the mapper, which opened them on the machine that has the name now. The list comes
+# from the crawls of one address, the newest crawl's, and a call that reaches another is refused. Failed before: the first,
+# the second, the one of a call that reaches another address; the others hold the mend.
+ELSEWHERE = "172.18.0.9"
+
+
+def test_a_crawl_read_at_another_address_gives_no_page_and_no_script(home):
+    crawl([page("/old-machine", "/old.js")], resolved_address=ELSEWHERE)
+    crawl([page("/shop", "/shop.js")], run_id="c2")
+    crawl([page("/cart", "/cart.js")], run_id="c3", resolved_address="::ffff:" + AT)  # the same address, spelled another way
+    assert pages() == ["/cart", "/shop"] and scripts() == ["/cart.js", "/shop.js"]
+
+
+def test_the_pages_of_another_address_never_push_the_targets_own_off_the_capped_list(home):
+    crawl([page(f"/a{i:02}") for i in range(16)], resolved_address=ELSEWHERE)
+    crawl([page("/shop")], run_id="c2")
+    listed, found, *_rest = run.api_map_pages(BROWSER, "http", 3000)
+    assert (listed, found) == (["/shop"], 1)
+
+
+def test_a_crawl_whose_entry_names_no_address_gives_nothing(home):
+    crawl([page("/shop", "/shop.js")], resolved_address=None)
+    assert pages() == [] and scripts() == []
+    crawl([page("/cart", "/cart.js")], run_id="c2")
+    crawl([page("/late", "/late.js")], run_id="c3", resolved_address=None)
+    assert pages() == ["/cart"] and scripts() == ["/cart.js"]
+
+
+@pytest.mark.parametrize(("name", "field", "listed"), [("browser", "api_map_pages", ["/old-machine"]), ("static", "api_map_scripts", ["/old.js"])])
+def test_the_address_noted_for_a_list_is_of_the_same_read_as_the_list(home, monkeypatch, name, field, listed):
+    crawl([page("/old-machine", "/old.js")], resolved_address=ELSEWHERE)
+    real, reads = run._vouched_crawl_pages, []
+
+    def read_then_a_crawl_ends(*args):
+        reads.append(real(*args))
+        crawl([page("/shop", "/shop.js")], run_id=f"late{len(reads)}")
+        return reads[-1]
+
+    monkeypatch.setattr(run, "_vouched_crawl_pages", read_then_a_crawl_ends)
+    call, noted = dict(MAP, profile=name), {}
+    run.api_map_slots(profile.load("web", "api-map", catalog_profile=name), call, {"scheme": "http", "port": 3000}, 3000, None, noted)
+    assert (call[field], noted["api_map"]["address"], len(reads)) == (listed, ELSEWHERE, 1)
+
+
+def test_a_browser_map_that_reaches_another_address_than_its_crawls_is_refused_before_it_starts(home, verified, monkeypatch):
+    fake, reader = behind_relay(verified, monkeypatch)
+    fake.names[TARGET] = ELSEWHERE
+    result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
+    assert result.status == "refused" and result.reasons == [run.MAP_CRAWLED_ELSEWHERE], (result.status, result.reasons)
+    assert result.failure_class == run.failure.POLICY and AT not in run.MAP_CRAWLED_ELSEWHERE
+    assert [r for r in fake.runs if r.profile_id == "api-map.browser"] == []
+    assert "call_started" not in [e["kind"] for e in audit.read(ENGAGEMENT)]
+
+
+def test_a_map_whose_target_moved_to_a_decoy_still_stops_its_lane(home, verified, monkeypatch):
+    # Only the gate's second look, at the address, knows a decoy of the lab, so the map's own refusal comes after it.
+    fake, reader = behind_relay(verified, monkeypatch)
+    fake.names[TARGET] = ELSEWHERE
+    before = run.gate.ask
+
+    def ask(call, *args, **kwargs):
+        if call.get("resolved_address") == ELSEWHERE:
+            return run.gate.Decision(False, ["the address is a flagged decoy"], stop_lane=True)
+        return before(call, *args, **kwargs)
+
+    monkeypatch.setattr(run.gate, "ask", ask)
+    result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
+    assert (result.status, result.failure_class, result.stop_lane) == ("refused", run.failure.DECOY, True), result.reasons
+    assert call_entry()["decoy"] is True and "call_started" not in [e["kind"] for e in audit.read(ENGAGEMENT)]
+
+
+def test_only_a_map_is_held_to_its_crawls_address():
+    assert run.crawled_elsewhere({"api_map": {"found": 1, "address": AT}}, ELSEWHERE) is True
+    assert run.crawled_elsewhere({"api_map": {"found": 1, "address": AT}}, "::ffff:" + AT) is False
+    assert run.crawled_elsewhere({}, ELSEWHERE) is False
