@@ -73,7 +73,7 @@ A waiver missing any of these, writing one field twice, holding any other field,
 
 ## OPA is behind
 
-OPA is the gate's judge, so no Dependabot entry and no tool lock moves it: Knight pins one release in `src/knight/opa.py` (`VERSION` and its `SHA256` table), and `scripts/check_repo.py` holds the setup-opa version in `.github/workflows/ci.yml` equal to it. When the lookup finds a newer stable OPA release, the issue opens with the heading "OPA is behind: Knight pins OPA X and its latest release is Y", above the table and everything else, naming both versions. A person then opens the bump pull request by hand: the new `VERSION` and its `SHA256` table from the release's `.sha256` files, and the setup-opa version in `ci.yml`, in one change that goes through the lab tests in CI and a human review like any other.
+OPA is the gate's judge, so no Dependabot entry and no tool lock moves it: Knight pins one release in `src/knight/opa.py` (`VERSION` and its `SHA256` table), and `scripts/check_repo.py` holds the setup-opa version in each workflow that installs OPA, `.github/workflows/ci.yml` and `.github/workflows/milestone-macos.yml`, equal to it. When the lookup finds a newer stable OPA release, the issue opens with the heading "OPA is behind: Knight pins OPA X and its latest release is Y", above the table and everything else, naming both versions. A person then opens the bump pull request by hand: the new `VERSION` and its `SHA256` table from the release's `.sha256` files, and the setup-opa version in both workflows, in one change that goes through the lab tests in CI and a human review like any other.
 
 ## How an update reaches main
 

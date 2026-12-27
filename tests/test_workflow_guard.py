@@ -563,11 +563,15 @@ def _python(at):
     return re.search(r"^# Hashed for Python (\d+\.\d+) ", (at / PY_HASHED).read_text(), re.M).group(1)
 
 
-def _opa_bump(at, new, ci=True):
+# Each workflow that installs OPA, so the files a bump changes beside src/knight/opa.py.
+OPA_WORKFLOWS = (CI, ".github/workflows/milestone-macos.yml")
+
+
+def _opa_bump(at, new, ci=True, workflows=OPA_WORKFLOWS):
     old = _opa(at)
     changes = {OPA_MODULE: (at / OPA_MODULE).read_text().replace(f'VERSION = "{old}"', f'VERSION = "{new}"').encode()}
     if ci:
-        changes[CI] = (at / CI).read_text().replace(f"version: {old}\n", f"version: {new}\n").encode()
+        changes |= {name: (at / name).read_text().replace(f"version: {old}\n", f"version: {new}\n").encode() for name in workflows}
     return changes
 
 
@@ -580,9 +584,24 @@ def _python_bump(at, new, ci=True):
     return changes
 
 
-def test_an_opa_bump_of_opa_py_and_ci_yml_alone_passes(copy, tmp_path):
-    # The documented OPA bump changes src/knight/opa.py and the setup-opa steps of ci.yml in one pull request; the
-    # shard template takes the version from the tree it judges (ruled 2026-11-05, (iii)).
+def test_the_pages_on_an_opa_bump_name_every_workflow_that_installs_opa():
+    """A bump that leaves one of them at the old version is refused, so the steps a person follows name them all."""
+    found = {f".github/workflows/{p.name}" for p in (REPO / ".github/workflows").glob("*.y*ml") if "open-policy-agent/setup-opa@" in p.read_text()}
+    assert found == set(OPA_WORKFLOWS)
+    steps = {"docs/maintenance.md": "OPA is the gate's judge and moves only", "docs/tool-freshness.md": "OPA is the gate's judge, so no Dependabot"}
+    for page, start in steps.items():
+        [step] = [line for line in (REPO / page).read_text().splitlines() if line.startswith(start)]
+        assert [name for name in OPA_WORKFLOWS if f"`{name}`" not in step] == [], page
+
+
+def test_an_opa_bump_that_leaves_a_workflow_at_the_old_version_is_refused(copy, tmp_path):
+    errors = _audit(copy, tmp_path, _opa_bump(copy.at, "1.99.0", workflows=(CI,)))
+    assert errors == [f"{OPA_WORKFLOWS[1]}: job unit-macos installs OPA {_opa(copy.at)} with setup-opa, and {OPA_MODULE} VERSION is 1.99.0"]
+
+
+def test_an_opa_bump_of_opa_py_and_each_workflow_that_installs_opa_passes(copy, tmp_path):
+    # The documented OPA bump changes src/knight/opa.py and the setup-opa steps of these workflows in one pull request; the
+    # shard template takes the version from the tree it judges.
     changes = _opa_bump(copy.at, "1.99.0")
     assert (copy.at / CI).read_text().count(f"version: {_opa(copy.at)}\n") >= 4
     assert _audit(copy, tmp_path, changes) == []

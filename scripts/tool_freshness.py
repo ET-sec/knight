@@ -940,7 +940,7 @@ def render(report: dict) -> str:
         lines += [f"## OPA is behind: Knight pins OPA {cell(pinned)} and its latest release is {cell(latest)}", "",
                   "OPA is the gate engine, so it is kept out of auto-update. A bump pull request to OPA "
                   f"{cell(latest)} is opened by hand: `VERSION` and `SHA256` in `src/knight/opa.py` and the setup-opa "
-                  "version in `.github/workflows/ci.yml`, through the lab tests in CI and a human review.", ""]
+                  "version in each workflow that installs OPA, through the lab tests in CI and a human review.", ""]
     lines += [
         f"Every pinned image and tool version in the repository, checked {report['checked']} by "
         "`.github/workflows/tool-freshness.yml`. Nothing here merges itself: each bump goes through a pull request, "
