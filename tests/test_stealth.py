@@ -1260,7 +1260,7 @@ def test_a_held_page_is_closed_and_the_next_path_opens_on_a_fresh_page(st, monke
     # The fresh page is wired and disguised again, on its own DevTools session, which its title is read through.
     assert set(fresh.handlers) == {"response", "download", "filechooser", "dialog"}
     [session] = job.context.sessions
-    assert session.sent == ["Emulation.setUserAgentOverride", "Page.getNavigationHistory"] and job.cdp is session
+    assert session.sent == ["Emulation.setUserAgentOverride", "Target.getTargetInfo", "Page.getNavigationHistory"] and job.cdp is session
     data = "".join(json.dumps(line) + "\n" for line in (*lines, job.summary(lines, job.values))).encode()
     assert [r["held"] for r in parse.stealth_crawl_v1(data)] == [True, False]
 
@@ -1457,6 +1457,72 @@ def test_a_tab_whose_close_never_answers_is_left_behind_and_never_taken_for_a_po
     assert [(x["status"], x["held"]) for x in lines] == [(None, True), (None, True), (200, False)]
     assert job.stopped is None and job.page is good and job.left_open == [first, second] and job.refused["page"] == 0
     assert clock() - began == 2 * st.ANSWER_SECONDS
+
+
+class NumberedTabs(Tabs):
+    """Tabs whose pages have ids of their own, as Chromium gives them; the first page's session has "tab-1"."""
+
+    def new_cdp_session(self, page):
+        session = BrowserTitle("Next")
+        number = self.tabs.index(page) + 1
+        answer = session.send
+        session.send = lambda method, params=None: (
+            {"targetInfo": {"targetId": f"tab-{number}"}} if method == "Target.getTargetInfo" else answer(method, params))
+        return session
+
+
+def test_what_a_tab_left_behind_still_asks_for_is_refused_and_in_no_pages_count(st, monkeypatch):
+    """Failed before: a request counted under the page open now, whichever tab made it, so a page's line could say more
+    requests than the page made."""
+    job, clock, session = crawl(st, monkeypatch)
+    job.values = st.fingerprint(STAND_IN, "156.0.8078.4")
+
+    class Asking(OpenPage):
+        def goto(self, url, timeout, wait_until="load"):
+            if url == NEXT:
+                # The old tab's page, the open page, and a frame inside the old tab, which has an id of its own.
+                for n, frame in enumerate(("tab-1", "tab-2", "a-frame-of-tab-1")):
+                    job.paused(session, {**paused(n), "frameId": frame})
+            return super().goto(url, timeout, wait_until)
+
+    first, good = Interrupted(job.loop), Asking({NEXT: Response()})
+    job.page, job.context = first, NumberedTabs(first, good)
+    job._disguise_page()
+    assert job.tab == "tab-1"
+    lines = job.counted(job.crawl(["/busy", "/next"]))
+    assert [(x["held"], x["requests"], x["untyped_refused"]) for x in lines] == [(True, 0, 0), (False, 2, 0)]
+    assert job.left_tabs == {"tab-1"} and job.tab == "tab-2" and job.left_refused == 1 and job.stopped is None
+    assert [(m, p["requestId"]) for m, p, _ in session.sent if m.startswith("Fetch.")] == [
+        ("Fetch.failRequest", "r0"), ("Fetch.continueRequest", "r1"), ("Fetch.continueRequest", "r2")]
+
+
+def test_a_request_the_pacer_holds_as_its_tab_is_given_up_never_leaves(st, monkeypatch):
+    job, clock, _ = crawl(st, monkeypatch)
+    job.current = "/next"
+
+    class GivesUpWhileClearing(Session):
+        def send(self, method, params):
+            super().send(method, params)
+            if method == "Storage.clearCookies":
+                job.left_tabs.add("tab-1")
+
+    session = GivesUpWhileClearing(clock)
+    job.paused(session, {**paused(1), "frameId": "tab-1"})
+    assert job.sent == {} and job.left_refused == 1
+    assert [m for m, _, _ in session.sent if m.startswith("Fetch.")] == ["Fetch.failRequest"]
+
+
+def test_a_tab_whose_id_cannot_be_read_leaves_the_crawl_as_it_was(st, monkeypatch):
+    job, clock, session = crawl(st, monkeypatch)
+    job.values = st.fingerprint(STAND_IN, "156.0.8078.4")
+    first, good = Interrupted(job.loop), OpenPage({NEXT: Response()})
+    job.page, job.context = first, NumberedTabs(first, good)
+    job.context.new_cdp_session = lambda page: Session(clock)  # each call answers None
+    job._disguise_page()
+    lines = job.crawl(["/busy", "/next"])
+    assert [x["held"] for x in lines] == [True, False] and job.left_tabs == set() and job.stopped is None
+    job.paused(session, paused(1))  # a request that names no frame is no left tab's
+    assert job.left_refused == 0 and session.sent[-1][0] == "Fetch.continueRequest"
 
 
 def test_no_limit_runs_past_the_watchdog_however_late_the_calls_fall(st, monkeypatch):
