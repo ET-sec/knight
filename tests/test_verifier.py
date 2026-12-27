@@ -2240,6 +2240,18 @@ def test_a_server_that_turns_clean_once_it_was_looked_at_never_gets_its_finding_
     assert closed["status"] == "dropped"
 
 
+@pytest.mark.parametrize("typed", ["Jane Canary", "../Canary", "r1,Canary", "", "r" * 129])
+def test_a_malformed_run_id_is_refused_before_anything_is_judged_under_it(verified, home, typed):
+    # A candidate that only a callback or an inventory confirms is judged with no call, and its verdict's entry holds the
+    # run id, so whatever was typed as --run-id went into the chain. The refusal does not say it again.
+    before = audit.read(ENGAGEMENT)
+    with pytest.raises(verifier.VerifierError, match="the run id is malformed.*1 to 128 letters") as caught:
+        verifier.verify(ENGAGEMENT, typed, verified[0], verified[2])
+    assert "Canary" not in str(caught.value) and audit.read(ENGAGEMENT) == before
+    assert verifier._ai_refusal(verified[0], ENGAGEMENT, typed, before) == verifier.RUN_ID_MALFORMED
+    assert verifier._ai_refusal(verified[0], ENGAGEMENT, "v1", before) is None
+
+
 def test_a_later_inventory_that_reports_a_dropped_mcp_finding_again_reopens_it(verified, home, monkeypatch):
     import test_verify_mcp as mcp_lab
     from test_report import mcp_scan_through_the_run_loop

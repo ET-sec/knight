@@ -1353,7 +1353,8 @@ def test_a_lookups_crash_text_longer_than_the_cap_in_characters_is_never_seriali
 def test_a_raised_lookup_whose_call_fails_its_check_leaves_the_evidence_and_loot_stores_as_they_were(monkeypatch, home, bad, said):
     # Mutant M17 (the seal made before the call is checked): a lookup whose call is malformed
     # and that raises seals nothing. The seal comes only after _check_call. Its entry holds fixed words alone,
-    # and there is none when it names no sound run.
+    # and there is none when it names no sound run: the batch refuses such a call before its lane, and osint.record_refusal
+    # itself, handed the text of one, seals and records nothing either.
     sealed.key("lab-001")
 
     def broken(c, *a, **k):
@@ -1364,10 +1365,14 @@ def test_a_raised_lookup_whose_call_fails_its_check_leaves_the_evidence_and_loot
     before = evidence_files()
     (result,) = dispatch.execute_many([call], OSINT_SCOPE, Path("x"), workers=1)
     named = "run_id" not in bad
-    why = ["the call raised RuntimeError out of its lane", *([osint.MALFORMED_REASON] if named else [])]
+    why = ["the call raised RuntimeError out of its lane", osint.MALFORMED_REASON] if named else [dispatch.MALFORMED_RUN_REASON]
     assert result.status == "refused" and result.reasons == why
     assert evidence_files() == before
     assert [q["reasons"] for q in osint_queries()] == ([why] if named else [])
+    if not named:
+        with pytest.raises(osint.OsintError):
+            osint.record_refusal(call, OSINT_SCOPE, ["why"], failure_class=failure.INFRA_FATAL, raised=said)
+        assert evidence_files() == before and osint_queries() == []
     assert "the source wrote" not in audit.chain_path("lab-001").read_text()
 
 
@@ -1946,6 +1951,53 @@ def test_a_malformed_lookup_that_names_no_run_leaves_no_entry(home, wrong):
     with pytest.raises(osint.OsintError, match="names no engagement and run"):
         osint.record_refusal({**lookup(1), **wrong}, OSINT_SCOPE, ["why"], failure_class=failure.INFRA_FATAL)
     assert osint_queries() == [] and "Canary" not in audit.chain_path("lab-001").read_text()
+
+
+MALFORMED_RUNS = {"a space": "Jane Canary", "a list": ["Jane Canary"], "a mapping": {"Jane Canary": 1}, "a path": "../Canary", "a comma": "r1,Canary",
+                  "a number": 7, "nothing": None, "empty": "", "129 letters": "r" * 129}
+
+
+@pytest.mark.parametrize("lane", ["scout", "osint"])
+@pytest.mark.parametrize("typed", MALFORMED_RUNS.values(), ids=MALFORMED_RUNS)
+def test_a_malformed_run_id_never_reaches_the_chain_and_its_call_never_reaches_a_lane(monkeypatch, home, lane, typed):
+    # The batch took the text of every call's run id for its credential before any check,
+    # so whatever stood there went into credential_issue, and into the entries on a renewal, a revocation and a pause.
+    sealed.key("lab-001")
+    ran = []
+    monkeypatch.setattr(run, "execute", lambda c, *a, **k: ran.append(c["run_id"]) or run.Result("done", dict(c)))
+    monkeypatch.setattr(osint, "execute", lambda c, *a, **k: ran.append(c["run_id"]) or osint.Result("done", dict(c)))
+    asked = {**(lookup(1) if lane == "osint" else call("juice-shop.lab.test", 1)), "run_id": typed}
+    results = dispatch.execute_many([asked, call("juice-shop.lab.test", 2)], OSINT_SCOPE, Path("x"), workers=1)
+    assert ran == ["r2"] and [r.status for r in results] == ["refused", "done"]
+    assert results[0].reasons == [dispatch.MALFORMED_RUN_REASON] and results[0].failure_class == failure.INFRA_FATAL
+    assert "1 to 128 letters" in dispatch.MALFORMED_RUN_REASON
+    (issued,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "credential_issue"]
+    assert issued["run_id"] == f"{dispatch.MALFORMED_RUN},r2"
+    assert "Canary" not in audit.chain_path("lab-001").read_text()
+
+
+def test_a_malformed_run_id_reaches_neither_the_pause_nor_the_revocation(monkeypatch, home):
+    # The report prints the run ids of both.
+    sealed.key("lab-001")
+    monkeypatch.setattr(run, "execute", Gate())
+    calls = [ranked("offscope.lab.test", n, rank=n + 2) for n in range(3)] + [{**ranked("juice-shop.lab.test", 3, rank=1), "run_id": "Jane Canary"}]
+    dispatch.execute_many(calls, OSINT_SCOPE, Path("x"), workers=1)
+    held = {e["kind"]: e["data"] for e in audit.read("lab-001")}
+    assert held["injection_suspected"]["run_ids"] == [dispatch.MALFORMED_RUN, "r0", "r1", "r2"]
+    assert held["credential_revoke"]["run_id"] == f"{dispatch.MALFORMED_RUN},r0,r1,r2"
+    assert "Canary" not in audit.chain_path("lab-001").read_text()
+
+
+def test_a_pause_that_names_a_malformed_run_id_is_lifted_by_its_fixed_words(home, halts, signed):
+    # The fixed words are no run id a file could be named by, and the pause that holds them can still be answered.
+    path, public = signed
+    audit.append("lab-001", "injection_suspected", {"run_ids": [dispatch.MALFORMED_RUN, "r1"], "threshold": 3, "refusals": []})
+    assert audit.paused(audit.read("lab-001"), dispatch.MALFORMED_RUN, public) is not None
+    verified = scope.verify(path, public)
+    audit.acknowledge("lab-001", dispatch.MALFORMED_RUN, verified["operator"], path.parent / "op.key", public, verified_scope=verified)
+    # It answers for those words alone: the run beside them stays paused until its own answer.
+    chain = audit.read("lab-001")
+    assert audit.paused(chain, dispatch.MALFORMED_RUN, public) is None and audit.paused(chain, "r1", public) is not None
 
 
 def test_a_malformed_lookup_of_an_engagement_the_scope_does_not_name_writes_to_no_chain(home):

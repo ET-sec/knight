@@ -139,7 +139,7 @@ from pathlib import Path
 from typing import Any
 
 from knight import (approval, audit, authorize, batch, credential, daemons, decision, dispatch, failure, findings, gate, keystore, lab, notes,
-                    parse, profile, records, run, scope, toolkey, tools)
+                    parse, paths, profile, records, run, scope, toolkey, tools)
 from knight import plan as plans
 from knight.verify import access, ai, web  # noqa: F401  # access: the swap judge findings runs, kept reachable as verifier.access
 
@@ -791,6 +791,10 @@ def _record_unverifiable(engagement: str, run_id: str, verified_scope: dict[str,
             print(f"record {f['id']} inconclusive, not emitted: {reason}")
 
 
+# A verdict's entry holds the run id, and one can be written with no call made, so no dispatcher held the id to its form.
+RUN_ID_MALFORMED = "the run id is malformed, so nothing was verified: a run id is 1 to 128 letters, digits, dots, dashes or underscores"
+
+
 def verify(
     engagement: str,
     run_id: str,
@@ -814,6 +818,8 @@ def verify(
     handed to every replay call and recorded on each one it lets run."""
     if not 1 <= workers <= dispatch.MAX_WORKERS:
         raise VerifierError(f"workers must be 1 to {dispatch.MAX_WORKERS}")
+    if not paths.safe_id(run_id):
+        raise VerifierError(RUN_ID_MALFORMED)
     if verified_scope.get("engagement") != engagement:
         raise VerifierError(f"the scope is for engagement {verified_scope.get('engagement')!r}, not {engagement!r}")
     # A halted engagement makes no call, so no verdict is written for a refusal the kill switch caused.
@@ -2014,6 +2020,8 @@ def _ai_refusal(verified_scope: dict[str, Any], engagement: str, run_id: str, en
     """Why the ai branch must not start on this chain, or None: a scope for another engagement, claimed work still
     running, or a run id the chain already holds calls for, since the plant's call id is fixed by the run id and a used
     one would name a plant of its own."""
+    if not paths.safe_id(run_id):
+        return RUN_ID_MALFORMED
     if verified_scope.get("engagement") != engagement:
         return f"the scope is for engagement {verified_scope.get('engagement')!r}, not {engagement!r}"
     why = decision.claimed_work(entries) if entries else None

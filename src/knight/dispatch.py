@@ -162,7 +162,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from knight import anchor, audit, authorize, credential, failure, findings, keystore, loot, osint, parse, run, records
+from knight import anchor, audit, authorize, credential, failure, findings, keystore, loot, osint, parse, paths, run, records
 
 MAX_WORKERS = 32
 DEFAULT_WORKERS = 4
@@ -203,6 +203,18 @@ UNNAMED = "an exception"
 NO_TARGET = "no-target.invalid"
 UNNAMED_PART = "unnamed"
 MISSING_PARTS = {"target": NO_TARGET, "lane": UNNAMED_PART, "tool": UNNAMED_PART}
+
+
+# What a batch's own entries hold for a run id of the wrong form, which may be any text at all, and why its call is refused.
+MALFORMED_RUN = "(malformed run id; withheld)"
+MALFORMED_RUN_REASON = ("the call's run id is malformed, so the call was refused before its lane and has no entry of its own: a run id is "
+                        "1 to 128 letters, digits, dots, dashes or underscores")
+
+
+def _sound_run(call: dict[str, Any]) -> str | None:
+    """The call's run id when it is text that can name a run (paths.safe_id), else None."""
+    run_id = call.get("run_id")
+    return run_id if isinstance(run_id, str) and paths.safe_id(run_id) else None
 
 
 def _name_missing(result: run.Result) -> None:
@@ -594,7 +606,8 @@ def execute_many(
     # The run stop an interrupt set, once: held in memory alone, so the run id is not paused for the next run.
     interrupted: list[str] = []
     engagement = str(verified_scope.get("engagement", ""))
-    run_ids = {str(c.get("run_id")) for c in calls}
+    # Every entry of the run itself (its credential's, a pause's) names these, and the chain can never be purged.
+    run_ids = {_sound_run(c) or MALFORMED_RUN for c in calls}
     prover = prover or authorize.Prover(public_key=public_key)
     cred = credential.RunCredential(engagement, run_ids, recheck or (lambda: verified_scope), verified_scope) if calls and engagement else None
     if cred is not None:
@@ -642,6 +655,8 @@ def execute_many(
     def one(call: dict[str, Any], n: int, call_id: str | None) -> run.Result | osint.Result:
         # An id is passed on only when the caller gave one, so a run without call_ids calls each lane as it always did.
         given: dict[str, Any] = {"at_decoy": lambda: at_decoy(str(call.get("lane", "")), n), **({} if call_id is None else {"call_id": call_id})}
+        if _sound_run(call) is None:
+            return run.Result("refused", dict(call), reasons=[MALFORMED_RUN_REASON], failure_class=failure.INFRA_FATAL)
         with guard:
             slot = limits[_key(call)]
         approval_doc = call.get("approval")

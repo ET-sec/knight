@@ -83,6 +83,8 @@ def test_limitations_says_which_refused_calls_leave_no_entry() -> None:
     assert f"deeper than {records.MAX_JSON_DEPTH // 2} levels" in run.TOO_DEEP
     assert "it has none when the deep value is its target, its lane or its tool and it runs alone" in effect
     # test_dispatch.py test_a_malformed_lookup_in_a_batch_has_its_entry_in_fixed_words_alone shows both halves.
+    # test_dispatch.py test_a_malformed_run_id_never_reaches_the_chain_and_its_call_never_reaches_a_lane shows it.
+    assert "the run's own entries hold fixed words in place of a malformed run id" in effect
     assert "is refused with no entry when it is asked alone" in effect and "In a batch it has its entry, in fixed words that never hold its subject" in effect
     assert "is refused with no entry in the audit chain |" not in (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8")
 
