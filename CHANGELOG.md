@@ -25,6 +25,7 @@ Each line is one merged pull request, with its merge date and a link to its last
 
 ### Fixed
 
+- The browser tools wait for a new container's network addresses to settle before Chromium starts, so a page no longer loses its style sheet or its data and a click no longer waits out 30 seconds.
 - A header line with a long run of spaces no longer holds the broker for over a second.
 - Four security fixes. Knight checks a client's signature with the system's own `ssh-keygen` and never with one found on `PATH`. The signing page takes only an answer its own page asked for. An error from the policy engine is cut to 2,000 characters in a refusal. How a finding is replayed is read from the verified audit chain alone.
 - Twenty three fixes to refusals, records and tool handling. Among them: an excluded organization, network or account now refuses a public lookup, no tool container leaves a core file, and a second look settles a web finding only at an address it was seen at.
