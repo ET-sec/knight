@@ -8,9 +8,8 @@ require (
 	aead.dev/minisign v0.2.0 // indirect
 	github.com/Masterminds/semver/v3 v3.2.1 // indirect
 	github.com/Mzack9999/gcache v0.0.0-20230410081825-519e28eab057 // indirect
-	github.com/Mzack9999/go-http-digest-auth-client v0.6.1-0.20220414142836-eb8883508809 // indirect
 	github.com/Mzack9999/gopacket v0.0.0-20260720123648-429cac97ac7a // indirect
-	github.com/Ullaakut/nmap/v3 v3.0.6 // indirect
+	github.com/Ullaakut/nmap/v3 v3.1.0 // indirect
 	github.com/VividCortex/ewma v1.2.0 // indirect
 	github.com/akrylysov/pogreb v0.10.1 // indirect
 	github.com/alecthomas/chroma/v2 v2.14.0 // indirect
@@ -25,7 +24,7 @@ require (
 	github.com/cnf/structhash v0.0.0-20250313080605-df4c6cc74a9a // indirect
 	github.com/dimchansky/utfbom v1.1.1 // indirect
 	github.com/djherbis/times v1.6.0 // indirect
-	github.com/dlclark/regexp2 v1.11.5 // indirect
+	github.com/dlclark/regexp2 v1.12.0 // indirect
 	github.com/docker/go-units v0.5.0 // indirect
 	github.com/ebitengine/purego v0.10.0 // indirect
 	github.com/fatih/color v1.15.0 // indirect
@@ -55,27 +54,27 @@ require (
 	github.com/muesli/termenv v0.15.3-0.20240618155329-98d742f6907a // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/power-devops/perfstat v0.0.0-20240221224432-82ca36839d55 // indirect
-	github.com/projectdiscovery/asnmap v1.1.1 // indirect
-	github.com/projectdiscovery/blackrock v0.0.2 // indirect
-	github.com/projectdiscovery/cdncheck v1.3.2 // indirect
-	github.com/projectdiscovery/clistats v0.1.7 // indirect
+	github.com/projectdiscovery/asnmap v1.2.0 // indirect
+	github.com/projectdiscovery/blackrock v0.0.4 // indirect
+	github.com/projectdiscovery/cdncheck v1.4.0 // indirect
+	github.com/projectdiscovery/clistats v0.1.11 // indirect
 	github.com/projectdiscovery/dnsx v1.3.1 // indirect
-	github.com/projectdiscovery/fastdialer v0.5.26 // indirect
-	github.com/projectdiscovery/fdmax v0.0.4 // indirect
-	github.com/projectdiscovery/freeport v0.0.7 // indirect
-	github.com/projectdiscovery/goflags v0.2.1 // indirect
-	github.com/projectdiscovery/gologger v1.1.73 // indirect
-	github.com/projectdiscovery/hmap v0.0.102 // indirect
-	github.com/projectdiscovery/ipranger v0.0.70 // indirect
+	github.com/projectdiscovery/fastdialer v0.6.5 // indirect
+	github.com/projectdiscovery/fdmax v0.0.8 // indirect
+	github.com/projectdiscovery/freeport v0.0.8 // indirect
+	github.com/projectdiscovery/goflags v0.2.3 // indirect
+	github.com/projectdiscovery/gologger v1.1.77 // indirect
+	github.com/projectdiscovery/hmap v0.0.106 // indirect
+	github.com/projectdiscovery/ipranger v0.0.75 // indirect
 	github.com/projectdiscovery/machineid v0.0.0-20250715113114-c77eb3567582 // indirect
 	github.com/projectdiscovery/mapcidr v1.1.97 // indirect
-	github.com/projectdiscovery/naabu/v2 v2.7.0 // indirect
-	github.com/projectdiscovery/networkpolicy v0.1.55 // indirect
-	github.com/projectdiscovery/ratelimit v0.0.94 // indirect
-	github.com/projectdiscovery/retryabledns v1.0.116 // indirect
-	github.com/projectdiscovery/retryablehttp-go v1.3.31 // indirect
+	github.com/projectdiscovery/naabu/v2 v2.8.0 // indirect
+	github.com/projectdiscovery/networkpolicy v0.1.60 // indirect
+	github.com/projectdiscovery/ratelimit v0.1.1 // indirect
+	github.com/projectdiscovery/retryabledns v1.0.121 // indirect
+	github.com/projectdiscovery/retryablehttp-go v1.3.37 // indirect
 	github.com/projectdiscovery/uncover v1.2.1 // indirect
-	github.com/projectdiscovery/utils v0.11.10 // indirect
+	github.com/projectdiscovery/utils v0.11.17 // indirect
 	github.com/refraction-networking/utls v1.8.2 // indirect
 	github.com/remeh/sizedwaitgroup v1.0.0 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
@@ -94,7 +93,7 @@ require (
 	github.com/tklauser/numcpus v0.11.0 // indirect
 	github.com/weppos/publicsuffix-go v0.50.4-0.20260918082853-3c3d7dc4a0cb // indirect
 	github.com/yl2chen/cidranger v1.0.2 // indirect
-	github.com/yuin/goldmark v1.7.4 // indirect
+	github.com/yuin/goldmark v1.8.6 // indirect
 	github.com/yuin/goldmark-emoji v1.0.3 // indirect
 	github.com/yusufpapurcu/wmi v1.2.4 // indirect
 	github.com/zcalusic/sysinfo v1.0.2 // indirect
