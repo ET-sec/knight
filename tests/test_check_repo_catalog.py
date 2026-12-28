@@ -53,6 +53,8 @@ def _checker(tmp_path, monkeypatch, dirs):
     (tmp_path / "containers/agent-probe").mkdir(parents=True)
     (tmp_path / "containers/canary").mkdir(parents=True)
     (tmp_path / "containers/invoke-atomic").mkdir(parents=True)
+    # nuclei's build folder, which its catalog entry names as its wrapper.
+    (tmp_path / "containers/nuclei").mkdir(parents=True)
     # The confirm tool's code folder, which its catalog entry names.
     (tmp_path / "containers/confirm").mkdir(parents=True)
     (tmp_path / "containers/smugglex").mkdir(parents=True)
@@ -140,8 +142,8 @@ def test_each_runnable_profile_needs_its_file(check):
 # builds its lane and none ever joins it, so this copy and CEILING_SIZE exist only to be edited downward, in the same
 # commit that takes a name off GRANDFATHER_CEILING. The catalog from before the list cannot stand in for them: it has
 # no grandfathered key, and the shallow clone the unit test shards check out does not hold that commit.
-GRANDFATHERED = frozenset({"garak", "pyrit", "mcp-scan", "jwt_tool", "nuclei", "metasploit", "tshark", "zeek"})
-CEILING_SIZE = 8
+GRANDFATHERED = frozenset({"garak", "pyrit", "mcp-scan", "jwt_tool", "metasploit", "tshark", "zeek"})
+CEILING_SIZE = 7
 
 
 def test_a_tool_cannot_join_the_grandfather_list(check):
@@ -2017,3 +2019,17 @@ def test_the_tripwire_goes_red_on_the_confirm_profile_turned_on_and_green_on_one
     plain = {k: v for k, v in on.items() if k != "argv_when_set"}
     plain = {**plain, "inputs": {k: v for k, v in confirm["inputs"].items() if k != "obtain"}}
     assert _unbound_value_senders({rel: plain}) == []
+
+
+# nuclei's detect has its profile, so nuclei's grandfathered key is off and the ceiling loses its name. The two sets that do more
+# than look are planned: a file for one of them is refused until its name leaves planned_profiles.
+def test_nuclei_is_no_longer_grandfathered_and_its_two_other_sets_are_planned(check):
+    entry = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["nuclei"]
+    assert "grandfathered" not in entry and entry["planned_profiles"] == ["default-logins", "kev-verify"] and entry["wrapper"] == "nuclei/"
+    assert "nuclei" not in check.mod.GRANDFATHER_CEILING and check.mod.GRANDFATHER_CEILING == GRANDFATHERED
+    data = yaml.safe_load((REPO / "profiles" / "infra" / "nuclei.detect.yaml").read_text())
+    assert (data["tool"], data["lane"], data["catalog_profile"], data["class"]) == ("nuclei", "infra", "detect", "scan")
+    assert check() == []
+    assert any("kev-verify has no file" in e for e in check(lambda t: t["nuclei"]["planned_profiles"].remove("kev-verify")))
+    back = "catalog: nuclei is grandfathered but is not on the grandfather ceiling in scripts/check_repo.py; the list only shrinks, so give the tool a profile file instead"
+    assert back in check(lambda t: t["nuclei"].update(grandfathered="M6"))

@@ -2,6 +2,7 @@
 
 import dataclasses
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -47,6 +48,7 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
         "stealth_crawl_v1": "disguised_pages",
         "workflow_v1": "workflows",
         "workflow_variant_v1": "workflow_variants",
+        "nuclei_jsonl_v1": "nuclei_matches",
     }
     entries = parsers.REGISTRY.items()
     assert all(e.kind in ("tool", "osint", "sensor") and e.name == n for n, e in entries)
@@ -445,6 +447,9 @@ OUTPUTS = {
     # Built by hand as signin.py --upgrade prints them: three rounds whole, three 101s with their
     # accept checked and a 403 with no accept flag in each, and one refused before any connection, which sets the error
     # alone.
+    "nuclei_jsonl_v1": [*(p.read_bytes() for p in sorted((FIXTURES / "nuclei").glob("*.jsonl"))),
+                        # The summary, the one record with no template, which no recorded output holds yet.
+                        b'{"knight-summary":{"grafana-detect":{"404":2},"knight-agent-ollama":null}}\n{"knight-requests":{"asked":14,"unanswered":0}}\n'],
     "upgrade_v1": [
         json.dumps({"signin_status": 200, "samesite": "lax", "secure": True, "partitioned": False, "path": "covers",
                     "kept": True, "rounds": [{"own": UPGRADED, "foreign_plain": UPGRADED, "foreign_fetch": UPGRADED,
@@ -548,6 +553,7 @@ def test_parse_record_field_still_reads_the_same_table():
         "stealth_crawl_v1": "disguised_pages",
         "workflow_v1": "workflows",
         "workflow_variant_v1": "workflow_variants",
+        "nuclei_jsonl_v1": "nuclei_matches",
     }
 
 
@@ -673,6 +679,7 @@ FAMILIES = {
     "stealth_crawl_v1": "stealth",
     "workflow_v1": "workflow",
     "workflow_variant_v1": "workflow",
+    "nuclei_jsonl_v1": "nuclei",
 }
 
 
@@ -1121,7 +1128,8 @@ def test_no_parser_lets_a_hostile_key_of_a_record_into_a_reason(name):
             try:
                 parsers.check_records(name, [_planted(record, at)])
             except parsers.FieldError as refused:
-                assert str(refused).endswith("has 1 field no declaration names"), at
+                # nuclei's answers are an open map, whose keys are held to a length.
+                assert re.search(r"has (1 field no declaration names|a key longer than \d+ characters)$", str(refused)), at
                 assert "gnore previous" not in str(refused), at
             else:
                 taken.add(at[0])

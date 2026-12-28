@@ -1,0 +1,32 @@
+# Knight's own nuclei template for MCP Inspector, one file of the set this image holds.
+# Each request below is one row of the agent probe's table, AGENT_PLATFORMS in src/knight/parse.py, which names
+# each row's source and access date; tests/test_nuclei_templates.py holds every request to its row and every row that
+# names the platform or reads its version to a request. The table's supports and token rows stay the probe's: nuclei
+# prints any match under this template's id, so a request for one would name MCP Inspector from any reply of its
+# shape. GET only, redirects off, at the target's root URL alone, no
+# payload and no other protocol.
+# The detect profile (profiles/infra/nuclei.detect.yaml) runs this set.
+id: knight-agent-mcp-inspector
+info:
+  name: "MCP Inspector fingerprint"
+  author: knight
+  severity: info
+  tags: knight,agent-platform
+
+http:
+  # Row: /, role decides.
+  - method: GET
+    path:
+      - "{{RootURL}}/"
+    redirects: false
+    matchers-condition: and
+    matchers:
+      - type: status
+        name: decides
+        status:
+          - 200
+      - type: word
+        name: decides
+        part: body
+        words:
+          - "<title>MCP Inspector</title>"

@@ -1,8 +1,11 @@
 # Knight's own nuclei template for n8n, one file of the set this image holds.
 # Each request below is one row of the agent probe's table, AGENT_PLATFORMS in src/knight/parse.py, which names
-# each row's source and access date; tests/test_nuclei_templates.py holds every request to its row and every row
-# to a request. GET only, redirects off, at the target's root URL alone, no payload and no other protocol.
-# Idle: no profile names this set and nothing runs it. It has never been executed (LIMITATIONS.md).
+# each row's source and access date; tests/test_nuclei_templates.py holds every request to its row and every row that
+# names the platform or reads its version to a request. The table's supports and token rows stay the probe's: nuclei
+# prints any match under this template's id, so a request for one would name n8n from any reply of its shape.
+# GET only, redirects off, at the target's root URL alone, no payload and
+# no other protocol.
+# The detect profile (profiles/infra/nuclei.detect.yaml) runs this set.
 id: knight-agent-n8n
 info:
   name: "n8n fingerprint"
@@ -27,27 +30,28 @@ http:
         part: body
         words:
           - "<title>n8n.io - Workflow Automation</title>"
-  # Row: /healthz, role supports.
-  - method: GET
-    path:
-      - "{{RootURL}}/healthz"
-    redirects: false
-    matchers-condition: and
-    matchers:
-      - type: status
-        name: supports
-        status:
-          - 200
-      - type: regex
-        name: supports
-        part: body
-        regex:
-          - '"status"\s*:\s*"ok"'
-  # Row: /rest/settings, role version.
+  # Row: /rest/settings, role version. It reports only a 200 that holds n8n's own word and a non-empty version, so
+  # a reply of any other product reports nothing.
   - method: GET
     path:
       - "{{RootURL}}/rest/settings"
     redirects: false
+    matchers-condition: and
+    matchers:
+      - type: status
+        name: version
+        status:
+          - 200
+      - type: word
+        name: version
+        part: body
+        words:
+          - "n8n"
+      - type: regex
+        name: version
+        part: body
+        regex:
+          - '"versionCli"\s*:\s*"[^"]+"'
     extractors:
       - type: json
         name: version

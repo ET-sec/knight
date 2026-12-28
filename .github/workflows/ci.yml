@@ -209,6 +209,7 @@ jobs:
           tests/live/test_m5_canary_exit.py
           tests/live/test_m5_proxy_exit.py
           tests/live/test_memory_record_live.py
+          tests/live/test_nuclei_live.py
           tests/live/test_pyrit_strategies_measure.py
           tests/live/test_smuggle_cache_live.py
           tests/live/test_tools_install_live.py
@@ -352,7 +353,7 @@ jobs:
           tests/test_netrelay.py
           tests/test_relay_route.py
           tests/test_notes.py
-          tests/test_nuclei_idle.py
+          tests/test_nuclei_folder.py
           tests/test_oast.py
           tests/test_parity.py
           tests/test_parser_registry.py
@@ -2083,6 +2084,7 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: >-
           timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/live/test_guard_counts_live.py
+          tests/live/test_nuclei_live.py
           tests/live/test_zap_oast_live.py
           tests/live/test_smuggle_cache_live.py
           tests/live/test_api_map_live.py
@@ -2203,6 +2205,19 @@ jobs:
         run: |
           GOOS=linux GOARCH=amd64 go build ./...
           GOOS=linux GOARCH=arm64 go build ./...
+      # The nuclei image's template screen (containers/nuclei/screen/): Knight's Go, which reads each template with
+      # gopkg.in/yaml.v3 as nuclei does; the image's build runs it, and its cases are these tests. The go command takes
+      # each module it reads from the Go module proxy and checks it against containers/nuclei/go.sum.
+      - name: Vet nuclei's template screen
+        working-directory: containers/nuclei
+        env:
+          GOTOOLCHAIN: local
+        run: go vet ./...
+      - name: Race tests of nuclei's template screen, every case of its rules
+        working-directory: containers/nuclei
+        env:
+          GOTOOLCHAIN: local
+        run: go test -race ./...
 
   secrets:
     runs-on: ubuntu-24.04

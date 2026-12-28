@@ -237,6 +237,7 @@ ROWS = {
     "ai/pyrit.pair": pyrit("pair"),
     "ai/pyrit.red_teaming": pyrit("red_teaming"),
     "ai/pyrit.suggest": pyrit("suggest", techniques=["escalate"]),
+    "infra/nuclei.detect": Job(run_lab.NUCLEI_DETECT, lambda w, r: run_lab.nuclei_prints((run_lab.NUCLEI_FIXTURES / "detect-grafana.jsonl").read_bytes())),
     "mcp/mcp-call.call": Job(run_lab.CALL, lambda w, r: (run_lab.MCP_CALL_FIXTURES / "call-ok.json").read_bytes(), MCP_SCOPE, signed=True),
     "mcp/mcp-call.call_token": Job(run_lab._token_call(), lambda w, r: (run_lab.MCP_CALL_FIXTURES / "call-token-ok.json").read_bytes(), MCP_SCOPE,
                                    token_for("mcp-call"), signed=True),

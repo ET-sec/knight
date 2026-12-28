@@ -248,7 +248,7 @@ def test_the_advisor_menu_never_offers_a_grandfathered_tool(tmp_path):
     data["argv_by_profile"] = {k: ["metasploit", *v[1:]] for k, v in data["argv_by_profile"].items()}
     data.pop("resolve_argv", None)
     data["forbidden_flags"] = [f for f in data["forbidden_flags"] if not f.startswith("-o")]  # nmap alone reads its own -oX as another flag
-    (tmp_path / "profiles" / "infra").mkdir()
+    (tmp_path / "profiles" / "infra").mkdir(exist_ok=True)
     (tmp_path / "profiles" / "infra" / "metasploit.check.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
     path = tmp_path / "catalog" / "tools.yaml"
     doc = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -881,7 +881,7 @@ def test_an_advisor_proposal_for_canary_plant_or_pyrit_is_refused_and_neither_is
 def test_every_not_on_menu_name_is_a_catalog_entry():
     from knight import tools
 
-    assert advisor.NOT_ON_MENU == frozenset({"mcp-call", "canary-plant", "pyrit"})
+    assert advisor.NOT_ON_MENU == frozenset({"mcp-call", "canary-plant", "nuclei", "pyrit"})
     catalog = tools.catalog()
     for name in sorted(advisor.NOT_ON_MENU):
         assert name in catalog and catalog[name]["status"] == "current", name

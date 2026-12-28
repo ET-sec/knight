@@ -175,6 +175,8 @@ SINGLE_PORT = {
     ("api-map", "browser"),
     # The disguised crawl, reaching the one port of the origin whose typed pages it opens.
     ("stealth", "crawl"),
+    # nuclei's three profiles, each reaching the one port of its call.
+    ("nuclei", "detect"), ("nuclei", "default-logins"), ("nuclei", "kev-verify"),
 }
 # The lane/class pairs the catalog's tools reach, the list a letter scope signs when the client's rules of engagement
 # allow every technique. A letter scope needs a list; the cases that are not about it carry this one.
@@ -727,7 +729,7 @@ def special_cases(seed: int = SEED, count: int = SPECIAL_CASES) -> Iterator[dict
 
 # --- who a call may reach in letter and internal mode (decision 0030) ----------------------------
 
-AUTHORITY_CASES = 400
+AUTHORITY_CASES = 800
 # Scope entries: private ranges, the documentation ranges standing in for a client's public ones, ranges around two
 # never-connect addresses, every address, and a name off the lab.
 AUTHORITY_ENTRIES = [

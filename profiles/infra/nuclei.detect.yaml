@@ -1,0 +1,59 @@
+# nuclei detection for the infra lane: the reviewed detect set and nothing else. Field reference: docs/tools/infra.md.
+#
+# The image is Knight's build of nuclei v3.11.1 from source (containers/nuclei/), its entrypoint the wrapper containers/nuclei/scan.py. The
+# harness fills only the {slots} below, each as a whole argument: {resolved_ip} is the address the harness resolved and
+# the gate approved, {target} the call's target, which an https call sends as its TLS server name, and {inputs.port}
+# the one port the call names, which the egress guard opens and nothing else. scan.py takes these seven flags alone,
+# checks each value, and runs one fixed nuclei command for each template of the set, vendored and screened in
+# the build, so nothing is fetched at run time; with no interactsh client, no update check and no other flag.
+#
+# --set is this profile's own catalog profile, and profile.py holds every nuclei profile to that (NUCLEI_SETS): the gate
+# classes a call by its catalog profile and never sees the argv, so a scan class profile never runs an exploit set.
+# --timeout is the seconds nuclei waits on one request.
+id: nuclei.detect
+tool: nuclei
+lane: infra
+catalog_profile: detect
+class: scan
+build: nuclei
+binary: /opt/knight/scan.py
+version: "3.11.1"
+license: MIT
+upstream: https://github.com/projectdiscovery/nuclei
+attack: [T1595.002]
+mode_input: scheme
+egress_port: port
+inputs:
+  scheme: {type: enum, values: [http, https], default: http}
+  port: {type: port}
+argv_by_profile:
+  http: [nuclei, --set, detect, --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, http, --rate, "{limits.requests_per_second_per_target}", --timeout, "10"]
+  https: [nuclei, --set, detect, --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, https, --rate, "{limits.requests_per_second_per_target}", --timeout, "10"]
+# scan.py writes the bracketed address of a family 6 call into the URL itself, so family 6 adds no argument.
+family_args: {"6": []}
+# nuclei flags no call may reach. scan.py takes its seven flags alone and refuses every other argument, so this list
+# holds the profile file to the same line: no fuzzing, no code, headless or file protocol, no template or target of the
+# call's choosing, no output file, no update, no out-of-band server, proxy, resolver or cloud upload. nuclei's -target,
+# an alias of -u, is left off, since the wrapper's own --target flag is a different word with the same name.
+forbidden_flags: [-dast, -fuzz, -code, -headless, -file, -ai, -ut, -update-templates, -up, -update, -config, -o, -output, -lfa, -allow-local-file-access, -t, -templates, -w, -workflows, -u, -l, -list, -H, -header, -var, -ev, -env-vars, -sf, -secret-file, -ud, -update-template-dir, -iserver, -interactsh-server, -itoken, -interactsh-token, -proxy, -r, -resolvers, -sr, -system-resolvers, -sip, -source-ip, -dashboard, -pd, -cloud-upload, -tc, -template-condition]
+capabilities: []
+# The image runs under sandbox/seccomp/nuclei.json, Docker's default with the five calls that read, write or measure another
+# process's memory taken out (sandbox/seccomp/README.md): C3 asks it of the two exploit class profiles, and detect runs the same
+# image under the same one.
+seccomp: nuclei
+timeout_seconds: 600
+memory: 512m
+# Room for the replies of one template at a time, which scan.py has nuclei store to tell a filter's one page:
+# three replies of 2 MB, and five times that when they are binary, take half of it.
+tmp_mb: 64
+pids: 128
+evidence: [stdout_jsonl]
+# nuclei's JSON lines as scan.py prints them, read by nuclei_jsonl_v1 into the nuclei_matches field: each match's
+# template id, held to this set's own, its severity and CVE and CWE ids as its template says them, and the SHA-256 of
+# the URL matched at and of the curl command, never a URL, an extracted value or a payload.
+parser: nuclei_jsonl_v1
+# What `knight plan --estimate` counts (decision 0017): Knight's six agent platform templates send 12 GET requests,
+# and grafana-detect one more, a second only when the first login page does not match.
+estimate:
+  requests_at_least: {http: 13, https: 13}
+  more_when: grafana-detect asks its second login path when the first does not match

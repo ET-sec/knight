@@ -334,6 +334,13 @@ AGENTS_LIVE_TESTS = {
         "test_the_responders_logs_show_only_get_and_each_table_row_once_per_probe",
         "test_an_absent_platform_gives_no_record",
     )
+} | {
+    f"live/test_nuclei_live.py::{name}" for name in (
+        "test_the_ollama_template_finds_the_labs_ollama_and_no_other_template_does",
+        "test_the_server_heard_the_reviewed_requests_and_nothing_else",
+        "test_the_shop_gives_a_whole_run_with_no_match",
+        "test_a_host_outside_the_scope_is_refused_and_hears_nothing",
+    )
 }
 
 
@@ -739,7 +746,7 @@ def test_an_install_that_fails_or_leaves_a_tool_out_fails_every_live_test_that_a
 
     monkeypatch.setattr(cli, "main", main)
     for _ in range(2):
-        with pytest.raises(pytest.fail.Exception, match=rf"exited {code} and left \['garak', 'mcp-scan', 'naabu', 'nmap', 'playwright', 'proxy', 'pyrit', 'scrapling', 'smugglex', 'stealth', 'web-cache-vulnerability-scanner', 'zap'\]"
+        with pytest.raises(pytest.fail.Exception, match=rf"exited {code} and left \['garak', 'mcp-scan', 'naabu', 'nmap', 'nuclei', 'playwright', 'proxy', 'pyrit', 'scrapling', 'smugglex', 'stealth', 'web-cache-vulnerability-scanner', 'zap'\]"
                                                         r" out of the manifest:\nthe install said this"):
             livelab.installed_tools(tmp_path_factory)
     assert len(calls) == 1 and calls[0][:3] == ["tools", "install", "--accept-lock"]

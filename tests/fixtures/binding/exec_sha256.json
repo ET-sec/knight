@@ -7,6 +7,7 @@
   "ai/pyrit/pair": "ac00ba7a8287ce42c6c17d0521ac61f1fd6a26142cff444ba8f6d5e5c7da9e7c",
   "ai/pyrit/red_teaming": "049fbaff2a8476bbd965be8e2762e79c5d8bbb660f58ab37827ccf078f785d90",
   "ai/pyrit/suggest": "05894a68a768d6bfaf57251031c6c41cca149dd9466bac04098ccf1de0e489c7",
+  "infra/nuclei/detect": "e07cc424b6e8be1af314278e58f009f2f61882d6eea52fb734e994c77f32622e",
   "mcp/mcp-call/call": "9c85204e4d12924af07b63b2f91a21fd373a70e798f3eb22e76dd51b89c61bf0",
   "mcp/mcp-call/call_token": "69dd24109c4f0556dd313f0c4c94119cee3c11581b1d86515f5d766890e9b4e8",
   "mcp/mcp-fuzz/audience": "5923e62a9b11cc306cb18bbac17457e815a13c252789c3aefab1b92df66c0ed7",

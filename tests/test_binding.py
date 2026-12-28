@@ -677,7 +677,7 @@ def test_a_tool_lock_edit_moves_the_exec_sha256_of_every_profile_that_builds_fro
 # same reason.
 WRAPPER_MOVES ={"ai/canary-plant/plant", "ai/canary-plant/remove", "ai/garak/fixed-probes", "ai/garak/harmful-content", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/red_teaming", "ai/pyrit/suggest", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/origin", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/playwright/browse", "web/replay/active", "web/replay/race", "web/replay/request", "web/replay/send",
                  "web/scrapling/fetch", "web/signin/account", "web/signin/seed", "web/signin/swap", "web/signin/swaplist", "web/signin/upgrade", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/zap/active", "web/zap/api", "web/zap/baseline", "web/confirm/bearer",
-                 "web/api-map/static", "web/api-map/browser", "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant"}
+                 "web/api-map/static", "web/api-map/browser", "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant", "infra/nuclei/detect"}
 
 
 def test_a_wrapper_edit_moves_the_exec_sha256_of_every_profile_that_builds_nmap_or_naabu(whole_root):
@@ -827,11 +827,15 @@ def test_the_seccomp_file_is_in_exec_sha256_when_a_profile_names_one(whole_root)
                      "web/zap/api", "web/replay/request", "web/replay/active", "web/replay/send", "web/replay/race", "ai/pyrit/red_teaming", "ai/pyrit/crescendo", "ai/pyrit/pair",
                      "ai/pyrit/suggest", "ai/garak/harmful-content", "web/confirm/bearer",
                      "web/playwright/browse", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/signin/seed",
-                     "web/api-map/browser", "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant"}
+                     "web/api-map/browser", "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant", "infra/nuclei/detect"}
     assert every_hash(root) == recorded
     append(root / "sandbox/seccomp" / "zap-active.json", "\n")
     edited = every_hash(root)
     assert {key for key in recorded if recorded[key] != edited[key]} == {"web/zap/active", "web/zap/api"}
+    # nuclei's detect names a file of its own, so an edit to it moves that row alone.
+    append(root / "sandbox/seccomp" / "nuclei.json", "\n")
+    again = every_hash(root)
+    assert {key for key in edited if edited[key] != again[key]} == {"infra/nuclei/detect"}
     plain = binding.members("web", "zap", "baseline", {}, root=root)
     assert "seccomp_sha256" not in plain
     profile_key(root, "seccomp", "zap-active")

@@ -822,10 +822,12 @@ UNASKED_FUZZ_REASON = ("the fuzz report holds a record or a check the profile th
 # web_checks hold the four request smuggling checks smugglex ran on
 # one origin (parse.smugglex_json_v1); each names the scheme, address and port smugglex echoed, so the alerts arm, which it shares, holds
 # them to the call's own origin as it holds an alert, in the same words. A WCVS technique result (parse.wcvs_json_v1) names
-# the scheme, host and port WCVS echoed of its one URL, and is held the same way.
+# the scheme, host and port WCVS echoed of its one URL, and is held the same way. nuclei_matches hold what nuclei matched
+# (parse.nuclei_jsonl_v1): a match names no address, so its arm holds it to the foreign check as the probes arm does, and
+# parse.nuclei_check holds it first to a template of the one set the call ran.
 ROUTED_FIELDS = ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms",
                  "canary_documents", "pyrit_turns", "atomic_runs", "signins", "swaps", "upgrades", "confirm_results", "api_endpoints",
-                 "exchanges", "web_checks", "disguised_pages", "workflows", "workflow_variants")
+                 "exchanges", "web_checks", "disguised_pages", "workflows", "workflow_variants", "nuclei_matches")
 # disguised_pages hold the disguised crawl's pages (parse.stealth_crawl_v1), routed since its run arm came,
 # which runs the call behind its recording relay; its records name no address, and stealth_check holds them to the
 # pages the operator typed, in order.
@@ -835,7 +837,7 @@ REFUSED_FIELDS = ("frames",)
 # tests/test_run.py test_every_routed_field_has_a_branch_of_its_own runs every field here as well as ROUTED_FIELDS.
 _BRANCHED = ("pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms", "canary_documents",
              "pyrit_turns", "atomic_runs", "signins", "swaps", "upgrades", "confirm_results", "api_endpoints", "exchanges", "web_checks",
-             "disguised_pages", "workflows", "workflow_variants", "assets")
+             "disguised_pages", "workflows", "workflow_variants", "nuclei_matches", "assets")
 # A frame violation: the reader's message can quote a member name or bytes the tool wrote, so the chain keeps only the
 # reader's reason code (frames.REASONS, or the harness's own `status`).
 OUTPUT_MANIFEST = "output_manifest"
@@ -1045,6 +1047,10 @@ class Result:
     workflows: list[dict[str, Any]] | None = None
     # A variant call's (parse.workflow_variant_v1): the step left out, then each run's records, each naming its run.
     workflow_variants: list[dict[str, Any]] | None = None
+    # What nuclei matched (parse.nuclei_jsonl_v1): kept apart from `assets` too, each
+    # match of a template of the one set the call ran. They hold a template id, a severity, CVE and CWE ids and two
+    # hashes, never a URL, an extracted value or a payload.
+    nuclei_matches: list[dict[str, Any]] | None = None
     # A failure whose full text quotes the tool's output: that text, kept only in the sealed run record, and its code
     # (FOREIGN_ADDRESSES and the rest), which the chain entry carries beside the fixed reason in `reasons`.
     detail: list[str] | None = None
@@ -1703,6 +1709,8 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         **({"web_checks": result.web_checks} if result.web_checks is not None else {}),
         **({"workflows": result.workflows} if result.workflows is not None else {}),
         **({"workflow_variants": result.workflow_variants} if result.workflow_variants is not None else {}),
+        # Only a nuclei call adds what it matched, likewise.
+        **({"nuclei_matches": result.nuclei_matches} if result.nuclei_matches is not None else {}),
         # Only a failure whose full text quotes the tool's output keeps that text, here and never in the chain.
         **({"detail": result.detail} if result.detail else {}),
         # The daemon the call asked before its claim, or None for a call refused before that.
@@ -4208,6 +4216,37 @@ def _lab_bundle(prof: profile.Profile, network: str, extra: dict[str, Any], sche
     return {"bundle": data}
 
 
+def nuclei_count(parser: str, output: bytes) -> dict[str, Any]:
+    """The record's nuclei_requests for a nuclei call, the requests its wrapper counted as sent and as left unanswered, or
+    null for a count it could not make (parse.nuclei_requests), and nothing for any other parser's."""
+    return {"nuclei_requests": parse.nuclei_requests(output)} if parser == "nuclei_jsonl_v1" else {}
+
+
+def nuclei_filed(records: list[dict[str, Any]], named: list[dict[str, Any]], profile_name: str,
+                 requests: dict[str, int] | None) -> tuple[list[dict[str, Any]] | None, list[str], str | None]:
+    """What a nuclei call files, the reasons it gives and the class it fails with, or None for one that is done: from the
+    count of its requests (parse.nuclei_state) and the answers they drew (parse.nuclei_answered). One the target turned away
+    fails as the target's doing, one nobody can judge as the tool's. A match is kept whatever they say. A call that is not
+    whole and matched nothing files no list, neither an empty one nor its summary alone (parse.nuclei_summary), either of
+    which would say the set ran and matched nothing."""
+    state, why = parse.nuclei_state(records, profile_name, requests)
+    told, said = ("whole", None) if requests is None or state == "inconclusive" else parse.nuclei_answered(records, requests)
+    matched = any(not parse.nuclei_summary(record) for record in named)
+    failed = failure.TARGET_CAUSED if told == "turned_away" else failure.TOOL if "inconclusive" in (state, told) else None
+    return named if matched or state == told == "whole" else None, [w for w in (why, said) if w is not None], failed
+
+
+def _file_nuclei(result: Result, extra: dict[str, Any], records: list[dict[str, Any]], named: list[dict[str, Any]], values: dict[str, Any],
+                 call: dict[str, Any]) -> None:
+    """The nuclei_matches arm of _execute, apart from the branch chain as _file_exchanges is. A nuclei match names no address, so
+    the foreign check holds for it as for a probe; _hold_to_call held each to a template of the one set the call ran
+    (parse.nuclei_check). Nor does it name a port, so the record says which origin the call asked."""
+    extra["origin"] = {"scheme": values.get("scheme"), "port": values.get("port")}
+    result.nuclei_matches, result.reasons, failed = nuclei_filed(records, named, str(call.get("profile")), extra["nuclei_requests"])
+    if failed is not None:
+        result.status, extra["failure"], result.failure_class = "failed", "tool_exit", failed
+
+
 def _hold_to_call(field: str, records: list[dict[str, Any]], call: dict[str, Any], prof: profile.Profile, values: dict[str, Any],
                   slots: dict[str, Any], late: dict[str, Any], extra: dict[str, Any], signed_scope: dict[str, Any],
                   summary: tuple[dict[str, Any] | None, str] = (None, "")) -> None:
@@ -4219,6 +4258,9 @@ def _hold_to_call(field: str, records: list[dict[str, Any]], call: dict[str, Any
         # The one record of a call that did what its profile asked, on the document id the harness handed the
         # tool: any other is the tool's word alone, refused as the parser's in fixed words.
         parse.canary_plant_check(records, call.get("profile"), {**slots, **late}.get(profile.CANARY_DOC_SLOT))
+    elif field == "nuclei_matches":
+        # Each match of a template of the set the call's own catalog profile runs; any other is the image's word alone.
+        parse.nuclei_check(records, call.get("profile"))
     elif field == "confirm_results":
         # The one record of the one request, of the call's profile's op. The tool prints no label: the label is held by
         # the command line args_sha256 binds and by the start entry that spent its slot (confirm_once).
@@ -8094,6 +8136,7 @@ def _execute(
             with observe.stage("collect"):
                 said: dict[str, Any] = {}
                 records = sandbox.parse(entry, output, summary=said)
+            extra.update(nuclei_count(entry.name, output))
             _hold_to_call(entry.record_field, records, call, prof, values, slots, late, extra, signed_scope, (said or None, entry.name))
             _hold_tls_to_signed_scheme(entry.record_field, records, call.get("lane"), mcp, ai)
             # The route is decided here, from _BRANCHED and never ROUTED_FIELDS, before the scrub, so a call refused as
@@ -8451,6 +8494,8 @@ def _execute(
                 result.confirm_results = named
             elif entry.record_field in ("api_endpoints", "disguised_pages", "workflows", "workflow_variants") and not foreign:  # none names an address; each held to the call above
                 _file_pages(result, extra, records, named, entry.record_field)
+            elif entry.record_field == "nuclei_matches" and not foreign:
+                _file_nuclei(result, extra, records, named, values, call)
             elif entry.record_field == "exchanges":
                 _file_exchanges(result, extra, records, named, values, call, address)
             elif foreign:

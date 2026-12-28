@@ -1,0 +1,86 @@
+{
+ "8.2.6": {
+  "/": {
+   "body": "<a href=\"/login\">Found</a>.\n\n",
+   "status": 302
+  },
+  "/.well-known/oauth-protected-resource": {
+   "body": "<a href=\"/login\">Found</a>.\n\n",
+   "status": 302
+  },
+  "/api/v1/ping": {
+   "body": "{\"message\":\"Unauthorized\"}\n",
+   "status": 401
+  },
+  "/api/v1/settings": {
+   "body": "{\"message\":\"Unauthorized\"}\n",
+   "status": 401
+  },
+  "/api/v1/version": {
+   "body": "{\"message\":\"Unauthorized\"}\n",
+   "status": 401
+  },
+  "/api/version": {
+   "body": "{\"message\":\"Unauthorized\"}\n",
+   "status": 401
+  },
+  "/health_check": {
+   "body": "<a href=\"/login\">Found</a>.\n\n",
+   "status": 302
+  },
+  "/healthz": {
+   "body": "Ok",
+   "status": 200
+  },
+  "/rest/settings": {
+   "body": "<a href=\"/login\">Found</a>.\n\n",
+   "status": 302
+  },
+  "/sandbox": {
+   "body": "<a href=\"/login\">Found</a>.\n\n",
+   "status": 302
+  }
+ },
+ "8.2.7": {
+  "/": {
+   "body": "<a href=\"/login\">Found</a>.\n\n",
+   "status": 302
+  },
+  "/.well-known/oauth-protected-resource": {
+   "body": "<a href=\"/login\">Found</a>.\n\n",
+   "status": 302
+  },
+  "/api/v1/ping": {
+   "body": "{\"message\":\"Unauthorized\"}\n",
+   "status": 401
+  },
+  "/api/v1/settings": {
+   "body": "{\"message\":\"Unauthorized\"}\n",
+   "status": 401
+  },
+  "/api/v1/version": {
+   "body": "{\"message\":\"Unauthorized\"}\n",
+   "status": 401
+  },
+  "/api/version": {
+   "body": "{\"message\":\"Unauthorized\"}\n",
+   "status": 401
+  },
+  "/health_check": {
+   "body": "<a href=\"/login\">Found</a>.\n\n",
+   "status": 302
+  },
+  "/healthz": {
+   "body": "Ok",
+   "status": 200
+  },
+  "/rest/settings": {
+   "body": "<a href=\"/login\">Found</a>.\n\n",
+   "status": 302
+  },
+  "/sandbox": {
+   "body": "<a href=\"/login\">Found</a>.\n\n",
+   "status": 302
+  }
+ }
+}

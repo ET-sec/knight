@@ -2,7 +2,7 @@
 # Each request below is one row of the agent probe's table, AGENT_PLATFORMS in src/knight/parse.py, which names
 # each row's source and access date; tests/test_nuclei_templates.py holds every request to its row and every row
 # to a request. GET only, redirects off, at the target's root URL alone, no payload and no other protocol.
-# Idle: no profile names this set and nothing runs it. It has never been executed (LIMITATIONS.md).
+# The detect profile (profiles/infra/nuclei.detect.yaml) runs this set.
 id: knight-agent-mcp-endpoint
 info:
   name: "OAuth protected resource metadata (mcp-endpoint) fingerprint"

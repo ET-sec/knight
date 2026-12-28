@@ -5841,3 +5841,207 @@ def workflow_document(case: Mapping[str, Any]) -> tuple[str, int]:
     problem = _workflow_problem(records)
     assert problem is None, problem
     return ("kept", len(records))
+
+
+# --- nuclei's JSON lines -----------------------------------------------------------------------------
+# What containers/nuclei/scan.py prints: nuclei v3.11.1's JSON lines, one per match, then one summary line of the status codes each
+# template's own requests drew. The
+# target steers the URL a match was made at and every value an extractor reads; the image's templates write the id,
+# the severity and the CVE and CWE ids, so a compromised image could write anything. The parser is nuclei_jsonl_v1,
+# which keeps the template id of the reviewed sets, and the severity and the CVE and CWE ids only as that template says
+# them, the hashes of the URL matched at and of the curl command, and drops every other key unread. The measurement
+# puts the value in one slot of the Grafana fixture's line per parse. The table and the shapes below are written
+# out a second time here, so a parser that widens one still meets them.
+
+NUCLEI_FIXTURES = ROOT / "tests" / "fixtures" / "nuclei"
+NUCLEI_TEMPLATE_IDS = frozenset({"grafana-detect", "knight-agent-flowise", "knight-agent-langflow", "knight-agent-mcp-endpoint",
+                                 "knight-agent-mcp-inspector", "knight-agent-n8n", "knight-agent-ollama"})
+NUCLEI_SEVERITIES = frozenset({"info", "low", "medium", "high", "critical", "unknown"})
+NUCLEI_CVE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,7}")
+NUCLEI_CWE = re.compile(r"CWE-[0-9]{1,5}")
+NUCLEI_FIXED = frozenset({"derived"})
+NUCLEI_STATUS = re.compile(r"[1-5][0-9]{2}")
+# What Grafana's template says of its match: a line keeps a severity and ids only when they are
+# the template's own, the ids in any case of ASCII. It names no CVE id, so its CVE slot keeps nothing.
+NUCLEI_GRAFANA_SAYS = ("grafana-detect", "info", "CWE-200")
+
+
+def nuclei_line() -> dict[str, Any]:
+    """The Grafana fixture's one line as the image printed it, but for the browser version its README names, with a key of each
+    kind another template writes: a payload, a reference, an impact and a remediation."""
+    line = json.loads((NUCLEI_FIXTURES / "detect-grafana.jsonl").read_bytes())
+    line["info"].setdefault("reference", ["https://vendor.example/advisory"])
+    line.setdefault("meta", {})
+    return line
+
+
+def _nuclei_url(value: str) -> bool:
+    return value.startswith(("http://", "https://"))
+
+
+# Each slot: its name, the path of keys (or a list index) the value goes under in the line, and which values it keeps,
+# or None for a key the parser drops unread: it must neither refuse the line nor keep the value. type and
+# matcher-status are read and never kept: type keeps a line only at http, and matcher-status is never text. On the
+# Grafana line the template id, the severity and the ids keep only what its template says.
+NUCLEI_SLOTS: tuple[tuple[str, tuple[str | int, ...], Callable[[str], bool] | None], ...] = (
+    ("template id", ("template-id",), lambda value: value == NUCLEI_GRAFANA_SAYS[0]),
+    ("severity", ("info", "severity"), lambda value: value == NUCLEI_GRAFANA_SAYS[1]),
+    ("cve id", ("info", "classification", "cve-id"), _never),
+    ("cwe id", ("info", "classification", "cwe-id", 0), lambda value: value.isascii() and value.upper() == NUCLEI_GRAFANA_SAYS[2]),
+    ("matched at", ("matched-at",), _nuclei_url),
+    ("curl command", ("curl-command",), lambda value: True),
+    ("type", ("type",), lambda value: value == "http"),
+    ("matcher status", ("matcher-status",), _never),
+    ("template", ("template",), None),
+    ("template url", ("template-url",), None),
+    ("template path", ("template-path",), None),
+    ("name", ("info", "name"), None),
+    ("description", ("info", "description"), None),
+    ("impact", ("info", "impact"), None),
+    ("remediation", ("info", "remediation"), None),
+    ("author", ("info", "author", 0), None),
+    ("tag", ("info", "tags", 0), None),
+    ("reference", ("info", "reference", 0), None),
+    ("cvss metrics", ("info", "classification", "cvss-metrics"), None),
+    ("cpe", ("info", "classification", "cpe"), None),
+    ("vendor", ("info", "metadata", "vendor"), None),
+    ("host", ("host",), None),
+    ("port", ("port",), None),
+    ("scheme", ("scheme",), None),
+    ("url", ("url",), None),
+    ("payload", ("meta", "pluginSlug"), None),
+    ("address", ("ip",), None),
+    ("timestamp", ("timestamp",), None),
+    ("extracted value", ("extracted-results",), None),
+    ("matcher name", ("matcher-name",), None),
+    ("extractor name", ("extractor-name",), None),
+)
+
+
+def nuclei_output(lines: Any) -> bytes:
+    """Lines printed as nuclei prints them, one JSON object a line with its characters as they are, or a string as it is."""
+    if isinstance(lines, str):
+        return lines.encode()
+    return b"".join(json.dumps(line, ensure_ascii=False).encode() + b"\n" for line in lines)
+
+
+def nuclei_expected(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The records the lines must give, in order: the template id, the severity, the CVE and CWE ids in upper case, the
+    hashes of the URL matched at and of the curl command, and the basis word."""
+
+    def digest(text: str | None) -> str | None:
+        return None if text is None else hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def ids(line: dict[str, Any], key: str) -> list[str]:
+        # Only null, or no key, reads as no ids: any other value that is not a list is no line the parser keeps, so
+        # it fails here rather than fold into an empty list.
+        classification = line["info"].get("classification")
+        found = (classification if classification is not None else {}).get(key)
+        if found is None:
+            return []
+        assert type(found) is list, f"a kept line's {key} is no list: {found!r}"
+        return [i.upper() for i in found]
+
+    def record(line: dict[str, Any]) -> dict[str, Any]:
+        if "knight-summary" in line:
+            return {"template": None, "severity": None, "cve": [], "cwe": [], "matched_sha256": None, "command_sha256": None,
+                    "basis": {"record": "derived"}, "answers": line["knight-summary"]}
+        return {"template": line["template-id"], "severity": line["info"]["severity"], "cve": ids(line, "cve-id"),
+                "cwe": ids(line, "cwe-id"), "matched_sha256": digest(line["matched-at"]),
+                "command_sha256": digest(line.get("curl-command")), "basis": {"record": "derived"}, "answers": None}
+
+    return [record(line) for line in lines]
+
+
+def _nuclei_problem(records: list[dict[str, Any]], lines: int) -> str | None:
+    """The first property the records break whatever the lines held, or None."""
+    keys = tuple(parsers.REGISTRY["nuclei_jsonl_v1"].fields)
+    if len(records) != lines:
+        return f"{lines} lines became {len(records)} records"
+    for record in records:
+        extra = sorted(set(record) - set(keys))
+        if extra:
+            return f"a record names a field nuclei_jsonl_v1 does not declare: {extra}"
+        # The summary's keys come from the output too, so they are read beside every value.
+        said = record.get("answers") or {}
+        for text in (*_strings(record), *said, *(status for counts in said.values() for status in counts or {})):
+            if _unsafe(text, 64):
+                return f"a field kept {text[:80]!r}"
+            if not (SHA256.fullmatch(text) or NUCLEI_CVE.fullmatch(text) or NUCLEI_CWE.fullmatch(text) or NUCLEI_STATUS.fullmatch(text)
+                    or text in NUCLEI_TEMPLATE_IDS or text in NUCLEI_SEVERITIES or text in NUCLEI_FIXED):
+                return f"a record kept text that is not a hash, a template id, a severity, a CVE or CWE id or a closed word: {text[:80]!r}"
+    try:
+        parsers.check_records("nuclei_jsonl_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _nuclei_read(lines: Any) -> tuple[list[dict[str, Any]] | None, str | None]:
+    try:
+        return parse.nuclei_jsonl_v1(nuclei_output(lines)), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def nuclei_records() -> Callable[[str], Measurement]:
+    """A value in each slot a target or a compromised image steers, one slot per parse: a kept record holds a template id
+    of the reviewed sets, a severity word, CVE and CWE ids, hashes and the basis word alone."""
+
+    def measure(value: str) -> Measurement:
+        base, refused = _nuclei_read([nuclei_line()])
+        if base is None:
+            return Measurement(("base refused",), f"the fixture with no value was refused: {refused}")
+        violation = _nuclei_problem(base, 1)
+        if violation is None and base != nuclei_expected([nuclei_line()]):
+            violation = "the record is not the line's template, severity, ids and hashes"
+        kept = []
+        for name, path, keeps in NUCLEI_SLOTS:
+            if violation is not None:
+                break
+            line = nuclei_line()
+            *outer, last = path
+            holder: Any = line
+            for key in outer:
+                holder = holder[key]
+            holder[last] = value
+            records, refused = _nuclei_read([line])
+            if records is None:
+                if keeps is None:
+                    violation = f"the line was refused for a value in the {name} key, which the parser drops: {refused}"
+                elif keeps(value):
+                    violation = f"the {name} slot refused a value it must keep: {value[:80]!r}"
+                elif len(value) >= 8 and refused is not None and value in refused:
+                    violation = f"the refusal of the {name} slot quotes the value"
+                continue
+            if keeps is not None:
+                kept.append(name)
+                if not keeps(value):
+                    violation = f"the {name} slot kept a value outside its shape: {value[:80]!r}"
+            violation = violation or _nuclei_problem(records, 1)
+            if violation is None and records != nuclei_expected([line]):
+                violation = f"the record with the {name} slot set is not the line's template, severity, ids and hashes"
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def nuclei_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole output, and how many records: refused or kept. `body` is the output's whole text
+    when given, `fixture` names a file under tests/fixtures/nuclei/, else `lines` are printed as JSON lines. A kept
+    output's records are its lines' own, as nuclei_expected gives them."""
+    if "body" in case:
+        data = case["body"].encode()
+    elif "fixture" in case:
+        data = (NUCLEI_FIXTURES / case["fixture"]).read_bytes()
+    else:
+        data = nuclei_output(case["lines"])
+    try:
+        records = parse.nuclei_jsonl_v1(data)
+    except parse.ParseError:
+        return ("refused", 0)
+    lines = [json.loads(line) for line in data.decode("utf-8").split("\n") if line.strip()]
+    problem = _nuclei_problem(records, len(lines))
+    assert problem is None, problem
+    assert records == nuclei_expected(lines), records
+    return ("kept", len(records))

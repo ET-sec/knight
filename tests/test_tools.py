@@ -210,7 +210,7 @@ def test_every_catalog_tool_says_where_it_comes_from():
 def test_the_tools_index_says_which_tools_and_lanes_run_today_as_the_catalog_has_it():
     """docs/tools/README.md set nmap, which runs, beside Metasploit and tshark, which do not, with no word on which is
     which. Its two tables say yes only for a tool the gate may allow and Knight holds a profile to run, and for a lane
-    with one such tool. A tool the gate allows and knight run refuses, such as nuclei, is a no. A tool whose every profile
+    with one such tool. A tool the gate allows and knight run refuses, such as tshark, is a no. A tool whose every profile
     is exploit class web work or a browser runs on knight-net alone, which reaches only the practice lab while
     run.NET_OFF_LAB_SHOWN is False, so its row says that."""
     page = (ROOT / "docs" / "tools" / "README.md").read_text(encoding="utf-8")
@@ -226,7 +226,7 @@ def test_the_tools_index_says_which_tools_and_lanes_run_today_as_the_catalog_has
         return held if on_net else "yes"
 
     runs = {r["tool"]: says(r) for r in rows}
-    assert runs["nmap"] == runs["zap"] == runs["signin"] == "yes" and runs["smugglex"] == runs["playwright"] == held and runs["nuclei"] == runs["tshark"] == "no" and runs["stealth"] == "yes, on the practice lab only"
+    assert runs["nmap"] == runs["zap"] == runs["signin"] == runs["nuclei"] == "yes" and runs["smugglex"] == runs["playwright"] == held and runs["tshark"] == "no" and runs["stealth"] == "yes, on the practice lab only"
 
     def cells(head):
         assert page.count(head) == 1, head
@@ -402,33 +402,26 @@ def test_knight_tools_list_names_a_grandfathered_tools_milestone(capsys, monkeyp
     assert rows["playwright"]["grandfathered"] == "M4" and rows["nmap"]["grandfathered"] is None
 
 
-# nuclei stays idle. Its image folder is pinned and only the tool freshness job builds
-# it; the catalog keeps it grandfathered until M6, so knight run refuses a call to it before the gate is asked, no
-# profile runs it, the advisor's menu leaves it out and knight tools build builds nothing for it. Passes before and
-# after the folder arrives, and for the grandfather list: a loadable profile is handed in, so the profile is not what
-# refuses it.
-def test_nuclei_is_still_refused_by_knight_run_and_left_out_of_the_menu(verified, home, docker, monkeypatch, capsys):  # noqa: F811 - fixtures
-    assert tools.catalog()["nuclei"]["grandfathered"] == "M6" and "nuclei" in tools.grandfathered()
-    nmap = profile.load("scout", "nmap")
+# nuclei's detect has its profile file, so its grandfathered key is off and a call reaches the gate (here a gate that refuses, so
+# no container starts). The two sets that do more than look are planned: with no profile file, knight run refuses a call of either
+# before the gate is asked. The advisor proposes none of the three, since advisor.NOT_ON_MENU names nuclei.
+def test_nucleis_detect_reaches_the_gate_and_its_two_planned_sets_never_do(verified, home, docker, monkeypatch, capsys):  # noqa: F811 - fixtures
+    assert "grandfathered" not in tools.catalog()["nuclei"] and "nuclei" not in tools.grandfathered()
+    asked = []
     with monkeypatch.context() as patched:
-        patched.setattr(run.profile, "load", lambda *a, **k: nmap)
-        patched.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("nuclei reached the gate"))
+        patched.setattr(run.gate, "ask", lambda call, s, **k: asked.append(call["profile"]) or run.gate.Decision(False, ["refused by the test"]))
         for name in ("detect", "default-logins", "kev-verify"):
-            call = dict(SCAN, lane="infra", tool="nuclei", profile=name)
-            result = run.execute(call, verified[0], verified[2], dry_run=True)
-            assert result.status == "refused" and result.record is None
-            assert result.reasons == ["'nuclei' is on the catalog's grandfather list, which knight run refuses until "
-                                      "the milestone that builds its lane takes it off"]
-    assert docker.calls == []
-    assert not any(m["tool"] == "nuclei" for m in advisor.menu())
-    assert "nuclei" not in tools.folders()
+            call = dict(SCAN, run_id=f"n-{name}", lane="infra", tool="nuclei", profile=name, inputs={"scheme": "http", "port": 3000})
+            result = run.execute(call, verified[0], verified[2])
+            assert result.status == "refused" and len(result.reasons) == 1, result.reasons
+            assert ("refused by the test" if name == "detect" else f"nuclei.{name}.yaml") in result.reasons[0], result.reasons
+    assert asked == ["detect"] and not any("--set" in argv for argv in docker.argvs)
+    assert "nuclei" in advisor.NOT_ON_MENU and not any(m["tool"] == "nuclei" for m in advisor.menu())
+    # Its folder is a third-party one: knight tools install builds its image, and knight tools build leaves it to that.
+    assert "nuclei" in tools.folders() and "nuclei" in tools.third_party()
     assert cli.main(["tools", "list", "--json"]) == 0
     row = {r["tool"]: r for r in json.loads(capsys.readouterr().out)}["nuclei"]
-    assert (row["grandfathered"], row["runnable"], row["builds"], row["wrapper"]) == ("M6", [], [], None)
-    assert cli.main(["tools", "list"]) == 0
-    lines = capsys.readouterr().out.splitlines()
-    at = next(i for i, line in enumerate(lines) if line.startswith("nuclei "))
-    assert lines[at + 1].split() == ["runs", "as:", "grandfathered", "until", "M6;", "knight", "run", "refuses", "it"]
+    assert (row["grandfathered"], row["runnable"], row["builds"], row["wrapper"]) == (None, ["infra/nuclei/detect"], ["nuclei"], "nuclei/")
 
 
 def test_the_holder_image_is_in_the_harness_image_scan_coverage():

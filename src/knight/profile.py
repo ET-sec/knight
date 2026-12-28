@@ -494,6 +494,19 @@ MAX_ATLAS_IDS = 16
 ATLAS_LANES = frozenset({"ai", "mcp"})
 
 
+# The reviewed template sets of nuclei's image, one folder each under containers/nuclei/templates/: detect alone,
+# the same containers/nuclei/scan.py runs and the build's Go screen, containers/nuclei/screen/, reads (tests/test_nuclei_folder.py holds
+# the three lists equal).
+# The gate classes a nuclei call by its catalog profile and never reads the argv, so a nuclei profile is the catalog
+# profile of its own name and runs that set alone (_validate_nuclei): a scan class profile never runs an exploit set.
+NUCLEI_TOOL = ("infra", "nuclei")
+NUCLEI_SETS = ("detect",)
+NUCLEI_SET_FLAG = "--set"
+# The image's wrapper (containers/nuclei/scan.py), the one reader of NUCLEI_SET_FLAG: a profile that ran nuclei itself could name
+# another set with nuclei's own -t, whatever --set it kept.
+NUCLEI_WRAPPER = "/opt/knight/scan.py"
+
+
 class ProfileError(Exception):
     """The profile is missing or unsafe, or the call's inputs do not fit it."""
 
@@ -1341,6 +1354,7 @@ def validate(data: Any, lane: str, tool: str) -> None:
     if data.get("binary") == APIMAP_BINARY and not _names_pages(data):
         raise ProfileError("a profile that runs the browser API mapper names its page list ({" + API_MAP_PAGES_SLOT
                            + "}), so it runs behind the recording relay")
+    _validate_nuclei(data, lane, tool)
     slots_ok = (KNOWN_SLOTS | {f"inputs.{k}" for k in specs} | ({BROKER_SLOT} if "broker" in data else set())
                 | (PROXY_SLOTS if "proxy" in data else set())) - _refused_account_slots(data, lane)
     for argv in templates:
@@ -1487,6 +1501,34 @@ def _account_slot(m: re.Match[str] | None, arg: str, slots_ok: set[str]) -> re.M
     if m and m.group(1) in ACCOUNT_SLOTS - slots_ok:
         raise ProfileError(f"slot {arg} is filled only for a web lane profile that takes its key on standard input")
     return m
+
+
+def _validate_nuclei(data: dict[str, Any], lane: str, tool: str) -> None:
+    """A nuclei profile (NUCLEI_TOOL) is the catalog profile of one of NUCLEI_SETS, and runs that set alone: it runs the
+    image's wrapper (NUCLEI_WRAPPER), the one reader of the set flag; each of its argument templates names
+    NUCLEI_SET_FLAG exactly once, followed by its catalog profile; and the arguments a family or a set input adds
+    (family_args, argv_when_set) name the flag never, so no call to a scan class profile reaches an exploit set. A flag
+    counts in any spelling of dashes, as the wrapper's own reader would see one."""
+    if (lane, tool) != NUCLEI_TOOL:
+        return
+    name = data.get("catalog_profile")
+    if name not in NUCLEI_SETS:
+        raise ProfileError(f"a nuclei profile is the catalog profile of one of its template sets {list(NUCLEI_SETS)}, not {name!r}")
+    if data.get("binary") != NUCLEI_WRAPPER:
+        raise ProfileError(f"a nuclei profile runs the image's wrapper {NUCLEI_WRAPPER}, the one reader of {NUCLEI_SET_FLAG}, not {data.get('binary')!r}")
+    flag = NUCLEI_SET_FLAG.lstrip("-")
+
+    def at(argv: Any) -> list[int]:
+        return [i for i, a in enumerate(argv) if isinstance(a, str) and a.split("=", 1)[0].lstrip("-") == flag] if isinstance(argv, list) else []
+
+    for argv in data["argv_by_profile"].values():
+        found = at(argv)
+        if len(found) != 1 or argv[found[0]] != NUCLEI_SET_FLAG or found[0] + 1 >= len(argv) or argv[found[0] + 1] != name:
+            raise ProfileError(f"every argument template of a nuclei profile names {NUCLEI_SET_FLAG} once, followed by its catalog profile {name}")
+    added = [*(data.get("family_args") or {}).values(), *(data.get("argv_when_set") or {}).values()] if all(
+        isinstance(data.get(k) or {}, dict) for k in ("family_args", "argv_when_set")) else []
+    if any(at(extra) for extra in added):
+        raise ProfileError(f"a nuclei profile names {NUCLEI_SET_FLAG} only in its argument templates, never in family_args or argv_when_set")
 
 
 def _validate_attack(ids: Any) -> None:
