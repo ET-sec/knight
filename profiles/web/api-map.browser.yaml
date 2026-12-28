@@ -8,8 +8,9 @@
 # loads browse.py beside it for the same walls: Chromium's own sandbox on by
 # name, the one-origin launch switches and dead proxy rule, the target
 # tripwire, the request cap and the watchdog, in a fresh context. The catalog
-# marks the profile as a browser (browser_profiles), so the gate runs it only
-# on knight-net, in the web lane, under sandbox/seccomp/browser.json and runc.
+# marks the profile as a browser (browser_profiles), which runs only on
+# knight-net, in the web lane, under sandbox/seccomp/browser.json and runc,
+# and the gate refuses it until its live test has passed (proposed_profiles).
 #
 # The pages are the harness's own and the profile has no input for them: the
 # same-origin page paths of every finished scrapling fetch of this engagement
@@ -28,11 +29,9 @@
 # credential, a body or any method but GET before it dials (sandbox/proxy/relay.py,
 # given run.API_MAP_MARKERS, held equal to apimap.markers). The run loop
 # refuses a call before the gate for https (run.RELAY_HTTPS), a target the
-# relay cannot name (run.RELAY_NAME_REFUSED), a Mac's knight-net
-# (run.RELAY_KNIGHT_NET_UNMEASURED) and no relay image (run.RELAY_NOT_INSTALLED),
-# holds one past the gate on a knight-net daemon that does not say it runs
-# rootful with no user namespace remap (run.relay_held), and runs every
-# other behind its relay.
+# relay cannot name (run.RELAY_NAME_REFUSED) and no relay image
+# (run.RELAY_NOT_INSTALLED), holds one past the gate on a daemon of no listed
+# shape (run.relay_held), and runs every other behind its relay.
 id: api-map.browser
 tool: api-map
 lane: web

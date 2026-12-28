@@ -311,6 +311,7 @@ jobs:
           python -m pytest -q -n auto --dist worksteal --durations=30
           tests/injection/test_advisor_attacks.py
           tests/injection/test_required_checks.py
+          tests/live/test_api_map_live.py
           tests/live/test_isolation_live.py
           tests/live/test_m3b_retest.py
           tests/live/test_m5_exit.py
@@ -2071,8 +2072,8 @@ jobs:
           sudo grep "listening on" "$dir/tcpdump.log"
           echo "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"
       # The live modules this job took: the guard's live counts from lab-2, ZAP's callback scan from lab-4 and the staging lab's
-      # live test of smugglex and the Web Cache Vulnerability Scanner from lab-5.
-      - name: Live tests against the bundled lab, the staging smuggle and cache, callback scan and guard count tests
+      # live test of smugglex and the Web Cache Vulnerability Scanner from lab-5; and the static API map's own.
+      - name: Live tests against the bundled lab, the staging smuggle and cache, callback scan, guard count and static API map tests
         env:
           PYTHONPATH: src
           KNIGHT_LAB_TESTS: "1"
@@ -2084,6 +2085,7 @@ jobs:
           timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/live/test_guard_counts_live.py
           tests/live/test_zap_oast_live.py
           tests/live/test_smuggle_cache_live.py
+          tests/live/test_api_map_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a

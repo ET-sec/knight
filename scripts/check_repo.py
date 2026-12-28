@@ -557,8 +557,8 @@ def _written_merges(text: str) -> list[str]:
 
 
 # The one extra build folder each listed in_house tool may name beside its code folder:
-# api-map's browser profile builds from the browser image folder, containers/browser/, so its one row, its proposed
-# status, the graph's channel, the reader rule and the admission tripwire stay keyed on api-map. A closed list, never a
+# api-map's browser profile builds from the browser image folder, containers/browser/, so its one row, its
+# status, the graph's channel, the reader rule and admission's refusal stay keyed on api-map. A closed list, never a
 # general permission: any other in_house tool naming another folder, or api-map naming any folder but this one, is
 # still refused as not its code folder.
 IN_HOUSE_EXTRA_BUILDS = frozenset({("api-map", "browser")})

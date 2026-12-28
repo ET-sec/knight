@@ -15,7 +15,8 @@
    whole submission. The fields only the harness sets are dropped as run.py drops them, and so is any `call_id`, so a
    caller never chooses the id its call runs under. The call's own `approval` stays: the dispatcher hands it to
    `run.execute` as the call's approval, as `knight run --calls` does.
-3. A call whose profile replays a finding (`needs_reader`): its finding is sealed, and knightd holds no passphrase.
+3. A call whose profile replays a finding or maps an origin's scripts or pages (`needs_reader`): the finding, or the
+   crawl records its list comes from, are sealed, and knightd holds no passphrase.
 4. The engagement: closed (`closed`) or halted (`halted`), then the signed window (`window_closed`), read from the
    scope once it verified.
 5. The files (`file_refused`): before anything reads the scope, its signature and passkey files, the public key or
@@ -197,14 +198,14 @@ def check_call(n: int, call: Any) -> tuple[dict[str, Any] | None, str | None]:
     return kept, None
 
 
-def replays(call: dict[str, Any], seen: dict[tuple[Any, Any, Any], bool]) -> bool:
-    """Whether the call's profile replays a finding, read as run.replay_reader reads it. A profile that does not load
-    is left to run.execute, which refuses it."""
+def needs_reader(call: dict[str, Any], seen: dict[tuple[Any, Any, Any], bool]) -> bool:
+    """Whether the call's profile replays a finding or maps an origin's scripts or pages, read as run.replay_reader
+    reads it. A profile that does not load is left to run.execute, which refuses it."""
     key = (call.get("lane"), call.get("tool"), call.get("profile") or None)
     if key not in seen:
         try:
             prof = profile.load(call["lane"], call["tool"], catalog_profile=call.get("profile") or None)
-            seen[key] = run.replays(prof)
+            seen[key] = run.replays(prof) or run.maps_origin(prof)
         except (KeyError, TypeError, profile.ProfileError):
             seen[key] = False
     return seen[key]
@@ -491,9 +492,9 @@ def submit(request: Any, client: dict[str, Any], commit: CommitService, now: dat
     if shapes:
         return check.answer(shapes)
     seen: dict[tuple[Any, Any, Any], bool] = {}
-    readers = [Refusal("needs_reader", f"call {n} replays a finding from the engagement's sealed evidence, and knightd "
-                       "holds no passphrase to read it; run it in the foreground with knight run", n)
-               for n, call in enumerate(kept) if replays(call, seen)]
+    readers = [Refusal("needs_reader", f"call {n} replays a finding or maps an origin from the engagement's sealed "
+                       "evidence, and knightd holds no passphrase to read it; run it in the foreground with knight run", n)
+               for n, call in enumerate(kept) if needs_reader(call, seen)]
     if readers:
         return check.answer(readers[:MAX_NAMED])
     engagement = kept[0]["engagement"]

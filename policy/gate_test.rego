@@ -456,21 +456,9 @@ test_scrapling_has_no_stealth_profile_yet if not allowed(object.union(scrapling,
 
 test_scrapling_stays_in_the_web_lane if not allowed(object.union(scrapling, {"lane": "scout", "profile": "fetch"}))
 
-# The static API mapper. Its row enters proposed, as every new tool does, so the gate refuses it until
-# its status is current; with the row current its one profile is recon in the web lane on one port, like a crawl.
+# The API mapper on its real catalog row: its static profile is recon in the web lane on one port, like a crawl, and its
+# browser profile is a scan the gate holds back until its live test has passed.
 api_map := object.union(recon, {"lane": "web", "tool": "api-map", "profile": "static", "egress_port": 3000})
-
-api_map_current := object.union(
-	data.catalog.tools,
-	{"api-map": object.union(data.catalog.tools["api-map"], {"status": "current"})},
-)
-
-allowed_current(i) if {
-	gate.allow with input as i
-		with data.scope as scope
-		with time.now_ns as noon
-		with data.catalog.tools as api_map_current
-}
 
 test_api_map_is_static_recon_and_browser_scan_on_one_port if {
 	data.catalog.tools["api-map"].profiles == {"static": "recon", "browser": "scan"}
@@ -479,32 +467,48 @@ test_api_map_is_static_recon_and_browser_scan_on_one_port if {
 	data.catalog.tools["api-map"].lanes == ["web"]
 }
 
-test_api_map_is_refused_while_its_row_is_proposed if {
-	data.catalog.tools["api-map"].status == "proposed"
-	not allowed(api_map)
+test_api_map_static_runs_on_its_current_row if {
+	data.catalog.tools["api-map"].status == "current"
+	allowed(api_map)
 }
 
-test_api_map_static_runs_once_its_row_is_current if allowed_current(api_map)
+test_api_map_needs_its_profile if not allowed(object.remove(api_map, ["profile"]))
 
-test_api_map_needs_its_profile if not allowed_current(object.remove(api_map, ["profile"]))
+test_api_map_has_no_other_profile if not allowed(object.union(api_map, {"profile": "crawl", "daemon": "knight-net"}))
 
-test_api_map_has_no_other_profile if not allowed_current(object.union(api_map, {"profile": "crawl", "daemon": "knight-net"}))
-
+# The browser profile waits for its own live test on the tool's current row (proposed_profiles), so the gate refuses it
+# on every daemon, knight-net included, signed or not, while the static profile runs.
 api_map_browser := object.union(api_map, {"profile": "browser", "daemon": "knight-net"})
 
-test_api_map_browser_runs_on_knight_net_once_its_row_is_current if allowed_current(api_map_browser)
+held_browser := "tool \"api-map\" holds its profile \"browser\" back as proposed: its live test has not passed yet, so the gate refuses it"
 
-# On the shipped mark: the browser profile on the lanes daemon is refused with the browser reason alone.
-test_api_map_browser_on_the_lanes_daemon_is_refused_by_the_real_mark if {
-	call := object.union(api_map_browser, {"daemon": "lanes"})
-	not allowed_current(call)
-	r := gate.deny with input as call with data.scope as scope with time.now_ns as noon with data.catalog.tools as api_map_current
-	r == {"api-map/browser drives a browser, which runs only on knight-net and only in the web lane; the harness reports daemon lanes"}
+test_api_map_browser_is_held_on_its_current_row_while_static_runs if {
+	data.catalog.tools["api-map"].status == "current"
+	data.catalog.tools["api-map"].proposed_profiles == ["browser"]
+	allowed(api_map)
+	not allowed(api_map_browser)
+	held_browser in reasons(api_map_browser)
 }
 
-test_api_map_stays_in_the_web_lane if not allowed_current(object.union(api_map, {"lane": "ai"}))
+# With the hold lifted the same call passes, so the hold is what refuses it.
+test_api_map_browser_is_refused_by_its_hold_alone_on_knight_net if {
+	gate.allow with input as api_map_browser
+		with data.scope as scope
+		with time.now_ns as noon
+		with data.catalog.tools["api-map"].proposed_profiles as null
+}
 
-test_api_map_needs_its_one_port if not allowed_current(object.remove(api_map, ["egress_port"]))
+# On the lanes daemon the browser reason stands beside the held one.
+test_api_map_browser_on_the_lanes_daemon_is_refused_by_the_real_mark if {
+	call := object.union(api_map_browser, {"daemon": "lanes"})
+	not allowed(call)
+	"api-map/browser drives a browser, which runs only on knight-net and only in the web lane; the harness reports daemon lanes" in reasons(call)
+	held_browser in reasons(call)
+}
+
+test_api_map_stays_in_the_web_lane if not allowed(object.union(api_map, {"lane": "ai"}))
+
+test_api_map_needs_its_one_port if not allowed(object.remove(api_map, ["egress_port"]))
 
 test_caller_cannot_set_class if not allowed(object.union(zap, {"profile": "active", "class": "scan"}))
 

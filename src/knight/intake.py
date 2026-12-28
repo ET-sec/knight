@@ -113,8 +113,8 @@ FIXED_TEXT: dict[str, str] = {
     "rootful_not_allowed": "knightd runs no call with allow_rootful; the operator runs it in the foreground",
     "path_not_absolute": "the scope, the public key and the batch approval are sent as absolute paths",
     "shape": "this call is not one knightd takes",
-    "needs_reader": "this call replays a finding from sealed evidence, which knightd cannot read; the operator runs it "
-                    "in the foreground",
+    "needs_reader": "this call replays a finding or maps an origin from sealed evidence, which knightd cannot read; "
+                    "the operator runs it in the foreground",
     "closed": "the engagement is closed and takes no call",
     "halted": "the engagement is halted; the operator lifts a halt with knight resume",
     "window_closed": "the engagement window is not open",

@@ -128,3 +128,5 @@ install_seconds = 630.32
 "tests/live/test_guard_counts_live.py" = 103.809
 "tests/live/test_zap_oast_live.py" = 236.706
 "tests/live/test_smuggle_cache_live.py" = 476.722
+# A projection: a crawl of up to 50 pages, the mapper's image build and one map. The first run's measured number replaces it.
+"tests/live/test_api_map_live.py" = 150.0

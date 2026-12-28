@@ -560,6 +560,10 @@ def _refusals(jobs: list[dict[str, Any]], verified_scope: dict[str, Any]) -> lis
     return wrong
 
 
+NEEDS_READER = ("its profile reads the engagement's sealed evidence (a replay or an API map), which knight ci opens no "
+                "reader for; run it with knight run")
+
+
 def _profile_refusal(job: dict[str, Any], target: str) -> str | None:
     """Why the run loop would refuse the job's lane, profile or inputs (run._execute), asked with the same profile code
     before any call; None when it would take them. The run loop records such a refusal as coverage, so without this a
@@ -572,6 +576,10 @@ def _profile_refusal(job: dict[str, Any], target: str) -> str | None:
         return "inputs is not a mapping of input names to values"
     try:
         loaded, _, _ = profile.read(lane, str(tool), catalog_profile=prof or None)
+        # A replay or an API map reads the engagement's sealed evidence through the reader the command opens, and
+        # knight ci hands its calls none, so the run loop would refuse each one as Knight's own fault.
+        if runner.replays(loaded) or runner.maps_origin(loaded):
+            return NEEDS_READER
         loaded.values(inputs)
         loaded.egress_port(inputs)
         loaded.argv(inputs, {"target": target})
