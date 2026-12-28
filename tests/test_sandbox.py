@@ -1612,6 +1612,23 @@ def _hostile():
         doc = json.loads(json.dumps(twice))
         doc["skipped"]["steps"][1]["type"] = value
         variant_docs.append(json.dumps(doc).encode())
+    # nuclei's JSON lines: each value goes in the Grafana line's extracted results, payload, URL matched
+    # at, curl command and template name, which the parser drops unread or keeps only as a hash, and in its template id
+    # and severity, which it refuses unless the value is one of their closed words.
+    nuclei = json.loads((FIXTURES / "nuclei" / "detect-grafana.jsonl").read_text(encoding="utf-8"))
+    nuclei_docs = []
+    for value in fields:
+        line = json.loads(json.dumps(nuclei))
+        line["extracted-results"], line["meta"] = [value], {"payload": value}
+        line["matched-at"], line["curl-command"], line["info"]["name"] = f"http://{value}", value, value
+        nuclei_docs.append(json.dumps(line, ensure_ascii=False).encode() + b"\n")
+        for path in (("template-id",), ("info", "severity")):
+            line = json.loads(json.dumps(nuclei))
+            holder = line
+            for key in path[:-1]:
+                holder = holder[key]
+            holder[path[-1]] = value
+            nuclei_docs.append(json.dumps(line, ensure_ascii=False).encode() + b"\n")
     return {
         "nmap_xml_v1": [mutate.nmap_document(approved, value) for value in fields] + [d.encode() for d in banners["documents"]],
         "naabu_json_v1": [json.dumps({"ip": value, "port": 80, "protocol": "tcp"}).encode() + b"\n" for value in fields],
@@ -1650,6 +1667,7 @@ def _hostile():
         "stealth_crawl_v1": stealth_docs,
         "workflow_v1": workflow_docs,
         "workflow_variant_v1": variant_docs,
+        "nuclei_jsonl_v1": nuclei_docs,
     }
 
 
@@ -1695,7 +1713,7 @@ def _samples():
              "agent_platform_v1": "agent_probe/*.jsonl", "callback_v1": "verify/*.jsonl", "canary_plant_v1": "canary_plant/*.json",
              "pyrit_attack_v1": "pyrit/*.jsonl", "invoke_atomic_v1": "invoke-atomic/*.jsonl", "confirm_v1": "confirm/*.json",
              "smugglex_json_v1": "smugglex/*.json", "wcvs_json_v1": "wcvs/*.json", "workflow_v1": "workflow/*.json",
-             "workflow_variant_v1": "workflow_variant/*.json"}
+             "workflow_variant_v1": "workflow_variant/*.json", "nuclei_jsonl_v1": "nuclei/*.jsonl"}
     hostile = _hostile()
     recorded = {name: [p.read_bytes() for p in sorted(FIXTURES.glob(pattern))] for name, pattern in globs.items()}
     recorded["signin_v1"] = _signin_lines()
@@ -1760,11 +1778,12 @@ def test_the_tool_parsers_confined_return_what_they_return_in_process(name, chil
     # scheme, an IP address, a port, closed words, true or false, counts and a hash (parsers.py, smugglex_json_v1), and
     # a WCVS record a scheme, a host of [a-z0-9.-] or an IP address, a port, closed words, true or false and counts,
     # a disguised crawl record a path and a user agent in printable ASCII, hashes, counts, true and a closed word,
-    # and a workflow record closed words, counts, true or false and a path template in a fixed ASCII set.
+    # and a workflow record closed words, counts, true or false and a path template in a fixed ASCII set, and a
+    # nuclei record a template id and a severity of closed sets, CVE and CWE ids of ASCII shapes, counts and two hashes.
     assert beyond_ascii or name in ("garak_report_v1", "agent_scan_inspect_v1", "mcp_fuzz_v1", "mcp_call_v1", "agent_platform_v1",
                                     "callback_v1", "canary_plant_v1", "pyrit_attack_v1", "invoke_atomic_v1", "signin_v1",
                                     "confirm_v1", "api_map_v1", "swap_v1", "swaplist_v1", "seed_v1", "upgrade_v1", "smugglex_json_v1",
-                                    "wcvs_json_v1", "stealth_crawl_v1", "workflow_v1", "workflow_variant_v1"), name
+                                    "wcvs_json_v1", "stealth_crawl_v1", "workflow_v1", "workflow_variant_v1", "nuclei_jsonl_v1"), name
     # Every parse, the refused ones too, ran in a child of its own.
     assert len(children) == parses and [pid for pid in children if pid in (None, os.getpid())] == []
 

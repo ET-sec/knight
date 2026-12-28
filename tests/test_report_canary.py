@@ -434,6 +434,8 @@ LISTED = {
     "mail_posture_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
     "censys_host_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
     "shodan_host_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
+    "nuclei_jsonl_v1": ("its records go to the field nuclei_matches, which no module under src/knight but parse, parsers and run "
+                        "names, so no section reads it"),
     "canary_plant_v1": ("its records go to the field canary_documents, which no module under src/knight but parse, run, verifier and findings "
                         "names, findings only to judge knight verify --ai's entry again, so no section reads it"),
     # An emulate step is Jousted, not turned into a finding, so no report section reads

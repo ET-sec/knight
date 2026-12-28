@@ -110,8 +110,9 @@ def test_a_profile_naming_the_sensor_parser_is_refused_in_any_lane():
         profile.validate(data, data["lane"], data["tool"])
         with pytest.raises(profile.ProfileError, match=refusal):
             profile.validate(dict(data, parser="falco_json_v1"), data["lane"], data["tool"])
+    # The infra lane joins with nuclei's detect.
     # The ai lane joins with the canary-plant profiles, which name canary_plant_v1 (M5 PR2 2.2b).
-    assert lanes == {"ai", "mcp", "osint", "scout", "web"}
+    assert lanes == {"ai", "mcp", "osint", "scout", "web", "infra"}
 
 
 @pytest.mark.parametrize("arg", ["--output", "-hc", "--health-check", "-ss=true", "-iv", "--ip-version=6", "-stream", "-ping", "-verify", "-dns-order"])

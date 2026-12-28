@@ -312,8 +312,8 @@ catalog:
       lanes: [infra]
       class: scan
       status: current
-      grandfathered: M6
       origin: third_party
+      wrapper: nuclei/
       license: MIT
       upstream: https://github.com/projectdiscovery/nuclei
       profiles:
@@ -322,6 +322,8 @@ catalog:
         kev-verify: exploit
       profile_never_auto:
         default-logins: [credential_use]
+      planned_profiles: [default-logins, kev-verify]
+      single_port: [detect, default-logins, kev-verify]
       last_reviewed: 2026-10-13
     metasploit:
       lanes: [infra]

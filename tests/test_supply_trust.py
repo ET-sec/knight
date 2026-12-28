@@ -65,7 +65,7 @@ def test_the_trust_table_in_the_checkout_has_no_problem():
     assert supply.problems() == []
     assert [row.tool for row in supply.trust_rows()] == ["nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan",
                                                                "pyrit", "invoke-atomic", "smugglex", "web-cache-vulnerability-scanner",
-                                                               "playwright", "stealth", "proxy"]
+                                                               "nuclei", "playwright", "stealth", "proxy"]
 
 
 def test_every_third_party_build_folder_has_a_trust_row():
@@ -73,14 +73,14 @@ def test_every_third_party_build_folder_has_a_trust_row():
     catalog = tools.rows()
     built = {r["tool"] for r in catalog if r["origin"] == "third_party" and r["status"] == "current" and r["builds"]}
     assert built == {"nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan", "pyrit", "playwright", "smugglex",
-                     "stealth", "web-cache-vulnerability-scanner"}
+                     "stealth", "web-cache-vulnerability-scanner", "nuclei"}
     assert built <= set(rows)
     assert not {r["tool"] for r in catalog if r["origin"] != "third_party"} & set(rows)
     # The defaults spike P3 confirms or replaces (plan, Stop and ask 3).
     assert {tool: row.kind for tool, row in rows.items()} == {
         "nmap": "openpgp", "naabu": "gosumdb", "zap": "registry_digest", "scrapling": "pypi_hash", "garak": "pypi_hash",
         "mcp-scan": "pypi_hash", "pyrit": "pypi_hash", "invoke-atomic": "none", "smugglex": "none",
-        "web-cache-vulnerability-scanner": "gosumdb",
+        "web-cache-vulnerability-scanner": "gosumdb", "nuclei": "gosumdb",
         "playwright": "pypi_hash",
         # The disguised crawl's image.
         "stealth": "pypi_hash",

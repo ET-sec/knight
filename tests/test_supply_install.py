@@ -30,7 +30,7 @@ BODY_SHA = hashlib.sha256(BODY).hexdigest()
 TARBALL = "nmap-7.993.tar.bz2"
 # The tools the consent screen lists, in catalog order, with each one's build folder.
 FOLDERS = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "playwright": "browser", "stealth": "stealth", "scrapling": "crawler", "garak": "garak",
-           "pyrit": "pyrit", "mcp-scan": "agent-scan", "smugglex": "smugglex", "web-cache-vulnerability-scanner": "wcvs",
+           "pyrit": "pyrit", "mcp-scan": "agent-scan", "nuclei": "nuclei", "smugglex": "smugglex", "web-cache-vulnerability-scanner": "wcvs",
            # Knight's own recording relay, after the catalog's tools (17B's W1a, supply.IN_HOUSE).
            "proxy": "proxy"}
 ROW_KEYS = {"tool", "version", "lock_entry_sha256", "context_sha256", "tag", "image_id", "daemon", "built"}

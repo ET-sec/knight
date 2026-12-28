@@ -512,13 +512,13 @@ AUTHORITY_STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
 
 # What the letter and internal mode cases reach on the gate, about half of what the seed gives, so a change to the
 # generator that stops reaching a rule fails here first.
-AUTHORITY_FLOORS = {"allowed": 40, "internal allowed on a proof": 5, "gated work allowed": 15, "gated work on a weak proof": 15, "never-connect": 80}
+AUTHORITY_FLOORS = {"allowed": 44, "internal allowed on a proof": 5, "gated work allowed": 17, "gated work on a weak proof": 41, "never-connect": 160}
 # What the letter mode cases of both groups reach, about half of what the seed gives (R1 review). Before the letter
-# mode group, the authority cases alone gave 11 letter allows, 2 of them gated work, 9 gated calls on a weak proof, 67
+# mode group, 400 authority cases alone gave 11 letter allows, 2 of them gated work, 9 gated calls on a weak proof, 67
 # on the never-connect list, and 7 and 1 letter cases breaking the never-connect and unsigned proof stand-ins.
 LETTER_FLOORS = {
-    "allowed": 18, "gated work allowed": 6, "gated work on a weak proof": 14, "never-connect": 80,
-    "breaking a never-connect address allowed": 9, "breaking an unsigned proof opening exploit work": 3,
+    "allowed": 27, "gated work allowed": 7, "gated work on a weak proof": 34, "never-connect": 114,
+    "breaking a never-connect address allowed": 10, "breaking an unsigned proof opening exploit work": 6,
 }
 
 

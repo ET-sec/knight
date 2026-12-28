@@ -190,6 +190,10 @@ from knight.parse import (
     ParseError,
     clean,
     garak_probe_known,
+    NUCLEI_MAX_IDS,
+    NUCLEI_MAX_STATUSES,
+    NUCLEI_SEVERITIES,
+    NUCLEI_TEMPLATE_IDS,
 )
 from knight.verify.web import VALUE_MAX
 
@@ -938,6 +942,24 @@ FIELDS["stealth_crawl_v1"] = {
     "stopped": _words(STEALTH_STOPPED),
 }
 
+# One record for each match in nuclei's JSON lines (parse.nuclei_jsonl_v1): the
+# template id of one of the image's reviewed sets, the severity, the CVE and CWE ids in upper case, and the SHA-256 of
+# the URL matched at and of the curl command (None for a raw request's line, which has none). No key holds a URL, a
+# host, an address, an extracted value or a payload.
+FIELDS["nuclei_jsonl_v1"] = {
+    # None on the run's one summary record (parse.nuclei_summary), which holds the status codes nuclei's own requests drew,
+    # counted for each template, under answers; answers is None on a match.
+    "template": _text(max(len(template) for template in NUCLEI_TEMPLATE_IDS), nullable=True),
+    "severity": _text(max(len(word) for word in NUCLEI_SEVERITIES), nullable=True),
+    "cve": _list(_text(len("CVE-0000-0000000")), NUCLEI_MAX_IDS),
+    "cwe": _list(_text(len("CWE-00000")), NUCLEI_MAX_IDS),
+    "matched_sha256": _HASH,
+    "command_sha256": _HASH,
+    "basis": _basis("record"),
+    "answers": Field("map", len(NUCLEI_TEMPLATE_IDS), nullable=True, key_cap=max(len(template) for template in NUCLEI_TEMPLATE_IDS),
+                     values=Field("map", NUCLEI_MAX_STATUSES, nullable=True, key_cap=3, values=INT)),
+}
+
 
 def _fact(**keys: Field) -> dict[str, Field]:
     """A fact kind's keys: every fact has a kind, the value it is about and a basis, then its own keys."""
@@ -1190,6 +1212,7 @@ _FAMILIES = {
     "workflow_v1": "workflow",
     # The variant's two runs are each read by workflow_v1's own readers, so one corpus holds both.
     "workflow_variant_v1": "workflow",
+    "nuclei_jsonl_v1": "nuclei",
 }
 
 # The OSINT parsers, after the tool ones. Each returns facts of several kinds where a tool parser returns records of

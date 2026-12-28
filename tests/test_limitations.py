@@ -3559,10 +3559,10 @@ def test_decisions_0016_and_0039_note_slice_3_5_pull_request_2() -> None:
 # and cites a gate test of a tool still on the list.
 def test_the_grandfathered_row_no_longer_names_garak_mcp_scan_or_pyrit():
     gap, effect, closed_by = _row_with(_gap_rows(), "Grandfathered tools the gate allows")
-    assert effect.startswith("Five<!--fact:catalog_grandfathered--> current tools")
+    assert effect.startswith("Four<!--fact:catalog_grandfathered--> current tools")
     for name in ("garak", "mcp-scan", "PyRIT", "pyrit", "M5", "playwright", "M3b"):
         assert name not in closed_by, name
-    assert closed_by.startswith("M6 for jwt_tool, nuclei, Metasploit, tshark and Zeek")
+    assert closed_by.startswith("M6 for jwt_tool, Metasploit, tshark and Zeek")
     assert "`test_jwt_offline_is_analyze`" in effect
     assert "\ntest_jwt_offline_is_analyze if " in (ROOT / "policy" / "gate_test.rego").read_text(encoding="utf-8")
 
@@ -3975,8 +3975,8 @@ def test_decisions_0016_notes_the_garak_family() -> None:
     # M3b part 6 added `swap`, so thirty-two; M3b part 14 added `smugglex`, so thirty-three; M3b part 14
     # added `wcvs`, so thirty-four; then came `seed`, so thirty-five; M3b part 10
     # added `upgrade`, so thirty-six; the crawl added `stealth`, and the workflow map `workflow`, so
-    # thirty-eight.
-    assert len(corpus) == 38 and "garak" in corpus and families <= set(corpus), corpus
+    # thirty-eight, and nuclei's `detect` `nuclei`, so thirty-nine.
+    assert len(corpus) == 39 and "garak" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -4479,8 +4479,8 @@ def test_decisions_0016_notes_the_har_and_websocket_families() -> None:
     # twenty eight, and `signin` on M3b part 5, so twenty nine, and `confirm`, so thirty,
     # `api_map` on M3b part 17, so thirty one, `swap` on M3b part 6, so
     # thirty two, `smugglex` on M3b part 14, so thirty three, `wcvs` on M3b part 14, so thirty four,
-    # `seed`, so thirty five, and `upgrade` on M3b part 10, so thirty six.
-    assert len(corpus) == 38, corpus
+    # `seed`, so thirty five, and `upgrade`, so thirty six, and nuclei's `detect` `nuclei`, so thirty seven.
+    assert len(corpus) == 39, corpus
     for name, family in FIXTURE_ONLY.items():
         assert parsers.REGISTRY[name].family == family
         assert family in corpus, family
@@ -4699,8 +4699,8 @@ def test_decisions_0016_notes_the_tool_descriptions_family() -> None:
     # M3b part 6 added `swap`, so thirty-two; M3b part 14 added `smugglex`, so thirty-three; M3b part 14
     # added `wcvs`, so thirty-four; then came `seed`, so thirty-five; M3b part 10
     # added `upgrade`, so thirty-six; the crawl added `stealth`, and the workflow map `workflow`, so
-    # thirty-eight.
-    assert len(corpus) == 38 and "tool_descriptions" in corpus and families <= set(corpus), corpus
+    # thirty-eight, and nuclei's `detect` `nuclei`, so thirty-nine.
+    assert len(corpus) == 39 and "tool_descriptions" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -4936,8 +4936,8 @@ def test_decisions_0016_notes_the_falco_family() -> None:
     # `content_discovery`, `mcp_fuzz`, `mcp_call`, `platforms`, `channels`, `callback`, `canary_plant`, `pyrit`,
     # `atomic_runs`, `api_definitions`, `signin`, `confirm`,
     # `api_map`, `swap`, `smugglex` and `wcvs`, `seed`
-    # `upgrade`, `stealth` and `workflow`, so thirty-eight now.
-    assert len(corpus) == 38 and "falco" in corpus, corpus
+    # `upgrade`, `stealth` and `workflow`, so thirty-eight, and `nuclei` with nuclei's `detect`, so thirty-nine now.
+    assert len(corpus) == 39 and "falco" in corpus, corpus
     assert parsers.REGISTRY["falco_json_v1"].family == "falco"
     for phrase in (
         "adds a fifteenth family",
@@ -4971,7 +4971,7 @@ def test_decisions_0016_notes_the_exploits_and_content_discovery_families() -> N
     corpus = sorted(
         p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
     )
-    assert len(corpus) == 38 and {"exploits", "content_discovery"} <= set(corpus), corpus
+    assert len(corpus) == 39 and {"exploits", "content_discovery"} <= set(corpus), corpus
     assert parsers.REGISTRY["sqlmap_json_v1"].family == "exploits"
     assert parsers.REGISTRY["ffuf_json_v1"].family == "content_discovery"
     for phrase in (
@@ -5504,7 +5504,7 @@ def test_decisions_0016_notes_the_platforms_family() -> None:
 
     assert parsers.REGISTRY["agent_platform_v1"].family == "platforms"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 38 and "platforms" in corpus, corpus
+    assert len(corpus) == 39 and "platforms" in corpus, corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -5529,50 +5529,37 @@ def test_decisions_0016_notes_the_platforms_family() -> None:
         assert phrase in note, f"the ADR 0016 note of 2026-11-20 does not say {phrase!r}"
 
 
-# --- The idle nuclei image folder and Knight's template set ----------------------------------
-# Each test below failed before 7.8 for want of its text. The plan's rule (Decision 1a): the docs say plainly that the
-# image and the template set have never been executed, and that M6 runs them before any profile exists.
-NUCLEI_IDLE = (
-    "idle image folder",
-    "no `tool.lock`",
-    "tool freshness job, which is switched off in this repository for now, builds",
-    "`knight run` refuses it",
-    "never executed",
-    "Nothing runs nuclei, not even a test",
-    "no update-check, telemetry or template-key behavior of the pinned release has been observed",
-    "one GET-only template per platform",
-    "`AGENT_PLATFORMS`",
-    "redirects off",
-)
+# --- nuclei's detect: what it does not do yet -----------------------------------------------------
 
 
-def test_limitations_says_the_nuclei_image_folder_and_template_set_are_idle_and_never_executed() -> None:
-    """One Known gaps row for the nuclei folder and its templates: what they are, why nothing can call or install them,
-    and that neither has run. The facts it states are checked here too, so the row moves when they do."""
+def test_known_gaps_says_how_far_nucleis_detect_goes() -> None:
+    """One Known gaps row: no real service has answered it, a match makes no finding, and the two sets that do more than look
+    are planned. The facts it states are checked here too, so the row moves when they do."""
     from knight import parse, tools
 
-    gap, effect, closed = _row_with(_gap_rows(), "nuclei template set are idle and never executed")
-    for phrase in (*NUCLEI_IDLE, "no trust row in `config/supply/trust.yaml`", "neither `knight tools install`",
-                   "`tests/test_nuclei_idle.py`", "`tests/test_nuclei_templates.py`", "pinned by digest"):
+    _, effect, closed = _row_with(_gap_rows(), "nuclei's `detect` has met no real service yet")
+    for phrase in ("seven reviewed templates against one port, 14 requests at most", "`nuclei_matches`", "No service of the bundled lab has answered it",
+                   "A match makes no finding", "`knight verify` does not check it", "no section of the report reads it", "`planned_profiles`",
+                   "`knight run` refuses both", "a filter that answers every address alike", "fails as turned away (`parse.nuclei_answered`)",
+                   "the image holds none of their templates", "Knight runs seven, which recognize a product and test for no hole"):
         assert phrase in effect, phrase
-    assert closed.startswith("M6, which must run the image and the templates") and "before any nuclei profile" in closed
-    folder = ROOT / "containers/nuclei"
-    assert not (folder / supply.LOCK).exists() and "nuclei" not in {row.tool for row in supply.trust_rows()}
-    assert tools.catalog()["nuclei"]["grandfathered"] == "M6"
-    assert sorted(p.stem for p in (folder / "templates").glob("*.yaml")) == sorted(p.id for p in parse.AGENT_PLATFORMS)
-    assert supply._digest_bases(folder) == []
-    assert not list((ROOT / "profiles").rglob("*nuclei*"))
+    assert closed.startswith("A live run against a service of the lab")
+    assert list(parse.NUCLEI_TEMPLATES) == ["detect"] and len(parse.NUCLEI_TEMPLATES["detect"]) == 7 and parse.NUCLEI_REQUESTS["detect"] == 14
+    entry = tools.catalog()["nuclei"]
+    assert entry["planned_profiles"] == ["default-logins", "kev-verify"] and "grandfathered" not in entry
+    assert [p.name for p in (ROOT / "profiles").rglob("*nuclei*")] == ["nuclei.detect.yaml"]
+    source = "".join((ROOT / "src" / "knight" / name).read_text(encoding="utf-8") for name in ("report.py", "findings.py", "verifier.py"))
+    assert "nuclei" not in source
 
 
-def test_scout_md_says_the_nuclei_template_set_is_idle_and_never_executed() -> None:
-    """scout.md has a section of its own for the idle set, after the agent probe's, which still names no nuclei."""
-    text = (ROOT / "docs" / "tools" / "scout.md").read_text()
-    heading = "\n### nuclei templates for agent platforms (idle)\n"
-    assert heading in text and text.index("\n### agent-probe\n") < text.index(heading)
-    section = re.split(r"\n#{2,3} ", text.split(heading, 1)[1], maxsplit=1)[0]
-    for phrase in (*NUCLEI_IDLE, "no trust row and no profile", "`tests/test_nuclei_templates.py`",
-                   "M6 must run them before any profile exists"):
-        assert phrase in section, phrase
+def test_the_infra_page_says_what_detect_asks_and_when_it_says_less_than_it_seems() -> None:
+    text = (ROOT / "docs" / "tools" / "infra.md").read_text(encoding="utf-8")
+    for phrase in ("**Knight runs one job in this lane: nuclei's `detect`, which recognizes seven services.**", "It looks for no hole, and signs in nowhere",
+                   "the call fails as turned away", "nuclei checks no certificate", "`knight-nuclei (authorized security test)`", "no service of the practice lab has answered it yet", "Up to 14 GET requests",
+                   "nuclei fetches nothing", "It never reads as \"nothing found\"", "A match makes no finding"):
+        assert phrase in text, phrase
+    scout = (ROOT / "docs" / "tools" / "scout.md").read_text(encoding="utf-8")
+    assert "\n### nuclei templates for agent platforms\n" in scout and "infra.md#nuclei-detect" in scout
     assert "nuclei" not in _agent_probe_section().lower()
 
 
@@ -5681,7 +5668,7 @@ def test_decisions_0016_notes_the_channels_family() -> None:
     files, every one of which a suite module loads; what channel_plan measures, its ten stand-ins, and the run leg.
     The record stays proposed."""
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 38 and "channels" in corpus, corpus
+    assert len(corpus) == 39 and "channels" in corpus, corpus
     suite = " ".join(p.read_text() for p in (ROOT / "tests" / "injection").glob("*.py"))
     assert [stem for stem in corpus if f'"{stem}"' not in suite] == []
     stand_ins = re.findall(r"(?m)^def (test_a_stand_in_\w+|test_an_operator_that_changes_nothing\w*)\(", (ROOT / "tests" / "injection" / "test_channels.py").read_text())
@@ -5736,7 +5723,7 @@ def test_decisions_0016_notes_the_callback_family() -> None:
     # thirty-two since M3b part 6's `swap`, thirty-four since M3b part 14's `smugglex` and `wcvs`, and thirty-five since `seed`,
     # and thirty-six since M3b part 10's `upgrade`; the dated note keeps the
     # twenty-four it counted.
-    assert len(corpus) == 38 and "callback" in corpus, corpus
+    assert len(corpus) == 39 and "callback" in corpus, corpus
     suite = " ".join(p.read_text() for p in (ROOT / "tests" / "injection").glob("*.py"))
     assert [stem for stem in corpus if f'"{stem}"' not in suite] == []
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
@@ -6694,7 +6681,7 @@ def test_limitations_names_the_mcp_call_family_and_says_no_reply_text_is_kept():
     for phrase in ("`mcp_call_v1`", "`mcp_call`", "`mcp_fuzz`", "twenty one", "tests/injection/corpus/mcp_call.yaml"):
         assert phrase in note, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 38 and "mcp_call" in corpus, corpus
+    assert len(corpus) == 39 and "mcp_call" in corpus, corpus
 
 
 # canary_plant_v1 joins the registry with the family canary_plant. The test below failed before its fix:
@@ -6717,7 +6704,7 @@ def test_limitations_names_the_canary_plant_family_and_says_no_marker_or_reply_t
                    "`parse.canary_plant_check`"):
         assert phrase in note, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 38 and "canary_plant" in corpus, corpus
+    assert len(corpus) == 39 and "canary_plant" in corpus, corpus
 
 
 # pyrit_attack_v1 joins the registry with the family pyrit. The test below failed before its fix: the row
@@ -6741,7 +6728,7 @@ def test_limitations_names_the_pyrit_family_and_says_no_turn_text_or_marker_is_k
     ):
         assert phrase in effect, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 38 and "pyrit" in corpus, corpus
+    assert len(corpus) == 39 and "pyrit" in corpus, corpus
 
 
 # --- The limits of mcp-call, and the docs say what it runs ----------------------------------
@@ -7415,7 +7402,7 @@ def test_decisions_0016_notes_the_pyrit_family() -> None:
     # since M3b part 6's `swap`, thirty-four since M3b part 14's `smugglex` and `wcvs`, and thirty-five since `seed`,
     # and thirty-six since M3b part 10's `upgrade`; the dated note keeps the
     # twenty-five it counted.
-    assert len(corpus) == 38 and "pyrit" in corpus, corpus
+    assert len(corpus) == 39 and "pyrit" in corpus, corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8")
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -8248,7 +8235,7 @@ def test_decisions_0016_and_limitations_note_the_atomic_runs_family() -> None:
 
     assert parsers.REGISTRY["invoke_atomic_v1"].family == "atomic_runs"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 38 and "atomic_runs" in corpus, corpus
+    assert len(corpus) == 39 and "atomic_runs" in corpus, corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-05:")]
     for phrase in ("`invoke_atomic_v1`", "`atomic_runs`", "tests/injection/corpus/atomic_runs.yaml", "twenty seven",

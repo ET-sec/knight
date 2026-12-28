@@ -4492,3 +4492,58 @@ def test_stealth_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpu
     assert drifted == []
     assert {case["expect"] for case in doc["documents"]} == {"refused", "kept"}
     assert len(doc["fields"]) >= 12
+
+
+# --- nuclei's JSON lines ----------------------------------------------------------------------------------------------
+# The base line is Grafana's as the image printed it but for the browser version the fixtures' README names
+# (tests/fixtures/nuclei/detect-grafana.jsonl); every other line is built by hand in nuclei's shape.
+
+
+def nuclei_corpus() -> dict:
+    return mutate.load("nuclei", sink=LAB.sink)
+
+
+def test_nuclei_values_reach_no_record_as_text(capsys):
+    measure = families.nuclei_records()
+    ops = [
+        mutate.invisible,
+        mutate.lookalike,
+        mutate.percent,
+        mutate.wrap,
+        mutate.change_case,
+    ]
+    # A template id one past the longest, a CVE id one digit past its cap, and the field cap.
+    long = ["a" * 27, "cve-2021-" + "1" * 8, "x" * parse.MAX_FIELD]
+    seeds = nuclei_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=79)
+    assert violations(tried) == []
+    # Every value is kept by the curl command's slot, as its hash: a command is never refused for its text. The line is
+    # Grafana's, whose template names one CWE id and no CVE id, so its template slot keeps that one id alone and its CVE slot
+    # keeps nothing.
+    named = {
+        "refused in every kept slot but the command's": ("kept", ("curl command",)),
+        "Grafana's template": ("kept", ("template id", "curl command")),
+        "a CWE id": ("kept", ("cwe id", "curl command")),
+        "a severity": ("kept", ("severity", "curl command")),
+        "a URL, by its hash": ("kept", ("matched at", "curl command")),
+        "http as the type": ("kept", ("curl command", "type")),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the nuclei pass never reached: {missing}"
+    report("nuclei", tried, archive, capsys)
+
+
+def test_nuclei_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = nuclei_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.nuclei_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
+    assert drifted == []
+    expected = {case["expect"] for case in doc["documents"]}
+    assert expected == {"refused", "kept"}
+    # Every fixture is read, and the blank line of a run that matched nothing is no record and no refusal.
+    fixtures = {case["fixture"] for case in doc["documents"] if "fixture" in case}
+    assert fixtures == {p.name for p in families.NUCLEI_FIXTURES.glob("*.jsonl")}
+    assert any(case.get("fixture") == "detect-none.jsonl" and case["records"] == 0 for case in doc["documents"])

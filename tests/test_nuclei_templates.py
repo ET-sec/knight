@@ -1,8 +1,10 @@
 """Knight's own nuclei template set: one GET-only template per platform of the agent probe's
-table, each request tied to one row of src/knight/parse.py AGENT_PLATFORMS. These tests read the files and nothing
-else: nuclei is never run here, and the set has never been executed."""
+table, each request tied to one row of src/knight/parse.py AGENT_PLATFORMS that names its platform or reads its
+version. These tests read the files and nothing
+else: nuclei is never run here. The set ran once in the nuclei image(docs/engineering/known-gaps.md)."""
 
 import copy
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -13,7 +15,9 @@ import yaml
 from knight import parse
 
 ROOT = Path(__file__).resolve().parents[1]
-TEMPLATES = ROOT / "containers/nuclei" / "templates"
+# The image bakes one template set per nuclei profile from nuclei/templates/<set>/, and
+# Knight's own set joins the detect profile's, so it moved to containers/nuclei/templates/detect/knight/ unchanged.
+TEMPLATES = ROOT / "containers/nuclei" / "templates" / "detect" / "knight"
 
 # The allow-list: every key a template may hold, at each level. Anything else is refused, the protocol keys of every
 # other nuclei protocol, flows and variables among them.
@@ -24,7 +28,12 @@ MATCHER = ("type", "name", "part", "words", "regex", "status")
 EXTRACTOR = ("type", "name", "part", "json")
 MATCHER_TYPES = ("status", "word", "regex")
 EXTRACTOR_TYPES = ("json",)
-ROLES = ("decides", "supports", "token")
+# The rows of the table a template sends: those that name a platform and those that read its version. Its supports and
+# token rows only count toward the probe's paths_marked and token_marker, and nuclei prints every match under its
+# template's id, so a template that sent one would name its platform from a reply of that shape, a bare
+# {"status": "ok"} or pong among them (its
+# own product's signature or nothing). The probe sends every row.
+REPORTING = ("decides", "version")
 # The keys the plan names as never allowed, looked for at any depth as well as kept out by the allow-list.
 FORBIDDEN = ("payloads", "raw", "fuzzing", "fuzz", "workflows", "attack", "code", "javascript", "headless", "network",
              "tcp", "dns", "file", "ssl", "websocket", "whois", "flow", "variables", "body", "headers", "unsafe",
@@ -79,7 +88,8 @@ def template_problems(doc: Any) -> list[str]:
         if not (isinstance(paths, list) and len(paths) == 1 and isinstance(paths[0], str)
                 and paths[0].startswith(BASE + "/") and "{{" not in paths[0][len(BASE):]):
             found.append(f"{at} path is not one {BASE} path")
-        if req.get("matchers-condition", "and") != "and":
+        # nuclei's own default is or, so a request with matchers says and itself.
+        if req.get("matchers-condition") != "and" and ("matchers-condition" in req or req.get("matchers")):
             found.append(f"{at} matchers-condition is not and")
         for m in req.get("matchers") or []:
             if not isinstance(m, dict):
@@ -99,6 +109,37 @@ def template_problems(doc: Any) -> list[str]:
             found += [f"{at} extractor key {k!r} is not in the allow-list" for k in e if k not in EXTRACTOR]
             if e.get("type") not in EXTRACTOR_TYPES or e.get("part") != "body":
                 found.append(f"{at} extractor is not a json extractor of the body")
+            found += _extractor_problems(at, req, e)
+    return found
+
+
+def _version_regex(json_path: str) -> str:
+    """The regex a request that reads `json_path` matches: the path's last key holding a string of one character or more.
+    It finds that key anywhere in the body, not at the path the extractor reads, since a regex cannot follow JSON whose
+    keys come in any order and nest: a reply of its own product that held the key non-empty elsewhere and nothing at the
+    path would report an empty version (docs/engineering/known-gaps.md)."""
+    return f'"{json_path.rsplit(".", 1)[-1]}"\\s*:\\s*"[^"]+"'
+
+
+def _extractor_problems(at: str, req: dict[str, Any], extractor: dict[str, Any]) -> list[str]:
+    """The safe side: nuclei reports a request whose extractor reads any value, an absent key read as
+    an empty string, so a request that extracts reports only where, under matchers-condition and, it also matches a 2xx
+    status, a body signature of its own product, and the key it reads holding a non-empty string. 3.7's probe saw
+    Knight's own flowise and ollama templates name a real Grafana from its 401 JSON otherwise."""
+    matchers = [m for m in req.get("matchers") or [] if isinstance(m, dict)]
+    if not matchers:
+        return [f"{at} extracts with no matcher, so it reports any reply its extractor can read"]
+    found = []
+    if not any(m.get("type") == "status" for m in matchers):
+        found.append(f"{at} extracts with no status matcher")
+    paths = extractor.get("json") if isinstance(extractor.get("json"), list) else []
+    wanted = {_version_regex(p) for p in paths if isinstance(p, str)}
+    regexes = {r for m in matchers if m.get("type") == "regex" for r in m.get("regex") or []}
+    if not wanted or not wanted <= regexes:
+        found.append(f"{at} extracts without matching the key it reads as a non-empty string")
+    signature = [m for m in matchers if m.get("type") == "word" or (m.get("type") == "regex" and set(m.get("regex") or []) - wanted)]
+    if not signature:
+        found.append(f"{at} extracts without matching its own product's signature in the body")
     return found
 
 
@@ -179,13 +220,41 @@ def _or_condition(doc):
     doc["http"][0]["matchers-condition"] = "or"
 
 
+def _condition_absent(doc):
+    # nuclei's default is or, so an absent key reads as or.
+    del doc["http"][0]["matchers-condition"]
+
+
 def _info_reference(doc):
     doc["info"]["reference"] = ["https://example.invalid/"]
 
 
+def _version_request(doc) -> dict[str, Any]:
+    (req,) = [r for r in doc["http"] if r.get("extractors")]
+    return req
+
+
+def _extractor_alone(doc):
+    # The shape 3.7's probe caught: a version request with no matcher, which named a real Grafana n8n's.
+    req = _version_request(doc)
+    req.pop("matchers", None)
+    req.pop("matchers-condition", None)
+
+
+def _version_unchecked(doc):
+    req = _version_request(doc)
+    req["matchers"] = [m for m in req.get("matchers", []) if not (m["type"] == "regex" and m["name"] == "version")]
+
+
+def _no_signature(doc):
+    req = _version_request(doc)
+    req["matchers"] = [m for m in req.get("matchers", []) if m["type"] != "word"]
+
+
 STAND_INS = {f.__name__.lstrip("_"): f for f in (
     _post, _raw, _payload, _code, _redirects, _no_redirects_key, _headers, _body, _dns, _flow, _dsl_matcher, _fuzzing,
-    _workflow, _second_path, _or_condition, _info_reference)}
+    _workflow, _second_path, _or_condition, _condition_absent, _info_reference, _extractor_alone, _version_unchecked,
+    _no_signature)}
 
 
 def test_every_template_key_is_in_the_allow_list():
@@ -216,22 +285,132 @@ def _marker_matcher(role: str, marker: parse.AgentMarker) -> dict[str, Any]:
     return {"type": "regex", "name": role, "part": "body", "regex": [rx]}
 
 
-def _row_request(row: parse.AgentPath) -> dict[str, Any]:
+# The word of its own product a platform's version row's reply must hold for the row to report (the
+# safe side): each is a word of the platform's own deciding marker, and a reply without it, such as a bare
+# {"version": ...}, makes the row report nothing.
+PRODUCT_WORDS = {"n8n": "n8n", "flowise": "Flowise", "ollama": "Ollama"}
+
+
+def _row_request(platform: parse.AgentPlatform, row: parse.AgentPath) -> dict[str, Any]:
     """The one request a row of the table becomes. A row with markers matches a 200 holding every one of them; a
-    version row has no matcher and only reads the version key."""
-    req: dict[str, Any] = {"method": "GET", "path": [BASE + row.path], "redirects": False}
+    version row matches a 200 holding its product's own word (PRODUCT_WORDS). A row that reads a version also matches
+    that key holding a non-empty string, so it reports nothing where the key is absent or empty."""
+    req: dict[str, Any] = {"method": "GET", "path": [BASE + row.path], "redirects": False, "matchers-condition": "and"}
     if row.markers:
-        assert row.role in ROLES, row
-        req["matchers-condition"] = "and"
+        assert row.role == "decides", row
         req["matchers"] = [{"type": "status", "name": row.role, "status": [200]}]
         req["matchers"] += [_marker_matcher(row.role, m) for m in row.markers]
     else:
         assert row.role == "version" and row.version_key, row
+        req["matchers"] = [{"type": "status", "name": "version", "status": [200]},
+                           {"type": "word", "name": "version", "part": "body", "words": [PRODUCT_WORDS[platform.id]]}]
     if row.version_key:
         assert len(row.version_key) <= 2 and all(PLAIN.fullmatch(k) and " " not in k for k in row.version_key), row
-        req["extractors"] = [{"type": "json", "name": "version", "part": "body",
-                              "json": ["".join("." + k for k in row.version_key)]}]
+        path = "".join("." + k for k in row.version_key)
+        req["matchers"].append({"type": "regex", "name": "version", "part": "body", "regex": [_version_regex(path)]})
+        req["extractors"] = [{"type": "json", "name": "version", "part": "body", "json": [path]}]
     return req
+
+
+def test_each_product_word_is_a_word_of_its_platforms_own_deciding_marker():
+    platforms = {p.id: p for p in parse.AGENT_PLATFORMS}
+    versioned = {p.id for p in parse.AGENT_PLATFORMS for row in p.paths if row.role == "version"}
+    assert set(PRODUCT_WORDS) == versioned == {"n8n", "flowise", "ollama"}
+    for platform_id, word in PRODUCT_WORDS.items():
+        deciding = [m.text for row in platforms[platform_id].paths if row.role == "decides" for m in row.markers]
+        assert any(word in text for text in deciding), platform_id
+
+
+# The negative cases: Grafana 8.2.6's and 8.2.7's replies at each path of the agent probe's list, every
+# path the set requests among them, recorded from the infra lab's two Grafanas as the infra profile runs them
+# (tests/fixtures/nuclei/README.md). 3.7's probe saw the detect set name each of them Flowise and Ollama before the
+# version rows matched anything.
+GRAFANA_REPLIES = ROOT / "tests" / "fixtures" / "nuclei" / "grafana-replies.json"
+
+
+def _reports(req: dict[str, Any], reply: dict[str, Any]) -> bool:
+    """Whether nuclei reports `req` on a reply of {status, body}, for the matcher and extractor kinds Knight's templates
+    hold: with matchers, every one under matchers-condition and and any one otherwise (nuclei's default), a status by
+    its list, a word by any of its words in the body, a regex by any of its patterns; with none, any JSON object body,
+    since its extractor then reads a value or an absent key as an empty string and nuclei reports either (3.7's probe:
+    extracted-results [''] on Grafana)."""
+    status, body = reply["status"], reply["body"]
+
+    def matched(m: dict[str, Any]) -> bool:
+        if m["type"] == "status":
+            return status in m["status"]
+        if m["type"] == "word":
+            return any(w in body for w in m["words"])
+        assert m["type"] == "regex", m
+        return any(re.search(r, body) for r in m["regex"])
+
+    if req.get("matchers"):
+        combine = all if req.get("matchers-condition") == "and" else any
+        return combine(matched(m) for m in req["matchers"])
+    if not req.get("extractors"):
+        return False
+    try:
+        return isinstance(json.loads(body), dict)
+    except ValueError:
+        return False
+
+
+def _extracted(req: dict[str, Any], body: str) -> str:
+    """What a request's json extractor reads from a body: the string at its path, or "" where nuclei finds none."""
+    ((path,),) = [e["json"] for e in req["extractors"]]
+    node: Any = json.loads(body)
+    for key in path.lstrip(".").split("."):
+        node = node.get(key) if isinstance(node, dict) else None
+    return node if isinstance(node, str) else ""
+
+
+def test_no_knight_template_reports_on_grafana_8_2_6_or_8_2_7():
+    replies = json.loads(GRAFANA_REPLIES.read_text(encoding="utf-8"))
+    assert sorted(replies) == ["8.2.6", "8.2.7"]
+    for version, by_path in replies.items():
+        assert sorted(by_path) == sorted(parse.AGENT_PATHS), version
+        for name, doc in _templates().items():
+            reported = [req["path"][0][len(BASE):] for req in doc["http"] if _reports(req, by_path[req["path"][0][len(BASE):]])]
+            assert reported == [], (version, name, reported)
+    # The control: a version row reports a reply of its own product that names its version, and reads that version, so
+    # the case above is no template that can report nothing at all.
+    ollama = _version_request(_templates()["ollama"])
+    assert _reports(ollama, {"status": 200, "body": '{"version": "0.5.7", "server": "Ollama"}'})
+    assert _extracted(ollama, '{"version": "0.5.7", "server": "Ollama"}') == "0.5.7"
+    assert not _reports(ollama, {"status": 200, "body": '{"version": "0.5.7"}'})
+    assert not _reports(ollama, {"status": 200, "body": '{"version": "", "server": "Ollama"}'})
+    # The limit docs/engineering/known-gaps.md names: the regex finds the key anywhere, so a reply of the
+    # product's own that holds it elsewhere reports with nothing read at the path the extractor reads.
+    n8n = _version_request(_templates()["n8n"])
+    elsewhere = '{"versionCli": "1.70.0", "data": {}, "name": "n8n"}'
+    assert _reports(n8n, {"status": 200, "body": elsewhere}) and _extracted(n8n, elsewhere) == ""
+    # And the shape 3.7's probe caught, on the recorded reply itself: flowise's version request with no matcher reports
+    # Grafana's 401 JSON at /api/v1/version with an empty version, as nuclei did.
+    probe_shape = copy.deepcopy(_templates()["flowise"])
+    _extractor_alone(probe_shape)
+    caught = replies["8.2.6"]["/api/v1/version"]
+    assert caught["status"] == 401 and _reports(_version_request(probe_shape), caught)
+    assert _extracted(_version_request(probe_shape), caught["body"]) == ""
+
+
+# Replies of the shapes the table's supports rows read, which a service other than the platform may send: a bare
+# {"status": "ok"}, pong, a health check's three keys and the MCP-UI proxy's page.
+SUPPORTS_REPLIES = {
+    "/healthz": {"status": 200, "body": '{"status": "ok"}'},
+    "/api/v1/ping": {"status": 200, "body": "pong"},
+    "/health_check": {"status": 200, "body": '{"status": "ok", "chat": "ok", "db": "ok"}'},
+    "/sandbox": {"status": 200, "body": "<html><head><title>MCP-UI Proxy</title></head></html>"},
+}
+
+
+def test_no_knight_template_reports_on_a_reply_of_a_supports_rows_shape():
+    # nuclei prints a match under the template's id whatever row it came from, so no row may name its platform from
+    # such a reply.
+    assert set(SUPPORTS_REPLIES) == {row.path for p in parse.AGENT_PLATFORMS for row in p.paths if row.role == "supports"}
+    for name, doc in _templates().items():
+        sent = [(req["path"][0][len(BASE):], req) for req in doc["http"]]
+        reported = [path for path, req in sent if path in SUPPORTS_REPLIES and _reports(req, SUPPORTS_REPLIES[path])]
+        assert reported == [], (name, reported)
 
 
 def test_every_template_path_and_marker_equals_one_row_of_the_table_and_every_table_row_has_a_template():
@@ -243,17 +422,21 @@ def test_every_template_path_and_marker_equals_one_row_of_the_table_and_every_ta
     for platform in parse.AGENT_PLATFORMS:
         doc = docs[platform.id]
         assert doc["id"] == f"knight-agent-{platform.id}"
-        # Each request equals exactly one row of its platform, in the table's order, and each row has its request.
-        want = [_row_request(row) for row in platform.paths]
+        # Each request equals exactly one row of its platform that names it or reads its version (REPORTING), in the
+        # table's order, and each such row has its request; no supports or token row has one.
+        want = [_row_request(platform, row) for row in platform.paths if row.role in REPORTING]
         assert doc["http"] == want, platform.id
         for req in doc["http"]:
             assert sum(1 for w in want if w == req) == 1, (platform.id, req)
             assert req["path"][0][len(BASE):] in parse.AGENT_PATHS
-        rows += len(platform.paths)
-    assert rows == sum(len(doc["http"]) for doc in docs.values()) == 18
-    # Every path of the probe's list is sent by some template, and no template sends any other.
+        rows += len(want)
+    # Twelve of the table's eighteen rows: five supports rows and one token row stay the probe's alone.
+    assert rows == sum(len(doc["http"]) for doc in docs.values()) == 12
+    assert sum(len(p.paths) for p in parse.AGENT_PLATFORMS) == 18
+    # Every path a reporting row names is sent by some template, and no template sends any other.
     sent = {req["path"][0][len(BASE):] for doc in docs.values() for req in doc["http"]}
-    assert sent == set(parse.AGENT_PATHS)
+    assert sent == {row.path for p in parse.AGENT_PLATFORMS for row in p.paths if row.role in REPORTING}
+    assert sent < set(parse.AGENT_PATHS)
 
 
 # What would name a host, an address or an out-of-band server in a template: a URL, an IPv4 or IPv6 address, a dotted

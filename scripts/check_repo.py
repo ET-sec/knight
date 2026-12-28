@@ -294,7 +294,7 @@ MILESTONES = frozenset({"M0", "M1", "M2", "M3", "M3b", "M4", "M5", "M6", "M7"})
 
 # The tools the gate allows that had no profile file when the grandfather list was made. knight run refuses each of
 # them until the milestone that builds its lane takes its grandfathered key off. Names leave this set; none joins it.
-GRANDFATHER_CEILING = frozenset({"garak", "pyrit", "mcp-scan", "jwt_tool", "nuclei", "metasploit", "tshark", "zeek"})
+GRANDFATHER_CEILING = frozenset({"garak", "pyrit", "mcp-scan", "jwt_tool", "metasploit", "tshark", "zeek"})
 
 # Decision D9 (policy/gate.rego d9_signed_only): exploit class work in lane web runs only on its own signed approval
 # when the catalog lists data_change or credential_use for it, in the tool's never_auto or the profile's
@@ -6589,10 +6589,11 @@ def _names_evidence_folder(node: ast.AST) -> bool:
     return False
 
 
-# The folders that may hold Go: the in-image wrapper's module, and the module file naabu's image builds from. A folder
+# The folders that may hold Go: the in-image wrapper's module, the module file naabu's image builds from, and the module
+# nuclei's image builds from, whose screen/ is Knight's template screen in Go. A folder
 # of GO_MODULE_ONLY holds a module file and no Go source: the one the Web Cache Vulnerability Scanner's image builds
 # from.
-GO_FOLDERS = (layout.place("wrapper"), layout.place("naabu"))
+GO_FOLDERS = (layout.place("wrapper"), layout.place("naabu"), layout.place("nuclei"))
 GO_MODULE_ONLY = (layout.place("wcvs"),)
 WRAPPER_GO_MOD = f"{GO_FOLDERS[0]}/go.mod"
 GO_MOD_DIRECTIVE = re.compile(r"^\s*(require|toolchain)\b")
@@ -6646,7 +6647,7 @@ def go_import_paths(text: str) -> list[tuple[str, int]]:
 
 
 def check_go_sources(errors: list[str]) -> None:
-    """Go lives only in sandbox/wrapper/ and containers/naabu/, and the in-image wrapper is standard library Go with cgo off (3.6, architecture decision record 0041 item 9).
+    """Go lives only in sandbox/wrapper/, containers/naabu/ and containers/nuclei/, and the in-image wrapper is standard library Go with cgo off (architecture decision record 0041 item 9).
 
     Fails a tracked `.go` file outside the folders GO_FOLDERS names, a `go.mod` anywhere but at the top of one of
     them or of a GO_MODULE_ONLY folder, a `require` or `toolchain` line in sandbox/wrapper/go.mod (a requirement is a dependency; a toolchain line lets Go
@@ -6657,10 +6658,11 @@ def check_go_sources(errors: list[str]) -> None:
     names = tracked.files(ROOT)
     allowed_mods = {f"{folder}/go.mod" for folder in GO_FOLDERS + GO_MODULE_ONLY}
     shown_mods = sorted(allowed_mods, reverse=True)
+    shown_folders = [f"{folder}/" for folder in GO_FOLDERS]
     for name in names:
         if name.endswith(".go") and not name.startswith(tuple(f"{folder}/" for folder in GO_FOLDERS)):
-            errors.append(f"{name}: a Go source file outside {' and '.join(f + '/' for f in GO_FOLDERS)}; Knight's own Go is the "
-                          f"in-image wrapper, standard library only, in {GO_FOLDERS[0]}/")
+            errors.append(f"{name}: a Go source file outside {', '.join(shown_folders[:-1])} and {shown_folders[-1]}; Knight's own "
+                          f"Go is the in-image wrapper, standard library only, in {GO_FOLDERS[0]}/, and nuclei's template screen in {GO_FOLDERS[-1]}/")
         if PurePosixPath(name).name == "go.mod" and name not in allowed_mods:
             errors.append(f"{name}: a Go module file outside {', '.join(shown_mods[:-1])} and {shown_mods[-1]}; "
                           "a Go module of its own would escape the wrapper's standard library rule")

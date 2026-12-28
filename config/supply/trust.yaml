@@ -195,6 +195,24 @@ rows:
       - https://sum.golang.org
     second_source: []
     cooldown_days: 7
+  # nuclei publishes no signature Knight can check: release v3.11.1 carries one checksums file and no .asc, .sig,
+  # Sigstore bundle or GitHub attestation. Its release binary scanned with 26 fixable Critical or High rows on
+  # 2026-12-15, so Knight builds it from source, as naabu is
+  # built: containers/nuclei/go.mod names nuclei's command as a tool at v3.11.1 and raises the eight modules whose nuclei pins carry
+  # a fixable row past those pins (containers/nuclei/README.md), and go mod download checks every module against go.sum, as
+  # naabu's does. The identity below is the Go checksum database's key line, as naabu's is. Its reviewed templates are
+  # vendored in containers/nuclei/templates/, each upstream file named by its commit and git blob id in containers/nuclei/README.md and held
+  # by the folder hash. v3.11.1 was published 2026-08-08, more than 7 days before it was pinned.
+  - tool: nuclei
+    kind: gosumdb
+    identity: sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+s3Ux18htTTAD8OuAn8
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://proxy.golang.org
+      - https://sum.golang.org
+    second_source: []
+    cooldown_days: 7
   # 2026-11-13: no publisher identity is checked for Playwright. The browser image (containers/browser/Dockerfile) builds
   # from Microsoft's Playwright image pinned by digest, which carries the Chromium build of the same release, and
   # installs the Python package and its dependencies from containers/browser/requirements.txt with every wheel pinned by

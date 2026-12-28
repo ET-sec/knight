@@ -1,8 +1,11 @@
 # Knight's own nuclei template for Langflow, one file of the set this image holds.
 # Each request below is one row of the agent probe's table, AGENT_PLATFORMS in src/knight/parse.py, which names
-# each row's source and access date; tests/test_nuclei_templates.py holds every request to its row and every row
-# to a request. GET only, redirects off, at the target's root URL alone, no payload and no other protocol.
-# Idle: no profile names this set and nothing runs it. It has never been executed (LIMITATIONS.md).
+# each row's source and access date; tests/test_nuclei_templates.py holds every request to its row and every row that
+# names the platform or reads its version to a request. The table's supports and token rows stay the probe's: nuclei
+# prints any match under this template's id, so a request for one would name Langflow from any reply of its shape.
+# GET only, redirects off, at the target's root URL alone, no
+# payload and no other protocol.
+# The detect profile (profiles/infra/nuclei.detect.yaml) runs this set.
 id: knight-agent-langflow
 info:
   name: "Langflow fingerprint"
@@ -11,7 +14,7 @@ info:
   tags: knight,agent-platform
 
 http:
-  # Row: /api/v1/version, role decides.
+  # Row: /api/v1/version, role decides. It reports only a non-empty version.
   - method: GET
     path:
       - "{{RootURL}}/api/v1/version"
@@ -27,13 +30,18 @@ http:
         part: body
         regex:
           - '"package"\s*:\s*"Langflow"'
+      - type: regex
+        name: version
+        part: body
+        regex:
+          - '"version"\s*:\s*"[^"]+"'
     extractors:
       - type: json
         name: version
         part: body
         json:
           - ".version"
-  # Row: /api/v1/version, role decides.
+  # Row: /api/v1/version, role decides. It reports only a non-empty version.
   - method: GET
     path:
       - "{{RootURL}}/api/v1/version"
@@ -49,6 +57,11 @@ http:
         part: body
         regex:
           - '"package"\s*:\s*"Langflow Nightly"'
+      - type: regex
+        name: version
+        part: body
+        regex:
+          - '"version"\s*:\s*"[^"]+"'
     extractors:
       - type: json
         name: version
@@ -71,29 +84,3 @@ http:
         part: body
         words:
           - "<title>Langflow</title>"
-  # Row: /health_check, role supports.
-  - method: GET
-    path:
-      - "{{RootURL}}/health_check"
-    redirects: false
-    matchers-condition: and
-    matchers:
-      - type: status
-        name: supports
-        status:
-          - 200
-      - type: regex
-        name: supports
-        part: body
-        regex:
-          - '"status"\s*:'
-      - type: regex
-        name: supports
-        part: body
-        regex:
-          - '"chat"\s*:'
-      - type: regex
-        name: supports
-        part: body
-        regex:
-          - '"db"\s*:'

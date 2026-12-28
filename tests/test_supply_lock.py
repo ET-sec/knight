@@ -38,7 +38,7 @@ from knight import binding, layout, supply
 REPO = Path(__file__).resolve().parents[1]
 # Each third-party build folder and the trust row its lock answers to.
 LOCKED = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "crawler": "scrapling", "garak": "garak",
-          "agent-scan": "mcp-scan", "pyrit": "pyrit", "invoke-atomic": "invoke-atomic", "browser": "playwright",
+          "agent-scan": "mcp-scan", "pyrit": "pyrit", "nuclei": "nuclei", "invoke-atomic": "invoke-atomic", "browser": "playwright",
           "smugglex": "smugglex", "wcvs": "web-cache-vulnerability-scanner",
           "proxy": "proxy", "stealth": "stealth"}
 
@@ -2106,7 +2106,7 @@ def test_the_consent_screen_lists_garak_so_the_lab_job_installs_it():
     # installs exempt by name, and the Web Cache Vulnerability Scanner too, which builds from source as
     # naabu does.
     assert [t["tool"] for t in supply.screen(REPO).tools] == ["nmap", "naabu", "zap", "playwright", "stealth", "scrapling", "garak", "pyrit",
-                                                                  "mcp-scan", "smugglex", "web-cache-vulnerability-scanner",
+                                                                  "mcp-scan", "nuclei", "smugglex", "web-cache-vulnerability-scanner",
                                                                   "invoke-atomic", "proxy"]
 
 
