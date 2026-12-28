@@ -153,6 +153,7 @@ from knight.parse import (
     HAR_QUERY_NAME,
     HAR_QUERY_NAMES,
     HAR_STARTED,
+    MAX_API_SCRIPTS,
     MAX_FIELD,
     MAX_HEADER_NAME,
     MAX_HEADER_NAMES,
@@ -1223,7 +1224,8 @@ SENSOR_REFUSAL = "its parser is a sensor parser, which reads a sensor's output, 
 SUMMARIES: dict[str, tuple[Callable[[bytes], dict[str, Any]], dict[str, Field]]] = {
     "api_map_v1": (api_map_summarized_v1,
                    {"stopped": BOOL, "reason": _words(API_STOPPED), "done": INT, "listed": INT,
-                    "passed": Field("int", optional=True), "unloaded": Field("int", optional=True)}),
+                    "passed": Field("int", optional=True), "unloaded": Field("int", optional=True),
+                    "unread": Field("list", MAX_API_SCRIPTS, items=INT, optional=True)}),
     # A crawl's says why it stopped early, and holds nothing when it did not.
     "scrapling_crawl_v1": (scrapling_crawl_summarized_v1, {"stopped": _words(CRAWL_STOPPED, nullable=False, optional=True)}),
     # A ZAP report's knightScan key: empty for a report with none, else whether the passive scan was whole, its
@@ -1322,6 +1324,9 @@ def check_summary(name: str, summary: object, records: list[dict[str, Any]]) -> 
         raise ParseError(f"{name} summary says fewer than no requests let through")
     if not 0 <= summary.get("unloaded", 0) <= summary["done"]:
         raise ParseError(f"{name} summary says more pages did not load whole than opened")
+    places = summary.get("unread", [])
+    if len(places) > summary["done"] or places != sorted(set(places)) or any(not 1 <= n <= summary["listed"] for n in places):
+        raise ParseError(f"{name} summary says more scripts were read in part than answered, or names one out of its list")
     sources = {r["source"]["path"] for r in records if isinstance(r.get("source"), dict)}
     if len(sources) > summary["done"]:
         raise ParseError(f"{name} summary says fewer done than its records name as their sources")

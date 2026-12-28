@@ -428,6 +428,8 @@ _API_SEGMENT = r"(?:[A-Za-z0-9._~!$&'()*+;=:@-]|%[0-9A-Fa-f]{2}|\{\})*"
 API_TEMPLATE = re.compile(rf"/(?!/){_API_SEGMENT}(?:/{_API_SEGMENT})*")
 _API_KEYS = {"script": ("kind", "path", "status", "content_type", "sha256", "size", "truncated"),
              "endpoint": ("kind", "script", "script_sha256", "path", "method", "offset"),
+             # Where the static mapper's list for a script ends: it kept no path past `offset`.
+             "unread": ("kind", "script", "script_sha256", "offset"),
              "summary": ("kind", "scripts", "answered", "endpoints", "reached", "stopped")}
 # The browser mapper's lines: a page the harness listed, a request the app tried on
 # the origin that the mapper answered itself, and its summary. A request keeps header names alone, each a token of RFC
@@ -467,9 +469,12 @@ def api_map_v1(data: bytes) -> list[dict[str, Any]]:
     non-ASCII character, `{}` for a variable segment, at most MAX_FIELD characters) is dropped, and a method outside
     API_METHODS becomes null. The summary comes last and counts the scripts listed, those that answered and every
     endpoint line, a dropped one included; a mapper stopped at its deadline printed a line only for the scripts it
-    asked for, so then the lines may be fewer than the scripts listed, and every script it read is kept. The browser's lines are read by _api_browser. No record holds a
-    field with a space in it: a method word, a template, a path, a digest, an offset, counts and fixed words, and a
-    browser candidate's header names, tokens with no space, which can still carry a page's words run together, up to
+    asked for, so then the lines may be fewer than the scripts listed, and every script it read is kept. An unread line,
+    at most one for each script that gave bytes, with that script's digest, says the mapper kept no path of it past
+    an offset; the summary names those scripts as `unread`, by their place in the list the
+    mapper was handed, from 1, since a path is the target's own text. The browser's lines are read by _api_browser.
+    No record holds a field with a space in it: a method word, a template, a path, a digest, an offset, counts and fixed
+    words, and a browser candidate's header names, tokens with no space, which can still carry a page's words run together, up to
     MAX_HEADER_NAMES names of MAX_HEADER_NAME characters each.
     """
     if len(data) > MAX_INPUT:
@@ -484,7 +489,8 @@ def api_map_summarized_v1(data: bytes) -> dict[str, Any]:
     `passed`, how many requests the mapper let leave for the origin, which the run loop holds to what the relay
     forwarded (run.note_summary). A map that stopped early keeps every record it made, and
     its summary says it is not whole; a browser map's also says `unloaded`, how many pages opened whose load event did
-    not fire, when there are any. The parser sandbox hands the summary on beside the
+    not fire, when there are any, and a static map's says `unread`, the list positions of the scripts with an unread
+    line, when there are any. The parser sandbox hands the summary on beside the
     records (parsers.SUMMARIES),
     and the parent checks it against its declaration and the records."""
     if len(data) > MAX_INPUT:
@@ -496,8 +502,9 @@ def api_map_summarized_v1(data: bytes) -> dict[str, Any]:
 
 def _api_docs(data: bytes) -> list[tuple[int, Any]]:
     """Every line that is not blank, decoded, with its number. A map writes at most a line for each script (a browser's
-    pages are fewer), one for each endpoint and its summary, so a line past that is refused before it is decoded."""
-    most = MAX_API_SCRIPTS + MAX_API_ENDPOINTS + 1
+    pages are fewer), an unread line for each script, one for each endpoint and its summary, so a line past
+    that is refused undecoded."""
+    most = 2 * MAX_API_SCRIPTS + MAX_API_ENDPOINTS + 1
     docs: list[tuple[int, Any]] = []
     for n, raw in enumerate(utf8(data, "api map output").splitlines(), 1):
         if raw.strip():
@@ -515,9 +522,10 @@ def _api_read(docs: list[tuple[int, Any]]) -> tuple[list[dict[str, Any]], dict[s
 
 
 def _api_summary(stopped: str | None, done: int, listed: int, passed: int | None = None,
-                 unloaded: int | None = None) -> dict[str, Any]:
+                 unloaded: int | None = None, unread: list[int] | None = None) -> dict[str, Any]:
     return {"stopped": stopped is not None, "reason": stopped, "done": done, "listed": listed,
-            **({} if passed is None else {"passed": passed}), **({"unloaded": unloaded} if unloaded else {})}
+            **({} if passed is None else {"passed": passed}), **({"unloaded": unloaded} if unloaded else {}),
+            **({"unread": unread} if unread else {})}
 
 
 # A path segment that is a value by its shape, which a browser candidate's path holds as {}: a
@@ -554,17 +562,29 @@ def _api_static(docs: list[tuple[int, Any]]) -> tuple[list[dict[str, Any]], dict
     """The static mapper's lines, as api_map_v1 says."""
     scripts: dict[str, str | None] = {}
     answered = lines_seen = 0
+    unread: set[str] = set()
+    places: list[int] = []
     records: list[dict[str, Any]] = []
     summary = None
     for n, doc in docs:
         kind = _api_kind(doc)
         if kind not in _API_KEYS or summary is not None or tuple(doc) != _API_KEYS[kind]:
-            raise ParseError(f"api map line {n} is not a script, endpoint or summary record in its own keys, or comes "
-                             f"after the summary")
+            raise ParseError(f"api map line {n} is not a script, endpoint, unread or summary record in its own keys, or "
+                             f"comes after the summary")
         if kind == "summary":
             summary = doc
         elif kind == "script":
             answered += _api_script(doc, n, scripts)
+        elif kind == "unread":
+            source = doc["script"]
+            if not isinstance(source, str) or source not in scripts or scripts[source] is None or source in unread:
+                raise ParseError(f"api map line {n}: the unread line names no script listed before it that gave bytes, "
+                                 "or names one twice")
+            if doc["script_sha256"] != scripts[source] or type(doc["offset"]) is not int or doc["offset"] < 0:
+                raise ParseError(f"api map line {n}: the unread line's digest is not its script's, or its offset is not "
+                                 "a whole number")
+            unread.add(source)
+            places.append(list(scripts).index(source) + 1)
         else:
             lines_seen += 1
             if lines_seen > MAX_API_ENDPOINTS:
@@ -580,7 +600,7 @@ def _api_static(docs: list[tuple[int, Any]]) -> tuple[list[dict[str, Any]], dict
     if (not listed or summary["answered"] != answered or summary["endpoints"] != lines_seen
             or summary["reached"] is not (answered > 0) or summary["stopped"] not in (None, *API_STOPPED)):
         raise ParseError("api map output has no summary, or its summary does not count the lines before it")
-    return records, _api_summary(summary["stopped"], answered, asked)
+    return records, _api_summary(summary["stopped"], answered, asked, unread=sorted(places))
 
 
 def _api_browser(docs: list[tuple[int, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:

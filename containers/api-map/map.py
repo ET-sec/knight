@@ -7,14 +7,16 @@ port, with the in-scope name sent as the Host header. No cookie, no Authorizatio
 sent, a redirect is recorded and never followed, and nothing but GET is ever sent. The egress guard drops traffic to
 any other address anyway.
 
-Each body is read through a cap (MAX_BODY, 1 MiB), asking for no compression. A script past the cap is refused before
-the scan: its record keeps its status and the digest and size of the bytes read, with `truncated: true`, and a line on
-stderr names the refusal (PAST_CAP). The scan keeps every literal it finds until it returns, so a body of empty
-literals costs it about 116 bytes of memory for each of its bytes, and the cap holds that within the profile's 256m. A
-read that broke before the body's end is kept and scanned as far as it came, with `truncated: true` too.
+Each body is read through a cap (MAX_BODY, 4 MiB), asking for no compression. A script past the cap is refused before
+the scan: its record keeps its status and the digest and size of the bytes read, with `truncated: true`, a line on
+stderr names the refusal (PAST_CAP), and an unread record at offset 0 says none of it was read. The scan keeps every
+literal it finds until it returns, so a body of empty literals costs it about 125 bytes of memory for each of its bytes,
+and the cap holds that within the profile's 768m. A read that broke before the body's end is kept and scanned as far
+as it came, with `truncated: true` too, and an unread record at the offset where its text ended.
 
 The text of a body within the cap is read by a tokenizer, `endpoints`: one pass over the characters that finds string
-and template literals, skips comments, and keeps a literal only when it is a path of the origin: one that
+and template literals, skips comments and regular expression literals, and keeps a literal only when it is a path of the
+origin: one that
 starts with a single slash, or an absolute URL whose scheme, name and port are the origin's. A query or fragment is cut
 off, and a variable segment (a template's `${...}`, a `{name}` or a `:name` segment) is written `{}`. The method word is
 taken when it sits in the same call: fetch with no options is GET, a fetch whose options give a literal method takes
@@ -22,8 +24,16 @@ it, an `open` takes the literal method before the path, and a wrapper call named
 takes its name. Otherwise the method is null. The script is never evaluated, run or imported: the tokenizer only reads
 characters, so a script cannot make it do anything but find or miss a path.
 
-Output is JSON Lines on stdout: one script record per listed path, then that script's endpoint records, then one
-summary record. Each script keeps at most MAX_PER_SCRIPT endpoints and the run MAX_ENDPOINTS, each path at most
+A slash that is no comment is a regular expression or a division, told by what comes before it (`read`): after an
+operator, an opening bracket, a separator, a word such as `return`, the start of the text, or the closing bracket of an
+`if`, `while` or `for` condition, it opens a regular expression, which is skipped to its closing slash and its flags;
+after a name, a number, a string or another closing bracket it is a division. Where the reader cannot tell, or a
+string, template, comment or regular expression never closes, it stops there and reads no further, and the output says
+so: one unread record after that script's endpoints, with the offset where reading stopped, so a script read in part
+never reads as whole.
+
+Output is JSON Lines on stdout: one script record per listed path, then that script's endpoint records and, when
+its reader stopped early, one unread record, then one summary record. Each script keeps at most MAX_PER_SCRIPT endpoints and the run MAX_ENDPOINTS, each path at most
 MAX_PATH characters; Knight's parser (api_map_v1) reads the whole output as untrusted and checks every value again.
 Logs go to stderr only.
 
@@ -51,7 +61,7 @@ import threading
 import time
 from dataclasses import dataclass
 
-MAX_BODY = 1024 * 1024  # bytes kept from one script; past it the read stops and the script is refused before the scan
+MAX_BODY = 4 * 1024 * 1024  # bytes kept from one script; past it the read stops and the script is refused before the scan
 PAST_CAP = f"refused before the scan: the body is past the body cap of {MAX_BODY} bytes"
 MAX_SCRIPTS = 64
 MAX_PATH = 256
@@ -74,6 +84,14 @@ SCRIPT_PATH = re.compile(rf"{PATH.pattern}(?:\?[A-Za-z0-9._~!$&'()*+;=:@/?%-]*)?
 ABSOLUTE = re.compile(r"(https?)://([A-Za-z0-9.-]+)(?::([0-9]{1,5}))?(/[^?#]*)?(?:[?#].*)?", re.DOTALL)
 NAMED_SEGMENT = re.compile(r"(?<=/)(?:\{[A-Za-z_][A-Za-z0-9_]*\}|:[A-Za-z_][A-Za-z0-9_]*)(?=/|$)")
 IDENT = re.compile(r"[A-Za-z0-9_$]")
+# What may stand before a slash that opens a regular expression: an operator, an opening bracket or a separator, a word
+# after which a value begins, or nothing. A name, a number, a string or a closing bracket comes before a division; a
+# closing brace may end a block or an object, so a slash after one is a place the reader cannot tell.
+REGEX_AFTER = frozenset("(,=:[!&|?{;+-*%~^<>")
+REGEX_AFTER_WORDS = frozenset({"return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case",
+                               "do", "else", "yield", "await"})
+DIVISION_AFTER = frozenset(")]'\"`")
+CONDITION_WORDS = frozenset({"if", "while", "for", "with"})
 
 
 @dataclass(frozen=True)
@@ -109,9 +127,19 @@ class Literal:
 
 
 def literals(text: str) -> list[Literal]:
-    """Every string and template literal of `text` outside comments, in order. One pass; an unclosed literal ends it.
-    Regular expression literals are not told apart from division, so a quote inside one can shift what follows."""
+    """Every string and template literal of `text` outside comments and regular expressions, as far as `read` reads."""
+    return read(text)[0]
+
+
+def read(text: str) -> tuple[list[Literal], int | None]:
+    """Every string and template literal of `text` outside comments and regular expressions, in order, and the offset
+    where reading stopped at what the reader cannot read (an unclosed literal, comment or regular expression, or a slash
+    it cannot tell), or None when it read the whole text. One pass. What stands before a slash is the last token read,
+    never text found by looking back, so a comment between them counts for nothing."""
     out: list[Literal] = []
+    conditions: list[bool] = []  # for each open round bracket, whether it opened an if, while, for or with condition
+    closed_condition = False  # whether the last round bracket closed was a condition's
+    last = 0  # the index just past the last token read, comments and spaces aside
     i, n = 0, len(text)
     while i < n:
         c = text[i]
@@ -120,7 +148,20 @@ def literals(text: str) -> list[Literal]:
             i = n if j < 0 else j + 1
         elif c == "/" and text.startswith("/*", i):
             j = text.find("*/", i + 2)
-            i = n if j < 0 else j + 2
+            if j < 0:
+                return out, i
+            i = j + 2
+        elif c == "/":
+            kind = _slash(text, last, closed_condition)
+            if kind == "regex":
+                end = _regex_end(text, i)
+                if end is None:
+                    return out, i
+                i = last = end
+            elif kind == "division":
+                i = last = i + 1
+            else:
+                return out, i
         elif c in "'\"":
             j = i + 1
             buf: list[str] = []
@@ -132,23 +173,92 @@ def literals(text: str) -> list[Literal]:
                 buf.append(text[j])
                 j += 1
             if j >= n or text[j] != c:
-                return out
+                return out, i
             out.append(Literal(i, j + 1, ["".join(buf)]))
-            i = j + 1
+            i = last = j + 1
         elif c == "`":
             end = _template(text, i, out)
             if end is None:
-                return out
-            i = end
+                return out, i
+            i = last = end
         else:
+            if c == "(":
+                conditions.append(_word_before(text, last) in CONDITION_WORDS)
+            elif c == ")":
+                closed_condition = conditions.pop() if conditions else False
             i += 1
-    return out
+            if c not in " \t\r\n":
+                last = i
+    return out, None
+
+
+def _word_before(text: str, k: int) -> str:
+    """The name or word that ends at index `k`; empty when none does."""
+    m = k
+    while m > 0 and IDENT.match(text[m - 1]):
+        m -= 1
+    return text[m:k]
+
+
+def _slash(text: str, last: int, closed_condition: bool) -> str:
+    """What a slash that opens no comment begins, told by the last token before it, which ends at `last`: "regex",
+    "division", or "unknown" where the reader cannot tell (after a closing brace, a regular expression, or a character
+    no rule names)."""
+    if last == 0:
+        return "regex"
+    prev = text[last - 1]
+    if IDENT.match(prev):
+        word = _word_before(text, last)
+        after_dot = last - len(word) > 0 and text[last - len(word) - 1] == "."  # a property, as a.in, is a name
+        return "regex" if word in REGEX_AFTER_WORDS and not after_dot else "division"
+    if prev == ")":
+        return "regex" if closed_condition else "division"
+    if prev in "+-" and last > 1 and text[last - 2] == prev:
+        return "division"  # a postfix ++ or -- ends a value
+    if prev in DIVISION_AFTER:
+        return "division"
+    if prev in REGEX_AFTER:
+        return "regex"
+    return "unknown"
+
+
+def _regex_end(text: str, i: int) -> int | None:
+    """The index past the regular expression literal that opens at `i`, its flags included; None when it does not close
+    on its line. A slash inside a character class or after a backslash does not close it."""
+    j, n, in_class = i + 1, len(text), False
+    while j < n:
+        c = text[j]
+        if c in "\r\n":
+            return None
+        if c == "\\":
+            j += 2
+            continue
+        if in_class:
+            in_class = c != "]"
+        elif c == "[":
+            in_class = True
+        elif c == "/":
+            j += 1
+            while j < n and text[j].isascii() and text[j].isalpha():
+                j += 1
+            return j
+        j += 1
+    return None
+
+
+def _string_end(text: str, i: int) -> int | None:
+    """The index past the quoted string that opens at `i`; None when it does not close on its line."""
+    quote, j, n = text[i], i + 1, len(text)
+    while j < n and text[j] != quote and text[j] != "\n":
+        j += 2 if text[j] == "\\" else 1
+    return j + 1 if j < n and text[j] == quote else None
 
 
 def _template(text: str, start: int, out: list[Literal]) -> int | None:
-    """Read the template literal at `start` into `out` and return the index past it; None when it never closes. Each
-    `${...}` is one empty piece, and its expression is skipped by brace depth, strings inside it included. A piece's
-    characters are gathered and joined once, so a literal as long as the body cap costs time that grows with its length."""
+    """Read the template literal at `start` into `out` and return the index past it; None when it never closes or holds
+    a substitution the reader cannot read. Each `${...}` is one empty piece, and its expression is skipped by
+    _substitution_end. A piece's characters are gathered and joined once, so a literal as long as the body cap costs time
+    that grows with its length."""
     pieces: list[str] = []
     buf: list[str] = []
     i, n = start + 1, len(text)
@@ -161,24 +271,82 @@ def _template(text: str, start: int, out: list[Literal]) -> int | None:
             out.append(Literal(start, i + 1, [*pieces, "".join(buf)]))
             return i + 1
         elif c == "$" and text.startswith("${", i):
-            depth, i = 1, i + 2
-            while i < n and depth:
-                if text[i] == "{":
-                    depth += 1
-                elif text[i] == "}":
-                    depth -= 1
-                elif text[i] in "'\"`":
-                    quote, i = text[i], i + 1
-                    while i < n and text[i] != quote:
-                        i += 2 if text[i] == "\\" else 1
-                i += 1
-            if depth:
+            end = _substitution_end(text, i + 2)
+            if end is None:
                 return None
+            i = end
             pieces += ["".join(buf), ""]
             buf = []
         else:
             buf.append(c)
             i += 1
+    return None
+
+
+def _substitution_end(text: str, i: int) -> int | None:
+    """The index past the brace that closes the substitution whose expression starts at `i`; None where the reader cannot
+    read it. Strings, comments and regular expressions inside it are skipped by the rules `read` uses, and a template
+    inside it, with its own substitutions, too: a stack holds what is open in place of recursion, so nesting costs no
+    Python frames. The literals inside a substitution are not kept."""
+    stack: list[int | None] = [0]  # for each open substitution its brace depth, and None for a template's text
+    last, n = i, len(text)
+    while i < n:
+        c = text[i]
+        depth = stack[-1]
+        if depth is None:  # the text of a template inside the expression
+            if c == "\\":
+                i += 2
+            elif c == "`":
+                stack.pop()
+                i = last = i + 1
+            elif c == "$" and text.startswith("${", i):
+                stack.append(0)
+                i = last = i + 2
+            else:
+                i += 1
+            continue
+        if c in "'\"":
+            end = _string_end(text, i)
+            if end is None:
+                return None
+            i = last = end
+        elif c == "`":
+            stack.append(None)
+            i += 1
+        elif c == "/" and text.startswith("//", i):
+            j = text.find("\n", i)
+            if j < 0:
+                return None
+            i = j + 1
+        elif c == "/" and text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            if j < 0:
+                return None
+            i = j + 2
+        elif c == "/":
+            kind = _slash(text, last, False)  # an expression holds no if, while or for condition
+            if kind == "regex":
+                end = _regex_end(text, i)
+                if end is None:
+                    return None
+                i = last = end
+            elif kind == "division":
+                i = last = i + 1
+            else:
+                return None
+        elif c == "}" and depth == 0:
+            stack.pop()
+            i = last = i + 1
+            if not stack:
+                return i
+        else:
+            if c == "{":
+                stack[-1] = depth + 1
+            elif c == "}":
+                stack[-1] = depth - 1
+            i += 1
+            if c not in " \t\r\n":
+                last = i
     return None
 
 
@@ -262,16 +430,19 @@ def method_of(text: str, lit: Literal, previous: Literal | None) -> str | None:
     return None
 
 
-def endpoints(text: str, origin: Origin, cap: int | None = None) -> list[Endpoint]:
+def endpoints(text: str, origin: Origin, cap: int | None = None, unread: list[int] | None = None) -> list[Endpoint]:
     """The endpoints `text` names on `origin`, each (path, method) once at its first offset, at most `cap`
-    (MAX_PER_SCRIPT by default)."""
+    (MAX_PER_SCRIPT by default). When the reader stopped early, the offset where it stopped is added to `unread`."""
     limit = MAX_PER_SCRIPT if cap is None else cap
     out: list[Endpoint] = []
     if limit <= 0:
         return out
     seen: set[tuple[str, str | None]] = set()
     previous: Literal | None = None
-    for lit in literals(text):
+    found, stopped = read(text)
+    if stopped is not None and unread is not None:
+        unread.append(stopped)
+    for lit in found:
         path = as_path(lit, origin)
         if path is not None:
             method = method_of(text, lit, previous)
@@ -279,6 +450,8 @@ def endpoints(text: str, origin: Origin, cap: int | None = None) -> list[Endpoin
                 seen.add((path, method))
                 out.append(Endpoint(path, method, lit.start))
                 if len(out) >= limit:
+                    if unread is not None and lit.end < len(text):  # paths past the cap are not kept
+                        unread[:] = [min([lit.end, *unread])]
                     break
         previous = lit
     return out
@@ -471,12 +644,21 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if past_cap:
             print(f"api-map: {path}: {PAST_CAP}", file=sys.stderr)
+            # None of it was scanned: the rest of this script, all of it, was not read.
+            emit({"kind": "unread", "script": path, "script_sha256": digest, "offset": 0})
             continue
         room = min(MAX_PER_SCRIPT, MAX_ENDPOINTS - total)
-        for e in endpoints(body.decode("utf-8", "replace"), origin, room):
+        unread: list[int] = []
+        text = body.decode("utf-8", "replace")
+        for e in endpoints(text, origin, room, unread):
             emit({"kind": "endpoint", "script": path, "script_sha256": digest, "path": e.path, "method": e.method,
                   "offset": e.offset})
             total += 1
+        if truncated and not unread:
+            unread.append(len(text))  # the body broke off: what the target did not send was not read
+        if unread:
+            # The reader stopped where it could not read: the rest of this script was not read.
+            emit({"kind": "unread", "script": path, "script_sha256": digest, "offset": unread[0]})
         if total >= MAX_ENDPOINTS:
             stopped = "cap"
     emit({"kind": "summary", "scripts": len(args.scripts), "answered": answered, "endpoints": total,

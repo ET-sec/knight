@@ -50,7 +50,8 @@ timeout_seconds: 900
 # take a floor or an input that caps the requests; the list is no input, so the floor is what is written.
 estimate:
   requests_at_least: {http: 1, https: 1}
-memory: 256m
+# A script of up to 4 MiB (map.py MAX_BODY) costs the scan about 125 bytes for each byte at worst: about 526 MiB.
+memory: 768m
 pids: 32
 parser: api_map_v1
 evidence: [stdout_jsonl]

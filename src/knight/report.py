@@ -5252,7 +5252,8 @@ def _map_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
     could not be handed for their shape (the note's `dropped`), crawled page paths opened without their query (the
     note's `queries_cut`), and requests its pages loaded that the relay refused or
     cut for a cause that thins the map (MAP_THINNING: the target failed or framed a reply two ways, or a request carried
-    a cookie the page set), so a page that opened while its scripts did not never reads as whole. A relay
+    a cookie the page set), so a page that opened while its scripts did not never reads as whole. A static map whose
+    reader stopped in a script it could not read (the note's `unread`) says the rest of those files was not read. A relay
     that forwarded more requests than the mapper let through (the note's `past_wall`, run.api_map_past_wall) gets a line
     of its own, "Sent past the mapper:", since the map is not short but requests the pages are said never to send left.
     A record with none of these gets no line."""
@@ -5280,6 +5281,15 @@ def _map_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
             groups.setdefault((*place, whole, f"the crawl records named {note['dropped']} more page paths the mapper "
                                "could not be handed for their shape, so an endpoint only those pages reach is not in the "
                                "map."), []).append(c)
+        places = note.get("unread")
+        if kind == "script" and isinstance(places, list) and places and all(type(n) is int for n in places):
+            which = ", ".join(str(n) for n in places)
+            handed = f" of the {len(listed)} it was handed" if listed is not None else ""
+            groups.setdefault((*place, whole, f"the rest of script {which}{handed} was not read (the call's sealed record "
+                               "names each path): the mapper's reader met what it cannot read there, the script was past "
+                               "its 4 MiB limit for one script, its body broke off, or the limit of 512 paths for "
+                               "one script or 4096 for one map was reached, so an endpoint named only in the unread part "
+                               "is not in the map."), []).append(c)
         if kind == "page" and type(note.get("unloaded")) is int and note["unloaded"] > 0:
             groups.setdefault((*place, whole, f"{note['unloaded']} of the pages it opened never fired their load event "
                                "in their time, so an endpoint only their later scripts reach is not in the map."), []).append(c)
