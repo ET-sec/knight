@@ -6,6 +6,7 @@ Each line is one merged pull request, with its merge date and a link to its last
 
 ### Added
 
+- The static API map is on. After a crawl of the same site, Knight lists the API paths that the site's own scripts name, and names each script it did not read whole. The map made with a browser stays off until its live test has passed.
 - Knight signs in to the bundled lab as a test account, walks the steps you typed, and walks them again with one step left out. It also reads one object as two accounts. Each call needs your signature, and a person confirms these findings.
 - The disguised crawl runs in the bundled lab. Each call needs a signature typed for that one call.
 - `knight read` counts a model's verdict on a reply only when the words it quotes are found in that reply.
