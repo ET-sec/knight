@@ -3323,10 +3323,10 @@ MODE_INPUT_EXCEPTIONS: dict[str, tuple[str, ...]] = {
                "signin/seed shares the value 'http' with account", "signin/seed shares the value 'https' with account",
                "signin/upgrade shares the value 'http' with account",
                "signin/upgrade shares the value 'https' with account"),
-    # api-map's browser profile has the static profile's scheme input. api-map is proposed, so
-    # the gate refuses both and the advisor's menu, which takes current tools alone, holds neither; no rule set reads an
-    # api-map job; the run loop refuses every browser call until the relay's image is installed; and a done job carries
-    # its own profile, as zap's and replay's do.
+    # api-map's browser profile has the static profile's scheme input. The advisor's menu
+    # holds the static profile alone (advisor.PROFILES_NOT_ON_MENU); no rule set reads an api-map job; the gate
+    # refuses every browser call while the catalog holds that profile back (proposed_profiles); and a done job carries its
+    # own profile, as zap's and replay's do.
     "api-map": ("api-map/browser has a default 'http'", "api-map/browser shares the value 'http' with static",
                 "api-map/browser shares the value 'https' with static"),
     # Playwright's signed-in workflow map, and its variant, which takes the skip input the map refuses, has the browse job's scheme input, http alone. Its call names an

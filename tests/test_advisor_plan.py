@@ -817,7 +817,7 @@ def test_a_worst_case_refusal_holds_for_this_plan_only_and_a_smaller_call_goes_l
 @needs_opa
 def test_counted_usage_that_reaches_a_total_cap_refuses_every_later_plan(tmp_path, keys):
     sweep()
-    cap = 9000
+    cap = 12000  # room for the first question, which carries the whole menu and grows with each tool on it
     spent = Fake((200, {**ollama_reply(json.dumps({"proposals": []})), "prompt_eval_count": cap - 96}))
     assert make(tmp_path, keys, spent, limits={"tokens_max": cap}, config={**GEMMA, "max_tokens": 256})["recorded"]["advisor"]["status"] == "answered"
     for max_tokens in (4096, 256):

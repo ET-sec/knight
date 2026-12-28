@@ -1624,6 +1624,16 @@ def test_ci_dry_run_names_a_malformed_job(verified, home, docker, tmp_path, caps
     assert audit.entries(ENGAGEMENT) == [] and docker.calls == []
 
 
+def test_a_job_whose_profile_reads_sealed_evidence_is_refused_in_ci_s_own_words(verified):
+    # An API map job's class is recon and its inputs are sound, so no other check stops it. Without this one the run loop
+    # would refuse it for want of a reader, as Knight's own fault (infra_fatal).
+    mapped = {"lane": "web", "tool": "api-map", "profile": "static", "target": TARGET, "inputs": {"scheme": "http", "port": 3000}}
+    wrong = ci_mode._refusals([mapped], verified[0])
+    assert [line for line, _ in wrong] == ["job 1 names a lane, profile or inputs the run loop refuses"], wrong
+    assert "which knight ci opens no reader for; run it with knight run" in wrong[0][1], wrong
+    assert ci_mode._refusals([ZAP], verified[0]) == []
+
+
 @needs_opa
 def test_ci_dry_run_writes_no_chain_entry_record_guard_or_container(verified, home, docker, tmp_path, monkeypatch, capsys):
     # Decision D2: a CI dry run asks the gate about every call the diff leaves in and starts and writes nothing, the

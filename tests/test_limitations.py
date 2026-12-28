@@ -9015,8 +9015,10 @@ def test_limitations_says_the_browser_api_mapper_is_refused_until_the_relays_ima
     from knight import run
 
     effect, closed = _api_map_row("The browser API mapper refuses every call until the relay's image is installed")
+    # The tool is current and its browser profile is proposed (proposed_profiles), so the gate refuses it. The run
+    # loop's own holds, below, stand before and past the gate.
+    assert "`proposed`" not in effect and "the catalog lists the profile under `proposed_profiles`, so the gate refuses it" in effect.lower()
     for phrase in ("`api-map/browser`", "before the gate", "nothing of the call is started", "`sandbox/proxy/relay.py` with no mode word, since read-only is its default",
-                   "`proposed`",
                    # 17B's relay wiring, W3a: the refusals before the page list, in their order; W3b: past them, the relay.
                    "an https map (`run.RELAY_HTTPS`)", "`run.RELAY_KNIGHT_NET_UNMEASURED`",
                    "a host without the relay's image, which only `knight tools install` builds, from `sandbox/proxy/` and its consented lock (`run.RELAY_NOT_INSTALLED`)", "a call runs behind its relay",
@@ -9665,10 +9667,10 @@ def test_each_known_fault_says_what_happens_and_what_to_do_until_it_is_mended() 
     rows = [[cell.strip() for cell in line.strip().strip("|").split("|")] for line in table.splitlines() if line.startswith("| ") and not line.startswith("| Fault |")]
     assert len(rows) >= 40 and all(len(row) == 3 for row in rows)
     assert len({row[0] for row in rows}) == len(rows)
-    off = "Before the tool is turned on for targets outside the lab"
+    off = {f"Before the {what} is turned on for targets outside the lab" for what in ("tool", "browser profile")}
     for gap, effect, closed in rows:
-        assert closed == off or "Meanwhile, " in effect, gap
-        assert closed != off or "`proposed`" in effect or "in the lab alone in this version" in effect, gap
+        assert closed in off or "Meanwhile, " in effect, gap
+        assert closed not in off or "`proposed`" in effect or "in the lab alone in this version" in effect, gap
         assert not any(mark in gap + effect + closed for mark in ("\u2013", "\u2014", "ruling", " seat ", " train ")), gap
     assert "[SECURITY.md](../../.github/SECURITY.md)" in table
 

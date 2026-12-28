@@ -276,33 +276,41 @@ def test_a_replay_call_is_refused_needs_reader(service, signed):
     assert found["admitted"] == [] and stored() == []
 
 
+def test_an_api_map_call_is_refused_needs_reader(service, signed):
+    """An API map call reads its script or page list from sealed crawl records, which knightd holds no key to open, so
+    each of its profiles is refused before it is queued, as a replay is."""
+    for name in ("static", "browser"):
+        batch: list[dict[str, Any]] = kf.calls(2)
+        batch.append({"engagement": kf.ENGAGEMENT, "run_id": "m1", "lane": "web", "tool": "api-map", "profile": name,
+                      "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000}})
+        found = admission.submit(request(signed, batch), CLIENT, service)
+        assert [(r["index"], r["reason_code"]) for r in found["refused"]] == [(2, "needs_reader")], name
+        assert "maps an origin" in found["refused"][0]["reason"]
+        assert found["admitted"] == [] and stored() == []
+
+
 def admitted_without_a_reader(catalog: dict[str, Any]) -> list[str]:
     """The catalog profiles whose call reads the engagement's sealed evidence through the run's reader (a replay's
-    finding, an API map's script list), under a tool the gate no longer refuses as proposed, that admission would
-    still admit: knightd holds no key, so the run loop would refuse each one after it was queued."""
+    finding, an API map's script or page list), under a tool that is not proposed, that admission
+    would admit: knightd holds no key, so the run loop would refuse each one after it was queued."""
     found = []
     for name, entry in sorted(catalog.items()):
         if entry.get("status") == "proposed":
             continue
         for prof in tools.runnable(name, entry):
             call = {"lane": prof.data["lane"], "tool": name, "profile": prof.data.get("catalog_profile")}
-            if (run.replays(prof) or run.maps_origin(prof)) and not admission.replays(call, {}):
+            if (run.replays(prof) or run.maps_origin(prof)) and not admission.needs_reader(call, {}):
                 found.append("/".join(part for part in call.values() if part))
     return found
 
 
-def test_no_call_that_needs_the_runs_reader_is_admitted_once_its_tool_leaves_proposed():
-    """A tripwire. Admission refuses a replay call with `needs_reader` and still admits an API map
-    call, which reads sealed evidence the same way; that is safe only while api-map's catalog row is proposed, since
-    the gate refuses every call to a proposed tool. The day the row leaves proposed with admission as it is, this
-    fails: admission then refuses the call as it does a replay (admission.py, intake.py, the known-gaps.md row)."""
+def test_no_call_that_needs_the_runs_reader_is_admitted():
+    """Every profile of a tool past proposed that reads sealed evidence through the run's reader is refused by
+    admission, a replay and an API map alike.
+    Admission asks run.replays and run.maps_origin, as this test does, so a third way to read it needs a test of its own."""
     catalog = tools.catalog()
+    assert catalog["api-map"]["status"] == "current"
     assert admitted_without_a_reader(catalog) == []
-    # The wire is live: api-map's status alone holds it back today. When admission refuses the call, drop this half.
-    assert catalog["api-map"]["status"] == "proposed"
-    promoted = {**catalog, "api-map": {**catalog["api-map"], "status": "current"}}
-    # Both of its profiles read a list from sealed crawl records: the static script list and the browser page list.
-    assert admitted_without_a_reader(promoted) == ["web/api-map/browser", "web/api-map/static"]
 
 
 def test_allow_rootful_is_refused(service, signed):

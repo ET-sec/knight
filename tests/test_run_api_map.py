@@ -19,7 +19,7 @@ import pytest
 import conftest
 import fakebackend
 import sealed
-from knight import audit, binding, guard, keystore, parse, parsers, profile, records, relaycall, run, tools
+from knight import advisor, audit, binding, guard, keystore, parse, parsers, profile, records, relaycall, run, tools
 from opabin import needs_opa
 from test_parse_api_map import browser_page, browser_request, browser_summary
 from test_parse_api_map import output as map_output
@@ -114,7 +114,7 @@ def test_the_profile_is_recon_one_origin_and_takes_no_script_input():
     prof = profile.load("web", "api-map", catalog_profile="static")
     entry = tools.catalog()["api-map"]
     assert prof.tool_class == "recon" and entry["profiles"]["static"] == "recon" and "static" in entry["single_port"]
-    assert (entry["origin"], entry["status"], entry["lanes"], entry["code"]) == ("in_house", "proposed", ["web"], "api-map/")
+    assert (entry["origin"], entry["status"], entry["lanes"], entry["code"]) == ("in_house", "current", ["web"], "api-map/")
     assert sorted(prof.data["inputs"]) == ["port", "scheme"] and prof.data["parser"] == "api_map_v1"
     for argv in prof.data["argv_by_profile"].values():
         assert argv[argv.index("--scripts") + 1] == "{api_map.scripts}" and "--method" not in argv
@@ -214,21 +214,49 @@ def test_the_command_unlocks_its_reader_once_for_a_batch_that_holds_an_api_map_c
     assert slots == {profile.API_MAP_SLOT: ",".join(call["api_map_scripts"])} and len(asked) == 1
 
 
+def static_map(r) -> bytes:
+    """The mapper's answer for the scripts on its command line: each fetched, and one path named by the first."""
+    listed = r.argv[r.argv.index("--scripts") + 1].split(",")
+    digest = hashlib.sha256(b"script").hexdigest()
+    lines = [{"kind": "script", "path": path, "status": 200, "content_type": "text/javascript", "sha256": digest, "size": 6,
+              "truncated": False} for path in listed]
+    lines.insert(1, {"kind": "endpoint", "script": listed[0], "script_sha256": digest, "path": "/rest/products/search",
+                     "method": "GET", "offset": 0})
+    lines.append({"kind": "summary", "scripts": len(listed), "answered": len(listed), "endpoints": 1, "reached": True,
+                  "stopped": None})
+    return map_output(*lines)
+
+
 @needs_opa
-def test_a_call_given_the_commands_reader_reaches_the_gate_and_its_record_counts_the_paths_found(home, verified, docker, monkeypatch):
+def test_a_call_given_the_commands_reader_passes_the_real_gate_and_its_record_counts_the_paths_found(home, verified, monkeypatch):
     # Failed before the fix: with a reader or without, the run opened its own; and the
     # record named the 64 paths asked for with nothing to say 96 were found.
     asked = passphrase_custody(verified, monkeypatch)
     reader = run.replay_reader([dict(MAP)], ENGAGEMENT)
     assert len(asked) == 1
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={TARGET: "172.18.0.2"}))
+    fake.answers["api-map.static"] = static_map
     result = run.execute(dict(MAP), verified[0], verified[2], reader=reader)
-    # The catalog row is proposed, so the gate refuses the call: it got that far, and its record is written.
-    assert result.status == "refused" and any('has status "proposed"' in reason for reason in result.reasons), result.reasons
-    assert result.failure_class != run.failure.INFRA_FATAL and len(asked) == 1 and docker.calls == []
+    # The real gate reads the real catalog row, which is current, so the map runs once and its candidates are kept.
+    assert result.status == "done", result.reasons
+    assert [r.profile_id for r in fake.runs if r.profile_id == "api-map.static"] == ["api-map.static"] and len(asked) == 1
+    assert [c["path_template"] for c in result.api_endpoints] == ["/rest/products/search"]
     (entry,) = [e for e in records.chain(ENGAGEMENT) if e.get("kind") == "call" and e["data"].get("tool") == "api-map"]
     body = reader.read_record(entry["data"])
-    assert body["api_map"] == {"found": 96, "cut": True, "address": AT} and len(body["call"]["api_map_scripts"]) == 64
+    # The harness's note, and the summary of a map that ran: every one of the 64 scripts answered, none read in part.
+    assert body["api_map"] == {"found": 96, "cut": True, "address": AT, "stopped": False, "reason": None, "done": 64,
+                               "listed": 64}
+    assert len(body["call"]["api_map_scripts"]) == 64
     assert len(asked) == 1
+
+
+def test_the_advisor_menu_offers_the_static_map_and_never_the_browser_map():
+    """The gate refuses the browser map while the catalog holds it back (proposed_profiles), so the menu leaves it out, and
+    offers the static map with its port and scheme."""
+    (item,) = [m for m in advisor.menu() if m["tool"] == "api-map"]
+    assert (item["lane"], item["profile"], item["class"]) == ("web", "static", "recon")
+    assert set(item["inputs"]) == {"port", "scheme"}
 
 
 def test_the_slot_notes_how_many_paths_were_found_and_whether_the_cap_cut_the_list(home):
@@ -378,9 +406,8 @@ def test_a_candidate_of_a_script_the_call_did_not_list_refuses_the_output():
 
 
 # Through the run loop: the record Knight files keeps another script's candidate
-# whole. An nmap call whose parser is the api map's stands in for an api-map call, which the gate refuses while its row
-# is proposed; the stand-in's script list is the two scripts its output names, set where the run loop sets an api-map
-# call's, so the hold of that list (the test above) runs as it does for a real map, before the scrub. The test first
+# whole. An nmap call whose parser is the api map's stands in for an api-map call; the stand-in's script list is the two
+# scripts its output names, set where the run loop sets an api-map call's, so the hold of that list (the test above) runs as it does for a real map, before the scrub. The test first
 # stood the hold down, so a hold that lost the
 # list would have refused every honest map and no test would have seen it. Failed before: the second template read
 # /{loot:secret}/{}/orders in the record.
@@ -424,7 +451,7 @@ def test_the_browser_profile_is_a_scan_class_browser_on_one_origin_built_from_br
     entry = tools.catalog()["api-map"]
     assert prof.tool_class == "scan" and entry["profiles"] == {"static": "recon", "browser": "scan"}
     assert entry["single_port"] == ["static", "browser"] and entry["browser_profiles"] == ["browser"]
-    assert (entry["origin"], entry["status"], entry["code"]) == ("in_house", "proposed", "api-map/")
+    assert (entry["origin"], entry["status"], entry["code"]) == ("in_house", "current", "api-map/")
     assert (prof.data["build"], prof.data["binary"], prof.data["seccomp"]) == ("browser", "/opt/knight/apimap.py", "browser")
     assert sorted(prof.data["inputs"]) == ["port", "scheme"] and prof.data["parser"] == "api_map_v1"
     for argv in prof.data["argv_by_profile"].values():

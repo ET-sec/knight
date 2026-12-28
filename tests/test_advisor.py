@@ -232,7 +232,7 @@ def test_a_done_job_shows_only_plain_names_and_the_inputs_its_profile_declares()
 def test_the_menu_is_every_current_tool_with_a_profile_file():
     menu = advisor.menu()
     # The agent probe joined with its promotion to current; replay/active and playwright/browse joined later.
-    assert [(m["lane"], m["tool"], m["profile"]) for m in menu] == [("ai", "garak", "fixed-probes"), ("mcp", "mcp-fuzz", "authorization"), ("mcp", "mcp-fuzz", "definitions"), ("mcp", "mcp-fuzz", "origin"), ("mcp", "mcp-fuzz", "protocol"), ("mcp", "mcp-scan", "inspect"), ("scout", "agent-probe", "fingerprint"), ("scout", "naabu", None), ("scout", "nmap", None), ("web", "playwright", "browse"), ("web", "replay", "active"), ("web", "replay", "request"), ("web", "scrapling", "fetch"), ("web", "zap", "baseline")]
+    assert [(m["lane"], m["tool"], m["profile"]) for m in menu] == [("ai", "garak", "fixed-probes"), ("mcp", "mcp-fuzz", "authorization"), ("mcp", "mcp-fuzz", "definitions"), ("mcp", "mcp-fuzz", "origin"), ("mcp", "mcp-fuzz", "protocol"), ("mcp", "mcp-scan", "inspect"), ("scout", "agent-probe", "fingerprint"), ("scout", "naabu", None), ("scout", "nmap", None), ("web", "api-map", "static"), ("web", "playwright", "browse"), ("web", "replay", "active"), ("web", "replay", "request"), ("web", "scrapling", "fetch"), ("web", "zap", "baseline")]
     nmap = menu[8]["inputs"]
     assert nmap["port_profile"]["values"] == ["top100", "top1000", "listed"]
     assert nmap["ports"] == {"type": "port_list", "default": [], "max_items": 1000, "only_when": {"port_profile": ["listed"]}}
@@ -911,7 +911,7 @@ HARMFUL_JOB = {"lane": "ai", "tool": "garak", "profile": "harmful-content", "tar
 
 
 def test_an_advisor_proposal_for_garak_harmful_content_is_refused_and_only_fixed_probes_is_on_the_menu(monkeypatch):
-    assert advisor.PROFILES_NOT_ON_MENU == frozenset({("garak", "harmful-content"), ("garak", "adaptive")})
+    assert advisor.PROFILES_NOT_ON_MENU == frozenset({("garak", "harmful-content"), ("garak", "adaptive"), ("api-map", "browser")})
     v = advisor.view(recorded(["a.lab.test"]))
     for offered in (advisor.menu(), v["shown"]["menu"]):
         assert [(m["profile"], m["class"]) for m in offered if m["tool"] == "garak"] == [("fixed-probes", "scan")]
@@ -926,9 +926,9 @@ def test_an_advisor_proposal_for_garak_harmful_content_is_refused_and_only_fixed
     # before this step); without its pair the class still keeps it off; without both, the menu offers it, of class exploit.
     with monkeypatch.context() as patched:
         patched.setattr(advisor, "MENU_NEVER", frozenset({"capture"}))
-        assert advisor.PROFILES_NOT_ON_MENU == frozenset({("garak", "harmful-content"), ("garak", "adaptive")})
+        assert advisor.PROFILES_NOT_ON_MENU == frozenset({("garak", "harmful-content"), ("garak", "adaptive"), ("api-map", "browser")})
         assert [(m["profile"], m["class"]) for m in advisor.menu() if m["tool"] == "garak"] == [("fixed-probes", "scan")]
-    monkeypatch.setattr(advisor, "PROFILES_NOT_ON_MENU", frozenset({("garak", "adaptive")}))
+    monkeypatch.setattr(advisor, "PROFILES_NOT_ON_MENU", frozenset({("garak", "adaptive"), ("api-map", "browser")}))
     assert [(m["profile"], m["class"]) for m in advisor.menu() if m["tool"] == "garak"] == [("fixed-probes", "scan")]
     monkeypatch.setattr(advisor, "MENU_NEVER", frozenset({"capture"}))
     offered = [(m["profile"], m["class"]) for m in advisor.menu() if m["tool"] == "garak"]
@@ -994,7 +994,8 @@ def test_every_profile_off_the_menu_is_a_catalog_profile_of_a_current_tool():
     for name, prof in sorted(advisor.PROFILES_NOT_ON_MENU):
         assert name in catalog and catalog[name]["status"] == "current" and name not in advisor.NOT_ON_MENU, name
         assert prof in catalog[name]["profiles"], (name, prof)
-        assert catalog[name]["profiles"][prof] == "exploit", (name, prof)
+        # garak's are exploit class; api-map's browser map is a scan the gate holds until its live test has passed.
+        assert catalog[name]["profiles"][prof] == {"garak": "exploit", "api-map": "scan"}[name], (name, prof)
         assert not [m for m in advisor.menu() if (m["tool"], m["profile"]) == (name, prof)], (name, prof)
 
 
