@@ -11145,6 +11145,28 @@ def test_section_7_names_a_thinned_browser_map_its_dropped_pages_and_requests_pa
     assert SCAN["target"] not in text_of(section(clean, 7).encode())
 
 
+
+# A static map whose reader stopped in a script lost the rest of it, so its note's `unread` list gets a line in both
+# tiers, and the map does not read as whole.
+def test_section_7_says_the_rest_of_a_static_maps_scripts_was_not_read_where_its_reader_stopped(home, signed):
+    sealed.key(ENGAGEMENT)
+    call = {"engagement": ENGAGEMENT, "run_id": "s1", "lane": "web", "tool": "api-map", "profile": "static",
+            "target": SCAN["target"], "inputs": {"scheme": "http", "port": 3000}, "resolved_address": APPROVED,
+            "api_map_scripts": ["/a.js", "/b.js"]}
+    note = {"found": 2, "cut": False, "stopped": False, "reason": None, "done": 2, "listed": 2, "unread": [2]}
+    run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, b"s1"), api_endpoints=[]),
+                     {"api_map": note})
+    full, clean = both_tiers(signed)
+    said = ("the rest of script 2 of the 2 it was handed was not read (the call's sealed record names each path): the "
+            "mapper's reader met what it cannot read there, the script was past its 4 MiB limit for one script, its body "
+            "broke off, or the limit of 512 paths for one script or 4096 for one map was reached, so an endpoint named "
+            "only in the unread part is not in the map.")
+    for tier in (full, clean):
+        seven = text_of(section(tier, 7).encode())
+        assert f", lane web, tool api-map, profile static, 1 call: {said}" in seven, seven
+        assert seven.count("Not mapped whole: ") == 1, seven
+
+
 # --- A fixed finding in the report ----------------------------------------------------
 # The report's signed statement listed verified, dropped and candidates, so a finding a
 # retest showed fixed, a weakness that was verified, was in no signed list; section 6 printed it as "Not verified" with a

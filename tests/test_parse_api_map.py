@@ -32,6 +32,10 @@ def summary(scripts=1, answered=1, endpoints=1, reached=True, stopped=None):
             "stopped": stopped}
 
 
+def unread_line(script_path="/static/app.js", script_sha256=DIGEST, offset=9):
+    return {"kind": "unread", "script": script_path, "script_sha256": script_sha256, "offset": offset}
+
+
 def output(*lines) -> bytes:
     return b"".join(json.dumps(line).encode() + b"\n" for line in lines)
 
@@ -160,16 +164,19 @@ def test_lines_past_what_one_map_writes_are_refused_before_the_rest_are_decoded(
     decoded = []
     real = parse.loads
     monkeypatch.setattr(parse, "loads", lambda *args, **kwargs: decoded.append(1) or real(*args, **kwargs))
-    most = parse.MAX_API_SCRIPTS + parse.MAX_API_ENDPOINTS + 1
+    # A line for each script, an unread line for each script, each endpoint and the summary.
+    most = 2 * parse.MAX_API_SCRIPTS + parse.MAX_API_ENDPOINTS + 1
     for read in (parse.api_map_v1, parse.api_map_summarized_v1):
         decoded.clear()
         with pytest.raises(parse.ParseError, match=f"more than {most} lines"):
             read(b"1\n" * (most + 500))
         assert len(decoded) == most
-    # The control: a map at every cap, a line for each script, each endpoint and the summary, is read whole.
+    # The control: a map at every cap, a line for each script, each endpoint, an unread line for each script and the
+    # summary, is read whole.
     scripts = [script(f"/s{i}.js") for i in range(parse.MAX_API_SCRIPTS)]
     points = [endpoint(f"/api/p{i}", script_path="/s0.js", offset=i) for i in range(parse.MAX_API_ENDPOINTS)]
-    whole = output(*scripts, *points, summary(len(scripts), len(scripts), len(points)))
+    unread = [unread_line(f"/s{i}.js") for i in range(parse.MAX_API_SCRIPTS)]
+    whole = output(*scripts, *points, *unread, summary(len(scripts), len(scripts), len(points)))
     assert len(parse.api_map_v1(whole)) == parse.MAX_API_ENDPOINTS
 
 
@@ -185,7 +192,7 @@ def test_text_that_is_not_json_lines_is_refused():
 # TypeError.
 def test_a_line_whose_kind_is_no_word_is_refused_as_the_parsers():
     for kind in ([], {}, ["script"], 7, None):
-        with pytest.raises(parse.ParseError, match="api map line 1 is not a script, endpoint or summary record"):
+        with pytest.raises(parse.ParseError, match="api map line 1 is not a script, endpoint, unread or summary record"):
             parse.api_map_v1(output({"kind": kind}, summary(0, 0, 0)))
 
 
@@ -614,3 +621,44 @@ def test_the_registry_hands_on_the_summary_and_refuses_one_that_disagrees_with_i
     # A browser map's summary hands on what the mapper let through, and a static map's,
     # which has no such count, leaves it out.
     parsers.check_summary("api_map_v1", {**good, "passed": 3}, records)
+
+
+# Each script read in part is listed in the summary as `unread`, by its place, which the record's note carries and the
+# report prints.
+def test_an_unread_line_is_listed_in_the_summary_and_keeps_the_scripts_candidates():
+    data = output(script(), endpoint(), unread_line(), summary())
+    found = parse.api_map_summarized_v1(data)
+    assert found["summary"] == {"stopped": False, "reason": None, "done": 1, "listed": 1, "unread": [1]}
+    assert [r["path_template"] for r in found["records"]] == ["/api/me"]
+    parsers.check_summary("api_map_v1", found["summary"], found["records"])
+    # A map read whole says nothing of it.
+    assert "unread" not in parse.api_map_summarized_v1(output(script(), endpoint(), summary()))["summary"]
+
+
+@pytest.mark.parametrize("bad", [
+    unread_line(script_path="/static/other.js"),
+    unread_line(script_sha256="0" * 64),
+    unread_line(offset=-1),
+    unread_line(offset="9"),
+    {**unread_line(), "note": "x"},
+])
+def test_an_unread_line_out_of_shape_or_for_no_script_that_gave_bytes_refuses_the_output(bad):
+    with pytest.raises(parse.ParseError):
+        parse.api_map_v1(output(script(), endpoint(), bad, summary()))
+
+
+def test_an_unread_line_for_a_script_twice_or_one_that_gave_no_bytes_refuses_the_output():
+    with pytest.raises(parse.ParseError, match="names one twice"):
+        parse.api_map_v1(output(script(), endpoint(), unread_line(), unread_line(), summary()))
+    with pytest.raises(parse.ParseError, match="gave bytes"):
+        parse.api_map_v1(output(script(status=404, sha256=None), unread_line(script_sha256=None), summary(endpoints=0)))
+
+
+def test_a_summary_that_counts_more_scripts_read_in_part_than_answered_is_refused():
+    with pytest.raises(parse.ParseError, match="read in part"):
+        parsers.check_summary("api_map_v1", {"stopped": False, "reason": None, "done": 1, "listed": 1, "unread": [1, 2]}, [])
+    with pytest.raises(parse.ParseError, match="out of its list"):
+        parsers.check_summary("api_map_v1", {"stopped": False, "reason": None, "done": 2, "listed": 2, "unread": [3]}, [])
+    # The second of two scripts, read in part, is named by its place.
+    two = output(script(), script("/static/two.js"), unread_line("/static/two.js"), summary(2, 2, 0))
+    assert parse.api_map_summarized_v1(two)["summary"]["unread"] == [2]

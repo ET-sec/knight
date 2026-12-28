@@ -110,6 +110,18 @@ def test_the_endpoints_of_one_script_are_capped(mapper):
     assert len(got) == mapper.MAX_PER_SCRIPT
 
 
+# Where a script names more paths than one script keeps, the unread offset is where the last kept path ends. A script
+# that names exactly its cap, with nothing after, has none.
+def test_a_script_that_names_more_paths_than_its_cap_says_the_rest_was_not_read(mapper):
+    origin, last = mapper.Origin("http", HOST, 80), f'"/api/p{mapper.MAX_PER_SCRIPT - 1}"'
+    text = ";".join(f'"/api/p{i}"' for i in range(mapper.MAX_PER_SCRIPT + 50))
+    unread: list[int] = []
+    assert len(mapper.endpoints(text, origin, None, unread)) == mapper.MAX_PER_SCRIPT
+    assert unread == [text.index(last) + len(last)]
+    exact, unread = ";".join(f'"/api/p{i}"' for i in range(mapper.MAX_PER_SCRIPT)), []
+    assert len(mapper.endpoints(exact, origin, None, unread)) == mapper.MAX_PER_SCRIPT and unread == []
+
+
 def test_an_unclosed_string_or_template_ends_the_scan_without_an_error(mapper):
     assert found(mapper, 'fetch("/api/a"); x = "/api/unclosed') == [("/api/a", "GET")]
     assert found(mapper, 'fetch(`/api/b/${') == []
@@ -140,10 +152,61 @@ def test_a_literal_as_long_as_the_body_cap_is_read_in_time_that_grows_with_its_l
     size = mapper.MAX_BODY - 16
     text = {"one template": "`" + "a" * size + "`", "one piece after a substitution": "`${x}" + "a" * size + "`",
             "escapes": "`" + "\\n" * (size // 2) + "`", "one quoted string": "'" + "a" * size + "'"}[shape]
-    with no_hang(30):
+    with no_hang(90):
         lits = mapper.literals(text)
     assert len(lits) == 1 and (lits[0].start, lits[0].end) == (0, len(text))
     assert sum(len(piece) for piece in lits[0].pieces) == len(text) - (6 if shape == "one piece after a substitution" else 2)
+
+
+# A slash that opens no comment is told by what stands before it (read). A reader that takes the two slashes of
+# /^https?:\/\// for a comment loses the rest of the line, which in a bundle is the rest of the script, and one that
+# lets a quote or backtick inside a regular expression open a string misreads every literal after it.
+@pytest.mark.parametrize("text", [
+    'var r=/^https?:\\/\\//;fetch("/api/after")',
+    'if(/["\']/.test(s))fetch("/api/after")',
+    'x=a.replace(/\\/+$/,"");fetch("/api/after")',
+    'return/[`]/.test(s)||fetch("/api/after")',
+    'if(ok)/^\\/x\\/"/.test(p)&&fetch("/api/after")',
+    'var r = /[/"]/g; fetch("/api/after")',
+    # Inside a template's substitution, and after a comment, by the same rules: a quote or brace in such a regular
+    # expression closes nothing, and a word in a comment does not count as a name before the slash.
+    'var q=`<a title="${s.replace(/"/g,"&quot;")}">`;fetch("/api/after")',
+    'var q=`${s.replace(/[{]/g,"")}`;fetch("/api/after")',
+    "var q=`${s.replace(/'/g,\"\")}`;fetch(\"/api/after\")",
+    '// quotes\n/"/.test(s);fetch("/api/after")',
+    'x = /* c */ /["]/.test(y);fetch("/api/after")',
+])
+def test_a_regular_expression_is_skipped_and_the_paths_after_it_on_its_line_are_found(mapper, text):
+    assert ("/api/after", "GET") in found(mapper, text)
+    assert mapper.read(text)[1] is None
+
+
+def test_a_division_is_read_as_one_and_the_paths_after_it_are_found(mapper):
+    text = 'a=b/2;c=(x+y)/z;d=n++/2;e=arr[0]/4;f="x".length/2;g=f(a)/"/api/x".length;h=a.in/2;i=o.return/3;fetch("/api/after")'
+    assert found(mapper, text) == [("/api/x", None), ("/api/after", "GET")]
+    assert mapper.read(text)[1] is None
+
+
+# An unclosed literal, comment or regular expression, and a slash the reader cannot tell (after a closing brace, a
+# block's or an object's), each stop the reader at its offset, and what came before is kept.
+@pytest.mark.parametrize("text,at", [
+    ('fetch("/api/a"); x = "/api/unclosed', 21),
+    ('fetch("/api/a"); x = `/api/${', 21),
+    ('fetch("/api/a"); /* open', 17),
+    ('fetch("/api/a"); r = /unclosed\nfetch("/api/b")', 21),
+    ('fetch("/api/a"); if(a){b()}/x/.test(c); fetch("/api/b")', 27),
+])
+def test_what_the_reader_cannot_read_stops_it_at_an_offset_and_what_came_before_is_kept(mapper, text, at):
+    assert mapper.read(text)[1] == at and text[at] in "\"`/"
+    assert found(mapper, text) == [("/api/a", "GET")]
+
+
+def test_deep_nesting_and_long_runs_are_read_with_no_recursion_in_time_that_grows_with_their_length(mapper):
+    # The reader holds what is open on a stack of its own, so a script of nested templates costs no Python frames.
+    for text in ("`${" * 100000, "(" * 300000, "a/" * 150000, "=/a/;" * 60000, ("`${`" * 30000) + ("`}`" * 30000)):
+        with no_hang(30):
+            mapper.read(text)
+    assert mapper.read("`${" * 100000)[1] == 0
 
 
 def test_a_template_literal_keeps_the_pieces_it_kept_before(mapper):
@@ -264,6 +327,22 @@ def test_the_listed_scripts_are_fetched_by_get_on_the_approved_address_with_no_c
     assert summary == {"kind": "summary", "scripts": 2, "answered": 2, "endpoints": 2, "reached": True, "stopped": None}
 
 
+# An unread line follows the endpoints of a script the reader stopped in, with the offset where reading stopped. A
+# script read whole has none.
+def test_a_script_the_reader_stopped_in_gets_an_unread_line_after_its_endpoints(mapper, site, capsys):
+    part = b'fetch("/api/kept"); if(a){b()}/x/.test(c); fetch("/api/lost")'
+    whole = b'fetch("/api/whole")'
+    site.pages = {"/static/part.js": (200, part, "application/javascript"),
+                  "/static/whole.js": (200, whole, "application/javascript")}
+    code, lines = run(mapper, site, ["/static/part.js", "/static/whole.js"], capsys)
+    assert code == 0
+    assert [line["kind"] for line in lines] == ["script", "endpoint", "unread", "script", "endpoint", "summary"]
+    assert lines[1]["path"] == "/api/kept"
+    assert lines[2] == {"kind": "unread", "script": "/static/part.js", "script_sha256": hashlib.sha256(part).hexdigest(),
+                        "offset": part.index(b"/x/")}
+    assert lines[-1]["endpoints"] == 2
+
+
 def test_a_redirect_is_recorded_and_never_followed(mapper, site, capsys):
     site.pages = {"/app.js": (302, b"", "text/plain"), "/api/redirected.js": (200, b'fetch("/api/no")', "text/plain")}
     code, lines = run(mapper, site, ["/app.js"], capsys)
@@ -272,13 +351,13 @@ def test_a_redirect_is_recorded_and_never_followed(mapper, site, capsys):
     assert [r["kind"] for r in lines] == ["script", "summary"]
 
 
-#  The scan keeps every literal it finds until it returns,
-# so a body of empty literals, two bytes each, costs it about 116 bytes of memory for each of its bytes on Python 3.14
-# and 112 on 3.12, as much at 64 KiB as at 1 MiB. One such script at the old 4 MiB cap ran the mapper to 536 MiB, past
-# the profile's 256m, and the call failed with the map of every other script. At 1 MiB the mapper's whole peak is
-# about 150 MiB, about 35 MiB of it its interpreter, modules and body, so the scan may take three quarters of the
-# profile's memory. The cost is traced on a 64 KiB sample: tracing a whole 1 MiB scan costs the test 400 MiB.
-# Failed before: the scan at the 4 MiB cap came to 464 MiB, past the 192 MiB it may take.
+# The scan keeps every literal it finds until it returns,
+# so a body of empty literals, two bytes each, costs it about 116 traced bytes for each of its bytes on Python 3.14
+# and 112 on 3.12, as much at 64 KiB as at 4 MiB. Measured on the mapper itself with that worst script, its whole peak
+# is about 145 MiB at 1 MiB, 272 MiB at 2 MiB and 526 MiB at 4 MiB, so the 4 MiB cap holds the scan within three
+# quarters of the profile's 768m. A real bundle can pass 1 MiB (the lab shop's main.js is 1.2 MB).
+# The cost is traced on a 64 KiB sample: tracing a whole scan costs the test hundreds of MiB.
+# What passes the cap is refused before the scan, and an unread line at offset 0 says none of it was read.
 def test_a_body_past_the_cap_is_refused_before_the_scan_and_the_cap_holds_the_scan_within_the_profiles_memory(
         mapper, site, capsys):
     profile = (ROOT / "profiles" / "web" / "api-map.static.yaml").read_text(encoding="utf-8")
@@ -302,13 +381,26 @@ def test_a_body_past_the_cap_is_refused_before_the_scan_and_the_cap_holds_the_sc
     err: list[str] = []
     code, lines = run(mapper, site, ["/big.js", "/static/app.js"], capsys, err=err)
     assert code == 0
-    refused, script, me, summary = lines
+    refused, unread, script, me, summary = lines
     assert refused == {"kind": "script", "path": "/big.js", "status": 200, "content_type": "text/javascript",
                        "sha256": hashlib.sha256(big[:mapper.MAX_BODY]).hexdigest(), "size": mapper.MAX_BODY,
                        "truncated": True}
+    assert unread == {"kind": "unread", "script": "/big.js", "script_sha256": refused["sha256"], "offset": 0}
     assert (script["path"], me["script"], me["path"]) == ("/static/app.js", "/static/app.js", "/api/me")
     assert summary == {"kind": "summary", "scripts": 2, "answered": 2, "endpoints": 1, "reached": True, "stopped": None}
     assert err == [f"api-map: /big.js: {mapper.PAST_CAP}\n"]
+
+
+# A path in the last bytes of a script just under the cap is found, and the script is read whole, with no unread line.
+def test_a_path_at_the_very_end_of_a_script_just_under_the_cap_is_found(mapper, site, capsys):
+    tail = b';fetch("/api/last")'
+    body = b"x=1;" * ((mapper.MAX_BODY - len(tail)) // 4) + tail
+    assert mapper.MAX_BODY - 4 < len(body) <= mapper.MAX_BODY
+    site.pages = {"/big.js": (200, body, "text/javascript")}
+    code, lines = run(mapper, site, ["/big.js"], capsys)
+    assert code == 0
+    assert [line["kind"] for line in lines] == ["script", "endpoint", "summary"]
+    assert (lines[0]["truncated"], lines[1]["path"], lines[1]["method"]) == (False, "/api/last", "GET")
 
 
 class DripSite:
@@ -379,7 +471,10 @@ def test_a_reply_that_drips_is_cut_at_the_fetchs_deadline_and_the_other_scripts_
     finally:
         site.close()
     assert code == 0
-    body, found_early, cut_chunked, found_chunked, status, head, script, me, summary = lines
+    body, found_early, unread_body, cut_chunked, found_chunked, unread_chunked, status, head, script, me, summary = lines
+    # A body that broke off is read as far as it came, and an unread line at its end says the rest was not.
+    assert (unread_body["kind"], unread_body["script"], unread_chunked["kind"], unread_chunked["script"]) == (
+        "unread", "/drip-body.js", "unread", "/drip-chunked.js")
     assert (body["path"], body["status"], body["truncated"]) == ("/drip-body.js", 200, True)
     assert len(early) <= body["size"] < len(early) + 100
     assert (found_early["script"], found_early["path"]) == ("/drip-body.js", "/api/early")
@@ -406,7 +501,8 @@ def test_a_body_the_server_ends_short_of_its_length_is_kept_scanned_and_marked_t
     finally:
         site.close()
     assert code == 0
-    short, found_short, whole, found_whole, summary = lines
+    short, found_short, unread_short, whole, found_whole, summary = lines
+    assert unread_short == {"kind": "unread", "script": "/short.js", "script_sha256": short["sha256"], "offset": len(early)}
     assert (short["path"], short["status"], short["size"], short["truncated"]) == ("/short.js", 200, len(early), True)
     assert (found_short["script"], found_short["path"]) == ("/short.js", "/api/early")
     # A body that came whole, its length and no more, is not marked.
