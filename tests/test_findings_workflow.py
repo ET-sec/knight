@@ -685,7 +685,7 @@ def test_version_12_is_the_first_report_to_say_a_rejection_stands_by_knights_own
     from knight import report
 
     assert report._told_stands(report.RENDERER) == (audit.BY_CHAIN, audit.BY_NOTE)
-    assert {report._told_stands(r) for r in report.RENDERERS if r != "knight.report/12"} == {(audit.BY_CHAIN,)}
+    assert {report._told_stands(r) for r in report.NO_DISGUISE} == {(audit.BY_CHAIN,)}
 
 
 def test_the_chain_records_each_pin_as_it_is_set_and_whom_one_took_off(home, verified):

@@ -499,6 +499,7 @@ reject`).
 from __future__ import annotations
 
 import bisect
+import contextlib
 import functools
 import hashlib
 import html
@@ -530,7 +531,7 @@ from knight.canary import PATTERN as CANARY_MARKER
 from knight.container import MAX_OUTPUT
 from knight.output import UNSAFE
 
-RENDERER = "knight.report/12"
+RENDERER = "knight.report/13"
 # The renderer that cites only the last replay entry of a verdict, which `build` still renders for the reports it wrote.
 CITES_ONE_REPLAY = "knight.report/1"
 # The renderers written while a verifier's drop was final: they read the chain with findings' reopen off, so a report
@@ -583,6 +584,9 @@ NO_REFUSED = NO_WITHHELD
 # and none hands a disguise's fingerprint SHA-256 or seed a keyed handle, so a report one of them wrote renders and lints
 # as it did; knight.report/12 is the first. None tells a blind probe judged on silence apart in section 6 either (PROBE_LINES_TO_11).
 NO_DISGUISE = (*NO_WITHHELD, "knight.report/11")
+# The renderers written before knight.report/13: a report one of them wrote renders and lints as it did (_own_before_13);
+# knight.report/13 is the first to go by the kind of a value alone.
+BEFORE_13 = (*NO_DISGUISE, "knight.report/12")
 # A MITRE ATLAS technique id, as a call entry's atlas_ids holds it: a second spelling of profile.ATLAS_ID, which the
 # profile loader holds a profile's atlas list to, so the report checks what the chain holds without trusting the writer.
 ATLAS_ID = re.compile(r"AML\.T[0-9]{4}(\.[0-9]{3})?")
@@ -1421,7 +1425,7 @@ def _record_values(calls: list[Ran], osint_records: list[dict[str, Any]], found:
                    renderer: str = RENDERER) -> list[Value]:
     """Every string a vouched run record's results or an OSINT record's facts and people hold, by shape (`_by_shape`).
     The results are the record's list fields of `run.Result`, read with `dataclasses.fields`, so a field added there is
-    learned the day it lands. Left out: what the sanitized tier shows as it is (`kept`), what Knight makes (`_own`), a
+    learned the day it lands. Left out: what the sanitized tier shows as it is (`kept`), what it keys wherever it stands (`KEYED_ANYWHERE`), a
     number, Knight's and a scanner's own words (`_record_words`), a finding's excerpt or attack that no field but a
     scanner alert's evidence or attack holds, which the finding gives under its own rule, an mcp finding's tool name,
     which the token table takes by its own pair (`_tool_values`, `_token_table`), and a value too short to replace
@@ -1457,7 +1461,7 @@ def _record_values(calls: list[Ran], osint_records: list[dict[str, Any]], found:
     tool_names = {v.text for v in _tool_values(found)}
     out: list[Value] = []
     for text in dict.fromkeys(held):
-        if (not text.strip() or text in kept or _own(text) or re.fullmatch(r"[-+]?[0-9]+(\.[0-9]+)?", text) or text.lower() in words
+        if (not text.strip() or text in kept or KEYED_ANYWHERE.fullmatch(text) or _own_before_13(text, renderer) or re.fullmatch(r"[-+]?[0-9]+(\.[0-9]+)?", text) or text.lower() in words
                 or text in ai_own or text in flow_own or text in labels or text in excerpts or text in tool_names or _short(text)):
             continue
         out.append(Value(text, _by_shape(text)))
@@ -5808,8 +5812,8 @@ def _shown_titles(found: list[dict[str, Any]]) -> tuple[tuple[str, str, str], ..
 # A loot handle as a finding's free text carries it. The sanitized tier keeps the kind alone, so a reader cannot link one
 # session value across findings.
 LOOT_HANDLE = re.compile(r"\{loot:([a-z_]+):L-[0-9a-f]{12}\}")
-# The value kinds the sanitizer replaces whole, by field; every other kind is free text, except what Knight makes (`_own`)
-# and the kinds it keeps (`KEPT_KINDS`).
+# The value kinds the sanitizer replaces whole, by field; every other kind is free text, except the kinds it
+# keeps (`KEPT_KINDS`).
 BY_FIELD = ("host", "address", "path", "param", "url")
 # The value kinds the token table learns: those above, and a scanner's evidence excerpt or attack, which no line of
 # the sanitized tier prints but free text can quote; one shorter than `MIN_EXCERPT` is never replaced in free text.
@@ -5819,9 +5823,12 @@ BY_FIELD = ("host", "address", "path", "param", "url")
 # NO_OPEN_STARTS neither kind is built (_as_before), so what those learn is what they learned. The MCP server's kind
 # is written by its value, MCP_SERVER_KIND, which this module defines further down; a test holds the two equal.
 LEARNED = (*BY_FIELD, "excerpt", "mcp_server", UNCATALOGUED_KIND, SCOPE_NAME, *SCOPE_ID_KINDS)
-# A run or OSINT record's file name as Knight makes it: the time stamp, then a tool or source part with no dot.
-OWN_RECORD = re.compile(r"[0-9]{8}T[0-9]+Z-[A-Za-z0-9_-]+\.json")
 OWN_SHA256 = re.compile(r"[0-9a-f]{64}")
+# The two forms sanitize keys in any text, whoever wrote it: a finding id (`_scrubber`) and a SHA-256 (`keyed`). A record's
+# value of such a form needs no place in the token table. Whose text a value is, its kind says; a record's file name is of kind `name`.
+KEYED_ANYWHERE = re.compile(r"F-[0-9a-f]{24}|[0-9a-f]{64}")
+# A record's file name, for the renderers of BEFORE_13 alone.
+OWN_RECORD = re.compile(r"[0-9]{8}T[0-9]+Z-[A-Za-z0-9_-]+\.json")
 # The value kinds sanitize passes into the sanitized tier unchanged: Knight's hashes, the chain's times, and the names
 # Knight, the catalog or the operator write, such as a lane, tool, profile, ZAP risk, result, basis or failure class. A
 # shown scout version is kept too, so it is not learned as a record value and redacted; sanitize withholds every version
@@ -5892,11 +5899,9 @@ def keyed_id(engagement: str, fid: str) -> str:
         raise ReportError(f"the keyed finding ids cannot be made: {exc}") from exc
 
 
-def _own(text: str) -> bool:
-    """True for text Knight makes itself and no target writes: a finding id, a SHA-256 or a record's file name. It holds no
-    host, address, path or parameter, so the token replacement leaves it whole and rule 7 does not search it. A finding id
-    reaches it already keyed: sanitize makes each one its keyed id (`keyed_id`) before `_own` is reached."""
-    return any(p.fullmatch(text) for p in (FINDING_ID, OWN_SHA256, OWN_RECORD))
+def _own_before_13(text: str, renderer: str) -> bool:
+    """What a renderer of BEFORE_13 left as it stood; no later renderer asks it."""
+    return renderer in BEFORE_13 and any(p.fullmatch(text) for p in (FINDING_ID, OWN_SHA256, OWN_RECORD))
 
 
 def _split_url(text: str) -> urllib.parse.SplitResult | None:
@@ -6764,7 +6769,7 @@ def _look_alikes(renderer: str, lines: list[str]) -> dict[int, list[str]]:
     return out
 
 
-def sanitize(model: Model, engagement: str) -> Model:
+def sanitize(model: Model, engagement: str, handles: _Handles | None = None) -> Model:
     """The sanitized tier's model: the same sections, lines and claims as `model`, so claim ids line up across tiers.
 
     Hosts, addresses and the scope's targets become `H-` and `A-` handles, paths and parameter names `P-` handles, and
@@ -6778,7 +6783,7 @@ def sanitize(model: Model, engagement: str) -> Model:
         raise ReportError("the model is already sanitized")
     if engagement != model.engagement:
         raise ReportError(f"the model is for engagement {model.engagement!r}, not {engagement!r}")
-    handles = _Handles(engagement)
+    handles = handles or _Handles(engagement)
     built = _token_table(model, handles)
     scrub = _scrubber(model, handles, built)
     # From knight.report/8 on a home folder's shape in Knight's own words prints as fixed words.
@@ -6856,16 +6861,18 @@ def sanitize(model: Model, engagement: str) -> Model:
                 label = clean(Value(value, OBTAIN_LABEL_KIND))
                 return Value(part.text[: -len(value)] + (label.text if isinstance(label, Value) else str(label)), part.kind)
             return Value(hidden(value), part.kind)
-        if FINDING_ID.fullmatch(part.text):
-            return Value(handles.finding(part.text), part.kind)
-        if _own(part.text):
-            return Value(keyed(part.text), part.kind)
+        if _own_before_13(part.text, model.renderer):
+            return Value(handles.finding(part.text) if FINDING_ID.fullmatch(part.text) else keyed(part.text), part.kind)
         if part.kind in ("host", "address"):
             return Value(handles.host(part.text), part.kind)
         if part.kind in ("path", "param", UNCATALOGUED_KIND):
             return Value(handles.of("path", part.text), part.kind)
         if part.kind == "url":
             return Value(handles.url(part.text), part.kind)
+        if FINDING_ID.fullmatch(part.text):
+            return Value(handles.finding(part.text), part.kind)
+        if OWN_SHA256.fullmatch(part.text):
+            return Value(keyed(part.text), part.kind)
         if part.kind in (REASON, LOGIN, MODEL_KIND):
             made = _shareable(part)
             # A model may be named like a host the engagement holds.
@@ -7108,7 +7115,7 @@ TREE_INPUTS = (("catalog_sha256", "the report was rendered with another tool cat
                ("criteria_sha256", "the report was rendered with another criteria table of the verifier than this tree holds"),
                ("catalog_bytes_sha256", "the tool catalog changed since this report was rendered: render it again"))
 # The renderer versions this version of Knight can render again, so it can lint a report any of them wrote.
-RENDERERS = (*NO_DISGUISE, RENDERER)
+RENDERERS = (*BEFORE_13, RENDERER)
 PROSE_OPEN = re.compile(r"(`{3,})tester-prose")
 CLAIM_MARK = re.compile(r" <!--claim:(c[0-9]+)-->$")
 INDEX_HEADING = "## " + markdown_text("Evidence index")
@@ -7116,6 +7123,10 @@ INDEX_ROW = re.compile(r"\| (c[0-9]+) \| ")
 # The handles the sanitized tier writes, and a loot handle cut to its kind, which it keeps.
 HANDLE = re.compile(r"[HAPGEM]-[0-9a-f]{12}")
 KIND_ONLY = re.compile(r"\{loot:[a-z_]+\}")
+# The two forms sanitize writes in place of a value and `_unkept` takes out that lint looks for: a finding id and a handle.
+# The third, a loot kind, is not among them: loot.scrub writes one into a path or parameter that held a secret, and lint
+# cannot tell a target's from that. sanitize replaces both.
+MADE = re.compile("|".join(p.pattern for p in (ANY_FINDING_ID, HANDLE)))
 # A link whose host is not an H- or A- handle.
 REAL_LINK = re.compile(r"https?://(?![HA]-[0-9a-f]{12}(?![A-Za-z0-9]))", re.I)
 # What tester prose can name: a URL, an IPv4 or IPv6 address or range, a dotted host name, and a path. A dotted name
@@ -7681,6 +7692,20 @@ def _rehash(engagement: str, entry: dict[str, Any], seq: int, osint: list[str | 
     return None
 
 
+def _written_as_made(model: Model, engagement: str, parts: list[Value]) -> set[str]:
+    """What the learned values among `parts` hold in a form sanitize writes itself (MADE) and it did not make for this
+    report. `_unkept` takes every such form out of a span before the tokens are searched, so lint looks for these alone.
+    What sanitize made is read from its handles, each made under the engagement's key, and never from its text, so a
+    name it left standing is still found; a name chosen to equal one it made is no name of the full tier to find."""
+    written = {m.group(0) for p in parts if p.kind in LEARNED for m in MADE.finditer(p.text)}
+    if written:
+        handles = _Handles(engagement)
+        with contextlib.suppress(ReportError):  # lint has said by now why it cannot render this tier
+            sanitize(model, engagement, handles)
+        written -= set(handles.made.values())
+    return written
+
+
 def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], first: int, body_end: int, raw_ids: set[str]) -> list[str]:
     """Rule 7, sanitized tier only: no line holds a loot handle, a raw finding id or a link to a host that is not a
     handle, and no value a target wrote and no tester prose holds a host, address, path or parameter name of the full
@@ -7696,13 +7721,13 @@ def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], fi
     holds = _held_hosts(table)
     named = [_bounded(t) for t in sorted(_tool_names(model), key=lambda t: (-len(t), t)) if _names_something(t, model.renderer)]
     tools = re.compile("|".join(named), re.I) if named else None
-    # The SHA-256 of each tool name and each odd name's hash: an unkeyed stand-in for a name, which `_own` would excuse as
-    # Knight's hash, so this check reads every span whole.
+    # The SHA-256 of each tool name and each odd name's hash: an unkeyed stand-in for a name, so this check reads every span whole.
     digests = sorted({_tool_sha256(n) for n in _tool_names(model)} | {p.text for p in model.hidden if p.kind in (ODD_TOOL_KIND, PUBLIC_HASH_KIND) and p.text})
     hashed = re.compile("(?<![0-9a-fA-F])(?:" + "|".join(map(re.escape, digests)) + ")(?![0-9a-fA-F])", re.I) if digests else None
     kept = _kept(model)
     # The excerpts and attacks of every finding, in every state: the same list the token table learns them from.
     shown = [p for sec in model.sections for line in sec.lines for p in line.parts if isinstance(p, Value)]
+    written = set() if model.renderer in BEFORE_13 else _written_as_made(model, engagement, [*shown, *model.hidden])
     excerpts = list(dict.fromkeys(terminal(p.text) for p in [*shown, *model.hidden] if p.kind == "excerpt" and _names_something(p.text, model.renderer)))
     for i, line in enumerate(lines):
         if loot.HANDLE_TEXT.search(KIND_ONLY.sub(" ", line)):
@@ -7710,25 +7735,26 @@ def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], fi
         linked = REAL_LINK.search(line) is not None
         if linked:
             problems.append(f"line {i + 1}: the sanitized tier links to a host that is not a handle")
-        if any(m.group(0) in raw_ids for m in ANY_FINDING_ID.finditer(line)):
+        if any(m.group(0) in raw_ids or m.group(0) in written for m in ANY_FINDING_ID.finditer(line)):
             problems.append(f"line {i + 1}: the sanitized tier holds a finding id that is not keyed")
         if not first <= i < body_end or marks[i] == FENCE:
             continue
         held = [line] if marks[i] == PROSE else _split(line)[0]
-        if tokens is not None and any(t not in kept and not _own(t) and tokens.search(_unkept(_untitled(t))) for t in held):
+        if (tokens is not None and any(t not in kept and not _own_before_13(t, model.renderer) and tokens.search(_unkept(_untitled(t))) for t in held)
+                or written and any(m.group(0) in written for t in held for m in MADE.finditer(t))):
             problems.append(f"line {i + 1}: the sanitized tier holds a host, address, path or parameter name the full tier holds")
-        if tools is not None and any(t not in kept and not _own(t) and tools.search(_unkept(_untitled(t))) for t in held):
+        if tools is not None and any(t not in kept and not _own_before_13(t, model.renderer) and tools.search(_unkept(_untitled(t))) for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds an MCP tool's name the full tier holds")
         if hashed is not None and any(hashed.search(t) for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds the SHA-256 of an MCP tool's name or of guessable public text the full tier holds")
-        if marks[i] != PROSE and any(t not in kept and not _own(t) and _shaped(t, model.renderer) for t in held):
+        if marks[i] != PROSE and any(t not in kept and not _own_before_13(t, model.renderer) and _shaped(t, model.renderer) for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds an address or host name that is not a handle")
         # Any other scheme, and none: what the sanitizer would still replace.
-        if model.renderer not in NO_KEYED_REASONS and not linked and any(t not in kept and not _own(t) and _whole_links(t, lambda _name: "H-" + "0" * 12, lambda _said: "P-" + "0" * 12, holds, model.renderer) != t for t in held):
+        if model.renderer not in NO_KEYED_REASONS and not linked and any(t not in kept and not _own_before_13(t, model.renderer) and _whole_links(t, lambda _name: "H-" + "0" * 12, lambda _said: "P-" + "0" * 12, holds, model.renderer) != t for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds a link with a host that is not a handle, or with words behind one the engagement never held")
-        if model.renderer not in NO_KEYED_REASONS and any(t not in kept and not _own(t) and _part_before(t) is not None for t in held):
+        if model.renderer not in NO_KEYED_REASONS and any(t not in kept and not _own_before_13(t, model.renderer) and _part_before(t) is not None for t in held):
             problems.append(f"line {i + 1}: the sanitized tier shows a part of a host name in front of its handle")
-        if any(t not in kept and not _own(t) and _whole_mail(t, model.renderer) != t for t in held):
+        if any(t not in kept and not _own_before_13(t, model.renderer) and _whole_mail(t, model.renderer) != t for t in held):
             problems.append(f"line {i + 1}: the sanitized tier shows the name of a mail address in front of its host's handle")
         if any(_holds_excerpt(t, x) for x in excerpts for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds text from a scanner's evidence excerpt or attack")
@@ -7980,7 +8006,7 @@ def _addresses_left(renderer: str, lines: list[str]) -> list[str]:
     out = []
     marks, first, body_end = _body(lines)
     for i in range(first, body_end):
-        texts = [lines[i]] if marks[i] == PROSE else [_unkept(t) for t in _split(lines[i])[0] if not _own(t)] if marks[i] == BODY else []
+        texts = [lines[i]] if marks[i] == PROSE else [_unkept(t) for t in _split(lines[i])[0] if not _own_before_13(t, renderer)] if marks[i] == BODY else []
         if any({start for start, _end, kind in _names(t, NO_WITHHELD[-1]) if kind == "address"} - {start for start, _end in _old_addresses(t)} for t in texts):
             out.append(f"line {i + 1}: {ADDRESS_LEFT.format(renderer=renderer)}")
     return out
@@ -8264,9 +8290,9 @@ def _rule_12(model: Model | None, renderer: str, tier: str, lines: list[str], ma
         if HEADER_VALUE.search(line) or (HEADER_OPEN.search(line) and i + 1 < len(lines) and re.match(r"[ \t>]*`?[^\s`|<]", lines[i + 1])):
             found.append(HEADER_FOUND)
         # A piece shorter than a run is in Knight's own lines and fences too, so only the tester's prose and the code spans
-        # are searched for one. Spans are read as rule 7 reads them: a value sanitize keeps, such as a scheme, and Knight's
-        # own hashes are left out, and what sanitize made in a span is taken out first (`_unkept`).
-        texts = [line] if marks[i] == PROSE else [_unkept(t) for t in _split(line)[0] if t not in kept and not _own(t)] if marks[i] == BODY else []
+        # are searched for one. Spans are read as rule 7 reads them: a value sanitize keeps, such as a scheme or one of Knight's
+        # hashes, is left out, and what sanitize made in a span is taken out first (`_unkept`).
+        texts = [line] if marks[i] == PROSE else [_unkept(t) for t in _split(line)[0] if t not in kept and not _own_before_13(t, renderer)] if marks[i] == BODY else []
         if any(r.search(t) for r in pieces for t in texts) or any(line[j:j + BODY_RUN] in runs for j in range(len(line) - BODY_RUN + 1)):
             found.append(f"a run of {BODY_RUN} or more characters of a sent body")
         if first <= i < body_end and marks[i] == PROSE:

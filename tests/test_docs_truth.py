@@ -1498,8 +1498,9 @@ def test_report_md_describes_knight_report_4():
     # New reports moved to knight.report/6, and the started call line of section 7 to /7; the /5 sentences
     # below still hold for both, for knight.report/8, which writes the machine's places as fixed words, and for
     # knight.report/9, which adds the Request line of an exploit class finding, for knight.report/10 (row X14),
-    # for knight.report/11, which withholds what a person typed, and for knight.report/12.
-    assert report.RENDERER == "knight.report/12"
+    # for knight.report/11, which withholds what a person typed, for knight.report/12
+    # and for knight.report/13, which goes by whose text a value is.
+    assert report.RENDERER == "knight.report/13"
     assert "`knight.report/3`, the renderer new reports take" not in flat
     sections = flat.split("## What each section holds", 1)[1].split("## The notes file", 1)[0]
     section4 = sections.split("**Section 4, findings.**", 1)[1].split("**Section 6,", 1)[0]
@@ -1568,7 +1569,7 @@ def test_report_md_describes_knight_report_7():
     from knight import audit, defender, report
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
-    assert report.RENDERER == "knight.report/12" and report.NO_PLACES[-1] == "knight.report/7" and report.NO_OPEN_STARTS[-1] == "knight.report/6"
+    assert report.RENDERER == "knight.report/13" and report.NO_PLACES[-1] == "knight.report/7" and report.NO_OPEN_STARTS[-1] == "knight.report/6"
     section7 = flat.split("**Section 7,", 1)[1].split("**Section 8,", 1)[0]
     assert "from `knight.report/7` on, a \"Started, no outcome recorded at this head\" line" in section7
     assert "may have reached the target" in audit.NO_OUTCOME_WORDS and "`audit.no_outcome_starts`" in section7
@@ -3411,16 +3412,16 @@ def test_the_pages_say_that_the_sanitized_tier_prints_the_engagements_id():
 
 
 def test_report_md_describes_knight_report_12():
-    """New reports render at knight.report/12, which tells a stealth call's
+    """knight.report/12 tells a stealth call's
     disguise in section 9 and a crawl not read whole in section 7, and keys the disguise's hashes in the sanitized tier;
     docs/report.md says so, in each section's words, and that /1 to /11 render as before. Failed before: the renderer
     was /11 and the page named neither line."""
     from knight import report
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
-    assert report.NO_DISGUISE == (*report.NO_WITHHELD, "knight.report/11") and report.RENDERER == "knight.report/12"
+    assert report.NO_DISGUISE == (*report.NO_WITHHELD, "knight.report/11") and report.BEFORE_13 == (*report.NO_DISGUISE, "knight.report/12") and report.RENDERER == "knight.report/13"
     assert "So is the reason a tester confirmed a business logic finding with, which no report before `knight.report/12` holds." in flat
-    assert "A new report renders at `knight.report/12`." in flat and "a report `knight.report/1` to `knight.report/11` wrote renders and lints as before" in flat
+    assert "A new report renders at `knight.report/13`." in flat and "a report `knight.report/1` to `knight.report/12` wrote renders and lints as before" in flat
     seven = flat.split("**Section 7,", 1)[1].split("**Section 8,", 1)[0]
     nine = flat.split("**Section 9,", 1)[1].split("## ", 1)[0]
     assert "from `knight.report/12` on, a \"Not crawled whole\" line for each done stealth crawl" in seven

@@ -646,7 +646,7 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     path, pub = signed
     notes = report.load_notes(NOTES)
     assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5",
-                                "knight.report/6", "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10", "knight.report/11", "knight.report/12") and report.RENDERER == "knight.report/12"
+                                "knight.report/6", "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10", "knight.report/11", "knight.report/12", "knight.report/13") and report.RENDERER == "knight.report/13"
     old = report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/1")
     raws = {"full": report.render(old, "full"), "sanitized": report.render(report.sanitize(old, ENGAGEMENT), "sanitized")}
     assert b"Renderer\\: `knight.report/1`" in raws["full"] and b"Replay 1 of" not in raws["full"]
@@ -675,10 +675,10 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     assert json.loads(signature["data"]["statement"])["renderer"] == "knight.report/1"
     for tier in report.TIERS:
         assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES, signed=True) == [], tier
-    # The same chain under knight.report/12, the renderer new reports take, names every replay entry, and lints too.
+    # The same chain under knight.report/13, the renderer new reports take, names every replay entry, and lints too.
     new = report.build(ENGAGEMENT, scope.verify(*signed), None, notes)
     raw = report.render(new, "full")
-    assert b"Renderer\\: `knight.report/12`" in raw
+    assert b"Renderer\\: `knight.report/13`" in raw
     (ver,) = rows_with(raw, 4, "Verified: ")
     assert f", judged on replay entries {entries_said(seqs)}: " in ver[0] and seqs_of(raw, ver[1]) == {v["seq"], *seqs}
     (again,) = rows_with(raw, 4, "Reproduced again: ")
@@ -686,7 +686,7 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     (row,) = rows_with(raw, 6, f": the verifier could not decide at audit chain entry {stuck['seq']}: ")
     assert {r["seq"] for r in c["tried"]} <= seqs_of(raw, row[1])
     kept_new, entry = report.write(new, "full", raw)
-    assert entry["data"]["renderer"] == "knight.report/12"
+    assert entry["data"]["renderer"] == "knight.report/13"
     assert report.lint(kept_new, ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == []
     # A renderer this version does not hold renders nothing.
     with pytest.raises(report.ReportError, match="knight.report/99"):
@@ -765,11 +765,11 @@ def test_renderer_4_is_the_default_and_3_still_renders_and_lints(home, signed):
     # renderable too, new reports to /8, then /9, /10, /11 and /12. A renderer this version does not hold
     # renders nothing.
     report = importlib.import_module("knight.report")
-    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", FIVE, SIX, SEVEN, EIGHT, NINE, TEN, ELEVEN, TWELVE)
-    assert report.RENDERER == TWELVE
+    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", FIVE, SIX, SEVEN, EIGHT, NINE, TEN, ELEVEN, TWELVE, THIRTEEN)
+    assert report.RENDERER == THIRTEEN
     verified_csp()
     model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
-    assert model.renderer == TWELVE
+    assert model.renderer == THIRTEEN
     four, three_ = render_and_lint(signed, FIVE), render_and_lint(signed, "knight.report/3")
     for tier in report.TIERS:
         assert b"Renderer\\: `knight.report/5`" in four[tier] and b"Renderer\\: `knight.report/3`" in three_[tier]
@@ -2097,7 +2097,7 @@ def test_report_rendered_records_its_tier_and_stales_no_plan(home, tmp_path, sig
     (copy,) = [p for p in out.iterdir() if "-full-" in p.name]
     entry = entries[0]
     d = entry["data"]
-    assert d["tier"] == "full" and d["renderer"] == TWELVE
+    assert d["tier"] == "full" and d["renderer"] == THIRTEEN
     assert d["at"] == {"seq": plan_entry["seq"], "hash": plan_entry["hash"]}
     assert d["sha256"] == hashlib.sha256(copy.read_bytes()).hexdigest()
     assert d["notes_sha256"] == hashlib.sha256(NOTES.read_bytes()).hexdigest()
@@ -3162,6 +3162,81 @@ def test_a_web_findings_parameter_is_not_in_the_sanitized_tier(home, tmp_path, k
     assert problems == []
 
 
+# Three names a target can give a parameter.
+PARAMETER_NAMES = {"dotted": "20260101T0Z-zzshelf_card_vault.json", "letter": "F-" + "0a1b2c3d" * 3, "long": "0a1b2c3d" * 8}
+
+
+@pytest.mark.parametrize("state", ("ver", "cand"))
+@pytest.mark.parametrize("shape", PARAMETER_NAMES)
+def test_parameters_in_both_tiers_at_report_13(home, tmp_path, keys, signed, state, shape):
+    report, param = importlib.import_module("knight.report"), PARAMETER_NAMES[shape]
+    # Lint takes a name with a dot in the tester's prose for a host, so the notes quote none.
+    full, clean, problems = web_finding_in(state, tmp_path, keys, signed, [param], "." not in param, uri="http://juice-shop.lab.test:3000/zzshelf", param=param)
+    assert param in full.decode("utf-8").replace("\\", "") and problems == []
+    assert param.lower() not in clean.decode("utf-8").replace("\\", "").lower()
+    if state == "ver":
+        handle = report._Handles(ENGAGEMENT).of("path", param)
+        assert f"`{handle}`" in section(clean, 4)
+        # Lint finds the name by itself, with the sanitizer's work undone.
+        path, pub = signed
+        notes = tmp_path / "notes.yaml"
+        model = report.sanitize(report.build(ENGAGEMENT, scope.verify(path, pub), None, report.load_notes(notes), public_key=pub), ENGAGEMENT)
+        raw = report.render(model, "sanitized").replace(f"`{handle}`".encode(), f"`{param}`".encode(), 1)
+        said = " ".join(report.lint(report.write(model, "sanitized", raw)[0], ENGAGEMENT, scope=path, pub=pub, notes=notes))
+        assert ("holds a finding id that is not keyed" if shape == "letter" else "holds a host, address, path or parameter name the full tier holds") in said
+        # A renderer up to knight.report/12 keeps its bytes.
+        assert (param.encode() in render_and_lint(signed, TWELVE)["sanitized"]) is (shape == "dotted")
+
+
+# Names a target can give a parameter in the form of what the sanitized tier prints itself.
+MADE_NAMES = {"path handle": "P-0a1b2c3d4e5f", "host handle": "H-0a1b2c3d4e5f", "address handle": "A-0a1b2c3d4e5f"}
+
+
+@pytest.mark.parametrize("shape", MADE_NAMES)
+def test_lint_reads_an_edited_sanitized_tier_at_report_13(home, tmp_path, keys, signed, shape):
+    report, param = importlib.import_module("knight.report"), MADE_NAMES[shape]
+    _full, clean, problems = web_finding_in("ver", tmp_path, keys, signed, ["zzshelf"], uri="http://juice-shop.lab.test:3000/zzshelf", param=param)
+    assert problems == [] and param.encode() not in clean.replace(b"\\", b"")
+    path, pub = signed
+    notes = tmp_path / "notes.yaml"
+    model = report.sanitize(report.build(ENGAGEMENT, scope.verify(path, pub), None, report.load_notes(notes), public_key=pub), ENGAGEMENT)
+    raw, handle = report.render(model, "sanitized"), report._Handles(ENGAGEMENT).of("path", param)
+    undone = raw.replace(f"`{handle}`".encode(), f"`{param}`".encode(), 1)
+    assert undone != raw
+    said = report.lint(report.write(model, "sanitized", undone)[0], ENGAGEMENT, scope=path, pub=pub, notes=notes)
+    assert any("host, address, path or parameter name the full tier holds" in s for s in said), said
+
+
+@pytest.mark.parametrize("field", ("param", "path"))
+@pytest.mark.parametrize("made", ("finding id", "path handle"))
+def test_a_report_after_a_second_scan_lints_at_report_13(home, tmp_path, keys, signed, made, field):
+    # Whoever has seen one sanitized tier can name a parameter or a page as a keyed id or a handle in it.
+    report = importlib.import_module("knight.report")
+    web_finding_in("ver", tmp_path, keys, signed, ["zzq"], uri="http://juice-shop.lab.test:3000/zzshelf", param="zzq")
+    (f,) = findings.collect(ENGAGEMENT)
+    printed = report.keyed_id(ENGAGEMENT, f["id"]) if made == "finding id" else report._Handles(ENGAGEMENT).of("path", "zzq")
+    _full, clean, problems = tiers_linted(signed)
+    assert printed in clean and problems == {"full": [], "sanitized": []}
+    scan_instance("z9", uri="http://juice-shop.lab.test:3000/" + (printed if field == "path" else "zzother"), param=printed if field == "param" else "zzp")
+    assert tiers_linted(signed)[2] == {"full": [], "sanitized": []}
+
+
+@pytest.mark.parametrize("kind", ("zzcard", "secret"))
+def test_a_parameter_of_a_loot_kinds_form_is_a_handle_too_and_the_report_lints(home, tmp_path, keys, signed, kind):
+    # One a target wrote and one the scrub writes for a secret look alike, so lint searches for neither.
+    param = f"{{loot:{kind}}}"
+    _full, clean, problems = web_finding_in("cand", tmp_path, keys, signed, ["zzshelf"], uri="http://juice-shop.lab.test:3000/zzshelf", param=param)
+    assert problems == [] and param not in unescaped(clean)
+
+
+def test_the_values_a_record_teaches_at_report_13():
+    report = importlib.import_module("knight.report")
+    held = {"assets": [{"product": PARAMETER_NAMES["dotted"]}]}
+    assert [v.text for v in report._record_values([({}, {}, held)], [], [], set())] == [PARAMETER_NAMES["dotted"]]
+    # A name one of the report's own lines prints as Knight's is kept, and is learned by no record.
+    assert report._record_values([({}, {}, held)], [], [], {PARAMETER_NAMES["dotted"]}) == []
+
+
 @pytest.mark.parametrize("state", ("vrej", "crej", "drop"))
 def test_a_rejected_or_dropped_findings_excerpt_and_attack_are_not_in_the_sanitized_tier(home, tmp_path, keys, signed, state):
     # Hole 3 of row X-sanitized-tier: the scrubber never replaced a scanner's excerpt or attack, and rule 7 knew them only
@@ -4074,7 +4149,7 @@ def test_sign_records_report_signed_with_both_hashes_and_the_set(home, tmp_path,
     assert set(said) == {"engagement", "at", "renderer", "tiers", "verified", "dropped", "candidates", "not_tested_sha256", "notes_sha256",
                          "tester", "operator", "time"}
     assert data["statement"] == json.dumps(said, sort_keys=True, separators=(",", ":"))
-    assert (said["engagement"], said["at"], said["renderer"], said["tiers"]) == (ENGAGEMENT, rendered_at, TWELVE, sha)
+    assert (said["engagement"], said["at"], said["renderer"], said["tiers"]) == (ENGAGEMENT, rendered_at, THIRTEEN, sha)
     # The statement names findings by their keyed ids, so neither signature file carries a raw id.
     keyed = importlib.import_module("knight.report").keyed_id
     assert said["verified"] == [keyed(ENGAGEMENT, f["id"])] and said["dropped"] == [keyed(ENGAGEMENT, others[0]["id"])]
@@ -10540,17 +10615,17 @@ def test_a_chain_written_before_prints_its_places_as_fixed_words_at_report_8_and
             assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], (renderer, tier)
 
 
-# A new report renders at the newest renderer by default, knight.report/12, and its header and
+# A new report renders at the newest renderer by default, knight.report/13, and its header and
 # its chain entry say so; /8 to /11 stay renderable.
-def test_a_new_report_renders_at_report_12_by_default(home, signed):
+def test_a_new_report_renders_at_the_newest_version_by_default(home, signed):
     report = importlib.import_module("knight.report")
     scan()
-    assert report.RENDERER == "knight.report/12" and report.RENDERERS[-1] == report.RENDERER and "knight.report/7" in report.NO_PLACES
+    assert report.RENDERER == "knight.report/13" and report.RENDERERS[-1] == report.RENDERER and "knight.report/7" in report.NO_PLACES
     assert "knight.report/8" in report.NO_M3B_EVIDENCE and "knight.report/9" in report.NO_KEYED_REASONS and "knight.report/10" in report.NO_WITHHELD and "knight.report/11" in report.NO_DISGUISE
     model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
-    assert model.renderer == "knight.report/12"
+    assert model.renderer == "knight.report/13"
     _kept, entry = report.write(model, "full", report.render(model, "full"))
-    assert entry["data"]["renderer"] == "knight.report/12"
+    assert entry["data"]["renderer"] == "knight.report/13"
 
 
 # Lint rule 11 searches Knight's own words for a home folder's shape in the sanitized tier, so a
@@ -11394,6 +11469,7 @@ TEN = "knight.report/10"
 ELEVEN = "knight.report/11"
 # The renderer new reports take since a stealth call's disguise and a crawl not read whole are told.
 TWELVE = "knight.report/12"
+THIRTEEN = "knight.report/13"
 SQL_FIXTURE = "40018-positive.jsonl"
 FORM = "application/x-www-form-urlencoded"
 
@@ -11486,7 +11562,7 @@ def test_renderer_9_follows_the_places_renderer_and_names_no_older_tuple():
     report = importlib.import_module("knight.report")
     assert report.NO_KEYED_REASONS == (*report.NO_M3B_EVIDENCE, NINE) and report.NO_WITHHELD == (*report.NO_KEYED_REASONS, TEN)
     assert report.NO_DISGUISE == (*report.NO_WITHHELD, ELEVEN)
-    assert report.RENDERER == TWELVE and report.RENDERERS == (*report.NO_DISGUISE, TWELVE)
+    assert report.BEFORE_13 == (*report.NO_DISGUISE, TWELVE) and report.RENDERER == THIRTEEN and report.RENDERERS == (*report.BEFORE_13, THIRTEEN)
     assert report.NO_M3B_EVIDENCE == (*report.NO_PLACES, EIGHT)
     assert report.by_design(TWELVE) != report.by_design(ELEVEN) == report.by_design(TEN) == report.by_design(NINE) == report.by_design(SIX)
 
@@ -12264,7 +12340,7 @@ MEMBER_KIND = "a seeded read's member"
 DIGEST_KIND = "the raw SHA-256 of a replayed request, a sent body or an API definition"
 RUN_KIND = "a run of 16 or more characters of a sent body"
 HEADER_KIND = "a Cookie, Set-Cookie, Authorization, Proxy-Authorization or X-Api-Key header with a value"
-ACCOUNTS_UNSCRUBBED_WORDS = "rendered by an older Knight that did not scrub test account ids: render it again at /12"
+ACCOUNTS_UNSCRUBBED_WORDS = "rendered by an older Knight that did not scrub test account ids: render it again at /13"
 
 
 def in_section_9(raw: bytes, span: str) -> bytes:

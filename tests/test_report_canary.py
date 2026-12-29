@@ -39,7 +39,7 @@ def made(home, tmp_path, keys, monkeypatch):
 
 
 # Each source of the ledger outside the awkward shapes: a case of its own.
-SOURCES = ("zap_path", "zap_query_name", "zap_query_value", "zap_param", "zap_excerpt", "zap_attack", "zap_alert", "zap_title", "channel_path",
+SOURCES = ("zap_path", "zap_query_name", "zap_query_value", "zap_param", "zap_other_name", "zap_excerpt", "zap_attack", "zap_alert", "zap_title", "channel_path",
            "awkward_other_path", "awkward_other_query_name", "crawl", "browse", "nmap", "naabu", "replay", "detail", "osint", "chain_host", "rdap_owner",
            "rdap_url", "attested_owner", "mcp_tool", "mcp_description", "mcp_server", "garak", "pyrit", "obtain", "sqlmap", "ffuf", "scout_version",
            "swap_account", "swap_owner", "swap_object", "stealth")
@@ -248,7 +248,7 @@ EXCUSES_SHA256 = "e9ff70919273b85305b7391f99316719dc11028efb8cef58e6ded7fd707576
 # judged, so a new one changes these counts, and its commit says why.
 # The browser record: the HAR fixture's log.version ("1.2", a number), the page's and five entries'
 # startedDateTime (the browser's clock) and postData._sha256 (a hash the parser never reads).
-OWN_MARKED = {"number": 24, "time": 8, "report own": 1}
+OWN_MARKED = {"number": 24, "time": 8, "hash": 1}
 # X-sanitized fix round, candidate 1: the canary plants the failure shapes too (two failed proofs and a revocation),
 # whose report own words and check times add 48 and 40 leaves read. The garak and mcp-scan records add 1078 and 192: the
 # hashes their records, chain entries and the mcp verdict hold, and the times their thirteen call entries and the verdict hold.
@@ -283,9 +283,11 @@ OWN_MARKED = {"number": 24, "time": 8, "report own": 1}
 # canary's own output. The quoting step's refused calls, the one channel of a reason that prints in both tiers, add 96
 # report own words and 24 times: the hashes and times of their run records and chain entries, measured from the canary's
 # own output.
+# Record names and finding ids are Knight's by where they stand (`Canary.names`) and count here no more; the hashes are what is
+# left of the report own words the lines above and below count.
 # The planted disguised crawl adds 79 report own words and 14 times, the hashes and times of its record and
 # its chain entries, measured from the canary's own output.
-OWN_READ = {"report own": 6858, "number": 24, "time": 1308, "signature": 232, "signer pair": 16}
+OWN_READ = {"hash": 5271, "number": 24, "time": 1308, "signature": 232, "signer pair": 16}
 
 
 def test_every_excuse_is_named_and_pinned(made):
@@ -302,7 +304,7 @@ def test_the_leaves_taken_for_knights_own_are_pinned_by_shape(made):
 
 def test_a_token_shaped_like_a_hash_is_judged(made):
     # Finding 2: the canary took any 32 hexadecimal characters or 40 of base64 for Knight's own and never judged them, a
-    # shape wider than report._own, the usual shape of a session id or a key. Each source that reads such a value
+    # shape wider than its own rule, the usual shape of a session id or a key. Each source that reads such a value
     # plants one of each shape, unexcused, and the judge searches it whole.
     issued = [i for i in made.ledger.issued.values() if i.kind == "token"]
     assert sorted((i.source, i.shape) for i in issued) == sorted((s, shape) for s in ("replay", "crawl", "osint") for shape in ("hex", "base64"))
@@ -368,10 +370,10 @@ def excused_and_uncovered(c):
     words, pattern = canary.vocabulary()
     cores = {canary.core(i.value) for i in c.ledger.issued.values()}
     short = {k for k in cores if not canary.MARKER.fullmatch(k)}
-    excused, uncovered = set(), []
+    names, excused, uncovered = c.names(), set(), []
     for reader, at, leaf in c.read:
         low = leaf.lower()
-        if canary.MARKER.search(low) or any(k in low for k in short) or canary.shaped_own(leaf) or not leaf.strip():
+        if canary.MARKER.search(low) or any(k in low for k in short) or canary.shaped_own(leaf) or leaf in names or not leaf.strip():
             continue
         if canary.is_word(leaf) or pattern.fullmatch(leaf):
             excused.add(leaf)

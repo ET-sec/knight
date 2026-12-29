@@ -13,8 +13,10 @@ marker starts another. The `Ledger` hands each one out with its class:
 
 A value can carry an excuse instead, a named reason it is judged by (`Issued.excuse`), one of `EXCUSES` by name. A
 garak probe is a target value that cannot hold a marker, so it carries the `probe` excuse and is judged as S.
-A leaf Knight or the clock made is left unmarked and unjudged by its shape (`own_shape`), the shapes report._own
-takes and no wider; the test pins how many of each.
+A number, a time, a hash and a signature are left unmarked and unjudged by their shape (`own_shape`), which this file
+holds itself and shares with no part of the report; the test pins how many of each. A record's file name and a finding id
+are Knight's own only where Knight's chain or its findings name them (`Canary.names`), so any other text is
+marked and judged.
 
 Tool output goes through the real parsers (`parsers.get`) and is kept as a run record through run.write_record,
 under the record field the parser names, so no body field is named here. The fixtures are marked by `Marker`, the
@@ -71,6 +73,7 @@ SCOUT_VERSION = "3.1.4"
 FIXTURES = ROOT / "tests" / "fixtures"
 TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z?|[0-9]{8}T[0-9]+Z")
 NUMBER = re.compile(r"[-+]?[0-9]+(\.[0-9]+)?")
+HASH = re.compile(r"[0-9a-f]{64}")
 # A signature the operator's key made over a rejection or the signer_pair entry: the Ed25519 hex of the history before
 # the chain's signer_pair entry, or one half of the pair's format 2 document from it on, in base64 of its exact length
 # (64 and 3309 bytes).
@@ -270,13 +273,12 @@ def address(text: str) -> bool:
 
 def own_shape(text: str) -> str | None:
     """The shape of a leaf Knight or the clock made, or a number, named; None for any other leaf. The shapes are a
-    number, a time, a signature of the operator's, the signer_pair entry's fingerprint and statement (`PAIR`) and what
-    report._own takes, and no wider, so a target's token shaped like a hash is still marked and judged."""
-    report = importlib.import_module("knight.report")
-    for name, shape in (("number", NUMBER), ("time", TIME), ("signature", SIGNATURE), ("signer pair", PAIR)):
+    number, a time, a SHA-256, a signature of the operator's and the signer_pair entry's fingerprint and statement (`PAIR`),
+    and no wider, so a target's token of another length is still marked and judged."""
+    for name, shape in (("number", NUMBER), ("time", TIME), ("hash", HASH), ("signature", SIGNATURE), ("signer pair", PAIR)):
         if shape.fullmatch(text):
             return name
-    return "report own" if report._own(text) else None
+    return None
 
 
 def shaped_own(text: str) -> bool:
@@ -405,13 +407,13 @@ def keep_record(ledger: Ledger, parser: str, raw: bytes, call: dict[str, Any], e
     return last_call()
 
 
-def web_instance(ledger: Ledger, source: str = "zap", **only: str) -> dict[str, str]:
+def web_instance(ledger: Ledger, source: str = "zap", other: Issued | None = None, **only: str) -> dict[str, str]:
     """One ZAP instance's marked values, each field its own source: a path of one segment, a query name and value, a
-    parameter, an evidence excerpt and an attack. With `only`, a fresh path and the fields given, the rest empty."""
+    parameter (`other` when it is given), an evidence excerpt and an attack. With `only`, a fresh path and the fields given, the rest empty."""
     if only:
         return {"path": ledger.path(f"{source}_path"), **only}
     return {"path": ledger.path(f"{source}_path"), "qname": ledger.issue("S", f"{source}_query_name", "query_name"),
-            "qvalue": ledger.issue("S", f"{source}_query_value", "query_value"), "param": ledger.issue("S", f"{source}_param", "param"),
+            "qvalue": ledger.issue("S", f"{source}_query_value", "query_value"), "param": other.value if other else ledger.issue("S", f"{source}_param", "param"),
             "evidence": ledger.issue("S", f"{source}_excerpt", "excerpt"), "attack": ledger.issue("S", f"{source}_attack", "excerpt")}
 
 
@@ -837,6 +839,17 @@ class Canary:
     # callback-confirmed probe, garak_scan's ai finding and obtained_found's second tier one.
     collected: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
+    def names(self) -> set[str]:
+        """The record file names and the finding ids Knight gave: each `record` its chain's entries name and each id `collect` gave."""
+        def named_in(doc: Any) -> list[str]:
+            if isinstance(doc, list):
+                return [n for d in doc for n in named_in(d)]
+            if not isinstance(doc, dict):
+                return []
+            return [v for k, v in doc.items() if k == "record" and isinstance(v, str)] + [n for v in doc.values() for n in named_in(v)]
+
+        return {*named_in(self.entries), *(f["id"] for f in self.collected)}
+
 
 SPIED = (("records", "counted"), ("findings", "collect"), ("findings", "lifecycle"), ("records.Reader", "vouched_records"),
          ("records.Reader", "vouched_osint"))
@@ -883,7 +896,12 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
     monkeypatch.setattr(test_findings, "REPLIES", tmp_path / "replies")
 
     # The web lane: one instance per state, the awkward shapes, and channels for the signed rejections.
-    states = {s: web_instance(ledger) for s in STATES}
+    # Three parameters with names of other forms, on two verified findings and a candidate. The first holds a dot, so it is a
+    # dotted name to lint (the quoting step).
+    other = {"ver": ("dotted_name", "record", f"20260101T0Z-{ledger.fresh()}.json"), "verthree": ("param", "sha256", hashlib.sha256(b"canary parameter").hexdigest()),
+             "cand": ("param", "finding", "F-" + hashlib.sha256(b"canary finding").hexdigest()[:24])}
+    named_so = {s: ledger.issued[ledger.issue("S", "zap_other_name", kind, shape, value=value)] for s, (kind, shape, value) in other.items()}
+    states = {s: web_instance(ledger, other=named_so.get(s)) for s in STATES}
     shaped = []
     for kind in ("path", "param", "query_value", "excerpt"):
         for shape in AWKWARD_SHAPES:
