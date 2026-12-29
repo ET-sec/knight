@@ -5599,6 +5599,94 @@ def test_findings_of_two_lanes_no_row_holds_are_named_in_one_refusal(home, signe
                               "2 findings are of lane 'no-such-lane-2', which the lane table does not hold")
 
 
+UNUSED = {"failed": "it failed", "halted": "it was cut short by a stop", "abandoned": "it was abandoned"}
+
+
+@pytest.mark.parametrize("status", UNUSED)
+def test_section_6_never_says_every_finding_was_verified_after_a_scan_whose_results_were_not_used(home, signed, status):
+    report = importlib.import_module("knight.report")
+    sealed.key(ENGAGEMENT)
+    call = {**SCAN, "run_id": "u1", "resolved_address": APPROVED}
+    if status == "abandoned":
+        audit.append(ENGAGEMENT, "call", {**{k: call[k] for k in ("run_id", "lane", "tool", "profile", "target")}, "status": status})
+    else:
+        run.write_record(run.Result(status, call, reasons=["parser refused the output"], failure_class=run.failure.TARGET_CAUSED), {"failure": "parser"})
+    full, clean, problems = tiers_linted(signed)
+    assert problems == {"full": [], "sanitized": []}
+    for raw in (full, clean):
+        six, seven = (unescaped(section(raw.encode(), n).encode()) for n in (6, 7))
+        assert "Every finding was verified" not in raw and "and the results of 1 call were not judged. Section 7 names each." in six
+        assert f"tool zap, profile baseline, 1 call: {UNUSED[status]}, so nothing it returned was used." in seven.replace("`", "") and "Not judged: results of target" in seven
+    # The renderers before it print what they printed.
+    verified_scope = scope.verify(*signed)
+    for renderer in report.BEFORE_13:
+        model = report.build(ENGAGEMENT, verified_scope, None, report.load_notes(NOTES), renderer)
+        assert "Not judged: results" not in "".join(p for s in model.sections for line in s.lines for p in line.parts if isinstance(p, str)), renderer
+
+
+def test_section_6_names_a_finished_inspect_call_whose_server_answered_with_an_error(verified, home, monkeypatch):
+    from test_parse import as_server, inspect
+
+    report = importlib.import_module("knight.report")
+    words = server_words()
+    error = {"category": "server_startup", "message": words[3], "exception": words[0], "server_output": words[4]}
+    mcp_scan_through_the_run_loop(verified, monkeypatch, output=at_ledgerline(inspect(as_server(signature=None, error=error))))
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    six, seven = (text_of(section(report.render(model, "full"), n).encode()) for n in (6, 7))
+    assert "Not judged: MCP server" in seven and "Not judged: results" not in seven
+    assert "Every finding was verified" not in six and "the results of 1 call were not judged. Section 7 names each." in six
+
+
+@pytest.mark.parametrize(("tool", "profile", "counted"), [("zap", "baseline", True), ("scrapling", "crawl", False)])
+def test_section_6_names_a_scan_that_started_and_has_no_outcome(home, signed, tool, profile, counted):
+    # Findings are taken from a ZAP call and never from a crawl, so the crawl leaves the sentence as it was.
+    sealed.key(ENGAGEMENT)
+    audit.append(ENGAGEMENT, audit.CALL_STARTED, {"lane": "web", "tool": tool, "profile": profile, "target": SCAN["target"], "run_id": "open1", "call_id": "0" * 32})
+    raw = rendered(signed)
+    six, seven = (unescaped(section(raw, n).encode()) for n in (6, 7))
+    assert "Started, no outcome recorded at this head: " in seven
+    assert ("Every finding was verified" in six) is not counted
+    assert ("the results of 1 call were not judged. Section 7 names each." in six) is counted
+
+
+def test_each_call_whose_results_are_missing_is_counted_once_and_no_older_report_counts_any():
+    report = importlib.import_module("knight.report")
+    entries = [{"seq": n, "hash": str(n) * 64, "kind": kind, "data": {"lane": "web", "tool": tool, "profile": "baseline", "status": status}}
+               for n, (kind, tool, status) in enumerate((("call", "zap", "failed"), ("call", "zap", "done"), ("call_started", "zap", None), ("call_started", "naabu", None)))]
+    chain = report._Chain(entries)
+    openings = (("Not judged: results of ", 0), ("Not judged: ", 1), ("Not judged: AI endpoint ", 1), (report.NO_OUTCOME, 2), (report.NO_OUTCOME, 3), ("Failed: ", 3))
+    seven = report.Section(7, "", tuple(report._fact(chain.claim("call", [seq]), opening) for opening, seq in openings))
+    assert report._results_missing(chain, seven, report.RENDERER) == 3
+    assert report._results_missing(chain, report.Section(7, "", ()), report.RENDERER) == 1
+    assert {report._results_missing(chain, seven, r) for r in report.BEFORE_13} == {0}
+
+
+def test_a_failed_call_no_finding_is_taken_from_leaves_the_sentence(home, signed):
+    sealed.key(ENGAGEMENT)
+    run.write_record(run.Result("failed", {**SCAN, "run_id": "u1", "tool": "scrapling", "profile": "crawl", "resolved_address": APPROVED}, reasons=["no answer"]),
+                     {"failure": "tool_exit"})
+    raw = rendered(signed)
+    assert "Every finding was verified as of audit chain entry" in section(raw, 6) and "Not judged: results" not in unescaped(raw)
+
+
+def test_the_report_knows_every_tool_findings_are_taken_from():
+    tools = {(name, tool) for name, row in findings.LANES.items() for tool in (*row.parsers, *(t for more in findings.EXTRA_READINGS.get(name, ()) for t in more.parsers))}
+    assert {(lane, tool) for lane, tool, _profile in findings.SCAN_CALLS} == tools
+    # And by profile: every profile file read by a parser a lane's findings come from, but the MCP protocol checks, of
+    # which no finding is made (findings.MCP_FUZZ_MAKERS).
+    parsers = {(name, tool, parser) for name, row in findings.LANES.items()
+               for tool, parser in (*row.parsers.items(), *(t for more in findings.EXTRA_READINGS.get(name, ()) for t in more.parsers.items()))}
+    held, every = set(), set()
+    for path in (Path(__file__).resolve().parents[1] / "profiles").glob("*/*.yaml"):
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        every.add((doc["lane"], doc["tool"], doc.get("catalog_profile")))
+        if (doc["lane"], doc["tool"], doc.get("parser")) in parsers:
+            held.add((doc["lane"], doc["tool"], doc["catalog_profile"]))
+    assert held - findings.SCAN_CALLS == {("mcp", "mcp-fuzz", "protocol")}
+    # Each one the list holds is a profile there is; signin's others are read by parsers of their own (findings.ACCESS_SOURCES).
+    assert findings.SCAN_CALLS <= every
+
+
 @pytest.mark.parametrize("left", ["no finding", "every finding verified"])
 def test_with_no_finding_left_for_section_6_the_criteria_table_is_still_read(home, signed, monkeypatch, left):
     verified_csp()

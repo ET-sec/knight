@@ -6974,6 +6974,12 @@ LANES: dict[str, Lane] = {
 }
 
 
+# Every call whose finished record one of the lanes takes findings from, by lane, tool and profile. One that failed or was cut
+# short left no finding, whatever it saw, so the report says that its results were not judged.
+SCAN_CALLS = frozenset({*(("web", *source) for source in (*REPLAY_SOURCES, *ACCESS_PAIRS, UPGRADE_SOURCE, WORKFLOW_SOURCE)),
+                        *(("ai", *source) for source in (*AI_SOURCES, *((PYRIT_SOURCE[0], attack) for attack in parse.PYRIT_ATTACKS))), ("mcp", *MCP_SOURCE), *MCP_FUZZ_CALLS, ("scout", *SCOUT_SOURCE)})
+
+
 def check_lanes(table: Mapping[str, Lane]) -> None:
     """The lane table's own rules, checked when this module loads: each row's name is its key, and no two rows read one
     record field, since a record's field names the one row that builds it. A row's further readings (EXTRA_READINGS)

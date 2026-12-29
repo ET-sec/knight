@@ -585,7 +585,7 @@ NO_REFUSED = NO_WITHHELD
 # as it did; knight.report/12 is the first. None tells a blind probe judged on silence apart in section 6 either (PROBE_LINES_TO_11).
 NO_DISGUISE = (*NO_WITHHELD, "knight.report/11")
 # The renderers written before knight.report/13: a report one of them wrote renders and lints as it did (_own_before_13);
-# knight.report/13 is the first to go by the kind of a value alone.
+# knight.report/13 is the first to go by the kind of a value alone. None says that a call's results were not used either (_unused_scans).
 BEFORE_13 = (*NO_DISGUISE, "knight.report/12")
 # A MITRE ATLAS technique id, as a call entry's atlas_ids holds it: a second spelling of profile.ATLAS_ID, which the
 # profile loader holds a profile's atlas list to, so the report checks what the chain holds without trusting the writer.
@@ -959,7 +959,8 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
     shown = [f for f in found if not _unconfirmed_probe(f)]
     verified = [f for f in shown if f["status"] == "verified" and findings.standing_no(f, entries, chain.aside) is None]
     candidates = [f for f in shown if f["status"] == "candidate"]
-    six, criteria = _not_verified(chain, shown, life, renderer, probes)
+    seven = _not_tested(chain, verified_scope, calls, failed, notes, renderer)
+    six, criteria = _not_verified(chain, shown, life, renderer, probes, _results_missing(chain, seven, renderer))
     nine, classes = _cleanup(chain, calls, {entry["seq"]: body.get("failure") for entry, _data, body in failed}, renderer, confirm_records)
     sections: tuple[Section, ...] = (
         _summary(chain, calls, verified, candidates, osint, notes, renderer),
@@ -968,7 +969,7 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
         _findings(chain, verified, life, notes, renderer),
         _detection(chain, renderer),
         six,
-        _not_tested(chain, verified_scope, calls, failed, notes, renderer),
+        seven,
         _stops(chain, renderer),
         nine,
         _machine_only(chain, calls, candidates, osint, renderer),
@@ -3953,10 +3954,60 @@ def web_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]
     return [_fact(chain.claim("finding", _finding_seqs([f], renderer), _finding_hashes([f])), *said, ".", full_only=True)]
 
 
+# How section 7's lines on calls whose results reached no judge open, the lines that say why a started call has no outcome
+# (NO_OUTCOME) among them: section 6 never says that every finding was verified above one of them (`_results_missing`).
+NO_OUTCOME = "Started, no outcome recorded at this head: "
+RESULTS_MISSING = ("Not judged: ", "Open or closed not known: ", NO_OUTCOME)
+# The ends of a call that ran and left no result Knight uses.
+UNUSED_ENDS = {"failed": "failed", "halted": "was cut short by a stop", ABANDONED: "was abandoned"}
+
+
+def _unused_scans(chain: _Chain, renderer: str) -> list[dict[str, Any]]:
+    """The chain entry of each call findings are taken from (findings.SCAN_CALLS) that ran and left no result Knight uses
+    (UNUSED_ENDS), from knight.report/13 on."""
+    if renderer in BEFORE_13:
+        return []
+    return [e for e in chain.entries if e.get("kind") == "call" and isinstance(d := e.get("data"), dict) and d.get("status") in UNUSED_ENDS
+            and (d.get("lane"), d.get("tool"), d.get("profile")) in findings.SCAN_CALLS]
+
+
+def _scans_not_judged(chain: _Chain, renderer: str) -> list[Line]:
+    """Section 7's line for each such call, one for each place and end. A failed inspect call has its server's line (`_not_judged`)."""
+    groups: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    for e in _unused_scans(chain, renderer):
+        d = e["data"]
+        if d["status"] != "failed" or (d["lane"], d["tool"], d["profile"]) != ("mcp", *findings.MCP_SOURCE):
+            groups.setdefault((d["status"], str(d.get("target")), d["lane"], d["tool"], d["profile"]), []).append(e)
+    return [_fact(chain.claim("call", [e["seq"] for e in group], [e["data"].get("record_sha256") for e in group]), "Not judged: results of ",
+                  *_where(group[0]["data"]), f", {_plural(len(group), 'call', 'calls')}: {'it' if len(group) == 1 else 'each'} {UNUSED_ENDS[key[0]]}, "
+                  "so nothing it returned was used. A finding it saw is in no section of this report.")
+            for key, group in groups.items()]
+
+
+def _results_missing(chain: _Chain, not_tested: Section, renderer: str) -> int:
+    """How many calls ran, or may have, whose results reached no judge, from knight.report/13 on: those of `_unused_scans`
+    and those any line of section 7 names that opens as RESULTS_MISSING does. A start records no profile, so one counts
+    when findings are taken from a call of its lane and tool."""
+    if renderer in BEFORE_13:
+        return 0
+    seqs = {e["seq"] for e in _unused_scans(chain, renderer)}
+    scans = {(lane, tool) for lane, tool, _profile in findings.SCAN_CALLS}
+    for line in not_tested.lines:
+        opening = line.parts[0] if line.parts else ""
+        if line.claim is None or not isinstance(opening, str) or not opening.startswith(RESULTS_MISSING):
+            continue
+        for seq, _hash in line.claim.entries:
+            d = chain.by_seq[seq]["data"]
+            if not opening.startswith(NO_OUTCOME) or (d.get("lane"), d.get("tool")) in scans:
+                seqs.add(seq)
+    return len(seqs)
+
+
 def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str,
-                  probes: list[dict[str, Any]] | None = None) -> tuple[Section, str | None]:
+                  probes: list[dict[str, Any]] | None = None, missing: int = 0) -> tuple[Section, str | None]:
     """Section 6: every finding that was not verified, or was dropped after it, with the reason the chain gives (ADR 0019);
-    and the SHA-256 of the verifier's criteria table when a line printed it."""
+    and the SHA-256 of the verifier's criteria table when a line printed it. `missing` calls' results reached no judge
+    (`_results_missing`)."""
     lines: list[Line] = [_text("Every finding a scanner reported that is not in section 4, and why. A finding the verifier could not reproduce is a "
                                "record of what was tried; it says nothing about whether the weakness is there.")]
     rows = [f for f in found if f["status"] != "verified" or findings.standing_no(f, chain.entries, chain.aside) is not None]
@@ -3969,7 +4020,9 @@ def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, li
     # Never above a probe that is not yet judged: its callback may sit in the listener's log unread, so
     # "every finding" is not yet known to be every one.
     if not rows and not any(by_state[state] for state in ("pending", "silent", "silent_drop")):
-        lines.append(_text(f"Every finding was verified as of audit chain entry {chain.head['seq']}."))
+        lines.append(_text(f"Every finding was verified as of audit chain entry {chain.head['seq']}." if not missing else
+                           f"No finding is left to verify as of audit chain entry {chain.head['seq']}, and the results of {_plural(missing, 'call', 'calls')} "
+                           "were not judged. Section 7 names each."))
     # Each lane's row says why its findings are not in section 4, in the order `collect` lists them, lane by lane in the
     # table's order; a row is asked even when it has none, as the web row reads its criteria table every time.
     by_lane: dict[str, list[dict[str, Any]]] = {lane: [] for lane in findings.LANES}
@@ -4865,6 +4918,7 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
         d = fgroup[0][1]
         lines.append(_fact(chain.claim("call", _done(fgroup), _call_hashes(fgroup)), "Failed: ", *_where(d), f", {_plural(len(fgroup), 'call', 'calls')}: failure ",
                            _v(key[4], "name"), "; ", *_class(d), "."))
+    lines += _scans_not_judged(chain, renderer)
     lines += _not_judged(chain, calls, failed)
     lines += _no_tools(chain, calls)
     if renderer not in NO_AI:
@@ -4893,11 +4947,11 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
             if audit.is_lookup(sgroup[0]):
                 # An OSINT lookup asked the public source its start names as `tool` and holds no target; the lane is
                 # in the group's key, so its starts never fold with a tool's.
-                lines.append(_fact(chain.claim("call", [e["seq"] for e in sgroup]), "Started, no outcome recorded at this head: OSINT lookup of source ",
+                lines.append(_fact(chain.claim("call", [e["seq"] for e in sgroup]), f"{NO_OUTCOME}OSINT lookup of source ",
                                    _v(sgroup[0]["data"].get("tool"), "name"), f", {_plural(len(sgroup), 'lookup', 'lookups')}: {audit.NO_OUTCOME_LOOKUP_WORDS}; ",
                                    *_class(sgroup[0]["data"]), "."))
                 continue
-            lines.append(_fact(chain.claim("call", [e["seq"] for e in sgroup]), "Started, no outcome recorded at this head: ", *_where(sgroup[0]["data"], profile=False),
+            lines.append(_fact(chain.claim("call", [e["seq"] for e in sgroup]), NO_OUTCOME, *_where(sgroup[0]["data"], profile=False),
                                f", {_plural(len(sgroup), 'call', 'calls')}: {audit.NO_OUTCOME_WORDS}; ", *_class(sgroup[0]["data"]), "."))
     queries: dict[tuple[str, ...], list[dict[str, Any]]] = {}
     for e in chain.entries:
