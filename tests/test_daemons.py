@@ -1744,6 +1744,18 @@ def test_the_route_starts_the_relay_then_the_turn_and_names_the_relay_by_pid_and
     assert net.proc.poll() is not None
 
 
+def test_the_relay_alone_is_given_what_its_interpreter_needs_to_find_its_packages(route, monkeypatch):
+    # The stand-ins read their modes from their environment, so the relay refuses only if launcher_env's variable reaches
+    # it, and the second route would fail to open or to close if the wrapper were given TURN_EXIT or UNTURN_EXIT.
+    from knight import netrelay
+
+    monkeypatch.setattr(netrelay, "launcher_env", lambda: {"RELAY_MODE": "refused"})
+    with pytest.raises(daemons.RouteError, match="default gateway"):
+        daemons.open_route("203.0.113.7", 443)
+    monkeypatch.setattr(netrelay, "launcher_env", lambda: {"TURN_EXIT": "1", "UNTURN_EXIT": "1"})
+    assert daemons.close_route(daemons.open_route("203.0.113.7", 443))[1] == []
+
+
 @pytest.mark.parametrize(("mode", "cls", "said"), [("refused", failure.POLICY, "default gateway"),
                                                    ("taken", failure.INFRA_TRANSIENT, "is taken")])
 def test_a_relay_that_refuses_ends_the_route_before_any_turn(route, monkeypatch, mode, cls, said):

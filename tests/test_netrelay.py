@@ -19,8 +19,10 @@ import socket
 import struct
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
+import venv
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -404,10 +406,10 @@ def test_the_default_gateway_is_read_under_the_relays_own_profile_which_starts_n
     if not told:
         pytest.skip("this Mac has no IPv4 default gateway")
     code = "from knight import netrelay; print(*sorted(str(a) for a in netrelay.default_gateways()))"
+    argv = netrelay.sandboxed_argv(GLOBAL, 443)
     proc = subprocess.run(
-        ["/usr/bin/sandbox-exec", "-D", f"PYTHON={os.path.realpath(sys.executable)}", "-D", "PORT=443", "-f", str(PROFILE),
-         sys.executable, "-B", "-c", code],
-        capture_output=True, text=True, timeout=60, env=childenv.child_env(home), cwd=ROOT, check=False,
+        [*argv[:argv.index("-m")], "-c", code],
+        capture_output=True, text=True, timeout=60, env=childenv.child_env(home, **netrelay.launcher_env()), cwd=ROOT, check=False,
     )
     assert proc.returncode == 0, proc.stderr
     assert told <= {ipaddress.IPv4Address(a) for a in proc.stdout.split()}
@@ -440,9 +442,59 @@ def test_the_relays_sandboxed_command_names_the_interpreters_real_path_and_runs_
     assert defines == [f"PYTHON={os.path.realpath(real)}", "PORT=443"]
     assert not [d for d in defines if d.endswith((f"={link}", f"={middle}"))]
     assert netrelay.SANDBOX_EXEC == "/usr/bin/sandbox-exec"
-    # With no interpreter named, it is this one, resolved the same way.
+    # With no interpreter named, it is this one, resolved the same way, on any build but a macOS framework one (the next test).
     own = netrelay.sandboxed_argv(GLOBAL, 443)
-    assert own[2] == f"PYTHON={os.path.realpath(sys.executable)}" and own[7] == sys.executable
+    if not sysconfig.get_config_var("PYTHONFRAMEWORK"):
+        assert own[2] == f"PYTHON={os.path.realpath(sys.executable)}" and own[7] == sys.executable and netrelay.launcher_env() == {}
+
+
+@pytest.mark.parametrize("copied", [False, True], ids=["linked", "copied"])
+def test_on_a_framework_build_the_command_starts_the_program_its_launcher_would(tmp_path: Path, monkeypatch, copied: bool) -> None:
+    # bin/python3.x is a launcher that replaces itself with the program in Python.app, and the profile lets one program
+    # start. A virtual environment holds a link to that launcher or, made with --copies, a copy of it. The program has the
+    # framework's own name, which is "PythonT" in a free-threaded build.
+    base = tmp_path / "Python.framework" / "Versions" / "3.12"
+    program, launcher = base / "Resources" / "Python.app" / "Contents" / "MacOS" / "PythonT", base / "bin" / "python3.12"
+    for one in (program, launcher):
+        one.parent.mkdir(parents=True)
+        one.write_text("#!/bin/sh\n", encoding="ascii")
+        one.chmod(0o755)
+    own = tmp_path / "venv" / "bin" / "python"
+    own.parent.mkdir(parents=True)
+    if copied:
+        own.write_bytes(launcher.read_bytes())
+        own.chmod(0o755)
+    else:
+        own.symlink_to(launcher)
+    # The environment's folder is itself reached through a link: that one is resolved, the interpreter's own is not.
+    (tmp_path / "current").symlink_to(tmp_path / "venv")
+    real_config = sysconfig.get_config_var
+    monkeypatch.setattr(sysconfig, "get_config_var", lambda name: "PythonT" if name == "PYTHONFRAMEWORK" else real_config(name))
+    monkeypatch.setattr(sys, "base_prefix", str(base))
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "current" / "bin" / "python"))
+    real = os.path.realpath(program)
+    assert netrelay.sandboxed_argv(GLOBAL, 443) == [netrelay.SANDBOX_EXEC, "-D", f"PYTHON={real}", "-D", "PORT=443", "-f", str(PROFILE),
+                                                    real, "-B", "-m", "knight.netrelay", GLOBAL, "443"]
+    assert netrelay.launcher_env() == {"__PYVENV_LAUNCHER__": os.path.join(os.path.realpath(own.parent), "python")}
+    # A build with no program at that path is refused before anything starts, and the error names the path.
+    program.unlink()
+    with pytest.raises(netrelay.RelayError, match="Python.app"):
+        netrelay.sandboxed_argv(GLOBAL, 443)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="runs a macOS framework build's own program under the relay's profile")
+@pytest.mark.parametrize("copied", [False, True], ids=["linked", "copied"])
+def test_on_a_framework_build_the_relay_finds_the_packages_of_its_virtual_environment(tmp_path: Path, monkeypatch, copied: bool) -> None:
+    # The relay imports Knight from its virtual environment and is given no import path, so sys.prefix must be that one.
+    if not sysconfig.get_config_var("PYTHONFRAMEWORK"):
+        pytest.skip("this Python is no framework build")
+    folder = Path(os.path.realpath(tmp_path)) / "venv"
+    venv.create(folder, symlinks=not copied, with_pip=False)
+    monkeypatch.setattr(sys, "executable", str(folder / "bin" / "python"))
+    argv = netrelay.sandboxed_argv(GLOBAL, 443)
+    proc = subprocess.run([*argv[:argv.index("-m")], "-c", "import sys; print(sys.prefix)"], capture_output=True, text=True, timeout=60,
+                          env={"PATH": os.environ.get("PATH", ""), **netrelay.launcher_env()}, cwd="/", check=False)
+    assert (proc.returncode, proc.stdout.strip()) == (0, str(folder)), proc.stderr
 
 
 @pytest.mark.parametrize("which", ["dangling", "relative", "folder", "not_a_program", "empty"])
@@ -473,10 +525,10 @@ def test_the_relays_sandboxed_command_puts_one_whole_port_in_the_profile_and_not
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="runs macOS's sandbox-exec with the relay's own profile")
 def test_the_relays_sandboxed_command_starts_the_relay_under_its_profile(home: Path) -> None:
-    # The command as built, run for real: the relay starts under its profile through the venv's own interpreter link
+    # The command as built, run for real with the environment it needs: the relay starts under its profile
     # and refuses an address it may not dial before it binds anything.
     proc = subprocess.run(netrelay.sandboxed_argv("127.0.0.1", 443), capture_output=True, text=True, timeout=60,
-                          env=childenv.child_env(home), cwd=ROOT, check=False)
+                          env=childenv.child_env(home, **netrelay.launcher_env()), cwd=ROOT, check=False)
     assert proc.returncode == netrelay.EXIT_REFUSED, proc.stderr
     assert json.loads(proc.stdout.splitlines()[0])["event"] == "refused"
 

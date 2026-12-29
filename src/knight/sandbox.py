@@ -517,14 +517,19 @@ def _child_path(reads: Sequence[str], listed: Sequence[str]) -> list[str]:
     return list(dict.fromkeys(kept))
 
 
+def framework_program() -> str | None:
+    """The interpreter inside Python.app when this Python is a macOS framework build, as python.org's installer and
+    Homebrew make them, or None for any other build. There bin/python3.x is a launcher that resolves its own folder and
+    then replaces itself with this program (CPython 3.12.10, Mac/Tools/pythonw.c `main`). A sandbox profile that lets
+    one program start denies that, so the parser's child and the net relay (netrelay.sandboxed_argv) start it themselves."""
+    name = sysconfig.get_config_var("PYTHONFRAMEWORK")
+    return _real(os.path.join(sys.base_prefix, "Resources", "Python.app", "Contents", "MacOS", name)) if name else None
+
+
 def _python() -> str:
-    """The program the child runs. On a framework build (Homebrew's `python -m venv`, python.org's installer) bin/python3.x
-    is a launcher that resolves its own folder and then starts the interpreter inside Python.app, and the profile
-    denies both steps, so the child starts that interpreter itself. It sits under the base prefix the child may read.
-    """
-    if sysconfig.get_config_var("PYTHONFRAMEWORK"):
-        return _real(os.path.join(sys.base_prefix, "Resources", "Python.app", "Contents", "MacOS", "Python"))
-    return _real(sys.executable)
+    """The program the child runs: framework_program, which sits under the base prefix the child may read, or this
+    interpreter."""
+    return framework_program() or _real(sys.executable)
 
 
 def _argv(spec_: str, *, roots: Sequence[str], hidden: Sequence[str], table: bool) -> list[str]:

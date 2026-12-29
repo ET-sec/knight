@@ -1113,7 +1113,8 @@ def unturn_command() -> list[str]:
 
 def route_env() -> dict[str, str]:
     """The environment of the relay and the wrapper: ROUTE_ENV_KEPT from this process's, where set, and LIMA_HOME as
-    confine reads it. No token, key or Docker variable of the operator's reaches either."""
+    confine reads it. No token, key or Docker variable of the operator's reaches either. On a macOS framework
+    build _open_route adds one variable for the relay alone, so that its Python finds its packages (netrelay.launcher_env)."""
     return {**{k: os.environ[k] for k in ROUTE_ENV_KEPT if k in os.environ}, "LIMA_HOME": str(confine.lima_home())}
 
 
@@ -1397,7 +1398,7 @@ def _open_route(argv: list[str], address: str, port: int, halted: Callable[[], o
 
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                env=route_env(), cwd="/")
+                                env=route_env() | netrelay.launcher_env(), cwd="/")
     except OSError as exc:
         raise RouteError(f"the net relay could not start: {exc.strerror or exc}", failures.INFRA_FATAL) from None
     route: NetRoute | None = None

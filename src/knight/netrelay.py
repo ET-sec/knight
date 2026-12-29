@@ -329,6 +329,22 @@ def default_gateways(platform: str | None = None) -> frozenset[ipaddress.IPv4Add
     raise RelayError(f"cannot read this machine's default gateways on {platform}: the relay reads them on macOS and Linux alone")
 
 
+def launcher_env() -> dict[str, str]:
+    """The variable a macOS framework build's launcher would set, or an empty dict on any other build. The relay starts
+    without that launcher (sandboxed_argv), and this variable is how Python then finds the virtual environment.
+
+    `__PYVENV_LAUNCHER__` holds this interpreter's path with its folder resolved and its own name kept, so a link in a
+    virtual environment stays a link (CPython 3.12.10, Mac/Tools/pythonw.c `main`). Python takes it as its executable,
+    looks for pyvenv.cfg one folder above it, then beside it, and drops the variable from its environment
+    (Modules/getpath.py and Modules/getpath.c)."""
+    from knight.sandbox import framework_program
+
+    if framework_program() is None:
+        return {}
+    folder, name = os.path.split(sys.executable)
+    return {"__PYVENV_LAUNCHER__": os.path.join(os.path.realpath(folder), name)}
+
+
 def sandboxed_argv(address: str, port: int, *, python: str | None = None, deadline: float | None = None) -> list[str]:
     """The command that starts one call's relay under its own profile, sandbox/vm/sandbox-netrelay.sb, on macOS.
 
@@ -339,13 +355,19 @@ def sandboxed_argv(address: str, port: int, *, python: str | None = None, deadli
     venv's link among them, so that venv's packages are the ones the relay imports. `python` is this interpreter unless
     named; it must be an absolute path that resolves to a file this user may run, or the command is refused.
 
+    When no `python` is named and this Python is a macOS framework build, `PYTHON` and the program the command runs are
+    both the one inside Python.app (sandbox.framework_program), since the profile denies the launcher's own start of it.
+    The relay's environment then needs launcher_env.
+
     `PORT` stands in the profile's one outbound rule as `"*:" PORT`, so it is one whole TCP port, checked here as
     approved() checks it, never text that could widen the rule. The address is checked by the relay itself, in
     main(), before it binds anything.
     """
     if type(port) is not int or not 1 <= port <= 65535:
         raise RelayError(f"the relay dials one TCP port, a whole number from 1 to 65535, and {port!r} is not one")
-    given = sys.executable if python is None else python
+    from knight.sandbox import framework_program
+
+    given = (framework_program() or sys.executable) if python is None else python
     if not given or not os.path.isabs(given):
         raise RelayError(f"the relay's interpreter must be named by an absolute path, and {given!r} is not one")
     real = os.path.realpath(given)
