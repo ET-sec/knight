@@ -26,6 +26,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 import types
 from collections.abc import Iterator
 from http.server import ThreadingHTTPServer
@@ -1810,7 +1811,42 @@ def test_each_seed_step_zeroes_what_it_made_before_it_returns_and_leaves_it_in_h
     assert steps == ["canary", "write", *["read"] * 9]
 
 
-# The same run: a write or a read whose reply fails after its status (here one past MAX_REPLY) leaves its step before
+class OneRead:
+    """A socket whose first read gives all of `data` that fits, as a loopback or a full receive buffer can."""
+
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+
+    def settimeout(self, seconds: float) -> None:
+        pass
+
+    def recv_into(self, view: memoryview) -> int:
+        count = min(len(view), len(self.data))
+        view[:count] = self.data[:count]
+        self.data = self.data[count:]
+        return count
+
+
+@pytest.mark.parametrize("head, status", [
+    (b"HTTP/1.1 200 OK\r\nContent-Length: 1048600\r\n\r\n", 200), (b"HTTP/1.1 403 Forbidden\r\n\r\n", 403),
+    (b"HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n", 201), (b"HTTP/1.1 200 OK\r\nX-Long: ", None),
+], ids=["a length past the cap", "no length", "chunked", "a head past the cap"])
+def test_a_reply_past_the_cap_keeps_its_status_when_it_comes_in_one_read(tool, head, status):
+    # The status is there once the head is whole, even when the same read passes the cap.
+    one = tool.Reply()
+    with pytest.raises(tool.Stop) as stopped:
+        tool.receive(OneRead(head + b"x" * (tool.MAX_REPLY + 10)), time.monotonic() + 30, one)
+    assert (stopped.value.word, one.status) == ("reply_too_large", status)
+
+
+def test_a_malformed_head_is_a_bad_reply_whatever_follows_it_in_the_same_read(tool):
+    one = tool.Reply()
+    with pytest.raises(tool.Stop) as stopped:
+        tool.receive(OneRead(b"HTTP/1.1 200 OK\r\nno colon\r\n\r\n" + b"x" * (tool.MAX_REPLY + 10)), time.monotonic() + 30, one)
+    assert stopped.value.word == "bad_reply"
+
+
+# The seed run again: a write or a read whose reply fails after its status (here one past MAX_REPLY) leaves its step before
 # the step zeroes that reply, so `held` alone zeroes it; every reply buffer the run made is zero at its end.
 @pytest.mark.parametrize("where", ["write", "read"])
 def test_a_seed_whose_write_or_read_reply_fails_still_zeroes_that_reply(tool, lab, capsys, monkeypatch, where):

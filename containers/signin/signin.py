@@ -570,8 +570,6 @@ def receive(sock: socket.socket, deadline: float, reply: Reply, head: bool = Fal
             sock.settimeout(min(SOCKET_SECONDS, left))
             count = sock.recv_into(view[reply.size:])
             reply.size += count
-            if reply.size > MAX_REPLY:
-                raise Stop("reply_too_large")
             if head_end < 0:
                 head_end = buf.find(b"\r\n\r\n", 0, reply.size)
                 if head_end >= 0:
@@ -591,6 +589,8 @@ def receive(sock: socket.socket, deadline: float, reply: Reply, head: bool = Fal
                         need = head_end + 4 + int(lengths.pop())
                         if need > MAX_REPLY:
                             raise Stop("reply_too_large")
+            if reply.size > MAX_REPLY:
+                raise Stop("reply_too_large")
             if head_end >= 0:
                 start = head_end + 4
                 if need is not None and reply.size >= need:
