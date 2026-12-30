@@ -6054,8 +6054,10 @@ def _browse_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
     for c in calls:
         d, note = c[1], c[2].get("browse")
         cut = d.get("partial")
-        if not isinstance(note, dict) and isinstance(cut, dict) and type(cut.get("step")) is int and type(cut.get("of")) is int:
-            note = {"steps": cut["of"], "steps_run": cut["step"] - 1}  # a signed-in workflow, whose steps say what ran
+        if not isinstance(note, dict) and cut is not None:
+            # A signed-in workflow, whose steps say what ran (run.workflow_stop); one that does not say is a doubt, as in failure.partial.
+            step, of = (cut.get("step"), cut.get("of")) if isinstance(cut, dict) else (None, None)
+            note = {"steps": of, "steps_run": step - 1 if type(step) is int and type(of) is int and 1 <= step <= of else None}
         if not isinstance(note, dict):
             continue
         place = (str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")))

@@ -11395,6 +11395,23 @@ def test_section_7_names_a_browse_that_stopped_before_its_last_step_in_both_tier
     assert "Not looked at whole" not in text_of(report.render(older, "full"))
 
 
+@pytest.mark.parametrize(("partial", "said"), [
+    ({"step": 2, "of": 4}, "the browse stopped at step 2 of 4, and the rest was not looked at."),
+    ({"step": None, "of": 4}, "its capture does not say whether every step ran, so the browse is not taken as whole."),
+    ({"step": 9, "of": 4}, "its capture does not say whether every step ran, so the browse is not taken as whole."),
+    (None, None)], ids=["stopped", "not-said", "another-shape", "whole"])
+def test_section_7_names_a_signed_in_flow_that_is_not_known_to_be_whole(home, signed, partial, said):
+    # Its chain entry alone says it (run.workflow_stop). Failed before for the flow that did not say how far it got: the section had no line.
+    sealed.key(ENGAGEMENT)
+    call = {"engagement": ENGAGEMENT, "run_id": "w1", "lane": "web", "tool": "playwright", "profile": "workflow", "target": SCAN["target"],
+            "inputs": {"scheme": "http", "port": 3000}, "resolved_address": APPROVED}
+    run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, b"w1"), partial=partial), {})
+    for tier in both_tiers(signed):
+        seven = text_of(section(tier, 7).encode())
+        assert seven.count("Not looked at whole: ") == (said is not None), seven
+        assert said is None or f", lane web, tool playwright, profile workflow, 1 call: {said}" in seven, seven
+
+
 # A crawl of a site that refused its every page ended done and got no line, so a site behind a filter, or one
 # that wants to look clean, read as tested. From knight.report/11 on section 7 names such a crawl, in both tiers, from the
 # statuses its record keeps. Each case failed before for want of the line.
