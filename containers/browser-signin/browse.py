@@ -36,6 +36,12 @@ MAX_PATH = 2048
 MAX_NAME = 256
 MAX_VALUE = 256  # characters of a fill step's value (knight.profile.STEPS_MAX_VALUE)
 STEP_SECONDS = 30
+# Seconds a click waits, at most, for the answers to the requests it began, and the job at its end for every request still
+# open, and how often it looks. Playwright's own click waits for a page the click opens and for nothing a script of the
+# page sends, so without this the record held the answer to such a request or none, by how fast the machine was. A page
+# that polls can hold each of these waits this long.
+ANSWER_SECONDS = 5
+ANSWER_LOOK_MS = 50
 # Seconds the job keeps before the profile's timeout: one step, closing the browser, the output and exit.
 DEADLINE_MARGIN = 30
 # Seconds before the profile's timeout at which the watchdog ends the job whatever Playwright is doing.
@@ -261,6 +267,8 @@ class Job:
         # step's goto is running now.
         self.reached = False
         self.opening = False
+        # The requests with no end yet, in the order they began, by the identity of Playwright's one object for each.
+        self.waiting: dict[int, Any] = {}
 
     def route(self, route: Any) -> None:
         self.requests += 1
@@ -351,6 +359,23 @@ class Job:
         except Exception:  # a response whose frame is gone: not a reply this job can count
             pass
 
+    def began(self, request: Any) -> None:
+        self.waiting[id(request)] = request
+
+    def ended(self, request: Any) -> None:
+        self.waiting.pop(id(request), None)
+
+    def await_answers(self, before: dict[int, Any]) -> None:
+        """Waits until every request but those of `before` has its answer or its failure: ANSWER_SECONDS at most, and
+        never past the deadline. A redirect's next hop is a request of its own. A page that is gone is waited for no
+        longer, and that fails no step."""
+        end = min(clock() + ANSWER_SECONDS, self.deadline)
+        while any(before.get(key) is not request for key, request in self.waiting.items()) and clock() < end:
+            try:
+                self.page.wait_for_timeout(ANSWER_LOOK_MS)
+            except Exception:
+                return
+
     def download(self, download: Any) -> None:
         self.refused["download"] += 1
         download.cancel()
@@ -367,6 +392,9 @@ class Job:
     def wire(self, context: Any) -> None:
         context.set_default_timeout(STEP_SECONDS * 1000)
         context.route("**/*", self.route)
+        context.on("request", self.began)
+        context.on("requestfinished", self.ended)
+        context.on("requestfailed", self.ended)
         self.page = context.new_page()
         context.on("page", self.popup)
         self.page.on("response", self.response)
@@ -396,13 +424,18 @@ class Job:
                     if answer is not None:
                         self.reached = True
                 elif step["type"] == "click":
+                    before = dict(self.waiting)
                     self.page.get_by_role(step["role"], name=step["name"], exact=True).click(timeout=ms)
+                    self.await_answers(before)
                 else:
                     self.shots.append(self.page.screenshot(timeout=ms, type="png"))
             except Exception as exc:  # a step that fails ends the job, which still reports what it has
                 summary["failed_step"] = {"step": n, "error": type(exc).__name__}
                 break
             summary["steps_run"] += 1
+        # A target that never answered an open step has had its whole wait there.
+        if self.reached:
+            self.await_answers({})
         return summary
 
 

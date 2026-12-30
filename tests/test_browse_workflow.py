@@ -1991,3 +1991,14 @@ def test_the_images_marker_shape_is_the_leafs_own():
     tree = ast.parse(WORKFLOW.read_text(encoding="utf-8"))
     (held,) = [n.value for n in tree.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "MARKER" for t in n.targets)]
     assert ast.literal_eval(held) == accountsource.MARKER
+
+
+@pytest.mark.parametrize("seconds, status", [(0.3, 200), (None, -1)], ids=["answered", "never answered"])
+def test_a_click_of_a_signed_in_flow_waits_for_the_answers_to_what_it_began(workflow, fake, monkeypatch, seconds, status):
+    # The browser's own mend (tests/test_browser.py), in the loop this file has of its own: the map held the answer to a
+    # request a script sent, or none (the tool writes -1), by how fast the machine was. The wait is bounded.
+    tb._clicks(monkeypatch, fake.chromium, [seconds])
+    code, out, lines = run(workflow, fake, monkeypatch)
+    assert code == 0, lines[-1]
+    assert [r["status"] for r in json.loads(out)["requests"] if r["path"] == "/api/0"] == [status]
+    assert fake.chromium.clock[0] <= 1002 + 2 * workflow.browse.ANSWER_SECONDS + 1

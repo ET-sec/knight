@@ -48,6 +48,12 @@ waits for the kernel to finish testing the container's addresses. That takes a
 second or two; after about ten seconds the browser starts all the same. An
 address that becomes valid while a page loads makes Chromium drop the requests
 it is just starting, and the summary's `network_changed` counts them.
+After a click the job waits at most 5 seconds for the answers to the
+requests the click began, and at its end at most 5 seconds for every request
+still open, so the record does not depend on how fast the machine is. A page
+that polls, or keeps a stream open, uses up both waits: 5 seconds more for each
+click, of up to 32 steps, and always one request still open at the end. The summary's `pending` counts the requests
+the capture holds with no answer and no failure when it ended.
 
 ## Output
 

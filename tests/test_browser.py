@@ -1014,7 +1014,7 @@ def test_the_context_is_fresh_and_never_persistent(browse, chromium, monkeypatch
                        {"sha256": hashlib.sha256(trace).hexdigest(), "bytes": len(trace)}]
     assert summary(err) == {"steps": 2, "steps_run": 2, "stopped": None, "failed_step": None, "network_changed": 0,
                             "refused": {"request": 0, "download": 0, "file_chooser": 0, "page": 0, "socket": 0},
-                            "targets": {"page": 1}, "ledger": {"requests": 1, "unrecorded": 0, "first": []}}
+                            "pending": 0, "targets": {"page": 1}, "ledger": {"requests": 1, "unrecorded": 0, "first": []}}
     # A page the site opens itself is closed and counted: the job has one page.
     popup = context.popup()
     assert popup.closed
@@ -1146,6 +1146,131 @@ def test_the_summary_counts_the_requests_the_browser_dropped_as_the_network_chan
     monkeypatch.setattr(Browser, "__init__", lost(Browser.__init__))
     code, _, err = run(browse, chromium, monkeypatch, [OPEN, CAPTURE])
     assert code == 0 and summary(err)["network_changed"] == 1
+
+
+# --- a click waits for what it began -------------------------------------------------
+
+
+def _clicks(monkeypatch, chromium, answers, before=None):
+    """A click that begins one request for each of `answers`, the seconds until its answer or None for never, as a script
+    of the page does; `before` holds the same for requests the page began on
+    its own as it opened, by path. The clock moves only as browse.py waits. Returns the capture's entries, each at status -1 until its answer comes."""
+    begun, entries = [], []
+
+    def begin(page, path, seconds):
+        request, entry = types.SimpleNamespace(url=f"{ORIGIN}{path}"), {"request": {"method": "GET", "url": f"{ORIGIN}{path}"}, "response": {"status": -1}}
+        entries.append(entry)
+        page.browser.recorded.append(entry)
+        begun.append([request, entry, None if seconds is None else chromium.clock[0] + seconds])
+        for handler in page.context.handlers.get("request", []):
+            handler(request)
+
+    def goto(self, url, timeout=None, wait_until=None, real=Page.goto):
+        answer = real(self, url, timeout, wait_until)
+        for path, seconds in (before or {}).items():
+            begin(self, path, seconds)
+        return answer
+
+    def click(self, timeout=None):
+        for n, seconds in enumerate(answers):
+            begin(self.page, f"/api/{n}", seconds)
+
+    def wait_for_timeout(self, ms):
+        chromium.clock[0] += ms / 1000
+        for item in [i for i in begun if i[2] is not None and i[2] <= chromium.clock[0]]:
+            begun.remove(item)
+            item[1]["response"]["status"] = 200
+            for handler in self.context.handlers.get("requestfinished", []):
+                handler(item[0])
+
+    monkeypatch.setattr(Page, "goto", goto)
+    monkeypatch.setattr(Locator, "click", click)
+    monkeypatch.setattr(Page, "wait_for_timeout", wait_for_timeout, raising=False)
+    return entries
+
+
+def _shot_at(monkeypatch, chromium):
+    """The times of the clock at which a screenshot was taken."""
+    times, real = [], Page.screenshot
+    monkeypatch.setattr(Page, "screenshot", lambda self, **kw: times.append(chromium.clock[0]) or real(self, **kw))
+    return times
+
+
+def _bounded(browse, start, now):
+    """`now` is one whole wait after `start`, and no more than two looks past it."""
+    return start + browse.ANSWER_SECONDS <= now <= start + browse.ANSWER_SECONDS + 2 * browse.ANSWER_LOOK_MS / 1000
+
+
+def test_a_click_waits_for_the_answers_to_the_requests_it_began(browse, chromium, monkeypatch):
+    # On a real browser the same click gave 200 on a fast answer and -1 on one that took 0.3 seconds.
+    _clicks(monkeypatch, chromium, [0.3, 2])
+    shots = _shot_at(monkeypatch, chromium)
+    code, out, err = run(browse, chromium, monkeypatch, [OPEN, CLICK, CAPTURE])
+    assert code == 0, summary(err)
+    assert [e["response"]["status"] for e in json.loads(out)["log"]["entries"]] == [200, 200, 200]
+    assert shots[0] >= 1003, "the capture was taken before the answers"
+    assert summary(err)["pending"] == 0 and summary(err)["steps_run"] == 3
+
+
+def test_a_click_waits_a_bounded_time_and_the_summary_counts_what_never_ended(browse, chromium, monkeypatch):
+    _clicks(monkeypatch, chromium, [None, 1])
+    shots = _shot_at(monkeypatch, chromium)
+    code, out, err = run(browse, chromium, monkeypatch, [OPEN, CLICK, CAPTURE])
+    assert code == 0 and summary(err)["steps_run"] == 3 and summary(err)["failed_step"] is None
+    assert summary(err)["pending"] == 1
+    assert _bounded(browse, 1001, shots[0]) and _bounded(browse, shots[0], chromium.clock[0])
+
+
+def test_a_click_does_not_wait_for_a_request_begun_before_it_and_the_end_of_the_job_does(browse, chromium, monkeypatch):
+    _clicks(monkeypatch, chromium, [], before={"/late": 3})
+    shots = _shot_at(monkeypatch, chromium)
+    code, out, err = run(browse, chromium, monkeypatch, [OPEN, CLICK, CAPTURE])
+    assert code == 0 and shots == [1001]
+    assert [e["response"]["status"] for e in json.loads(out)["log"]["entries"]] == [200, 200]
+    assert summary(err)["pending"] == 0
+
+
+def test_a_new_request_that_got_an_ended_ones_number_is_waited_for(browse, chromium, monkeypatch):
+    # Python gives a new object the number (id) of one it let go, so the number alone does not name a request.
+    _clicks(monkeypatch, chromium, [])
+    monkeypatch.setattr(browse, "clock", lambda: chromium.clock[0])
+    job = browse.Job(browse.Origin("http", "shop.lab.test", "10.20.30.40", 3000), 1100.0)
+    job.page = Page(Context(Browser(chromium), {}))
+    old, new = object(), object()
+    for now, seconds in ((new, browse.ANSWER_SECONDS), (old, 0)):
+        began, job.waiting = chromium.clock[0], {7: now}
+        job.await_answers({7: old})
+        assert seconds <= chromium.clock[0] - began <= seconds + 2 * browse.ANSWER_LOOK_MS / 1000
+
+
+def test_no_wait_goes_past_the_deadline_and_a_page_that_is_gone_fails_no_step(browse, chromium, monkeypatch):
+    _clicks(monkeypatch, chromium, [])
+    monkeypatch.setattr(browse, "clock", lambda: chromium.clock[0])
+    job = browse.Job(browse.Origin("http", "shop.lab.test", "10.20.30.40", 3000), 1003.0)
+    job.page = Page(Context(Browser(chromium), {}))
+    job.began(object())
+    job.await_answers({})
+    assert 1003 <= chromium.clock[0] <= 1003 + 2 * browse.ANSWER_LOOK_MS / 1000
+
+    def gone(self, ms):
+        raise RuntimeError("Target page, context or browser has been closed")
+
+    _clicks(monkeypatch, chromium, [None])
+    monkeypatch.setattr(Page, "wait_for_timeout", gone)
+    code, _, err = run(browse, chromium, monkeypatch, [OPEN, CLICK, CAPTURE])
+    assert code == 0 and summary(err)["failed_step"] is None and summary(err)["pending"] == 1
+
+
+def test_a_target_that_never_answered_is_not_waited_for_again_at_the_end(browse, chromium, monkeypatch):
+    _clicks(monkeypatch, chromium, [], before={"/late": None})
+    monkeypatch.setattr(Browser, "__init__", unreached(Browser.__init__, None, None))
+    code, _, err = run(browse, chromium, monkeypatch, [OPEN])
+    assert (code, summary(err)["refusal"]) == (4, "target_unreached") and chromium.clock[0] == 1001
+
+
+def test_a_request_the_browser_failed_is_not_pending(browse):
+    entries = [_entry("GET", f"{ORIGIN}/a", status=-1), _entry("GET", f"{ORIGIN}/b", status=-1, failure="net::ERR_ABORTED"), _entry("GET", f"{ORIGIN}/c")]
+    assert browse._pending({"log": {"entries": entries}}) == 1
 
 
 # --- a browse that never reached its target -----------------------------------------

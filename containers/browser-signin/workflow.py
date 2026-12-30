@@ -474,7 +474,9 @@ class Flow(browse.Job):
                     if answer is not None and not _answered_by_relay(answer):
                         self.reached = True
                 elif step["type"] == "click":
+                    before = dict(self.waiting)
                     self.page.get_by_role(step["role"], name=step["name"], exact=True).click(timeout=ms)
+                    self.await_answers(before)
                 elif step["type"] == "fill":
                     self.page.get_by_role(step["role"], name=step["name"], exact=True).fill(step["value"], timeout=ms)
                 else:
@@ -483,6 +485,8 @@ class Flow(browse.Job):
                 summary["failed_step"] = {"step": n, "error": type(exc).__name__}
                 break
             summary["steps_run"] += 1
+        if self.reached:
+            self.await_answers({})
         if self.marker is not None and summary["steps_run"] == len(steps):
             self.settle()
             self.marker_seen = self.marker_came()
