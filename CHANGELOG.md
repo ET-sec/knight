@@ -27,6 +27,9 @@ Each line is one merged pull request, with its merge date and a link to its last
 
 ### Fixed
 
+- The report no longer says that every finding was verified when the results of a scan were not used. It names each scan that failed, was cut short or was abandoned.
+- On a Mac with Python from python.org or Homebrew, the relay that carries one call's traffic starts again. Its sandbox had ended it before it opened its port.
+- The sign-in tool keeps the status of a reply that is longer than it reads, so the change log says that a change was answered when it was.
 - The browser tools wait for a new container's network addresses to settle before Chromium starts, so a page no longer loses its style sheet or its data and a click no longer waits out 30 seconds.
 - A header line with a long run of spaces no longer holds the broker for over a second.
 - Four security fixes. Knight checks a client's signature with the system's own `ssh-keygen` and never with one found on `PATH`. The signing page takes only an answer its own page asked for. An error from the policy engine is cut to 2,000 characters in a refusal. How a finding is replayed is read from the verified audit chain alone.
