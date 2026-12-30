@@ -2486,14 +2486,14 @@ def test_the_goldens_cover_six_renderers_and_the_checker_reads_each_as_knight_do
     # 24 since the golden M3b lab pair, at /9, and 26 with the /8 demo pair; new reports moved to /10, and 28 with the /9 demo pair; new
     # reports moved to /11, and 30 with the /10 demo pair;
     # reports moved to /12, and 32 with the /11 demo pair; reports moved to /13, and 34 with the /12 demo pair;
-    # reports moved to /15, and 36 with the /13 demo pair).
-    assert len(GOLDENS) == 36
+    # reports moved to /15, and 36 with the /13 demo pair; reports moved to /16, and 38 with the /15 demo pair).
+    assert len(GOLDENS) == 38
     seen = {}
     for path in GOLDENS:
         seen.setdefault(_agrees_with_knight(path.read_bytes()), []).append(path.name)
-    # The repository holds a golden for these twelve renderers and none for knight.report/2, /7 or /14; the next test renders
+    # The repository holds a golden for these thirteen renderers and none for knight.report/2, /7 or /14; the next test renders
     # every one.
-    assert sorted(seen) == ["knight.report/1", "knight.report/10", "knight.report/11", "knight.report/12", "knight.report/13", "knight.report/15", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6", "knight.report/8", "knight.report/9"], seen
+    assert sorted(seen) == ["knight.report/1", "knight.report/10", "knight.report/11", "knight.report/12", "knight.report/13", "knight.report/15", "knight.report/16", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6", "knight.report/8", "knight.report/9"], seen
 
 
 @pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6",

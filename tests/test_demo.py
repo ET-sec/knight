@@ -1579,7 +1579,7 @@ def test_the_golden_demo_reports_hold_the_joust_section_in_both_tiers():
     fidelities = list(dict.fromkeys(e["data"]["fidelity"] for e in recorded))
     claims = {}
     for tier, raw in _golden_tiers().items():
-        assert b"Renderer\\: `knight.report/15`" in raw, tier
+        assert b"Renderer\\: `knight.report/16`" in raw, tier
         text = text_of(section(raw, 5).encode())
         assert "Detection scoring comes in milestone M4" not in text and "Falco alerts Knight read from a file" in text, tier
         rows = index_rows(raw)
@@ -2140,3 +2140,21 @@ def test_the_demo_renders_at_knight_report_13_to_the_words_it_had_before_version
         kept = (GOLDENS / f"golden-demo-13-{tier}.md").read_bytes()
         assert b"Renderer\\: `knight.report/13`" in kept, tier
         assert raw.read_bytes() == kept, f"the {tier} tier knight.report/13 renders differs from the kept pair"
+
+
+# The same again for /15: the pair is the demo's own golden from before the first tree that held version 16's renderer;
+# scripts/make_demo.py never writes it.
+def test_the_demo_renders_at_knight_report_15_to_the_words_it_had_before_version_16(home, tmp_path):  # noqa: F811 - a fixture
+    from test_report import render_sign_lint
+
+    demo_build.install(DEMO, home)
+    private, pub = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, pub)
+    path = tmp_path / "scope.yaml"
+    shutil.copyfile(DEMO / "scope.yaml", path)
+    scope.sign(path, private)
+    made = render_sign_lint(demo_build.ENGAGEMENT, path, private, pub, tmp_path / "out", notes=DEMO / "notes.yaml", renderer="knight.report/15")
+    for tier, raw in zip(("full", "sanitized"), made, strict=True):
+        kept = (GOLDENS / f"golden-demo-15-{tier}.md").read_bytes()
+        assert b"Renderer\\: `knight.report/15`" in kept, tier
+        assert raw.read_bytes() == kept, f"the {tier} tier knight.report/15 renders differs from the kept pair"
