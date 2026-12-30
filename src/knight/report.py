@@ -3964,11 +3964,14 @@ UNUSED_ENDS = {"failed": "failed", "halted": "was cut short by a stop", ABANDONE
 
 def _unused_scans(chain: _Chain, renderer: str) -> list[dict[str, Any]]:
     """The chain entry of each call findings are taken from (findings.SCAN_CALLS) that ran and left no result Knight uses
-    (UNUSED_ENDS), from knight.report/13 on."""
+    (UNUSED_ENDS), from knight.report/13 on. An abandoned call's entry names no profile, since the start knight reconcile
+    writes it from records none (reconcile._abandoned), so it goes by its lane and tool."""
     if renderer in BEFORE_13:
         return []
+    scans = {(lane, tool) for lane, tool, _profile in findings.SCAN_CALLS}
     return [e for e in chain.entries if e.get("kind") == "call" and isinstance(d := e.get("data"), dict) and d.get("status") in UNUSED_ENDS
-            and (d.get("lane"), d.get("tool"), d.get("profile")) in findings.SCAN_CALLS]
+            and ((d.get("lane"), d.get("tool"), d.get("profile")) in findings.SCAN_CALLS
+                 or d["status"] == ABANDONED and d.get("profile") is None and (d.get("lane"), d.get("tool")) in scans)]
 
 
 def _scans_not_judged(chain: _Chain, renderer: str) -> list[Line]:
@@ -3977,9 +3980,9 @@ def _scans_not_judged(chain: _Chain, renderer: str) -> list[Line]:
     for e in _unused_scans(chain, renderer):
         d = e["data"]
         if d["status"] != "failed" or (d["lane"], d["tool"], d["profile"]) != ("mcp", *findings.MCP_SOURCE):
-            groups.setdefault((d["status"], str(d.get("target")), d["lane"], d["tool"], d["profile"]), []).append(e)
+            groups.setdefault((d["status"], str(d.get("target")), d["lane"], d["tool"], str(d.get("profile"))), []).append(e)
     return [_fact(chain.claim("call", [e["seq"] for e in group], [e["data"].get("record_sha256") for e in group]), "Not judged: results of ",
-                  *_where(group[0]["data"]), f", {_plural(len(group), 'call', 'calls')}: {'it' if len(group) == 1 else 'each'} {UNUSED_ENDS[key[0]]}, "
+                  *_where(group[0]["data"], profile=group[0]["data"].get("profile") is not None), f", {_plural(len(group), 'call', 'calls')}: {'it' if len(group) == 1 else 'each'} {UNUSED_ENDS[key[0]]}, "
                   "so nothing it returned was used. A finding it saw is in no section of this report.")
             for key, group in groups.items()]
 

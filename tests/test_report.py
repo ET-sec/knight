@@ -5608,7 +5608,11 @@ def test_section_6_never_says_every_finding_was_verified_after_a_scan_whose_resu
     sealed.key(ENGAGEMENT)
     call = {**SCAN, "run_id": "u1", "resolved_address": APPROVED}
     if status == "abandoned":
-        audit.append(ENGAGEMENT, "call", {**{k: call[k] for k in ("run_id", "lane", "tool", "profile", "target")}, "status": status})
+        # As knight reconcile closes a scan whose process died: from its start, which records no profile.
+        from knight import reconcile
+
+        start = audit.append(ENGAGEMENT, audit.CALL_STARTED, {**{k: call[k] for k in ("run_id", "lane", "tool", "target")}, "call_id": "0" * 32})
+        audit.append(ENGAGEMENT, "call", reconcile._abandoned(start, "0" * 32, "nothing of it was left", [], unstopped=False))
     else:
         run.write_record(run.Result(status, call, reasons=["parser refused the output"], failure_class=run.failure.TARGET_CAUSED), {"failure": "parser"})
     full, clean, problems = tiers_linted(signed)
@@ -5616,7 +5620,8 @@ def test_section_6_never_says_every_finding_was_verified_after_a_scan_whose_resu
     for raw in (full, clean):
         six, seven = (unescaped(section(raw.encode(), n).encode()) for n in (6, 7))
         assert "Every finding was verified" not in raw and "and the results of 1 call were not judged. Section 7 names each." in six
-        assert f"tool zap, profile baseline, 1 call: {UNUSED[status]}, so nothing it returned was used." in seven.replace("`", "") and "Not judged: results of target" in seven
+        named = "tool zap, 1 call" if status == "abandoned" else "tool zap, profile baseline, 1 call"
+        assert f"{named}: {UNUSED[status]}, so nothing it returned was used." in seven.replace("`", "") and "Not judged: results of target" in seven
     # The renderers before it print what they printed.
     verified_scope = scope.verify(*signed)
     for renderer in report.BEFORE_13:
@@ -5659,6 +5664,16 @@ def test_each_call_whose_results_are_missing_is_counted_once_and_no_older_report
     assert report._results_missing(chain, seven, report.RENDERER) == 3
     assert report._results_missing(chain, report.Section(7, "", ()), report.RENDERER) == 1
     assert {report._results_missing(chain, seven, r) for r in report.BEFORE_13} == {0}
+
+
+@pytest.mark.parametrize(("tool", "counted"), [("zap", True), ("scrapling", False)])
+def test_a_dead_calls_entry_counts_by_its_lane_and_tool(tool, counted):
+    report = importlib.import_module("knight.report")
+    entries = [{"seq": n, "hash": str(n) * 64, "kind": "call", "data": {"lane": "web", "tool": tool, "target": "a.example.test", **more}}
+               for n, more in enumerate(({"status": "abandoned"}, {"status": "failed"}, {"status": "done"}))]
+    # A failed call always names its profile, so one with none is no scan Knight knows.
+    assert [e["seq"] for e in report._unused_scans(report._Chain(entries), report.RENDERER)] == ([0] if counted else [])
+    assert {len(report._unused_scans(report._Chain(entries), r)) for r in report.BEFORE_13} == {0}
 
 
 def test_a_failed_call_no_finding_is_taken_from_leaves_the_sentence(home, signed):
