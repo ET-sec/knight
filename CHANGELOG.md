@@ -6,6 +6,10 @@ Each line is one merged pull request, with its merge date and a link to its last
 
 ### Added
 
+- Knight's own parameter finder is on. It asks one page whether it honors query parameter names that no link shows, from a public list of 6,453 names. Each call needs your signature, and it runs only on a target the scope marks as staging.
+- `knight report coverage` shows what was tested, what was not, and what nobody asked for.
+- smugglex, the web cache scanner and race calls file findings of their own, and `knight verify` tests them again.
+- A copy of Knight installed from a wheel builds its tools.
 - nuclei's detect run is on. It recognizes seven services with 14 GET requests at most, signs in nowhere, and records what it recognized. It makes no finding yet.
 - The static API map is on. After a crawl of the same site, Knight lists the API paths that the site's own scripts name, and names each script it did not read whole. The map made with a browser stays off until its live test has passed.
 - Knight signs in to the bundled lab as a test account, walks the steps you typed, and walks them again with one step left out. It also reads one object as two accounts. Each call needs your signature, and a person confirms these findings.
@@ -18,6 +22,9 @@ Each line is one merged pull request, with its merge date and a link to its last
 
 ### Changed
 
+- Reports say how much of what was asked got an answer, say when an address range or a name was tested only in part, and name an open port that no rule took.
+- A request that a destructive API scan found is sent again only to a target the scope marks as staging.
+- Updated garak to 0.18.0, Snyk Agent Scan to 0.7.4 and naabu to 2.8.0, and replaced a library with a known critical flaw in garak's image.
 - A plan names the open ports that nmap looked at and Knight will not test, so you can look by hand.
 - The report names a ZAP baseline scan that was cut short, and `knight pages` names a crawl that was.
 - `knight halt` starts killing running tools at once and no longer waits for the audit log.
@@ -27,6 +34,8 @@ Each line is one merged pull request, with its merge date and a link to its last
 
 ### Fixed
 
+- garak and PyRIT keep what they found when a later answer fails.
+- A client who withdraws permission now stops what is running, also when the scope itself has just ended the run.
 - The report no longer says that every finding was verified when the results of a scan were not used. It names each scan that failed, was cut short or was abandoned.
 - On a Mac with Python from python.org or Homebrew, the relay that carries one call's traffic starts again. Its sandbox had ended it before it opened its port.
 - The sign-in tool keeps the status of a reply that is longer than it reads, so the change log says that a change was answered when it was.
