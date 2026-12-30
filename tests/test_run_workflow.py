@@ -631,6 +631,32 @@ def test_a_signed_in_map_and_its_variant_go_through_the_run_loop_whole(flow_worl
     assert (found["status"], findings.judged_kind(found)) == ("candidate", findings.WORKFLOW_KIND)
 
 
+def test_a_signed_in_flow_that_stopped_halfway_is_never_told_as_done(flow_world):
+    # Its record said it, step by step, and the chain entry and the terminal called it done.
+    w = flow_world
+    assert w.account(0).status == "done"
+    halfway, second = json.loads(MAPPED), json.loads(TWICE)
+    halfway["steps"][-1].update(ran=False, reached=False)
+    halfway["requests"] = [r for r in halfway["requests"] if r["step"] is None or r["step"] <= len(halfway["steps"])]
+    w.fake.answers["playwright.workflow"] = lambda r: json.dumps(halfway).encode()
+    steps = len(halfway["steps"])
+    result = w.flow(WORKFLOW, 1)
+    assert result.status == "done" and result.partial == {"step": steps, "of": steps}, (result.reasons, result.detail)
+    [said] = [e["data"] for e in audit.read(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("profile") == "workflow"]
+    assert said["partial"] == {"step": steps, "of": steps}
+    # A variant whose second run stopped, since the step left out was needed, is whole: that is what it was made to see.
+    second["skipped"]["steps"][-1].update(ran=False, reached=False, marker_seen=False)
+    second["skipped"]["check_status"] = None
+    records = parse.workflow_variant_v1(json.dumps(second).encode())
+    assert run.workflow_stop(records, STEPS) is None
+    assert run.workflow_stop([{**r, "ran": False} if r.get("run") == "full" and r.get("step") == 2 else r for r in records], STEPS) is not None
+    # A list of another length than the call's leaves the end unknown, all of it run or not.
+    short = [r for r in records if not (r.get("kind") == "step" and r.get("run") == "full" and r.get("step") == len(STEPS))]
+    for other in (short, []):
+        assert run.workflow_stop(other, STEPS) == {"step": None, "of": len(STEPS)}
+        assert run.failure.partial(run.workflow_stop(other, STEPS)) == "the tool did not say whether every step ran, so the call is not taken as whole"
+
+
 def test_good_maps_and_variants_never_use_up_the_accounts_tries(flow_world):
     """Failed before: a map's closing entry said nothing of its sign-in, which counts as a failed one, so the third
     map after two good ones was refused and the words told the tester to change the password."""

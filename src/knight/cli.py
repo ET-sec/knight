@@ -1440,7 +1440,8 @@ def _run(args: argparse.Namespace) -> int:
             if n in back:
                 print(f"{n:>3}  {'held':<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {HEED_HELD}")
                 continue
-            print(f"{n:>3}  {r.status:<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {t('; '.join(r.reasons))}")
+            cut = failure.partial(getattr(r, "partial", None))
+            print(f"{n:>3}  {PARTIAL if cut else r.status:<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {cut or t('; '.join(r.reasons))}")
             for line in [*_note_lines(r), *_finder_lines(r), *_cleanup_lines(r), *_earlier_left_lines(r, chains)]:
                 print(f"       {line}")
             # A call that ended unstopped on knight-net's daemon: what may still stand there, beneath its row and the
@@ -1448,8 +1449,10 @@ def _run(args: argparse.Namespace) -> int:
             for line in getattr(r, "standing", ()):
                 print(f"       {t(line)}")
         ran = [r for n, r in enumerate(results) if n not in back]
+        cuts = sum(getattr(r, "partial", None) is not None for r in ran)
         counts = {s: sum(r.status == s for r in ran) for s in ("done", "refused", "failed", "halted")}
-        print(", ".join(f"{v} {k}" for k, v in counts.items()) + (f", {len(back)} held" if back else ""))
+        counts["done"] -= cuts
+        print(", ".join(f"{v} {k}" for k, v in counts.items()) + (f", {cuts} {PARTIAL}" if cuts else "") + (f", {len(back)} held" if back else ""))
         infra = sum(r.status == "refused" and r.failure_class in failure.INFRASTRUCTURE for r in ran)
         if infra:
             # Knight's own failures: neither the run credential nor the injection pause counted them.
@@ -1475,7 +1478,7 @@ def _run(args: argparse.Namespace) -> int:
             return campaign.RUN_ERROR
         if back:
             return campaign.RUN_HELD
-        return campaign.RUN_FAILED if counts["failed"] else campaign.RUN_DONE
+        return campaign.RUN_FAILED if counts["failed"] or cuts else campaign.RUN_DONE
     if not args.call:
         raise run.RunError("give --call for one call or --calls for many")
     call = approval.load_json(Path(args.call), "call")
@@ -1497,7 +1500,8 @@ def _run(args: argparse.Namespace) -> int:
         print(json.dumps(result.call, indent=2))
         print("argv: " + t(" ".join(result.argv)), file=sys.stderr)
         return 0
-    print(result.status)
+    # A call that finished without doing all it was asked is never told as done, by its first line or by its exit.
+    print(failure.partial(result.partial) or result.status)
     for reason in result.reasons:
         print(f"  - {t(reason)}")
     if gate.down(result.gate_no_answer):
@@ -1513,7 +1517,7 @@ def _run(args: argparse.Namespace) -> int:
     if result.assets is not None:
         print(f"assets: {len(result.assets)} port records (knight assets {t(result.call['engagement'])} {t(result.call['run_id'])})")
     print(f"record: {result.record}")
-    return {"done": 0, "refused": 2, "halted": 3}.get(result.status, 1)
+    return 1 if result.partial is not None else {"done": 0, "refused": 2, "halted": 3}.get(result.status, 1)
 
 
 def _authorize_token(args: argparse.Namespace) -> int:
@@ -3064,7 +3068,8 @@ def _audit_decisions(args: argparse.Namespace) -> int:
             # A call refused before or at its claim names no plan record; it belongs to the newest one of its hash.
             entry = d["plan"].get("entry", newest.get(d["plan"].get("sha256")))
             key = (entry, d["plan"].get("rank"))
-            outcomes.setdefault(key, []).append(f"{d.get('status')} in run {d.get('run_id')} (entry {e['seq']})")
+            cut = failure.partial(d.get("partial"))
+            outcomes.setdefault(key, []).append(f"{cut or d.get('status')} in run {d.get('run_id')} (entry {e['seq']})")
 
     def of(e: dict, c: dict) -> list[str]:
         return outcomes.get((e["seq"], c.get("rank"))) or ["not run"]
@@ -3132,6 +3137,10 @@ def _ai_verdict_line(e: dict[str, Any]) -> str:
             f" sessions judged {_typed(d.get('k'))} of {_typed(d.get('n'))}{label}")
 
 
+# The word in place of done for a finished call that did not do all it was asked (failure.partial says how far it got).
+PARTIAL = "partial"
+
+
 def _started_says(start: dict[str, Any]) -> str:
     """What the listing and --json say of a started call with no outcome: an OSINT lookup may have reached its public
     source (audit.is_lookup), and any other tool may have reached the target."""
@@ -3193,7 +3202,10 @@ def _audit_attempts(args: argparse.Namespace) -> int:
         # Why it did not run or finish (failure.py); an entry from before failure classes is read by its marks.
         cls = failure.of(d) if d.get("status") != "done" else None
         why = f"[{t(cls)}] " if cls else ""
-        print(f"{e['seq']:>4}  {t(e['time'])}  {t(d.get('status')):<8} {why}{t(d.get('lane'))}/{t(d.get('tool'))} {t(d.get('target'))}  run {t(d.get('run_id'))}  {_plan_ref(d)}{how}")
+        cut = failure.partial(d.get("partial"))
+        print(f"{e['seq']:>4}  {t(e['time'])}  {PARTIAL if cut else t(d.get('status')):<8} {why}{t(d.get('lane'))}/{t(d.get('tool'))} {t(d.get('target'))}  run {t(d.get('run_id'))}  {_plan_ref(d)}{how}")
+        if cut:
+            print(f"{'':>6}- {cut}")
         for reason in d.get("reasons") or []:
             print(f"{'':>6}- {t(reason)}")
         code = d.get("reason_code")

@@ -1008,7 +1008,10 @@ def test_the_context_is_fresh_and_never_persistent(browse, chromium, monkeypatch
     assert context.closed and browser.closed
     # Output: the HTTP Archive (HAR), response bodies omitted, on stdout; a line for the screenshot and one for the
     # trace, each holding only its SHA-256 and byte length; then the summary.
-    assert json.loads(out) == json.loads(browser.written)
+    # The one key browse.py adds says how far the steps got, in counts and a word: Knight reads nothing of stderr.
+    har = json.loads(out)
+    assert har["log"].pop("_knight") == {"steps": 2, "steps_run": 2, "why": None, "pending": 0, "network_changed": 0}
+    assert har == json.loads(browser.written)
     shot, trace = (b"\x89PNG screenshot bytes", b"PK trace bytes")
     assert err[:2] == [{"sha256": hashlib.sha256(shot).hexdigest(), "bytes": len(shot)},
                        {"sha256": hashlib.sha256(trace).hexdigest(), "bytes": len(trace)}]
@@ -1266,6 +1269,22 @@ def test_a_target_that_never_answered_is_not_waited_for_again_at_the_end(browse,
     monkeypatch.setattr(Browser, "__init__", unreached(Browser.__init__, None, None))
     code, _, err = run(browse, chromium, monkeypatch, [OPEN])
     assert (code, summary(err)["refusal"]) == (4, "target_unreached") and chromium.clock[0] == 1001
+
+
+@pytest.mark.parametrize("error, why", [(RuntimeError("no element"), "error"), (type("TimeoutError", (Exception,), {})("30000ms"), "timeout"), (None, "deadline")],
+                         ids=["a step that failed", "a step out of its time", "no time left"])
+def test_the_capture_itself_says_where_the_steps_stopped(browse, chromium, monkeypatch, error, why):
+    # Only the summary on stderr said it before, which no one reads: a browse that stopped halfway read as a whole one.
+    def click(self, timeout=None):
+        if error is not None:
+            raise error
+        self.page.browser.clock[0] += 100_000
+
+    monkeypatch.setattr(Locator, "click", click)
+    # A click that ends the job's time is itself done, so the step after it is the one that never began.
+    code, out, err = run(browse, chromium, monkeypatch, [OPEN, CLICK, CAPTURE])
+    ran = 1 if error is not None else 2
+    assert code == 0 and json.loads(out)["log"]["_knight"] == {"steps": 3, "steps_run": ran, "why": why, "pending": 0, "network_changed": 0}, summary(err)
 
 
 def test_a_request_the_browser_failed_is_not_pending(browse):

@@ -77,6 +77,12 @@ the capture holds with no answer and no failure when it ended.
   call keeps it as evidence. Every other reason wins over it and writes no HAR.
   A listener that never answers holds the job for the step's 30 seconds, 44
   seconds in all.
+- The HAR's log holds one key of Knight's own, `_knight`: how many steps the
+  job was asked for, how many ran whole, why the next one did not (`timeout`,
+  `error` or `deadline`), how many requests were still open at the end, and
+  how many the browser itself dropped as its network changed.
+  Knight reads it there, since it reads nothing of standard error, and never
+  tells a job that stopped halfway as done.
 - What the check proves: against a hostile page the browser's own record can
   be made to miss requests the browser sent to the approved origin. The egress
   guard holds every such request to the approved address and port, so a browse

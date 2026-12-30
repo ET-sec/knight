@@ -201,6 +201,9 @@ cap cut its script or page list (`_map_cut`), with the count of paths found
 and the count handed to the mapper, or that the count was not recorded,
 a "Not scanned whole" line for each done ZAP call whose record says its
 passive scan left pages unexamined or its spider was cut (`_zap_cut`),
+from `knight.report/16` on a "Not looked at whole" line for each done browse
+whose record says it stopped before its last step, does not say, or ended
+with requests still open (`_browse_cut`),
 from `knight.report/11` on a "The site refused the crawl" line for each done
 crawl whose target refused its home page, or refused pages and opened none
 but the site's files for crawlers (`_refused_crawls`),
@@ -218,7 +221,7 @@ printed, `knight.report/5` prints `BY_DESIGN`, and `knight.report/6` to `/11` pr
 `BY_DESIGN_6`, the rows of `BY_DESIGN` and two more: MCP servers run as a
 local program (stdio), and hosted AI models. `knight.report/12` and `/14` print
 `BY_DESIGN_12`, the same rows with true ones on exploit class work and on
-signing in, and so does `knight.report/15`. The rows rest on no entry and so carry no claim; the table's SHA-256 is printed and recorded in
+signing in, and so do `knight.report/15` and `/16`. The rows rest on no entry and so carry no claim; the table's SHA-256 is printed and recorded in
 `report_rendered`, and lint holds it to the table of the renderer the
 report names. From `knight.report/5` on, when any call entry records CI's
 stand-in as its isolation basis, one line after the rows names those calls
@@ -536,7 +539,7 @@ from knight.canary import PATTERN as CANARY_MARKER
 from knight.container import MAX_OUTPUT
 from knight.output import UNSAFE
 
-RENDERER = "knight.report/15"
+RENDERER = "knight.report/16"
 # The renderer that cites only the last replay entry of a verdict, which `build` still renders for the reports it wrote.
 CITES_ONE_REPLAY = "knight.report/1"
 # The renderers written while a verifier's drop was final: they read the chain with findings' reopen off, so a report
@@ -599,7 +602,10 @@ NO_COUNTS = (*BEFORE_13, "knight.report/13")
 # The renderers written before knight.report/15: none says how much of a scope target was called once one
 # address of it answered, so a report one of them wrote renders and lints as it did; knight.report/15 is the first.
 NO_RANGE_PART = (*NO_COUNTS, "knight.report/14")
-# The finding types those same renderers were written before: the request smuggling and cache poisoning findings.
+# The renderers written before knight.report/16: none says that a browse did not look at all it was asked to (_browse_cut), so a
+# report one of them wrote renders and lints as it did; knight.report/16 is the first.
+NO_BROWSE_CUT = (*NO_RANGE_PART, "knight.report/15")
+# The finding types the renderers of NO_RANGE_PART were written before: the request smuggling and cache poisoning findings.
 # Each reads the chain without them (left_out), so a report one of them wrote keeps its bytes;
 # knight.report/15 is the first to print them.
 LATER_TYPES = tuple(web_checks.KINDS)
@@ -607,7 +613,7 @@ LATER_TYPES = tuple(web_checks.KINDS)
 # after the reports these renderers wrote. NO_LATER_LANES names every renderer that reads the chain without them. The
 # renderer that prints them is the first one left out of it; until then a finding of theirs is in `knight findings` alone.
 LATER_LANES = ("infra", "identity", "capture", "cloud-audit")
-NO_LATER_LANES = (*NO_RANGE_PART, "knight.report/15")
+NO_LATER_LANES = (*NO_BROWSE_CUT, "knight.report/16")
 # The renderers written before a race call filed a finding of its own: each reads the chain without it (findings.collect's
 # `races`), so a report one of them wrote renders and lints as it did; knight.report/14 is the first.
 NO_RACES = NO_COUNTS
@@ -4180,7 +4186,7 @@ UNCLASSIFIED = "unclassified: the entry records no failure class"
 # that rests on no chain entry, so it carries no claim; the table's SHA-256 is in the report and in its
 # `report_rendered` entry. BY_DESIGN_3 is the table knight.report/1 to /4 printed, kept so a report any of them wrote
 # renders and lints as it did; BY_DESIGN is the table knight.report/5 prints, kept for the same reason, and BY_DESIGN_6
-# the table of knight.report/6 to knight.report/11. BY_DESIGN_12 is knight.report/12's to /15's.
+# the table of knight.report/6 to knight.report/11. BY_DESIGN_12 is knight.report/12's to /16's.
 BY_DESIGN_3: tuple[tuple[str, str], ...] = (
     ("Denial of service", "No Knight profile floods or exhausts a target."),
     ("Social engineering, including phishing", "Knight has no lane for phishing or any other social engineering."),
@@ -5527,6 +5533,8 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
         lines += _platform_untold(chain, calls)
     lines += _map_cut(chain, calls)
     lines += _zap_cut(chain, calls)
+    if renderer not in NO_BROWSE_CUT:
+        lines += _browse_cut(chain, calls)
     if renderer not in NO_REFUSED:
         lines += _refused_crawls(chain, calls)
     lines += _list_cut(chain, calls)
@@ -6029,6 +6037,42 @@ def _map_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
             groups.setdefault((*place, whole, said), []).append(c)
     return [_fact(chain.claim("call", _done(group), _call_hashes(group)), key[4], *_where(group[0][1]),
                   f", {_plural(len(group), 'call', 'calls')}: {key[5]}")
+            for key, group in groups.items()]
+
+
+# Why a browse stopped at a step, by the browser's own word (parse.BROWSE_WHY).
+BROWSE_STOPS = {"timeout": "that step ran out of its time", "error": "that step failed", "deadline": "the job had no time left to begin it"}
+
+
+def _browse_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
+    """Section 7's lines, from knight.report/16 on, for each done browse whose record says it did not look at all it was asked to (`browse`,
+    run.browse_note), one per place and saying: the step it stopped at, of how many, and why; that its capture does not
+    say how far it got; requests still open at its end, whose answers the record does not hold; and requests the browser
+    itself dropped, which the target may not have got. A map or a reading
+    made from such a browse is of the part it reached. Every exchange it did record stays."""
+    groups: dict[tuple[str, ...], list[Ran]] = {}
+    for c in calls:
+        d, note = c[1], c[2].get("browse")
+        cut = d.get("partial")
+        if not isinstance(note, dict) and isinstance(cut, dict) and type(cut.get("step")) is int and type(cut.get("of")) is int:
+            note = {"steps": cut["of"], "steps_run": cut["step"] - 1}  # a signed-in workflow, whose steps say what ran
+        if not isinstance(note, dict):
+            continue
+        place = (str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")))
+        steps, ran, pending = note.get("steps"), note.get("steps_run"), note.get("pending")
+        if type(steps) is not int or type(ran) is not int:
+            groups.setdefault((*place, "its capture does not say whether every step ran, so the browse is not taken as whole."), []).append(c)
+        elif ran < steps:
+            why = f" ({BROWSE_STOPS[word]})" if (word := str(note.get("why"))) in BROWSE_STOPS else ""
+            groups.setdefault((*place, f"the browse stopped at step {ran + 1} of {steps}{why}, and the rest was not looked at."), []).append(c)
+        if type(pending) is int and pending > 0:
+            groups.setdefault((*place, f"{_plural(pending, 'request was', 'requests were')} still open when it ended, so the record "
+                               "does not hold what the target answered."), []).append(c)
+        if type(dropped := note.get("network_changed")) is int and dropped > 0:
+            groups.setdefault((*place, f"{_plural(dropped, 'request was', 'requests were')} dropped by the browser itself as its own network changed, so whether "
+                               f"the target got {'it' if dropped == 1 else 'them'} is not known."), []).append(c)
+    return [_fact(chain.claim("call", _done(group), _call_hashes(group)), "Not looked at whole: ", *_where(group[0][1]),
+                  f", {_plural(len(group), 'call', 'calls')}: {key[4]}")
             for key, group in groups.items()]
 
 
@@ -8045,7 +8089,7 @@ TREE_INPUTS = (("catalog_sha256", "the report was rendered with another tool cat
                ("criteria_sha256", "the report was rendered with another criteria table of the verifier than this tree holds"),
                ("catalog_bytes_sha256", "the tool catalog changed since this report was rendered: render it again"))
 # The renderer versions this version of Knight can render again, so it can lint a report any of them wrote.
-RENDERERS = (*NO_RANGE_PART, RENDERER)
+RENDERERS = (*NO_BROWSE_CUT, RENDERER)
 PROSE_OPEN = re.compile(r"(`{3,})tester-prose")
 CLAIM_MARK = re.compile(r" <!--claim:(c[0-9]+)-->$")
 INDEX_HEADING = "## " + markdown_text("Evidence index")

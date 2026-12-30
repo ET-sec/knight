@@ -316,6 +316,8 @@ def log_rows(entries: list[dict[str, Any]], pinned: dict[str, Any]) -> Log:
             "time_utc": cell(entry.get("time")),
             **{column: cell(data.get(key)) for column, key in LOG_TEXT.items()},
             "technique_ids": " ".join(dict.fromkeys(ids)),
+            # A finished call that did not do all it was asked (failure.partial) is no done one in the log.
+            **({"status": "partial"} if data.get("partial") is not None else {}),
             "failure_class": cell(cls),
             "verdict": words.get(seq, {}).get("verdict", ""),
             # The count cells pass the guard every text cell passes, so the shape check in `_hidden` is not all that

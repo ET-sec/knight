@@ -2140,7 +2140,33 @@ def _har_entry(entry: Any, i: int) -> dict[str, Any]:
     }
 
 
+# The key of a capture's log in which Knight's browser says how far its job got (containers/browser/browse.py TOLD), its
+# keys, and its words for why a step did not run whole.
+HAR_TOLD = "_knight"
+HAR_TOLD_KEYS = ("steps", "steps_run", "why", "pending", "network_changed")
+BROWSE_WHY = ("timeout", "error", "deadline")
+
+
 def playwright_har_v1(data: bytes) -> list[dict[str, Any]]:
+    """The records of playwright_har_summarized_v1 alone."""
+    records: list[dict[str, Any]] = playwright_har_summarized_v1(data)["records"]
+    return records
+
+
+def har_told(block: Any, entries: int) -> dict[str, Any]:
+    """The browser's own block, checked whole: every number a count, no more steps run than asked for, a word for why
+    exactly when fewer ran, and no more requests open or dropped than the capture holds."""
+    if not isinstance(block, dict) or set(block) != set(HAR_TOLD_KEYS):
+        raise ParseError(f"HAR {HAR_TOLD} is not a mapping of {', '.join(HAR_TOLD_KEYS)}")
+    steps, ran, why, pending, dropped = (block[k] for k in HAR_TOLD_KEYS)
+    if any(type(n) is not int or n < 0 for n in (steps, ran, pending, dropped)) or ran > steps or pending + dropped > entries:
+        raise ParseError(f"HAR {HAR_TOLD} holds a count its capture does not allow")
+    if why not in (None, *BROWSE_WHY) or (why is None) is not (ran == steps):
+        raise ParseError(f"HAR {HAR_TOLD} says a stop with no reason, a reason with no stop, or no word the browser writes")
+    return dict(block)
+
+
+def playwright_har_summarized_v1(data: bytes) -> dict[str, Any]:
     """One record per entry of an HTTP Archive (HAR 1.x) a browser wrote while it loaded a page, such as Playwright's.
 
     The capture repeats what the page made the browser send and receive, so every field is taken by name, typed and
@@ -2151,9 +2177,10 @@ def playwright_har_v1(data: bytes) -> list[dict[str, Any]]:
     and the length of each embedded body, and the capture stays in the evidence store. A Location keeps its target
     joined to the request URL without its query or a segment parameter. The status is kept when it is a whole number
     from 100 to 599, any other whole number from -1 to 999 as status_other, and any other status, an absent one
-    included, gives status_unread its fixed word in place of the value (_har_status). The one key starting with an
-    underscore the parser reads is response._failureText, kept as one fixed word of HAR_FAILURES and never as its text
-    (_har_failure). Cookies, query values, fragments, userinfo, serverIPAddress, connection, every other key starting
+    included, gives status_unread its fixed word in place of the value (_har_status). Of the keys starting with an
+    underscore the parser reads two: response._failureText, kept as one fixed word of HAR_FAILURES and never as its text
+    (_har_failure), and the log's HAR_TOLD, in which Knight's browser says how far its job got: the summary, empty for a
+    capture that holds none (parsers.SUMMARIES). Cookies, query values, fragments, userinfo, serverIPAddress, connection, every other key starting
     with an underscore, comment, pages, creator and timings are never read. A wrong type,
     a cap passed or a request URL that is not plain http or https refuses the whole capture, so nothing half-read is
     used.
@@ -2168,7 +2195,8 @@ def playwright_har_v1(data: bytes) -> list[dict[str, Any]]:
     entries = log.get("entries")
     if not isinstance(entries, list) or len(entries) > HAR_ENTRIES:
         raise ParseError(f"HAR entries must be a list of at most {HAR_ENTRIES}")
-    return [_har_entry(entry, i) for i, entry in enumerate(entries)]
+    records = [_har_entry(entry, i) for i, entry in enumerate(entries)]
+    return {"records": records, "summary": har_told(log[HAR_TOLD], len(entries)) if HAR_TOLD in log else {}}
 
 
 WS_CHANNELS = 100  # channels in one capture

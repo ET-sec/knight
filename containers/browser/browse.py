@@ -650,6 +650,21 @@ def _dropped(data: dict[str, Any]) -> int:
     return sum(1 for e in data["log"]["entries"] if (e.get("response") or {}).get("_failureText") == NETWORK_CHANGED)
 
 
+# The key of the HAR's log that says how far the job got (_told), in the capture itself, since Knight reads a tool's
+# standard output and keeps its standard error unread. The parser takes it as the capture's summary.
+TOLD = "_knight"
+
+
+def _told(summary: dict[str, Any]) -> dict[str, Any]:
+    """How far the job got, in numbers and one fixed word: the steps asked for, the steps run whole, why the next one did
+    not run whole (`timeout`, `error` or `deadline`, or None when all did), the requests still open at the end, and those
+    Chromium dropped because the network changed under it."""
+    failed = summary["failed_step"]
+    why = summary["stopped"] if failed is None else "timeout" if failed["error"] == "TimeoutError" else "error"
+    return {"steps": summary["steps"], "steps_run": summary["steps_run"], "why": why, "pending": summary["pending"],
+            "network_changed": summary["network_changed"]}
+
+
 def _pending(data: dict[str, Any]) -> int:
     """How many requests of the capture were still open when it ended: no answer, and no failure the browser names. What
     the capture says of each is that no answer had come yet, never that the target gave none."""
@@ -774,6 +789,7 @@ def _browse(job: Job, steps: list[dict[str, str]], out: Any, err: Any) -> int:
             summary["network_changed"] = _dropped(data)
             summary["pending"] = _pending(data)
             _omit(data)
+            data["log"][TOLD] = _told(summary)
             text = json.dumps(data)
             if len(text.encode()) > MAX_HAR:
                 summary["har"] = f"over {MAX_HAR} bytes, not written"

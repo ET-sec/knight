@@ -1041,6 +1041,9 @@ class Result:
     disguised_pages: list[dict[str, Any]] | None = None
     # A browser's traffic on the call's origin, one record per request (parse.playwright_har_v1).
     exchanges: list[dict[str, Any]] | None = None
+    # Set only for a finished call that did not do all it was asked: the step it stopped at and how many it was asked for
+    # (browse_note), as the chain entry's `partial` holds it. failure.partial says it; no such call is printed as done.
+    partial: dict[str, Any] | None = None
     # The four request smuggling checks smugglex ran on the call's origin (parse.smugglex_json_v1): kept apart from
     # `assets` too, and holding no payload, header or other text the target sent, only words, numbers and a hash; or
     # the technique results of a WCVS run (parse.wcvs_json_v1), holding words, two flags and counts.
@@ -1947,6 +1950,8 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             # Only a plain browse carries its guard's counts beside the number of requests its record holds,
             # never why a count was unread, which the sealed record alone keeps (browse_guard_entry).
             **({"browse_guard": browse_guard_entry(extra["browse_guard"], result.exchanges)} if extra.get("browse_guard") else {}),
+            # Only a finished call that did not do all it was asked carries where it stopped, so none reads as whole.
+            **({"partial": result.partial} if result.partial is not None else {}),
         },
         # A call that committed takes one outcome: a second `call` entry naming its start is refused. No call is
         # recorded once the chain holds engagement_closed, so a call that outlived close cannot extend a closed chain.
@@ -2045,12 +2050,37 @@ def contact_possible(record: dict[str, Any]) -> bool:
     return not no_contact
 
 
-def _file_pages(result: Result, extra: dict[str, Any], records: Sequence[dict[str, Any]], named: Any, field: str) -> None:
+def workflow_stop(records: Sequence[dict[str, Any]], asked: Any) -> dict[str, Any] | None:
+    """Where a signed-in workflow stopped, for its chain entry's `partial`, or None when every step ran. `asked` is the call's
+    own steps: records of another number of steps leave it unknown, and an unknown end is never taken as whole, as in
+    browse_note. Of a variant's two runs the full one alone counts: a second run that cannot go on without the step left
+    out is what the call was made to see (verify/workflow.py)."""
+    steps = [r for r in records if r.get("kind") == "step" and r.get("run", "full") == "full"]
+    ran = sum(r.get("ran") is True for r in steps)
+    of = len(asked) if isinstance(asked, list) else 0
+    if len(steps) != of:
+        return {"step": None, "of": of}
+    return {"step": ran + 1, "of": of} if ran < of else None
+
+
+def _file_pages(result: Result, extra: dict[str, Any], records: Sequence[dict[str, Any]], named: Any, field: str, asked: Any) -> None:
     """File a map's, a disguised crawl's or a signed-in workflow map's records under their own field of the result, the
-    others none, with how each sign-in of the call fared noted for its closing entry (noted_sign_ins)."""
+    others none, with how each sign-in of the call fared noted for its closing entry (noted_sign_ins). A workflow's records are
+    held to `asked`, the call's steps (workflow_stop)."""
     noted_sign_ins(extra, records)
+    result.partial = workflow_stop(records, asked) if field in ("workflows", "workflow_variants") else None
     result.api_endpoints, result.disguised_pages, result.workflows, result.workflow_variants = (
         named if field == f else None for f in ("api_endpoints", "disguised_pages", "workflows", "workflow_variants"))
+
+
+def browse_note(told: Any, asked: Any) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """How far a browse got, for its record's `browse`, and where it stopped, for its chain entry's `partial`, or None
+    when every step ran. `told` is what the browser said in its capture and `asked` the call's own steps: a capture that
+    says nothing, or speaks of another number of steps, leaves it unknown, and an unknown end is never taken as whole."""
+    steps = len(asked) if isinstance(asked, list) else 0
+    if not isinstance(told, dict) or told.get("steps") != steps:
+        return {"steps": steps, "steps_run": None, "why": None, "pending": None, "network_changed": None}, {"step": None, "of": steps}
+    return dict(told), None if told["steps_run"] == steps else {"step": told["steps_run"] + 1, "of": steps}
 
 
 def _file_exchanges(result: Result, extra: dict[str, Any], records: list[dict[str, Any]], named: list[dict[str, Any]], values: dict[str, Any],
@@ -2082,6 +2112,7 @@ def _file_exchanges(result: Result, extra: dict[str, Any], records: list[dict[st
         result.reason_code = FOREIGN_ORIGINS
     else:
         extra["exchanges_dropped"] = sum(offsite)
+        extra["browse"], result.partial = browse_note(extra.get("browse"), call["inputs"].get("steps"))
         result.exchanges = [n for n, off in zip(named, offsite, strict=True) if not off]
 
 
@@ -5465,11 +5496,15 @@ def note_summary(extra: dict[str, Any], records: list[dict[str, Any]], summary: 
 
     A ZAP report's summary joins the record's `zap_scan` note instead: whether its passive scan was whole, its
     queue's count, whether its spider was cut. The scan stays done with every alert; the report names it not scanned
-    whole (report._zap_cut)."""
+    whole (report._zap_cut).
+
+    A browser capture's summary, how far its steps got, waits in `browse` for browse_note, which holds it to the call."""
     if summary is not None and parser == "scrapling_crawl_v1":
         extra["crawl_stopped"] = [{"reason": summary["stopped"]}]
     elif summary is not None and parser == "zap_json_v1":
         extra["zap_scan"] = dict(summary)
+    elif summary is not None and parser == "playwright_har_v1":
+        extra["browse"] = dict(summary)
     elif summary is not None:
         key = "stealth" if parser in parsers.DISGUISED_PARSERS else "api_map"  # by the parser's name
         noted = extra.get(key)
@@ -8564,7 +8599,7 @@ def _execute(
                 # A confirm record names no address, so the foreign check below holds for it as for a probe.
                 result.confirm_results = named
             elif entry.record_field in ("api_endpoints", "disguised_pages", "workflows", "workflow_variants") and not foreign:  # none names an address; each held to the call above
-                _file_pages(result, extra, records, named, entry.record_field)
+                _file_pages(result, extra, records, named, entry.record_field, call["inputs"].get("steps"))
             elif entry.record_field == "nuclei_matches" and not foreign:
                 _file_nuclei(result, extra, records, named, values, call)
             elif entry.record_field == "exchanges":

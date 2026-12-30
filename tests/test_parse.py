@@ -2376,6 +2376,31 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def told_har(told, entries=2):
+    doc = json.loads(har(*(har_entry() for _ in range(entries))))
+    doc["log"]["_knight"] = told
+    return json.dumps(doc).encode()
+
+
+def test_a_capture_says_how_far_its_steps_got_and_one_of_another_browser_says_nothing():
+    told = {"steps": 5, "steps_run": 2, "why": "timeout", "pending": 1, "network_changed": 0}
+    records, summary = parsers.parse_summarized("playwright_har_v1", told_har(told))
+    assert summary == told and records == parse.playwright_har_v1(har(har_entry(), har_entry()))
+    whole = {"steps": 5, "steps_run": 5, "why": None, "pending": 0, "network_changed": 0}
+    assert parsers.parse_summarized("playwright_har_v1", told_har(whole))[1] == whole
+    assert parsers.parse_summarized("playwright_har_v1", har(har_entry()))[1] == {}
+
+
+@pytest.mark.parametrize("change", [{"steps_run": 6}, {"steps_run": -1}, {"steps_run": True}, {"steps": "5"}, {"pending": 3}, {"network_changed": 2}, {"why": None},
+                                    {"why": "tired"}, {"steps_run": 5}, {"more": 1}, None],
+                         ids=["more run than asked", "fewer than none", "a truth value", "text", "more open than kept", "more open and lost than kept", "a stop with no reason",
+                              "a word of its own", "a reason with no stop", "another key", "no mapping"])
+def test_a_capture_whose_word_on_its_steps_cannot_be_is_refused(change):
+    told = {"steps": 5, "steps_run": 2, "why": "timeout", "pending": 1, "network_changed": 0}
+    with pytest.raises(parse.ParseError, match="_knight"):
+        parse.playwright_har_v1(told_har(None if change is None else {**told, **change}))
+
+
 def test_a_recorded_style_har_gives_one_exchange_per_entry_with_bodies_kept_by_hash_only():
     """lab-browse.har is recorded-style: one page load of the lab Juice Shop, built by hand, not recorded."""
     data = (HAR_FIXTURES / "lab-browse.har").read_bytes()
