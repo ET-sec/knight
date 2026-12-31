@@ -144,14 +144,22 @@ HOSTNAME = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0
 # code: text a server might run: server side includes (40009), XSLT (90017), PHP and ASP (90019), shell commands (90020) and
 #   the same by a fifteen second wait (90037), expression language (90025), templates (90035).
 # query: text that changes a query: MongoDB operators (40033), XPath (90021).
-# known-holes: four published flaws, each by its own request: Shellshock (10048), PHP-CGI (20018, by POST), Spring4Shell
-#   (40045, by GET and POST), React2Shell (40048, by POST).
+# known-holes: five published flaws, each by its own request: Shellshock (10048), PHP-CGI (20018, by POST), Spring4Shell
+#   (40045, by GET and POST), React2Shell (40048, by POST) and Heartbleed (20015), which opens at most three TLS connections of its
+#   own to the target's port, outside ZAP's rate rule and its count.
 # requests: the request itself misused: a form's POST sent as GET (10058), a doubled parameter (20014), a redirect elsewhere
 #   (20019), a split header (40003), odd values (40008), a refused page by another path or header (40038), a changed cipher
 #   text (90024), a cloud metadata address as the Host (90034).
 # sql-time: SQL and MongoDB injection seen by a wait of fifteen seconds, held against one of a second: MySQL (40019),
 #   Hypersonic (40020), Oracle (40021), PostgreSQL (40022), SQL Server (40027), MongoDB (90039, which asks MongoDB
 #   for 15 thousandths of a second and waits for 15 seconds, so it finds no real one). Each wait holds a connection of the target's database.
+# crash: a value meant to break a program that does not check it: 2,100 letters (30001), printf's %n and %s (30002), numbers too
+#   large to hold (30003). A hit is an error page, and a weak program may stop. 40044 sends entities that unfold to a billion words,
+#   only in place of a body that is XML or YAML, which no scan of Knight's sends today.
+# remote-file: the address of a third party's page, www.google.com, as a value (7). A weak target fetches that page.
+# methods: OPTIONS, then each method the server says it takes and ZAP calls insecure (90028): PUT and PATCH of a small new
+#   file, WebDAV's COPY, LOCK, MKCOL, MOVE, PROPFIND, PROPPATCH and UNLOCK on the page itself, TRACE, and a CONNECT through the target to www.google.com.
+#   At HIGH and INSANE it tries them all, asked or not. It never sends DELETE.
 POLICIES = {
     "lab-1": ("40018",),
     "lab-oast-1": ("40046",),
@@ -161,21 +169,24 @@ POLICIES = {
     "xss": ("40012", "40014", "40016", "40017"),
     "code": ("40009", "90017", "90019", "90020", "90025", "90035", "90037"),
     "query": ("40033", "90021"),
-    "known-holes": ("10048", "20018", "40045", "40048"),
+    "known-holes": ("10048", "20015", "20018", "40045", "40048"),
     "requests": ("10058", "20014", "20019", "40003", "40008", "40038", "90024", "90034"),
     "sql-time": ("40019", "40020", "40021", "40022", "40027", "90039"),
+    "crash": ("30001", "30002", "30003", "40044"),
+    "remote-file": ("7",),
+    "methods": ("90028",),
 }
 # The policies an api scan may run: those whose rules test a value and keep the request's own method or send a GET, so what the
 # methods word allows is what goes. history_check withholds the report of a scan that sent anything else.
-API_POLICIES = ("lab-1", "files", "xss", "code", "query", "requests", "sql-time")
+API_POLICIES = ("lab-1", "files", "xss", "code", "query", "requests", "sql-time", "crash", "remote-file")
 # The two rules of those policies that ask for addresses of their own choosing, outside the definition and the base path the scope
 # signs: a refused page by another path (40038) and the cloud metadata addresses (90034). The plain scan runs them, an api scan never.
 API_LEFT_OUT = ("40038", "90034")
 OAST_POLICY = "lab-oast-1"  # the one policy an OAST call runs, and the one no plain active scan may use
 # The rules ZAP's maker ranks beta that a policy may turn on, each named here on purpose. The load check refuses the build
 # when a policy names another beta rule the add-on loads, so a rule an update brings or ranks anew is never on by itself.
-ACTIVE_BETA_RULES = frozenset({"41", "42", "43", "10051", "10095", "20012", "20014", "20016", "40025", "40033", "40038", "40040", "40046",
-                               "90025", "90027", "90039"})
+ACTIVE_BETA_RULES = frozenset({"41", "42", "43", "10051", "10095", "20012", "20014", "20016", "30003", "40025", "40033", "40038", "40040", "40046",
+                               "90025", "90027", "90028", "90039"})
 # Anti forgery tokens (20012) compares two GETs of a page at `LOW` and repeats the page's own POST above it, so it stands at `LOW`.
 LOW_ONLY = ("20012",)
 # How sure a rule must be, and how many requests it may send for each value, in ZAP's words. `DEFAULT` is ZAP's own choice, `MEDIUM`.
@@ -188,7 +199,7 @@ POLICY_NAME = "knight"  # the scan policy Knight makes in ZAP for this run
 ROOT_RULES = ("40035", "40042", "40048")
 # The policies with a rule that asks for an address of its own or changes a header: its attack carries no value, so a refusal of
 # any request of theirs counts, ZAP's analyser's few among them (gateway_replies).
-BARE_POLICIES = ("look-paths", "look-replies", "known-holes", "requests")
+BARE_POLICIES = ("look-paths", "look-replies", "known-holes", "requests", "methods")
 ROOT_POLICY = "knight-root"
 # A seed: a path on the scanned origin with its query, one the call names (the seeds input of
 # profiles/web/zap.active.yaml, checked first by src/knight/profile.py SEED, the same rule). It spells no scheme, host
@@ -396,8 +407,9 @@ API_NAME = re.compile(r"[A-Za-z0-9._~-]{1,64}")
 GRAPHQL_NAME = re.compile(r"[_A-Za-z][_0-9A-Za-z]{0,63}")
 # An example value is sent under values: examples only in the form of its schema's type, and
 # never as an address in any spelling a resolver reads, whatever type the definition gives it: a
-# string is a short word of letters, digits, _ and - that is not localhost and not a hexadecimal number; an integer, a
-# number or a string of digits alone is plain decimal and not an address number (address_number: 2130706433 is
+# string, or a value of a type this reader does not know, is a short word of letters, digits, _ and - that is not localhost and
+# not a hexadecimal number; an integer, a
+# number or digits alone under any type is plain decimal and not an address number (address_number: 2130706433 is
 # 127.0.0.1 to inet_aton, 169.16689662 is 169.254.169.254, 0 is 0.0.0.0); a boolean is true or false. A word of one
 # label, such as metadata, cannot be told from a host name and is sent as a word.
 SAFE_EXAMPLE = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -668,7 +680,8 @@ def address_number(text: str) -> bool:
 
 def safe_example(kind: str, text: str) -> bool:
     """Whether example `text` may be sent for a value of JSON schema type `kind` (SAFE_EXAMPLE's comment)."""
-    if kind == "string" and text.isascii() and text.isdigit():
+    # Digits alone are a number whatever the definition calls the type: it may name one this reader does not know.
+    if kind not in SAFE_NUMBER and text.isascii() and text.isdigit():
         kind = "integer"
     if kind in SAFE_NUMBER:
         return bool(SAFE_NUMBER[kind].fullmatch(text)) and (kind == "boolean" or not address_number(text))

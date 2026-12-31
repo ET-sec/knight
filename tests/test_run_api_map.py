@@ -908,18 +908,17 @@ def test_relay_held_reads_the_daemons_own_word_on_every_daemon(monkeypatch, mac)
 
 
 @pytest.mark.parametrize("mac", [False, True])
-def test_the_lift_lets_no_signed_in_workflow_onto_a_macs_knight_net(monkeypatch, mac):
-    # A signed-in workflow map (playwright.workflow and playwright.variant) stays held on a
-    # Mac's knight-net, in the measured shape too, until a run has shown it; off a Mac the hold is the plain one.
+def test_a_signed_in_workflow_runs_on_a_macs_knight_net_of_the_measured_shape_as_a_browser_map_does(monkeypatch, mac):
+    # Failed before: a signed-in workflow map (playwright.workflow and playwright.variant) was held on a Mac's knight-net in the measured
+    # shape too. Every other shape still holds it.
     browser = profile.load("web", "api-map", catalog_profile="browser")
     net = {"name": run.daemons.KNIGHT_NET, "host": "unix:///knight-net.sock", "rootless": True, "userns": False}
     monkeypatch.setattr(run, "on_macos", lambda: mac)
     monkeypatch.setattr(run, "_guard_measured", lambda: True)
-    assert run.MAC_UNSHOWN_PROFILES == (*profile.WORKFLOW_PROFILES, "stealth.crawl") and "playwright.workflow" in run.MAC_UNSHOWN_PROFILES
     for workflow_id in profile.WORKFLOW_PROFILES:
         workflow = profile.load("web", "playwright", catalog_profile=workflow_id.partition(".")[2])
         assert profile.behind_relay(workflow)
-        assert run.relay_held(workflow, net) == (run.RELAY_WORKFLOW_UNSHOWN if mac else run.RELAY_KNIGHT_NET_UNMEASURED)
+        assert run.relay_held(workflow, net) == (None if mac else run.RELAY_KNIGHT_NET_UNMEASURED)
         assert run.relay_held(workflow, {**net, "rootless": False}) == (run.RELAY_KNIGHT_NET_UNMEASURED if mac else None)
     # The browser map itself runs in the measured shape on a Mac.
     assert run.relay_held(browser, net) == (None if mac else run.RELAY_KNIGHT_NET_UNMEASURED)
@@ -956,19 +955,18 @@ def test_each_listed_guard_names_its_record_in_a_file_that_names_it():
 
 
 @pytest.mark.parametrize("mac", [False, True])
-def test_the_lift_lets_no_disguised_crawl_onto_a_macs_knight_net(monkeypatch, mac):
-    """The disguised crawl, stealth.crawl, runs behind the relay too, and no one
-    has run one on a Mac's knight-net, so it stays held there in the measured shape until a run has shown it, as the
-    signed-in workflow maps do. Asked of the crawl's own profile. Failed before: the measured shape
-    on a Mac let it through (None)."""
+def test_a_disguised_crawl_runs_on_a_macs_knight_net_of_the_measured_shape_and_no_other(monkeypatch, mac):
+    """The disguised crawl, stealth.crawl, runs behind the relay too, under the same rule as a browser map. Asked of the crawl's own
+    profile. Failed before: the measured shape on a Mac held it for its name."""
     net = {"name": run.daemons.KNIGHT_NET, "host": "unix:///knight-net.sock", "rootless": True, "userns": False}
     monkeypatch.setattr(run, "on_macos", lambda: mac)
     monkeypatch.setattr(run, "_guard_measured", lambda: True)
     crawl = profile.load("web", "stealth", catalog_profile="crawl")
     assert crawl.data["id"] == "stealth.crawl"
-    assert profile.behind_relay(crawl) and "stealth.crawl" in run.MAC_UNSHOWN_PROFILES
-    assert run.relay_held(crawl, net) == (run.RELAY_CRAWL_UNSHOWN if mac else run.RELAY_KNIGHT_NET_UNMEASURED)
-    assert "disguised crawl is not yet shown on a Mac's knight-net" in run.RELAY_CRAWL_UNSHOWN
+    assert profile.behind_relay(crawl)
+    assert run.relay_held(crawl, net) == (None if mac else run.RELAY_KNIGHT_NET_UNMEASURED)
+    monkeypatch.setattr(run, "_guard_measured", lambda: False)
+    assert run.relay_held(crawl, net) == run.RELAY_KNIGHT_NET_UNMEASURED
 
 
 def test_this_trees_guard_folder_is_held_on_a_macs_knight_net(monkeypatch):

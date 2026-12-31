@@ -6,9 +6,8 @@ inside the daemon's own user namespace, so Knight runs a browser map there only 
 has a record here. `src/knight/run.py` `RELAY_LISTED_GUARDS` lists each folder by `images.tag`'s sixteen hex, with the
 date of its record, and `relay_held` holds a rootless knight-net under any other folder.
 The list opens a Mac's knight-net alone: off a Mac a rootless daemon is held under any folder, since no one measured
-it there, and on a Mac a signed-in workflow map stays held until a run has shown it.
-A disguised crawl (`stealth.crawl`) runs behind the relay too, under the same owner rule, and stays held on a Mac the same
-way until a run has shown it there (`run.RELAY_CRAWL_UNSHOWN`).
+it there. A signed-in workflow map and a disguised crawl (`stealth.crawl`) run behind the relay too, under the same owner
+rule, and neither has run on a Mac's knight-net yet.
 A hash joins the list only with a record of its own below. No test asks for this checkout's guard folder to be listed:
 a `sandbox/guard/` that changes holds a rootless knight-net until a run of the owner rule under it is recorded here.
 

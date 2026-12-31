@@ -56,7 +56,7 @@ inputs:
   # callback call with lab-1, or a plain call with lab-oast-1, is refused before any scan starts.
   # Every other word is one more family of ZAP's rules for a plain scan; active.py POLICIES lists each family's rules and
   # what they send. One call runs one family.
-  policy: {type: enum, values: [lab-1, lab-oast-1, look-paths, look-replies, files, xss, code, query, known-holes, requests, sql-time], default: lab-1}
+  policy: {type: enum, values: [lab-1, lab-oast-1, look-paths, look-replies, files, xss, code, query, known-holes, requests, sql-time, crash, remote-file, methods], default: lab-1}
   # How sure a rule must be to raise an alert, and how many requests it may send for each value, in ZAP's own words.
   threshold: {type: enum, values: [DEFAULT, LOW, MEDIUM, HIGH], default: DEFAULT}
   strength: {type: enum, values: [DEFAULT, LOW, MEDIUM, HIGH, INSANE], default: DEFAULT}
