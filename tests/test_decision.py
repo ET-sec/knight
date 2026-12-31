@@ -647,6 +647,15 @@ def test_audit_decisions_shows_every_candidate_and_what_became_of_it(home, tmp_p
     assert rec["outcomes"] == {"1": ["claimed by run r9 (entry 3)", "done in run r9 (entry 4)"], "2": ["not run"]}
 
 
+def test_a_call_that_stopped_halfway_is_not_shown_as_done_under_its_plan(home, tmp_path, keys, capsys):
+    _, doc, _ = planned(tmp_path, keys, capsys)
+    committed(doc["sha256"], 1, 1)
+    audit.append("lab-001", "call", {"run_id": "r9", "status": "done", "partial": {"step": 3, "of": 5}, "plan": {"sha256": doc["sha256"], "rank": 1, "entry": 1}})
+    assert cli.main(["audit", "decisions", "lab-001"]) == 0
+    out = capsys.readouterr().out
+    assert "stopped at step 3 of 5, the rest was not looked at in run r9 (entry 3)" in out and "done in run r9" not in out
+
+
 def test_a_claim_without_its_call_shows_as_claimed(home, tmp_path, keys, capsys):
     _, doc, _ = planned(tmp_path, keys, capsys)
     committed(doc["sha256"], 1, 1)

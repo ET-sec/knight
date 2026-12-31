@@ -887,7 +887,9 @@ def say_counts(entries: "list[dict[str, object]]", out: Output) -> None:
         kind, fields = entry.get("kind"), data_of(entry)
         if kind in CALLS:
             calls += 1
-            _tally(statuses, fields.get("status"), "another status")
+            # A done call whose tool stopped halfway, or did not say how far it got, is told apart from one that did all.
+            cut = fields.get("status") == "done" and fields.get("partial") is not None
+            _tally(statuses, "partial" if cut else fields.get("status"), "another status")
             if fields.get("status") == "refused":
                 reasons = fields.get("reasons")
                 if isinstance(reasons, list):

@@ -126,6 +126,15 @@ def test_a_refused_and_a_failed_call_each_get_a_row_with_status_and_failure_clas
     assert rows[0][7] == "" and first["data"]["source_address"] is None
 
 
+def test_a_done_call_that_stopped_halfway_is_partial_in_the_log_and_a_failed_one_stays_failed(home, tmp_path, capsys):  # noqa: F811
+    for status in ("done", "failed"):
+        audit.append(ENGAGEMENT, "call", {"lane": "web", "tool": "playwright", "profile": "browse", "target": "juice-shop.lab.test", "status": status,
+                                          "reasons": [], "partial": {"step": 2, "of": 4}})
+    code, _, out = export(tmp_path, capsys)
+    head, rows = table(out)
+    assert code == 0 and [r[head.index("status")] for r in rows] == ["partial", "failed"]
+
+
 def test_verifier_verdict_entries_and_osint_entries_are_not_rows(home, tmp_path, capsys):  # noqa: F811
     test_findings.scan()
     f = test_findings.csp_at_root()

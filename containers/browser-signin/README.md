@@ -30,6 +30,15 @@ Chromium starts. The bundle is in the image and nothing reads it yet
 | `cacert.pem` | `config/authorization/cacert.pem`, byte for byte: Mozilla's certificate authorities, held to `trust.PINNED` |
 | Base image | The one `containers/browser/Dockerfile` builds from, by the same digest |
 
+## When a step is over, and what the record says of it
+
+A click waits for the answers to what it began as the plain browser's does
+(`containers/browser/README.md`), and so does the end of a run. The record's
+last key, `pending`, counts the requests still open then: no answer, no failure,
+or an answer whose body had not ended. Knight keeps the count in the run record,
+prints it beneath the call and names it in section 7 of the report. A run that stopped before its last step
+says so step by step, and Knight never tells that call as done.
+
 ## What keeps the copies equal
 
 - `tests/test_browser_signin.py` compares each statement of `browse.py` and

@@ -216,7 +216,7 @@ def test_no_version_before_14_prints_a_plain_browse_line(net, net_verified, home
     from knight import report
 
     browsed(net, net_verified, guard.Counts(v4=5, v6=0, dropped4=0, dropped6=0, cb4=0, cb6=0))
-    assert renderer in report.NO_BROWSE_GUARD and set(report.RENDERERS) - set(report.NO_BROWSE_GUARD) == {"knight.report/14", "knight.report/15"}
+    assert renderer in report.NO_BROWSE_GUARD and set(report.RENDERERS) - set(report.NO_BROWSE_GUARD) == {"knight.report/14", "knight.report/15", "knight.report/16"}
     model = report.build("lab-001", net_verified[0], None, report.load_notes(tr.NOTES), renderer=renderer, public_key=net_verified[2])
     raw = report.render(model, "full")
     assert tr.rows_with(raw, 9, "Plain browse at audit chain entry") == [] and report_lead() not in tr.text_of(tr.section(raw, 9).encode())

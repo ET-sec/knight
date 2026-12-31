@@ -21694,6 +21694,100 @@ def test_a_browse_call_files_its_exchanges_on_the_origin_in_the_record(net_scope
     assert (result.assets, result.pages, result.alerts, result.responses) == (None, None, None, None)
 
 
+def _stopped_capture(monkeypatch, steps, error):
+    """`steps` through the real containers/browser/browse.py on tests/test_browser.py's fake Playwright, whose click raises
+    `error`, or none when it is None: (exit code, stdout, stderr)."""
+    import test_browser as tb
+
+    argv = ["--address", "172.18.0.2", "--host", "juice-shop.lab.test", "--port", "3000", "--scheme", "http", "--timeout", "600"]
+    capture = json.loads(_har(("http://juice-shop.lab.test:3000/", 200)))
+
+    def click(self, timeout=None):
+        if error is not None:
+            raise error
+
+    def init(self, chromium, real=tb.Browser.__init__):
+        real(self, chromium)
+        self.har = json.dumps(capture).encode()
+
+    with monkeypatch.context() as m:
+        fake = tb.fake_playwright(m)
+        m.setattr(tb.Browser, "__init__", init)
+        m.setattr(tb.Locator, "click", click)
+        code, out, err = tb.run(tb.load("browse_for_run"), fake, m, steps, argv=argv)
+    return code, out.encode(), "".join(json.dumps(line) + "\n" for line in err).encode()
+
+
+HALFWAY = [{"type": "open", "path": "/"}, {"type": "click", "role": "link", "name": "Account"}, {"type": "click", "role": "link", "name": "Orders"},
+           {"type": "capture"}]
+
+
+@needs_opa
+@pytest.mark.parametrize("stops", [True, False], ids=["stopped halfway", "every step ran"])
+def test_a_browse_that_stopped_halfway_is_never_told_as_done(net_scope, home, tmp_path, monkeypatch, capsys, stops):
+    # Before, the step it stopped at stood in the sealed stderr alone: the record, the chain, the terminal, the exit and
+    # the attempts list all called it done.
+    answer = _stopped_capture(monkeypatch, HALFWAY, type("TimeoutError", (Exception,), {})("30000ms") if stops else None)
+    assert answer[0] == 0
+    _lanes, net, _sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    net.answers["playwright.browse"] = lambda r: answer
+    result = run.execute({**BROWSE, "inputs": {**BROWSE["inputs"], "steps": HALFWAY}}, *net_scope)
+    assert result.status == "done" and [e["path"] for e in result.exchanges] == ["/"], (result.reasons, result.detail)
+    ran, said = (1, "stopped at step 2 of 4, the rest was not looked at") if stops else (4, None)
+    assert sealed.body(result.record)["browse"] == {"steps": 4, "steps_run": ran, "why": "timeout" if stops else None, "pending": 0, "network_changed": 0}
+    [entry] = [e for e in audit.entries("lab-001") if e["kind"] == "call"]
+    assert entry["data"].get("partial") == ({"step": 2, "of": 4} if stops else None) and ("partial" in entry["data"]) is stops
+    assert failure.partial(result.partial) == said
+    monkeypatch.setattr(cli.run, "execute", lambda *a, **k: result)
+    call = tmp_path / "one.json"
+    call.write_text(json.dumps(BROWSE))
+    capsys.readouterr()
+    code = cli.main(["run", "--scope", str(tmp_path / "net.yaml"), "--pub", str(net_scope[1]), "--call", str(call)])
+    first = capsys.readouterr().out.splitlines()[0]
+    assert (code, first) == ((1, said) if stops else (0, "done"))
+    assert cli.main(["audit", "attempts", "lab-001"]) == 0
+    listed = capsys.readouterr().out
+    assert ("  partial " in listed and said in listed and "  done " not in listed) if stops else ("  done " in listed and "partial" not in listed)
+
+
+@needs_opa
+@pytest.mark.parametrize("told", [None, {"steps": 3, "steps_run": 3, "why": None, "pending": 0, "network_changed": 0}], ids=["says nothing", "speaks of other steps"])
+def test_a_browse_whose_capture_does_not_say_how_far_it_got_is_not_taken_as_whole(net_scope, home, tmp_path, monkeypatch, told):
+    capture = json.loads(_har(("http://juice-shop.lab.test:3000/", 200)))
+    if told is not None:
+        capture["log"]["_knight"] = told
+    result = _browse(net_scope, monkeypatch, tmp_path, json.dumps(capture).encode())
+    assert result.status == "done" and result.partial == {"step": None, "of": 2}
+    assert sealed.body(result.record)["browse"] == {"steps": 2, "steps_run": None, "why": None, "pending": None, "network_changed": None}
+    assert failure.partial(result.partial) == "the tool did not say whether every step ran, so the call is not taken as whole"
+
+
+@pytest.mark.parametrize("left, said", [(0, None), (1, "1 request was still open"), (3, "3 requests were still open")])
+def test_a_browse_with_requests_still_open_says_so_beneath_done_and_ends_as_done(verified, home, tmp_path, monkeypatch, capsys, left, said):
+    # A page that polls always leaves one open, so the exit stays. Before, the report alone said it.
+    monkeypatch.setattr(cli.run, "execute", lambda *a, **k: run.Result("done", dict(BROWSE), requests_open=left))
+    call = tmp_path / "one.json"
+    call.write_text(json.dumps(BROWSE))
+    code = cli.main(["run", "--scope", str(verified[3]), "--pub", str(verified[2]), "--call", str(call)])
+    lines = capsys.readouterr().out.splitlines()
+    assert code == 0 and lines[0] == "done"
+    assert [line for line in lines if "still open" in line] == ([] if said is None else [f"  - {said} when the browser ended, so the record does not hold the whole answer"])
+
+
+def test_a_batch_counts_a_call_that_stopped_halfway_apart_from_the_done_ones(verified, home, tmp_path, monkeypatch, capsys):
+    calls = tmp_path / "two.jsonl"
+    calls.write_text("".join(json.dumps(dict(SCAN, run_id=r)) + "\n" for r in ("p1", "p2")))
+    half = run.Result("done", dict(SCAN, run_id="p2"), partial={"step": 3, "of": 5})
+    ran = cli.dispatch.Results([run.Result("done", dict(SCAN, run_id="p1")), half])
+    monkeypatch.setattr(cli.dispatch, "execute_many", lambda *a, **k: ran)
+    code = cli.main(["run", "--scope", str(verified[3]), "--pub", str(verified[2]), "--calls", str(calls)])
+    lines = capsys.readouterr().out.splitlines()
+    assert code == cli.campaign.RUN_FAILED
+    assert "  1  partial  " in lines[-2] and lines[-2].endswith("stopped at step 3 of 5, the rest was not looked at"), lines
+    assert lines[-1] == "1 done, 0 refused, 0 failed, 0 halted, 1 partial", lines
+
+
 def _unreached_capture(monkeypatch):
     """Case A of the unreached target probe, a closed port, through the real containers/browser/browse.py on tests/test_browser.py's
     fake Playwright, run as the browse profile runs it for BROWSE: (exit code, stdout, stderr)."""

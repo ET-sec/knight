@@ -137,6 +137,15 @@ MAX_VALUE = 256  # characters of a fill step's value (knight.profile.STEPS_MAX_V
 # cut one would no longer be the type the page sent.
 MAX_MIME = 255
 STEP_SECONDS = 30
+# Seconds a click waits, at most, for the answers to the requests it began, and the job at its end for every request still
+# open, and how often it looks. Playwright's own click waits for a page the click opens and for nothing a script of the
+# page sends, so without this the record held the answer to such a request or none, by how fast the machine was. A page
+# that polls can hold each of these waits this long.
+ANSWER_SECONDS = 5
+ANSWER_LOOK_MS = 50
+# How many looks in a row must find nothing open and nothing begun before a wait ends, half a second in all: a script may
+# send a moment after the click, on a timer of its own. One that sends later than that is in the record or not, by chance.
+QUIET_LOOKS = 10
 # Seconds the job keeps before the profile's timeout: one step, closing the browser, the output and exit.
 DEADLINE_MARGIN = 30
 # Seconds before the profile's timeout at which the watchdog ends the job whatever Playwright is doing.
@@ -418,6 +427,11 @@ class Job:
         # step's goto is running now.
         self.reached = False
         self.opening = False
+        # The requests with no end yet, in the order they began, by the identity of Playwright's one object for each.
+        self.waiting: dict[int, Any] = {}
+        # How many requests began in all, and how many had no end when the last wait was over.
+        self.begun = 0
+        self.still_open = 0
 
     def route(self, route: Any) -> None:
         self.requests += 1
@@ -508,6 +522,27 @@ class Job:
         except Exception:  # a response whose frame is gone: not a reply this job can count
             pass
 
+    def began(self, request: Any) -> None:
+        self.waiting[id(request)] = request
+        self.begun += 1
+
+    def ended(self, request: Any) -> None:
+        self.waiting.pop(id(request), None)
+
+    def await_answers(self, before: dict[int, Any]) -> None:
+        """Waits until every request but those of `before` has its answer or its failure and none has begun for QUIET_LOOKS
+        looks: ANSWER_SECONDS at most, and never past the deadline. A redirect's next hop is a request of its own. A page
+        that is gone is waited for no longer, and that fails no step."""
+        end, quiet = min(clock() + ANSWER_SECONDS, self.deadline), 0
+        while quiet < QUIET_LOOKS and clock() < end:
+            begun = self.begun
+            try:
+                self.page.wait_for_timeout(ANSWER_LOOK_MS)
+            except Exception:
+                break
+            still = any(before.get(key) is not request for key, request in self.waiting.items())
+            quiet = 0 if still or self.begun != begun else quiet + 1
+
     def download(self, download: Any) -> None:
         self.refused["download"] += 1
         download.cancel()
@@ -524,6 +559,9 @@ class Job:
     def wire(self, context: Any) -> None:
         context.set_default_timeout(STEP_SECONDS * 1000)
         context.route("**/*", self.route)
+        context.on("request", self.began)
+        context.on("requestfinished", self.ended)
+        context.on("requestfailed", self.ended)
         self.page = context.new_page()
         context.on("page", self.popup)
         self.page.on("response", self.response)
@@ -553,13 +591,19 @@ class Job:
                     if answer is not None:
                         self.reached = True
                 elif step["type"] == "click":
+                    before = dict(self.waiting)
                     self.page.get_by_role(step["role"], name=step["name"], exact=True).click(timeout=ms)
+                    self.await_answers(before)
                 else:
                     self.shots.append(self.page.screenshot(timeout=ms, type="png"))
             except Exception as exc:  # a step that fails ends the job, which still reports what it has
                 summary["failed_step"] = {"step": n, "error": type(exc).__name__}
                 break
             summary["steps_run"] += 1
+        # A target that never answered an open step has had its whole wait there.
+        if self.reached:
+            self.await_answers({})
+        self.still_open = len(self.waiting)
         return summary
 
 
@@ -615,6 +659,31 @@ def _dropped(data: dict[str, Any]) -> int:
     """How many requests of the capture Chromium dropped because the network changed under it. Most never left; one already
     on its way may have arrived, so an entry with no reply says nothing of the target."""
     return sum(1 for e in data["log"]["entries"] if (e.get("response") or {}).get("_failureText") == NETWORK_CHANGED)
+
+
+# The key of the HAR's log that says how far the job got (_told), in the capture itself, since Knight reads a tool's
+# standard output and keeps its standard error unread. The parser takes it as the capture's summary.
+TOLD = "_knight"
+
+
+def _told(summary: dict[str, Any]) -> dict[str, Any]:
+    """How far the job got, in numbers and one fixed word: the steps asked for, the steps run whole, why the next one did
+    not run whole (`timeout`, `error` or `deadline`, or None when all did), the requests still open at the end, and those
+    Chromium dropped because the network changed under it."""
+    failed = summary["failed_step"]
+    why = summary["stopped"] if failed is None else "timeout" if failed["error"] == "TimeoutError" else "error"
+    return {"steps": summary["steps"], "steps_run": summary["steps_run"], "why": why, "pending": summary["pending"],
+            "network_changed": summary["network_changed"]}
+
+
+def _pending(data: dict[str, Any], still_open: int) -> int:
+    """How many requests of the capture were still open when it ended: no answer, and no failure the browser names, or
+    `still_open`, the job's own count, when that is more. The capture gives a reply its status when its head comes, so one
+    whose body never ended reads as answered there. What this says is that no whole answer had come yet, never that the target
+    gave none."""
+    replies = [e.get("response") or {} for e in data["log"]["entries"]]
+    unanswered = sum(1 for r in replies if r.get("status", -1) == -1 and "_failureText" not in r)
+    return min(max(unanswered, still_open), len(replies) - _dropped(data))
 
 
 def _omit(data: dict[str, Any]) -> None:
@@ -732,7 +801,9 @@ def _browse(job: Job, steps: list[dict[str, str]], out: Any, err: Any) -> int:
             data = json.loads(har.read_bytes().decode("utf-8"))
             job.checked(data)
             summary["network_changed"] = _dropped(data)
+            summary["pending"] = _pending(data, job.still_open)
             _omit(data)
+            data["log"][TOLD] = _told(summary)
             text = json.dumps(data)
             if len(text.encode()) > MAX_HAR:
                 summary["har"] = f"over {MAX_HAR} bytes, not written"

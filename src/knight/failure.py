@@ -71,6 +71,18 @@ MARKS: dict[str, str] = {
 }
 
 
+def partial(told: object) -> str | None:
+    """What to say of a finished call that did not do all it was asked, from its chain entry's `partial`, or None for a
+    call that did: the step it stopped at and how many it was asked for, or that its tool did not say. A value of any
+    other shape is a doubt, and a doubt is said."""
+    if told is None:
+        return None
+    step, of_ = (told.get("step"), told.get("of")) if isinstance(told, dict) else (None, None)
+    if type(step) is int and type(of_) is int and 1 <= step <= of_:
+        return f"stopped at step {step} of {of_}, the rest was not looked at"
+    return "the tool did not say whether every step ran, so the call is not taken as whole"
+
+
 def of(data: Mapping[str, Any]) -> str | None:
     """The class of one `call` or `osint_query` entry's data: its own, else the class of its first mark, else None."""
     cls = data.get("failure_class")

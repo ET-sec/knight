@@ -773,14 +773,17 @@ def unfinished(results: list[runner.Result], replays: list[runner.Result]) -> li
     """What makes a run exit 1 as not whole, though Knight itself met no fault: a call that failed for a
     cause problems() does not count, such as a tool's own error or output its parser refused, which a hostile target can
     bring about; a call refused for something the target did, such as a name that answers with another address the
-    second time (class target_caused or decoy; a decoy on a gate that was down has its line in problems()); and a run
-    none of whose calls ended done. Exit 0 would read as a clean scan. The replays still run,
+    second time (class target_caused or decoy; a decoy on a gate that was down has its line in problems()); a call that
+    finished without doing all it was asked (failure.partial); and a run none of whose calls ended done. Exit 0 would read as a clean scan. The replays still run,
     since what the other calls found is worth its verdict. A run whose jobs the diff all left out has no call and no line."""
     out = []
     for what, made in (("", results), (" as a replay", replays)):
         failed = sum(r.status == "failed" and r.failure_class not in failure.INFRASTRUCTURE for r in made)
         if failed:
             out.append(f"{_calls(failed)} not finished{what}: the tool failed or its output was refused, so the scan is not whole")
+        cut = sum(r.partial is not None for r in made)
+        if cut:
+            out.append(f"{_calls(cut)} partial{what}: it stopped halfway or did not say how far it got, so the scan is not whole")
         turned = sum(r.status == "refused" and r.failure_class in (failure.TARGET_CAUSED, failure.DECOY) and not gate.down(r.gate_no_answer) for r in made)
         if turned:
             out.append(f"{_calls(turned)} refused{what} for something the target did, so the scan is not whole")
@@ -800,7 +803,7 @@ def result_line(n: int, result: runner.Result, targets: tuple[str, ...]) -> str:
     call = result.call
     target = call.get("target")
     names = [str(call.get(k)) if isinstance(call.get(k), str) else "?" for k in ("lane", "tool")]
-    return (f"{n:>3}  {result.status:<8} {'/'.join(names)} {target if target in targets else '?'}  "
+    return (f"{n:>3}  {'partial' if result.partial is not None else result.status:<8} {'/'.join(names)} {target if target in targets else '?'}  "
             f"{result.failure_class or '-'} {result.reason_code or '-'}")
 
 

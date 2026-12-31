@@ -1499,6 +1499,8 @@ def test_a_marker_a_script_writes_late_into_the_page_before_the_last_step_is_sai
     fake.chromium.before = "<html>loading your orders</html>"
 
     def wait_for_timeout(self, ms):
+        if ms == workflow.browse.ANSWER_LOOK_MS:  # a click's own wait, which reads no marker
+            return
         waits.append(ms)
         if len(waits) == 3:
             fake.chromium.before = fake.chromium.content
@@ -1545,6 +1547,8 @@ def test_the_marker_a_script_writes_after_its_reply_is_waited_for_and_the_wait_e
     fake.chromium.content = "<html>sending</html>"
 
     def wait_for_timeout(self, ms):
+        if ms == workflow.browse.ANSWER_LOOK_MS:  # a click's own wait, which reads no marker
+            return
         waits.append(ms)
         if len(waits) == 3:
             fake.chromium.content = "<html>knight-lab-order-confirmed</html>"
@@ -1565,6 +1569,8 @@ def test_a_second_run_waits_four_times_as_long_for_its_marker(workflow, fake, mo
     waits: list[tuple[int, bool, int]] = []
 
     def wait_for_timeout(self, ms):
+        if ms == workflow.browse.ANSWER_LOOK_MS:  # a click's own wait, which reads no marker
+            return
         after = (len(fake.chromium.launches), any(c[0] == "click" for c in self.calls))
         waits.append((*after, ms))
         if after == (2, True) and len([w for w in waits if w[:2] == after]) == workflow.SECOND_WAITS * workflow.MARKER_READS:
@@ -1991,3 +1997,17 @@ def test_the_images_marker_shape_is_the_leafs_own():
     tree = ast.parse(WORKFLOW.read_text(encoding="utf-8"))
     (held,) = [n.value for n in tree.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "MARKER" for t in n.targets)]
     assert ast.literal_eval(held) == accountsource.MARKER
+
+
+@pytest.mark.parametrize("seconds, status, left", [(0.3, 200, 0), ((0.3, 0.3), 200, 0), (None, -1, 1), ("head", 200, 1)],
+                         ids=["answered", "sent a moment later", "never answered", "a body that never ends"])
+def test_a_click_of_a_signed_in_flow_waits_for_the_answers_to_what_it_began(workflow, fake, monkeypatch, seconds, status, left):
+    # The browser's own mend (tests/test_browser.py), in the loop this file has of its own: the map held the answer to a
+    # request a script sent, or none (the tool writes -1), by how fast the machine was. The wait is bounded.
+    tb._clicks(monkeypatch, fake.chromium, [seconds])
+    code, out, lines = run(workflow, fake, monkeypatch)
+    assert code == 0, lines[-1]
+    assert [r["status"] for r in json.loads(out)["requests"] if r["path"] == "/api/0"] == [status]
+    # Its record says how many were still open, and the parser hands that on: before, nothing did.
+    assert json.loads(out)["pending"] == left and parse.workflow_summarized_v1(out.encode())["summary"] == {"pending": left}
+    assert fake.chromium.clock[0] <= 1002 + 2 * workflow.browse.ANSWER_SECONDS + 1
