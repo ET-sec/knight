@@ -1,0 +1,56 @@
+# REA's answers about one file, for the reverse engineering lane: REA drives Ghidra and reads many kinds of file by itself, and
+# Knight's own driver (containers/rea/driver/driver.mjs) asks it the questions of one action. Field reference: docs/tools/reverse-engineering.md.
+#
+# The call names its binary by SHA-256 in its own `artifact` field, which the gate holds to the signed scope, and the
+# artifact input must be that same hash. The harness opens those bytes from the engagement's sealed store and streams them to
+# the driver on standard input, so no argument names them.
+#
+# The driver takes two words. The action is one of a closed list, and containers/rea/driver/questions.mjs holds the questions of
+# each: every one only reads. REA offers other tools, of which some run what they are given: the driver calls none, whatever REA
+# offers, and no input here can name one. containers/rea/questions.yaml says of each tool REA has whether it is asked, or why not.
+# The address is a whole number, 0 for none. It means the function to begin at for `functions`, the place to ask about for
+# `one_address`, and the place a firmware image is loaded at for `other_file`; the driver refuses it for any other action.
+#
+# NOT MEASURED: memory, tmp_mb and pids are Ghidra's own (profiles/re/ghidra.export.yaml), since REA starts Ghidra with the same
+# heap, and Node and REA stand beside it in the same container. Each is measured on knight-re with this image and a file of
+# 64 MiB, which the wrapper holds in memory beside them. The commit that makes rea current puts a line in this one's place
+# that starts with the word MEASURED and a colon and says the peak, the file's size and the day; a test asks for it.
+id: rea.static
+tool: rea
+lane: re
+class: analyze
+build: rea
+binary: /opt/knight/driver/driver.mjs
+version: "7.2.0"
+license: MIT
+upstream: https://github.com/morluto/rea
+isolation: gvisor
+network: none
+catalog_profile: static
+mode_input: mode
+# It reads a file and tries nothing on anybody, so it names no ATT&CK technique (scripts/check_repo.py READING_LANES).
+inputs:
+  mode: {type: enum, values: [static], default: static}
+  action:
+    type: enum
+    values: [binary_overview, whole_program, functions, one_address, look_for, program_file, other_file]
+    default: binary_overview
+  address: {type: int, min: 0, max: 18446744073709551615, default: 0}
+  artifact: {type: artifact, max_bytes: 67108864}
+argv_by_profile:
+  static: [rea, "{inputs.action}", "{inputs.address}"]
+forbidden_flags: []
+capabilities: []
+# The driver ends its run after 900 seconds by itself (DEADLINE_MS), with a word of its own.
+timeout_seconds: 1200
+memory: 3584m
+tmp_mb: 1024
+pids: 256
+parser: rea_evidence_v1
+evidence: [stdout_jsonl]
+# It has no network, so it sends nothing to anybody.
+estimate:
+  requests_at_least: {static: 0}
+output:
+  # The driver's line of 8,192 bytes at most, its line feed, and REA's answers of 16 MiB together (parse.REA_MAX_INPUT).
+  overview.jsonl: {max_bytes: 16785409}

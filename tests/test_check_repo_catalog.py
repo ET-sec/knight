@@ -58,6 +58,9 @@ def _checker(tmp_path, monkeypatch, dirs):
     # The confirm tool's code folder, which its catalog entry names.
     (tmp_path / "containers/confirm").mkdir(parents=True)
     (tmp_path / "containers/smugglex").mkdir(parents=True)
+    (tmp_path / "containers/re-identify").mkdir(parents=True)
+    (tmp_path / "containers/ghidra").mkdir(parents=True)
+    (tmp_path / "containers/rea").mkdir(parents=True)
     (tmp_path / "containers/wcvs").mkdir(parents=True)
     # The disguised crawl's wrapper folder, which its catalog entry names; and since its run arm came its
     # profile builds from it, a browser folder by the image its Dockerfile names.
@@ -86,9 +89,21 @@ def _checker(tmp_path, monkeypatch, dirs):
     return run
 
 
+BARE = ("catalog", "profiles", "docs/tools")
+
+
 @pytest.fixture
 def check(tmp_path, monkeypatch):
-    return _checker(tmp_path, monkeypatch, ("catalog", "profiles", "docs/tools"))
+    """The checker over a tree with no policy test and no lab fixture, but for a stand-in of both for each tool of lane re
+    the catalog holds as current, so a test of another tool's entry reads the same on the day one turns current."""
+    run = _checker(tmp_path, monkeypatch, BARE)
+    for name, tool in yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"].items():
+        if "re" in tool["lanes"] and tool["status"] == "current":
+            for path, text in ((f"policy/{name}_test.rego", f"test_re_allows_{name.replace('-', '_')} if true\n"), (f"tests/fixtures/{name}/stand-in", "a stand-in\n")):
+                (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+                (tmp_path / path).write_text(text)
+                gitrepo.stage(tmp_path, path)
+    return run
 
 
 @pytest.fixture
@@ -212,18 +227,27 @@ def _current_ghidra(tools):
     tools["ghidra"]["status"] = "current"
 
 
-def test_a_current_re_tool_needs_a_profile_a_policy_test_and_a_lab_fixture(check):
-    errors = check(_current_ghidra)
+def test_a_current_re_tool_needs_a_profile_a_policy_test_and_a_lab_fixture(tmp_path, monkeypatch):
+    bare = _checker(tmp_path, monkeypatch, BARE)
+    # Ghidra has a profile file, so the tree with none is made here.
+    for path in (tmp_path / "profiles" / "re").glob("ghidra*.yaml"):
+        path.unlink()
+    gitrepo.stage(tmp_path, "profiles")
+    errors = bare(_current_ghidra)
     for message in RE_BAR:
         assert errors.count(message) == 1, message
 
 
 def test_the_real_tree_holds_a_current_re_tool_to_all_three_bars(real_tree):
-    # The policy tests that refuse ghidra name it, and naming it is not the rule the bar asks for.
     assert real_tree() == []
-    errors = real_tree(_current_ghidra)
-    for message in RE_BAR:
-        assert errors.count(message) == 1, message
+    # Ghidra meets all three, so only the owner's word stands between it and current.
+    assert not set(RE_BAR) & set(real_tree(_current_ghidra))
+    # A policy test that only names ghidra, as a refusal does, is not the rule the bar asks for.
+    rules = real_tree.root / "policy" / "gate_artifact_test.rego"
+    text = rules.read_text(encoding="utf-8")
+    assert text.count("\ntest_re_allows_ghidra if {") == 1
+    rules.write_text(text.replace("\ntest_re_allows_ghidra if {", "\ntest_re_refuses_ghidra if {"), encoding="utf-8")
+    assert set(RE_BAR) & set(real_tree(_current_ghidra)) == {RE_BAR[1]}
 
 
 def _nmap_capabilities(check, value):

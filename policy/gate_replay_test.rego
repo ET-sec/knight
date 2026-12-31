@@ -3,6 +3,7 @@ package knight.gate_replay_test
 import rego.v1
 
 import data.knight.gate
+import data.knight.gate_daemon_test as d
 import data.knight.gate_test as g
 
 # The replay tool resends one GET or HEAD request to one port of a target in scope (containers/replay/replay.py). It is verify
@@ -228,7 +229,7 @@ test_a_replay_of_exploit_work_on_lanes_is_refused_by_the_daemon_rule if {
 	every daemon in ["lanes", "knight-re"] {
 		call := object.union(signed_replay, {"daemon": daemon})
 		not g.allowed(call)
-		g.reasons(call) == {sprintf("replay/request is exploit class web work, which runs only on knight-net (decision 0020, as amended); the harness reports daemon %s", [daemon])}
+		g.reasons(call) == {sprintf("replay/request is exploit class web work, which runs only on knight-net (decision 0020, as amended); the harness reports daemon %s", [daemon])} | d.off_re(daemon, "web")
 	}
 	bare := object.remove(signed_replay, ["daemon"])
 	not g.allowed(bare)
@@ -423,7 +424,7 @@ test_a_signed_replay_send_on_the_lanes_daemon_is_refused_by_the_daemon_rule if {
 	every daemon in ["lanes", "knight-re"] {
 		call := object.union(signed, {"daemon": daemon})
 		not g.allowed(call)
-		g.reasons(call) == {sprintf("replay/send is exploit class web work, which runs only on knight-net (decision 0020, as amended); the harness reports daemon %s", [daemon])}
+		g.reasons(call) == {sprintf("replay/send is exploit class web work, which runs only on knight-net (decision 0020, as amended); the harness reports daemon %s", [daemon])} | d.off_re(daemon, "web")
 	}
 	bare := object.remove(signed, ["daemon"])
 	not g.allowed(bare)

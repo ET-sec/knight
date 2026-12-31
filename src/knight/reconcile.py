@@ -327,7 +327,8 @@ def _settle(engagement: str, start: dict[str, Any], now: datetime, report: Repor
 
 
 def _abandoned(start: dict[str, Any], call_id: str, said: str, removed: list[str], *, unstopped: bool) -> dict[str, Any]:
-    """The data of the `abandoned` outcome of a start no outcome names; `said` ends its reason."""
+    """The data of the `abandoned` outcome of a start no outcome names; `said` ends its reason. It names what the start names
+    (commit.subject): a target, or the artifact of a call on a binary, and a null target where the start holds neither."""
     data = start["data"] if isinstance(start.get("data"), dict) else {}
     return {
         "call_id": call_id,
@@ -335,7 +336,7 @@ def _abandoned(start: dict[str, Any], call_id: str, said: str, removed: list[str
         "run_id": data.get("run_id"),
         "lane": data.get("lane"),
         "tool": data.get("tool"),
-        "target": data.get("target"),
+        **(commit.subject(data) if "target" in data or "artifact" in data else {"target": None}),
         "plan": data.get("plan"),
         "daemon": data.get("daemon"),
         "start_entry": start["seq"],

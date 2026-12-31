@@ -1,0 +1,52 @@
+# Ghidra's export of one binary, for the reverse engineering lane. Field reference: docs/tools/reverse-engineering.md.
+#
+# The call names its binary by SHA-256 in its own `artifact` field, which the gate holds to the signed scope, and the one
+# input must be that same hash. The harness opens those bytes from the engagement's sealed store and streams them to the
+# entry on standard input, so no argument names them.
+#
+# The entry (containers/ghidra/export/entry.sh) takes one word of a closed list. `functions` prints the export of the program's
+# functions. `contents` prints that and behind it the program's strings, types, calls, references and code, which are the program's
+# own words: they are sealed as evidence, and the record holds their counts alone. Either is printed whole or not at all.
+#
+# NOT MEASURED: memory, tmp_mb and pids are the plan's numbers, taken on Ghidra 12.0.4. They are measured on knight-re
+# with this image, on a file of 64 MiB, since the wrapper holds the file in memory beside Ghidra's heap. knight-re is an
+# arm64 machine and the only one the gate lets this call run on, so that is the one processor type that counts. The proof
+# is a second run of the same file that finishes with four fifths of each limit. The commit that makes ghidra current puts
+# one line in this one's place (tests/ghidragauge.py MEASURED holds its form and its numbers, and tests/live/test_ghidra_memory_live.py prints it).
+id: ghidra.export
+tool: ghidra
+lane: re
+class: analyze
+build: ghidra
+binary: /opt/knight/export/entry.sh
+version: "12.2"
+license: Apache-2.0
+upstream: https://github.com/NationalSecurityAgency/ghidra
+isolation: gvisor
+network: none
+catalog_profile: export
+mode_input: mode
+# It reads a file and tries nothing on anybody, so it names no ATT&CK technique (scripts/check_repo.py READING_LANES).
+inputs:
+  mode: {type: enum, values: [export], default: export}
+  action: {type: enum, values: [functions, contents], default: functions}
+  artifact: {type: artifact, max_bytes: 67108864}
+argv_by_profile:
+  export: [ghidra, "{inputs.action}"]
+forbidden_flags: []
+capabilities: []
+# The entry gives Ghidra's analysis 900 seconds (ANALYSIS_SECONDS), and the import and the export need theirs too.
+timeout_seconds: 1200
+# Ghidra's heap is 2 GiB (GHIDRA_HEADLESS_MAXMEM in the image).
+memory: 3584m
+# The copy of the binary, 64 MiB at most, and Ghidra's project beside it.
+tmp_mb: 1024
+pids: 256
+parser: ghidra_json_v1
+evidence: [stdout_jsonl]
+# It has no network, so it sends nothing to anybody.
+estimate:
+  requests_at_least: {export: 0}
+output:
+  # The export of 16 MiB at most, and the contents of 40 MiB at most (parse.GHIDRA_MAX_CONTENTS).
+  export.jsonl: {max_bytes: 58720256}

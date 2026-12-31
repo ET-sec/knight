@@ -117,6 +117,10 @@ def summarize(doc: dict[str, Any], workers: int = dispatch.DEFAULT_WORKERS, per_
         raise EstimateError("the tool catalog holds no mapping of tools")
     chosen = [c for c in doc["candidates"] if ranks is None or c["rank"] in ranks]
     files = {"catalog/tools.yaml": _sha256(catalog_raw)}
+    for c in chosen:
+        if "artifact" in c:
+            # Every figure here is what a target receives, and such a job has none.
+            raise EstimateError(f"rank {c['rank']} {c['key']} reads an artifact and sends nothing to a target, so there is nothing to estimate")
     jobs = []
     piped: list[tuple[dict[str, Any], profile.Profile, dict[str, Any]]] = []
     for c in chosen:

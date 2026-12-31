@@ -112,24 +112,45 @@ def test_the_rule_set_docs_say_what_the_registry_does():
     assert "The graph lists failed crawls by job" not in decides
     assert "rule set registry" in arch and "`knight-plan/2`" in arch and "Failed jobs" in arch
     assert "Today the only planner rule set" not in arch and "**Failed crawls.**" not in arch
-    # Seven sets exist, and four of them plan calls that need a signature: ai-2's steer rule, verify-ai-1, and web-2 and web-3, which
+    # Nine sets exist, and four of them plan calls that need a signature: ai-2's steer rule, verify-ai-1, and web-2 and web-3, which
     # sign in. The three pages that said no set does name each, and a set registered later fails here until they name it too.
     from knight import rules
 
-    assert sorted(rules.RULE_SETS) == ["ai-1", "ai-2", "mcp-1", "verify-ai-1", "web-1", "web-2", "web-3"]
+    assert sorted(rules.RULE_SETS) == ["ai-1", "ai-2", "mcp-1", "re-1", "re-2", "verify-ai-1", "web-1", "web-2", "web-3"]
     for page in (ROOT / "docs" / "what-runs-today.md", ROOT / "docs" / "threat-model.md", ROOT / "docs" / "tools" / "README.md"):
         text = page.read_text()
         assert "Today the only planner rule set" not in text, page
         assert "no planner rule set plans an exploit-class call" not in text, page
         assert "Rule sets `web-1`, `ai-1` and `mcp-1` plan recon, the crawl and scan-class calls. `ai-2`, under a scope with a `steer` menu, and `verify-ai-1` also plan exploit-class work" in text, page
         assert "`web-2` also plans a read with two test accounts, and `web-3` a signed-in flow with one step left out: both sign in" in text, page
+        assert "`re-1` and `re-2` plan analyze-class calls alone, on the artifacts a scope lists, and no tool of theirs runs yet" in text, page
     assert "`knight plan --rules <id>`" in decides
     assert "always plans with it" not in decides and "this version holds one set" not in decides
     assert "knight plan --rules" not in arch and "`--rules`" not in arch
-    # The advisor refusal under ai-1 and mcp-1 is on the path that makes a plan; the dry run asks no advisor under any set.
+    # The advisor refusal under every set but web-1 is on the path that makes a plan; the dry run asks no advisor under any set.
     assert "`knight plan` refuses to make a plan while `[advisor]`" in decides
     assert "`knight plan --dry-run` asks no advisor under any set" in decides
     assert "`knight plan` refuses while `[advisor]`" not in decides
+
+
+def test_the_page_of_who_decides_counts_and_names_every_rule_set_the_registry_holds():
+    """The page said six sets when re-2 made them seven, and nothing held it. Each set has a bullet of its own too, but for
+    ai-2, whose one rule docs/scope.md describes with the menu it reads."""
+    from knight import rules
+
+    text = (ROOT / "docs" / "how-knight-decides.md").read_text(encoding="utf-8")
+    [said] = re.findall(r"this version holds (\w+) sets, (.+?), and `knight plan` plans with", text)
+    named = re.findall(r"`([a-z0-9-]+)`", said[1])
+    assert sorted(named) == sorted(rules.RULE_SETS), named
+    words = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve")
+    assert said[0] == words[len(rules.RULE_SETS)], said[0]
+    bullets = [line for line in text.splitlines() if re.match(r"- \*\*(Rules?|Rule set) `", line)]
+    assert not [name for name in rules.RULE_SETS if name != "ai-2" and not any(f"`{name}`" in line.split("**")[1] for line in bullets)]
+    # What a plan holds of the knowledge base: null under every set but the one that reads it.
+    from knight import plan
+
+    for page in (text, (ROOT / "docs" / "engineering" / "known-gaps.md").read_text(encoding="utf-8")):
+        assert f"under every rule set but `{plan.KB_RULES}`" in page
 
 
 def test_the_wrapper_docs_say_what_slice_3_6_built():
@@ -669,6 +690,8 @@ def _safety_rate(data: dict, entry: dict) -> str:
 
     from knight import profile
 
+    if data.get("network") == profile.ARTIFACT_NETWORK:
+        return "sends nothing"
     argv = [arg for template in data["argv_by_profile"].values() for arg in template]
     if data["build"] == "agent-probe":
         # Read before the per-target branch, since the probe takes the scope's rate too. probe.py main sends the GETs of
@@ -1501,8 +1524,9 @@ def test_report_md_describes_knight_report_4():
     # for knight.report/11, which withholds what a person typed, for knight.report/12,
     # for knight.report/13, which goes by whose text a value is,
     # for knight.report/14, which says how much of what a scan asked got an answer, for knight.report/15, which says how
-    # much of a range was called, and for knight.report/16, which says when a browse did not look at all it was asked to.
-    assert report.RENDERER == "knight.report/16"
+    # much of a range was called, for knight.report/16, which says when a browse did not look at all it was asked to,
+    # for knight.report/17, which names a binary (M7), and for knight.report/18, which says what came out of a package.
+    assert report.RENDERER == "knight.report/18"
     assert "`knight.report/3`, the renderer new reports take" not in flat
     sections = flat.split("## What each section holds", 1)[1].split("## The notes file", 1)[0]
     section4 = sections.split("**Section 4, findings.**", 1)[1].split("**Section 6,", 1)[0]
@@ -1546,7 +1570,7 @@ def test_report_md_describes_knight_report_6():
     assert "\"Model relay calls for a tool to provider P, model M, digest D: N calls.\"" in section3
     assert "\"MITRE ATLAS techniques: <ids>.\"" in section4 and "\"No MITRE ATLAS technique was recorded.\"" in section4
     assert "`knight.report/6` prints `BY_DESIGN_6`" in section7
-    assert re.search(r"`knight\.report/12` to `/16` print `BY_DESIGN_12`", section7) and "signs in only with a test account the signed scope names" in section7
+    assert re.search(r"`knight\.report/12` to `/17` print `BY_DESIGN_12`", section7) and "signs in only with a test account the signed scope names" in section7
     assert [area for area, _reason in report.BY_DESIGN_12] == [area for area, _reason in report.BY_DESIGN_6]
     for area, _reason in report.BY_DESIGN_6[len(report.BY_DESIGN):]:
         assert area in section7, area
@@ -1571,7 +1595,7 @@ def test_report_md_describes_knight_report_7():
     from knight import audit, defender, report
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
-    assert report.RENDERER == "knight.report/16" and report.NO_PLACES[-1] == "knight.report/7" and report.NO_OPEN_STARTS[-1] == "knight.report/6"
+    assert report.RENDERER == "knight.report/18" and report.NO_PLACES[-1] == "knight.report/7" and report.NO_OPEN_STARTS[-1] == "knight.report/6"
     section7 = flat.split("**Section 7,", 1)[1].split("**Section 8,", 1)[0]
     assert "from `knight.report/7` on, a \"Started, no outcome recorded at this head\" line" in section7
     assert "may have reached the target" in audit.NO_OUTCOME_WORDS and "`audit.no_outcome_starts`" in section7
@@ -3357,6 +3381,7 @@ def test_report_md_describes_knight_report_10():
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
     assert report.NO_KEYED_REASONS == (*report.NO_M3B_EVIDENCE, "knight.report/9") and report.NO_WITHHELD == (*report.NO_KEYED_REASONS, "knight.report/10")
     assert report.NO_DISGUISE[-1] == "knight.report/11"
+    assert report.NO_ARTIFACTS == (*report.NO_BROWSE_CUT, "knight.report/16") and "A new report renders at `knight.report/18`." in flat
     assert "`knight.report/10` (2026-12-22, row X14) prints a keyed `P-` handle" in flat
     assert "a report `knight.report/1` to `knight.report/9` wrote renders and lints as before" in flat
     assert "From `knight.report/10` on, no line of the sanitized tier's sections, a heading, a table and plain words included, holds a SHA-256" in flat
@@ -3371,8 +3396,9 @@ def test_report_md_describes_knight_report_11():
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
     assert report.NO_DISGUISE == (*report.NO_WITHHELD, "knight.report/11") and report.NO_SPELLED == report.NO_WITHHELD
+    assert report.NO_PACKAGES == (*report.NO_ARTIFACTS, "knight.report/17") and report.RENDERERS == (*report.NO_PACKAGES, "knight.report/18")
     assert "`knight.report/11` learns a refused call's target, profile, lane and tool as its reasons spell them" in flat
-    assert "a report `knight.report/1` to `knight.report/10` wrote renders and lints as before." in flat
+    assert "a report `knight.report/1` to `knight.report/10` wrote renders and lints as before." in flat and "A new report renders at `knight.report/18`." in flat
     assert "From `knight.report/11` on the reason a person typed for a finding's rejection or for a halt is withheld" in flat
     # The page quotes what lint says of an older report, which names the version to render it at.
     assert f'"{report.ACCOUNTS_UNSCRUBBED}"' in flat
@@ -3440,7 +3466,7 @@ def test_report_md_says_which_renderer_prints_the_sign_in_row():
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text(encoding="utf-8").split())
     section7 = flat.split("**Section 7,", 1)[1].split("**Section 8,", 1)[0]
-    assert re.search(r"`knight\.report/12` to `/16` print `BY_DESIGN_12`", section7) and "signs in only with a test account the signed scope names" in section7
+    assert re.search(r"`knight\.report/12` to `/17` print `BY_DESIGN_12`", section7) and "signs in only with a test account the signed scope names" in section7
     assert "says that exploit class web work no signed approval named did not run" in section7
     assert [area for area, _reason in report.BY_DESIGN_12] == [area for area, _reason in report.BY_DESIGN_6]
 
@@ -3480,7 +3506,7 @@ def test_report_md_describes_knight_report_15():
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text(encoding="utf-8").split())
     ci = " ".join((ROOT / "docs" / "ci.md").read_text(encoding="utf-8").split())
-    assert report.RENDERER == "knight.report/16" and "A new report renders at `knight.report/16`." in flat
+    assert report.RENDERER == "knight.report/18" and "A new report renders at `knight.report/18`." in flat
     assert "`knight.report/15` adds the section 7 line for a scope target of which some addresses answered" in flat
     assert "a report `knight.report/1` to `knight.report/14` wrote renders and lints as before" in flat
     section7 = flat.split("**Section 7,", 1)[1].split("**Section 8,", 1)[0]
@@ -4004,3 +4030,47 @@ def test_web_md_says_that_no_verdict_drops_a_left_out_step_and_what_a_person_doe
     assert "The candidate is then dropped." not in flat and flat.count("**No verdict drops the candidate**") == 1
     assert "Run the variant again later before you reject it with `knight findings reject`: no later call brings back a finding a person rejected." in flat
     assert "as often as the target took it in the full run is inconclusive. It is inconclusive otherwise, and the candidate stays" in flat
+
+
+def test_decision_0020_is_accepted_with_the_artifact_subject_and_the_m7_row_names_the_eight_stages():
+    # Before it the record was proposed and waited for four points the milestone had to show, and the
+    # roadmap's M7 row promised a disposable VM.
+    import re
+
+    from knight import artifacts, daemons, vmstamp
+
+    folder = ROOT / "docs" / "decisions"
+    text = (folder / "0020-knight-re-confined-vm.md").read_text(encoding="utf-8")
+    assert re.search(r"(?m)^Status: accepted, ", text)
+    decision = text.split("## Decision", 1)[1].split("\n## ", 1)[0]
+    for n, title in ((11, "An artifact is a subject of its own"), (12, "Lineage never widens"),
+                     (13, "Three paths for executable code"), (14, "Tool licensing")):
+        assert f"\n{n}. **{title}" in decision, title
+    assert f"`{artifacts.ADDED}`" in decision and f"`{artifacts.DERIVED}`" in decision and f"runs on `{daemons.KNIGHT_RE}` alone" in decision
+    # Point 7 says who recreates the VM, and claims no more than the stamp's own words (vmstamp.py).
+    recreated = decision.split("\n7. **", 1)[1].split("\n8. **", 1)[0]
+    for phrase in ("Knight never deletes, makes or starts a VM", "The operator recreates it", "An exploit class call spends it",
+                   "whatever the guest reports", "An escape during an analyze call stays with that engagement's later calls"):
+        assert phrase in recreated, phrase
+    assert vmstamp.EXPLOIT == "exploit" and "src/knight/vmstamp.py" in recreated
+    index = next(line for line in (folder / "README.md").read_text(encoding="utf-8").splitlines() if line.startswith("| [0020]("))
+    assert "| Accepted; " in index and "its three tools current on limits not yet measured |" in index
+    roadmap = (ROOT / "docs" / "roadmap.md").read_text(encoding="utf-8")
+    [m7] = [line for line in roadmap.splitlines() if line.startswith("| M7 |")]
+    stages = ("acquire", "identify", "static triage", "attack surface", "patch diff", "dynamic work and fuzzing", "exploitability", "verify and detect")
+    assert [m7.index(f"({n}) {stage}") for n, stage in enumerate(stages, start=1)] == sorted(m7.index(f"({n}) {stage}") for n, stage in enumerate(stages, start=1))
+    assert m7.endswith("| Analysis of a lab binary with evidence records and no network access from the VM |"), "the exit test is unchanged"
+    assert "stays as written until " not in roadmap
+
+
+def test_no_page_promises_a_virtual_machine_for_each_run_or_a_trivy_scan_of_knights_images():
+    # Gap audit row GA-173: the VM is recreated for each engagement and after an exploit class call (decision 0020,
+    # point 7), and Grype scans Knight's images. Dated records and the pages on other lanes' tools are not read here.
+    import re
+
+    for page in ("docs/architecture.md", "docs/glossary.md", "docs/roadmap.md", "docs/security-checklist.md", "docs/threat-model.md",
+                 "docs/tools/README.md", "docs/tools/reverse-engineering.md"):
+        text = (ROOT / page).read_text(encoding="utf-8")
+        assert not re.search(r"(?i)disposable (vm|virtual machine)", text), page
+        assert "Trivy on images" not in text and "scanning with Trivy" not in text, page
+    assert "Trivy is not used at all" in (ROOT / "docs" / "tool-freshness.md").read_text(encoding="utf-8")

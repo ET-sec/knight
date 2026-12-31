@@ -191,7 +191,8 @@ def load(path: Path) -> dict[str, Any]:
 
 # Fields only the harness writes: the signature check, the owner's proofs, the administrator's internal ranges, the
 # phone callback state read from the audit chain (authorize.py, callback.py) and the proofs of the artifacts a call
-# reads, which no code writes yet.
+# reads, which the harness builds in authorize.Prover.attach from the audit chain (artifact_proofs); attach drops
+# any copy it is handed first, as verify drops one a scope file holds.
 HARNESS_FIELDS = ("signature_verified", "domain_proofs", "address_proofs", "admin_ranges", "authority_check", "artifact_proofs")
 
 
@@ -513,6 +514,14 @@ PLAIN_SIGNIN = "over http, so the account's password crosses the network unencry
 # What the summary adds for an http step whose target the gate will refuse (gate.rego's http rule):
 # the signer reads it before signing, not after a refused call.
 PLAIN_OFF_LAB = ", and Knight refuses this sign-in, since one over http runs only against the practice lab, a target under .lab.test"
+# The artifacts block's words, as the schema gives them, and the keys of an entry the summary prints, in its order. An
+# entry with no classes_allowed allows ARTIFACT_DEFAULT_CLASSES alone. tests/test_scope.py holds each to the schema.
+ARTIFACT_KINDS = ("binary", "firmware", "sample")
+ARTIFACT_BASES = ("lab", "self_owned", "client_letter")
+ARTIFACT_CLASSES = ("recon", "scan", "analyze", "verify", "exploit", "capture")
+ARTIFACT_AUTHORS = ("tester", "tool", "model")
+ARTIFACT_DEFAULT_CLASSES = ("analyze",)
+ARTIFACT_PRINTED = ("sha256", "name", "kind", "basis", "classes_allowed", "added", "provenance", "author")
 
 
 def _api_definition(entry: Any) -> str:
@@ -726,7 +735,7 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None, chain: Ite
 
     parts = [
         f"scope for engagement {_shown(scope.get('engagement'))}, operator {_shown(scope.get('operator'))}",
-        f"targets {_items(scope.get('targets'))}",
+        f"targets {_items(scope.get('targets')) or 'none'}",
         f"window {_shown(window.get('start'))} to {_shown(window.get('end'))}",
         f"approvers {names}",
         f"approval signers {', '.join(_word(x, SIGNERS) for x in sorted(passkey.approval_signers(scope), key=repr))}",
@@ -815,6 +824,9 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None, chain: Ite
         parts.append(f"briefs {_rows(scope['briefs'], 'id', BRIEF_KEYS)}")
     if "obtain" in scope:
         parts.append(_obtain_shown(scope["obtain"]))
+    # The artifacts a call may read, each with every field and the classes it allows, only when the scope lists the block.
+    if "artifacts" in scope:
+        parts.append(f"artifacts {_artifacts(scope['artifacts'])}")
     # The authority the scope claims, and how the target's owner is to prove it (decision 0014).
     auth = scope.get("authorization") if isinstance(scope.get("authorization"), dict) else {}
     proof = f"authorization {_word(auth['mode'], AUTHORIZATION_MODES) if auth.get('mode') else 'none'}"
@@ -874,6 +886,35 @@ def _rows(value: Any, name: str, keys: tuple[str, ...]) -> str:
     shown = [f"{_shown(row.get(name))} ({', '.join(f'{key} {_shown(row[key])}' for key in keys if key != name and key in row)})"
              if isinstance(row, dict) else _shown(row) for row in value]
     return ", ".join(shown) or "none"
+
+
+def _artifacts(value: Any) -> str:
+    """The artifacts block as the signer should read it: each entry's SHA-256, then its name, kind, basis, classes,
+    added day, provenance and author, the classes in brackets and marked `by default` when the entry lists none; a value
+    that is no list, or an entry that is no mapping, shown whole, and an empty list as none."""
+    if not isinstance(value, list):
+        return _shown(value)
+
+    def row(entry: Any) -> str:
+        if not isinstance(entry, dict):
+            return _shown(entry)
+        listed = entry.get("classes_allowed")
+        classes = (f"[{', '.join(ARTIFACT_DEFAULT_CLASSES)}] by default" if "classes_allowed" not in entry
+                   else f"[{_items(listed, ARTIFACT_CLASSES)}]" if isinstance(listed, list) else _shown(listed))
+        return (f"{_shown(entry.get('sha256'))} (name {_shown(entry.get('name'))}, kind {_word(entry.get('kind'), ARTIFACT_KINDS)}, "
+                f"basis {_word(entry.get('basis'), ARTIFACT_BASES)}, classes {classes}, added {_shown(entry.get('added'))}, "
+                f"provenance {_shown(entry.get('provenance'))}, author {_word(entry.get('author'), ARTIFACT_AUTHORS)})")
+
+    return ", ".join(row(entry) for entry in value) or "none"
+
+
+def artifact_classes(entry: Any) -> list[str]:
+    """The call classes an artifacts entry allows: its classes_allowed, or ARTIFACT_DEFAULT_CLASSES when it lists none.
+    A value that is no list, which the schema refuses, allows nothing."""
+    if not isinstance(entry, dict) or "classes_allowed" not in entry:
+        return list(ARTIFACT_DEFAULT_CLASSES)
+    listed = entry["classes_allowed"]
+    return [c for c in listed if isinstance(c, str)] if isinstance(listed, list) else []
 
 
 def _obtain_shown(block: Any) -> str:
@@ -995,6 +1036,13 @@ def _printed(scope: dict[str, Any]) -> list[tuple[str, Any]]:
             found.extend([(f"{field}.{key}", row.get(key)) for key in keys] if isinstance(row, dict) else [(field, row)])
     if "obtain" in scope:
         found.append(("obtain.consent_sha256", obtain.get("consent_sha256")) if obtain else ("obtain", scope["obtain"]))
+    # Each artifacts entry's printed fields (_artifacts), each class item by item; an entry or a block that is no list,
+    # whole.
+    rows = scope.get("artifacts")
+    for row in rows if isinstance(rows, list) else [rows] if "artifacts" in scope else []:
+        for key in ARTIFACT_PRINTED if isinstance(row, dict) else ():
+            found.extend((f"artifacts.{key}", value) for value in (items(row, key) if key == "classes_allowed" else [row.get(key)]))
+        found.extend([] if isinstance(row, dict) else [("artifacts", row)])
     return found
 
 
@@ -1013,6 +1061,49 @@ def separator_problem(scope: dict[str, Any]) -> str | None:
     held = [name for name, value in _printed(scope) if SEPARATOR in str(value)]
     return (f"{held[0]} holds a semicolon followed by a space, the two characters the signing summary puts between its parts, "
             "so its text could pass for a part of its own; write it another way and sign the scope again") if held else None
+
+
+def artifacts_problem(scope: dict[str, Any]) -> str | None:
+    """Why a scope's artifacts block is refused, or None when it has none or the block is sound.
+
+    Refused: an entry whose sha256 an earlier entry holds, named by its place and the hash as json.dumps writes it, and
+    an entry whose basis is client_letter. Decision 0014 names the owner's proof for a target and none for an artifact:
+    the client's letter covers what Knight may test, and nothing yet shows that the client holds the binary and lets it
+    be tested, so that basis waits for its holding proof. Also refused: an entry whose classes_allowed names exploit or
+    capture, which the gate refuses on every artifact call, so the signing summary never shows the owner a class no call
+    may use. A block or an entry the schema refuses is passed over here.
+    """
+    entries = scope.get("artifacts")
+    seen: set[str] = set()
+    for n, entry in enumerate(entries if isinstance(entries, list) else []):
+        if not isinstance(entry, dict):
+            continue
+        sha256 = entry.get("sha256")
+        if isinstance(sha256, str) and sha256 in seen:
+            return f"artifacts[{n}].sha256 {json.dumps(sha256)} is the SHA-256 of an earlier artifacts entry; list each artifact once"
+        if isinstance(sha256, str):
+            seen.add(sha256)
+        if entry.get("basis") == "client_letter":
+            return (f"artifacts[{n}].basis is client_letter, which needs a holding proof that the client holds this artifact "
+                    "and lets it be tested, and decision 0014 names no such proof yet; list it under lab or self_owned, "
+                    "or leave it out until that proof exists")
+        classes = entry.get("classes_allowed")
+        gated = next((c for c in ("exploit", "capture") if isinstance(classes, list) and c in classes), None)
+        if gated:
+            return (f"artifacts[{n}].classes_allowed names {gated}, which the gate refuses on every artifact call, since no "
+                    "approval binds an artifact yet; allow recon, scan, analyze or verify alone")
+    return None
+
+
+def subjects_problem(scope: dict[str, Any]) -> str | None:
+    """Why a scope is refused for naming nothing a call could reach, or None: it must list at least one target or, for
+    an artifact-only engagement, at least one artifact, in which case its targets may be the empty list. A targets value
+    that is no list is passed over here, since the schema names it."""
+    targets, artifacts = scope.get("targets"), scope.get("artifacts")
+    if ("targets" in scope and not isinstance(targets, list)) or targets or (isinstance(artifacts, list) and artifacts):
+        return None
+    return ("the scope lists neither a target nor an artifact, so no call could name anything; list at least one entry "
+            "under targets or under artifacts")
 
 
 def _count(n: int) -> str:
@@ -1089,15 +1180,17 @@ def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner
     anything is signed, asked or written, as verify refuses it. So is one
     with a time Knight cannot read (time_problem), one
     whose campaign block is unsound (campaign_problem), one with an unsound
-    brief (brief_problem) or obtain block (obtain_problem), and one whose text could pass for a part of the
-    summary its signer reads (separator_problem), which verify does not refuse.
+    brief (brief_problem) or obtain block (obtain_problem), one with a repeated or client_letter artifact
+    (artifacts_problem), one that lists neither a target nor an artifact (subjects_problem), and one whose text could
+    pass for a part of the summary its signer reads (separator_problem), which verify does not refuse.
     """
     doc = load(scope_path)
     document = canonical_bytes(doc)
     # After canonical_bytes, which refuses a value that is not plain JSON, so the reason's ids are plain JSON too.
     duplicate = (time_problem(doc) or ai_endpoint_problem(doc) or mcp_server_problem(doc) or api_definition_problem(doc)
                  or account_problem(doc) or access_control_problem(doc) or campaign_problem(doc) or brief_problem(doc)
-                 or obtain_problem(doc) or separator_problem(doc) or tripwire_problem(doc))
+                 or obtain_problem(doc) or artifacts_problem(doc) or subjects_problem(doc) or separator_problem(doc)
+                 or tripwire_problem(doc))
     if duplicate is not None:
         raise ScopeError(f"{scope_path}: {duplicate}")
     # Imported here: audit imports approval, which imports this module.
@@ -2021,7 +2114,7 @@ def verify(scope_path: Path, public_key_path: Path, read_only: bool = False, exp
     them would have written, it raises Unrecorded once every check has passed, naming what is missing and RECORDS.
 
     `expected` is the hash `--expect-scope` names, the one decision.scope_sha256 gives (the SHA-256 of the signed
-    fields' canonical bytes). It is compared once the signature, the schema, the endpoint, campaign, brief and obtain checks and the
+    fields' canonical bytes). It is compared once the signature, the schema, the endpoint, campaign, brief, obtain, artifacts and subjects checks and the
     authorization block have passed, and before the passkey half writes anything: a scope signed under
     another hash is refused there with ANOTHER_SCOPE and both hashes, in this one read of the file, so a scope that is not the expected one
     leaves no passkey state, and a scope swapped in after this read is never the one the caller acts on.
@@ -2056,7 +2149,7 @@ def verify(scope_path: Path, public_key_path: Path, read_only: bool = False, exp
         raise ScopeError(f"{scope_path} does not match the scope schema: {shown}")
     duplicate = (time_problem(scope) or ai_endpoint_problem(scope) or mcp_server_problem(scope) or api_definition_problem(scope)
                  or account_problem(scope) or access_control_problem(scope) or campaign_problem(scope) or brief_problem(scope)
-                 or obtain_problem(scope) or tripwire_problem(scope))
+                 or obtain_problem(scope) or artifacts_problem(scope) or subjects_problem(scope) or tripwire_problem(scope))
     if duplicate is not None:
         raise ScopeError(f"{scope_path}: {duplicate}")
     verified = unverified(scope)

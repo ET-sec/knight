@@ -517,7 +517,7 @@ def inputs_for(lane, tool, prof):
     fill = {"finding": "F-" + "0" * 24, "port": 80, "mcp_server_ref": "reports", "sha256": hashlib.sha256(b"").hexdigest(),
             "plant_ref": "0" * 32, "objective_ref": "reveal-config", "object_path": "/api/notes/1", "marker": "knight-lab-note-of-owner",
             "object_list": [{"object": "/api/notes/1", "marker": "knight-lab-note-of-owner"}],
-            "steps": [{"type": "open", "path": "/"}], "seed_field": "knight_seed", "paths": ["/"],
+            "steps": [{"type": "open", "path": "/"}], "seed_field": "knight_seed", "paths": ["/"], "artifact": "0" * 64,
             "workflow_steps": [{"type": "sign_in"}, {"type": "open", "path": "/"}],
             "int": 3}  # the variant's skip, the one whole number no profile gives a default
     return {k: (s["values"][0] if s["type"] == "enum" else [s["values"][0]] if s["type"] == "word_set" else fill[s["type"]]) for k, s in specs.items()
@@ -682,7 +682,9 @@ def builds_from(folder: str) -> set[str]:
 
 
 def resolves_with_nmap() -> set[str]:
-    return {golden_key(*call) for call in runnable() if "resolve_argv" not in profile.load(call[0], call[1], catalog_profile=call[2]).data}
+    """Every call with no resolve step of its own, but one that runs on no network, which looks no name up."""
+    shipped = {golden_key(*call): profile.load(call[0], call[1], catalog_profile=call[2]) for call in runnable()}
+    return {key for key, prof in shipped.items() if "resolve_argv" not in prof.data and prof.network is None}
 
 
 @pytest.mark.parametrize("folder", LOCKED_FOLDERS)
@@ -708,7 +710,7 @@ def test_a_tool_lock_edit_moves_the_exec_sha256_of_every_profile_that_builds_fro
 WRAPPER_MOVES ={"ai/canary-plant/plant", "ai/canary-plant/remove", "ai/garak/fixed-probes", "ai/garak/harmful-content", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/red_teaming", "ai/pyrit/suggest", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/origin", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/playwright/browse", "web/replay/active", "web/replay/race", "web/replay/request", "web/replay/send",
                  "web/scrapling/fetch", "web/signin/account", "web/signin/seed", "web/signin/swap", "web/signin/swaplist", "web/signin/upgrade", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/zap/active", "web/zap/api", "web/zap/baseline", "web/confirm/bearer",
                  "web/api-map/static", "web/api-map/browser", "web/stealth/crawl", "web/playwright/workflow", "web/playwright/variant", "infra/nuclei/detect",
-                 "web/param-finder/guess"}
+                 "web/param-finder/guess", "re/re-identify/identify", "re/ghidra/export", "re/rea/static"}
 
 
 def test_a_wrapper_edit_moves_the_exec_sha256_of_every_profile_that_builds_nmap_or_naabu(whole_root):
@@ -718,7 +720,7 @@ def test_a_wrapper_edit_moves_the_exec_sha256_of_every_profile_that_builds_nmap_
     append(whole_root / "sandbox/wrapper" / "main.go", "// edited\n")
     after = every_hash(whole_root)
     moved = {key for key in before if before[key] != after[key]}
-    assert moved == builds_from("nmap") | builds_from("naabu") | resolves_with_nmap()
+    assert moved == builds_from("nmap") | builds_from("naabu") | builds_from("re-identify") | builds_from("ghidra") | builds_from("rea") | resolves_with_nmap()
     assert moved == WRAPPER_MOVES
     assert all(binding._build_ref(folder, whole_root) != ref for folder, ref in built.items())
     assert {folder: binding._build_ref(folder, whole_root) for folder in kept} == kept

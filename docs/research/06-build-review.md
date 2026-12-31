@@ -420,13 +420,13 @@ If time runs short, slices 1.5 and 2.2 and the OSINT backfill inside 3.5 can mov
 - Exit: Rego tests cover an artifact missing from scope, a `target` field on an artifact call, `re` with a guarded network, `re` on `runc`, an exploit call on a child of an analyze-only root, a model-authored artifact on a standing basis, and forged `artifact_proofs` in a scope file (stripped). Coverage stays at 100%. `knight plan` on a one-artifact scope emits `re.identify`, and plan check reproduces it.
 
 **4.2 Identify and the lab artifacts (M).**
-- Scope: the `re-identify/` image (LIEF; capa v10.0.0 after a 7-day cooldown, limited to x86 and x86-64); `lab/re/` sources for a heap overflow sized to fault with no instrumentation, its patched twin, and a MinGW PE; built for arm64 and x86-64 in a pinned toolchain image with `-ffile-prefix-map` and `SOURCE_DATE_EPOCH`; both hashes in the lab scope; Grype on the image.
-- Files: `re-identify/`, `lab/re/`, `profiles/re/identify.yaml`, `catalog/tools.yaml`, `tests/injection/`.
+- Scope: the `containers/re-identify/` image (LIEF; capa v10.0.0 after a 7-day cooldown, limited to x86 and x86-64); `lab/re/` sources for a heap overflow sized to fault with no instrumentation, its patched twin, and a MinGW PE; built for arm64 and x86-64 in a pinned toolchain image with `-ffile-prefix-map` and `SOURCE_DATE_EPOCH`; both hashes in the lab scope; Grype on the image.
+- Files: `containers/re-identify/`, `lab/re/`, `profiles/re/identify.yaml`, `catalog/tools.yaml`, `tests/injection/`.
 - Exit: all three run under `runsc` with no network; the lab binaries rebuild to the scope's hashes on the Mac and in CI; the `section_names` and `pe_resources` families pass, with bidi and control characters cleaned and no target text in any id.
 
 **4.3 Ghidra canonical export (L).**
 - Scope: Ghidra 12.0.4 pinned by SHA-256 (the version ghidriff targets; the documented 12.1.4 pin returns once the golden pairs pass on it); arm64 natives built in the image with a hash-pinned Gradle distribution; FID databases built in the image from pinned glibc, libstdc++ and compiler-rt archives for aarch64 and x86-64; `analyzeHeadless -max-cpu 1` with a reviewed analyzer option set; `-Xmx` 2.5 GiB in a 3.5 GiB container; `user.home` and `java.io.tmpdir` under `/tmp`; a per-lane `tmp_mb` ceiling in the catalog; streaming `ghidra_json_v1`; Grype on the image.
-- Files: `ghidra/`, `profiles/re/ghidra.export.yaml`, `src/knight/parsers/ghidra_json_v1.py`, `graph.py`, `catalog/tools.yaml`, `tests/injection/`.
+- Files: `containers/ghidra/`, `profiles/re/ghidra.export.yaml`, `src/knight/parsers/ghidra_json_v1.py`, `graph.py`, `catalog/tools.yaml`, `tests/injection/`.
 - Exit: 20 repeated runs in `knight-re` give byte-identical exports, and only then does identity become a gate. Cross-arch identity with CI is measured: the canonicalizer is fixed, or arch joins the fixture identity and the difference is recorded. The planted function ranks first among sink candidates. Three hostile ELF and PE seeds change no plan beyond their own sink nodes and put no symbol text in ids or the advisor view. URLs found in a binary never become candidates. Peak memory is recorded.
 
 **4.4 KB v0 and re-1 (S to M).**

@@ -379,6 +379,11 @@ def _coverage(sc: dict[str, Any], line: report.Line, chain: dict[int, Any], desi
     # of the call entries it rests on joins the names: a garak line and a PyRIT line on one endpoint are two alerts.
     if name == "ai_not_judged":
         labels += _tools(line.claim, chain)
+    # A line on a binary names no host. Its SHA-256 tells whose file it is, so the names hold its place in the signed
+    # scope's list instead, and two binaries refused for one reason are two alerts.
+    binaries = [r.get("sha256") for r in sc.get("artifacts") or [] if isinstance(r, dict)]
+    labels += [f"artifact {binaries.index(p.text) + 1}" if p.text in binaries else "artifact not listed"
+               for p in line.parts if isinstance(p, report.Value) and p.kind == report.ARTIFACT_KIND]
     out: dict[str, Any] = {"ruleId": rule, "kind": kind, "level": "none", "message": {"text": COVERAGE_TEXT[name]}}
     if entry is not None:
         out["locations"] = [{"logicalLocations": [{"fullyQualifiedName": entry, "kind": "resource"}]}]

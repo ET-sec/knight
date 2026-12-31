@@ -77,13 +77,61 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  # The folders that build on linux/arm64 alone, each naming it in its own
+  # platform file (lab/re/toolchain), are built and scanned here, on an arm64
+  # runner, where they can be built; the check job leaves their rows to this
+  # one, and the issue job joins them to its report. A job here that failed,
+  # timed out, was cancelled or never got a runner leaves those rows
+  # `NOT SCANNED`, never clean. It holds a read-only token and writes nothing but an
+  # artifact.
+  check-arm64:
+    name: check-arm64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    permissions:
+      contents: read # check out the repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      # The build goes through Knight's images module, as the check job's does, so Knight's dependencies come too.
+      - run: |
+          pip install --require-hashes -r scripts/requirements.txt
+          pip install --require-hashes -r requirements-dev.txt
+        timeout-minutes: 4
+      - name: Install Grype for arm64 (version and checksum pinned)
+        timeout-minutes: 3
+        env:
+          VERSION: 0.122.1
+          SHA256: 819e5be3d9516432fedb7b6b56df7306c3a16607606dfc05826eefbb00e471da
+        run: |
+          curl -sSLo grype.tgz "https://github.com/anchore/grype/releases/download/v${VERSION}/grype_${VERSION}_linux_arm64.tar.gz"
+          echo "${SHA256}  grype.tgz" | sha256sum -c -
+          tar -xzf grype.tgz grype
+      - name: Build each folder that names linux/arm64 and scan it
+        timeout-minutes: 30
+        # No token in this step's environment, as in the check job's scan.
+        run: |
+          ./grype db update
+          python scripts/tool_freshness.py scan --platform linux/arm64 --grype ./grype --out freshness-arm64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freshness-arm64
+          path: freshness-arm64/
+          retention-days: 14
+          if-no-files-found: error
+
   # The only job that can write, and only to issues. It runs no third-party
   # code: it re-renders the report and calls gh. It runs whatever happened to
-  # the check job, and a check that failed, timed out or was cancelled is said
-  # on the issue instead of leaving stale content.
+  # the check jobs, and a check that failed, timed out or was cancelled is said
+  # on the issue instead of leaving stale content; a check-arm64 that did leaves
+  # its rows `NOT SCANNED` in the report.
   issue:
     name: issue
-    needs: check
+    needs: [check, check-arm64]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -100,10 +148,17 @@ jobs:
         with:
           name: freshness
           path: freshness
+      # The same for the arm64 run: a missing one leaves its rows `NOT SCANNED`, which fails the run.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: freshness-arm64
+          path: freshness-arm64
       - name: Open, update or close the one "Tool freshness" issue
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           CHECK_RESULT: ${{ needs.check.result }}
+          CHECK_ARM64_RESULT: ${{ needs.check-arm64.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: python3 scripts/tool_freshness.py issue --report freshness/report.json
+        run: python3 scripts/tool_freshness.py issue --report freshness/report.json --arm64-report freshness-arm64/report.json

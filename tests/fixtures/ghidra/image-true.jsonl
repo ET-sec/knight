@@ -1,0 +1,16 @@
+{"analysis":"in_part","artifact_sha256":"913a39cd38f353497086bcf317b12f91f93c23b51869cea763b8340b4f84cfd3","code_bytes":13242,"code_unread":9858,"error_marks":0,"fid":"off","format":"knight-ghidra-export/1","image_base":1048576,"import_lines":17,"language":"x86:LE:64:default","loader":"elf","pie":true}
+{"callers":[],"callers_dropped":0,"imports":[{"calls":1,"name":"__gmon_start__"}],"imports_dropped":0,"offset":1056768,"segment":0,"size":27}
+{"callers":[[0,1058175],[0,1058504]],"callers_dropped":0,"imports":[{"calls":1,"name":"fcntl"},{"calls":1,"name":"fflush_unlocked"}],"imports_dropped":0,"offset":1057888,"segment":0,"size":40}
+{"callers":[[0,1058049]],"callers_dropped":0,"imports":[{"calls":1,"name":"__fprintf_chk"},{"calls":1,"name":"__stack_chk_fail"},{"calls":1,"name":"dcgettext"},{"calls":1,"name":"strerror_r"}],"imports_dropped":0,"offset":1057928,"segment":0,"size":121}
+{"callers":[[0,1058175],[0,1058504]],"callers_dropped":0,"imports":[{"calls":1,"name":"__overflow"},{"calls":1,"name":"__vfprintf_chk"},{"calls":1,"name":"exit"},{"calls":1,"name":"fflush_unlocked"}],"imports_dropped":0,"offset":1058049,"segment":0,"size":116}
+{"callers":[],"callers_dropped":0,"imports":[{"calls":1,"name":"__fprintf_chk"},{"calls":1,"name":"__stack_chk_fail"}],"imports_dropped":0,"offset":1058175,"segment":0,"size":265}
+{"callers":[],"callers_dropped":0,"imports":[{"calls":2,"name":"__fprintf_chk"},{"calls":1,"name":"__stack_chk_fail"},{"calls":1,"name":"strcmp"}],"imports_dropped":0,"offset":1058504,"segment":0,"size":388}
+{"callers":[],"callers_dropped":0,"imports":[{"calls":1,"name":"__libc_start_main"}],"imports_dropped":0,"offset":1060272,"segment":0,"size":38}
+{"callers":[[0,1060432]],"callers_dropped":0,"imports":[{"calls":1,"name":"_ITM_deregisterTMCloneTable"}],"imports_dropped":0,"offset":1060320,"segment":0,"size":34}
+{"callers":[],"callers_dropped":0,"imports":[{"calls":1,"name":"_ITM_registerTMCloneTable"}],"imports_dropped":0,"offset":1060368,"segment":0,"size":51}
+{"callers":[],"callers_dropped":0,"imports":[{"calls":1,"name":"__cxa_finalize"}],"imports_dropped":0,"offset":1060432,"segment":0,"size":54}
+{"callers":[],"callers_dropped":0,"imports":[{"calls":14,"name":"__fprintf_chk"},{"calls":1,"name":"__stack_chk_fail"},{"calls":16,"name":"dcgettext"},{"calls":4,"name":"fputc_unlocked"}],"imports_dropped":0,"offset":1060736,"segment":0,"size":1823}
+{"callers":[],"callers_dropped":0,"imports":[{"calls":2,"name":"__errno_location"},{"calls":1,"name":"__fpending"},{"calls":1,"name":"fclose"}],"imports_dropped":0,"offset":1062576,"segment":0,"size":97}
+{"callers":[],"callers_dropped":0,"imports":[{"calls":1,"name":"__cxa_atexit"}],"imports_dropped":0,"offset":1069984,"segment":0,"size":18}
+{"callers":[],"callers_dropped":0,"imports":[],"imports_dropped":0,"offset":1070004,"segment":0,"size":13}
+{"functions_dropped":0,"lines":15,"sha256":"67fa602dfd778e5db2b1d7974ab140f588ca861f9415c7720813f2d8deb34700","trailer":"end"}

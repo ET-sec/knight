@@ -17,13 +17,19 @@ containers/browser-signin/ beside containers/browser/) holds no lock, and is bui
 while it is the folder a person reviewed beside that tool's own and the
 operator's yes to the tool stands (`second_refusal`). The egress guard is built the same way as Knight's own folders. Each image is looked up and
 built on the daemon the caller names (daemons.py), the one its containers
-will run on. A plain build never runs on knight-re, and no image is made
-there yet: `bake`, which has no caller until a later change wires one in,
-will make those images from a Dockerfile that only copies files the folder
+will run on. A plain build never runs on knight-re or on knight-net: the
+images a call there runs are made on the lanes daemon, saved by `knight re
+images export` or `knight net images export` with a manifest of each tar's
+SHA-256 and image id, and loaded by the VM wrapper's build phase, which
+checks each tar against its line first. On knight-re `ready` uses such an
+image only when the id knight-re gives its tag is the one the export
+recorded, read from the manifest on the Mac, which the guest cannot write.
+`bake`, which has no caller until a later change wires one in, will make
+images on knight-re from a Dockerfile that only copies files the folder
 hash covers onto a base already on the daemon, so the build has nothing to
 run and nothing to fetch.
 
-The folders in WRAPPED, naabu, nmap and zap-active, carry the
+The folders in WRAPPED, ghidra, naabu, nmap, re-identify, rea and zap-active, carry the
 in-image wrapper: their hash covers the wrapper tree under wrapper/ beside
 the folder's own files, and `stage_wrapper` copies that tree into the build
 context, so an edit to the wrapper gives each of those images a new tag. `bake` copies the folder alone and
@@ -73,7 +79,10 @@ FOLDER = layout.NAME
 # from its own files alone.
 # zap-active joined for ZAP's API scan, zap.api, the one profile of that image that declares an output manifest;
 # its active scan declares none and still runs unwrapped.
-WRAPPED = ("naabu", "nmap", "zap-active")
+# re-identify joined because the wrapper is what hands a tool its input bodies on standard input, and that is the only
+# way its reader takes a binary. ghidra joined for the same reason, for its
+# export entry, and rea for Knight's driver of REA.
+WRAPPED = ("ghidra", "naabu", "nmap", "re-identify", "rea", "zap-active")
 # The wrapper tree's short name (layout.place says where it stands), and its path in a build context.
 WRAPPER_TREE = "wrapper"
 # The build folders whose image takes files held in another folder: each row is (the file's name in the build
@@ -427,8 +436,10 @@ def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound:
     supply.install passes them, once the verified fetch has kept each one (`_place_artifacts`). With none, nothing is
     added to the copy.
 
-    On knight-re every build is refused: `bake` is the path that will make images there, and nothing calls it yet, so
-    `ensure` and `ready` make no image on knight-re until a caller is wired.
+    On knight-re nothing is built, an install's build included, and `bake` still has no caller: its images are made
+    on the lanes daemon, exported by `knight re images export` and loaded by sandbox/vm/knight-re.sh build. An image there is
+    used only as `_re_loaded` holds it: named in knight-re's manifest, with the id that manifest records for it and the
+    folder hash in its label. Every other answer refuses before anything is built.
 
     On knight-net every build is refused too, an install's included, before Docker is asked anything that builds
     (decision 0020, as amended): its images are made on the lanes daemon, exported by `knight net images export` and
@@ -436,9 +447,8 @@ def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound:
     """
     if installing and daemon.on_knight_net:
         raise ImageError(_net_refusal(name))
-    if daemon.on_knight_re:
-        # BuildKit fetches whatever token URL a hostile registry names, and VM root controls knight-re's daemon.
-        raise ImageError("plain image builds on knight-re are refused, and no image is made there until the bake path has a caller; docs/runtime.md section 7")
+    if installing and daemon.on_knight_re:
+        raise ImageError(_re_refusal(name, "an install builds its image, and nothing is built on knight-re"))
     full = source_sha256(name, root, lock=lock)
     if bound is not None and build_ref(name, full) != bound:
         raise SourceMoved(f"build folder {name} changed after the call's exec_sha256 was taken: it hashes to {full[:12]} now, and the call is bound to {bound}; nothing was built or run, so run the call again, and sign it again if it needs a signature")
@@ -446,6 +456,10 @@ def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound:
     unasked = second_refusal(name, root, full)
     if unasked is not None:
         raise NotInstalled(unasked)
+    if daemon.on_knight_re:
+        # BuildKit fetches whatever token URL a hostile registry names, and VM root controls knight-re's daemon, so a
+        # missing or changed image there is refused and never built.
+        return _re_loaded(name, root, full, wanted, daemon=daemon)
     if not installing and third_party(name, root):
         # Only knight tools install builds this image, from the artifacts its verified fetch keeps; a call, a scan or a
         # build here would make it from the checkout with no consent, so the daemon is only asked for the tag's id.
@@ -467,6 +481,52 @@ def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound:
 def _net_refusal(name: str) -> str:
     """Why an image named for build folder `name` is not built on knight-net, and where its images come from."""
     return f"image builds on knight-net are refused: its images come from knight net images export on the lanes daemon, loaded by sandbox/vm/knight-net.sh build (decision 0020, as amended); {name} was not built there"
+
+
+# How knight-re gets an image again: build loads it on an instance that has run no call, and a used one refuses build.
+RE_RELOAD = ("; run knight re images export, then sandbox/vm/knight-re.sh build on a knight-re that has run no call, "
+             "or delete, create and build on one that has")
+
+
+def _re_refusal(name: str, why: str) -> str:
+    """Why build folder `name`'s image is not used on knight-re, with where knight-re's images come from."""
+    return (f"image builds on knight-re are refused: its images come from knight re images export on the lanes daemon, "
+            f"loaded by sandbox/vm/knight-re.sh build; {name} cannot be used there: {why}")
+
+
+def _re_loaded(name: str, root: Path | None, full: str, wanted: str, *, daemon: daemons.Daemon) -> str:
+    """`wanted` when knight-re holds it as knight re images export saved it, else ImageError; nothing is ever built.
+
+    The manifest is read first, on the Mac, before knight-re is asked anything: it must name `wanted`'s tar, so an
+    image exported from another state of the folder is refused without a question to the guest. Then knight-re must
+    give `wanted` the id that line records, and the folder hash in its `knight.src` label. Both are the daemon's own
+    word, as every image id Knight records is (known-gaps.md); the id is what the Mac recorded before the guest held it.
+    A third-party folder's image is held to its install record too (supply.installed_refusal), with the id knight-re
+    gives it, so a tool installed with no consent at this hash never runs there either.
+    """
+    try:
+        rows = read_re_manifest()
+    except ImageError as exc:
+        raise ImageError(_re_refusal(name, str(exc))) from exc
+    file = _net_file(wanted)
+    recorded = [image for _, tar, image in rows if tar == file]
+    if not recorded:
+        raise ImageError(_re_refusal(name, f"knight-re's manifest names no {file} for {wanted}{RE_RELOAD}"))
+    if len(recorded) > 1:
+        # The export writes each tar once; two lines for one tar leave no one id to hold knight-re to.
+        raise ImageError(_re_refusal(name, f"knight-re's manifest names {file} {len(recorded)} times{RE_RELOAD}"))
+    found = image_id(wanted, daemon=daemon)
+    if found is None:
+        raise ImageError(_re_refusal(name, f"{wanted} is not on knight-re{RE_RELOAD}"))
+    if found != recorded[0]:
+        raise ImageError(_re_refusal(name, f"{wanted} is {found[:19]} on knight-re, and knight re images export recorded {recorded[0][:19]}{RE_RELOAD}"))
+    if not _labelled(wanted, full, daemon=daemon):
+        raise ImageError(_re_refusal(name, f"{wanted} on knight-re does not carry its folder hash in its knight.src label{RE_RELOAD}"))
+    if third_party(name, root):
+        why = supply.installed_refusal(build_ref(name, full), found, root)
+        if why is not None:
+            raise NotInstalled(why)
+    return wanted
 
 
 class BuildCut(ImageError):
@@ -1328,13 +1388,57 @@ def build_lab_image(name: str, root: Path | None = None, *, daemon: daemons.Daem
     return ref
 
 
+# --- the images knight-re loads ---------------------------------------------------------
+# knight-re builds nothing either, so its images take knight-net's road: made ready on the lanes daemon, saved by
+# `knight re images export` into knight-re-images beside LIMA_HOME, with a manifest in knight-net's form, and loaded by
+# sandbox/vm/knight-re.sh build with knight-net's load, word for word but for the names. The words each VM's refusals use.
+VM_WORDS = {
+    "knight-net": ("knight net images export", "sandbox/vm/knight-net.sh build"),
+    "knight-re": ("knight re images export", "sandbox/vm/knight-re.sh build"),
+}
+
+
+def re_images(root: Path | None = None) -> list[tuple[str, str]]:
+    """Every image a call on knight-re can run: ("build", folder) for each reverse engineering profile's, once each, in
+    the order of the profile files. ImageError for a profile that names a pinned image, which profile.validate refuses
+    first (milestone M7): a pinned image is used by its
+    registry digest, and nothing shows yet that knight-re's daemon keeps that digest for an image it loaded from a tar
+    (docs/runtime.md, section 9). No egress guard and no holder: a reverse engineering call has no network, and how
+    its memory verdict is told on knight-re is set by the maintainer."""
+    # Imported here, as net_images imports it: profile is read only for the export.
+    from knight import profile
+
+    found: list[tuple[str, str]] = []
+    folder = (root or repo_root()) / "profiles" / "re"
+    for path in sorted(folder.glob("*.yaml")):
+        tool, _, rest = path.name.removesuffix(".yaml").partition(".")
+        prof = profile.load("re", tool, root, rest or None)
+        if "build" not in prof.data:
+            raise ImageError(f"profiles/re/{path.name} names a pinned image, and only images Knight builds from a folder reach knight-re")
+        entry = ("build", prof.data["build"])
+        if entry not in found:
+            found.append(entry)
+    return found
+
+
 def net_images_folder() -> Path:
     """Where `knight net images export` writes by default and sandbox/vm/knight-net.sh build reads: beside LIMA_HOME, in its
     resolved parent, as the load derives it, since Lima reads every folder under LIMA_HOME as an instance. ImageError,
     naming the folder, when that parent is /, missing, not the user's own or writable by its group or by everyone, as
     the load refuses it."""
+    return _images_folder("knight-net")
+
+
+def re_images_folder() -> Path:
+    """Where `knight re images export` writes by default and sandbox/vm/knight-re.sh build reads, knight-re-images beside
+    LIMA_HOME, refused as `net_images_folder` refuses knight-net's."""
+    return _images_folder("knight-re")
+
+
+def _images_folder(vm: str) -> Path:
+    """`<vm>-images` in LIMA_HOME's resolved parent, or ImageError naming it when that parent may not hold it."""
     parent = confine.lima_home().resolve().parent
-    folder = parent / "knight-net-images"
+    folder = parent / f"{vm}-images"
     problem = _parent_problem(parent)
     if problem:
         raise ImageError(f"{folder} is refused: {problem}")
@@ -1436,20 +1540,44 @@ def net_refs(root: Path | None = None, lab: bool | None = None) -> dict[str, str
     """The tar file name `export_net` gives each image of `net_images`, and the image it holds as a call names it: a
     build folder's tag at the hash its folder and the machine lock give now, as `ensure` names it, and a pinned image's
     reference. No daemon is asked, so doctor maps knight-net's manifest back to the images a call runs."""
-    refs: dict[str, str] = {}
-    for kind, name in net_images(root, lab):
+    return {file: ref for file, (ref, _) in _ref_rows(net_images(root, lab), root).items()}
+
+
+def re_refs(root: Path | None = None) -> dict[str, str]:
+    """`net_refs` for knight-re: the tar file name `export_re` gives each image of `re_images`, and the tag a call names
+    it by (milestone M7), so doctor's re images row maps knight-re's manifest back to the images a call runs."""
+    return {file: ref for file, (ref, _) in re_ref_rows(root).items()}
+
+
+def re_ref_rows(root: Path | None = None) -> dict[str, tuple[str, str]]:
+    """`re_refs`, each tag with how exec_sha256 names its image (build_ref): what a tool of others' install record is
+    held to (supply.installed_refusal), as `_re_loaded` holds a call's own image."""
+    rows: dict[str, tuple[str, str]] = {}
+    for file, (ref, bound) in _ref_rows(re_images(root), root).items():
+        if bound is None:
+            # re_images names build folders alone; a pinned image is refused there first.
+            raise ImageError(f"{ref} is a pinned image, and only images Knight builds from a folder reach knight-re")
+        rows[file] = (ref, bound)
+    return rows
+
+
+def _ref_rows(listed: list[tuple[str, str]], root: Path | None) -> dict[str, tuple[str, str | None]]:
+    """Each image of `listed` by the tar file name the export gives it: the tag a call names it by, and for a build
+    folder its build_ref (None for a pinned image or a lab image), with no daemon asked."""
+    rows: dict[str, tuple[str, str | None]] = {}
+    for kind, name in listed:
         if kind == "build":
             try:
                 lock = supply.effective_lock(name, root)
             except supply.LockError as exc:
                 raise NotInstalled(supply.untrusted(exc)) from exc
-            ref = f"knight-{name}:{source_sha256(name, root, lock=lock)[:16]}"
+            full = source_sha256(name, root, lock=lock)
+            rows[_net_file(f"knight-{name}:{full[:16]}")] = (f"knight-{name}:{full[:16]}", build_ref(name, full))
         elif kind == "lab":
-            ref = lab_ref(name)
+            rows[_net_file(lab_ref(name))] = (lab_ref(name), None)
         else:
-            ref = name
-        refs[_net_file(ref)] = ref
-    return refs
+            rows[_net_file(name)] = (name, None)
+    return rows
 
 
 def read_net_manifest(folder: Path | None = None) -> list[tuple[str, str, str]]:
@@ -1457,14 +1585,25 @@ def read_net_manifest(folder: Path | None = None) -> list[tuple[str, str, str]]:
     ImageError when the folder is a link, not a folder or not only the operator's, when the manifest is missing,
     empty, or holds a line the load would refuse, and when the manifest or a tar it names that is there is a link, not
     the operator's or writable by its group or by everyone. A tar that is not there is left to the load."""
-    folder = folder or net_images_folder()
+    return _read_manifest(folder or net_images_folder(), "knight-net")
+
+
+def read_re_manifest(folder: Path | None = None) -> list[tuple[str, str, str]]:
+    """Each line of knight-re's manifest, read and refused as `read_net_manifest` reads knight-net's, since
+    sandbox/vm/knight-re.sh load is knight-net's load under knight-re's names."""
+    return _read_manifest(folder or re_images_folder(), "knight-re")
+
+
+def _read_manifest(folder: Path, vm: str) -> list[tuple[str, str, str]]:
+    """The manifest in `folder` as `read_net_manifest` says, its refusals naming `vm`'s export and build."""
+    command, build = VM_WORDS[vm]
     if os.path.lexists(folder):
         problem = _folder_problem(folder)
         if problem:
             raise ImageError(f"{folder} is refused: {problem}")
     manifest = folder / NET_MANIFEST
     if not manifest.is_symlink() and not manifest.is_file():
-        raise ImageError(f"{manifest} is missing; run knight net images export, then sandbox/vm/knight-net.sh build")
+        raise ImageError(f"{manifest} is missing; run {command}, then {build}")
     problem = _file_problem(manifest)
     if problem:
         raise ImageError(f"{manifest} is refused: {problem}")
@@ -1477,14 +1616,14 @@ def read_net_manifest(folder: Path | None = None) -> list[tuple[str, str, str]]:
         fields = line.split()
         if (len(fields) != 3 or not re.fullmatch(r"[0-9a-f]{64}", fields[0]) or not NET_TAR.fullmatch(fields[1])
                 or not re.fullmatch(r"sha256:[0-9a-f]{64}", fields[2])):
-            raise ImageError(f"{manifest} holds a line sandbox/vm/knight-net.sh build refuses: {(parse.clean(line) or '')[:120]!r}")
+            raise ImageError(f"{manifest} holds a line {build} refuses: {(parse.clean(line) or '')[:120]!r}")
         tar = folder / fields[1]
         problem = _file_problem(tar) if os.path.lexists(tar) else None
         if problem:
             raise ImageError(f"{tar} is refused: {problem}")
         rows.append((fields[0], fields[1], fields[2]))
     if not rows:
-        raise ImageError(f"{manifest} names no image; run knight net images export, then sandbox/vm/knight-net.sh build")
+        raise ImageError(f"{manifest} names no image; run {command}, then {build}")
     return rows
 
 
@@ -1500,25 +1639,41 @@ def export_net(folder: Path | None = None, *, daemon: daemons.Daemon, root: Path
     broken instance, checked again once the folder is made, for a LIMA_HOME it cannot read, and for a folder that is
     a link, not a folder, or not only the operator's to write.
     """
+    return _export_images("knight-net", folder, daemon=daemon, root=root)
+
+
+def export_re(folder: Path | None = None, *, daemon: daemons.Daemon, root: Path | None = None) -> list[NetRow]:
+    """Save every image of `re_images` from the lanes `daemon` into `folder`, by default knight-re-images beside
+    LIMA_HOME, then write its manifest; the rows. Made ready, saved and refused as `export_net` does for knight-net,
+    and refused, writing nothing, while no reverse engineering profile names an image."""
+    return _export_images("knight-re", folder, daemon=daemon, root=root)
+
+
+def _export_images(vm: str, folder: Path | None, *, daemon: daemons.Daemon, root: Path | None) -> list[NetRow]:
+    """`export_net` for `vm`, knight-net or knight-re: its image list, its default folder and its command's words."""
     # Imported here: paths imports anchor, which the image functions above never need.
     from knight import paths
 
+    command = VM_WORDS[vm][0]
     if daemon.on_knight_net or daemon.on_knight_re:
-        raise ImageError(f"knight net images export runs on the lanes daemon only, not {daemon.name} at {daemon.host}")
-    folder = folder or net_images_folder()
+        raise ImageError(f"{command} runs on the lanes daemon only, not {daemon.name} at {daemon.host}")
+    folder = folder or _images_folder(vm)
     home = confine.lima_home().resolve()
     inside = f"{folder} is inside LIMA_HOME {home}, where Lima reads every folder as an instance; name a folder outside it"
     if _inside(folder, home):
         raise ImageError(inside)
+    listed = net_images(root) if vm == "knight-net" else re_images(root)
+    if not listed and vm == "knight-re":
+        raise ImageError(f"no profile names an image a {vm} call runs, so {command} has nothing to save; nothing was written")
     wanted: list[str] = []
-    for kind, name in net_images(root):
+    for kind, name in listed:
         if kind == "build":
             wanted.append(ensure(name, root, daemon=daemon))
         elif kind == "lab":
             # Built here, on the lanes daemon, from its lab folder; knight-net itself builds nothing.
             wanted.append(build_lab_image(name, root, daemon=daemon))
         elif image_id(name, daemon=daemon) is None:
-            raise ImageError(f"{name} is not on the lanes daemon {daemon.name}, and knight net images export pulls nothing; pull it at its digest first")
+            raise ImageError(f"{name} is not on the lanes daemon {daemon.name}, and {command} pulls nothing; pull it at its digest first")
         else:
             wanted.append(name)
     if folder.is_symlink():

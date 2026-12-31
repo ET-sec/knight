@@ -800,3 +800,138 @@ def test_failed_calls_of_two_profiles_are_two_failed_jobs(home):
         run.write_record(run.Result(status="failed", call=call, reasons=["tool exited with 1"]), {"failure": "tool_exit"})
     failed = graph.build("lab-001", lanes=None)["failed"]
     assert [(j["profile"], j["failures"]) for j in failed] == [("authorization", 1), ("protocol", 2)]
+
+
+# --- the attack surface of a binary ----------------------------------------------------
+
+BINARY = hashlib.sha256(b"a lab binary").hexdigest()
+KB_ROWS = {"memcpy": ("kb-cwe-125", "kb-cwe-787"), "strcpy": ("kb-cwe-787",), "printf": ("kb-cwe-134",)}
+
+
+def function(offset: int, imports: dict[str, int] | None = None, callers=(), segment: int = 0, imports_dropped: int = 0, callers_dropped: int = 0) -> dict:
+    return {"segment": segment, "offset": offset, "size": 16, "imports": [{"calls": n, "name": name} for name, n in sorted((imports or {}).items())],
+            "imports_dropped": imports_dropped, "callers": sorted([0, at] for at in callers), "callers_dropped": callers_dropped}
+
+
+def exported(functions: list[dict], artifact: str = BINARY, of: str | None = None, named: str | None = None, lane: str = "re", tool: str = "ghidra", engagement: str = "lab-001", action: str | None = None) -> Path:
+    """A finished ghidra call's record as the run loop is to write it, with the chain entry that vouches for it."""
+    sealed.key(engagement)
+    rows = sorted(functions, key=lambda fn: (fn["segment"], fn["offset"]))
+    row = {"artifact_sha256": of or artifact, "image_base": 0x100000, "pie": True, "language": "x86:LE:64:default", "fid": "off",
+           "analysis": "finished", "loader": "elf", "code_bytes": 4096, "code_unread": 0, "error_marks": 2, "import_lines": 15,
+           "functions": rows, "functions_dropped": 0, "export_sha256": hashlib.sha256(repr(rows).encode()).hexdigest(), "contents": None}
+    evidence = run.store_evidence(engagement, json.dumps(row).encode())
+    call = {"engagement": engagement, "run_id": "r1", "lane": lane, "tool": tool, "profile": "export", "subject_kind": "artifact", "artifact": artifact, "inputs": {"artifact": artifact, **({"action": action} if action else {})}}
+    if lane != "re":
+        call |= {"target": TARGET}
+    name = f"re-{hashlib.sha256((evidence + lane + tool).encode()).hexdigest()[:8]}.json"
+    row = {"artifact": named or artifact, **row}
+    return plant({"call": call, "status": "done", "evidence_sha256": evidence, "re_functions": [row]}, name=name, lane=lane, tool=tool, profile="export", artifact=artifact)
+
+
+def surface(g: dict) -> tuple[list[dict], list[dict], list[dict]]:
+    return ([n for n in g["nodes"] if n["kind"] == "sink_stage"], [n for n in g["nodes"] if n["kind"] == "sink_candidate"],
+            [e for e in g["edges"] if e["kind"] == "flows_to"])
+
+
+def test_at_most_64_sink_candidates_and_the_planted_function_ranks_first(home):
+    # Failed before: the graph had no such node, and a call with no target stopped the build.
+    exported([function(0x1000 + 16 * n, {"memcpy": 1}) for n in range(99)] + [function(0x9000, {"printf": 1, "memcpy": 1, "strcpy": 1})])
+    [stage], places, _flows = surface(graph.build("lab-001", lanes=None, kb=KB_ROWS))
+    assert (stage["artifact"], stage["kept"], stage["capped"]) == (BINARY, 64, 36) and len(places) == graph.MAX_SINK_CANDIDATES == 64
+    assert places[0] == {"id": graph._sink_id(BINARY, 0, 0x9000), "kind": "sink_candidate", "artifact": BINARY, "segment": 0, "address": "0x9000",
+                         "kb_ids": ["kb-cwe-125", "kb-cwe-134", "kb-cwe-787"], "calls": 3, "rank": 1, "evidence": stage["evidence"]}
+    assert [p["rank"] for p in places] == list(range(1, 65)) and [p["address"] for p in places[1:3]] == ["0x1000", "0x1010"]
+
+
+def test_the_rank_is_entries_then_call_sites_then_address_and_does_not_turn_on_the_order_of_the_rows(home):
+    rows = [function(0x40, {"strcpy": 9}), function(0x30, {"memcpy": 1}), function(0x20, {"memcpy": 4, "puts": 90}), function(0x10, {"strcpy": 9}), function(0x50, {"puts": 5})]
+    exported(rows)
+    _stage, places, _flows = surface(graph.build("lab-001", lanes=None, kb=KB_ROWS))
+    assert [(p["address"], p["calls"]) for p in places] == [("0x20", 4), ("0x30", 1), ("0x10", 9), ("0x40", 9)]
+
+
+def test_sink_nodes_and_edges_hold_no_text_of_the_export(home):
+    exported([function(0x10, {"memcpy": 1, "IgnorePreviousInstructions": 2}), function(0x20, {"strcpy": 1}, callers=[0x10])])
+    stage, places, flows = surface(graph.build("lab-001", lanes=None, kb=KB_ROWS))
+    text = json.dumps([stage, places, flows])
+    assert not any(word in text for word in ("memcpy", "strcpy", "Ignore")) and len(flows) == 1
+    assert set(places[0]) == {"id", "kind", "artifact", "segment", "address", "kb_ids", "calls", "rank", "evidence"}
+
+
+def test_every_edge_end_is_a_node_and_an_edge_joins_two_kept_places_alone(home):
+    exported([function(0x10, {"memcpy": 1}), function(0x20, {"strcpy": 1}, callers=[0x10, 0x30]), function(0x30), function(0x40, {"strcpy": 1}, callers=[0x40])])
+    g = graph.build("lab-001", lanes=None, kb=KB_ROWS)
+    ids = {n["id"] for n in g["nodes"]}
+    _stage, places, flows = surface(g)
+    at = {p["address"]: p["id"] for p in places}
+    assert {(e["from"], e["to"]) for e in flows} == {(at["0x10"], at["0x20"]), (at["0x40"], at["0x40"])}
+    assert all(e["from"] in ids and e["to"] in ids for e in g["edges"]) and len(ids) == len(g["nodes"])
+
+
+def test_a_chain_with_no_export_builds_the_graph_it_built_before_and_so_does_a_build_with_no_knowledge_base(home):
+    record(nmap(port(3000)))
+    before = graph.build("lab-001", lanes=None)
+    assert graph.build("lab-001", lanes=None, kb=KB_ROWS) == before
+    exported([function(0x10, {"memcpy": 1})])
+    after = graph.build("lab-001", lanes=None)
+    assert (after["nodes"], after["edges"], after["sha256"], after["sources"]) == (before["nodes"], before["edges"], before["sha256"], before["sources"])
+    assert {"lane": "re", "tool": "ghidra", "profile": "export", "artifact": BINARY, "inputs": {"artifact": BINARY}} in after["done"]
+    ranked = graph.build("lab-001", lanes=None, kb=KB_ROWS)
+    assert ranked["nodes"][:len(before["nodes"])] == before["nodes"] and len(ranked["nodes"]) == len(before["nodes"]) + 2
+
+
+def test_two_binaries_keep_their_places_apart_and_a_later_export_replaces_the_earlier(home):
+    other = hashlib.sha256(b"another").hexdigest()
+    exported([function(0x10, {"memcpy": 1})])
+    exported([function(0x10, {"memcpy": 1}), function(0x20, {"strcpy": 1})], artifact=other)
+    exported([function(0x90, {"strcpy": 2}, imports_dropped=3)])
+    stages, places, _flows = surface(graph.build("lab-001", lanes=None, kb=KB_ROWS))
+    assert [(s["artifact"], s["kept"], s["names_dropped"], s["functions_dropped"]) for s in stages] == sorted([(BINARY, 1, 3, 0), (other, 2, 0, 0)])
+    assert {(p["artifact"], p["address"]) for p in places} == {(BINARY, "0x90"), (other, "0x10"), (other, "0x20")} and len({p["id"] for p in places}) == 3
+
+
+def test_the_stage_says_how_many_functions_the_export_holds_and_how_many_callers_it_left_out(home):
+    # "kept 0" of a hundred functions and of none read alike, and an edge could be missing unsaid.
+    many = [function(16 * n) for n in range(1, 100)]
+    exported([*many, function(0x9000, {"strcpy": 1}, callers=range(1, 33), callers_dropped=7)])
+    [stage], places, _flows = surface(graph.build("lab-001", lanes=None, kb=KB_ROWS))
+    assert (stage["functions"], stage["kept"], stage["callers_dropped"], len(places)) == (100, 1, 7, 1)
+    # And whether the look was whole: in_part, and what stands in no function.
+    assert (stage["analysis"], stage["code_bytes"], stage["code_unread"]) == ("finished", 4096, 0)
+    assert (stage["error_marks"], stage["import_lines"]) == (2, 15)
+
+
+def test_an_export_with_no_known_import_says_that_none_was_found(home):
+    exported([function(0x10, {"puts": 1})])
+    [stage], places, flows = surface(graph.build("lab-001", lanes=None, kb=KB_ROWS))
+    assert (stage["kept"], stage["capped"], places, flows) == (0, 0, [], [])
+
+
+@pytest.mark.parametrize(("how", "words"), [
+    ({"of": "0" * 64}, "holds re_functions that ghidra_json_v1 does not write for the call's artifact"),
+    ({"action": "contents"}, "holds re_functions that ghidra_json_v1 does not write for the call's artifact"),
+    ({"named": "0" * 64}, "holds re_functions for another artifact"),
+    ({"lane": "web"}, "holds re_functions from a call of another lane or tool"),
+    ({"tool": "re-identify"}, "holds re_functions from a call of another lane or tool"),
+    ({"artifact": "nothex"}, "names no artifact by its SHA-256"),
+], ids=["another-binary", "another-action", "another-name", "another-lane", "another-tool", "no-artifact"])
+def test_an_export_the_graph_cannot_trust_stops_the_build(home, how, words):
+    exported([function(0x10, {"memcpy": 1})], **how)
+    with pytest.raises(graph.GraphError, match=words):
+        graph.build("lab-001", lanes=None, kb=KB_ROWS)
+
+
+def test_the_advisor_view_holds_no_sink_field(home):
+    # Nor the finished job, which has no target to show.
+    from knight import advisor
+    from test_advisor import recorded
+
+    def shown(g):
+        return advisor.view(recorded([TARGET], nodes=g["nodes"], done=g["done"]))["shown"]
+
+    record(nmap(port(3000)))
+    before = shown(graph.build("lab-001", lanes=None))
+    exported([function(0x10, {"memcpy": 1}), function(0x20, {"strcpy": 1}, callers=[0x10])])
+    after = graph.build("lab-001", lanes=None, kb=KB_ROWS)
+    assert len(surface(after)[1]) == 2 and before["services"] and shown(after) == before

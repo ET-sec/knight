@@ -922,7 +922,7 @@ def endless_empty(cursor):
 
 # Each shape a hostile server can page tools/list in, and none of them gives a clean list: the client raises, inspect
 # answers with the server's error, and section 7 says the server was not judged.
-HOSTILE = {
+HOSTILE_PAGES = {
     "past the tool bound over pages": lambda c: chain([tool(n) for n in range(200)], [tool(n) for n in range(200, 400)])(c),
     "past the tool bound on one page": lambda c: ([tool(n) for n in range(258)], None),
     "endless chain": endless,
@@ -935,9 +935,9 @@ HOSTILE = {
 }
 
 
-@pytest.mark.parametrize("shape", sorted(HOSTILE))
+@pytest.mark.parametrize("shape", sorted(HOSTILE_PAGES))
 def test_a_hostile_tools_list_raises_and_never_gives_a_clean_or_partial_list(shape, client, monkeypatch):
-    server = Server({"tools": HOSTILE[shape]})
+    server = Server({"tools": HOSTILE_PAGES[shape]})
     with pytest.raises(client.ListPastBound):
         inspected(client, monkeypatch, server)
     # Knight's parser reads at most parse.INSPECT_TOOLS tools of a server; one more lets it see the cap passed.
@@ -951,7 +951,7 @@ def test_a_hostile_tools_list_raises_and_never_gives_a_clean_or_partial_list(sha
 def test_a_hostile_prompt_or_resource_list_raises_too(shape, field, client, monkeypatch):
     # Upstream logs a failed prompt or resource list and goes on; a list past Knight's bound is never taken as read.
     with pytest.raises(client.ListPastBound):
-        inspected(client, monkeypatch, Server({field: HOSTILE[shape]}))
+        inspected(client, monkeypatch, Server({field: HOSTILE_PAGES[shape]}))
 
 
 def test_the_patched_client_asks_tools_list_of_a_server_that_advertised_no_tools(client, monkeypatch):

@@ -996,6 +996,21 @@ def test_the_injection_scope_window_is_checked_like_the_example_scope(tmp_path, 
     assert not any(m.startswith(INJECTION_SCOPE) for m in (warnings if strict else errors))
 
 
+def test_the_reverse_engineering_labs_scope_is_checked_like_the_example_scope(tmp_path):
+    # It stands in a folder of its own, since one folder holds one scope, and the check read the first folder alone.
+    mod = _module(tmp_path)
+    path = "examples/scope-re/lab-re.yaml"
+    _copy(tmp_path, ["config/schemas/scope.schema.json", INJECTION_SCOPE, path, *tracked.matching(REPO, "examples/scope/*.yaml")])
+    doc = yaml.safe_load((tmp_path / path).read_text())
+    doc["scope"]["window"] = {"start": "2025-01-01T00:00:00Z", "end": "2025-12-31T23:59:59Z"}
+    (tmp_path / path).write_text(yaml.safe_dump(doc))
+    gitrepo.init(tmp_path)
+    gitrepo.stage(tmp_path, ".")
+    errors: list[str] = []
+    mod.check_scopes(errors, [], True)
+    assert len([m for m in errors if m.startswith(path) and "window ended" in m]) == 1
+
+
 def test_an_injection_scope_git_does_not_track_is_reported(tmp_path):
     # The file is on disk but not staged, so its window would go unchecked unless the check says so.
     mod = _module(tmp_path)

@@ -125,6 +125,14 @@ def test_a_name_with_a_signed_address_nobody_called_reads_as_scanned_in_part_aft
     assert (the_target(doc_of(signed))["word"], box(doc_of(signed), None)["word"]) == ("scanned_in_part", "scanned")
 
 
+def test_a_call_on_a_binary_stands_at_no_place():
+    # A call of lane re names an artifact and no target. Failed before: it stood at a host called none.
+    module = coverage()
+    binary = module._Call(7, {"lane": "re", "tool": "ghidra", "profile": "export", "artifact": "a" * 64}, None)
+    held, stands = module._places([binary], [])
+    assert held == {} and stands == {}
+
+
 def test_the_two_words_for_a_place_left_open_differ_in_shape_and_not_by_color_alone():
     marks = {word: re.sub(r"#[0-9a-f]{6}", "", coverage()._mark(word, 0, 0)) for word in WORDS}
     assert len(set(marks.values())) == len(WORDS)

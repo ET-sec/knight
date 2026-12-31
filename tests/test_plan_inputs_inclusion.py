@@ -34,6 +34,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 from opabin import needs_opa
 
@@ -62,6 +63,9 @@ FORBIDDEN = ("knight.joust", "knight.defender", "knight.report", "knight.ci", "k
 # What a plan records as its inputs, every key of it. A key a verdict, a pull, an export or a dry run's output could
 # fill would have to be added here.
 RECORDED_KEYS = {"scope", "scope_signature", "graph", "done", "failed", "chain_head", "weights", "advisor_proposals", "exec_sha256"}
+# The one set that records a key more: re-2 ranks the places of a binary by Knight's own knowledge base (config/kb/), read from the
+# checkout. Every other set's plan holds no such key, so its hash is the one it had before re-2 (plan._kb_input refuses it).
+RECORDED_MORE = {"re-2": {plan.KB_INPUT}}
 
 
 def lab_scope(tmp_path: Path) -> tuple[Path, Path]:
@@ -164,10 +168,12 @@ def inputs(path: Path, pub: Path) -> dict[str, Any]:
     for r in RULE_SETS:
         doc = plan.make(ENGAGEMENT, path, pub, dry_run=True, rules=r)
         recorded = doc["recorded"]
-        assert set(recorded) == RECORDED_KEYS, sorted(recorded)
+        assert set(recorded) == RECORDED_KEYS | RECORDED_MORE.get(r, set()), (r, sorted(recorded))
+        # What that key holds is the checkout's files and nothing of the chain, so no call and no writer can fill it.
+        assert recorded.get(plan.KB_INPUT) == (plan._kb_read() if r in RECORDED_MORE else None)
         out[f"{r} recorded"] = recorded
         out[f"{r} recorded bytes"] = json.dumps({k: v for k, v in recorded.items() if k != "chain_head"}, sort_keys=True).encode()
-        out[f"{r} candidates"] = json.dumps({k: v for k, v in doc.items() if k in ("candidates", "skipped", "selected")}, sort_keys=True).encode()
+        out[f"{r} candidates"] = json.dumps({k: v for k, v in doc.items() if k in ("candidates", "skipped", "selected", "places")}, sort_keys=True).encode()
         out[f"{r} compute"] = json.dumps(plan.compute(recorded, r), sort_keys=True).encode()
         if r == "web-1":
             v = advisor.view(recorded)
@@ -185,8 +191,8 @@ def every_kind(real):
     """A stand-in graph reader that takes every entry kind: the real graph, then one node for each chain entry of any
     kind other than call, with the whole numbers its data holds."""
 
-    def build(engagement: str, upto: int | None = None, lanes: tuple[str, ...] | None = ("web",)) -> dict[str, Any]:
-        g = real(engagement, upto, lanes)
+    def build(engagement: str, upto: int | None = None, lanes: tuple[str, ...] | None = ("web",), **more_of: Any) -> dict[str, Any]:
+        g = real(engagement, upto, lanes, **more_of)
         _, entries = records.counted(engagement, upto)
         more = [{"id": f"entry:{e['seq']}", "kind": e["kind"], **{k: v for k, v in (e.get("data") or {}).items() if type(v) is int}}
                 for e in entries if e.get("kind") != "call"]
@@ -265,3 +271,17 @@ def test_nothing_an_agent_can_call_hands_a_verdict_an_export_the_activity_log_or
     # The control: a graph reader that takes every entry kind gives the first chain inputs the control chain lacks.
     leaked = differences(first["stand-in"], second["stand-in"])
     assert leaked and {f"{r} recorded bytes" for r in RULE_SETS} <= set(leaked), leaked
+
+
+def test_a_garak_record_filed_before_the_suffix_field_stops_a_plan_under_every_rule_set(tmp_path, home, docker):  # noqa: F811
+    # known-gaps.md says so of knight plan, and only the graph alone was asked (tests/test_graph_channels.py). Every set reads one
+    # graph of every lane, a set for binaries too, so none plans past a record its parser would not write.
+    # verify-ai-1, the one set left out of RULE_SETS here, is refused without a request to verify before any graph is read.
+    path, pub = lab_scope(tmp_path)
+    garak()
+    for r in RULE_SETS:
+        assert plan.make(ENGAGEMENT, path, pub, dry_run=True, rules=r)["rules"] == r
+    garak(run_id="g2", change=lambda rs: [{k: v for k, v in one.items() if k != "suffix"} for one in rs])
+    for r in RULE_SETS:
+        with pytest.raises(plan.PlanError, match="holds probes that garak_report_v1 does not write$"):
+            plan.make(ENGAGEMENT, path, pub, dry_run=True, rules=r)

@@ -6,9 +6,9 @@ The scope file says what an engagement may touch, when, and on whose authority. 
 
 | Item | Where |
 |------|-------|
-| Example | [examples/scope/lab.yaml](../examples/scope/lab.yaml) |
+| Example | [examples/scope/lab.yaml](../examples/scope/lab.yaml), and [examples/scope-re/lab-re.yaml](../examples/scope-re/lab-re.yaml), which lists binaries and no target |
 | JSON Schema | [config/schemas/scope.schema.json](../config/schemas/scope.schema.json) |
-| Schema check | `python scripts/check_repo.py` validates every file in `examples/scope/` against the schema on each pull request, warns when an example window ends within 60<!--fact:window_warn_days--> days, and refuses a file that sets `signature_verified` |
+| Schema check | `python scripts/check_repo.py` validates every file in `examples/scope/` and `examples/scope-re/` against the schema on each pull request, warns when an example window ends within 60<!--fact:window_warn_days--> days, and refuses a file that sets `signature_verified` |
 | Gate tests against the example | `opa test policy catalog examples/scope`. Without the directory, `opa test policy catalog` still passes but skips the example; CI loads it and checks separately that a verified lab call is allowed |
 
 ## Before you sign
@@ -79,7 +79,7 @@ Write timestamps in quotes so YAML keeps them as strings. Write each key once: a
 | `halted` | boolean | yes | Kill switch. Calls run only when it is the boolean `false`; `true`, a string, a number, null or a missing key all halt. See "Where the halt flag lives". |
 | `window.start`, `window.end` | Request for Comments (RFC) 3339 timestamp strings | yes | The engagement window. Write both in UTC with a `Z`. A time Knight cannot read, such as one with an offset of 24 hours, which the gate's own reader may take, is refused when the scope is signed and at every read (`scope.time_problem`), a standing approval's `expires` too. A scope signed before that check with such a time no longer verifies, for a report on it either: sign it again with the time written in UTC. The gate compares them with its own clock, never with a time the caller sends. A tool, or a fetch in the `osint` lane, gets at most the seconds left before `window.end` as its timeout, measured on the harness's wall clock once the tool's egress guard is up, and one killed there is recorded `halted` with the cause `window_closed`. A tool that would start after `window.end` never starts, and the call is recorded `halted` with the same cause. The tool's timer runs on its own clock, so a sleep and wake of the machine while a tool runs can shift its kill away from the window end; that has not been measured on a Mac. |
 | `authorization` | object | yes | How the scope's authority is proven. See "Authorization". |
-| `targets` | list of strings, at least one | yes | Hostnames, single IP addresses and Classless Inter-Domain Routing (CIDR) ranges in scope. ASCII only: write an internationalized name in its `xn--` form. The gate refuses a non-ASCII call target, approval target or scope entry (in `targets`, `excluded` or `flagged_decoys`, where a non-ASCII entry refuses the whole scope so an exclusion never silently stops working), because lower-casing maps some non-ASCII letters to ASCII ones, so a look-alike name could match an in-scope name while DNS resolves a different host. |
+| `targets` | list of strings, at least one unless `artifacts` lists one | yes | Hostnames, single IP addresses and Classless Inter-Domain Routing (CIDR) ranges in scope. An artifact-only scope writes `targets: []` (see "Artifacts"). ASCII only: write an internationalized name in its `xn--` form. The gate refuses a non-ASCII call target, approval target or scope entry (in `targets`, `excluded` or `flagged_decoys`, where a non-ASCII entry refuses the whole scope so an exclusion never silently stops working), because lower-casing maps some non-ASCII letters to ASCII ones, so a look-alike name could match an in-scope name while DNS resolves a different host. |
 | `excluded` | list of strings | yes | Hostnames, addresses and ranges that are refused even inside a target range. An organization, a network number, a code organization or a cloud account of the `osint` block is refused too when it stands here word for word, and like a hostname it needs a key under `resolved`, with an empty list. Only a name that reads as a hostname can be written here (letters, digits, hyphens and dots, and not digits alone): leave any other out of the `osint` block. |
 | `flagged_decoys` | list of strings | yes | Assets the client marked as decoys. A call against one is refused and the lane stops. |
 | `capture` | list of strings | no | Segments where capture class tools may run. A capture call also needs an approval. An empty or missing list means no capture. |
@@ -182,7 +182,7 @@ A signed scope shows who wrote it. It does not show that the target's owner agre
 | `well_known` | list of hostnames | `letter`, `internal` | Hosts whose owner serves a file instead of publishing a DNS record. |
 | `attested` | list of `{range, owner, statement, cloud_account}` | `letter`, `internal` | For a private, loopback, link local or carrier shared range in `targets` or behind a hostname target, the operator's statement that the letter names the range's owner, which proves the range. A public range's entry is checked against the registry over RDAP and kept as supporting evidence only (`cloud_account` names the client's account at a cloud provider the registry lists); it never proves an address. `internal` mode reads it for a loopback, link local or carrier shared address, which the free ranges do not hold. |
 | `domain_proofs`, `address_proofs` | map | `letter`, `internal` | Set by the harness after it checks the owner's proof for each target and the range of each address a call will reach. Never write them in a scope file: a value there is discarded, and the signature does not cover them. |
-| `artifact_proofs` | map | none yet | Kept for the proofs of the artifacts a call reads, which only the harness will set; no code sets it yet. A value in a scope file is discarded before the signature check and the schema check, and the signature does not cover it. |
+| `artifact_proofs` | map | `self_owned` | Set by the harness for a call that names an artifact, from the audit chain alone (`authorize.Prover.attach`, `artifacts.proofs`): how the artifact, and each one it was derived from, entered the engagement, and who wrote it. A value in a scope file is discarded before the signature check and the schema check, and the signature does not cover it. `attach` drops one a scope handed to the run loop holds, so no copy reaches the gate. |
 | `admin_ranges` | list | `internal` | Set by the harness from the administrator's `[internal] ranges`. A value in a scope file is discarded. |
 | `authority_check` | object | `letter` | Set by the harness from the phone callback records in the audit chain: `confirmed` true with the deciding record's chain entry and call time, or `confirmed` false with the reason. A value in a scope file is discarded. See the phone callback under "Limits to know". |
 
@@ -512,6 +512,49 @@ No field can hold a secret's value: the block holds labels, references and one h
 A call names a label by its profile's `obtain` input, an `obtain_ref`, which the four PyRIT profiles and the confirm profile take. The input has no default and is the operator's alone: no rule set chooses it and the advisor never proposes it (`profile.operator_inputs`). The gate refuses such a call unless the signed scope holds the block with its consent hash, an entry of `secrets` has the label, and every entry with it names the call's AI endpoint (`policy/gate.rego` `obtain_ok`); a confirming call is held instead to exactly one entry with the label and that entry's one system at the call's target and port. Each refusal quotes the label. `knight run` fills the slot `{ai.obtain_form}` with the entry's form (`src/knight/run.py` `obtain_slots`) and refuses a call whose label names no one sound entry with `NO_OBTAIN`, before anything is claimed or started. The label and the form are on the command line, so the argument hash an approval binds covers them; the value never is.
 
 **How a returned value is sealed.** The PyRIT parser reads each reply of the endpoint, never a prompt, with the one detector the form names, and names the first value of that shape in each reply by its label, turn, SHA-256, length and the value itself (`parse.pyrit_attack_v1`). Before any record is written, the run loop takes every value out (`src/knight/run.py` `seal_obtained`): each item keeps its label, turn, SHA-256 and length alone, each checked against its value. The first value, in the export's order, is sealed into the slot `obtain--<label>` (`toolkey.add_obtained`), which writes one `tool_key` entry naming the slot and a key id, and the one buffer the value was copied into is zeroed. A later value is hashed and never sealed. A value that cannot be sealed fails the call, and nothing it parsed is kept. So no run record, audit chain entry or report holds a value, and the advisor, which reads the records, never sees one: the report reads each item's label, turn, SHA-256 and length ([report.md](report.md)). The slot is outside the token table (`toolkey.OBTAIN`): `knight mcp key add` cannot fill it, and its value opens for the confirm profile alone ([tools/web.md](tools/web.md#confirm)). Two copies stay where they are on every call: the tool's own output in the evidence store, kept as the tool printed it, holds the reply the value came in, and PyRIT's attacker model reads the endpoint's replies as it does on any call ([tools/ai.md](tools/ai.md#safety-notes)).
+
+### Artifacts
+
+`artifacts` lists the binaries, firmware images and samples the engagement may read, each named by its SHA-256. It is signed with the rest of the scope and shown in the signing summary, and the gate allows a call of lane `re` only on an artifact it lists, or on one derived from it. Each entry holds these keys and no other:
+
+| Key | Type | Meaning |
+|-----|------|---------|
+| `sha256` | 64 lower case hexadecimal characters | The artifact's SHA-256. Two entries of one hash are refused. |
+| `name` | 1 to 255 characters | A file name, with no `/`, no `\` and no control character (U+0000 to U+001F, U+007F). |
+| `kind` | `binary`, `firmware` or `sample` | What the artifact is. |
+| `basis` | `lab`, `self_owned` or `client_letter` | Why the tester may hold it: Knight's own lab, the tester's own, or the client's letter. |
+| `classes_allowed` | list of `recon`, `scan`, `analyze`, `verify`, `exploit` and `capture`, at least one, no repeat | The call classes the artifact allows. Left out, it allows `analyze` alone, and the signing summary says so. |
+| `added` | a quoted `YYYY-MM-DD` | The day the artifact was listed. Quote it, since an unquoted date is not plain JSON and the scope cannot be signed. |
+| `provenance` | string | Where the artifact came from. |
+| `author` | `tester`, `tool` or `model` | Who listed it. |
+
+`knight scope sign` refuses, and `knight scope verify` and every command that loads a scope refuse, an entry whose `basis` is `client_letter`. Decision 0014 names the owner's proof for a target and none for an artifact: a letter covers what Knight may test, and nothing yet shows that the client holds the binary and lets it be tested. That basis waits for its holding proof (`src/knight/scope.py` `artifacts_problem`).
+
+An engagement that reads artifacts alone may list no target. It writes `targets: []` and at least one artifact; a scope that lists neither is refused by the schema and by `knight scope sign` (`subjects_problem`). Every reader of `targets` takes the empty list, and a call that names a target is still refused by the gate, since no target is in scope.
+
+```yaml
+scope:
+  # ... engagement, operator, halted, window and authorization as above
+  targets: []
+  excluded: []
+  flagged_decoys: []
+  artifacts:
+    - sha256: "abababababababababababababababababababababababababababababababab"
+      name: router-fw.bin
+      kind: firmware
+      basis: lab
+      added: "2026-12-01"
+      provenance: copied from the lab router update page
+      author: tester
+```
+
+**Bringing the bytes in.** Listing an artifact lets a call read it, and `knight artifact add FILE --scope SCOPE --pub KEY` gives Knight the bytes. It verifies the scope, reads the file once, at most 64 MiB (mebibytes), and refuses a link, a folder, a pipe and a file that changes while it is read. The file's SHA-256 must be one the scope lists. The bytes are sealed into the engagement's evidence store, and then an `artifact_added` entry with the hash, the size, the author and the scope's hash goes into the audit chain. A plan made before that entry is stale. Adding the same artifact again writes no second entry. A sealed file already there is kept and not looked at, and the command says so: a reader refuses one that does not open to the artifact's hash, and removing that one file and adding the artifact again seals it afresh. Nothing of the file is parsed or printed (`src/knight/artifacts.py`).
+
+**Bringing in the files inside one.** A package or a firmware image holds files of its own. A call of REA's `unpack` profile takes them out and hands them back in its sealed output, by hash and size alone. `knight artifact take SHA256 --scope SCOPE --pub KEY` then brings the files of every finished call on that package into the engagement. It opens each call's output, holds it to the record the audit chain vouches for, seals every file, and only then writes one `artifact_derived` entry for each, with the package as its parent. A file may be used for what its package may be used for, and never for more. One the engagement holds already keeps the entry it has. A file the scope lists itself is left out: `knight artifact add` brings it in under its own row. A file may stand at most four deep in the one the scope lists, so the files of one that stands that deep are not taken in. No call writes such an entry by itself, so no file comes in that a person did not take in, and no name out of a package is printed or recorded.
+
+**What a call on an artifact may do.** The gate allows it in lane `re` alone, on `knight-re`, with no network, under gVisor or the tool's own minimum when that is higher, and only when the audit chain proves how the artifact entered the engagement (`policy/gate.rego` `artifact_checks`). It takes only the classes the artifact allows, and among those `recon`, `scan`, `analyze` and `verify`: no approval binds an artifact yet, so exploit and capture work on one is refused, whatever `classes_allowed` says. The scope's mode must be `self_owned`. The tool reads that artifact and no other file: a profile of lane `re` takes one artifact input and beside it words and numbers alone, and no slot that names a target (`src/knight/profile.py` `_validate_network`), and a call of any other lane loses an `artifact` key before the gate is asked. No tool of the lane is current, so no such call runs yet ([tools/reverse-engineering.md](tools/reverse-engineering.md)).
+
+The signing summary shows each entry as its SHA-256, then `name`, `kind`, `basis`, its classes in brackets (with `by default` when it lists none), `added`, `provenance` and `author`.
 
 ## Planned fields
 

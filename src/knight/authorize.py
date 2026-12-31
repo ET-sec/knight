@@ -890,17 +890,23 @@ class Prover:
 
     # --- running checks
 
-    def attach(self, scope: dict[str, Any], target: Any) -> dict[str, Any]:
-        """The scope with `authorization.domain_proofs` for each entry the target falls under. Never raises."""
+    def attach(self, scope: dict[str, Any], target: Any, artifact: Any = None) -> dict[str, Any]:
+        """The scope with `authorization.domain_proofs` for each entry the target falls under, and, for a call that names
+        an `artifact` in place of a target, `authorization.artifact_proofs` for it and its lineage. Never raises."""
         out = copy.deepcopy(scope)
         auth = out.get("authorization")
         if not isinstance(auth, dict):
             return out
-        # Only the harness writes these; a value from the file is never trusted.
+        # Only the harness writes these; a value from the file, or from whoever handed over this scope, is never trusted.
+        # artifact_proofs is set again below for a call that names an artifact, in every mode, and attach_address, which
+        # every run path calls on this method's output, keeps it as it finds it.
         auth.pop("domain_proofs", None)
         auth.pop("address_proofs", None)
         auth.pop("admin_ranges", None)
         auth.pop("authority_check", None)
+        auth.pop("artifact_proofs", None)
+        if artifact is not None:
+            auth["artifact_proofs"] = self.artifact_proofs(scope, artifact)
         if self.required(scope):
             auth["authority_check"] = self.authority(scope)
         if not self.wanted(scope):
@@ -918,6 +924,17 @@ class Prover:
             proofs[_canonical(entry)] = self.proof(scope, entry)
         auth["domain_proofs"] = proofs
         return out
+
+    @staticmethod
+    def artifact_proofs(scope: dict[str, Any], artifact: Any) -> dict[str, dict[str, Any]]:
+        """The proofs of the artifact a call names, from the verified chain of the scope's engagement (artifacts.proofs).
+        Never raises: a chain that cannot be read and verified proves nothing, so the gate refuses the call."""
+        from knight import artifacts
+
+        try:
+            return artifacts.proofs(str(scope.get("engagement")), artifact)
+        except (audit.AuditError, UnicodeDecodeError, OSError, ValueError):
+            return {}
 
     def attach_address(self, scope: dict[str, Any], address: str, host: Any = None) -> dict[str, Any]:
         """The scope with `authorization.address_proofs` for the address a call will reach. Never raises.

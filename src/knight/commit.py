@@ -404,12 +404,18 @@ def check(
     return Verdict(claim=claim)
 
 
+def subject(call: dict[str, Any]) -> dict[str, Any]:
+    """What a call is about, as its chain entries name it: its target, or, for a call of lane re, the artifact it reads,
+    by SHA-256, and no target."""
+    return {"target": call["target"]} if "target" in call else {"artifact": call["artifact"]}
+
+
 def entry_data(
     call: dict[str, Any],
     *,
     daemon: dict[str, Any],
     plan: dict[str, Any] | None,
-    address: str,
+    address: str | None,
     claim: dict[str, Any] | None = None,
     spend: dict[str, Any] | None = None,
     call_id: str | None = None,
@@ -452,7 +458,7 @@ def entry_data(
         "tool": call["tool"],
         "plan": plan,
         "daemon": daemon,
-        "target": call["target"],
+        **subject(call),
         "address": address,
     }
     if deadline is not None:

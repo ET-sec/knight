@@ -56,7 +56,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from knight import audit, daemons, decision, keystore, paths, reconcile, records
+from knight import audit, daemons, decision, keystore, paths, reconcile, records, vmstamp
 
 # The custody kinds a key can be kept under, by the name its `evidence_key` entry records.
 CUSTODIES: dict[str, type[keystore.Custody]] = {keystore.FileCustody.kind: keystore.FileCustody,
@@ -231,9 +231,20 @@ def _still_named(engagement: str, items: list[records.Plaintext]) -> dict[Path, 
     return held
 
 
-def _knight_re(engagement: str) -> str | None:
-    return (f"if {engagement} ran work on knight-re, recreate the knight-re VM by hand: close does not recreate it, "
-            "and what the work left there survives until it is")
+def _knight_re(engagement: str) -> str | list[str] | None:
+    """Mark the knight-re VM spent when its stamp says it served this engagement (vmstamp.py), so no later call runs on
+    it, and name the recreate step either way. With no generation or no stamp that says so, whether the engagement ran
+    work there is the operator's to know, so the step stays conditional."""
+    left = "close does not recreate it, and what the work left there survives until it is"
+    try:
+        generation = vmstamp.read_generation()
+        found = vmstamp.read_stamp(generation)
+    except vmstamp.VmStampError:
+        found = None
+    if found is None or found["engagement"] != engagement:
+        return f"if {engagement} ran work on knight-re, recreate the knight-re VM by hand: {left}"
+    unmarked = vmstamp.mark_spent(generation, found["daemon_id"], engagement, vmstamp.SPENT_CLOSED.format(engagement=engagement))
+    return [f"knight-re served {engagement} and takes no further call; {vmstamp.RECREATE}: {left}", *([unmarked] if unmarked else [])]
 
 
 # What close deletes, in order: the wrapped root first, so nothing on this disk opens what is sealed even when a later

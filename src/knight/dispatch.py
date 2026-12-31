@@ -164,7 +164,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from knight import anchor, audit, authorize, credential, failure, findings, keystore, loot, osint, parse, paths, run, records
+from knight import anchor, artifacts, audit, authorize, credential, failure, findings, keystore, loot, osint, parse, paths, profile, run, records
 
 MAX_WORKERS = 32
 DEFAULT_WORKERS = 4
@@ -223,8 +223,13 @@ def _name_missing(result: run.Result) -> None:
     """Fill what a raised call leaves out of the three words run.write_record's chain entry names, so the entry is
     written. Failed before: with no target or no lane the record was sealed, the entry raised KeyError and `raised`
     swallowed it, so a sealed record stood with no `call` entry, in every lane but osint; with no tool neither was
-    written. A word that is there but is no text stays as the call gave it, so what was asked is not lost."""
+    written. A word that is there but is no text stays as the call gave it, so what was asked is not lost. A call of the
+    lane that reads binaries names one by its SHA-256 and has no target to leave out: its entry names the binary."""
+    named = result.call.get("artifact")
+    binary = result.call.get("lane") == profile.ARTIFACT_LANE and isinstance(named, str) and artifacts.SHA256.fullmatch(named) is not None
     for part, word in MISSING_PARTS.items():
+        if part == "target" and binary and "target" not in result.call:
+            continue
         if result.call.get(part) in (None, ""):
             result.call[part] = word
             result.reasons = [*result.reasons, f"the call names no {part}, so its record and its chain entry name {word} in its place"]

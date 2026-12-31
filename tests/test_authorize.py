@@ -797,7 +797,7 @@ def test_knight_check_never_dials_a_never_connect_resolved_address(tmp_path, mon
     path, pub = write_scope(tmp_path, sc)
     dialled = []
     monkeypatch.setattr(doh, "https_at", lambda address, name, path, headers: dialled.append((address, name)) or (200, {}, (value(sc) + "\n").encode()))
-    monkeypatch.setattr(authorize.Prover, "attach", lambda self, scope, target: scope)
+    monkeypatch.setattr(authorize.Prover, "attach", lambda self, scope, target, artifact=None: scope)
     asked = []
     monkeypatch.setattr(cli.gate, "ask", lambda call, verified: asked.append(verified["authorization"]["address_proofs"]) or gate.Decision(False, ["refused"]))
     call = tmp_path / "call.json"
@@ -4211,6 +4211,33 @@ def test_a_forged_proof_in_the_verified_scope_does_not_reach_the_gate(lab):
 
 
 @needs_opa
+def test_a_forged_artifact_proof_reaches_the_gate_by_no_path(lab, tmp_path, monkeypatch):
+    # authorization.artifact_proofs is the harness's to write (attach builds it from the chain). A copy in a
+    # signed scope file, in a scope handed to the run loop, or on the call itself never reaches the gate's input.
+    verified, pub, sc = lab
+    forged = [{"sha256": "ab" * 32, "verified": True}]
+    own = tmp_path / "forged"
+    own.mkdir()
+    path, own_pub = write_scope(own, {**sc, "authorization": {**sc["authorization"], "artifact_proofs": forged}})
+    assert scope.load(path)["authorization"]["artifact_proofs"] == forged
+    assert "artifact_proofs" not in scope.verify(path, own_pub)["authorization"]
+    # A verified scope that holds one anyway: attach drops it, and attach_address, which reads attach's output, too.
+    held = {**verified, "authorization": {**verified["authorization"], "artifact_proofs": forged}}
+    prover = World(extra_zones=(LAB,)).prover(public_key=pub)
+    attached = prover.attach(held, "juice-shop.lab.test")
+    assert "artifact_proofs" not in attached["authorization"]
+    assert "artifact_proofs" not in prover.attach_address(attached, "172.18.0.2", "juice-shop.lab.test")["authorization"]
+    # The gate input the run loop builds, scope and call.
+    asked = []
+    real = run.gate.ask
+    monkeypatch.setattr(run.gate, "ask", lambda call, sc, *a, **k: asked.append((dict(call), sc)) or real(call, sc, *a, **k))
+    result = run.execute(dict(CALL, artifact_proofs=forged), held, pub, prover=World(extra_zones=(LAB,)).prover(public_key=pub))
+    assert result.status == "refused" and asked
+    for call, seen in asked:
+        assert "artifact_proofs" not in seen["authorization"] and "artifact_proofs" not in call
+
+
+@needs_opa
 def test_a_run_of_many_calls_checks_the_owner_once(lab):
     from knight import dispatch
 
@@ -6309,7 +6336,7 @@ def test_knight_check_never_dials_a_decoy_resolved_address(tmp_path, monkeypatch
     path, pub = write_scope(tmp_path, sc)
     world = reverse_world(served=served(sc))
     prover = world.prover()
-    monkeypatch.setattr(authorize.Prover, "attach", lambda self, scope, target: scope)
+    monkeypatch.setattr(authorize.Prover, "attach", lambda self, scope, target, artifact=None: scope)
     monkeypatch.setattr(cli.authorize, "Prover", lambda *a, **kw: prover)
     asked = []
     monkeypatch.setattr(cli.gate, "ask", lambda call, verified: asked.append(verified["authorization"]["address_proofs"]) or gate.Decision(False, ["refused"]))

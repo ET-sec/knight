@@ -31,7 +31,7 @@ from typing import Any
 import pytest
 
 import knightd_fixtures as kf
-from knight import (admission, approval, audit, batch, cli, commitsvc, dispatch, gate, keystore, osint, passkey, paths,
+from knight import (admission, approval, audit, batch, cli, commitsvc, dispatch, gate, keystore, osint, passkey, paths, profile,
                     queuestore, records, run, scope, tools)
 from knight.commitsvc import CommitService
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
@@ -334,9 +334,23 @@ def test_a_caller_cannot_choose_a_call_id(service, signed):
     assert not set(again["admitted"]) & set(found["admitted"]) and chosen not in again["admitted"]
 
 
-def _execute_drops():
-    """The fields run._execute drops from a caller's call, read from its source: the one dict comprehension over
-    call.items() that keeps a key `not in` a tuple of names, run.HARNESS_ONLY, gate.EMBEDDED_FIELDS and run.EXEC_FIELDS."""
+def _call_lanes() -> list[str | None]:
+    """Every lane a call may name, each one a tool of the catalog lists (the cloud lane, cloud-audit, among them),
+    and a call that names none. run._execute's drop depends on the call's lane (profile.dropped_fields), so the tests
+    below read it, and hold it to the queue's, once for each."""
+    lanes = sorted({lane for entry in tools.catalog().values() for lane in entry.get("lanes") or []})
+    assert profile.ARTIFACT_LANE in lanes and "cloud-audit" in lanes, lanes
+    return [*lanes, None]
+
+
+# What run._execute's drop may ask of a call's own lane, by its source text, with the function the test asks the same.
+LANE_DROPS = {"profile.dropped_fields(call.get('lane'))": profile.dropped_fields}
+
+
+def _execute_drops(lane: str | None) -> list[str]:
+    """The fields run._execute drops from a caller's call of `lane`, read from its source: the one dict comprehension
+    over call.items() that keeps a key `not in` a tuple of names, run.HARNESS_ONLY, gate.EMBEDDED_FIELDS, run.EXEC_FIELDS
+    and what LANE_DROPS gives for the call's own lane, asked here for `lane`. Any other part raises, as before."""
     tree = ast.parse(inspect.getsource(run._execute))
     found = []
     for node in ast.walk(tree):
@@ -353,18 +367,32 @@ def _execute_drops():
             dropped.append(element.value)
         elif isinstance(element, ast.Starred) and ast.unparse(element.value) in named:
             dropped.extend(named[ast.unparse(element.value)])
+        elif isinstance(element, ast.Starred) and ast.unparse(element.value) in LANE_DROPS:
+            dropped.extend(LANE_DROPS[ast.unparse(element.value)](lane))
         else:
             raise AssertionError(f"run._execute drops {ast.unparse(element)}, which this test cannot read")
     return dropped
 
 
+def _held_to_the_queue(lane: str | None, dropped: list[str]) -> None:
+    """run._execute's drop for a call of `lane` is the queue's list for it: the harness's fields (admission.HARNESS_FIELDS),
+    the approval, subject_kind and what no call of the lane has (profile.dropped_fields, the one part admission.check_call
+    adds by lane). A caller's artifact goes from every call but one of lane re, which names one, so a
+    scan's record never names a binary it did not read; that is held here apart from the function both sides ask."""
+    assert len(dropped) == len(set(dropped)), lane
+    assert sorted((*admission.HARNESS_FIELDS, "approval", "subject_kind", *profile.dropped_fields(lane))) == sorted(dropped), lane
+    assert ("artifact" in dropped) is (lane != profile.ARTIFACT_LANE), lane
+    # The whole of what a lane drops, by hand: both sides above ask one function, so a field it dropped too much would pass there.
+    assert tuple(profile.dropped_fields(lane)) == (() if lane == profile.ARTIFACT_LANE else ("artifact",)), lane
+
+
 def test_the_harness_fields_and_approval_are_what_run_execute_drops():
     # The queue keeps a call as run.execute will read it, so the two lists cannot drift apart. The list run._execute
-    # drops is read from its own source, so the test holds the code that runs.
-    dropped = _execute_drops()
-    assert len(dropped) == len(set(dropped))
-    assert sorted((*admission.HARNESS_FIELDS, "approval")) == sorted(dropped)
-    assert "mcp_server" in dropped
+    # drops is read from its own source, so the test holds the code that runs, for a call of every lane.
+    for lane in _call_lanes():
+        dropped = _execute_drops(lane)
+        _held_to_the_queue(lane, dropped)
+        assert "mcp_server" in dropped, lane
 
 
 def test_a_callers_ai_endpoint_is_dropped_from_the_sealed_document_and_the_dedup_key(service, signed):
@@ -377,6 +405,28 @@ def test_a_callers_ai_endpoint_is_dropped_from_the_sealed_document_and_the_dedup
     rows = stored()
     assert [opened(r) for r in rows] == [base, base]
     assert rows[0].dedup_key is not None and rows[0].dedup_key == rows[1].dedup_key
+
+
+def test_a_callers_subject_kind_is_dropped_and_a_lookup_keeps_its_own(service, signed):
+    # The harness sets subject_kind on a call and drops a caller's (run._execute), so the queue does too. A lookup types
+    # its own subject, and one that names none is still refused by name.
+    base = kf.calls(1)[0]
+    found = admission.submit(request(signed, [{**base, "subject_kind": "artifact"}, {**base, "subject_kind": "host"}]), CLIENT, service)
+    assert found["refused"] == [] and len(found["admitted"]) == 2
+    rows = stored()
+    assert [opened(r) for r in rows] == [base, base]
+    assert rows[0].dedup_key is not None and rows[0].dedup_key == rows[1].dedup_key
+    kept, why = admission.check_call(0, dict(LOOKUP))
+    assert why is None and kept is not None and kept["subject_kind"] == "domain"
+    # The queue drops an artifact from a call whose lane reads none, as the run loop does.
+    assert admission.check_call(0, {**base, "artifact": "ab" * 32}) == (base, None) == admission.check_call(0, dict(base))
+    assert admission.check_call(0, {**LOOKUP, "artifact": "ab" * 32}) == (kept, None)
+    # A call of lane re keeps its own, and names no target beside it.
+    of_re = {**{k: v for k, v in base.items() if k != "target"}, "lane": "re", "artifact": "ab" * 32}
+    assert admission.check_call(0, of_re) == (of_re, None)
+    refused = admission.check_call(0, {**base, "lane": "re", "artifact": "ab" * 32})
+    assert refused[0] is None and "so it names no target" in refused[1]
+    assert admission.check_call(0, {k: v for k, v in LOOKUP.items() if k != "subject_kind"}) == (None, "call 0 is missing subject_kind")
 
 
 def test_a_callers_mcp_server_is_dropped_from_the_sealed_document_and_the_dedup_key(service, signed):
@@ -397,10 +447,11 @@ def test_a_callers_callback_fields_are_what_the_harness_sets():
     # started listener (run._execute), never a caller's, so run._execute drops a caller's value and the queue drops the
     # same fields. This keeps the listener record harness-only, as resolved_address is, so no operator or outside caller
     # can name the address the gate proves the callback against. Failed before the slice: none was in run.HARNESS_ONLY.
-    dropped = _execute_drops()
-    for field in ("callback_address", "callback_port", "oast_listener", "oast_port", "oast_network", "metadata_reach"):
-        assert field in run.HARNESS_ONLY and field in admission.HARNESS_FIELDS and field in dropped
-    assert sorted((*admission.HARNESS_FIELDS, "approval")) == sorted(dropped)
+    for lane in _call_lanes():
+        dropped = _execute_drops(lane)
+        for field in ("callback_address", "callback_port", "oast_listener", "oast_port", "oast_network", "metadata_reach"):
+            assert field in run.HARNESS_ONLY and field in admission.HARNESS_FIELDS and field in dropped, (lane, field)
+        _held_to_the_queue(lane, dropped)
 
 
 def test_a_callers_callback_address_is_dropped_from_the_sealed_document_and_the_dedup_key(service, signed):
@@ -1393,6 +1444,7 @@ def test_a_halt_file_that_is_a_link_to_nowhere_refuses_the_submission_halted(ser
 def test_the_field_is_dropped_in_both_hand_kept_lists():
     # egress_proxy is set by the harness alone, for a profile that opts in to the egress proxy,
     # so run._execute drops a caller's value and the queue drops the same field. Failed before 1b.4: it was in neither.
-    dropped = _execute_drops()
-    assert "egress_proxy" in run.HARNESS_ONLY and "egress_proxy" in admission.HARNESS_FIELDS and "egress_proxy" in dropped
-    assert sorted((*admission.HARNESS_FIELDS, "approval")) == sorted(dropped)
+    for lane in _call_lanes():
+        dropped = _execute_drops(lane)
+        assert "egress_proxy" in run.HARNESS_ONLY and "egress_proxy" in admission.HARNESS_FIELDS and "egress_proxy" in dropped, lane
+        _held_to_the_queue(lane, dropped)

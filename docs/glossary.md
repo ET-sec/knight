@@ -31,8 +31,9 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | Joust verdict | One step's result in a pull, a `joust_verdict` entry: `alerted`, `logged_silent` or `invisible`, with its fidelity and the counts a status alone would hide |
 | Sensor | A defender's tool that watches the lab from outside Knight's calls and writes the alerts the Joust reads; the lab's one sensor is Falco, declared in `catalog/sensors.yaml` |
 | BPF | Berkeley Packet Filter, the kernel's way to run small checked programs on kernel events; Falco's modern extended BPF (eBPF) probe watches system calls through it |
-| Lane | One group of related tools (`scout`, `web`, `identity`, `ai` and so on). Each call of a tool runs in a container of its own |
-| knight-re | The confined VM on a Mac that artifact calls are designed to run in, under gVisor; no call is routed there yet ([decision 0020](decisions/0020-knight-re-confined-vm.md)). It is started only through `sandbox/vm/knight-re.sh` inside a macOS sandbox profile. See [runtime.md](runtime.md) |
+| Lane | One group of related tools (`scout`, `web`, `identity`, `ai` and so on). Each call of a tool runs in a container of its own, inside `knight-re` for the `re` lane |
+| Artifact | A binary, firmware image or sample the signed scope lists by its SHA-256, which a call of the `re` lane reads in place of a target ([scope.md](scope.md#artifacts)). `knight artifact add` seals its bytes into the engagement's evidence store. `knight artifact take` brings in the files a finished call took out of one, each with the package as its parent. |
+| knight-re | The confined VM on a Mac that artifact calls run in, under gVisor. The gate allows such a call nowhere else ([decision 0020](decisions/0020-knight-re-confined-vm.md)). It is started only through `sandbox/vm/knight-re.sh` inside a macOS sandbox profile. See [runtime.md](runtime.md) |
 | knight-net | The confined VM on a Mac that every web call of a scope naming `web_daemon: knight-net` runs in, built from knight-re's template and sandbox profiles, with a rootless Docker daemon and no gVisor; recreated per engagement. See [runtime.md](runtime.md), section 12 |
 | Isolation basis | What a call on knight-net's daemon ran on, written as `isolation_basis` in its run record and its `call` entry: `confined_vm_runc` on a Mac when every knight-net row of `knight doctor --role net` passed inside the call, or `ci_stand_in` on the CI runner, which has no knight-net and gives test evidence only |
 | Seccomp profile | The list of system calls a container may make (seccomp is the Linux kernel's secure computing mode). Every exploit class tool profile names one from `sandbox/seccomp/`, which Docker gets as `--security-opt seccomp=<path>` and whose SHA-256 is bound into the call's `exec_sha256`; ZAP's `active` profile runs under Docker's default less the calls that read or trace another process. See [sandbox/seccomp/README.md](../sandbox/seccomp/README.md) |
@@ -118,11 +119,14 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | SOC | Security operations center, the defender's monitoring team |
 | AJAX | Asynchronous JavaScript and XML: a page that fetches data after it has loaded |
 | AWS | Amazon Web Services, Amazon's cloud |
+| CA | Certificate authority, the issuer whose certificates a client trusts when it checks a server's identity |
 | CSP | Content Security Policy, the response header that tells a browser what a page may load |
 | GRC | Governance, risk and compliance; docs/grc.md is Knight's register |
 | JDK | Java Development Kit, the Java compiler and tools |
 | JRE | Java Runtime Environment, the runtime ZAP runs on |
 | MB | Megabyte |
+| GB | Gigabyte |
+| ARM | The name of a family of processors: `arm64` is its 64 bit form, which the Mac runs, and 32 bit ARM is the older one |
 | SARIF | Static Analysis Results Interchange Format, the JSON format code scanning tools read |
 | SOAP | Simple Object Access Protocol, an XML format for web services |
 | QUIC | Quick UDP Internet Connections, the transport HTTP/3 runs on, over UDP; the browser image switches it off |
@@ -158,3 +162,6 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | PKCS | Public-Key Cryptography Standards, among them the formats a key file is written in |
 | OSC | Operating system command: a sequence of characters a terminal acts on instead of showing. OSC 52 reads or sets the clipboard |
 | CTID | Center for Threat-Informed Defense, a research group of MITRE's that publishes plans for acting like a known attacker |
+| LIEF | Library to Instrument Executable Formats, the library the re-identify image reads binaries with |
+| ELF | Executable and Linkable Format, the binary format of Linux and most Unix systems |
+| PE | Portable Executable, the binary format of Windows |

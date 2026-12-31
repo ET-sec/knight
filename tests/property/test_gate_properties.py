@@ -297,8 +297,11 @@ def test_the_gate_keeps_every_property_over_5000_seeded_cases() -> None:
 Patch = Callable[[list[str]], list[str]]
 
 
-# The rule every allow path but the OSINT one passes through, whose checks the first stand-ins drop one at a time.
+# Every allow path but the OSINT one and the artifact one passes through this rule; three stand-ins each drop one of its
+# checks: the scope, the exclusion or the decoy check.
 ALLOW_CHECKS = "checks_but_approval if {"
+# The checks every allow path reads, `not halted` and `in_window` among them (gate.rego universal_checks).
+UNIVERSAL_CHECKS = "universal_checks if {"
 
 
 def drop_in_rule(rule: str, line: str) -> Callable[[list[str]], list[str]]:
@@ -339,8 +342,8 @@ def drop_between(before: list[str], drop: list[str], after: list[str]) -> Callab
 
 # Each stand-in, the patch that makes it, and the properties it breaks (the first is the one it is named for).
 STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
-    "allow while halted": (drop_in_rule(ALLOW_CHECKS, "\tnot halted"), ("allow_means_no_reason", "allow_means_not_halted")),
-    "allow outside the window": (drop_in_rule(ALLOW_CHECKS, "\tin_window"), ("run_wide_means_no_allow", "allow_means_in_window")),
+    "allow while halted": (drop_in_rule(UNIVERSAL_CHECKS, "\tnot halted"), ("allow_means_no_reason", "allow_means_not_halted")),
+    "allow outside the window": (drop_in_rule(UNIVERSAL_CHECKS, "\tin_window"), ("run_wide_means_no_allow", "allow_means_in_window")),
     "no reason for a call outside the window": (
         drop_once(['deny contains "call is outside the engagement window" if not in_window']),
         ("no_reason_means_allow",),
@@ -379,14 +382,15 @@ STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
     ),
 }
 
-# The stand-ins for an OSINT lookup and for a special-use answer, run over their own cases.
+# The stand-ins for an OSINT lookup and for a special-use answer, run over their own cases. The halted and
+# window stand-ins drop their line from universal_checks, which the main path reads too: one drop, both paths.
 OSINT_STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
     "an OSINT lookup while halted": (
         drop_between(["\tknowledge_sound"], ["\tnot halted"], ["\tengagement_matches", "\tlane_may_use_tool", "\tin_window"]),
         ("allow_means_not_halted",),
     ),
     "an OSINT lookup outside the window": (
-        drop_between(["\tlane_may_use_tool"], ["\tin_window"], ["\tautonomy_sound", '\tcall_class == "recon"']),
+        drop_between(["\tlane_may_use_tool"], ["\tin_window"], ["\tautonomy_sound", "}"]),
         ("allow_means_in_window",),
     ),
     "an OSINT lookup on any port": (

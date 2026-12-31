@@ -439,12 +439,14 @@ def test_doctor_reads_knight_res_docker_info_only_to_its_cap(monkeypatch, tmp_pa
     assert procs[0].killed is (hang or len(out) > container.MAX_INFO) and procs[0].waited == confine.DOCKER_INFO_SECONDS == 20
 
 
-def test_a_plain_image_build_on_knight_re_is_refused_and_the_bake_is_the_path(monkeypatch):
+def test_a_plain_image_build_on_knight_re_is_refused_and_the_export_is_the_path(monkeypatch, tmp_path):
     # BuildKit fetches whatever token URL a hostile registry names (docs/runtime.md section 7), so a plain
-    # build never runs on knight-re. images.bake will be the only way to make an image there, and nothing calls it
-    # yet, so the refusal names no command to run; it comes before any docker command.
+    # build never runs on knight-re. Its images come from knight re images export and sandbox/vm/knight-re.sh build,
+    # and with no manifest beside LIMA_HOME the refusal comes before any docker command.
+    monkeypatch.setenv("LIMA_HOME", str(tmp_path / "vms"))
+    (tmp_path / "vms").mkdir()
     monkeypatch.setattr(subprocess, "run", lambda cmd, **k: pytest.fail(f"a docker command ran: {cmd!r}"))
-    with pytest.raises(images.ImageError, match=r"^plain image builds on knight-re are refused, and no image is made there until the bake path has a caller; docs/runtime\.md section 7$"):
+    with pytest.raises(images.ImageError, match=r"^image builds on knight-re are refused: its images come from knight re images export on the lanes daemon, loaded by sandbox/vm/knight-re\.sh build; guard cannot be used there: .*/knight-re-images/manifest is missing; run knight re images export, then sandbox/vm/knight-re\.sh build$"):
         images.ensure("guard", daemon=daemons.Daemon("knight-re", "unix:///x/knight-re/sock/docker.sock"))
 
 
@@ -482,7 +484,7 @@ def test_a_daemon_at_knight_res_socket_is_knight_re_whatever_its_name(re_socket,
     for sock in re_socket:
         other = daemons.Daemon("lima-knight-re", f"unix://{sock}")
         assert other.on_knight_re and other.env() == confine.docker_env()
-        with pytest.raises(images.ImageError, match=r"^plain image builds on knight-re are refused"):
+        with pytest.raises(images.ImageError, match=r"^image builds on knight-re are refused: "):
             images.ensure("guard", daemon=other)
     assert not daemons.Daemon("desktop-linux", "unix:///run/knight-test/desktop.sock").on_knight_re
 
@@ -620,6 +622,30 @@ def test_planned_role_reads_the_signed_scope_alone_and_only_a_web_call_goes_to_k
     for lane in ("web", "scout"):
         assert daemons.planned_role(lane, plain) == "lanes"
         assert daemons.planned_role(lane, {**plain, "web_daemon": "lanes"}) == "lanes"
+
+
+# The gate wants knight-re for every call of lane re, and planned_role answered
+# lanes, so the first ask about one was refused for the daemon Knight itself named. Failed before: it read lanes.
+def test_a_re_call_plans_knight_re_whatever_the_scope_names_and_no_other_lane_does(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: pytest.fail(f"a docker command ran: {cmd!r}"))
+    for sc in ({"engagement": "lab-001"}, {"engagement": "lab-001", "web_daemon": "knight-net"}, {"engagement": "lab-001", "web_daemon": "lanes"}):
+        assert daemons.planned_role("re", sc) == "knight-re"
+        assert not [lane for lane in ("web", "scout", "osint", "infra", "identity", "ai", "mcp", "emulate", "capture")
+                    if daemons.planned_role(lane, sc) == "knight-re"]
+
+
+def test_for_call_gives_knight_re_for_a_re_call_and_refuses_it_when_the_socket_is_not_there(monkeypatch, tmp_path):
+    # Never the lanes daemon in its place: an artifact call runs on knight-re or not at all.
+    monkeypatch.setenv("LIMA_HOME", str(tmp_path / "vms"))
+    monkeypatch.setattr(daemons, "lanes", lambda path=None: pytest.fail("a re call fell back to the lanes daemon"))
+    here = daemons.Daemon("knight-re", "unix:///knight-test/re.sock")
+    monkeypatch.setattr(daemons, "knight_re", lambda: here)
+    assert daemons.for_call("re", {"engagement": "lab-001", "web_daemon": "knight-net"}) == here
+    monkeypatch.setattr(daemons, "knight_re", lambda: None)
+    sock = tmp_path / "vms" / "knight-re" / "sock" / "docker.sock"
+    with pytest.raises(daemons.DaemonError) as refused:
+        daemons.for_call("re", {"engagement": "lab-001"})
+    assert str(refused.value) == f"knight-re is not running: its socket {sock} is not there; sandbox/vm/knight-re.sh start"
 
 
 def test_for_call_gives_knight_net_for_a_web_call_under_its_scope_and_lanes_for_every_other(net_socket, monkeypatch, real_knight_net):

@@ -660,7 +660,7 @@ PYTHON_IMAGES = test_check_python_cleanup.PYTHON_IMAGES
 LAB_5_IMAGES = ("browser", "browser-signin", "stealth")
 # The images whose cleanup compiles the standard library first (the lab's ten do not).
 COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "nuclei", "oast", "osint", "param-finder",
-            "proxy", "pyrit", "replay", "signin", "smugglex", "wcvs"}
+            "proxy", "pyrit", "re-identify", "replay", "signin", "smugglex", "wcvs"}
 
 
 def test_the_probe_finds_a_shell_at_any_path_and_takes_no_script_or_folder_for_one(tmp_path):
@@ -689,11 +689,11 @@ def probed(tag: str) -> dict:
 
 def python_image(name: str) -> str:
     """The tag of one of the Python images other than the browsers' (LAB_5_IMAGES), built as it is built for real: the
-    crawler, garak, PyRIT and Snyk Agent Scan as the debut install's images and smugglex and wcvs as installed third-party
-    ones (images.ensure), Knight's own by images.ready, and the lab's by the lab's compose file, as the lab job builds
+    crawler, garak, PyRIT and Snyk Agent Scan as the debut install's images and re-identify, smugglex and wcvs as
+    installed third-party ones (images.ensure), Knight's own by images.ready, and the lab's by the lab's compose file, as the lab job builds
     them (Q-B), under compose's own tags. The recording relay's image (proxy) is the install's too, as
     run.relay_image readies it (17B; kept-in-step.md's new image row)."""
-    if name in ("agent-scan", "crawler", "garak", "nuclei", "proxy", "pyrit", "smugglex", "wcvs"):
+    if name in ("agent-scan", "crawler", "garak", "nuclei", "proxy", "pyrit", "re-identify", "smugglex", "wcvs"):
         return images.ensure(name, daemon=daemons.lanes())
     if name in ("agent-probe", "api-map", "broker", "canary", "confirm", "egress", "mcp-call", "mcpfuzz", "oast", "osint", "param-finder", "replay", "signin"):
         return images.ready(name, daemon=daemons.lanes())

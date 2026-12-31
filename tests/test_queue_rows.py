@@ -56,6 +56,9 @@ NOT_ROWS = {
     "test_container_relay.py": {
         "a_relay": "it copies the recording relay's launch spec, a relaycall.Spec",
     },
+    "test_ghidra_folder.py": {
+        "_pair": "it copies a gauge reading, a ghidragauge.Reading, with four fifths of each limit",
+    },
     "test_rules_hashing.py": {
         "test_register_refuses_code_from_a_module_the_set_does_not_declare": "it copies the web-1 rule set from rules.get",
         "test_register_refuses_a_set_that_differs_from_its_own_modules_entry":

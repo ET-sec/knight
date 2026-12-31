@@ -101,7 +101,8 @@ def test_the_shipped_profiles_pass():
     # The signed-in workflow map and its variant name the crawl's and T1078.001, and the swap's list what the swap names.
     # nuclei's detect is the infra lane's one profile, a scan that names T1595.002, as ZAP's baseline does.
     # The parameter finder's names T1595.003, a scan with a word list.
-    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 48
+    # re-identify's identify, Ghidra's export and REA's static (M7) are the profiles of lane re, which read a file and name no technique.
+    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 51
 
 
 def test_the_checker_and_the_loader_hold_one_pattern_and_one_cap():
@@ -235,3 +236,15 @@ def test_the_checker_and_the_loader_hold_one_atlas_pattern_cap_and_lane_set():
     assert (mod.ATLAS_ID.pattern, mod.ATLAS_ID.flags) == (profile.ATLAS_ID.pattern, profile.ATLAS_ID.flags)
     assert mod.MAX_ATLAS_IDS == profile.MAX_ATLAS_IDS == 16
     assert mod.ATLAS_LANES == profile.ATLAS_LANES == frozenset({"ai", "mcp"})
+
+
+# A profile of lane re reads a file and tries nothing on anybody. Failed before the rule:
+# the check asked every profile outside the ai and mcp lanes for an attack list, and took one from any of them.
+@pytest.mark.parametrize("named", [{"attack": ["T1046"]}, {"atlas": ["AML.T0051"]}, {"attack": []}], ids=["attack", "atlas", "an empty list"])
+def test_a_profile_of_a_reading_lane_that_names_a_technique_fails_and_one_that_names_none_passes(tree, named):
+    rel = "profiles/re/re-identify.identify.yaml"
+    assert errors_of(tree.mod) == []
+    path = tree.root / rel
+    path.write_text(yaml.safe_dump({**yaml.safe_load(path.read_text(encoding="utf-8")), **named}), encoding="utf-8")
+    gitrepo.stage(tree.root, rel)
+    assert errors_of(tree.mod) == [f"profiles: {rel} names technique ids, and a profile of lane re reads a file and tries none"]

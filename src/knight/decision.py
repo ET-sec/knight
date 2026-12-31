@@ -31,8 +31,8 @@ refused when:
   disagree;
 - the plan has no candidate at that rank;
 - the call differs from the plan's candidate at that rank in lane, tool,
-  profile, target, inputs, account, owner_account or exec_sha256
-  (`COMPARED`, compared as JSON; a field neither holds is equal). The
+  profile, target, inputs, account, owner_account, subject_kind, artifact or
+  exec_sha256 (`COMPARED`, compared as JSON; a field neither holds is equal). The
   call's exec_sha256 is the one the harness computed for it just now
   (binding.py), so this is the recompute: an edit to the profile, the
   catalog entry, the images or the limits since planning refuses the call,
@@ -113,12 +113,15 @@ CANDIDATE_FIELDS = ("rank", "key", "lane", "tool", "target", "inputs", "priority
 # candidate whose rule named them (web-2's swap). The record keeps them, and the claim compares them, so a calls file
 # cannot name another account under a recorded rank.
 ACCOUNT_FIELDS = ("account", "owner_account")
+# What a candidate that reads an artifact names in place of a target (rules/re_1.py): its subject kind and the
+# artifact's SHA-256. The record keeps them and no target, and the claim compares them.
+SUBJECT_FIELDS = ("subject_kind", "artifact")
 # What a planned call must share with its candidate, compared as JSON, by the claim. exec_sha256 is what the call runs
 # (binding.py), as the harness computes it. Before the gate, exec_drift asks the hash alone and awaiting_signature the
 # rest, so the two checks never overlap and neither disagrees with the claim.
-COMPARED = ("lane", "tool", "profile", "target", "inputs", *ACCOUNT_FIELDS, "exec_sha256")
+COMPARED = ("lane", "tool", "profile", "target", "inputs", *ACCOUNT_FIELDS, *SUBJECT_FIELDS, "exec_sha256")
 # COMPARED less the harness's hash: what the call's author chose, so what a made-up or altered plan reference cannot match.
-CHOSEN = ("lane", "tool", "profile", "target", "inputs", *ACCOUNT_FIELDS)
+CHOSEN = ("lane", "tool", "profile", "target", "inputs", *ACCOUNT_FIELDS, *SUBJECT_FIELDS)
 
 
 class DecisionError(Exception):
@@ -297,9 +300,11 @@ def claimed_work(entries: list[dict[str, Any]]) -> str | None:
 
 def recorded_candidate(c: dict[str, Any]) -> dict[str, Any]:
     """A plan candidate as its decision record keeps it: CANDIDATE_FIELDS and its factors, and its profile and each
-    account field only when the candidate holds them, so a plan whose rules name neither records what it did before."""
-    return ({k: c[k] for k in CANDIDATE_FIELDS} | {"factors": c["factors"]} | ({"profile": c["profile"]} if "profile" in c else {})
-            | {f: c[f] for f in ACCOUNT_FIELDS if f in c})
+    account field only when the candidate holds them, so a plan whose rules name neither records what it did before.
+    A candidate that reads an artifact holds SUBJECT_FIELDS and no target, and is recorded so."""
+    fields = [k for k in CANDIDATE_FIELDS if k != "target" or "artifact" not in c]
+    return ({k: c[k] for k in fields} | {f: c[f] for f in SUBJECT_FIELDS if f in c} | {"factors": c["factors"]}
+            | ({"profile": c["profile"]} if "profile" in c else {}) | {f: c[f] for f in ACCOUNT_FIELDS if f in c})
 
 
 # The port states in which a target answered: an open port, and a port it refused, which says the target is up.
@@ -416,6 +421,9 @@ def record_plan(doc: dict[str, Any], file_name: str, notes: dict[str, Any] | Non
         data["silent"] = silent
     if over := passed_over(recorded):
         data["passed_over"] = over
+    if "places" in doc:
+        # The ranked places of each binary (rules/re_2.py), whole, so a report reads them from the chain and opens no plan file.
+        data["places"] = doc["places"]
     if isinstance(recorded.get("advisor"), dict):
         from knight import advisor
 
@@ -569,13 +577,15 @@ def claim_check(entries: list[dict[str, Any]], call: dict[str, Any], ref: dict[s
 
     Read only, for a check under the chain's write lock (commit.check, and `claim`
     below): `entries` must come from a verified read of the chain. The claim is
-    `plan_sha256`, `plan_entry`, `rank`, `key` and `target`; `plan_entry` is the plan
-    record the claim was checked against, filled in only when the claim is allowed.
+    `plan_sha256`, `plan_entry`, `rank`, `key` and `target`, or `artifact` in place of
+    `target` for a call that reads one; `plan_entry` is the plan record the claim was
+    checked against, filled in only when the claim is allowed.
     With `expect_entry`, the plan record a batch approval was signed against, the
     claim is refused unless that record is still the newest of its plan.
     """
     sha, rank = ref["sha256"], ref["rank"]
-    claim_data: dict[str, Any] = {"plan_sha256": sha, "plan_entry": None, "rank": rank, "key": f"{call['lane']}/{call['tool']}", "target": call["target"]}
+    subject = "artifact" if "artifact" in call and "target" not in call else "target"
+    claim_data: dict[str, Any] = {"plan_sha256": sha, "plan_entry": None, "rank": rank, "key": f"{call['lane']}/{call['tool']}", subject: call[subject]}
     shut = audit.closed_entry(entries)
     if shut is not None:
         return audit.closed_refusal(call["engagement"], shut), claim_data

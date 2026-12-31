@@ -40,6 +40,9 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("pyrit", "pyrit", "MIT", "https://github.com/microsoft/PyRIT"),
          ("mcp-scan", "agent-scan", "Apache-2.0", "https://github.com/snyk/agent-scan"),
          ("nuclei", "nuclei", "MIT", "https://github.com/projectdiscovery/nuclei"),
+         ("rea", "rea", "MIT", "https://github.com/morluto/rea"),
+         ("ghidra", "ghidra", "Apache-2.0", "https://github.com/NationalSecurityAgency/ghidra"),
+         ("re-identify", "re-identify", "Apache-2.0", "https://github.com/lief-project/LIEF"),
          ("smugglex", "smugglex", "MIT", "https://github.com/hahwul/smugglex"),
          ("web-cache-vulnerability-scanner", "wcvs", "Apache-2.0", "https://github.com/Hackmanit/Web-Cache-Vulnerability-Scanner"),
          ("invoke-atomic", "invoke-atomic", "MIT", "https://github.com/redcanaryco/invoke-atomicredteam"),
@@ -185,8 +188,12 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
         assert f"Exempt by name: no signer identity, pinned hash only. {named} {supply.EXEMPT_WORDS[tool]}; the install " \
                "checks this lock against the pins its build folder builds from" in found
         assert "Not installed yet" not in found and "License note" not in found
-    # invoke-atomic is proposed and nobody agreed to its install; no other block says the install refuses its tool.
-    assert [b.split(" ", 1)[0] for b in text.split("\n\n") if "Not installed yet" in b] == ["invoke-atomic"]
+    # Nobody agreed to invoke-atomic's install, and no call can use ghidra, re-identify and rea yet; no other block says the install
+    # leaves its tool out.
+    assert sorted(b.split(" ", 1)[0] for b in text.split("\n\n") if "Not installed yet" in b) == ["ghidra", "invoke-atomic", "re-identify", "rea"]
+    for tool in ("ghidra", "re-identify", "rea"):
+        assert (f"  Not installed yet: no call can use {tool} yet, so this install leaves it out and fetches nothing for it; to install "
+                f"it all the same, run knight tools install --also {tool}") in block(text, tool) and "Exempt by name" not in block(text, tool)
     assert "Artifact image: ghcr.io/zaproxy/zaproxy:2.17.1@sha256:" in block(text, "zap")
     assert "167876 bytes" in block(text, "scrapling")
     # Playwright's lock names both Linux wheels, and every tool with a trust row now
@@ -218,7 +225,7 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
 def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_install, monkeypatch):
     # invoke-atomic's words come back with a yes to its install, so the test stands one in.
     monkeypatch.setattr(supply, "PROPOSED_AGREED", supply.PROPOSED_AGREED | {"invoke-atomic": ("2026-12-22", "a yes in a test", "a test")})
-    text = supply.screen().text
+    text = supply.screen(also=("invoke-atomic",)).text
     rows = {row.tool: row for row in supply.trust_rows()}
     lines = (supply.folder() / "trust.yaml").read_text(encoding="utf-8").splitlines()
     pypi = "installs by pinned hash only: PyPI publishes no attestation for its release, so there is no signer to check"
@@ -231,6 +238,8 @@ def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_i
     # The relay's sentence names its one package, since the relay is not the package (17B's W1a).
     relay = ("installs h11 0.16.0 by pinned hash only: PyPI publishes no attestation for that release, so there is no "
              "signer to check")
+    # What stands on the block of a tool supply.ORDERED holds, and on no other.
+    ordered = f"installs by its fingerprint alone, {supply.ORDER}"
     assert set(supply.EXEMPT_WORDS) == supply.NO_IDENTITY_EXEMPT == {"zap", "scrapling", "garak", "mcp-scan", "pyrit",
                                                                        "invoke-atomic", "playwright", "smugglex", "proxy",
                                                                        "stealth"}
@@ -251,15 +260,41 @@ def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_i
         no_signature = (f"no upstream of {tool} publishes a signature Knight can check" in comment
                         or f"{tool} publishes no signature Knight can check" in comment)
         assert no_signature == (tool in ("invoke-atomic", "smugglex")), tool
-        words = (relay if tool == "proxy" else pypi) if unattested else unverified if no_verifier else unsigned \
+        own = {"proxy": relay}
+        words = own[tool] if tool in own else pypi if unattested else unverified if no_verifier else unsigned \
             if no_signature else p3
         assert supply.EXEMPT_WORDS[tool] == words
         found = block(text, tool)
         named = f"{tool}, {supply.IN_HOUSE[tool]['what']}," if tool in supply.IN_HOUSE else tool
         assert f"Exempt by name: no signer identity, pinned hash only. {named} {words}; the install checks this lock " \
                "against the pins its build folder builds from" in found
-        for other in {pypi, p3, unsigned, unverified, relay} - {words}:
+        for other in {pypi, p3, unsigned, unverified, relay, ordered} - {words}:
             assert other not in found
+
+
+# re-identify and ghidra install by the maintainer's order, each by its fingerprint: the screen says so, and that Knight checks
+# no signature. The lock and requirements.txt hold re-identify to its two files and that one package.
+def test_re_identify_says_it_is_held_by_its_fingerprint_and_names_its_two_files(no_install):
+    entry = supply.read_lock("re-identify")
+    words = f"installs by its fingerprint alone, {supply.ORDER}: Knight checks no signature on it"
+    assert sorted(a["name"] for a in entry["artifacts"]) == [
+        f"lief-{entry['version']}-cp312-abi3-manylinux_2_28_{machine}.whl" for machine in ("aarch64", "x86_64")]
+    pinned = (Path(__file__).resolve().parents[1] / "containers/re-identify" / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    assert [line for line in pinned if line and not line.startswith((" ", "#"))] == [f"lief=={entry['version']} \\"]
+    found = block(supply.screen(also=("re-identify",)).text, "re-identify")
+    assert words in found and "Exempt by name" in found and "Not installed yet: " not in found
+    assert supply.EXEMPT_WORDS["garak"] not in found and supply.EXEMPT_WORDS["zap"] not in found
+
+
+# Ghidra signs no release and Gradle, which its image is built with, signs its zip: the screen gives the order and the
+# fingerprint, and the trust row's second source says that the image's build checks Gradle's signature.
+def test_ghidra_says_its_release_is_unsigned_and_that_the_build_checks_gradles_signature(no_install):
+    words = f"installs by its fingerprint alone, {supply.ORDER}: Knight checks no signature on it"
+    found = block(supply.screen(also=("ghidra",)).text, "ghidra")
+    assert words in found and "Exempt by name" in found and "Not installed yet: " not in found
+    assert supply._NO_SIGNATURE not in found
+    for artifact in supply.read_lock("ghidra")["artifacts"]:
+        assert f"Artifact {artifact['name']}: {artifact['url']}" in found and artifact["sha256"] in found, artifact["name"]
 
 
 def test_invoke_atomic_shows_its_own_words_and_never_the_pypi_sentence(no_install, monkeypatch):
@@ -273,7 +308,9 @@ def test_invoke_atomic_shows_its_own_words_and_never_the_pypi_sentence(no_instal
     # That sentence stands alone: the block listed some twenty files of a tool the install takes none of.
     assert found.split("\n") == [f"invoke-atomic {supply.read_lock('invoke-atomic')['version']}", f"  Not installed yet: {supply.screen().refused['invoke-atomic']}"]
     monkeypatch.setattr(supply, "PROPOSED_AGREED", supply.PROPOSED_AGREED | {"invoke-atomic": ("2026-12-22", "a yes in a test", "a test")})
-    found = block(supply.screen().text, "invoke-atomic")
+    # A yes alone leaves it out until somebody asks for it by name, since no call can use a proposed tool.
+    assert "knight tools install --also invoke-atomic" in block(supply.screen().text, "invoke-atomic")
+    found = block(supply.screen(also=("invoke-atomic",)).text, "invoke-atomic")
     assert "Not installed yet" not in found and "Build folder: containers/invoke-atomic/" in found and found.count("  Artifact ") > 10
     assert "invoke-atomic installs by pinned hash only: its upstreams publish no signature Knight can check; the " \
            "install checks this lock against the pins its build folder builds from" in found

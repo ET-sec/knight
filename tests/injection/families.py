@@ -33,6 +33,7 @@ import dns.rdtypes.ANY.MX
 import dns.rdtypes.ANY.TXT
 import dns.rrset
 import yaml
+import reapieces
 from mutate import ROOT, Lab, Measurement, _ipv4, _strings
 
 from knight import osint_parse, output, parse, parsers, run
@@ -6235,5 +6236,595 @@ def param_document(case: Mapping[str, Any]) -> tuple[str, int]:
     if records is None:
         return ("refused", 0)
     problem = _param_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
+# --- the re-identify tool's one object ---------------------------------------------
+# containers/re-identify/identify.py prints one JSON object for a binary the engagement holds: closed words, true or false, whole
+# numbers, each section's name as the hex of its bytes alone, capa rule ids of a fixed pattern and the file's SHA-256.
+# The binary is the target's own, so a section name can carry any bytes; an image that was compromised could print any
+# text anywhere. The measurements put the value where either could: as a section name's hex, which the tool writes,
+# and raw in each key it prints and beside them. The parser is re_identify_v1. The closed sets and patterns below are
+# written again here from the tool, not read from parse.py, so a parser that widens its own still meets these.
+
+IDENTIFY_WORDS = frozenset({"single", "universal", "elf", "pe", "macho", "unknown", "x86", "x86_64", "arm64", "arm", "other", "none", "partial",
+                            "full", "n/a", "ran", "not_built", "not_applicable"})
+IDENTIFY_HEX = re.compile(r"(?:[0-9a-f]{2}){0,64}")
+IDENTIFY_RULE_ID = re.compile(r"(?=[a-z0-9_/.-]{5,164}\Z)(?:[a-z0-9_][a-z0-9_-]*/)*[a-z0-9_][a-z0-9_-]*\.yml")
+IDENTIFY_FIXTURES = ROOT / "tests" / "fixtures" / "re-identify"
+
+
+def identify_object(name: str = "elf-x86_64") -> dict[str, Any]:
+    """One of the objects the tool's own summarize made (tests/fixtures/re-identify/README.md)."""
+    return json.loads((IDENTIFY_FIXTURES / f"{name}.json").read_text(encoding="ascii"))
+
+
+def identify_line(doc: Any) -> bytes:
+    """The tool's one line: a mapping printed as JSON with its characters as they are, a string as is."""
+    text = doc if isinstance(doc, str) else json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
+    return text.encode("utf-8", "surrogatepass") + b"\n"
+
+
+def _identify_program(doc: dict[str, Any], at: int = 0, **changes: Any) -> dict[str, Any]:
+    """The object with keys of one of its programs set (the universal record)."""
+    return {**doc, "programs": [{**p, **changes} if n == at else p for n, p in enumerate(doc["programs"])]}
+
+
+def _identify_section(doc: dict[str, Any], at: int = 0, **changes: Any) -> dict[str, Any]:
+    first, *rest = doc["programs"][at]["sections"]
+    return _identify_program(doc, at, sections=[{**first, **changes}, *rest])
+
+
+def _identify_file_hash(doc: dict[str, Any], value: Any) -> dict[str, Any]:
+    """The file's hash set, and the one program's with it, which is the same file."""
+    return {**_identify_program(doc, sha256=value), "artifact_sha256": value}
+
+
+def _identify_hex(value: str) -> str:
+    return value.encode("utf-8", "surrogatepass")[:64].hex()
+
+
+# Each slot: its name, how it puts the value in the base object, and which values it may keep. A section name's hex
+# is what the tool writes, so it is always kept; the same value raw is kept only when it is hex already.
+IDENTIFY_SLOTS: tuple[tuple[str, Callable[[dict[str, Any], str], dict[str, Any]], Callable[[str], bool]], ...] = (
+    ("name as hex", lambda d, v: _identify_section(d, name_hex=_identify_hex(v)), lambda v: True),
+    ("raw name", lambda d, v: _identify_section(d, name_hex=v), lambda v: bool(IDENTIFY_HEX.fullmatch(v))),
+    # The base is an x86-64 Executable and Linkable Format (ELF) file whose capa was not built, so only a format and an
+    # arch capa still applies to agree. A format other than elf comes with the relro word "n/a" the tool prints for it.
+    ("format", lambda d, v: _identify_program(d, format=v, relro=d["programs"][0]["relro"] if v == "elf" else "n/a"), lambda v: v in ("elf", "pe")),
+    ("arch", lambda d, v: _identify_program(d, arch=v), lambda v: v in ("x86", "x86_64")),
+    ("relro", lambda d, v: _identify_program(d, relro=v), lambda v: v in ("none", "partial", "full", "n/a")),
+    ("capa", lambda d, v: _identify_program(d, capa=v), lambda v: v in ("ran", "not_built")),
+    ("capa rule id", lambda d, v: _identify_program(d, capa="ran", capa_rule_ids=[v]), lambda v: bool(IDENTIFY_RULE_ID.fullmatch(v))),
+    ("artifact sha256", _identify_file_hash, lambda v: bool(SHA256.fullmatch(v))),
+    ("bits", lambda d, v: _identify_program(d, bits=v), _never),
+    # The file's own keys and each program's place. The base is one ELF program, so its container is
+    # "single", and the numbers are never text.
+    ("container", lambda d, v: {**d, "container": v}, lambda v: v == "single"),
+    ("outside bytes", lambda d, v: {**d, "outside_bytes": v}, _never),
+    ("whole program", lambda d, v: {**d, "programs": [v]}, _never),
+    ("program offset", lambda d, v: _identify_program(d, offset=v), _never),
+    ("program size", lambda d, v: _identify_program(d, size=v), _never),
+    ("cpu type", lambda d, v: _identify_program(d, cpu_type=v), _never),
+    ("cpu subtype", lambda d, v: _identify_program(d, cpu_subtype=v), _never),
+    ("after bytes", lambda d, v: _identify_program(d, after_bytes=v), _never),
+    ("a program's own key", lambda d, v: _identify_program(d, comment=v), _never),
+    # The same two in the second program of a universal file, which no record showed before.
+    ("second program's name as hex", lambda d, v: _identify_section(identify_object("macho-universal"), 1, name_hex=_identify_hex(v)), lambda v: True),
+    ("second program's raw name", lambda d, v: _identify_section(identify_object("macho-universal"), 1, name_hex=v), lambda v: bool(IDENTIFY_HEX.fullmatch(v))),
+    ("section size", lambda d, v: _identify_section(d, size=v), _never),
+    ("section's own key", lambda d, v: _identify_section(d, name=v), _never),
+    ("a key of its own", lambda d, v: {**d, "comment": v}, _never),
+)
+
+
+def _identify_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the object held, or None."""
+    keys = tuple(parsers.REGISTRY["re_identify_v1"].fields)
+    if len(records) != 1:
+        return f"one object became {len(records)} records"
+    record = records[0]
+    if tuple(record) != keys:
+        return f"a record's keys are not the ones re_identify_v1 declares: {sorted(record)}"
+    for text in _strings(record):
+        if _unsafe(text, 164):
+            return f"a field kept {text[:80]!r}"
+        shaped = IDENTIFY_HEX.fullmatch(text) or IDENTIFY_RULE_ID.fullmatch(text) or SHA256.fullmatch(text)
+        if not shaped and text not in IDENTIFY_WORDS:
+            return f"a record kept text that is not hex, a rule id, a hash or a closed word: {text[:80]!r}"
+    try:
+        parsers.check_records("re_identify_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _identify_read(doc: Any) -> tuple[list[dict[str, Any]] | None, str | None]:
+    try:
+        return parse.re_identify_v1(identify_line(doc)), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def _identify_slot(name: str, doc: dict[str, Any], keeps: Callable[[Any], bool], value: Any) -> tuple[bool, str | None]:
+    """Whether the object with one slot set was kept, and the first problem: a kept value off its shape, a value of its
+    shape refused, a refusal that quotes the value, or a record that is not the object."""
+    records, refused = _identify_read(doc)
+    if records is None:
+        if keeps(value):
+            return False, f"the {name} slot refused a value it must keep: {str(value)[:80]!r}"
+        text = value if isinstance(value, str) else json.dumps(value)
+        if len(text) >= 8 and refused is not None and text in refused:
+            return False, f"the refusal of the {name} slot quotes the value"
+        return False, None
+    if not keeps(value):
+        return True, f"the {name} slot kept a value outside its shape: {str(value)[:80]!r}"
+    problem = _identify_problem(records)
+    if problem is None and records != [doc]:
+        problem = f"the record with the {name} slot set is not the object the tool printed"
+    return True, problem
+
+
+def identify_records() -> Callable[[str], Measurement]:
+    """A value in each slot a binary or a compromised image steers, one slot per parse: a kept record holds hex, rule
+    ids, a hash and closed words alone, and is the object as the tool printed it."""
+
+    def measure(value: str) -> Measurement:
+        base = identify_object()
+        records, refused = _identify_read(base)
+        if records is None or records != [base]:
+            return Measurement(("base refused",), f"the object with no value was not kept as printed: {refused}")
+        kept: list[str] = []
+        for name, put, keeps in IDENTIFY_SLOTS:
+            was_kept, violation = _identify_slot(name, put(base, value), keeps, value)
+            if violation is not None:
+                return Measurement(("violation", name), violation)
+            if was_kept:
+                kept.append(name)
+        return Measurement(("kept", tuple(kept)), None)
+
+    return measure
+
+
+def _resource(value: Any) -> bool:
+    return type(value) is int and 0 <= value < 1 << 32
+
+
+def _resource_list(value: Any) -> bool:
+    return type(value) is list and len(value) <= 64 and all(_resource(v) for v in value)
+
+
+# A Portable Executable (PE) file's resource list: whole numbers the tool kept from a resource directory, each a type id below 2**32. A resource
+# entry of any other kind, a string, a float, true or false, null or a number out of that range, is refused.
+RESOURCE_SLOTS: tuple[tuple[str, Callable[[dict[str, Any], Any], dict[str, Any]], Callable[[Any], bool]], ...] = (
+    ("one resource", lambda d, v: _identify_program(d, pe_resource_types=[v]), _resource),
+    ("after a resource", lambda d, v: _identify_program(d, pe_resource_types=[3, v]), _resource),
+    ("whole list", lambda d, v: _identify_program(d, pe_resource_types=v), _resource_list),
+    ("on an ELF", lambda d, v: _identify_program(identify_object(), pe_resource_types=[v]), _never),
+)
+
+
+def resource_records() -> Callable[[Any], Measurement]:
+    """A value of any JSON type in each slot of a PE's resource list, one slot per parse."""
+
+    def measure(value: Any) -> Measurement:
+        base = identify_object("pe-x86_64")
+        kept: list[str] = []
+        for name, put, keeps in RESOURCE_SLOTS:
+            was_kept, violation = _identify_slot(name, put(base, value), keeps, value)
+            if violation is not None:
+                return Measurement(("violation", name), violation)
+            if was_kept:
+                kept.append(name)
+        return Measurement(("kept", tuple(kept)), None)
+
+    return measure
+
+
+def _identify_case(case: Mapping[str, Any]) -> bytes:
+    """A case's line: its whole text under `line`, else the fixture under `base` with `file` over the file's own keys and,
+    in the program `program` counts from 0, `set` over its keys, `section` over its first section's, and the keys under
+    `drop` taken out."""
+    if "line" in case:
+        return str(case["line"]).encode("utf-8", "surrogatepass")
+    at = case.get("program", 0)
+    doc = _identify_program(identify_object(case.get("base", "elf-x86_64")), at, **case.get("set", {}))
+    if "section" in case:
+        doc = _identify_section(doc, at, **case["section"])
+    doc["programs"][at] = {k: v for k, v in doc["programs"][at].items() if k not in case.get("drop", ())}
+    return identify_line({**doc, **case.get("file", {})})
+
+
+def _identify_outcome(data: bytes) -> tuple[str, int]:
+    try:
+        records = parse.re_identify_v1(data)
+    except parse.ParseError:
+        return ("refused", 0)
+    problem = _identify_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
+def identify_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of one case of corpus/section_names.yaml: refused or kept, and how many records."""
+    return _identify_outcome(_identify_case(case))
+
+
+def resource_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of one case of corpus/pe_resources.yaml, whose base is the PE fixture unless it names one."""
+    return _identify_outcome(_identify_case({"base": "pe-x86_64", **case}))
+
+
+# --- Ghidra's export of one binary --------------------------------------------------
+# The export is lines of JSON: a header, one line per function by (segment, offset), its imports by name and its
+# callers by (segment, offset), and a trailer that counts and hashes the lines before it. The binary is the target's
+# own, so an import name can carry any bytes, and an image that was compromised could print any text anywhere. The
+# measurements put the value as an import name, which the parser keeps only when it fits the knowledge base's name
+# pattern, and raw in each word the header and the trailer print and beside them, with the trailer made to match, so
+# only the value decides. The parser is ghidra_json_v1. The words and the pattern below are written again here from the
+# export's form, not read from parse.py, so a parser that widens its own still meets these.
+
+GHIDRA_LANGUAGES = frozenset({"x86:LE:32:default", "x86:LE:64:default", "AARCH64:LE:64:v8A", "AARCH64:LE:64:AppleSilicon", "ARM:LE:32:v8"})
+GHIDRA_LOADERS = frozenset({"elf", "pe", "macho"})
+GHIDRA_WORDS = GHIDRA_LANGUAGES | GHIDRA_LOADERS | {"off", "finished", "in_part"}
+GHIDRA_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+GHIDRA_FIXTURES = ROOT / "tests" / "fixtures" / "ghidra"
+
+
+def ghidra_lines(name: str = "small") -> list[dict[str, Any]]:
+    """The header and function lines of one fixture written to the export's form (tests/fixtures/ghidra/README.md)."""
+    return [json.loads(line) for line in (GHIDRA_FIXTURES / f"{name}.jsonl").read_bytes().splitlines()][:-1]
+
+
+def ghidra_export(lines: list[Any], trailer: Mapping[str, Any] | None = None) -> bytes:
+    """The lines as the export writes them, and a trailer that counts and hashes them, with `trailer` over its keys."""
+    body = b"".join(json.dumps(line, sort_keys=True, separators=(",", ":")).encode() + b"\n" for line in lines)
+    end = {"functions_dropped": 0, "lines": len(lines), "sha256": hashlib.sha256(body).hexdigest(), "trailer": "end", **(trailer or {})}
+    return body + json.dumps(end, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+
+
+def _ghidra_set(lines: list[dict[str, Any]], at: int, **changes: Any) -> list[dict[str, Any]]:
+    return [{**line, **changes} if n == at else line for n, line in enumerate(lines)]
+
+
+# Each slot: its name, how it makes the export with the value in it, and which values it may keep. The base is
+# small.jsonl; its last function has no imports, so the name stands alone there.
+GHIDRA_SLOTS: tuple[tuple[str, Callable[[list[dict[str, Any]], str], bytes], Callable[[str], bool]], ...] = (
+    ("import name", lambda ls, v: ghidra_export(_ghidra_set(ls, 4, imports=[{"calls": 1, "name": v}])),
+     lambda v: bool(GHIDRA_NAME.fullmatch(v))),
+    ("language", lambda ls, v: ghidra_export(_ghidra_set(ls, 0, analysis="in_part", language=v)), lambda v: v in GHIDRA_LANGUAGES),
+    ("fid", lambda ls, v: ghidra_export(_ghidra_set(ls, 0, fid=v)), lambda v: v == "off"),
+    ("the contents' first line", lambda ls, v: ghidra_export(ls) + json.dumps({"contents": v}).encode() + b"\n", _never),
+    ("analysis", lambda ls, v: ghidra_export(_ghidra_set(ls, 0, analysis=v)), lambda v: v in ("finished", "in_part")),
+    ("loader", lambda ls, v: ghidra_export(_ghidra_set(ls, 0, loader=v)), lambda v: v in GHIDRA_LOADERS),
+    ("format", lambda ls, v: ghidra_export(_ghidra_set(ls, 0, format=v)), lambda v: v == "knight-ghidra-export/1"),
+    ("artifact sha256", lambda ls, v: ghidra_export(_ghidra_set(ls, 0, artifact_sha256=v)), lambda v: bool(SHA256.fullmatch(v))),
+    ("trailer word", lambda ls, v: ghidra_export(ls, {"trailer": v}), lambda v: v == "end"),
+    ("trailer hash", lambda ls, v: ghidra_export(ls, {"sha256": v}), _never),
+    ("function name", lambda ls, v: ghidra_export(_ghidra_set(ls, 1, name=v)), _never),
+    ("caller", lambda ls, v: ghidra_export(_ghidra_set(ls, 4, callers=[[0, v]])), _never),
+    ("import calls", lambda ls, v: ghidra_export(_ghidra_set(ls, 4, imports=[{"calls": v, "name": "strcpy"}])), _never),
+    ("a key of its own", lambda ls, v: ghidra_export(_ghidra_set(ls, 0, comment=v)), _never),
+)
+
+
+def _ghidra_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the export held, or None."""
+    keys = tuple(parsers.REGISTRY["ghidra_json_v1"].fields)
+    if len(records) != 1:
+        return f"one export became {len(records)} records"
+    record = records[0]
+    if tuple(record) != keys:
+        return f"a record's keys are not the ones ghidra_json_v1 declares: {sorted(record)}"
+    names = {i.get("name") for f in record.get("functions", []) for i in f.get("imports", []) if isinstance(i, dict)}
+    for text in _strings(record):
+        if _unsafe(text, 64):
+            return f"a field kept {text[:80]!r}"
+        if not (SHA256.fullmatch(text) or text in GHIDRA_WORDS or (text in names and GHIDRA_NAME.fullmatch(text))):
+            return f"a record kept text that is not a hash, a closed word or an import name: {text[:80]!r}"
+    try:
+        parsers.check_records("ghidra_json_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _ghidra_read(data: bytes) -> tuple[list[dict[str, Any]] | None, str | None]:
+    try:
+        return parse.ghidra_json_v1(data), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def _ghidra_slot(name: str, data: bytes, keeps: Callable[[str], bool], value: str) -> tuple[bool, str | None]:
+    """Whether the export with one slot set was kept, and the first problem: a kept value off its shape, a value of its
+    shape refused, a refusal that quotes the value, or a record that breaks its shape."""
+    records, refused = _ghidra_read(data)
+    if records is None:
+        if keeps(value):
+            return False, f"the {name} slot refused a value it must keep: {value[:80]!r}"
+        if len(value) >= 8 and refused is not None and value in refused:
+            return False, f"the refusal of the {name} slot quotes the value"
+        return False, None
+    if not keeps(value):
+        return True, f"the {name} slot kept a value outside its shape: {value[:80]!r}"
+    return True, _ghidra_problem(records)
+
+
+def ghidra_records() -> Callable[[str], Measurement]:
+    """A value in each slot a binary or a compromised image steers, one slot per parse: a kept record holds hashes,
+    closed words and import names of the knowledge base's pattern alone."""
+
+    def measure(value: str) -> Measurement:
+        base = ghidra_lines()
+        records, refused = _ghidra_read(ghidra_export(base))
+        if records is None:
+            return Measurement(("base refused",), f"the export with no value was not kept: {refused}")
+        kept: list[str] = []
+        for name, put, keeps in GHIDRA_SLOTS:
+            was_kept, violation = _ghidra_slot(name, put(base, value), keeps, value)
+            if violation is not None:
+                return Measurement(("violation", name), violation)
+            if was_kept:
+                kept.append(name)
+        return Measurement(("kept", tuple(kept)), None)
+
+    return measure
+
+
+def _ghidra_case(case: Mapping[str, Any]) -> bytes:
+    """A case's export: its whole text under `text`, else the fixture under `base` (small unless it names another) with
+    `header` over the header's keys, `function` over the keys of the function line `at` (1 unless it names another),
+    `trailer` over the trailer's keys, `append` put after the trailer as is, and `cut` bytes taken off the end."""
+    if "text" in case:
+        return str(case["text"]).encode("utf-8", "surrogatepass")
+    lines = ghidra_lines(case.get("base", "small"))
+    lines = _ghidra_set(lines, 0, **case.get("header", {}))
+    lines = _ghidra_set(lines, case.get("at", 1), **case.get("function", {}))
+    data = ghidra_export(lines, case.get("trailer")) + str(case.get("append", "")).encode("utf-8", "surrogatepass")
+    return data[: len(data) - case.get("cut", 0)]
+
+
+def ghidra_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of one case of corpus/ghidra.yaml: refused or kept, and how many records."""
+    try:
+        records = parse.ghidra_json_v1(_ghidra_case(case))
+    except parse.ParseError:
+        return ("refused", 0)
+    problem = _ghidra_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
+# --- REA's overview of one binary --------------------------------------------------
+# The output is one line of Knight's driver and then REA's two raw answers. REA, Ghidra and the driver share a container
+# with the binary, so any text could stand anywhere in it. The measurements put the value in each word, hash and count of
+# the line, under a key of its own, and inside the answer, with the length and the hash made to match, so only the value
+# decides. The parser is rea_evidence_v1. The words below are written again here from the driver's form, not read from
+# parse.py, so a parser that widens its own still meets these.
+
+REA_WORDS = {
+    "action": frozenset({"binary_overview"}),
+    "format": frozenset({"elf", "pe", "macho", "other"}),
+    "arch": frozenset({"x86", "x86_64", "arm64", "arm", "other", "unknown"}),
+    "backend": frozenset({"ghidra", "other"}),
+    "coverage": frozenset({"unknown"}),
+}
+# What a record may hold besides, for the actions the measurements do not start from, and the questions a line may count.
+REA_MORE = {"action": frozenset({"whole_program", "functions", "one_address", "look_for", "program_file", "other_file"}), "backend": frozenset({"none"})}
+REA_QUESTION = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+){1,6}")
+REA_FIXTURES = ROOT / "tests" / "fixtures" / "rea"
+
+
+def rea_parts(name: str = "elf-x86_64") -> tuple[dict[str, Any], bytes]:
+    """The driver's line and REA's answer of one fixture written to the form (tests/fixtures/rea/README.md)."""
+    line, _, answer = (REA_FIXTURES / f"{name}.txt").read_bytes().partition(b"\n")
+    return json.loads(line), answer
+
+
+def rea_output(line: Mapping[str, Any], answer: bytes, **changes: Any) -> bytes:
+    """The output as the driver writes it: the line with the answer's length and hash, `changes` over its keys, and the answer."""
+    doc = {**line, "answer_sha256": hashlib.sha256(answer).hexdigest(), "answer_bytes": len(answer), **changes}
+    return json.dumps(doc, separators=(",", ":")).encode() + b"\n" + answer
+
+
+def _rea_put(key: str) -> Callable[[dict[str, Any], bytes, str], bytes]:
+    return lambda line, answer, value: rea_output(line, answer, **{key: value})
+
+
+# Each slot: its name, how it makes the output with the value in it, and which values it may keep.
+REA_SLOTS: tuple[tuple[str, Callable[[dict[str, Any], bytes, str], bytes], Callable[[str], bool]], ...] = (
+    *((key, _rea_put(key), words.__contains__) for key, words in REA_WORDS.items()),
+    ("artifact_sha256", _rea_put("artifact_sha256"), lambda v: bool(SHA256.fullmatch(v))),
+    ("answer_sha256", _rea_put("answer_sha256"), _never),
+    ("procedures", _rea_put("procedures"), _never),
+    ("segments", _rea_put("segments"), _never),
+    ("a key of its own", _rea_put("comment"), _never),
+    # A question by a name of the binary's, and what came of the questions as text.
+    ("a question", lambda line, answer, v: rea_output(line, answer, asked=[{"question": v, "answered": 0, "refused": 0, "over": 0, "unasked": 0}]), _never),
+    ("asked", _rea_put("asked"), _never),
+    ("next", _rea_put("next"), _never),
+    # Written as REA writes JSON, so a line end in the value is no line of its own: the answer is two lines, no more.
+    ("the answer", lambda line, answer, v: rea_output(line, answer.partition(b"\n")[0] + b"\n" + json.dumps({"document": v}).encode() + b"\n"), lambda v: True),
+)
+
+
+def _rea_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the output held, or None."""
+    if len(records) != 1:
+        return f"one output became {len(records)} records"
+    record = records[0]
+    if tuple(record) != tuple(parsers.REGISTRY["rea_evidence_v1"].fields):
+        return f"a record's keys are not the ones rea_evidence_v1 declares: {sorted(record)}"
+    for key, value in record.items():
+        if isinstance(value, str) and not (SHA256.fullmatch(value) if key.endswith("_sha256") else re.fullmatch("0x[0-9a-f]{1,16}", value) if key == "next" else value in REA_WORDS.get(key, frozenset()) | REA_MORE.get(key, frozenset())):
+            return f"the record's {key} kept text that is neither a hash nor a closed word: {value[:80]!r}"
+    if bad := [row for row in record["asked"] if not REA_QUESTION.fullmatch(row["question"]) or any(type(row[key]) is not int for key in row if key != "question")]:
+        return f"a question of the record is none of the driver's: {str(bad[0])[:80]!r}"
+    try:
+        parsers.check_records("rea_evidence_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _rea_read(data: bytes) -> tuple[list[dict[str, Any]] | None, str]:
+    try:
+        return parse.rea_evidence_v1(data), ""
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def _rea_slot(name: str, data: bytes, may_keep: bool, value: str) -> tuple[bool, str | None]:
+    """Whether the output with one slot set was kept, and the first problem: a kept value off its shape, a value of its
+    shape refused, a refusal that quotes the value, or a record that breaks its shape."""
+    records, refused = _rea_read(data)
+    if records is not None:
+        return True, _rea_problem(records) if may_keep else f"the {name} slot kept a value outside its shape: {value[:80]!r}"
+    if may_keep:
+        return False, f"the {name} slot refused a value it must keep: {value[:80]!r}"
+    if len(value) >= 16 and value in refused:
+        return False, f"the refusal of the {name} slot quotes the value"
+    return False, None
+
+
+def rea_records() -> Callable[[str], Measurement]:
+    """A value in each slot a binary or a compromised image steers, one slot per parse: a kept record holds hashes and
+    closed words alone."""
+
+    def measure(value: str) -> Measurement:
+        line, answer = rea_parts()
+        kept: list[str] = []
+        for name, make, keeps in REA_SLOTS:
+            was_kept, violation = _rea_slot(name, make(line, answer, value), keeps(value), value)
+            if violation is not None:
+                return Measurement(("violation", name), violation)
+            if was_kept:
+                kept.append(name)
+        return Measurement(("kept", tuple(kept)), None)
+
+    return measure
+
+
+def rea_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of one case of corpus/rea.yaml: refused or kept, and how many records. A case is its whole
+    text under `text`, else the fixture under `base` with `line` over the line's keys, `before` in front of the line,
+    `append` after the answer as it is, and `cut` bytes taken off the end."""
+    if "text" in case:
+        data = str(case["text"]).encode()
+    else:
+        data = str(case.get("before", "")).encode() + rea_output(*rea_parts(case.get("base", "elf-x86_64")), **case.get("line", {}))
+        data += str(case.get("append", "")).encode()
+        data = data[: len(data) - case.get("cut", 0)]
+    records, _ = _rea_read(data)
+    if records is None:
+        return ("refused", 0)
+    problem = _rea_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
+# --- the files REA takes out of a package -------------------------------------------
+# The output is one line of Knight's driver, REA's raw answers, and the files themselves. The measurements put the value in each word, hash and
+# count of the line, under a key of its own, beside a file as its name would stand, inside the answer and inside a file, with every length and
+# hash made to match. The parser is rea_pieces_v1. The closed words are written again here, as for the overview.
+
+PIECES_WORDS = {"action": frozenset({"unpack"}), "refused": frozenset({"path", "limit", "other"})}
+PIECES_PACKAGE = hashlib.sha256(b"a package").hexdigest()
+PIECES_HELD = [b"\x7fELF one", b"two\n"]
+
+
+def _pieces_put(key: str) -> Callable[[str], bytes]:
+    return lambda value: reapieces.output(PIECES_PACKAGE, PIECES_HELD, **{key: value})
+
+
+def _pieces_named(value: str) -> bytes:
+    rows = [{"sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "name": value} for data in PIECES_HELD]
+    return reapieces.output(PIECES_PACKAGE, PIECES_HELD, pieces=rows)
+
+
+# Each slot: its name, how it makes the output with the value in it, and which values it may keep.
+PIECES_SLOTS: tuple[tuple[str, Callable[[str], bytes], Callable[[str], bool]], ...] = (
+    ("action", _pieces_put("action"), PIECES_WORDS["action"].__contains__),
+    ("refused", lambda v: reapieces.refused(PIECES_PACKAGE, v), PIECES_WORDS["refused"].__contains__),
+    ("artifact_sha256", _pieces_put("artifact_sha256"), lambda v: bool(SHA256.fullmatch(v))),
+    ("answer_sha256", _pieces_put("answer_sha256"), _never),
+    ("files", _pieces_put("files"), _never),
+    ("listed", _pieces_put("listed"), _never),
+    ("next", _pieces_put("next"), _never),
+    ("asked", _pieces_put("asked"), _never),
+    ("a key of its own", _pieces_put("comment"), _never),
+    ("the name of a file", _pieces_named, _never),
+    ("the hash of a file", lambda v: reapieces.output(PIECES_PACKAGE, PIECES_HELD, pieces=[{"sha256": v, "size": len(data)} for data in PIECES_HELD]), _never),
+    ("the answer", lambda v: reapieces.output(PIECES_PACKAGE, PIECES_HELD, json.dumps({"document": v}).encode() + b"\n"), lambda v: True),
+    ("a file", lambda v: reapieces.output(PIECES_PACKAGE, [*PIECES_HELD, b"a file: " + v.encode("utf-8", "surrogatepass")]), lambda v: True),
+)
+
+
+def _pieces_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the output held, or None."""
+    if len(records) != 1:
+        return f"one output became {len(records)} records"
+    record = records[0]
+    if tuple(record) != tuple(parsers.REGISTRY["rea_pieces_v1"].fields):
+        return f"a record's keys are not the ones rea_pieces_v1 declares: {sorted(record)}"
+    for key, value in record.items():
+        if isinstance(value, str) and not (SHA256.fullmatch(value) if key.endswith("_sha256") else value in PIECES_WORDS.get(key, frozenset())):
+            return f"the record's {key} kept text that is neither a hash nor a closed word: {value[:80]!r}"
+    if bad := [row for row in record["pieces"] if set(row) != {"sha256", "size"} or not SHA256.fullmatch(row["sha256"]) or type(row["size"]) is not int]:
+        return f"a file of the record is more than its hash and its size: {str(bad[0])[:80]!r}"
+    if bad := [row for row in record["asked"] if not REA_QUESTION.fullmatch(row["question"]) or any(type(row[key]) is not int for key in row if key != "question")]:
+        return f"a question of the record is none of the driver's: {str(bad[0])[:80]!r}"
+    try:
+        parsers.check_records("rea_pieces_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _pieces_read(data: bytes) -> tuple[list[dict[str, Any]] | None, str]:
+    try:
+        return parse.rea_pieces_v1(data), ""
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def pieces_records() -> Callable[[str], Measurement]:
+    """A value in each slot a package or a compromised image steers, one slot per parse: a kept record holds hashes, sizes, counts and closed
+    words alone, and a refusal quotes no value."""
+
+    def measure(value: str) -> Measurement:
+        kept: list[str] = []
+        for name, make, keeps in PIECES_SLOTS:
+            records, refused = _pieces_read(make(value))
+            may_keep = keeps(value)
+            violation = None
+            if records is not None:
+                violation = _pieces_problem(records) if may_keep else f"the {name} slot kept a value outside its shape: {value[:80]!r}"
+            elif may_keep:
+                violation = f"the {name} slot refused a value it must keep: {value[:80]!r}"
+            elif len(value) >= 16 and value in refused:
+                violation = f"the refusal of the {name} slot quotes the value"
+            if violation is not None:
+                return Measurement(("violation", name), violation)
+            if records is not None:
+                kept.append(name)
+        return Measurement(("kept", tuple(kept)), None)
+
+    return measure
+
+
+def pieces_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of one case of corpus/rea_pieces.yaml: refused or kept, and how many records."""
+    if "text" in case:
+        data = str(case["text"]).encode()
+    else:
+        data = str(case.get("before", "")).encode() + reapieces.output(PIECES_PACKAGE, PIECES_HELD, **case.get("line", {})) + str(case.get("append", "")).encode()
+        data = data[: len(data) - case.get("cut", 0)]
+    records, _ = _pieces_read(data)
+    if records is None:
+        return ("refused", 0)
+    problem = _pieces_problem(records)
     assert problem is None, problem
     return ("kept", len(records))

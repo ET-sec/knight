@@ -5,7 +5,8 @@ signed-in map passed every test of its own parts while the change log refused ea
 for each file under profiles/: a call, what its signed scope adds to the example lab's, and what its tool answers. One test
 sends each row through run.execute to a done entry in the audit chain: a scope and an approval signed with throwaway
 keys, the policy gate itself, the commit, the parser in the file's own profile and the run record. The containers are the
-fake backend's, on the lanes daemon and on knight-net as a Mac measures it, so nothing here says what a real tool prints.
+fake backend's, on the lanes daemon, on knight-net as a Mac measures it and, for a call on a binary, on knight-re, so nothing
+here says what a real tool prints.
 
 A profile file with no row and no reason in words fails the second test, so a new kind of call owes its row the day it is
 written. The tools of `PROPOSED` alone are read as current, and the profiles of `HELD_BACK` alone as let go, since the
@@ -28,6 +29,8 @@ import pytest
 import yaml
 
 import fakebackend
+import reapieces
+import test_artifact as binaries
 import test_many_reads as listing
 import test_replay as rp
 import test_run as run_lab
@@ -38,14 +41,15 @@ import test_run_workflow as flows
 import test_stealth_route as crawling
 from opabin import needs_opa
 from test_run import home  # noqa: F401 (a fixture)
-from knight import accounts, approval, audit, findings, modelpipe, parsers, relaycall, run, scope, tools, toolkey
+from knight import (accounts, approval, artifacts, audit, confine, daemons, findings, modelpipe, parsers, paths, relaycall, run, scope, tools,
+                    toolkey, vmstamp)
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGAGEMENT, TARGET, ADDRESS = "lab-001", "juice-shop.lab.test", "172.18.0.2"
 FIXTURES = ROOT / "tests" / "fixtures"
 REAL_ASK = run.gate.ask
 # The tools of the table the catalog still calls proposed. A tool that goes current leaves this list in the same commit.
-PROPOSED: set[str] = set()
+PROPOSED: set[str] = {"re-identify", "ghidra", "rea"}
 # The profiles a current tool of the table still holds back as proposed, by tool. One that is let go leaves in that commit.
 HELD_BACK = {"signin": ["seed"], "api-map": ["browser"]}
 
@@ -222,6 +226,37 @@ def pages_crawled(w: World) -> None:
     mapping.crawl([mapping.page("/p0"), mapping.page("/p1")])
 
 
+# The re lane: a call names a binary the signed scope lists, and no target.
+def on_a_binary(tool: str, prof: str, said: Callable[[], bytes], **inputs: str) -> Job:
+    """A call on test_artifact's binary, brought in as `knight artifact add` does, and what its tool prints of it."""
+    def bring(w: World) -> None:
+        path = w.home.parent / "a-program"
+        path.write_bytes(binaries.BINARY)
+        artifacts.add(path, w.verified)
+
+    call = {"engagement": ENGAGEMENT, "run_id": "e1", "lane": "re", "tool": tool, "profile": prof, "artifact": binaries.SHA256,
+            "inputs": {"artifact": binaries.SHA256, **inputs}}
+    return Job(call, lambda w, r: said(), {"artifacts": [binaries.ROW]}, bring)
+
+
+def knight_re(monkeypatch: pytest.MonkeyPatch, folder: Path, *others: fakebackend.FakeBackend) -> fakebackend.FakeBackend:
+    """knight-re as a call on a binary meets it: started, its confinement's rows passing, and runsc on its daemon."""
+    sock = folder / "vms" / "knight-re" / "sock" / "docker.sock"
+    sock.parent.mkdir(parents=True)
+    sock.touch()
+    there = daemons.Daemon("knight-re", f"unix://{sock}")
+    monkeypatch.setattr(daemons, "knight_re", lambda: there)
+    monkeypatch.setattr(confine, "re_problems", lambda: [])
+    paths.vm_state().mkdir(parents=True, exist_ok=True)
+    paths.vm_state().chmod(0o755)
+    paths.write_private(vmstamp.generation_path(), binaries.GENERATION.encode() + b"\n")
+    fake = fakebackend.FakeBackend(daemon=there, daemon_id="re-1", runtimes=binaries.RUNSC)
+    fake.on_knight_re = True
+    fake.memory = lambda r, code: binaries.runsc_record()
+    fakebackend.install(monkeypatch, *others, fake)
+    return fake
+
+
 def definition(w: World) -> None:
     run_lab._api_member(w.home)
 
@@ -247,6 +282,10 @@ ROWS = {
     "mcp/mcp-fuzz.origin": Job(**fuzz("origin", "fuzz-origin.jsonl")),
     "mcp/mcp-fuzz.protocol": Job(**fuzz("protocol", "fuzz-protocol.jsonl")),
     "mcp/mcp-scan.inspect": Job(run_lab.INSPECT, lambda w, r: run_lab._inspect_keyed(ADDRESS, 8080, run_lab.MCP_SERVER["path"])(r), MCP_SCOPE),
+    "re/ghidra.export": on_a_binary("ghidra", "export", binaries.exported),
+    "re/re-identify.identify": on_a_binary("re-identify", "identify", binaries.identified),
+    "re/rea.static": on_a_binary("rea", "static", binaries.overview),
+    "re/rea.unpack": on_a_binary("rea", "unpack", lambda: reapieces.output(binaries.SHA256, [b"\x7fELF inside"]), mode="unpack"),
     "scout/agent-probe.fingerprint": Job({**web("agent-probe", "fingerprint"), "lane": "scout"},
                                          lambda w, r: (run_lab.AGENT_PROBE_FIXTURES / "langflow.jsonl").read_bytes()),
     "scout/naabu": Job({**run_lab.SCAN, "tool": "naabu"}, lambda w, r: run_lab.NAABU_JSON),
@@ -299,7 +338,7 @@ HELD = {"web/confirm.bearer": (run_lab.CONFIRM_CALL, run.NO_CONFIRM_KEY)}
 
 
 def answer(w: World, profile_id: str, said: Callable[[Any], bytes]) -> None:
-    for fake in (w.lanes, w.net):
+    for fake in (w.lanes, w.net, *([w.re] if w.re else [])):
         fake.answers[profile_id] = said
 
 
@@ -350,8 +389,13 @@ def world(home, tmp_path, monkeypatch):  # noqa: F811 (the fixture test_run defi
             monkeypatch.setattr(run, "_guard_measured", lambda: True)
             if not as_shipped:
                 monkeypatch.setattr(run, "MAC_UNSHOWN", {})
+        # A call on a binary waits for the record of a memory kill that a Mac's knight-re is still to show, so one is named here,
+        # unless the test asks for the call as shipped.
+        on_re = knight_re(monkeypatch, tmp_path, lanes, net) if row.call["lane"] == "re" else None
+        if on_re and not as_shipped:
+            monkeypatch.setattr(confine, "MEMORY_RECORD", "exit_137")
         w = World(home=home, call=copy.deepcopy(row.call), verified=scope.verify(path, public), private=private, public=public, lanes=lanes, net=net,
-                  asked=[], dry=None)
+                  re=on_re, asked=[], dry=None)
 
         def ask(*args: Any, **kwargs: Any) -> Any:
             said = REAL_ASK(*args, **kwargs)
@@ -406,13 +450,21 @@ def test_a_profile_runs_through_the_whole_run_loop_to_a_done_entry(key, world):
         assert w.dry.status == "dry_run", w.dry.reasons
         result = run.execute(copy.deepcopy(w.call), w.verified, w.public, reader=reader)
     assert result.status == "done", (result.status, result.reasons, result.detail)
-    # The gate itself allowed it twice: the call by its target's name, then with the address that name resolved to.
+    # The gate itself allowed it twice: by the target's name, then with the address that name resolved to, or by the binary's hash
+    # both times, with no target and no address.
     assert [said.allow for _, said in w.asked] == [True, True], w.asked
-    by_name, by_address = (asked for asked, _ in w.asked)
-    assert "resolved_address" not in by_name and by_address["resolved_address"] == ADDRESS
-    # The profile that ran is the file's own, on the daemon its lane and the signed scope name.
-    there, elsewhere = (w.net, w.lanes) if w.call["lane"] == "web" and w.verified["web_daemon"] == "knight-net" else (w.lanes, w.net)
-    assert [r.profile_id for r in there.tools][-1] == shipped["id"] and elsewhere.tools == []
+    first, second = (asked for asked, _ in w.asked)
+    if w.re:
+        for asked in (first, second):
+            assert (asked["artifact"], asked["subject_kind"], asked["daemon"], asked["network_mode"]) == (binaries.SHA256, "artifact", "knight-re", "none")
+            assert "target" not in asked and "resolved_address" not in asked
+    else:
+        assert "resolved_address" not in first and second["resolved_address"] == ADDRESS
+    # The profile that ran is the file's own, on the daemon its lane and the signed scope name, and no other daemon ran a tool.
+    there = w.re or (w.net if w.call["lane"] == "web" and w.verified["web_daemon"] == "knight-net" else w.lanes)
+    assert [r.profile_id for r in there.tools][-1] == shipped["id"] and [f.tools for f in (w.lanes, w.net, w.re) if f and f is not there and f.tools] == []
+    if w.re:
+        assert there.tools[-1].handed == binaries.BINARY, "the tool read the bytes the gate judged"
     # The chain holds its commit, then its done entry.
     new = [entry for entry in audit.read(ENGAGEMENT)[before:] if entry["kind"] in (audit.CALL_STARTED, "call")]
     assert [entry["kind"] for entry in new] == [audit.CALL_STARTED, "call"]
@@ -446,6 +498,18 @@ def test_a_profile_no_one_has_run_on_knight_net_is_held_there_in_its_own_words_t
     # so there is no address to ask the gate about a second time.
     assert [said.allow for _, said in w.asked] == [True] and "resolved_address" not in w.asked[0][0], w.asked
     assert w.net.tools == [] and w.lanes.tools == [] and w.net.resolves == [] and w.lanes.resolves == []
+
+
+@needs_opa
+@pytest.mark.parametrize("key", [key for key, row in ROWS.items() if row.call["lane"] == "re"])
+def test_a_call_on_a_binary_is_refused_by_the_gate_until_a_record_of_a_memory_kill_is_named(key, world, monkeypatch):
+    """The rows above run these with a record named. With none, the gate refuses the same call, and no tool starts."""
+    monkeypatch.setattr(confine, "MEMORY_RECORD", None)
+    w = world(ROWS[key], as_shipped=True)
+    result = run.execute(copy.deepcopy(w.call), w.verified, w.public, reader=run.replay_reader([w.call], ENGAGEMENT))
+    assert result.status == "refused" and result.gate_refused, (result.status, result.reasons)
+    assert len(result.reasons) == 1 and binaries.NO_RECORD in result.reasons[0], result.reasons
+    assert w.re.tools == [] and w.net.tools == [] and w.lanes.tools == []
 
 
 def test_a_lookups_reason_names_a_test_that_asks_the_real_gate():

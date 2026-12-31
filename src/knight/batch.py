@@ -152,6 +152,9 @@ def sign(
     items, calls = [], {}
     lines: dict[int, list[str]] = {}
     for c in _ranks(doc, ranks):
+        if "artifact" in c:
+            # BOUND holds no artifact, so a signature over such an item would not say which file it is for.
+            raise BatchError(f"rank {c['rank']}: it reads an artifact, and a batch item names none, so nothing was signed; a call that only reads an artifact needs no signature")
         # The ranks whose call a dry run refuses are all named at once, with the ones left, after the loop.
         # A planned call names the accounts its candidate holds (plan._accounts), so the item binds them as the dry run keeps them.
         call = {"engagement": engagement, "run_id": run_id, "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"]} | plan._profile(c) | plan._accounts(c)

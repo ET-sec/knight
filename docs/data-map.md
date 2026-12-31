@@ -54,7 +54,7 @@ The check reads the Python modules under `src/knight` and nothing else:
 ### sealed-evidence
 
 - Where: `H/engagements/<engagement>.noindex/evidence/<keyed name>, with .stream.*.part files beside it while a stream is written`
-- Holds: tool output and standard error, framed members, the egress proxy's decrypted exchange log, ingested sensor alert files, OSINT detail and callback personal fields, sealed to the engagement's key
+- Holds: tool output and standard error, framed members, the egress proxy's decrypted exchange log, ingested sensor alert files, the artifacts knight artifact add takes and the files knight artifact take brings in, OSINT detail and callback personal fields, sealed to the engagement's key
 - Cap: container.MAX_OUTPUT per call for tool output, and the profile's proxy max_log_bytes (egress.MAX_LOG_BYTES at most) for a proxied call's exchange log, which bounds the framed Q and A bytes but not the 5 bytes of framing the Handle keeps per chunk, so the sealed object can run a few KiB over it; no total
 - Lifetime: destroyed at close with the sealed store
 - Gap: method 5
@@ -611,14 +611,23 @@ The check reads the Python modules under `src/knight` and nothing else:
 - Gap: method 1
 - Written by: `src/knight/run.py` `mark_generation_spent`, `src/knight/run.py` `mark_generation_touched`, `src/knight/run.py` `bind_net_generation`, `src/knight/daemons.py` `route_lock`, `src/knight/daemons.py` `net_shared_private`
 
-### knight-net-image-export
+### knight-re-stamps
 
-- Where: `operator path: the folder knight net images export names, by default knight-net-images beside LIMA_HOME`
-- Holds: one docker save tar of each image knight-net runs, and the manifest sandbox/vm/knight-net.sh load checks them against
+- Where: `H/knight-re/served.<generation>.json, one per knight-re instance a call has used, always under the default H, whatever KNIGHT_HOME names`
+- Holds: the engagement the instance serves, its daemon's id, and whether it is spent and the first reason it was spent for
+- Cap: vmstamp.STAMP_MAX
+- Lifetime: kept: a recreate of knight-re gives a new generation and a new stamp, and nothing removes the old one
+- Gap: method 1
+- Written by: `src/knight/vmstamp.py` `bind`, `src/knight/vmstamp.py` `mark_spent`
+
+### vm-image-export
+
+- Where: `operator path: the folder knight net images export or knight re images export names, by default knight-net-images or knight-re-images beside LIMA_HOME`
+- Holds: one docker save tar of each image knight-net or knight-re runs, and the manifest the VM wrapper's load checks them against
 - Cap: none
 - Lifetime: kept: each export replaces the tars it saves and then the manifest
 - Gap: method 1
-- Written by: `src/knight/images.py` `export_net`
+- Written by: `src/knight/images.py` `_export_images`
 
 ### read-only-opens
 
@@ -626,7 +635,7 @@ The check reads the Python modules under `src/knight` and nothing else:
 - Holds: nothing written; each site only reads
 - Cap: nothing written
 - Lifetime: nothing written
-- Written by: `src/knight/admission.py` `file_problem`, `src/knight/control.py` `_flag_bytes`, `src/knight/deadman.py` `read_state`, `src/knight/eventlog.py` `_cursor`, `src/knight/eventlog.py` `behind`, `src/knight/eventlog.py` `export_chain`, `src/knight/observe.py` `_read_one`, `src/knight/observe.py` `_read_record`, `src/knight/run.py` `_read_mark`, `src/knight/run.py` `read_net_stamp`, `src/knight/schedjournal.py` `_unpacked`, `src/knight/trust.py` `_read`
+- Written by: `src/knight/admission.py` `file_problem`, `src/knight/artifacts.py` `read_file`, `src/knight/control.py` `_flag_bytes`, `src/knight/deadman.py` `read_state`, `src/knight/eventlog.py` `_cursor`, `src/knight/eventlog.py` `behind`, `src/knight/eventlog.py` `export_chain`, `src/knight/observe.py` `_read_one`, `src/knight/observe.py` `_read_record`, `src/knight/run.py` `_read_mark`, `src/knight/run.py` `read_net_stamp`, `src/knight/schedjournal.py` `_unpacked`, `src/knight/trust.py` `_read`, `src/knight/vmstamp.py` `_read`
 
 ### not-a-file
 
