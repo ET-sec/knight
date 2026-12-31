@@ -447,8 +447,9 @@ catalog:
     subfinder:
       lanes: [osint]
       class: recon
-      status: proposed
+      status: current
       origin: third_party
+      wrapper: subfinder/
       license: MIT
       upstream: https://github.com/projectdiscovery/subfinder
       last_reviewed: 2026-12-27

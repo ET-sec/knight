@@ -172,6 +172,15 @@ def test_the_shape_of_a_question_is_the_proxys_own():
     assert (services.FORM.pattern, services.FORMS_MAX, services.FORM_MAX) == (egress.FORM.pattern, egress.FORMS_MAX, egress.FORM_MAX)
 
 
+def test_no_page_tells_a_signer_that_no_program_uses_the_list_while_one_does():
+    """Failed before: subfinder was current, and the page a signer reads still said that nobody uses osint.may_hear."""
+    running = [name for name in services.programs(tools.catalog()) if tools.catalog()[name]["status"] == "current"]
+    for page in ("docs/scope.md", "docs/osint.md"):
+        text = (ROOT / page).read_text(encoding="utf-8")
+        assert not (running and ("No program uses the list" in text or "No program runs in this version" in text)), page
+        assert all(f"`{name}`" in text for name in running), page
+
+
 def test_a_program_is_no_lookup_of_knights_own():
     from knight import osint
 

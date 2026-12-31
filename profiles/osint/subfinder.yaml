@@ -1,0 +1,41 @@
+# subfinder, a program of another maker that asks outside services which names under a domain they know. Field reference:
+# docs/tools/osint.md. Design: docs/osint.md and decision 0018.
+#
+# One call asks one service, about one domain, and only a service the signed scope lists (osint.may_hear). The program
+# reaches nothing by itself: the egress guard lets out the egress proxy alone, and the proxy lets through only the
+# questions the program's catalog entry writes out for that service. subfinder checks no certificate; the proxy checks the
+# service's. {osint.service} is the program's own word for the service, from the catalog, and never a caller's.
+# -duc keeps it from asking its makers for a newer release. -stats makes it end with the errors it met at the service: without
+# it, it ends well and in silence when the service never answered. It ends well and without a word when its own clock runs
+# out, so that clock (-max-time, minutes) runs far past timeout_seconds, and Knight says when it cuts a call.
+id: subfinder.names
+tool: subfinder
+lane: osint
+class: recon
+build: subfinder
+binary: /usr/local/bin/subfinder
+license: MIT
+upstream: https://github.com/projectdiscovery/subfinder
+attack: [T1596]
+mode_input: mode
+inputs:
+  mode: {type: enum, values: [names], default: names}
+argv_by_profile:
+  names: [subfinder, -d, "{subject}", -s, "{osint.service}", -oJ, -duc, -timeout, "90", -max-time, "10", -stats, -proxy, "{proxy.url}"]
+forbidden_flags: []
+capabilities: []
+timeout_seconds: 300
+memory: 256m
+pids: 64
+parser: subfinder_jsonl_v1
+evidence: [stdout_jsonl]
+# What `knight plan --estimate` counts (decision 0017): one question at least; a service that answers in pages is asked more.
+estimate:
+  requests_at_least: {names: 1}
+# No question of the program has a body, so none goes out. A reply is read whole up to 16 MiB.
+proxy:
+  mode: terminate
+  max_exchanges: 64
+  max_log_bytes: 67108864
+  max_body: 0
+  max_reply: 16777216

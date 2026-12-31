@@ -18,7 +18,7 @@ import make_seccomp  # noqa: E402
 import pins  # noqa: E402
 
 CONTAINERS = ["agent-probe", "agent-scan", "api-map", "browser", "browser-signin", "canary", "confirm", "crawler", "garak", "ghidra", "invoke-atomic", "mcp-call",
-              "mcpfuzz", "naabu", "nmap", "nuclei", "oast", "osint", "param-finder", "pyrit", "re-identify", "rea", "replay", "signin", "smugglex", "stealth", "wcvs", "zap", "zap-active"]
+              "mcpfuzz", "naabu", "nmap", "nuclei", "oast", "osint", "param-finder", "pyrit", "re-identify", "rea", "replay", "signin", "smugglex", "stealth", "subfinder", "wcvs", "zap", "zap-active"]
 SANDBOX = ["broker", "egress", "guard", "holder", "proxy", "seccomp", "vm", "wrapper"]
 
 
@@ -45,7 +45,7 @@ def test_a_profile_names_its_folder_by_the_short_name_and_the_folder_is_there():
 def test_holding_finds_every_build_file_the_pin_check_finds_outside_the_lab():
     # The two lists are made apart: pins.py walks the tracked files at any depth, and holding looks in the two places alone.
     walked = sorted(Path(folder).name for folder, _ in pins.build_files(ROOT) if not folder.startswith("lab/"))
-    assert layout.holding(ROOT) == walked and len(walked) == 36
+    assert layout.holding(ROOT) == walked and len(walked) == 37
     assert layout.strays(ROOT) == [] and layout.strays(ROOT, supply.LOCK) == []
 
 

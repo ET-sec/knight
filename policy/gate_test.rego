@@ -283,7 +283,7 @@ test_several_failures_report_every_reason if {
 
 test_allowed_call_has_no_reasons if count(reasons(recon)) == 0
 
-test_proposed_tool_denied if not allowed(object.union(recon, {"tool": "subfinder"}))
+test_proposed_tool_denied if not allowed(object.union(recon, {"tool": "dnsx"}))
 
 # --- authorization ---------------------------------------------------------
 
@@ -746,7 +746,7 @@ test_reason_profile_required if "tool \"zap\" needs a profile" in reasons(zap)
 
 test_reason_not_in_catalog if "tool \"newtool\" is not in the catalog" in reasons(object.union(recon, {"tool": "newtool"}))
 
-test_reason_status if "tool \"subfinder\" has status \"proposed\", which the gate refuses" in reasons(object.union(recon, {"tool": "subfinder"}))
+test_reason_status if "tool \"dnsx\" has status \"proposed\", which the gate refuses" in reasons(object.union(recon, {"tool": "dnsx"}))
 
 test_reason_missing_class if {
 	tools := object.union(data.catalog.tools, {"newtool": {"lanes": ["scout"], "status": "current"}})

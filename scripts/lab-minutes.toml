@@ -75,6 +75,9 @@ install_seconds = 630.32
 "tests/test_m3b_state_change.py" = 63.466
 "tests/live/test_modelpipe_live.py" = 31.264
 "tests/live/test_egress_live.py" = 19.632
+# A projection: six short calls behind the egress proxy, each with a stand-in of its own, one of which waits out a database
+# connection the guard drops, and one lab up.
+"tests/live/test_subfinder_live.py" = 180.0
 "tests/live/test_m5_canary_exit.py" = 726.771
 "tests/live/test_m5_harmful_exit.py" = 183.726
 "tests/live/test_pyrit_strategies_measure.py" = 0.003

@@ -229,6 +229,7 @@ jobs:
           tests/live/test_param_finder_live.py
           tests/live/test_pyrit_strategies_measure.py
           tests/live/test_smuggle_cache_live.py
+          tests/live/test_subfinder_live.py
           tests/live/test_tools_install_live.py
           tests/test_advisor_eval.py
           tests/test_agents_lab.py
@@ -389,6 +390,7 @@ jobs:
           tests/test_relay_route.py
           tests/test_notes.py
           tests/test_nuclei_folder.py
+          tests/test_subfinder_folder.py
           tests/test_oast.py
           tests/test_parity.py
           tests/test_parser_registry.py
@@ -1462,6 +1464,7 @@ jobs:
           tests/test_m3b_state_change.py
           tests/live/test_modelpipe_live.py
           tests/live/test_egress_live.py
+          tests/live/test_subfinder_live.py
           tests/live/test_m5_canary_exit.py
           tests/live/test_m5_harmful_exit.py
           tests/live/test_pyrit_strategies_measure.py

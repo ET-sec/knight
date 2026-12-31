@@ -1,6 +1,6 @@
 # osint lane
 
-What runs today: slice 1 built and tested (M3), the `censys` source, and the `shodan` source. Five sources have `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)): `crtsh`, `rdap`, `mail_posture`, `censys` and `shodan`. Each has a profile under [profiles/osint/](../../profiles/osint/), a parser in [src/knight/osint_parse.py](../../src/knight/osint_parse.py), gate rules in [policy/gate.rego](../../policy/gate.rego) with tests, and recorded fixtures. `knight osint run` asks one source about one subject, `knight osint list` shows what was found, and `knight osint queries` shows every query; `knight osint key` keeps the operator's own API key for a source that takes one ([Keys](#keys)). The design, the legal notes and every source considered are in [osint.md](../osint.md) and [decision 0018](../decisions/0018-osint-lane.md); this page covers what runs.
+What runs today: slice 1 built and tested (M3), the `censys` source, the `shodan` source, and [subfinder](#subfinder), a program of another maker that asks one listed service a call. Beside it, five sources have `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)): `crtsh`, `rdap`, `mail_posture`, `censys` and `shodan`. Each has a profile under [profiles/osint/](../../profiles/osint/), a parser in [src/knight/osint_parse.py](../../src/knight/osint_parse.py), gate rules in [policy/gate.rego](../../policy/gate.rego) with tests, and recorded fixtures. `knight osint run` asks one source about one subject, `knight osint list` shows what was found, and `knight osint queries` shows every query; `knight osint key` keeps the operator's own API key for a source that takes one ([Keys](#keys)). The design, the legal notes and every source considered are in [osint.md](../osint.md) and [decision 0018](../decisions/0018-osint-lane.md); this page covers what runs.
 
 ## What this lane tests
 
@@ -12,6 +12,7 @@ Coverage maps to MITRE Adversarial Tactics, Techniques, and Common Knowledge (AT
 
 ```sh
 knight osint run --scope engagement.yaml --pub operator.pub --run-id r1 --source crtsh --kind domain --subject example.com
+knight osint run --scope engagement.yaml --pub operator.pub --run-id r2 --source subfinder --service hackertarget --kind domain --subject example.com
 knight osint services
 knight osint list <engagement>
 knight osint queries <engagement>
@@ -76,6 +77,23 @@ Asks the Shodan API for one IPv4 address's host record, `GET /shodan/host/<addre
 
 Kept, as `inferred` facts: the address, the ports Shodan lists, each described service's port, transport and service name (the reply's `_shodan.module`), the autonomous system number and the country code. Dropped and counted: every host name and domain, the organization, the Internet service provider (ISP) and the operating system, the location below the country, the tags, and in each service its banner, its names and every other field, should Shodan send services despite `minify=true`. A reply about another address is refused. HTTP 401 and 403, the operator's key or plan, and 404, a record Shodan does not hold, fail the lookup class `operator` with fixed text; 429 and 5xx answers are Shodan's own load and fail class `infra_transient`. None of them counts toward a run credential, and the `error` text of Shodan's reply is never copied into the chain. A 403 or 429 still stops the source for the run, as it does for every source. Shodan documents only 200 and 404 for the host lookup, so the other statuses are Knight's reading until the owner checks them live ([known-gaps.md](../engineering/known-gaps.md)).
 
+### subfinder
+
+subfinder is ProjectDiscovery's program for finding names under a domain. It asks outside services what they know and never the target. Knight builds release 2.17.0 from its source ([containers/subfinder/](../../containers/subfinder/Dockerfile)) and starts it once for each service: one call, one domain, one service, named with `--service`. `knight osint services` prints the services with who runs each, what it hears and whether its terms allow such use.
+
+**What has to be signed first.** The scope lists the domain, and under `osint.may_hear` each service that may hear it ([who may learn the client's name](../osint.md#who-may-learn-the-clients-name)). An empty list lets it ask nobody. In `letter` mode the domain's owner must also have published their record, and the client have confirmed the letter by a call back.
+
+**What holds it.** The program sits behind Knight's egress proxy, its only way out. The proxy lets through the questions the catalog writes out for that service, about that domain, at the pace of the service's row, and refuses any other. subfinder checks no certificate, so the proxy checks the service's own.
+
+**What is kept.** Each name under the domain, as a `derived` fact with the service that gave it. Nothing was asked of the name itself, so it may stand no longer. subfinder passes over a name outside the domain, and Knight drops and counts any that comes through all the same. A list that was cut short, by a 403 or a 429 or for any other reason, fails the lookup and says why, and the names the program printed are kept. It prints them only once the service is done, so a call Knight has to cut after five minutes keeps none. A whole list is whole as the service gave it: one that ends its answer at a number of its own, with no word of it, looks the same.
+
+**What it cannot do yet.**
+
+- Of its 54 services, 12 can be asked today. Of the others, 5 may be listed by no scope, such as those that serve leaked data, and most want an account key, which no program is handed yet; Cert Spotter is one of these.
+- Every row but one says that nobody at Knight has read the service's terms. The signing screen says so in capitals.
+- A service that wraps an empty list in a sentence or a form of its own fails as "no name was read", where the truth is that it knows none.
+- No run of Knight's has asked a real service. The live test runs the real program against a stand-in on Knight's own lab network.
+
 ## Keys
 
 A source whose profile names a `broker` map takes the operator's own API key; `censys` and `shodan` are the ones that do ([decision 0043](../decisions/0043-credential-broker.md)). The key is kept per engagement and source:
@@ -126,7 +144,7 @@ GitHub organization code and secret scanning, a slice of its own: it needs a rep
 ## Safety notes
 
 - The gate reads only the signed scope and the catalog. A call cannot carry its own destination or address: the harness refuses a call that brings either, and fills both itself.
-- `third_party_lookups: offline_only` refuses all five sources, since each asks an outside service. No offline source is built yet.
+- `third_party_lookups: offline_only` refuses all five sources and subfinder, since each asks an outside service. No offline source is built yet.
 - Tests run on recorded fixtures only, and [tests/test_osint.py](../../tests/test_osint.py) blocks every outbound socket and name lookup for its whole module, so continuous integration (CI) never asks crt.sh, a registry, a resolver, Censys or Shodan.
 
 ## Sources

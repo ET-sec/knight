@@ -61,7 +61,7 @@ def test_a_tracked_go_mod_in_another_folder_fails(tmp_path):
     errors = checked(tmp_path, base(**{"go.mod": "module knight\n", "tools__go.mod": "module knight/tools\n",
                                        "sandbox__wrapper__inner__go.mod": "module knight/wrapper/inner\n"}))
     assert [e.split(":", 1)[0] for e in errors] == ["go.mod", "sandbox/wrapper/inner/go.mod", "tools/go.mod"], errors
-    assert all("a Go module file outside sandbox/wrapper/go.mod, containers/wcvs/go.mod, containers/nuclei/go.mod and containers/naabu/go.mod" in e for e in errors), errors
+    assert all("a Go module file outside sandbox/wrapper/go.mod, containers/wcvs/go.mod, containers/subfinder/go.mod, containers/nuclei/go.mod and containers/naabu/go.mod" in e for e in errors), errors
 
 
 def test_the_cache_scanner_module_file_passes_and_no_go_source_beside_it(tmp_path):
