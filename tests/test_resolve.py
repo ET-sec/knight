@@ -84,7 +84,8 @@ def test_a_lost_answer_is_a_failure_and_not_a_missing_name(mouth):
     assert len(mouth.asked) == 1
 
 
-@pytest.mark.parametrize("bad", [b"", b"\0" * 12, packet()[:20], packet()[:5] + b"\2" + packet()[6:], b"\0\0\x80\0" + packet()[4:], packet()[:12] + b"\xc0\x0c\0\1\0\1"])
+@pytest.mark.parametrize("bad", [b"", b"\0" * 12, packet()[:20], packet()[:5] + b"\2" + packet()[6:], b"\0\0\x80\0" + packet()[4:], packet()[:12] + b"\xc0\x0c\0\1\0\1"],
+                         ids=["empty", "no question", "cut", "a label too short", "an answer", "a pointer"])
 def test_a_packet_that_is_no_plain_question_gets_no_answer(mouth, bad):
     assert mouth.answer(bad) is None and mouth.asked == []
 
