@@ -308,7 +308,7 @@ def _job(c: dict[str, Any], prof: profile.Profile, values: dict[str, Any], rate:
                 requests += values["controls"]
     else:
         requests, bound = values[est["requests_at_most"]], "at_most"
-    timeout = prof.timeout_seconds
+    timeout = prof.time_limit(c["inputs"], rate)
     # N requests at R a second span (N - 1) / R seconds from the first to the last, so a floor rounds that down.
     # A cap only sets the pace of a crawl that runs to its limit, so it rounds up.
     paced = (requests - 1) // rate if bound == "at_least" else -(-requests // rate)

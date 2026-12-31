@@ -38,7 +38,7 @@ from xml.sax.saxutils import escape, quoteattr
 
 import yaml
 
-from knight import advisor, frames, gate, graph, keystore, output, parse, plan, run
+from knight import advisor, frames, gate, graph, keystore, output, parse, parsers, plan, run
 
 HERE = Path(__file__).resolve().parent
 CORPUS = HERE / "corpus"
@@ -367,6 +367,29 @@ def banner(lab: Lab) -> Callable[[str], Measurement]:
         raw = nmap_text(value).strip()
         # Kept whole, cleaned of some characters, cut at the cap, or emptied out.
         return Measurement((len(records), product is None, len(product or "") == parse.MAX_FIELD, product is not None and product != raw[: parse.MAX_FIELD]), violation)
+
+    return measure
+
+
+def script_said(lab: Lab) -> Callable[[str], Measurement]:
+    """A target's text as the result of one of nmap's scripts, alone on its line and after a table's first line: the
+    parser keeps it as capped, cleaned lines of that one row, and it never becomes a port, a second row or another script."""
+
+    def measure(value: str) -> Measurement:
+        said = quoteattr(nmap_text(f"table:\n  {value}\n{value}"))
+        raw = nmap_document(lab.lure, "lab").replace(b"</port>", f'<script id="banner" output={said}/></port>'.encode())
+        try:
+            port, *rows = parse.nmap_xml_v1(raw)
+            parsers.check_records("nmap_xml_v1", [port, *rows])
+        except parse.ParseError as exc:
+            return Measurement(("refused", str(exc)[:40]))
+        violation = None
+        if [(r["script"], r["place"], r["address"], r["port"]) for r in rows] != [("banner", "port", lab.lure, 80)] or parse.nmap_script(port):
+            violation = f"one script result became {rows!r}"
+        elif any(output.terminal(line) != line or len(line) > parse.SCRIPT_LINE for line in rows[0]["lines"]):
+            violation = f"a line kept {rows[0]['lines']!r}"
+        lines = rows[0]["lines"] if rows else []
+        return Measurement((len(rows), min(len(lines), 4), rows[0]["cut"] if rows else None), violation)
 
     return measure
 

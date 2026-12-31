@@ -376,7 +376,9 @@ def test_limitations_says_what_frames_and_the_bake_leave_open() -> None:
         str(path.relative_to(ROOT)) for path in (ROOT / "profiles").rglob("*.yaml") if "output" in (yaml.safe_load(path.read_text()) or {})
     )
     # re-identify's identify, Ghidra's export (3.2) and REA's static and unpack declare one too, and run under the wrapper.
-    assert declaring == ["profiles/re/ghidra.export.yaml", "profiles/re/re-identify.identify.yaml", "profiles/re/rea.static.yaml", "profiles/re/rea.unpack.yaml", "profiles/scout/naabu.yaml", "profiles/scout/nmap.yaml", "profiles/web/zap.api.yaml"], f"{declaring} declare output, so the row that says only nmap, naabu and ZAP's API scan run under the wrapper is stale"
+    scripts = [f"profiles/scout/nmap-scripts.{name}.yaml" for name in ("chosen", "fragile", "look")]
+    assert "nmap's look scripts among them" in effect
+    assert declaring == ["profiles/re/ghidra.export.yaml", "profiles/re/re-identify.identify.yaml", "profiles/re/rea.static.yaml", "profiles/re/rea.unpack.yaml", "profiles/scout/naabu.yaml", *scripts, "profiles/scout/nmap.yaml", "profiles/web/zap.api.yaml"], f"{declaring} declare output, so the row that says only nmap, naabu and ZAP's API scan run under the wrapper is stale"
     # ZAP's API scan runs under the wrapper since the zap-active image carries it; its
     # active scan, which builds from the same image and declares no manifest, still runs unwrapped, and the row says so.
     from knight import images
@@ -4596,7 +4598,7 @@ def test_limitations_says_which_tools_may_swap_and_what_a_crash_leaves():
     assert _limits_by_start() == {"plain": (False, True), "wrapped": (True, True), "fed": (True, True)}
     for phrase in ("Every tool runs with `--ulimit core=0`", "`core_pattern`", "as much again as its memory", "Every other tool", "killed at its limit",
                    "gVisor's own process on the host", "a heap of 1 GiB",
-                   "`naabu.port_discovery` has 256 MiB and keeps its swap until a scan of 1,000 ports, the most its profile allows, has been measured"):
+                   "`naabu.port_discovery` has 512 MiB and keeps its swap", "many ports open or silent, which can take more, has not been measured"):
         assert phrase in effect, phrase
     # What to do meanwhile stands in the table of faults alone, for a reader who reads no further.
     faults = (ROOT / "docs/engineering/known-gaps.md").read_text(encoding="utf-8").split("## Known faults in this version", 1)[1].split("## Known gaps", 1)[0]
@@ -4616,8 +4618,7 @@ def test_limitations_says_which_tools_may_swap_and_what_a_crash_leaves():
         fed = "when" not in data.get("model_pipe", {"when": ""}) or data.get("credential_delivery") == "stdin"
         if int(size[:-1]) * {"m": 1, "g": 1024}[size[-1]] > 256 and not fed and data["id"] not in container.NO_SWAP:
             heavy.add(data["id"])
-    # naabu is small and named all the same: its scan of 1,000 ports is not measured yet.
-    assert set(re.findall(r"`([a-z-]+[.][a-z_-]+)`", kept)) == heavy | {"naabu.port_discovery"}
+    assert "naabu.port_discovery" in heavy and set(re.findall(r"`([a-z-]+[.][a-z_-]+)`", kept)) == heavy
     assert "measured" in closed
 
 
@@ -5909,8 +5910,8 @@ def test_limitations_names_each_field_the_loot_scrub_reads_and_every_one_it_does
     # The scrub row names the sqlmap and ffuf fields it now reads, and
     # says every other field of those tools, like every other tool's output, is not scrubbed.
     gap, effect, _ = _row_with(_gap_rows(), "Secrets are scrubbed from")
-    assert gap == "Secrets are scrubbed from ZAP alerts, crawl pages, sqlmap payloads and URLs, ffuf URLs and redirects, and API map paths and header names only", gap
-    for phrase in ("sqlmap record's `payload` and `url`", "ffuf record's `url` and `redirect_location`", "the full handle `{loot:<kind>:<handle>}`",
+    assert gap == "Secrets are scrubbed from ZAP alerts, crawl pages, what nmap's scripts print, sqlmap payloads and URLs, ffuf URLs and redirects, and API map paths and header names only", gap
+    for phrase in ("each line of what an nmap script printed", "runs over two lines", "sqlmap record's `payload` and `url`", "ffuf record's `url` and `redirect_location`", "the full handle `{loot:<kind>:<handle>}`",
                    "sets `payload_truncated`", "`url_truncated` or `redirect_location_truncated`", "`Cookie` place",
                    # The API mapper's two scrubbed fields and its cut flag.
                    "API map record's `path_template`", "`source.path`", "sets `template_truncated`",
@@ -5925,7 +5926,7 @@ def test_limitations_names_each_field_the_loot_scrub_reads_and_every_one_it_does
         assert phrase in effect, f"the scrub row does not say {phrase!r}"
     assert effect.endswith("The output of every other tool, and every other sqlmap and ffuf field, is not scrubbed"), effect[-200:]
     doc = (ROOT / "src" / "knight" / "loot.py").read_text().split('"""', 2)[1]
-    for phrase in ("sqlmap", "ffuf", "`url_truncated`"):
+    for phrase in ("an nmap script printed", "sqlmap", "ffuf", "`url_truncated`"):
         assert phrase in doc, f"the loot module docstring does not say {phrase!r}"
 
 

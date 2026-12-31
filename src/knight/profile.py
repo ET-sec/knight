@@ -58,6 +58,9 @@ from knight.gate import repo_root
 SLOT = re.compile(r"^\{([a-z_.]+)\}$")
 # timeout_seconds is the profile's own timeout, for a tool that keeps its own deadline inside it.
 KNOWN_SLOTS = {"resolved_ip", "target", "limits.requests_per_second_per_target", "timeout_seconds"}
+# What nmap's scripts are told (run.script_slots): the approved target's name and the amounts the call's inputs set.
+SCRIPT_SLOT = "nmap.script_args"
+KNOWN_SLOTS |= {SCRIPT_SLOT}
 # The osint lane's slots (osint.py): the listed subject, the source's URL the harness chose from the catalog
 # endpoints, the wait between questions from the catalog rate, and the DKIM selectors the scope lists.
 KNOWN_SLOTS |= {"subject", "subject_kind", "osint.url", "osint.interval_seconds", "osint.dkim_selectors"}
@@ -222,7 +225,7 @@ SEED_TOKEN_REFUSED = "holds a callback token's shape, which a seed may not carry
 # an enum of several, so one set has one spelling and one argument hash. pyrit.suggest
 # names its techniques with one; the command line joins them with commas, and no word holds one.
 INPUT_TYPES |= {"word_set"}
-WORD = re.compile(r"[a-z][a-z_]{0,31}")  # matched in full
+WORD = re.compile(r"[a-z][a-z0-9_.-]{0,63}")  # matched in full
 # An objective_ref input names an objectives entry of the signed scope by its id, the pattern the scope schema holds an
 # id to, and never carries the objective's text: the harness reads that from the signed scope (run.objective_slots).
 INPUT_TYPES |= {"objective_ref"}
@@ -368,6 +371,8 @@ def seed_words(call: dict[str, Any]) -> str | None:
 
 DIGEST = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 DEFAULT_RATE = 50
+# The most attempts a profile may say one mode makes (attempts_at_most): every port of one address, twenty times over.
+MAX_ATTEMPTS = 65535 * 20
 DEFAULT_TIMEOUT_SECONDS = 1800
 # The tool's only writable place is a /tmp in memory, mounted noexec; a profile may ask for more than the default.
 # The largest max_bytes a sha256 input may declare: container.MAX_OUTPUT, the most Knight reads of a tool's output.
@@ -406,11 +411,12 @@ MAY_BE_EMPTY_TOOLS = frozenset({"scout/naabu"})
 # -r with a value. nmap looks for a long flag of the whole word before it reads a short one (getopt_long_only), and -oX is
 # such a flag, so it is never its -o with X. Each entry is a whole word one of that tool's profiles passes; any other tool
 # that reads its flags the getopt way gets none, since there the same word is the forbidden flag.
-ONE_DASH_LONG_FLAGS = {"naabu": frozenset({"-rate"}), "nmap": frozenset({"-oX"})}
+# nmap has two rows in the catalog, nmap and nmap-scripts, and each table here holds both to nmap's own rules.
+ONE_DASH_LONG_FLAGS = {"naabu": frozenset({"-rate"}), "nmap": frozenset({"-oX"}), "nmap-scripts": frozenset({"-oX"})}
 # A flag a tool's profiles pass that writes the file named after it, and the one word that may follow it (_validate_held_flag).
-HELD_FLAGS = {"nmap": ("-oX", "-")}
+HELD_FLAGS = {"nmap": ("-oX", "-"), "nmap-scripts": ("-oX", "-")}
 # The flag a tool reads as one letter per scan in what follows it, so nmap's -sVC is its -sV and its -sC (nmap.cc, case 's').
-LETTER_FLAGS = {"nmap": "-s"}
+LETTER_FLAGS = {"nmap": "-s", "nmap-scripts": "-s"}
 # The slots that say where a call goes, under which name it asks there, and what it asks a source about. The flag right
 # before one names the target (_validate_one_target).
 TARGET_SLOTS = ("{resolved_ip}", "{target}", "{replay.host_header}", "{account.host_header}", "{confirm.host_header}", "{ai.host_header}",
@@ -667,6 +673,16 @@ class Profile:
     def timeout_seconds(self) -> int:
         """How long the harness lets the tool run before it kills the container."""
         return int(self.data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS))
+
+    def time_limit(self, inputs: dict[str, Any], rate: int) -> int:
+        """How long the harness lets a call with these inputs run at `rate` requests a second: timeout_seconds, and for a
+        mode attempts_at_most names, the time its attempts take at that rate on top, so a scope that slows a full port
+        sweep down gives it the time it then needs; or the minutes the call's time_input asks for, when the profile has
+        one. The hard deadline and the signed window still end the call first."""
+        if "time_input" in self.data:
+            return int(self.values(inputs)[self.data["time_input"]]) * 60
+        attempts = self.data.get("attempts_at_most")
+        return self.timeout_seconds + (-(-attempts.get(self.mode(inputs), 0) // rate) if attempts else 0)
 
     @property
     def replay_methods(self) -> str:
@@ -1363,7 +1379,7 @@ def validate(data: Any, lane: str, tool: str) -> None:
             if not (isinstance(words, list) and words and all(isinstance(w, str) and WORD.fullmatch(w) for w in words)
                     and len(set(words)) == len(words) and type(spec.get("max_items")) is int and 1 <= spec["max_items"] <= len(words)
                     and ("default" not in spec or _word_set_ok(spec["default"], spec))):
-                raise ProfileError(f"word_set input {name} needs values, a list of distinct words of lower-case letters and underscores, "
+                raise ProfileError(f"word_set input {name} needs values, a list of distinct words of lower-case letters, digits, underscores, dots and dashes that start with a letter, "
                                    "and a whole-number max_items from 1 to their count, and a default, if any, of its own words")
         if spec["type"] == "seed_list":
             _validate_seed_list(name, spec, data)
@@ -1535,9 +1551,25 @@ def validate(data: Any, lane: str, tool: str) -> None:
         # work it replays (the gate's call_class reads replay_of), so a profile that takes a finding runs exploit class
         # work whatever class its own file says, and never under Docker's default.
         raise ProfileError("a runc profile that takes a finding, whose replay of exploit work is exploit class, names a seccomp profile of sandbox/seccomp/, such as replay; this one names none")
-    timeout =data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
+    _validate_time(data, specs)
+
+
+def _validate_time(data: dict[str, Any], specs: dict[str, Any]) -> None:
+    """`timeout_seconds`, and the one key beside it that says how a call's time limit grows (Profile.time_limit): `time_input`,
+    the call's own minutes, or `attempts_at_most`, what a mode sends."""
+    timeout = data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
     if type(timeout) is not int or timeout < 1:
         raise ProfileError(f"timeout_seconds {timeout!r} must be a whole number of seconds, at least 1")
+    if "time_input" in data:
+        spec = specs.get(data["time_input"]) if isinstance(data["time_input"], str) else None
+        if spec is None or spec["type"] != "int" or spec["min"] < 1 or spec.get("default", 0) * 60 != timeout or "attempts_at_most" in data:
+            raise ProfileError("time_input must name an int input of at least 1, the call's minutes, whose default is timeout_seconds, in a profile with no attempts_at_most")
+    if "attempts_at_most" in data:
+        # What time_limit adds: read after the estimate and the modes were checked, so each mode has a floor here.
+        attempts, floors = data["attempts_at_most"], data["estimate"].get("requests_at_least") or {}
+        if not isinstance(attempts, dict) or not attempts or not all(
+                type(n) is int and mode in floors and n <= MAX_ATTEMPTS and n >= (floors[mode] if type(floors[mode]) is int else 1) for mode, n in attempts.items()):
+            raise ProfileError(f"attempts_at_most must give modes of the profile a whole number each, from the estimate's floor of that mode to {MAX_ATTEMPTS}")
 
 
 def _refuse_capabilities(data: dict[str, Any]) -> None:

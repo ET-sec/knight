@@ -63,6 +63,8 @@ install_seconds = 630.32
 # sign-ins and three objects each. Replaced by the measured number after lab-2's first run with them.
 "tests/live/test_swap_live.py" = 63.399
 "tests/live/test_m5_proxy_exit.py" = 85.954
+# Projected, not measured at GitHub yet: two sweeps of every port and two script runs against Juice Shop.
+"tests/live/test_nmap_look_live.py" = 420.0
 
 [lab-3]
 setup_seconds = 63
